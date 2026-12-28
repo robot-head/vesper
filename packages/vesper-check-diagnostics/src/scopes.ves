@@ -27,11 +27,12 @@ use @vesper/ast::{
     none,
     type_at,
 };
+use @vesper/ast::simd::{ALIGNED_VIEW, BYTE_VIEW};
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::Ck;
 use @vesper/check-core-typing::regions::region_active;
 use @vesper/check-data::util::{find_byte, identifier_end, return_vector, take_vector};
-use @vesper/check-data::world::profile_vector;
+use @vesper/check-data::world::{REGION_GENERIC_BOUND, profile_vector};
 use self::effects::isa_profile_uses;
 
 const NONE32: u32 = 4294967295;
@@ -85,7 +86,7 @@ const SHAPE_COUNT: u64 = 1;
 
 // The receiver type an impl, trait or conformance declares.
 const SELF_TYPE: Str = "Self";
-// The effect the Bridge lowering declares for a `sys library` (`Ffi$Name`);
+// The effect the Bridge lowering declares for a foreign library (`Ffi$Name`);
 // the library's own name is spelled only in the source's `Ffi[Name]` rows and
 // `Name::call` paths.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
@@ -124,6 +125,11 @@ const NEWLINE: u8 = 10;
 const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const OPEN_PAREN: u8 = 40;
+const STAR: u8 = 42;
+const HASH: u8 = 35;
+const RAW_MARK: u8 = 114;
+const BYTES_MARK: u8 = 98;
+const COMMENT_MARK_LEN: u64 = 2;
 const SPACE: u8 = 32;
 const TAB: u8 = 9;
 const CARRIAGE_RETURN: u8 = 13;
@@ -136,7 +142,7 @@ fn byte_at(in s: Slice[u8], i: u64) -> u8 {
     }
 }
 
-fn ident_byte(c: u8) -> bool {
+pub fn ident_byte(c: u8) -> bool {
     c == UNDERSCORE
         || (c >= UPPER_A && c <= UPPER_Z)
         || (c >= LOWER_A && c <= LOWER_Z)
@@ -493,6 +499,20 @@ test {
             == expected
     }
 
+    fn test_comments_and_raw_strings_use_no_name() -> bool {
+        let a = @vesper/ast::ast_new();
+        let name = "T".as_bytes();
+        let comment = "/* T /* T */ T */ fn f(x: T) {}\n".as_bytes();
+        let hashed = "let s = r#\"a \"T\" b\"#; let y: T = s;\n".as_bytes();
+        let plain = "let s = br\"T\"; let r = \"T\";\n".as_bytes();
+        let effects = "effect T {\n}\n".as_bytes();
+        outside_uses(in a, in a, in comment, in name, NONE32, false, false, false, false) == 1
+            && outside_uses(in a, in a, in hashed, in name, NONE32, false, false, false, false) == 1
+            && outside_uses(in a, in a, in plain, in name, NONE32, false, false, false, false) == 0
+            && outside_uses(in a, in a, in effects, in name, NONE32, false, false, false, false)
+                == 0
+    }
+
     fn test_a_pruned_declaration_with_a_mode_word_uses_no_name() -> bool {
         let a = @vesper/ast::ast_new();
         let linear = "linear struct Hole[T] {\n    x: u64,\n}\n".as_bytes();
@@ -570,29 +590,111 @@ test {
     }
 }
 
-// Whether the word at `at` begins a line inside a type declaration: a variant
-// (`R,`) or a field name, which names itself and is no use of a generic.
+// Whether the word at `at` begins a line inside a type declaration, or follows
+// the brace or a comma of its members: a variant (`R,`) or a field name, which
+// names itself and is no use of a generic.
 fn declares_member(in items: Ast, in source: Slice[u8], at: u64) -> bool {
-    for k in 0..at {
-        let back = at -% 1 -% k;
-        let c = byte_at(in source, back);
-        if c == NEWLINE {
-            break;
-        }
-        if c != SPACE {
-            return false;
-        }
+    let mut back = at;
+    while back > 0 && byte_at(in source, back -% 1) == SPACE {
+        back = back -% 1;
+    }
+    let before = if back == 0 {
+        NEWLINE
+    } else {
+        byte_at(in source, back -% 1)
+    };
+    if before != NEWLINE && before != OPEN_BRACE && before != COMMA {
+        return false;
     }
     for i in 0..items.m_items.len() {
         let it = item_at(in items, i);
         if it.kind == ITEM_ADT {
             let n = adt_at(in items, it.node);
             if inside(at, n.start, n.end) {
-                return true;
+                return before != COMMA || directly_in_braces(in source, widen_u64(n.start), at);
             }
         }
     }
     false
+}
+
+// Whether the innermost bracket open at `at` since `from` is a brace.
+fn directly_in_braces(in source: Slice[u8], from: u64, at: u64) -> bool {
+    let mut closed: u64 = 0;
+    let mut back = at;
+    while back > from {
+        back = back -% 1;
+        let c = byte_at(in source, back);
+        if c == CLOSE_BRACKET || c == CLOSE_PAREN_LINE || c == CLOSE_BRACE_LINE {
+            closed = closed +% 1;
+        } else if c == OPEN_BRACKET || c == OPEN_PAREN || c == OPEN_BRACE {
+            if closed == 0 {
+                return c == OPEN_BRACE;
+            }
+            closed = closed -% 1;
+        }
+    }
+    false
+}
+
+// The end of the block comment that opens at `at`, which may hold others.
+fn block_comment_end(in source: Slice[u8], at: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut k = at;
+    while (k +% 1) < source.len() {
+        let c = byte_at(in source, k);
+        let next = byte_at(in source, k +% 1);
+        if c == SLASH && next == STAR {
+            depth = depth +% 1;
+            k = k +% COMMENT_MARK_LEN;
+        } else if c == STAR && next == SLASH {
+            depth = depth -% 1;
+            k = k +% COMMENT_MARK_LEN;
+            if depth == 0 {
+                return k;
+            }
+        } else {
+            k = k +% 1;
+        }
+    }
+    source.len()
+}
+
+// How many `#` stand between the `r` of a raw string and its quote at `quote`,
+// or none when the quote opens another kind of string.
+fn raw_string_hashes(in source: Slice[u8], quote: u64) -> Option[u64] {
+    let mut mark = quote;
+    while mark > 0 && byte_at(in source, mark -% 1) == HASH {
+        mark = mark -% 1;
+    }
+    if mark == 0 || byte_at(in source, mark -% 1) != RAW_MARK {
+        return Option::None;
+    }
+    let mut start = mark -% 1;
+    if start > 0 && byte_at(in source, start -% 1) == BYTES_MARK {
+        start = start -% 1;
+    }
+    if start > 0 && ident_byte(byte_at(in source, start -% 1)) {
+        return Option::None;
+    }
+    Option::Some(quote -% mark)
+}
+
+// The end of the raw string whose quote is at `quote`, closed by a quote and
+// `hashes` times `#`.
+fn raw_string_end(in source: Slice[u8], quote: u64, hashes: u64) -> u64 {
+    let mut k = quote +% 1;
+    while k < source.len() {
+        k = find_byte(in source, k, source.len(), QUOTE) +% 1;
+        let mut seen: u64 = 0;
+        while seen < hashes && byte_at(in source, k +% seen) == HASH {
+            seen = seen +% 1;
+        }
+        if seen == hashes {
+            return k +% hashes;
+        }
+    }
+    source.len()
 }
 
 // Whether the word at `at` follows a `::`: it names a member of a path
@@ -838,7 +940,15 @@ fn outside_uses(
             at = find_byte(in source, at, source.len(), NEWLINE);
             continue;
         }
+        if c == SLASH && byte_at(in source, at +% 1) == STAR {
+            at = block_comment_end(in source, at);
+            continue;
+        }
         if c == QUOTE {
+            if let Option::Some(hashes) = raw_string_hashes(in source, at) {
+                at = raw_string_end(in source, at, hashes);
+                continue;
+            }
             at = at +% 1;
             while at < source.len() {
                 let next = match source[at..source.len()].find_either(QUOTE, BACKSLASH) {
@@ -896,6 +1006,7 @@ fn outside_uses(
             && !declared_at(in items, in source, from, name, receiver)
             && !path_member(in source, from)
             && !declares_member(in items, in source, from)
+            && !preceded_by(in source, from, in EFFECT_HEADER)
             && !in_pruned_item(in items, in source, from)
             && !(label && label_scoped(in a, from, name))
             && !(label && depth == 1 && region_actual(in a, in source, from, at, name))
@@ -1157,25 +1268,45 @@ pub fn unscoped_generic(
             projected.push(node);
         }
     }
+    // The regions the structs and enums name, and where a region goes.
+    let region_names = region_generic_names(in a);
+    let region_nodes = region_argument_nodes(in a, in region_names.as_slice());
     for i in 0..a.types.len() {
         let t = a.types.get_or(
             idx_from_raw[TypeNode](wrapping_u32(i)),
             TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 },
         );
-        if t.kind == TYPE_NAMED
-            && t.a != none()
-            && !contains32(in names.as_slice(), t.a)
-            && !contains32(in projected.as_slice(), wrapping_u32(i))
-            && !name_is(in a, t.a, PROJECTION_TYPE)
-            && !name_is(in a, t.a, ASSOC_EQ_TYPE_NAME)
+        if t.kind != TYPE_NAMED
+            || t.a == none()
+            || contains32(in projected.as_slice(), wrapping_u32(i))
+            || name_is(in a, t.a, PROJECTION_TYPE)
+            || name_is(in a, t.a, ASSOC_EQ_TYPE_NAME)
         {
+            continue;
+        }
+        if list_len(in a, t.b) == 0 && contains32(in region_names.as_slice(), t.a) {
+            // `vesper-ast` writes a region argument as the region's name.
+            if contains32(in region_nodes.as_slice(), wrapping_u32(i)) {
+                continue;
+            }
+            // Elsewhere the name is a region where a type goes (`x: r`),
+            // unless it is also a type parameter's.
+            if !plain_generic_name(in a, t.a) {
+                let text = name_text(in a, t.a);
+                let sym = ck.ctx.names.intern(in text.as_bytes());
+                if !contains32(in explained.as_slice(), sym) {
+                    return true;
+                }
+            }
+        }
+        if !contains32(in names.as_slice(), t.a) {
             names.push(t.a);
         }
     }
     let mut tails: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     // The row tails that are the region label of a `RegionBox[r, T]` or
     // `Watermark[r]` (`regions::normalize` resolves them in scope).
-    let region_rows = region_label_rows(in a);
+    let region_rows = region_label_rows(in a, in region_nodes.as_slice());
     let mut labels: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.effects.len() {
         if contains32(in column_rows.as_slice(), wrapping_u32(i)) {
@@ -1302,6 +1433,8 @@ fn unscoped(
         if ck.ctx.world.lookup(sym) != NONE32 {
             return false;
         }
+        // Source text outside a shadowing declaration spells the
+        // built-in views where the lowered AST already says Slice.
         let builtin = k.is_scalar(sym)
             || sym == k.string
             || sym == k.str_
@@ -1309,6 +1442,8 @@ fn unscoped(
             || k.region_handle(sym)
             || sym == k.chunk_seq
             || sym == k.slice
+            || same_word(in word, BYTE_VIEW)
+            || same_word(in word, ALIGNED_VIEW)
             || sym == k.tiled_seq
             || sym == k.box_
             || sym == k.vec
@@ -1364,14 +1499,17 @@ fn text_starts(in a: Ast, sym: u32, in prefix: Str) -> bool {
     word.len() >= head.len() && same_bytes(in word, 0, in head)
 }
 
-// The `Effects` nodes that are the first argument of a `RegionBox[r, T]` or
-// `Watermark[r]` spelled with a bare row variable `r`.
-fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
-    let mut rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+// The type nodes written where a region goes: the region argument of a
+// handle type and the arguments for the `regions` of a struct or enum.
+fn region_argument_nodes(in a: Ast, in regions: Slice[u32]) -> ChunkSeq[u32] {
+    let mut nodes: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..a.types.len() {
         let t = type_at(in a, wrapping_u32(i));
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
+        }
+        if !regions.is_empty() {
+            push_adt_region_arguments(in a, t, inout nodes);
         }
         // The region argument of a handle is its first, of a `TiledSeq[T, r]`
         // its second.
@@ -1387,19 +1525,78 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let region = type_at(in a, list_at(in a, t.b, if tiled { TILED_REGION_ARG } else { 0 }));
-        if region.kind != TYPE_ROW {
-            continue;
-        }
-        let e = a.effects.get_or(
-            idx_from_raw[EffectsNode](region.a),
-            EffectsNode { instances: 0, tail: none() },
-        );
-        if e.tail != none() && list_len(in a, e.instances) == 0 {
-            rows.push(region.a);
+        let at = if tiled { TILED_REGION_ARG } else { 0 };
+        nodes.push(list_at(in a, t.b, at));
+    }
+    nodes
+}
+
+// The `Effects` nodes of the region arguments `nodes` that spell a bare row
+// variable `r`, a region label.
+fn region_label_rows(in a: Ast, in nodes: Slice[u32]) -> ChunkSeq[u32] {
+    let mut rows: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..nodes.len() {
+        if let Option::Some(node) = nodes.try_get(i) {
+            push_label_row(in a, node, inout rows);
         }
     }
     rows
+}
+
+fn generic_at(in a: Ast, id: u32) -> GenericNode {
+    a.generics.get_or(idx_from_raw[GenericNode](id), GenericNode { name: 0, bound: 0, row: false })
+}
+
+// The arguments `t` passes for the region parameters of a struct or enum.
+fn push_adt_region_arguments(in a: Ast, t: TypeNode, inout nodes: ChunkSeq[u32]) {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, wrapping_u32(i));
+        if adt.name != t.a {
+            continue;
+        }
+        for j in 0..list_len(in a, adt.generics) {
+            let generic = generic_at(in a, list_at(in a, adt.generics, j));
+            if generic.bound == REGION_GENERIC_BOUND && j < list_len(in a, t.b) {
+                nodes.push(list_at(in a, t.b, j));
+            }
+        }
+    }
+}
+
+// Add the row of the type `ty` when it is a row of only a tail, a label.
+fn push_label_row(in a: Ast, ty: u32, inout rows: ChunkSeq[u32]) {
+    let region = type_at(in a, ty);
+    if region.kind != TYPE_ROW {
+        return;
+    }
+    let e = a.effects
+        .get_or(idx_from_raw[EffectsNode](region.a), EffectsNode { instances: 0, tail: none() });
+    if e.tail != none() && list_len(in a, e.instances) == 0 {
+        rows.push(region.a);
+    }
+}
+
+// The names of the region parameters that structs and enums keep.
+fn region_generic_names(in a: Ast) -> ChunkSeq[u32] {
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..a.generics.len() {
+        let generic = generic_at(in a, wrapping_u32(i));
+        if generic.bound == REGION_GENERIC_BOUND && !contains32(in names.as_slice(), generic.name) {
+            names.push(generic.name);
+        }
+    }
+    names
+}
+
+// Whether a generic parameter that is not a region is named `name`.
+fn plain_generic_name(in a: Ast, name: u32) -> bool {
+    for i in 0..a.generics.len() {
+        let generic = generic_at(in a, wrapping_u32(i));
+        if generic.name == name && generic.bound != REGION_GENERIC_BOUND {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the effect row `row` declares `name` as the label of a `Region`

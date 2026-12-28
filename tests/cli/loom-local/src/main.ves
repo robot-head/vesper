@@ -7,7 +7,11 @@
 // `VESPER_RUNSC` naming gVisor's `runsc`, `vesper-gvisor` is built and tried
 // too: what it must refuse, a publication under it and a client inside it,
 // which cannot reach the server. A registry on Cloud KMS keys is tried against
-// the stand-in for `gcloud` in tests/fixtures/fake-gcloud.
+// the stand-in for `gcloud` in tests/fixtures/fake-gcloud. A public registry
+// gets its root from `vesper-loom-root` and GitHub's keys from a URL, and is
+// sent requests as the web server in front of it would pass them on. The
+// commands of `vesper-registry`, built here too, run against the first server:
+// `login`, `owner`, `add` and `yank`.
 use @vesper-std/env::{os, os_linux, var};
 use @vesper-std/fs::{
     IoError,
@@ -31,6 +35,7 @@ use @vesper-std/process::{
     process_group,
     release,
     spawn,
+    spawn_stdout_to,
     stderr_stream,
     stdio,
     stdout_stream,
@@ -41,10 +46,17 @@ use @vesper/github-oidc-fixture::{
     KEYS,
     LOOKALIKE_TOKEN,
     NEIGHBOUR_TOKEN,
+    PUBLIC_KEYS,
+    PUBLIC_REGISTRY,
+    PUBLIC_TOKEN,
     REPOSITORY as GITHUB_REPOSITORY,
     TAKEOVER_TOKEN,
     TOKEN,
 };
+use @vesper/loom-auth::{Request, member_text, mint_proof, parsed_object, text_claim};
+use @vesper/loom-fetch::{Limits, Url, UrlFault, no_roots, parse_url, submit};
+use @vesper/loom-publish::unexpired;
+use @vesper/tool-kit::same;
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -73,6 +85,9 @@ const NOT_RUN: i64 = 125;
 const SERVE_SECONDS: Str = "20";
 const SERVE: Str = "serve";
 const DENIED: Str = "Permission denied";
+const NOT_PERMITTED: Str = "Operation not permitted";
+const OWNER_ONLY: Str = "600";
+const OPEN_FILES: Str = "/proc/self/fd";
 const CANNOT_LISTEN: Str = "cannot listen on the port";
 const SECRET_NAME: Str = "VESPER_TEST_SECRET";
 const SECRET: Str = "not-for-the-compiler";
@@ -86,6 +101,68 @@ const DECIMAL: u64 = 10;
 const LINE_FEED: u8 = 10;
 const FAILED: u64 = 1;
 const PACKAGE: Str = "/packages/vesper-loom-local";
+// The registry commands, and what running them against the server needs.
+const REGISTRY_PACKAGE: Str = "/packages/vesper-tool-registry";
+const REGISTRY_TOOL: Str = "/vesper-registry";
+const BANNER: Str = "/banner";
+const CONFIGURATION: Str = "[registries.default]";
+const CONSUMER_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = [\"Alloc\"]\n\n[dependencies]\n\n";
+const CONSUMER: Str = "/consumer";
+const SECOND_CONSUMER: Str = "/consumer-after-yank";
+const CONSUMER_MANIFEST: Str = "/Loom.toml";
+const STATE_DIRECTORY: Str = "/state";
+// A consumer whose dependency names a registry that is not the default one.
+const ROUTED_CONSUMER: Str = "/consumer-routed";
+// A release that asks for foreign code, and the consumers it is added to: one
+// that keeps the ban on unsafe FFI a manifest has, and one that lifts it.
+const FOREIGN_VERSION: Str = "3.0.0";
+const FOREIGN_PUBLISHED: Str = "published @acme/str 3.0.0";
+const FOREIGN_CEILING: Str = "capability_ceiling = [\"Ffi\"]\nforbid_unsafe_ffi = false\n";
+const FFI: Str = "Ffi";
+const FOREIGN_CONSUMER: Str = "/consumer-taking-foreign-code";
+const FORBIDDING_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = [\"Ffi\"]\n\n[dependencies]\n\n";
+const ALLOWING_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\ncapability_ceiling = [\"Ffi\"]\nforbid_unsafe_ffi = false\n\n[dependencies]\n\n";
+const FOREIGN_REFUSED: Str = "asks for foreign code";
+const ADDED_FOREIGN: Str = "added @acme/str ^3.0.0";
+const ROUTED_HEADER: Str = "[package]\nname = \"@me/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\nlicense = \"MIT\"\n\n[dependencies]\n\"@acme/str\" = { version = \"^1.0\", effects = [], registry = \"mirror\" }\n\n[registries.default]\nindex_url = \"http://127.0.0.1:1\"\ncas_url = \"http://127.0.0.1:1\"\ntlog_url = \"http://127.0.0.1:1\"\napi_url = \"http://127.0.0.1:1\"\ntuf_root_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\n\n";
+const MIRROR_TABLE: Str = "[registries.mirror]";
+const ADD: Str = "add";
+const OWNER: Str = "owner";
+const OWNER_LIST: Str = "list";
+const OWNER_REMOVE: Str = "remove";
+const MANIFEST_OPTION: Str = "--manifest";
+const STATE_OPTION: Str = "--state";
+const EFFECTS_OPTION: Str = "--effects";
+const REASON_OPTION: Str = "--reason";
+const URL_OPTION: Str = "--url";
+const ALLOC: Str = "Alloc";
+const CO_OWNER: Str = "bob";
+const CO_OWNER_LINE: Str = "bob\n";
+const OWNER_LINE: Str = "alice\n";
+const LAST_OWNER: Str = "at least one owner";
+const MAJOR_VERSION: Str = "2.0.0";
+const MAJOR_PUBLISHED: Str = "published @acme/str 2.0.0";
+const PLAIN_RELEASE: Str = "@acme/str@2.0.0";
+const ADDED_PLAIN: Str = "added @acme/str ^1.2.0";
+const ADDED_MAJOR: Str = "added @acme/str ^2.0.0";
+const PLAIN_ENTRY: Str = "\"@acme/str\" = { version = \"^1.2.0\", effects = [] }";
+const MAJOR_ENTRY: Str = "\"@acme/str\" = { version = \"^2.0.0\", effects = [\"Alloc\"] }";
+const ASKS_FOR: Str = "asks for Alloc";
+const ALREADY_THERE: Str = "is already a dependency";
+const NO_SUCH_PACKAGE: Str = "@acme/nothing";
+const YANKED_MAJOR: Str = "yanked @acme/str 2.0.0";
+const SIGNED_IN: Str = "as alice.";
+const ACTIONS_ONLY: Str = "GitHub Actions workflows only";
+const NO_PERMISSION: Str = "id-token: write";
+// The stand-in for the runner's token service: a file of the served registry
+// whose name is the path and query the client asks for.
+const TOKEN_FILE: Str = "/public/token?api-version=2.0&audience=vesper-local-registry";
+const TOKEN_PATH: Str = "/token?api-version=2.0";
+const REQUEST_URL: Str = "ACTIONS_ID_TOKEN_REQUEST_URL";
+const REQUEST_TOKEN: Str = "ACTIONS_ID_TOKEN_REQUEST_TOKEN";
+const RUNNER: Str = "GITHUB_ACTIONS";
+const RUNNER_SET: Str = "true";
+const ANY_BEARER: Str = "runner";
 const BUILD: Str = "build";
 const OUTPUT_FLAG: Str = "-o";
 const LINK_SEARCH_FLAG: Str = "--link-search";
@@ -111,7 +188,7 @@ const FORBIDDEN: Str = "403";
 const PUBLISHED: Str = "published @acme/str 1.2.0";
 const NOT_ANSWERED: Str = "did not answer";
 const ELSEWHERE: Str = "http://example.com";
-const LOCAL_ONLY: Str = "must be at http://127.0.0.1";
+const LOCAL_ONLY: Str = "must be at https://HOST";
 const URL_PREFIX: Str = "http://127.0.0.1:";
 // The server's port: one of these, chosen by the clock.
 const FIRST_PORT: u64 = 20000;
@@ -161,6 +238,82 @@ const SIGNED_COUNTERSIGN: Str = "asymmetric-sign projects/test/locations/global/
 const SIGNED_LOG: Str = "asymmetric-sign projects/test/locations/global/keyRings/loom/cryptoKeys/loom-log/cryptoKeyVersions/1";
 const NO_SIGNATURE: Str = "a daily key's signature cannot be had";
 const BAD_ARGUMENTS: Str = "bad arguments";
+// The public registry: its root tool, its own directory and KMS log, and the
+// key set the test registry serves it.
+const ROOT_PACKAGE: Str = "/packages/vesper-loom-root";
+const ROOT_TOOL: Str = "/loom-root";
+const KEY_COMMAND: Str = "key";
+const SIGN_COMMAND: Str = "sign";
+const ROOT_REQUEST_COMMAND: Str = "root-request";
+const ROOT_FLAG: Str = "--root";
+const PUBLIC_URL_FLAG: Str = "--public-url";
+const INSECURE_REGISTRY: Str = "http://registry.localhost.invalid";
+const PUBLIC_WORK: Str = "/public-registry";
+const PUBLIC_LOG: Str = "/public-kms.log";
+const ROOT_KEY: Str = "/root.key";
+const SIGNED_ROOT: Str = "/signed-root.json";
+const REQUEST_FILE: Str = "/root.request";
+const TEST_ROOT: Str = "/root.json";
+const SERVED_KEYS: Str = "/public/jwks.json";
+const KEYS_PATH: Str = "/jwks.json";
+const PAST: Str = "2001-01-01T00:00:00Z";
+const FAR: Str = "2999-01-01T00:00:00Z";
+const TIMESTAMP_METADATA: Str = "/public/tuf/timestamp.json";
+const ROOT_METADATA: Str = "/public/tuf/1.root.json";
+// What a metadata document's expiry follows, and how long the time is.
+const EXPIRES_MARKER: Str = "\"expires\":\"";
+const INSTANT_BYTES: u64 = 20;
+const HOUR: u64 = 3600;
+const DAY: u64 = 86400;
+// The most the clock moves between the registry's signing and the check.
+const SLACK: u64 = 600;
+const OVERWRITE: Str = "it is not written over";
+const NOT_LATER: Str = "EXPIRES is a later time";
+const SIGNED: Str = "signed the root";
+const TEST_KEY: Str = "the root trusts the public test key";
+const NOT_HTTPS: Str = "the public URL is https://HOST";
+const MADE_PUBLIC: Str = "a public registry for https://registry.localhost.invalid";
+const NEVER_UNCONFINED: Str = "--unconfined is not taken";
+const ANOTHER_REQUEST: Str = "the proof is for another request";
+const WITNESS: Str = "registry.localhost.invalid/witness";
+const KEYS_TARGET: Str = "/public-registry/public/tuf/targets/";
+const EXCHANGE: Str = "/v1/auth/oidc/exchange";
+const BEGIN: Str = "/v1/publish/begin";
+const POST: Str = "POST";
+const PUBLISH_SCOPE: Str = "publish:@acme/str";
+const OK_ANSWER: u64 = 200;
+const CREATED_ANSWER: u64 = 201;
+const REFUSED_ANSWER: u64 = 401;
+const MISSING_ANSWER: u64 = 404;
+const COMMIT: Str = "/v1/publish/commit";
+const FIRST_UPLOAD: Str = "{\"id\":1}";
+const FIFTH_UPLOAD: Str = "{\"id\":5}";
+const GIVEN_UP: Str = "no such upload";
+const NOTHING_SENT: Str = "nothing was uploaded";
+// One byte more than a proof identifier may have.
+const LONG_PROOF_ID: Str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+// The journal entries looked through for who made them.
+const JOURNAL_ENTRIES: u64 = 32;
+const JOURNAL_PREFIX: Str = "/journal/";
+const LEFT_BEHIND: Str = "/replay";
+const CHECKPOINT_FILE: Str = "/public/tlog/checkpoint";
+const FIRST_ENTRY: Str = "/journal/0.vpkg";
+const MISSING_ENTRY: Str = "cannot be read, or is missing";
+const FORGED_REQUEST: Str = "/forged.request";
+const FORGED_KEY: Str = "-----BEGIN PUBLIC KEY-----\nMFkw\"},\"x\":{\"\n-----END PUBLIC KEY-----\n";
+const FORGED_EXPIRES: Str = "2999-01-01T00:00:00Z";
+const NOT_A_KEY: Str = "the request holds no public key";
+const PUBLISHER_FILE: Str = ".publisher";
+const PUBLISHED_BY: Str = "{\"account\":\"alice\"}";
+const BY_REPOSITORY: Str = "\"repository_id\":\"";
+// Where the public registry and its key server listen, below the others.
+const PUBLIC_FIRST_PORT: u64 = 10000;
+const PUBLIC_PORTS: u64 = 9999;
+const PROOF_SEED_BYTES: u64 = 32;
+const PROOF_SEED: u8 = 9;
+const ANSWER_BYTES: u64 = 65536;
+const CONNECT_MS: u64 = 5000;
+const ANSWER_MS: u64 = 60000;
 const FIRST_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
 const SECOND_SOURCE: Str = "pub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
 
@@ -349,15 +502,21 @@ fn option(inout c.{args, nul}: ProcCommand, in flag: Str, in value: Slice[u8]) {
     }
 }
 
-// `confine` told to let a program read the system and `readable`.
-fn confining(in confine: Slice[u8], in readable: Slice[u8]) -> ProcCommand {
-    let mut c = command_path(in confine);
+// Tells the confining program `c` ends with to let its program read the system
+// and `readable`.
+fn readable_system(inout c.{args, nul}: ProcCommand, in readable: Slice[u8]) {
     option(inout c, in READ_FLAG, in "/usr".as_bytes());
     option(inout c, in READ_FLAG, in "/bin".as_bytes());
     option(inout c, in READ_FLAG, in "/lib".as_bytes());
     option(inout c, in READ_FLAG, in "/lib64".as_bytes());
     option(inout c, in READ_FLAG, in "/etc/ld.so.cache".as_bytes());
     option(inout c, in READ_FLAG, in readable);
+}
+
+// `confine` told to let a program read the system and `readable`.
+fn confining(in confine: Slice[u8], in readable: Slice[u8]) -> ProcCommand {
+    let mut c = command_path(in confine);
+    readable_system(inout c, in readable);
     c
 }
 
@@ -425,10 +584,39 @@ fn confinement(
 
     let mut c = confining(in confine, in open.as_slice());
     option(inout c, in WRITE_FLAG, in open.as_slice());
-    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    option(inout c, in END_FLAG, in "/bin/cp".as_bytes());
+    arg_bytes(inout c, in note.as_slice());
     arg_bytes(inout c, in made.as_slice());
     let status = finish(sink c, inout said);
     expect(success(status), in "confined: writing where it may", in said.as_slice(), inout all);
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/chmod".as_bytes());
+    arg_bytes(inout c, in OWNER_ONLY.as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_PERMITTED),
+        in "confined: changing a file's mode",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // `flock` leaves its open lock file to the command it runs.
+    let mut c = command_path(in "/usr/bin/flock".as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    arg_bytes(inout c, in confine);
+    readable_system(inout c, in "/proc".as_bytes());
+    option(inout c, in END_FLAG, in "/bin/ls".as_bytes());
+    arg_bytes(inout c, in "-l".as_bytes());
+    arg_bytes(inout c, in OPEN_FILES.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && !holds(in said.as_slice(), in "/secret"),
+        in "confined: no inherited file",
+        in said.as_slice(),
+        inout all,
+    );
 
     let mut c = confining(in confine, in open.as_slice());
     option(inout c, in END_FLAG, in "/usr/bin/env".as_bytes());
@@ -553,6 +741,29 @@ fn unreachable(
     );
 }
 
+// Whether the journal of the registry in `directory` records an entry made by
+// someone described with `wanted`.
+fn records(in directory: Slice[u8], in wanted: Str) -> bool eff [Ffi[StdFs]] {
+    for number in 0..JOURNAL_ENTRIES {
+        let mut path = under(in directory, in JOURNAL_PREFIX);
+        let digits = decimal(number);
+        path.extend(in digits.as_slice());
+        path.extend(in PUBLISHER_FILE.as_bytes());
+        let mut held = false;
+        handle Fail[IoError] in {
+            let written = read_path(in path.as_slice());
+            held = holds(in written.as_slice(), in wanted);
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+        if held {
+            return true;
+        }
+    }
+    false
+}
+
 // Publishes and yanks through the server at `url`, which is running. With
 // `gvisor`, first tries to reach it from inside the sandbox.
 fn served_cases(
@@ -585,6 +796,13 @@ fn served_cases(
         in said.as_slice(),
         inout all,
     );
+    let rewritten = under(in registry, in CHECKPOINT_FILE);
+    expect(
+        is_file_path(in rewritten.as_slice()),
+        in "served: what a stopped publication left unwritten is written",
+        in said.as_slice(),
+        inout all,
+    );
     // The server has just answered outside the sandbox.
     if !gvisor.is_empty() {
         unreachable(
@@ -604,6 +822,12 @@ fn served_cases(
     expect(
         success(status) && holds(in said.as_slice(), in PUBLISHED),
         in "served: an upload",
+        in said.as_slice(),
+        inout all,
+    );
+    expect(
+        records(in registry, in PUBLISHED_BY),
+        in "served: who published is journalled",
         in said.as_slice(),
         inout all,
     );
@@ -750,6 +974,12 @@ fn github_cases(
         in held.as_slice(),
         inout all,
     );
+    expect(
+        records(in registry, in BY_REPOSITORY),
+        in "GitHub: the publishing repository is journalled",
+        in said.as_slice(),
+        inout all,
+    );
 
     grants(in tool, in registry, in NEIGHBOUR_REPOSITORY, in PACKAGE_NAME, inout all);
     grants(in tool, in registry, in LOOKALIKE_REPOSITORY, in LOOKALIKE_PACKAGE, inout all);
@@ -772,6 +1002,532 @@ fn github_cases(
     expect(success(status), in "GitHub: the owner's yank", in said.as_slice(), inout all);
 }
 
+// A command of `vesper-registry`, with `token` as the identity token at hand
+// and nothing in the environment about a GitHub Actions job.
+fn registry_client(in program: Slice[u8], in token: Slice[u8], in command: Str) -> ProcCommand {
+    let mut c = command_path(in program);
+    let none = "".as_bytes();
+    env_bytes(inout c, in ID_TOKEN, in token);
+    env_bytes(inout c, in REQUEST_URL, in none);
+    env_bytes(inout c, in REQUEST_TOKEN, in none);
+    env_bytes(inout c, in RUNNER, in none);
+    arg_bytes(inout c, in command.as_bytes());
+    c
+}
+
+// The `[registries.default]` table of a server's banner.
+fn configured(in banner: Slice[u8]) -> ChunkSeq[u8] {
+    let marker = CONFIGURATION.as_bytes();
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut taking = false;
+    for i in 0..banner.len() {
+        if !taking
+            && i +% marker.len() <= banner.len()
+            && banner[i..i +% marker.len()].eq(in marker)
+        {
+            taking = true;
+        }
+        if taking {
+            let byte = banner.try_get(i).unwrap_or(LINE_FEED);
+            if byte == LINE_FEED && banner.try_get(i +% 1) == Option::Some(LINE_FEED) {
+                r#out.push(LINE_FEED);
+                return r#out;
+            }
+            r#out.push(byte);
+        }
+    }
+    r#out
+}
+
+// A package that depends on nothing yet and takes `@acme` from the registry.
+fn write_consumer(in directory: Slice[u8], in registries: Slice[u8])
+    eff [Ffi[StdFs], Fail[IoError]] {
+    create_dir_all_path(in directory);
+    let mut manifest = text(in CONSUMER_HEADER);
+    manifest.extend(in registries);
+    let file = under(in directory, in CONSUMER_MANIFEST);
+    write_path(in file.as_slice(), in manifest.as_slice());
+}
+
+// Runs `add` of `package` for the manifest in `directory`.
+fn adds(
+    in commands: Slice[u8],
+    in package: Str,
+    in directory: Slice[u8],
+    in work: Slice[u8],
+    in effects: Str,
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let manifest = under(in directory, in CONSUMER_MANIFEST);
+    let state = under(in work, in STATE_DIRECTORY);
+    let none = "".as_bytes();
+    let mut c = registry_client(in commands, in none, in ADD);
+    arg_bytes(inout c, in package.as_bytes());
+    arg_bytes(inout c, in MANIFEST_OPTION.as_bytes());
+    arg_bytes(inout c, in manifest.as_slice());
+    arg_bytes(inout c, in STATE_OPTION.as_bytes());
+    arg_bytes(inout c, in state.as_slice());
+    if !effects.is_empty() {
+        arg_bytes(inout c, in EFFECTS_OPTION.as_bytes());
+        arg_bytes(inout c, in effects.as_bytes());
+    }
+    success(finish(sink c, inout said))
+}
+
+// `login` against the server at `url`, in each place a command may run.
+fn login_cases(
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in manifest: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let none = "".as_bytes();
+    let mut c = registry_client(in commands, in publisher, in LOGIN);
+    arg_bytes(inout c, in MANIFEST_OPTION.as_bytes());
+    arg_bytes(inout c, in manifest);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in SIGNED_IN),
+        in "login: a token at hand and the manifest's api_url",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = registry_client(in commands, in none, in LOGIN);
+    arg_bytes(inout c, in URL_OPTION.as_bytes());
+    arg_bytes(inout c, in url);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in ACTIONS_ONLY),
+        in "login: outside GitHub Actions",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let mut c = registry_client(in commands, in none, in LOGIN);
+    env_bytes(inout c, in RUNNER, in RUNNER_SET.as_bytes());
+    arg_bytes(inout c, in URL_OPTION.as_bytes());
+    arg_bytes(inout c, in url);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NO_PERMISSION),
+        in "login: a job without id-token permission",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let file = under(in registry, in TOKEN_FILE);
+    let mut answer = text(in "{");
+    member_text(inout answer, in "value", in publisher);
+    answer.extend(in "}".as_bytes());
+    write_path(in file.as_slice(), in answer.as_slice());
+    let request = under(in url, in TOKEN_PATH);
+    let mut c = registry_client(in commands, in none, in LOGIN);
+    env_bytes(inout c, in REQUEST_URL, in request.as_slice());
+    env_bytes(inout c, in REQUEST_TOKEN, in ANY_BEARER.as_bytes());
+    arg_bytes(inout c, in URL_OPTION.as_bytes());
+    arg_bytes(inout c, in url);
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in SIGNED_IN),
+        in "login: a token the runner gives",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// `owner` with the account's token, naming `account` unless it is empty.
+fn owners(
+    in commands: Slice[u8],
+    in token: Slice[u8],
+    in action: Str,
+    in account: Str,
+    in manifest: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = registry_client(in commands, in token, in OWNER);
+    arg_bytes(inout c, in action.as_bytes());
+    arg_bytes(inout c, in PACKAGE_NAME.as_bytes());
+    if !account.is_empty() {
+        arg_bytes(inout c, in account.as_bytes());
+    }
+    arg_bytes(inout c, in MANIFEST_OPTION.as_bytes());
+    arg_bytes(inout c, in manifest);
+    success(finish(sink c, inout said))
+}
+
+fn owner_cases(
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in stranger: Slice[u8],
+    in manifest: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let listed = owners(in commands, in publisher, in OWNER_LIST, in "", in manifest, inout said);
+    expect(
+        listed && holds(in said.as_slice(), in OWNER_LINE),
+        in "owner: the list",
+        in said.as_slice(),
+        inout all,
+    );
+    let added = owners(in commands, in publisher, in ADD, in CO_OWNER, in manifest, inout said);
+    expect(
+        added && holds(in said.as_slice(), in CO_OWNER_LINE),
+        in "owner: an owner added",
+        in said.as_slice(),
+        inout all,
+    );
+    let removed = owners(
+        in commands,
+        in publisher,
+        in OWNER_REMOVE,
+        in CO_OWNER,
+        in manifest,
+        inout said,
+    );
+    expect(
+        removed
+            && holds(in said.as_slice(), in OWNER_LINE)
+            && !holds(in said.as_slice(), in CO_OWNER_LINE),
+        in "owner: an owner removed",
+        in said.as_slice(),
+        inout all,
+    );
+    let emptied = owners(
+        in commands,
+        in publisher,
+        in OWNER_REMOVE,
+        in PUBLISHER,
+        in manifest,
+        inout said,
+    );
+    expect(
+        !emptied && holds(in said.as_slice(), in LAST_OWNER),
+        in "owner: the last owner",
+        in said.as_slice(),
+        inout all,
+    );
+    let taken = owners(in commands, in stranger, in ADD, in STRANGER, in manifest, inout said);
+    expect(
+        !taken && holds(in said.as_slice(), in FORBIDDEN),
+        in "owner: a stranger",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Yanks the major release with `token`, giving a reason.
+fn yanks_major(
+    in commands: Slice[u8],
+    in token: Slice[u8],
+    in manifest: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = registry_client(in commands, in token, in YANK);
+    arg_bytes(inout c, in PLAIN_RELEASE.as_bytes());
+    arg_bytes(inout c, in REASON_OPTION.as_bytes());
+    arg_bytes(inout c, in REASON.as_bytes());
+    arg_bytes(inout c, in MANIFEST_OPTION.as_bytes());
+    arg_bytes(inout c, in manifest);
+    success(finish(sink c, inout said))
+}
+
+// `owner` speaks to the registry that the manifest's dependency names, not to
+// the default one, where nothing listens.
+fn routed_case(
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in work, in ROUTED_CONSUMER);
+    create_dir_all_path(in directory.as_slice());
+    let mut source = text(in ROUTED_HEADER);
+    source.extend(in MIRROR_TABLE.as_bytes());
+    let table = CONFIGURATION.as_bytes();
+    source.extend(in registries[table.len()..registries.len()]);
+    let manifest = under(in directory.as_slice(), in CONSUMER_MANIFEST);
+    write_path(in manifest.as_slice(), in source.as_slice());
+    let mut said = ChunkSeq::new[u8]();
+    let listed = owners(
+        in commands,
+        in publisher,
+        in OWNER_LIST,
+        in "",
+        in manifest.as_slice(),
+        inout said,
+    );
+    expect(
+        listed && holds(in said.as_slice(), in OWNER_LINE),
+        in "owner: the registry a dependency names",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Writes a consumer that opens with `header` and adds the foreign release to it.
+fn adds_foreign(
+    in commands: Slice[u8],
+    in header: Str,
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in work, in FOREIGN_CONSUMER);
+    create_dir_all_path(in directory.as_slice());
+    let mut source = text(in header);
+    source.extend(in registries);
+    let manifest = under(in directory.as_slice(), in CONSUMER_MANIFEST);
+    write_path(in manifest.as_slice(), in source.as_slice());
+    adds(in commands, in PACKAGE_NAME, in directory.as_slice(), in work, in FFI, inout said)
+}
+
+// Publishes a release that asks for foreign code, then adds it.
+fn foreign_cases(
+    in tool: Slice[u8],
+    in commands: Slice[u8],
+    in publisher: Slice[u8],
+    in url: Slice[u8],
+    in registries: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let release = under(in work, in "/foreign");
+    write_package(in release.as_slice(), in FOREIGN_VERSION, in SECOND_SOURCE);
+    let file = under(in release.as_slice(), in CONSUMER_MANIFEST);
+    let mut declared = read_path(in file.as_slice());
+    declared.extend(in FOREIGN_CEILING.as_bytes());
+    write_path(in file.as_slice(), in declared.as_slice());
+    let mut c = client(in tool, in publisher, in UPLOAD, in url);
+    arg_bytes(inout c, in release.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in FOREIGN_PUBLISHED),
+        in "add: a release that asks for foreign code",
+        in said.as_slice(),
+        inout all,
+    );
+    let refused = adds_foreign(
+        in commands,
+        in FORBIDDING_HEADER,
+        in registries,
+        in work,
+        inout said,
+    );
+    expect(
+        !refused && holds(in said.as_slice(), in FOREIGN_REFUSED),
+        in "add: foreign code where unsafe FFI is forbidden",
+        in said.as_slice(),
+        inout all,
+    );
+    let added = adds_foreign(in commands, in ALLOWING_HEADER, in registries, in work, inout said);
+    expect(
+        added && holds(in said.as_slice(), in ADDED_FOREIGN),
+        in "add: foreign code where unsafe FFI is allowed",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// The commands of `vesper-registry` against the server at `url`, which serves
+// `@acme/str` with 1.2.0 as its one release that is not yanked.
+fn command_cases(
+    in tool: Slice[u8],
+    in commands: Slice[u8],
+    in registry: Slice[u8],
+    in url: Slice[u8],
+    in work: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+    let mut stranger = ChunkSeq::new[u8]();
+    signs_in(in tool, in STRANGER, inout stranger);
+
+    let banner_file = under(in work, in BANNER);
+    let banner = read_path(in banner_file.as_slice());
+    let registries = configured(in banner.as_slice());
+    let consumer = under(in work, in CONSUMER);
+    write_consumer(in consumer.as_slice(), in registries.as_slice());
+    let manifest = under(in consumer.as_slice(), in CONSUMER_MANIFEST);
+
+    login_cases(
+        in commands,
+        in publisher.as_slice(),
+        in registry,
+        in url,
+        in manifest.as_slice(),
+        inout all,
+    );
+    owner_cases(
+        in commands,
+        in publisher.as_slice(),
+        in stranger.as_slice(),
+        in manifest.as_slice(),
+        inout all,
+    );
+
+    let added = adds(
+        in commands,
+        in PACKAGE_NAME,
+        in consumer.as_slice(),
+        in work,
+        in "",
+        inout said,
+    );
+    let written = read_path(in manifest.as_slice());
+    expect(
+        added
+            && holds(in said.as_slice(), in ADDED_PLAIN)
+            && holds(in written.as_slice(), in PLAIN_ENTRY),
+        in "add: the newest release",
+        in said.as_slice(),
+        inout all,
+    );
+    let again = adds(
+        in commands,
+        in PACKAGE_NAME,
+        in consumer.as_slice(),
+        in work,
+        in "",
+        inout said,
+    );
+    expect(
+        !again && holds(in said.as_slice(), in ALREADY_THERE),
+        in "add: a dependency that is there",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let major = under(in work, in "/major");
+    write_package(in major.as_slice(), in MAJOR_VERSION, in SECOND_SOURCE);
+    let package_file = under(in major.as_slice(), in CONSUMER_MANIFEST);
+    let mut declared = read_path(in package_file.as_slice());
+    declared.extend(in "capability_ceiling = [\"Alloc\"]\n".as_bytes());
+    write_path(in package_file.as_slice(), in declared.as_slice());
+    let mut c = registry_client(in commands, in stranger.as_slice(), in PUBLISH);
+    arg_bytes(inout c, in major.as_slice());
+    option(inout c, in URL_OPTION, in url);
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in FORBIDDEN),
+        in "publish: a stranger",
+        in said.as_slice(),
+        inout all,
+    );
+    let mut c = registry_client(in commands, in publisher.as_slice(), in PUBLISH);
+    arg_bytes(inout c, in major.as_slice());
+    option(inout c, in MANIFEST_OPTION, in manifest.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && holds(in said.as_slice(), in MAJOR_PUBLISHED),
+        in "publish: a release that asks for a capability",
+        in said.as_slice(),
+        inout all,
+    );
+
+    let second = under(in work, in SECOND_CONSUMER);
+    write_consumer(in second.as_slice(), in registries.as_slice());
+    let ungranted = adds(
+        in commands,
+        in PACKAGE_NAME,
+        in second.as_slice(),
+        in work,
+        in "",
+        inout said,
+    );
+    expect(
+        !ungranted && holds(in said.as_slice(), in ASKS_FOR),
+        in "add: a capability not granted",
+        in said.as_slice(),
+        inout all,
+    );
+    let granted = adds(
+        in commands,
+        in PACKAGE_NAME,
+        in second.as_slice(),
+        in work,
+        in ALLOC,
+        inout said,
+    );
+    let second_manifest = under(in second.as_slice(), in CONSUMER_MANIFEST);
+    let written = read_path(in second_manifest.as_slice());
+    expect(
+        granted
+            && holds(in said.as_slice(), in ADDED_MAJOR)
+            && holds(in written.as_slice(), in MAJOR_ENTRY),
+        in "add: a capability granted",
+        in said.as_slice(),
+        inout all,
+    );
+    let missing = adds(
+        in commands,
+        in NO_SUCH_PACKAGE,
+        in second.as_slice(),
+        in work,
+        in "",
+        inout said,
+    );
+    expect(!missing, in "add: no such package", in said.as_slice(), inout all);
+
+    let taken = yanks_major(
+        in commands,
+        in stranger.as_slice(),
+        in manifest.as_slice(),
+        inout said,
+    );
+    expect(
+        !taken && holds(in said.as_slice(), in FORBIDDEN),
+        in "yank: a stranger",
+        in said.as_slice(),
+        inout all,
+    );
+    let yanked = yanks_major(
+        in commands,
+        in publisher.as_slice(),
+        in manifest.as_slice(),
+        inout said,
+    );
+    expect(
+        yanked && holds(in said.as_slice(), in YANKED_MAJOR),
+        in "yank: the owner",
+        in said.as_slice(),
+        inout all,
+    );
+    write_consumer(in second.as_slice(), in registries.as_slice());
+    let after = adds(
+        in commands,
+        in PACKAGE_NAME,
+        in second.as_slice(),
+        in work,
+        in ALLOC,
+        inout said,
+    );
+    expect(
+        after && holds(in said.as_slice(), in ADDED_PLAIN),
+        in "add: a yanked release is passed over",
+        in said.as_slice(),
+        inout all,
+    );
+    routed_case(in commands, in publisher.as_slice(), in registries.as_slice(), in work, inout all);
+    foreign_cases(
+        in tool,
+        in commands,
+        in publisher.as_slice(),
+        in url,
+        in registries.as_slice(),
+        in work,
+        inout all,
+    );
+}
+
 // Grants an account the package, serves the registry and runs the cases
 // against it. With `keys`, the path of GitHub's key set, the server takes
 // GitHub's tokens and the account is the workflow's repository.
@@ -783,9 +1539,18 @@ fn serving(
     in work: Slice[u8],
     in keys: Slice[u8],
     in gvisor: Slice[u8],
+    // `vesper-registry`, whose cases run against the test provider's server.
+    in commands: Slice[u8],
     inout all: bool,
 ) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut said = ChunkSeq::new[u8]();
+    // What the server says is read for the registry's configuration.
+    let banner = under(in work, in BANNER);
+    write_path(in banner.as_slice(), in "".as_bytes());
+    let Option::Some(destination) = String::from_utf8(in banner.as_slice()) else {
+        expect(false, in "the banner's path", in banner.as_slice(), inout all);
+        return;
+    };
     let github = !keys.is_empty();
     let mut c = command_path(in tool);
     arg_bytes(inout c, in GRANT.as_bytes());
@@ -810,6 +1575,13 @@ fn serving(
     }
     let time = unix_seconds().unwrap_or(0);
     let port = decimal(first_port +% time % PORTS);
+    // What a server stopped part way through a publication would leave.
+    let left = under(in registry, in LEFT_BEHIND);
+    create_dir_all_path(in left.as_slice());
+    let unwritten = under(in registry, in CHECKPOINT_FILE);
+    if let Option::Some(path) = String::from_utf8(in unwritten.as_slice()) {
+        remove_file(in path.as_str());
+    }
     let mut server = command_path(in tool);
     env_bytes(inout server, in TOOL_COMPILER, in compiler);
     env_bytes(inout server, in TOOL_CONFINE, in confine);
@@ -824,12 +1596,11 @@ fn serving(
         arg_bytes(inout server, in GITHUB_KEYS_FLAG.as_bytes());
         arg_bytes(inout server, in keys);
     }
-    stdio(inout server, stdout_stream(), null());
     stdio(inout server, stderr_stream(), null());
     process_group(inout server);
     let mut url = text(in URL_PREFIX);
     url.extend(in port.as_slice());
-    match spawn(sink server) {
+    match spawn_stdout_to(sink server, in destination.as_str()) {
         Result::Ok(started) => {
             let mut child = started;
             // A failure must not leave the server running.
@@ -852,6 +1623,14 @@ fn serving(
                         in work,
                         inout all,
                     );
+                    command_cases(
+                        in tool,
+                        in commands,
+                        in registry,
+                        in url.as_slice(),
+                        in work,
+                        inout all,
+                    );
                 }
                 true
             } with {
@@ -865,6 +1644,581 @@ fn serving(
             expect(false, in "the server starts", in said.as_slice(), inout all);
         },
     }
+}
+
+// Sends a `POST` of `body` to `path` of the server on `port`, with a proof
+// numbered `id` of a request under `base`, and the capability token `token`
+// when it is not empty. The status it answers, 0 when it does not answer;
+// `said` takes the body.
+fn posts(
+    in port: Slice[u8],
+    in base: Slice[u8],
+    in path: Str,
+    in token: Slice[u8],
+    in body: Slice[u8],
+    in id: Str,
+    inout said: ChunkSeq[u8],
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    said.clear();
+    let mut named = under(in base, in path);
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(PROOF_SEED_BYTES, PROOF_SEED);
+    let request = Request { method: text(in POST), url: named, token: under(in token, in "") };
+    let time = unix_seconds().unwrap_or(0);
+    let proof = mint_proof(in request, in id.as_bytes(), time, in seed.as_slice());
+    let mut bytes = text(in "POST ");
+    bytes.extend(in path.as_bytes());
+    bytes.extend(in " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nDPoP: ".as_bytes());
+    bytes.extend(in proof.as_slice());
+    if !token.is_empty() {
+        bytes.extend(in "\r\nAuthorization: DPoP ".as_bytes());
+        bytes.extend(in token);
+    }
+    bytes.extend(in "\r\nContent-Length: ".as_bytes());
+    let length = decimal(body.len());
+    bytes.extend(in length.as_slice());
+    bytes.extend(in "\r\n\r\n".as_bytes());
+    bytes.extend(in body);
+    let mut server = text(in URL_PREFIX);
+    server.extend(in port);
+    let parsed: Result[Url, UrlFault] = parse_url(in server.as_slice());
+    let Result::Ok(url) = parsed else {
+        return 0;
+    };
+    let limits = Limits { max_bytes: ANSWER_BYTES, connect_ms: CONNECT_MS, io_ms: ANSWER_MS };
+    match submit(in url, in no_roots(), in bytes.as_slice(), limits) {
+        Result::Ok(response) => {
+            said.extend(in response.body.as_slice());
+            response.status
+        },
+        Result::Err(error) => {
+            said.extend(in error.message.as_slice());
+            0
+        },
+    }
+}
+
+// What an exchange sends for the identity token `token`.
+fn asks_for(in token: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = text(in "{");
+    member_text(inout body, in "id_token", in token);
+    body.extend(in ",".as_bytes());
+    member_text(inout body, in "scope", in PUBLISH_SCOPE.as_bytes());
+    body.extend(in "}".as_bytes());
+    body
+}
+
+// Waits for the server at `url` to answer the publisher's client.
+fn awaits(in tool: Slice[u8], in url: Slice[u8], in package: Slice[u8], inout said: ChunkSeq[u8])
+    eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+    for _attempt in 0..START_ATTEMPTS {
+        let mut c = client(in tool, in publisher.as_slice(), in UPLOAD, in url);
+        arg_bytes(inout c, in package);
+        let _ = finish(sink c, inout said);
+        if !holds(in said.as_slice(), in NOT_ANSWERED) {
+            break;
+        }
+    }
+}
+
+// Requests to the public registry on `port`, as its web server passes them on.
+fn public_requests(in tool: Slice[u8], in port: Slice[u8], inout all: bool)
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let public = text(in PUBLIC_REGISTRY);
+    let none = "".as_bytes();
+    let body = asks_for(in PUBLIC_TOKEN.as_bytes());
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in "public-1",
+        inout said,
+    );
+    expect(status == OK_ANSWER, in "public: a workflow signs in", in said.as_slice(), inout all);
+    let mut token = ChunkSeq::new[u8]();
+    if let Option::Some(doc) = parsed_object(in said.as_slice()) {
+        token = text_claim(in doc, 0, in "access_token");
+    }
+    let empty = "".as_bytes();
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-2",
+        inout said,
+    );
+    expect(status == CREATED_ANSWER, in "public: an upload begins", in said.as_slice(), inout all);
+    let body = asks_for(in TOKEN.as_bytes());
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in "public-3",
+        inout said,
+    );
+    expect(
+        status == REFUSED_ANSWER,
+        in "public: a token for the test registry",
+        in said.as_slice(),
+        inout all,
+    );
+    let mut publisher = ChunkSeq::new[u8]();
+    signs_in(in tool, in PUBLISHER, inout publisher);
+    while publisher.try_get(publisher.len() -% 1) == Option::Some(LINE_FEED) {
+        let _ = publisher.pop();
+    }
+    let body = asks_for(in publisher.as_slice());
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in "public-4",
+        inout said,
+    );
+    expect(
+        status == REFUSED_ANSWER,
+        in "public: the test provider's token",
+        in said.as_slice(),
+        inout all,
+    );
+    let body = asks_for(in PUBLIC_TOKEN.as_bytes());
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in "public-4",
+        inout said,
+    );
+    expect(
+        status == OK_ANSWER,
+        in "public: a refused request's proof is not used up",
+        in said.as_slice(),
+        inout all,
+    );
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in LONG_PROOF_ID,
+        inout said,
+    );
+    expect(
+        status == REFUSED_ANSWER,
+        in "public: a proof identifier too long to keep",
+        in said.as_slice(),
+        inout all,
+    );
+    // The account keeps a few uploads open: the first of five is given up.
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-5",
+        inout said,
+    );
+    let second = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-6",
+        inout said,
+    );
+    let third = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-7",
+        inout said,
+    );
+    let fourth = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-8",
+        inout said,
+    );
+    let fifth = status == CREATED_ANSWER;
+    expect(
+        second && third && fourth && fifth,
+        in "public: more uploads begin",
+        in said.as_slice(),
+        inout all,
+    );
+    let first_upload = text(in FIRST_UPLOAD);
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in COMMIT,
+        in token.as_slice(),
+        in first_upload.as_slice(),
+        in "public-9",
+        inout said,
+    );
+    expect(
+        status == MISSING_ANSWER && holds(in said.as_slice(), in GIVEN_UP),
+        in "public: the oldest open upload is given up",
+        in said.as_slice(),
+        inout all,
+    );
+    let last_upload = text(in FIFTH_UPLOAD);
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in COMMIT,
+        in token.as_slice(),
+        in last_upload.as_slice(),
+        in "public-10",
+        inout said,
+    );
+    expect(
+        status == MISSING_ANSWER && holds(in said.as_slice(), in NOTHING_SENT),
+        in "public: the newest upload stays open",
+        in said.as_slice(),
+        inout all,
+    );
+}
+
+// Starts a server of the registry in `registry` on `port`, with the key set at
+// `keys` when that is not empty.
+fn server_of(
+    in kms: Kms,
+    in registry: Slice[u8],
+    in port: Slice[u8],
+    in keys: Slice[u8],
+) -> ProcCommand {
+    let mut server = command_path(in kms.tool.as_slice());
+    env_bytes(inout server, in TOOL_COMPILER, in kms.compiler.as_slice());
+    env_bytes(inout server, in TOOL_CONFINE, in kms.confine.as_slice());
+    env_bytes(inout server, in GCLOUD_VARIABLE, in kms.gcloud.as_slice());
+    env_bytes(inout server, in FAKE_LOG_VARIABLE, in kms.log.as_slice());
+    arg_bytes(inout server, in SERVE.as_bytes());
+    arg_bytes(inout server, in registry);
+    arg_bytes(inout server, in PORT_FLAG.as_bytes());
+    arg_bytes(inout server, in port);
+    if !keys.is_empty() {
+        arg_bytes(inout server, in GITHUB_KEYS_FLAG.as_bytes());
+        arg_bytes(inout server, in keys);
+    }
+    stdio(inout server, stdout_stream(), null());
+    stdio(inout server, stderr_stream(), null());
+    process_group(inout server);
+    server
+}
+
+// Whether the metadata at `path` expires between `least` and `most` seconds
+// after `time`.
+fn expires_within(in path: Slice[u8], time: u64, least: u64, most: u64) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let document = read_path(in path);
+    let marker = EXPIRES_MARKER.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..document.len() {
+        if i +% marker.len() +% INSTANT_BYTES <= document.len()
+            && same(in document.as_slice()[i..i +% marker.len()], in marker)
+        {
+            start = i +% marker.len();
+        }
+    }
+    if start == 0 {
+        return false;
+    }
+    let expires = document.as_slice()[start..start +% INSTANT_BYTES];
+    unexpired(in expires, time +% least) && !unexpired(in expires, time +% most)
+}
+
+// A public registry's metadata is good for a day or a week, so that an old copy
+// stops being taken.
+fn public_freshness(in kms: Kms, inout all: bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let time = unix_seconds().unwrap_or(0);
+    let timestamp = under(in kms.registry.as_slice(), in TIMESTAMP_METADATA);
+    let fresh = expires_within(in timestamp.as_slice(), time, DAY -% HOUR -% SLACK, DAY +% SLACK);
+    expect(fresh, in "public: a timestamp good for a day", in "".as_bytes(), inout all);
+    let root = under(in kms.registry.as_slice(), in ROOT_METADATA);
+    let signed = holds(in read_path(in root.as_slice()).as_slice(), in FAR);
+    expect(signed, in "public: the signed root's own date", in "".as_bytes(), inout all);
+}
+
+// Serves the public registry, with the test registry serving GitHub's keys.
+fn public_served(in kms: Kms, in test_registry: Slice[u8], in package: Slice[u8], inout all: bool)
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let served = under(in test_registry, in SERVED_KEYS);
+    write_path(in served.as_slice(), in PUBLIC_KEYS.as_bytes());
+    let time = unix_seconds().unwrap_or(0);
+    let first = PUBLIC_FIRST_PORT +% time % PUBLIC_PORTS;
+    let keys_port = decimal(first);
+    let port = decimal(first +% 1);
+    let mut keys_url = text(in URL_PREFIX);
+    keys_url.extend(in keys_port.as_slice());
+    let mut url = text(in URL_PREFIX);
+    url.extend(in port.as_slice());
+    let none = "".as_bytes();
+    let keys_server = server_of(in kms, in test_registry, in keys_port.as_slice(), in none);
+    match spawn(sink keys_server) {
+        Result::Ok(started) => {
+            let mut child = started;
+            // A failure must not leave the server running.
+            let ran = handle Fail[IoError] in {
+                awaits(in kms.tool.as_slice(), in keys_url.as_slice(), in package, inout said);
+                let keys = under(in keys_url.as_slice(), in KEYS_PATH);
+                let server = server_of(
+                    in kms,
+                    in kms.registry.as_slice(),
+                    in port.as_slice(),
+                    in keys.as_slice(),
+                );
+                match spawn(sink server) {
+                    Result::Ok(started) => {
+                        let mut public = started;
+                        let ran = handle Fail[IoError] in {
+                            awaits(
+                                in kms.tool.as_slice(),
+                                in url.as_slice(),
+                                in package,
+                                inout said,
+                            );
+                            expect(
+                                holds(in said.as_slice(), in ANOTHER_REQUEST),
+                                in "public: a proof naming the local address",
+                                in said.as_slice(),
+                                inout all,
+                            );
+                            public_requests(in kms.tool.as_slice(), in port.as_slice(), inout all);
+                            true
+                        } with {
+                            return v => v,
+                            raise(_, _) => false,
+                        };
+                        release(sink public);
+                        ran
+                    },
+                    Result::Err(_) => false,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            release(sink child);
+            expect(ran, in "the public server cases run", in said.as_slice(), inout all);
+        },
+        Result::Err(_) => {
+            expect(false, in "the key server starts", in said.as_slice(), inout all);
+        },
+    }
+}
+
+// Signs the root for the public registry and asks `init` to take `root`.
+fn initializes_public(
+    in kms: Kms,
+    in root: Slice[u8],
+    in url: Str,
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = kms_command(in kms, in INIT);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_RING.as_bytes());
+    arg_bytes(inout c, in ROOT_FLAG.as_bytes());
+    arg_bytes(inout c, in root);
+    arg_bytes(inout c, in PUBLIC_URL_FLAG.as_bytes());
+    arg_bytes(inout c, in url.as_bytes());
+    success(finish(sink c, inout said))
+}
+
+// Runs the offline root tool.
+fn root_tool(
+    in program: Slice[u8],
+    in command: Str,
+    in key: Slice[u8],
+    in request: Slice[u8],
+    in root: Slice[u8],
+    in expires: Str,
+    inout said: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Fail[IoError]] {
+    let mut c = command_path(in program);
+    arg_bytes(inout c, in command.as_bytes());
+    arg_bytes(inout c, in key);
+    if !request.is_empty() {
+        arg_bytes(inout c, in request);
+        arg_bytes(inout c, in root);
+        arg_bytes(inout c, in expires.as_bytes());
+    }
+    success(finish(sink c, inout said))
+}
+
+// A public registry: its root signed apart from it, no test key trusted, and
+// GitHub's keys read from a URL.
+fn public_cases(
+    in kms: Kms,
+    in root_program: Slice[u8],
+    in test_registry: Slice[u8],
+    in work: Slice[u8],
+    in package: Slice[u8],
+    inout all: bool,
+) eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys], Fail[IoError]] {
+    let mut said = ChunkSeq::new[u8]();
+    let key = under(in work, in ROOT_KEY);
+    let none = "".as_bytes();
+    let made = root_tool(
+        in root_program,
+        in KEY_COMMAND,
+        in key.as_slice(),
+        in none,
+        in none,
+        in "",
+        inout said,
+    );
+    expect(made, in "public: a root key", in said.as_slice(), inout all);
+    let again = root_tool(
+        in root_program,
+        in KEY_COMMAND,
+        in key.as_slice(),
+        in none,
+        in none,
+        in "",
+        inout said,
+    );
+    expect(
+        !again && holds(in said.as_slice(), in OVERWRITE),
+        in "public: a second key in the same file",
+        in said.as_slice(),
+        inout all,
+    );
+    let mut c = kms_command(in kms, in ROOT_REQUEST_COMMAND);
+    arg_bytes(inout c, in KMS_FLAG.as_bytes());
+    arg_bytes(inout c, in KMS_RING.as_bytes());
+    let asked = success(finish(sink c, inout said));
+    expect(asked, in "public: a root request", in said.as_slice(), inout all);
+    let request = under(in kms.registry.as_slice(), in REQUEST_FILE);
+    let root = under(in work, in SIGNED_ROOT);
+    // A request is written into the root as it stands.
+    let forged = under(in work, in FORGED_REQUEST);
+    write_path(in forged.as_slice(), in FORGED_KEY.as_bytes());
+    let taken = root_tool(
+        in root_program,
+        in SIGN_COMMAND,
+        in key.as_slice(),
+        in forged.as_slice(),
+        in root.as_slice(),
+        in FORGED_EXPIRES,
+        inout said,
+    );
+    expect(
+        !taken && holds(in said.as_slice(), in NOT_A_KEY),
+        in "public: a request that is not only a key",
+        in said.as_slice(),
+        inout all,
+    );
+    let past = root_tool(
+        in root_program,
+        in SIGN_COMMAND,
+        in key.as_slice(),
+        in request.as_slice(),
+        in root.as_slice(),
+        in PAST,
+        inout said,
+    );
+    expect(
+        !past && holds(in said.as_slice(), in NOT_LATER),
+        in "public: a root that has expired",
+        in said.as_slice(),
+        inout all,
+    );
+    let signed = root_tool(
+        in root_program,
+        in SIGN_COMMAND,
+        in key.as_slice(),
+        in request.as_slice(),
+        in root.as_slice(),
+        in FAR,
+        inout said,
+    );
+    expect(
+        signed && holds(in said.as_slice(), in SIGNED),
+        in "public: a signed root",
+        in said.as_slice(),
+        inout all,
+    );
+    let test_root = under(in test_registry, in TEST_ROOT);
+    let trusted = initializes_public(
+        in kms,
+        in test_root.as_slice(),
+        in PUBLIC_REGISTRY,
+        inout said,
+    );
+    expect(
+        !trusted && holds(in said.as_slice(), in TEST_KEY),
+        in "public: the test registry's root",
+        in said.as_slice(),
+        inout all,
+    );
+    let plain = initializes_public(in kms, in root.as_slice(), in INSECURE_REGISTRY, inout said);
+    expect(
+        !plain && holds(in said.as_slice(), in NOT_HTTPS),
+        in "public: a URL without TLS",
+        in said.as_slice(),
+        inout all,
+    );
+    let initialized = initializes_public(
+        in kms,
+        in root.as_slice(),
+        in PUBLIC_REGISTRY,
+        inout said,
+    );
+    expect(
+        initialized && holds(in said.as_slice(), in MADE_PUBLIC),
+        in "public: init",
+        in said.as_slice(),
+        inout all,
+    );
+    if !initialized {
+        return;
+    }
+    grants(
+        in kms.tool.as_slice(),
+        in kms.registry.as_slice(),
+        in GITHUB_REPOSITORY,
+        in PACKAGE_NAME,
+        inout all,
+    );
+    let published = kms_publishes(in kms, in package, inout said);
+    expect(published, in "public: a release", in said.as_slice(), inout all);
+    let mut c = kms_command(in kms, in SERVE);
+    arg_bytes(inout c, in UNCONFINED_FLAG.as_bytes());
+    let unconfined = success(finish(sink c, inout said));
+    expect(
+        !unconfined && holds(in said.as_slice(), in NEVER_UNCONFINED),
+        in "public: serving unconfined",
+        in said.as_slice(),
+        inout all,
+    );
+    public_freshness(in kms, inout all);
+    public_served(in kms, in test_registry, in package, inout all);
 }
 
 // Tries `gvisor` on what it must allow and refuse, then publishes `package`
@@ -1157,7 +2511,8 @@ fn cases(
     in repository: Slice[u8],
     in libraries: Libraries,
     in work: Slice[u8],
-) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys], Fail[IoError]] {
     let mut all = true;
     let mut said = ChunkSeq::new[u8]();
     let tool = under(in work, in "/loom-local");
@@ -1209,6 +2564,32 @@ fn cases(
         if !built {
             return false;
         }
+    }
+    let root_program = under(in work, in ROOT_TOOL);
+    let built = builds(
+        in compiler,
+        in repository,
+        in ROOT_PACKAGE,
+        in libraries,
+        in root_program.as_slice(),
+        inout said,
+    );
+    expect(built, in "the offline root tool builds", in said.as_slice(), inout all);
+    if !built {
+        return false;
+    }
+    let commands = under(in work, in REGISTRY_TOOL);
+    let built = builds(
+        in compiler,
+        in repository,
+        in REGISTRY_PACKAGE,
+        in libraries,
+        in commands.as_slice(),
+        inout said,
+    );
+    expect(built, in "the registry commands build", in said.as_slice(), inout all);
+    if !built {
+        return false;
     }
     let fake = under(in work, in "/fake-gcloud");
     let built = builds(
@@ -1334,6 +2715,20 @@ fn cases(
         in records.as_slice(),
         inout all,
     );
+    // A journal with a gap is not written past.
+    let entry = under(in registry.as_slice(), in FIRST_ENTRY);
+    let kept = read_path(in entry.as_slice());
+    if let Option::Some(path) = String::from_utf8(in entry.as_slice()) {
+        remove_file(in path.as_str());
+    }
+    let past_gap = withdraws(in tool.as_slice(), in registry.as_slice(), inout said);
+    expect(
+        !past_gap && holds(in said.as_slice(), in MISSING_ENTRY),
+        in "a journal with a missing entry",
+        in said.as_slice(),
+        inout all,
+    );
+    write_path(in entry.as_slice(), in kept.as_slice());
     let kms = Kms {
         tool: under(in tool.as_slice(), in ""),
         compiler: under(in compiler, in ""),
@@ -1359,6 +2754,24 @@ fn cases(
         in work,
         in "".as_bytes(),
         in gvisor.as_slice(),
+        in commands.as_slice(),
+        inout all,
+    );
+    let public = Kms {
+        tool: under(in tool.as_slice(), in ""),
+        compiler: under(in compiler, in ""),
+        confine: under(in confine.as_slice(), in ""),
+        gcloud: under(in work, in "/fake-gcloud"),
+        registry: under(in work, in PUBLIC_WORK),
+        log: under(in work, in PUBLIC_LOG),
+        wrong: under(in work, in FAKE_WRONG),
+    };
+    public_cases(
+        in public,
+        in root_program.as_slice(),
+        in registry.as_slice(),
+        in work,
+        in first.as_slice(),
         inout all,
     );
     let keys = under(in work, in KEYS_FILE);
@@ -1371,6 +2784,7 @@ fn cases(
         in work,
         in keys.as_slice(),
         in "".as_bytes(),
+        in commands.as_slice(),
         inout all,
     );
     if !gvisor.is_empty() {
@@ -1395,7 +2809,7 @@ fn cases(
     all
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
     let compiler = setting(in COMPILER);
     let repository = setting(in REPOSITORY);
     if compiler.is_empty() || repository.is_empty() {

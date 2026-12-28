@@ -1551,8 +1551,8 @@ fn lint_attr(inout p: P) -> bool {
     true
 }
 
-// `Parser::test_attr`: a function test attribute.
-fn test_attr(inout p: P) -> bool {
+// A function test attribute. Keep parser helpers out of test discovery.
+fn parse_test_attribute(inout p: P) -> bool {
     if at(in p, k_at()) && at_word(in p, 1, w_test()) {
         bump(inout p);
         bump(inout p);
@@ -1647,6 +1647,7 @@ fn import_root(in p: P, n: u64) -> bool {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
+        || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || at_quotient(in p, 1)
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
@@ -1863,7 +1864,7 @@ fn declaration(inout p: P) -> bool {
             bump(inout p);
             continue;
         }
-        if test_attr(inout p) {
+        if parse_test_attribute(inout p) {
             has_test_attr = true;
             continue;
         }
@@ -3328,6 +3329,11 @@ fn ty_inner(inout p: P) -> u8 {
 
 fn dimension(inout p: P) {
     dimension_factor(inout p);
+    dimension_product(inout p);
+}
+
+// The further `* factor`s of a dimension product.
+fn dimension_product(inout p: P) {
     loop {
         if !eat(inout p, k_star()) {
             return;
@@ -3668,8 +3674,10 @@ fn type_args_inner(inout p: P) {
             eat(inout p, k_at());
             bump(inout p);
             finish_node(inout p);
+            dimension_product(inout p);
         } else {
             let shape = ty(inout p);
+            dimension_product(inout p);
             if eat(inout p, k_pipe()) {
                 lower(inout p);
                 row_var_pipe_tail(inout p);
@@ -3865,7 +3873,31 @@ fn block_inner(inout p: P) -> Ex {
             }
             let mark = p.binds.len();
             let named = at(in p, k_lower()) && nth(in p, 1) == k_colon();
-            pattern(inout p);
+            let split = at(in p, k_l_paren())
+                && (nth(in p, 1) == k_inout() || nth(in p, 1) == k_in());
+            if split {
+                // A wire split lends the header and the disjoint remainder.
+                // These modes are specific to this binding, not general
+                // modifiers on a pattern (in particular, not on a match).
+                start_node(inout p, NodeKind::Pattern);
+                bump(inout p);
+                if !eat(inout p, k_inout()) {
+                    expect(inout p, k_in());
+                }
+                pattern(inout p);
+                expect(inout p, k_comma());
+                if !eat(inout p, k_inout()) {
+                    expect(inout p, k_in());
+                }
+                pattern(inout p);
+                expect(inout p, k_r_paren());
+                finish_node(inout p);
+                if mutable || ghost_binding {
+                    err(inout p, in "a wire split declares its own binding modes");
+                }
+            } else {
+                pattern(inout p);
+            }
             let annotated = if eat(inout p, k_colon()) {
                 ty(inout p) != t_infer()
             } else {
@@ -3881,7 +3913,12 @@ fn block_inner(inout p: P) -> Ex {
                 (1u32 +% 1)
             } else {
                 expect(inout p, k_eq());
-                expr(inout p).h
+                let start = p.pos;
+                let height = expr(inout p).h;
+                if split && !wire_split_initializer(in p, start) {
+                    err(inout p, in "expected a split_wire_mut[W]()? initializer");
+                }
+                height
             };
             if ghost_binding {
                 value_h = value_h +% 1;
@@ -5492,6 +5529,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
     let mut values: u64 = 0;
     let mut h: u32 = 0;
     let mut sum: u64 = 0;
+    let mut pure = true;
     loop {
         if at(in p, k_r_bracket()) || at(in p, k_eof()) {
             break;
@@ -5508,6 +5546,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
             if v.pure {
                 let mut t = ex(x_tuple(), start, end, if n == 0 { 0 } else { v.h });
                 t.leaves = max64(v.leaves *% n, 1);
+                t.pure = true;
                 return t;
             }
             let mut b = ex(x_block(), start, end, hmax(v.h, 1));
@@ -5517,6 +5556,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
         values = inc(values);
         h = hmax(h, v.h);
         sum = add(sum, v.leaves);
+        pure = pure && v.pure;
         if !eat(inout p, k_comma()) {
             break;
         }
@@ -5524,6 +5564,7 @@ fn array_literal(inout p: P, start: u64) -> Ex {
     expect(inout p, k_r_bracket());
     let mut t = ex(x_tuple(), start, last_end(in p), h);
     t.leaves = max64(sum, 1);
+    t.pure = pure;
     t
 }
 
@@ -5557,6 +5598,32 @@ fn struct_literal(inout p: P, start: u64) -> Ex {
 }
 
 // ---------------------------------------------------------------- patterns
+
+fn wire_split_initializer(in p: P, start: u64) -> bool {
+    // Only the outer call can introduce the loan. Walk backwards over
+    // its type path, skipping trivia via the significant-token table.
+    let first = w32(in p.rank, start);
+    let mut i = w32(in p.rank, p.pos);
+    for expected in [k_question(), k_r_paren(), k_l_paren(), k_r_bracket()] {
+        if i <= first || tk(in p, w32(in p.sig, i -% 1)) != expected {
+            return false;
+        }
+        i = i -% 1;
+    }
+    while i > first && tk(in p, w32(in p.sig, i -% 1)) != k_l_bracket() {
+        i = i -% 1;
+    }
+    let method_offset: u64 = 2;
+    let dot_offset = inc(method_offset);
+    i > first +% dot_offset
+        && tk(in p, w32(in p.sig, i -% dot_offset)) == k_dot()
+        && token_is(
+            in p.src.as_slice(),
+            in p.t,
+            w32(in p.sig, i -% method_offset),
+            in "split_wire_mut",
+        )
+}
 
 fn pattern_list(inout p: P, end: u8) {
     loop {
@@ -5766,7 +5833,7 @@ fn parse_core_tokens(
             break;
         }
         if include_tests && at_test_block(in p) {
-            test_block_items(inout p);
+            parse_test_block_items(inout p);
         } else {
             push_item(inout p);
         }
@@ -5867,7 +5934,7 @@ fn at_test_block(in p: P) -> bool {
 }
 
 // A module-scope test block parsed as one item of its declarations.
-fn test_block_items(inout p: P) {
+fn parse_test_block_items(inout p: P) {
     start_node(inout p, NodeKind::Item);
     bump(inout p);
     bump(inout p);
@@ -7161,7 +7228,7 @@ fn parse_profile_tokens(
             break;
         }
         if include_tests && at_test_block(in p) {
-            test_block_items(inout p);
+            parse_test_block_items(inout p);
         } else {
             push_item(inout p);
         }

@@ -1,0 +1,146 @@
+// Name resolution for values. Constants run in their own module with no
+// access to the caller's local bindings, including for nested constants.
+use @vesper-std/sugar::guard;
+use @vesper-std/bytes::ascii::{APOSTROPHE, HYPHEN, QUOTE};
+use self::calls::function_value;
+use self::catalog::{Constant, empty};
+use self::construct::{construct, constructor};
+use self::expr::expr;
+use self::frame::{Frame, Val, reject, val};
+use self::gen::Gen;
+use self::lex::digit;
+use self::literal::{bytes_literal, limit, magnitude, numeric, quoted};
+use self::parse::expression;
+use self::text::{begins, char_at, ends};
+use self::types::{named, prefer, unknown, width};
+
+fn order(in g: Gen, key: u64) -> bool {
+    g.eq(key, in "Less")
+        || g.eq(key, in "Equal")
+        || g.eq(key, in "Greater")
+        || g.eq(key, in "Ordering::Less")
+        || g.eq(key, in "Ordering::Equal")
+        || g.eq(key, in "Ordering::Greater")
+}
+
+fn is_quoted(in text: Str) -> bool {
+    let first = char_at(in text, 0);
+    first == APOSTROPHE || first == QUOTE || begins(in text, in "b'") || begins(in text, in "b\"")
+}
+
+pub fn is_constant(inout g: Gen, scope: u64, key: u64) -> bool {
+    if order(in g, key) || g.eq(key, in "true") || g.eq(key, in "false") {
+        return true;
+    }
+    let text = g.db.lex.n.text(key);
+    let ch = char_at(in text.as_str(), 0);
+    if is_quoted(in text.as_str())
+        || ch == HYPHEN
+        || digit(ch)
+        || ends(in text.as_str(), in "::MAX")
+        || ends(in text.as_str(), in "::MIN")
+    {
+        return true;
+    }
+    let full = g.db.resolve(scope, key);
+    g.db.constants.contains_key(full) || g.db.numbers.contains_key(full)
+}
+
+fn constant(inout g: Gen, inout f: Frame, decl: Constant, want: u64) -> Val {
+    let ty = named(inout g.db, decl.owner, decl.ty, empty());
+    let hint = prefer(inout g.db, ty, want);
+    let mut c = decl.value;
+    let id = expression(inout g.db, inout g.t, inout c);
+    if g.db.lex.more(c) {
+        g.db.lex.reject(c, in "trailing tokens after constant");
+    }
+    let old = f.scope;
+    let floor = f.floor;
+    let vars = f.vars;
+    f.scope = decl.owner;
+    f.floor = f.locals.len();
+    f.vars = empty();
+    let mut v = expr(inout g, inout f, id, hint);
+    f.scope = old;
+    f.floor = floor;
+    f.vars = vars;
+    if !unknown(in g.db, hint) && hint != v.ty {
+        v.c = f.value(inout g, v, hint);
+        v.ty = hint;
+    }
+    v
+}
+
+pub fn atom(inout g: Gen, inout f: Frame, key: u64, want: u64) -> Val {
+    if g.eq(key, in "true") || g.eq(key, in "false") {
+        let ty = g.lit(in "bool");
+        return val(ty, g.flag(g.eq(key, in "true")));
+    }
+    let text = g.db.lex.n.text(key);
+    let ch = char_at(in text.as_str(), 0);
+    if is_quoted(in text.as_str()) {
+        return quoted(inout g, in text.as_str(), key);
+    }
+    if digit(ch) {
+        return numeric(inout g, in text.as_str(), want, false);
+    }
+    if ch == HYPHEN {
+        return numeric(inout g, in text[1..text.len()], want, true);
+    }
+    let local = f.lookup(key);
+    if local.ty != 0 {
+        return local;
+    }
+    if order(in g, key) {
+        let name = g.simple(key);
+        let code = if g.eq(name, in "Less") {
+            g.lit(in "0")
+        } else if g.eq(name, in "Equal") {
+            g.lit(in "1")
+        } else {
+            g.lit(in "2")
+        };
+        return val(g.lit(in "Ordering"), code);
+    }
+    if g.eq(key, in "MemoryOrder::Relaxed") {
+        let ty = g.lit(in "MemoryOrder");
+        return val(ty, g.num(0));
+    }
+    let maximum = ends(in text.as_str(), in "::MAX");
+    if maximum || ends(in text.as_str(), in "::MIN") {
+        let ty = g.db.lex.n.scope(key);
+        if width(in g.db, ty) != 0 {
+            return limit(inout g, ty, maximum);
+        }
+    }
+    let full = g.db.resolve(f.scope, key);
+    if let Option::Some(v) = g.db.numbers.get(full) {
+        let hint = prefer(inout g.db, v.ty, want);
+        if let Option::Some(base) = g.db.bases.get(full) {
+            guard let Option::Some(decl) = g.db.constants.get(base) else {
+                return reject(inout g, in "unknown enum member", base);
+            };
+            let start = constant(inout g, inout f, decl, hint);
+            let ct = g.ctype(start.ty);
+            let steps = g.num(v.name);
+            return val(start.ty, g.three(in "(($)(($)+$ULL))", ct, start.c, steps));
+        }
+        return magnitude(inout g, widen_u128(v.name), 0, hint, false);
+    }
+    if let Option::Some(id) = g.db.embeds.get(full) {
+        let source = g.db.lex.n.text(id);
+        return bytes_literal(inout g, in source.as_bytes(), false);
+    }
+    if let Option::Some(decl) = g.db.constants.get(full) {
+        return constant(inout g, inout f, decl, want);
+    }
+    if g.db.funcs.contains_key(full) && g.db.is(want, in "fn") {
+        return function_value(inout g, inout f, full, want);
+    }
+    let ty = constructor(inout g, f.scope, key, want);
+    if ty != 0 {
+        return construct(inout g, inout f, key, empty(), ty);
+    }
+    let desc = g.three(in "$ ($) in context $", key, full, want);
+    reject(inout g, in "unknown value", desc)
+}

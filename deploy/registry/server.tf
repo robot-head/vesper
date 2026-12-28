@@ -4,6 +4,15 @@ locals {
   data_device = "loom-data"
   # When the daily snapshot starts, in UTC.
   snapshot_time = "07:00"
+  # What the machine is set up with at its first boot. Each file goes in as a
+  # JSON string, which YAML reads as the same text.
+  user_data = templatefile("${path.module}/cloud-init.yaml", {
+    apparmor  = jsonencode(file("${path.module}/runsc.apparmor"))
+    caddyfile = jsonencode(templatefile("${path.module}/Caddyfile.tftpl", { domain = var.domain }))
+    limits    = jsonencode(file("${path.module}/caddy-limits.conf"))
+    firewall  = jsonencode(file("${path.module}/web-limits.nft"))
+    service   = jsonencode(file("${path.module}/loom-local.service"))
+  })
 }
 
 resource "google_service_account" "server" {
@@ -92,7 +101,7 @@ resource "google_compute_instance" "server" {
   }
 
   metadata = {
-    user-data              = file("${path.module}/cloud-init.yaml")
+    user-data              = local.user_data
     enable-oslogin         = "TRUE"
     block-project-ssh-keys = "TRUE"
   }

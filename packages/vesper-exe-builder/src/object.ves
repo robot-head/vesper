@@ -22,11 +22,11 @@ use @vesper/export-build::calls_input::{
     calls_wire_len,
     mark_emit_entry,
     put_calls_wire,
-    stage2_entry_calls_input,
-    stage2_entry_calls_input_lowered,
     stage2_entry_calls_input_with_optimizers,
+    stage2_verified_entry_calls_input,
+    stage2_verified_entry_calls_input_lowered,
 };
-use @vesper/export-build::native_request::append_windows_stack_probes;
+use @vesper/export-build::native_request::{append_windows_stack_probes, append_words};
 pub use @vesper/native-lib::{BuildStats, build_stats};
 use @vesper/native-lib::{
     executable_clif_text_or_error,
@@ -41,7 +41,7 @@ use @vesper/native-lib::{
     executable_plans_probe,
     executable_refusals,
     executable_walk,
-    executable_walk_hoist,
+    library_walk_hoist,
     object_bytes_with_origin,
 };
 use @vesper/stage2::{Lowered, profile_heap};
@@ -74,7 +74,7 @@ pub const OBJECT_VERIFIERS: u64 = 5;
 // it (`LINK_SUFFIX`).
 pub const OBJECT_FOREIGN: u64 = 6;
 const NEEDS_VSYS_TARGET: Str = "build of a program with foreign operations for a target `.vsys` libraries do not support: not yet in Stage 2's exe builder (#3911)";
-const NEEDS_MANIFEST_VSYS: Str = "build of a program with foreign operations whose library has no [package] vsys descriptor: not yet in Stage 2's exe builder (#3911)";
+const NEEDS_MANIFEST_VSYS: Str = "build of a program with foreign operations whose library has no .vsys descriptor: not yet in Stage 2's exe builder (#3911)";
 const NEEDS_FOREIGN_SCHEMA: Str = "build of a schema-generated program with foreign operations: not yet in Stage 2's exe builder (#3911)";
 const NEEDS_VERIFIERS: Str = "build of a program with ConstTime, Realtime or DetFloat functions (their verifiers): not yet in Stage 2's exe builder (#2918)";
 // A phase parked its result in a file beside the object for the next
@@ -116,6 +116,9 @@ const SOURCE_LOCATIONS: u64 = 1;
 // `vesper build` optimizes unless `--no-opt` is given; a schema program's
 // request (`lowered_request_step`) is the optimized build's.
 const OPTIMIZE: bool = true;
+// The requested-verifier set of a request no `--verify*` flag asked for:
+// the program's own capabilities still pick its verifiers.
+const NO_VERIFIERS: u64 = 0;
 // The export of the entry, before those of the functions assembly names.
 const ONE_EXPORT: u64 = 1;
 
@@ -140,14 +143,28 @@ fn put_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
 }
 
 // @vesper/native-lib's executable request (packages/vesper-native-lib
-// `executable_object`) over the calls input `calls`. The symbol must match
-// the chosen entry even when verifying a package's non-main JIT entry.
-pub fn request_of(
+// `executable_object`) is this head, the calls wire of `calls`
+// (`put_calls_wire`) and, for a verified program, the verifiers' source. The
+// symbol must match the chosen entry even when verifying a package's non-main
+// JIT entry.
+fn request_head(
     in triple: Slice[u8],
     in calls: CallsInput,
     in entry: Slice[u8],
     keep_clif: bool,
     optimize: bool,
+) -> ChunkSeq[u8] {
+    let bound = bound_functions(in calls.links.as_slice());
+    request_with_exports(in triple, in calls, in entry, keep_clif, optimize, in bound.as_slice())
+}
+
+pub fn request_with_exports(
+    in triple: Slice[u8],
+    in calls: CallsInput,
+    in entry: Slice[u8],
+    keep_clif: bool,
+    optimize: bool,
+    in bound: Slice[ChunkSeq[u8]],
 ) -> ChunkSeq[u8] {
     let mut q: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_bytes(inout q, in triple);
@@ -178,7 +195,6 @@ pub fn request_of(
     put_word(inout q, options);
     // The entry, and each function a `.vasm` file names, as (function,
     // symbol) pairs.
-    let bound = bound_functions(in calls.links.as_slice());
     put_word(inout q, ONE_EXPORT +% bound.len());
     put_bytes(inout q, in entry);
     put_bytes(inout q, in entry);
@@ -191,11 +207,52 @@ pub fn request_of(
             put_bytes(inout q, in symbol.as_slice());
         }
     }
+    q
+}
+
+// The request whole, for a caller that hands it to native-lib in memory.
+pub fn request_of(
+    in triple: Slice[u8],
+    in calls: CallsInput,
+    in entry: Slice[u8],
+    keep_clif: bool,
+    optimize: bool,
+) -> ChunkSeq[u8] {
+    let mut q = request_head(in triple, in calls, in entry, keep_clif, optimize);
     put_calls_wire(inout q, in calls);
     if calls.verified {
         put_bytes(inout q, in calls.verifier_source.as_slice());
     }
     q
+}
+
+// `request_of`'s bytes at `object`, with the calls wire appended from its
+// words: the wire is most of a compiler-sized program's request, and a buffer
+// holding it whole would be a second copy of it on Stage 2's heap.
+fn park_request_file(
+    in object: Slice[u8],
+    in triple: Slice[u8],
+    in calls: CallsInput,
+    in entry: Slice[u8],
+    keep_clif: bool,
+    optimize: bool,
+) -> u64 eff [Ffi[StdFs]] {
+    let mut head = request_head(in triple, in calls, in entry, keep_clif, optimize);
+    put_word(inout head, calls_wire_len(in calls));
+    let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if calls.verified {
+        put_bytes(inout tail, in calls.verifier_source.as_slice());
+    }
+    handle Fail[IoError] in {
+        write_path(in object, in head.as_slice());
+        append_words(in object, in calls.head);
+        append_words(in object, in calls.tail);
+        append_path(in object, in tail.as_slice());
+        OBJECT_BUILT
+    } with {
+        return v => v,
+        raise(_e, _k) => STEP_IO,
+    }
 }
 
 // The front end's step: the request (`OBJECT_BUILT`) or the front end's
@@ -209,16 +266,21 @@ fn request_step(
     keep_clif: bool,
     emit: bool,
     optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
     inout region_entry: bool,
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
-    let mut calls = stage2_entry_calls_input(
+    let mut calls = stage2_verified_entry_calls_input(
         in root,
         in os.as_slice(),
         in triple,
         in entry,
         optimize,
         profile,
+        in root,
+        verifiers,
+        in policy,
     );
     profile_heap(profile, in "park_native_request");
     region_entry = calls.region_entry;
@@ -269,8 +331,7 @@ pub fn park_calls(
     if parked != OBJECT_BUILT {
         return parked;
     }
-    let req = request_of(in triple, in calls, in entry, keep_clif, optimize);
-    park(in object, in req.as_slice(), OBJECT_BUILT)
+    park_request_file(in object, in triple, in calls, in entry, keep_clif, optimize)
 }
 
 // `text` written at `object`: `reason`, or `STEP_IO`.
@@ -313,6 +374,35 @@ pub fn park_request_optimized(
         false,
         false,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
+        inout region_entry,
+    )
+}
+
+// `park_request_optimized` for a build that asks for verifiers
+// (`--verify*`, as the bit set `verifiers`) or gives a `--verify-policy`
+// (`policy`, its text): the object is made only when they pass.
+pub fn park_request_verified(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
+    inout region_entry: bool,
+) -> u64 eff [Ffi[StdFs]] {
+    park_request_kept(
+        in root,
+        in triple,
+        in ENTRY.as_bytes(),
+        in object,
+        false,
+        false,
+        false,
+        optimize,
+        verifiers,
+        in policy,
         inout region_entry,
     )
 }
@@ -338,6 +428,8 @@ pub fn park_request_emit(
         false,
         true,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -363,6 +455,8 @@ pub fn park_request_clif(
         true,
         true,
         optimize,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -383,6 +477,8 @@ pub fn park_request_profiled(
         false,
         false,
         OPTIMIZE,
+        NO_VERIFIERS,
+        in "".as_bytes(),
         inout region_entry,
     )
 }
@@ -396,6 +492,8 @@ fn park_request_kept(
     keep_clif: bool,
     emit: bool,
     optimize: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
     inout region_entry: bool,
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
@@ -408,6 +506,8 @@ fn park_request_kept(
         keep_clif,
         emit,
         optimize,
+        verifiers,
+        in policy,
         inout region_entry,
     );
     profile_heap(profile, in "request_before_heap_reset");
@@ -426,7 +526,14 @@ pub fn park_lowered_request(
     in triple: Slice[u8],
     in object: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
-    park_lowered_request_optimized(sink program, in triple, in object, OPTIMIZE)
+    park_lowered_request_optimized(
+        sink program,
+        in triple,
+        in object,
+        OPTIMIZE,
+        NO_VERIFIERS,
+        in "".as_bytes(),
+    )
 }
 
 pub fn park_lowered_request_optimized(
@@ -434,9 +541,18 @@ pub fn park_lowered_request_optimized(
     in triple: Slice[u8],
     in object: Slice[u8],
     optimized: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = lowered_request_step(sink program, in triple, in object, optimized);
+    let reason = lowered_request_step(
+        sink program,
+        in triple,
+        in object,
+        optimized,
+        verifiers,
+        in policy,
+    );
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
     }
@@ -448,14 +564,18 @@ fn lowered_request_step(
     in triple: Slice[u8],
     in object: Slice[u8],
     optimized: bool,
+    verifiers: u64,
+    in policy: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let mut lowered = program;
-    let calls = stage2_entry_calls_input_lowered(
+    let calls = stage2_verified_entry_calls_input_lowered(
         inout lowered,
         in os.as_slice(),
         in ENTRY.as_bytes(),
         optimized,
+        verifiers,
+        in policy,
     );
     // The already-lowered path has no package graph to plan a link from.
     if !calls.libraries.is_empty() {
@@ -664,8 +784,11 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
 fn hoist_phase(in walk_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
     let pending = beside(in walk_path, in WALK_PENDING_SUFFIX);
     let result = handle Fail[IoError] in {
+        // The hoisting reads the file into its state, and takes the room of
+        // the file for it: the file is not used after.
+        let floor = stage2_heap_mark();
         let walk = read_path(in walk_path);
-        let (built, header, payload) = executable_walk_hoist(in walk.as_slice());
+        let (built, header, payload) = library_walk_hoist(in walk.as_slice(), floor);
         if built {
             write_path(in pending.as_slice(), in header.as_slice());
             append_path(in pending.as_slice(), in payload.as_slice());

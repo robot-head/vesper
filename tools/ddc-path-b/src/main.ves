@@ -1,0 +1,102 @@
+use @vesper-std/fs::{IoError, error_text};
+use @vesper/ddc-core::catalog::{Catalog, catalog};
+use @vesper/ddc-core::gen::generator;
+use @vesper/ddc-core::parse::parse_all;
+use @vesper/ddc-core::program::compile;
+use @vesper/tool-kit::{
+    Arguments,
+    argument,
+    argument_count,
+    arguments,
+    print,
+    push_decimal,
+    report_error,
+};
+use self::save::save;
+use self::source::{image, read_package, tree};
+
+const GUEST: Str = "tools/ddc-path-b/guest";
+const USAGE: Str = "usage: reference SOURCE_ROOT PACKAGE [OUTPUT_DIRECTORY]";
+const REQUIRED: u64 = 2;
+const WITH_OUTPUT: u64 = 3;
+
+fn arg(inout db.{lex}: Catalog, in args: Arguments, index: u64) -> u64 {
+    let raw = argument(in args, index);
+    match String::from_utf8(in raw.as_slice()) {
+        Option::Some(s) => db.lex.n.sym(in s.as_str()),
+        Option::None => {
+            db.fail(in "non-UTF-8 argument", 0);
+            0
+        },
+    }
+}
+
+fn translate(in args: Arguments) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    if argument_count(in args) < REQUIRED || argument_count(in args) > WITH_OUTPUT {
+        report_error(in USAGE.as_bytes());
+        return 1;
+    }
+    let mut db = catalog();
+    let root = arg(inout db, in args, 0);
+    let package = arg(inout db, in args, 1);
+    let mut t = tree(inout db, root);
+    let name = read_package(inout db, inout t, package);
+    let mut runtime = tree(inout db, root);
+    let guest = db.lex.n.sym(in GUEST);
+    read_package(inout db, inout runtime, guest);
+    if argument_count(in args) == REQUIRED {
+        parse_all(inout db);
+    }
+    if !db.lex.good() {
+        report_error(in db.lex.error.as_bytes());
+        return 1;
+    }
+    let mut counts = ChunkSeq::new[u8]();
+    let entry = db.lex.n.text(name);
+    counts.extend(in entry.as_bytes());
+    counts.extend(in " modules ".as_bytes());
+    push_decimal(inout counts, db.modules.len());
+    counts.extend(in " functions ".as_bytes());
+    push_decimal(inout counts, db.funcs.len());
+    counts.extend(in " types ".as_bytes());
+    push_decimal(inout counts, db.types.len());
+    counts.extend(in " constants ".as_bytes());
+    push_decimal(inout counts, db.constants.len());
+    counts.extend(in "\n".as_bytes());
+    print(in counts.as_slice());
+    if argument_count(in args) == WITH_OUTPUT {
+        let dest = arg(inout db, in args, REQUIRED);
+        let dir = db.lex.n.text(dest);
+        let inputs = image(in db, in t);
+        let mut g = generator(sink db);
+        compile(inout g, name);
+        if !g.db.lex.good() {
+            report_error(in g.db.lex.error.as_bytes());
+            return 1;
+        }
+        let mut stats = ChunkSeq::new[u8]();
+        push_decimal(inout stats, g.pending.len());
+        stats.extend(in " function instances, ".as_bytes());
+        push_decimal(inout stats, g.layouts);
+        stats.extend(in " layouts, ".as_bytes());
+        push_decimal(inout stats, g.lambdas);
+        stats.extend(in " closures\n".as_bytes());
+        print(in stats.as_slice());
+        save(in g, in dir.as_str(), in inputs.as_slice());
+    }
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let args = arguments();
+    handle Fail[IoError] in {
+        translate(in args)
+    } with {
+        return status => status,
+        raise(e, _) => {
+            let msg = error_text(e);
+            report_error(in msg.as_slice());
+            1
+        },
+    }
+}

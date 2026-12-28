@@ -1,0 +1,118 @@
+// Testing and binding are separate. Reading a variant payload or taking an
+// element loan happens only in the branch selected by the discriminant.
+use self::catalog::{UNKNOWN, VARIANTS};
+use self::atom::{atom, is_constant};
+use self::frame::{Frame, Val, field, payload, val};
+use self::gen::Gen;
+use self::tree::{ATOM, CONSTRUCTOR, EITHER, PRODUCT, RECORD_VALUE};
+use self::types::member;
+
+fn both(inout g: Gen, a: u64, b: u64) -> u64 {
+    if g.eq(a, in "1") {
+        return b;
+    }
+    if g.eq(b, in "1") {
+        return a;
+    }
+    g.two(in "$&&$", a, b)
+}
+
+fn tag_check(inout g.{db.lex.n}: Gen, v: Val, tag: u64) -> u64 {
+    let code = g.num(tag);
+    g.two(in "($.tag==$)", v.c, code)
+}
+
+pub fn pattern(inout g: Gen, inout f: Frame, id: u64, v: Val, bind: bool) -> u64 {
+    let p = g.t.node(id);
+    let mut checks = g.lit(in "1");
+    if !g.db.lex.good() {
+        return checks;
+    }
+    if p.kind == ATOM {
+        if g.eq(p.key, in UNKNOWN) {
+            return checks;
+        }
+        if is_constant(inout g, f.scope, p.key) {
+            let rhs = atom(inout g, inout f, p.key, v.ty);
+            return g.two(in "($==$)", v.c, rhs.c);
+        }
+        let key = g.simple(p.key);
+        if key != p.key || g.eq(key, in "None") {
+            let (tag, _) = member(inout g.db, v.ty, key, VARIANTS);
+            return tag_check(inout g, v, tag);
+        }
+        if bind {
+            f.bind(inout g, p.key, v);
+        }
+    } else if p.kind == PRODUCT {
+        for i in 0..p.items.len {
+            let label = g.num(i);
+            let item = field(inout g, v, label);
+            let child = g.db.get(p.items, i);
+            let test = pattern(inout g, inout f, child, item, bind);
+            checks = both(inout g, checks, test);
+        }
+    } else if p.kind == RECORD_VALUE {
+        let key = g.simple(p.key);
+        let head = g.db.head(v.ty);
+        let full = g.db.lex.n.join(head, key);
+        if let Option::Some(labels) = g.db.labels.get(full) {
+            let (tag, types) = member(inout g.db, v.ty, key, VARIANTS);
+            checks = tag_check(inout g, v, tag);
+            for j in 0..p.items.len {
+                let a = g.db.field(p.items, j);
+                let i = g.db.locate(labels, a.name);
+                if i == labels.len {
+                    return g.fail(in "missing variant field", a.name);
+                }
+                let ty = g.db.arg(types, i);
+                let inner = payload(inout g, v, tag, i, ty);
+                let test = pattern(inout g, inout f, a.ty, inner, bind);
+                checks = both(inout g, checks, test);
+            }
+        } else {
+            for j in 0..p.items.len {
+                let a = g.db.field(p.items, j);
+                let item = field(inout g, v, a.name);
+                let test = pattern(inout g, inout f, a.ty, item, bind);
+                checks = both(inout g, checks, test);
+            }
+        }
+    } else if p.kind == CONSTRUCTOR {
+        let key = g.simple(p.key);
+        let (tag, types) = member(inout g.db, v.ty, key, VARIANTS);
+        if p.items.len != g.db.args(types).len {
+            return g.fail(in "wrong pattern arity", p.key);
+        }
+        checks = tag_check(inout g, v, tag);
+        for i in 0..p.items.len {
+            let id = g.db.get(p.items, i);
+            let pat = g.t.node(id);
+            let ty = g.db.arg(types, i);
+            if v.view != 0 && pat.kind == ATOM {
+                if bind && !g.eq(pat.key, in UNKNOWN) {
+                    f.local(pat.key, val(ty, v.view));
+                }
+            } else {
+                let inner = payload(inout g, v, tag, i, ty);
+                let test = pattern(inout g, inout f, id, inner, bind);
+                checks = both(inout g, checks, test);
+            }
+        }
+    } else if p.kind == EITHER {
+        let mut tests: u64 = 0;
+        for i in 0..p.items.len {
+            let child = g.db.get(p.items, i);
+            let test = pattern(inout g, inout f, child, v, false);
+            tests = if i == 0 {
+                test
+            } else {
+                g.two(in "$||$", tests, test)
+            };
+        }
+        checks = g.one(in "($)", tests);
+    } else {
+        return g.fail(in "unsupported pattern", p.key);
+    }
+    checks
+}

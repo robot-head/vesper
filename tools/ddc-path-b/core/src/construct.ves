@@ -1,0 +1,199 @@
+// Data constructors use the defining module's field order. The order of
+// evaluation belongs to the source expression, even for labelled fields.
+use @vesper-std/sugar::guard;
+use self::catalog::{List, RECORD, UNKNOWN, VARIANTS};
+use self::expr::expr;
+use self::frame::{Frame, Local, Val, absent, field, payload, reject, val};
+use self::gen::Gen;
+use self::tree::Node;
+use self::types::{bindings, infer, member, named, prefer, result, unknown};
+
+const RESULT_ARITY: u64 = 2;
+
+pub fn constructor(inout g: Gen, scope: u64, name: u64, want: u64) -> u64 {
+    let key = g.simple(name);
+    let mut base: u64 = 0;
+    let mut count: u64 = 0;
+    if g.eq(name, in "Option::Some")
+        || g.eq(name, in "Option::None")
+        || g.eq(name, in "Some")
+        || g.eq(name, in "None")
+    {
+        base = g.lit(in "Option");
+        count = 1;
+    } else if g.eq(name, in "Result::Ok")
+        || g.eq(name, in "Result::Err")
+        || g.eq(name, in "Ok")
+        || g.eq(name, in "Err")
+    {
+        base = g.lit(in "Result");
+        count = RESULT_ARITY;
+    } else {
+        let full = g.db.resolve(scope, name);
+        let parent = g.db.lex.n.scope(full);
+        if let Option::Some(decl) = g.db.types.get(parent) {
+            base = parent;
+            count = decl.params.len;
+        } else if let Option::Some(decl) = g.db.types.get(g.db.head(want)) {
+            if decl.kind == VARIANTS {
+                for i in 0..decl.fields.len {
+                    if g.db.field(decl.fields, i).name == key {
+                        return want;
+                    }
+                }
+            }
+        }
+        if base == 0 {
+            return 0;
+        }
+    }
+    if g.db.head(want) == base {
+        return want;
+    }
+    let mut args = ChunkSeq::new[u64]();
+    args.resize(count, g.lit(in UNKNOWN));
+    let ids = g.db.list(in args);
+    g.db.apply(base, ids)
+}
+
+fn tagged(inout g: Gen, inout f.{lines, next}: Frame, t: u64, tag: u64) -> Val {
+    let place_value = f.zero(inout g, t);
+    let code = g.num(tag);
+    f.line(g.two(in "$.tag=$;", place_value.c, code));
+    place_value
+}
+
+pub fn construct(inout g: Gen, inout f: Frame, key: u64, args: List, ty: u64) -> Val {
+    let name = g.simple(key);
+    let (tag, fields) = member(inout g.db, ty, name, VARIANTS);
+    if g.db.args(fields).len != args.len {
+        return reject(inout g, in "wrong constructor arity", key);
+    }
+    let optional = g.db.is(ty, in "Option");
+    if optional && tag == 0 && unknown(in g.db, g.db.arg(ty, 0)) {
+        return val(ty, 0);
+    }
+    let mut actual = ChunkSeq::new[Val]();
+    let mut t = ty;
+    for i in 0..args.len {
+        let arg = g.db.field(args, i);
+        let hint = g.db.arg(fields, i);
+        let v = expr(inout g, inout f, arg.name, hint);
+        if result(in g.db, t) {
+            let index = if optional { 0 } else { tag };
+            let mut types = ChunkSeq::new[u64]();
+            g.db.copy_ids(g.db.args(t), inout types);
+            let old = g.db.arg(t, index);
+            types.try_set(index, prefer(inout g.db, old, v.ty));
+            let list = g.db.list(in types);
+            let head = g.db.head(t);
+            t = g.db.apply(head, list);
+        }
+        actual.push(f.snapshot(inout g, v));
+    }
+    let place_value = tagged(inout g, inout f, t, tag);
+    let (_, types) = member(inout g.db, t, name, VARIANTS);
+    for i in 0..actual.len() {
+        let item = g.db.arg(types, i);
+        let place = payload(inout g, place_value, tag, i, item);
+        let v = actual.try_get(i).unwrap_or(absent());
+        f.assign(inout g, place, v);
+    }
+    place_value
+}
+
+fn labelled(inout g: Gen, inout f: Frame, x: Node, want: u64, labels: List) -> Val {
+    let t = constructor(inout g, f.scope, x.key, want);
+    if t == 0 {
+        return reject(inout g, in "unknown variant", x.key);
+    }
+    let key = g.simple(x.key);
+    let (tag, types) = member(inout g.db, t, key, VARIANTS);
+    if x.items.len != g.db.args(types).len {
+        return reject(inout g, in "missing variant field", x.key);
+    }
+    let place_value = tagged(inout g, inout f, t, tag);
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(labels.len, false);
+    for n in 0..x.items.len {
+        let p = g.db.field(x.items, n);
+        let i = g.db.locate(labels, p.name);
+        if seen.try_get(i).unwrap_or(true) {
+            return reject(inout g, in "unknown or duplicate field", p.name);
+        }
+        seen.try_set(i, true);
+        let ty = g.db.arg(types, i);
+        let value = expr(inout g, inout f, p.ty, ty);
+        let place = payload(inout g, place_value, tag, i, ty);
+        f.assign(inout g, place, value);
+    }
+    place_value
+}
+
+pub fn record(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let full = g.db.resolve(f.scope, x.key);
+    if let Option::Some(labels) = g.db.labels.get(full) {
+        return labelled(inout g, inout f, x, want, labels);
+    }
+    guard let Option::Some(decl) = g.db.types.get(full) else {
+        return reject(inout g, in "unknown record", full);
+    };
+    if decl.kind != RECORD {
+        return reject(inout g, in "expected record type", full);
+    }
+    let owner = g.db.lex.n.scope(full);
+    let mut guesses = ChunkSeq::new[u64]();
+    if g.db.head(want) == full {
+        g.db.copy_ids(g.db.args(want), inout guesses);
+    }
+    guesses.resize(decl.params.len, 0);
+    let mut parts = ChunkSeq::new[Local]();
+    let mut rest = absent();
+    for i in 0..x.items.len {
+        let p = g.db.field(x.items, i);
+        if g.eq(p.name, in "..") {
+            rest = expr(inout g, inout f, p.ty, want);
+            continue;
+        }
+        for j in 0..i {
+            if g.db.field(x.items, j).name == p.name {
+                return reject(inout g, in "duplicate field", p.name);
+            }
+        }
+        let mut raw: u64 = 0;
+        for j in 0..decl.fields.len {
+            let a = g.db.field(decl.fields, j);
+            if a.name == p.name {
+                raw = a.ty;
+                break;
+            }
+        }
+        if raw == 0 {
+            return reject(inout g, in "unknown field", p.name);
+        }
+        let ids = g.db.list(in guesses);
+        let vars = bindings(inout g.db, decl.params, ids);
+        let hint = named(inout g.db, owner, raw, vars);
+        let v = expr(inout g, inout f, p.ty, hint);
+        infer(inout g.db, raw, v.ty, decl.params, inout guesses);
+        let held = f.snapshot(inout g, v);
+        parts.push(Local { key: p.name, v: held });
+    }
+    let args = g.db.list(in guesses);
+    let t = g.db.apply(full, args);
+    if rest.ty == 0 && parts.len() != decl.fields.len {
+        return reject(inout g, in "missing field", full);
+    }
+    let place_value = if rest.ty != 0 {
+        f.temp(inout g, t, rest.c)
+    } else {
+        f.zero(inout g, t)
+    };
+    for i in 0..parts.len() {
+        if let Option::Some(a) = parts.try_get(i) {
+            let place = field(inout g, place_value, a.key);
+            f.assign(inout g, place, a.v);
+        }
+    }
+    place_value
+}

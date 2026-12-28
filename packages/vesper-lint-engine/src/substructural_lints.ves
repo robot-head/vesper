@@ -58,6 +58,7 @@ use @vesper/front::lex::token_end;
 use @vesper/front::parse::integer_word;
 use @vesper/front::util::integer_suffix_start;
 use @vesper/lint::{LintFail, analyze_modes};
+use @vesper/lint::checks::{CheckedRule, RegionCheck, check_id};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/place-ir-lower::ops::SEQ_FINISH_LABEL;
 use self::idioms::{
@@ -72,6 +73,7 @@ use self::idioms::{
     READ_PASS,
     STMT_LET,
     binary_local_replacement,
+    copy_expr,
     lends_exclusive_view,
     nested_mask_replacement,
     pattern_token,
@@ -85,7 +87,6 @@ const FIP_FIELD_LAYOUT: u64 = 205;
 const CHECKED_ARITH_HAZARD: u64 = 301;
 const CANONICAL: u64 = 302;
 
-const ALLOC_GROWING_SEQUENCE: u8 = 1;
 const STMT_EXPR: u8 = 2;
 const PAT_BIND: u8 = 2;
 const REGION_VALUE_NAME: Str = "lint_region_value";
@@ -303,11 +304,7 @@ pub fn substructural_message(item: IdiomFinding) -> Str {
             "this inout parameter is never written; consider `in` and updating its callers"
         }
     } else if item.code == ALLOC_TO_REGION {
-        if item.variant == ALLOC_GROWING_SEQUENCE {
-            "this sequence can allocate as it grows and stays local; consider a lexical Region if its growth bound and failure behavior can be preserved"
-        } else {
-            "this heap allocation stays local; consider a lexical Region if its capacity and failure behavior can be preserved"
-        }
+        "this heap allocation stays local; consider a lexical Region if its capacity and failure behavior can be preserved"
     } else if item.code == VIEW_COPY {
         "this buffer is copied only for inspection; consider binding a shared `as_slice()` view of the source"
     } else if item.code == FIP_FIELD_LAYOUT {
@@ -2398,6 +2395,10 @@ fn positive_argument(
     false
 }
 
+fn unsized_sequence_code() -> u64 {
+    check_id(CheckedRule::RegionDemotion, RegionCheck::UnsizedSequence)
+}
+
 fn allocation_to_region(
     in world: LintWorld,
     f: FnNode,
@@ -2464,12 +2465,14 @@ fn allocation_to_region(
             )
                 && (boxed || (proof.used && proof.grew))
             {
-                let variant = if needs_growth {
-                    ALLOC_GROWING_SEQUENCE
+                // Without a stated capacity the advice cannot name a bound, so
+                // it is an opt-in check.
+                let code = if needs_growth {
+                    unsized_sequence_code()
                 } else {
-                    0
+                    ALLOC_TO_REGION
                 };
-                finding(inout found, ALLOC_TO_REGION, fi, inst.s0, inst.s1, variant);
+                finding(inout found, code, fi, inst.s0, inst.s1, 0);
             }
         }
     }
@@ -2755,7 +2758,7 @@ pub fn allocation_region_replacement(
     item: IdiomFinding,
     inout replacement: ChunkSeq[u8],
 ) -> Option[AllocationBody] {
-    if item.code != ALLOC_TO_REGION {
+    if item.code != ALLOC_TO_REGION && item.code != unsized_sequence_code() {
         return Option::None;
     }
     let body = region_block(in ast, f, item)?;
@@ -2921,20 +2924,20 @@ pub fn allocation_region_replacement(
             if value.start != fallback.start {
                 let condition = conditions.try_get(i)?;
                 replacement.extend(in "if ".as_bytes());
-                replacement.extend(in bytes[widen_u64(condition.start)..widen_u64(condition.end)]);
+                copy_expr(inout replacement, in bytes, condition);
                 replacement.extend(in " { ".as_bytes());
             }
-            replacement.extend(in bytes[widen_u64(value.start)..widen_u64(value.end)]);
+            copy_expr(inout replacement, in bytes, value);
             if value.start != fallback.start {
                 replacement.extend(in " } else { ".as_bytes());
-                replacement.extend(in bytes[widen_u64(fallback.start)..widen_u64(fallback.end)]);
+                copy_expr(inout replacement, in bytes, fallback);
                 replacement.extend(in " }".as_bytes());
             }
             replacement.extend(in ";".as_bytes());
         }
     }
     replacement.extend(in " let lint_region_index: u64 = ".as_bytes());
-    replacement.extend(in bytes[widen_u64(index.start)..widen_u64(index.end)]);
+    copy_expr(inout replacement, in bytes, index);
     if count == 1 && !range {
         replacement.extend(in "; if lint_region_index == 0 { ".as_bytes());
     } else {
@@ -5973,7 +5976,7 @@ test {
         );
         for i in 0..found.len() {
             if let Option::Some(item) = found.try_get(i) {
-                if item.code != ALLOC_TO_REGION {
+                if item.code != ALLOC_TO_REGION && item.code != unsized_sequence_code() {
                     continue;
                 }
                 let f = lint_fn_node(
@@ -6286,10 +6289,10 @@ test {
         let handlers = "effect Ask { fn value() -> u64; }\nfn local(x: u64) -> u64 { let mut items = ChunkSeq::new[u64](); items.push(x); let y = handle Ask in { Ask::value() } with { return v => v, value(k) => k(x) }; wrapping_add(y, items.len()) }\nfn captured(x: u64) -> u64 { let mut items = ChunkSeq::new[u64](); items.push(x); handle Ask in { Ask::value() } with { return v => v, value(k) => k(items.len()) } }";
         match (run(in closures), run(in handlers)) {
             (Option::Some(a), Option::Some(b)) =>
-                has(in a, ALLOC_TO_REGION, 1, ALLOC_GROWING_SEQUENCE)
-                    && !has(in a, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE)
-                    && has(in b, ALLOC_TO_REGION, 1, ALLOC_GROWING_SEQUENCE)
-                    && !has(in b, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE),
+                has(in a, unsized_sequence_code(), 1, 0)
+                    && !has(in a, unsized_sequence_code(), 0, 0)
+                    && has(in b, unsized_sequence_code(), 1, 0)
+                    && !has(in b, unsized_sequence_code(), 0, 0),
             _ => false,
         }
     }
@@ -6305,7 +6308,7 @@ test {
                     && !has(in a, ALLOC_TO_REGION, 0, 0)
                     && has(in b, ALLOC_TO_REGION, 1, 0)
                     && !has(in b, ALLOC_TO_REGION, 0, 0)
-                    && has(in c, ALLOC_TO_REGION, 1, ALLOC_GROWING_SEQUENCE)
+                    && has(in c, unsized_sequence_code(), 1, 0)
                     && !has(in d, ALLOC_TO_REGION, 0, 0),
             _ => false,
         }
@@ -6334,7 +6337,7 @@ test {
                 Option::Some(e),
                 Option::Some(f),
             ) =>
-                has(in a, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE)
+                has(in a, unsized_sequence_code(), 0, 0)
                     && has(in a, ALLOC_TO_REGION, 1, 0)
                     && has(in b, ALLOC_TO_REGION, 0, 0)
                     && !has(in c, ALLOC_TO_REGION, 0, 0)
@@ -6349,10 +6352,10 @@ test {
         let source = "fn count() -> u64 { let mut items = ChunkSeq::new[u8](); items.reserve(8); let view = items.as_slice(); view.len() } fn resize(x: u64) -> Option[u64] { let mut items = ChunkSeq::with_capacity[u64](0); items.resize(3, x); items.as_slice().try_get(2) } fn inspect(in view: Slice[u8]) -> u64 { view.len() } fn opaque(x: u8) -> u64 { let mut items = ChunkSeq::new[u8](); items.push(x); inspect(in items.as_slice()) } fn zero() -> u64 { let mut items = ChunkSeq::new[u8](); items.reserve(0); items.as_slice().len() }";
         match run(in source) {
             Option::Some(found) =>
-                has(in found, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE)
-                    && has(in found, ALLOC_TO_REGION, 3, ALLOC_GROWING_SEQUENCE)
-                    && has(in found, ALLOC_TO_REGION, 2, ALLOC_GROWING_SEQUENCE)
-                    && !has(in found, ALLOC_TO_REGION, 4, ALLOC_GROWING_SEQUENCE),
+                has(in found, unsized_sequence_code(), 0, 0)
+                    && has(in found, unsized_sequence_code(), 3, 0)
+                    && has(in found, unsized_sequence_code(), 2, 0)
+                    && !has(in found, unsized_sequence_code(), 4, 0),
             Option::None => false,
         }
     }

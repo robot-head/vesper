@@ -20,9 +20,11 @@ use self::{
     world_scratch_bytes,
 };
 use self::cells::detect as search_contacts;
-use self::coloring::color_pairs;
+use self::coloring::{MAX_COLORS, color_pairs};
 use self::hash::{HEADER_COUNT_OFFSET, HEADER_TICK_OFFSET, hash_world};
+use self::rigid_world::{abs32, sqrt32, zeros_u32, zeros_u64, zeros_u8};
 use self::rollback::{RewindOutcome, RollbackTicket, SnapshotRing, ring_new};
+use self::soft_world::{hi_lane, lanes, lo_lane};
 use self::tile::{
     FIELD_COLLIDER,
     FIELD_COMPLIANCE,
@@ -46,7 +48,6 @@ const F32_ABS_MASK: u32 = 0x7fffffff;
 const GROUND: u32 = 4294967295;
 // The colourer's "no second body" value.
 const NO_BODY: u64 = U64_MAX;
-const MAX_COLORS: u64 = 64;
 // Words of a body in the contact search and in the substeps (cells.ves,
 // world.ves `BODY`), of a body's substep start state and of a contact's
 // solver state.
@@ -149,36 +150,6 @@ pub struct World {
 
 fn raise_engine(e: EngineError) eff [Fail[EngineError]] {
     Fail::raise(e);
-}
-
-fn lanes(lo: u32, hi: u32) -> u64 {
-    widen_u64(lo) | (widen_u64(hi) << 32)
-}
-
-fn lo_lane(w: u64) -> u32 {
-    wrapping_u32(w)
-}
-
-fn hi_lane(w: u64) -> u32 {
-    wrapping_u32(w >> 32)
-}
-
-fn zeros_u32(n: u64) -> ChunkSeq[u32] {
-    let mut s: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](n);
-    s.resize(n, 0);
-    s
-}
-
-fn zeros_u64(n: u64) -> ChunkSeq[u64] {
-    let mut s: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    s.resize(n, 0);
-    s
-}
-
-fn zeros_u8(n: u64) -> ChunkSeq[u8] {
-    let mut s: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](n);
-    s.resize(n, 0);
-    s
 }
 
 fn fld(in b: TiledBodies, i: u64, f: u64) -> u32 {
@@ -325,7 +296,7 @@ pub fn new(
         keys: zeros_u64(SORT_KEY_WORDS *% constraint_capacity),
         order: ChunkSeq::with_capacity[u32](constraint_capacity),
         colors: zeros_u8(constraint_capacity),
-        offsets: ChunkSeq::with_capacity[u32](MAX_COLORS +% 1),
+        offsets: ChunkSeq::with_capacity[u32](MAX_COLORS +% 1 +% constraint_capacity),
         sorted: ChunkSeq::with_capacity[u32](constraint_capacity),
         packed: zeros_u64(SUBSTEP_BODY_WORDS *% body_count),
         prev: zeros_u64(PREV_WORDS *% body_count),
@@ -526,17 +497,27 @@ impl World {
 
     // Copies the world into a free slot of `ring` (`SnapshotRing::capture`).
     pub fn capture(in self, inout ring: SnapshotRing) -> RollbackTicket eff [Fail[RollbackError]] {
-        ring.capture(self.id, in self.bodies, self.tick)
+        let ticket = ring.capture(self.id, in self.bodies, self.tick);
+        // The header's manifold count is not in the bodies.
+        ring.set_note(ticket.ring_slot(), self.manifolds);
+        ticket
     }
 
     // Restores the world to the checkpoint and frees its slot
     // (`SnapshotRing::rewind`).
     pub fn rewind(
-        inout self.{bodies, tick, id},
+        inout self.{bodies, tick, id, manifolds},
         inout ring: SnapshotRing,
         sink ticket: RollbackTicket,
     ) -> RewindOutcome {
-        ring.rewind(sink ticket, self.id, inout self.bodies, inout self.tick)
+        let kept = ring.note(ticket.ring_slot());
+        match ring.rewind(sink ticket, self.id, inout self.bodies, inout self.tick) {
+            RewindOutcome::Restored(restored) => {
+                self.manifolds = kept;
+                RewindOutcome::Restored(restored)
+            },
+            RewindOutcome::Refused(refused, why) => RewindOutcome::Refused(refused, why),
+        }
     }
 
     // The 48-byte §36.2 header of the current state into `dst`.
@@ -647,7 +628,8 @@ impl World {
         self.sorted.clear();
         self.sorted.resize(constraints, 0);
         self.offsets.clear();
-        self.offsets.resize(MAX_COLORS +% 1, 0);
+        // Room for a layer of its own for each constraint past the colours.
+        self.offsets.resize(MAX_COLORS +% 1 +% constraints, 0);
         let capacity = self.colors.len();
         let colored: Result[u64, ColoringError] = handle Fail[ColoringError] in {
             color_pairs(
@@ -765,14 +747,4 @@ fn raise_sweep(body: usize) -> u64 eff [Fail[EngineError]] {
 
 fn raise_coloring(e: ColoringError) -> u64 eff [Fail[EngineError]] {
     Fail::raise(EngineError::Coloring(e));
-}
-
-fn abs32(x: f32) -> f32 {
-    from_bits_f32(to_bits_f32(x) & F32_ABS_MASK)
-}
-
-// Correctly rounded binary32 square root (the f64 square root rounds
-// correctly and a binary32 result needs no second rounding fix).
-fn sqrt32(x: f32) -> f32 {
-    nearest_f32(sqrt(widen_f64(x)))
 }

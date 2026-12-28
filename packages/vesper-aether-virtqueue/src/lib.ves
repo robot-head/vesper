@@ -7,6 +7,9 @@ pub const VQ_LENGTH_MASK: u64 = 4294967295;
 pub const VQ_WRAP_BIT: u64 = 65536;
 pub const VQ_LOW_SHIFT: u32 = 32;
 pub const VQ_HIGH_SHIFT: u32 = 48;
+const REGION_WORDS: u64 = 3;
+const REGION_LENGTH: u64 = 2;
+const MAX_ADDRESS: u64 = 18446744073709551615;
 
 // ---------------------------------------------------------------------------
 // The packed-ring chain walk.
@@ -133,10 +136,13 @@ pub fn packed_capture(
         if n >= max_desc {
             return Result::Err(PackedFault::Limit);
         }
-        let off = ci *% VQ_DESCRIPTOR_BYTES;
-        let addr = ring.try_read_u64_le(off).unwrap_or(0);
-        // `len: u32, buffer_id: u16, flags: u16` in one little-endian word.
-        let tail = ring.try_read_u64_le(off +% VQ_TAIL_OFFSET).unwrap_or(0);
+        if ci >= size || ci >= ring.len() / VQ_DESCRIPTOR_BYTES {
+            return Result::Err(PackedFault::Limit);
+        }
+        let (addr, tail) = match read_descriptor(in ring, ci *% VQ_DESCRIPTOR_BYTES) {
+            Option::Some(pair) => pair,
+            Option::None => return Result::Err(PackedFault::Limit),
+        };
         let len = tail & VQ_LENGTH_MASK;
         let id = wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
         let flags = wrapping_shr_u64(tail, VQ_HIGH_SHIFT);
@@ -256,13 +262,18 @@ fn vq_locate(in regions: Slice[u64], gpa: u64, len: u64) -> Option[u64] {
         return Option::None;
     }
     let end = gpa +% len;
-    let n = regions.len() / 3;
+    let n = regions.len() / REGION_WORDS;
     for i in 0..n {
-        let base = i *% 3;
+        let base = i *% REGION_WORDS;
         let r0 = word(in regions, base);
-        let rl = word(in regions, base +% 2);
-        if r0 <= gpa && end <= r0 +% rl {
-            return Option::Some(word(in regions, base +% 1) +% (gpa -% r0));
+        let r_end = r0 +% word(in regions, base +% REGION_LENGTH);
+        if r_end >= r0 && r0 <= gpa && end <= r_end {
+            let start = word(in regions, base +% 1);
+            let off = start +% (gpa -% r0);
+            if off < start || off +% len < off {
+                return Option::None;
+            }
+            return Option::Some(off);
         }
     }
     Option::None
@@ -359,12 +370,24 @@ fn vq_totals(inout r#out: Slice[u64], count: u64, total: u64, wlen: u64) {
 
 // One 16-byte descriptor at `off` in `mem`: address, length, and the
 // `(flags, next)` (split) or `(id, flags)` (packed) halfwords as one word.
-fn vq_desc_addr(in mem: Slice[u8], off: u64) -> u64 {
-    mem.try_read_u64_le(off).unwrap_or(0)
+fn read_descriptor(in mem: Slice[u8], off: u64) -> Option[(u64, u64)] {
+    let addr = mem.try_read_u64_le(off)?;
+    let tail = mem.try_read_u64_le(off +% VQ_TAIL_OFFSET)?;
+    Option::Some((addr, tail))
 }
 
-fn vq_desc_tail(in mem: Slice[u8], off: u64) -> u64 {
-    mem.try_read_u64_le(off +% VQ_TAIL_OFFSET).unwrap_or(0)
+fn ring_descriptor(
+    in mem: Slice[u8],
+    in regions: Slice[u64],
+    desc: u64,
+    index: u64,
+) -> Option[(u64, u64)] {
+    if index > (MAX_ADDRESS -% desc) / VQ_DESCRIPTOR_BYTES {
+        return Option::None;
+    }
+    let gpa = desc +% (index *% VQ_DESCRIPTOR_BYTES);
+    let off = vq_locate(in regions, gpa, VQ_DESCRIPTOR_BYTES)?;
+    read_descriptor(in mem, off)
 }
 
 // Reads an indirect table's placement (`read_table`): its offset in
@@ -473,12 +496,8 @@ pub fn vq_split_walk(
         if byte_at(in busy, size +% index) != 0 {
             return Result::Err(VqFault::DescriptorInUse);
         }
-        let (addr, tail) = match vq_locate(
-            in regions,
-            desc +% (index *% VQ_DESCRIPTOR_BYTES),
-            VQ_DESCRIPTOR_BYTES,
-        ) {
-            Option::Some(off) => (vq_desc_addr(in mem, off), vq_desc_tail(in mem, off)),
+        let (addr, tail) = match ring_descriptor(in mem, in regions, desc, index) {
+            Option::Some(pair) => pair,
             Option::None => return Result::Err(VqFault::UnauthorizedRange),
         };
         let len = tail & VQ_LENGTH_MASK;
@@ -514,8 +533,10 @@ pub fn vq_split_walk(
                     return Result::Err(VqFault::ChainLoop);
                 }
                 let at = table +% (i *% VQ_DESCRIPTOR_BYTES);
-                let e_addr = vq_desc_addr(in mem, at);
-                let e_tail = vq_desc_tail(in mem, at);
+                let (e_addr, e_tail) = match read_descriptor(in mem, at) {
+                    Option::Some(pair) => pair,
+                    Option::None => return Result::Err(VqFault::UnauthorizedRange),
+                };
                 let e_flags = wrapping_shr_u64(e_tail, VQ_LOW_SHIFT) & VQ_INDEX_MASK;
                 if (e_flags & VQ_FLAG_INDIRECT) != 0 {
                     return Result::Err(VqFault::IndirectNested);
@@ -640,12 +661,8 @@ pub fn vq_packed_walk(
             }
             return Result::Err(VqFault::IncompleteChain);
         }
-        let (addr, tail) = match vq_locate(
-            in regions,
-            desc +% (ci *% VQ_DESCRIPTOR_BYTES),
-            VQ_DESCRIPTOR_BYTES,
-        ) {
-            Option::Some(off) => (vq_desc_addr(in mem, off), vq_desc_tail(in mem, off)),
+        let (addr, tail) = match ring_descriptor(in mem, in regions, desc, ci) {
+            Option::Some(pair) => pair,
             Option::None => return Result::Err(VqFault::UnauthorizedRange),
         };
         let len = tail & VQ_LENGTH_MASK;
@@ -693,8 +710,10 @@ pub fn vq_packed_walk(
                     return Result::Err(VqFault::Limit);
                 }
                 let at = table +% (i *% VQ_DESCRIPTOR_BYTES);
-                let e_addr = vq_desc_addr(in mem, at);
-                let e_tail = vq_desc_tail(in mem, at);
+                let (e_addr, e_tail) = match read_descriptor(in mem, at) {
+                    Option::Some(pair) => pair,
+                    Option::None => return Result::Err(VqFault::UnauthorizedRange),
+                };
                 let e_flags = wrapping_shr_u64(e_tail, VQ_HIGH_SHIFT);
                 if (e_flags & VQ_FLAG_INDIRECT) != 0 {
                     return Result::Err(VqFault::IndirectNested);
@@ -769,4 +788,57 @@ pub fn vq_packed_walk(
     let wrap_bit: u64 = if cw { VQ_WRAP_BIT } else { 0 };
     r#out.try_set(7, ci | wrap_bit);
     Result::Ok(2)
+}
+
+test {
+    fn test_packed_short_descriptor() -> bool {
+        let mut ring = ChunkSeq::new[u8]();
+        let regions = ChunkSeq::new[u64]();
+        let mut result = ChunkSeq::new[u64]();
+        result.resize(PACKED_HEADER_WORDS +% VQ_BUFFER_WORDS, 1);
+        for length in 0..VQ_DESCRIPTOR_BYTES {
+            ring.resize(length, 0);
+            let answer = packed_capture(
+                in ring.as_slice(),
+                in regions.as_slice(),
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                inout result.as_slice_mut(),
+            );
+            if answer != Result::Err(PackedFault::Limit) {
+                return false;
+            }
+        }
+        result.try_get(0) == Option::Some(1)
+    }
+
+    fn test_descriptor_bounds() -> bool {
+        let mut regions = ChunkSeq::new[u64]();
+        regions.push(MAX_ADDRESS -% 1);
+        regions.push(0);
+        regions.push(VQ_DESCRIPTOR_BYTES);
+        if vq_locate(in regions.as_slice(), MAX_ADDRESS -% 1, 1) != Option::None {
+            return false;
+        }
+        regions.try_set(0, 0);
+        regions.try_set(1, MAX_ADDRESS);
+        if vq_locate(in regions.as_slice(), 1, 1) != Option::None {
+            return false;
+        }
+        regions.try_set(1, 0);
+        let mut mem = ChunkSeq::new[u8]();
+        mem.resize(VQ_DESCRIPTOR_BYTES -% 1, 0);
+        if ring_descriptor(in mem.as_slice(), in regions.as_slice(), 0, 0) != Option::None {
+            return false;
+        }
+        mem.push(0);
+        ring_descriptor(in mem.as_slice(), in regions.as_slice(), 0, 0) == Option::Some((0, 0))
+            && ring_descriptor(in mem.as_slice(), in regions.as_slice(), MAX_ADDRESS -% 15, 1)
+                == Option::None
+    }
 }

@@ -1,6 +1,8 @@
-"""Compare the three verified emitters with the pinned Lean encoding models."""
+"""Compare the verified selection table and emitters with the pinned Lean models."""
 
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/lean-modules.axl", "lean_modules", "lean_order")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir", "wasmtime_memory_args")
 
 _ENCODERS = {"X64": "x86_64", "A64": "aarch64", "Rv64": "riscv64"}
 _HEX_DIGITS_PER_BYTE = 2
@@ -99,39 +101,99 @@ pub fn main() -> u64 {
 }
 """ % (", ".join(sorted(symbols)), emitter, "\n".join(samples), "\n".join(calls))
 
+# Exits 0 when `table_listing` prints exactly the Lean model's table, else the
+# number of the first line that differs.
+_TABLE_PROBE = """use self::machine::{finish_text, packed_text, table_listing};
+const WORD_INDEX_SHIFT: u64 = 3;
+const BYTE_INDEX_MASK: u64 = 7;
+const BIT_INDEX_SHIFT: u64 = 3;
+const LINE_END: u8 = 10;
+pub fn main() -> u64 {
+    let expected = include_str("table.txt");
+    let bytes = expected.as_bytes();
+    let mut text = packed_text();
+    table_listing(inout text);
+    let words = finish_text(sink text);
+    let length = words.try_get(0).unwrap_or(0);
+    let mut line: u64 = 1;
+    for i in 0..bytes.len() {
+        let word = words.try_get((i >> WORD_INDEX_SHIFT) +% 1).unwrap_or(0);
+        let shift = wrapping_u32(wrapping_shl_u64(i & BYTE_INDEX_MASK, wrapping_u32(BIT_INDEX_SHIFT)));
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if i >= length || wrapping_u8(wrapping_shr_u64(word, shift)) != byte {
+            return line;
+        }
+        if byte == LINE_END {
+            line = line +% 1;
+        }
+    }
+    if length == bytes.len() { 0 } else { line }
+}
+"""
+
+def _listing(output, name):
+    begin, end = "BEGIN " + name, "END " + name
+    if output.count(begin) != 1 or output.count(end) != 1:
+        fail("Missing or duplicate " + name + " listing")
+    lines = output.partition(begin)[2].partition(end)[0].strip().splitlines()
+    if not lines:
+        fail("Empty " + name + " listing")
+    return lines
+
+def _run_probe(ctx, build, runtime, work, name):
+    wasm = name + ".wasm"
+    check(ctx, build[0], build[1:] + ["build", "--target", "wasm32-wasip2", "probe", "-o", wasm], work)
+    return int(capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip())
+
 def _replay(ctx, lean, root, work, model):
     return capture(ctx, lean, [
         "-j", "1", "-DwarningAsError=true", "-o", work + "/" + model + ".olean",
         model + ".lean",
     ], root + "/lean", {"LEAN_PATH": work})
 
-def _run(ctx):
-    root = ctx.std.env.aspect_root_dir()
+def _tools(ctx, root, work):
     fs = ctx.std.fs
-    work = scratch_dir(ctx, "encoder-listings-")
-    compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler)
-    lean = ctx.std.env.var("LEAN_BIN") or "lean"
+    compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+    installed = (fs.try_read_to_string(root + "/.ci-lean-path") or "").strip()
+    lean = ctx.std.env.var("LEAN_BIN") or installed or "lean"
     runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
     version = fs.read_to_string(root + "/lean-toolchain").strip().rpartition(":v")[2]
     if not version or capture(ctx, lean, ["--version"], root).partition("version ")[2].partition(",")[0] != version:
         fail("Encoder checks require Lean " + version)
+    # The self-hosted CLI also ships as a WASI component. Give it only the
+    # probe directory and amortize compilation across the target builds.
+    build = [compiler]
+    if compiler.endswith(".wasm"):
+        cached = work + "/cli.cwasm"
+        memory = wasmtime_memory_args(ctx)
+        check(ctx, runtime, ["compile"] + memory + [compiler, "-o", cached], work)
+        build = [runtime, "run"] + memory + [
+            "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", cached,
+        ]
+    return lean, runtime, build
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "encoder-listings-")
+    lean, runtime, build = _tools(ctx, root, work)
     fs.create_dir_all(work + "/probe/src")
     fs.write(work + "/probe/Loom.toml", _MANIFEST)
     for module in ["asm", "machine"] + _ENCODERS.values():
         fs.copy(root + _BACKEND + module + ".ves", work + "/probe/src/" + module + ".ves")
-    _replay(ctx, lean, root, work, "VerifiedCodegen")
+    table = _listing(_replay(ctx, lean, root, work, "VerifiedCodegen"), "TABLE")
+    fs.write(work + "/probe/table.txt", "\n".join(table) + "\n")
+    fs.write(work + "/probe/src/lib.ves", _TABLE_PROBE)
+    result = _run_probe(ctx, build, runtime, work, "table")
+    if result:
+        expected = table[result - 1] if result <= len(table) else "no further row"
+        fail("Selection table mismatch at line %d, Lean has: %s" % (result, expected))
+    ctx.std.io.stdout.write("table matched %d Lean rows\n" % len(table))
     for arch, emitter in _ENCODERS.items():
         output = _replay(ctx, lean, root, work, "Codegen" + arch + "Encoding")
-        begin, end = "BEGIN " + arch.upper(), "END " + arch.upper()
-        if output.count(begin) != 1 or output.count(end) != 1:
-            fail("Missing or duplicate " + arch + " listing")
-        lines = output.partition(begin)[2].partition(end)[0].strip().splitlines()
-        if not lines:
-            fail("Empty " + arch + " listing")
+        lines = _listing(output, arch.upper())
         fs.write(work + "/probe/src/lib.ves", _probe(arch, emitter, lines))
-        wasm = arch + ".wasm"
-        check(ctx, compiler, ["build", "--target", "wasm32-wasip2", "probe", "-o", wasm], work)
-        result = int(capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip())
+        result = _run_probe(ctx, build, runtime, work, arch)
         if result:
             fail("%s encoding mismatch at sample %d, expected %s" % (arch, result, lines[result - 1]))
         ctx.std.io.stdout.write("%s matched %d Lean samples\n" % (arch, len(lines)))
@@ -140,7 +202,75 @@ def _run(ctx):
 test_verified_encodings = task(
     kind = "test-verified-encodings",
     group = ["ci"],
-    summary = "Compare verified machine instruction bytes with Lean encoder listings",
+    summary = "Compare the verified selection table and instruction bytes with the Lean listings",
     implementation = _run,
-    args = {"compiler": args.string(required = True, description = "Native Vesper CLI")},
+    args = {"compiler": args.string(default = "", description = "Vesper CLI executable or .wasm component (default: the shipped compiler)")},
+)
+
+_IMAGE_FIXTURES = "tests/fixtures/verified_codegen"
+_IMAGE_PROBE = "frame_image_probe.lean"
+_FRAME_PROGRAM = "frame_image.ves"
+_PROGRAMS = [_FRAME_PROGRAM, "checked_flags.ves", "region_flags.ves"]
+# Argument order of the Lean image reader.
+_LINUX_TARGETS = [
+    ("aarch64", "aarch64-unknown-linux-gnu", "QEMU_AARCH64"),
+    ("x86_64", "x86_64-unknown-linux-gnu", "QEMU_X86_64"),
+    ("riscv64", "riscv64gc-unknown-linux-gnu", "QEMU_RISCV64"),
+]
+_SUCCESS = 42
+_PROGRAM_TIMEOUT = "20s"
+
+def _execute_image(ctx, work, path, arch, variable):
+    if ctx.std.env.os() != "linux":
+        return False
+    runner = []
+    if ctx.std.env.arch() != arch:
+        emulator = ctx.std.env.var(variable) or ctx.std.process.which("qemu-" + arch)
+        if not emulator:
+            return False
+        runner = [emulator]
+    check(ctx, "chmod", ["+x", path], work)
+    status = command(ctx, "timeout", [_PROGRAM_TIMEOUT] + runner + [path], work).status()
+    if status.code != _SUCCESS:
+        fail("%s returned %s, expected %d" % (path, status.code, _SUCCESS))
+    return True
+
+def _images(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "verified-images-")
+    lean, _, build = _tools(ctx, root, work)
+    # Build the byte reader from source, with the same definitions as the
+    # failure-edge and heap proofs. No prebuilt Lean artifacts are used.
+    modules = lean_modules(ctx, root + "/lean")
+    for name in lean_order(modules, ["CodegenFrameImage", "CodegenFailureEdges", "CodegenHeapBounds"]):
+        _replay(ctx, lean, root, work, name)
+    fixtures = root + "/" + _IMAGE_FIXTURES
+    for source in _PROGRAMS:
+        ctx.std.fs.copy(fixtures + "/" + source, work + "/" + source)
+    for mode, flags in [("optimized", []), ("plain", ["--no-opt"])]:
+        images, executed = [], []
+        for source in _PROGRAMS:
+            for arch, target, variable in _LINUX_TARGETS:
+                name = source.removesuffix(".ves") + "-" + arch + "-" + mode
+                path = work + "/" + name
+                check(ctx, build[0], build[1:] + [
+                    "build", "--codegen", "verified", "--target", target, source, "-o", name,
+                ] + flags, work)
+                if source == _FRAME_PROGRAM:
+                    images.append(path)
+                if _execute_image(ctx, work, path, arch, variable):
+                    executed.append(name)
+        # The three complete frame images and their row mutations are checked
+        # even on hosts without a native runner or emulator.
+        check(ctx, lean, ["--run", fixtures + "/" + _IMAGE_PROBE] + images, work, {"LEAN_PATH": work})
+        ctx.std.io.stdout.write("Executed %s images with result %d: %s\n" % (mode, _SUCCESS, ", ".join(executed)))
+
+    return 0
+
+test_verified_images = task(
+    kind = "test-verified-images",
+    group = ["ci"],
+    summary = "Check complete verified ELF bodies and mutated rows against Lean on three targets",
+    implementation = _images,
+    args = {"compiler": args.string(default = "", description = "Vesper CLI executable or .wasm component (default: the shipped compiler)")},
 )

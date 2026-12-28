@@ -1,0 +1,1987 @@
+// The check of the package that holds an open document: `vesper check` of the
+// package, as a child process, over the open buffers.
+//
+// A document outside every package that the session cannot analyze, such as one
+// past its size bounds, is checked the same way, by `vesper check` of its file.
+// The check's report answers for it, so the editor shows what a batch check
+// shows.
+//
+// A document belongs to a package when the nearest `Loom.toml` above it has
+// it under the package's source directory. The server does not publish the
+// one-file answer for such a document where the package could answer
+// otherwise: it waits for the check and publishes what the check reports, for
+// the open documents and for every other file it names. A change cancels the
+// running check and starts another once no change has arrived for
+// `DEBOUNCE_MILLIS`. A check that gives no answer leaves the open documents
+// with their one-file answers.
+//
+// While a check is due, an open document's diagnostics on the lines an edit
+// replaced are withdrawn, and those below them move with their lines.
+//
+// An edit of only white space and comments (trivia.ves) starts no check while
+// none is waiting or running: the last check's diagnostics move with their
+// tokens. A file that changed on disk without an open buffer is read at the
+// next edit of anything else.
+//
+// Params to send are appended to an outbox, a list of records (mirrors.ves).
+use @vesper-std/env::{current_exe_bytes, os_name};
+use @vesper-std/fs::{IoError, canonicalize_path, is_dir_path, is_file_path, read_path};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/process::{
+    ProcChild,
+    arg,
+    capture,
+    close_input,
+    command_path,
+    cwd,
+    monotonic_millis,
+    null,
+    pipe_input,
+    release,
+    send_input,
+    spawn,
+    stderr_stream,
+    stdin_stream,
+    stdio,
+    stdout,
+    stdout_stream,
+};
+use @vesper/driver-engines::lsp_publish_diagnostics;
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    Node,
+    failed,
+    field,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    u64_or_zero,
+};
+use @vesper/lsp-features::json::{put, put_i64, put_string, put_u64};
+use @vesper/lsp-proof-run::source_documents::{Documents, doc_at, doc_count, doc_version_at};
+use @vesper/lsp-publish::checked_params;
+use @vesper/lsp::commands::{PUBLICATION_HELP_DATA, PUBLICATION_RELATED};
+use @vesper/lsp::uri::{local_uri_path, push_local_uri};
+use @vesper/vasm::is_assembly_path;
+use @vesper/vsys::module_parse::{SYS_EXTENSION, reads_as_sys_module};
+use self::mirrors::{book_has, book_next, mirror_forget, mirror_set, put_word_le};
+use self::trivia::{Pairing, pair_texts, paired_offset, unpaired};
+
+// How long a document must be quiet before its package is checked.
+const DEBOUNCE_MILLIS: u64 = 200;
+// How often a running check is looked at while the client is quiet.
+const POLL_MILLIS: u64 = 25;
+// The wait that has no deadline.
+const NO_WAIT_LIMIT: i64 = -1;
+// The time the check has to take the open buffers.
+const SEND_MILLIS: u64 = 10000;
+// The most bytes kept of a check's report.
+const MAX_REPORT_BYTES: u64 = 16777216;
+// The most diagnostics published for one file.
+const MAX_FILE_DIAGNOSTICS: u64 = 256;
+// The first byte of a `settled` record: whether the check passed.
+const PASSED: u8 = 1;
+const FAILED: u8 = 0;
+// The bytes of that status, which the open buffers the check read follow.
+const STATUS_BYTES: u64 = 1;
+// The diagnostic the session publishes for a document it cannot analyze.
+const UNAVAILABLE_CODE: Str = "\"code\":\"VESPER_ANALYSIS_UNAVAILABLE\"";
+
+const MANIFEST: Str = "/Loom.toml";
+const SOURCE_EXTENSION: Str = ".ves";
+const SOURCE_DIRECTORY: Str = "src";
+const CHECK_COMMAND: Str = "check";
+const CHECK_HERE: Str = ".";
+const CHECK_JSON: Str = "--json";
+const CHECK_OVERLAYS: Str = "--overlay-stdin";
+
+const SLASH: u8 = 47;
+const BACKSLASH: u8 = 92;
+// Follows the letter of a Windows drive.
+const DRIVE_COLON: u8 = 58;
+const DOT: u8 = 46;
+const HYPHEN: u8 = 45;
+const NEWLINE: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+const OPEN_BRACKET: u8 = 91;
+// The first byte of a UTF-8 character of four bytes, two UTF-16 units.
+const UTF8_FOUR_BYTES: u8 = 240;
+const UTF8_CONTINUATION: u8 = 128;
+const UTF8_LEAD: u8 = 192;
+
+// The bytes of one word of a `shown` record.
+const SHOWN_WORD_BYTES: u64 = 8;
+// What follows the range in a published diagnostic.
+const DIAGNOSTIC_TAIL: Str = ",\"severity\":1,\"source\":\"vesper\"}";
+
+pub struct PackageChecks {
+    // Set by the live loop for a client that did not ask for one-file checks.
+    pub enabled: bool,
+    // The client's negotiated capabilities (`session_flags`).
+    pub flags: u64,
+    // The document notification the loop has still to route: the document's
+    // URI, and the one-file params to publish if no package holds it.
+    pub noted_uri: ChunkSeq[u8],
+    pub noted_params: ChunkSeq[u8],
+    // The document a close just dropped.
+    pub closed_uri: ChunkSeq[u8],
+    // The package roots waiting for a check, as records with empty values.
+    queue: ChunkSeq[u8],
+    // When the first of them may start.
+    due: u64,
+    // The running check, if any, and its package.
+    running: ChunkSeq[ProcChild],
+    running_root: ChunkSeq[u8],
+    // The URI of every file whose diagnostics on the client came from a
+    // check, with the package that reported them.
+    reported: ChunkSeq[u8],
+    // The open documents that do not parse, as records with empty values.
+    // Their one-file answers say more than the check's, so they stand.
+    unparsed: ChunkSeq[u8],
+    // The packages whose last check gave no answer, as records with empty
+    // values. Their documents get one-file answers without waiting.
+    declined: ChunkSeq[u8],
+    // What each open document shows from a check: the text the check read,
+    // then each diagnostic and its related locations (`shown_rows`).
+    shown: ChunkSeq[u8],
+    // Each open document as the running check started (`open_buffers`).
+    running_input: ChunkSeq[u8],
+    // The open documents outside every package that their own file's check
+    // answers for, each a record of its URI and that file's path.
+    loose: ChunkSeq[u8],
+    // What each package's last answered check found and read: a record per
+    // package of `PASSED` or `FAILED`, then the open buffers.
+    settled: ChunkSeq[u8],
+}
+
+pub fn package_checks() -> PackageChecks {
+    PackageChecks {
+        enabled: false,
+        flags: 0,
+        noted_uri: ChunkSeq::new[u8](),
+        noted_params: ChunkSeq::new[u8](),
+        closed_uri: ChunkSeq::new[u8](),
+        queue: ChunkSeq::new[u8](),
+        due: 0,
+        running: ChunkSeq::new[ProcChild](),
+        running_root: ChunkSeq::new[u8](),
+        reported: ChunkSeq::new[u8](),
+        unparsed: ChunkSeq::new[u8](),
+        declined: ChunkSeq::new[u8](),
+        shown: ChunkSeq::new[u8](),
+        running_input: ChunkSeq::new[u8](),
+        loose: ChunkSeq::new[u8](),
+        settled: ChunkSeq::new[u8](),
+    }
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn ends_in(in text: Slice[u8], in tail: Str) -> bool {
+    let t = tail.as_bytes();
+    text.len() >= t.len() && text[(text.len() -% t.len())..text.len()].eq(in t)
+}
+
+fn text_of(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+// The file's bytes, or `None` when it cannot be read.
+fn disk_text(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+fn canonical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_e, _) => Option::None,
+    }
+}
+
+// The directory under `directory` the host's build reads its modules from.
+fn source_directory(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut name = copy_of(in SOURCE_DIRECTORY.as_bytes());
+    name.push(HYPHEN);
+    name.extend(in os_name().as_bytes());
+    let mut path = copy_of(in directory);
+    path.push(SLASH);
+    path.extend(in name.as_slice());
+    if is_dir_path(in path.as_slice()) {
+        name
+    } else {
+        copy_of(in SOURCE_DIRECTORY.as_bytes())
+    }
+}
+
+// Whether a part of `path` starts with a dot: the loader skips such entries.
+fn hidden(in path: Slice[u8]) -> bool {
+    let mut part_start = true;
+    for i in 0..path.len() {
+        let c = path.try_get(i).unwrap_or(0);
+        if part_start && c == DOT {
+            return true;
+        }
+        part_start = c == SLASH;
+    }
+    false
+}
+
+// Whether the document `uri` names a library file a manifest lists. A check
+// reads its buffer, wherever in the file system it lies.
+fn library_file(in uri: Slice[u8]) -> bool {
+    ends_in(in uri, in SYS_EXTENSION) || is_assembly_path(in uri)
+}
+
+// The directory of the package whose sources hold the document `uri`.
+fn package_root(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let path = local_uri_path(in uri)?;
+    if !ends_in(in path.as_slice(), in SOURCE_EXTENSION) || reads_as_sys_module(in uri) {
+        return Option::None;
+    }
+    let mut end = path.len();
+    while end > 0 {
+        end = end -% 1;
+        if path.try_get(end) != Option::Some(SLASH) {
+            continue;
+        }
+        let mut manifest = copy_of(in path[0..end]);
+        manifest.extend(in MANIFEST.as_bytes());
+        if !is_file_path(in manifest.as_slice()) {
+            continue;
+        }
+        let mut sources = source_directory(in path[0..end]);
+        sources.push(SLASH);
+        let from = end +% 1;
+        if path.len() > (from +% sources.len())
+            && path[from..(from +% sources.len())].eq(in sources.as_slice())
+            && !hidden(in path[(from +% sources.len())..path.len()])
+        {
+            return Option::Some(copy_of(in path[0..end]));
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
+// Whether the document `uri` names a file. The package loader reads the
+// files on disk, so a buffer without one is not part of a package check.
+fn on_disk(in uri: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return false;
+    };
+    is_file_path(in path.as_slice())
+}
+
+// The open documents a check answers for: a record of each one's URI and the
+// root checked for it, a package's directory or a loose document's file.
+fn open_members(in docs: Documents, in loose: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut members = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        if let Option::Some(found) = package_root(in uri.as_slice()) {
+            if on_disk(in uri.as_slice()) {
+                mirror_set(inout members, in uri.as_slice(), in found.as_slice());
+            }
+        } else {
+            let mut file = ChunkSeq::new[u8]();
+            if member_root(in loose, in uri.as_slice(), inout file) {
+                mirror_set(inout members, in uri.as_slice(), in file.as_slice());
+            }
+        }
+    }
+    members
+}
+
+// Whether some record of `book` has the value `value`.
+fn any_value(in book: Slice[u8], in value: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut key = ChunkSeq::new[u8]();
+    let mut held = ChunkSeq::new[u8]();
+    while book_next(in book, inout at, inout key, inout held) {
+        if held.as_slice().eq(in value) {
+            return true;
+        }
+    }
+    false
+}
+
+// The file of the loose document `uri` that its own check answers for: a source
+// file on disk, outside every package.
+fn loose_file(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let path = local_uri_path(in uri)?;
+    if !ends_in(in path.as_slice(), in SOURCE_EXTENSION)
+        || reads_as_sys_module(in uri)
+        || package_root(in uri).is_some()
+        || !is_file_path(in path.as_slice())
+    {
+        return Option::None;
+    }
+    Option::Some(normalized(in path.as_slice()))
+}
+
+// The directory of the file `path`.
+fn parent_of(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = path.len();
+    while end > 0 {
+        end = end -% 1;
+        if path.try_get(end) == Option::Some(SLASH) {
+            break;
+        }
+    }
+    // A file at the root of the file system keeps the root's separator.
+    if end == 0 {
+        end = 1;
+    }
+    copy_of(in path[0..end])
+}
+
+fn unavailable(in params: Slice[u8]) -> bool {
+    let wanted = UNAVAILABLE_CODE.as_bytes();
+    let mut at: u64 = 0;
+    while (at +% (wanted.len())) <= params.len() {
+        if params[at..(at +% (wanted.len()))].eq(in wanted) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// Records whether the noted loose document's file is checked for it, as the
+// session cannot analyze it. A document that leaves this set drops the check of
+// its file.
+fn note_loose(
+    inout checks.{
+        loose,
+        noted_params,
+        queue,
+        running,
+        running_root,
+        shown,
+        declined,
+        settled
+    }: PackageChecks,
+    in docs: Documents,
+    in uri: Slice[u8],
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut text = ChunkSeq::new[u8]();
+    if unavailable(in checks.noted_params.as_slice())
+        && open_document(in docs, in uri, inout text).is_some()
+    {
+        if let Option::Some(file) = loose_file(in uri) {
+            mirror_set(inout checks.loose, in uri, in file.as_slice());
+            return;
+        }
+    }
+    let mut file = ChunkSeq::new[u8]();
+    if !member_root(in checks.loose.as_slice(), in uri, inout file) {
+        return;
+    }
+    mirror_forget(inout checks.loose, in uri);
+    mirror_forget(inout checks.shown, in uri);
+    if !checks.running.is_empty() && checks.running_root.as_slice().eq(in file.as_slice()) {
+        cancel(inout checks);
+    }
+    mirror_forget(inout checks.queue, in file.as_slice());
+    mirror_forget(inout checks.declined, in file.as_slice());
+    mirror_forget(inout checks.settled, in file.as_slice());
+}
+
+fn now_millis() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_millis().unwrap_or(0)
+}
+
+// Stops the running check and returns its package to the queue.
+fn cancel(inout checks.{running, running_root, queue}: PackageChecks) eff [Ffi[StdProcess]] {
+    let Option::Some(taken) = checks.running.pop() else {
+        return;
+    };
+    let mut child = taken;
+    let _ = child.kill_tree();
+    release(sink child);
+    mirror_set(inout checks.queue, in checks.running_root.as_slice(), in "".as_bytes());
+    checks.running_root.clear();
+}
+
+// The URI and text of each open document.
+fn open_buffers(in docs: Documents) -> ChunkSeq[u8] {
+    let mut book = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        mirror_set(inout book, in uri.as_slice(), in text.as_slice());
+    }
+    book
+}
+
+// Queues `first` and the other packages with open documents, `first` ahead.
+// A check of `first` keeps running while no open document has changed since it
+// started, as after a save. A loose document's check reads that file alone, so
+// it is queued only when it is `first` or already waiting.
+fn schedule(
+    inout checks.{due, queue, running, running_input, running_root}: PackageChecks,
+    in docs: Documents,
+    in first: Slice[u8],
+    in members: Slice[u8],
+    in loose: Slice[u8],
+) eff [Ffi[StdProcess]] {
+    let current = !checks.running.is_empty()
+        && checks.running_root.as_slice().eq(in first)
+        && open_buffers(in docs).as_slice().eq(in checks.running_input.as_slice());
+    if !current {
+        cancel(inout checks);
+    }
+    let mut queue = ChunkSeq::new[u8]();
+    let none = ChunkSeq::new[u8]();
+    if !current {
+        mirror_set(inout queue, in first, in none.as_slice());
+    }
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut held = ChunkSeq::new[u8]();
+    while book_next(in members, inout at, inout uri, inout held) {
+        let settled = any_value(in loose, in held.as_slice())
+            && !book_has(in checks.queue.as_slice(), in held.as_slice());
+        if !held.as_slice().eq(in first)
+            && !settled
+            && !book_has(in queue.as_slice(), in held.as_slice())
+        {
+            mirror_set(inout queue, in held.as_slice(), in none.as_slice());
+        }
+    }
+    checks.queue = queue;
+    checks.due = now_millis() +% DEBOUNCE_MILLIS;
+}
+
+// Publishes an empty list for every file `root` reported that `keep` does not
+// name, and forgets them.
+@allow(demote_alloc_to_region)
+fn retire(
+    inout checks.{reported}: PackageChecks,
+    in root_dir: Slice[u8],
+    in keep: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    let mut kept = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut owner = ChunkSeq::new[u8]();
+    while book_next(in checks.reported.as_slice(), inout at, inout uri, inout owner) {
+        if !owner.as_slice().eq(in root_dir) || book_has(in keep, in uri.as_slice()) {
+            mirror_set(inout kept, in uri.as_slice(), in owner.as_slice());
+            continue;
+        }
+        let mut params = ChunkSeq::new[u8]();
+        put(inout params, in "{\"diagnostics\":[],\"uri\":");
+        put_string(inout params, in uri.as_slice());
+        put(inout params, in "}");
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+    }
+    checks.reported = kept;
+}
+
+// Routes the noted notification: publishes its one-file params unless a check
+// has to answer for the document, and queues that check. Answers whether a
+// check answers for the document.
+pub fn route_change(
+    inout checks.{
+        due,
+        queue,
+        running,
+        running_input,
+        running_root,
+        noted_uri,
+        noted_params,
+        reported,
+        unparsed,
+        declined,
+        shown,
+        loose,
+        settled
+    }: PackageChecks,
+    in docs: Documents,
+    parse_failed: bool,
+    passed: bool,
+    inout outbox: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if checks.noted_uri.is_empty() {
+        return false;
+    }
+    let uri = copy_of(in checks.noted_uri.as_slice());
+    note_loose(inout checks, in docs, in uri.as_slice());
+    let members = open_members(in docs, in checks.loose.as_slice());
+    let mut found = ChunkSeq::new[u8]();
+    if !member_root(in members.as_slice(), in uri.as_slice(), inout found) {
+        // A foreign library is read by the checks of the packages that
+        // declare it.
+        if library_file(in uri.as_slice()) {
+            recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
+        }
+        // A document no check answers for keeps no report of one.
+        mirror_forget(inout checks.reported, in uri.as_slice());
+        return false;
+    }
+    if checks.running.is_empty()
+        && checks.queue.is_empty()
+        && unmoved(
+            in checks.settled.as_slice(),
+            in checks.shown.as_slice(),
+            in docs,
+            in members.as_slice(),
+            in checks.loose.as_slice(),
+        )
+    {
+        republish(inout checks, in docs, in members.as_slice(), inout outbox);
+        return true;
+    }
+    // A loose document's file is checked because the one-file answer says
+    // nothing, a syntax error included.
+    let alone = book_has(in checks.loose.as_slice(), in uri.as_slice());
+    let parse_failed = parse_failed && !alone;
+    let passed = passed && !alone;
+    let mended = !parse_failed && book_has(in checks.unparsed.as_slice(), in uri.as_slice());
+    if parse_failed {
+        let none = ChunkSeq::new[u8]();
+        mirror_set(inout checks.unparsed, in uri.as_slice(), in none.as_slice());
+        mirror_forget(inout checks.shown, in uri.as_slice());
+    } else {
+        mirror_forget(inout checks.unparsed, in uri.as_slice());
+    }
+    withdraw_edited(inout checks.shown, in docs, in uri.as_slice(), inout outbox);
+    // A syntax error is the package's answer too.
+    if parse_failed
+        || book_has(in checks.declined.as_slice(), in found.as_slice())
+        || (passed && !book_has(in checks.reported.as_slice(), in uri.as_slice()))
+    {
+        mirror_set(inout outbox, in uri.as_slice(), in checks.noted_params.as_slice());
+    } else if mended {
+        // The syntax error on the client is gone.
+        withdraw_all(in docs, in uri.as_slice(), inout outbox);
+    }
+    schedule(
+        inout checks,
+        in docs,
+        in found.as_slice(),
+        in members.as_slice(),
+        in checks.loose.as_slice(),
+    );
+    true
+}
+
+// The text and version of the open document `uri`.
+fn open_document(in docs: Documents, in uri: Slice[u8], inout text: ChunkSeq[u8]) -> Option[i64] {
+    for i in 0..doc_count(in docs) {
+        let mut named = ChunkSeq::new[u8]();
+        let mut held = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout named, inout held);
+        if named.as_slice().eq(in uri) {
+            text = held;
+            return Option::Some(doc_version_at(in docs, i));
+        }
+    }
+    Option::None
+}
+
+@allow(demote_alloc_to_region)
+fn withdraw_all(in docs: Documents, in uri: Slice[u8], inout outbox: ChunkSeq[u8]) {
+    let mut text = ChunkSeq::new[u8]();
+    let Option::Some(version) = open_document(in docs, in uri, inout text) else {
+        return;
+    };
+    let mut params = ChunkSeq::new[u8]();
+    put(inout params, in "{\"diagnostics\":[]");
+    put_status(inout params, in uri, version, in text.as_slice(), 0);
+    mirror_set(inout outbox, in uri, in params.as_slice());
+}
+
+// The members that follow `diagnostics` in an open document's params.
+fn put_status(
+    inout params: ChunkSeq[u8],
+    in uri: Slice[u8],
+    version: i64,
+    in text: Slice[u8],
+    count: u64,
+) {
+    let mut hex = String::new();
+    digest_hex(blake3(in text), inout hex);
+    put(inout params, in ",\"uri\":");
+    put_string(inout params, in uri);
+    put(inout params, in ",\"version\":");
+    put_i64(inout params, version);
+    put(inout params, in ",\"vesper\":{\"kind\":");
+    put(inout params, in if count == 0 { "null" } else { "\"semantic\"" });
+    put(inout params, in ",\"source_blake3\":");
+    put_string(inout params, in hex.as_bytes());
+    put(inout params, in ",\"status\":");
+    // A package that fails elsewhere did not pass this document.
+    put(
+        inout params,
+        in if count == 0 {
+            "\"analysis_unavailable\"}}"
+        } else {
+            "\"semantic_error\"}}"
+        },
+    );
+}
+
+fn shown_word(in record: Slice[u8], at: u64) -> u64 {
+    record.try_read_u64_le(at).unwrap_or(0)
+}
+
+// The bytes of the line `i` of `text`, its newline included.
+fn line_of(in text: Slice[u8], in starts: Slice[u64], i: u64) -> Slice[u8] {
+    let start = starts.try_get(i).unwrap_or(0);
+    let end = starts.try_get(i +% 1).unwrap_or(text.len());
+    text[start..end]
+}
+
+// Publishes what is still shown for `uri` after an edit: the diagnostics
+// above the replaced lines stay, those below move with their lines, and
+// those on them go. Publishes nothing when no check reported the document or
+// its text is what the check read.
+@allow(demote_alloc_to_region)
+fn withdraw_edited(
+    inout shown: ChunkSeq[u8],
+    in docs: Documents,
+    in uri: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    let mut record = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut key = ChunkSeq::new[u8]();
+    let mut value = ChunkSeq::new[u8]();
+    while book_next(in shown.as_slice(), inout at, inout key, inout value) {
+        if key.as_slice().eq(in uri) {
+            record = value;
+            break;
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    if record.is_empty() {
+        return;
+    }
+    let Option::Some(version) = open_document(in docs, in uri, inout text) else {
+        return;
+    };
+    let bytes = record.as_slice();
+    let text_at = SHOWN_WORD_BYTES;
+    let rows = text_at +% shown_word(in bytes, 0);
+    let old = bytes[text_at..rows];
+    if old.eq(in text.as_slice()) {
+        return;
+    }
+    let old_starts = line_starts(in old);
+    let new_starts = line_starts(in text.as_slice());
+    let old_lines = old_starts.len();
+    let new_lines = new_starts.len();
+    let common = if old_lines < new_lines {
+        old_lines
+    } else {
+        new_lines
+    };
+    let mut above: u64 = 0;
+    while above < common
+        && line_of(in old, in old_starts.as_slice(), above).eq(
+            in line_of(in text.as_slice(), in new_starts.as_slice(), above),
+        )
+    {
+        above = above +% 1;
+    }
+    let mut below: u64 = 0;
+    while below < (common -% above)
+        && line_of(in old, in old_starts.as_slice(), old_lines -% 1 -% below).eq(
+            in line_of(in text.as_slice(), in new_starts.as_slice(), new_lines -% 1 -% below),
+        )
+    {
+        below = below +% 1;
+    }
+    let edit = Edit { above, below, old_lines, new_lines };
+    let moves = Moves { by_tokens: false, edit, pairing: unpaired(), old_starts, new_starts };
+    show_moved(inout shown, in uri, in bytes, in moves, version, in text.as_slice(), inout outbox);
+}
+
+// How an edit moves what was shown: with the tokens of `pairing` (`by_tokens`),
+// or by the lines `edit` replaced.
+struct Moves {
+    by_tokens: bool,
+    edit: Edit,
+    pairing: Pairing,
+    old_starts: ChunkSeq[u64],
+    new_starts: ChunkSeq[u64],
+}
+
+// Where `range` of the old text is in `text`, or `None` when the edit took it.
+fn moved_range(
+    range: LineRange,
+    in moves: Moves,
+    in old: Slice[u8],
+    in text: Slice[u8],
+) -> Option[LineRange] {
+    if !moves.by_tokens {
+        return moved(range, moves.edit);
+    }
+    let starts = moves.old_starts.as_slice();
+    let from = offset_of(in old, in starts, range.start_line, range.start_column);
+    let to = offset_of(in old, in starts, range.end_line, range.end_column);
+    let new_starts = moves.new_starts.as_slice();
+    let start = position_of(in text, in new_starts, paired_offset(in moves.pairing, from));
+    let end = position_of(in text, in new_starts, paired_offset(in moves.pairing, to));
+    Option::Some(
+        LineRange {
+            start_line: start.line,
+            start_column: start.column,
+            end_line: end.line,
+            end_column: end.column,
+        },
+    )
+}
+
+// Publishes the diagnostics of the `shown` record `bytes` of `uri` where
+// `moves` takes them in `text`, and records them as what the document shows.
+@allow(demote_alloc_to_region)
+fn show_moved(
+    inout shown: ChunkSeq[u8],
+    in uri: Slice[u8],
+    in bytes: Slice[u8],
+    in moves: Moves,
+    version: i64,
+    in text: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    let text_at = SHOWN_WORD_BYTES;
+    let rows = text_at +% shown_word(in bytes, 0);
+    let old = bytes[text_at..rows];
+    let mut kept = ChunkSeq::new[u8]();
+    put_word_le(inout kept, text.len());
+    kept.extend(in text);
+    let mut params = ChunkSeq::new[u8]();
+    put(inout params, in "{\"diagnostics\":[");
+    let mut count: u64 = 0;
+    let mut from = rows;
+    while from < bytes.len() {
+        let mut head_at: u64 = 0;
+        let mut head_end: u64 = 0;
+        let primary = read_part(in bytes, inout from, inout head_at, inout head_end);
+        let labels = take_word(in bytes, inout from);
+        let mut related = ChunkSeq::new[u8]();
+        let mut related_rows = ChunkSeq::new[u8]();
+        let mut related_count: u64 = 0;
+        for _ in 0..labels {
+            let mut message_at: u64 = 0;
+            let mut message_end: u64 = 0;
+            let label = read_part(in bytes, inout from, inout message_at, inout message_end);
+            let Option::Some(range) = moved_range(label, in moves, in old, in text) else {
+                continue;
+            };
+            if related_count != 0 {
+                put(inout related, in ",");
+            }
+            let message = bytes[message_at..message_end];
+            put_related_start(inout related, range, in uri);
+            related.extend(in message);
+            put(inout related, in "}");
+            put_part(inout related_rows, range, in message);
+            related_count = related_count +% 1;
+        }
+        let Option::Some(range) = moved_range(primary, in moves, in old, in text) else {
+            continue;
+        };
+        let head = bytes[head_at..head_end];
+        if count != 0 {
+            put(inout params, in ",");
+        }
+        params.extend(in head);
+        put_range(inout params, range);
+        if related_count != 0 {
+            put(inout params, in ",\"relatedInformation\":[");
+            params.extend(in related.as_slice());
+            put(inout params, in "]");
+        }
+        put(inout params, in DIAGNOSTIC_TAIL);
+        put_part(inout kept, range, in head);
+        put_word_le(inout kept, related_count);
+        kept.extend(in related_rows.as_slice());
+        count = count +% 1;
+    }
+    put(inout params, in "]");
+    put_status(inout params, in uri, version, in text, count);
+    mirror_set(inout outbox, in uri, in params.as_slice());
+    mirror_set(inout shown, in uri, in kept.as_slice());
+}
+
+// An edit as whole lines: `above` unchanged ones before the replaced lines and
+// `below` after them.
+copy struct Edit {
+    above: u64,
+    below: u64,
+    old_lines: u64,
+    new_lines: u64,
+}
+
+// Where `range` of the old text is in the new one, or `None` when it touches a
+// replaced line.
+fn moved(range: LineRange, edit: Edit) -> Option[LineRange] {
+    if range.end_line < edit.above {
+        return Option::Some(range);
+    }
+    if range.start_line < (edit.old_lines -% edit.below) {
+        return Option::None;
+    }
+    Option::Some(
+        LineRange {
+            start_line: range.start_line -% edit.old_lines +% edit.new_lines,
+            start_column: range.start_column,
+            end_line: range.end_line -% edit.old_lines +% edit.new_lines,
+            end_column: range.end_column,
+        },
+    )
+}
+
+// Appends a range and the bytes that go with it to a `shown` record.
+fn put_part(inout record: ChunkSeq[u8], range: LineRange, in bytes: Slice[u8]) {
+    put_word_le(inout record, range.start_line);
+    put_word_le(inout record, range.start_column);
+    put_word_le(inout record, range.end_line);
+    put_word_le(inout record, range.end_column);
+    put_word_le(inout record, bytes.len());
+    record.extend(in bytes);
+}
+
+// The word at `from`, moving past it.
+fn take_word(in record: Slice[u8], inout from: u64) -> u64 {
+    let word = shown_word(in record, from);
+    from = from +% SHOWN_WORD_BYTES;
+    word
+}
+
+// Reads the part at `from` and moves past it: its range, and where its bytes
+// are.
+fn read_part(in record: Slice[u8], inout from: u64, inout at: u64, inout end: u64) -> LineRange {
+    let start_line = take_word(in record, inout from);
+    let start_column = take_word(in record, inout from);
+    let end_line = take_word(in record, inout from);
+    let end_column = take_word(in record, inout from);
+    let length = take_word(in record, inout from);
+    at = from;
+    end = at +% length;
+    from = end;
+    LineRange { start_line, start_column, end_line, end_column }
+}
+
+// Whether `book` holds `wanted`; its value is put in `found`.
+fn member_root(in book: Slice[u8], in wanted: Slice[u8], inout found: ChunkSeq[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut key = ChunkSeq::new[u8]();
+    let mut value = ChunkSeq::new[u8]();
+    while book_next(in book, inout at, inout key, inout value) {
+        if key.as_slice().eq(in wanted) {
+            found = value;
+            return true;
+        }
+    }
+    false
+}
+
+// Whether every package of `members` has an answered check that read the open
+// documents as they are, but for white space and comments, so a check now
+// would answer the same. A loose document's check reads that document alone.
+fn unmoved(
+    in settled: Slice[u8],
+    in shown: Slice[u8],
+    in docs: Documents,
+    in members: Slice[u8],
+    in loose: Slice[u8],
+) -> bool {
+    let mut at: u64 = 0;
+    let mut member = ChunkSeq::new[u8]();
+    let mut root_dir = ChunkSeq::new[u8]();
+    while book_next(in members, inout at, inout member, inout root_dir) {
+        let mut record = ChunkSeq::new[u8]();
+        if !member_root(in settled, in root_dir.as_slice(), inout record) {
+            return false;
+        }
+        let input_at = STATUS_BYTES;
+        let input = record[input_at..record.len()];
+        let alone = any_value(in loose, in root_dir.as_slice());
+        for i in 0..doc_count(in docs) {
+            let mut uri = ChunkSeq::new[u8]();
+            let mut text = ChunkSeq::new[u8]();
+            doc_at(in docs, i, inout uri, inout text);
+            let mut owner = ChunkSeq::new[u8]();
+            if alone
+                && (!member_root(in members, in uri.as_slice(), inout owner)
+                    || !owner.as_slice().eq(in root_dir.as_slice()))
+            {
+                continue;
+            }
+            let mut old = ChunkSeq::new[u8]();
+            if !member_root(in input, in uri.as_slice(), inout old) {
+                return false;
+            }
+            if old.as_slice().eq(in text.as_slice()) {
+                continue;
+            }
+            // Only Vesper source has comments the pairing knows.
+            if !ends_in(in uri.as_slice(), in SOURCE_EXTENSION)
+                || reads_as_sys_module(in uri.as_slice())
+                || !shows_text(in shown, in uri.as_slice(), in old.as_slice())
+                || !pair_texts(in old.as_slice(), in text.as_slice()).same
+            {
+                return false;
+            }
+        }
+        // A closed document the check read is a change too.
+        if !alone && records(in input) != doc_count(in docs) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether what `uri` shows, if anything, is of the text `text`.
+fn shows_text(in shown: Slice[u8], in uri: Slice[u8], in text: Slice[u8]) -> bool {
+    let mut record = ChunkSeq::new[u8]();
+    if !member_root(in shown, in uri, inout record) {
+        return true;
+    }
+    let text_at = SHOWN_WORD_BYTES;
+    let end = text_at +% shown_word(in record.as_slice(), 0);
+    record[text_at..end].eq(in text)
+}
+
+// How many records `book` holds.
+fn records(in book: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut key = ChunkSeq::new[u8]();
+    let mut value = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    while book_next(in book, inout at, inout key, inout value) {
+        count = count +% 1;
+    }
+    count
+}
+
+// Answers the changed documents with what the last check of their package
+// said, moved with their tokens (see `unmoved`), and records that the packages'
+// answers are of the new texts.
+@allow(demote_alloc_to_region)
+fn republish(
+    inout checks.{settled, shown, unparsed, noted_uri, noted_params}: PackageChecks,
+    in docs: Documents,
+    in members: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        let mut root_dir = ChunkSeq::new[u8]();
+        if !member_root(in members, in uri.as_slice(), inout root_dir) {
+            continue;
+        }
+        let mut record = ChunkSeq::new[u8]();
+        if !member_root(in checks.settled.as_slice(), in root_dir.as_slice(), inout record) {
+            continue;
+        }
+        let mut old = ChunkSeq::new[u8]();
+        let input_at = STATUS_BYTES;
+        if !member_root(in record[input_at..record.len()], in uri.as_slice(), inout old) {
+            continue;
+        }
+        let noted = checks.noted_uri.as_slice().eq(in uri.as_slice());
+        if !noted && old.as_slice().eq(in text.as_slice()) {
+            continue;
+        }
+        // A syntax error keeps its one-file answer.
+        if book_has(in checks.unparsed.as_slice(), in uri.as_slice()) {
+            if noted {
+                mirror_set(inout outbox, in uri.as_slice(), in checks.noted_params.as_slice());
+            }
+            continue;
+        }
+        let version = doc_version_at(in docs, i);
+        let mut held = ChunkSeq::new[u8]();
+        if member_root(in checks.shown.as_slice(), in uri.as_slice(), inout held) {
+            let moves = Moves {
+                by_tokens: true,
+                edit: Edit { above: 0, below: 0, old_lines: 0, new_lines: 0 },
+                pairing: pair_texts(in old.as_slice(), in text.as_slice()),
+                old_starts: line_starts(in old.as_slice()),
+                new_starts: line_starts(in text.as_slice()),
+            };
+            show_moved(
+                inout checks.shown,
+                in uri.as_slice(),
+                in held.as_slice(),
+                in moves,
+                version,
+                in text.as_slice(),
+                inout outbox,
+            );
+            continue;
+        }
+        let mut params = ChunkSeq::new[u8]();
+        if record.as_slice().try_get(0) == Option::Some(PASSED) {
+            let mut hex = String::new();
+            digest_hex(blake3(in text.as_slice()), inout hex);
+            checked_params(inout params, in uri.as_slice(), version, in hex.as_bytes());
+        } else {
+            put(inout params, in "{\"diagnostics\":[]");
+            put_status(inout params, in uri.as_slice(), version, in text.as_slice(), 0);
+        }
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+    }
+    let buffers = open_buffers(in docs);
+    let mut at: u64 = 0;
+    let mut member = ChunkSeq::new[u8]();
+    let mut root_dir = ChunkSeq::new[u8]();
+    while book_next(in members, inout at, inout member, inout root_dir) {
+        let mut record = ChunkSeq::new[u8]();
+        if member_root(in checks.settled.as_slice(), in root_dir.as_slice(), inout record) {
+            record.truncate(STATUS_BYTES);
+            record.extend(in buffers.as_slice());
+            mirror_set(inout checks.settled, in root_dir.as_slice(), in record.as_slice());
+        }
+    }
+}
+
+// Checks every open package again, for a buffer any of them may read.
+@allow(demote_alloc_to_region)
+fn recheck_open(
+    inout checks.{due, queue, running, running_input, running_root}: PackageChecks,
+    in docs: Documents,
+    in members: Slice[u8],
+    in loose: Slice[u8],
+) eff [Ffi[StdProcess]] {
+    let mut at: u64 = 0;
+    let mut member = ChunkSeq::new[u8]();
+    let mut first = ChunkSeq::new[u8]();
+    if book_next(in members, inout at, inout member, inout first) {
+        schedule(inout checks, in docs, in first.as_slice(), in members, in loose);
+    } else {
+        cancel(inout checks);
+        // No package has an open document to check.
+        checks.queue.clear();
+    }
+}
+
+// After a close: the closed document's package is checked again while it has
+// other documents open, and its diagnostics are withdrawn once it has none.
+// The other open packages are checked again too, as they read that buffer.
+@allow(demote_alloc_to_region)
+pub fn route_close(
+    inout checks.{
+        closed_uri,
+        due,
+        queue,
+        reported,
+        running,
+        running_input,
+        running_root,
+        unparsed,
+        shown,
+        loose,
+        settled
+    }: PackageChecks,
+    in docs: Documents,
+    inout outbox: ChunkSeq[u8],
+) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    if checks.closed_uri.is_empty() {
+        return;
+    }
+    let uri = copy_of(in checks.closed_uri.as_slice());
+    checks.closed_uri.clear();
+    // The close withdrew the document's own diagnostics.
+    mirror_forget(inout checks.reported, in uri.as_slice());
+    mirror_forget(inout checks.unparsed, in uri.as_slice());
+    mirror_forget(inout checks.shown, in uri.as_slice());
+    let none = ChunkSeq::new[u8]();
+    let mut file = ChunkSeq::new[u8]();
+    let alone = member_root(in checks.loose.as_slice(), in uri.as_slice(), inout file);
+    mirror_forget(inout checks.loose, in uri.as_slice());
+    let members = open_members(in docs, in checks.loose.as_slice());
+    let root_dir = if alone {
+        Option::Some(file)
+    } else {
+        package_root(in uri.as_slice())
+    };
+    if let Option::Some(closed_root) = root_dir {
+        // The close withdrew what a reopened document would show.
+        mirror_forget(inout checks.settled, in closed_root.as_slice());
+    }
+    let Option::Some(closed_root) = root_dir else {
+        if library_file(in uri.as_slice()) {
+            recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
+        }
+        return;
+    };
+    if any_value(in members.as_slice(), in closed_root.as_slice()) {
+        schedule(
+            inout checks,
+            in docs,
+            in closed_root.as_slice(),
+            in members.as_slice(),
+            in checks.loose.as_slice(),
+        );
+        return;
+    }
+    retire(inout checks, in closed_root.as_slice(), in none.as_slice(), inout outbox);
+    recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
+}
+
+// How long the loop may wait for the client: without limit when no check
+// waits or runs.
+pub fn wait_millis(in checks: PackageChecks) -> i64 eff [Ffi[StdProcess]] {
+    if !checks.running.is_empty() {
+        return wrapping_i64(POLL_MILLIS);
+    }
+    if checks.queue.is_empty() {
+        return NO_WAIT_LIMIT;
+    }
+    let now = now_millis();
+    if now >= checks.due {
+        0
+    } else {
+        wrapping_i64(checks.due -% now)
+    }
+}
+
+// Ends the running check, if any.
+pub fn stop(inout checks.{queue, running, running_root}: PackageChecks) eff [Ffi[StdProcess]] {
+    cancel(inout checks);
+    checks.queue.clear();
+}
+
+// Takes a finished check's report, or starts the next queued one.
+pub fn advance(inout checks: PackageChecks, in docs: Documents, inout outbox: ChunkSeq[u8])
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    if let Option::Some(taken) = checks.running.pop() {
+        let mut child = taken;
+        match child.wait_timeout(0) {
+            Result::Ok(Option::Some(status)) => {
+                let report = stdout(in child);
+                release(sink child);
+                let root_dir = copy_of(in checks.running_root.as_slice());
+                checks.running_root.clear();
+                finish(
+                    inout checks,
+                    in docs,
+                    in root_dir.as_slice(),
+                    in checks.loose.as_slice(),
+                    checks.flags,
+                    in checks.unparsed.as_slice(),
+                    status.exited && status.code == 0,
+                    in checks.running_input.as_slice(),
+                    in report.as_slice(),
+                    inout outbox,
+                );
+            },
+            Result::Ok(Option::None) => checks.running.push(sink child),
+            Result::Err(_) => {
+                let _ = child.kill_tree();
+                release(sink child);
+                let root_dir = copy_of(in checks.running_root.as_slice());
+                checks.running_root.clear();
+                unanswered(
+                    inout checks,
+                    in docs,
+                    in root_dir.as_slice(),
+                    in checks.loose.as_slice(),
+                    checks.flags,
+                    inout outbox,
+                );
+            },
+        }
+        return;
+    }
+    if checks.queue.is_empty() || now_millis() < checks.due {
+        return;
+    }
+    let mut at: u64 = 0;
+    let mut root_dir = ChunkSeq::new[u8]();
+    let mut empty = ChunkSeq::new[u8]();
+    if !book_next(in checks.queue.as_slice(), inout at, inout root_dir, inout empty) {
+        return;
+    }
+    mirror_forget(inout checks.queue, in root_dir.as_slice());
+    if !start(inout checks, in docs, in root_dir.as_slice()) {
+        unanswered(
+            inout checks,
+            in docs,
+            in root_dir.as_slice(),
+            in checks.loose.as_slice(),
+            checks.flags,
+            inout outbox,
+        );
+    }
+}
+
+// The open buffers that differ from their files, each a record of the file's
+// canonical path and the buffer.
+fn overlays(in docs: Documents) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        let Option::Some(path) = local_uri_path(in uri.as_slice()) else {
+            continue;
+        };
+        let Option::Some(file) = canonical(in path.as_slice()) else {
+            continue;
+        };
+        let Option::Some(disk) = disk_text(in file.as_slice()) else {
+            continue;
+        };
+        if !disk.as_slice().eq(in text.as_slice()) {
+            mirror_set(inout r#out, in file.as_slice(), in text.as_slice());
+        }
+    }
+    r#out
+}
+
+// Starts `vesper check` of the package in `root_dir`; false when it cannot.
+fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let program = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let Option::Some(directory) = String::from_utf8(in root_dir) else {
+        return false;
+    };
+    if program.is_empty() {
+        return false;
+    }
+    let buffers = overlays(in docs);
+    // The root is a package's directory, or a loose document's file.
+    let alone = is_file_path(in root_dir);
+    let parent = parent_of(in root_dir);
+    let Option::Some(holding) = String::from_utf8(in parent.as_slice()) else {
+        return false;
+    };
+    let mut command = command_path(in program.as_slice());
+    arg(inout command, in CHECK_COMMAND);
+    if alone {
+        arg(inout command, in directory.as_str());
+    } else {
+        arg(inout command, in CHECK_HERE);
+    }
+    arg(inout command, in CHECK_JSON);
+    if buffers.is_empty() {
+        stdio(inout command, stdin_stream(), null());
+    } else {
+        arg(inout command, in CHECK_OVERLAYS);
+        let _piped = pipe_input(inout command);
+    }
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), null());
+    cwd(
+        inout command,
+        in if alone {
+            holding.as_str()
+        } else {
+            directory.as_str()
+        },
+    );
+    command.process_group();
+    command.capture_limit(MAX_REPORT_BYTES);
+    let Result::Ok(spawned) = spawn(sink command) else {
+        return false;
+    };
+    let mut child = spawned;
+    if !buffers.is_empty() {
+        let mut sent: u64 = 0;
+        while sent < buffers.len() {
+            let Result::Ok(n) = send_input(
+                inout child,
+                in buffers[sent..buffers.len()],
+                SEND_MILLIS,
+            ) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            sent = sent +% n;
+        }
+        close_input(inout child);
+        if sent < buffers.len() {
+            let _ = child.kill_tree();
+            release(sink child);
+            return false;
+        }
+    }
+    checks.running.push(sink child);
+    checks.running_input = open_buffers(in docs);
+    checks.running_root = copy_of(in root_dir);
+    true
+}
+
+// The check of `root_dir` gave no answer: its open documents get their
+// one-file answers, and what it reported before is withdrawn.
+fn unanswered(
+    inout checks.{reported, declined, shown, settled}: PackageChecks,
+    in docs: Documents,
+    in root_dir: Slice[u8],
+    in loose: Slice[u8],
+    flags: u64,
+    inout outbox: ChunkSeq[u8],
+) eff [Ffi[StdFs]] {
+    mirror_forget(inout checks.settled, in root_dir);
+    // Each change to a document of a declined package was answered already.
+    if book_has(in checks.declined.as_slice(), in root_dir) {
+        return;
+    }
+    let none = ChunkSeq::new[u8]();
+    mirror_set(inout checks.declined, in root_dir, in none.as_slice());
+    let members = open_members(in docs, in loose);
+    let mut answered = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        let mut owner = ChunkSeq::new[u8]();
+        if !member_root(in members.as_slice(), in uri.as_slice(), inout owner)
+            || !owner.as_slice().eq(in root_dir)
+        {
+            continue;
+        }
+        let Option::Some(name) = String::from_utf8(in uri.as_slice()) else {
+            continue;
+        };
+        let Option::Some(source) = String::from_utf8(in text.as_slice()) else {
+            continue;
+        };
+        let (_analyzed, params) = lsp_publish_diagnostics(
+            in name.as_str(),
+            doc_version_at(in docs, i),
+            in source.as_str(),
+            flags,
+        );
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+        mirror_set(inout answered, in uri.as_slice(), in root_dir);
+        mirror_forget(inout checks.reported, in uri.as_slice());
+        mirror_forget(inout checks.shown, in uri.as_slice());
+    }
+    retire(inout checks, in root_dir, in answered.as_slice(), inout outbox);
+}
+
+// Whether `name` starts at a root: a separator, or a Windows drive.
+fn rooted(in name: Slice[u8]) -> bool {
+    let first = name.try_get(0);
+    let third = name.try_get(2);
+    first == Option::Some(SLASH)
+        || first == Option::Some(BACKSLASH)
+        || (name.try_get(1) == Option::Some(DRIVE_COLON)
+            && (third == Option::Some(SLASH) || third == Option::Some(BACKSLASH)))
+}
+
+// `path` with its symbolic links resolved, where that gives a path from `/`.
+// A Windows canonical path does not, and there `..` is read from the path as
+// written.
+fn physical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let file = canonical(in path)?;
+    if file.try_get(0) != Option::Some(SLASH) {
+        return Option::None;
+    }
+    Option::Some(file)
+}
+
+// The directory a check run in `root_dir` reads `..` from.
+fn physical_root(in root_dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    match physical(in root_dir) {
+        Option::Some(found) => found,
+        Option::None => copy_of(in root_dir),
+    }
+}
+
+// `name` from `directory`, without `.` and `..` parts.
+fn under(in directory: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut joined = copy_of(in directory);
+    joined.push(SLASH);
+    joined.extend(in name);
+    normalized(in joined.as_slice())
+}
+
+// The path of the file a report names. It is spelled from `root_dir`, as the
+// client spells the package, unless `..` leaves a linked package directory and
+// that spelling names another file or none: then it is read from
+// `checked_from`, the directory the check ran in with its links resolved.
+fn reported_path(
+    in root_dir: Slice[u8],
+    in checked_from: Slice[u8],
+    in name: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if rooted(in name) {
+        return normalized(in name);
+    }
+    let written = under(in root_dir, in name);
+    let read = under(in checked_from, in name);
+    let Option::Some(file) = canonical(in read.as_slice()) else {
+        return written;
+    };
+    if let Option::Some(found) = canonical(in written.as_slice()) {
+        if found.as_slice().eq(in file.as_slice()) {
+            return written;
+        }
+    }
+    read
+}
+
+// `path` without empty, `.` and `..` parts, with `/` between parts.
+fn normalized(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let leading = path.try_get(0) == Option::Some(SLASH);
+    if leading {
+        r#out.push(SLASH);
+    }
+    let floor = r#out.len();
+    let mut start: u64 = 0;
+    for i in 0..(path.len() +% 1) {
+        let c = path.try_get(i).unwrap_or(SLASH);
+        if c != SLASH && c != BACKSLASH {
+            continue;
+        }
+        let part = path[start..i];
+        start = i +% 1;
+        let dots = part.len() <= 2 && all_dots(in part);
+        if part.is_empty() || (dots && part.len() == 1) {
+            continue;
+        }
+        if dots {
+            while r#out.len() > floor {
+                if r#out.pop() == Option::Some(SLASH) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if r#out.len() > floor {
+            r#out.push(SLASH);
+        }
+        r#out.extend(in part);
+    }
+    r#out
+}
+
+fn all_dots(in part: Slice[u8]) -> bool {
+    for i in 0..part.len() {
+        if part.try_get(i) != Option::Some(DOT) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offsets at which the lines of `text` start, after a LF, a CRLF or a
+// lone CR.
+fn line_starts(in text: Slice[u8]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == NEWLINE || (c == CARRIAGE_RETURN && text.try_get(i +% 1) != Option::Some(NEWLINE)) {
+            starts.push(i +% 1);
+        }
+    }
+    starts
+}
+
+// An LSP position: a line and a UTF-16 column.
+copy struct Position {
+    line: u64,
+    column: u64,
+}
+
+// The position of the byte offset `at`.
+fn position_of(in text: Slice[u8], in starts: Slice[u64], at: u64) -> Position {
+    let mut end = if at < text.len() { at } else { text.len() };
+    let mut low: u64 = 0;
+    let mut high = starts.len();
+    while (low +% 1) < high {
+        let middle = (low +% high) / 2;
+        if starts.try_get(middle).unwrap_or(0) <= end {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let start = starts.try_get(low).unwrap_or(0);
+    if end > start && text.try_get(end -% 1) == Option::Some(CARRIAGE_RETURN) {
+        end = end -% 1;
+    }
+    let mut column: u64 = 0;
+    for i in start..end {
+        let c = text.try_get(i).unwrap_or(0);
+        if c >= UTF8_FOUR_BYTES {
+            column = column +% 2;
+        } else if c < UTF8_CONTINUATION || c >= UTF8_LEAD {
+            column = column +% 1;
+        }
+    }
+    Position { line: low, column }
+}
+
+// The byte offset of the line `line` and UTF-16 column `column` of `text`.
+fn offset_of(in text: Slice[u8], in starts: Slice[u64], line: u64, column: u64) -> u64 {
+    if line >= starts.len() {
+        return text.len();
+    }
+    let mut at = starts.try_get(line).unwrap_or(0);
+    let mut units: u64 = 0;
+    while at < text.len() && units < column {
+        units = units
+            +% (
+                if text.try_get(at).unwrap_or(0) >= UTF8_FOUR_BYTES {
+                    2
+                } else {
+                    1
+                }
+            );
+        at = at +% 1;
+        while at < text.len() && continuation(text.try_get(at).unwrap_or(0)) {
+            at = at +% 1;
+        }
+    }
+    at
+}
+
+fn continuation(c: u8) -> bool {
+    c >= UTF8_CONTINUATION && c < UTF8_LEAD
+}
+
+// The position of one end of the report's `span` object.
+fn span_position(
+    in doc: Doc,
+    span: Node,
+    in end: Str,
+    in text: Slice[u8],
+    in starts: Slice[u64],
+) -> Position {
+    position_of(in text, in starts, u64_or_zero(in doc, field(in doc, span, in end)))
+}
+
+fn put_position(inout r#out: ChunkSeq[u8], line: u64, column: u64) {
+    put(inout r#out, in "{\"character\":");
+    put_u64(inout r#out, column);
+    put(inout r#out, in ",\"line\":");
+    put_u64(inout r#out, line);
+    put(inout r#out, in "}");
+}
+
+// An LSP range.
+copy struct LineRange {
+    start_line: u64,
+    start_column: u64,
+    end_line: u64,
+    end_column: u64,
+}
+
+fn put_range(inout r#out: ChunkSeq[u8], range: LineRange) {
+    put(inout r#out, in "{\"end\":");
+    put_position(inout r#out, range.end_line, range.end_column);
+    put(inout r#out, in ",\"start\":");
+    put_position(inout r#out, range.start_line, range.start_column);
+    put(inout r#out, in "}");
+}
+
+// The LSP range of the report's `span` object.
+fn span_range(in doc: Doc, span: Node, in text: Slice[u8], in starts: Slice[u64]) -> LineRange {
+    let start = span_position(in doc, span, in "start", in text, in starts);
+    let end = span_position(in doc, span, in "end", in text, in starts);
+    LineRange {
+        start_line: start.line,
+        start_column: start.column,
+        end_line: end.line,
+        end_column: end.column,
+    }
+}
+
+// A related location of the document `uri`, up to its message.
+fn put_related_start(inout r#out: ChunkSeq[u8], range: LineRange, in uri: Slice[u8]) {
+    put(inout r#out, in "{\"location\":{\"range\":");
+    put_range(inout r#out, range);
+    put(inout r#out, in ",\"uri\":");
+    put_string(inout r#out, in uri);
+    put(inout r#out, in "},\"message\":");
+}
+
+// The decoded value lives only for this call, and its size has no bound to
+// give a `Region`.
+@allow(demote_alloc_to_region)
+fn put_member(inout r#out: ChunkSeq[u8], in doc: Doc, node: Node) {
+    let mut value = ChunkSeq::new[u8]();
+    put_str_of(inout value, in doc, node);
+    put_string(inout r#out, in value.as_slice());
+}
+
+// A diagnostic's members before its range.
+fn put_head(inout r#out: ChunkSeq[u8], in doc: Doc, diagnostic: Node, flags: u64) {
+    put(inout r#out, in "{\"code\":");
+    put_member(inout r#out, in doc, field(in doc, diagnostic, in "code"));
+    let help = field(in doc, diagnostic, in "help");
+    if help.is_some() && (flags & PUBLICATION_HELP_DATA) != 0 {
+        put(inout r#out, in ",\"data\":{\"help\":");
+        put_member(inout r#out, in doc, help);
+        put(inout r#out, in "}");
+    }
+    put(inout r#out, in ",\"message\":");
+    put_member(inout r#out, in doc, field(in doc, diagnostic, in "message"));
+    put(inout r#out, in ",\"range\":");
+}
+
+// One report diagnostic of the document `uri` as an LSP diagnostic.
+fn put_diagnostic(
+    inout r#out: ChunkSeq[u8],
+    in doc: Doc,
+    diagnostic: Node,
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    in starts: Slice[u64],
+    flags: u64,
+) {
+    put_head(inout r#out, in doc, diagnostic, flags);
+    put_range(
+        inout r#out,
+        span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts),
+    );
+    let related = field(in doc, diagnostic, in "related");
+    if items(in doc, related) != 0 && (flags & PUBLICATION_RELATED) != 0 {
+        put(inout r#out, in ",\"relatedInformation\":[");
+        for i in 0..items(in doc, related) {
+            let label = item(in doc, related, i);
+            if i != 0 {
+                put(inout r#out, in ",");
+            }
+            let range = span_range(in doc, field(in doc, label, in "span"), in text, in starts);
+            put_related_start(inout r#out, range, in uri);
+            put_member(inout r#out, in doc, field(in doc, label, in "message"));
+            put(inout r#out, in "}");
+        }
+        put(inout r#out, in "]");
+    }
+    put(inout r#out, in DIAGNOSTIC_TAIL);
+}
+
+// The `diagnostics` member for the report's diagnostics of `path`, and how
+// many there are.
+fn put_diagnostics(
+    inout r#out: ChunkSeq[u8],
+    in doc: Doc,
+    in paths: Slice[u8],
+    in path: Slice[u8],
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    flags: u64,
+) -> u64 {
+    let starts = line_starts(in text);
+    let list = root(in doc);
+    let mut count: u64 = 0;
+    put(inout r#out, in "{\"diagnostics\":[");
+    let mut at: u64 = 0;
+    let mut index = ChunkSeq::new[u8]();
+    let mut named = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while book_next(in paths, inout at, inout index, inout named) {
+        if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
+            if count != 0 {
+                put(inout r#out, in ",");
+            }
+            put_diagnostic(
+                inout r#out,
+                in doc,
+                item(in doc, list, i),
+                in uri,
+                in text,
+                in starts.as_slice(),
+                flags,
+            );
+            count = count +% 1;
+        }
+        i = i +% 1;
+    }
+    put(inout r#out, in "]");
+    count
+}
+
+// The `shown` record of the report's diagnostics of `path`.
+@allow(demote_alloc_to_region)
+fn shown_rows(
+    in doc: Doc,
+    in paths: Slice[u8],
+    in path: Slice[u8],
+    in text: Slice[u8],
+    flags: u64,
+) -> ChunkSeq[u8] {
+    let starts = line_starts(in text);
+    let list = root(in doc);
+    let mut record = ChunkSeq::new[u8]();
+    put_word_le(inout record, text.len());
+    record.extend(in text);
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    let mut index = ChunkSeq::new[u8]();
+    let mut named = ChunkSeq::new[u8]();
+    let mut i: u64 = 0;
+    while book_next(in paths, inout at, inout index, inout named) {
+        if named.as_slice().eq(in path) && count < MAX_FILE_DIAGNOSTICS {
+            let diagnostic = item(in doc, list, i);
+            let span = field(in doc, diagnostic, in "span");
+            let mut head = ChunkSeq::new[u8]();
+            put_head(inout head, in doc, diagnostic, flags);
+            put_part(
+                inout record,
+                span_range(in doc, span, in text, in starts.as_slice()),
+                in head.as_slice(),
+            );
+            let related = field(in doc, diagnostic, in "related");
+            let labels = if (flags & PUBLICATION_RELATED) != 0 {
+                items(in doc, related)
+            } else {
+                0
+            };
+            put_word_le(inout record, labels);
+            for j in 0..labels {
+                let label = item(in doc, related, j);
+                let mut message = ChunkSeq::new[u8]();
+                put_member(inout message, in doc, field(in doc, label, in "message"));
+                let label_span = field(in doc, label, in "span");
+                put_part(
+                    inout record,
+                    span_range(in doc, label_span, in text, in starts.as_slice()),
+                    in message.as_slice(),
+                );
+            }
+            count = count +% 1;
+        }
+        i = i +% 1;
+    }
+    record
+}
+
+// Publishes what the finished check of `root_dir` reported.
+@allow(demote_alloc_to_region)
+fn finish(
+    inout checks.{reported, declined, shown, settled}: PackageChecks,
+    in docs: Documents,
+    in root_dir: Slice[u8],
+    in loose: Slice[u8],
+    flags: u64,
+    in unparsed: Slice[u8],
+    clean: bool,
+    in read: Slice[u8],
+    in report: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) eff [Ffi[StdFs]] {
+    // The report is one line holding the list; anything before it is the
+    // command's other output.
+    let mut from: u64 = 0;
+    while from < report.len() && report.try_get(from) != Option::Some(OPEN_BRACKET) {
+        while from < report.len() && report.try_get(from) != Option::Some(NEWLINE) {
+            from = from +% 1;
+        }
+        from = from +% 1;
+    }
+    let mut to = from;
+    while to < report.len() && report.try_get(to) != Option::Some(NEWLINE) {
+        to = to +% 1;
+    }
+    if from >= report.len() {
+        unanswered(inout checks, in docs, in root_dir, in loose, flags, inout outbox);
+        return;
+    }
+    let doc = parse(in report[from..to]);
+    let list = if failed(in doc) {
+        Option::None
+    } else {
+        root(in doc)
+    };
+    if kind(in doc, list) != ARRAY || (!clean && items(in doc, list) == 0) {
+        unanswered(inout checks, in docs, in root_dir, in loose, flags, inout outbox);
+        return;
+    }
+    mirror_forget(inout checks.declined, in root_dir);
+    let mut answered = ChunkSeq::new[u8]();
+    answered.push(if clean { PASSED } else { FAILED });
+    answered.extend(in read);
+    mirror_set(inout checks.settled, in root_dir, in answered.as_slice());
+    // A file a report names is relative to the directory the check ran in. A
+    // loose document's check names no file for that document.
+    let alone = is_file_path(in root_dir);
+    let base = if alone {
+        parent_of(in root_dir)
+    } else {
+        copy_of(in root_dir)
+    };
+    // Each diagnostic's file, as a record under its number.
+    let mut paths = ChunkSeq::new[u8]();
+    let checked_from = physical_root(in base.as_slice());
+    for i in 0..items(in doc, list) {
+        let file = field(in doc, item(in doc, list, i), in "file");
+        let mut name = ChunkSeq::new[u8]();
+        put_str_of(inout name, in doc, file);
+        let path = if alone && name.is_empty() {
+            copy_of(in root_dir)
+        } else {
+            reported_path(in base.as_slice(), in checked_from.as_slice(), in name.as_slice())
+        };
+        let mut number = ChunkSeq::new[u8]();
+        put_u64(inout number, i);
+        mirror_set(inout paths, in number.as_slice(), in path.as_slice());
+    }
+    let members = open_members(in docs, in loose);
+    // The files answered so far, by path, and the URIs they were given.
+    let mut seen = ChunkSeq::new[u8]();
+    let mut listed = ChunkSeq::new[u8]();
+    // The URIs of open documents, by physical path where a link makes their
+    // spelled path differ from it.
+    let mut linked = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout uri, inout text);
+        let Option::Some(local) = local_uri_path(in uri.as_slice()) else {
+            continue;
+        };
+        let path = normalized(in local.as_slice());
+        mirror_set(inout seen, in path.as_slice(), in uri.as_slice());
+        if let Option::Some(file) = physical(in local.as_slice()) {
+            if !file.as_slice().eq(in path.as_slice()) {
+                mirror_set(inout linked, in file.as_slice(), in uri.as_slice());
+            }
+        }
+        let mut owner = ChunkSeq::new[u8]();
+        if !member_root(in members.as_slice(), in uri.as_slice(), inout owner)
+            || !owner.as_slice().eq(in root_dir)
+        {
+            continue;
+        }
+        if book_has(in unparsed, in uri.as_slice()) {
+            mirror_forget(inout checks.reported, in uri.as_slice());
+            continue;
+        }
+        let mut params = ChunkSeq::new[u8]();
+        let count = put_diagnostics(
+            inout params,
+            in doc,
+            in paths.as_slice(),
+            in path.as_slice(),
+            in uri.as_slice(),
+            in text.as_slice(),
+            flags,
+        );
+        if count == 0 {
+            mirror_forget(inout checks.shown, in uri.as_slice());
+        } else {
+            let rows = shown_rows(
+                in doc,
+                in paths.as_slice(),
+                in path.as_slice(),
+                in text.as_slice(),
+                flags,
+            );
+            mirror_set(inout checks.shown, in uri.as_slice(), in rows.as_slice());
+        }
+        if count == 0 && clean {
+            let mut hex = String::new();
+            digest_hex(blake3(in text.as_slice()), inout hex);
+            checked_params(
+                inout params,
+                in uri.as_slice(),
+                doc_version_at(in docs, i),
+                in hex.as_bytes(),
+            );
+            mirror_forget(inout checks.reported, in uri.as_slice());
+        } else {
+            put_status(
+                inout params,
+                in uri.as_slice(),
+                doc_version_at(in docs, i),
+                in text.as_slice(),
+                count,
+            );
+            if count == 0 {
+                mirror_forget(inout checks.reported, in uri.as_slice());
+            } else {
+                mirror_set(inout checks.reported, in uri.as_slice(), in root_dir);
+                mirror_set(inout listed, in uri.as_slice(), in root_dir);
+            }
+        }
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+    }
+    // The files no editor holds, read from disk.
+    let mut at: u64 = 0;
+    let mut number = ChunkSeq::new[u8]();
+    let mut path = ChunkSeq::new[u8]();
+    while book_next(in paths.as_slice(), inout at, inout number, inout path) {
+        if book_has(in seen.as_slice(), in path.as_slice()) {
+            continue;
+        }
+        let mut uri = ChunkSeq::new[u8]();
+        push_local_uri(inout uri, in path.as_slice());
+        mirror_set(inout seen, in path.as_slice(), in uri.as_slice());
+        // The check read the buffer of a document that holds the file through
+        // a link, so the report's offsets are into that buffer.
+        let mut holder = ChunkSeq::new[u8]();
+        let mut buffer = ChunkSeq::new[u8]();
+        let held = member_root(in linked.as_slice(), in path.as_slice(), inout holder)
+            && open_document(in docs, in holder.as_slice(), inout buffer).is_some();
+        let text = if held {
+            buffer
+        } else {
+            match disk_text(in path.as_slice()) {
+                Option::Some(bytes) => bytes,
+                Option::None => ChunkSeq::new[u8](),
+            }
+        };
+        let mut params = ChunkSeq::new[u8]();
+        let _count = put_diagnostics(
+            inout params,
+            in doc,
+            in paths.as_slice(),
+            in path.as_slice(),
+            in uri.as_slice(),
+            in text.as_slice(),
+            flags,
+        );
+        put(inout params, in ",\"uri\":");
+        put_string(inout params, in uri.as_slice());
+        put(inout params, in "}");
+        mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+        mirror_set(inout checks.reported, in uri.as_slice(), in root_dir);
+        mirror_set(inout listed, in uri.as_slice(), in root_dir);
+    }
+    retire(inout checks, in root_dir, in listed.as_slice(), inout outbox);
+}
+
+test {
+    fn test_library_files() -> bool {
+        library_file(in "file:///a/host.vsys".as_bytes())
+            && library_file(in "file:///a/kernels.vasm".as_bytes())
+            && !library_file(in "file:///a/main.ves".as_bytes())
+    }
+}

@@ -1,19 +1,36 @@
-// The lowering of data/switch.vasm, a fiber switch for x86-64 and AArch64,
-// is data/switch.golden, and what the object of data/symbols.vasm defines is
+// The library data/switch.vasm, a fiber switch for x86-64 and AArch64, lowers
+// to for each target is data/switch.golden: the fields of its canonical
+// descriptor, one per line. What the object of data/symbols.vasm defines is
 // data/symbols.golden. Each refused file answers the line and message of its
 // first error.
 
 test {
     use self::{
         Assembly,
+        GridStatus,
         Lowered,
         assemble_file,
         check_wire,
+        format_file,
         lower,
         module_files,
         name_of,
         wire_modules,
     };
+    use self::symbols::FrameRule;
+    use @vesper/vsys::mounted_descriptor;
+    use @vesper/vsys::facts::mounted_facts;
+
+    const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+    const ARM_MACOS: Str = "aarch64-apple-darwin";
+    const X86_WINDOWS: Str = "x86_64-pc-windows-msvc";
+    // A descriptor field is a little-endian length and that many bytes.
+    const LENGTH_BYTES: u64 = 4;
+    const BYTE_BITS: u32 = 8;
+    // The longest field that is read as a number.
+    const NUMBER_BYTES: u64 = 8;
+    const PRINTABLE_FIRST: u8 = 32;
+    const PRINTABLE_LAST: u8 = 126;
 
     fn switch_source() -> Str {
         include_str("data/switch.vasm")
@@ -34,6 +51,8 @@ test {
     const DECIMAL_RADIX: u64 = 10;
     const ASCII_ZERO: u8 = 48;
     const HEX_RADIX: u64 = 16;
+    const SAVED_WORD_BYTES: u64 = 8;
+    const ARM_STACK_BYTES: u64 = 16;
 
     fn put_digits(inout r#out: ChunkSeq[u8], value: u64) {
         if value >= DECIMAL_RADIX {
@@ -119,13 +138,77 @@ test {
         }
     }
 
+    fn little_endian(in bytes: Slice[u8]) -> u64 {
+        let mut value: u64 = 0;
+        for i in 0..bytes.len() {
+            let byte = widen_u64(bytes.try_get(i).unwrap_or(0));
+            value = value | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+        }
+        value
+    }
+
+    fn is_printable(in bytes: Slice[u8]) -> bool {
+        for i in 0..bytes.len() {
+            let byte = bytes.try_get(i).unwrap_or(0);
+            if byte < PRINTABLE_FIRST || byte > PRINTABLE_LAST {
+                return false;
+            }
+        }
+        true
+    }
+
+    // A field as text, else as a number, else in hexadecimal.
+    fn put_descriptor_field(inout r#out: ChunkSeq[u8], in field: Slice[u8]) {
+        if is_printable(in field) {
+            r#out.extend(in field);
+        } else if field.len() <= NUMBER_BYTES {
+            put_digits(inout r#out, little_endian(in field));
+        } else {
+            for i in 0..field.len() {
+                put_hex(inout r#out, field.try_get(i).unwrap_or(0));
+            }
+        }
+        r#out.extend(in "\n".as_bytes());
+    }
+
+    // The canonical descriptor of a mounted library, one field per line.
+    fn descriptor_listing(in mounted: Slice[u8]) -> ChunkSeq[u8] {
+        let bytes = mounted_descriptor(in mounted, in "".as_bytes(), in "".as_bytes());
+        let mut r#out = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        loop {
+            if at +% LENGTH_BYTES > bytes.len() {
+                break;
+            }
+            let start = at +% LENGTH_BYTES;
+            let end = start +% little_endian(in bytes[at..start]);
+            if end > bytes.len() {
+                break;
+            }
+            put_descriptor_field(inout r#out, in bytes[start..end]);
+            at = end;
+        }
+        r#out
+    }
+
+    fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for at in 0..((text.len() -% part.len()) +% 1) {
+            if text[at..(at +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn test_symbols_library_declares_addresses() -> bool {
-        let lowered = lower(in symbols_source().as_bytes());
-        let want = "    @cfg(arch = \"aarch64\")\n    fn landed_address() -> ForeignVal[u64];\n}\n"
-            .as_bytes();
+        let lowered = lower(in symbols_source().as_bytes(), in ARM_MACOS.as_bytes());
+        let listed = descriptor_listing(in lowered.library.as_slice());
+        // No parameters, and a `u64` result.
         lowered.ok
-            && lowered.text.len() > want.len()
-            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+            && contains(in listed.as_slice(), in "\nlanded_address\n0\nscalar\nu64\n".as_bytes())
     }
 
     // One line per stretch of code with an unwind record, `symbol begin end
@@ -153,7 +236,7 @@ test {
         r#out
     }
 
-    // Only a Win64 routine has records, and none where its stack pointer is
+    // Only a Win64 routine has UNWIND_INFO records, none where its stack pointer is
     // as the caller left it.
     fn test_win64_unwind_records() -> bool {
         let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = win64)\nroutine f { preserves : [rbx, xmm6] clobbers : [flags] } {\n-- push rbx\n~~ rsp, flags <- sub.u64 rsp, 48\n[rsp + 32] <= movaps.u128 xmm6\nrbx <- mov.u64 1\nxmm6 <- movaps.u128 [rsp]\nxmm6 <- movaps.u128 [rsp + 32]\n~~ rsp, flags <- add.u64 rsp, 48\nrbx <- pop\n>> -- ret\nexport @second:\n~~ rsp, flags <- sub.u64 rsp, 136\n~~ rsp, flags <- add.u64 rsp, 136\n>> -- ret\n}\ncontract h() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine h {} {\n-- push rax\nrax <- pop\n>> -- ret\n}";
@@ -162,9 +245,111 @@ test {
         file.ok && unwind_listing(in file.assembly).as_slice().eq(in want.as_bytes())
     }
 
+    // A save and restore produce distinct rows in the native DWARF plan.
+    fn test_sysv_frame_changes() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { preserves : [rbx] } {\n-- push rbx\nrbx <- mov.u64 1\nrbx <- pop\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        let assembly = checked.assembly;
+        let Option::Some(symbol) = assembly.symbols.try_get(0) else {
+            return false;
+        };
+        if !symbol.has_cfi || symbol.cfi_start == symbol.cfi_end {
+            return false;
+        }
+        let mut depth = false;
+        let mut saved = false;
+        let mut restored = false;
+        for i in symbol.cfi_start..symbol.cfi_end {
+            if let Option::Some(change) = assembly.changes.try_get(i) {
+                match change.rule {
+                    FrameRule::CfaDepth => if change.value == SAVED_WORD_BYTES {
+                        depth = true;
+                    },
+                    FrameRule::SavedOnStack => saved = true,
+                    FrameRule::OriginalRegister => restored = true,
+                    _ => (),
+                }
+            }
+        }
+        depth && saved && restored
+    }
+
+    // A save in the red zone keeps the register recoverable while it holds
+    // another value.
+    fn test_sysv_red_zone_frame_changes() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { preserves : [rbx] } {\n[rsp - 8] <= mov.u64 rbx\nrbx <- mov.u64 1\nrbx <- mov.u64 [rsp - 8]\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        let assembly = checked.assembly;
+        let mut saved = false;
+        let mut lost = false;
+        for i in 0..assembly.changes.len() {
+            if let Option::Some(change) = assembly.changes.try_get(i) {
+                match change.rule {
+                    FrameRule::SavedOnStack => saved = change.value == 0 -% SAVED_WORD_BYTES,
+                    FrameRule::UnavailableRegister => lost = true,
+                    _ => (),
+                }
+            }
+        }
+        saved && !lost
+    }
+
+    // The slot below the stack pointer counts beside the return address.
+    fn test_sysv_red_zone_stack_bound() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n[rsp - 8] <= mov.u64 0\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        match checked.assembly.frames.try_get(0) {
+            Option::Some(frame) => match frame.frame_bytes {
+                Option::Some(bytes) => bytes == SAVED_WORD_BYTES +% SAVED_WORD_BYTES,
+                Option::None => false,
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_aarch64_frame_changes() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x16, x17] } {\n~~ sp <- sub.u64 sp, #16\n[sp] <= str.u64 lr\nlr <- ldr.u64 [sp]\n~~ sp <- add.u64 sp, #16\n>> -- ret\n}";
+        let checked = assemble_file(in source.as_bytes());
+        if !checked.ok {
+            return false;
+        }
+        let assembly = checked.assembly;
+        let Option::Some(symbol) = assembly.symbols.try_get(0) else {
+            return false;
+        };
+        if !symbol.has_cfi || symbol.cfi_start == symbol.cfi_end {
+            return false;
+        }
+        let mut depth = false;
+        let mut saved = false;
+        let mut restored = false;
+        for i in symbol.cfi_start..symbol.cfi_end {
+            if let Option::Some(change) = assembly.changes.try_get(i) {
+                match change.rule {
+                    FrameRule::CfaDepth => if change.value == ARM_STACK_BYTES {
+                        depth = true;
+                    },
+                    FrameRule::SavedOnStack => saved = true,
+                    FrameRule::OriginalRegister => restored = true,
+                    _ => (),
+                }
+            }
+        }
+        depth && saved && restored
+    }
+
     // Whether `source` is refused at `line` with `message`.
     fn refuses(in source: Str, line: u64, in message: Str) -> bool {
-        let lowered = lower(in source.as_bytes());
+        let lowered = lower(in source.as_bytes(), in X86_LINUX.as_bytes());
         !lowered.ok && lowered.line == line && lowered.message.as_slice().eq(in message.as_bytes())
     }
 
@@ -175,7 +360,7 @@ test {
     }
 
     fn test_const_time_routines_are_accepted() -> bool {
-        lower(in const_time_source().as_bytes()).ok
+        lower(in const_time_source().as_bytes(), in X86_LINUX.as_bytes()).ok
     }
 
     // A layout pinned to a struct of another module.
@@ -264,16 +449,67 @@ test {
 
     // A pinned layout that no C struct has is declared only by its offsets.
     fn test_wire_layout_without_a_c_struct() -> bool {
-        let lowered = lower(in pinned_source().as_bytes());
-        let want = "link = \"asm\") {\n}\n".as_bytes();
+        let lowered = lower(in pinned_source().as_bytes(), in X86_LINUX.as_bytes());
+        let Option::Some(facts) = mounted_facts(in lowered.library.as_slice()) else {
+            return false;
+        };
         lowered.ok
-            && lowered.text.len() > want.len()
-            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+            && facts.link.as_slice().eq(in "asm".as_bytes())
+            && facts.types.is_empty()
+            && facts.functions.is_empty()
+    }
+
+    fn put_target(inout listed: ChunkSeq[u8], in triple: Str) -> bool {
+        let lowered = lower(in switch_source().as_bytes(), in triple.as_bytes());
+        listed.extend(in "target ".as_bytes());
+        listed.extend(in triple.as_bytes());
+        listed.extend(in "\n".as_bytes());
+        listed.extend(in descriptor_listing(in lowered.library.as_slice()).as_slice());
+        lowered.ok
     }
 
     fn test_switch_matches_golden() -> bool {
-        let lowered = lower(in switch_source().as_bytes());
-        lowered.ok && lowered.text.as_slice().eq(in switch_library().as_bytes())
+        let mut listed = ChunkSeq::new[u8]();
+        let ok = put_target(inout listed, in X86_LINUX)
+            && put_target(inout listed, in ARM_MACOS)
+            && put_target(inout listed, in X86_WINDOWS);
+        ok && listed.as_slice().eq(in switch_library().as_bytes())
+    }
+
+    fn round_trip(in src: Str) -> bool {
+        let original = assemble_file(in src.as_bytes());
+        let first = format_file(in src.as_bytes(), false, 10000);
+        if !original.ok || first.status != GridStatus::GridReady {
+            return false;
+        }
+        let second = format_file(in first.text.as_slice(), false, 10000);
+        let after = assemble_file(in first.text.as_slice());
+        after.ok
+            && second.status == GridStatus::GridReady
+            && second.text.as_slice().eq(in first.text.as_slice())
+            && listing(in after.assembly).as_slice().eq(in listing(in original.assembly).as_slice())
+    }
+
+    fn test_grid_conserves_instructions_and_symbols() -> bool {
+        round_trip(in switch_source()) && round_trip(in symbols_source())
+    }
+
+    fn test_grid_repairs_the_gutter_and_preserves_comments() -> bool {
+        let source = "//! Example\nmodule a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n@start:\n -- lfence // fence\n!! -- ret\n}\n";
+        let expected = "//! Example\nmodule a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n@start:\n !!                      -- lfence // fence\n >>                      -- ret\n}\n";
+        let original = format_file(in source.as_bytes(), false, 200);
+        let fixed = format_file(in source.as_bytes(), true, 200);
+        original.status == GridStatus::GridWrongSigil
+            && original.text.is_empty()
+            && fixed.status == GridStatus::GridReady
+            && fixed.text.as_slice().eq(in expected.as_bytes())
+            && round_trip(in expected)
+    }
+
+    fn test_grid_does_not_repair_write_lists() -> bool {
+        let source = "module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rax, flags] } {\n >> eax <- xor.u32 eax, eax\n -- ret\n}\n";
+        let fixed = format_file(in source.as_bytes(), true, 200);
+        fixed.status == GridStatus::GridWrongWrites && fixed.text.is_empty()
     }
 
     // @case no_module("layout P (size = 8, align = 8) { a @ 0 : u64 }", 1, "a file starts with `module package::name;`")
@@ -315,6 +551,8 @@ test {
     // @case lost_save("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rbx\nebx <- mov.u32 1\n[rsp] <= mov.u32 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
     // @case overlapping_store("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [flags] } {\n-- push rbx\nebx <- mov.u32 1\n[rsp - 4] <= add.u64 1\nrbx <- pop\n>> -- ret\n}", 9, "routine `f` does not preserve `rbx` (E0839)")
     // @case loop_path("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f { clobbers : [rcx, flags] } {\n-- push rbx\n@again:\nrbx <- mov.u64 rcx\nrcx, flags <- sub.u64 rcx, 1\n>> -- j.nz @again\n>> -- ret\n}", 10, "routine `f` does not preserve `rbx` (E0839)")
+    // @case return_address("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n[rsp] <= mov.u64 1\n>> -- ret\n}", 6, "routine `f` does not return to its caller's address (E0839)")
+    // @case saved_output("module a::m;\ncontract f() -> u64;\n@target(arch = x86_64, abi = sysv)\nroutine f { out x : u64 = rbx } {\nrbx <- mov.u64 1\n>> -- ret\n}", 6, "routine `f` does not preserve `rbx` (E0839)")
     // @case stack("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n-- push rax\n>> -- ret\n}", 6, "routine `f` leaves the stack pointer moved (E0839)")
     // @case misaligned("module a::m;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n>> caller_saved <- call f\n>> -- ret\n}", 5, "routine `f` makes this call with the stack not 16-byte aligned")
     // @case lost_return("module a::m;\ncontract f() -> Unit;\n@target(arch = aarch64, abi = aapcs64)\nroutine f { clobbers : [x16, x17] } {\n>> caller_saved <- bl f\n>> -- ret\n}", 6, "routine `f` does not return to its caller\'s address (E0839)")

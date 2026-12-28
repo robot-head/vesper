@@ -27,6 +27,8 @@ use self::util::{
 };
 
 const NONE32: u32 = 4294967295;
+// A pending row's tail is this plus its key, above every `symbol + 1`.
+const PENDING_ROW_TAIL: u32 = 2147483648;
 const HASH_OFFSET_BASIS: u64 = 14695981039346656037;
 const PAIR_ARITY: u32 = 2;
 // Parameter passes, as `Types::param_pass` gives them; 0 is `in`.
@@ -44,6 +46,9 @@ const DEFAULT_TYPE_SLOTS: u64 = 4096;
 const DEFAULT_ROW_SLOTS: u64 = 1024;
 
 // Prelude types used by propagation and its effect dispatch.
+// `replace` as the compiler's own code calls it. No source can write the name,
+// so a function of the program called `replace` is never the one reached.
+pub const GENERATED_REPLACE_NAME: Str = "$replace";
 pub const FAIL_NAME: Str = "Fail";
 pub const RESULT_NAME: Str = "Result";
 pub const RESULT_OK_CTOR: Str = "Result::Ok";
@@ -901,6 +906,38 @@ impl Types {
     pub fn row_type(inout self, row: u32) -> u32 {
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         self.mk(TyKind::Row, 0, 0, in no_args, 0, row, 0)
+    }
+
+    // The row of a closure whose effects are not yet inferred, told apart
+    // by `key`: `close_row` gives it its effects.
+    pub fn mk_pending_row(inout self, key: u32) -> u32 {
+        let no_effs = ChunkSeq::new[EffNode]();
+        let no_args = ChunkSeq::new[u32]();
+        self.mk_row(in no_effs, in no_args, PENDING_ROW_TAIL +% key)
+    }
+
+    pub fn is_pending_row(in self, row_id: u32) -> bool {
+        self.row(row_id).tail >= PENDING_ROW_TAIL
+    }
+
+    // Closes the pending row `row_id` with the effects `effs`, whose
+    // arguments are `args`. Every type holding the row sees them.
+    pub fn close_row(inout self, row_id: u32, in effs: ChunkSeq[EffNode], in args: ChunkSeq[u32]) {
+        let start = n32(self.effs.len());
+        for i in 0..effs.len() {
+            let eff = match effs.try_get(i) {
+                Option::Some(eff) => eff,
+                Option::None => EffNode { label: 0, name: 0, a: 0, n: 0 },
+            };
+            let arg_start = n32(self.items.len());
+            for j in 0..w(eff.n) {
+                self.items.push(u32_at(in args, add(w(eff.a), j)));
+                self.passes.push(0);
+            }
+            self.effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n });
+        }
+        let closed = RowNode { a: start, n: n32(effs.len()), tail: 0 };
+        let _ = self.rows.try_set(w(row_id), closed);
     }
 
     // A row of effects `effs` whose arguments are `args` (each effect's
@@ -1800,6 +1837,29 @@ fn splice_substituted_row_var(
     }
 }
 
+// The label of `eff` after substitution: an instance labelled by a region
+// parameter (`eff [r: Region]`) takes the label of the capability bound to
+// that parameter.
+fn substituted_label(in types: Types, eff: EffNode, in vars: Vars) -> u32 {
+    if eff.label == 0 {
+        return 0;
+    }
+    let bound = vars.get(eff.label -% 1);
+    if bound == NONE32 || types.kind(bound) != TyKind::Row {
+        return eff.label;
+    }
+    let row = types.row(types.node(bound).r2);
+    if row.n != 1 || row.tail != 0 {
+        return eff.label;
+    }
+    let capability = types.effect_at(w(row.a));
+    if capability.name == eff.name && capability.label != 0 {
+        capability.label
+    } else {
+        eff.label
+    }
+}
+
 fn substitute_row_with(
     inout types: Types,
     row_id: u32,
@@ -1829,11 +1889,12 @@ fn substitute_row_with(
             let subst = substitute_with(inout types, arg, in vars, inout work);
             args.push(subst);
         }
+        let label = substituted_label(in types, eff, in vars);
         push_unique(
             in types,
             inout effs,
             in args,
-            EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n },
+            EffNode { label, name: eff.name, a: arg_start, n: eff.n },
         );
     }
     splice_substituted_row_var(

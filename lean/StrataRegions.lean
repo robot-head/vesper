@@ -1,6 +1,7 @@
 /-
   Strata regions (design §15.2): a Lean model of the source region rules that
-  the Vesper checker implements (`src/regions.rs`, `src/regions/check.rs`).
+  `vesper check` implements. The Lean model replay
+  (`tests/cli/lean-models`) compares the checker's verdicts with this model.
 
   Model. A first-order expression language with lexical region blocks.
   Region labels are de Bruijn levels: inside `n` enclosing blocks the live
@@ -3780,7 +3781,9 @@ theorem flow_split (k : RegionSymbols) (prior : List TypedStatement) (dead : You
       funext n
       simp [noDead, unionDead]
     have miss : (s.stmt.expr.reads.walk []).any noDead = false := by simp [noDead]
-    rw [flowScan, flowScan, miss, empty, clear_union, ih,
+    rw [flowScan, flowScan]
+    dsimp only
+    rw [miss, empty, clear_union, ih,
       ih (prior ++ [s.stmt]) (clearDead s.names cur.2), reads_union]
     unfold clearDead cur
     simp only [flowReads, List.map_cons, reportDead, Bool.not_false, Bool.true_and,
@@ -3797,7 +3800,9 @@ theorem flow_cons (k : RegionSymbols) (prior : List TypedStatement) (s : FlowSta
     funext n
     simp [noDead, unionDead]
   have miss : (s.stmt.expr.reads.walk []).any noDead = false := by simp [noDead]
-  rw [flowScan, miss, empty, flow_split k (prior ++ [s.stmt])]
+  rw [flowScan]
+  dsimp only
+  rw [miss, empty, flow_split k (prior ++ [s.stmt])]
   unfold clearDead
   simp [afterRewind, reportDead, TypedUses.walk, Bool.and_assoc]
 

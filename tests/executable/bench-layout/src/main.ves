@@ -6,7 +6,7 @@ use @vesper/bench-layout::{
     offset_buffer_address,
     run_randomized_layouts,
 };
-use @vesper/bench-time::window::WindowHost;
+use @vesper/bench-time::window::{WindowHost, run_abba};
 use @vesper/tool-bench-kit::{Arm, Completion, Config, Invocation};
 
 // `SurvivalOut.verdict`.
@@ -74,6 +74,68 @@ fn config() -> Config {
         max_elapsed_nanos: 1000000000,
         layout_seed: 0,
     }
+}
+
+// Every call costs what its window's place in the epoch costs, whichever arm
+// runs there.
+const DEAR_PLACE: u64 = 1;
+const DEAR_COST: u64 = 9;
+const PLACE_COST: u64 = 4;
+
+struct Placed {
+    clock: u64,
+    place: u64,
+}
+
+impl WindowHost for Placed {
+    fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+        Option::Some(self.clock)
+    }
+
+    fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64]
+        eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
+        self.place = invocation.window;
+        Option::None
+    }
+
+    fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+        let cost = if self.place == DEAR_PLACE {
+            DEAR_COST
+        } else {
+            PLACE_COST
+        };
+        self.clock = self.clock +% cost;
+        Option::None
+    }
+
+    fn after_window(inout self, completion: Completion) -> Option[u64]
+        eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
+        Option::None
+    }
+}
+
+// Over an even number of epochs, a cost of a window's place falls on both arms.
+fn places_balanced() -> bool
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[perf_sys],
+        Ffi[pmc_sys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
+    let mut host = Placed { clock: 0, place: 0 };
+    let report = match run_abba(inout host, config()) {
+        Result::Ok(report) => report,
+        Result::Err(_) => return false,
+    };
+    let mut baseline: u64 = 0;
+    let mut candidate: u64 = 0;
+    for pair in report.pairs.as_slice() {
+        baseline = baseline +% pair.baseline;
+        candidate = candidate +% pair.candidate;
+    }
+    report.pairs.len() == widen_u64(EPOCHS) && baseline == candidate
 }
 
 // The runs among `0..len` whose value no earlier run had.
@@ -291,6 +353,9 @@ fn checks() -> u64
     }
     if !refused_buffer(1, 4096) || !refused_buffer(18446744073709551615, 0) {
         return 7;
+    }
+    if !places_balanced() {
+        return 8;
     }
     0
 }

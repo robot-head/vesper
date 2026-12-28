@@ -85,6 +85,7 @@ pub fn slot_ui() -> u64 { 14 }
 pub fn slot_count() -> u64 { 15 }
 
 const AS_PUBLISHED_OPTION: Str = "--as-published";
+const OVERLAY_STDIN_OPTION: Str = "--overlay-stdin";
 const UI_PREFIX: Str = "--ui=";
 const UI_PREFIX_LEN: u64 = 5;
 const UI_MISSING: Str = "--ui requires auto, live, ansi, or simple";
@@ -197,6 +198,9 @@ pub struct Options {
     // `--as-published`: the package directory is loaded as a registry
     // release, so its own `path` dependencies are not followed.
     pub as_published: bool,
+    // `--overlay-stdin`: standard input holds buffers that stand in for
+    // source files of the checked package (`vesper lsp`'s unsaved documents).
+    pub overlay_stdin: bool,
     pub json: bool,
     // The IR optimizer (evaluator, JIT and backends); `ast_optimize` is the
     // AST optimizer before them. `--no-opt` turns off both.
@@ -210,6 +214,8 @@ pub struct Options {
     // the help does not list: the library exports the cumulative allocation
     // counters of its sequence and box runtimes.
     pub alloc_stats: bool,
+    // Include an object-bound native interface for vesper semver --abi.
+    pub embed_abi: bool,
     pub verifiers: u64,
     pub fuel: u64,
     // The script launcher's own options (`parse_script`; the options record
@@ -244,6 +250,7 @@ fn options_new(command: u32) -> Options {
         item_end: ChunkSeq::new[u64](),
         include_tests: false,
         as_published: false,
+        overlay_stdin: false,
         json: false,
         optimize: true,
         ast_optimize: true,
@@ -251,6 +258,7 @@ fn options_new(command: u32) -> Options {
         tee: false,
         lib: false,
         alloc_stats: false,
+        embed_abi: false,
         verifiers: 0,
         fuel: default_fuel(),
         script_tier: script_tier_none(),
@@ -761,6 +769,10 @@ pub fn parse(in args: Args) -> Parsed {
             o.as_published = true;
             continue;
         }
+        if eq(in a, in OVERLAY_STDIN_OPTION) {
+            o.overlay_stdin = true;
+            continue;
+        }
         if eq(in a, in "--fuel") {
             if i >= n {
                 return fail_str(sink o, in "--fuel requires a positive integer");
@@ -800,6 +812,10 @@ pub fn parse(in args: Args) -> Parsed {
         }
         if eq(in a, in "--tee") {
             o.tee = true;
+            continue;
+        }
+        if eq(in a, in "--embed-abi") {
+            o.embed_abi = true;
             continue;
         }
         if eq(in a, in "--alloc-stats") {
@@ -1177,12 +1193,31 @@ fn validate(sink o: Options) -> Parsed {
     if o.as_published && (o.include_tests || !(c == cmd_check() || interface)) {
         return fail_str(sink o, in "--as-published requires check or emit --emit interface");
     }
+    if o.overlay_stdin && c != cmd_check() {
+        return fail_str(sink o, in "--overlay-stdin requires check");
+    }
     let native = native_output(in o);
     if has(in o, slot_target()) && !native {
-        return fail_str(sink o, in "--target requires build or emit --emit object/clif");
+        if !(c == cmd_check() || interface) {
+            return fail_str(
+                sink o,
+                in "--target requires check, build or emit --emit interface/object/clif",
+            );
+        }
+        let start = value_start(in o, slot_target());
+        let end = value_end(in o, slot_target());
+        if !is_source_target(in o.text[start..end]) {
+            return fail_str(
+                sink o,
+                in "unsupported source target for check or emit --emit interface",
+            );
+        }
     }
     if has(in o, slot_target_features()) && !has(in o, slot_target()) {
         return fail_str(sink o, in "--target-features requires --target");
+    }
+    if has(in o, slot_target_features()) && !native {
+        return fail_str(sink o, in "--target-features requires build or emit --emit object/clif");
     }
     if has(in o, slot_ui()) {
         if c != cmd_build() {
@@ -1208,14 +1243,23 @@ fn validate(sink o: Options) -> Parsed {
     if has(in o, slot_codegen()) && c != cmd_build() {
         return fail_str(sink o, in "--codegen requires build");
     }
+    if o.embed_abi && !(c == cmd_build() && o.lib) {
+        return fail_str(sink o, in "--embed-abi requires build --lib");
+    }
     if o.alloc_stats && !(c == cmd_build() && o.lib) {
         return fail_str(sink o, in "--alloc-stats requires build --lib");
     }
     if o.tee && c != cmd_build() {
         return fail_str(sink o, in "--tee requires build");
     }
-    if has(in o, slot_package()) && !(c == cmd_emit() && is(in o, slot_format(), in "interface")) {
-        return fail_str(sink o, in "--package requires emit --emit interface");
+    if has(in o, slot_package())
+        && !o.embed_abi
+        && !(c == cmd_emit() && is(in o, slot_format(), in "interface"))
+    {
+        return fail_str(
+            sink o,
+            in "--package requires emit --emit interface or build --lib --embed-abi",
+        );
     }
     if !has(in o, slot_input()) {
         return fail_str(sink o, in "missing source file; see --help");
@@ -1551,6 +1595,7 @@ enum RecordFlag: _ {
 
 pub use self::triple::{
     driver_target_os,
+    is_source_target,
     is_wasi_target,
     vsys_target_abi,
     vsys_target_index,

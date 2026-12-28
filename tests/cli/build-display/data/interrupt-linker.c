@@ -1,10 +1,11 @@
 /* Exercise the compiler's interrupted-link cleanup in its own process group. */
 #define _POSIX_C_SOURCE 200809L
+#include <sched.h>
 #include <signal.h>
-#include <time.h>
 #include <unistd.h>
 
-static const long signal_delay_ns = 100000000L;
+/* How long the compiler has to end before the alarm ends this helper. */
+static const unsigned compiler_exit_limit_seconds = 30;
 
 int main(int argc, char **argv) {
     (void)argv;
@@ -13,7 +14,10 @@ int main(int argc, char **argv) {
     const pid_t compiler = getppid();
     if (compiler <= 1 || kill(compiler, SIGTERM) != 0)
         return 2;
-    const struct timespec signal_delay = { .tv_nsec = signal_delay_ns };
-    nanosleep(&signal_delay, 0);
+    /* Stay until the compiler has ended: an answer before then could let it
+       report a failed link instead of the interrupt. */
+    alarm(compiler_exit_limit_seconds);
+    while (getppid() == compiler)
+        sched_yield();
     return 1;
 }

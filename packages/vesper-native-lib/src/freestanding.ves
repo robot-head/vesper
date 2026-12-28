@@ -1,10 +1,15 @@
+use @vesper/check-data::input::{Reader as InputReader, read_ctx};
+use @vesper/check-data::types::TyKind;
+use @vesper/codegen-calls::data::read_calls;
+use @vesper/codegen-calls::instances::syms_new;
 use @vesper/cranelift-native::api::{
     Module,
     module_last_code,
     module_last_frame_size,
     module_last_traps,
 };
-use super::{at64, push64, put_str};
+use @vesper/place-ir::read_program_sized;
+use super::{Reader, at64, push64, put_str};
 use super::declare::Declared;
 // Freestanding object emission metadata for @vesper/native-lib (#7633, part
 // of #6601): captures per-function machine code, trap-site records, frame
@@ -70,4 +75,94 @@ pub fn freestanding_log_definition(
     }
     push64(inout log.entries, frame_size);
     log.count = (log.count +% 1);
+}
+
+// The result kinds of the image's runtime
+// (@vesper/codegen-freestanding-runtime): how it prints what `main` returns.
+const RESULT_SIGNED: u64 = 0;
+const RESULT_UNSIGNED: u64 = 1;
+const RESULT_BOOL: u64 = 2;
+const RESULT_UNIT: u64 = 3;
+const NO_FUNCTION: u32 = 4294967295;
+const ENTRY_MALFORMED: Str = "malformed native-lib request";
+const ENTRY_MISSING: Str = "missing entry function `main`";
+const ENTRY_PARAMETERS: Str = "a freestanding `main` takes no parameters";
+const ENTRY_RESULT: Str = "a freestanding `main` returns i64, u64, u32, u8, bool or Unit";
+
+// What a bare-metal image can make of its entry: the runtime's result kind
+// with the bit width of an unsigned result, or why it cannot be the entry.
+pub enum FreestandingEntry {
+    BootResult(u64, u64),
+    BootRefused(ChunkSeq[u8]),
+}
+
+fn refused(in why: Str) -> FreestandingEntry {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in why.as_bytes());
+    FreestandingEntry::BootRefused(message)
+}
+
+// The entry of the executable request `req`, read from its calls input.
+pub fn freestanding_entry(in req: Slice[u8]) -> FreestandingEntry {
+    let mut r = Reader { pos: 0, bad: false };
+    let _triple = r.span(in req);
+    let _flags = r.span(in req);
+    let _name = r.span(in req);
+    let _keep = r.word(in req);
+    let _options = r.word(in req);
+    let exports = r.word(in req);
+    for _ in 0..exports {
+        if r.bad {
+            break;
+        }
+        let _key = r.span(in req);
+        let _symbol = r.span(in req);
+    }
+    let (start, end) = r.span(in req);
+    if r.bad {
+        return refused(in ENTRY_MALFORMED);
+    }
+    let input = req[start..end];
+    let mut words = InputReader { pos: 0 };
+    let mut c = read_ctx(inout words, in input);
+    let _program = read_program_sized(inout words, in input, in c);
+    let calls = read_calls(inout words, in input, in c);
+    let k = syms_new(inout c.names, in c.world);
+    for i in 0..calls.tasks.len() {
+        let task = calls.task(i);
+        if task.library || task.more_roots {
+            continue;
+        }
+        let function = calls.function(task.entry);
+        if function == NO_FUNCTION {
+            return refused(in ENTRY_MISSING);
+        }
+        let info = calls.fn_info(function);
+        if info.param_count != 0 {
+            return refused(in ENTRY_PARAMETERS);
+        }
+        let result = c.types.name(info.result);
+        if result == k.i64_ {
+            return FreestandingEntry::BootResult(RESULT_SIGNED, 64);
+        }
+        if result == k.u64_ {
+            return FreestandingEntry::BootResult(RESULT_UNSIGNED, 64);
+        }
+        if result == k.u32_ {
+            return FreestandingEntry::BootResult(RESULT_UNSIGNED, 32);
+        }
+        if result == k.u8_ {
+            return FreestandingEntry::BootResult(RESULT_UNSIGNED, 8);
+        }
+        if result == k.bool_ {
+            return FreestandingEntry::BootResult(RESULT_BOOL, 8);
+        }
+        if result == k.unit
+            || (c.types.kind(info.result) == TyKind::Tuple && c.types.arity(info.result) == 0)
+        {
+            return FreestandingEntry::BootResult(RESULT_UNIT, 0);
+        }
+        return refused(in ENTRY_RESULT);
+    }
+    refused(in ENTRY_MISSING)
 }

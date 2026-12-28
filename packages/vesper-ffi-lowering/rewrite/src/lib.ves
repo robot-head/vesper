@@ -5,16 +5,11 @@
 //
 // The rewriter turns `Ffi[Lib]` rows into the library's effect `Ffi$Lib`
 // and `Lib::f(..)` calls into its operations, and reports the first typed
-// error (by span) of the module. Pass 1 leaves slice parameters open and
-// records each call's slice arguments; pass 2 gets each call's slice
-// lengths (which the checker computes from pass 1) and names one operation
-// per slice-length vector, recording the vectors used and the calls.
+// error (by span) of the module. It records the functions the module calls,
+// and each library's effect declares an operation for each of those.
 //
 // The input is each imported library's canonical descriptor bytes (as in
-// @vesper/ffi-lowering), then the pass 2 lengths; the source is a second
-// argument. The text entries (`ffi_rewrite_text` and the others) read
-// this word format and write the rewritten module as text, one entry per
-// stage of the rewrite.
+// @vesper/ffi-lowering) and the module with its source.
 //
 // The tree is the @vesper/ast index graph. A rewrite overwrites an
 // expression row (a call's callee) or an effect row (`Ffi[Lib]`) in place;
@@ -23,6 +18,7 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
+use @vesper-std/sugar::guard;
 use @vesper/ast::{
     AdtNode,
     ArgNode,
@@ -52,44 +48,30 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
-use @vesper/ast::dump::dump_ast;
 use @vesper/ast::lower::lower_source;
-use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-lower-input::{
     TYPE_ROW_NAMED,
     TYPE_ROW_TUPLE,
     TypeRows,
     expression_type_rows_sites,
 };
-use @vesper/ffi-drops::generate::append_drops;
+use @vesper/ffi-drops::generate::{append_drops, collect_sequence_types, sequence_types_new};
 use @vesper/ffi-lowering::{
-    ConstRow,
     Err,
     H_DIRECT,
-    Inst,
     Item,
     PASS_IN,
     PASS_SINK,
     P_FUNCTION,
-    Reader,
     S,
-    Sh,
-    Sp,
     UNPORTED_CALLBACK,
-    UNPORTED_NONE,
     callback_takes_context,
     check_collisions,
     generate,
-    has_slice_parameters,
-    put_op_name,
     read_library,
     s_new,
-    slice_count,
-    slice_length,
     unported_check,
 };
-use @vesper/vsys::parse_and_encode;
-use @vesper/vsys::lexer::VsysError;
 use @vesper/vsys::module_memory::{
     CARRIER_INTO,
     CARRIER_RAW,
@@ -100,20 +82,11 @@ use @vesper/vsys::module_memory::{
 };
 use self::buffers::{W, check_buffers, w_new};
 use self::callbacks::{callbacks_supported, scalar_call};
-use self::generated::{append_generated, append_open_type, buffer_names};
+use self::generated::{append_generated, buffer_names};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
-// Handler tiers.
-const H_MPK: u64 = 1;
-
-// `FfiErrorKind`s: the five of @vesper/ffi-lowering, then the rewriter's.
-const K_DUPLICATE: u8 = 0;
-const K_COLLISION: u8 = 1;
-const K_SLICE: u8 = 2;
-const K_TARGET: u8 = 3;
-const K_ISOLATION: u8 = 4;
 const K_MALFORMED: u8 = 10;
 const K_UNKNOWN_LIBRARY: u8 = 11;
 const K_REALTIME: u8 = 12;
@@ -221,14 +194,13 @@ copy struct Escaped {
 pub struct R {
     state: S,
     ast: Ast,
-    pass2: bool,
-    // Pass 2 slice lengths by call span: rows (start, end, first, count)
-    // into `lens`.
-    len_rows: ChunkSeq[u64],
-    lens: ChunkSeq[u64],
     // The first error by span (`Rewriter::finish`).
     has_err: bool,
     err: Err,
+    // Where C is handed each of `callback_roots` and `callback_closures`:
+    // what E0832 points at.
+    root_spans: ChunkSeq[u64],
+    closure_spans: ChunkSeq[u64],
     // Resolve callback names after visiting the entire function, so even
     // a later local binder disqualifies a trampoline (`expr_binders`).
     locals: ChunkSeq[u32],
@@ -247,16 +219,8 @@ pub struct R {
     forwards: ChunkSeq[Forward],
     handed: ChunkSeq[Handed],
     escaped: ChunkSeq[Escaped],
-    // Pass 1 slice sites: (call start, end, n), then n x (arg start, end,
-    // element type, nullable, in place).
-    sites: ChunkSeq[u64],
-    // Pass 2: used vectors as (library row, function row, first, count)
-    // into `inst_lens`; calls as (start, end, library row, function row,
-    // first, count) into `call_lens`.
-    insts: ChunkSeq[u64],
-    inst_lens: ChunkSeq[u64],
-    calls: ChunkSeq[u64],
-    call_lens: ChunkSeq[u64],
+    // By function row, whether the module calls it.
+    used: ChunkSeq[bool],
     // Symbol caches by AST symbol: 0 unknown, 1 no, 2 yes (handles);
     // 0 unknown, 1 not foreign, else library row + 2 and the split at bits
     // 32.. (foreign paths).
@@ -286,39 +250,16 @@ fn no_err() -> Err {
     Err { kind: 0, msg: NONE, has_span: false, start: 0, end: 0 }
 }
 
-fn r_new(
-    sink state: S,
-    sink ast: Ast,
-    pass2: bool,
-    in len_rows: ChunkSeq[u64],
-    in lens: ChunkSeq[u64],
-) -> R {
-    let mut rows_copy = ChunkSeq::with_capacity[u64](len_rows.len());
-    for i in 0..len_rows.len() {
-        rows_copy.push(u64_at(in len_rows.as_slice(), i));
-    }
-    let mut lens_copy = ChunkSeq::with_capacity[u64](lens.len());
-    for i in 0..lens.len() {
-        lens_copy.push(u64_at(in lens.as_slice(), i));
-    }
-    r_owned(sink state, sink ast, pass2, sink rows_copy, sink lens_copy)
-}
-
-fn r_owned(
-    sink state: S,
-    sink ast: Ast,
-    pass2: bool,
-    sink rows_copy: ChunkSeq[u64],
-    sink lens_copy: ChunkSeq[u64],
-) -> R {
+fn r_new(sink state: S, sink ast: Ast) -> R {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(state.funs.len(), false);
     R {
         state,
         ast,
-        pass2,
-        len_rows: rows_copy,
-        lens: lens_copy,
         has_err: false,
         err: no_err(),
+        root_spans: ChunkSeq::new[u64](),
+        closure_spans: ChunkSeq::new[u64](),
         locals: ChunkSeq::new[u32](),
         callbacks: ChunkSeq::new[CallbackUse](),
         prove_callbacks: false,
@@ -330,11 +271,7 @@ fn r_owned(
         forwards: ChunkSeq::new[Forward](),
         handed: ChunkSeq::new[Handed](),
         escaped: ChunkSeq::new[Escaped](),
-        sites: ChunkSeq::new[u64](),
-        insts: ChunkSeq::new[u64](),
-        inst_lens: ChunkSeq::new[u64](),
-        calls: ChunkSeq::new[u64](),
-        call_lens: ChunkSeq::new[u64](),
+        used,
         handle_of: ChunkSeq::new[u8](),
         path_of: ChunkSeq::new[u64](),
         bytes: ChunkSeq::new[u8](),
@@ -638,12 +575,14 @@ fn function(inout r: R, fi: u32, top: bool) {
         let arg = expr_at(in r.ast, use_site.arg);
         if context && arg.kind == E_CLOSURE {
             if r.prove_callbacks {
+                r.closure_spans.push(packed_span(arg.start, arg.end));
                 r.callback_closures.push(arg.e);
             }
             continue;
         }
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
             if r.prove_callbacks && r.state.par(use_site.param).retained {
+                r.root_spans.push(packed_span(arg.start, arg.end));
                 r.callback_roots.push(arg.a);
             }
             continue;
@@ -762,9 +701,8 @@ fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
 // Whether row `row_id`, rewritten by `effects`, is closed and holds only
 // foreign libraries and `Fail`.
 fn foreign_row(inout r: R, row_id: u32) -> bool {
-    let row = match r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) {
-        Option::Some(x) => x,
-        Option::None => return true,
+    guard let Option::Some(row) = r.ast.effects.get(idx_from_raw[EffectsNode](row_id)) else {
+        return true;
     };
     if row.tail != NONE {
         return false;
@@ -859,9 +797,8 @@ fn copy_parameter(inout r.{ast}: R, function: u32, index: u64) {
             continue;
         }
         let at = idx_from_raw[ParamNode](list_at(in r.ast, func.params, index));
-        let param = match r.ast.params.get(at) {
-            Option::Some(x) => x,
-            Option::None => return,
+        guard let Option::Some(param) = r.ast.params.get(at) else {
+            return;
         };
         let written = type_at(in r.ast, param.ty);
         if written.kind != T_FUNCTION || written.d == FN_TYPE_COPY {
@@ -917,20 +854,21 @@ fn settle_forwards(
         bytes,
         callback_closures,
         callback_roots,
+        closure_spans,
         err,
         escaped,
         forwards,
         handed,
         has_err,
         prove_callbacks,
+        root_spans,
         r#state
     }: R
 ) {
     let mut i: u64 = 0;
     while i < r.forwards.len() {
-        let forward = match r.forwards.try_get(i) {
-            Option::Some(x) => x,
-            Option::None => return,
+        guard let Option::Some(forward) = r.forwards.try_get(i) else {
+            return;
         };
         i = i +% 1;
         // A closure is not a copied function, so its parameter keeps its type.
@@ -947,10 +885,12 @@ fn settle_forwards(
             }
             if site.plain != NONE {
                 if r.prove_callbacks && forward.retained {
+                    r.root_spans.push(packed_span(site.start, site.end));
                     r.callback_roots.push(site.plain);
                 }
             } else if forward.context && site.closure != NONE {
                 if r.prove_callbacks {
+                    r.closure_spans.push(packed_span(site.start, site.end));
                     r.callback_closures.push(site.closure);
                 }
             } else if site.own != NONE64 {
@@ -1474,59 +1414,6 @@ fn function_named(in state: S, lib: u64, in name: Slice[u8]) -> u64 {
 }
 
 // The pass 2 lengths row of the call at `start..end`, or NONE64.
-fn arity_row(in r: R, start: u32, end: u32) -> u64 {
-    let n = r.len_rows.len() >> 2;
-    for i in 0..n {
-        let row = i << 2;
-        if u64_at(in r.len_rows.as_slice(), row) == w(start)
-            && u64_at(in r.len_rows.as_slice(), row +% 1) == w(end)
-        {
-            return row;
-        }
-    }
-    NONE64
-}
-
-// Whether lens[a..a+n] equals inst_lens[b..b+m].
-fn same_vector(in r: R, a: u64, n: u64, b: u64, m: u64) -> bool {
-    if n != m {
-        return false;
-    }
-    for i in 0..n {
-        if u64_at(in r.lens.as_slice(), a +% i) != u64_at(in r.inst_lens.as_slice(), b +% i) {
-            return false;
-        }
-    }
-    true
-}
-
-// Records that (lib, fi) uses lens[a..a+n] (`instances[..].insert`).
-fn use_vector(inout r: R, lib: u64, fi: u64, a: u64, n: u64) {
-    let inst_count = r.insts.len() >> 2;
-    for i in 0..inst_count {
-        let row = i << 2;
-        if u64_at(in r.insts.as_slice(), row) == lib
-            && u64_at(in r.insts.as_slice(), row +% 1) == fi
-            && same_vector(
-                in r,
-                a,
-                n,
-                u64_at(in r.insts.as_slice(), row +% 2),
-                u64_at(in r.insts.as_slice(), row +% 3),
-            )
-        {
-            return;
-        }
-    }
-    r.insts.push(lib);
-    r.insts.push(fi);
-    r.insts.push(r.inst_lens.len());
-    r.insts.push(n);
-    for i in 0..n {
-        r.inst_lens.push(u64_at(in r.lens.as_slice(), a +% i));
-    }
-}
-
 // `Rewriter::call`: the AST symbol of the operation `Lib::f` (name `sym`,
 // symbol at byte `at`) resolves to, or NONE after raising its error.
 fn call(
@@ -1588,514 +1475,12 @@ fn call(
     r.buf.push_str(in "Ffi$");
     buf_name(inout r, lib_row.name);
     r.buf.push_str(in "::");
-    if !r.pass2 {
-        if list_len(in r.ast, args) == shape.param_count {
-            let head = r.sites.len();
-            let mut count: u64 = 0;
-            for j in 0..shape.param_count {
-                let shape_param = r.state.sp(shape.param_start +% j);
-                if !shape_param.slice {
-                    continue;
-                }
-                if count == 0 {
-                    r.sites.push(w(start));
-                    r.sites.push(w(end));
-                    r.sites.push(0);
-                }
-                count = count +% 1;
-                let arg = match r.ast.args.get(idx_from_raw[ArgNode](list_at(in r.ast, args, j))) {
-                    Option::Some(v) => v,
-                    Option::None =>
-                        ArgNode { pass: 0, explicit: false, expr: NONE, projections: 0 },
-                };
-                let arg_expr = expr_at(in r.ast, arg.expr);
-                r.sites.push(w(arg_expr.start));
-                r.sites.push(w(arg_expr.end));
-                r.sites.push(w(shape_param.ty));
-                r.sites.push(if shape_param.nullable { 1 } else { 0 });
-                r.sites.push(if shape_param.in_place { 1 } else { 0 });
-            }
-            if count > 0 {
-                let ok = r.sites.try_set(head +% 2, count);
-            }
-        }
-        buf_name(inout r, func.sym);
-        return intern_buf(inout r);
-    }
-    let row = arity_row(in r, start, end);
-    let mut len_start: u64 = 0;
-    let mut len_count: u64 = 0;
-    if row != NONE64 {
-        len_start = u64_at(in r.len_rows.as_slice(), row +% 2);
-        len_count = u64_at(in r.len_rows.as_slice(), row +% 3);
-    }
-    if len_count != slice_count(in r.state, shape) {
-        // Arity mismatch: the checker reports it against the base op.
-        use_vector(inout r, lib, fi, 0, 0);
-        buf_name(inout r, func.sym);
-        return intern_buf(inout r);
-    }
-    r.calls.push(w(start));
-    r.calls.push(w(end));
-    r.calls.push(lib);
-    r.calls.push(fi);
-    r.calls.push(r.call_lens.len());
-    r.calls.push(len_count);
-    for i in 0..len_count {
-        r.call_lens.push(u64_at(in r.lens.as_slice(), len_start +% i));
-    }
-    use_vector(inout r, lib, fi, len_start, len_count);
-    let mark = r.state.r#out.len();
-    put_op_name(inout r.state, func.sym, in r.lens, len_start, len_count);
-    let op = r.state.intern_tail(mark);
-    buf_name(inout r, op);
+    r.used.try_set(fi, true);
+    buf_name(inout r, func.sym);
     intern_buf(inout r)
 }
 
-// ---------------------------------------------------------------- output
-
-fn put_kind(inout state.{r#out}: S, kind: u8) {
-    if kind == K_DUPLICATE {
-        state.put(in "DuplicateLibrary");
-    } else if kind == K_COLLISION {
-        state.put(in "NameCollision");
-    } else if kind == K_SLICE {
-        state.put(in "SliceArgument");
-    } else if kind == K_TARGET {
-        state.put(in "TargetMismatch");
-    } else if kind == K_ISOLATION {
-        state.put(in "IsolationUnavailable");
-    } else if kind == K_MALFORMED {
-        state.put(in "MalformedCapability");
-    } else if kind == K_UNKNOWN_LIBRARY {
-        state.put(in "UnknownLibrary");
-    } else if kind == K_REALTIME {
-        state.put(in "Realtime");
-    } else if kind == K_FOREIGN_VALUE {
-        state.put(in "ForeignValue");
-    } else if kind == K_HANDLE_MISUSE {
-        state.put(in "HandleMisuse");
-    } else if kind == K_FOREIGN_HANDLER {
-        state.put(in "ForeignHandler");
-    } else if kind == K_UNKNOWN_FUNCTION {
-        state.put(in "UnknownForeignFunction");
-    } else if kind == K_CALLBACK_ARGUMENT {
-        state.put(in "CallbackArgument");
-    } else {
-        state.put(in "UnsupportedType");
-    }
-}
-
-fn put_err(inout state: S, err: Err) {
-    put_kind(inout state, err.kind);
-    if err.has_span {
-        state.put(in " @");
-        state.put_u64(err.start);
-        state.put(in "..");
-        state.put_u64(err.end);
-    } else {
-        state.put(in " -");
-    }
-    state.put(in " ");
-    state.put_q(err.msg);
-}
-
-fn put_span(inout state: S, start: u64, end: u64) {
-    state.put(in " @");
-    state.put_u64(start);
-    state.put(in "..");
-    state.put_u64(end);
-}
-
-fn put_lengths(inout state: S, in lens: ChunkSeq[u64], len_start: u64, len_count: u64) {
-    state.put(in "[");
-    for i in 0..len_count {
-        if i > 0 {
-            state.put(in ",");
-        }
-        let len = u64_at(in lens.as_slice(), len_start +% i);
-        if len == NONE64 {
-            state.put(in "s");
-        } else {
-            state.put_u64(len);
-        }
-    }
-    state.put(in "]");
-}
-
-fn put_flag(inout state.{r#out}: S, flag: bool) {
-    if flag {
-        state.put(in "1");
-    } else {
-        state.put(in "0");
-    }
-}
-
-// Byte order of two S names (`str::cmp`), then of two length vectors
-// (`Vec<usize>`'s `Ord`): -1, 0 or 1.
-fn vector_cmp(in r: R, left_start: u64, left_len: u64, right_start: u64, right_len: u64) -> i32 {
-    let common = if left_len < right_len {
-        left_len
-    } else {
-        right_len
-    };
-    for i in 0..common {
-        let left = u64_at(in r.inst_lens.as_slice(), left_start +% i);
-        let right = u64_at(in r.inst_lens.as_slice(), right_start +% i);
-        if left < right {
-            return -1;
-        }
-        if left > right {
-            return 1;
-        }
-    }
-    if left_len < right_len {
-        -1
-    } else if left_len > right_len {
-        1
-    } else {
-        0
-    }
-}
-
-// Whether instance row `i` sorts before row `j`: by (library name, symbol)
-// then vector, as the `BTreeMap<(String, String), BTreeSet<Vec<usize>>>`
-// iterates.
-fn inst_less(in r: R, i: u64, j: u64) -> bool {
-    let left_row = i << 2;
-    let right_row = j << 2;
-    let left_lib = r.state.lib(u64_at(in r.insts.as_slice(), left_row)).name;
-    let right_lib = r.state.lib(u64_at(in r.insts.as_slice(), right_row)).name;
-    let lib_order = r.state.name_cmp(left_lib, right_lib);
-    if lib_order != 0 {
-        return lib_order < 0;
-    }
-    let left_sym = r.state.fun(u64_at(in r.insts.as_slice(), left_row +% 1)).sym;
-    let right_sym = r.state.fun(u64_at(in r.insts.as_slice(), right_row +% 1)).sym;
-    let sym_order = r.state.name_cmp(left_sym, right_sym);
-    if sym_order != 0 {
-        return sym_order < 0;
-    }
-    vector_cmp(
-        in r,
-        u64_at(in r.insts.as_slice(), left_row +% 2),
-        u64_at(in r.insts.as_slice(), left_row +% 3),
-        u64_at(in r.insts.as_slice(), right_row +% 2),
-        u64_at(in r.insts.as_slice(), right_row +% 3),
-    )
-        < 0
-}
-
-// The instance rows (library row, function row, first, count) in `BTreeSet`
-// order: by library name, function name, then length vector.
-fn sorted_inst_rows(in r: R) -> ChunkSeq[u64] {
-    let inst_count = r.insts.len() >> 2;
-    let mut order = ChunkSeq::with_capacity[u64](inst_count);
-    for i in 0..inst_count {
-        order.push(i);
-    }
-    // Insertion sort: the rows are few.
-    for i in 1..inst_count {
-        let mut j = i;
-        for step in 0..i {
-            if j == 0 {
-                break;
-            }
-            let key = u64_at(in order.as_slice(), j);
-            let prev = u64_at(in order.as_slice(), j -% 1);
-            if !inst_less(in r, key, prev) {
-                break;
-            }
-            let ok = order.try_set(j, prev);
-            let ok2 = order.try_set(j -% 1, key);
-            j = j -% 1;
-        }
-    }
-    order
-}
-
-// Writes pass `pass`'s outcome: its first error, its tables, then the
-// canonical dump of the rewritten module.
-fn report(inout r: R) {
-    if r.has_err {
-        r.state.put(in " err ");
-        let e = r.err;
-        put_err(inout r.state, e);
-    } else {
-        r.state.put(in " ok");
-    }
-    r.state.nl();
-    if !r.pass2 {
-        let mut i: u64 = 0;
-        let total = r.sites.len();
-        for step in 0..total {
-            if i >= total {
-                break;
-            }
-            r.state.put(in "site");
-            put_span(
-                inout r.state,
-                u64_at(in r.sites.as_slice(), i),
-                u64_at(in r.sites.as_slice(), i +% 1),
-            );
-            r.state.nl();
-            let arg_count = u64_at(in r.sites.as_slice(), i +% 2);
-            i = i +% 3;
-            for j in 0..arg_count {
-                r.state.put(in " slice");
-                put_span(
-                    inout r.state,
-                    u64_at(in r.sites.as_slice(), i),
-                    u64_at(in r.sites.as_slice(), i +% 1),
-                );
-                r.state.put(in " ");
-                r.state.put_display(n32(u64_at(in r.sites.as_slice(), i +% 2)));
-                r.state.put(in " nullable=");
-                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 3) == 1);
-                r.state.put(in " in_place=");
-                put_flag(inout r.state, u64_at(in r.sites.as_slice(), i +% 4) == 1);
-                r.state.nl();
-                i = i +% 5;
-            }
-        }
-    } else {
-        let inst_count = r.insts.len() >> 2;
-        let order = sorted_inst_rows(in r);
-        for i in 0..inst_count {
-            let row = u64_at(in order.as_slice(), i) << 2;
-            r.state.put(in "instance ");
-            let lib_name = r.state.lib(u64_at(in r.insts.as_slice(), row)).name;
-            r.state.put_q(lib_name);
-            r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.insts.as_slice(), row +% 1)).sym;
-            r.state.put_q(fn_sym);
-            r.state.put(in " ");
-            put_lengths(
-                inout r.state,
-                in r.inst_lens,
-                u64_at(in r.insts.as_slice(), row +% 2),
-                u64_at(in r.insts.as_slice(), row +% 3),
-            );
-            r.state.nl();
-        }
-        let call_count = r.calls.len() / 6;
-        for i in 0..call_count {
-            let row = i *% 6;
-            r.state.put(in "call");
-            put_span(
-                inout r.state,
-                u64_at(in r.calls.as_slice(), row),
-                u64_at(in r.calls.as_slice(), row +% 1),
-            );
-            r.state.put(in " ");
-            let lib = r.state.lib(u64_at(in r.calls.as_slice(), row +% 2));
-            r.state.put_q(lib.name);
-            r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.calls.as_slice(), row +% 3)).sym;
-            r.state.put_q(fn_sym);
-            if lib.handler == H_MPK {
-                r.state.put(in " isolated(mpk) ");
-            } else {
-                r.state.put(in " direct ");
-            }
-            put_lengths(
-                inout r.state,
-                in r.call_lens,
-                u64_at(in r.calls.as_slice(), row +% 4),
-                u64_at(in r.calls.as_slice(), row +% 5),
-            );
-            r.state.nl();
-        }
-    }
-    dump_ast(in r.ast, inout r.state.r#out);
-}
-
 // ---------------------------------------------------------------- entries
-
-// The libraries and the pass 2 lengths of a case's input words.
-struct Case {
-    has_pass2: bool,
-    len_rows: ChunkSeq[u64],
-    lens: ChunkSeq[u64],
-}
-
-fn read_case(in bytes: Slice[u8], inout state: S) -> Case {
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    read_lengths(inout reader, in bytes)
-}
-
-fn read_lengths(inout reader.{pos}: Reader, in bytes: Slice[u8]) -> Case {
-    let has_pass2 = reader.word(in bytes) == 1;
-    let mut len_rows = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    if has_pass2 {
-        let call_count = reader.word(in bytes);
-        for i in 0..call_count {
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(reader.word(in bytes));
-            len_rows.push(lens.len());
-            let len_count = reader.word(in bytes);
-            len_rows.push(len_count);
-            for j in 0..len_count {
-                lens.push(reader.word(in bytes));
-            }
-        }
-    }
-    Case { has_pass2, len_rows, lens }
-}
-
-// One case: reads the libraries and the pass 2 lengths from `bytes`, then runs
-// pass 1 and (when asked) pass 2 over `source`; returns the state with its
-// text.
-fn run(in bytes: Slice[u8], in source: Str) -> S {
-    let mut state = s_new();
-    let case = read_case(in bytes, inout state);
-    let has_pass2 = case.has_pass2;
-    let len_rows = case.len_rows;
-    let lens = case.lens;
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return state;
-    }
-    let pass1 = lower_source(in source);
-    let mut r = r_new(sink state, sink pass1.ast, false, in len_rows, in lens);
-    r.state.put(in "pass1");
-    module(inout r);
-    report(inout r);
-    if !has_pass2 {
-        return r.state;
-    }
-    let pass2 = lower_source(in source);
-    let mut r2 = r_new(sink r.state, sink pass2.ast, true, in len_rows, in lens);
-    r2.state.put(in "pass2");
-    module(inout r2);
-    report(inout r2);
-    r2.state
-}
-
-// The harness entry: the case `input` and `source`
-// to its text, packed as a byte
-// length and eight bytes per word.
-pub fn ffi_rewrite_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let state = run(in input.as_bytes(), in source);
-    pack(in state.r#out)
-}
-
-// `drops::span_base` + `drops::generated` + pass-1 `Rewriter`, packed as
-// a byte length and eight bytes per word.
-pub fn ffi_drops_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let bytes = input.as_bytes();
-    let mut state = s_new();
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return pack(in state.r#out);
-    }
-    let lowered = lower_source(in source);
-    let mut ast = lowered.ast;
-    append_drops(inout ast, in state);
-    let mut r = r_new(
-        sink state,
-        sink ast,
-        false,
-        in ChunkSeq::new[u64](),
-        in ChunkSeq::new[u64](),
-    );
-    r.state.put(in "drops");
-    module(inout r);
-    report(inout r);
-    pack(in r.state.r#out)
-}
-
-// The instances pass 2 used, as `append` takes them: sorted, with the
-// lengths of each vector in `r.inst_lens`.
-fn used_instances(in r: R) -> ChunkSeq[Inst] {
-    let order = sorted_inst_rows(in r);
-    let mut insts = ChunkSeq::new[Inst]();
-    for i in 0..order.len() {
-        let row = u64_at(in order.as_slice(), i) << 2;
-        insts.push(Inst {
-            lib: r.state.lib(u64_at(in r.insts.as_slice(), row)).name,
-            sym: r.state.fun(u64_at(in r.insts.as_slice(), row +% 1)).sym,
-            a: u64_at(in r.insts.as_slice(), row +% 2),
-            n: u64_at(in r.insts.as_slice(), row +% 3),
-        });
-    }
-    insts
-}
-
-// One case as `run` reads it, but each pass's text is only the canonical
-// dump of the module after the rewrite and `Generated::append` (the module
-// the checker gets), for the passes the rewriter accepts.
-fn run_generated(in bytes: Slice[u8], in source: Str) -> S {
-    let mut state = s_new();
-    let case = read_case(in bytes, inout state);
-    let gen_error = generate(inout state);
-    if gen_error.msg != NONE {
-        state.put(in "G err ");
-        put_err(inout state, gen_error);
-        state.nl();
-        return state;
-    }
-    let pass1 = lower_source(in source);
-    let mut r = r_new(sink state, sink pass1.ast, false, in case.len_rows, in case.lens);
-    module(inout r);
-    if r.has_err {
-        r.state.put(in "pass1 err");
-        r.state.nl();
-        return r.state;
-    }
-    let no_insts = ChunkSeq::new[Inst]();
-    let no_lens = ChunkSeq::new[u64]();
-    r.state.put(in "pass1");
-    r.state.nl();
-    append_generated(inout r.ast, inout r.state, false, in no_insts, in no_lens);
-    dump_ast(in r.ast, inout r.state.r#out);
-    if !case.has_pass2 {
-        return r.state;
-    }
-    let pass2 = lower_source(in source);
-    let mut r2 = r_new(sink r.state, sink pass2.ast, true, in case.len_rows, in case.lens);
-    module(inout r2);
-    if r2.has_err {
-        r2.state.put(in "pass2 err");
-        r2.state.nl();
-        return r2.state;
-    }
-    let insts = used_instances(in r2);
-    let inst_lens = r2.inst_lens;
-    r2.state.put(in "pass2");
-    r2.state.nl();
-    append_generated(inout r2.ast, inout r2.state, true, in insts, in inst_lens);
-    dump_ast(in r2.ast, inout r2.state.r#out);
-    r2.state
-}
-
-// The harness entry of the generated declarations: the case `input` and
-// `source` to the text of
-// `run_generated`, packed as a byte length and eight bytes per word.
-pub fn ffi_generated_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let state = run_generated(in input.as_bytes(), in source);
-    pack(in state.r#out)
-}
 
 // The names and spans of the module's ADTs and effects, in the state's
 // symbols (`check_collisions`'s items).
@@ -2151,74 +1536,189 @@ fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
 const DECLINE_NONE: u64 = 0;
 const DECLINE_PARSE: u64 = 1;
 const DECLINE_GENERATE: u64 = 2;
-const DECLINE_CALLBACK: u64 = 4;
 const DECLINE_COLLISION: u64 = 6;
 const DECLINE_REWRITE: u64 = 7;
-const DECLINE_SLICE_TYPES: u64 = 8;
-const DECLINE_SLICE_LENGTH: u64 = 9;
 const DECLINE_BUFFER_TYPES: u64 = 10;
 // The walk's type kinds and its other type (`W::ty`).
 const WALK_OTHER: u32 = 0;
 const WALK_NAMED: u8 = 1;
 const WALK_TUPLE: u8 = 2;
 
-// A decline reason carries its detail above these bits (`slice-types` holds
-// why the module did not type: `expression_type_rows_why`'s word).
-const DECLINE_KIND_RANGE: u64 = 256;
-
-// The reason `reason` is, without its detail.
-fn decline_kind(reason: u64) -> u64 {
-    reason % DECLINE_KIND_RANGE
-}
-
-// The detail word of a decline (0 when it has none).
-pub fn decline_detail(reason: u64) -> u64 {
-    reason / DECLINE_KIND_RANGE
-}
-
-// Only a typing front-end refusal can be retried by another front end.
-// Never reinterpret a malformed descriptor, collision or rewrite failure.
-pub fn bridge_needs_frontend(reason: u64) -> bool {
-    let detail = decline_detail(reason);
-    decline_kind(reason) == DECLINE_SLICE_TYPES
-        && @vesper/check-lower-input::bridge_retryable_typing_detail(detail)
-}
-
 test {
-    fn test_bridge_retry_is_restricted_to_typing_refusals() -> bool {
-        let frontend = DECLINE_KIND_RANGE;
-        let checked = wrapping_mul(
-            @vesper/check-lower-input::TYPING_DETAIL_BASE,
-            DECLINE_KIND_RANGE,
-        );
-        bridge_needs_frontend(wrapping_add(DECLINE_SLICE_TYPES, frontend))
-            && !bridge_needs_frontend(DECLINE_SLICE_TYPES)
-            && !bridge_needs_frontend(wrapping_add(DECLINE_SLICE_TYPES, checked))
-            && !bridge_needs_frontend(wrapping_add(DECLINE_SLICE_LENGTH, frontend))
-            && !bridge_needs_frontend(DECLINE_COLLISION)
-            && !bridge_needs_frontend(DECLINE_PARSE)
-            && !bridge_needs_frontend(DECLINE_REWRITE)
+    use @vesper/vsys::{
+        Library,
+        LibraryAccess,
+        LibraryResult,
+        add_callback_parameter,
+        add_function,
+        add_handle,
+        add_handle_parameter,
+        add_struct_parameter,
+        add_value_parameter,
+        add_wire_integer,
+        add_wire_struct,
+        encode_or_refuse,
+        end_function,
+        new_library,
+        with_target,
+    };
+    use @vesper/vsys::lexer::VsysError;
+
+    // The descriptor built by `library`, for x86-64 Linux.
+    fn descriptor(sink library: Library) -> ChunkSeq[u8] {
+        let mut why = ChunkSeq::new[u8]();
+        let bytes = encode_or_refuse(sink library, inout why);
+        with_target(
+            in bytes.as_slice(),
+            in "x86_64-unknown-linux-gnu".as_bytes(),
+            in "sysv64".as_bytes(),
+        )
     }
-}
 
-test {
-    const WORKER_ABI: Str = "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn run(nocapture entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; }";
-    const ATOMIC_ABI: Str = "sys library Atomic ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"dynamic\", name = \"atomic\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { fn load(addr: u64, order: i32) -> ForeignVal[u32]; }";
+    fn word(in text: Str) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        r#out.extend(in text.as_bytes());
+        r#out
+    }
 
-    // What `worker_reason` answers for a refusal, which is no decline code.
+    fn returns(inout library: Library, in result: Str, errno: bool) eff [Fail[VsysError]] {
+        end_function(inout library, in LibraryResult::LrWord(word(in result)), errno);
+    }
+
+    fn add_callbacks(inout library: Library) eff [Fail[VsysError]] {
+        add_function(inout library, in "Job".as_bytes(), in "".as_bytes(), true);
+        add_value_parameter(inout library, in "ctx".as_bytes(), in "u64".as_bytes());
+        returns(inout library, in "u64", false);
+        add_function(inout library, in "Signal".as_bytes(), in "".as_bytes(), true);
+        add_value_parameter(inout library, in "sig".as_bytes(), in "i32".as_bytes());
+        returns(inout library, in "Unit", false);
+    }
+
+    // A function that takes the callback type `callback` and returns `i32`.
+    fn add_entry(inout library: Library, in name: Str, retain: bool, in callback: Str)
+        eff [Fail[VsysError]] {
+        add_function(inout library, in name.as_bytes(), in "".as_bytes(), false);
+        add_callback_parameter(
+            inout library,
+            in "entry".as_bytes(),
+            retain,
+            in callback.as_bytes(),
+        );
+        returns(inout library, in "i32", false);
+    }
+
+    // The `Host` library's wire struct, callbacks and functions; `runs` adds
+    // `run`, and `probes` an affine handle with its drop import.
+    fn fill_worker(inout library: Library, runs: bool, probes: bool) eff [Fail[VsysError]] {
+        add_wire_struct(inout library, in "PollFd".as_bytes());
+        add_wire_integer(inout library, in "fd".as_bytes(), in "i32".as_bytes());
+        add_wire_integer(inout library, in "events".as_bytes(), in "u16".as_bytes());
+        add_wire_integer(inout library, in "revents".as_bytes(), in "u16".as_bytes());
+        add_callbacks(inout library);
+        add_entry(inout library, in "start", true, in "Job");
+        if runs {
+            add_entry(inout library, in "run", false, in "Job");
+        }
+        add_entry(inout library, in "on_signal", true, in "Signal");
+        add_function(inout library, in "poll".as_bytes(), in "".as_bytes(), false);
+        add_struct_parameter(inout library, in "item".as_bytes(), true, in "PollFd".as_bytes());
+        add_value_parameter(inout library, in "n".as_bytes(), in "u64".as_bytes());
+        add_value_parameter(inout library, in "wait".as_bytes(), in "i32".as_bytes());
+        returns(inout library, in "i32", true);
+        add_function(inout library, in "copy".as_bytes(), in "".as_bytes(), false);
+        end_function(inout library, in LibraryResult::LrOptionCStr, false);
+        if probes {
+            add_handle(inout library, in "Probe".as_bytes(), false, in "release".as_bytes());
+            add_function(inout library, in "release".as_bytes(), in "".as_bytes(), false);
+            add_handle_parameter(
+                inout library,
+                in "p".as_bytes(),
+                LibraryAccess::LaSink,
+                in "Probe".as_bytes(),
+            );
+            returns(inout library, in "Unit", false);
+        }
+    }
+
+    fn host_library(runs: bool, probes: bool) -> ChunkSeq[u8] {
+        let mut library = new_library(in "Host".as_bytes(), true, in "vesper_host".as_bytes());
+        handle Fail[VsysError] in {
+            fill_worker(inout library, runs, probes);
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        descriptor(sink library)
+    }
+
+    fn worker_abi() -> ChunkSeq[u8] {
+        host_library(true, false)
+    }
+
+    fn atomic_abi() -> ChunkSeq[u8] {
+        let mut library = new_library(in "Atomic".as_bytes(), false, in "atomic".as_bytes());
+        handle Fail[VsysError] in {
+            add_function(inout library, in "load".as_bytes(), in "".as_bytes(), false);
+            add_value_parameter(inout library, in "addr".as_bytes(), in "u64".as_bytes());
+            add_value_parameter(inout library, in "order".as_bytes(), in "i32".as_bytes());
+            returns(inout library, in "u32", false);
+        } with {
+            return v => v,
+            raise(_error, _) => (),
+        };
+        descriptor(sink library)
+    }
+
+    // What `worker_reason` answers for a refusal, a reported E0831 or E0832,
+    // and another mistake: none is a decline code.
     const WORKER_REFUSED: u64 = DECLINE_BUFFER_TYPES + 1;
+    const WORKER_E0831: u64 = WORKER_REFUSED + 1;
+    const WORKER_E0832: u64 = WORKER_REFUSED + 2;
+    const WORKER_MISTAKE: u64 = WORKER_REFUSED + 3;
 
-    fn worker_reason(in source: Str, in descriptor: Str) -> u64 {
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in descriptor.as_bytes());
+    fn worker_reason(in source: Str, in library: Slice[u8]) -> u64 {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in library);
         let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-        texts.push(sink text);
+        texts.push(sink bytes);
         let lowered = lower_source(in source);
         match bridge_lower(in texts, in source, sink lowered.ast) {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
             BridgeLowered::BridgeDeclined(code) => code,
             BridgeLowered::BridgeRefused(_) => WORKER_REFUSED,
+            BridgeLowered::BridgeRejected(error) =>
+                if error.code.as_bytes().eq(in CODE_CALLBACK_ARGUMENT.as_bytes())
+            {
+                WORKER_E0831
+            } else if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+                WORKER_E0832
+            } else {
+                WORKER_MISTAKE
+            },
         }
+    }
+
+    // The source text a thread-check refusal points at, empty for any other
+    // answer.
+    fn refused_argument(in source: Str, in library: Slice[u8]) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in library);
+        let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+        texts.push(sink bytes);
+        let lowered = lower_source(in source);
+        let mut text = ChunkSeq::new[u8]();
+        if let BridgeLowered::BridgeRejected(error) = bridge_lower(
+            in texts,
+            in source,
+            sink lowered.ast,
+        ) {
+            if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+                for i in error.start..error.end {
+                    text.push(source.as_bytes().try_get(i).unwrap_or(0));
+                }
+            }
+        }
+        text
     }
 
     // Keep each full descriptor parse and rewrite within the evaluator's
@@ -2226,7 +1726,7 @@ test {
     fn test_bridge_worker_wire_loop() -> bool {
         worker_reason(
             in "enum Field: _ { Offset = 8 } fn poll(n: u64) -> i32 eff [Ffi[Host]] { let mut fd = PollFd { fd: 1, events: 1, revents: 0 }; loop { let (ready, err) = Host::poll(inout fd, n, 0); if err == 4 { continue; } return ready; } } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let mut at: u64 = 0; for _ in 0..ctx { if poll(ctx +% Field::Offset) != 0 { at = at +% 1; } } at } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2234,7 +1734,7 @@ test {
     fn test_bridge_atomic_library_keeps_the_builtin_constructor() -> bool {
         worker_reason(
             in "pub fn main() -> u32 eff [Ffi[Atomic]] { let cell: Atomic[u64] = Atomic::new(0); Atomic::load(0, 0) }",
-            in ATOMIC_ABI,
+            in atomic_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2242,7 +1742,7 @@ test {
     fn test_bridge_worker_unit_result() -> bool {
         worker_reason(
             in "fn worker(sig: i32) { } pub fn main() -> i32 eff [Ffi[Host]] { Host::on_signal(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2250,7 +1750,7 @@ test {
     fn test_bridge_worker_recursion() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } helper(ctx -% 1) } fn helper(ctx: u64) -> u64 { worker(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2260,7 +1760,7 @@ test {
     fn test_bridge_forwarded_callback() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(handler) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2268,129 +1768,134 @@ test {
     fn test_bridge_forwarded_callback_needs_a_named_function() -> bool {
         worker_reason(
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(|sig| ()) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_forwarder_is_not_a_value() -> bool {
         worker_reason(
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { let g = listen; 0 }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_bare_ffi_row_is_the_callback_row() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen(h: fn(i32) eff [Ffi]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
             && worker_reason(
                 in "fn listen(h: fn(i32) eff [Ffi, Realtime]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { 0 }",
-                in WORKER_ABI,
+                in worker_abi().as_slice(),
             )
-                == DECLINE_REWRITE
+                == WORKER_MISTAKE
     }
 
     fn test_bridge_forwarder_is_not_generic() -> bool {
         worker_reason(
             in "fn handler(sig: i32) { } fn listen[T](h: fn(i32) eff [Ffi[Host]], x: T) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler, 1) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_restricts_only_retained_bodies() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::run(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
             && worker_reason(
                 in "pub fn main() -> i32 eff [Ffi[Host]] { Host::run(|ctx| ctx) }",
-                in WORKER_ABI,
+                in worker_abi().as_slice(),
             )
-                == DECLINE_REWRITE
+                == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_tiled() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_tiled_in_helper() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_generic_entry() -> bool {
         worker_reason(
             in "fn worker[T](ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_shadowed_entry() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_closure_entry() -> bool {
         worker_reason(
             in "pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_shadowed_helper() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
+    }
+
+    fn test_bridge_thread_error_names_the_refused_callback() -> bool {
+        let source = "fn safe(ctx: u64) -> u64 { ctx } fn tiled(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { let _ = Host::start(safe); Host::start(tiled) }";
+        refused_argument(in source, in worker_abi().as_slice()).eq(in "tiled".as_bytes())
     }
 
     fn test_bridge_worker_rejects_closure_in_body() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_copied_string() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_unresolved_call() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_ignores_unreachable_tiled() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { ctx } fn unused(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2398,32 +1903,32 @@ test {
     fn test_bridge_worker_checks_else_branch() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = TiledSeq::new[u64](); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_checks_discarded_tuple() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let _ = (ctx, TiledSeq::new[u64]()); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
         worker_reason(
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     // With nothing per thread in the module, any body may run on a new thread.
     fn test_bridge_worker_admits_any_body_without_thread_storage() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let f = |x| x; let b = ChunkSeq::new[u64](); f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2431,23 +1936,23 @@ test {
     fn test_bridge_worker_rejects_non_scalar_annotation() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b: TiledSeq[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_checks_tuple_bindings() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let (a,b) = (TiledSeq::new[u64](), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_admits_boxed_values() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let b = Box::new(ctx); let s = Shared::new(ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
@@ -2455,54 +1960,30 @@ test {
     fn test_bridge_worker_admits_word_entry() -> bool {
         worker_reason(
             in "fn worker(ctx: u64) -> u64 { let w: usize = helper(wrapping_usize(ctx)); ctx } fn helper(w: usize) -> usize { w } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
-            in WORKER_ABI,
+            in worker_abi().as_slice(),
         )
             == DECLINE_NONE
     }
 
     fn test_bridge_worker_answers_drop_handles() -> bool {
-        worker_reason(
-            in "fn main() {}",
-            in "sys library Host ( target = \"x86_64-unknown-linux-gnu\", abi = \"sysv64\", link = \"static\", name = \"vesper_host\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\" ) { wire struct PollFd { fd: i32, events: u16, revents: u16, } callback Job(ctx: u64) -> ForeignVal[u64]; callback Signal(sig: i32) -> ForeignVal[Unit]; fn start(retain entry: Job) -> ForeignVal[i32]; fn on_signal(retain entry: Signal) -> ForeignVal[i32]; fn poll(nocapture inout item: PollFd, n: u64, wait: i32) -> ForeignVal[i32] errno; fn copy() -> ForeignVal[Option[CStr]]; affine extern type Probe drop release; fn release(sink p: Probe) -> ForeignVal[Unit]; }",
-        )
-            == DECLINE_NONE
+        worker_reason(in "fn main() {}", in host_library(false, true).as_slice()) == DECLINE_NONE
     }
 }
 
 // The words a decline reason is printed as.
-pub fn decline_name(decline: u64) -> Str {
-    let reason = decline_kind(decline);
+pub fn decline_name(reason: u64) -> Str {
     if reason == DECLINE_PARSE {
         "library-parse"
     } else if reason == DECLINE_GENERATE {
         "generate"
-    } else if reason == DECLINE_CALLBACK {
-        "retained callback thread affinity could not be proven (E0832)"
     } else if reason == DECLINE_COLLISION {
         "collision"
     } else if reason == DECLINE_REWRITE {
         "rewrite"
-    } else if reason == DECLINE_SLICE_TYPES {
-        "slice-types"
-    } else if reason == DECLINE_SLICE_LENGTH {
-        "slice-length"
     } else if reason == DECLINE_BUFFER_TYPES {
         "buffer-types"
     } else {
         ""
-    }
-}
-
-// A slice site's argument: span start and end, element type, nullable, in place.
-const SITE_ARG_WORDS: u64 = 5;
-
-// The encoded library of one `.vsys` text, or `None` when it does not parse.
-fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
-    handle Fail[VsysError] in {
-        Option::Some(parse_and_encode(in text.as_slice()))
-    } with {
-        return v => v,
-        raise(_e, _) => Option::None,
     }
 }
 
@@ -2511,13 +1992,13 @@ fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
 fn bridge_state(in texts: Slice[ChunkSeq[u8]]) -> (S, u64) {
     let mut state = s_new();
     for i in 0..texts.len() {
-        let encoded = match texts.try_get(i) {
-            Option::Some(t) => encode_library(in t),
-            Option::None => Option::None,
-        };
-        match encoded {
-            Option::Some(bytes) =>
-                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state),
+        match texts.try_get(i) {
+            Option::Some(bytes) => {
+                if bytes.is_empty() {
+                    return (state, DECLINE_PARSE);
+                }
+                read_library(in bytes.as_slice(), 0, bytes.len(), H_DIRECT, inout state);
+            },
             Option::None => return (state, DECLINE_PARSE),
         }
     }
@@ -2535,53 +2016,6 @@ pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 {
     reason
 }
 
-// What the first Bridge pass answers: the state to run the second pass with,
-// or why the lengths of the slice arguments could not be read.
-enum FirstPass {
-    PassMade(S),
-    PassDeclined(u64),
-}
-
-// The first Bridge pass over a copy of the module: it rewrites without the
-// slice lengths, types the result, and reads each slice argument's length
-// from its type (`len_rows` and `lens` for the second pass).
-fn first_pass(
-    sink state: S,
-    in ast: Ast,
-    in source: Str,
-    inout len_rows: ChunkSeq[u64],
-    inout lens: ChunkSeq[u64],
-) -> FirstPass {
-    let probe = ast_clone_in_heap(in ast);
-    let mut r1 = r_new(sink state, sink probe, false, in len_rows, in lens);
-    module(inout r1);
-    if r1.has_err {
-        return FirstPass::PassDeclined(DECLINE_REWRITE);
-    }
-    if r1.sites.is_empty() {
-        let untouched = r1.state;
-        return FirstPass::PassMade(untouched);
-    }
-    let no_insts = ChunkSeq::new[Inst]();
-    let no_lens = ChunkSeq::new[u64]();
-    append_generated(inout r1.ast, inout r1.state, false, in no_insts, in no_lens);
-    append_open_type(inout r1.ast, in r1.state);
-    let sites = r1.sites;
-    let mut checked_state = r1.state;
-    let declined = slice_lengths(
-        inout checked_state,
-        inout r1.ast,
-        in sites,
-        in source,
-        inout len_rows,
-        inout lens,
-    );
-    if declined != DECLINE_NONE {
-        return FirstPass::PassDeclined(declined);
-    }
-    FirstPass::PassMade(checked_state)
-}
-
 // What `bridge_lower` answers: the module the checker gets, or why this
 // rewrite does not give it.
 pub enum BridgeLowered {
@@ -2589,6 +2023,61 @@ pub enum BridgeLowered {
     BridgeDeclined(u64),
     // A use of foreign memory the rules of buffers.ves refuse: why.
     BridgeRefused(ChunkSeq[u8]),
+    // A mistake in the module's foreign calls.
+    BridgeRejected(BridgeError),
+}
+
+// A mistake in the module's foreign calls, at `start..end` of the source.
+// `code` is its diagnostic code, or "" where the language gives it none;
+// `kind` names it then.
+pub struct BridgeError {
+    pub code: Str,
+    pub kind: Str,
+    pub message: ChunkSeq[u8],
+    pub start: u64,
+    pub end: u64,
+}
+
+const CODE_CALLBACK_ARGUMENT: Str = "E0831";
+const CODE_CALLBACK_THREAD: Str = "E0832";
+const CALLBACK_THREAD_MESSAGE: Str = "C may call this kept function on another thread, where per-thread values (`TiledSeq`, regions) do not exist, and the check cannot prove that it reaches none (E0832)";
+
+// The name of a kind of mistake that has no diagnostic code.
+fn error_kind_name(kind: u8) -> Str {
+    if kind == K_MALFORMED {
+        "MalformedCapability"
+    } else if kind == K_UNKNOWN_LIBRARY {
+        "UnknownLibrary"
+    } else if kind == K_REALTIME {
+        "Realtime"
+    } else if kind == K_FOREIGN_VALUE {
+        "ForeignValue"
+    } else if kind == K_HANDLE_MISUSE {
+        "HandleMisuse"
+    } else if kind == K_FOREIGN_HANDLER {
+        "ForeignHandler"
+    } else if kind == K_UNKNOWN_FUNCTION {
+        "UnknownFunction"
+    } else {
+        ""
+    }
+}
+
+// The mistake the walk recorded, for the reader of the source.
+fn walk_error(in state: S, err: Err) -> BridgeError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in state.text[state.start(err.msg).. state.end(err.msg)]);
+    BridgeError {
+        code: if err.kind == K_CALLBACK_ARGUMENT {
+            CODE_CALLBACK_ARGUMENT
+        } else {
+            ""
+        },
+        kind: error_kind_name(err.kind),
+        message,
+        start: err.start,
+        end: err.end,
+    }
 }
 
 // Why a library function named like a carrier read is refused: the checker
@@ -2683,9 +2172,13 @@ fn foreign_memory(inout ast: Ast, in state: S, in source: Str) -> Memory {
     if !spans.is_empty() {
         let mut probe = ast_clone_in_heap(in ast);
         let mut why: u64 = 0;
-        let rows = match expression_type_rows_sites(in source, inout probe, in spans, inout why) {
-            Option::Some(r) => r,
-            Option::None => return Memory::MemoryUntyped,
+        guard let Option::Some(rows) = expression_type_rows_sites(
+            in source,
+            inout probe,
+            in spans,
+            inout why,
+        ) else {
+            return Memory::MemoryUntyped;
         };
         walk = memory_walk(inout ast, in state);
         let mut at: u64 = 0;
@@ -2711,130 +2204,55 @@ fn foreign_memory(inout ast: Ast, in state: S, in source: Str) -> Memory {
     }
 }
 
-// The state type for the tree of words `rows` holds at `at` (advancing it):
-// a named type, a tuple, or none for a type the checker does not name.
-fn read_type_tree(inout state: S, in rows: TypeRows, inout at: u64) -> u32 {
-    let tag = u64_at(in rows.words.as_slice(), at);
-    at = at +% 1;
-    if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
-        return NONE;
-    }
-    let mut name = NONE;
-    if tag == TYPE_ROW_NAMED {
-        let start = u64_at(in rows.words.as_slice(), at);
-        let len = u64_at(in rows.words.as_slice(), at +% 1);
-        at = at +% 2;
-        let text = rows.text.as_slice();
-        name = state.intern(in text[start..(start +% len)]);
-    }
-    let count = u64_at(in rows.words.as_slice(), at);
-    at = at +% 1;
-    let mut args = ChunkSeq::new[u32]();
-    args.resize(count, NONE);
-    let mut known = true;
-    for i in 0..count {
-        let arg = read_type_tree(inout state, in rows, inout at);
-        if arg == NONE {
-            known = false;
+// Where C is handed the first callback that the thread check refuses on its
+// own. The roots and closures are refused together only when one of them is,
+// so an empty span is for a list that passes.
+fn unsupported_callback(
+    in ast: Ast,
+    in state: S,
+    in roots: ChunkSeq[u32],
+    in root_spans: ChunkSeq[u64],
+    in closures: ChunkSeq[u32],
+    in closure_spans: ChunkSeq[u64],
+    in direct_calls: ChunkSeq[u32],
+) -> u64 {
+    let none = ChunkSeq::new[u32]();
+    for i in 0..roots.len() {
+        let mut one = ChunkSeq::new[u32]();
+        if let Option::Some(root) = roots.try_get(i) {
+            one.push(root);
         }
-        let _ = args.try_set(i, arg);
+        if !callbacks_supported(in ast, in state, in one, in none, in direct_calls) {
+            return root_spans.try_get(i).unwrap_or(0);
+        }
     }
-    if !known {
-        return NONE;
+    for i in 0..closures.len() {
+        let mut one = ChunkSeq::new[u32]();
+        if let Option::Some(closure) = closures.try_get(i) {
+            one.push(closure);
+        }
+        if !callbacks_supported(in ast, in state, in none, in one, in direct_calls) {
+            return closure_spans.try_get(i).unwrap_or(0);
+        }
     }
-    if tag == TYPE_ROW_NAMED {
-        state.ty_named(name, in args)
-    } else {
-        state.ty_tuple(in args)
-    }
+    0
 }
 
-// Pass 1's slice sites with the lengths the checker's types of their
-// arguments give: the rows (call start, end, first, count) into the lengths.
-// `None` for a module the checker does not type or a slice the lengths reject.
-fn slice_lengths(
-    inout state: S,
-    inout probe: Ast,
-    in sites: ChunkSeq[u64],
-    in source: Str,
-    inout len_rows: ChunkSeq[u64],
-    inout lens: ChunkSeq[u64],
-) -> u64 {
-    len_rows.clear();
-    let mut at: u64 = 0;
-    for guard in 0..sites.len() {
-        if at >= sites.len() {
-            break;
-        }
-        let count = u64_at(in sites.as_slice(), at +% 2);
-        at = at +% 3;
-        for i in 0..count {
-            len_rows.push(u64_at(in sites.as_slice(), at));
-            len_rows.push(u64_at(in sites.as_slice(), at +% 1));
-            at = at +% SITE_ARG_WORDS;
-        }
-    }
-    let mut why: u64 = 0;
-    let Option::Some(rows) = expression_type_rows_sites(
-        in source,
-        inout probe,
-        in len_rows,
-        inout why,
-    ) else {
-        return DECLINE_SLICE_TYPES +% (why *% DECLINE_KIND_RANGE);
-    };
-    len_rows.clear();
-    let mut at_site: u64 = 0;
-    let mut at_type: u64 = 0;
-    for guard in 0..sites.len() {
-        if at_site >= sites.len() {
-            break;
-        }
-        let call_start = u64_at(in sites.as_slice(), at_site);
-        let call_end = u64_at(in sites.as_slice(), at_site +% 1);
-        let count = u64_at(in sites.as_slice(), at_site +% 2);
-        at_site = at_site +% 3;
-        len_rows.push(call_start);
-        len_rows.push(call_end);
-        len_rows.push(lens.len());
-        len_rows.push(count);
-        for i in 0..count {
-            let arg_start = u64_at(in sites.as_slice(), at_site);
-            let arg_end = u64_at(in sites.as_slice(), at_site +% 1);
-            let element = n32(u64_at(in sites.as_slice(), at_site +% 2));
-            let nullable = u64_at(in sites.as_slice(), at_site +% 3) == 1;
-            let in_place = u64_at(in sites.as_slice(), at_site +% 4) == 1;
-            at_site = at_site +% SITE_ARG_WORDS;
-            let ty = read_type_tree(inout state, in rows, inout at_type);
-            let mut err = no_err();
-            let n = slice_length(
-                inout state,
-                ty,
-                element,
-                nullable,
-                in_place,
-                arg_start,
-                arg_end,
-                inout err,
-            );
-            if err.msg != NONE {
-                return DECLINE_SLICE_LENGTH;
-            }
-            lens.push(n);
-        }
-    }
-    DECLINE_NONE
+// A source span in one word, its start in the high half.
+fn packed_span(start: u32, end: u32) -> u64 {
+    (w(start) << SPAN_HALF_BITS) | w(end)
 }
+
+const SPAN_HALF_BITS: u64 = 32;
+const SPAN_END_MASK: u64 = 4294967295;
 
 // The module the checker gets for a package that imports the libraries of
-// `texts` (each a `.vsys` source with its target filled in), or the reason
+// `texts` (each a canonical descriptor for the target), or the reason
 // the rewrite cannot give it: a library that does not parse, a
 // collision, a rewrite error, a slice the lengths reject, a callback outside
 // the supported subset, or a storage feature with unrun checks.
 // `source` is the text the module's spans index. The libraries are `Direct`,
 // as `check` loads them.
-// With a slice parameter the first pass records the slice sites and the
-// checker types the module it gives, as `slice_arities` does.
 pub fn bridge_lower(
     in texts: ChunkSeq[ChunkSeq[u8]],
     in source: Str,
@@ -2854,22 +2272,19 @@ pub fn bridge_lower(
     }
     // The handles' drop functions, whose foreign calls the rewrite lowers.
     let mut ast = ast;
-    append_drops(inout ast, in state);
-    let mut len_rows = ChunkSeq::new[u64]();
-    let mut lens = ChunkSeq::new[u64]();
-    let ready = if has_slice_parameters(in state) {
-        match first_pass(sink state, in ast, in source, inout len_rows, inout lens) {
-            FirstPass::PassMade(made) => made,
-            FirstPass::PassDeclined(why) => return BridgeLowered::BridgeDeclined(why),
-        }
-    } else {
-        state
-    };
-    let mut r = r_owned(sink ready, sink ast, true, sink len_rows, sink lens);
+    let mut sequences = sequence_types_new();
+    collect_sequence_types(inout sequences, in ast);
+    append_drops(inout ast, in state, in sequences);
+    let mut r = r_new(sink state, sink ast);
     r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
     module(inout r);
     if r.has_err {
-        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        // A function shape the rewrite does not lower is its own limit, not
+        // a mistake in the module.
+        if r.err.kind == K_UNSUPPORTED {
+            return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        }
+        return BridgeLowered::BridgeRejected(walk_error(in r.state, r.err));
     }
     if !callbacks_supported(
         in r.ast,
@@ -2878,155 +2293,33 @@ pub fn bridge_lower(
         in r.callback_closures,
         in r.direct_calls,
     ) {
-        return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in CALLBACK_THREAD_MESSAGE.as_bytes());
+        let span = unsupported_callback(
+            in r.ast,
+            in r.state,
+            in r.callback_roots,
+            in r.root_spans,
+            in r.callback_closures,
+            in r.closure_spans,
+            in r.direct_calls,
+        );
+        return BridgeLowered::BridgeRejected(
+            BridgeError {
+                code: CODE_CALLBACK_THREAD,
+                kind: "",
+                message,
+                start: span >> SPAN_HALF_BITS,
+                end: span & SPAN_END_MASK,
+            },
+        );
     }
-    let insts = used_instances(in r);
-    let inst_lens = r.inst_lens;
-    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
+    let used = r.used;
+    append_generated(inout r.ast, inout r.state, in used);
     let mut lowered = r.ast;
     match foreign_memory(inout lowered, in r.state, in source) {
         Memory::MemoryKept => BridgeLowered::BridgeModule(lowered),
         Memory::MemoryMisused(why) => BridgeLowered::BridgeRefused(why),
         Memory::MemoryUntyped => BridgeLowered::BridgeDeclined(DECLINE_BUFFER_TYPES),
     }
-}
-
-// The same work without the text: its length, for timing.
-pub fn ffi_rewrite_count(in input: Str, in source: Str) -> u64 {
-    let state = run(in input.as_bytes(), in source);
-    state.r#out.len()
-}
-
-fn pack(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
-    let n = text.len();
-    let mut r#out = ChunkSeq::with_capacity[u64]((n >> 3) +% 2);
-    r#out.push(n);
-    let mut word: u64 = 0;
-    let mut filled: u32 = 0;
-    for i in 0..n {
-        let byte = widen_u64(u8_at(in text.as_slice(), i));
-        word = word | wrapping_shl_u64(byte, filled *% 8);
-        filled = filled +% 1;
-        if filled == 8 {
-            r#out.push(word);
-            word = 0;
-            filled = 0;
-        }
-    }
-    if filled != 0 {
-        r#out.push(word);
-    }
-    r#out
-}
-
-// A type of the buffer check's input (`buffer_input`): 0 other, 1 named
-// (name, n, n
-// types), 2 tuple (n, n types).
-fn read_ty(inout reader: Reader, in bytes: Slice[u8], inout ast: Ast, inout walk: W) -> u32 {
-    let kind = reader.word(in bytes);
-    if kind == 0 {
-        return 0;
-    }
-    let mut name: u32 = NONE;
-    if kind == 1 {
-        let (name_start, name_end) = reader.text(in bytes);
-        let mut text = String::new();
-        for i in name_start..name_end {
-            match bytes.try_get(i) {
-                Option::Some(byte) => {
-                    let _ = text.push_char(wrapping_u32(widen_u64(byte)));
-                }
-                Option::None => {}
-            }
-        }
-        name = ast.names.intern(in text).id();
-    }
-    let item_count = reader.word(in bytes);
-    let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
-    for i in 0..item_count {
-        let item = read_ty(inout reader, in bytes, inout ast, inout walk);
-        items.push(item);
-    }
-    let resolved = walk.ty(if kind == 1 { 1 } else { 2 }, name, in items);
-    return_vector[u32](inout walk.work.ids, sink items);
-    resolved
-}
-
-// The harness entry of buffers.ves: the case `input` (the rewrite's, then
-// the buffer type names and the checker's expression types) and `source`.
-// The source gets its drop items and the pass-2 rewrite, as in
-// `check_module`; the text is `ok`, or the first refusal (`err @start..end
-// message`).
-pub fn ffi_buffer_text(in input: Str, in source: Str) -> ChunkSeq[u64] {
-    let bytes = input.as_bytes();
-    let mut state = s_new();
-    let mut reader = Reader { pos: 0, stop: bytes.len() };
-    let lib_count = reader.word(in bytes);
-    for i in 0..lib_count {
-        let handler = reader.word(in bytes);
-        let (desc_start, desc_end) = reader.text(in bytes);
-        read_library(in bytes, desc_start, desc_end, handler, inout state);
-    }
-    let lengths = read_lengths(inout reader, in bytes);
-
-    let gen_error = generate(inout state);
-    state.r#out.clear();
-    if gen_error.msg != NONE {
-        state.r#out.extend(in "generate err\n".as_bytes());
-        return pack(in state.r#out);
-    }
-    let lowered = lower_source(in source);
-    let mut ast = lowered.ast;
-    append_drops(inout ast, in state);
-    let mut r = r_owned(sink state, sink ast, true, sink lengths.len_rows, sink lengths.lens);
-    module(inout r);
-    r.bytes.clear();
-    if r.has_err {
-        r.bytes.extend(in "rewrite err\n".as_bytes());
-        return pack(in r.bytes);
-    }
-    let mut walk = w_new(inout r.ast);
-    let buffer_count = reader.word(in bytes);
-    for i in 0..buffer_count {
-        let (name_start, name_end) = reader.text(in bytes);
-        let mut text = String::new();
-        for j in name_start..name_end {
-            match bytes.try_get(j) {
-                Option::Some(byte) => {
-                    let _ = text.push_char(wrapping_u32(widen_u64(byte)));
-                }
-                Option::None => {}
-            }
-        }
-        let name = r.ast.names.intern(in text).id();
-        walk.add_buffer(name);
-    }
-    let type_count = reader.word(in bytes);
-    for i in 0..type_count {
-        let start = reader.word(in bytes);
-        let end = reader.word(in bytes);
-        let ty = read_ty(inout reader, in bytes, inout r.ast, inout walk);
-        walk.record(start, end, ty);
-    }
-    if check_buffers(in r.ast, inout walk) {
-        r.bytes.extend(in "err @".as_bytes());
-        push_dec(inout r.bytes, widen_u64(walk.err_start));
-        r.bytes.extend(in "..".as_bytes());
-        push_dec(inout r.bytes, widen_u64(walk.err_end));
-        r.bytes.push(32);
-        for i in 0..walk.msg.len() {
-            r.bytes.push(u8_at(in walk.msg.as_slice(), i));
-        }
-        r.bytes.push(10);
-    } else {
-        r.bytes.extend(in "ok\n".as_bytes());
-    }
-    pack(in r.bytes)
-}
-
-fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
-    if value >= 10 {
-        push_dec(inout r#out, value / 10);
-    }
-    r#out.push(wrapping_u8((value % 10) +% 48));
 }

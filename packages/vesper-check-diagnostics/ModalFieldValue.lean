@@ -46,7 +46,7 @@ def initialField (ty : UInt32) :=
   { typed ty with bits := (typed ty).bits ||| annotation ty }
 
 def absentField : Value :=
-  ⟨missing, missing, missing, missing, layout.external, missing, layout.pinned ||| layout.owned⟩
+  ⟨missing, missing, missing, missing, layout.external, missing, layout.pinned ||| layout.owned, missing⟩
 
 theorem field_value_loop (variant : ValueVariantResume) (cut : ValueFieldResume) (extra : Nat)
     (j vBound i aBound : UInt64) (a : AdtNode) (v : VariantNode) (l bound : UInt64) (n : Nat)

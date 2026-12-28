@@ -1,0 +1,363 @@
+// Convert source literals into typed values without passing source tokens
+// directly to a C compiler. Escaping each byte with three octal digits keeps
+// adjacent bytes (including NUL) separate in the generated string.
+use @vesper-std/sugar::guard;
+use @vesper-std/bytes::ascii::{
+    APOSTROPHE,
+    BACKSLASH,
+    CARRIAGE_RETURN,
+    CLOSE_BRACE,
+    DIGIT_ZERO,
+    DOT,
+    LOWER_A,
+    LOWER_B,
+    LOWER_F,
+    LOWER_N,
+    LOWER_R,
+    LOWER_T,
+    LOWER_U,
+    LOWER_X,
+    NEWLINE,
+    OPEN_BRACE,
+    QUOTE,
+    TAB,
+    UNDERSCORE,
+    UPPER_A,
+    UPPER_F,
+};
+use @vesper-std/fmt::text::{push_u64, push_u64_radix};
+use self::frame::{Val, reject, val};
+use self::gen::Gen;
+use self::lex::digit;
+use self::text::{begins, char_at, copy_text, ends, find};
+use self::tree::{ATOM, UNARY};
+use self::types::{WIDE_BITS, WORD_BITS, signed, wide, width};
+
+const LOWER_I: u8 = 105;
+const OCTAL: u64 = 8;
+const OCTAL_WIDTH: u64 = 3;
+const HEX: u64 = 16;
+const DECIMAL: u64 = 10;
+const BINARY: u64 = 2;
+const RADIX_PREFIX: u64 = 2;
+const HEX_BYTE_DIGITS: u64 = 2;
+const UNICODE_DIGITS: u64 = 6;
+
+fn hex(c: u8) -> u64 {
+    if digit(c) {
+        return widen_u64(c -% DIGIT_ZERO);
+    }
+    if c >= LOWER_A && c <= LOWER_F {
+        return DECIMAL +% widen_u64(c -% LOWER_A);
+    }
+    if c >= UPPER_A && c <= UPPER_F {
+        return DECIMAL +% widen_u64(c -% UPPER_A);
+    }
+    HEX
+}
+
+fn escape(in s: Str, start: u64, end: u64) -> Option[u64] {
+    if end <= start || end -% start > UNICODE_DIGITS {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for i in start..end {
+        let d = hex(char_at(in s, i));
+        if d >= HEX {
+            return Option::None;
+        }
+        value = value *% HEX +% d;
+    }
+    Option::Some(value)
+}
+
+fn decode(in s: Str, first: u64) -> Option[ChunkSeq[u8]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut i = first +% 1;
+    let end = s.len() -% 1;
+    if i > end || char_at(in s, first) != char_at(in s, end) {
+        return Option::None;
+    }
+    loop {
+        if i == end {
+            break;
+        }
+        let ch = char_at(in s, i);
+        i = i +% 1;
+        if ch != BACKSLASH {
+            bytes.push(ch);
+            continue;
+        }
+        if i >= end {
+            return Option::None;
+        }
+        let code = char_at(in s, i);
+        i = i +% 1;
+        match code {
+            LOWER_N => bytes.push(NEWLINE),
+            LOWER_R => bytes.push(CARRIAGE_RETURN),
+            LOWER_T => bytes.push(TAB),
+            DIGIT_ZERO => bytes.push(0),
+            APOSTROPHE | QUOTE | BACKSLASH => bytes.push(code),
+            LOWER_X => {
+                let stop = i +% HEX_BYTE_DIGITS;
+                if stop > end {
+                    return Option::None;
+                }
+                let n = escape(in s, i, stop)?;
+                bytes.push(wrapping_u8(n));
+                i = stop;
+            },
+            LOWER_U => {
+                if char_at(in s, i) != OPEN_BRACE {
+                    return Option::None;
+                }
+                let stop = find(in s, i, CLOSE_BRACE);
+                if stop >= end {
+                    return Option::None;
+                }
+                let n = escape(in s, i +% 1, stop)?;
+                let mut tmp = String::new();
+                if !tmp.push_char(wrapping_u32(n)) {
+                    return Option::None;
+                }
+                bytes.extend(in tmp.as_bytes());
+                i = stop +% 1;
+            },
+            _ => return Option::None,
+        }
+    }
+    Option::Some(bytes)
+}
+
+pub fn bytes_literal(inout g.{db}: Gen, in bytes: Slice[u8], binary: bool) -> Val {
+    let mut text = copy_text(in "v_view(\"");
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        text.push_str(in "\\");
+        push_u64_radix(inout text, widen_u64(b), OCTAL, OCTAL_WIDTH);
+    }
+    text.push_str(in "\",");
+    push_u64(inout text, bytes.len());
+    text.push_str(in ")");
+    let byte = g.lit(in "u8");
+    let ty = if binary {
+        g.db.one(in "Slice", byte)
+    } else {
+        g.lit(in "Str")
+    };
+    val(ty, g.lit(in text.as_str()))
+}
+
+pub fn quoted(inout g.{db}: Gen, in s: Str, key: u64) -> Val {
+    let binary = char_at(in s, 0) == LOWER_B;
+    let start: u64 = if binary { 1 } else { 0 };
+    guard let Option::Some(bytes) = decode(in s, start) else {
+        return reject(inout g, in "invalid escape", key);
+    };
+    if char_at(in s, start) == QUOTE {
+        return bytes_literal(inout g, in bytes.as_slice(), binary);
+    }
+    if binary {
+        if bytes.len() != 1 {
+            return reject(inout g, in "expected one byte", key);
+        }
+        let ty = g.lit(in "u8");
+        return val(ty, g.num(widen_u64(bytes.try_get(0).unwrap_or(0))));
+    }
+    if let Option::Some(text) = String::from_utf8(in bytes.as_slice()) {
+        if let Option::Some((ch, end)) = text.as_str().next_char(0) {
+            if end == text.len() {
+                let ty = g.lit(in "char");
+                return val(ty, g.num(widen_u64(ch)));
+            }
+        }
+    }
+    reject(inout g, in "expected one Unicode scalar", key)
+}
+
+fn integer(inout g: Gen, n: u128, ty: u64) -> Val {
+    let low = g.num(wrapping_u64(n));
+    if wide(in g.db, ty) {
+        let high = g.num(wrapping_u64(n >> WORD_BITS));
+        return val(ty, g.two(in "v_pair($ULL,$ULL)", low, high));
+    }
+    // The bits of a negative value mean it only at its own width.
+    if signed(in g.db, ty) {
+        let ct = g.ctype(ty);
+        return val(ty, g.two(in "(($)$ULL)", ct, low));
+    }
+    val(ty, g.one(in "$ULL", low))
+}
+
+fn max_unsigned(bits: u64) -> u128 {
+    wrapping_shr_u128(u128::MAX, wrapping_u32(WIDE_BITS -% bits))
+}
+
+fn sign_bit(bits: u64) -> u128 {
+    wrapping_shl_u128(1, wrapping_u32(bits -% 1))
+}
+
+pub fn limit(inout g: Gen, ty: u64, maximum: bool) -> Val {
+    let bits = width(in g.db, ty);
+    if bits == 0 {
+        return reject(inout g, in "expected integer type", ty);
+    }
+    let sign = signed(in g.db, ty);
+    let n: u128 = if maximum {
+        if sign {
+            sign_bit(bits) -% 1
+        } else {
+            max_unsigned(bits)
+        }
+    } else if sign {
+        sign_bit(bits)
+    } else {
+        0
+    };
+    integer(inout g, n, ty)
+}
+
+// The sign belongs to the literal. In particular, the magnitude of a
+// signed minimum is one larger than that type's largest positive integer.
+pub fn magnitude(inout g: Gen, n: u128, explicit: u64, want: u64, negative: bool) -> Val {
+    let ty = if explicit != 0 {
+        explicit
+    } else if width(in g.db, want) != 0 && (!negative || signed(in g.db, want)) {
+        want
+    } else if negative {
+        if n <= sign_bit(WORD_BITS) {
+            g.lit(in "i64")
+        } else {
+            g.lit(in "i128")
+        }
+    } else if n > max_unsigned(WORD_BITS) {
+        g.lit(in "u128")
+    } else {
+        g.lit(in "u64")
+    };
+    let bits = width(in g.db, ty);
+    if bits == 0 {
+        return reject(inout g, in "invalid literal type", ty);
+    }
+    let sign = signed(in g.db, ty);
+    if negative {
+        if !sign || n > sign_bit(bits) {
+            return reject(inout g, in "negative literal outside", ty);
+        }
+        return integer(inout g, (0 -% n) & max_unsigned(bits), ty);
+    }
+    if n > max_unsigned(bits) || (sign && n >= sign_bit(bits)) {
+        return reject(inout g, in "positive literal outside", ty);
+    }
+    integer(inout g, n, ty)
+}
+
+fn decimal_float(inout g.{db.lex}: Gen, in s: Str, want: u64, negative: bool) -> Val {
+    let typed = ends(in s, in "f32") || ends(in s, in "f64");
+    let short = ends(in s, in "f32") || !typed && g.db.lex.n.eq(want, in "f32");
+    let end = if typed {
+        s.len() -% "f64".len()
+    } else {
+        s.len()
+    };
+    let mut dot = false;
+    let mut value = String::new();
+    if negative {
+        value.push_str(in "-");
+    }
+    for i in 0..end {
+        let c = char_at(in s, i);
+        if c == DOT && !dot {
+            dot = true;
+        } else if c == UNDERSCORE {
+            continue;
+        } else if !digit(c) {
+            return reject(inout g, in "invalid decimal float", 0);
+        }
+        value.push_char(widen_u32(c));
+    }
+    if !dot {
+        value.push_str(in ".0");
+    }
+    // C reads an unsuffixed constant as a double.
+    if short {
+        value.push_str(in "f");
+    }
+    let t = if short {
+        g.lit(in "f32")
+    } else {
+        g.lit(in "f64")
+    };
+    val(t, g.lit(in value.as_str()))
+}
+
+// Whether `s` is an integer literal that names no type.
+pub fn untyped_integer(in s: Str) -> bool {
+    digit(char_at(in s, 0))
+        && find(in s, 0, LOWER_U) == s.len()
+        && find(in s, 0, LOWER_I) == s.len()
+        && (begins(in s, in "0x")
+            || find(in s, 0, DOT) == s.len() && !ends(in s, in "f32") && !ends(in s, in "f64"))
+}
+
+// Whether the expression `id` is such a literal, negated or not.
+pub fn untyped(inout g: Gen, id: u64) -> bool {
+    let node = g.t.node(id);
+    if node.kind == UNARY && g.eq(node.key, in "-") {
+        return untyped(inout g, node.a);
+    }
+    if node.kind != ATOM {
+        return false;
+    }
+    let text = g.db.lex.n.text(node.key);
+    untyped_integer(in text.as_str())
+}
+
+pub fn numeric(inout g: Gen, in s: Str, want: u64, negative: bool) -> Val {
+    let radix = if begins(in s, in "0x") {
+        HEX
+    } else if begins(in s, in "0b") {
+        BINARY
+    } else if begins(in s, in "0o") {
+        OCTAL
+    } else {
+        DECIMAL
+    };
+    if radix == DECIMAL
+        && (find(in s, 0, DOT) < s.len() || ends(in s, in "f32") || ends(in s, in "f64"))
+    {
+        return decimal_float(inout g, in s, want, negative);
+    }
+    let mut i: u64 = if radix == DECIMAL { 0 } else { RADIX_PREFIX };
+    let mut n: u128 = 0;
+    let mut any = false;
+    loop {
+        if i >= s.len() {
+            break;
+        }
+        let c = char_at(in s, i);
+        if c == UNDERSCORE {
+            i = i +% 1;
+            continue;
+        }
+        let d = hex(c);
+        if d >= radix {
+            break;
+        }
+        guard let Option::Some(product) = checked_mul_u128(n, widen_u128(radix)) else {
+            return reject(inout g, in "literal exceeds 128 bits", 0);
+        };
+        n = match checked_add_u128(product, widen_u128(d)) {
+            Option::Some(v) => v,
+            Option::None => return reject(inout g, in "literal exceeds 128 bits", 0),
+        };
+        any = true;
+        i = i +% 1;
+    }
+    if !any {
+        return reject(inout g, in "empty integer literal", 0);
+    }
+    let suffix = g.lit(in s[i..s.len()]);
+    magnitude(inout g, n, suffix, want, negative)
+}

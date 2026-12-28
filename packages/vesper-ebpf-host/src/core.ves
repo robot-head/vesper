@@ -7,6 +7,7 @@ use @vesper/ebpf::core::{
     ARR_BAD_INDEX,
     ARR_OUT_OF_RANGE,
     CORE_ACCESS,
+    CORE_AMBIGUOUS,
     CORE_BITFIELD,
     CORE_EMPTY_ACCESS,
     CORE_ENUMERATOR,
@@ -24,6 +25,8 @@ use @vesper/ebpf::core::{
     LOCAL_TAG_PTR,
     LOCAL_TAG_STRUCT,
     LOCAL_TAG_VOID,
+    MIXED_SHAPE,
+    NO_SHAPE,
     PATCH_BAD_INSN,
     PATCH_IMM,
     PATCH_NEXT_IMM,
@@ -31,18 +34,26 @@ use @vesper/ebpf::core::{
     PATCH_OK,
     PATCH_PAST_END,
     PATCH_VALUE,
+    POISON_CODE,
+    POISON_HELPER,
     RESULT_STATUS,
+    UNRESOLVED_ZERO,
     VALUES_CODE,
     VALUES_DETAIL,
     VALUES_FOUND,
+    access_code,
     access_string,
+    agreed_shape,
     combine,
     essential_name_len,
     filter_candidates,
+    local_shape,
     local_type_size,
     local_value,
     parse_array_index,
     patch_insn,
+    target_shape,
+    unresolved,
     values_over,
 };
 use @vesper/ebpf::insn::{BpfClass, RawInsn};
@@ -674,6 +685,79 @@ impl CoreSpec {
         }
     }
 
+    // The shape (`access_code`) the program's type gives the field.
+    pub fn local_field_shape(in self) -> u64 {
+        local_shape(in self.words.as_slice(), in self.access.as_slice())
+    }
+
+    // The refusal of a memory access whose field the candidates shape
+    // differently.
+    pub fn disagreement(in self) -> CoreError {
+        self.result_error(CORE_AMBIGUOUS, 0)
+    }
+
+    pub fn reads_field_offset(in self) -> bool {
+        self.kind == CoreReloc::FieldByteOffset
+    }
+
+    // The shape (`access_code`) of the field in the candidates of `target`
+    // at or above `from`.
+    fn shape_in(in self, in target: Btf, from: u64) -> u64 {
+        let cands = self.candidates(in target, from);
+        target_shape(
+            in self.words.as_slice(),
+            in self.text.as_slice(),
+            in self.access.as_slice(),
+            in target.table.tab.as_slice(),
+            in target.table.idx.as_slice(),
+            in target.table.strs.as_slice(),
+            in cands.as_slice(),
+        )
+    }
+
+    // What applying the relocation writes for the target of `vmlinux` and
+    // `modules`: the value, or `None` when the instruction is to be poisoned,
+    // and the field's shape there.
+    pub fn resolve(
+        in self,
+        in vmlinux: Btf,
+        inout modules: ChunkSeq[Btf],
+        local_id: u64,
+    ) -> (Option[u64], u64) eff [Fail[CoreError]] {
+        if self.kind == CoreReloc::TypeIdLocal {
+            return (Option::Some(self.local_value_with(local_id)), NO_SHAPE);
+        }
+        let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut shape = NO_SHAPE;
+        let cands = self.candidates(in vmlinux, 0);
+        if !cands.is_empty() || modules.is_empty() {
+            self.collect_values(in vmlinux, 0, inout values);
+            shape = self.shape_in(in vmlinux, 0);
+        } else {
+            for i in 0..modules.len() {
+                match modules.try_get_mut(i) {
+                    Option::Some(m) => {
+                        let from = m.base_len;
+                        self.collect_values(in m, from, inout values);
+                        shape = agreed_shape(shape, self.shape_in(in m, from));
+                    },
+                    Option::None => (),
+                }
+            }
+        }
+        let mut r#out: u64 = 0;
+        let code = combine(self.kind, in values.as_slice(), inout r#out);
+        if code == CORE_OK {
+            (Option::Some(r#out), shape)
+        } else if code != CORE_NO_MATCH {
+            Fail::raise(self.result_error(code, 0))
+        } else if unresolved(self.kind) == UNRESOLVED_ZERO {
+            (Option::Some(0), shape)
+        } else {
+            (Option::None, shape)
+        }
+    }
+
     pub fn combine_values(in self, in values: ChunkSeq[u64]) -> u64 eff [Fail[CoreError]] {
         let mut r#out: u64 = 0;
         let code = combine(self.kind, in values.as_slice(), inout r#out);
@@ -743,6 +827,59 @@ fn patch_detail(detail: u64) -> Str {
     } else {
         "unsupported instruction for a CO-RE relocation"
     }
+}
+
+// Replaces the instruction at `slot`, both halves of an `LD_IMM64`, with a
+// call the kernel refuses if it can be reached (libbpf's poisoned
+// relocation).
+pub fn poison_insn(inout insns: ChunkSeq[RawInsn], slot: u64) {
+    let Option::Some(found) = insns.try_get(slot) else {
+        return;
+    };
+    let call = RawInsn {
+        code: wrapping_u8(POISON_CODE),
+        dst: 0,
+        src: 0,
+        off: 0,
+        imm: wrapping_i32(POISON_HELPER),
+    };
+    let wide = (found.code & BpfClass::Mask) == BpfClass::Ld;
+    let _first = insns.try_set(slot, call);
+    if wide {
+        let _second = insns.try_set(slot +% 1, call);
+    }
+}
+
+// Gives the load or store at `slot` the size of the kernel's field, shaped
+// `target`, or poisons it when the size cannot change from `local`. Answers
+// `false` for a load or store when the candidates disagree on the shape.
+pub fn resize_access(inout insns: ChunkSeq[RawInsn], slot: u64, local: u64, target: u64) -> bool {
+    let Option::Some(i) = insns.try_get(slot) else {
+        return true;
+    };
+    let class = i.code & BpfClass::Mask;
+    if class != BpfClass::Ldx && class != BpfClass::St && class != BpfClass::Stx {
+        return true;
+    }
+    if target == MIXED_SHAPE && local != NO_SHAPE {
+        return false;
+    }
+    match access_code(widen_u64(i.code), local, target) {
+        Option::Some(code) => {
+            let _a = insns.try_set(
+                slot,
+                RawInsn {
+                    code: wrapping_u8(code),
+                    dst: i.dst,
+                    src: i.src,
+                    off: i.off,
+                    imm: i.imm,
+                },
+            );
+        },
+        Option::None => poison_insn(inout insns, slot),
+    }
+    true
 }
 
 // Write `value` into the instruction at `slot`, which must hold `expected`.

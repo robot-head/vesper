@@ -1,0 +1,81 @@
+// The echo responder counts the stream bytes of the replies it keeps, and none
+// of a reply too large to send. The exit status is zero, or the number of the
+// first check that failed.
+use @vesper/warp-tls::raw::{Responder, raw_new, respond};
+use @vesper/warp::FrameErr;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+
+const MTU: u64 = 1200;
+const EXPONENT: u8 = 3;
+const RTT_NS: u64 = 1000000;
+const HISTORY: u64 = 4;
+const SLOTS: u64 = 1;
+// Two bytes of stream zero, with the length written.
+const SHORT_STREAM: Str = "\x0a\x00\x02ab";
+const SHORT_BYTES: u64 = 2;
+// Stream four with no length: it takes the rest of the packet, so its echo,
+// which writes the length, does not fit beside another frame.
+const OPEN_STREAM: Str = "\x08\x04";
+
+fn echo(in first: Str, in second: Str, pad: bool) -> (u64, u64)
+    eff [
+        Fail[SpaceError],
+        Fail[RecoveryError],
+        Fail[FrameErr],
+    ] {
+    let mut raw = raw_new(
+        Responder::Echo,
+        MTU,
+        0,
+        EXPONENT,
+        EXPONENT,
+        RTT_NS,
+        HISTORY,
+        SLOTS,
+        RTT_NS,
+        0,
+    );
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in first.as_bytes());
+    request.extend(in second.as_bytes());
+    if pad {
+        request.resize(raw.path.limit, 0);
+    }
+    respond(inout raw, in request.as_slice(), true);
+    (raw.report.echoed_bytes, raw.report.oversize_replies)
+}
+
+fn checks() -> i32 eff [Fail[SpaceError], Fail[RecoveryError], Fail[FrameErr]] {
+    let (kept, none_dropped) = echo(in SHORT_STREAM, in "", false);
+    if kept != SHORT_BYTES || none_dropped != 0 {
+        return 1;
+    }
+    let (counted, dropped) = echo(in SHORT_STREAM, in OPEN_STREAM, true);
+    if dropped != 1 {
+        return 2;
+    }
+    if counted != 0 {
+        return 3;
+    }
+    0
+}
+
+fn main() -> i32 {
+    handle Fail[SpaceError] in {
+        handle Fail[RecoveryError] in {
+            handle Fail[FrameErr] in {
+                checks()
+            } with {
+                return v => v,
+                raise(_, _) => 4,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => 5,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => 6,
+    }
+}

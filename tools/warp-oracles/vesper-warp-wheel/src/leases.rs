@@ -28,9 +28,9 @@ pub const MAX_PACKET_NUMBER: u64 = 1 << 62;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PacketNumberSpace {
     /// Initial packets.
-    Initial,
+    InitialSpace,
     /// Handshake packets.
-    Handshake,
+    HandshakeSpace,
     /// 0-RTT and 1-RTT packets.
     ApplicationData,
 }
@@ -48,9 +48,9 @@ pub struct LeaseKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParkErrorKind {
     /// The packet number is `>= 2^62`.
-    PacketNumberOutOfRange,
+    PacketNumberTooLarge,
     /// A lease is already parked under this key.
-    Duplicate,
+    DuplicatePacket,
     /// All lease slots are in use.
     Full,
     /// The PTO deadline exceeds [`MAX_TIME_NS`].
@@ -84,8 +84,8 @@ impl<L> fmt::Debug for ParkError<L> {
 impl<L> fmt::Display for ParkError<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let what = match self.kind {
-            ParkErrorKind::PacketNumberOutOfRange => "packet number is not below 2^62",
-            ParkErrorKind::Duplicate => "a lease is already parked for this packet",
+            ParkErrorKind::PacketNumberTooLarge => "packet number is not below 2^62",
+            ParkErrorKind::DuplicatePacket => "a lease is already parked for this packet",
             ParkErrorKind::Full => "lease table is at capacity",
             ParkErrorKind::DeadlineOutOfRange => "PTO deadline exceeds MAX_TIME_NS",
         };

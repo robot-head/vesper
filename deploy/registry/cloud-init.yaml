@@ -1,7 +1,15 @@
 #cloud-config
-# First boot of the registry server: gVisor's `runsc` from its own package
-# source, and the data disk at /var/lib/loom. The disk is formatted only when
-# it holds no filesystem.
+# First boot of the registry server: the data disk at /var/lib/loom, formatted
+# only when it holds no filesystem; gVisor's `runsc` and Google's `gcloud` from
+# their own package sources; the Caddy web server; and the service that runs
+# `loom-local` once its programs are copied in and the registry is made.
+# Terraform fills the file contents in (server.tf).
+users:
+  - default
+  - name: loom
+    system: true
+    no_create_home: true
+    shell: /usr/sbin/nologin
 apt:
   sources:
     gvisor:
@@ -36,10 +44,35 @@ apt:
         umDySUl5wPaAaALgzA==
         =5/8T
         -----END PGP PUBLIC KEY BLOCK-----
+    google-cloud-cli:
+      source: "deb [signed-by=$KEY_FILE] https://packages.cloud.google.com/apt cloud-sdk main"
+      key: |
+        -----BEGIN PGP PUBLIC KEY BLOCK-----
+
+        xsBNBGCRt7MBCADkYJHHQQoL6tKrW/LbmfR9ljz7ib2aWno4JO3VKQvLwjyUMPpq
+        /SXXMOnx8jXwgWizpPxQYDRJ0SQXS9ULJ1hXRL/OgMnZAYvYDeV2jBnKsAIEdiG/
+        e1qm8P4W9qpWJc+hNq7FOT13RzGWRx57SdLWSXo0KeY38r9lvjjOmT/cuOcmjwlD
+        T9XYf/RSO+yJ/AsyMdAr+ZbDeQUd9HYJiPdI04lGaGM02MjDMnx+monc+y54t+Z+
+        ry1WtQdzoQt9dHlIPlV1tR+xV5DHHsejCZxu9TWzzSlL5wfBBeEz7R/OIzivGJpW
+        QdJzd+2QDXSRg9q2XYWP5ZVtSgjVVJjNlb6ZABEBAAHNVEFydGlmYWN0IFJlZ2lz
+        dHJ5IFJlcG9zaXRvcnkgU2lnbmVyIDxhcnRpZmFjdC1yZWdpc3RyeS1yZXBvc2l0
+        b3J5LXNpZ25lckBnb29nbGUuY29tPsLAjgQTAQoAOBYhBDW6oLM+nrOW9ZyoOMC6
+        XObcYxWjBQJgkbezAhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheAAAoJEMC6XObc
+        YxWj+igIAMFh6DrAYMeq9sbZ1ZG6oAMrinUheGQbEqe76nIDQNsZnhDwZ2wWqgVC
+        7DgOMqlhQmOmzm7M6Nzmq2dvPwq3xC2OeI9fQyzjT72deBTzLP7PJok9PJFOMdLf
+        ILSsUnmMsheQt4DUO0jYAX2KUuWOIXXJaZ319QyoRNBPYa5qz7qXS7wHLOY89IDq
+        fHt6Aud8ER5zhyOyhytcYMeaGC1g1IKWmgewnhEq02FantMJGlmmFi2eA0EPD02G
+        C3742QGqRxLwjWsm5/TpyuU24EYKRGCRm7QdVIo3ugFSetKrn0byOxWGBvtu4fH8
+        XWvZkRT+u+yzH1s5yFYBqc2JTrrJvRU=
+        =QnvN
+        -----END PGP PUBLIC KEY BLOCK-----
 package_update: true
 package_upgrade: true
 packages:
   - runsc
+  - google-cloud-cli
+  - caddy
+  - nftables
 fs_setup:
   - device: /dev/disk/by-id/google-loom-data
     filesystem: ext4
@@ -47,3 +80,31 @@ fs_setup:
     overwrite: false
 mounts:
   - [LABEL=loom-data, /var/lib/loom, ext4, "defaults,nofail", "0", "2"]
+write_files:
+  - path: /etc/systemd/system/loom-local.service
+    content: ${service}
+  - path: /etc/apparmor.d/loom-runsc
+    content: ${apparmor}
+  - path: /etc/systemd/system/caddy.service.d/limits.conf
+    content: ${limits}
+  # Written after the packages, whose own files these replace.
+  - path: /etc/nftables.conf
+    content: ${firewall}
+    defer: true
+  - path: /etc/caddy/Caddyfile
+    content: ${caddyfile}
+    defer: true
+# Native programs with their arguments, run without a shell.
+runcmd:
+  - [apparmor_parser, --replace, /etc/apparmor.d/loom-runsc]
+  - [install, -d, -m, "0755", /opt/loom]
+  - [chown, "loom:loom", /var/lib/loom]
+  - [install, -d, -o, loom, -g, loom, /var/lib/loom/home, /var/lib/loom/registry]
+  # A replaced machine may give the service user another number than the one
+  # that owns what the data disk holds.
+  - [chown, -R, "loom:loom", /var/lib/loom/home, /var/lib/loom/registry]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, nftables.service]
+  - [systemctl, restart, nftables.service]
+  - [systemctl, enable, loom-local.service]
+  - [systemctl, restart, caddy]

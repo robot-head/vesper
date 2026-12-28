@@ -34,6 +34,7 @@ use super::{
 };
 use super::blocks::layout;
 use super::body::{
+    ALIAS_PAIR_WORDS,
     CALL_ARGS,
     CALL_ARG_WORDS,
     DATA_HEADER_WORDS,
@@ -63,6 +64,7 @@ use super::body::{
     grow_set,
     inline_callee_in,
     inline_site_in,
+    inline_target_in,
     prepare_fn_scan,
 };
 use super::fields::NODE_STR;
@@ -798,22 +800,13 @@ impl Gen {
     // the request lists them after the call, `INLINE_DEPTH` levels deep as
     // the walk inlines them.
     fn inline_call_count(in self, fi: u64, x: u64, depth: u64, in env: ChunkSeq[u64]) -> u64 {
-        let callee = self.inline_site(x);
+        let callee = self.inline_site(fi, x, in env);
         if callee == NONE64 && self.program.inst(x).op == Op::Indirect {
             // The calls of the closures an indirect call expands
             // (`native::graph_calls`), under the functions their captures
             // bind, and a call slot for each closure past the first.
             let targets = indirect_targets(
                 in self.program,
-                in self.inline_by_name,
-                in self.fn_by_name,
-                fi,
-                in env,
-                x,
-            );
-            let captures = site_captures(
-                in self.program,
-                in self.ctx.names,
                 in self.inline_by_name,
                 in self.fn_by_name,
                 fi,
@@ -831,6 +824,15 @@ impl Gen {
                         in self.program,
                         in self.ctx.names,
                         target -% inc(CLOSURE_TARGET),
+                    );
+                    let captures = site_captures(
+                        in self.program,
+                        in self.inline_by_name,
+                        in self.fn_by_name,
+                        fi,
+                        in env,
+                        x,
+                        target,
                     );
                     n = add(n, self.graph_call_count_at(closure, inc(depth), in captures));
                 }
@@ -2285,7 +2287,7 @@ impl Gen {
         if depth >= INLINE_DEPTH {
             return false;
         }
-        let callee = self.inline_site(x);
+        let callee = self.inline_site(fi, x, in env);
         if callee != NONE64 {
             let inner = inner_env(
                 in self.program,
@@ -2317,15 +2319,6 @@ impl Gen {
             in env,
             x,
         );
-        let captures = site_captures(
-            in self.program,
-            in self.ctx.names,
-            in self.inline_by_name,
-            in self.fn_by_name,
-            fi,
-            in env,
-            x,
-        );
         for k in 0..targets.len() {
             let target = u64_at(in targets, k);
             if target >= CLOSURE_TARGET {
@@ -2333,6 +2326,15 @@ impl Gen {
                     in self.program,
                     in self.ctx.names,
                     target -% inc(CLOSURE_TARGET),
+                );
+                let captures = site_captures(
+                    in self.program,
+                    in self.inline_by_name,
+                    in self.fn_by_name,
+                    fi,
+                    in env,
+                    x,
+                    target,
                 );
                 if self.operates_in_loop(
                     closure,
@@ -2894,9 +2896,13 @@ pub const NESTED_PARENT_OWN: u64 = 9223372036854775808;
 const BOUND_BITS: u64 = 63;
 // A function-value parameter bound by an inlined call: its name, then the
 // function's name + 1. A parameter bound to a closure chosen at run time has
-// a `RUN_TIME_CHOICE` pair, then one pair for each closure it may be.
+// a `RUN_TIME_CHOICE` pair, then one pair for each closure it may be. The
+// functions a bound closure's captures hold follow its pair, bound the same
+// way, each name carrying its depth below the parameter above its bits, so a
+// lookup of a parameter's name does not find them.
 const ENV_PAIR_WORDS: u64 = 2;
 const RUN_TIME_CHOICE: u64 = 0;
+const ENV_CAPTURE_DEPTH: u64 = 4294967296;
 // The most closures one indirect call chooses among at run time.
 const DISPATCH_TARGETS: u64 = 8;
 // The most joins and inlined returns a closure chosen at run time is followed
@@ -2984,6 +2990,41 @@ fn env_lookup(in env: ChunkSeq[u64], name: u64) -> u64 {
         }
     }
     0
+}
+
+// Binds `name` to `target` in `env`, then the functions that closure's
+// `captures` hold.
+fn bind_function(inout env: ChunkSeq[u64], name: u64, target: u64, in captures: ChunkSeq[u64]) {
+    env.push(name);
+    env.push(target);
+    for k in 0..captures.len() / ENV_PAIR_WORDS {
+        let at = k *% ENV_PAIR_WORDS;
+        env.push(add(u64_at(in captures, at), ENV_CAPTURE_DEPTH));
+        env.push(u64_at(in captures, inc(at)));
+    }
+}
+
+// The functions `env` records under its binding of `name` to `target`, as
+// bindings of their own.
+fn env_captures(in env: ChunkSeq[u64], name: u64, target: u64) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut under = false;
+    for k in 0..env.len() / ENV_PAIR_WORDS {
+        let at = k *% ENV_PAIR_WORDS;
+        let key = u64_at(in env, at);
+        if key >= ENV_CAPTURE_DEPTH {
+            if under {
+                found.push(key -% ENV_CAPTURE_DEPTH);
+                found.push(u64_at(in env, inc(at)));
+            }
+            continue;
+        }
+        if under {
+            break;
+        }
+        under = key == name && u64_at(in env, inc(at)) == target;
+    }
+    found
 }
 
 // A `Bind`'s pattern word, and a `Pat::Bind` pattern's name.
@@ -3506,152 +3547,238 @@ pub fn indirect_targets(
     indirect_targets_scan(in program, in inline, in fns, in empty, fi, in env, x)
 }
 
-fn static_captures_scan(
+// Binds `name` in `r#out` to the functions value `v` of graph `fi` is known
+// to be: one, or each closure chosen at run time.
+fn bind_value(
     in program: Program,
-    in names: Names,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
     in scan: FnScan,
     fi: u64,
     in env: ChunkSeq[u64],
     v: u64,
-) -> ChunkSeq[u64] {
-    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let f = program.function(fi);
-    let def_at = scan_def_index(in scan, in program, f, fi, v);
-    if def_at == NONE64 {
-        return found;
+    name: u64,
+    depth: u64,
+    inout r#out: ChunkSeq[u64],
+) {
+    let one = static_function_scan(in program, in inline, in fns, in scan, fi, in env, v);
+    let mut targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if one != 0 {
+        targets.push(one);
+    } else {
+        let choices = run_time_closures(in program, in inline, in fns, in scan, fi, in env, v);
+        if choices.is_empty() {
+            return;
+        }
+        r#out.push(name);
+        r#out.push(RUN_TIME_CHOICE);
+        for k in 0..choices.len() {
+            targets.push(u64_at(in choices, k));
+        }
     }
-    let i = program.inst(def_at);
-    if i.op == Op::Closure {
-        let g = closure_graph_of(in program, in names, def_at);
-        if g == NO_GRAPH || g >= program.fn_count() {
-            return found;
-        }
-        let captured = closure_captured_in(in inline, program.function(g).name);
-        if captured == NONE64 {
-            return found;
-        }
-        for k in 0..captured {
-            let name = graph_param_name(in program, program.function(g), k);
-            let bound = env_lookup(in env, name);
-            if bound != 0 {
-                found.push(name);
-                found.push(bound);
-            }
-        }
-        return found;
-    }
-    if i.op == Op::Call {
-        let callee = inline_callee_in(in inline, n32(program.op(i.a)));
-        if callee == NONE64 {
-            return found;
-        }
-        let returned = returned_value(in program, program.function(callee));
-        if returned == NONE64 {
-            return found;
-        }
-        let inner = inner_env_scan(
+    for k in 0..targets.len() {
+        let target = u64_at(in targets, k);
+        let captures = closure_captures(
             in program,
             in inline,
             in fns,
             in scan,
             fi,
             in env,
-            def_at,
-            callee,
+            v,
+            target,
+            depth,
         );
-        return static_captures_scan(
-            in program,
-            in names,
-            in inline,
-            in fns,
-            in scan,
-            callee,
-            in inner,
-            returned,
-        );
+        bind_function(inout r#out, name, target, in captures);
     }
-    if i.op != Op::Read || program.path(program.op(inc(i.a))).n != 0 {
-        return found;
-    }
-    let root = program.op(i.a);
-    if env_lookup(in env, root) != 0 {
-        return found;
-    }
-    let once = scan_bound_once(in scan, in program, f, fi, root);
-    if once != NONE64 {
-        return static_captures_scan(
-            in program,
-            in names,
-            in inline,
-            in fns,
-            in scan,
-            fi,
-            in env,
-            once,
-        );
-    }
-    found
 }
 
-// The function values the captures of the closure `v` of graph `fi` statically
-// is bind (`native::StaticTarget::captures`): the pairs of `env` that name one
-// of the closure graph's captured parameters, empty for any other value. The
-// closure's creator is not followed past one function-value parameter.
-pub fn static_captures_in(
+// The function values the captures of the closure literal at instruction `x`
+// of graph `fi` hold, under the closure graph's names for them: each of the
+// literal's `aliases` pairs that name with the creator's.
+fn literal_captures(
     in program: Program,
-    in names: Names,
-    in inline: ChunkSeq[u64],
-    in fns: ChunkSeq[u64],
-    fi: u64,
-    in env: ChunkSeq[u64],
-    v: u64,
-) -> ChunkSeq[u64] {
-    let empty = fn_scan_empty();
-    static_captures_scan(in program, in names, in inline, in fns, in empty, fi, in env, v)
-}
-
-fn site_captures_scan(
-    in program: Program,
-    in names: Names,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
     in scan: FnScan,
     fi: u64,
     in env: ChunkSeq[u64],
     x: u64,
+    depth: u64,
+) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let f = program.function(fi);
+    let i = program.inst(x);
+    let aliases = inc(i.a);
+    for k in 0..program.op(aliases) {
+        let at = add(inc(aliases), k *% ALIAS_PAIR_WORDS);
+        let name = program.op(at);
+        let source = program.op(inc(at));
+        if env_binds(in env, source) {
+            for j in 0..env.len() / ENV_PAIR_WORDS {
+                let pair = j *% ENV_PAIR_WORDS;
+                if u64_at(in env, pair) == source {
+                    let target = u64_at(in env, inc(pair));
+                    let under = env_captures(in env, source, target);
+                    bind_function(inout found, name, target, in under);
+                }
+            }
+            continue;
+        }
+        let once = scan_bound_once(in scan, in program, f, fi, source);
+        if once != NONE64 {
+            bind_value(
+                in program,
+                in inline,
+                in fns,
+                in scan,
+                fi,
+                in env,
+                once,
+                name,
+                inc(depth),
+                inout found,
+            );
+        }
+    }
+    found
+}
+
+// Whether instruction `x` is one of graph `f`'s.
+fn graph_holds_inst(in program: Program, f: FnRow, x: u64) -> bool {
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        if x >= row.i0 && x < add(row.i0, row.ic) {
+            return true;
+        }
+    }
+    false
+}
+
+// The function values the captures of closure `target` hold, `target` being
+// what value `v` of graph `fi` is or may be.
+fn closure_captures(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    v: u64,
+    target: u64,
+    depth: u64,
+) -> ChunkSeq[u64] {
+    let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if target < CLOSURE_TARGET || depth >= INLINE_DEPTH {
+        return none;
+    }
+    let f = program.function(fi);
+    let def_at = scan_def_index(in scan, in program, f, fi, v);
+    if def_at != NONE64 {
+        let i = program.inst(def_at);
+        // The closure an inlined call returns (#6716).
+        if i.op == Op::Call {
+            let callee = inline_callee_in(in inline, n32(program.op(i.a)));
+            if callee == NONE64 {
+                return none;
+            }
+            let returned = returned_value(in program, program.function(callee));
+            if returned == NONE64 {
+                return none;
+            }
+            let inner = inner_env_scan(
+                in program,
+                in inline,
+                in fns,
+                in scan,
+                fi,
+                in env,
+                def_at,
+                callee,
+            );
+            return closure_captures(
+                in program,
+                in inline,
+                in fns,
+                in scan,
+                callee,
+                in inner,
+                returned,
+                target,
+                inc(depth),
+            );
+        }
+        if i.op == Op::Read && program.path(program.op(inc(i.a))).n == 0 {
+            let root = program.op(i.a);
+            if env_binds(in env, root) {
+                return env_captures(in env, root, target);
+            }
+            let once = scan_bound_once(in scan, in program, f, fi, root);
+            if once != NONE64 {
+                return closure_captures(
+                    in program,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in env,
+                    once,
+                    target,
+                    inc(depth),
+                );
+            }
+        }
+    }
+    // The literal itself, or one this graph chooses among at run time.
+    let x = target -% inc(CLOSURE_TARGET);
+    if graph_holds_inst(in program, f, x) {
+        return literal_captures(in program, in inline, in fns, in scan, fi, in env, x, depth);
+    }
+    none
+}
+
+fn site_captures_scan(
+    in program: Program,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    x: u64,
+    target: u64,
 ) -> ChunkSeq[u64] {
     let i = program.inst(x);
     if i.op != Op::Indirect {
         let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
         return none;
     }
-    static_captures_scan(
+    closure_captures(
         in program,
-        in names,
         in inline,
         in fns,
         in scan,
         fi,
         in env,
         program.op(i.a),
+        target,
+        0,
     )
 }
 
-// The function values the captures of the closure the indirect call `x` of
-// graph `fi` expands bind (`native::CallSite::captures`).
+// The function values the captures of closure `target` hold, as the indirect
+// call `x` of graph `fi` that expands it binds them
+// (`native::CallSite::captures`).
 pub fn site_captures(
     in program: Program,
-    in names: Names,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
     fi: u64,
     in env: ChunkSeq[u64],
     x: u64,
+    target: u64,
 ) -> ChunkSeq[u64] {
     let empty = fn_scan_empty();
-    site_captures_scan(in program, in names, in inline, in fns, in empty, fi, in env, x)
+    site_captures_scan(in program, in inline, in fns, in empty, fi, in env, x, target)
 }
 
 // The decimal number in `text` from `at`, ending at the first other byte;
@@ -3832,23 +3959,18 @@ fn inner_env_scan(
     let c = program.function(callee);
     let i = program.inst(x);
     for k in 0..program.op(inc(i.a)) {
-        let value = call_arg_value(in program, i.a, k);
-        let bound = static_function_scan(in program, in inline, in fns, in scan, fi, in env, value);
-        if bound != 0 {
-            inner.push(graph_param_name(in program, c, k));
-            inner.push(bound);
-            continue;
-        }
-        let choices = run_time_closures(in program, in inline, in fns, in scan, fi, in env, value);
-        if !choices.is_empty() {
-            let name = graph_param_name(in program, c, k);
-            inner.push(name);
-            inner.push(RUN_TIME_CHOICE);
-            for j in 0..choices.len() {
-                inner.push(name);
-                inner.push(u64_at(in choices, j));
-            }
-        }
+        bind_value(
+            in program,
+            in inline,
+            in fns,
+            in scan,
+            fi,
+            in env,
+            call_arg_value(in program, i.a, k),
+            graph_param_name(in program, c, k),
+            0,
+            inout inner,
+        );
     }
     inner
 }
@@ -3983,8 +4105,8 @@ fn graph_call_insts(
 }
 
 // The sites of the indirect call at `x` of graph `fi`: one for each function
-// it may call, each followed by the calls of the closure it expands
-// (`native::graph_calls`), under the functions its captures bind.
+// it may call, each followed by the calls of the graph it expands. A
+// named function binds arguments and a closure binds its captures.
 fn indirect_call_insts(
     in program: Program,
     in ctx: Ctx,
@@ -4008,33 +4130,36 @@ fn indirect_call_insts(
         r#out.push(target);
         r#out.push(site_bound(in program, in inline, in fns, in scan, fi, in env, x));
         r#out.push(parent);
-        if target >= CLOSURE_TARGET && depth < INLINE_DEPTH {
-            let closure = closure_graph_of(in program, in ctx.names, target -% inc(CLOSURE_TARGET));
-            let captures = site_captures_scan(
-                in program,
-                in ctx.names,
-                in inline,
-                in fns,
-                in scan,
-                fi,
-                in env,
-                x,
-            );
-            graph_call_insts(
-                in program,
-                in ctx,
-                assign,
-                in handlers,
-                in inline,
-                in fns,
-                in scan,
-                closure,
-                inc(depth),
-                in captures,
-                inc(at),
-                inout r#out,
-            );
+        if depth >= INLINE_DEPTH {
+            continue;
         }
+        let callee = if target >= CLOSURE_TARGET {
+            closure_graph_of(in program, in ctx.names, target -% inc(CLOSURE_TARGET))
+        } else {
+            inline_target_in(in inline, target)
+        };
+        if callee == NONE64 {
+            continue;
+        }
+        let inner = if target >= CLOSURE_TARGET {
+            site_captures_scan(in program, in inline, in fns, in scan, fi, in env, x, target)
+        } else {
+            inner_env_scan(in program, in inline, in fns, in scan, fi, in env, x, callee)
+        };
+        graph_call_insts(
+            in program,
+            in ctx,
+            assign,
+            in handlers,
+            in inline,
+            in fns,
+            in scan,
+            callee,
+            inc(depth),
+            in inner,
+            inc(at),
+            inout r#out,
+        );
     }
 }
 

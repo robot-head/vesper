@@ -1,0 +1,75 @@
+// The release `vesper publish` sends: a package directory's archive, and the
+// name and version its Loom.toml gives it.
+use self::json::{named, parsed, text};
+use @vesper/loom-vpkg::{VpkgError, pack_dir};
+use @vesper/manifest-core::parse_manifest;
+use @vesper/tool-kit::read_bounded;
+
+// The largest manifest read.
+const MAX_MANIFEST_BYTES: u64 = 65536;
+const MANIFEST_NAME: Str = "/Loom.toml";
+const PACKAGE_TABLE: Str = "package";
+const NAME_KEY: Str = "name";
+const VERSION_KEY: Str = "version";
+const SEPARATOR: u8 = 47;
+
+pub struct Release {
+    pub name: ChunkSeq[u8],
+    pub version: ChunkSeq[u8],
+    pub archive: ChunkSeq[u8],
+}
+
+// The Loom.toml of the package in `directory`.
+pub fn manifest_in(in directory: Slice[u8]) -> ChunkSeq[u8] {
+    let mut end = directory.len();
+    while end > 1 && directory.try_get(end -% 1) == Option::Some(SEPARATOR) {
+        end = end -% 1;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory[0..end]);
+    path.extend(in MANIFEST_NAME.as_bytes());
+    path
+}
+
+fn say(inout message: ChunkSeq[u8], in first: Slice[u8], in then: Str) {
+    message.clear();
+    message.extend(in first);
+    message.extend(in then.as_bytes());
+}
+
+// Fills `release` from the package in `directory`; false with why in
+// `message`.
+pub fn packed(in directory: Slice[u8], inout release: Release, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    let manifest = manifest_in(in directory);
+    let mut source = ChunkSeq::new[u8]();
+    if !read_bounded(in manifest.as_slice(), MAX_MANIFEST_BYTES, inout source, inout message) {
+        return false;
+    }
+    let mut json = ChunkSeq::new[u8]();
+    let mut errors = ChunkSeq::new[u8]();
+    if !parse_manifest(in source.as_slice(), inout json, inout errors) {
+        say(inout message, in manifest.as_slice(), in ": ");
+        message.extend(in errors.as_slice());
+        return false;
+    }
+    let doc = parsed(in json.as_slice());
+    let package = named(in doc, 0, in PACKAGE_TABLE);
+    release.name = text(in doc, named(in doc, package, in NAME_KEY));
+    release.version = text(in doc, named(in doc, package, in VERSION_KEY));
+    if release.name.is_empty() || release.version.is_empty() {
+        say(inout message, in manifest.as_slice(), in " names no package and version");
+        return false;
+    }
+    handle Fail[VpkgError] in {
+        release.archive = pack_dir(in directory);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    if release.archive.is_empty() {
+        say(inout message, in directory, in ": cannot pack the package directory");
+        return false;
+    }
+    true
+}
