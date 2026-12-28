@@ -5,6 +5,7 @@ use @vesper-std/io::{
     Storage,
     StorageFile,
     storage_open,
+    storage_open_direct_rw,
     storage_open_rw_create,
     storage_read_exact_at,
     storage_write_all_at,
@@ -14,6 +15,9 @@ use @vesper/pulse::{HostPulse, with_pulse_storage};
 const PROBE_PATH: Str = "/tmp/vesper-pulse-storage-probe";
 const MESSAGE: Str = "ping";
 const CHECK_STORAGE: u64 = 1;
+const CHECK_DIRECT: u64 = 2;
+// One block, the unit of a direct transfer.
+const BLOCK_BYTES: u64 = 4096;
 
 fn write_and_read(inout file: StorageFile) -> u64 eff [Storage, Fail[IoError]] {
     storage_write_all_at(inout file, 0, in MESSAGE.as_bytes());
@@ -48,6 +52,44 @@ fn storage() -> u64 eff [Storage] {
     }
 }
 
+// A block written and read through a direct file, from and into memory that is
+// one byte off any alignment.
+fn direct_block(inout file: StorageFile) -> u64 eff [Storage, Fail[IoError]] {
+    let mut source = ChunkSeq::new[u8]();
+    source.resize(BLOCK_BYTES +% 1, 7);
+    let mut target = ChunkSeq::new[u8]();
+    target.resize(BLOCK_BYTES +% 1, 0);
+    storage_write_all_at(inout file, 0, in source.as_slice()[1..(BLOCK_BYTES +% 1)]);
+    storage_read_exact_at(inout file, 0, inout target.as_slice_mut()[1..(BLOCK_BYTES +% 1)]);
+    if target.try_get(BLOCK_BYTES).unwrap_or(0) == 7 {
+        0
+    } else {
+        CHECK_DIRECT
+    }
+}
+
+fn direct() -> u64 eff [Storage] {
+    match storage_open(in PROBE_PATH.as_bytes(), storage_open_direct_rw(true)) {
+        Result::Ok(opened) => {
+            let mut file = opened;
+            let verdict = handle Fail[IoError] in {
+                direct_block(inout file)
+            } with {
+                return verdict => verdict,
+                raise(_, _) => CHECK_DIRECT,
+            };
+            let _ = Storage::close(sink file);
+            verdict
+        },
+        // A file system without direct I/O refuses the open.
+        Result::Err(_) => 0,
+    }
+}
+
 pub fn main() -> u64 eff [HostPulse] {
-    with_pulse_storage(|| storage())
+    let verdict = with_pulse_storage(|| storage());
+    if verdict != 0 {
+        return verdict;
+    }
+    with_pulse_storage(|| direct())
 }
