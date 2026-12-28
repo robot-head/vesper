@@ -6,9 +6,12 @@
 //                      precondition (a parameter's predicate may name every
 //                      other parameter, and a call checks them together)
 //
-// `ensures` is not rewritten here: `@vesper/verify-source` reads `requires` and
-// `ensures` clauses from the signature, proves them and erases them before the
-// checker runs, so the clause never reaches this pass.
+//   `ensures Q` on a function with a precondition becomes the result
+//                      refinement `{ result: R | Q }`
+//
+// Other `ensures` clauses, and `requires`, are read from the signature by
+// `@vesper/verify-source`, which proves them and erases them before the checker
+// runs, so they never reach this pass.
 //
 // The rewrite runs on a clone before the refinement gate, so a form this pass
 // cannot place (a `where` on a function without a value parameter, a range
@@ -19,6 +22,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
     BoundNode,
+    ENSURES_TYPE_NAME,
     EX_BINARY,
     EX_LITERAL,
     EX_NAME,
@@ -58,6 +62,11 @@ use self::source_proof::resolve;
 // The binder of the predicate a range or `where` clause introduces.
 const RANGE_BINDER: Str = "$range";
 const WHERE_BINDER: Str = "$where";
+// The name an `ensures` predicate gives the function's result.
+const RESULT_BINDER: Str = "result";
+// An `ensures` wrapper's arguments: the result type, the predicate.
+const ENSURES_RESULT_ARG: u64 = 0;
+const ENSURES_PREDICATE_ARG: u64 = 1;
 // The name a `where` predicate's trait reference takes once its predicate has
 // moved onto a parameter, so the bound gate no longer sees it.
 const DISCHARGED_WHERE: Str = "$where_discharged";
@@ -96,6 +105,56 @@ fn spelled(in a: Ast, in spelling: Str) -> u32 {
 fn has_surface(in a: Ast) -> bool {
     spelled(in a, in PATTERN_REFINEMENT_TYPE_NAME) != none()
         || spelled(in a, in WHERE_PREDICATE_NAME) != none()
+        || spelled(in a, in ENSURES_TYPE_NAME) != none()
+}
+
+// Whether a parameter of `f` carries a subset refinement.
+fn has_precondition(in w: Ast, f: FnNode) -> bool {
+    for i in 0..list_len(in w, f.params) {
+        if let Option::Some(pm) = w.params.get(
+            idx_from_raw[ParamNode](list_at(in w, f.params, i))
+        ) {
+            if is_subset(in w, precondition_type(in w, pm.ty)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Turns each `ensures` of a function with a precondition into the result
+// refinement the verifier proves. A result that is already refined, or a
+// parameter named `result`, keeps the clause and the gate's answer.
+fn rewrite_ensures(inout w: Ast) -> bool {
+    let ensures = spelled(in w, in ENSURES_TYPE_NAME);
+    if ensures == none() {
+        return false;
+    }
+    let mut changed = false;
+    for i in 0..w.fns.len() {
+        let f = match w.fns.at(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if type_name(in w, f.result) != ensures || !has_precondition(in w, f) {
+            continue;
+        }
+        let args = type_at(in w, f.result).b;
+        let result = list_at(in w, args, ENSURES_RESULT_ARG);
+        let predicate = list_at(in w, args, ENSURES_PREDICATE_ARG);
+        let binder = w.names.intern(in RESULT_BINDER).id();
+        if is_subset(in w, result)
+            || type_at(in w, predicate).kind != TYPE_PART_I_EXPR
+            || names_parameter(in w, f, list_len(in w, f.params), binder)
+        {
+            continue;
+        }
+        let plain = type_at(in w, result);
+        w.types.set(idx_from_raw[TypeNode](f.result), plain);
+        wrap_subset(inout w, f.result, binder, predicate);
+        changed = true;
+    }
+    changed
 }
 
 fn list_of_three(inout w.{lists, pool}: Ast, x: u32, y: u32, z: u32) -> u32 {
@@ -496,6 +555,9 @@ pub fn refine_surface(in a: Ast) -> Option[Ast] {
         }
     }
     if rewrite_where(inout w) {
+        changed = true;
+    }
+    if rewrite_ensures(inout w) {
         changed = true;
     }
     if changed {
