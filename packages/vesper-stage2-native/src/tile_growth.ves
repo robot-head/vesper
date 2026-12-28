@@ -1,0 +1,109 @@
+//! One private growth helper per object. Hot and cold buffers use the
+//! same header. Keep the original pointer for free and the aligned one
+//! for reads. calloc also initializes the unused lanes of the last tile.
+use @vesper/native-backend::scalar::{
+    ADD,
+    AND,
+    BRANCH_ZERO,
+    CALL,
+    CALL_ARGUMENT,
+    CALL_VOID,
+    COMPARE,
+    CONSTANT,
+    EARLY_RETURN,
+    EQUAL,
+    LOAD,
+    MUL,
+    NO_VALUE,
+    RETURN_VALUE,
+    SELECT,
+    STORE_QWORD,
+    SUB,
+    TRAP_VALUE,
+    UNSIGNED_GREATER,
+    UNSIGNED_GREATER_EQUAL,
+    WINDOWS_ABI,
+};
+use @vesper/native-backend::x86_64::QWORD_BITS;
+use self::borrowed_bytes::append_record;
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::HOME_BYTES;
+pub const TILE_FAULT_STATUS: u64 = 71;
+
+pub const TILE_GROW_NAME: Str = "$vesper$tile_grow";
+pub const RAW: u64 = 0;
+pub const DATA: u64 = RAW + HOME_BYTES;
+pub const CAPACITY: u64 = DATA + HOME_BYTES;
+pub const HEADER_BYTES: u64 = CAPACITY + HOME_BYTES;
+
+const HEADER: u64 = 0;
+const REQUIRED: u64 = 1;
+const STRIDE: u64 = 2;
+const MASK: u64 = 3;
+const PARAMETERS: u64 = 4;
+const CALLOC_ARGS: u64 = 2;
+const MEMCPY_ARGS: u64 = 3;
+
+fn emit(inout words: ChunkSeq[u64], op: u64, a: u64, b: u64, extra: u64) -> u64 {
+    append_record(inout words, PARAMETERS, op, a, b, extra)
+}
+
+fn argument(inout words: ChunkSeq[u64], value: u64) {
+    let _ = emit(inout words, CALL_ARGUMENT, value, 0, 0);
+}
+
+// The caller bounds required and stride before the call. On growth, the
+// old capacity is strictly less than required so doubling also fits.
+pub fn tile_growth_words(
+    windows: bool,
+    inout graph.{imports, pending}: CallGraph,
+) -> ChunkSeq[u64] {
+    let calloc = graph.discover_import(NativeImport::Calloc);
+    let release = graph.discover_import(NativeImport::Free);
+    let copy = graph.discover_import(NativeImport::Memcpy);
+    let exit = graph.discover_import(NativeImport::Exit);
+    let mut words = ChunkSeq::new[u64]();
+    words.push(PARAMETERS | (if windows { WINDOWS_ABI } else { 0 }));
+    words.push(NO_VALUE);
+    let prior = emit(inout words, LOAD, HEADER, CAPACITY, QWORD_BITS);
+    let old = emit(inout words, LOAD, HEADER, DATA, QWORD_BITS);
+    let fits = emit(inout words, COMPARE, prior, REQUIRED, UNSIGNED_GREATER_EQUAL);
+    let grow = emit(inout words, BRANCH_ZERO, fits, 0, 0);
+    let _ = emit(inout words, EARLY_RETURN, old, 0, grow);
+    let twice = emit(inout words, ADD, prior, prior, QWORD_BITS);
+    let more = emit(inout words, COMPARE, twice, REQUIRED, UNSIGNED_GREATER);
+    let count = emit(inout words, SELECT, more, twice, REQUIRED);
+    let bytes = emit(inout words, MUL, count, STRIDE, QWORD_BITS);
+    let size = emit(inout words, ADD, bytes, MASK, QWORD_BITS);
+    let one = emit(inout words, CONSTANT, 1, 0, 0);
+    argument(inout words, one);
+    argument(inout words, size);
+    let raw = emit(inout words, CALL, calloc, CALLOC_ARGS, 0);
+    let zero = emit(inout words, CONSTANT, 0, 0, 0);
+    let failed = emit(inout words, COMPARE, raw, zero, EQUAL);
+    let ready = emit(inout words, BRANCH_ZERO, failed, 0, 0);
+    let status = emit(inout words, CONSTANT, TILE_FAULT_STATUS, 0, 0);
+    argument(inout words, status);
+    let _ = emit(inout words, CALL_VOID, exit, 1, 0);
+    let _ = emit(inout words, EARLY_RETURN, TRAP_VALUE, 0, ready);
+    let upper = emit(inout words, ADD, raw, MASK, QWORD_BITS);
+    let negative = emit(inout words, SUB, zero, MASK, QWORD_BITS);
+    let mask = emit(inout words, SUB, negative, one, QWORD_BITS);
+    let data = emit(inout words, AND, upper, mask, QWORD_BITS);
+    // Even an empty memcpy takes a valid source address.
+    let empty = emit(inout words, COMPARE, prior, zero, EQUAL);
+    let source = emit(inout words, SELECT, empty, HEADER, old);
+    let used = emit(inout words, MUL, prior, STRIDE, QWORD_BITS);
+    argument(inout words, data);
+    argument(inout words, source);
+    argument(inout words, used);
+    let _ = emit(inout words, CALL, copy, MEMCPY_ARGS, 0);
+    let base = emit(inout words, LOAD, HEADER, RAW, QWORD_BITS);
+    argument(inout words, base);
+    let _ = emit(inout words, CALL_VOID, release, 1, 0);
+    let _ = emit(inout words, STORE_QWORD, HEADER, raw, RAW);
+    let _ = emit(inout words, STORE_QWORD, HEADER, data, DATA);
+    let _ = emit(inout words, STORE_QWORD, HEADER, count, CAPACITY);
+    let _ = words.try_set(RETURN_VALUE, data);
+    words
+}

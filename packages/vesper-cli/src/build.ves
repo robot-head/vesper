@@ -116,6 +116,7 @@ use @vesper/codegen-export::iface::{
     Iface,
     read_iface,
 };
+use @vesper/codegen-seq-emit::hosted::runtime_object;
 use @vesper/driver::{
     Args,
     Options,
@@ -208,7 +209,7 @@ use @vesper/port-builder::steps::{
     request_step_tensor,
 };
 use @vesper/stage2::lint_override_dir;
-use @vesper/stage2-native::{entry_object, hosted_target};
+use @vesper/stage2-native::{entry_linkable, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
 use self::bridge_inspect::inspect_archive;
 use self::embedded::{bridge_linux_script, bridge_linux_source};
@@ -525,6 +526,8 @@ const BRIDGE_WRAP: Str = "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=
 const PIN_SUFFIX: Str = ".bridge.";
 const PIN_FAILED: Str = "isolated(mpk) requires a matching pinned static archive without WRPKRU, XRSTOR or MSR POR_EL0";
 const PLAN_OBJECT: Str = "obj ";
+const SEQUENCE_SUFFIX: Str = ".seq.o";
+const SEQUENCE_FAILED: Str = "could not emit the hosted sequence runtime";
 const PLAN_STATIC: u8 = 115;
 const PLAN_MODE_BYTES: u64 = 2;
 const NEWLINE_BYTE: u8 = 10;
@@ -2499,16 +2502,22 @@ pub fn build_single(
 // Regions are built-in handlers, not user-defined effect clauses. Use the
 // same layout-aware backend as hosted object emission, while keeping the
 // executable's front checks, target selection and normal linker.
-fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built eff [Ffi[StdFs]] {
+fn region_object(
+    in root: Slice[u8],
+    in object: Slice[u8],
+    target: u8,
+    inout sequence_runtime: bool,
+) -> Built eff [Ffi[StdFs]] {
     let mut bytes = ChunkSeq::new[u8]();
     if let Option::Some(dir) = String::from_utf8(in root) {
         if let Option::Some(path) = String::from_utf8(in object) {
-            let (code, size) = entry_object(
+            let (code, size) = entry_linkable(
                 in dir.as_str(),
                 in path.as_str(),
                 in ENTRY,
                 target,
                 inout bytes,
+                inout sequence_runtime,
             );
             if code == 0 && size != 0 && size == bytes.len() {
                 let wrote = rewrite_request(in object, in bytes.as_slice());
@@ -2526,6 +2535,29 @@ fn region_object(in root: Slice[u8], in object: Slice[u8], target: u8) -> Built 
         }
     }
     Built { reason: OBJECT_FAILED, error: str_bytes(in ENTRY_FAILED) }
+}
+
+// Add the target runtime only when the hosted object actually imports
+// one of its functions. Each link-plan object occupies exactly one line.
+fn link_sequence_runtime(in triple: Slice[u8], in file: Slice[u8], inout plan: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    if line_end(in file, 0) != file.len() {
+        return false;
+    }
+    let bytes = match runtime_object(in triple, is_windows(in triple)) {
+        Option::Some(object) => object,
+        Option::None => return false,
+    };
+    if !rewrite_request(in file, in bytes.as_slice()) {
+        return false;
+    }
+    if !plan.is_empty() && plan.try_get(plan.len() -% 1) != Option::Some(NEWLINE) {
+        plan.push(NEWLINE);
+    }
+    plan.extend(in PLAN_OBJECT.as_bytes());
+    plan.extend(in file);
+    plan.push(NEWLINE);
+    true
 }
 
 // The scratch object of the output at `path`. The whole output name is kept, so
@@ -2668,7 +2700,7 @@ fn build_executable(
         remove_quietly(in object.as_slice());
         return error(in text.as_slice());
     }
-    let plan = read_plan(in object.as_slice());
+    let mut plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
     let input = value(in o, slot_input());
     if let Option::Some(refused) = archive_error(
@@ -2706,19 +2738,25 @@ fn build_executable(
     } else {
         Option::None
     };
-    // The module backend goes first: of `region` blocks it has only those
-    // that box scalars in their own function. The region backend takes a
-    // program it refuses, if `main` is one that backend can export.
+    // Try the module backend first. A hosted main can still use the
+    // region backend for payloads that need its drop chain or table layout.
     let (module, module_origin) = object_from_request_with_origin(
         in object.as_slice(),
         inout stats,
     );
     let refused_by_module = module.reason != OBJECT_BUILT && module.reason != STEP_IO;
     let mut by_region_backend = false;
+    let mut sequence_runtime = false;
     let (built, origin) = match hosted {
         Option::Some(target) => if refused_by_module {
             by_region_backend = true;
-            (region_object(in root, in object.as_slice(), target), ChunkSeq::new[u8]())
+            let regional = region_object(
+                in root,
+                in object.as_slice(),
+                target,
+                inout sequence_runtime,
+            );
+            (regional, ChunkSeq::new[u8]())
         } else {
             (module, module_origin)
         },
@@ -2773,6 +2811,15 @@ fn build_executable(
     build_bridge_metrics(inout ui, in plan.as_slice());
     // Child linkers can write directly to the terminal.
     park_build_frame(inout ui);
+    let mut sequence_path = ChunkSeq::new[u8]();
+    if sequence_runtime {
+        sequence_path = beside(in object.as_slice(), in SEQUENCE_SUFFIX);
+        if !link_sequence_runtime(in triple.as_slice(), in sequence_path.as_slice(), inout plan) {
+            remove_quietly(in plan_path.as_slice());
+            remove_quietly(in object.as_slice());
+            return error(in SEQUENCE_FAILED.as_bytes());
+        }
+    }
     let linked = if pulse_session {
         let runtime = pulse_runtime_path(windows_target);
         if !is_file_path(in runtime.as_slice()) {
@@ -2820,6 +2867,9 @@ fn build_executable(
         )
     };
     remove_quietly(in plan_path.as_slice());
+    if sequence_runtime {
+        remove_quietly(in sequence_path.as_slice());
+    }
     if linked != EXIT_OK {
         remove_quietly(in object.as_slice());
         return linked;

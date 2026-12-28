@@ -401,7 +401,6 @@ use self::lazy::{
     forced_by,
     forced_in_place,
     forces_a_copy,
-    forces_first,
     forcing_variant,
     push_unreachable_arms,
 };
@@ -4989,7 +4988,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     let mut spines: u64 = 0;
     // The `!` child's parameter index and name.
     let mut spine_index = NO_SPINE;
-    let mut spine_name = none();
     loop {
         if at(in l, k_r_paren()) || at(in l, k_eof()) {
             break;
@@ -5003,7 +5001,6 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
         if spine {
             spines = inc(spines);
             spine_index = (mark(in l) -% parameters) / LAZY_PARAMETER_WORDS;
-            spine_name = name;
             check_spine(inout l, owner, t, bang, l.last);
         }
         val_declare(inout l, name, t, false, none(), false);
@@ -5058,12 +5055,7 @@ fn lazy_variant(inout l: L, owner: u32, generics: u32) -> (u32, u32) {
     }
     let params = list_from(inout l, param_mark);
     l.stk.truncate(parameters);
-    let first = if spine_index != NO_SPINE && forces_first(in l, value, spine_name) {
-        spine_index
-    } else {
-        NO_SPINE
-    };
-    describe_row(inout l, owner, variant, params, first);
+    describe_row(inout l, owner, variant, spine_index);
     let statements = mark(in l);
     let stmts = list_from(inout l, statements);
     let block = mk(inout l, EX_BLOCK, arrow, end, stmts, value, none());
@@ -5188,7 +5180,16 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             i = inc(i);
         }
         rows.push(
-            LazyRow { owner, variant, path: none(), fields, delayed, params: 0, spine: NO_SPINE },
+            LazyRow {
+                owner,
+                variant,
+                path: none(),
+                fields,
+                delayed,
+                spine: NO_SPINE,
+                condition: Option::None,
+                split: false,
+            },
         );
         any = any || delayed;
         if significant_kind(in l, i) == k_comma() {
@@ -5202,17 +5203,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
         if let Option::Some(row) = rows.try_get(j) {
             // Interned only here, so that no other module's names move.
             let path = join_names(inout l, owner, in "::", row.variant);
-            l.lazy_rows.push(
-                LazyRow {
-                    owner,
-                    variant: row.variant,
-                    path,
-                    fields: row.fields,
-                    delayed: row.delayed,
-                    params: row.params,
-                    spine: row.spine,
-                },
-            );
+            l.lazy_rows.push(LazyRow { path, ..row });
         }
     }
     let mode = if copied { MODE_COPY } else { MODE_AFFINE };
@@ -5223,6 +5214,7 @@ fn scan_lazy_enum(inout l: L, name_at: u64, copied: bool) {
             generics: 0,
             declared: false,
             boxed: false,
+            refills: false,
             placed: false,
             placed_box: false,
         },
@@ -8573,6 +8565,8 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 // the same handler as a call.
 const SCOPED_CALLEE: Str = "Region::scoped";
 const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
+const KIB_METHOD: Str = "kib";
+const KIB_BYTES: u64 = 1024;
 const MAX_REGION_CAPACITY: u64 = 1073741824;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
@@ -8633,22 +8627,57 @@ fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
     0
 }
 
-fn expr_arg_capacity(in l: L, arg_id: u32) -> u64 {
-    if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
-        let e = ex(in l, arg.expr);
-        if e.kind == EX_LITERAL {
-            let v = lit_at(in l.ast, e.a);
-            if v.kind == LIT_INT
-                && !v.neg
-                && v.hi == 0
-                && v.bits > 0
-                && v.bits <= MAX_REGION_CAPACITY
-            {
-                return v.bits;
-            }
+fn capacity_expr(in l: L, expr: u32) -> u64 {
+    let mut e = ex(in l, expr);
+    let mut scale = 1u64;
+    // The scoped form also accepts a literal count of KiB. Keep the
+    // conversion local to the capacity argument and check before scaling.
+    if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
+        let field = ex(in l, e.a);
+        if field.kind == EX_FIELD && l.ast.names.symbol_eq(symbol_from_id(field.b), in KIB_METHOD) {
+            e = ex(in l, unwrap_receiver_marker(in l, field.a));
+            scale = KIB_BYTES;
+        }
+    }
+    if e.kind == EX_LITERAL {
+        let v = lit_at(in l.ast, e.a);
+        if v.kind == LIT_INT && !v.neg && v.hi == 0 && v.bits <= MAX_REGION_CAPACITY / scale {
+            return v.bits *% scale;
         }
     }
     0
+}
+
+// Both surface forms introduce the same lexical capability, including
+// the return clause that carries its capacity to the checked backends.
+fn region_handler(inout l: L, start: u64, end: u64, label: u32, marker: u32, body: u32) -> u32 {
+    let ret = identity_return(inout l, marker, body, false, l.s.ret);
+    let cm = mark(in l);
+    push(inout l, ret);
+    let clauses = list_from(inout l, cm);
+    let rg = l.s.region;
+    let eff_node = effect_node(inout l, label, rg, 0);
+    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+}
+
+fn scoped_body(inout l: L, start: u64, end: u64, capacity: u64, closure_arg: u32) -> Option[u32] {
+    let arg = l.ast.args.get(idx_from_raw[ArgNode](closure_arg))?;
+    let mut clos = ex(in l, arg.expr);
+    if clos.kind == EX_BINARY && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id() {
+        clos = ex(in l, clos.b);
+    }
+    if clos.kind != CLOSURE_EXPR_KIND || list_len(in l.ast, clos.a) != 1 {
+        return Option::None;
+    }
+    let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))?;
+    let body_expr = ex(in l, clos.e);
+    let body = if body_expr.kind == EX_BLOCK {
+        clos.e
+    } else {
+        mk(inout l, EX_BLOCK, w(body_expr.start), w(body_expr.end), 0, clos.e, none())
+    };
+    let marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
+    Option::Some(region_handler(inout l, start, end, param.name, marker, body))
 }
 
 fn mk_call_or_scoped_region(
@@ -8670,69 +8699,50 @@ fn mk_call_or_scoped_region(
             return mk5(inout l, EX_CALL, start, end, callee, types, args, FORWARDED_CAP, none());
         }
     }
-    if target.kind == EX_NAME
-        && (l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE)
-            || l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE))
+    // An integer on its own in brackets parses as an index. Only
+    // Region::scoped_exact[N](...) takes that index as a byte count.
+    let head = if target.kind == EX_INDEX {
+        ex(in l, target.a)
+    } else {
+        target
+    };
+    let exact = head.kind == EX_NAME
+        && l.ast.names.symbol_eq(symbol_from_id(head.a), in SCOPED_EXACT_CALLEE);
+    if exact
+        || (target.kind == EX_NAME
+            && l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE))
     {
-        let mut cap_bytes: u64 = 0;
-        let mut closure_arg = none();
-        if list_len(in l.ast, types) == 1 && list_len(in l.ast, call_args) == 1 {
-            cap_bytes = type_arg_capacity(in l, list_at(in l.ast, types, 0));
-            closure_arg = list_at(in l.ast, call_args, 0);
-        } else if list_len(in l.ast, types) == 0 && list_len(in l.ast, call_args) == 2 {
-            cap_bytes = expr_arg_capacity(in l, list_at(in l.ast, call_args, 0));
-            closure_arg = list_at(in l.ast, call_args, 1);
-        }
-        if cap_bytes > 0 && closure_arg != none() {
-            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](closure_arg)) {
-                let mut clos = ex(in l, arg.expr);
-                if clos.kind == EX_BINARY
-                    && clos.a == l.ast.names.intern(in MODE_SPEC_TYPE_NAME).id()
-                {
-                    clos = ex(in l, clos.b);
-                }
-                if clos.kind == CLOSURE_EXPR_KIND && list_len(in l.ast, clos.a) == 1 {
-                    if let Option::Some(param) = l.ast.params
-                        .get(idx_from_raw[ParamNode](list_at(in l.ast, clos.a, 0)))
-                    {
-                        let body_expr = ex(in l, clos.e);
-                        let body = if body_expr.kind == EX_BLOCK {
-                            clos.e
-                        } else {
-                            mk(
-                                inout l,
-                                EX_BLOCK,
-                                w(body_expr.start),
-                                w(body_expr.end),
-                                0,
-                                clos.e,
-                                none(),
-                            )
-                        };
-                        l.buf.clear();
-                        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-                        push_decimal(inout l.buf, cap_bytes);
-                        let marker = intern_buf(inout l);
-                        let ret = identity_return(inout l, marker, body, false, l.s.ret);
-                        let cm = mark(in l);
-                        push(inout l, ret);
-                        let clauses = list_from(inout l, cm);
-                        let rg = l.s.region;
-                        let eff_node = effect_node(inout l, param.name, rg, 0);
-                        return mk5(
-                            inout l,
-                            HANDLER_EXPR_KIND,
-                            start,
-                            end,
-                            eff_node,
-                            none(),
-                            none(),
-                            body,
-                            clauses,
-                        );
-                    }
-                }
+        let nt = list_len(in l.ast, types);
+        let na = list_len(in l.ast, call_args);
+        let mut capacity = 0u64;
+        if target.kind == EX_INDEX && nt == 0 && na == 1 {
+            capacity = capacity_expr(in l, target.b);
+        } else if target.kind == EX_NAME && nt == 1 && na == 1 {
+            capacity = type_arg_capacity(in l, list_at(in l.ast, types, 0));
+        } else if target.kind == EX_NAME && nt == 0 && na == 2 {
+            let first = list_at(in l.ast, call_args, 0);
+            if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](first)) {
+                capacity = capacity_expr(in l, arg.expr);
             }
+        }
+        if capacity == 0 {
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "region capacity must be between 1 byte and 1 GiB",
+            );
+        } else {
+            let closure_arg = list_at(in l.ast, call_args, na -% 1);
+            if let Option::Some(body) = scoped_body(inout l, start, end, capacity, closure_arg) {
+                return body;
+            }
+            declaration_error(
+                inout l,
+                start,
+                end,
+                in "expected a region body with one capability parameter",
+            );
         }
     }
     if let Option::Some(receiver) = wire_view_receiver(inout l, callee, target, types, call_args) {
@@ -8788,25 +8798,20 @@ fn region(inout l: L) -> u32 {
         if at(in l, k_int()) {
             let li = literal(inout l);
             let v = lit_at(in l.ast, li);
-            if v.kind == 1 && !v.neg && v.hi == 0 && v.bits > 0 && v.bits <= 1073741824 {
+            if v.kind == LIT_INT
+                && !v.neg
+                && v.hi == 0
+                && v.bits > 0
+                && v.bits <= MAX_REGION_CAPACITY
+            {
                 capacity = v.bits;
             }
         }
         expect(inout l, k_r_paren());
-        l.buf.clear();
-        l.buf.push_str(in REGION_CAPACITY_PREFIX);
-        push_decimal(inout l.buf, capacity);
-        marker = intern_buf(inout l);
+        marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
     }
     let body = block(inout l);
-    let end = l.last;
-    let ret = identity_return(inout l, marker, body, false, l.s.ret);
-    let cm = mark(in l);
-    push(inout l, ret);
-    let clauses = list_from(inout l, cm);
-    let rg = l.s.region;
-    let eff_node = effect_node(inout l, label, rg, 0);
-    mk5(inout l, HANDLER_EXPR_KIND, start, end, eff_node, none(), none(), body, clauses)
+    region_handler(inout l, start, l.last, label, marker, body)
 }
 
 fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
@@ -10925,7 +10930,9 @@ fn lower_core_bytes_limited(
         return l;
     }
     run(inout l);
-    if l.desync == 0 && l.p.d.code.is_empty() {
+    // A package's import names must be resolved before an instance can
+    // find its declaration. Its caller may live in a different file.
+    if constant_lowering == ConstantLowering::Standalone && l.desync == 0 && l.p.d.code.is_empty() {
         let _ = specialize_regions(inout l.ast);
     }
     l

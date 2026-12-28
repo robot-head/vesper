@@ -46,6 +46,7 @@ use @vesper/check-data::util::{
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
 use @vesper/check-names-packages::load::{
+    NO_ALLOC_MODULE,
     PACKAGE_PRIVATE_MODULE,
     simd_catalog_directory,
     simd_catalog_name,
@@ -537,6 +538,7 @@ const FLOAT_SUFFIX_TENS: u64 = 2;
 const FLOAT_SUFFIX_ONES: u64 = 3;
 
 struct Manifest {
+    capped: bool,
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
     dependency_names: ChunkSeq[ChunkSeq[u8]],
@@ -814,6 +816,7 @@ fn parse_manifest(in text: Slice[u8]) -> Option[Manifest] {
     let doc = parse_toml(in text);
     let root = doc.root_id()?;
     let mut manifest = Manifest {
+        capped: ceiling_lists(in text, in HEAP_CAPABILITY) == Option::Some(false),
         name: ChunkSeq::new[u8](),
         deps: ChunkSeq::new[DepSpec](),
         dependency_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -957,6 +960,7 @@ fn scan_mods(
 }
 
 struct PkgNode {
+    capped: bool,
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
     dep_names: ChunkSeq[ChunkSeq[u8]],
@@ -1205,6 +1209,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 let mut indices = ChunkSeq::with_capacity[u64](p.dep_indices.len());
                 indices.extend(in p.dep_indices.as_slice());
                 packages.push(sink PkgNode {
+                    capped: p.capped,
                     name: copy_bytes_seq(in p.name),
                     dir: copy_bytes_seq(in p.dir),
                     dep_names: copy_byte_seqs(in p.dep_names.as_slice()),
@@ -1724,6 +1729,7 @@ fn load_pkg_graph(
     let idx = pkgs.len();
     record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
+        capped: manifest.capped,
         name: manifest.name,
         dir: norm,
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -1787,6 +1793,7 @@ fn load_pkg_graph(
     let _ = pkgs.try_set(
         idx,
         sink PkgNode {
+            capped: manifest.capped,
             name: name_copy,
             dir: dir_copy,
             dep_names,
@@ -5259,6 +5266,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     name.extend(in STANDALONE_PACKAGE.as_bytes());
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
+        capped: false,
         name,
         dir: ChunkSeq::new[u8](),
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -5613,10 +5621,16 @@ fn parsed_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
 
 // Appends the decoders `text` still lacks for its wire structs.
 fn append_wire_decoders(inout text: ChunkSeq[u8]) {
+    // Looking for a decoder can parse an entire module, even when only a
+    // comment mentions wire. An empty result keeps no bytes, so none of that
+    // scratch stays on the heap.
+    let mark = stage2_heap_mark();
     let decoders = module_wire_decoders(in text.as_slice());
     if !decoders.is_empty() {
         text.push(ROOT_EXTRA_BREAK);
         text.extend(in decoders.as_slice());
+    } else if mark != 0 {
+        stage2_heap_reset(mark);
     }
 }
 
@@ -7121,11 +7135,16 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
+                let mut word = m.pkg;
                 if m.package_private {
-                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
-                } else {
-                    put_u64(inout r#out, m.pkg);
+                    word = word | PACKAGE_PRIVATE_MODULE;
                 }
+                if let Option::Some(package) = pkgs.try_get(m.pkg) {
+                    if package.capped {
+                        word = word | NO_ALLOC_MODULE;
+                    }
+                }
+                put_u64(inout r#out, word);
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {
@@ -7217,6 +7236,30 @@ fn encode_package_graph(
 }
 
 test {
+    fn test_package_allocation_ceiling() -> bool {
+        let absent = parse_manifest(in "[package]\nname = \"@test/ambient\"\n".as_bytes());
+        let empty = parse_manifest(in "[package]\ncapability_ceiling = []\n".as_bytes());
+        let capped = parse_manifest(
+            in "[package]\ncapability_ceiling = ['Ffi[Alloc]'] # Alloc\n".as_bytes(),
+        );
+        let heap = parse_manifest(
+            in "[package]\ncapability_ceiling = [\n  'Fail', # Alloc\n  'Alloc',\n]\n".as_bytes(),
+        );
+        let Option::Some(absent) = absent else {
+            return false;
+        };
+        let Option::Some(empty) = empty else {
+            return false;
+        };
+        let Option::Some(capped) = capped else {
+            return false;
+        };
+        let Option::Some(heap) = heap else {
+            return false;
+        };
+        !absent.capped && empty.capped && capped.capped && !heap.capped
+    }
+
     fn test_combined_prelude_scans_keep_distinct_comment_rules() -> bool {
         let text = "/* Stream Trace Atomic .unwrap_or() */ type Sink {} gen // comment\nfn items() {}";
         let masks = scan_lexical_preludes(in text.as_bytes(), 0, 0, 0);
@@ -7479,6 +7522,7 @@ test {
 
     fn fixture_package(in name: Str) -> PkgNode {
         PkgNode {
+            capped: false,
             name: fixture_bytes(in name),
             dir: ChunkSeq::new[u8](),
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),

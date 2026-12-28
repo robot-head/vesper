@@ -128,6 +128,25 @@ pub copy struct Field {
     temperature: u8,
 }
 
+// The bytes of one element of a hot column of type `ty`, or 0 when a hot
+// column cannot hold that type.
+pub fn hot_elem_bytes(in types: Types, known: Known, ty: u32) -> u64 {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return 0;
+    }
+    let name = node.name;
+    if name == known.u8_ || name == known.bool_ {
+        NARROW_U8_BYTES
+    } else if name == known.u32_ {
+        NARROW_U32_BYTES
+    } else if name == known.u64_ || name == known.i64_ || name == known.f64_ {
+        WORD_ELEM_BYTES
+    } else {
+        0
+    }
+}
+
 pub const FIELD_HOT: u8 = 1;
 pub const FIELD_COLD: u8 = 2;
 // A world field's mode word on the wire: the modality, with the
@@ -365,6 +384,11 @@ impl Known {
         self.region_storage(sym) || sym == self.watermark || sym == self.node_id
     }
 
+    // RegionSeq carries a complete descriptor. Other handles fit in a word.
+    pub fn region_word(self, sym: u32) -> bool {
+        self.region_handle(sym) && sym != self.region_seq
+    }
+
     pub fn is_integer(self, sym: u32) -> bool {
         sym == self.u8_
             || sym == self.u16_
@@ -482,13 +506,29 @@ pub fn has_linear_region_payload(
     cap: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = PayloadWalk { seen: ChunkSeq::new[u32]() };
-    region_payload_in(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The compound types one payload walk has visited.
-struct PayloadWalk {
-    seen: ChunkSeq[u32],
+    if ty == NONE32 || cap == 0 {
+        return false;
+    }
+    let mut parts = take_vector[u32](inout types.work.ids);
+    let mut linear = !region_components(inout types, in world, ty, inout parts);
+    for i in 0..parts.len() {
+        let part = u32_at(in parts, i);
+        let node = types.node(part);
+        if node.kind == TyKind::Named
+            && world.k.region_storage(node.name)
+            && node.n == REGION_STORAGE_ARITY
+            && world.lookup(node.name) == NO_ADT
+            && region_label(in types, world.k, types.arg(part, 0)) == cap
+        {
+            let payload = types.arg(part, 1);
+            if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+                linear = true;
+                break;
+            }
+        }
+    }
+    return_vector[u32](inout types.work.ids, sink parts);
+    linear
 }
 
 // The instances of one struct or enum a payload walk opens before it answers
@@ -496,66 +536,39 @@ struct PayloadWalk {
 // instance, and its arguments can double in size at each one.
 const MAX_PAYLOAD_INSTANCES: u64 = 8;
 
-fn region_payload_in(
+// Collect the concrete components of a region-bearing type once, for
+// both the linear payload and checkpoint checks. A named wrapper H[r]
+// can hold sequences or boxes in its fields. The arguments alone only
+// identify the brand. Return false if polymorphic recursion keeps
+// producing fresh instances, so neither check assumes the type is safe.
+pub fn region_components(
     inout types: Types,
-    in names: Names,
     in world: World,
     ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
+    inout seen: ChunkSeq[u32],
 ) -> bool {
-    if ty == NONE32 || cap == 0 {
-        return false;
-    }
     let node = types.node(ty);
-    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
-        return false;
+    if ty == NONE32 || node.n == 0 || (node.kind != TyKind::Named && node.kind != TyKind::Tuple) {
+        return true;
     }
-    // Types are shared, so one visit of each answers for them all.
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
-            if other == ty {
-                return false;
-            }
-        }
-    }
-    walk.seen.push(ty);
-    if node.kind == TyKind::Named
-        && world.lookup(node.name) == NO_ADT
-        && world.k.region_storage(node.name)
-        && node.n == REGION_STORAGE_ARITY
-        && region_label(in types, world.k, types.arg(ty, 0)) == cap
-    {
-        let payload = types.arg(ty, 1);
-        if mode_of(in types, in names, in world, payload, in bounds) == TyMode::Linear {
+    for i in 0..seen.len() {
+        if u32_at(in seen, i) == ty {
             return true;
         }
     }
+    seen.push(ty);
     for i in 0..w(node.n) {
         let part = types.arg(ty, i);
-        if region_payload_in(inout types, in names, in world, part, cap, in bounds, inout walk) {
-            return true;
+        if !region_components(inout types, in world, part, inout seen) {
+            return false;
         }
     }
-    node.kind == TyKind::Named
-        && field_region_payload(inout types, in names, in world, ty, cap, in bounds, inout walk)
-}
-
-// The only argument of `H[r]` is the capability, so the boxes of a struct or
-// enum with a region parameter are found in its fields.
-fn field_region_payload(
-    inout types: Types,
-    in names: Names,
-    in world: World,
-    ty: u32,
-    cap: u32,
-    in bounds: Bounds,
-    inout walk: PayloadWalk,
-) -> bool {
-    let adt_index = world.lookup(types.node(ty).name);
+    if node.kind != TyKind::Named {
+        return true;
+    }
+    let adt_index = world.lookup(node.name);
     if adt_index == NO_ADT {
-        return false;
+        return true;
     }
     let adt = world.adt(adt_index);
     let mut takes_region = false;
@@ -564,12 +577,12 @@ fn field_region_payload(
             || world.generic(add(w(adt.ga), i)).bound == REGION_GENERIC_BOUND;
     }
     if !takes_region {
-        return false;
+        return true;
     }
-    let name = types.node(ty).name;
+    let name = node.name;
     let mut instances: u64 = 0;
-    for i in 0..walk.seen.len() {
-        if let Option::Some(other) = walk.seen.try_get(i) {
+    for i in 0..seen.len() {
+        if let Option::Some(other) = seen.try_get(i) {
             let node = types.node(other);
             if node.kind == TyKind::Named && node.name == name {
                 instances = instances +% 1;
@@ -577,7 +590,7 @@ fn field_region_payload(
         }
     }
     if instances > MAX_PAYLOAD_INSTANCES {
-        return true;
+        return false;
     }
     let vars = world.vars_of(in types, adt, ty);
     for vi in 0..w(adt.vn) {
@@ -585,20 +598,12 @@ fn field_region_payload(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let part = substitute(inout types, field.ty, in vars);
-            if region_payload_in(
-                inout types,
-                in names,
-                in world,
-                part,
-                cap,
-                in bounds,
-                inout walk,
-            ) {
-                return true;
+            if !region_components(inout types, in world, part, inout seen) {
+                return false;
             }
         }
     }
-    false
+    true
 }
 
 // `source_name`: symbol + 1, or 0.
@@ -1894,7 +1899,8 @@ pub fn region_sequence_layout(
     let name = types.name(element);
     let word = w(WORD_BITS / BITS_PER_BYTE);
     let bytes = if element == types.unit || name == known.unit {
-        0
+        // No backing bytes, and no restriction on the next address.
+        return (0, 1);
     } else if name == known.u8_ || name == known.i8_ || name == known.bool_ {
         1
     } else if name == known.u16_ || name == known.i16_ {
@@ -1948,6 +1954,7 @@ pub fn profile_vector(in names: Names, sym: u32) -> bool {
 const NARROW_U8_BYTES: u64 = 1;
 const NARROW_U16_BYTES: u64 = 2;
 const NARROW_U32_BYTES: u64 = 4;
+const WORD_ELEM_BYTES: u64 = 8;
 
 // The witness of `Option` of a `@sentinel_packed` alias, which `None` stores;
 // none for any other type.

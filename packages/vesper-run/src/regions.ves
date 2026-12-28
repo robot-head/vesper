@@ -6,19 +6,19 @@ use @vesper-std/sugar::guard;
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/alloc::{
     Book,
-    Cfg,
     Extended,
     Fault,
     Placed,
+    REGION_MAX_ALLOCATIONS,
     book_alloc,
     book_checkpoint,
     book_commit,
     book_extend,
-    book_new,
     book_release,
-    book_rewind,
     book_stats,
     book_view,
+    bounded_book,
+    region_rewind,
 };
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::Names;
@@ -204,18 +204,18 @@ const RO_LOOKUP: u64 = 15;
 const RO_REMOVE: u64 = 16;
 const RO_INSERT: u64 = 17;
 const RO_SEQ: u64 = 18;
+const RO_SUBSLICE: u64 = 19;
 const MAX_SEQ_LENGTH: u64 = 4294967295;
 const GROWTH_FACTOR: u64 = 2;
 const INSERT_VALUE: u64 = 2;
+const SUBSLICE_LENGTH: u64 = 2;
 const BOX_INDEX_MASK: u64 = 4294967295;
 const GENERATION_STEP: u64 = 4294967296;
 const STALE_HANDLE: Str = "region handle is stale (rewound, reset or moved out)";
 const UNKNOWN_HANDLE: Str = "region handle does not belong to this region";
-// `store::MAX_ALLOCATIONS`, `store::MAX_CHECKPOINTS` and `store::SLOT_ALIGN`.
-const REGION_MAX_ALLOCATIONS: u64 = 1048576;
-const REGION_MAX_CHECKPOINTS: u64 = 256;
-const REGION_SERIAL_COUNT: u64 = 4398046511104;
 const SLOT_ALIGN: u64 = 8;
+// A slice or slot arena stores a length and a pointer to its entry table.
+const TABLE_HEADER_WORDS: u64 = 2;
 // The Wasm backend keeps a table's entries out of line, which grows its
 // header by one word. Every engine charges that word, so `used()` answers the
 // same number in each.
@@ -302,19 +302,7 @@ fn region_open(inout machine.{book_ids, books}: M, id: u64, capacity: u64) {
 }
 
 fn region_book(capacity: u64) -> Book {
-    let mut book = book_new(Cfg {
-        initial: capacity,
-        max_chunk: capacity,
-        max_reserved: capacity,
-        max_align: MAX_REGION_ALIGNMENT,
-        max_allocations: REGION_MAX_ALLOCATIONS,
-        max_checkpoints: REGION_MAX_CHECKPOINTS,
-        retained: capacity,
-    });
-    // The allocator stops at u64::MAX. Its serials are opaque and compared
-    // only within this book, so use the final interval of the serial space.
-    book.next_serial = NONE64 -% REGION_SERIAL_COUNT;
-    book
+    bounded_book(capacity, MAX_REGION_ALIGNMENT)
 }
 
 fn close_book(inout machine.{book_ids, books, failed, message, declined}: M) {
@@ -819,6 +807,30 @@ fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) 
         if code == RO_LEN {
             return u64_val(storage.len);
         }
+        if code == RO_SUBSLICE {
+            let start = val_at(in machine.arg_vals, 1).payload;
+            let len = val_at(in machine.arg_vals, SUBSLICE_LENGTH).payload;
+            if start > storage.len || len > storage.len -% start {
+                fail(inout machine, UNKNOWN_HANDLE);
+                return unit();
+            }
+            // The entries stay in their original slots. Only a header
+            // belongs to this allocation, including for an empty view.
+            let view = allocate_record(
+                inout machine,
+                inout book,
+                id,
+                unit(),
+                TABLE_HEADER_WORDS *% SLOT_ALIGN,
+                false,
+                add(storage.base, start),
+                len,
+            );
+            if view == NONE64 {
+                return unit();
+            }
+            return region_handle(inout machine, sym, id, view);
+        }
         if code == RO_LOOKUP || code == RO_REMOVE {
             let key = val_at(in machine.arg_vals, 1);
             guard let Option::Some(named) = region_index(
@@ -1034,6 +1046,11 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
         }
         let value = new_seq(inout machine);
         let mut sq = sq_at(in machine, value.payload);
+        if element == machine.ctx.types.unit
+            || machine.ctx.types.name(element) == machine.ctx.world.k.unit
+        {
+            sq.at = NONE64;
+        }
         sq.buffer = machine.region_buffers.len();
         let mut buffer = empty_buffer(id, stride);
         buffer.alignment = alignment;
@@ -1049,6 +1066,7 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
         || code == RO_TAKE
         || code == RO_AT
         || code == RO_LEN
+        || code == RO_SUBSLICE
         || code == RO_KEY
         || code == RO_LOOKUP
         || code == RO_REMOVE
@@ -1075,7 +1093,7 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
             return unit();
         };
         let done = if code == RO_REWIND {
-            book_rewind(inout book, serial)
+            region_rewind(inout book, serial)
         } else {
             book_commit(inout book, serial)
         };

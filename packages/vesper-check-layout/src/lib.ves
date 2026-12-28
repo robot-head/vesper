@@ -36,6 +36,9 @@ use @vesper/check-data::world::{Known, World, packed_option_witness, vector_word
 // values equal.
 const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
+// Native RegionSeq is a value. Besides the three header words it carries
+// the element stride, alignment and the pointer to its region record.
+const REGION_SEQUENCE_WORDS: u64 = 6;
 
 pub const L_SCALAR: u8 = 0;
 pub const L_PRODUCT: u8 = 1;
@@ -62,9 +65,8 @@ const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and the size an enum's tag takes
 // in a layout.
 const WORD_SIZE: u32 = 8;
-// The words of a struct field of `fn` type: the address of the function's
-// code, then up to three captured words. A `fn` value anywhere else is one
-// word.
+// A struct or variant stores a function's code address followed by up to
+// three captured words. A freestanding function value occupies one word.
 pub const FN_FIELD_WORDS: u64 = 4;
 
 pub copy struct LNode {
@@ -351,10 +353,9 @@ pub fn layout_of(
     build(inout ls, inout t, inout names, in wd, d, 0)
 }
 
-// The layout of a struct field of `fn` type `ty`: `FN_FIELD_WORDS` words,
-// kept in memory. The fields are words, so whatever copies the struct copies
-// them; the layout's own type stays `ty`, which keeps them from being split
-// into the registers of a local.
+// A field of function type `ty` stores FN_FIELD_WORDS words inline.
+// Copying the enclosing value copies the record. The layout's own type
+// stays `ty` to keep it from being split into the registers of a local.
 fn fn_field(
     inout ls: Layouts,
     inout t: Types,
@@ -447,6 +448,14 @@ fn build(
     // `i128` and `u128` are two words, low word first.
     if n.kind == TyKind::Named && n.n == 0 && k.is_wide(name) {
         return ls.scalar_sized(ty, 16);
+    }
+    if n.kind == TyKind::Named && name == k.region_seq && n.n == 2 {
+        let descriptor = word_tuple(inout t, k, REGION_SEQUENCE_WORDS);
+        let l = build(inout ls, inout t, inout names, in wd, descriptor, inc(depth));
+        if l == NONE32 {
+            return NONE32;
+        }
+        return retag(inout ls, l, ty);
     }
     let scalar = n.kind == TyKind::Lit
         || n.kind == TyKind::Fn
@@ -584,7 +593,7 @@ fn build(
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
             let mut ft = substitute(inout t, f.ty, in vars);
-            let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
+            let held = t.node(ft).kind == TyKind::Fn;
             let l = if held {
                 fn_field(inout ls, inout t, inout names, in wd, ft, depth)
             } else {

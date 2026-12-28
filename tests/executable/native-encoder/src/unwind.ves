@@ -9,6 +9,7 @@ use @vesper/native-backend::{
     x86_64_system_v_function,
     x86_64_windows_function,
 };
+use @vesper/native-backend::scalar::PIN_VMCTX;
 use self::cfi::{
     Found,
     RULE_SAME_VALUE,
@@ -20,6 +21,7 @@ use self::cfi::{
     row_at,
     rule,
     saved_at,
+    saved_below,
 };
 use self::report::check;
 use self::tape::{
@@ -54,6 +56,8 @@ const ARM_SP: u64 = 31;
 const ARM_LR: u64 = 30;
 const ARM_X19: u64 = 19;
 const ARM_X20: u64 = 20;
+const ARM_VMCTX: u64 = 28;
+const X86_VMCTX: u64 = 15;
 const X86_RSP: u64 = 7;
 const RETURN_ADDRESS_BYTES: u64 = 8;
 
@@ -426,7 +430,51 @@ fn windows_large_allocation(inout report: ChunkSeq[u8]) {
     );
 }
 
+// A function with an active region owes its caller the original vmctx.
+// Even a leaf must save that register below its own incoming stack pointer.
+fn pins_context(arm: bool, leaf: bool) -> bool {
+    let mut words = ChunkSeq::new[u64]();
+    let arguments: u64 = 1;
+    let slot_and_store: u64 = 2;
+    let result = arguments +% slot_and_store +% if leaf { 0 } else { 1 };
+    words.push(arguments | PIN_VMCTX);
+    words.push(result);
+    record(inout words, OP_STACK_SLOT, WORD_BYTES, WORD_BYTES, 0);
+    record(inout words, OP_STACK_STORE_QWORD, 0, 0, 0);
+    if !leaf {
+        record(inout words, OP_CALL_VOID, 17, 0, 0);
+    }
+    record(inout words, OP_STACK_LOAD, 0, 0, WORD_BITS);
+    let packet = if arm {
+        aarch64_system_v_function(in words.as_slice())
+    } else {
+        x86_64_system_v_function(in words.as_slice())
+    };
+    let frame = frame_of(in packet.as_slice(), arm);
+    let reg = if arm { ARM_VMCTX } else { X86_VMCTX };
+    let code = packet_code(in packet.as_slice());
+    let calls = packet_calls(in packet.as_slice());
+    let pc = if leaf {
+        code.len() / 2
+    } else {
+        number(in calls.as_slice(), 0, WORD_BYTES)
+    };
+    if code.is_empty() || (!leaf && calls.is_empty()) {
+        return false;
+    }
+    match row_at(in frame.as_slice(), 0, TEXT_BASE +% pc) {
+        Option::Some(found) =>
+            rule(in found.row, reg) == RULE_SAVED
+                && saved_below(in found.row, reg) >= WORD_BYTES
+                && saved_below(in found.row, reg) <= cfa_offset(in found.row),
+        Option::None => false,
+    }
+}
+
 pub fn checks(inout report: ChunkSeq[u8]) {
+    check(inout report, in "region-x86-call", pins_context(false, false));
+    check(inout report, in "region-arm-call", pins_context(true, false));
+    check(inout report, in "region-arm-leaf", pins_context(true, true));
     link_register_frame(inout report);
     early_return_restores_the_frame(inout report);
     absolute_addresses(inout report);

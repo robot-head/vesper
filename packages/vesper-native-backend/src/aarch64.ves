@@ -129,6 +129,7 @@ use self::scalar::{
     OR_IMMEDIATE,
     OR_NOT,
     OVERFLOW_FLAG,
+    PIN_VMCTX,
     POPULATION_COUNT,
     READ_FRAME_POINTER,
     RECORD_WORDS,
@@ -292,6 +293,8 @@ use self::scalar::{
     valid_vector_widen,
     vector_float_width,
     vector_value,
+    vmctx_access,
+    vmctx_offset,
     word_at,
 };
 use self::x86_64::{
@@ -349,6 +352,7 @@ const VECTOR_HOME_END: u32 = 30;
 // x18 is reserved on Darwin. Keep x29 available for a frame pointer.
 const FIRST_CALLEE_REGISTER: u32 = 19;
 const CALLEE_REGISTERS: u64 = 10;
+const VMCTX_REGISTER: u32 = 28;
 const CALLS_FOR_SAVED_ARGUMENTS: u64 = 2;
 const FIRST_RESULT: u32 = 0;
 const SECOND_RESULT: u32 = 1;
@@ -665,6 +669,7 @@ copy struct SavedRegisters {
     first: u32,
     offset: u64,
     frame_record: u64,
+    vmctx: u64,
 }
 
 copy struct HomeCell {
@@ -3341,6 +3346,29 @@ fn frame_registers_with_events(
     inout events.{enabled, words}: FrameEvents,
     offset_register: u32,
 ) {
+    // The region pointer lives in x28, leaving the private frame word
+    // available for the caller's x28. Even a leaf has this word, and
+    // saving it here avoids reserving unused slots for x19 through x27.
+    if saved.vmctx != NO_VALUE {
+        memory_through(
+            inout r#out,
+            load,
+            QWORD_BITS,
+            SP,
+            VMCTX_REGISTER,
+            saved.vmctx,
+            offset_register,
+        );
+        if record {
+            cfi_event(
+                inout events,
+                EVENT_SAVE,
+                r#out.len(),
+                widen_u64(VMCTX_REGISTER),
+                saved.vmctx,
+            );
+        }
+    }
     let mut remaining = saved.mask;
     loop {
         if remaining == 0 {
@@ -3512,7 +3540,13 @@ fn emit_call(
     let save_base = call_save_slot(frame_bytes, 0);
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: save, first: 0, offset: save_base, frame_record: NO_VALUE },
+        in SavedRegisters {
+            mask: save,
+            first: 0,
+            offset: save_base,
+            frame_record: NO_VALUE,
+            vmctx: NO_VALUE,
+        },
         false,
         SCRATCH,
     );
@@ -3619,7 +3653,13 @@ fn emit_call(
     // immediate's reach is addressed through the link register.
     frame_registers(
         inout r#out,
-        in SavedRegisters { mask: used, first: 0, offset: save_base, frame_record: NO_VALUE },
+        in SavedRegisters {
+            mask: used,
+            first: 0,
+            offset: save_base,
+            frame_record: NO_VALUE,
+            vmctx: NO_VALUE,
+        },
         true,
         LINK_REGISTER,
     );
@@ -3909,7 +3949,7 @@ fn encode_pass(
     if words.len() < HEADER_WORDS {
         return r#out;
     }
-    let args = word_at(in words, ARGUMENT_COUNT);
+    let args = word_at(in words, ARGUMENT_COUNT) & ~PIN_VMCTX;
     let result = word_at(in words, RETURN_VALUE);
     let body = words.len() -% HEADER_WORDS;
     let count = body / RECORD_WORDS;
@@ -4009,7 +4049,8 @@ fn encode_pass(
             home_cells.push(HomeCell { width: 0, next_store: values });
         }
     }
-    let mut frame_used = false;
+    let vmctx = vmctx_offset(in words);
+    let mut frame_used = vmctx != NO_VALUE;
     let mut ends = ChunkSeq::with_capacity[u64](values);
     ends.resize(values, NEVER_READ);
     if result != NO_VALUE {
@@ -4353,11 +4394,17 @@ fn encode_pass(
             }
         }
     }
+    // Keep x28 out of both temporary and home allocation.
+    let available_saved = if vmctx == NO_VALUE {
+        CALLEE_REGISTERS
+    } else {
+        CALLEE_REGISTERS -% 1
+    };
     let callee_count = if use_callee_registers && has_calls {
-        if max_live_across_calls < CALLEE_REGISTERS {
+        if max_live_across_calls < available_saved {
             max_live_across_calls
         } else {
-            CALLEE_REGISTERS
+            available_saved
         }
     } else {
         0
@@ -4365,7 +4412,7 @@ fn encode_pass(
     // Keep the registers used by temporaries live across calls available.
     let (home_first, home_limit) = if has_calls {
         let remaining = if use_callee_registers {
-            CALLEE_REGISTERS -% callee_count
+            available_saved -% callee_count
         } else {
             0
         };
@@ -4421,6 +4468,11 @@ fn encode_pass(
         first: FIRST_CALLEE_REGISTER,
         offset: local_bytes,
         frame_record,
+        vmctx: if vmctx == NO_VALUE {
+            NO_VALUE
+        } else {
+            outgoing_bytes +% vmctx
+        },
     };
     let call_base = if frame_record != NO_VALUE {
         frame_record +% STACK_ALIGNMENT
@@ -4933,7 +4985,9 @@ fn encode_pass(
                 let source = store_source(inout r#out, left, SPILL_LEFT, frame_bytes);
                 let displacement = outgoing_bytes
                     +% stack_displacement(in frame, in r).unwrap_or(0);
-                let home = if homes != 0 {
+                let home = if vmctx_access(in r, vmctx) {
+                    VMCTX_REGISTER
+                } else if homes != 0 {
                     home_register(home_first, home_cell(in r, home_slot), homes)
                 } else {
                     UNASSIGNED
@@ -5117,7 +5171,9 @@ fn encode_pass(
                 continue;
             }
         }
-        let home = if homes != 0 && is_stack_load(r.op) {
+        let home = if vmctx_access(in r, vmctx) {
+            VMCTX_REGISTER
+        } else if homes != 0 && is_stack_load(r.op) {
             home_register(home_first, home_cell(in r, home_slot), homes)
         } else {
             UNASSIGNED

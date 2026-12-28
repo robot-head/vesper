@@ -1,0 +1,209 @@
+//! A fixed-capacity FlatTable for copy keys and values in a lexical region.
+//! One RegionSeq owns the index and dense entries. Its first cell holds the
+//! entry count. Every other cell holds two independent fields, a hash bucket
+//! and a dense entry. Probing addresses the former, iteration the latter.
+//! Bucket links and dense positions are one-based, leaving zero for a miss.
+const HEADER: u64 = 0;
+const EMPTY: u64 = 0;
+const DELETED: u64 = 0xffff_ffff_ffff_ffff;
+// A RegionSeq holds at most 2^32 - 1 elements, including the header.
+const MAX_COUNT: u64 = 0xffff_ffff;
+const HASH_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+const HALF_BITS: u64 = 32;
+
+pub copy struct RegionSlot[K: mod copy, V: mod copy] {
+    link: u64,
+    item: Option[(K, V)],
+}
+
+copy struct Probe {
+    bucket: u64,
+    position: u64,
+}
+
+/// Reserve once. An empty table with zero capacity consumes no storage.
+pub fn flat_table_with_region[r: Region, K: mod copy, V: mod copy](
+    capacity: u64,
+) -> RegionSeq[r, RegionSlot[K, V]] {
+    let mut slots = r.seq[RegionSlot[K, V]]();
+    if capacity != 0 {
+        // An oversized request still goes through the region's fault path.
+        let n = if capacity >= MAX_COUNT {
+            MAX_COUNT +% 1
+        } else {
+            capacity +% 1
+        };
+        slots.reserve_exact(n);
+        for i in 0..n {
+            slots.push(RegionSlot { link: EMPTY, item: Option::None });
+        }
+    }
+    slots
+}
+
+/// The number of occupied entries.
+pub fn length[r: Region, K: mod copy, V: mod copy](
+    in slots: RegionSeq[r, RegionSlot[K, V]],
+) -> u64 {
+    match slots.try_get(HEADER) {
+        Option::Some(head) => head.link,
+        Option::None => 0,
+    }
+}
+
+/// Read a dense entry by its zero-based position.
+pub fn entry_at[r: Region, K: mod copy, V: mod copy](
+    in slots: RegionSeq[r, RegionSlot[K, V]],
+    position: u64,
+) -> Option[(K, V)] {
+    if position >= slots.len() {
+        return Option::None;
+    }
+    match slots.try_get(position +% 1) {
+        Option::Some(cell) => cell.item,
+        Option::None => Option::None,
+    }
+}
+
+// Multiply the high half of the mixed hash by the bucket count and
+// take the high half again. The count fits in 32 bits, even when it is
+// not a power of two. Both the product and the one-based result fit.
+fn start(hash: u64, count: u64) -> u64 {
+    let mixed = (hash *% HASH_MULTIPLIER) >> HALF_BITS;
+    ((mixed *% count) >> HALF_BITS) +% 1
+}
+
+fn probe[r: Region, K: mod copy + Eq + Hash, V: mod copy](
+    in slots: RegionSeq[r, RegionSlot[K, V]],
+    key: K,
+) -> Probe {
+    if slots.len() <= 1 {
+        return Probe { bucket: EMPTY, position: EMPTY };
+    }
+    let mut bucket = start(key.hash(), slots.len() -% 1);
+    let mut free: u64 = EMPTY;
+    for i in 1..slots.len() {
+        let Option::Some(cell) = slots.try_get(bucket) else {
+            break;
+        };
+        if cell.link == EMPTY {
+            if free == EMPTY {
+                free = bucket;
+            }
+            break;
+        }
+        if cell.link == DELETED {
+            if free == EMPTY {
+                free = bucket;
+            }
+        } else {
+            let Option::Some(data) = slots.try_get(cell.link) else {
+                break;
+            };
+            if let Option::Some((k, _)) = data.item {
+                if k == key {
+                    return Probe { bucket, position: cell.link };
+                }
+            }
+        }
+        bucket = bucket +% 1;
+        if bucket == slots.len() {
+            bucket = 1;
+        }
+    }
+    Probe { bucket: free, position: EMPTY }
+}
+
+/// Copy out the value of a key, if present.
+pub fn get[r: Region, K: mod copy + Eq + Hash, V: mod copy](
+    in slots: RegionSeq[r, RegionSlot[K, V]],
+    key: K,
+) -> Option[V] {
+    let at = probe(in slots, key);
+    if at.position != EMPTY {
+        if let Option::Some(data) = slots.try_get(at.position) {
+            if let Option::Some((_, value)) = data.item {
+                return Option::Some(value);
+            }
+        }
+    }
+    Option::None
+}
+
+fn set_link[K: mod copy, V: mod copy](inout slots: Slice[RegionSlot[K, V]], i: u64, link: u64) {
+    if let Option::Some(cell) = slots.try_get(i) {
+        let _ = slots.try_set(i, RegionSlot { link, item: cell.item });
+    }
+}
+
+fn set_item[K: mod copy, V: mod copy](
+    inout slots: Slice[RegionSlot[K, V]],
+    i: u64,
+    item: Option[(K, V)],
+) {
+    if let Option::Some(cell) = slots.try_get(i) {
+        let _ = slots.try_set(i, RegionSlot { link: cell.link, item });
+    }
+}
+
+/// A full table returns the uninserted value. Replacing a key still
+/// succeeds in a full table and keeps its original position.
+pub fn try_insert[r: Region, K: mod copy + Eq + Hash, V: mod copy](
+    inout slots: RegionSeq[r, RegionSlot[K, V]],
+    key: K,
+    value: V,
+) -> Result[Option[V], V] {
+    let at = probe(in slots, key);
+    if at.position != EMPTY {
+        let Option::Some(data) = slots.try_get(at.position) else {
+            return Result::Err(value);
+        };
+        let Option::Some((old_key, old)) = data.item else {
+            return Result::Err(value);
+        };
+        set_item(inout slots[..], at.position, Option::Some((old_key, value)));
+        return Result::Ok(Option::Some(old));
+    }
+    if at.bucket == EMPTY {
+        return Result::Err(value);
+    }
+    let pos = length(in slots) +% 1;
+    set_item(inout slots[..], pos, Option::Some((key, value)));
+    set_link(inout slots[..], at.bucket, pos);
+    set_link(inout slots[..], HEADER, pos);
+    Result::Ok(Option::None)
+}
+
+/// Move the last dense entry into the hole and repair its index. Keep
+/// probing beyond tombstones even when every bucket has been occupied.
+pub fn remove[r: Region, K: mod copy + Eq + Hash, V: mod copy](
+    inout slots: RegionSeq[r, RegionSlot[K, V]],
+    key: K,
+) -> Option[V] {
+    let at = probe(in slots, key);
+    if at.position == EMPTY {
+        return Option::None;
+    }
+    let Option::Some(data) = slots.try_get(at.position) else {
+        return Option::None;
+    };
+    let Option::Some((_, old)) = data.item else {
+        return Option::None;
+    };
+    let last = length(in slots);
+    if last != at.position {
+        let Option::Some(tail) = slots.try_get(last) else {
+            return Option::None;
+        };
+        let Option::Some((k, _)) = tail.item else {
+            return Option::None;
+        };
+        let moved = probe(in slots, k);
+        set_item(inout slots[..], at.position, tail.item);
+        set_link(inout slots[..], moved.bucket, at.position);
+    }
+    set_item(inout slots[..], last, Option::None);
+    set_link(inout slots[..], at.bucket, DELETED);
+    set_link(inout slots[..], HEADER, last -% 1);
+    Option::Some(old)
+}

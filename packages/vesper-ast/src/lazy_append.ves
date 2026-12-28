@@ -1,0 +1,215 @@
+//! Recognize the two equations that permit reassociation of a lazy spine.
+//!
+//!     join(End, ys)         = unbox(ys)
+//!     join(Link(x, xs), ys) = Link(x, box(join(xs, ys)))
+//!
+//! Both bracketings expose the same head and leave the same operands in
+//! the same order. Check the actual bindings, including the untouched
+//! fields, before changing a single link. A guard, an extra computation
+//! or a change to a payload falls back to ordinary reversal.
+
+use @vesper/check-data::names::LAZY_TRAP;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::inc;
+use self::{
+    Ast,
+    EX_BLOCK,
+    EX_CALL,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    MATCH_INOUT,
+    PAT_CONSTRUCTOR,
+    PatNode,
+    arg_at,
+    ast_types_equal,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    pat_at,
+    stmt_at,
+};
+use self::contracts::spells;
+use self::generators::{EX_LOOP, EX_MATCH, PAT_BIND, STMT_LET};
+use self::lazy::{BOX_NAME, LazyRow, NO_SPINE, tail_field};
+use self::lower::L;
+
+pub const JOIN_FIELDS: u64 = 2;
+
+// Skip braces alone. Do not skip statements, even if the block has
+// exactly the result one of the equations requires.
+fn bare(in a: Ast, id: u32) -> ExprNode {
+    let mut e = expr_at(in a, id);
+    while e.kind == EX_BLOCK && e.b != none() && list_len(in a, e.a) == 0 {
+        e = expr_at(in a, e.b);
+    }
+    e
+}
+
+fn names(e: ExprNode, name: u32) -> bool {
+    e.kind == EX_NAME && e.a == name
+}
+
+fn argument(in a: Ast, call: ExprNode, index: u64) -> ExprNode {
+    if call.kind == EX_CALL && index < list_len(in a, call.c) {
+        let arg = arg_at(in a, list_at(in a, call.c, index));
+        if (!arg.explicit || arg.pass == TyPass::Sink) && arg.projections == 0 {
+            return bare(in a, arg.expr);
+        }
+    }
+    expr_at(in a, none())
+}
+
+// Both `let Box(t) = ys; t` and `match ys { Box(t) => t }` move out the
+// other operand, without forcing or changing it.
+fn forwards(in a: Ast, body: ExprNode, other: u32) -> bool {
+    let mut pat = none();
+    let mut value = none();
+    if body.kind == EX_MATCH
+        && body.c != MATCH_INOUT
+        && list_len(in a, body.b) == 2
+        && names(bare(in a, body.a), other)
+    {
+        pat = list_at(in a, body.b, 0);
+        value = list_at(in a, body.b, 1);
+    } else if body.kind == EX_BLOCK && list_len(in a, body.a) == 1 {
+        let stmt = stmt_at(in a, list_at(in a, body.a, 0));
+        if stmt.kind != STMT_LET || !names(bare(in a, stmt.value), other) {
+            return false;
+        }
+        pat = stmt.pat;
+        value = body.b;
+    } else {
+        return false;
+    }
+    let cell = pat_at(in a, pat);
+    if cell.kind != PAT_CONSTRUCTOR
+        || !spells(in a, cell.a, in BOX_NAME)
+        || list_len(in a, cell.b) != 2
+    {
+        return false;
+    }
+    let binding = pat_at(in a, list_at(in a, cell.b, 1));
+    binding.kind == PAT_BIND && names(bare(in a, value), binding.a)
+}
+
+fn link(
+    in l: L,
+    row: LazyRow,
+    variants: u32,
+    ty: u32,
+    pattern: PatNode,
+    body: ExprNode,
+    other: u32,
+) -> bool {
+    // A local may name the new suspension. It must be the only statement
+    // and must supply precisely the argument of Box::new.
+    let mut result = body;
+    let mut alias = none();
+    let mut value = none();
+    if body.kind == EX_BLOCK && list_len(in l.ast, body.a) == 1 {
+        let stmt = stmt_at(in l.ast, list_at(in l.ast, body.a, 0));
+        let bound = pat_at(in l.ast, stmt.pat);
+        if stmt.kind != STMT_LET || bound.kind != PAT_BIND {
+            return false;
+        }
+        alias = bound.a;
+        value = stmt.value;
+        result = bare(in l.ast, body.b);
+    }
+    let tail = tail_field(in l, row.owner, variants, ty, result);
+    if tail == NO_SPINE
+        || !names(expr_at(in l.ast, result.a), pattern.a)
+        || list_len(in l.ast, pattern.b) != list_len(in l.ast, result.c) *% 2
+    {
+        return false;
+    }
+    for i in 0..list_len(in l.ast, result.c) {
+        let field = pat_at(in l.ast, list_at(in l.ast, pattern.b, inc(i *% 2)));
+        if field.kind != PAT_BIND || field.a == other || field.a == alias {
+            return false;
+        }
+        let arg = argument(in l.ast, result, i);
+        if i != tail {
+            if !names(arg, field.a) {
+                return false;
+            }
+            continue;
+        }
+        let mut next = argument(in l.ast, arg, 0);
+        if alias != none() {
+            if !names(next, alias) {
+                return false;
+            }
+            next = bare(in l.ast, value);
+        }
+        if next.kind != EX_CALL
+            || !names(expr_at(in l.ast, next.a), row.path)
+            || list_len(in l.ast, next.c) != JOIN_FIELDS
+            || !names(argument(in l.ast, next, row.spine), field.a)
+            || !names(argument(in l.ast, next, 1 -% row.spine), other)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Called after validating the force on the marked child and the Box
+// patterns around the arms. Only synthetic unreachable arms may be ignored.
+pub fn concatenates(in l: L, row: LazyRow, variants: u32, f: FnNode, node: ExprNode) -> bool {
+    if row.fields != JOIN_FIELDS
+        || list_len(in l.ast, f.params) != JOIN_FIELDS
+        || node.c == MATCH_INOUT
+    {
+        return false;
+    }
+    let spine = param_at(in l.ast, list_at(in l.ast, f.params, row.spine));
+    let other = param_at(in l.ast, list_at(in l.ast, f.params, 1 -% row.spine));
+    if !ast_types_equal(in l.ast, spine.ty, other.ty) {
+        return false;
+    }
+    let mut root = bare(in l.ast, f.body);
+    if root.kind == EX_BLOCK && list_len(in l.ast, root.a) == 1 {
+        let stmt = stmt_at(in l.ast, list_at(in l.ast, root.a, 0));
+        let alias = pat_at(in l.ast, stmt.pat);
+        if stmt.kind != STMT_LET
+            || alias.kind != PAT_BIND
+            || alias.a == other.name
+            || !names(bare(in l.ast, stmt.value), spine.name)
+        {
+            return false;
+        }
+        root = bare(in l.ast, root.b);
+    }
+    if root.kind != EX_MATCH || root.start != node.start {
+        return false;
+    }
+    let mut end = false;
+    let mut cell = false;
+    for i in 0..list_len(in l.ast, node.b) / 2 {
+        let body = bare(in l.ast, list_at(in l.ast, node.b, inc(i *% 2)));
+        if body.kind == EX_LOOP && body.b == LAZY_TRAP {
+            continue;
+        }
+        let outer = pat_at(in l.ast, list_at(in l.ast, node.b, i *% 2));
+        let inner = pat_at(in l.ast, list_at(in l.ast, outer.b, 1));
+        if inner.kind != PAT_CONSTRUCTOR || inner.c != 0 {
+            return false;
+        }
+        if list_len(in l.ast, inner.b) == 0 {
+            if !forwards(in l.ast, body, other.name) {
+                return false;
+            }
+            end = true;
+        } else {
+            if !link(in l, row, variants, spine.ty, inner, body, other.name) {
+                return false;
+            }
+            cell = true;
+        }
+    }
+    end && cell
+}
