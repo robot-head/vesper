@@ -66,10 +66,12 @@ worker entry points. A session executable requires the runtime.
 
 For a staged native build, set `VESPER_PULSE_RT` on the host running
 `vesper-stage2-driver --stage2-exe` to the path of a worker runtime
-object or archive. The host reads the program's link plan and passes a
-flag to the WebAssembly builder when the program uses worker calls.
-The runtime path stays on the host. Without the setting, the staged
-build uses the platform thread library.
+object or archive. The driver requests a worker hint in the program's
+link plan. It enables worker calls during code generation if the plan
+contains the hint and the runtime file exists. The runtime path stays
+on the host. Without the setting, the staged build uses the platform
+thread library. Standalone cross-builds omit the optional hint so their
+linkers can read the usual library and object lines.
 
 ## Run a scoped loop
 

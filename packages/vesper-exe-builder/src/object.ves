@@ -14,6 +14,7 @@ use @vesper/native-lib::verification::VERIFY_SOURCE;
 // there, or an empty file when native-lib refused it.
 use self::assembly::{assemble_plan, bound_functions};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset, u64_at};
+use @vesper/driver::pulse_link::plan_workers;
 use @vesper/export-build::{EXTERN_SYMBOL_PREFIX, link_target_known, plan_unresolved, target_os};
 use @vesper/export-build::calls_input::{
     CALLS_OK,
@@ -243,6 +244,12 @@ fn park_request_file(
     }
 }
 
+enum RequestKind: _ {
+    Build = 0,
+    Emit = 1,
+    Standalone = 2,
+}
+
 // The front end's step: the request (`OBJECT_BUILT`) or the front end's
 // error (`OBJECT_NO_CALLS`) at `object`, or `STEP_IO`.
 fn request_step(
@@ -252,7 +259,7 @@ fn request_step(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
-    emit: bool,
+    kind: u8,
     optimize: bool,
     verifiers: u64,
     in policy: Slice[u8],
@@ -272,9 +279,11 @@ fn request_step(
     );
     profile_heap(profile, in "park_native_request");
     region_entry = calls.region_entry;
-    if emit && calls.declined == CALLS_OK {
+    if kind == RequestKind::Emit && calls.declined == CALLS_OK {
         mark_emit_entry(inout calls);
     }
+    let eligible = calls.worker_eligible;
+    plan_workers(inout calls.links, eligible, kind == RequestKind::Build);
     park_calls(in calls, in triple, in entry, in object, keep_clif, optimize)
 }
 
@@ -360,7 +369,7 @@ pub fn park_request_optimized(
         in object,
         false,
         false,
-        false,
+        RequestKind::Build,
         optimize,
         NO_VERIFIERS,
         in "".as_bytes(),
@@ -414,7 +423,7 @@ pub fn park_request_emit(
         in object,
         false,
         false,
-        true,
+        RequestKind::Emit,
         optimize,
         NO_VERIFIERS,
         in "".as_bytes(),
@@ -441,7 +450,7 @@ pub fn park_request_clif(
         in object,
         false,
         true,
-        true,
+        RequestKind::Emit,
         optimize,
         NO_VERIFIERS,
         in "".as_bytes(),
@@ -455,6 +464,16 @@ pub fn park_request_profiled(
     in object: Slice[u8],
     profile: bool,
 ) -> u64 eff [Ffi[StdFs]] {
+    park_builder_request(in root, in triple, in object, profile, false)
+}
+
+pub fn park_builder_request(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    profile: bool,
+    worker_hint: bool,
+) -> u64 eff [Ffi[StdFs]] {
     let mut region_entry = false;
     park_request_kept(
         in root,
@@ -463,7 +482,11 @@ pub fn park_request_profiled(
         in object,
         profile,
         false,
-        false,
+        if worker_hint {
+            RequestKind::Build
+        } else {
+            RequestKind::Standalone
+        },
         OPTIMIZE,
         NO_VERIFIERS,
         in "".as_bytes(),
@@ -478,7 +501,7 @@ fn park_request_kept(
     in object: Slice[u8],
     profile: bool,
     keep_clif: bool,
-    emit: bool,
+    kind: u8,
     optimize: bool,
     verifiers: u64,
     in policy: Slice[u8],
@@ -492,7 +515,7 @@ fn park_request_kept(
         in object,
         profile,
         keep_clif,
-        emit,
+        kind,
         optimize,
         verifiers,
         in policy,
