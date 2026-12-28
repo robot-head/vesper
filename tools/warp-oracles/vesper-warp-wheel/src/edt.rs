@@ -21,7 +21,7 @@ pub enum SubmitErrorKind {
     /// `now_ns` is earlier than the queue's clock.
     ClockBackwards,
     /// Time outside the supported range.
-    OutOfRange,
+    TimeOutOfRange,
     /// All slots are in use.
     Full,
 }
@@ -56,7 +56,7 @@ impl<P> fmt::Display for SubmitError<P> {
             SubmitErrorKind::BeyondHorizon => "departure time is beyond the launch horizon",
             SubmitErrorKind::BehindReleased => "departure time precedes an already released one",
             SubmitErrorKind::ClockBackwards => "clock moved backwards",
-            SubmitErrorKind::OutOfRange => "time exceeds MAX_TIME_NS",
+            SubmitErrorKind::TimeOutOfRange => "time exceeds MAX_TIME_NS",
             SubmitErrorKind::Full => "launch queue is at capacity",
         };
         f.write_str(what)

@@ -2,6 +2,7 @@ use @vesper-std/sugar::guard;
 use super::hosted::{emit_hosted_entry, names_verified_effect};
 use super::jit::{jit_package, run_stream_source};
 use super::verified_emit::park_emit_request;
+use super::vsys::TARGET_OPTION;
 // `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
 // build` of a single source file: the compile commands' front
 // (@vesper/driver-front) over its Vesper host (host.ves). The front answers `check` and `emit --emit cst|interface`
@@ -19,6 +20,8 @@ use @vesper/cli-platform::native_effect;
 use @vesper/driver::{
     Args,
     Options,
+    args_new,
+    args_push,
     cmd_build,
     cmd_check,
     cmd_emit,
@@ -29,6 +32,7 @@ use @vesper/driver::{
     lib_has_instances,
     parse,
     parsed_ok,
+    record,
     slot_codegen,
     slot_entry,
     slot_format,
@@ -38,6 +42,7 @@ use @vesper/driver::{
 };
 use @vesper/driver-front::{
     FORMAT_LEAN,
+    FORMAT_LEAN_NOTATIONS,
     FORMAT_LEAN_REPORT,
     FrontEnd,
     IrEmit,
@@ -79,13 +84,17 @@ use @vesper/driver-front::host::{
     dh_declined_generator,
     dh_declined_objects,
     dh_has_vsys,
+    dh_is_declined,
+    dh_open_args,
     dh_overlays,
     dh_packaged,
     dh_report_checked_package,
     dh_retry_session,
     dh_set_diagnostic_dawn,
     dh_set_overlays,
+    dh_set_silent_success,
     dh_writes_objects,
+    host_session_new,
 };
 use @vesper/driver-front::load::source_os;
 use @vesper/driver-front::world::{
@@ -109,7 +118,12 @@ use @vesper/exe-builder::object::{
     parked_text,
 };
 use @vesper/export-build::foreign_inputs_with_discovery;
-use @vesper/lean-extract::{extract_checked_report, extract_text_bytes_from_lowering};
+use @vesper/lean-extract::{
+    extract_checked_report,
+    extract_notations_bytes_with_import,
+    extract_text_bytes_from_lowering,
+    notations_funs_import,
+};
 use @vesper/run-input::JIT_ENTRY_ARGUMENTS;
 use @vesper/stage2::stage2_lower_dir_for_evaluation;
 use @vesper/stage2::loader::PackageGraph;
@@ -595,6 +609,29 @@ fn emit_lean_checked(inout s: HostSession, in o: Options, in proofs: Slice[u8]) 
     write_output(inout s, in o, in module.as_slice())
 }
 
+const NOTATIONS_INPUT: Str = "emit --emit lean-notations reads one source file";
+
+// `vesper emit --emit lean-notations`: the `Notations.lean` companion of the
+// source file's `@lean_notation` sugars (@vesper/lean-extract), empty when it
+// declares none.
+fn emit_lean_notations(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let read = handle Fail[IoError] in {
+        source = read_path(in input.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_e, _k) => false,
+    };
+    if !read {
+        return error(in NOTATIONS_INPUT.as_bytes());
+    }
+    let funs = notations_funs_import(in input.as_slice());
+    let module = extract_notations_bytes_with_import(in source.as_slice(), in funs.as_slice());
+    write_output(inout s, in o, in module.as_slice())
+}
+
 // The declaration collector cannot encode generator frames. Only retry a
 // parsed generator module, preserving other source JIT errors.
 fn generator_module(in source: Slice[u8]) -> bool {
@@ -723,6 +760,9 @@ fn checked_command(
     {
         return emit_lean_checked(inout s, in o, in proofs);
     }
+    if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_LEAN_NOTATIONS) {
+        return emit_lean_notations(inout s, in o);
+    }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {
         return emit_native_checked(inout s, in o, in source, held, false, inout ui);
     }
@@ -733,6 +773,7 @@ fn checked_command(
 }
 
 const OVERLAYS_UNREAD: Str = "cannot read the buffers on standard input";
+pub const CHECK: Str = "check";
 
 // The heap mark of a front that is not rewound before a retried package
 // check: a build, and a heap without Stage 2's marks.
@@ -740,8 +781,13 @@ const NO_FRONT_BASE: u64 = 0;
 
 // A retry requires a complete typed result. Report Stage 2 diagnostics on
 // failure, or preserve the initial decline if the compiler cannot answer.
-fn retry_package_check(in s: HostSession, in o: Options, code: i64, base: u64) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+fn retry_package_check(
+    in s: HostSession,
+    in o: Options,
+    code: i64,
+    base: u64,
+    inout errors: bool,
+) -> i64 eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
     // The Stage 2 front reads the package from disk, so it cannot answer for
     // buffers that stand in for its files.
     if !dh_overlays(in s).is_empty() {
@@ -757,7 +803,7 @@ fn retry_package_check(in s: HostSession, in o: Options, code: i64, base: u64) -
     } else {
         above
     };
-    retry_loaded_package(in session, in o, code)
+    retry_loaded_package(in session, in o, code, inout errors)
 }
 
 // What the Stage 2 front answers about a package.
@@ -808,10 +854,10 @@ fn stage2_front(
     }
 }
 
-fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64
+fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout errors: bool) -> i64
     eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
     let path = value(in o, slot_input());
-    let typed = typer_accepts(in s, in o, in path.as_slice(), code);
+    let typed = typer_accepts(in s, in o, in path.as_slice(), code, inout errors);
     if typed != 0 {
         return typed;
     }
@@ -856,7 +902,8 @@ fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64
     guard let Option::Some(root) = scratch_package_of_input(in o) else {
         return pass_failed(in s, code);
     };
-    let typed = typer_accepts(in s, in o, in root.as_slice(), code);
+    let mut errors = false;
+    let typed = typer_accepts(in s, in o, in root.as_slice(), code, inout errors);
     package_remove(in root.as_slice());
     typed
 }
@@ -866,7 +913,8 @@ fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64
 fn typed_input(in s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     if dh_packaged(in s) {
         let input = value(in o, slot_input());
-        typer_accepts(in s, in o, in input.as_slice(), fail_code())
+        let mut errors = false;
+        typer_accepts(in s, in o, in input.as_slice(), fail_code(), inout errors)
     } else {
         typer_accepts_source(in s, in o, fail_code())
     }
@@ -957,8 +1005,14 @@ fn run_objects(in s: HostSession, in o: Options) -> i64
 // 0 when the Stage 2 typer accepts the package at `path`; else the exit code
 // after its diagnostics, or after the checker's decline `code` when the
 // compiler cannot answer.
-fn typer_accepts(in s: HostSession, in o: Options, in path: Slice[u8], code: i64) -> i64
-    eff [Ffi[StdFs]] {
+// `errors` is set when the answer is the typer's own diagnostics.
+fn typer_accepts(
+    in s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    code: i64,
+    inout errors: bool,
+) -> i64 eff [Ffi[StdFs]] {
     // The typer loads the package by its `path` dependencies, so
     // `--as-published` takes the checker's answer alone.
     if o.as_published {
@@ -969,7 +1023,10 @@ fn typer_accepts(in s: HostSession, in o: Options, in path: Slice[u8], code: i64
         return pass_failed(in s, code);
     };
     match stage2_front(in path, in os.as_slice(), in target.as_slice(), dh_has_vsys(in s)) {
-        Stage2Front::Stage2Errors(why) => error(in why.as_slice()),
+        Stage2Front::Stage2Errors(why) => {
+            errors = true;
+            error(in why.as_slice())
+        },
         Stage2Front::Stage2Declined => pass_failed(in s, code),
         Stage2Front::Stage2Clean => 0,
     }
@@ -1018,149 +1075,215 @@ pub fn front_command() -> u64
         Opened::OpenedCommand(_) => wrapping_u64(delegate()),
         Opened::OpenedDone(code) => wrapping_u64(code),
         Opened::OpenedSession(s0, o) => {
-            let mut s = s0;
-            if o.overlay_stdin {
-                let mut records = ChunkSeq::new[u8]();
-                if !read_stdin(inout records) {
-                    return wrapping_u64(error(in OVERLAYS_UNREAD.as_bytes()));
-                }
-                dh_set_overlays(inout s, sink records);
+            let mut declined = false;
+            wrapping_u64(compile_session(sink s0, sink o, inout declined))
+        },
+    }
+}
+
+// A compile command's run over its opened session: the exit code. `declined`
+// is set when it fails because the checker cannot answer for the program.
+fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) -> i64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        NativeTerminal,
+        Ffi[RunHost],
+        Ffi[CodegenProgress]
+    ] {
+    let mut s = s0;
+    if o.overlay_stdin {
+        let mut records = ChunkSeq::new[u8]();
+        if !read_stdin(inout records) {
+            return error(in OVERLAYS_UNREAD.as_bytes());
+        }
+        dh_set_overlays(inout s, sink records);
+    }
+    if schema_package(in o) {
+        let code = check_schema_package(in s, in o);
+        dh_close(in s);
+        return code;
+    }
+    let show_build = o.command == cmd_build();
+    let mut ui = build_ui(in o);
+    if show_build {
+        build_progress(inout ui, Event::BuildVizStart);
+        let input = value(in o, slot_input());
+        build_file_size(inout ui, Event::BuildVizParse, in input.as_slice(), in "source bytes");
+    }
+    let diagnostic_dawn = if show_build {
+        build_diagnostic_palette(in ui)
+    } else {
+        Option::None
+    };
+    dh_set_diagnostic_dawn(inout s, diagnostic_dawn);
+    let mut stats = front_stats(show_build && build_enabled(in ui));
+    let stage2_wasm = show_build && !has(in o, slot_codegen()) && wasm_target(in o);
+    // The front's first pass is rewound before a retried package check
+    // (`retry_package_check`); a build keeps its progress records.
+    let front_base = if show_build {
+        NO_FRONT_BASE
+    } else {
+        stage2_heap_mark()
+    };
+    let front = drive_front_for_package_jit(
+        inout s,
+        in o,
+        diagnostic_dawn,
+        stage2_wasm,
+        inout stats,
+    );
+    if show_build && stats.checked {
+        if let Option::Some(tokens) = stats.tokens {
+            build_metric(inout ui, Event::BuildVizParse, tokens, in "CST tokens");
+            if stats.expanded_parse {
+                build_metric(inout ui, Event::BuildVizParse, 1, in "Forge-expanded parse");
             }
-            if schema_package(in o) {
-                let code = check_schema_package(in s, in o);
-                dh_close(in s);
-                return wrapping_u64(code);
+        }
+        build_progress(inout ui, Event::BuildVizCheck);
+    }
+    let code = match front {
+        FrontEnd::FrontDone(c) => {
+            declined = c != 0 && dh_is_declined(in s);
+            c
+        },
+        FrontEnd::FrontPackageCheck(c) => {
+            let mut errors = false;
+            let answer = retry_package_check(in s, in o, c, front_base, inout errors);
+            declined = answer != 0 && !errors;
+            answer
+        },
+        FrontEnd::FrontBpf(source) => {
+            build_progress(inout ui, Event::BuildVizCodegen);
+            park_build_frame(inout ui);
+            match build_bpf(in o, in source.as_slice()) {
+                Option::Some(c) => c,
+                Option::None => error(in BACKEND_NOT_YET.as_bytes()),
             }
-            let show_build = o.command == cmd_build();
-            let mut ui = build_ui(in o);
-            if show_build {
-                build_progress(inout ui, Event::BuildVizStart);
-                let input = value(in o, slot_input());
-                build_file_size(
-                    inout ui,
-                    Event::BuildVizParse,
-                    in input.as_slice(),
-                    in "source bytes",
-                );
+        },
+        FrontEnd::FrontLib(package) => if package {
+            error(in BACKEND_NOT_YET.as_bytes())
+        } else {
+            build_progress(inout ui, Event::BuildVizExport);
+            lib_checked(inout s, in o, inout ui)
+        },
+        FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
+            build_progress(inout ui, Event::BuildVizCodegen);
+            park_build_frame(inout ui);
+            // Only use the standalone encoder after a successful
+            // check. The package path runs the full Stage 2 checker.
+            match build_wasm(in o, in source.as_slice(), !stats.checked) {
+                Option::Some(code) => code,
+                Option::None => error(in BACKEND_NOT_YET.as_bytes()),
             }
-            let diagnostic_dawn = if show_build {
-                build_diagnostic_palette(in ui)
-            } else {
-                Option::None
-            };
-            dh_set_diagnostic_dawn(inout s, diagnostic_dawn);
-            let mut stats = front_stats(show_build && build_enabled(in ui));
-            let stage2_wasm = show_build && !has(in o, slot_codegen()) && wasm_target(in o);
-            // The front's first pass is rewound before a retried package check
-            // (`retry_package_check`); a build keeps its progress records.
-            let front_base = if show_build {
-                NO_FRONT_BASE
-            } else {
-                stage2_heap_mark()
-            };
-            let front = drive_front_for_package_jit(
+        } else {
+            checked_command(
                 inout s,
                 in o,
-                diagnostic_dawn,
-                stage2_wasm,
-                inout stats,
-            );
-            if show_build && stats.checked {
-                if let Option::Some(tokens) = stats.tokens {
-                    build_metric(inout ui, Event::BuildVizParse, tokens, in "CST tokens");
-                    if stats.expanded_parse {
-                        build_metric(inout ui, Event::BuildVizParse, 1, in "Forge-expanded parse");
-                    }
-                }
-                build_progress(inout ui, Event::BuildVizCheck);
-            }
-            let code = match front {
-                FrontEnd::FrontDone(c) => c,
-                FrontEnd::FrontPackageCheck(c) => retry_package_check(in s, in o, c, front_base),
-                FrontEnd::FrontBpf(source) => {
-                    build_progress(inout ui, Event::BuildVizCodegen);
-                    park_build_frame(inout ui);
-                    match build_bpf(in o, in source.as_slice()) {
-                        Option::Some(c) => c,
-                        Option::None => error(in BACKEND_NOT_YET.as_bytes()),
-                    }
-                },
-                FrontEnd::FrontLib(package) => if package {
-                    error(in BACKEND_NOT_YET.as_bytes())
-                } else {
-                    build_progress(inout ui, Event::BuildVizExport);
-                    lib_checked(inout s, in o, inout ui)
-                },
-                FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
-                    build_progress(inout ui, Event::BuildVizCodegen);
-                    park_build_frame(inout ui);
-                    // Only use the standalone encoder after a successful
-                    // check. The package path runs the full Stage 2 checker.
-                    match build_wasm(in o, in source.as_slice(), !stats.checked) {
-                        Option::Some(code) => code,
-                        Option::None => error(in BACKEND_NOT_YET.as_bytes()),
-                    }
-                } else {
-                    checked_command(
-                        inout s,
-                        in o,
-                        in source.as_slice(),
-                        in stats.proofs.as_slice(),
-                        held,
-                        inout ui,
-                    )
-                },
-                FrontEnd::FrontTypedInterface(source, package, held) => {
-                    let typed = typed_input(in s, in o);
-                    if typed != 0 {
-                        typed
-                    } else {
-                        emit_interface(inout s, in o, in source.as_slice(), package, held)
-                    }
-                },
-                FrontEnd::FrontTyped(source, held) =>
-                    if o.command == cmd_run() || o.command == cmd_jit()
-                {
-                    jit_typed_source(in s, in o)
-                } else {
-                    let typed = typer_accepts_source(in s, in o, fail_code());
-                    if typed != 0 {
-                        typed
-                    } else if o.command == cmd_check() {
-                        let input = value(in o, slot_input());
-                        if dh_report_checked_package(in s, in input.as_slice()) {
-                            0
-                        } else {
-                            pass_failed(in s, fail_code())
-                        }
-                    } else if stage2_wasm || has(in o, slot_codegen()) || !builds_natively(in o) {
-                        // These lower a generator into a frame, which cannot
-                        // hold what it borrows.
-                        error(in BACKEND_NOT_YET.as_bytes())
-                    } else {
-                        checked_command(
-                            inout s,
-                            in o,
-                            in source.as_slice(),
-                            in stats.proofs.as_slice(),
-                            held,
-                            inout ui,
-                        )
-                    }
-                },
-            };
-            dh_close(in s);
-            if show_build {
-                build_progress(
-                    inout ui,
-                    if code == 0 {
-                        Event::BuildVizComplete
-                    } else {
-                        Event::BuildVizFailed
-                    },
-                );
-            }
-            wrapping_u64(code)
+                in source.as_slice(),
+                in stats.proofs.as_slice(),
+                held,
+                inout ui,
+            )
         },
+        FrontEnd::FrontTypedInterface(source, package, held) => {
+            let typed = typed_input(in s, in o);
+            if typed != 0 {
+                typed
+            } else {
+                emit_interface(inout s, in o, in source.as_slice(), package, held)
+            }
+        },
+        FrontEnd::FrontTyped(source, held) => if o.command == cmd_run() || o.command == cmd_jit() {
+            jit_typed_source(in s, in o)
+        } else {
+            let typed = typer_accepts_source(in s, in o, fail_code());
+            if typed != 0 {
+                typed
+            } else if o.command == cmd_check() {
+                let input = value(in o, slot_input());
+                if dh_report_checked_package(in s, in input.as_slice()) {
+                    0
+                } else {
+                    pass_failed(in s, fail_code())
+                }
+            } else if stage2_wasm || has(in o, slot_codegen()) || !builds_natively(in o) {
+                // These lower a generator into a frame, which cannot
+                // hold what it borrows.
+                error(in BACKEND_NOT_YET.as_bytes())
+            } else {
+                checked_command(
+                    inout s,
+                    in o,
+                    in source.as_slice(),
+                    in stats.proofs.as_slice(),
+                    held,
+                    inout ui,
+                )
+            }
+        },
+    };
+    dh_close(in s);
+    if show_build {
+        build_progress(
+            inout ui,
+            if code == 0 {
+                Event::BuildVizComplete
+            } else {
+                Event::BuildVizFailed
+            },
+        );
+    }
+    code
+}
+
+// What `check --target` answers about a package.
+pub enum TargetCheck {
+    TargetPassed,
+    TargetRefused,
+    // The checker cannot answer for the package yet.
+    TargetDeclined,
+}
+
+// `check --target <target>` of the package at `dir`, printing only what does
+// not pass: `lint --target` runs it before it lints.
+pub fn check_target(in dir: Slice[u8], in target: Slice[u8]) -> TargetCheck
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        NativeTerminal,
+        Ffi[RunHost],
+        Ffi[CodegenProgress]
+    ] {
+    let mut args = args_new();
+    args_push(inout args, in CHECK.as_bytes());
+    args_push(inout args, in dir);
+    args_push(inout args, in TARGET_OPTION.as_bytes());
+    args_push(inout args, in target);
+    let p = parse(in args);
+    if p.status != parsed_ok() {
+        return TargetCheck::TargetRefused;
+    }
+    let o = p.options;
+    let rec = record(in o);
+    let mark = stage2_heap_mark();
+    let mut s = host_session_new();
+    // `open` reads the process's own arguments, which are not this check's.
+    let mut declined = false;
+    let code = if s.open(in rec.as_slice()) && dh_open_args(inout s, in args) {
+        dh_set_silent_success(inout s);
+        compile_session(sink s, sink o, inout declined)
+    } else {
+        fail_code()
+    };
+    stage2_heap_reset(mark);
+    if code == 0 {
+        TargetCheck::TargetPassed
+    } else if declined {
+        TargetCheck::TargetDeclined
+    } else {
+        TargetCheck::TargetRefused
     }
 }

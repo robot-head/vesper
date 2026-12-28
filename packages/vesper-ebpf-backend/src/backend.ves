@@ -38,13 +38,27 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{Adt, Variant, World, set_by_symbol};
-use @vesper/ebpf::helpers::allowed;
+use @vesper/ebpf::helpers::{Helper, allowed};
 use @vesper/ebpf::insn::{AluOp, Endian, JmpOp, Operand, Size};
-use @vesper/ebpf::program::ProgramType;
+use @vesper/ebpf::program::{ProgramType, RINGBUF_MIN_SIZE};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::asm::{Asm, MapRow, asm_new, slot_off};
-use self::extra::{Extra, XEff, XFn, XOp, XParam};
+use self::extra::{Extra, XEff, XFn, XOp, XParam, XWireField, XWireKind};
+use self::loops::{
+    BPF_MAX_LOOPS,
+    BRANCH_ELSE_WORD,
+    JUMP_ARGS_WORD,
+    Loops,
+    MATCH_ARMS_WORD,
+    WIDEN_U16,
+    WIDEN_U32,
+    WIDEN_U64,
+    carried,
+    find_loops,
+    live_blocks,
+    loops_new,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -101,11 +115,14 @@ const S_U32: u8 = 1;
 const S_U64: u8 = 2;
 const S_I64: u8 = 3;
 const S_BOOL: u8 = 4;
+const S_U16: u8 = 5;
+// A packet view: the address of its first byte in the packet.
+const S_VIEW: u8 = 6;
 const S_NONE: u8 = 255;
 const REP_UNIT: u8 = 0;
 const REP_SCALAR: u8 = 1;
-const REP_ENUM: u8 = 6;
-const REP_OPT: u8 = 7;
+const REP_ENUM: u8 = 8;
+const REP_OPT: u8 = 9;
 const REP_BAD: u8 = 255;
 
 // Locations.
@@ -130,6 +147,34 @@ const MK_ARRAY: u8 = 1;
 const MK_PERCPU_HASH: u8 = 2;
 const MK_PERCPU_ARRAY: u8 = 3;
 const MK_LRU_HASH: u8 = 4;
+pub const MK_RINGBUF: u8 = 5;
+// The operations of a ring buffer effect, after the map operations.
+const MO_OUTPUT: u8 = 4;
+const MO_RESERVE: u8 = 5;
+const MO_SUBMIT: u8 = 6;
+const MO_DISCARD: u8 = 7;
+// `backend.action` of an XDP program, and where `struct xdp_md` keeps the
+// packet's start and end.
+const ACTION_XDP: u8 = 0;
+const XDP_MD_DATA: i16 = 0;
+const XDP_MD_DATA_END: i16 = 4;
+// The same two fields of a TC program's `__sk_buff`.
+const SKB_DATA: i16 = 76;
+const SKB_DATA_END: i16 = 80;
+// The words of a tuple pattern that hold its arity and its first element.
+const TUPLE_PATTERN_ARITY_WORD: u64 = 3;
+const TUPLE_PATTERN_FIRST_WORD: u64 = 4;
+// The largest wire struct a view reads: a load's offset is a signed 16 bits.
+const MAX_VIEW_BYTES: u64 = 32767;
+// Widths of a wire struct's integer fields, in bytes.
+const BYTE_WIDTH: u64 = 1;
+const HALF_WIDTH: u64 = 2;
+const WORD_WIDTH: u64 = 4;
+const DOUBLE_WIDTH: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+// The bits of a `u8` or `bool`, and of a `u16`.
+const U8_MASK: i32 = 0xff;
+const U16_MASK: i32 = 0xffff;
 
 // Helper ids (@vesper/ebpf, helpers.ves).
 const H_LOOKUP: i32 = 1;
@@ -138,10 +183,26 @@ const H_DELETE: i32 = 3;
 const H_KTIME: i32 = 5;
 const H_PRANDOM: i32 = 7;
 const H_SMP: i32 = 8;
+// Every ring buffer helper takes flags, and none are used.
+const NO_RINGBUF_FLAGS: i32 = 0;
+// The words of one of `G.stubs`: its label, then the block it goes to.
+const STUB_WORDS: u64 = 2;
+// The code a `bpf_loop` callback records for an early `return`; the codes of
+// the loop's exits count from 1.
+const LOOP_RETURN: i32 = -1;
+// What a callback returns to `bpf_loop`.
+const CALL_AGAIN: i32 = 0;
+const CALL_STOP: i32 = 1;
+// No block.
+const NO_BLOCK: u64 = 18446744073709551615;
 
 // `MAX_PACKET_OFF`, `BPF_MAX_STACK_BYTES`, the BPF map flags and the map
 // validation bounds (`MapDef::validate`).
 const MAX_PACKET_OFF: i64 = 65535;
+// The bits a `u8` keeps of a register.
+const U8_MASK: i32 = 0xff;
+// Where the tag of an `Option` returned in r0 starts, above the payload.
+const OPTION_TAG_SHIFT: i32 = 32;
 const MAX_STACK: u32 = 512;
 const BPF_ANY: i32 = 0;
 const BPF_NOEXIST: i32 = 1;
@@ -157,6 +218,7 @@ const R1: u8 = 1;
 const R2: u8 = 2;
 const R3: u8 = 3;
 const R4: u8 = 4;
+const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
 
@@ -235,6 +297,25 @@ pub struct G {
     params: ChunkSeq[PInfo],
     block_labels: ChunkSeq[u64],
     loop_head: u64,
+    // the `bpf_loop` regions of the function, and by loop its entry and
+    // callback labels and the slot of the code its callback records
+    regions: Loops,
+    entry_labels: ChunkSeq[u64],
+    callback_labels: ChunkSeq[u64],
+    code_slots: ChunkSeq[u32],
+    // where the context pointer and an early return's value are kept for
+    // callbacks
+    ctx_slot: u32,
+    ret_slot: u32,
+    // the region being emitted (0 the function itself) and the register
+    // that holds the function's frame pointer there
+    region: u64,
+    base: u8,
+    // conditional jumps that leave the region: (label, target block) pairs
+    stubs: ChunkSeq[u64],
+    // the deepest loop nesting of each function
+    depths: ChunkSeq[u64],
+    stands: Stands,
     value_count: u64,
     value_types: ChunkSeq[u32],
     loc_kinds: ChunkSeq[u8],
@@ -249,6 +330,7 @@ pub struct G {
     local_names: ChunkSeq[u32],
     local_slot: ChunkSeq[u32],
     local_rep: ChunkSeq[u8],
+    local_ty: ChunkSeq[u32],
     // local symbol -> local index + 1
     local_by_name: ChunkSeq[u32],
     key_slot: u32,
@@ -300,6 +382,22 @@ pub fn g_new() -> G {
         params: ChunkSeq::new[PInfo](),
         block_labels: ChunkSeq::new[u64](),
         loop_head: 0,
+        regions: loops_new(),
+        entry_labels: ChunkSeq::new[u64](),
+        callback_labels: ChunkSeq::new[u64](),
+        code_slots: ChunkSeq::new[u32](),
+        ctx_slot: 0,
+        ret_slot: 0,
+        region: 0,
+        base: R10,
+        stubs: ChunkSeq::new[u64](),
+        depths: ChunkSeq::new[u64](),
+        stands: Stands {
+            slots: ChunkSeq::new[u32](),
+            views: ChunkSeq::new[u32](),
+            packet_ctx: 0,
+            view_method: 0,
+        },
         value_count: 0,
         value_types: ChunkSeq::new[u32](),
         loc_kinds: ChunkSeq::new[u8](),
@@ -314,6 +412,7 @@ pub fn g_new() -> G {
         local_names: ChunkSeq::new[u32](),
         local_slot: ChunkSeq::new[u32](),
         local_rep: ChunkSeq::new[u8](),
+        local_ty: ChunkSeq::new[u32](),
         local_by_name: ChunkSeq::new[u32](),
         key_slot: 0,
         val_slot: 0,
@@ -516,7 +615,7 @@ fn term_uses(in program: Program, block: BlockRow, inout r#out: ChunkSeq[u32]) {
     } else if block.term == Term::Jump {
         let n = program.op(inc(term_at));
         for k in 0..n {
-            r#out.push(pos32(in program, add(add(term_at, 2), k)));
+            r#out.push(pos32(in program, add(add(term_at, JUMP_ARGS_WORD), k)));
         }
     }
 }
@@ -557,6 +656,8 @@ fn scalar_of(inout ctx.{types, world.k}: Ctx, ty: u32) -> u8 {
     let known = ctx.world.k;
     if node.name == known.u8_ {
         S_U8
+    } else if node.name == known.u16_ {
+        S_U16
     } else if node.name == known.u32_ {
         S_U32
     } else if node.name == known.u64_ {
@@ -619,8 +720,31 @@ fn type_name(in ctx: Ctx, ty: u32) -> u32 {
     ctx.types.name(ty)
 }
 
+// The structs the backend does not lay out: each stands for an address or for
+// nothing at run time.
+pub struct Stands {
+    // a reserved ring buffer record, held like a `u64`
+    slots: ChunkSeq[u32],
+    // the wire structs, held as the address of a view into the packet
+    views: ChunkSeq[u32],
+    // the packet context, which is the program's context register; 0 when the
+    // source does not name it
+    packet_ctx: u32,
+    // the context's view method, or 0
+    view_method: u32,
+}
+
+fn one_of(in names: Slice[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(0) == name {
+            return true;
+        }
+    }
+    false
+}
+
 // `repr` without its error: the representation, or REP_BAD.
-fn repr_of(inout ctx.{types, names, world}: Ctx, ty: u32) -> u8 {
+fn repr_of(inout ctx.{types, names, world}: Ctx, in stands: Stands, ty: u32) -> u8 {
     let defaulted = default_type(inout ctx.types, ty);
     let scalar = scalar_of(inout ctx, defaulted);
     if scalar != S_NONE {
@@ -629,6 +753,11 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, ty: u32) -> u8 {
     let node = ctx.types.node(defaulted);
     if node.kind == TyKind::Tuple && node.n == 0 {
         return REP_UNIT;
+    }
+    // `let ... else` hands its one binding out of the match as a tuple
+    if node.kind == TyKind::Tuple && node.n == 1 {
+        let element = ctx.types.arg(defaulted, 0);
+        return repr_of(inout ctx, in stands, element);
     }
     if node.kind == TyKind::Named
         && node.n == 0
@@ -642,7 +771,24 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, ty: u32) -> u8 {
         if arg_scalar != S_NONE {
             return add8(REP_OPT, arg_scalar);
         }
+        let inner_ty = default_type(inout ctx.types, arg_ty);
+        let inner = ctx.types.node(inner_ty);
+        if inner.kind == TyKind::Named && one_of(in stands.slots.as_slice(), inner.name) {
+            return add8(REP_OPT, S_U64);
+        }
+        if inner.kind == TyKind::Named && one_of(in stands.views.as_slice(), inner.name) {
+            return add8(REP_OPT, S_VIEW);
+        }
         return REP_BAD;
+    }
+    if node.kind == TyKind::Named && one_of(in stands.slots.as_slice(), node.name) {
+        return add8(REP_SCALAR, S_U64);
+    }
+    if node.kind == TyKind::Named && one_of(in stands.views.as_slice(), node.name) {
+        return add8(REP_SCALAR, S_VIEW);
+    }
+    if node.kind == TyKind::Named && stands.packet_ctx != 0 && node.name == stands.packet_ctx {
+        return REP_UNIT;
     }
     if node.kind == TyKind::Named && node.n == 0 {
         let adt_id = ctx.world.lookup(node.name);
@@ -671,7 +817,7 @@ fn fieldless(in world: World, adt: Adt) -> bool {
 
 // `repr`: the representation of `ty`, or the TYPE error (REP_BAD).
 fn repr(
-    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message, stands}: G,
     inout ctx.{names, types, world}: Ctx,
     ty: u32,
     function: u32,
@@ -679,7 +825,7 @@ fn repr(
     s0: u64,
     s1: u64,
 ) -> u8 {
-    let rep = repr_of(inout ctx, ty);
+    let rep = repr_of(inout ctx, in backend.stands, ty);
     if rep == REP_BAD {
         let defaulted = default_type(inout ctx.types, ty);
         fail(inout backend, R_TYPE, function, has_span, s0, s1);
@@ -687,7 +833,7 @@ fn repr(
         display(in ctx.types, in ctx.names, defaulted, inout backend.message);
         txt(
             inout backend.message,
-            "` is outside the eBPF subset (u8, u32, u64, i64, bool, Unit, field-less enums, Option of a scalar)",
+            "` is outside the eBPF subset (u8, u16, u32, u64, i64, bool, Unit, field-less enums, Option of a scalar)",
         );
     }
     rep
@@ -784,6 +930,13 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     for i in 0..program.fn_count() {
         set_by_symbol(inout backend.ir_by_name, program.function(i).name, inc32(n32(i)));
     }
+    backend.stands.packet_ctx = extra.packet_ctx;
+    backend.stands.view_method = extra.view_method;
+    for i in 0..extra.wires.len() {
+        if let Option::Some(wire) = extra.wires.try_get(i) {
+            backend.stands.views.push(wire.name);
+        }
+    }
     let entry = extra.entry;
     let entry_index = extra.fn_index(entry);
     if entry_index == 0 {
@@ -794,14 +947,6 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         return false;
     }
     let entry_fn = extra.func(entry_index -% 1);
-    if entry_fn.param_count != 0 {
-        fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
-        txt(
-            inout backend.message,
-            "an eBPF entry takes no parameters; packet bytes are read through the `Packet` effect",
-        );
-        return false;
-    }
     let result_name = type_name(in ctx, entry_fn.result);
     if is(in ctx.names, result_name, "XdpAction") {
         backend.action = 0;
@@ -823,6 +968,21 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     }
     if !check_action(inout backend, in ctx, in extra, result_name) {
         return false;
+    }
+    for k in 0..entry_fn.param_count {
+        let param = extra.param(add(entry_fn.param_start, k));
+        let node = ctx.types.node(param.ty);
+        let context = extra.packet_ctx != 0
+            && node.kind == TyKind::Named
+            && node.name == extra.packet_ctx;
+        if !context || backend.action != ACTION_XDP {
+            fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
+            txt(
+                inout backend.message,
+                "an eBPF entry takes no parameters but an XDP program's `in pkt: XdpPacketCtx`; packet bytes are read through it or the `Packet` effect",
+            );
+            return false;
+        }
     }
     // Reachable functions, entry first (depth-first order).
     let mut traversal = CallTraversal {
@@ -880,6 +1040,9 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                     continue;
                 }
                 let callee = pos32(in program, inst.a);
+                if callee == extra.view_method {
+                    continue;
+                }
                 if ir_index(in backend, callee) != 0 {
                     traversal.found.push(callee);
                     continue;
@@ -1037,6 +1200,8 @@ fn effect_rule(
         packet_effect(inout backend, inout ctx, in extra, function, decl)
     } else if is(in ctx.names, name, "Bpf") {
         helper_effect(inout backend, inout ctx, in extra, function, decl)
+    } else if ringbuf_shaped(in ctx.names, in extra, decl) {
+        ringbuf_effect(inout backend, inout ctx, in program, in extra, function, decl)
     } else {
         map_effect(inout backend, inout ctx, in program, in extra, function, decl)
     };
@@ -1416,6 +1581,13 @@ fn map_effect(
         backend.message.extend(in analysis.why.as_slice());
         return false;
     }
+    if map_kind == MK_RINGBUF {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "ring buffer map `");
+        sym(inout backend.message, in ctx.names, name);
+        txt(inout backend.message, "` takes output, reserve, submit and discard operations");
+        return false;
+    }
     let array = map_kind == MK_ARRAY || map_kind == MK_PERCPU_ARRAY;
     if array && key != S_U32 {
         map_err(inout backend, function, decl);
@@ -1493,16 +1665,228 @@ fn map_effect(
     true
 }
 
-// `MapDef::validate` for the kinds the backend makes (no ring buffers or
-// program arrays); the message on failure.
-pub fn validate_map(
-    in name: ChunkSeq[u8],
-    array: bool,
-    key: u32,
-    value: u32,
-    max: u32,
-    inout why: ChunkSeq[u8],
+// The operations of a ring buffer effect.
+const RING_OUTPUT: Str = "output";
+const RING_RESERVE: Str = "reserve";
+const RING_SUBMIT: Str = "submit";
+const RING_DISCARD: Str = "discard";
+
+// Whether every operation of `decl` is a ring buffer's.
+fn ringbuf_shaped(in names: Names, in extra: Extra, decl: XEff) -> bool {
+    for k in 0..decl.op_count {
+        let op = extra.op(add(decl.op_start, k));
+        if !(is(in names, op.name, RING_OUTPUT)
+            || is(in names, op.name, RING_RESERVE)
+            || is(in names, op.name, RING_SUBMIT)
+            || is(in names, op.name, RING_DISCARD))
+        {
+            return false;
+        }
+    }
+    decl.op_count > 0
+}
+
+// The name of `ty` when it is a struct a ring buffer record can stand
+// behind, or NONE32.
+fn slot_struct(inout ctx.{types, world}: Ctx, ty: u32) -> u32 {
+    let resolved = default_type(inout ctx.types, ty);
+    let node = ctx.types.node(resolved);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return NONE32;
+    }
+    let id = ctx.world.lookup(node.name);
+    if id == NONE32 || ctx.world.adt(id).is_enum {
+        NONE32
+    } else {
+        node.name
+    }
+}
+
+fn ringbuf_signature_error(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message}: G,
+    in names: Names,
+    function: u32,
+    decl: XEff,
+    op: u32,
+) {
+    map_err(inout backend, function, decl);
+    backend.message.push(96);
+    sym(inout backend.message, in names, decl.name);
+    txt(inout backend.message, "::");
+    sym(inout backend.message, in names, op);
+    txt(
+        inout backend.message,
+        "`: a ring buffer takes `output(value)`, `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` for one struct S",
+    );
+}
+
+// A ring buffer effect: `output(value)`, and the protocol `reserve`,
+// `submit` and `discard`. A record is one u8, u32 or u64.
+fn ringbuf_effect(
+    inout backend: G,
+    inout ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    function: u32,
+    decl: XEff,
 ) -> bool {
+    let name = decl.name;
+    let mut value: u8 = S_NONE;
+    let mut slot: u32 = NONE32;
+    let mut ring_ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for k in 0..decl.op_count {
+        let op = extra.op(add(decl.op_start, k));
+        let unit = is_unit_type(in ctx, op.result);
+        let mut slot_ty: u32 = NONE32;
+        let mut value_param: u64 = NONE64;
+        let ring_op = if is(in ctx.names, op.name, RING_OUTPUT) && op.param_count == 1 && unit {
+            value_param = 0;
+            MO_OUTPUT
+        } else if is(in ctx.names, op.name, RING_RESERVE) && op.param_count == 0 {
+            slot_ty = option_of(in ctx, in ctx.names, op.result);
+            MO_RESERVE
+        } else if is(in ctx.names, op.name, RING_SUBMIT) && op.param_count == 2 && unit {
+            slot_ty = op_param(in extra, op, 0);
+            value_param = 1;
+            MO_SUBMIT
+        } else if is(in ctx.names, op.name, RING_DISCARD) && op.param_count == 1 && unit {
+            slot_ty = op_param(in extra, op, 0);
+            MO_DISCARD
+        } else {
+            ringbuf_signature_error(inout backend, in ctx.names, function, decl, op.name);
+            return false;
+        };
+        if ring_op != MO_OUTPUT {
+            let found = if slot_ty == NONE32 {
+                NONE32
+            } else {
+                slot_struct(inout ctx, slot_ty)
+            };
+            if found == NONE32 || (slot != NONE32 && slot != found) {
+                ringbuf_signature_error(inout backend, in ctx.names, function, decl, op.name);
+                return false;
+            }
+            slot = found;
+        }
+        if value_param != NONE64
+            && !unify(
+                inout backend,
+                inout ctx,
+                function,
+                decl,
+                inout value,
+                op_param(in extra, op, value_param),
+                false,
+                op.name,
+            )
+        {
+            return false;
+        }
+        ring_ops.push(ring_op);
+    }
+    if value == S_NONE {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "ring buffer effect `");
+        sym(inout backend.message, in ctx.names, name);
+        txt(inout backend.message, "` needs `output` or `submit` to fix its record type");
+        return false;
+    }
+    let mut map_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    snake(in ctx.names, name, inout map_name);
+    let mut spec_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    spec_name.extend(in map_name.as_slice());
+    txt(inout spec_name, "_map");
+    let spec_sym = ctx.names.intern(in spec_name.as_slice());
+    let mut map_kind: u8 = 0;
+    let mut max: u32 = 0;
+    let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let specified = map_spec(
+        in ctx,
+        in program,
+        in backend,
+        spec_sym,
+        inout map_kind,
+        inout max,
+        inout why,
+    );
+    if !specified || map_kind != MK_RINGBUF {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "ring buffer effect `");
+        sym(inout backend.message, in ctx.names, name);
+        txt(inout backend.message, "` needs `fn ");
+        backend.message.extend(in spec_name.as_slice());
+        txt(
+            inout backend.message,
+            "() -> BpfMapSpec { BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: BYTES } }`",
+        );
+        if !specified {
+            txt(inout backend.message, ": ");
+            backend.message.extend(in why.as_slice());
+        }
+        return false;
+    }
+    if max < RINGBUF_MIN_SIZE || (max & (max -% 1)) != 0 {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "ring buffer `");
+        backend.message.extend(in map_name.as_slice());
+        txt(
+            inout backend.message,
+            "`: max_entries is its size in bytes, a power of two of at least 4096",
+        );
+        return false;
+    }
+    let mut named: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !validate_map_name(in map_name, inout named) {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "map `");
+        backend.message.extend(in map_name.as_slice());
+        txt(inout backend.message, "`: ");
+        backend.message.extend(in named.as_slice());
+        return false;
+    }
+    // A slot says nothing of the ring it came from, so a struct shared by two
+    // effects would let one ring's reservation be filled as the other's record.
+    if slot != NONE32 {
+        if one_of(in backend.stands.slots.as_slice(), slot) {
+            map_err(inout backend, function, decl);
+            txt(inout backend.message, "ring buffer effect `");
+            sym(inout backend.message, in ctx.names, name);
+            txt(inout backend.message, "` needs its own slot struct: `");
+            sym(inout backend.message, in ctx.names, slot);
+            txt(inout backend.message, "` is another ring buffer effect's");
+            return false;
+        }
+        backend.stands.slots.push(slot);
+    }
+    let index = backend.map_defs.len();
+    let map_sym = ctx.names.intern(in map_name.as_slice());
+    backend.map_defs
+        .push(MapRow { name: map_sym, kind: MK_RINGBUF, key: 0, value: 0, max, flags: 0 });
+    backend.map_effects.push(name);
+    for k in 0..decl.op_count {
+        let op = extra.op(add(decl.op_start, k));
+        add_eop(
+            inout backend,
+            inout ctx.names,
+            name,
+            op.name,
+            EOp {
+                kind: EO_MAP,
+                packet: 0,
+                helper: 0,
+                map: index,
+                map_op: u8_at(in ring_ops, k),
+                key: 0,
+                value,
+                map_kind: MK_RINGBUF,
+            },
+        );
+    }
+    true
+}
+
+// A map's name is its ELF symbol and kernel object name.
+fn validate_map_name(in name: ChunkSeq[u8], inout why: ChunkSeq[u8]) -> bool {
     let mut ascii = true;
     for i in 0..name.len() {
         if u8_at(in name, i) >= 128 {
@@ -1513,6 +1897,22 @@ pub fn validate_map(
         txt(inout why, "map name \"");
         why.extend(in name.as_slice());
         txt(inout why, "\" must be 1..=15 ASCII bytes");
+        return false;
+    }
+    true
+}
+
+// `MapDef::validate` for the keyed maps the backend makes (no program
+// arrays); the message on failure.
+pub fn validate_map(
+    in name: ChunkSeq[u8],
+    array: bool,
+    key: u32,
+    value: u32,
+    max: u32,
+    inout why: ChunkSeq[u8],
+) -> bool {
+    if !validate_map_name(in name, inout why) {
         return false;
     }
     if max == 0 || value == 0 {
@@ -1573,6 +1973,14 @@ fn data_field(
     program.inst(NONE64)
 }
 
+// The `BpfMapKind` constants a map effect's spec names.
+const KIND_HASH: Str = "BpfMapKind::Hash";
+const KIND_ARRAY: Str = "BpfMapKind::Array";
+const KIND_PERCPU_HASH: Str = "BpfMapKind::PerCpuHash";
+const KIND_PERCPU_ARRAY: Str = "BpfMapKind::PerCpuArray";
+const KIND_LRU_HASH: Str = "BpfMapKind::LruHash";
+const KIND_RINGBUF: Str = "BpfMapKind::RingBuf";
+
 // `map_spec`: the kind and size of a constant `BpfMapSpec` function, or
 // the reason it is not one.
 fn map_spec(
@@ -1625,16 +2033,18 @@ fn map_spec(
         return false;
     }
     let kind_name = pos32(in program, kind_inst.a);
-    kind = if is(in ctx.names, kind_name, "BpfMapKind::Hash") {
+    kind = if is(in ctx.names, kind_name, KIND_HASH) {
         MK_HASH
-    } else if is(in ctx.names, kind_name, "BpfMapKind::Array") {
+    } else if is(in ctx.names, kind_name, KIND_ARRAY) {
         MK_ARRAY
-    } else if is(in ctx.names, kind_name, "BpfMapKind::PerCpuHash") {
+    } else if is(in ctx.names, kind_name, KIND_PERCPU_HASH) {
         MK_PERCPU_HASH
-    } else if is(in ctx.names, kind_name, "BpfMapKind::PerCpuArray") {
+    } else if is(in ctx.names, kind_name, KIND_PERCPU_ARRAY) {
         MK_PERCPU_ARRAY
-    } else if is(in ctx.names, kind_name, "BpfMapKind::LruHash") {
+    } else if is(in ctx.names, kind_name, KIND_LRU_HASH) {
         MK_LRU_HASH
+    } else if is(in ctx.names, kind_name, KIND_RINGBUF) {
+        MK_RINGBUF
     } else {
         txt(inout why, "unsupported map kind `");
         sym(inout why, in ctx.names, kind_name);
@@ -1785,7 +2195,10 @@ fn calls_of(inout backend: G, in ctx: Ctx, in program: Program, k: u64) -> bool 
                 continue;
             }
             let callee = pos32(in program, inst.a);
-            if ir_index(in backend, callee) == 0 || in_tails(in backend, k, inst.dest, tail_start) {
+            if ir_index(in backend, callee) == 0
+                || callee == backend.stands.view_method
+                || in_tails(in backend, k, inst.dest, tail_start)
+            {
                 continue;
             }
             insert_sorted(inout backend.callees, callee_start, callee, in ctx.names);
@@ -1876,7 +2289,8 @@ fn cycle(in backend: G, k: u64, inout path: ChunkSeq[u64], inout done: ChunkSeq[
 // `chain`: the worst call-chain bytes from function `k`, and its path.
 fn chain(in backend: G, k: u64) -> (u32, ChunkSeq[u64]) {
     let frame = u32_at(in backend.frames, k);
-    let own = ((frame +% (FRAME_ALIGN -% 1)) / FRAME_ALIGN) *% FRAME_ALIGN;
+    let callbacks = n32(u64_at(in backend.depths, k)) *% FRAME_ALIGN;
+    let own = ((frame +% (FRAME_ALIGN -% 1)) / FRAME_ALIGN) *% FRAME_ALIGN +% callbacks;
     let mut best: u32 = 0;
     let mut best_path: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for j in 0..callee_count(in backend, k) {
@@ -1985,6 +2399,7 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
             return false;
         }
         backend.frames.push(backend.slot_count *% 8);
+        backend.depths.push(backend.regions.depth());
     }
     for k in 0..backend.functions.len() {
         let frame_bytes = u32_at(in backend.frames, k);
@@ -2162,8 +2577,12 @@ fn note_use(
 
 fn reset_fn(
     inout backend.{
+        base,
         block_labels,
+        callback_labels,
+        code_slots,
         def_block,
+        entry_labels,
         is_tail,
         key_slot,
         last_line,
@@ -2175,8 +2594,11 @@ fn reset_fn(
         local_names,
         local_rep,
         local_slot,
+        local_ty,
+        region,
         reprs,
         slot_count,
+        stubs,
         use_max,
         use_min,
         val_slot,
@@ -2201,7 +2623,14 @@ fn reset_fn(
     backend.local_names.clear();
     backend.local_slot.clear();
     backend.local_rep.clear();
+    backend.local_ty.clear();
     backend.block_labels.clear();
+    backend.entry_labels.clear();
+    backend.callback_labels.clear();
+    backend.code_slots.clear();
+    backend.stubs.clear();
+    backend.region = 0;
+    backend.base = R10;
     backend.key_slot = 0;
     backend.val_slot = 0;
     backend.slot_count = 0;
@@ -2261,8 +2690,31 @@ fn lower_fn(
     if !check_signature(inout backend, inout ctx) {
         return false;
     }
+    let mut too_long: u64 = 0;
+    backend.regions = find_loops(
+        in program,
+        in ctx.names,
+        func,
+        in backend.is_tail.as_slice(),
+        inout too_long,
+    );
+    if too_long != 0 {
+        fn_err(inout backend, R_OPERATION);
+        txt(inout backend.message, "a `for` loop of ");
+        push_decimal(inout backend.message, too_long);
+        txt(inout backend.message, " iterations exceeds the kernel's `bpf_loop` limit of ");
+        // the last call only leaves the loop
+        push_decimal(inout backend.message, BPF_MAX_LOOPS -% 1);
+        return false;
+    }
     if !allocate(inout backend, inout ctx, in program, func, locals_at) {
         return false;
+    }
+    for l in 0..backend.regions.count() {
+        let entry = backend.asm.label();
+        backend.entry_labels.push(entry);
+        let callback = backend.asm.label();
+        backend.callback_labels.push(callback);
     }
     emit(inout backend, inout ctx, in program, in extra, func)
 }
@@ -2358,7 +2810,7 @@ fn check_signature(inout backend: G, inout ctx.{names, types, world}: Ctx) -> bo
     }
     if rep >= REP_OPT {
         let payload = rep -% REP_OPT;
-        if payload != S_U8 && payload != S_U32 && payload != S_BOOL {
+        if payload != S_U8 && payload != S_U16 && payload != S_U32 && payload != S_BOOL {
             fn_err(inout backend, R_CALL);
             txt(
                 inout backend.message,
@@ -2407,6 +2859,7 @@ fn allocate(
         if local_pos != 0 {
             set32(inout backend.local_slot, local_pos -% 1, slot);
             set8(inout backend.local_rep, local_pos -% 1, rep);
+            set32(inout backend.local_ty, local_pos -% 1, ty);
         } else {
             set_by_symbol(
                 inout backend.local_by_name,
@@ -2416,6 +2869,7 @@ fn allocate(
             backend.local_names.push(local_name);
             backend.local_slot.push(slot);
             backend.local_rep.push(rep);
+            backend.local_ty.push(ty);
         }
     }
     let mut uses_map = false;
@@ -2434,6 +2888,13 @@ fn allocate(
     if uses_map {
         backend.key_slot = take_slots(inout next, 1);
         backend.val_slot = take_slots(inout next, 1);
+    }
+    if backend.regions.count() > 0 {
+        backend.ctx_slot = take_slots(inout next, 1);
+        backend.ret_slot = take_slots(inout next, 1);
+        for l in 0..backend.regions.count() {
+            backend.code_slots.push(take_slots(inout next, 1));
+        }
     }
     // definition and use blocks
     for block_index in 0..func.bc {
@@ -2684,12 +3145,18 @@ fn mov_imm(inout backend.{asm.slots}: G, reg: u8, value: i64) {
     }
 }
 
-fn st(inout backend.{asm.slots}: G, slot: u32, reg: u8) {
-    backend.asm.stx(Size::DW, R10, slot_off(slot), reg);
+// The function's frame slots are addressed from `base`: r10, or r8 in a
+// `bpf_loop` callback.
+fn st(inout backend.{asm.slots, base}: G, slot: u32, reg: u8) {
+    backend.asm.stx(Size::DW, backend.base, slot_off(slot), reg);
 }
 
-fn st_imm(inout backend.{asm.slots}: G, slot: u32, value: i32) {
-    backend.asm.st(Size::DW, R10, slot_off(slot), value);
+fn st_imm(inout backend.{asm.slots, base}: G, slot: u32, value: i32) {
+    backend.asm.st(Size::DW, backend.base, slot_off(slot), value);
+}
+
+fn ld_slot(inout backend.{asm.slots, base}: G, reg: u8, slot: u32) {
+    backend.asm.ldx(Size::DW, reg, backend.base, slot_off(slot));
 }
 
 fn undefined(
@@ -2723,7 +3190,7 @@ fn ld(inout backend: G, in ctx: Ctx, reg: u8, v: u32, part: u32, s0: u64, s1: u6
         mov_imm(inout backend, reg, imm_value);
     } else {
         let slot = n32(loc_val(in backend, v)) +% part;
-        backend.asm.ldx(Size::DW, reg, R10, slot_off(slot));
+        ld_slot(inout backend, reg, slot);
     }
     true
 }
@@ -2834,7 +3301,8 @@ fn asm_err_bind(inout backend.{asm.labels, asm.slots, err, message}: G, label: u
     false
 }
 
-// `emit`.
+// `emit`: the function's own blocks, then one callback subprogram for each
+// `bpf_loop` region.
 fn emit(
     inout backend: G,
     inout ctx: Ctx,
@@ -2846,6 +3314,17 @@ fn emit(
         line(inout backend, in extra, backend.f_s0, true);
     }
     backend.asm.mov_reg(R9, R1);
+    // a callback reads the locals its loop carries before the loop body has
+    // necessarily assigned them
+    for i in 0..backend.regions.count() {
+        let names = carried(in program, func, in backend.regions, inc(i));
+        for k in 0..names.len() {
+            let local_pos = local_index(in backend, names.try_get(k).unwrap_or(0));
+            if local_pos != 0 {
+                st_imm(inout backend, u32_at(in backend.local_slot, local_pos -% 1), 0);
+            }
+        }
+    }
     if !backend.f_entry {
         let mut arg_reg: u64 = 0;
         for param_index in 0..backend.params.len() {
@@ -2862,31 +3341,348 @@ fn emit(
             }
         }
     }
+    if backend.regions.count() > 0 {
+        st(inout backend, backend.ctx_slot, R9);
+    }
     if !asm_err_bind(inout backend, backend.loop_head) {
         return false;
     }
-    for block_index in 0..func.bc {
-        if !asm_err_bind(inout backend, u64_at(in backend.block_labels, block_index)) {
-            return false;
-        }
-        let block = fn_block(in program, func, block_index);
-        let mut ended = false;
-        for k in 0..block.ic {
-            let inst = block_inst(in program, block, k);
-            line(inout backend, in extra, inst.s0, false);
-            let mut tail = false;
-            if !instruction(inout backend, inout ctx, in program, in extra, inst, inout tail) {
+    // The kernel verifier refuses unreachable instructions, so a block that
+    // nothing jumps to (the code after a `break`, `continue` or `return`)
+    // is not emitted.
+    let live = live_blocks(in program, func, in backend.is_tail.as_slice());
+    for region in 0..inc(backend.regions.count()) {
+        backend.region = region;
+        let mut block_index = next_block(in backend, in live, func, region, 0);
+        if region != 0 {
+            backend.base = R8;
+            if !callback_head(inout backend, inout ctx.names, in program, in extra, func, region) {
                 return false;
             }
-            if tail {
-                ended = true;
-                break;
+            // a callback starts at its loop's header
+            let header = backend.regions.header(region);
+            let after = block_index;
+            if !emit_block(inout backend, inout ctx, in program, in extra, func, header, after) {
+                return false;
             }
         }
-        if !ended && !terminator(inout backend, inout ctx, in program, func, block_index) {
+        while block_index != NO_BLOCK {
+            let next = next_block(in backend, in live, func, region, inc(block_index));
+            if !emit_block(
+                inout backend,
+                inout ctx,
+                in program,
+                in extra,
+                func,
+                block_index,
+                next,
+            ) {
+                return false;
+            }
+            block_index = next;
+        }
+        for i in 0..backend.regions.count() {
+            let inner = inc(i);
+            if backend.regions.parent(inner) == region && !loop_entry(inout backend, inner) {
+                return false;
+            }
+        }
+    }
+    backend.region = 0;
+    backend.base = R10;
+    true
+}
+
+// The first block from `from` on that is emitted in `region`, its header
+// aside, or `NO_BLOCK`.
+fn next_block(in backend: G, in live: ChunkSeq[u8], func: FnRow, region: u64, from: u64) -> u64 {
+    for block_index in from..func.bc {
+        if u8_at(in live, block_index) != 0
+            && backend.regions.around(block_index) == region
+            && (region == 0 || block_index != backend.regions.header(region))
+        {
+            return block_index;
+        }
+    }
+    NO_BLOCK
+}
+
+fn emit_block(
+    inout backend: G,
+    inout ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    func: FnRow,
+    block_index: u64,
+    next: u64,
+) -> bool {
+    if !asm_err_bind(inout backend, u64_at(in backend.block_labels, block_index)) {
+        return false;
+    }
+    let block = fn_block(in program, func, block_index);
+    let mut ended = false;
+    for k in 0..block.ic {
+        let inst = block_inst(in program, block, k);
+        line(inout backend, in extra, inst.s0, false);
+        let mut diverged = false;
+        if !instruction(inout backend, inout ctx, in program, in extra, inst, inout diverged) {
+            return false;
+        }
+        if diverged {
+            ended = true;
+            break;
+        }
+    }
+    ended || terminator(inout backend, inout ctx, in program, func, block_index, next)
+}
+
+// The start of loop `region`'s callback, `(iteration, frame) -> r0`: it
+// keeps the function's frame pointer in r8, sets the loop's index from the
+// iteration and reloads the context pointer.
+//
+// The verifier walks a callback until its state at the start repeats. A
+// local that holds another constant on every iteration never does, so the
+// index is a bounded unknown, and the other numbers the loop carries are
+// made unknown too: each is xor-ed twice with the iteration, which leaves
+// its value and drops what the verifier knows of it.
+fn callback_head(
+    inout backend: G,
+    inout names: Names,
+    in program: Program,
+    in extra: Extra,
+    func: FnRow,
+    region: u64,
+) -> bool {
+    let label = u64_at(in backend.callback_labels, region -% 1);
+    if !asm_err_bind(inout backend, label) {
+        return false;
+    }
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    names.write(backend.f_name, inout name);
+    txt(inout name, "_loop");
+    push_decimal(inout name, region);
+    let symbol = names.intern(in name.as_slice());
+    backend.asm.function(symbol, label);
+    // the kernel wants line information at the start of every subprogram
+    let header = fn_block(in program, func, backend.regions.header(region));
+    if header.ic > 0 {
+        line(inout backend, in extra, block_inst(in program, header, 0).s0, true);
+    }
+    backend.asm.mov_reg(R8, R2);
+    forget_carried(inout backend, in program, func, region);
+    // never taken; it tells the verifier the range of the iteration
+    let within = backend.asm.label();
+    let calls = wrapping_i32(wrapping_i64(backend.regions.nr_loops(region)));
+    backend.asm.jmp_i(JmpOp::Lt, R1, calls, within);
+    backend.asm.mov_i(R0, CALL_STOP);
+    backend.asm.exit();
+    if !asm_err_bind(inout backend, within) {
+        return false;
+    }
+    let start = backend.regions.start(region);
+    if start != 0 {
+        backend.asm.ld_imm64(R2, start);
+        backend.asm.alu64(AluOp::Add, R1, Operand::Reg(R2));
+    }
+    let local_pos = local_index(in backend, backend.regions.index(region));
+    st(inout backend, u32_at(in backend.local_slot, local_pos -% 1), R1);
+    ld_slot(inout backend, R9, backend.ctx_slot);
+    true
+}
+
+// Rewrites each number loop `region` carries with its own value, through an
+// unknown (r1, the iteration, before anything bounds it).
+fn forget_carried(inout backend: G, in program: Program, func: FnRow, region: u64) {
+    let names = carried(in program, func, in backend.regions, region);
+    for k in 0..names.len() {
+        let name = names.try_get(k).unwrap_or(0);
+        let local_pos = local_index(in backend, name);
+        if local_pos == 0 || name == backend.regions.index(region) {
+            continue;
+        }
+        let rep = u8_at(in backend.local_rep, local_pos -% 1);
+        // a flag or an enum tag has few values, and an `Option`'s is one
+        if rep < REP_SCALAR || (rep >= add8(REP_SCALAR, S_BOOL) && rep != add8(REP_SCALAR, S_U16)) {
+            continue;
+        }
+        let scalar = rep -% REP_SCALAR;
+        let slot = u32_at(in backend.local_slot, local_pos -% 1);
+        ld_slot(inout backend, R2, slot);
+        for pass in 0..2 {
+            if scalar == S_U32 {
+                backend.asm.alu32(AluOp::Xor, R2, Operand::Reg(R1));
+            } else {
+                backend.asm.alu64(AluOp::Xor, R2, Operand::Reg(R1));
+            }
+        }
+        if scalar == S_U8 {
+            backend.asm.alu64(AluOp::And, R2, Operand::Imm(U8_MASK));
+        } else if scalar == S_U16 {
+            backend.asm.alu64(AluOp::And, R2, Operand::Imm(U16_MASK));
+        }
+        st(inout backend, slot, R2);
+    }
+}
+
+// The `bpf_loop` call of loop `inner` and the jumps to where its callback
+// left, emitted in the region around it.
+fn loop_entry(
+    inout backend.{
+        asm.fixes,
+        asm.labels,
+        asm.slots,
+        base,
+        block_labels,
+        callback_labels,
+        code_slots,
+        entry_labels,
+        err,
+        message,
+        region,
+        regions,
+        ret_slot,
+        stubs
+    }: G,
+    inner: u64,
+) -> bool {
+    if !asm_err_bind(inout backend, u64_at(in backend.entry_labels, inner -% 1)) {
+        return false;
+    }
+    let code = u32_at(in backend.code_slots, inner -% 1);
+    st_imm(inout backend, code, 0);
+    backend.asm.mov_i(R1, wrapping_i32(wrapping_i64(backend.regions.nr_loops(inner))));
+    let callback = u64_at(in backend.callback_labels, inner -% 1);
+    backend.asm.ld_func(R2, callback);
+    backend.asm.mov_reg(R3, backend.base);
+    backend.asm.mov_i(R4, 0);
+    backend.asm.call(Helper::Loop);
+    ld_slot(inout backend, R1, code);
+    let returns = backend.regions.has_return(inner);
+    let leaving = backend.asm.label();
+    if returns {
+        backend.asm.jmp_i(JmpOp::Eq, R1, LOOP_RETURN, leaving);
+    }
+    let targets = backend.regions.exits(inner);
+    if targets.is_empty() {
+        backend.asm.mov_i(R0, 0);
+        backend.asm.exit();
+    } else {
+        let last = targets.len() -% 1;
+        for k in 0..last {
+            let label = jump_label(inout backend, u64_at(in targets, k));
+            backend.asm.jmp_i(JmpOp::Eq, R1, wrapping_i32(wrapping_i64(inc(k))), label);
+        }
+        if !edge(inout backend, u64_at(in targets, last), NO_BLOCK) {
             return false;
         }
     }
+    if !emit_stubs(inout backend) {
+        return false;
+    }
+    if !returns {
+        return true;
+    }
+    if !asm_err_bind(inout backend, leaving) {
+        return false;
+    }
+    if backend.region == 0 {
+        ld_slot(inout backend, R0, backend.ret_slot);
+    } else {
+        st_imm(inout backend, u32_at(in backend.code_slots, backend.region -% 1), LOOP_RETURN);
+        backend.asm.mov_i(R0, CALL_STOP);
+    }
+    backend.asm.exit();
+    true
+}
+
+// Control from the region being emitted to `target`: inside a callback the
+// loop's header is the next iteration and a block outside the loop stops it,
+// recording which; a loop's header is its `bpf_loop` call. A plain jump to
+// `next`, the block emitted after this one, is left out.
+fn edge(
+    inout backend.{
+        asm.fixes,
+        asm.slots,
+        base,
+        block_labels,
+        code_slots,
+        entry_labels,
+        region,
+        regions
+    }: G,
+    target: u64,
+    next: u64,
+) -> bool {
+    let region = backend.region;
+    if region != 0 {
+        if target == backend.regions.header(region) {
+            backend.asm.mov_i(R0, CALL_AGAIN);
+            backend.asm.exit();
+            return true;
+        }
+        if !backend.regions.holds(region, target) {
+            let code = backend.regions.exit_code(region, target);
+            st_imm(
+                inout backend,
+                u32_at(in backend.code_slots, region -% 1),
+                wrapping_i32(wrapping_i64(code)),
+            );
+            backend.asm.mov_i(R0, CALL_STOP);
+            backend.asm.exit();
+            return true;
+        }
+    }
+    let inner = backend.regions.headed_by(target);
+    if inner != 0 {
+        backend.asm.ja(u64_at(in backend.entry_labels, inner -% 1));
+    } else if target != next {
+        backend.asm.ja(u64_at(in backend.block_labels, target));
+    }
+    true
+}
+
+// The label a conditional jump to `target` takes: the block's own, or a stub
+// that `emit_stubs` fills with the edge's code.
+fn jump_label(
+    inout backend.{asm.labels, block_labels, region, regions, stubs}: G,
+    target: u64,
+) -> u64 {
+    let region = backend.region;
+    let inside = region == 0
+        || (target != backend.regions.header(region) && backend.regions.holds(region, target));
+    if inside && backend.regions.headed_by(target) == 0 {
+        return u64_at(in backend.block_labels, target);
+    }
+    let label = backend.asm.label();
+    backend.stubs.push(label);
+    backend.stubs.push(target);
+    label
+}
+
+fn emit_stubs(
+    inout backend.{
+        asm.fixes,
+        asm.labels,
+        asm.slots,
+        base,
+        block_labels,
+        code_slots,
+        entry_labels,
+        err,
+        message,
+        region,
+        regions,
+        stubs
+    }: G,
+) -> bool {
+    for i in 0..(backend.stubs.len() / STUB_WORDS) {
+        let label = u64_at(in backend.stubs, i *% STUB_WORDS);
+        let target = u64_at(in backend.stubs, inc(i *% STUB_WORDS));
+        if !asm_err_bind(inout backend, label) || !edge(inout backend, target, NO_BLOCK) {
+            return false;
+        }
+    }
+    backend.stubs.clear();
     true
 }
 
@@ -2918,14 +3714,15 @@ fn op_name(inout message: ChunkSeq[u8], op: u8) {
     txt(inout message, text);
 }
 
-// `instruction`; `tail` is set when a tail self-call ended the block.
+// `instruction`; `diverged` is set when it ended the block: a tail
+// self-call or an early `return`.
 fn instruction(
     inout backend: G,
     inout ctx: Ctx,
     in program: Program,
     in extra: Extra,
     inst: InstRow,
-    inout tail: bool,
+    inout diverged: bool,
 ) -> bool {
     let s0 = inst.s0;
     let s1 = inst.s1;
@@ -2941,7 +3738,15 @@ fn instruction(
     }
     let operand_at = inst.a;
     let op = inst.op;
-    if op == Op::Const || op == Op::Unit {
+    // `Op::Loop` only marks a loop head; the loop is its blocks' back edge.
+    if op == Op::Const || op == Op::Unit || op == Op::Loop {
+        return true;
+    }
+    if op == Op::Exit {
+        if !leave(inout backend, in ctx, pos32(in program, operand_at), s0, s1) {
+            return false;
+        }
+        diverged = true;
         return true;
     }
     if op == Op::Data {
@@ -2990,12 +3795,21 @@ fn instruction(
         );
         return false;
     }
+    if op == Op::Tuple && program.op(operand_at) == 1 {
+        let element = pos32(in program, inc(operand_at));
+        let mut dest: u32 = 0;
+        let mut ok = true;
+        if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+            return ok;
+        }
+        let parts = rep_slots(vrep(in backend, inst.dest));
+        return copy_to(inout backend, in ctx, dest, element, parts, s0, s1);
+    }
     if op == Op::Read {
         let root = pos32(in program, operand_at);
-        if program.path(program.op(inc(operand_at))).n != 0 {
-            err_at(inout backend, R_OPERATION, s0, s1);
-            txt(inout backend.message, "field projections are not supported");
-            return false;
+        let path = program.op(inc(operand_at));
+        if program.path(path).n != 0 {
+            return field_read(inout backend, in ctx, in program, in extra, inst, root, path);
         }
         let local_pos = local_index(in backend, root);
         if local_pos == 0 {
@@ -3014,7 +3828,7 @@ fn instruction(
         let mut ok = true;
         if dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
             for part in 0..rep_slots(rep) {
-                backend.asm.ldx(Size::DW, R1, R10, slot_off(slot +% part));
+                ld_slot(inout backend, R1, slot +% part);
                 st(inout backend, dest +% part, R1);
             }
         }
@@ -3055,7 +3869,7 @@ fn instruction(
             txt(inout backend.message, "` on a non-scalar");
             return false;
         }
-        backend.asm.ldx(Size::DW, R1, R10, slot_off(slot));
+        ld_slot(inout backend, R1, slot);
         if !ld(inout backend, in ctx, R2, value, 0, s0, s1) {
             return false;
         }
@@ -3083,6 +3897,19 @@ fn instruction(
             backend.asm.alu64(AluOp::Xor, R1, Operand::Imm(1));
         } else if is(in ctx.names, unary_op, "-") && rep == add8(REP_SCALAR, S_I64) {
             backend.asm.alu64(AluOp::Neg, R1, Operand::Imm(0));
+        } else if is(in ctx.names, unary_op, WIDEN_U16)
+            || is(in ctx.names, unary_op, WIDEN_U32)
+            || is(in ctx.names, unary_op, WIDEN_U64)
+        {
+            let source = vrep(in backend, pos32(in program, inc(operand_at)));
+            if source == add8(REP_SCALAR, S_U8) || source == add8(REP_SCALAR, S_BOOL) {
+                backend.asm.alu64(AluOp::And, R1, Operand::Imm(U8_MASK));
+            } else if source == add8(REP_SCALAR, S_U16) {
+                backend.asm.alu64(AluOp::And, R1, Operand::Imm(U16_MASK));
+            } else if source == add8(REP_SCALAR, S_U32) {
+                // a 32-bit move clears the upper half
+                backend.asm.alu32(AluOp::Mov, R1, Operand::Reg(R1));
+            }
         } else {
             err_at(inout backend, R_OPERATION, s0, s1);
             txt(inout backend.message, "unary `");
@@ -3099,7 +3926,7 @@ fn instruction(
         return binary(inout backend, inout ctx, in program, inst);
     }
     if op == Op::Call {
-        return call(inout backend, inout ctx, in program, in extra, inst, inout tail);
+        return call(inout backend, inout ctx, in program, in extra, inst, inout diverged);
     }
     err_at(inout backend, R_OPERATION, s0, s1);
     op_name(inout backend.message, op);
@@ -3138,6 +3965,13 @@ fn binary(inout backend: G, inout ctx: Ctx, in program: Program, inst: InstRow) 
     }
     let eq = is(in ctx.names, bin_op, "==");
     let ne = is(in ctx.names, bin_op, "!=");
+    if operand == add8(REP_SCALAR, S_VIEW) || operand == add8(REP_OPT, S_VIEW) {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        backend.message.push(96);
+        sym(inout backend.message, in ctx.names, bin_op);
+        txt(inout backend.message, "` on a packet view; its fields are read one by one");
+        return false;
+    }
     if operand >= REP_OPT && operand != REP_BAD {
         if !(eq || ne) {
             err_at(inout backend, R_OPERATION, s0, s1);
@@ -3288,7 +4122,10 @@ fn arith(
         backend.asm.alu32(alu, R1, Operand::Reg(R2));
     } else if scalar == S_U8 {
         backend.asm.alu64(alu, R1, Operand::Reg(R2));
-        backend.asm.alu64(AluOp::And, R1, Operand::Imm(255));
+        backend.asm.alu64(AluOp::And, R1, Operand::Imm(U8_MASK));
+    } else if scalar == S_U16 {
+        backend.asm.alu64(alu, R1, Operand::Reg(R2));
+        backend.asm.alu64(AluOp::And, R1, Operand::Imm(U16_MASK));
     } else {
         backend.asm.alu64(alu, R1, Operand::Reg(R2));
     }
@@ -3366,6 +4203,10 @@ fn bind(
         backend.message.push(96);
         return false;
     }
+    if kind == Pat::Tuple && program.op(add(at, TUPLE_PATTERN_ARITY_WORD)) == 1 {
+        let element = add(at, TUPLE_PATTERN_FIRST_WORD);
+        return bind(inout backend, in ctx, in program, element, value, s0, s1);
+    }
     err_at(inout backend, R_OPERATION, s0, s1);
     txt(inout backend.message, "tuple patterns");
     false
@@ -3384,6 +4225,9 @@ fn call(
     let callee = pos32(in program, inst.a);
     let args = inc(inst.a);
     let nargs = program.op(args);
+    if callee == backend.stands.view_method {
+        return view_prefix(inout backend, in ctx, in extra, inst);
+    }
     let eop_pos = eop_index(in backend, callee);
     if eop_pos != 0 {
         return effect_op(inout backend, in ctx, in program, eop_at(in backend, eop_pos -% 1), inst);
@@ -3468,7 +4312,7 @@ fn call(
         if vrep(in backend, inst.dest) >= REP_OPT {
             // payload in the low 32 bits, tag above
             backend.asm.mov_reg(R1, R0);
-            backend.asm.alu64(AluOp::Rsh, R1, Operand::Imm(32));
+            backend.asm.alu64(AluOp::Rsh, R1, Operand::Imm(OPTION_TAG_SHIFT));
             st(inout backend, dest, R1);
             backend.asm.alu32(AluOp::Mov, R0, Operand::Reg(R0));
             st(inout backend, inc32(dest), R0);
@@ -3479,17 +4323,21 @@ fn call(
     ok
 }
 
-fn key_ptr(inout backend.{asm.slots, key_slot}: G, reg: u8) {
-    backend.asm.mov_reg(reg, R10);
+fn key_ptr(inout backend.{asm.slots, base, key_slot}: G, reg: u8) {
+    backend.asm.mov_reg(reg, backend.base);
     backend.asm.add_i(reg, widen_i32(slot_off(backend.key_slot)));
 }
 
-fn val_ptr(inout backend.{asm.slots, val_slot}: G, reg: u8) {
-    backend.asm.mov_reg(reg, R10);
+fn val_ptr(inout backend.{asm.slots, base, val_slot}: G, reg: u8) {
+    backend.asm.mov_reg(reg, backend.base);
     backend.asm.add_i(reg, widen_i32(slot_off(backend.val_slot)));
 }
 
-fn update_with(inout backend.{asm.relocs, asm.slots, key_slot, val_slot}: G, map: u64, flags: i32) {
+fn update_with(
+    inout backend.{asm.relocs, asm.slots, base, key_slot, val_slot}: G,
+    map: u64,
+    flags: i32,
+) {
     backend.asm.ld_map(R1, map);
     key_ptr(inout backend, R2);
     val_ptr(inout backend, R3);
@@ -3511,6 +4359,162 @@ fn arg_value(in program: Program, inst: InstRow, k: u64) -> u32 {
     pos32(in program, add(inc(inst.a), add(2, k *% 4)))
 }
 
+// `pkt.view_wire_prefix[W]()`: `Some` of the address of the packet's first
+// byte when the packet holds a whole `W`. The verifier keeps the checked
+// range with the address, so a field load needs no further check.
+fn view_prefix(inout backend: G, in ctx: Ctx, in extra: Extra, inst: InstRow) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    if backend.action != ACTION_XDP {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(
+            inout backend.message,
+            "`view_wire_prefix` reads an XDP program's packet; other programs read bytes through the `Packet` effect",
+        );
+        return false;
+    }
+    let inner = option_of(in ctx, in ctx.names, vty(in backend, inst.dest));
+    let found = if inner == NONE32 {
+        Option::None
+    } else {
+        extra.wire(type_name(in ctx, inner))
+    };
+    let Option::Some(wire) = found else {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(inout backend.message, "`view_wire_prefix[W]` takes a `wire struct` W of fixed size");
+        return false;
+    };
+    if wire.size > MAX_VIEW_BYTES {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(inout backend.message, "a packet view reads at most 32767 bytes");
+        return false;
+    }
+    let none = backend.asm.label();
+    let done = backend.asm.label();
+    backend.asm.ldx(Size::W, R2, R9, XDP_MD_DATA);
+    backend.asm.ldx(Size::W, R3, R9, XDP_MD_DATA_END);
+    backend.asm.mov_reg(R4, R2);
+    backend.asm.add_i(R4, wrapping_i32(wrapping_i64(wire.size)));
+    backend.asm.jmp_reg(JmpOp::Gt, R4, R3, none);
+    st(inout backend, inc32(dest), R2);
+    st_imm(inout backend, dest, 1);
+    backend.asm.ja(done);
+    if !asm_err_bind(inout backend, none) {
+        return false;
+    }
+    st_imm(inout backend, dest, 0);
+    st_imm(inout backend, inc32(dest), 0);
+    asm_err_bind(inout backend, done)
+}
+
+// The field `name` of wire struct `of`.
+fn wire_field(in extra: Extra, of: u32, name: u32) -> Option[XWireField] {
+    let wire = extra.wire(of)?;
+    for i in 0..wire.field_count {
+        if let Option::Some(field) = extra.wire_fields.try_get(add(wire.field_start, i)) {
+            if field.name == name {
+                return Option::Some(field);
+            }
+        }
+    }
+    Option::None
+}
+
+fn projection_error(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, f_name, message}: G,
+    s0: u64,
+    s1: u64,
+) {
+    err_at(inout backend, R_OPERATION, s0, s1);
+    txt(inout backend.message, "field projections are not supported but of a packet view");
+}
+
+// A read of `root.a.b` where `root` is a packet view: a load from the packet
+// in the field's byte order.
+fn field_read(
+    inout backend: G,
+    in ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    inst: InstRow,
+    root: u32,
+    path: u64,
+) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let local_pos = local_index(in backend, root);
+    if local_pos == 0 || u8_at(in backend.local_rep, local_pos -% 1) != add8(REP_SCALAR, S_VIEW) {
+        projection_error(inout backend, s0, s1);
+        return false;
+    }
+    let mut of = type_name(in ctx, u32_at(in backend.local_ty, local_pos -% 1));
+    let mut offset: u64 = 0;
+    let mut field = XWireField {
+        name: 0,
+        kind: XWireKind::XFieldBytes,
+        offset: 0,
+        width: 0,
+        big: false,
+        nested: 0,
+    };
+    let depth = program.path(path).n;
+    for k in 0..depth {
+        let Option::Some(next) = wire_field(in extra, of, program.path_name(path, k)) else {
+            projection_error(inout backend, s0, s1);
+            return false;
+        };
+        field = next;
+        offset = add(offset, field.offset);
+        of = field.nested;
+    }
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    let slot = u32_at(in backend.local_slot, local_pos -% 1);
+    match field.kind {
+        XWireKind::XFieldBytes => true,
+        XWireKind::XFieldNested => {
+            ld_slot(inout backend, R1, slot);
+            backend.asm.add_i(R1, wrapping_i32(wrapping_i64(offset)));
+            st(inout backend, dest, R1);
+            true
+        },
+        XWireKind::XFieldSigned if field.width != DOUBLE_WIDTH => {
+            err_at(inout backend, R_OPERATION, s0, s1);
+            txt(
+                inout backend.message,
+                "signed fields but `i64` are not supported on the eBPF target",
+            );
+            false
+        },
+        _ => {
+            let size = if field.width == BYTE_WIDTH {
+                Size::B
+            } else if field.width == HALF_WIDTH {
+                Size::H
+            } else if field.width == WORD_WIDTH {
+                Size::W
+            } else {
+                Size::DW
+            };
+            ld_slot(inout backend, R2, slot);
+            backend.asm.ldx(size, R1, R2, wrapping_i16(wrapping_i64(offset)));
+            if field.big && field.width != BYTE_WIDTH {
+                backend.asm.endian(Endian::ToBe, wrapping_u8(field.width *% BITS_PER_BYTE), R1);
+            }
+            st(inout backend, dest, R1);
+            true
+        },
+    }
+}
+
 // `effect`: a recognised effect operation.
 fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst: InstRow) -> bool {
     let s0 = inst.s0;
@@ -3525,8 +4529,16 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
         if !has_dest {
             return true;
         }
-        let data: i16 = if backend.action == 0 { 0 } else { 76 };
-        let data_end: i16 = if backend.action == 0 { 4 } else { 80 };
+        let data = if backend.action == ACTION_XDP {
+            XDP_MD_DATA
+        } else {
+            SKB_DATA
+        };
+        let data_end = if backend.action == ACTION_XDP {
+            XDP_MD_DATA_END
+        } else {
+            SKB_DATA_END
+        };
         let none = backend.asm.label();
         let done = backend.asm.label();
         backend.asm.ldx(Size::W, R2, R9, data);
@@ -3590,6 +4602,9 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
             st(inout backend, dest, R0);
         }
         return true;
+    }
+    if eop.map_kind == MK_RINGBUF {
+        return ringbuf_op(inout backend, in ctx, in program, eop, inst, has_dest, dest);
     }
     // a map operation
     if !ld(inout backend, in ctx, R1, arg_value(in program, inst, 0), 0, s0, s1) {
@@ -3672,10 +4687,82 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
     asm_err_bind(inout backend, done)
 }
 
-fn jump_to(inout backend.{asm.fixes, asm.slots, block_labels}: G, from: u64, to: u64) {
-    if to != inc(from) {
-        backend.asm.ja(u64_at(in backend.block_labels, to));
+// `bpf_ringbuf_reserve` of one record of map `map`: its address in r0, or 0
+// when the buffer is full.
+fn ringbuf_reserve(inout backend.{asm.relocs, asm.slots}: G, map: u64, bytes: u32) {
+    backend.asm.ld_map(R1, map);
+    backend.asm.mov_i(R2, wrapping_i32(wrapping_i64(w(bytes))));
+    backend.asm.mov_i(R3, NO_RINGBUF_FLAGS);
+    backend.asm.call(Helper::RingbufReserve);
+}
+
+// `bpf_ringbuf_submit` or `_discard` of the record in r1.
+fn ringbuf_release(inout backend.{asm.slots}: G, helper: i32) {
+    backend.asm.mov_i(R2, NO_RINGBUF_FLAGS);
+    backend.asm.call(helper);
+}
+
+// A ring buffer operation; `output` drops the value when the buffer is full.
+fn ringbuf_op(
+    inout backend: G,
+    in ctx: Ctx,
+    in program: Program,
+    eop: EOp,
+    inst: InstRow,
+    has_dest: bool,
+    dest: u32,
+) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let width = value_size(eop.value);
+    let bytes = map_bytes(eop.value);
+    if eop.map_op == MO_OUTPUT {
+        let done = backend.asm.label();
+        ringbuf_reserve(inout backend, eop.map, bytes);
+        backend.asm.jmp_i(JmpOp::Eq, R0, 0, done);
+        if !ld(inout backend, in ctx, R1, arg_value(in program, inst, 0), 0, s0, s1) {
+            return false;
+        }
+        backend.asm.stx(width, R0, 0, R1);
+        backend.asm.mov_reg(R1, R0);
+        ringbuf_release(inout backend, Helper::RingbufSubmit);
+        return asm_err_bind(inout backend, done);
     }
+    if eop.map_op == MO_RESERVE {
+        let full = backend.asm.label();
+        let done = backend.asm.label();
+        ringbuf_reserve(inout backend, eop.map, bytes);
+        backend.asm.jmp_i(JmpOp::Eq, R0, 0, full);
+        if has_dest {
+            st(inout backend, inc32(dest), R0);
+            st_imm(inout backend, dest, 1);
+        } else {
+            backend.asm.mov_reg(R1, R0);
+            ringbuf_release(inout backend, Helper::RingbufDiscard);
+        }
+        backend.asm.ja(done);
+        if !asm_err_bind(inout backend, full) {
+            return false;
+        }
+        if has_dest {
+            st_imm(inout backend, dest, 0);
+            st_imm(inout backend, inc32(dest), 0);
+        }
+        return asm_err_bind(inout backend, done);
+    }
+    if !ld(inout backend, in ctx, R1, arg_value(in program, inst, 0), 0, s0, s1) {
+        return false;
+    }
+    if eop.map_op == MO_SUBMIT {
+        if !ld(inout backend, in ctx, R2, arg_value(in program, inst, 1), 0, s0, s1) {
+            return false;
+        }
+        backend.asm.stx(width, R1, 0, R2);
+        ringbuf_release(inout backend, Helper::RingbufSubmit);
+    } else {
+        ringbuf_release(inout backend, Helper::RingbufDiscard);
+    }
+    true
 }
 
 // The integer value of the literal at `at` (`literal`).
@@ -3688,6 +4775,32 @@ fn literal_at(in program: Program, at: u64) -> i64 {
     }
 }
 
+// Returns `v` from the function being lowered: an `Option` packed in r0
+// (the payload in the low 32 bits, the tag above), then `exit`. A callback
+// parks the value and stops its loop instead.
+fn leave(inout backend: G, in ctx: Ctx, v: u32, s0: u64, s1: u64) -> bool {
+    let rep = vrep(in backend, v);
+    if rep >= REP_OPT && rep != REP_BAD {
+        if !ld(inout backend, in ctx, R0, v, 1, s0, s1) {
+            return false;
+        }
+        if !ld(inout backend, in ctx, R1, v, 0, s0, s1) {
+            return false;
+        }
+        backend.asm.alu64(AluOp::Lsh, R1, Operand::Imm(OPTION_TAG_SHIFT));
+        backend.asm.alu64(AluOp::Or, R0, Operand::Reg(R1));
+    } else if !ld(inout backend, in ctx, R0, v, 0, s0, s1) {
+        return false;
+    }
+    if backend.region != 0 {
+        st(inout backend, backend.ret_slot, R0);
+        st_imm(inout backend, u32_at(in backend.code_slots, backend.region -% 1), LOOP_RETURN);
+        backend.asm.mov_i(R0, CALL_STOP);
+    }
+    backend.asm.exit();
+    true
+}
+
 // `terminator`.
 fn terminator(
     inout backend: G,
@@ -3695,30 +4808,14 @@ fn terminator(
     in program: Program,
     func: FnRow,
     block_index: u64,
+    next: u64,
 ) -> bool {
     let block = fn_block(in program, func, block_index);
     let s0 = if backend.f_has_span { backend.f_s0 } else { 0 };
     let s1 = if backend.f_has_span { backend.f_s1 } else { 0 };
     let term_at = block.ta;
     if block.term == Term::Return {
-        let v = pos32(in program, term_at);
-        let rep = vrep(in backend, v);
-        if rep >= REP_OPT && rep != REP_BAD {
-            if !ld(inout backend, in ctx, R0, v, 1, s0, s1) {
-                return false;
-            }
-            if !ld(inout backend, in ctx, R1, v, 0, s0, s1) {
-                return false;
-            }
-            backend.asm.alu64(AluOp::Lsh, R1, Operand::Imm(32));
-            backend.asm.alu64(AluOp::Or, R0, Operand::Reg(R1));
-        } else {
-            if !ld(inout backend, in ctx, R0, v, 0, s0, s1) {
-                return false;
-            }
-        }
-        backend.asm.exit();
-        return true;
+        return leave(inout backend, in ctx, pos32(in program, term_at), s0, s1);
     }
     if block.term == Term::Jump {
         let target_index = program.op(term_at);
@@ -3736,7 +4833,7 @@ fn terminator(
                     inout backend,
                     in ctx,
                     n32(loc_val(in backend, param_value)),
-                    pos32(in program, add(add(term_at, 2), k)),
+                    pos32(in program, add(add(term_at, JUMP_ARGS_WORD), k)),
                     parts,
                     s0,
                     s1,
@@ -3745,17 +4842,22 @@ fn terminator(
                 }
             }
         }
-        jump_to(inout backend, block_index, target_index);
-        return true;
+        return edge(inout backend, target_index, next);
     }
     if block.term == Term::Branch {
         if !ld(inout backend, in ctx, R1, pos32(in program, term_at), 0, s0, s1) {
             return false;
         }
-        backend.asm
-            .jmp_i(JmpOp::Ne, R1, 0, u64_at(in backend.block_labels, program.op(inc(term_at))));
-        jump_to(inout backend, block_index, program.op(add(term_at, 2)));
-        return true;
+        let yes = jump_label(inout backend, program.op(inc(term_at)));
+        backend.asm.jmp_i(JmpOp::Ne, R1, 0, yes);
+        // a stub follows the block, so the other edge jumps over it
+        let fall = if backend.stubs.is_empty() {
+            next
+        } else {
+            NO_BLOCK
+        };
+        return edge(inout backend, program.op(add(term_at, BRANCH_ELSE_WORD)), fall)
+            && emit_stubs(inout backend);
     }
     if block.term == Term::Match {
         let v = pos32(in program, term_at);
@@ -3770,18 +4872,21 @@ fn terminator(
             return false;
         }
         let narms = program.op(inc(term_at));
-        let mut at = add(term_at, 2);
+        let mut at = add(term_at, MATCH_ARMS_WORD);
         for k in 0..narms {
             let last = inc(k) == narms;
             let pat = at;
             let end = pattern_end(in program, pat);
-            let target = u64_at(in backend.block_labels, program.op(end));
+            let target_index = program.op(end);
             at = inc(end);
             let kind = program.op(pat);
             if kind == Pat::Wild || kind == Pat::Bind {
-                backend.asm.ja(target);
+                if !edge(inout backend, target_index, NO_BLOCK) {
+                    return false;
+                }
                 break;
             }
+            let target = jump_label(inout backend, target_index);
             if kind == Pat::Constructor && rep >= REP_OPT {
                 let name = pos32(in program, add(pat, 3));
                 let some = last_is(in ctx.names, name, "Some");
@@ -3837,7 +4942,7 @@ fn terminator(
                 backend.asm.ja(target);
             }
         }
-        return true;
+        return emit_stubs(inout backend);
     }
     backend.asm.mov_i(R0, 0);
     backend.asm.exit();
