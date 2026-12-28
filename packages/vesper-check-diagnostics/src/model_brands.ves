@@ -63,9 +63,20 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/check-collect::{name_is, name_text};
-use self::pact_ast::{GENERATED_PREFIX, INSTANCE_INFIX, ITEM_FN, ITEM_IMPL, MODEL_PREFIX, impl_at};
+use self::pact_ast::{
+    GENERATED_PREFIX,
+    INSTANCE_INFIX,
+    ITEM_FN,
+    ITEM_IMPL,
+    MODEL_PREFIX,
+    impl_at,
+    impl_method_name,
+};
 
 const PAIR_WORDS: u64 = 2;
+// `::` separates the segments of a path.
+const SEPARATOR_BYTE: u8 = 58;
+const SEPARATOR_BYTES: u64 = 2;
 
 const BTREE_BASE: Str = "CacheBTree";
 const TABLE_BASE: Str = "FlatTable";
@@ -128,6 +139,9 @@ struct Flow {
     base: u64,
     // By name symbol: the function item's node plus one.
     functions: ChunkSeq[u32],
+    // The methods left in their inherent impls, and the type of each.
+    methods: ChunkSeq[u32],
+    heads: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
@@ -135,10 +149,12 @@ struct Flow {
     // By function node: `ACTIVE` or `DONE`, and the conformances it calls.
     states: ChunkSeq[u32],
     evidence: ChunkSeq[u32],
-    // The function being walked, the value it or a closure returns, the
-    // conformances it calls, and whether it has a report.
+    // The function being walked, the value it or a closure returns, the value
+    // the enclosing loop breaks with, the conformances it calls, and whether it
+    // has a report.
     name: u32,
     result: u32,
+    broken: u32,
     used: u32,
     reported: bool,
     conflicts: ChunkSeq[BrandConflict],
@@ -155,12 +171,15 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         values: ChunkSeq::new[u32](),
         base: 0,
         functions: ChunkSeq::new[u32](),
+        methods: ChunkSeq::new[u32](),
+        heads: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u32](),
         evidence: ChunkSeq::new[u32](),
         name: none(),
         result: NO_SLOT,
+        broken: NO_SLOT,
         used: 0,
         reported: false,
         conflicts: ChunkSeq::new[BrandConflict](),
@@ -172,18 +191,27 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         let item = item_of(in a, i);
         if item.kind == ITEM_FN {
             record(inout flow.functions, fn_node_at(in a, item.node).name, item.node +% 1);
+        } else if item.kind == ITEM_IMPL {
+            let imp = impl_at(in a, item.node);
+            let head = type_at(in a, imp.ty);
+            if head.kind != TYPE_NAMED {
+                continue;
+            }
+            for m in 0..list_len(in a, imp.methods) {
+                flow.methods.push(list_at(in a, imp.methods, m));
+                flow.heads.push(head.a);
+            }
         }
     }
     for i in 0..a.m_items.len() {
         let item = item_of(in a, i);
         if item.kind == ITEM_FN {
             analyze(inout flow, in a, item.node);
-        } else if item.kind == ITEM_IMPL {
-            let methods = impl_at(in a, item.node).methods;
-            for m in 0..list_len(in a, methods) {
-                check_method(inout flow, in a, list_at(in a, methods, m));
-            }
         }
+    }
+    for i in 0..flow.methods.len() {
+        let node = flow.methods.try_get(i).unwrap_or(none());
+        analyze(inout flow, in a, node);
     }
     flow.conflicts
 }
@@ -249,10 +277,12 @@ fn analyze(inout flow: Flow, in a: Ast, node: u32) {
         let first = signature(inout flow, in a, node);
         let caller = flow.name;
         let result = flow.result;
+        let broken = flow.broken;
         let used = flow.used;
         let reported = flow.reported;
         let base = flow.base;
         flow.name = f.name;
+        flow.broken = NO_SLOT;
         flow.used = 0;
         flow.reported = false;
         flow.base = flow.names.len();
@@ -269,6 +299,7 @@ fn analyze(inout flow: Flow, in a: Ast, node: u32) {
         flow.values.truncate(flow.base);
         flow.name = caller;
         flow.result = result;
+        flow.broken = broken;
         flow.used = used;
         flow.reported = reported;
         flow.base = base;
@@ -296,19 +327,6 @@ fn brand_receiver(inout flow: Flow, in a: Ast, node: u32, first: u64) {
     let value = slot_of(inout flow, brands);
     let at = expr_at(in a, f.body);
     join(inout flow, signature_value(in flow, first), value, at.start, at.end);
-}
-
-// A method left in its impl has no instance name: only its body is followed.
-fn check_method(inout flow: Flow, in a: Ast, node: u32) {
-    let f = fn_node_at(in a, node);
-    if f.body == none() {
-        return;
-    }
-    flow.name = f.name;
-    flow.base = flow.names.len();
-    flow.result = NO_SLOT;
-    flow.reported = false;
-    check_body(inout flow, in a, f.body);
 }
 
 fn check_body(inout flow: Flow, in a: Ast, body: u32) {
@@ -793,8 +811,10 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         let _ = join(inout flow, flow.result, value, n.start, n.end);
     } else if k == EX_CLOSURE {
         let outer = flow.result;
+        let broken = flow.broken;
         let mark = flow.names.len();
         flow.result = NO_SLOT;
+        flow.broken = NO_SLOT;
         for i in 0..list_len(in a, n.a) {
             flow.names.push(param_at(in a, list_at(in a, n.a, i)).name);
             flow.values.push(NO_SLOT);
@@ -803,6 +823,7 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         flow.names.truncate(mark);
         flow.values.truncate(mark);
         flow.result = outer;
+        flow.broken = broken;
     } else if k == EX_TUPLE {
         walk_list(inout flow, in a, n.a);
     } else if k == EX_STRUCT {
@@ -820,8 +841,11 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
             );
             return new_slot(inout flow, brands);
         }
-    } else if k == EX_FIELD || k == EX_TRY || k == EX_BREAK {
+    } else if k == EX_FIELD || k == EX_TRY {
         let _ = walk(inout flow, in a, n.a);
+    } else if k == EX_BREAK {
+        let value = walk(inout flow, in a, n.a);
+        let _ = join(inout flow, flow.broken, value, n.start, n.end);
     } else if k == EX_UNARY {
         let _ = walk(inout flow, in a, n.b);
     } else if k == EX_INDEX || k == EX_RANGE {
@@ -831,7 +855,12 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         let _ = walk(inout flow, in a, n.b);
         let _ = walk(inout flow, in a, n.c);
     } else if k == EX_LOOP {
+        let outer = flow.broken;
+        flow.broken = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
         let _ = walk(inout flow, in a, n.a);
+        let value = flow.broken;
+        flow.broken = outer;
+        return value;
     } else if k == EX_FOR {
         let _ = walk(inout flow, in a, n.b);
         let mark = flow.names.len();
@@ -908,9 +937,24 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let n = expr_at(in a, e);
     let callee = expr_at(in a, n.a);
     let mut target = 0;
+    let mut receiver = none();
     if callee.kind == EX_NAME && lookup(in flow, callee.a) == NO_SLOT {
         flow.used = flow.used | called_bit(in a, callee.a);
         target = recorded(in flow.functions.as_slice(), callee.a);
+        if target == 0 {
+            target = associated_target(in flow, in a, callee.a);
+        }
+    } else if callee.kind == EX_FIELD {
+        let base = expr_at(in a, callee.a);
+        if base.kind == EX_NAME && lookup(in flow, base.a) == NO_SLOT {
+            target = path_target(in flow, in a, base.a, callee.b);
+        }
+        if target == 0 {
+            target = method_target(in flow, in a, callee.b, list_len(in a, n.c));
+            if target != 0 {
+                receiver = callee.a;
+            }
+        }
     }
     if target == 0 {
         let _ = walk(inout flow, in a, n.a);
@@ -928,16 +972,26 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     starts.resize(count, n.start);
     let mut ends = ChunkSeq::new[u32]();
     ends.resize(count, n.end);
+    let mut skipped = 0;
+    if receiver != none() {
+        skipped = 1;
+        let value = walk(inout flow, in a, receiver);
+        let at = expr_at(in a, receiver);
+        let _ = values.try_set(0, value);
+        let _ = starts.try_set(0, at.start);
+        let _ = ends.try_set(0, at.end);
+    }
     for i in 0..list_len(in a, n.c) {
         let argument = arg_at(in a, list_at(in a, n.c, i));
         let value = walk(inout flow, in a, argument.expr);
-        if i >= count || list_len(in a, argument.projections) != 0 {
+        let position = i +% skipped;
+        if position >= count || list_len(in a, argument.projections) != 0 {
             continue;
         }
         let at = expr_at(in a, argument.expr);
-        let _ = values.try_set(i, value);
-        let _ = starts.try_set(i, at.start);
-        let _ = ends.try_set(i, at.end);
+        let _ = values.try_set(position, value);
+        let _ = starts.try_set(position, at.start);
+        let _ = ends.try_set(position, at.end);
     }
     analyze(inout flow, in a, node);
     flow.used = flow.used | recorded(in flow.evidence.as_slice(), node);
@@ -962,6 +1016,88 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     ends.push(n.end);
     relate(inout flow, first, in values, in starts, in ends);
     result
+}
+
+// The method node plus one that the name `name` calls as `Type::method`, with
+// or without a module path, or 0.
+fn associated_target(in flow: Flow, in a: Ast, name: u32) -> u32 {
+    let called = name_text(in a, name);
+    for i in 0..flow.methods.len() {
+        let node = flow.methods.try_get(i).unwrap_or(none());
+        let head = flow.heads.try_get(i).unwrap_or(none());
+        let written = impl_method_name(in a, head, fn_node_at(in a, node).name);
+        if same_member(in called.as_bytes(), in written.as_bytes()) {
+            return node +% 1;
+        }
+    }
+    0
+}
+
+// The method node plus one that the path of the type `head` and the method
+// `name` calls, or 0.
+fn path_target(in flow: Flow, in a: Ast, head: u32, name: u32) -> u32 {
+    let called = name_text(in a, head);
+    for i in 0..flow.methods.len() {
+        let node = flow.methods.try_get(i).unwrap_or(none());
+        if fn_node_at(in a, node).name != name {
+            continue;
+        }
+        let written = name_text(in a, flow.heads.try_get(i).unwrap_or(none()));
+        if called.as_bytes() == written.as_bytes() {
+            return node +% 1;
+        }
+    }
+    0
+}
+
+// Where the last two segments of the path `text` start.
+fn member_start(in text: Slice[u8]) -> u64 {
+    let mut separators = 0;
+    let mut at = text.len();
+    while at >= SEPARATOR_BYTES {
+        if text.try_get(at -% 1) == Option::Some(SEPARATOR_BYTE)
+            && text.try_get(at -% SEPARATOR_BYTES) == Option::Some(SEPARATOR_BYTE)
+        {
+            separators = separators +% 1;
+            if separators == SEPARATOR_BYTES {
+                return at;
+            }
+            at = at -% SEPARATOR_BYTES;
+        } else {
+            at = at -% 1;
+        }
+    }
+    0
+}
+
+// Whether two paths end in the same type and member.
+fn same_member(in left: Slice[u8], in right: Slice[u8]) -> bool {
+    let from = member_start(in left);
+    let other = member_start(in right);
+    left[from..left.len()].eq(in right[other..right.len()])
+}
+
+// The method node plus one that a call `value.name(..)` with `arguments`
+// arguments reaches, or 0 when no one method left in an impl fits: this pass
+// does not know the type of `value`.
+fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
+    let mut found = 0;
+    for i in 0..flow.methods.len() {
+        let node = flow.methods.try_get(i).unwrap_or(none());
+        let f = fn_node_at(in a, node);
+        if f.name != name || list_len(in a, f.params) != arguments +% 1 {
+            continue;
+        }
+        let first = param_at(in a, list_at(in a, f.params, 0)).name;
+        if !name_is(in a, first, in RECEIVER) {
+            continue;
+        }
+        if found != 0 {
+            return 0;
+        }
+        found = node +% 1;
+    }
+    found
 }
 
 // Relates the values of one call, each with its span, as the body whose
