@@ -8,7 +8,7 @@
 // `inout` argument when the callee, or one it passes the parameter on to,
 // assigns the parameter or a non-copy field of it.
 
-use @vesper/check-core-typing::exprs::{Ck, Ex, answered_function, ex_site, fn_index};
+use @vesper/check-core-typing::exprs::{Ck, Ex, answered_function, ex_site, fn_index, place_of};
 use @vesper/check-core-typing::methods::is_seq_or_slice;
 use @vesper/check-core-typing::opfacts::{arg_at, arm_at, function_body};
 use @vesper/check-core-typing::vectors::is_vector_store;
@@ -20,11 +20,14 @@ use self::linear::{
     FailUnwind,
     builtin_receiver,
     ex_type,
+    mention_place,
     method_fn,
     mode_at,
+    paths_overlap,
     pattern_binds_at,
+    place_root,
 };
-use self::ownership::{arg_pass, binder_span, clause_holding, receiver_pass};
+use self::ownership::{arg_pass, binder_span, clause_holding, receiver_pass, root_site};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -45,9 +48,11 @@ const P_INOUT: u8 = 1;
 // body the walk cannot read.
 const UNKNOWN_PARAM: u32 = 4294967294;
 
-// A replacement of the storage of the binding `root` at `site`: by the
-// parameter `callee` of a called function, or by an assignment (NONE32).
+// A replacement of the storage of the place `place` in the binding `root` at
+// `site`: by the parameter `callee` of a called function, or by an assignment
+// (NONE32).
 copy struct Replacement {
+    place: u32,
     root: u32,
     site: u64,
     callee: u32,
@@ -134,7 +139,7 @@ fn replacement(in ck: Ck, e: u32, callee: u32) -> Option[Replacement] {
     if site == NONE64 {
         return Option::None;
     }
-    Option::Some(Replacement { root: ck.ex_x(name), site, callee })
+    Option::Some(Replacement { place: e, root: ck.ex_x(name), site, callee })
 }
 
 // The parameter `i` of the function `f`, as an index into `Ck::params`.
@@ -297,17 +302,40 @@ fn replaced_params(inout ck: Ck) -> Replaced {
     table
 }
 
-// The first use of the binding of `root` at `site` in a clause of `around`, or
+// Whether the clause's use `used` of a binding reads storage that the replacement
+// `one` of the binding frees: another field and a copy field stay as they were.
+fn reads_replaced(in ck: Ck, one: Replacement, used: u32) -> bool {
+    let read = mention_place(in ck, used);
+    let ty = ex_type(in ck, read);
+    if ty != NONE32
+        && stored_in(in ck, read) == used
+        && mode_at(in ck, ty, ck.ex_start(read)) == TyMode::Copy
+    {
+        return false;
+    }
+    // A `match` arm's name for a part of the binding has no path from it.
+    if place_root(in ck, one.place) != one.root || root_site(in ck, one.place) != one.site {
+        return true;
+    }
+    let mut replaced = no_params();
+    let mut path = no_params();
+    place_of(in ck, one.place, inout replaced);
+    place_of(in ck, read, inout path);
+    paths_overlap(in replaced, in path)
+}
+
+// The first use in a clause of `around` of what the replacement `one` frees, or
 // NONE32.
-fn clause_use(in ck: Ck, around: Ex, root: u32, site: u64) -> u32 {
+fn clause_use(in ck: Ck, around: Ex, one: Replacement) -> u32 {
     let mut first = NONE32;
-    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    let mut next = id_at(in ck.name_heads, widen_u64(one.root));
     while let Option::Some(used) = next {
         next = id_at(in ck.name_previous, widen_u64(used));
         let name = ck.ex(used);
-        if ex_site(in ck, used) == site
+        if ex_site(in ck, used) == one.site
             && clause_holding(in ck, around, name) != NONE64
             && (first == NONE32 || name.start < ck.ex_start(first))
+            && reads_replaced(in ck, one, used)
         {
             first = used;
         }
@@ -339,7 +367,7 @@ pub fn handler_loan_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
                 if one.site >= around.start && one.site < around.end {
                     continue;
                 }
-                let used = clause_use(in ck, around, one.root, one.site);
+                let used = clause_use(in ck, around, one);
                 if used == NONE32 {
                     continue;
                 }

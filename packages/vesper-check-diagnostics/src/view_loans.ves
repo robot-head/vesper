@@ -35,7 +35,14 @@ use @vesper/check-core-typing::opfacts::{arg_at, arm_at, stmt_at};
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
 use self::linear::{ex_type, iterated_place, pattern_binds_at, place_root};
-use self::ownership::{binder_span, element_view_call, in_loop_between, loop_body_of, root_site};
+use self::ownership::{
+    binder_span,
+    element_view_call,
+    exclusive,
+    in_loop_between,
+    loop_body_of,
+    root_site,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -62,13 +69,14 @@ const PAT_BIND: u8 = 1;
 const PAT_TUPLE: u8 = 5;
 const PAT_CTOR: u8 = 6;
 
-// A binding of a view of the place `place`: the loan lasts over `from..to`, and
-// the bound value ends at `value_end`.
+// A binding of a view of the place `place`: the loan lasts over `from..to`.
+// `value` is the bound value, or the assignment that gives it; NONE32 for a row
+// of `Ck::let_views`.
 pub copy struct ViewLoan {
     place: u32,
     from: u64,
     to: u64,
-    value_end: u64,
+    value: u32,
     name: u32,
     pat_start: u64,
     pat_end: u64,
@@ -135,7 +143,7 @@ fn view_sources(in ck: Ck, e: u32, inout sources: ChunkSeq[u32]) {
     } else if ex.kind == E_LOOP {
         break_sources(in ck, ex, inout sources);
     } else if ex.kind == E_HANDLE {
-        view_sources(in ck, ex.x, inout sources);
+        // The handled body gives its value to the return clause.
         for c in 0..widen_u64(ex.n) {
             if let Option::Some(clause) = ck.clauses.try_get(widen_u64(ex.a) +% c) {
                 view_sources(in ck, clause.body, inout sources);
@@ -248,14 +256,15 @@ fn lending_place(in ck: Ck, root: u32, site: u64) -> u32 {
 
 // Appends to `places` each place that owns storage a view of `place` reads:
 // `place` itself, unless its binding is a view, and every place that the
-// binding was taken of by the position `by`. `bound` holds the bindings of views.
+// binding may have been taken of when the expression `by` is evaluated. `bound`
+// holds the bindings of views.
 // A handler clause works on copies of the locals outside its `handle`, so the
 // handled block sees no assignment in it.
 fn owning_places(
     in ck: Ck,
     in bound: ChunkSeq[ViewLoan],
     place: u32,
-    by: u64,
+    by: u32,
     inout seen: ChunkSeq[u32],
     inout places: ChunkSeq[u32],
 ) {
@@ -285,7 +294,11 @@ fn owning_places(
     }
     for i in 0..bound.len() {
         if let Option::Some(view) = bound.try_get(i) {
-            if view.pat_start == site && view.name == root && view.from <= by {
+            if view.pat_start == site
+                && view.name == root
+                && view.from <= ck.ex_end(by)
+                && !gives_apart(in ck, view, ck.ex(by))
+            {
                 owning_places(in ck, in bound, view.place, by, inout seen, inout places);
             }
         }
@@ -296,10 +309,26 @@ fn owning_places(
     }
 }
 
-// Adds a loan of each of `sources` for every name that `pat` binds.
+// Whether the row `view` is of an assignment that never runs on the way to `ex`:
+// they are in branches of which one runs. What repeats the assignment has to be
+// in its branch too.
+pub fn gives_apart(in ck: Ck, view: ViewLoan, ex: Ex) -> bool {
+    if view.value == NONE32 || ck.ex_kind(view.value) != E_ASSIGN {
+        return false;
+    }
+    let mut given = ck.ex(view.value);
+    if view.from < given.start {
+        given.start = view.from;
+    }
+    exclusive(in ck, given, ex)
+}
+
+// Adds a loan of each of `sources`, which the expression `value` views, for every
+// name that `pat` binds.
 fn bind_loans(
     in ck: Ck,
     pat: u32,
+    value: u32,
     in sources: ChunkSeq[u32],
     from: u64,
     to: u64,
@@ -313,7 +342,7 @@ fn bind_loans(
                 place: u32_at(in sources, i),
                 from,
                 to,
-                value_end: from,
+                value,
                 name: binder.name,
                 pat_start: binder.start,
                 pat_end: binder.end,
@@ -322,7 +351,7 @@ fn bind_loans(
     } else if p.kind == PAT_TUPLE || p.kind == PAT_CTOR {
         for j in 0..widen_u64(p.kid_count) {
             let kid = ck.pats.kid(widen_u64(p.kid_start) +% j);
-            bind_loans(in ck, kid, in sources, from, to, inout loans);
+            bind_loans(in ck, kid, value, in sources, from, to, inout loans);
         }
     }
 }
@@ -411,7 +440,7 @@ fn view_loans_with_buffers(
         bound.push(ViewLoan {
             place: wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_PLACE).unwrap_or(0)),
             from,
-            value_end: from,
+            value: NONE32,
             to: ck.let_views.try_get(row +% LET_VIEW_BLOCK_END).unwrap_or(0),
             name: wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_NAME).unwrap_or(0)),
             pat_start: ck.let_views.try_get(row +% LET_VIEW_PAT_START).unwrap_or(0),
@@ -422,7 +451,7 @@ fn view_loans_with_buffers(
     for i in 0..ck.exs.len() {
         let e = wrapping_u32(i);
         let kind = ck.ex_kind(e);
-        if kind != E_BLOCK && kind != E_MATCH && kind != E_ASSIGN {
+        if kind != E_BLOCK && kind != E_MATCH && kind != E_HANDLE && kind != E_ASSIGN {
             continue;
         }
         let ex = ck.ex(e);
@@ -438,7 +467,7 @@ fn view_loans_with_buffers(
                 sources.clear();
                 view_sources(in ck, stmt.value, inout sources);
                 let from = ck.ex_end(stmt.value);
-                bind_loans(in ck, stmt.pat, in sources, from, ex.end, inout bound);
+                bind_loans(in ck, stmt.pat, stmt.value, in sources, from, ex.end, inout bound);
             }
         } else if kind == E_MATCH {
             if !holds_view(in ck, ex_type(in ck, ex.x)) {
@@ -449,8 +478,22 @@ fn view_loans_with_buffers(
             for a in 0..widen_u64(ex.n) {
                 let arm = arm_at(in ck, ex, a);
                 let body = ck.ex(arm.body);
-                bind_loans(in ck, arm.pat, in sources, body.start, body.end, inout bound);
+                bind_loans(in ck, arm.pat, ex.x, in sources, body.start, body.end, inout bound);
             }
+        } else if kind == E_HANDLE {
+            // The first clause is the return clause.
+            let Option::Some(clause) = ck.clauses.try_get(widen_u64(ex.a)) else {
+                continue;
+            };
+            if !holds_view(in ck, ex_type(in ck, ex.x)) {
+                continue;
+            }
+            sources.clear();
+            view_sources(in ck, ex.x, inout sources);
+            let pat = u32_at(in ck.clause_pats, widen_u64(clause.pat_start));
+            let from = ck.ex_end(ex.x);
+            let to = ck.ex_end(clause.body);
+            bind_loans(in ck, pat, ex.x, in sources, from, to, inout bound);
         } else if ck.ex_kind(ex.x) == E_NAME && holds_view(in ck, ex_type(in ck, ex.x)) {
             let site = ex_site(in ck, ex.x);
             let name = ck.ex_x(ex.x);
@@ -464,15 +507,7 @@ fn view_loans_with_buffers(
             let to = scope_end(in ck, site, ex.start);
             for k in 0..sources.len() {
                 let place = u32_at(in sources, k);
-                bound.push(ViewLoan {
-                    place,
-                    from,
-                    to,
-                    value_end: ex.end,
-                    name,
-                    pat_start,
-                    pat_end,
-                });
+                bound.push(ViewLoan { place, from, to, value: e, name, pat_start, pat_end });
             }
         }
     }
@@ -487,7 +522,7 @@ fn view_loans_with_buffers(
         }
         sources.clear();
         seen.clear();
-        owning_places(in ck, in bound, view.place, view.value_end, inout seen, inout sources);
+        owning_places(in ck, in bound, view.place, view.value, inout seen, inout sources);
         for k in 0..sources.len() {
             let mut loan = view;
             loan.place = u32_at(in sources, k);
