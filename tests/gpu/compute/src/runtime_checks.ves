@@ -33,10 +33,17 @@ const SHAPE_IMMEDIATES: u32 = 4;
 const SHAPE_ZERO_GROUPS: u32 = 5;
 const LIMIT_BUFFER_SIZE: u32 = 1;
 const LIMIT_GROUPS: u32 = 4;
+const LIMIT_WORKGROUP: u32 = 33;
 const SHADER_NO_ENTRY: u32 = 2;
 const SHADER_BINDINGS: u32 = 3;
 const SHADER_IMMEDIATES: u32 = 4;
 // The add kernel: two storage buffers and two `u32` immediates.
+// SPIR-V: the header's words, the `OpExecutionMode` opcode and the
+// `LocalSize` mode, whose first word operand is the width.
+const SPIRV_HEADER_WORDS: u64 = 5;
+const OP_EXECUTION_MODE: u32 = 16;
+const MODE_LOCAL_SIZE: u32 = 17;
+const LOCAL_WIDTH_WORD: u64 = 3;
 const ADD_BINDINGS: u64 = 2;
 const ADD_IMMEDIATES: u64 = 8;
 const ALL_ONES: u32 = 4294967295;
@@ -211,6 +218,41 @@ fn pipeline_error(inout gpu: Gpu, in entry: Str, bindings: u64, immediates: u64)
     handle Fail[GpuErr] in {
         let spirv = compile_shader(in add_source().as_bytes(), in "add");
         let _ = gpu.kernel_from_spirv(in spirv.as_slice(), in entry, bindings, immediates);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+// The add kernel with 2^20 added to its workgroup width: more invocations
+// than any device's workgroup holds.
+fn oversized(in spirv: Slice[u8]) -> ChunkSeq[u8] eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut at = SPIRV_HEADER_WORDS;
+    let mut wide = spirv.len();
+    while at < spirv.len() / WORD {
+        let head = spirv.read_u32_le(at * WORD);
+        if (head & 65535) == OP_EXECUTION_MODE
+            && spirv.read_u32_le((at + 2) * WORD) == MODE_LOCAL_SIZE
+        {
+            // The width's third byte.
+            wide = (at + LOCAL_WIDTH_WORD) * WORD + 2;
+        }
+        at = at + widen_u64(bit_shr(head, 16));
+    }
+    let mut copy = ChunkSeq::with_capacity[u8](spirv.len());
+    for i in 0..spirv.len() {
+        copy.push(if i == wide { 16 } else { spirv[i] });
+    }
+    copy
+}
+
+fn oversized_error(inout gpu: Gpu) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        let spirv = compile_shader(in add_source().as_bytes(), in "add");
+        let wide = oversized(in spirv.as_slice());
+        let _ = gpu.kernel_from_spirv(in wide.as_slice(), in "add", ADD_BINDINGS, ADD_IMMEDIATES);
         0
     } with {
         return v => v,
@@ -590,6 +632,11 @@ fn arguments(inout gpu: Gpu, inout other: Gpu) -> u64
         +% check(pipeline_error(inout gpu, in "add", 3, 8) == bindings, "runtime: binding count")
         +% check(pipeline_error(inout gpu, in "add", 2, 4) == immediate, "runtime: immediate size")
         +% check(pipeline_error(inout gpu, in "missing", 2, 8) == entry, "runtime: missing entry");
+    failed = failed
+        +% check(
+            oversized_error(inout gpu) == gpu_word(limit_error(LIMIT_WORKGROUP)),
+            "runtime: workgroup size limit",
+        );
 
     let kernel = add_kernel(inout gpu);
     let foreign = other.buffer(16);
