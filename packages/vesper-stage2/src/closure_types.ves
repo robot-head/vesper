@@ -40,6 +40,7 @@ use self::typecheck::{
     call_arg_is_shared,
     effect_with_label,
     find_constant,
+    find_eop,
     is_op,
     join_method_sym,
     lookup_var,
@@ -48,6 +49,9 @@ use self::typecheck::{
 };
 use self::vector_types::array_element;
 
+const PLUS_OPERATOR: Str = "+";
+const MINUS_OPERATOR: Str = "-";
+const TIMES_OPERATOR: Str = "*";
 const WRAPPING_ADD: Str = "wrapping_add";
 const WRAPPING_MUL: Str = "wrapping_mul";
 const WRAPPING_SUB: Str = "wrapping_sub";
@@ -182,7 +186,7 @@ fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64
         // A negated number is a constant; negating anything else can fail.
         let total = tc.names.has_prefix(op, in WIDEN_PREFIX.as_bytes())
             || tc.names.spells(op, in "!".as_bytes())
-            || (tc.names.spells(op, in "-".as_bytes()) && a.ex(e.b).kind == X_LITERAL);
+            || (tc.names.spells(op, in MINUS_OPERATOR.as_bytes()) && a.ex(e.b).kind == X_LITERAL);
         return total && copy_body(in tc, in a, closure, e.b, typed, next);
     }
     if e.kind == X_BINARY {
@@ -255,6 +259,25 @@ fn nonzero_literal(in tc: Tc, in a: Ast, id: u64) -> bool {
         e
     };
     number.kind == X_LITERAL && number.a == Lit::Int && number.b != 0 && wrapping_i64(number.c) >= 0
+}
+
+// The integer operators that can fail.
+fn checked_operator(in names: Names, op: u32) -> bool {
+    names.spells(op, in PLUS_OPERATOR.as_bytes())
+        || names.spells(op, in MINUS_OPERATOR.as_bytes())
+        || names.spells(op, in TIMES_OPERATOR.as_bytes())
+        || division(in names, op)
+}
+
+// Whether `symbol` with `count` arguments is a call whose effects
+// `infer_handler_rows` reads: a function of a closed row, or an operation.
+fn effectful_callee(inout tc.{names, types}: Tc, in a: Ast, symbol: u32, count: u64) -> bool {
+    let index = a.fn_index(symbol);
+    if index != NONE64 {
+        let f = a.function(index);
+        return f.generic_count == 0 && tc.types.row(f.effects).tail == 0 && f.param_count == count;
+    }
+    find_eop(in a, inout tc.names, symbol).is_some()
 }
 
 // Whether a closure that reads `name` stays a copy value: an integer or a
@@ -402,7 +425,7 @@ pub fn total_body_candidate(inout tc: Tc, in a: Ast, e: Ex) -> bool {
             return false;
         }
     }
-    total_body(inout tc, in a, e, e.c, false, COPY_BODY_DEPTH)
+    total_body(inout tc, in a, e, e.c, false, let_bound(in a, e), COPY_BODY_DEPTH)
 }
 
 // Whether every variable the closure `e` reads from outside holds a copy value.
@@ -432,20 +455,35 @@ fn copy_captures(in tc: Tc, in a: Ast, e: Ex) -> bool {
 // it captured can leave with the result: the result is a copy value, or every
 // captured value is.
 pub fn inferred_total_body(inout tc: Tc, in a: Ast, e: Ex, result: u32) -> bool {
+    typed_body(inout tc, in a, e, result, false)
+}
+
+// The same for a `let`-bound closure whose body may fail or perform: its row
+// is left to `infer_handler_rows`.
+pub fn inferred_row_body(inout tc: Tc, in a: Ast, e: Ex, result: u32) -> bool {
+    let_bound(in a, e) && typed_body(inout tc, in a, e, result, true)
+}
+
+fn typed_body(inout tc: Tc, in a: Ast, e: Ex, result: u32, failing: bool) -> bool {
     if tc.types.kind(result) == TyKind::Infer || !total_body_candidate(inout tc, in a, e) {
         return false;
     }
     let bounds = stream_mode_bounds(in tc, in a);
     (mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
         || copy_captures(in tc, in a, e))
-        && total_body(inout tc, in a, e, e.c, true, COPY_BODY_DEPTH)
+        && total_body(inout tc, in a, e, e.c, true, failing, COPY_BODY_DEPTH)
+}
+
+// Whether a `let` binds the closure literal.
+fn let_bound(in a: Ast, closure: Ex) -> bool {
+    (a.x(add(closure.x, CLOSURE_MODE_FLAGS)) & CLOSURE_LET_BOUND) != 0
 }
 
 // Whether the closure, bound by a `let`, assigns a captured integer or boolean.
 // It owns its captures (`[T-Abs]`), so the write changes a copy that one call
 // holds (`copy_written_captures`).
 fn writes_snapshot(in tc: Tc, in a: Ast, closure: Ex, target: Ex) -> bool {
-    if target.kind != X_NAME || (a.x(add(closure.x, CLOSURE_MODE_FLAGS)) & CLOSURE_LET_BOUND) == 0 {
+    if target.kind != X_NAME || !let_bound(in a, closure) {
         return false;
     }
     let ty = closure_local(in tc, in a, closure, n32(target.a));
@@ -453,9 +491,10 @@ fn writes_snapshot(in tc: Tc, in a: Ast, closure: Ex, target: Ex) -> bool {
 }
 
 // Whether `e` assigns a variable the closure declares, or a field of one, or
-// an `inout` parameter, or a captured scalar the closure holds a copy of.
-fn writes_own(in tc: Tc, in a: Ast, closure: Ex, e: Ex) -> bool {
-    if !tc.names.spells(n32(e.a), in PLAIN_ASSIGN.as_bytes()) {
+// an `inout` parameter, or a captured scalar the closure holds a copy of. A
+// compound assignment can fail, so it counts only with `failing`.
+fn writes_own(in tc: Tc, in a: Ast, closure: Ex, e: Ex, failing: bool) -> bool {
+    if !failing && !tc.names.spells(n32(e.a), in PLAIN_ASSIGN.as_bytes()) {
         return false;
     }
     let mut target = a.ex(e.b);
@@ -498,8 +537,18 @@ fn declares(in a: Ast, closure: Ex, name: u32) -> bool {
 }
 
 // Whether no expression under `id` can fail or perform. Method calls are
-// resolved by their receiver's type, which `typed` says is recorded.
-fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64) -> bool {
+// resolved by their receiver's type, which `typed` says is recorded. With
+// `failing`, checked operators, operations and calls of any declared row
+// pass too, for a closure whose row `infer_handler_rows` finds.
+fn total_body(
+    inout tc: Tc,
+    in a: Ast,
+    closure: Ex,
+    id: u64,
+    typed: bool,
+    failing: bool,
+    depth: u64,
+) -> bool {
     if id == NONE64 {
         return true;
     }
@@ -516,7 +565,7 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
         return !typed || total_function(in tc, e);
     }
     if e.kind == X_FIELD {
-        return total_body(inout tc, in a, closure, e.a, typed, next);
+        return total_body(inout tc, in a, closure, e.a, typed, failing, next);
     }
     if e.kind == X_INDEX {
         // An element of a captured fixed array, a tuple, at a literal within
@@ -531,7 +580,7 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
     }
     if e.kind == X_TUPLE {
         for i in 0..e.n {
-            if !total_body(inout tc, in a, closure, a.x(add(e.a, i)), typed, next) {
+            if !total_body(inout tc, in a, closure, a.x(add(e.a, i)), typed, failing, next) {
                 return false;
             }
         }
@@ -540,7 +589,7 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
     if e.kind == X_STRUCT {
         for i in 0..e.n {
             let field = a.x(add(e.b, inc(i *% STRUCT_FIELD_WORDS)));
-            if !total_body(inout tc, in a, closure, field, typed, next) {
+            if !total_body(inout tc, in a, closure, field, typed, failing, next) {
                 return false;
             }
         }
@@ -549,65 +598,68 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
     if e.kind == X_BLOCK {
         for i in 0..e.n {
             let (_, _, value) = block_statement(in a, e, i);
-            if !total_body(inout tc, in a, closure, value, typed, next) {
+            if !total_body(inout tc, in a, closure, value, typed, failing, next) {
                 return false;
             }
         }
-        return total_body(inout tc, in a, closure, e.b, typed, next);
+        return total_body(inout tc, in a, closure, e.b, typed, failing, next);
     }
     if e.kind == X_RETURN || e.kind == X_LOOP || e.kind == X_BREAK {
-        return total_body(inout tc, in a, closure, e.a, typed, next);
+        return total_body(inout tc, in a, closure, e.a, typed, failing, next);
     }
     if e.kind == X_CONTINUE {
         return true;
     }
     if e.kind == X_ASSIGN {
-        return writes_own(in tc, in a, closure, e)
-            && total_body(inout tc, in a, closure, e.c, typed, next);
+        return writes_own(in tc, in a, closure, e, failing)
+            && total_body(inout tc, in a, closure, e.c, typed, failing, next);
     }
     if e.kind == X_FOR {
         // Only a range: another iterator can run code of its own.
         let range = a.ex(e.b);
         return range.kind == X_RANGE
-            && total_body(inout tc, in a, closure, range.a, typed, next)
-            && total_body(inout tc, in a, closure, range.b, typed, next)
-            && total_body(inout tc, in a, closure, e.c, typed, next);
+            && total_body(inout tc, in a, closure, range.a, typed, failing, next)
+            && total_body(inout tc, in a, closure, range.b, typed, failing, next)
+            && total_body(inout tc, in a, closure, e.c, typed, failing, next);
     }
     if e.kind == X_IF {
         // A guarded match arm's other branch continues to the next arm.
-        return total_body(inout tc, in a, closure, e.a, typed, next)
-            && total_body(inout tc, in a, closure, e.b, typed, next)
-            && (a.guarded_arm(id) || total_body(inout tc, in a, closure, e.c, typed, next));
+        return total_body(inout tc, in a, closure, e.a, typed, failing, next)
+            && total_body(inout tc, in a, closure, e.b, typed, failing, next)
+            && (a.guarded_arm(id)
+                || total_body(inout tc, in a, closure, e.c, typed, failing, next));
     }
     if e.kind == X_MATCH {
         for arm in 0..e.n {
-            if !total_body(inout tc, in a, closure, a.match_body(e, arm), typed, next) {
+            if !total_body(inout tc, in a, closure, a.match_body(e, arm), typed, failing, next) {
                 return false;
             }
         }
-        return total_body(inout tc, in a, closure, e.a, typed, next);
+        return total_body(inout tc, in a, closure, e.a, typed, failing, next);
     }
     if e.kind == X_UNARY {
         let op = n32(e.a);
         let total = tc.names.has_prefix(op, in WIDEN_PREFIX.as_bytes())
             || tc.names.spells(op, in "!".as_bytes())
-            || (tc.names.spells(op, in "-".as_bytes()) && a.ex(e.b).kind == X_LITERAL);
-        return total && total_body(inout tc, in a, closure, e.b, typed, next);
+            || (tc.names.spells(op, in MINUS_OPERATOR.as_bytes()) && a.ex(e.b).kind == X_LITERAL)
+            || (failing && tc.names.spells(op, in MINUS_OPERATOR.as_bytes()));
+        return total && total_body(inout tc, in a, closure, e.b, typed, failing, next);
     }
     if e.kind == X_BINARY {
         let op = n32(e.a);
         let total = total_operator(in tc.names, op)
-            || (division(in tc.names, op) && nonzero_literal(in tc, in a, e.c));
+            || (division(in tc.names, op) && nonzero_literal(in tc, in a, e.c))
+            || (failing && checked_operator(in tc.names, op));
         return total
-            && total_body(inout tc, in a, closure, e.b, typed, next)
-            && total_body(inout tc, in a, closure, e.c, typed, next);
+            && total_body(inout tc, in a, closure, e.b, typed, failing, next)
+            && total_body(inout tc, in a, closure, e.c, typed, failing, next);
     }
     if e.kind != X_CALL || e.m != 0 {
         return false;
     }
     for i in 0..e.n {
         if !call_arg_is_shared(in a, e, i)
-            || !total_body(inout tc, in a, closure, call_arg_expr(in a, e, i), typed, next)
+            || !total_body(inout tc, in a, closure, call_arg_expr(in a, e, i), typed, failing, next)
         {
             return false;
         }
@@ -623,10 +675,11 @@ fn total_body(inout tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth:
             return !typed || total_function(in tc, callee);
         }
         return pure_callee(in tc, in a, symbol, e.n, true)
-            || builds_variant(inout tc.names, in tc.world, a.fn_index(symbol), symbol);
+            || builds_variant(inout tc.names, in tc.world, a.fn_index(symbol), symbol)
+            || (failing && effectful_callee(inout tc, in a, symbol, e.n));
     }
     callee.kind == X_FIELD
-        && total_body(inout tc, in a, closure, callee.a, typed, next)
+        && total_body(inout tc, in a, closure, callee.a, typed, failing, next)
         && (!typed || total_method(inout tc, in a, callee.a, n32(callee.b), e.n))
 }
 

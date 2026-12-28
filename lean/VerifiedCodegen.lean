@@ -3,13 +3,13 @@
 
 This file models three things and proves one theorem family about them.
 
-* `Lir`: the slot IR of `src/verified_codegen/machine.rs`, the scalar subset
+* `Lir`: the slot IR of `packages/vesper-verified-codegen/src/machine.ves`, the scalar subset
   of checked Place IR after every value is flattened into 64-bit frame words.
   Its semantics `lirStep` is mathematical: values are integers and checked
   arithmetic follows `vesper.arith.checked/1` (compute the exact result, abort
   `overflow` when it leaves the kind's range; `/` and `%` by zero abort
   `divZero` first).
-* `M`: the abstract target instruction subset the Rust emitter encodes to
+* `M`: the abstract target instruction subset the emitter encodes to
   x86-64 and AArch64. Its semantics `Mach.step` works on machine words (an
   integer in `[0, 2^64)`) with hardware-style flags: signed overflow is "the
   operands have the same sign and the result's sign differs", unsigned
@@ -17,8 +17,8 @@ This file models three things and proves one theorem family about them.
   product with its low word, and division faults on a zero divisor (and, for
   the signed form, on `MIN / -1`).
 * `select`: the instruction-selection table, row by row the same function as
-  `select` in `machine.rs`. `listing` prints it in the format of
-  `table_listing()`, and `tests/verified_codegen_lean.rs` checks that the two
+  `select` in `machine.ves`. `listing` prints it in the format of
+  `table_listing`, and `aspect ci test-verified-encodings` checks that the two
   print the same text.
 
 The theorem `select_simulates` is a forward simulation for every data row of
@@ -32,7 +32,7 @@ payloads at a pointer slot plus an offset) are data rows of the same theorem;
 the heap is unbounded here, and its physical bound is enforced by the
 allocator rows lowering emits, not proved.
 
-What is *not* proved: anything about the Rust code (the emitter, the Place IR
+What is *not* proved: anything about the Vesper code (the emitter, the Place IR
 lowering, the byte encodings of `M`, the ELF/Mach-O containers), the control
 rows (labels, jumps, calls, prologue and epilogue), or that the Place IR
 lowering produces well-typed slot IR. Those are covered by differential tests
@@ -576,7 +576,7 @@ def rangeCheck (k : Kind) (i : M) : List M :=
   | some mask => [i, .imm .r2 mask, .trapgtu]
   | none => [i]
 
-/-- `select` in `src/verified_codegen/machine.rs`, row by row. -/
+/-- `select` in `packages/vesper-verified-codegen/src/machine.ves`, row by row. -/
 def select : Lir → List M
   | .const d v => [.imm .r0 (enc v), .st (.slot d) .r0]
   | .move d a => [.ld .r0 (.slot a), .st (.slot d) .r0]
@@ -1428,7 +1428,7 @@ theorem select_control (l n : Nat) (f : Failure) :
       select .ret = [.leave] ∧ select (.trap f) = [.trap f] :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-! ## The printed table (compared with `table_listing()` by the tests) -/
+/-! ## The printed table (compared with `table_listing` by `test-verified-encodings`) -/
 
 def Kind.render : Kind → String
   | .u8 => "u8" | .u32 => "u32" | .u64 => "u64" | .i64 => "i64" | .bool => "bool"
@@ -1487,7 +1487,7 @@ def M.render : M → String
 def integerKinds : List Kind := [.u8, .u32, .u64, .i64]
 
 /-- Every row kind at fixed slots (`d = 0`, `a = 1`, `b = 2`), in the order of
-`table_rows()` in `machine.rs`. -/
+`table_listing` in `machine.ves`. -/
 def tableRows : List (String × Lir) :=
   List.flatten ([
     [("const", Lir.const 0 7), ("move", Lir.move 0 1)],

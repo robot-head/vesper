@@ -93,6 +93,8 @@ const C_PHASE_BLOCKED_TRL: u64 = 2;
 const C_PHASE_BODY: u64 = 3;
 const C_PHASE_TRAILERS: u64 = 4;
 const C_PHASE_TUNNEL: u64 = 5;
+// The response is delivered and the request is still being sent.
+const C_PHASE_ANSWERED: u64 = 6;
 
 const CF_FIN: u64 = 1;
 const CF_HAS_CL: u64 = 2;
@@ -181,6 +183,30 @@ fn remove_stream_at(
     let n = c.c_status.len();
     let _m = c.c_status.try_copy_within(inc(idx), n, idx);
     c.c_status.truncate(n -% 1);
+}
+
+// Drop the receive side of a stream and keep its entry, so that the request
+// body can still be sent after the response has ended.
+fn await_request_end(
+    inout c.{
+        c_phase,
+        c_rx_q,
+        conn.pool.chunk_cls,
+        conn.pool.chunk_end,
+        conn.pool.chunk_next,
+        conn.pool.chunk_start,
+        conn.pool.free_heads,
+        conn.pool.q_free,
+        conn.pool.q_head,
+        conn.pool.q_len,
+        conn.pool.q_tail
+    }: ClientCore,
+    idx: u64,
+) {
+    let rxq = word(in c.c_rx_q.as_slice(), idx);
+    let _c = q_clear(inout c.conn.pool, rxq);
+    let _uq = c.c_rx_q.try_set(idx, 0);
+    let _sp = c.c_phase.try_set(idx, C_PHASE_ANSWERED);
 }
 
 fn insert_status_u16(inout s: ChunkSeq[u16], i: u64, v: u16) {
@@ -401,10 +427,7 @@ pub fn client_send_body(
     Result::Ok(())
 }
 
-pub fn client_finish_body(
-    inout c.{c_flags, conn.r#out, c_id}: ClientCore,
-    id: u64,
-) -> Result[Unit, ClientError] {
+pub fn client_finish_body(inout c: ClientCore, id: u64) -> Result[Unit, ClientError] {
     let f = bsearch_u64(in c.c_id.as_slice(), id);
     if !f.found {
         return Result::Err(ClientError::UnknownStream);
@@ -413,8 +436,12 @@ pub fn client_finish_body(
     if (flags & CF_SENDING) == 0 || (flags & CF_CONNECT) != 0 {
         return Result::Err(ClientError::UnknownStream);
     }
-    let _sf = c.c_flags.try_set(f.idx, flags & (~CF_SENDING));
     out_queue_fin(inout c.conn.r#out, id);
+    if word(in c.c_phase.as_slice(), f.idx) == C_PHASE_ANSWERED {
+        remove_stream_at(inout c, f.idx);
+    } else {
+        let _sf = c.c_flags.try_set(f.idx, flags & (~CF_SENDING));
+    }
     Result::Ok(())
 }
 
@@ -792,7 +819,8 @@ pub fn client_handle_goaway(
                         break;
                     }
                     let sid = word(in c.c_id.as_slice(), i);
-                    if sid >= g {
+                    let answered = word(in c.c_phase.as_slice(), i) == C_PHASE_ANSWERED;
+                    if sid >= g && !answered {
                         remove_stream_at(inout c, i);
                         end_session(
                             inout c.conn.sess,
@@ -883,6 +911,7 @@ fn malformed(
     if f.found {
         let flags = word(in c.c_flags.as_slice(), f.idx);
         let is_conn = (flags & CF_CONNECT) != 0;
+        let sending = (flags & CF_SENDING) != 0;
         remove_stream_at(inout c, f.idx);
         if is_conn {
             let empty = ChunkSeq::new[u8]();
@@ -901,6 +930,8 @@ fn malformed(
                 true,
             );
             forget_session(inout c.conn.sess, inout c.conn.pool, id);
+        }
+        if is_conn || sending {
             push_cmd(inout c.conn.cmd, CMD_RESET, id, code);
         }
     }
@@ -1305,6 +1336,9 @@ fn response_fin(
     let flags = word(in c.c_flags.as_slice(), f.idx);
     let _sf = c.c_flags.try_set(f.idx, flags | CF_FIN);
     let phase = word(in c.c_phase.as_slice(), f.idx);
+    if phase == C_PHASE_ANSWERED {
+        return Result::Ok(());
+    }
     if phase_is_blocked(phase) {
         return Result::Ok(());
     }
@@ -1360,9 +1394,19 @@ fn response_fin(
     let is_head = (flags & CF_HEAD_REQ) != 0;
     let bodyless = (flags & CF_BODYLESS) != 0;
     let blen = q_len(in c.conn.pool, bq);
-    remove_stream_at(inout c, f.idx);
+    let mismatched = !is_head && !bodyless && has_cl && cl != blen;
+    let sending = (flags & CF_SENDING) != 0;
+    if sending && !mismatched {
+        await_request_end(inout c, f.idx);
+    } else {
+        remove_stream_at(inout c, f.idx);
+    }
 
-    if !is_head && !bodyless && has_cl && cl != blen {
+    if mismatched {
+        if sending {
+            out_discard(inout c.conn.r#out, inout c.conn.pool, id);
+            push_cmd(inout c.conn.cmd, CMD_RESET, id, CODE_MESSAGE_ERROR);
+        }
         let _c1 = q_clear(inout c.conn.pool, hq);
         let _c2 = q_clear(inout c.conn.pool, bq);
         let _c3 = q_clear(inout c.conn.pool, tq);
@@ -1794,8 +1838,14 @@ pub fn client_stream_reset(
     c.conn.stats.resets_received = inc(c.conn.stats.resets_received);
     core_cancel_stream(inout c.conn, inout dec, id);
     let f = bsearch_u64(in c.c_id.as_slice(), id);
+    let mut answered = false;
     if f.found {
-        let is_conn = (word(in c.c_flags.as_slice(), f.idx) & CF_CONNECT) != 0;
+        let flags = word(in c.c_flags.as_slice(), f.idx);
+        let is_conn = (flags & CF_CONNECT) != 0;
+        answered = word(in c.c_phase.as_slice(), f.idx) == C_PHASE_ANSWERED;
+        if !is_conn && (flags & CF_SENDING) != 0 {
+            push_cmd(inout c.conn.cmd, CMD_RESET, id, CODE_REQUEST_CANCELLED);
+        }
         remove_stream_at(inout c, f.idx);
         if is_conn {
             let empty = ChunkSeq::new[u8]();
@@ -1817,7 +1867,9 @@ pub fn client_stream_reset(
         }
     }
     out_discard(inout c.conn.r#out, inout c.conn.pool, id);
-    push_hev_2(inout c, HEV_CLIENT_FAILED, id, code);
+    if !answered {
+        push_hev_2(inout c, HEV_CLIENT_FAILED, id, code);
+    }
 }
 
 pub fn client_stream_data(
@@ -1867,7 +1919,7 @@ pub fn client_stream_data(
 ) -> Result[Unit, ConnectionError] {
     if bytes.len() > 0 {
         let f = bsearch_u64(in c.c_id.as_slice(), id);
-        if f.found {
+        if f.found && word(in c.c_phase.as_slice(), f.idx) != C_PHASE_ANSWERED {
             let rxq = q_push(inout c.conn.pool, word(in c.c_rx_q.as_slice(), f.idx), in bytes);
             let _uq = c.c_rx_q.try_set(f.idx, rxq);
             match frames(inout c, inout dec, in h, id) {

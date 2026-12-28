@@ -11,7 +11,8 @@ kernel satisfies the bit-serial recurrence of the scalar reference, for every
 recurrence for the kernel's output proves the two equal.
 
 These are theorems about the Lean definitions only, not about the compiled
-Rust code, whose agreement is tested separately (tests/simd_stage1.rs).
+Vesper kernel (`packages/vesper-serde/src/stage1.ves`), which is tested
+separately (`stage1_tests.ves`).
 -/
 import Std.Tactic.BVDecide
 

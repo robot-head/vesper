@@ -13,7 +13,7 @@ use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Tag};
-use super::Gen;
+use super::{Gen, kind_unsigned};
 
 // A `Handle`'s operands: the "has state" flag, then the state value (a
 // value-tagged 0 when there is none).
@@ -104,6 +104,14 @@ impl Gen {
     // also the index, of an `Index` later in the same block, with only pure
     // instructions between, and nothing else in the graph uses it.
     fn array_in_place(in self, f: FnRow, at: u64) -> bool {
+        self.read_in_place(f, at, false)
+    }
+
+    // A vector operation reads its operands and returns either a scalar or
+    // fresh storage. A sole use in that operation can borrow a local across
+    // the same pure instructions as an array index. The caller excludes
+    // moved drop slots, which have to be cleared at the read.
+    fn read_in_place(in self, f: FnRow, at: u64, allow_vector: bool) -> bool {
         let (bi, ii) = self.table_position(f, at);
         let row = self.program.block(add(f.b0, bi));
         let id = widen_u64(self.program.inst(at).dest);
@@ -118,11 +126,15 @@ impl Gen {
             return false;
         }
         let x = self.program.inst(add(row.i0, k));
-        if x.op != Op::Index || self.program.op(x.a) != id || self.program.op(inc(x.a)) == id {
+        let vector = allow_vector && (x.op == Op::Vector || self.body_vector_predicate(x, id));
+        if !vector
+            && (x.op != Op::Index || self.program.op(x.a) != id || self.program.op(inc(x.a)) == id)
+        {
             return false;
         }
         for j in inc(ii)..k {
-            if !pure_between(self.program.inst(add(row.i0, j)).op) {
+            let op = self.program.inst(add(row.i0, j)).op;
+            if !pure_between(op) && !(vector && op == Op::Vector) {
                 return false;
             }
         }
@@ -345,7 +357,7 @@ impl Gen {
     // How the bounds check treats index value `id` of the `Index` or element
     // write at program index `at` of graph `f` into a `len`-element array:
     // `INDEX_UNCHECKED` for an integer literal below `len`, or a literal
-    // mask or remainder that stays below it, else `INDEX_CHECKED`.
+    // mask or unsigned remainder that stays below it, else `INDEX_CHECKED`.
     fn array_index_check(in self, f: FnRow, at: u64, id: u64, len: u64) -> u64 {
         let d = self.table_def(f, id);
         if d != NONE64 && self.program.inst(d).op == Op::Const {
@@ -356,8 +368,9 @@ impl Gen {
                 INDEX_CHECKED
             };
         }
-        // A mask by a literal below the length, or a remainder by a literal
-        // from 1 to the length, of the same block.
+        // A mask by a literal below the length, or an unsigned remainder by a
+        // literal from 1 to the length, of the same block. A signed remainder
+        // takes the dividend's sign, so it may be below zero.
         if d != NONE64 && self.program.inst(d).op == Op::Binary && self.array_same_block(f, d, at) {
             let x = self.program.inst(d);
             let op = n32(self.program.op(x.a));
@@ -366,7 +379,12 @@ impl Gen {
             if op == self.ops.amp && ((a != NONE64 && a < len) || (b != NONE64 && b < len)) {
                 return INDEX_UNCHECKED;
             }
-            if op == self.ops.percent && b != NONE64 && b != 0 && b <= len {
+            if op == self.ops.percent
+                && kind_unsigned(self.kind_of(x.ty))
+                && b != NONE64
+                && b != 0
+                && b <= len
+            {
                 return INDEX_UNCHECKED;
             }
         }

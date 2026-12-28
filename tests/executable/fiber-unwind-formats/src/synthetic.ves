@@ -55,6 +55,9 @@ const WINDOWS_SWITCH_BYTES: u64 = 288;
 const WINDOWS_RETURN_AT: u64 = 280;
 const WINDOWS_XMM6_AT: u64 = 48;
 const WINDOWS_XMM7_AT: u64 = 64;
+const WINDOWS_RBP_AT: u64 = 272;
+// What `windows_framed`'s body takes below its fixed frame with `alloca`.
+const ALLOCA_BYTES: u64 = 16;
 // DWARF numbers.
 const RBX: u64 = 3;
 const R12: u64 = 12;
@@ -523,6 +526,35 @@ fn windows_xmm(inout report: ChunkSeq[u8]) {
     );
 }
 
+// A frame register set before the saves, and a stack grown since: SAVE_NONVOL
+// rbx and SAVE_XMM128 xmm6 are at offsets from rbp, not from the stack pointer.
+fn windows_framed(inout report: ChunkSeq[u8]) {
+    let codes: [u8; 16] = [1, 16, 6, 5, 16, 104, 1, 0, 12, 52, 0, 0, 8, 3, 4, 50];
+    let mut listing = ChunkSeq::new[u8]();
+    for i in 0..16 {
+        listing.push(codes[i]);
+    }
+    let table = windows_table(in listing);
+    let base = WINDOWS_SWITCH_BYTES +% ALLOCA_BYTES;
+    let mut bytes = windows_stack(10);
+    put_word(inout bytes, WINDOWS_RBP_AT, STACK_AT +% base);
+    put_word(inout bytes, WINDOWS_SWITCH_BYTES, 777);
+    put_word(inout bytes, base, 555);
+    put_word(inout bytes, base +% 16, 291);
+    put_word(inout bytes, base +% 32, SECOND_PC);
+    let stack = stack_of(in bytes);
+    match unwind(in stack, ABI_WINDOWS_X64, in table, MAX_FRAMES) {
+        Result::Ok(trace) => {
+            line(inout report, in "framed-frames", backtrace_length(in trace));
+            let (rbx, _) = register(in trace, 1, RBX);
+            let (xmm6, _) = register(in trace, 1, XMM6);
+            line(inout report, in "framed-rbx", rbx);
+            line(inout report, in "framed-xmm6", xmm6);
+        },
+        Result::Err(error) => line(inout report, in "framed-error", error_kind(error)),
+    }
+}
+
 /// Version 2 epilog descriptors and a machine frame, with or without an error
 /// code below it.
 fn machine_frame(inout report: ChunkSeq[u8], code: u8, error_words: u64) {
@@ -663,6 +695,7 @@ pub fn synthetic(inout report: ChunkSeq[u8]) eff [Ffi[Replay], Ffi[unwind_sys]] 
     dwarf_vectors(inout report);
     compact(inout report);
     windows_xmm(inout report);
+    windows_framed(inout report);
     machine_frame(inout report, 10, 0);
     machine_frame(inout report, 26, 1);
     images(inout report);
