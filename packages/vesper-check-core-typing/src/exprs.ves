@@ -126,6 +126,7 @@ use self::methods::{
     string_method,
     text_operand,
     text_view_base,
+    updates_string,
     view_base,
     view_place,
 };
@@ -213,7 +214,12 @@ const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable pla
 const E0300_ASSIGNMENT_PLACE: Str = "E0300 assignment requires a place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
 const MUTABLE_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: bind it with 'let', not 'let mut'";
+const STR_UPDATE: Str = "E1532 '$n' needs a 'String': a 'Str' is a read-only view";
+const MUTABLE_TEXT_VIEW: Str = "E1531 a string view is a second-class borrow: bind it with 'let', not 'let mut'";
+const VIEW_OF_ITSELF: Str = "E1531 cannot rebind '$n' to a view of itself";
+const VIEWED_REBOUND: Str = "E1531 cannot rebind '$n' while the view '$n' of it is in scope";
 const SUNK_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: it cannot be passed by 'sink'";
+const E0403_ERASED_LOCAL: Str = "E0403 this assignment would take a handler's capability into a variable that does not carry it";
 const E0403_ERASED_FIELD: Str = "E0403 this field would erase a handler's capability; a stored function takes the handlers around its call";
 // What a `break` or `continue` cannot leave (the loop checks'
 // `ControlFrame`): a closure or function body, a handled body or a
@@ -778,6 +784,12 @@ pub copy struct Bind {
     site: u64,
 }
 
+// The name a bound view reads, and the view's, until the end of their block.
+copy struct ViewedSource {
+    source: u32,
+    view: u32,
+}
+
 copy struct BoundBytesView {
     expr: u32,
     name: u32,
@@ -858,6 +870,10 @@ pub struct Ck {
     body_ends: ChunkSeq[u32],
     // Built once typing is done (`index_uses`).
     pages: ExprPages,
+    // `params` and `pat_extras` by the source position each row starts at.
+    // Ownership builds them once typing is done (`index_binder_starts`).
+    param_starts: StartIndex,
+    pat_starts: StartIndex,
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -1049,6 +1065,10 @@ pub struct Ck {
     // expression, where the initializer ends and where the block ends. A
     // write or move of the place in between is the reference checker's E1531.
     let_views: ChunkSeq[u64],
+    // The binder starts of the non-copy bindings a handler clause pattern takes
+    // from a parameter its operation declares `in`. The clause only borrows
+    // what they name.
+    clause_loans: ChunkSeq[u64],
     // Per sequence operation whose source argument reads the sequence it
     // writes (E0301): the argument's start and end. The loan walk adds no
     // second row there.
@@ -1267,6 +1287,8 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
             ids: copy_seq[u32](in ck.pages.ids),
             links: copy_seq[u32](in ck.pages.links),
         },
+        param_starts: start_index_clone(in ck.param_starts),
+        pat_starts: start_index_clone(in ck.pat_starts),
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
         stmts: stmt_rows_clone(in ck.stmts.as_slice()),
@@ -1351,6 +1373,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         synthetic_from: ck.synthetic_from,
         extra_move_causes: copy_seq[u64](in ck.extra_move_causes),
         let_views: copy_seq[u64](in ck.let_views),
+        clause_loans: copy_seq[u64](in ck.clause_loans),
         self_sources: copy_seq[u64](in ck.self_sources),
         lent_loop: ck.lent_loop,
         skip: ck.skip,
@@ -1756,6 +1779,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_runs: ChunkSeq::new[ExprBounds](),
         body_ends: ChunkSeq::new[u32](),
         pages: expr_pages_new(),
+        param_starts: start_index_new(),
+        pat_starts: start_index_new(),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -1840,6 +1865,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         synthetic_from: NONE64,
         extra_move_causes: ChunkSeq::new[u64](),
         let_views: ChunkSeq::new[u64](),
+        clause_loans: ChunkSeq::new[u64](),
         self_sources: ChunkSeq::new[u64](),
         lent_loop: false,
         skip: false,
@@ -1968,10 +1994,16 @@ fn widen_bounds(inout rows: ChunkSeq[ExprBounds], at: u64, in ex: Ex) {
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
+    // A walk of the expressions contained in `lo..hi` over the whole table,
+    // for use before typing has built the source pages.
+    fn within(in self, lo: u64, hi: u64) -> Inside {
+        Inside { at: 0, limit: self.exs.len(), lo, hi }
+    }
+
     // Where a walk of the expressions contained in `lo..hi` begins and ends.
     pub fn inside(in self, lo: u64, hi: u64) -> Inside {
         if self.pages.heads.is_empty() {
-            return Inside { at: 0, limit: self.exs.len(), lo, hi };
+            return self.within(lo, hi);
         }
         let mut at = self.exs.len();
         let mut limit: u64 = 0;
@@ -2102,13 +2134,27 @@ impl Ck {
                     }
                 }
             }
-            let start = self.ex_start(n32(at));
-            if enclosing && start <= lo && self.ex_end(n32(at)) >= hi
-                || !enclosing && start >= lo && self.ex_end(n32(at)) <= hi
-            {
-                return at;
+            // The rest of the block, compared where it lies: a copy of each
+            // row would dominate the walk.
+            let mut stop = add(at -% (at % EXPR_BLOCK_SIZE), EXPR_BLOCK_SIZE);
+            if stop > limit {
+                stop = limit;
             }
-            at = inc(at);
+            if stop > self.exs.len() {
+                stop = self.exs.len();
+            }
+            if at >= stop {
+                break;
+            }
+            let rows = self.exs.as_slice();
+            for ex in rows[at..stop] {
+                if enclosing && ex.start <= lo && ex.end >= hi
+                    || !enclosing && ex.start >= lo && ex.end <= hi
+                {
+                    return at;
+                }
+                at = inc(at);
+            }
         }
         limit
     }
@@ -2130,17 +2176,27 @@ impl Ck {
     // The span start and end and the operand of expression `i`, scalar
     // answers like `ex_kind` for scans that filter by span or operand.
     pub fn ex_start(in self, i: u32) -> u64 {
-        match self.exs.try_get(w(i)) {
-            Option::Some(x) => x.start,
-            Option::None => 0,
+        let at = w(i);
+        let mut start: u64 = 0;
+        if at < self.exs.len() {
+            let rows = self.exs.as_slice();
+            for ex in rows[at..(at +% 1)] {
+                start = ex.start;
+            }
         }
+        start
     }
 
     pub fn ex_end(in self, i: u32) -> u64 {
-        match self.exs.try_get(w(i)) {
-            Option::Some(x) => x.end,
-            Option::None => 0,
+        let at = w(i);
+        let mut end: u64 = 0;
+        if at < self.exs.len() {
+            let rows = self.exs.as_slice();
+            for ex in rows[at..(at +% 1)] {
+                end = ex.end;
+            }
         }
+        end
     }
 
     pub fn ex_x(in self, i: u32) -> u32 {
@@ -2311,6 +2367,105 @@ pub copy struct Inside {
     hi: u64,
 }
 
+// The rows of a table by the source position each starts at: `heads` holds a
+// bucket's first row plus one and `links` each row's next, in row order. There
+// is a power of two of buckets, at least one for each row.
+pub struct StartIndex {
+    heads: ChunkSeq[u32],
+    links: ChunkSeq[u32],
+}
+
+fn start_index_new() -> StartIndex {
+    StartIndex { heads: ChunkSeq::new[u32](), links: ChunkSeq::new[u32]() }
+}
+
+fn start_index_clone(in index: StartIndex) -> StartIndex {
+    StartIndex { heads: copy_seq[u32](in index.heads), links: copy_seq[u32](in index.links) }
+}
+
+// Indexes the rows that start at `starts`, one per row.
+fn index_starts(in starts: Slice[u64]) -> StartIndex {
+    let mut index = start_index_new();
+    let count = starts.len();
+    let mut buckets: u64 = 1;
+    while buckets < count {
+        buckets = buckets *% 2;
+    }
+    for _ in 0..buckets {
+        index.heads.push(0);
+    }
+    for _ in 0..count {
+        index.links.push(0);
+    }
+    let mut row = count;
+    while row > 0 {
+        row = row -% 1;
+        let bucket = starts.try_get(row).unwrap_or(0) & (buckets -% 1);
+        let _ = index.links.try_set(row, u32_at(in index.heads, bucket));
+        let _ = index.heads.try_set(bucket, inc32w(n32(row)));
+    }
+    index
+}
+
+impl StartIndex {
+    // Whether the index was built from a table of `rows` rows.
+    fn covers(in self, rows: u64) -> bool {
+        rows > 0 && self.links.len() == rows
+    }
+
+    // Where a walk of the rows that start at `site` begins, for a table of
+    // `rows` rows: the first row of its chain plus one, or every row of a
+    // table the index does not cover.
+    pub fn first_at(in self, rows: u64, site: u64) -> u64 {
+        if self.covers(rows) {
+            w(u32_at(in self.heads, site & (self.heads.len() -% 1)))
+        } else {
+            0
+        }
+    }
+
+    // The next row of a walk at `at`, in row order. Rows of other positions
+    // can share a chain, so the caller still compares the row's start.
+    pub fn step(in self, rows: u64, inout at: u64) -> Option[u64] {
+        if self.covers(rows) {
+            if at == 0 {
+                return Option::None;
+            }
+            let row = at -% 1;
+            at = w(u32_at(in self.links, row));
+            return Option::Some(row);
+        }
+        if at >= rows {
+            return Option::None;
+        }
+        let row = at;
+        at = inc(row);
+        Option::Some(row)
+    }
+}
+
+// Builds `param_starts` and `pat_starts`.
+@allow(
+    demote_alloc_to_region,
+    reason = "one word for each parameter and binder, which has no fixed bound"
+)
+pub fn index_binder_starts(inout ck: Ck) {
+    let mut starts = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        starts.push(ck.param(i).start);
+    }
+    ck.param_starts = index_starts(in starts.as_slice());
+    starts.clear();
+    for i in 0..ck.pat_extras.len() {
+        let start = match ck.pat_extras.try_get(i) {
+            Option::Some(x) => x.start,
+            Option::None => 0,
+        };
+        starts.push(start);
+    }
+    ck.pat_starts = index_starts(in starts.as_slice());
+}
+
 // The expressions that reach each source page, first to last: `heads` holds
 // the first link of a page and `lasts` its last expression, and a link has an
 // expression and the next link.
@@ -2387,6 +2542,14 @@ pub fn push_ex(
     ck.ex_sites.push(NONE64);
     ck.shared_view_args.push(false);
     id
+}
+
+// Gives the expression `e` a new span, widening the bounds of its block and
+// run so that walks by span still find it.
+pub fn respan_ex(inout ck.{ex_bounds, ex_runs, exs}: Ck, e: u32, ex: Ex) {
+    widen_bounds(inout ck.ex_bounds, w(e) / EXPR_BLOCK_SIZE, in ex);
+    widen_bounds(inout ck.ex_runs, w(e) / EXPR_RUN_SIZE, in ex);
+    let stored = ck.exs.try_set(w(e), ex);
 }
 
 fn blank(kind: u8, start: u64, end: u64) -> Ex {
@@ -5084,7 +5247,7 @@ fn check_bound(inout ck: Ck, generic: Generic, in vars: Vars, start: u64, end: u
         return;
     }
     let hole = ck.ctx.types.infer;
-    if arg_ty != hole && generic.row != (ck.ctx.types.kind(arg_ty) == TyKind::Row) {
+    if arg_ty != hole && !ck.ctx.world.takes_kind(in ck.ctx.types, generic, arg_ty) {
         error(
             inout ck,
             "E0205 generic type and effect-row arguments have different kinds",
@@ -5215,6 +5378,24 @@ fn tiled_field_error(inout ck: Ck, column: u32, ex: Ex) {
     );
 }
 
+// Whether `path` from a value of type `root_ty` ends in a `String` update on a
+// `Str`.
+fn string_update_on_str(inout ck: Ck, root_ty: u32, in path: ChunkSeq[u32]) -> bool {
+    if path.is_empty() || !updates_string(in ck, u32_at(in path, path.len() -% 1)) {
+        return false;
+    }
+    let mut owner: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    for i in 0..path.len() -% 1 {
+        owner.push(u32_at(in path, i));
+    }
+    let base = field_path(inout ck, root_ty, in owner);
+    return_vector[u32](inout ck.work.ids, sink owner);
+    match base {
+        Option::Some(ty) => is_str(in ck, ty),
+        Option::None => false,
+    }
+}
+
 fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -5246,6 +5427,10 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         }
         if private_projection(inout ck, root_ty, in path) {
             error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
+            return hole;
+        }
+        if string_update_on_str(inout ck, root_ty, in path) {
+            fail(inout ck, STR_UPDATE, w(ex.y), 0, 0, ex.start, ex.end);
             return hole;
         }
         let follows = untyped(in ck, root_ty) || lost(in ck, root);
@@ -5514,6 +5699,7 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     // result only when no tail is present.
     let mut initializer_exit = NONE32;
     let mut byte_views = ChunkSeq::new[BoundBytesView]();
+    let mut sources = ChunkSeq::new[ViewedSource]();
     for i in 0..w(ex.n) {
         if ck.skip {
             return hole;
@@ -5635,6 +5821,13 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             {
                 error(inout ck, MUTABLE_SLICE_VIEW, value_ex.start, value_ex.end);
             }
+            if stmt.mutable
+                && is_str(in ck, let_ty)
+                && value_ex.kind == E_INDEX
+                && value_ex.y != 0
+            {
+                error(inout ck, MUTABLE_TEXT_VIEW, value_ex.start, value_ex.end);
+            }
             let bound_view = !stmt.mutable
                 && ck.pats.pat(stmt.pat).kind == P_BIND
                 && immutable_bytes_source(inout ck, value_ex);
@@ -5656,6 +5849,7 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             };
             let binding_start = ck.env.len();
             bind_mode(inout ck, stmt.pat, let_ty, pass);
+            refuse_viewed_rebinding(inout ck, in sources.as_slice(), binding_start, pat_extra);
             if stmt.mutable && pass == P_SINK {
                 for j in binding_start..ck.env.len() {
                     let mut local = binding(in ck, n32(j));
@@ -5663,7 +5857,7 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     let set = ck.env.try_set(j, local);
                 }
             }
-            if !bound_view && !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND {
+            if !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND {
                 // `v[a..b]` or `s.as_slice()`: a view of the place read through the
                 // binding, never a write of the place.
                 let viewed = if value_ex.kind == E_INDEX && value_ex.y != 0 {
@@ -5675,7 +5869,25 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     }
                 };
                 let place = viewed.unwrap_or(NONE32);
-                if place != NONE32 && (is_slice(in ck, let_ty) || is_str(in ck, let_ty)) {
+                let views = place != NONE32 && (is_slice(in ck, let_ty) || is_str(in ck, let_ty));
+                if views {
+                    let source = place_root(in ck, place);
+                    if source == pat_extra.name {
+                        fail(
+                            inout ck,
+                            VIEW_OF_ITSELF,
+                            w(source),
+                            0,
+                            0,
+                            pat_extra.start,
+                            pat_extra.end,
+                        );
+                    } else if source != NONE32 {
+                        sources.push(ViewedSource { source, view: pat_extra.name });
+                    }
+                }
+                // A bound byte view's loan is recorded with `byte_views`.
+                if views && !bound_view {
                     if value_ex.kind == E_CALL && is_slice(in ck, let_ty) {
                         let set = ck.shared_view_args.try_set(w(stmt.value), true);
                     }
@@ -5736,6 +5948,36 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     }
     ck.env.truncate(mark);
     result
+}
+
+// A `let` whose pattern, at `pattern`, binds the source of a view bound
+// earlier in its block would leave the view reading a place with no name
+// (E1531). `first` is the first binding the pattern added.
+fn refuse_viewed_rebinding(
+    inout ck: Ck,
+    in sources: Slice[ViewedSource],
+    first: u64,
+    pattern: PatX,
+) {
+    for j in first..ck.env.len() {
+        let name = binding(in ck, n32(j)).name;
+        for i in 0..sources.len() {
+            if let Option::Some(viewed) = sources.try_get(i) {
+                if viewed.source == name {
+                    fail(
+                        inout ck,
+                        VIEWED_REBOUND,
+                        w(name),
+                        w(viewed.view),
+                        0,
+                        pattern.start,
+                        pattern.end,
+                    );
+                    return;
+                }
+            }
+        }
+    }
 }
 
 // Whether the pattern `pat` is an open binding.
@@ -8156,7 +8398,7 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
         return hole;
     }
-    let error_ty = ck.ctx.types.arg(ty, 1);
+    let mut error_ty = ck.ctx.types.arg(ty, 1);
     let ok = ck.ctx.types.arg(ty, 0);
     let ret_ty = ck.fn_result;
     let ret = ck.ctx.types.node(ret_ty);
@@ -8187,6 +8429,15 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 error_ty,
             )
     };
+    // An unsuffixed literal error (`o !? 5`) takes the type of the `Fail`
+    // it raises.
+    if provides_fail && ck.ctx.types.kind(error_ty) == TyKind::Lit {
+        let cap = cap_at(in ck, capability_index);
+        error_ty = u32_at(in ck.inst_args, w(cap.arg_start));
+        let _ = ck.inst_args.try_set(w(request_at), error_ty);
+        let typed = ck.ctx.types.named2(result_sym, ok, error_ty);
+        constrain_literals(inout ck, ex.x, typed);
+    }
     let returns_error = !provides_fail
         && ret_err != NONE32
         && compatible(in ck.ctx.types, known, ret_err, error_ty);
@@ -9959,8 +10210,17 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
             return hole;
         }
         let value_ex = ck.ex(ex.z);
-        expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
-        // A field, not the local itself, which keeps its value's type.
+        // A local keeps its type, so one that lacks the capability of the value
+        // assigned to it is a mismatch that names why.
+        let known = ck.ctx.world.k;
+        if path.is_empty()
+            && !compatible(in ck.ctx.types, known, expected, actual)
+            && erased_handler(inout ck, expected, actual)
+        {
+            error(inout ck, E0403_ERASED_LOCAL, value_ex.start, value_ex.end);
+        } else {
+            expect_type(inout ck, expected, actual, value_ex.start, value_ex.end);
+        }
         if !path.is_empty() && erased_handler(inout ck, expected, actual) {
             error(inout ck, E0403_ERASED_FIELD, value_ex.start, value_ex.end);
         }
@@ -10767,9 +11027,10 @@ fn drop_unchecked_arguments(inout ck: Ck, ex: Ex) {
 // Every expression inside `e` becomes `E_OTHER` (see above).
 pub fn drop_unchecked_expr(inout ck: Ck, e: u32) {
     let inner = ck.ex(e);
-    for j in 0..ck.exs.len() {
+    let mut walk = ck.within(inner.start, inner.end);
+    while let Option::Some(j) = ck.step_inside(inout walk) {
         let node = ck.ex(n32(j));
-        if node.start >= inner.start && node.end <= inner.end && node.kind != E_OTHER {
+        if node.kind != E_OTHER {
             let mut gone = node;
             gone.kind = E_OTHER;
             let dropped = ck.exs.try_set(j, gone);
@@ -12180,12 +12441,28 @@ fn has_row_type(in ck: Ck, ty: u32) -> bool {
     if node.kind == TyKind::Row {
         return true;
     }
-    if node.kind == TyKind::Fn && has_row_type(in ck, node.r) {
+    if node.kind == TyKind::Fn
+        && (has_row_type(in ck, node.r) || args_have_row_type(in ck, node.r2))
+    {
         return true;
     }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..w(node.n) {
             if has_row_type(in ck, item(in ck.ctx.types, add(w(node.a), i))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `has_row_type` of the effect arguments of the row `row_id`.
+fn args_have_row_type(in ck: Ck, row_id: u32) -> bool {
+    let row = ck.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        for j in 0..w(eff.n) {
+            if has_row_type(in ck, item(in ck.ctx.types, add(w(eff.a), j))) {
                 return true;
             }
         }

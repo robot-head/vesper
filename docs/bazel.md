@@ -274,12 +274,19 @@ remote cache, run targets, not `//...`:
 | Changed paths | Run locally | Linux check |
 | --- | --- | --- |
 | a crate `crates/<name>/` | `bazel test --config=cloud //crates/<name>/...` (its tests, Clippy and rustfmt) and the crates that depend on it (`bazel query 'rdeps(//..., //crates/<name>)'`) | Test all targets |
-| Vesper sources | `vesper fmt --check`, `aspect acceptance test-lint`, and the package's own tests (`vesper test <package>`) | Native and acceptance scripts |
+| Vesper sources | `vesper fmt --check`, `aspect acceptance test-lint`, `aspect ci check-packages`, and the package's own tests (`vesper test <package>`) | Native and acceptance scripts |
 | `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
 | Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay, Lean replay 2 |
 | `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
 
 `AGENTS.md` lists the formatting and lint commands every pull request needs.
+
+`aspect ci check-packages` runs `vesper check` on every package under
+`packages/`, so that a change to the checker or to one package cannot stop
+another from checking unnoticed. It leaves out the packages that contain the
+compiler's front end, which take minutes and several gigabytes each, and the
+packages `.aspect/check-packages.axl` names with their reasons. Pass
+`--compiler` to use a `vesper` you already have.
 
 ## CI configurations
 

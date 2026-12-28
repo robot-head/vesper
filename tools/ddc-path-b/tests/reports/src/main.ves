@@ -1,0 +1,171 @@
+// A test-only client of both packages. A complete test quorum and a
+// simulated 64-byte report must fail during quote parsing, before the
+// release policy considers any of the statements.
+use @vesper-std/sugar::guard;
+use @vesper-std/fs::{IoError, error_text};
+use @vesper/aegis::amd_collateral::{AmdTcb, SnpCollateral, SnpTcbBaseline};
+use @vesper/aegis::error::AttestError;
+use @vesper/aegis::intel_collateral::floor_zero;
+use @vesper/aegis::intel_verify::{SignedCollateral, TdxCollateral};
+use @vesper/aegis::roots::{AmdProduct, AmdSigningKey};
+use @vesper/ddc-audit::{Comparison, Platform, Profile, REPORT_BYTES, audit_ddc_bootstrap_quorum};
+use @vesper/ddc-evidence::saved_comparison;
+use @vesper/ddc-evidence::files::{LOCK, MAX_TEXT, POLICY, as_text, directory, load, suffix};
+use @vesper/ddc-evidence::fixture::CLOCK;
+use @vesper/ddc-release::{HardwareEvidence, HardwarePolicy, SnpPins, TdxPins, audit_ddc_release};
+use @vesper/loom-admission::trust_json::{MAX_JSON_BYTES, parse_bundle, parse_policy};
+use @vesper/loom-trust::Policy;
+use @vesper/rewrite-cert::MAX_CERT_BYTES;
+use @vesper/tool-kit::{argument, argument_count, arguments, print, report_error};
+
+const NS_PER_SECOND: u64 = 1000000000;
+
+fn empty() -> ChunkSeq[u8] { ChunkSeq::new[u8]() }
+
+fn blank() -> SignedCollateral {
+    SignedCollateral { body: empty(), signature: empty() }
+}
+
+fn intel(sink report: ChunkSeq[u8]) -> (HardwarePolicy, HardwareEvidence) {
+    let pins = TdxPins {
+        mr_td: empty(),
+        rtmr0: empty(),
+        rtmr1: empty(),
+        rtmr2: empty(),
+        rtmr3: empty(),
+        floor: floor_zero(),
+    };
+    let collateral = TdxCollateral {
+        tcb_info: blank(),
+        tcb_info_issuer_chain_pem: empty(),
+        qe_identity: blank(),
+        qe_identity_issuer_chain_pem: empty(),
+        pck_crl_der: empty(),
+        root_ca_crl_der: empty(),
+    };
+    (HardwarePolicy::Intel(sink pins), HardwareEvidence::TdxQuote(sink report, sink collateral))
+}
+
+fn amd(sink report: ChunkSeq[u8]) -> (HardwarePolicy, HardwareEvidence) {
+    let product = AmdProduct::ProductMilan;
+    let latest = AmdTcb { fmc: Option::None, bootloader: 0, tee: 0, snp: 0, microcode: 0 };
+    let pins = SnpPins {
+        product,
+        launch: empty(),
+        vmpl: 0,
+        baseline: SnpTcbBaseline { latest },
+        crl_floor: 0,
+    };
+    let collateral = SnpCollateral {
+        product,
+        signing_key: AmdSigningKey::KeyVcek,
+        leaf_der: empty(),
+        intermediate_der: Option::None,
+        crl_der: Option::None,
+    };
+    (HardwarePolicy::Amd(sink pins), HardwareEvidence::SnpReport(sink report, sink collateral))
+}
+
+fn refused(
+    in dir: Str,
+    in c: Comparison,
+    in lock: Slice[u8],
+    in chain: Slice[u8],
+    in policy: Policy,
+    platform: Platform,
+) -> bool eff [Ffi[StdFs], Fail[IoError], Ffi[Crypto]] {
+    let name = match platform {
+        Platform::Tdx => "test-tdx-checked",
+        Platform::SevSnp => "test-sev-snp-checked",
+    };
+    let json = suffix(in name, in ".json");
+    let raw = load(in dir, in json.as_str(), MAX_JSON_BYTES);
+    let mut error = empty();
+    guard let Option::Some(signatures) = parse_bundle(in raw.as_slice(), inout error) else {
+        return false;
+    };
+    let bin = suffix(in name, in ".bin");
+    let data = load(in dir, in bin.as_str(), REPORT_BYTES);
+    if let Result::Err(_) = audit_ddc_bootstrap_quorum(
+        in c,
+        in lock,
+        in chain,
+        platform,
+        Profile::TestEvidence,
+        in data.as_slice(),
+        in signatures,
+        in policy,
+        CLOCK,
+    ) {
+        return false;
+    }
+    let (pins, evidence) = match platform {
+        Platform::Tdx => intel(sink data),
+        Platform::SevSnp => amd(sink data),
+    };
+    handle Fail[AttestError] in {
+        audit_ddc_release(
+            in c,
+            in lock,
+            in chain,
+            in pins,
+            sink evidence,
+            in signatures,
+            in policy,
+            CLOCK *% NS_PER_SECOND,
+        )
+    } with {
+        return _ => false,
+        raise(error, _) => match error {
+            AttestError::AeParse(_) => true,
+            _ => false,
+        },
+    }
+}
+
+fn run(in dir: Str) -> bool eff [Ffi[StdFs], Fail[IoError], Ffi[Crypto]] {
+    guard let Option::Some(c) = saved_comparison(in dir) else {
+        return false;
+    };
+    let lock = load(in dir, in LOCK, MAX_TEXT);
+    let chain = load(in dir, in "checked.wasm.vrwc", MAX_CERT_BYTES);
+    let raw = load(in dir, in POLICY, MAX_JSON_BYTES);
+    let mut error = empty();
+    guard let Option::Some(p) = parse_policy(in raw.as_slice(), inout error) else {
+        return false;
+    };
+    refused(in dir, in c, in lock.as_slice(), in chain.as_slice(), in p, Platform::Tdx)
+        && refused(in dir, in c, in lock.as_slice(), in chain.as_slice(), in p, Platform::SevSnp)
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Crypto]] {
+    let args = arguments();
+    if argument_count(in args) != 1 {
+        report_error(in "usage: reject-reports TEST_EVIDENCE_DIRECTORY".as_bytes());
+        return 1;
+    }
+    let raw = argument(in args, 0);
+    handle Fail[IoError] in {
+        let path = as_text(in raw.as_slice());
+        let dir = directory(in path.as_str());
+        if run(in dir.as_str()) {
+            print(
+                in "Both test quorums passed. Aegis rejected both simulated reports during parsing.\n"
+                    .as_bytes()
+            );
+            0
+        } else {
+            report_error(
+                in "expected two accepted test bindings and two parse failures".as_bytes()
+            );
+            1
+        }
+    } with {
+        return rc => rc,
+        raise(e, _) => {
+            let text = error_text(e);
+            report_error(in text.as_slice());
+            1
+        },
+    }
+}

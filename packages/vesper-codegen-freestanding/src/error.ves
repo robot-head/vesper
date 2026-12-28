@@ -6,6 +6,10 @@
 
 use self::util::{begin_text, end_text, push64, put_str, put_text};
 
+const WORD_BYTES: u64 = 8;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+
 enum Code: _ {
     UnsupportedTarget = 1,
     UnresolvedSymbol = 2,
@@ -16,6 +20,7 @@ enum Code: _ {
     ImageTooLarge = 7,
     Object = 8,
     CodeMismatch = 9,
+    Stack = 10,
 }
 
 pub fn begin_object_error(inout err: ChunkSeq[u8]) -> u64 {
@@ -130,4 +135,83 @@ pub fn fail_section(inout err: ChunkSeq[u8], in object: Slice[u8], in section: S
 // `CodeMismatch { function }`.
 pub fn fail_mismatch(inout err: ChunkSeq[u8], in function: Slice[u8]) {
     fail_one(inout err, Code::CodeMismatch, in function);
+}
+
+// `Stack(message)`: the stack analysis refused the image.
+pub fn fail_stack(inout err: ChunkSeq[u8], in message: Slice[u8]) {
+    fail_one(inout err, Code::Stack, in message);
+}
+
+// The sentence for a failed result (`err`, as the functions above write
+// it).
+pub fn error_text(in err: Slice[u8]) -> ChunkSeq[u8] {
+    let code = err.try_read_u64_le(0).unwrap_or(0);
+    let mut at: u64 = WORD_BYTES;
+    let mut r#out = ChunkSeq::new[u8]();
+    if code == Code::UnsupportedTarget {
+        r#out.extend(in "unsupported freestanding target: ".as_bytes());
+        push_field(inout r#out, in err, inout at);
+    } else if code == Code::UnresolvedSymbol {
+        r#out.extend(in "undefined symbol '".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in "' referenced by ".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(
+            in ": freestanding images have no libc, allocator or Pulse runtime".as_bytes()
+        );
+    } else if code == Code::DuplicateSymbol {
+        r#out.extend(in "symbol '".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in "' is defined twice".as_bytes());
+    } else if code == Code::UnsupportedRelocation {
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in ": unsupported relocation type ".as_bytes());
+        push_number(inout r#out, err.try_read_u64_le(at).unwrap_or(0));
+    } else if code == Code::UnsupportedSection {
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in ": unsupported allocated section '".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in "'".as_bytes());
+    } else if code == Code::RelocationOutOfRange {
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in ": a relocation to '".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in "' is out of range".as_bytes());
+    } else if code == Code::ImageTooLarge {
+        r#out.extend(in "image needs ".as_bytes());
+        push_number(inout r#out, err.try_read_u64_le(at).unwrap_or(0));
+        r#out.extend(in " bytes of RAM but the board has ".as_bytes());
+        push_number(inout r#out, err.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0));
+    } else if code == Code::Object {
+        r#out.extend(in "malformed object: ".as_bytes());
+        push_field(inout r#out, in err, inout at);
+    } else if code == Code::CodeMismatch {
+        r#out.extend(in "object code of '".as_bytes());
+        push_field(inout r#out, in err, inout at);
+        r#out.extend(in "' differs from the code that was measured".as_bytes());
+    } else if code == Code::Stack {
+        r#out.extend(in "stack analysis rejected the image: ".as_bytes());
+        push_field(inout r#out, in err, inout at);
+    } else {
+        r#out.extend(in "the freestanding linker failed".as_bytes());
+    }
+    r#out
+}
+
+// The length-prefixed string of `err` at `at`, appended, and `at` moved past it.
+fn push_field(inout r#out: ChunkSeq[u8], in err: Slice[u8], inout at: u64) {
+    let len = err.try_read_u64_le(at).unwrap_or(0);
+    let start = at +% WORD_BYTES;
+    let end = start +% len;
+    if end >= start && end <= err.len() {
+        r#out.extend(in err[start..end]);
+        at = end;
+    }
+}
+
+pub fn push_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_number(inout r#out, value / DECIMAL_BASE);
+    }
+    r#out.push(wrapping_u8(value % DECIMAL_BASE +% DIGIT_ZERO));
 }

@@ -1,0 +1,103 @@
+// Emit the reachable closure of the program in queue order. Each
+// translation starts with an empty queue and freshly parsed source.
+use self::catalog::empty;
+use @vesper-std/fmt::text::push_u64;
+use self::abi::target;
+use self::expr::expr;
+use self::frame::frame;
+use self::gen::{Gen, Instance};
+use self::parse::block;
+use self::tree::syntax;
+use self::types::{named, scalar, specialize};
+
+fn emit(inout g: Gen, item: Instance) {
+    let decl = match g.db.funcs.get(item.full) {
+        Option::Some(d) => d,
+        Option::None => {
+            g.fail(in "missing function", item.full);
+            return;
+        },
+    };
+    let ret = named(inout g.db, decl.owner, decl.result, item.vars);
+    let ct = g.ctype(ret);
+    let mut signature = String::new();
+    g.db.lex.n.template(inout signature, in "$ $(void *env", ct, item.symbol, 0, 0);
+    let mut f = frame(inout g, decl.owner, item.vars, ret);
+    f.failures = specialize(inout g.db, decl.owner, decl.failures, item.vars);
+    for i in 0..decl.args.len {
+        let arg = g.db.field(decl.args, i);
+        let t = named(inout g.db, decl.owner, arg.ty, item.vars);
+        f.parameter(inout g, inout signature, arg.name, t, arg.mode, i);
+    }
+    signature.push_str(in ")");
+    g.header.push_str(in signature.as_str());
+    g.header.push_str(in ";\n");
+    g.t = syntax();
+    let id = block(inout g.db, inout g.t, decl.body);
+    let tail = expr(inout g, inout f, id, ret);
+    if g.db.lex.good() {
+        f.finish(inout g, tail, in signature.as_str());
+    }
+    if !g.db.lex.good() {
+        let mut context = g.db.lex.n.text(item.full);
+        context.push_str(in " (");
+        g.db.lex.n.append_name(inout context, item.symbol);
+        context.push_str(in ") at line ");
+        push_u64(inout context, f.diagnostic);
+        context.push_str(in ": ");
+        context.push_str(in g.db.lex.error.as_str());
+        g.db.lex.error = context;
+    }
+}
+
+pub fn compile(inout g: Gen, root: u64) {
+    let entry = g.one(in "$::main", root);
+    let symbol = g.request(entry, empty());
+    if let Option::Some(main) = g.db.funcs.get(entry) {
+        if main.args.len != 0 || !scalar(in g.db, main.result) {
+            g.fail(in "main must have no arguments and a scalar result", entry);
+            return;
+        }
+    }
+    target(inout g);
+    let mut i: u64 = 0;
+    loop {
+        if !g.db.lex.good() {
+            return;
+        }
+        if i >= g.pending.len() {
+            break;
+        }
+        if let Option::Some(instance) = g.pending.try_get(i) {
+            emit(inout g, instance);
+        }
+        i = i +% 1;
+    }
+    g.start_body();
+    g.units.push_str(in "int main(int argc,char **argv){");
+    g.units.push_str(in "guest_start(argc,argv);");
+    g.db.lex.n.template(
+        inout g.units,
+        in "int rc=(int)$(0);return v_fault?V_UNHANDLED:rc;}\n",
+        symbol,
+        0,
+        0,
+        0,
+    );
+    g.end_body(true);
+}
+
+pub fn symbols(in g: Gen) -> String {
+    let mut lines = String::new();
+    for i in 0..g.pending.len() {
+        if let Option::Some(item) = g.pending.try_get(i) {
+            g.db.lex.n.template(inout lines, in "$\t$", item.symbol, item.full, 0, 0);
+            for j in 0..item.vars.len {
+                let v = g.db.field(item.vars, j);
+                g.db.lex.n.template(inout lines, in "\t$=$", v.name, v.ty, 0, 0);
+            }
+            lines.push_str(in "\n");
+        }
+    }
+    lines
+}

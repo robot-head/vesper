@@ -1,0 +1,154 @@
+// Read the same package policy for the driver and the Stage 2 graph.
+use @vesper-std/toml::{Doc, parse};
+
+const PACKAGE_TABLE: Str = "package";
+const CEILING_KEY_NAME: Str = "capability_ceiling";
+pub const HEAP_CAPABILITY: Str = "Alloc";
+const CODEGEN_KEY: Str = "codegen";
+const FORBID_FFI_KEY: Str = "forbid_unsafe_ffi";
+const ASSEMBLY_KEY: Str = "vasm";
+const OBJECTS_KEY: Str = "objects";
+const MODULES_TABLE: Str = "vsys";
+const C_SOURCES_KEY: Str = "c_sources";
+// How a ceiling entry for a foreign library starts: `Ffi` or `Ffi[<name>]`.
+const FFI_CAPABILITY: Str = "Ffi";
+const ARGUMENT_OPEN: u8 = 91;
+
+// What a manifest's ceiling says of the native code the package carries.
+pub copy enum NativeCode {
+    // There is none, or the ceiling has an `Ffi` entry or is not declared.
+    NativeAllowed,
+    // The ceiling has no `Ffi` entry.
+    NativeUnlisted,
+    // The package sets `forbid_unsafe_ffi`.
+    NativeForbidden,
+}
+
+// Whether the manifest's `capability_ceiling` lists `capability`, or `None`
+// when the manifest declares no ceiling.
+pub fn ceiling_lists(in manifest: Slice[u8], in capability: Str) -> Option[bool] {
+    let doc = parse(in manifest);
+    let root = doc.root_id()?;
+    let package = doc.field(root, in PACKAGE_TABLE)?;
+    let ceiling = doc.field(package, in CEILING_KEY_NAME)?;
+    let entries = doc.array_values(ceiling)?;
+    for id in entries.as_slice() {
+        if let Option::Some(entry) = doc.string_bytes(id) {
+            if entry.as_slice().eq(in capability.as_bytes()) {
+                return Option::Some(true);
+            }
+        }
+    }
+    Option::Some(false)
+}
+
+// Whether `list` is an array with an entry.
+fn has_entries(in doc: Doc, table: u32, in key: Str) -> bool {
+    match doc.field(table, in key) {
+        Option::Some(list) => match doc.array_values(list) {
+            Option::Some(entries) => !entries.is_empty(),
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+// Whether the ceiling `list` has an entry for a foreign library.
+fn lists_ffi(in doc: Doc, list: u32) -> bool {
+    let Option::Some(entries) = doc.array_values(list) else {
+        return false;
+    };
+    let prefix = FFI_CAPABILITY.as_bytes();
+    for id in entries {
+        if let Option::Some(entry) = doc.string_bytes(id) {
+            let n = prefix.len();
+            if entry.len() >= n
+                && entry[0..n].eq(in prefix)
+                && (entry.len() == n || entry.try_get(n) == Option::Some(ARGUMENT_OPEN))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The C sources the manifest's `[vsys.<name>]` tables list, in its order.
+pub fn c_sources(in manifest: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut sources = ChunkSeq::new[ChunkSeq[u8]]();
+    let doc = parse(in manifest);
+    let Option::Some(root) = doc.root_id() else {
+        return sources;
+    };
+    let Option::Some(table) = doc.field(root, in MODULES_TABLE) else {
+        return sources;
+    };
+    let Option::Some(modules) = doc.table_values(table) else {
+        return sources;
+    };
+    for module in modules {
+        let Option::Some(list) = doc.field(module, in C_SOURCES_KEY) else {
+            continue;
+        };
+        let Option::Some(entries) = doc.array_values(list) else {
+            continue;
+        };
+        for id in entries {
+            if let Option::Some(path) = doc.string_bytes(id) {
+                sources.push(sink path);
+            }
+        }
+    }
+    sources
+}
+
+// Whether the manifest names native code, which runs in the process whether or
+// not a call reaches it: `vasm`, `objects` or `c_sources`.
+pub fn has_native_code(in manifest: Slice[u8]) -> bool {
+    let doc = parse(in manifest);
+    let Option::Some(root) = doc.root_id() else {
+        return false;
+    };
+    let Option::Some(package) = doc.field(root, in PACKAGE_TABLE) else {
+        return false;
+    };
+    has_entries(in doc, package, in ASSEMBLY_KEY)
+        || has_entries(in doc, package, in OBJECTS_KEY)
+        || !c_sources(in manifest).is_empty()
+}
+
+// Whether the package's ceiling allows the native code its manifest names.
+pub fn native_code(in manifest: Slice[u8]) -> NativeCode {
+    if !has_native_code(in manifest) {
+        return NativeCode::NativeAllowed;
+    }
+    let doc = parse(in manifest);
+    let Option::Some(root) = doc.root_id() else {
+        return NativeCode::NativeAllowed;
+    };
+    let Option::Some(package) = doc.field(root, in PACKAGE_TABLE) else {
+        return NativeCode::NativeAllowed;
+    };
+    if let Option::Some(forbid) = doc.field(package, in FORBID_FFI_KEY) {
+        if doc.boolean(forbid) == Option::Some(true) {
+            return NativeCode::NativeForbidden;
+        }
+    }
+    match doc.field(package, in CEILING_KEY_NAME) {
+        Option::Some(ceiling) => if lists_ffi(in doc, ceiling) {
+            NativeCode::NativeAllowed
+        } else {
+            NativeCode::NativeUnlisted
+        },
+        Option::None => NativeCode::NativeAllowed,
+    }
+}
+
+// A malformed codegen declaration must reach the planner too.
+pub fn declares_codegen(in manifest: Slice[u8]) -> bool {
+    let doc = parse(in manifest);
+    match doc.root_id() {
+        Option::Some(id) => doc.field(id, in CODEGEN_KEY).is_some(),
+        Option::None => false,
+    }
+}

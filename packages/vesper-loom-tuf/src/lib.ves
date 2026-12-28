@@ -45,7 +45,7 @@ pub use self::update::{
     update,
     verify,
 };
-use @vesper-std/fs::sys::{os_read, os_rename, os_sync, os_sync_dir, os_write};
+use @vesper-std/fs::sys::{FileDescriptor, os_read, os_rename, os_sync, os_sync_dir, os_write};
 use @vesper-std/unicode::norm::nfc_into;
 use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at, encode_into};
 use @vesper/crypto::{
@@ -4387,6 +4387,27 @@ fn verify_step(
         )
 }
 
+// Whether `doc` is a root signed by its own root role, as the first root of a
+// chain has to be.
+pub fn tuf_root_self_signed(in doc: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    let root = match parse_root_fields(in doc, RootFields::Full) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let mut diagnostic = silent();
+    verify_root_role(
+        in root.words,
+        in root.bytes,
+        ROLE_ROOT,
+        in doc,
+        in root.bytes,
+        at_u64(in root.words.as_slice(), ROOT_NUM_PAYLOAD_LEN),
+        at_u64(in root.words.as_slice(), ROOT_NUM_EXPIRES_LEN),
+        true,
+        inout diagnostic,
+    )
+}
+
 // Timestamp and snapshot metadata: `Signed<Timestamp>` and `Signed<Snapshot>`
 // of `tough` share one shape, `version`, `expires` and a `meta` map of
 // `Metafile { length?, hashes?, version }`. Names and values are read from the
@@ -8312,7 +8333,7 @@ const CHECKPOINT_READ_STEP: u64 = 8192;
 // The host lends the descriptor it checked under the lock. Never reopen a
 // path here. Read one byte past the budget at most, even at a chunk boundary.
 pub fn tuf_read_checkpoint(
-    fd: i32,
+    fd: FileDescriptor,
     limit: u64,
     inout bytes: ChunkSeq[u8],
     inout exceeded: bool,
@@ -8329,7 +8350,7 @@ pub fn tuf_read_checkpoint(
             CHECKPOINT_READ_STEP
         };
         bytes.resize(at +% step, 0);
-        let count = os_read(fd, inout bytes, at, inout err);
+        let count = os_read(fd.raw, inout bytes, at, inout err);
         if err != 0 || count > room {
             exceeded = count > room;
             bytes.truncate(0);
@@ -8375,17 +8396,17 @@ pub fn tuf_staging_name(in name: Slice[u8], in prefix: Str) -> bool {
 // Never publish unsynced data. A directory sync error after rename still
 // fails the transaction, so the host must reopen before reading again.
 pub fn tuf_publish_checkpoint(
-    fd: i32,
+    fd: FileDescriptor,
     in data: Slice[u8],
     in staging: Slice[u8],
     in destination: Slice[u8],
     in directory: Slice[u8],
 ) -> u64 eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
-    if os_write(fd, in data, inout err) != 0 {
+    if os_write(fd.raw, in data, inout err) != 0 {
         return err;
     }
-    if os_sync(fd, inout err) != 0 {
+    if os_sync(fd.raw, inout err) != 0 {
         return err;
     }
     if os_rename(in staging, in destination, inout err) != 0 {

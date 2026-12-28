@@ -32,6 +32,19 @@ pub struct SeqRuntime {
     pub free: unsafe extern "C" fn(i64) -> i64,
 }
 
+/// Owns a live runtime header, including while a callback or conversion unwinds.
+struct SeqGuard {
+    rt: SeqRuntime,
+    handle: u64,
+}
+
+impl Drop for SeqGuard {
+    fn drop(&mut self) {
+        // SAFETY: the header belongs to this runtime and is freed once.
+        unsafe { (self.rt.free)(self.handle as i64) };
+    }
+}
+
 /// Whether `T`'s Rust layout is the packed Vesper one, so `[T]` can be lent
 /// to Vesper in place. Only the built-in scalars qualify: their sizes match
 /// their strides, and every bit pattern Vesper writes is a valid value.
@@ -58,7 +71,7 @@ fn native<T: Abi + 'static>() -> bool {
 fn check_layout<T: Abi>() {
     let ok = match T::STRIDE {
         BYTE_STRIDE | HALF_STRIDE | QUARTER_STRIDE => T::WORDS == 1,
-        stride => T::WORDS >= 1 && stride == T::WORDS * WORD_BYTES,
+        stride => T::WORDS >= 1 && T::WORDS.checked_mul(WORD_BYTES) == Some(stride),
     };
     assert!(
         ok,
@@ -129,10 +142,18 @@ unsafe fn header(handle: u64) -> (usize, *mut u8) {
     }
 }
 
+fn packed_bytes<T: Abi>(len: usize) -> usize {
+    check_layout::<T>();
+    len.checked_mul(T::STRIDE)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .expect("packed slice byte length overflow")
+}
+
 /// A packed scratch buffer holding a copy of `items`, for element types
 /// whose Rust layout differs from the Vesper one.
 fn packed<T: Abi>(items: &[T]) -> Vec<u64> {
-    let mut words = alloc::vec![0u64; (items.len() * T::STRIDE).div_ceil(WORD_BYTES)];
+    let bytes = packed_bytes::<T>(items.len());
+    let mut words = alloc::vec![0u64; bytes.div_ceil(WORD_BYTES)];
     for (i, item) in items.iter().enumerate() {
         // SAFETY: `words` holds `items.len()` elements of `T::STRIDE` bytes.
         unsafe { write_elem(words.as_mut_ptr().cast::<u8>(), i, item) };
@@ -201,19 +222,17 @@ pub fn with_seq<T: Abi + 'static, R>(items: &[T], call: impl FnOnce(u64) -> R) -
 /// # Safety
 /// `rt` must be the runtime of a linked v2 library.
 pub unsafe fn seq_from<T: Abi + 'static>(rt: SeqRuntime, items: &[T]) -> u64 {
+    let bytes = packed_bytes::<T>(items.len());
     // SAFETY: `seq_new` returns a header whose buffer holds `cap` elements.
     unsafe {
         let handle = (rt.new)(items.len() as i64, T::STRIDE as i64) as u64;
+        let owner = SeqGuard { rt, handle };
         let h = handle as usize as *mut u64;
         let data = *h.add(HEADER_DATA) as usize as *mut u8;
         if native::<T>() {
             // The Rust layout is the packed one: one block copy (#1502).
             if !items.is_empty() {
-                core::ptr::copy_nonoverlapping(
-                    items.as_ptr().cast::<u8>(),
-                    data,
-                    items.len() * T::STRIDE,
-                );
+                core::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes);
             }
         } else {
             for (i, item) in items.iter().enumerate() {
@@ -221,6 +240,7 @@ pub unsafe fn seq_from<T: Abi + 'static>(rt: SeqRuntime, items: &[T]) -> u64 {
             }
         }
         *h.add(HEADER_LEN) = items.len() as u64;
+        core::mem::forget(owner);
         handle
     }
 }
@@ -231,12 +251,9 @@ pub unsafe fn seq_from<T: Abi + 'static>(rt: SeqRuntime, items: &[T]) -> u64 {
 /// `handle` must be a live sequence of `rt`'s library holding `T` elements,
 /// owned by the caller; it is freed.
 pub unsafe fn seq_take<T: Abi + 'static>(rt: SeqRuntime, handle: u64) -> Vec<T> {
+    let _owner = SeqGuard { rt, handle };
     // SAFETY: forwarded from the caller.
-    unsafe {
-        let items = seq_copy(handle);
-        (rt.free)(handle as i64);
-        items
-    }
+    unsafe { seq_copy(handle) }
 }
 
 /// Copy the elements of a live sequence.
@@ -272,9 +289,12 @@ pub fn with_seq_mut<T: Abi + 'static, R>(
     // SAFETY: `rt` is the runtime of the library being called, and the
     // handle stays owned here: Vesper only borrows it for the call.
     unsafe {
-        let mut handle = [seq_from(rt, items)];
-        let result = call(handle.as_mut_ptr());
-        *items = seq_take(rt, handle[0]);
+        let mut owner = SeqGuard {
+            rt,
+            handle: seq_from(rt, items),
+        };
+        let result = call(&mut owner.handle);
+        *items = seq_copy(owner.handle);
         result
     }
 }
@@ -492,7 +512,7 @@ macro_rules! packed {
         impl Packed for $t {}
     )*};
 }
-packed!(u8, u32, u64, i64, usize, isize, f64);
+packed!(u8, u32, u64, i64, usize, isize, f32, f64);
 
 /// A borrowed view of a sequence a handle owns whose elements Rust cannot
 /// read (other handles, boxed trait objects): only its length.
@@ -623,14 +643,14 @@ pub fn with_string_mut<R>(rt: SeqRuntime, s: &mut String, call: impl FnOnce(*mut
     // capacity is not 0, the buffer Vesper allocated.
     unsafe {
         let handle = (rt.new)(0, BYTE_STRIDE as i64) as u64;
+        let _owner = SeqGuard { rt, handle };
         let h = handle as usize as *mut u64;
         *h.add(HEADER_LEN) = s.len() as u64;
         *h.add(HEADER_CAP) = BORROWED_CAP;
         *h.add(HEADER_DATA) = s.as_ptr() as usize as u64;
         let result = call(h);
-        let text = string_copy(core::slice::from_raw_parts(h, HEADER_WORDS));
-        (rt.free)(handle as i64);
-        *s = text;
+        let bytes = string_bytes(core::slice::from_raw_parts(h, HEADER_WORDS));
+        *s = String::from(core::str::from_utf8(bytes).expect("Vesper string left non-UTF-8 bytes"));
         result
     }
 }
@@ -682,7 +702,8 @@ pub unsafe fn str_view(words: &[u64]) -> &str {
 /// The bytes of a string value `{len, cap, data}`.
 ///
 /// # Safety
-/// `words` must be a live Vesper string.
+/// `words` must describe a live, readable byte buffer. Its contents may
+/// still need UTF-8 validation.
 #[inline]
 unsafe fn string_bytes(words: &[u64]) -> &[u8] {
     let len = words[HEADER_LEN] as usize;
@@ -704,6 +725,8 @@ unsafe fn string_copy(words: &[u64]) -> String {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     /// A safe `Abi` implementation whose stride disagrees with its words.
@@ -724,6 +747,62 @@ mod tests {
     #[should_panic(expected = "inconsistent Abi layout")]
     fn inconsistent_layouts_are_refused_before_raw_access() {
         with_slice(&[Wide(1, 2)], |_| ());
+    }
+
+    #[test]
+    #[should_panic(expected = "inconsistent Abi layout")]
+    fn empty_slices_also_validate_layout() {
+        packed::<Wide>(&[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "packed slice byte length overflow")]
+    fn packed_lengths_cannot_wrap() {
+        packed_bytes::<u64>(usize::MAX / WORD_BYTES + 1);
+    }
+
+    #[test]
+    fn inout_string_always_frees_the_header_and_checks_utf8() {
+        use alloc::boxed::Box;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        static FREES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn new(_: i64, _: i64) -> i64 {
+            Box::into_raw(Box::new([0u64; HEADER_WORDS])) as usize as i64
+        }
+        unsafe extern "C" fn free(handle: i64) -> i64 {
+            // SAFETY: the runtime owns only the header. All bytes are borrowed.
+            unsafe { drop(Box::from_raw(handle as usize as *mut [u64; HEADER_WORDS])) };
+            FREES.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let rt = SeqRuntime { new, free };
+        let mut s = String::from("original");
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            with_string_mut(rt, &mut s, |_| panic!("callback failed"));
+        }));
+        assert!(interrupted.is_err());
+        assert_eq!(s, "original");
+        assert_eq!(FREES.load(Ordering::Relaxed), 1);
+
+        let replace = |s: &mut String, bytes: &[u8]| {
+            with_string_mut(rt, s, |h| {
+                // SAFETY: the header is live and the borrowed bytes outlive the copy.
+                unsafe {
+                    *h.add(HEADER_LEN) = bytes.len() as u64;
+                    *h.add(HEADER_DATA) = bytes.as_ptr() as usize as u64;
+                }
+                bytes.len()
+            })
+        };
+        let invalid = catch_unwind(AssertUnwindSafe(|| replace(&mut s, &[0xff])));
+        assert!(invalid.is_err());
+        assert_eq!(s, "original");
+        assert_eq!(FREES.load(Ordering::Relaxed), 2);
+        assert_eq!(replace(&mut s, "héllo".as_bytes()), "héllo".len());
+        assert_eq!(s, "héllo");
+        assert_eq!(FREES.load(Ordering::Relaxed), 3);
     }
 
     #[test]

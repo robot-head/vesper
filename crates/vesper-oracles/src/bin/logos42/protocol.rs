@@ -1016,7 +1016,7 @@ impl<'a> Machine<'a> {
                 if string(&a[2], 32)? != self.token
                     || uint(&a[3])? != u64::from(self.mode)
                     || uint(&a[4])? != u64::from(self.target)
-                    || string(&a[5], 32)? != "4.35.0"
+                    || string(&a[5], 32)? != "4.37.1"
                     || string(&a[6], 64)? != PROFILE
                 {
                     return Err(invalid("hello binding"));
@@ -1620,7 +1620,7 @@ mod tests {
     const TOKEN: &str = "00000000000000000000000000000000";
     fn hello(mode: u8) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!([
-            1, 0, TOKEN, mode, 2, "4.35.0", PROFILE
+            1, 0, TOKEN, mode, 2, "4.37.1", PROFILE
         ]))
         .unwrap()
     }
@@ -1628,7 +1628,7 @@ mod tests {
     #[test]
     fn lexical_controls_are_rejected_before_json_normalization() {
         for tag in ["-0", "+0", "0.0", "0e0", "false", "null"] {
-            let packet = format!("[1,{tag},\"{TOKEN}\",3,2,\"4.35.0\",\"{PROFILE}\"]");
+            let packet = format!("[1,{tag},\"{TOKEN}\",3,2,\"4.37.1\",\"{PROFILE}\"]");
             let limits = Limits::default();
             let mut machine = Machine::new(3, 2, TOKEN, &limits, &[], None).unwrap();
             assert!(machine.feed(packet.as_bytes()).is_err(), "{tag}");
@@ -1829,7 +1829,7 @@ mod tests {
 
     fn resource_prefix(inventory: &Inventory) -> Vec<Value> {
         let mut frames = vec![
-            serde_json::json!([1, 0, TOKEN, 1, 3, "4.35.0", PROFILE]),
+            serde_json::json!([1, 0, TOKEN, 1, 3, "4.37.1", PROFILE]),
             serde_json::json!([
                 1,
                 1,

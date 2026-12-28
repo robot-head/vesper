@@ -25,6 +25,88 @@ pub struct Tools {
     pub valgrind: String,
 }
 
+// A machine that executables are built for.
+pub enum Machine: _ {
+    Host = 0,
+    Aarch64 = 1,
+    Riscv64 = 2,
+}
+
+// The cross targets use the paths of Ubuntu's `qemu-user-static` and
+// `gcc-<arch>-linux-gnu` packages.
+fn triple(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "riscv64gc-unknown-linux-gnu"
+    }
+}
+
+fn linker(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "aarch64-linux-gnu-gcc"
+    } else {
+        "riscv64-linux-gnu-gcc"
+    }
+}
+
+fn emulator(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "/usr/bin/qemu-aarch64-static"
+    } else {
+        "/usr/bin/qemu-riscv64-static"
+    }
+}
+
+// Where the emulator finds the target's loader and C library.
+fn sysroot(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "/usr/aarch64-linux-gnu"
+    } else {
+        "/usr/riscv64-linux-gnu"
+    }
+}
+
+fn label(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        " aarch64="
+    } else if machine == Machine::Riscv64 {
+        " riscv64="
+    } else {
+        " native="
+    }
+}
+
+fn build_kind(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "aarch64-build"
+    } else if machine == Machine::Riscv64 {
+        "riscv64-build"
+    } else {
+        "native-build"
+    }
+}
+
+fn declined_kind(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "aarch64-declined"
+    } else if machine == Machine::Riscv64 {
+        "riscv64-declined"
+    } else {
+        "native-declined"
+    }
+}
+
+fn crash_kind(machine: u64) -> Str {
+    if machine == Machine::Aarch64 {
+        "aarch64-crash"
+    } else if machine == Machine::Riscv64 {
+        "riscv64-crash"
+    } else {
+        "native-crash"
+    }
+}
+
 pub copy struct Tally {
     pub programs: u64,
     pub findings: u64,
@@ -206,6 +288,22 @@ fn word(inout args: ChunkSeq[String], text: Str) {
     }
 }
 
+// `build INPUT -o OUTPUT`, with the flags of a cross target.
+fn build_line(input: Str, output: Str, machine: u64) -> ChunkSeq[String] {
+    let mut args = ChunkSeq::new[String]();
+    word(inout args, "build");
+    word(inout args, input);
+    word(inout args, "-o");
+    word(inout args, output);
+    if machine != Machine::Host {
+        word(inout args, "--target");
+        word(inout args, triple(machine));
+        word(inout args, "--linker");
+        word(inout args, linker(machine));
+    }
+    args
+}
+
 fn command_line(
     first: Str,
     second: Str,
@@ -277,33 +375,73 @@ fn evaluate(
     no_answer()
 }
 
+fn executable_name(machine: u64) -> Str {
+    if machine == Machine::Host {
+        "p.exe"
+    } else {
+        "p.cross"
+    }
+}
+
+// The executable below the output directory.
+fn executable_path(machine: u64) -> Str {
+    if machine == Machine::Host {
+        "/p.exe"
+    } else {
+        "/p.cross"
+    }
+}
+
+// Builds the program for `machine` and runs it. `host_built` says that the
+// host's build of it succeeded, so a cross target that declines it is a finding.
 fn native(
     in tools: Tools,
     inout tally.{findings, native_declined}: Tally,
     seed: u64,
     in source: Slice[u8],
+    machine: u64,
+    host_built: bool,
+    inout built_it: bool,
 ) -> Answer eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let executable = joined(in tools.directory.as_str(), in "/p.exe");
+    let cross = machine != Machine::Host;
+    let name = executable_name(machine);
+    let executable = joined(in tools.directory.as_str(), in executable_path(machine));
     remove_if_there(in executable.as_str());
-    let args = command_line("build", "p.ves", "-o", "p.exe", "", "");
+    let args = build_line("p.ves", name, machine);
     let mut built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in args);
     // A build of one file declines constructs that a package build compiles.
     if built.ending == Ending::Exited && built.code != 0 && declines(in built) {
-        let again = command_line("build", "pkg", "-o", "p.exe", "", "");
+        let again = build_line("pkg", name, machine);
         built = execute(in tools.vesper.as_str(), in tools.directory.as_str(), in again);
     }
     if built.ending != Ending::Exited || built.code != 0 || !exists(in executable.as_str()) {
         if built.ending == Ending::Exited && declines(in built) {
-            tally.native_declined = tally.native_declined +% 1;
             let why = telling_line(in built.stderr.as_slice(), in "no body plan");
-            note(seed, "native-declined", in why.as_slice());
+            if !cross {
+                tally.native_declined = tally.native_declined +% 1;
+                note(seed, declined_kind(machine), in why.as_slice());
+            } else if host_built {
+                finding(
+                    in tools,
+                    inout tally,
+                    seed,
+                    declined_kind(machine),
+                    in why.as_slice(),
+                    in source,
+                );
+            }
         } else if built.ending != Ending::Exited || !contains(in built.stderr.as_slice(), in "[E") {
             let why = describe(in built);
-            finding(in tools, inout tally, seed, "native-build", in why.as_slice(), in source);
+            finding(in tools, inout tally, seed, build_kind(machine), in why.as_slice(), in source);
         }
         return no_answer();
     }
-    let ran = if tools.valgrind.as_bytes().is_empty() {
+    built_it = true;
+    let checked = !cross && !tools.valgrind.as_bytes().is_empty();
+    let ran = if cross {
+        let emulated = command_line("-L", sysroot(machine), "./p.cross", "", "", "");
+        execute(in emulator(machine), in tools.directory.as_str(), in emulated)
+    } else if !checked {
         let none = ChunkSeq::new[String]();
         execute(in executable.as_str(), in tools.directory.as_str(), in none)
     } else {
@@ -319,13 +457,10 @@ fn native(
     };
     if ran.ending != Ending::Exited {
         let why = describe(in ran);
-        finding(in tools, inout tally, seed, "native-crash", in why.as_slice(), in source);
+        finding(in tools, inout tally, seed, crash_kind(machine), in why.as_slice(), in source);
         return no_answer();
     }
-    if !tools.valgrind.as_bytes().is_empty()
-        && ran.code == MEMORY_ERROR
-        && contains(in ran.stderr.as_slice(), in "==")
-    {
+    if checked && ran.code == MEMORY_ERROR && contains(in ran.stderr.as_slice(), in "==") {
         let why = telling_line(in ran.stderr.as_slice(), in "lost");
         finding(in tools, inout tally, seed, "native-memory", in why.as_slice(), in source);
         return no_answer();
@@ -403,7 +538,16 @@ pub fn compare_seed(in tools: Tools, seed: u64, inout tally: Tally)
     write_package(in tools.directory.as_str(), in source.as_slice());
     tally.programs = tally.programs +% 1;
     let evaluated = evaluate(in tools, inout tally, seed, in source.as_slice());
-    let executed = native(in tools, inout tally, seed, in source.as_slice());
+    let mut host_built = false;
+    let executed = native(
+        in tools,
+        inout tally,
+        seed,
+        in source.as_slice(),
+        Machine::Host,
+        false,
+        inout host_built,
+    );
     let wasm = component(in tools, inout tally, seed, in source.as_slice());
     // The evaluator and Wasm give the whole u64, an executable its low byte.
     let mut differ = false;
@@ -450,4 +594,75 @@ fn totals(in tally: Tally) -> ChunkSeq[u8] {
 pub fn report(in tally: Tally) eff [Ffi[StdFs], Fail[IoError]] {
     let line = totals(in tally);
     say(in line);
+}
+
+// Whether an executable's answer differs from the answers it must match.
+fn disagrees(executed: Answer, evaluated: Answer, host_executed: Answer) -> bool {
+    executed.answered
+        && ((evaluated.answered && (evaluated.value & BYTE_MASK) != executed.value)
+            || (host_executed.answered && host_executed.value != executed.value))
+}
+
+// Takes one seed through `vesper run`, the host's executable and the AArch64
+// and RISC-V Linux executables under QEMU.
+pub fn compare_cross_seed(
+    in tools: Tools,
+    seed: u64,
+    inout tally.{compared, findings, native_declined, programs, rejected, run_declined}: Tally,
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = program(seed);
+    let path = joined(in tools.directory.as_str(), in "/p.ves");
+    write(in path.as_str(), in source.as_slice());
+    write_package(in tools.directory.as_str(), in source.as_slice());
+    tally.programs = tally.programs +% 1;
+    let evaluated = evaluate(in tools, inout tally, seed, in source.as_slice());
+    let mut host_built = false;
+    let executed = native(
+        in tools,
+        inout tally,
+        seed,
+        in source.as_slice(),
+        Machine::Host,
+        false,
+        inout host_built,
+    );
+    let mut arm_built = false;
+    let arm = native(
+        in tools,
+        inout tally,
+        seed,
+        in source.as_slice(),
+        Machine::Aarch64,
+        host_built,
+        inout arm_built,
+    );
+    let mut riscv_built = false;
+    let riscv = native(
+        in tools,
+        inout tally,
+        seed,
+        in source.as_slice(),
+        Machine::Riscv64,
+        host_built,
+        inout riscv_built,
+    );
+    let answers = wrapping_u64(if evaluated.answered { 1 } else { 0 })
+        +% wrapping_u64(if executed.answered { 1 } else { 0 })
+        +% wrapping_u64(if arm.answered { 1 } else { 0 })
+        +% wrapping_u64(if riscv.answered { 1 } else { 0 });
+    if answers >= 2 {
+        tally.compared = tally.compared +% 1;
+    }
+    let host_differs = disagrees(executed, evaluated, no_answer());
+    if host_differs
+        || disagrees(arm, evaluated, executed)
+        || disagrees(riscv, evaluated, executed)
+    {
+        let mut line = ChunkSeq::new[u8]();
+        value_part(inout line, "run=", evaluated);
+        value_part(inout line, label(Machine::Host), executed);
+        value_part(inout line, label(Machine::Aarch64), arm);
+        value_part(inout line, label(Machine::Riscv64), riscv);
+        finding(in tools, inout tally, seed, "differ", in line.as_slice(), in source.as_slice());
+    }
 }

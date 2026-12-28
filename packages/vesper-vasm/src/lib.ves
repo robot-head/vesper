@@ -1,6 +1,6 @@
 // `@vesper/vasm`: `.vasm` assembly files (manuscript §16.7).
 //
-// `lower` turns one file into the text of a foreign library named after the
+// `lower` turns one file into a foreign library named after the
 // last segment of its `module` line: each `layout` that a C struct has is a
 // wire struct (`check_wire` compares one pinned to a `wire struct` of the
 // package with it), each
@@ -25,6 +25,21 @@ use @vesper/asm::{
     error_text,
     register_info,
 };
+use @vesper/vsys::{
+    Library,
+    LibraryResult,
+    add_function,
+    add_struct_parameter,
+    add_value_parameter,
+    add_wire_integer,
+    add_wire_struct,
+    encode_or_refuse,
+    end_function,
+    mounted_library,
+    new_assembly_library,
+};
+use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::messages::render_message;
 use self::check::{
     FINDING_ALIGN,
     FINDING_CALL_WRITES,
@@ -186,7 +201,9 @@ const X86_TWO_OPERAND: Str = "add or adc sbb and sub xor shl";
 const CALLS: Str = "call bl blr";
 const ANY_TARGET: u64 = TARGET_COUNT;
 const NO_ROUTINE_SUFFIX: Str = "__has_no_routine_for_this_target";
-const SYSV_SYSTEMS: u64 = 2;
+const UNIT_WORD: Str = "Unit";
+// The index in SCALARS of the `u64` an address operation answers.
+const ADDRESS_SCALAR: u64 = 3;
 const X86_STORE_CONTROL: Str = "stmxcsr fnstcw";
 const X86_LOAD_CONTROL: Str = "ldmxcsr fldcw";
 // The control words, by their size, and the moves of a vector register.
@@ -332,6 +349,16 @@ struct Attributes {
     const_time: bool,
 }
 
+// An operation of the library for one target: a contract's, with a routine or
+// without one, or an address's.
+copy struct Declared {
+    contract: Contract,
+    target: u64,
+    routine: bool,
+    // Whether it answers the address of what `contract.name` names.
+    address: bool,
+}
+
 // A routine emitted for a target.
 copy struct Emitted {
     name: Range,
@@ -347,7 +374,7 @@ struct File {
     contracts: ChunkSeq[Contract],
     params: ChunkSeq[Param],
     emitted: ChunkSeq[Emitted],
-    functions: ChunkSeq[u8],
+    declared: ChunkSeq[Declared],
     addresses: ChunkSeq[Address],
     assembly: Assembly,
     program: Program,
@@ -362,10 +389,11 @@ pub struct AssembledFile {
     pub message: ChunkSeq[u8],
 }
 
-// The library text of a file, or the line and message of its first error.
+// The mounted library of a file (@vesper/vsys `mounted_library`), or the line
+// and message of its first error. A refusal of the library itself has no line.
 pub struct Lowered {
     pub ok: bool,
-    pub text: ChunkSeq[u8],
+    pub library: ChunkSeq[u8],
     pub line: u64,
     pub message: ChunkSeq[u8],
 }
@@ -387,10 +415,11 @@ pub fn is_assembly_path(in path: Slice[u8]) -> bool {
     true
 }
 
-pub fn lower(in source: Slice[u8]) -> Lowered {
+// The library of `source` with the operations a build for `triple` calls.
+pub fn lower(in source: Slice[u8], in triple: Slice[u8]) -> Lowered {
     handle Fail[VasmError] in {
-        let text = translate(in source);
-        Lowered { ok: true, text, line: 0, message: ChunkSeq::new[u8]() }
+        let file = read_file(in source);
+        built(in source, in file, triple_target(in triple))
     } with {
         return v => v,
         raise(e, _) => refusal(in source, e),
@@ -409,7 +438,7 @@ pub fn assemble_file(in source: Slice[u8]) -> AssembledFile {
             contracts: _,
             params: _,
             emitted: _,
-            functions: _,
+            declared: _,
             addresses: _,
             assembly,
             program: _,
@@ -419,7 +448,7 @@ pub fn assemble_file(in source: Slice[u8]) -> AssembledFile {
         return v => v,
         raise(e, _) => {
             let refused = refusal(in source, e);
-            let Lowered { ok, text: _, line, message } = refused;
+            let Lowered { ok, library: _, line, message } = refused;
             AssembledFile { ok, assembly: new_assembly(), line, message }
         },
     }
@@ -596,7 +625,7 @@ pub fn check_wire(in source: Slice[u8], index: u64, in text: Slice[u8]) -> Lower
         },
         Option::None => {},
     }
-    Lowered { ok: message.is_empty(), text: ChunkSeq::new[u8](), line, message }
+    Lowered { ok: message.is_empty(), library: ChunkSeq::new[u8](), line, message }
 }
 
 // ---------------------------------------------------------- errors
@@ -747,7 +776,7 @@ fn refusal(in source: Slice[u8], e: VasmError) -> Lowered {
     } else {
         put(inout m, in "a file starts with `module package::name;`");
     }
-    Lowered { ok: false, text: ChunkSeq::new[u8](), line: e.line, message: m }
+    Lowered { ok: false, library: ChunkSeq::new[u8](), line: e.line, message: m }
 }
 
 // The message of a check's finding.
@@ -1727,15 +1756,7 @@ fn emit_routine(
         in done,
         code_start,
     );
-    put_function(
-        inout file.functions,
-        in file.params.as_slice(),
-        in file.layouts.as_slice(),
-        in source,
-        contract,
-        target,
-        true,
-    );
+    file.declared.push(Declared { contract, target, routine: true, address: false });
 }
 
 // What the checks read of one routine for one target.
@@ -1837,29 +1858,6 @@ fn label_offset(in done: Assembled, in text: Slice[u8], in source: Slice[u8], na
     0
 }
 
-// How many declarations one operation of `target` takes: a `@cfg` names one
-// operating system, and the System V convention has two.
-fn cfg_count(target: u64) -> u64 {
-    if target == TARGET_SYSV {
-        SYSV_SYSTEMS
-    } else {
-        1
-    }
-}
-
-// The `@cfg` of the declaration `variant` of `target`'s operations.
-fn put_cfg(inout f: ChunkSeq[u8], target: u64, variant: u64) {
-    if target == TARGET_SYSV && variant == 0 {
-        put(inout f, in "    @cfg(arch = \"x86_64\", os = \"linux\")\n");
-    } else if target == TARGET_SYSV {
-        put(inout f, in "    @cfg(arch = \"x86_64\", os = \"macos\")\n");
-    } else if target == TARGET_WIN64 {
-        put(inout f, in "    @cfg(arch = \"x86_64\", os = \"windows\")\n");
-    } else {
-        put(inout f, in "    @cfg(arch = \"aarch64\")\n");
-    }
-}
-
 // The operation and symbol of each `address` for each target that defines
 // what it names, among the `routines` first symbols.
 fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
@@ -1922,98 +1920,20 @@ fn emit_addresses(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] 
                 address.name.end,
                 address.line,
             );
-            for variant in 0..cfg_count(target) {
-                put_cfg(inout file.functions, target, variant);
-                put(inout file.functions, in "    fn ");
-                put_range(inout file.functions, in source, address.name);
-                put(inout file.functions, in "() -> ForeignVal[u64];\n");
-            }
+            let contract = Contract {
+                name: address.name,
+                first: 0,
+                count: 0,
+                result: NO_SCALAR,
+                line: address.line,
+                switches: false,
+            };
+            file.declared.push(Declared { contract, target, routine: true, address: true });
         }
         if !found {
             refuse(ERROR_UNKNOWN_NAME, address.line, address.target);
         }
     }
-}
-
-// The library function of a routine for one target.
-// `routine` is false for a target the contract has no routine of: the
-// operation then links to a symbol nothing defines, so that a build reaching
-// a call of it fails with a name that says why.
-fn put_function(
-    inout functions: ChunkSeq[u8],
-    in params: Slice[Param],
-    in layouts: Slice[Layout],
-    in source: Slice[u8],
-    contract: Contract,
-    target: u64,
-    routine: bool,
-) {
-    for variant in 0..cfg_count(target) {
-        put_declaration(
-            inout functions,
-            in params,
-            in layouts,
-            in source,
-            contract,
-            target,
-            variant,
-            routine,
-        );
-    }
-}
-
-fn put_declaration(
-    inout functions: ChunkSeq[u8],
-    in params: Slice[Param],
-    in layouts: Slice[Layout],
-    in source: Slice[u8],
-    contract: Contract,
-    target: u64,
-    variant: u64,
-    routine: bool,
-) {
-    put_cfg(inout functions, target, variant);
-    if !routine {
-        put(inout functions, in "    @link_name(\"");
-        put_range(inout functions, in source, contract.name);
-        put(inout functions, in NO_ROUTINE_SUFFIX);
-        put(inout functions, in "\")\n");
-    }
-    put(inout functions, in "    fn ");
-    put_range(inout functions, in source, contract.name);
-    put(inout functions, in "(");
-    for i in 0..contract.count {
-        match params.try_get(contract.first +% i) {
-            Option::Some(param) => {
-                if i != 0 {
-                    put(inout functions, in ", ");
-                }
-                if param.pass == PASS_INOUT_POINTER {
-                    put(inout functions, in "nocapture inout ");
-                } else if param.pass == PASS_POINTER {
-                    put(inout functions, in "nocapture in ");
-                }
-                put_range(inout functions, in source, param.name);
-                put(inout functions, in ": ");
-                if param.pass == PASS_VALUE {
-                    put_scalar(inout functions, param.scalar);
-                } else {
-                    match layouts.try_get(param.layout) {
-                        Option::Some(layout) => put_range(inout functions, in source, layout.name),
-                        Option::None => {},
-                    }
-                }
-            },
-            Option::None => {},
-        }
-    }
-    put(inout functions, in ")");
-    if contract.result != NO_SCALAR {
-        put(inout functions, in " -> ForeignVal[");
-        put_scalar(inout functions, contract.result);
-        put(inout functions, in "]");
-    }
-    put(inout functions, in ";\n");
 }
 
 fn put_scalar(inout r#out: ChunkSeq[u8], scalar: u64) {
@@ -2075,14 +1995,8 @@ fn parse_file(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
                 // checks on each.
                 for target in 0..TARGET_COUNT {
                     if !has_routine(in file, in source, contract.name, target) {
-                        put_function(
-                            inout file.functions,
-                            in file.params.as_slice(),
-                            in file.layouts.as_slice(),
-                            in source,
-                            contract,
-                            target,
-                            false,
+                        file.declared.push(
+                            Declared { contract, target, routine: false, address: false },
                         );
                     }
                 }
@@ -2167,15 +2081,6 @@ fn parse_extern(inout file: File, in source: Slice[u8]) eff [Fail[VasmError]] {
     add_import(inout file.assembly, in spelled, in path.as_slice());
 }
 
-// One field of a wire struct.
-fn put_field(inout r#out: ChunkSeq[u8], in source: Slice[u8], field: Field) {
-    put(inout r#out, in "        ");
-    put_range(inout r#out, in source, field.name);
-    put(inout r#out, in ": ");
-    put_scalar(inout r#out, field.scalar);
-    put(inout r#out, in ",\n");
-}
-
 fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
     let mut file = File {
         toks: tokens(in source),
@@ -2186,7 +2091,7 @@ fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
         contracts: ChunkSeq::new[Contract](),
         params: ChunkSeq::new[Param](),
         emitted: ChunkSeq::new[Emitted](),
-        functions: ChunkSeq::new[u8](),
+        declared: ChunkSeq::new[Declared](),
         addresses: ChunkSeq::new[Address](),
         assembly: new_assembly(),
         program: new_program(),
@@ -2195,35 +2100,126 @@ fn read_file(in source: Slice[u8]) -> File eff [Fail[VasmError]] {
     file
 }
 
-fn translate(in source: Slice[u8]) -> ChunkSeq[u8] eff [Fail[VasmError]] {
-    let file = read_file(in source);
-    let mut r#out = ChunkSeq::new[u8]();
-    put(inout r#out, in "sys library ");
-    r#out.extend(in file.library.as_slice());
-    put(inout r#out, in " (target = \"@TARGET@\", abi = \"@ABI@\", link = \"asm\") {\n");
+fn scalar_word(scalar: u64) -> ChunkSeq[u8] {
+    let mut word = ChunkSeq::new[u8]();
+    put_scalar(inout word, scalar);
+    word
+}
+
+// The library of `file` for the operations of `target`.
+fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
+    eff [Fail[VsysError]] {
+    let mut library = new_assembly_library(in file.library.as_slice());
     for i in 0..file.layouts.len() {
         match file.layouts.try_get(i) {
             // A pinned layout that no C struct has is only its offsets.
             Option::Some(layout) => if layout.c_shaped {
-                put(inout r#out, in "    wire struct ");
-                put_range(inout r#out, in source, layout.name);
-                put(inout r#out, in " {\n");
+                add_wire_struct(inout library, in source[layout.name.start..layout.name.end]);
                 for k in layout.first..(layout.first +% layout.count) {
                     match file.fields.try_get(k) {
                         Option::Some(field) => {
-                            put_field(inout r#out, in source, field);
+                            let scalar = scalar_word(field.scalar);
+                            add_wire_integer(
+                                inout library,
+                                in source[field.name.start..field.name.end],
+                                in scalar.as_slice(),
+                            );
                         },
                         Option::None => {},
                     }
                 }
-                put(inout r#out, in "    }\n");
             },
             Option::None => {},
         }
     }
-    r#out.extend(in file.functions.as_slice());
-    put(inout r#out, in "}\n");
-    r#out
+    for i in 0..file.declared.len() {
+        match file.declared.try_get(i) {
+            Option::Some(declared) => if declared.target == target {
+                add_operation(inout library, in source, in file, declared);
+            },
+            Option::None => {},
+        }
+    }
+    library
+}
+
+// The operation of `declared`. A contract with no routine for the target links
+// to a symbol nothing defines, so that a build reaching a call of it fails with
+// a name that says why.
+fn add_operation(inout library: Library, in source: Slice[u8], in file: File, declared: Declared)
+    eff [Fail[VsysError]] {
+    let contract = declared.contract;
+    let name = source[contract.name.start..contract.name.end];
+    let mut link_name = ChunkSeq::new[u8]();
+    if !declared.routine {
+        link_name.extend(in name);
+        link_name.extend(in NO_ROUTINE_SUFFIX.as_bytes());
+    }
+    add_function(inout library, in name, in link_name.as_slice(), false);
+    if declared.address {
+        let word = scalar_word(ADDRESS_SCALAR);
+        end_function(inout library, in LibraryResult::LrWord(sink word), false);
+        return ();
+    }
+    for i in 0..contract.count {
+        match file.params.try_get(contract.first +% i) {
+            Option::Some(param) => {
+                let param_name = source[param.name.start..param.name.end];
+                if param.pass == PASS_VALUE {
+                    let word = scalar_word(param.scalar);
+                    add_value_parameter(inout library, in param_name, in word.as_slice());
+                } else if let Option::Some(layout) = file.layouts.try_get(param.layout) {
+                    add_struct_parameter(
+                        inout library,
+                        in param_name,
+                        param.pass == PASS_INOUT_POINTER,
+                        in source[layout.name.start..layout.name.end],
+                    );
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut word = ChunkSeq::new[u8]();
+    if contract.result == NO_SCALAR {
+        word.extend(in UNIT_WORD.as_bytes());
+    } else {
+        put_scalar(inout word, contract.result);
+    }
+    end_function(inout library, in LibraryResult::LrWord(sink word), false);
+}
+
+// A file's library, or why it is refused.
+enum VasmAttempt {
+    VasmMade(Library),
+    VasmUnmade(VsysError),
+}
+
+fn attempt(in source: Slice[u8], in file: File, target: u64) -> VasmAttempt {
+    handle Fail[VsysError] in {
+        VasmAttempt::VasmMade(library_of_file(in source, in file, target))
+    } with {
+        return v => v,
+        raise(error, _) => VasmAttempt::VasmUnmade(error),
+    }
+}
+
+fn built(in source: Slice[u8], in file: File, target: u64) -> Lowered {
+    let mut why = ChunkSeq::new[u8]();
+    let mut bytes = ChunkSeq::new[u8]();
+    match attempt(in source, in file, target) {
+        VasmAttempt::VasmMade(library) => {
+            bytes = encode_or_refuse(sink library, inout why);
+        },
+        VasmAttempt::VasmUnmade(error) => {
+            why = render_message(error, in "".as_bytes());
+        },
+    }
+    if !why.is_empty() {
+        return Lowered { ok: false, library: ChunkSeq::new[u8](), line: 0, message: why };
+    }
+    let mounted = mounted_library(in "".as_bytes(), in bytes.as_slice());
+    Lowered { ok: true, library: mounted, line: 0, message: why }
 }
 
 // ---------------------------------------------------------- statements

@@ -1,0 +1,205 @@
+// The urgency priorities of @vesper/prism-h3-warp (RFC 9218): of two 150,000-byte
+// responses on one connection, the one asked for with `u=0` completes before the
+// one asked for with `u=6`, in either request order, under a small and a large
+// flow-control window. The exit status is the number of the first scenario that
+// fails. It runs natively because it takes about 90 times the default fuel of
+// `vesper test`.
+
+use @vesper/prism-h3::{
+    ClientCore,
+    EncoderConfig,
+    H3ConfigAbi,
+    ServerCore,
+    Settings,
+    client_core_new,
+    server_core_new,
+};
+use @vesper/prism-h3-warp::{
+    event_bytes,
+    headers_add,
+    headers_new,
+    next_event,
+    warp_client_poll,
+    warp_events,
+    warp_receive,
+    warp_request,
+    warp_response,
+    warp_server_poll,
+};
+use @vesper/prism-h3-warp::driver::{Driver, driver_new};
+use @vesper/prism-h3-warp::events::EventKind;
+use @vesper/prism-h3-warp::streams::{WarpError, transport};
+use @vesper/warp::PeerParams;
+
+fn params() -> PeerParams {
+    PeerParams {
+        initial_max_data: 8192,
+        initial_max_stream_data_bidi_local: 256,
+        initial_max_stream_data_bidi_remote: 256,
+        initial_max_stream_data_uni: 256,
+        initial_max_streams_bidi: 4,
+        initial_max_streams_uni: 4,
+    }
+}
+
+fn config() -> H3ConfigAbi {
+    H3ConfigAbi {
+        settings: Settings {
+            qpack_max_table_capacity: 128,
+            qpack_blocked_streams: 2,
+            max_field_section_size: Option::Some(4096),
+            enable_connect_protocol: true,
+            h3_datagram: true,
+            webtransport_max_sessions: Option::Some(1),
+            no_rfc7540_priorities: true,
+        },
+        encoder: EncoderConfig {
+            max_table_capacity: 128,
+            max_entry_share: 64,
+            max_outstanding_sections: 16,
+        },
+        max_frame_payload: 4096,
+        max_body_bytes: 4096,
+        max_concurrent_requests: 4,
+        max_peer_uni_streams: 4,
+        max_blocked_bytes: 4096,
+        max_stream_buffer: 4096,
+        streaming_request_bodies: false,
+        stream_body_window: 256,
+        max_connection_buffer: 8192,
+        incremental_quantum: 128,
+        work_conserving: true,
+    }
+}
+
+fn exchange(inout cd: Driver, inout c: ClientCore, inout sd: Driver, inout s: ServerCore) -> bool {
+    pump(inout cd, inout c, inout sd, inout s, 19, 32)
+}
+
+fn pump(
+    inout cd: Driver,
+    inout c: ClientCore,
+    inout sd: Driver,
+    inout s: ServerCore,
+    packet_size: u64,
+    turns: u64,
+) -> bool {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(packet_size, 0);
+    for _round in 0..turns {
+        let n = warp_client_poll(inout cd, inout c, inout wire.as_slice_mut());
+        if n > 0 && warp_receive(inout sd.io, in wire[0..n]) != Result::Ok(()) {
+            return false;
+        }
+        let m = warp_server_poll(inout sd, inout s, inout wire.as_slice_mut());
+        if m > 0 && warp_receive(inout cd.io, in wire[0..m]) != Result::Ok(()) {
+            return false;
+        }
+        if n == 0 && m == 0 {
+            return c.conn.error == Option::None && s.conn.error == Option::None;
+        }
+    }
+    false
+}
+
+fn urgent_first(window: u64, connection: u64, urgent: u64) -> bool eff [Fail[WarpError]] {
+    let body_len: u64 = 150000;
+    let mut cfg = config();
+    cfg.max_body_bytes = body_len;
+    cfg.max_frame_payload = body_len;
+    cfg.max_stream_buffer = 262144;
+    cfg.max_connection_buffer = 1048576;
+    let mut p = params();
+    p.initial_max_data = connection;
+    p.initial_max_stream_data_bidi_local = window;
+    p.initial_max_stream_data_bidi_remote = window;
+    let client = transport(false, p, p, 16);
+    let server = transport(true, p, p, 16);
+    let mut cd = driver_new(sink client, cfg);
+    let mut sd = driver_new(sink server, cfg);
+    let mut c = client_core_new(cfg);
+    let mut s = server_core_new(cfg);
+    if !exchange(inout cd, inout c, inout sd, inout s) {
+        return false;
+    }
+    let mut ids = ChunkSeq::new[u64]();
+    for i in 0..2 {
+        let mut fields = headers_new();
+        let priority = if i == urgent { "u=0" } else { "u=6" };
+        let path = if i == urgent { "/page" } else { "/bulk" };
+        headers_add(inout fields, in "priority".as_bytes(), in priority.as_bytes(), false);
+        let id = match warp_request(
+            inout cd,
+            inout c,
+            in "GET".as_bytes(),
+            in "https".as_bytes(),
+            in "prism.test".as_bytes(),
+            in path.as_bytes(),
+            in "".as_bytes(),
+            in fields,
+            in "".as_bytes(),
+            false,
+        ) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        ids.push(id);
+    }
+    if !exchange(inout cd, inout c, inout sd, inout s) {
+        return false;
+    }
+    let mut requests = warp_events(inout s.conn);
+    let mut body = ChunkSeq::new[u8]();
+    for i in 0..body_len {
+        body.push(wrapping_u8(i *% 31 +% 2));
+    }
+    let fields = headers_new();
+    for _request in 0..2 {
+        let req = next_event(inout requests);
+        if req.kind != EventKind::Request
+            || warp_response(inout sd, inout s, req.id, 200, in fields, in body.as_slice())
+                != Result::Ok(())
+        {
+            return false;
+        }
+    }
+    if !pump(inout cd, inout c, inout sd, inout s, 1200, 5000) {
+        return false;
+    }
+    let mut replies = warp_events(inout c.conn);
+    for i in 0..2 {
+        let reply = next_event(inout replies);
+        let content = event_bytes(in replies, reply.body);
+        if reply.kind != EventKind::Response
+            || reply.status != 200
+            || ids.try_get(if i == 0 { urgent } else { 1 -% urgent }) != Option::Some(reply.id)
+            || !content.as_slice().eq(in body.as_slice())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn scenario(window: u64, connection: u64, urgent: u64) -> bool {
+    handle Fail[WarpError] in {
+        urgent_first(window, connection, urgent)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+pub fn main() -> i32 {
+    if !scenario(32768, 262144, 1) {
+        1
+    } else if !scenario(524288, 1048576, 1) {
+        2
+    } else if !scenario(32768, 262144, 0) {
+        3
+    } else if !scenario(524288, 1048576, 0) {
+        4
+    } else {
+        0
+    }
+}
