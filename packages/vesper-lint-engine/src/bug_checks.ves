@@ -54,6 +54,7 @@ use @vesper/lint::checks::{CheckedRule, TautologyCheck, check_id};
 
 use @vesper-std/arena::idx_from_raw;
 
+use self::call_support::{applies, arity, callee_symbol, from_stream, operand, sole, spelled};
 use self::check_syntax::{
     call_argument,
     constant_of,
@@ -97,7 +98,6 @@ const MAX_DEPTH: u64 = 16;
 const NONE_PATH: Str = "Option::None";
 const SELF_NAME: Str = "self";
 const EPSILON_NAME: Str = "EPSILON";
-const STREAM_PACKAGE: Str = "stream";
 const NOT_FOUND: u64 = 0;
 
 /// The checks of one expression or block.
@@ -178,10 +178,6 @@ fn blank(b: u8) -> bool {
     b == SPACE || b == TAB || b == NEWLINE || b == CARRIAGE_RETURN
 }
 
-fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
-    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
-}
-
 // Whether the item name ends, or starts after its path, as `text`.
 fn contains_text(in name: Slice[u8], in text: Str) -> bool {
     let wanted = text.as_bytes();
@@ -198,83 +194,6 @@ fn contains_text(in name: Slice[u8], in text: Str) -> bool {
         }
     }
     false
-}
-
-// The called function's or method's name, or `none()`.
-fn called(in ast: Ast, call: ExprNode) -> u32 {
-    let callee = expr_at(in ast, call.a);
-    if callee.kind == EX_NAME {
-        callee.a
-    } else if callee.kind == EX_FIELD {
-        callee.b
-    } else {
-        none()
-    }
-}
-
-// A method's receiver counts as its first operand.
-fn method(in ast: Ast, call: ExprNode) -> u64 {
-    if expr_at(in ast, call.a).kind == EX_FIELD {
-        1
-    } else {
-        0
-    }
-}
-
-fn arity(in ast: Ast, call: ExprNode) -> u64 {
-    list_len(in ast, call.c) +% method(in ast, call)
-}
-
-fn operand(in ast: Ast, call: ExprNode, i: u64) -> u32 {
-    let skipped = method(in ast, call);
-    if i < skipped {
-        expr_at(in ast, call.a).a
-    } else {
-        call_argument(in ast, call, i -% skipped)
-    }
-}
-
-// Whether `id` calls `name` on `count` operands.
-fn applies(in ast: Ast, id: u32, in name: Str, count: u64) -> bool {
-    if id == none() {
-        return false;
-    }
-    let e = expr_at(in ast, id);
-    if e.kind != EX_CALL || arity(in ast, e) != count {
-        return false;
-    }
-    let symbol = called(in ast, e);
-    symbol != none() && names_item(in ast, symbol, in name)
-}
-
-// Whether the call is of `name` from the `stream` package.
-fn from_stream(in ast: Ast, call: ExprNode, in name: Str) -> bool {
-    let symbol = called(in ast, call);
-    if symbol == none() || !names_item(in ast, symbol, in name) {
-        return false;
-    }
-    let text = lint_name_bytes(in ast, symbol);
-    let path = item_start(in text.as_slice());
-    let package = STREAM_PACKAGE.as_bytes().len();
-    for i in 0..path {
-        if i +% package <= path && starts(in text.as_slice(), i, in STREAM_PACKAGE) {
-            return true;
-        }
-    }
-    false
-}
-
-// The value of a block without statements, or `id` itself.
-fn sole(in ast: Ast, id: u32) -> u32 {
-    if id == none() {
-        return id;
-    }
-    let e = expr_at(in ast, id);
-    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 && e.b != none() {
-        e.b
-    } else {
-        id
-    }
 }
 
 // The expression a block evaluates first, or `id` itself.
@@ -312,7 +231,7 @@ fn call_checks(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFin
     }
     let first = operand(in ast, e, 0);
     if count == 1 {
-        let symbol = called(in ast, e);
+        let symbol = callee_symbol(in ast, e);
         if symbol != none()
             && names_item(in ast, symbol, in "is_empty")
             && constant(in ast, first)
@@ -321,7 +240,7 @@ fn call_checks(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFin
         }
     } else if count == 2 {
         let second = operand(in ast, e, 1);
-        let symbol = called(in ast, e);
+        let symbol = callee_symbol(in ast, e);
         if symbol != none()
             && names_item(in ast, symbol, in "zip")
             && (none_value(in ast, first) || none_value(in ast, second))
@@ -554,7 +473,7 @@ fn unwraps_nothing(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[Idio
     if condition.kind != EX_CALL || arity(in ast, condition) != 1 {
         return;
     }
-    let symbol = called(in ast, condition);
+    let symbol = callee_symbol(in ast, condition);
     if symbol == none() {
         return;
     }
@@ -668,7 +587,7 @@ fn byte_offset_use(in ast: Ast, e: ExprNode, text: u32, name: u32) -> bool {
         base = e.a;
         offset = e.b;
     } else if e.kind == EX_CALL && arity(in ast, e) == 2 {
-        let symbol = called(in ast, e);
+        let symbol = callee_symbol(in ast, e);
         if symbol != none()
             && (names_item(in ast, symbol, in "char_at")
                 || names_item(in ast, symbol, in "next_char")
@@ -1021,14 +940,4 @@ fn repeated_array(
     }
     let code = check_id(CheckedRule::Tautology, TautologyCheck::ZeroRepeatSideEffects);
     add_finding(inout r#out, code, fi, from, tokens_start(in tokens, i) +% 1, 0);
-}
-
-fn starts(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
-    let wanted = text.as_bytes();
-    for i in 0..wanted.len() {
-        if bytes.try_get(from +% i) != wanted.try_get(i) {
-            return false;
-        }
-    }
-    true
 }

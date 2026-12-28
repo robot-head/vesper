@@ -1,0 +1,166 @@
+// Default `Ffi[StdProcess]` handler for `@vesper-std/io::Process` (WASIP2).
+use @vesper-std/io::{
+    CommandParts,
+    ExitStatus as EffExitStatus,
+    IoError as EffIoError,
+    Output as EffOutput,
+    PipelineError as EffPipelineError,
+    ProcChild as EffProcChild,
+    ProcCommand as EffProcCommand,
+    Process,
+    command_into_parts,
+    invalid_input as eff_invalid_input,
+    io_error as eff_io_error,
+    proc_child_consume,
+    unsupported as eff_unsupported,
+};
+use self::{
+    HostProcess,
+    command_status,
+    component_receipt_verdict,
+    id,
+    monotonic_nanos,
+    read_wait,
+    stdin_handle,
+    stdout_handle,
+    unix_seconds,
+    write_all,
+};
+
+const WASI_NO_STREAM: u64 = 18446744073709551615;
+
+fn has_nul_byte(in s: Slice[u8]) -> bool {
+    for i in 0..s.len() {
+        if s.try_get(i).unwrap_or(0) == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn wasi_spawn(sink cmd: EffProcCommand) -> Result[EffProcChild, EffIoError] {
+    let parts = command_into_parts(sink cmd);
+    let kind = if parts.has_nul {
+        eff_invalid_input()
+    } else {
+        eff_unsupported()
+    };
+    Result::Err(eff_io_error(kind, 0))
+}
+
+fn wasi_spawn_to(
+    sink cmd: EffProcCommand,
+    in destination: Slice[u8],
+) -> Result[EffProcChild, EffIoError] {
+    if destination.is_empty() || has_nul_byte(in destination) {
+        let _ = command_into_parts(sink cmd);
+        return Result::Err(eff_io_error(eff_invalid_input(), 0));
+    }
+    wasi_spawn(sink cmd)
+}
+
+fn wasi_pipeline(sink stages: ChunkSeq[CommandParts]) -> Result[EffOutput, EffPipelineError] {
+    let kind = match stages.try_get(0) {
+        Option::Some(p) => if p.has_nul {
+            eff_invalid_input()
+        } else {
+            eff_unsupported()
+        },
+        Option::None => eff_unsupported(),
+    };
+    Result::Err(EffPipelineError::PipelineSpawnFailed(0, eff_io_error(kind, 0)))
+}
+
+fn wasi_read_wait(stream: u64, max: u64, wait_ms: i64) -> Result[Option[ChunkSeq[u8]], EffIoError]
+    eff [HostProcess] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(max, 0);
+    match read_wait(stream, inout buf.as_slice_mut(), wait_ms) {
+        Result::Ok(got) => {
+            if got < 0 {
+                return Result::Ok(Option::None);
+            }
+            buf.truncate(wrapping_u64(got));
+            Result::Ok(Option::Some(buf))
+        },
+        Result::Err(e) => Result::Err(eff_io_error(e.kind, e.os)),
+    }
+}
+
+pub fn with_host_process[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Process, e],
+) -> T eff [HostProcess, e] {
+    handle Process in {
+        task()
+    } with {
+        return value => value,
+        spawn(cmd, resume) => resume(wasi_spawn(sink cmd)),
+        spawn_stdout_to(cmd, destination, resume) => {
+            resume(wasi_spawn_to(sink cmd, in destination.as_slice()))
+        },
+        send_input(_, _, _, resume) => {
+            let err: Result[u64, EffIoError] = Result::Err(eff_io_error(eff_unsupported(), 0));
+            resume(err)
+        },
+        close_input(_, resume) => resume(()),
+        wait_child(_, resume) => {
+            let err: Result[EffExitStatus, EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        wait_timeout(_, _, resume) => {
+            let err: Result[Option[EffExitStatus], EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        kill_tree(_, resume) => {
+            let err: Result[EffExitStatus, EffIoError] = Result::Err(
+                eff_io_error(eff_unsupported(), 0),
+            );
+            resume(err)
+        },
+        take_captured(_, resume) => {
+            resume((ChunkSeq::new[u8](), ChunkSeq::new[u8](), false))
+        },
+        child_stdout(_, resume) => resume(ChunkSeq::new[u8]()),
+        child_stderr(_, resume) => resume(ChunkSeq::new[u8]()),
+        child_truncated(_, resume) => resume(false),
+        child_output_stream(_, resume) => resume(WASI_NO_STREAM),
+        child_id(_, resume) => resume(0),
+        release(child, resume) => {
+            let _ = proc_child_consume(sink child);
+            resume(())
+        },
+        run_pipeline(stages, _timeout, resume) => resume(wasi_pipeline(sink stages)),
+        read_wait(stream, max, wait_ms, resume) => {
+            resume(wasi_read_wait(stream, max, wait_ms))
+        },
+        write_stream_all(stream, data, resume) => {
+            let res = match write_all(stream, in data.as_slice()) {
+                Result::Ok(n) => Result::Ok(n),
+                Result::Err(e) => Result::Err(eff_io_error(e.kind, e.os)),
+            };
+            resume(res)
+        },
+        stdin_handle(resume) => resume(stdin_handle()),
+        stdout_handle(resume) => resume(stdout_handle()),
+        monotonic_nanos(resume) => resume(monotonic_nanos()),
+        unix_seconds(resume) => resume(unix_seconds()),
+        exit(code, resume) => {
+            let _ = command_status(wrapping_u64(code));
+            resume(())
+        },
+        current_id(resume) => resume(id()),
+        command_status(code, resume) => resume(command_status(code)),
+        block_command_sigpipe(resume) => resume(Result::Ok(())),
+        component_receipt_verdict(manifest, receipt, pins, resume) => {
+            resume(component_receipt_verdict(
+                in manifest.as_slice(),
+                in receipt.as_slice(),
+                in pins.as_slice(),
+            ))
+        },
+    }
+}
