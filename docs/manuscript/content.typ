@@ -10567,7 +10567,11 @@ For end-to-end resilience and production inspection, `vesper test --sim` runs th
 
 === 36.6 Self-Hosted Router and Runtime Core (`@vesper/prism`)
 <ch-33-6>
-`@vesper/prism` (`packages/vesper-prism`) and `@vesper/prism-h3` (`packages/vesper-prism-h3`) are Vesper-only packages with no Rust crate counterparts. `@vesper/prism` implements the compressed radix-tree route matcher, typed path-segment extraction, `Responder` typestate transitions (`HeadersPending -> StreamingBody | UpgradedWebSocket -> ResponseSent`, including `RST_STREAM` / `STOP_SENDING` peer-disconnect disposal), and the `@route` effect-row auditor that rejects unintended global `Alloc` dependencies in favor of per-request `req: Region` arenas; `@vesper/prism-h3` layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams.
+The Prism packages are Vesper-only, with no Rust crate counterparts.
+
+`@vesper/prism` (`packages/vesper-prism`) is the server a program starts. It serves HTTP/1.1 over TCP on Linux and macOS, many connections on one thread, with limits on the number of connections, on how long a request may take to arrive and on how long a connection may be silent. `server_listen` opens it. `serve`, or one `server_step` at a time, calls the program's handler with the decoded request and a `linear` `Responder[HeadersPending]`, which the handler turns into the `ResponseSent` it returns. An abortable effect cannot be performed while the responder is live (`E0402`). `examples/prism-server` is a complete program.
+
+`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. HTTP/2 stops at framing (`@vesper/prism-http2`) and HPACK (`@vesper/prism-hpack`). The WebSocket upgrade and `WsSession`, streaming response bodies, per-request `Region` arenas and the `@route` effect-row auditor are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
