@@ -32,6 +32,7 @@ use @vesper/front::lex::{token_end, token_kind, token_start, trivia_kind};
 use self::big::{Big, as_u64, parse_int};
 use self::discover::toks;
 use self::util::{
+    U32_MASK,
     add,
     byte,
     inc,
@@ -80,6 +81,12 @@ pub copy struct OptNum {
 }
 
 // `TestAttr` (without `extra`, which nothing reads).
+const TIMEOUT_FIELD: Str = "timeout_ms";
+const SEED_FIELD: Str = "seed";
+const MAX_STACK_FIELD: Str = "max_stack";
+const MAX_CYCLES_FIELD: Str = "max_cycles";
+const ZERO_ALLOC_FIELD: Str = "zero_alloc";
+
 pub copy struct TestAttr {
     start: u64,
     end: u64,
@@ -91,6 +98,9 @@ pub copy struct TestAttr {
     cases: OptNum,
     sim_schedules: OptNum,
     fault_profile: OptText,
+    timeout_ms: OptNum,
+    seed: OptNum,
+    invalid_option: bool,
     max_stack: OptNum,
     max_cycles: OptNum,
     zero_alloc_has: bool,
@@ -158,7 +168,7 @@ fn no_big() -> Big {
     Big { ok: false, neg: false, hi: 0, lo: 0 }
 }
 
-pub fn test_attr_new(start: u64, end: u64) -> TestAttr {
+pub fn new_test_attr(start: u64, end: u64) -> TestAttr {
     TestAttr {
         start,
         end,
@@ -170,6 +180,9 @@ pub fn test_attr_new(start: u64, end: u64) -> TestAttr {
         cases: no_num(),
         sim_schedules: no_num(),
         fault_profile: no_text(),
+        timeout_ms: no_num(),
+        seed: no_num(),
+        invalid_option: false,
         max_stack: no_num(),
         max_cycles: no_num(),
         zero_alloc_has: false,
@@ -396,8 +409,7 @@ impl Stream {
         OptNum { has: ok, value: number }
     }
 
-    // `apply_test_kv`: an invalid value leaves the field as it was (and
-    // the Rust parser reports a diagnostic nothing reads).
+    // A malformed or duplicate option must never downgrade a gated test.
     fn apply(
         in self,
         inout attr.{
@@ -405,8 +417,11 @@ impl Stream {
             expect_error,
             expected_span,
             fault_profile,
+            invalid_option,
             max_cycles,
             max_stack,
+            seed,
+            timeout_ms,
             message,
             primary,
             related,
@@ -421,55 +436,77 @@ impl Stream {
     ) {
         if is_text(in src, key_start, key_end, in "expect_error") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.expect_error = opt_text;
-            }
+            attr.invalid_option = attr.invalid_option
+                || attr.expect_error.has
+                || !opt_text.has
+                || opt_text.text_start == opt_text.text_end;
+            attr.expect_error = opt_text;
         } else if is_text(in src, key_start, key_end, in "primary") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.primary = opt_text;
-            }
+            attr.invalid_option = attr.invalid_option || attr.primary.has || !opt_text.has;
+            attr.primary = opt_text;
         } else if is_text(in src, key_start, key_end, in "related") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.related = opt_text;
-            }
+            attr.invalid_option = attr.invalid_option || attr.related.has || !opt_text.has;
+            attr.related = opt_text;
         } else if is_text(in src, key_start, key_end, in "message") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.message = opt_text;
-            }
+            attr.invalid_option = attr.invalid_option || attr.message.has || !opt_text.has;
+            attr.message = opt_text;
         } else if is_text(in src, key_start, key_end, in "span") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.expected_span = opt_text;
-            }
+            attr.invalid_option = attr.invalid_option || attr.expected_span.has || !opt_text.has;
+            attr.expected_span = opt_text;
         } else if is_text(in src, key_start, key_end, in "cases") {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.cases = opt_num;
-            }
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option
+                || attr.cases.has
+                || !number.has
+                || number.value == 0
+                || number.value > U32_MASK;
+            attr.cases = number;
         } else if is_text(in src, key_start, key_end, in "sim_schedules") {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.sim_schedules = opt_num;
-            }
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option
+                || attr.sim_schedules.has
+                || !number.has
+                || number.value == 0
+                || number.value > U32_MASK;
+            attr.sim_schedules = number;
         } else if is_text(in src, key_start, key_end, in "fault_profile") {
             let opt_text = self.opt_str(value);
-            if opt_text.has {
-                attr.fault_profile = opt_text;
-            }
-        } else if is_text(in src, key_start, key_end, in "max_stack") {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.max_stack = opt_num;
-            }
-        } else if is_text(in src, key_start, key_end, in "max_cycles") {
-            let opt_num = self.opt_u64(value);
-            if opt_num.has {
-                attr.max_cycles = opt_num;
-            }
-        } else if is_text(in src, key_start, key_end, in "zero_alloc") && value.tag == V_BOOL {
+            attr.invalid_option = attr.invalid_option
+                || attr.fault_profile.has
+                || !opt_text.has
+                || opt_text.text_start == opt_text.text_end;
+            attr.fault_profile = opt_text;
+        } else if is_text(in src, key_start, key_end, in TIMEOUT_FIELD) {
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option
+                || attr.timeout_ms.has
+                || !number.has
+                || number.value == 0;
+            attr.timeout_ms = number;
+        } else if is_text(in src, key_start, key_end, in SEED_FIELD) {
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option || attr.seed.has || !number.has;
+            attr.seed = number;
+        } else if is_text(in src, key_start, key_end, in MAX_STACK_FIELD) {
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option
+                || attr.max_stack.has
+                || !number.has
+                || number.value == 0;
+            attr.max_stack = number;
+        } else if is_text(in src, key_start, key_end, in MAX_CYCLES_FIELD) {
+            let number = self.opt_u64(value);
+            attr.invalid_option = attr.invalid_option
+                || attr.max_cycles.has
+                || !number.has
+                || number.value == 0;
+            attr.max_cycles = number;
+        } else if is_text(in src, key_start, key_end, in ZERO_ALLOC_FIELD) {
+            attr.invalid_option = attr.invalid_option || attr.zero_alloc_has || value.tag != V_BOOL;
             attr.zero_alloc_has = true;
             attr.zero_alloc = value.bool_value;
         }
@@ -483,7 +520,7 @@ impl Stream {
     fn test_attr(inout self, in src: Slice[u8]) -> TestAttr {
         let (at_start, at_end) = self.bump();
         let (word_start, word_end) = self.bump();
-        let mut attr = test_attr_new(at_start, word_end);
+        let mut attr = new_test_attr(at_start, word_end);
         if self.kind() != k_l_paren() {
             return attr;
         }
@@ -605,7 +642,7 @@ impl Stream {
         let mut brace_depth: u64 = 0;
         let mut test_block = false;
         let mut has_test = false;
-        let mut test = test_attr_new(0, 0);
+        let mut test = new_test_attr(0, 0);
         let mut decl_start = src.len();
         loop {
             if self.kind() == k_eof() {
@@ -815,7 +852,7 @@ fn fn_at(in attrs: Attrs, i: u64) -> FnAttrs {
             name_start: 0,
             name_end: 0,
             has_test: false,
-            test: test_attr_new(0, 0),
+            test: new_test_attr(0, 0),
             case_start: 0,
             case_count: 0,
             named_case_start: 0,
@@ -938,6 +975,28 @@ test {
             && f.has_test
             && number(f.test.sim_schedules, 256)
             && text_is(in attrs, f.test.fault_profile, in "TornWalSector")
+    }
+
+    fn test_timeout_seed_and_duplicate_gates() -> bool {
+        let src = "@test(timeout_ms=30_000, seed=0xffff_ffff_ffff_ffff) fn timed() {}\n@test(max_cycles=10, max_cycles=20) fn dup() {}\n@test(timeout_ms=0) fn unbounded() {}\n@test(zero_alloc=1) fn bad() {}";
+        let attrs = attrs_of(in src);
+        let first = fn_at(in attrs, 0).test;
+        number(first.timeout_ms, 30000)
+            && number(first.seed, 0xffffffffffffffff)
+            && !first.invalid_option
+            && fn_at(in attrs, 1).test.invalid_option
+            && fn_at(in attrs, 2).test.invalid_option
+            && fn_at(in attrs, 3).test.invalid_option
+    }
+
+    fn test_invalid_options_cannot_become_unit_tests() -> bool {
+        let src = "@test(cases=0) fn none() {}\n@test(sim_schedules=4294967296) fn wrap() {}\n@test(fault_profile=0) fn unfaulted() {}\n@test(expect_error=1) fn ambiguous() {}\n@test(cases=1,cases=2) fn dup() {}";
+        let attrs = attrs_of(in src);
+        fn_at(in attrs, 0).test.invalid_option
+            && fn_at(in attrs, 1).test.invalid_option
+            && fn_at(in attrs, 2).test.invalid_option
+            && fn_at(in attrs, 3).test.invalid_option
+            && fn_at(in attrs, 4).test.invalid_option
     }
 
     fn test_hardware_and_budget_gates_with_fip_and_pub_orderings() -> bool {
