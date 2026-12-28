@@ -18,12 +18,21 @@ use self::{
     SUBSET_PRED_INDEX,
     SUBSET_REFINEMENT_TYPE_NAME,
     TYPE_NAMED,
+    TYPE_TUPLE,
+    adt_at,
     expr_at,
+    field_at,
+    find_local_adt_node,
+    fn_node_at,
+    item_at,
+    item_count,
     list_at,
     list_len,
     lit_at,
     none,
+    param_at,
     type_at,
+    variant_at,
 };
 use self::contracts::spells;
 use self::lower::fold_integer_suffix_kind;
@@ -269,5 +278,95 @@ pub fn packed_alias(in a: Ast, ty: u32) -> (u8, u64) {
     match canonical_witness(in a, ty) {
         Option::Some(witness) => (ALIAS_PACKED, witness),
         Option::None => (ALIAS_UNPACKABLE, 0),
+    }
+}
+
+const FN_ITEM: u8 = 2;
+
+fn holds_in(in a: Ast, list: u32, inout seen: ChunkSeq[u32]) -> bool {
+    for i in 0..list_len(in a, list) {
+        if holds_refinement(in a, list_at(in a, list, i), inout seen) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a value of type `ty` holds one of a refinement type, looking into the
+// structs and enums this module declares. `seen` names the ones already looked
+// into.
+fn holds_refinement(in a: Ast, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let node = type_at(in a, ty);
+    if node.kind == TYPE_TUPLE {
+        return holds_in(in a, node.a, inout seen);
+    }
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    if spells(in a, node.a, in SUBSET_REFINEMENT_TYPE_NAME) || holds_in(in a, node.b, inout seen) {
+        return true;
+    }
+    for i in 0..seen.len() {
+        if seen.try_get(i) == Option::Some(node.a) {
+            return false;
+        }
+    }
+    seen.push(node.a);
+    let declared = find_local_adt_node(in a, node.a);
+    if declared == none() {
+        return false;
+    }
+    let adt = adt_at(in a, declared);
+    for v in 0..list_len(in a, adt.variants) {
+        let variant = variant_at(in a, list_at(in a, adt.variants, v));
+        for f in 0..list_len(in a, variant.fields) {
+            let field = field_at(in a, list_at(in a, variant.fields, f));
+            if holds_refinement(in a, field.ty, inout seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the function `entry` takes a value that holds one of a refinement
+// type. A host that calls it has not proved the refinement.
+pub fn takes_refinement(in a: Ast, entry: Str) -> bool {
+    for i in 0..item_count(in a) {
+        let item = item_at(in a, i);
+        if item.kind == FN_ITEM {
+            let found = fn_node_at(in a, item.node);
+            if spells(in a, found.name, in entry) {
+                for p in 0..list_len(in a, found.params) {
+                    let param = param_at(in a, list_at(in a, found.params, p));
+                    let mut seen = ChunkSeq::new[u32]();
+                    if holds_refinement(in a, param.ty, inout seen) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test {
+    use self::lower::lower_source;
+
+    fn refused(in source: Str) -> bool {
+        takes_refinement(in lower_source(in source).ast, "f")
+    }
+
+    @test
+    fn test_an_entry_that_takes_a_refined_value_is_found() -> bool {
+        refused("fn f(x: { v: u8 | v < 10 }) -> u8 { x }")
+            && refused("struct S { n: { v: u8 | v < 10 } } fn f(s: S) -> u8 { s.n }")
+            && refused("struct S { n: u8 } fn f(x: (S, { v: u8 | v < 10 })) -> u8 { 0 }")
+            && !refused("struct S { next: Option[S], n: u8 } fn f(s: S) -> u8 { s.n }")
+            && !refused("fn f(x: u8) -> { v: u8 | v < 10 } { 1 }")
+            && !refused("fn g(x: { v: u8 | v < 10 }) -> u8 { x } fn f(x: u8) -> u8 { x }")
     }
 }
