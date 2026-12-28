@@ -116,6 +116,8 @@ use self::cfg::{
     ARG_ROOT,
     ARG_WORDS,
     ArrayOp,
+    CONSTRUCTOR_COUNT_AT,
+    CONSTRUCTOR_FIELDS_AT,
     EFFECT_SEPARATOR,
     Fun,
     NONE32,
@@ -178,6 +180,11 @@ use self::ty::{emit_ty, primitive, spells, ty_check};
 pub const LOOP_REFUSAL: Str = "Lean extraction requires a pure CFG for iterative control flow and a tail expression for returns";
 pub const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extraction";
 pub const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
+// A literal's words are its kind, then its value's low and high words.
+pub const LITERAL_HIGH_AT: u64 = 2;
+// The index of a 64-bit word's sign bit.
+pub const SIGN_BIT: u32 = 63;
+const REFUTABLE_BIND_REFUSAL: Str = "Lean extraction does not support a `match` on an enum variant with a guard, a number inside the pattern or `|` between variants";
 // The name of a branch's condition hypothesis, which no source name spells.
 const BRANCH_HYPOTHESIS: Str = "_$branch";
 // The names a range test binds, before their index.
@@ -1368,7 +1375,7 @@ fn nat_u64(inout builder.{names, words}: B, value: u64) {
 
 // `(x as f32).to_bits()` of the f64 with bits `bits`, round to nearest even.
 pub fn f32_bits(bits: u64) -> u64 {
-    let sign = wrapping_shl_u64(wrapping_shr_u64(bits, 63), 31);
+    let sign = wrapping_shl_u64(wrapping_shr_u64(bits, SIGN_BIT), 31);
     let exp = wrapping_shr_u64(bits, 52) & 2047;
     let mant = bits & 4503599627370495;
     if exp == 2047 {
@@ -1411,9 +1418,9 @@ pub fn f32_bits(bits: u64) -> u64 {
 fn literal(inout builder: B, in types: Types, in env: X, i: u64, ty: u32) {
     let kind = env.program.op(i);
     let lo = env.program.op(inc(i));
-    let hi = env.program.op(add(i, 2));
+    let hi = env.program.op(add(i, LITERAL_HIGH_AT));
     if kind == Lit::Int {
-        if wrapping_shr_u64(hi, 63) != 0 {
+        if wrapping_shr_u64(hi, SIGN_BIT) != 0 {
             // the magnitude of a negative i128
             let neg_lo = (lo ^ 18446744073709551615) +% 1;
             let mut neg_hi = hi ^ 18446744073709551615;
@@ -1451,19 +1458,62 @@ fn literal(inout builder: B, in types: Types, in env: X, i: u64, ty: u32) {
 
 // ----- patterns ---------------------------------------------------------------------
 
+// Where a `Box` pattern, a constructor pattern of one field, holds that field's
+// name and its pattern.
+const BOX_FIELD_NAME_AT: u64 = PATTERN_HEAD_WORDS + CONSTRUCTOR_FIELDS_AT;
+const BOX_SUBPATTERN_AT: u64 = BOX_FIELD_NAME_AT + 1;
+
 // Whether the pattern at `i` is a built-in `Box` pattern (`is_box_pattern`).
 fn box_pattern(in builder: B, in env: X, i: u64) -> bool {
     if !env.fip || env.program.op(i) != Pat::Constructor {
         return false;
     }
-    let name = n32(env.program.op(add(i, 3)));
-    let field_count = env.program.op(add(i, 5));
+    let name = n32(env.program.op(add(i, PATTERN_HEAD_WORDS)));
+    let field_count = env.program.op(add(i, add(PATTERN_HEAD_WORDS, CONSTRUCTOR_COUNT_AT)));
     if !(spells(in builder, name, in "Box") || spells(in builder, name, in "Box::Box"))
         || field_count != 1
     {
         return false;
     }
-    spells(in builder, n32(env.program.op(add(i, 6))), in "0")
+    spells(in builder, n32(env.program.op(add(i, BOX_FIELD_NAME_AT))), in "0")
+}
+
+// Whether the pattern at `i` can fail to match, at any depth: it names one
+// variant of an enum that has others. A Lean `let` cannot hold such a pattern.
+fn refutable(in builder: B, in env: X, i: u64) -> bool {
+    if box_pattern(in builder, in env, i) {
+        return refutable(in builder, in env, add(i, BOX_SUBPATTERN_AT));
+    }
+    let kind = env.program.op(i);
+    let payload = add(i, PATTERN_HEAD_WORDS);
+    if kind == Pat::Tuple {
+        let count = env.program.op(payload);
+        let mut cursor = inc(payload);
+        for m in 0..count {
+            if refutable(in builder, in env, cursor) {
+                return true;
+            }
+            cursor = pattern_end(in env.program, cursor);
+        }
+    } else if kind == Pat::Constructor {
+        let ctor = lookup_constructor(in builder, in env.world, n32(env.program.op(payload)));
+        if ctor == NONE64 {
+            return false;
+        }
+        let adt = adt_of(in env.world, ctor);
+        if adt.is_enum && adt.vn > 1 {
+            return true;
+        }
+        let field_count = env.program.op(add(payload, CONSTRUCTOR_COUNT_AT));
+        let mut cursor = add(payload, CONSTRUCTOR_FIELDS_AT);
+        for m in 0..field_count {
+            if refutable(in builder, in env, inc(cursor)) {
+                return true;
+            }
+            cursor = pattern_end(in env.program, inc(cursor));
+        }
+    }
+    false
 }
 
 // A range pattern's words after its head: whether it holds its last value,
@@ -1472,11 +1522,20 @@ const RANGE_INCLUSIVE_AT: u64 = PATTERN_HEAD_WORDS;
 const RANGE_FIRST_AT: u64 = PATTERN_HEAD_WORDS + 1;
 const RANGE_LAST_AT: u64 = RANGE_FIRST_AT + PATTERN_HEAD_WORDS + LITERAL_BODY_WORDS;
 
-// Whether the pattern at `i` is a range or holds one.
+// Whether the pattern at `i` is a negative number, which Lean's patterns do not
+// match on a signed machine word: the arm tests it as the range that holds it.
+fn negative_number(in program: Program, i: u64) -> bool {
+    let payload = add(i, PATTERN_HEAD_WORDS);
+    program.op(i) == Pat::Literal
+        && program.op(payload) == Lit::Int
+        && wrapping_shr_u64(program.op(add(payload, LITERAL_HIGH_AT)), SIGN_BIT) != 0
+}
+
+// Whether the pattern at `i` is tested by comparisons, or holds one that is.
 fn holds_range(in program: Program, i: u64) -> bool {
     let kind = program.op(i);
     let payload = add(i, PATTERN_HEAD_WORDS);
-    if kind == Pat::Range {
+    if kind == Pat::Range || negative_number(in program, i) {
         return true;
     }
     if kind == Pat::Tuple {
@@ -1488,8 +1547,8 @@ fn holds_range(in program: Program, i: u64) -> bool {
             cursor = pattern_end(in program, cursor);
         }
     } else if kind == Pat::Constructor {
-        let mut cursor = add(payload, 3);
-        for m in 0..program.op(add(payload, 2)) {
+        let mut cursor = add(payload, CONSTRUCTOR_FIELDS_AT);
+        for m in 0..program.op(add(payload, CONSTRUCTOR_COUNT_AT)) {
             if holds_range(in program, inc(cursor)) {
                 return true;
             }
@@ -1511,14 +1570,23 @@ fn arm_range_test(
 ) {
     let mark = builder.at();
     let mut ranges = take_vector[u64](inout builder.work.words);
-    pattern(inout builder, in types, in env, monadic, i, true, inout ranges);
+    pattern(inout builder, in types, in env, monadic, i, true, false, inout ranges);
     let tested = builder.since(mark);
     let mut bounds = empty();
     for k in 0..ranges.len() {
         let at = u64_at(in ranges, k);
-        let first_at = add(at, add(RANGE_FIRST_AT, PATTERN_HEAD_WORDS));
-        let last_at = add(at, add(RANGE_LAST_AT, PATTERN_HEAD_WORDS));
-        let inclusive = env.program.op(add(at, RANGE_INCLUSIVE_AT)) != 0;
+        let single = negative_number(in env.program, at);
+        let first_at = if single {
+            add(at, PATTERN_HEAD_WORDS)
+        } else {
+            add(at, add(RANGE_FIRST_AT, PATTERN_HEAD_WORDS))
+        };
+        let last_at = if single {
+            first_at
+        } else {
+            add(at, add(RANGE_LAST_AT, PATTERN_HEAD_WORDS))
+        };
+        let inclusive = single || env.program.op(add(at, RANGE_INCLUSIVE_AT)) != 0;
         let name = builder.numbered(in RANGE_VALUE, k);
         let name_mark = builder.at();
         builder.sref(name);
@@ -1542,9 +1610,11 @@ fn arm_range_test(
     builder.paste(in words);
 }
 
-// `Emitter::pattern` of the pattern at `i`. A range is `_`, or, in the pattern
-// of a range test (`testing`), the name numbered by the range's position in
-// `ranges`, which receives the pattern's index; a test binds no other name.
+// `Emitter::pattern` of the pattern at `i`. A range or a negative number is
+// `_`, or, in the pattern of a range test (`testing`), the name numbered by its
+// position in `ranges`, which receives the pattern's index; a test binds no other
+// name. In the pattern of a `let` (`binding`) every number is `_`: the arm that
+// runs it has already matched.
 fn pattern(
     inout builder: B,
     in types: Types,
@@ -1552,31 +1622,46 @@ fn pattern(
     monadic: bool,
     i: u64,
     testing: bool,
+    binding: bool,
     inout ranges: ChunkSeq[u64],
 ) {
     if box_pattern(in builder, in env, i) {
-        pattern(inout builder, in types, in env, monadic, add(i, 7), testing, inout ranges);
+        pattern(
+            inout builder,
+            in types,
+            in env,
+            monadic,
+            add(i, BOX_SUBPATTERN_AT),
+            testing,
+            binding,
+            inout ranges,
+        );
         return;
     }
     let kind = env.program.op(i);
-    let payload = add(i, 3);
+    let payload = add(i, PATTERN_HEAD_WORDS);
     if kind == Pat::Bind && !testing {
         builder.w(P_BIND);
         let name = builder.local_symbol(monadic, n32(env.program.op(payload)));
         builder.ident(name);
-    } else if kind == Pat::Range && testing {
+    } else if (kind == Pat::Range || negative_number(in env.program, i)) && testing {
         let name = builder.numbered(in RANGE_VALUE, ranges.len());
         ranges.push(i);
         builder.w(P_BIND);
         builder.ident(name);
-    } else if kind == Pat::Wild || kind == Pat::Bind || kind == Pat::Range {
+    } else if kind == Pat::Wild
+        || kind == Pat::Bind
+        || kind == Pat::Range
+        || negative_number(in env.program, i)
+        || (binding && kind == Pat::Literal)
+    {
         builder.w(P_WILD);
     } else if kind == Pat::Literal {
         let lit_kind = env.program.op(payload);
         if lit_kind == Lit::Int {
             builder.w(P_INT);
             builder.w(env.program.op(inc(payload)));
-            builder.w(env.program.op(add(payload, 2)));
+            builder.w(env.program.op(add(payload, LITERAL_HIGH_AT)));
         } else if lit_kind == Lit::Bool {
             builder.w(P_BOOL);
             builder.w(env.program.op(inc(payload)));
@@ -1601,7 +1686,16 @@ fn pattern(
         }
         let mut cursor = inc(payload);
         for m in 0..count {
-            pattern(inout builder, in types, in env, monadic, cursor, testing, inout ranges);
+            pattern(
+                inout builder,
+                in types,
+                in env,
+                monadic,
+                cursor,
+                testing,
+                binding,
+                inout ranges,
+            );
             cursor = pattern_end(in env.program, cursor);
         }
     } else if kind == Pat::Constructor {
@@ -1617,10 +1711,10 @@ fn pattern(
         constructor_name(inout builder, in env.world, ctor);
         builder.quiet = builder.quiet -% 1;
         builder.w(w(variant.fc));
-        let field_count = env.program.op(add(payload, 2));
+        let field_count = env.program.op(add(payload, CONSTRUCTOR_COUNT_AT));
         for field_index in 0..w(variant.fc) {
             let field = env.world.field(add(w(variant.fa), field_index)).name;
-            let mut cursor = add(payload, 3);
+            let mut cursor = add(payload, CONSTRUCTOR_FIELDS_AT);
             let mut at = NONE64;
             for m in 0..field_count {
                 if at == NONE64 && n32(env.program.op(cursor)) == field {
@@ -1632,7 +1726,16 @@ fn pattern(
                 builder.fail(in "missing pattern field");
                 builder.w(P_WILD);
             } else {
-                pattern(inout builder, in types, in env, monadic, at, testing, inout ranges);
+                pattern(
+                    inout builder,
+                    in types,
+                    in env,
+                    monadic,
+                    at,
+                    testing,
+                    binding,
+                    inout ranges,
+                );
             }
         }
         constructor_check(inout builder, in env.world, ctor);
@@ -2469,6 +2572,9 @@ fn instruction(
         return inc(published);
     }
     if op == Op::Bind {
+        if refutable(in builder, in env, inc(operand_at)) {
+            builder.fail(in REFUTABLE_BIND_REFUSAL);
+        }
         builder.w(S_LET);
         builder.w(0);
         let mut ranges = take_vector[u64](inout builder.work.words);
@@ -2479,6 +2585,7 @@ fn instruction(
             emitter.monadic,
             inc(operand_at),
             false,
+            true,
             inout ranges,
         );
         return_vector[u64](inout builder.work.words, sink ranges);
@@ -3045,8 +3152,8 @@ fn indirect(inout builder: B, inout types: Types, in env: X, in emitter: S, inst
 
 // Whether `text` begins with `prefix`.
 fn begins(in text: ChunkSeq[u8], in prefix: Str) -> bool {
-    let prefix = prefix.as_bytes();
-    text.len() >= prefix.len() && text.as_slice()[0..prefix.len()].eq(in prefix)
+    let wanted = prefix.as_bytes();
+    text.len() >= wanted.len() && text.as_slice()[0..wanted.len()].eq(in wanted)
 }
 
 // A field of a handle's structure that a library operation reads.
@@ -3722,7 +3829,7 @@ fn slot_take_gap(in builder: B, in env: X, in emitter: S, arms: u64, pattern_at:
     let ctor = lookup_constructor(
         in builder,
         in env.world,
-        n32(env.program.op(add(pattern_at, 3))),
+        n32(env.program.op(add(pattern_at, PATTERN_HEAD_WORDS))),
     );
     ctor != NONE64 && adt_of(in env.world, ctor).vn > 1
 }
@@ -3823,6 +3930,7 @@ fn terminator(
                 in env,
                 emitter.monadic,
                 if bound == NONE64 { pattern_at } else { bound },
+                false,
                 false,
                 inout ranges,
             );

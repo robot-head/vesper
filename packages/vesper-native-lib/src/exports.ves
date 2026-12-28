@@ -21,6 +21,7 @@ use @vesper/cranelift-native::api::{
     call_conv_default,
     create_block,
     data_align,
+    data_define,
     data_new,
     data_zeroinit,
     declare_data,
@@ -50,7 +51,7 @@ use @vesper/cranelift-native::api::{
     ty_i128,
     ty_i64,
 };
-use @vesper/vasm::ASSEMBLY_TRAILER;
+use @vesper/vasm::{ASSEMBLY_TRAILER, VERIFIER_TRAILER};
 use super::{MALFORMED, NO_CALLEE, Reader, SET, UNKNOWN_FUNCTION, at64};
 use super::declare::{Declared, Exports};
 // What `compile_exports` (src/native_export.rs) defines after the walk:
@@ -125,18 +126,28 @@ fn expects_live_counters(in req: Slice[u8], in reader: Reader) -> bool {
 // The optional trailers after the v2 section, each a tag word and its
 // payload: `SET` asks for the cumulative allocation counters and has none;
 // `ASSEMBLY_TRAILER` (@vesper/vasm) carries the `.vasm` files of the library,
-// as a length and its bytes.
+// and `VERIFIER_TRAILER` the source metadata of a library whose capabilities
+// are verified, each as a length and its bytes.
 pub struct Trailers {
     pub alloc_stats: bool,
     // Where the `.vasm` files are in the request; empty when it has none.
     pub assembly_start: u64,
     pub assembly_end: u64,
+    // Where the verifiers' metadata is; empty when the request has none.
+    pub verifier_start: u64,
+    pub verifier_end: u64,
 }
 
 // The trailers of the request whose wide-entry records `reader` is at. Read
 // without advancing the caller's reader.
 fn trailers(in req: Slice[u8], in reader: Reader) -> Trailers {
-    let mut found = Trailers { alloc_stats: false, assembly_start: 0, assembly_end: 0 };
+    let mut found = Trailers {
+        alloc_stats: false,
+        assembly_start: 0,
+        assembly_end: 0,
+        verifier_start: 0,
+        verifier_end: 0,
+    };
     let mut r = Reader { pos: reader.pos, bad: reader.bad };
     if !skip_wide_entries(in req, inout r) {
         return found;
@@ -159,6 +170,10 @@ fn trailers(in req: Slice[u8], in reader: Reader) -> Trailers {
             let (start, end) = r.span(in req);
             found.assembly_start = start;
             found.assembly_end = end;
+        } else if tag == VERIFIER_TRAILER {
+            let (start, end) = r.span(in req);
+            found.verifier_start = start;
+            found.verifier_end = end;
         } else {
             break;
         }
@@ -185,6 +200,22 @@ pub fn library_trailers(in req: Slice[u8]) -> Trailers {
     }
     let _ = r.span(in req); // calls input
     trailers(in req, in r)
+}
+
+// Keep the ABI record local. Embedding it adds no exported symbol or
+// relocation and changes no parameter or result type.
+pub fn define_record(inout m: Module, in record: Slice[u8]) -> bool {
+    let name = @vesper/codegen-export::record::RECORD_SYMBOL;
+    if has_data(in m, in name) || has_function(in m, in name) {
+        return false;
+    }
+    let mut data = match data_new() {
+        Some(data) => data,
+        None => return false,
+    };
+    data_define(inout data, in record);
+    let id = declare_data(inout m, in name.as_bytes(), linkage_local(), false);
+    define_data(inout m, id, sink data)
 }
 
 fn define_zeroed_data(

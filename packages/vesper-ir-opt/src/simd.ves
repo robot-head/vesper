@@ -1,0 +1,544 @@
+// Stage 4 vector equality saturation. Only pure register operations are
+// candidates. Keep the SSA number, type, and span of the result. A producer
+// may disappear only when this consumer is its sole use in the function.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{n32, u64_at, w};
+use @vesper/check-data::world::{BASELINE_BITS, BINARY_LANE_ARGS, DOT_GROUP_LANES, vector_lanes};
+use @vesper/egraph::simd::{compose, product_sum};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, PoolRow, Program};
+use @vesper/place-ir::codes::{Op, Pat, PoolKind, Tag};
+use @vesper/place-ir::tokens::thread_function;
+use @vesper/place-ir::vector::{
+    CONVERT_DOT,
+    CONVERT_SUM_QUADS,
+    CONVERT_WIDEN,
+    CONVERT_WIDEN_U16,
+    ELEM_F64,
+    ELEM_U16,
+    ELEM_U32,
+    ELEM_U8,
+    FAMILY_BINARY,
+    FAMILY_CONVERT,
+    FAMILY_SHUFFLE,
+    INTRINSIC_FAMILY_SHIFT,
+    INTRINSIC_OP_MASK,
+    LaneOp,
+    Scalable,
+    elem_float,
+    elem_width,
+    lane_label,
+    lane_op,
+};
+use self::view::fn_view;
+
+const NO_ROW: u64 = 18446744073709551615;
+const BIND_NAME: u64 = 4;
+const BIND_WORDS: u64 = BIND_NAME + 1;
+const READ_PATH: u64 = 1;
+const READ_PASS: u64 = 2;
+const READ_WORDS: u64 = 4;
+const BIND_AND_READ: u64 = 2;
+const COUNT: u64 = 1;
+const FIRST: u64 = 2;
+const SECOND: u64 = 3;
+const ADD: u64 = 0;
+const MUL: u64 = 2;
+const DOT_LABEL: Str = "Convert(Dot)";
+const DOT_ADD_LABEL: Str = "Convert(DotAdd)";
+const BYTE_BITS: u64 = 8;
+const MUL_ADD_LABEL: Str = "MulAdd";
+const SHUFFLE_LABEL: Str = "Shuffle";
+
+fn candidate(row: InstRow) -> bool {
+    row.op == Op::Vector && row.n > FIRST && row.has_token == 0 && row.fallible == 0
+}
+
+fn operation(in p: Program, in names: Names, row: InstRow) -> Option[LaneOp] {
+    if !candidate(row) {
+        return Option::None;
+    }
+    let pool = p.pool_row(p.op(row.a));
+    let mut label = ChunkSeq::new[u8]();
+    names.write(pool.label, inout label);
+    lane_op(in label)
+}
+
+fn family(in op: LaneOp) -> u64 {
+    op.intrinsic >> INTRINSIC_FAMILY_SHIFT
+}
+
+fn inner(in op: LaneOp) -> u64 {
+    op.intrinsic & INTRINSIC_OP_MASK
+}
+
+fn same_shape(in a: LaneOp, in b: LaneOp) -> bool {
+    a.elem == b.elem && a.lanes == b.lanes && a.scalable == b.scalable
+}
+
+// Collect uses across block boundaries, including branch arguments and
+// returns. A block can use the same value twice.
+fn count_uses(in p: Program, at: u64, n: u64, inout uses: ChunkSeq[u64]) {
+    for i in at..(at +% n) {
+        if p.tag(i) == Tag::Value {
+            let value = p.op(i);
+            let count = u64_at(in uses, value);
+            let _ = uses.try_set(value, count +% 1);
+        }
+    }
+}
+
+fn uses_of(in p: Program, f: FnRow, size: u64) -> ChunkSeq[u64] {
+    let mut uses = ChunkSeq::new[u64]();
+    uses.resize(size, 0);
+    for i in 0..f.bc {
+        let block = p.block(f.b0 +% i);
+        count_uses(in p, block.ta, block.tn, inout uses);
+        for j in 0..block.ic {
+            let row = p.inst(block.i0 +% j);
+            count_uses(in p, row.a, row.n, inout uses);
+        }
+    }
+    uses
+}
+
+fn definition(in defs: Slice[u64], block: BlockRow, value: u64) -> Option[u64] {
+    let index = defs.try_get(value)?;
+    if index == NO_ROW || index < block.i0 || index >= block.i0 +% block.ic {
+        return Option::None;
+    }
+    Option::Some(index)
+}
+
+// Treat a named, single-use register temporary like a nested expression.
+// Count place references across the entire function. A write, a borrow,
+// an extra read, a capture or another binding disqualifies the slot.
+// Reuse one symbol table across functions, keyed by the first block.
+copy struct Slot {
+    owner: u64,
+    first: u64,
+    mentions: u64,
+}
+
+fn note_places(
+    in p: Program,
+    inout slots: ChunkSeq[Slot],
+    owner: u64,
+    index: u64,
+    at: u64,
+    n: u64,
+) {
+    for i in at..(at +% n) {
+        if p.tag(i) != Tag::Name && p.tag(i) != Tag::OptName {
+            continue;
+        }
+        let name = p.op(i);
+        if let Option::Some(old) = slots.try_get(name) {
+            let mut slot = Slot { owner, first: index, mentions: 1 };
+            if old.owner == owner {
+                slot.first = old.first;
+                slot.mentions = old.mentions +% 1;
+            }
+            let _ = slots.try_set(name, slot);
+        }
+    }
+}
+
+fn register_temporary(
+    in p: Program,
+    in slots: Slice[Slot],
+    in defs: Slice[u64],
+    in uses: ChunkSeq[u64],
+    block: BlockRow,
+    value: u64,
+) -> Option[(u64, u64, u64)] {
+    let read_at = definition(in defs, block, value)?;
+    let read = p.inst(read_at);
+    if read.op != Op::Read
+        || read.n != READ_WORDS
+        || p.op(read.a +% READ_PASS) != TyPass::Sink
+        || p.path(p.op(read.a +% READ_PATH)).n != 0
+        || u64_at(in uses, value) != 1
+    {
+        return Option::None;
+    }
+    let name = p.op(read.a);
+    let slot = slots.try_get(name)?;
+    if slot.mentions != BIND_AND_READ || slot.first < block.i0 || slot.first >= read_at {
+        return Option::None;
+    }
+    let bind = p.inst(slot.first);
+    if bind.op != Op::Bind
+        || bind.n != BIND_WORDS
+        || p.op(bind.a +% 1) != Pat::Bind
+        || p.op(bind.a +% BIND_NAME) != name
+        || u64_at(in uses, w(bind.dest)) != 0
+    {
+        return Option::None;
+    }
+    let input = p.op(bind.a);
+    let start = definition(in defs, block, input)?;
+    let source = p.inst(start);
+    if start >= slot.first
+        || !candidate(source)
+        || source.ty != read.ty
+        || u64_at(in uses, input) != 1
+    {
+        return Option::None;
+    }
+    Option::Some((input, slot.first, read_at))
+}
+
+// f32 -> f64 is exact. Even the product of the two smallest f32
+// subnormals is a normal f64, and 24 + 24 significant bits fit in 53.
+// Other floating products can round before the add and must stay split.
+fn widened(in p: Program, in names: Names, in defs: Slice[u64], b: BlockRow, v: u64) -> bool {
+    let Option::Some(index) = definition(in defs, b, v) else {
+        return false;
+    };
+    let Option::Some(op) = operation(in p, in names, p.inst(index)) else {
+        return false;
+    };
+    family(in op) == FAMILY_CONVERT && inner(in op) == CONVERT_WIDEN
+}
+
+struct Rewrite {
+    removed: ChunkSeq[u64],
+    label: ChunkSeq[u8],
+    values: ChunkSeq[u64],
+}
+
+fn one_row(index: u64) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    rows.push(index);
+    rows
+}
+
+fn swizzle(in p: Program, in names: Names, index: u64, in outer: LaneOp) -> Option[Rewrite] {
+    let producer = p.inst(index);
+    let first = operation(in p, in names, producer)?;
+    if family(in first) != FAMILY_SHUFFLE
+        || !same_shape(in first, in outer)
+        || first.constants.len() != first.lanes
+        || outer.constants.len() != outer.lanes
+    {
+        return Option::None;
+    }
+    let minimum = if first.scalable == Scalable::Fixed {
+        first.lanes
+    } else {
+        vector_lanes(w(BASELINE_BITS), elem_width(first.elem) *% BYTE_BITS)
+    };
+    let map = compose(in first.constants.as_slice(), in outer.constants.as_slice(), minimum)?;
+    let mut values = ChunkSeq::new[u64]();
+    values.push(p.op(producer.a +% FIRST));
+    let label = lane_label(in outer, in SHUFFLE_LABEL, in map.as_slice());
+    Option::Some(Rewrite { removed: one_row(index), label, values })
+}
+
+fn multiply_add(
+    in p: Program,
+    in names: Names,
+    in defs: Slice[u64],
+    block: BlockRow,
+    index: u64,
+    accumulator: u64,
+    in sum: LaneOp,
+) -> Option[Rewrite] {
+    let producer = p.inst(index);
+    let product = operation(in p, in names, producer)?;
+    let dot = family(in product) == FAMILY_CONVERT && inner(in product) == CONVERT_DOT;
+    let valid = if dot {
+        sum.elem == ELEM_U32
+            && product.elem == ELEM_U8
+            && sum.lanes *% DOT_GROUP_LANES == product.lanes
+            && sum.scalable == Scalable::Fixed
+            && product.scalable == Scalable::Fixed
+    } else {
+        family(in product) == FAMILY_BINARY
+            && inner(in product) == MUL
+            && same_shape(in product, in sum)
+    };
+    if !valid || p.op(producer.a +% COUNT) != BINARY_LANE_ARGS {
+        return Option::None;
+    }
+    let x = p.op(producer.a +% FIRST);
+    let y = p.op(producer.a +% SECOND);
+    if elem_float(sum.elem)
+        && (sum.elem != ELEM_F64
+            || !widened(in p, in names, in defs, block, x)
+            || !widened(in p, in names, in defs, block, y))
+    {
+        return Option::None;
+    }
+    let (a, b, c) = product_sum(n32(x), n32(y), n32(accumulator), dot)?;
+    let mut values = ChunkSeq::new[u64]();
+    values.push(w(a));
+    values.push(w(b));
+    values.push(w(c));
+    let empty = ChunkSeq::new[u64]();
+    let name = if dot { DOT_ADD_LABEL } else { MUL_ADD_LABEL };
+    let label = lane_label(in product, in name, in empty.as_slice());
+    Option::Some(Rewrite { removed: one_row(index), label, values })
+}
+
+// sum_quads(mul(widen_u16(a), widen_u16(b))) is a byte dot
+// product. No product overflows its u16 lane (255 * 255 = 65025).
+// The group sum widens before the first addition.
+fn byte_dot(
+    in p: Program,
+    in names: Names,
+    in uses: ChunkSeq[u64],
+    in defs: Slice[u64],
+    block: BlockRow,
+    index: u64,
+    in sum: LaneOp,
+) -> Option[Rewrite] {
+    let producer = p.inst(index);
+    let mul = operation(in p, in names, producer)?;
+    if family(in mul) != FAMILY_BINARY
+        || inner(in mul) != MUL
+        || !same_shape(in mul, in sum)
+        || sum.elem != ELEM_U16
+        || sum.scalable != Scalable::Fixed
+    {
+        return Option::None;
+    }
+    let mut removed = one_row(index);
+    let mut values = ChunkSeq::new[u64]();
+    let mut label = ChunkSeq::new[u8]();
+    let empty = ChunkSeq::new[u64]();
+    for offset in [FIRST, SECOND] {
+        let value = p.op(producer.a +% offset);
+        if u64_at(in uses, value) != 1 {
+            return Option::None;
+        }
+        let at = definition(in defs, block, value)?;
+        let row = p.inst(at);
+        let input = operation(in p, in names, row)?;
+        if family(in input) != FAMILY_CONVERT
+            || inner(in input) != CONVERT_WIDEN_U16
+            || input.elem != ELEM_U8
+            || input.lanes != mul.lanes
+            || input.scalable != Scalable::Fixed
+        {
+            return Option::None;
+        }
+        if label.is_empty() {
+            label = lane_label(in input, in DOT_LABEL, in empty.as_slice());
+        }
+        removed.push(at);
+        values.push(p.op(row.a +% FIRST));
+    }
+    Option::Some(Rewrite { removed, label, values })
+}
+
+fn replacement(
+    in p: Program,
+    in names: Names,
+    in uses: ChunkSeq[u64],
+    in defs: Slice[u64],
+    block: BlockRow,
+    consumer: InstRow,
+) -> Option[Rewrite] {
+    let op = operation(in p, in names, consumer)?;
+    let first = p.op(consumer.a +% FIRST);
+    if family(in op) == FAMILY_CONVERT
+        && inner(in op) == CONVERT_SUM_QUADS
+        && u64_at(in uses, first) == 1
+    {
+        let index = definition(in defs, block, first)?;
+        return byte_dot(in p, in names, in uses, in defs, block, index, in op);
+    }
+    if family(in op) == FAMILY_SHUFFLE && u64_at(in uses, first) == 1 {
+        let index = definition(in defs, block, first)?;
+        return swizzle(in p, in names, index, in op);
+    }
+    if family(in op) != FAMILY_BINARY
+        || inner(in op) != ADD
+        || p.op(consumer.a +% COUNT) != BINARY_LANE_ARGS
+    {
+        return Option::None;
+    }
+    for offset in [FIRST, SECOND] {
+        let value = p.op(consumer.a +% offset);
+        if u64_at(in uses, value) != 1 {
+            continue;
+        }
+        let Option::Some(index) = definition(in defs, block, value) else {
+            continue;
+        };
+        let other = if offset == FIRST { SECOND } else { FIRST };
+        let acc = p.op(consumer.a +% other);
+        if let Option::Some(rewrite) = multiply_add(
+            in p,
+            in names,
+            in defs,
+            block,
+            index,
+            acc,
+            in op,
+        ) {
+            return Option::Some(rewrite);
+        }
+    }
+    Option::None
+}
+
+fn apply_rewrite(inout p: Program, inout names: Names, at: u64, in change: Rewrite) {
+    let mut row = p.inst(at);
+    let kind = p.pool_row(p.op(row.a)).kind;
+    let label = names.intern(in change.label.as_slice());
+    let pool = p.pool_count();
+    p.pool.push(PoolRow { kind, label });
+    row.a = p.ops.len();
+    p.put(pool, Tag::Pool);
+    p.put(change.values.len(), Tag::Raw);
+    for i in 0..change.values.len() {
+        p.put(u64_at(in change.values, i), Tag::Value);
+    }
+    row.n = p.ops.len() -% row.a;
+    let _ = p.insts.try_set(at, row);
+}
+
+// Process definitions in order. The replacement of an inner swizzle is
+// available to its next consumer, so a whole chain takes one forward walk.
+fn optimize_function(
+    inout p: Program,
+    inout names: Names,
+    inout slots: ChunkSeq[Slot],
+    fi: u64,
+) -> u64 {
+    let f = p.function(fi);
+    let size = fn_view(in p, f).next_value;
+    for i in 0..f.bc {
+        let block = p.block(f.b0 +% i);
+        note_places(in p, inout slots, f.b0, NO_ROW, block.ta, block.tn);
+        for j in block.i0..(block.i0 +% block.ic) {
+            let row = p.inst(j);
+            note_places(in p, inout slots, f.b0, j, row.a, row.n);
+        }
+    }
+    let mut rethread = false;
+    let uses = uses_of(in p, f, size);
+    let mut defs = ChunkSeq::new[u64]();
+    defs.resize(size, NO_ROW);
+    let mut removed = ChunkSeq::new[bool]();
+    let mut total: u64 = 0;
+    for i in 0..f.bc {
+        let id = f.b0 +% i;
+        let mut block = p.block(id);
+        removed.clear();
+        for j in 0..block.ic {
+            let at = block.i0 +% j;
+            let row = p.inst(at);
+            if row.op == Op::Read {
+                let _ = defs.try_set(w(row.dest), at);
+            }
+            if !candidate(row) {
+                continue;
+            }
+            for arg in (row.a +% FIRST)..(row.a +% row.n) {
+                if p.tag(arg) == Tag::Value {
+                    if let Option::Some((source, bind, read)) = register_temporary(
+                        in p,
+                        in slots.as_slice(),
+                        in defs.as_slice(),
+                        in uses,
+                        block,
+                        p.op(arg),
+                    ) {
+                        // One edge replaces one edge. All remaining
+                        // producers keep their original use counts.
+                        let _ = p.ops.try_set(arg, source);
+                        if removed.is_empty() {
+                            removed.resize(block.ic, false);
+                        }
+                        let _ = removed.try_set(bind -% block.i0, true);
+                        let _ = removed.try_set(read -% block.i0, true);
+                        rethread = true;
+                    }
+                }
+            }
+            if let Option::Some(change) = replacement(
+                in p,
+                in names,
+                in uses,
+                in defs.as_slice(),
+                block,
+                row,
+            ) {
+                if removed.is_empty() {
+                    removed.resize(block.ic, false);
+                }
+                for k in 0..change.removed.len() {
+                    let index = u64_at(in change.removed, k);
+                    let _ = removed.try_set(index -% block.i0, true);
+                }
+                apply_rewrite(inout p, inout names, at, in change);
+                total = total +% 1;
+            }
+            let _ = defs.try_set(w(row.dest), at);
+        }
+        if removed.is_empty() {
+            continue;
+        }
+        let mut kept: u64 = 0;
+        for j in 0..block.ic {
+            if !removed.try_get(j).unwrap_or(false) {
+                let row = p.inst(block.i0 +% j);
+                let _ = p.insts.try_set(block.i0 +% kept, row);
+                kept = kept +% 1;
+            }
+        }
+        block.ic = kept;
+        let _ = p.blocks.try_set(id, block);
+    }
+    if rethread {
+        thread_function(inout p, in names, fi);
+    }
+    total
+}
+
+fn vector_block(in p: Program, f: FnRow) -> bool {
+    for i in 0..f.bc {
+        let b = p.block(f.b0 +% i);
+        let mut found = false;
+        for j in 0..b.ic {
+            if candidate(p.inst(b.i0 +% j)) {
+                if found {
+                    return true;
+                }
+                found = true;
+            }
+        }
+    }
+    false
+}
+
+pub fn optimize_vectors(inout p: Program, inout names: Names) -> u64 {
+    // Most programs have no SIMD instructions. Inspect the small payload
+    // pool before walking all the functions.
+    let mut vectors = false;
+    for i in 0..p.pool_count() {
+        let kind = p.pool_row(i).kind;
+        if kind == PoolKind::Vector || kind == PoolKind::MakeVector {
+            vectors = true;
+            break;
+        }
+    }
+    let mut total: u64 = 0;
+    if vectors {
+        let mut slots = ChunkSeq::new[Slot]();
+        for i in 0..p.fn_count() {
+            let f = p.function(i);
+            if vector_block(in p, f) {
+                if slots.is_empty() {
+                    slots.resize(names.len(), Slot { owner: NO_ROW, first: NO_ROW, mentions: 0 });
+                }
+                total = total +% optimize_function(inout p, inout names, inout slots, i);
+            }
+        }
+    }
+    total
+}

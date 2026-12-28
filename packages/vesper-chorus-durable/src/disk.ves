@@ -12,7 +12,6 @@ use self::sys::durable_os::{
     O_WRONLY,
     close,
     fsync,
-    ftruncate,
     mkdir,
     open,
     read,
@@ -31,7 +30,6 @@ use self::sim::{
     sim_rename,
     sim_sync,
     sim_sync_dir,
-    sim_truncate,
 };
 
 const PATH_SEPARATOR: u8 = 47;
@@ -52,7 +50,8 @@ pub fn sim_disk(sink sim: SimDisk) -> Disk {
     Disk { dir: ChunkSeq::new[u8](), simulated: true, sim }
 }
 
-// Uses (and creates) `dir`, with its parents.
+// Uses (and creates) `dir`, with its parents. The parent of each directory
+// made is synced, so that a power cut keeps the directory.
 pub fn new_disk(in dir: Slice[u8]) -> Result[Disk, StorageError] eff [Ffi[durable_os]] {
     for i in 0..dir.len() {
         if dir.try_get(i).unwrap_or(0) == PATH_SEPARATOR && i > 0 {
@@ -73,7 +72,7 @@ fn errno_of(in failure: OsError) -> u32 {
 fn make_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
     match c_str(in path) {
         Option::Some(name) => match mkdir(in name, DIRECTORY_MODE) {
-            Result::Ok(_) => Result::Ok(true),
+            Result::Ok(_) => sync_parent(in path),
             Result::Err(failure) => {
                 let code = errno_of(in failure);
                 if code != EEXIST {
@@ -83,6 +82,28 @@ fn make_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[dur
             }
         },
         Option::None => Result::Err(io_error(in "mkdir", NAME_REFUSED)),
+    }
+}
+
+fn sync_directory(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    let fd = open_file(in path, O_DIRECTORY)?;
+    let synced = sync_fd(fd);
+    close_file(fd);
+    synced
+}
+
+// Syncs the directory that holds `path`.
+fn sync_parent(in path: Slice[u8]) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    let mut cut = path.len();
+    while cut > 0 && path.try_get(cut -% 1).unwrap_or(0) != PATH_SEPARATOR {
+        cut = cut -% 1;
+    }
+    if cut == 0 {
+        sync_directory(in ".".as_bytes())
+    } else if cut == 1 {
+        sync_directory(in path[0..1])
+    } else {
+        sync_directory(in path[0..cut -% 1])
     }
 }
 
@@ -202,22 +223,6 @@ pub fn append_file(
     written
 }
 
-// Shortens the file to `len` bytes. Not durable until `sync_file`.
-pub fn truncate_file(inout disk: Disk, in name: Str, len: u64) -> Result[bool, StorageError]
-    eff [Ffi[durable_os]] {
-    if disk.simulated {
-        return sim_truncate(inout disk.sim, in name, len);
-    }
-    let path = path_of(in disk, in name);
-    let fd = open_file(in path.as_slice(), O_WRONLY)?;
-    let answer = ftruncate(fd, wrapping_i64(len));
-    close_file(fd);
-    match answer {
-        Result::Ok(_) => Result::Ok(true),
-        Result::Err(failure) => Result::Err(io_error(in "ftruncate", errno_of(in failure))),
-    }
-}
-
 // Makes the file's contents and length durable.
 pub fn sync_file(inout disk: Disk, in name: Str) -> Result[bool, StorageError]
     eff [Ffi[durable_os]] {
@@ -292,8 +297,5 @@ pub fn sync_dir(
     if disk.simulated {
         return sim_sync_dir(inout disk.sim);
     }
-    let fd = open_file(in disk.dir.as_slice(), O_DIRECTORY)?;
-    let synced = sync_fd(fd);
-    close_file(fd);
-    synced
+    sync_directory(in disk.dir.as_slice())
 }

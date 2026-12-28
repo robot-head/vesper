@@ -65,6 +65,9 @@ struct OpenReadSlot {
 struct OpenWriteSlot {
     active: bool,
     node_index: u64,
+    // Where the next write lands, unless `append` sends it to the end.
+    offset: u64,
+    append: bool,
 }
 
 struct OpenDirSlot {
@@ -452,25 +455,45 @@ fn vfs_open_writer(
         },
     };
     let token = vfs.writers.len();
-    vfs.writers.push(OpenWriteSlot { active: true, node_index: node_idx });
+    vfs.writers.push(OpenWriteSlot {
+        active: true,
+        node_index: node_idx,
+        offset: 0,
+        append: mode == WriteOpenMode::OpenAppend,
+    });
     Result::Ok(file_writer_from_token(token))
 }
 
 fn vfs_write_all(inout vfs: MemoryFs, slot_id: u64, in src: Slice[u8]) -> Result[Unit, IoError] {
-    let node_idx = match vfs.writers.try_get(slot_id) {
+    let (node_idx, offset, append) = match vfs.writers.try_get(slot_id) {
         Option::Some(slot) => {
             if !slot.active {
                 return Result::Err(io_error(invalid_input(), 0));
             }
-            slot.node_index
+            (slot.node_index, slot.offset, slot.append)
         },
         Option::None => return Result::Err(io_error(invalid_input(), 0)),
     };
+    // Nothing to write does not reach the file, which may now end before
+    // this writer's offset.
+    if src.is_empty() {
+        return Result::Ok(());
+    }
     let ts = vfs.clock_s;
     if let Option::Some(node) = vfs.nodes.try_get_mut(node_idx) {
-        node.data.extend(in src);
+        let start = if append { node.data.len() } else { offset };
+        let end = start +% src.len();
+        if end > node.data.len() {
+            node.data.resize(end, 0);
+        }
+        for i in 0..src.len() {
+            let _ = node.data.try_set(start +% i, src.try_get(i).unwrap_or(0));
+        }
         node.mtime_s = ts;
         vfs.clock_s = ts +% 1;
+        if let Option::Some(slot) = vfs.writers.try_get_mut(slot_id) {
+            slot.offset = end;
+        }
         return Result::Ok(());
     }
     Result::Err(io_error(invalid_input(), 0))
@@ -508,7 +531,7 @@ fn vfs_set_writer_perm(inout vfs: MemoryFs, slot_id: u64, perm: u32) -> Result[U
 fn vfs_close_writer(inout vfs: MemoryFs, sink writer: FileWriter) -> Result[Unit, IoError] {
     let slot_id = file_writer_consume(sink writer);
     if slot_id < vfs.writers.len() {
-        let closed = OpenWriteSlot { active: false, node_index: 0 };
+        let closed = OpenWriteSlot { active: false, node_index: 0, offset: 0, append: false };
         let _ = vfs.writers.try_set(slot_id, sink closed);
         return Result::Ok(());
     }

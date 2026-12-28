@@ -102,8 +102,8 @@ const SOME_BYTE_1: u8 = 111;
 const SOME_BYTE_2: u8 = 109;
 const SOME_BYTE_3: u8 = 101;
 const SOME_SUFFIX_LEN: u64 = 4;
-const SEQ_ARGS_AT: u64 = 2;
-const SEQ_ARG_VALUE_AT: u64 = 1;
+const FIRST_ARG_AT: u64 = 2;
+const ARG_VALUE_AT: u64 = 1;
 const SEQ_MIN_ARGS: u64 = 2;
 // A `Bind` instruction's operands: the matched value, then the pattern words
 // (kind and two spans, then a constructor's name, positional flag, field
@@ -207,8 +207,8 @@ fn source_name_at(in names: Names, sym: u32) -> u64 {
     inc(at)
 }
 
-// Whether function `fi` writes to the name `root` (from its byte `skip`) or
-// passes it `inout`.
+// Whether function `fi` writes to the name `root` (from its byte `skip`),
+// passes it `inout`, or passes a field or element of it `inout`.
 fn writes_name(in program: Program, in names: Names, fi: u64, root: u32, skip: u64) -> bool {
     let f = program.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
@@ -224,9 +224,81 @@ fn writes_name(in program: Program, in names: Names, fi: u64, root: u32, skip: u
             {
                 return true;
             }
+            if passes_part_inout(in program, in names, fi, ii, root, skip) {
+                return true;
+            }
         }
     }
     false
+}
+
+// Whether instruction `ii` of function `fi` is a call with an `inout`
+// argument that is a field or element of the name `root`.
+fn passes_part_inout(
+    in program: Program,
+    in names: Names,
+    fi: u64,
+    ii: u64,
+    root: u32,
+    skip: u64,
+) -> bool {
+    let inst = program.inst(ii);
+    if inst.op != Op::Call
+        && inst.op != Op::Seq
+        && inst.op != Op::Tiled
+        && inst.op != Op::Fip
+        && inst.op != Op::Indirect
+    {
+        return false;
+    }
+    for i in 0..program.op(inc(inst.a)) {
+        let at = add(add(inst.a, FIRST_ARG_AT), i *% ARG_WORDS);
+        if program.op(at) == widen_u64(TyPass::Inout)
+            && part_of(in program, in names, fi, program.op(add(at, ARG_VALUE_AT)), root, skip)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the value `value` of function `fi` is a field or element, at any
+// depth, of a read of the name `root`.
+fn part_of(
+    in program: Program,
+    in names: Names,
+    fi: u64,
+    value: u64,
+    root: u32,
+    skip: u64,
+) -> bool {
+    let f = program.function(fi);
+    let mut current = value;
+    let mut projected = false;
+    loop {
+        let mut step = false;
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = program.inst(ii);
+                if step || w(inst.dest) != current {
+                    continue;
+                }
+                if inst.op == Op::Index || inst.op == Op::Project {
+                    current = program.op(inst.a);
+                    projected = true;
+                    step = true;
+                } else {
+                    return projected
+                        && inst.op == Op::Read
+                        && rooted(in names, n32(program.op(inst.a)), root, skip);
+                }
+            }
+        }
+        if !step {
+            return false;
+        }
+    }
 }
 
 // The decimal number that ends `sym` after `skip` underscore-separated
@@ -370,10 +442,10 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                     continue;
                 }
                 let seq = program.inst(def);
-                let base = program.op(add(add(seq.a, SEQ_ARGS_AT), SEQ_ARG_VALUE_AT));
+                let base = program.op(add(add(seq.a, FIRST_ARG_AT), ARG_VALUE_AT));
                 let index = program.op(add(
-                    add(add(seq.a, SEQ_ARGS_AT), ARG_WORDS),
-                    SEQ_ARG_VALUE_AT,
+                    add(add(seq.a, FIRST_ARG_AT), ARG_WORDS),
+                    ARG_VALUE_AT,
                 ));
                 // Only a named binding that is written through needs the alias;
                 // any other `Some(..)` keeps its copy of the element.

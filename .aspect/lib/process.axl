@@ -112,6 +112,44 @@ def wasmtime_memory_args(ctx: TaskContext) -> list[str]:
         return ["-O", _MEMORY_RESERVATION_OPTION + str(_MEMORY_RESERVATION_BYTES)]
     return []
 
+def _find_finished(active: list, time_limit_seconds: int) -> (int, bool):
+    """The position in `active`, a list of `(child, start time)`, of a job that
+    has ended or was just killed for running too long, and whether it was
+    killed. -1 when every job is still running."""
+    for pos, (proc, _) in enumerate(active):
+        if proc.try_wait(timeout_ms = _POOL_POLL_MS if pos == 0 else 0) != None:
+            return (pos, False)
+    if time_limit_seconds:
+        oldest_start = monotonic_ns() - time_limit_seconds * _NS_PER_SECOND
+        for pos, (proc, started) in enumerate(active):
+            if started <= oldest_start:
+                proc.kill()
+                return (pos, True)
+    return (-1, False)
+
+def _collect(ctx: TaskContext, proc, log_path: str, started: int, killed_after_seconds: int):
+    """The result of an ended job, taking its output from `log_path` when it has one."""
+    output = proc.wait_with_output()
+    stdout = ctx.std.fs.try_read_to_string(log_path) if log_path else output.stdout
+    if stdout == None:
+        stdout = ""
+    stderr = output.stderr
+    err_path = log_path + _STDERR_LOG_SUFFIX
+    if log_path and ctx.std.fs.exists(err_path):
+        stderr = ctx.std.fs.try_read_to_string(err_path) or ""
+        ctx.std.fs.remove_file(err_path)
+    if log_path and ctx.std.fs.exists(log_path):
+        ctx.std.fs.remove_file(log_path)
+    if killed_after_seconds:
+        stderr += "killed: still running after %d seconds\n" % killed_after_seconds
+    return struct(
+        status = output.status,
+        stdout = stdout,
+        stderr = stderr,
+        timed_out = killed_after_seconds > 0,
+        seconds = (monotonic_ns() - started) / _NS_PER_SECOND,
+    )
+
 def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: str = "", on_done = None, time_limit_seconds: int = 0) -> list:
     """Run subprocess jobs concurrently with up to `workers` active slots.
 
@@ -124,7 +162,8 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
     limit when 0) is killed: its `timed_out` is true and its stderr says so. A
     job read from pipes is only done once every process it started has closed
     them. Results are returned in the exact original `0..len(items)` order as
-    `struct(status = ..., stdout = ..., stderr = ..., timed_out = ...)`.
+    `struct(status = ..., stdout = ..., stderr = ..., timed_out = ...,
+    seconds = ...)`, where `seconds` is how long the job ran.
     """
     total = len(items)
     if total == 0:
@@ -135,9 +174,10 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
     results = [None] * total
     if limit == 1 and not spool_dir and not time_limit_seconds:
         for idx, item in enumerate(items):
+            started = monotonic_ns()
             child = spawn_fn(idx, item, "")
             output = child.wait_with_output()
-            entry = struct(status = output.status, stdout = output.stdout, stderr = output.stderr, timed_out = False)
+            entry = struct(status = output.status, stdout = output.stdout, stderr = output.stderr, timed_out = False, seconds = (monotonic_ns() - started) / _NS_PER_SECOND)
             results[idx] = entry
             if on_done != None:
                 on_done(idx, item, entry, idx + 1, total)
@@ -157,37 +197,11 @@ def run_pool(ctx: TaskContext, items: list, workers: int, spawn_fn, spool_dir: s
             next_idx += 1
         if not active:
             break
-        finished_pos = -1
-        timed_out = False
-        for pos, (_, proc, _, _) in enumerate(active):
-            if proc.try_wait(timeout_ms = _POOL_POLL_MS if pos == 0 else 0) != None:
-                finished_pos = pos
-                break
-        if finished_pos < 0 and time_limit_seconds:
-            oldest_start = monotonic_ns() - time_limit_seconds * _NS_PER_SECOND
-            for pos, (_, proc, _, started) in enumerate(active):
-                if started <= oldest_start:
-                    proc.kill()
-                    finished_pos = pos
-                    timed_out = True
-                    break
+        finished_pos, timed_out = _find_finished([(proc, started) for _, proc, _, started in active], time_limit_seconds)
         if finished_pos < 0:
             continue
-        idx, proc, log_path, _ = active.pop(finished_pos)
-        output = proc.wait_with_output()
-        stdout = ctx.std.fs.try_read_to_string(log_path) if log_path else output.stdout
-        if stdout == None:
-            stdout = ""
-        stderr = output.stderr
-        err_path = log_path + _STDERR_LOG_SUFFIX
-        if log_path and ctx.std.fs.exists(err_path):
-            stderr = ctx.std.fs.try_read_to_string(err_path) or ""
-            ctx.std.fs.remove_file(err_path)
-        if log_path and ctx.std.fs.exists(log_path):
-            ctx.std.fs.remove_file(log_path)
-        if timed_out:
-            stderr += "killed: still running after %d seconds\n" % time_limit_seconds
-        entry = struct(status = output.status, stdout = stdout, stderr = stderr, timed_out = timed_out)
+        idx, proc, log_path, started = active.pop(finished_pos)
+        entry = _collect(ctx, proc, log_path, started, time_limit_seconds if timed_out else 0)
         results[idx] = entry
         done += 1
         if on_done != None:
@@ -213,3 +227,68 @@ def run_pool_spooled(ctx: TaskContext, items: list, workers: int, command_fn, ti
     results = run_pool(ctx, items, workers, spawn, spool_dir = spool, time_limit_seconds = time_limit_seconds)
     ctx.std.fs.remove_dir_all(spool)
     return results
+
+def _spool_step(ctx: TaskContext, spool: str, serial: int, child_command):
+    log_path = spool + "/" + str(serial) + ".out"
+    child_command.stdout(ctx.std.fs.create(log_path))
+    child_command.stderr(ctx.std.fs.create(log_path + _STDERR_LOG_SUFFIX))
+    return (child_command.spawn(), log_path)
+
+def _startable(pending: list, active: list) -> int:
+    """The position of the first job of `pending` that may start beside the
+    `active` ones, or -1. An exclusive job runs alone."""
+    if any([running.job.exclusive for running in active]):
+        return -1
+    for pos, job in enumerate(pending):
+        if not active or not job.exclusive:
+            return pos
+    return -1
+
+def run_job_pool(ctx: TaskContext, jobs: list, workers: int, time_limit_seconds: int = 0):
+    """Run jobs of one or more subprocess steps on up to `workers` slots.
+
+    A job is `struct(next = ..., done = ..., exclusive = ...)`. `next(slot,
+    results)` returns the job's next command, not yet spawned, or None when the
+    job is over; `results` holds one entry, as `run_pool` returns them, for each
+    step so far. `done(results)` then runs once and returns jobs to add. A job
+    keeps its slot from its first step to `done`, and no other job has that slot
+    meanwhile. An exclusive job runs alone. Each step is killed after
+    `time_limit_seconds` (no limit when 0).
+    """
+    spool = ctx.std.fs.mkdtemp(prefix = _POOL_SPOOL_PREFIX)
+    pending = list(jobs)
+    active = []
+    free = list(range(workers if workers > 0 else 1))
+    serial = 0
+
+    # Start the job's next step in `slot`, or finish the job and free the slot.
+    def advance(job, slot, results, serial):
+        child_command = job.next(slot, results)
+        if child_command == None:
+            pending.extend(job.done(results))
+            free.append(slot)
+            return
+        child, log_path = _spool_step(ctx, spool, serial, child_command)
+        active.append(struct(job = job, slot = slot, results = results, child = child, log_path = log_path, started = monotonic_ns()))
+
+    for _ in range(_POOL_MAX_POLL_ROUNDS):
+        for _ in range(len(free)):
+            position = _startable(pending, active)
+            if position < 0:
+                break
+            advance(pending.pop(position), free.pop(0), [], serial)
+            serial += 1
+        if not active:
+            if not pending:
+                break
+            continue
+        finished_pos, timed_out = _find_finished([(running.child, running.started) for running in active], time_limit_seconds)
+        if finished_pos < 0:
+            continue
+        running = active.pop(finished_pos)
+        running.results.append(_collect(ctx, running.child, running.log_path, running.started, time_limit_seconds if timed_out else 0))
+        advance(running.job, running.slot, running.results, serial)
+        serial += 1
+    if pending or active:
+        fail("run_job_pool exceeded poll bound with jobs remaining")
+    ctx.std.fs.remove_dir_all(spool)
