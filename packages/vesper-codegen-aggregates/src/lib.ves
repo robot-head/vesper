@@ -198,6 +198,8 @@ pub struct Env {
     cun: ChunkSeq[u64],
     cu: ChunkSeq[u32],
     s_eq: u32,
+    // An element write, `a[i] = v`.
+    s_index_eq: u32,
     s_box_box: u32,
     s_new: u32,
     s_with_capacity: u32,
@@ -258,6 +260,7 @@ pub fn env_new(inout names: Names) -> Env {
         cun: ChunkSeq::new[u64](),
         cu: ChunkSeq::new[u32](),
         s_eq: names.intern(in "=".as_bytes()),
+        s_index_eq: names.intern(in "[]=".as_bytes()),
         s_box_box: names.intern(in "Box::Box".as_bytes()),
         s_new: names.intern(in "New".as_bytes()),
         s_with_capacity: names.intern(in "WithCapacity".as_bytes()),
@@ -537,7 +540,8 @@ fn dyn_generic_name(in c: Ctx, name: u32) -> bool {
 }
 
 // `fip::drop_visit`: `needs_drop` (`unknown` false) and `may_need_drop`
-// (`unknown` true). `seen` holds the (defaulted) types on the walk.
+// (`unknown` true). `seen` holds the (defaulted) types walked so far, each
+// walked once.
 fn drop_visit(inout c: Ctx, ty0: u32, inout seen: ChunkSeq[u32], unknown: bool) -> bool {
     let ty = default_type(inout c.types, ty0);
     let node = c.types.node(ty);
@@ -589,7 +593,6 @@ fn drop_visit(inout c: Ctx, ty0: u32, inout seen: ChunkSeq[u32], unknown: bool) 
                 }
             }
         }
-        pop32(inout seen);
         return found;
     }
     if node.kind == TyKind::Tuple {
@@ -628,7 +631,8 @@ fn may_need_drop(inout c: Ctx, ty: u32) -> bool {
     yes
 }
 
-// `fip::type_contains_box`: `seen` holds the ADT names on the walk.
+// `fip::type_contains_box`. `seen` holds the ADT names walked so far: each is
+// walked once, however many types hold it.
 fn box_visit(inout c: Ctx, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
     if is_box(in c, ty) {
         return true;
@@ -668,7 +672,6 @@ fn box_visit(inout c: Ctx, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    pop32(inout seen);
     found
 }
 
@@ -2944,8 +2947,13 @@ pub fn split_locals(inout e: Env, inout c: Ctx, in p: Program, inout g: G, in sy
                 if path.len() > 1 {
                     set8(inout fields, li, 1);
                 }
-                if n32(p.op(inc(operands))) != e.s_eq {
+                let assign = n32(p.op(inc(operands)));
+                if assign != e.s_eq {
                     reads.add(li, in path, 1);
+                }
+                // An element write addresses the local's storage.
+                if assign == e.s_index_eq {
+                    mark_memory(in syms, inout memory, u32_at(in path, 0));
                 }
             }
         } else if op == Op::Call || op == Op::Indirect {
@@ -3214,7 +3222,6 @@ fn holds_visit(inout c: Ctx, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    pop32(inout seen);
     found
 }
 
@@ -3757,6 +3764,10 @@ pub fn replace_drops(
                 any = true;
             } else if syms.has(sym, S_INOUT) {
                 set8(inout borrowed, li, 1);
+                // The clause functions of a stateful handler move the state
+                // out of its `inout` parameter and assign it again
+                // (`handler_copies`), so a write after the move frees nothing.
+                set8(inout cand, li, 1);
                 any = true;
             }
         } else {
@@ -3843,7 +3854,7 @@ pub fn replace_drops(
                 let li = syms.local_of(root);
                 if li != NONE32_64 {
                     let ci = u64_at(in cidx, li);
-                    if u8_at(in borrowed, li) != 0
+                    if (ci == NONE32_64 && u8_at(in borrowed, li) != 0)
                         || (ci != NONE32_64 && u8_at(in state, ci) == 0)
                     {
                         set8(inout r#out, ii -% g.i0, REPLACE_HELD);

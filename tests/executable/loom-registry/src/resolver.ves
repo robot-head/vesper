@@ -1,0 +1,134 @@
+// The solver on a conflict that lies behind unrelated choices, and on a budget
+// that runs out.
+use @vesper/loom-calculus::lock_words::request_encoded;
+use @vesper/loom-solver::resolve;
+use @vesper/tool-kit::push_decimal;
+use self::check::{Report, check};
+
+// Enough unrelated libraries, each with this many releases, that going back one
+// choice at a time does not reach the conflict within the budget.
+const LIBRARIES: u64 = 4;
+const RELEASES: u64 = 10;
+const BUDGET: u64 = 200;
+// Enough decisions to meet the conflict, and too few to choose every dependency
+// in either order.
+const SHORT_BUDGET: u64 = 6;
+// The result tag of a solution.
+const SOLVED: u64 = 0;
+
+fn put(inout text: ChunkSeq[u8], in part: Str) {
+    text.extend(in part.as_bytes());
+}
+
+// One release of `name` that needs `dependencies`.
+fn release(inout text: ChunkSeq[u8], in name: Slice[u8], minor: u64, in dependencies: Str) {
+    put(inout text, "{\"package\":{\"name\":\"");
+    text.extend(in name);
+    put(inout text, "\",\"version\":\"1.");
+    push_decimal(inout text, minor);
+    put(inout text, ".0\",\"edition\":\"2026\",\"capability_ceiling\":[]},\"dependencies\":{");
+    put(inout text, dependencies);
+    put(inout text, "}}");
+}
+
+fn library(number: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, "@x/lib");
+    push_decimal(inout name, number);
+    name
+}
+
+// The request: @x/app needs @x/util 2 from its newer release and 1 from its
+// older one, @x/web needs 1, and the root needs the libraries between them.
+fn request(budget: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, "{\"root\":{\"package\":{\"name\":\"@x/root\",\"version\":\"0.1.0\",");
+    put(inout text, "\"edition\":\"2026\",\"capability_ceiling\":[]},\"dependencies\":{");
+    put(inout text, "\"@x/app\":{\"version\":\"^1\",\"effects\":[]},");
+    for i in 0..LIBRARIES {
+        put(inout text, "\"");
+        let name = library(i);
+        text.extend(in name.as_slice());
+        put(inout text, "\":{\"version\":\"^1\",\"effects\":[]},");
+    }
+    put(inout text, "\"@x/web\":{\"version\":\"^1\",\"effects\":[]}}},\"features\":[],");
+    put(inout text, "\"catalog\":{\"schema_version\":1,\"packages\":[");
+    release(
+        inout text,
+        in "@x/app".as_bytes(),
+        0,
+        "\"@x/util\":{\"version\":\"<1.1\",\"effects\":[]}",
+    );
+    put(inout text, ",");
+    release(
+        inout text,
+        in "@x/app".as_bytes(),
+        1,
+        "\"@x/util\":{\"version\":\"^1.1\",\"effects\":[]}",
+    );
+    put(inout text, ",");
+    release(
+        inout text,
+        in "@x/web".as_bytes(),
+        0,
+        "\"@x/util\":{\"version\":\"<1.1\",\"effects\":[]}",
+    );
+    put(inout text, ",");
+    release(inout text, in "@x/util".as_bytes(), 0, "");
+    put(inout text, ",");
+    release(inout text, in "@x/util".as_bytes(), 1, "");
+    for i in 0..LIBRARIES {
+        let name = library(i);
+        for minor in 0..RELEASES {
+            put(inout text, ",");
+            release(inout text, in name.as_slice(), minor, "");
+        }
+    }
+    put(inout text, "],\"system_packages\":[]},\"max_decisions\":");
+    push_decimal(inout text, budget);
+    put(inout text, ",\"locked\":null}");
+    text
+}
+
+// The result tag of an answer: the word after its table of occurrences.
+fn tag(in words: Slice[u64]) -> u64 {
+    let used = words.try_get(0).unwrap_or(0);
+    words.try_get(used +% 1).unwrap_or(SOLVED +% 1)
+}
+
+fn contains(in text: Slice[u8], in part: Str) -> bool {
+    let want = part.as_bytes();
+    if want.len() > text.len() {
+        return false;
+    }
+    for at in 0..(text.len() -% want.len() +% 1) {
+        let mut same = true;
+        for i in 0..want.len() {
+            same = same && text.try_get(at +% i) == want.try_get(i);
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn resolver_tests(inout report: Report) eff [Ffi[StdFs]] {
+    let asked = request(BUDGET);
+    let enc = request_encoded(in asked.as_slice());
+    let s = resolve(in enc.words.as_slice(), in enc.text.as_slice());
+    check(
+        inout report,
+        tag(in s.r#out.as_slice()) == SOLVED,
+        in "a conflict behind unrelated choices",
+    );
+    let short = request(SHORT_BUDGET);
+    let enc = request_encoded(in short.as_slice());
+    let s = resolve(in enc.words.as_slice(), in enc.text.as_slice());
+    check(inout report, tag(in s.r#out.as_slice()) != SOLVED, in "a budget that is too small");
+    check(
+        inout report,
+        contains(in s.dp.as_slice(), "the last conflict was over @x/util"),
+        in "the budget error names the conflict",
+    );
+}

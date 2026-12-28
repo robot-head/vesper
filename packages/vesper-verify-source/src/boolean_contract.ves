@@ -82,6 +82,7 @@ pub fn erase_span(inout bytes: ChunkSeq[u8], start: u64, end: u64) {
 }
 
 pub const REQUIRES: Str = "requires";
+const WHERE: Str = "where";
 pub const ENSURES: Str = "ensures";
 pub const RESULT: Str = "result";
 pub const BOOL_TYPE: Str = "bool";
@@ -2403,6 +2404,11 @@ fn check_executable_file(
         p.last_end = end;
     }
     let has_stack = self::stack_contract::present(in p.tokens, in src);
+    if has_stack {
+        if let Option::Some(report) = self::stack_contract::validate_simd(in p.tokens, in src) {
+            return report;
+        }
+    }
     if self::quotient_module::detected(in p.tokens, in src) {
         if !all {
             return unlocated(INVALID);
@@ -3605,6 +3611,18 @@ pub fn has_contract(in bytes: Slice[u8]) -> bool {
     contract_syntax(in bytes, false, true)
 }
 
+// Whether the token at `at` can end a signature's parameter list, return type
+// or effect row. `where` after one opens a clause; elsewhere it is a name.
+fn ends_signature_part(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    let k = tokens.kind.try_get(at).unwrap_or(k_eof());
+    k == k_r_paren()
+        || k == @vesper/front::kinds::k_r_bracket()
+        || k == @vesper/front::kinds::k_upper()
+        || (k == k_lower()
+            && !token_spells(in tokens, at, in bytes, in ENSURES)
+            && !token_spells(in tokens, at, in bytes, in REQUIRES))
+}
+
 // Stage 2 checks source stack depth, region grades and quotients on the
 // assembled AST. The explicit verifier checks native Unix stack bytes and
 // region watermarks. Proof syntax, including contracts attached to a ceiling,
@@ -3642,10 +3660,39 @@ fn contract_syntax(in bytes: Slice[u8], source_helpers: bool, full_verification:
     let mut proof = false;
     let mut assertion = false;
     let mut loop_header = false;
+    // Whether the current signature states a precondition: a `where` clause
+    // after the parameter list, or a subset type (`x: { v: T | P }`) on a
+    // parameter. `parens` counts open parentheses since the function's name,
+    // and `subset` holds inside a parameter's `{`.
+    let mut precondition = false;
+    let mut declaring = false;
+    let mut parens: u64 = 0;
+    let mut subset = false;
     for i in 0..tokens.kind.len() {
         let k = tokens.kind.try_get(i).unwrap_or(k_eof());
         if trivia_kind(k) {
             continue;
+        }
+        if declaring && k == k_lower() {
+            precondition = false;
+            parens = 0;
+            subset = false;
+        }
+        declaring = k == k_fn();
+        if k == k_l_paren() {
+            parens = parens +% 1;
+        } else if k == k_r_paren() && parens > 0 {
+            parens = parens -% 1;
+        } else if k == k_l_brace() {
+            subset = parens == 1 && tokens.kind.try_get(previous) == Option::Some(k_colon());
+        } else if k == k_r_brace() {
+            subset = false;
+        } else if (k == k_pipe() && subset)
+            || (parens == 0
+                && token_spells(in tokens, i, in bytes, in WHERE)
+                && ends_signature_part(in tokens, in bytes, previous))
+        {
+            precondition = true;
         }
         // The compiler checks ordinary @proof fn bodies with their callers,
         // before erasing @0 witnesses. Keep scanning for real obligations,
@@ -3653,7 +3700,9 @@ fn contract_syntax(in bytes: Slice[u8], source_helpers: bool, full_verification:
         if self::scoped_assertion::executable_marker(in tokens, in bytes, i)
             || (full_verification
                 && (self::word_contract::at_region_grade(in tokens, in bytes, i)
-                    || self::stack_contract::at_effect(in tokens, in bytes, i)))
+                    || (self::stack_contract::at_effect(in tokens, in bytes, i)
+                        && !(source_helpers
+                            && self::stack_contract::simd_stack(in tokens, in bytes, i)))))
         {
             return true;
         }
@@ -3688,7 +3737,11 @@ fn contract_syntax(in bytes: Slice[u8], source_helpers: bool, full_verification:
                 && (token_spells(in tokens, previous, in bytes, in BOOL_TYPE)
                     || tokens.kind.try_get(previous)
                         == Option::Some(@vesper/front::kinds::k_upper()));
+            // The compiler's refinement check proves an `ensures` that comes
+            // with a precondition, and checks the precondition at each call.
+            let delegated = precondition && token_spells(in tokens, i, in bytes, in ENSURES);
             let contract = clause
+                && !delegated
                 && (returned
                     || tokens.kind.try_get(previous) == Option::Some(k_r_paren())
                     || self::word_contract::after_word_type(in tokens, in bytes, previous));
@@ -3818,6 +3871,20 @@ pub fn prepare_compilation_output(
     prepare_source(in bytes, budget, true, true, lean, inout proofs)
 }
 
+// The executable text for the compiler, with the preconditions that the
+// calls outside the verified contracts still owe.
+fn stating_preconditions(in bytes: Slice[u8], in executable: Str) -> Preparation {
+    let mut erased = ChunkSeq::new[u8]();
+    erased.extend(in executable.as_bytes());
+    if !self::caller_preconditions::keep(in bytes, inout erased) {
+        return Preparation::RejectedContract;
+    }
+    match String::from_utf8(in erased.as_slice()) {
+        Option::Some(v) => Preparation::CheckedExecutable(v),
+        Option::None => Preparation::RejectedContract,
+    }
+}
+
 fn prepare_source(
     in bytes: Slice[u8],
     budget: u64,
@@ -3842,8 +3909,9 @@ fn prepare_source(
                     Option::None => return Preparation::RejectedContract,
                 }
                 proofs.extend(in evidence.loop_proofs.as_slice());
+                return Preparation::CheckedExecutable(v);
             }
-            Preparation::CheckedExecutable(v)
+            stating_preconditions(in bytes, in v.as_str())
         },
         Option::None => Preparation::RejectedContract,
     }

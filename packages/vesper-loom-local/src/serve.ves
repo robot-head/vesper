@@ -4,18 +4,27 @@
 use self::api::{Service, answer_api};
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/fs::sys::os_close;
+use @vesper-std/process::unix_seconds;
+use @vesper/loom-client::{HttpRequest, LOOPBACK, Reply, STATUS_FAILED, STATUS_NOT_FOUND, STATUS_OK};
 use @vesper/loom-fetch::{recv_some, resolve, send_all};
-use @vesper/tool-kit::same;
-use self::disk::joined;
-use self::http::{HttpRequest, LOOPBACK, Reply, STATUS_NOT_FOUND, STATUS_OK, read_request, response};
+use @vesper/loom-os::socket_wait;
+use @vesper/loom-publish::TestRegistry;
+use @vesper/tool-kit::{print, same};
+use self::disk::{discards, joined, load, write_public};
+use self::http::{read_request, response};
+use self::keys::TIMESTAMP_PERIOD;
+use self::lock::{lock_directory, unlock_directory};
 use self::sys::serve::{
     AF_INET,
+    FD_CLOEXEC,
+    F_SETFD,
     SHUT_WR,
     SOCK_STREAM,
     SOL_SOCKET,
     SO_REUSEADDR,
     accept,
     bind,
+    fcntl,
     listen,
     setsockopt,
     shutdown,
@@ -23,11 +32,16 @@ use self::sys::serve::{
 };
 
 const PUBLIC: Str = "/public/";
+// Where uploads wait and where one is unpacked, under the registry's directory.
+const STAGING: Str = "/staging";
+const REPLAY: Str = "/replay";
 const LISTEN_BACKLOG: i32 = 16;
 const REQUEST_BUFFER: u64 = 4096;
 // The largest body taken: the largest source archive the registry holds.
 const MAX_BODY: u64 = 4194304;
 const IO_MS: u64 = 5000;
+// How long the server waits for a connection before it looks at the time.
+const IDLE_MS: i32 = 60000;
 const ENABLE: [u8; 4] = [1, 0, 0, 0];
 const GET: Str = "GET";
 const PERCENT: u8 = 37;
@@ -44,6 +58,12 @@ const HEX_BITS: u8 = 4;
 // `%` and the two hexadecimal digits of the byte it stands for.
 const ESCAPE_BYTES: u64 = 3;
 
+// Keeps `fd` out of the programs the server starts: the compiler reads what a
+// stranger wrote and must not reach other clients' connections.
+fn kept_private(fd: i32) -> bool eff [Ffi[ServeSys]] {
+    fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0
+}
+
 // A socket listening on the loopback address at `port`; negative when there
 // is none.
 pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
@@ -52,7 +72,7 @@ pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeS
         Result::Err(_) => return -1,
     };
     let fd = socket(AF_INET, SOCK_STREAM, 0);
-    if fd < 0 {
+    if fd < 0 || !kept_private(fd) {
         return -1;
     }
     let mut enable = ChunkSeq::new[u8]();
@@ -177,7 +197,15 @@ fn answer(fd: i32, in directory: Slice[u8], inout service: Service)
     } else if same(in request.method.as_slice(), in GET.as_bytes()) {
         reads(in directory, in request.path.as_slice())
     } else {
-        answer_api(in directory, inout service, in request)
+        // A command may be changing the registry at the same time.
+        let held = lock_directory(in directory);
+        if held < 0 {
+            Reply { status: STATUS_FAILED, body: ChunkSeq::new[u8]() }
+        } else {
+            let answered = answer_api(in directory, inout service, in request);
+            unlock_directory(held);
+            answered
+        }
     };
     let bytes = response(in reply);
     let _ = send_all(fd, in bytes.as_slice(), IO_MS, in LOOPBACK.as_bytes());
@@ -197,6 +225,54 @@ fn answer(fd: i32, in directory: Slice[u8], inout service: Service)
     os_close(fd);
 }
 
+// Writes what the registry in `directory` serves again from its journal: what
+// a stopped publication or yank left unwritten, and metadata signed for the
+// time it is now. The caller holds the directory's lock.
+fn rewrites(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut held = ChunkSeq::new[TestRegistry]();
+    let mut count: u64 = 0;
+    if !load(in directory, inout held, inout count, inout message) {
+        return false;
+    }
+    match held.pop() {
+        Option::Some(registry) => write_public(in directory, in registry, inout message),
+        Option::None => false,
+    }
+}
+
+fn reports(in what: Str, in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in what.as_bytes());
+    line.extend(in message);
+    line.extend(in "\n".as_bytes());
+    let _ = print(in line.as_slice());
+}
+
+// Signs a public registry's metadata again when the period it was last signed
+// in, `signed`, has passed. One that cannot be signed is tried again.
+fn renews(in directory: Slice[u8], inout signed: u64)
+    eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv], Ffi[ServeSys]] {
+    let Option::Some(time) = unix_seconds() else {
+        return;
+    };
+    let period = time / TIMESTAMP_PERIOD;
+    if period == signed {
+        return;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let held = lock_directory(in directory);
+    let written = held >= 0 && rewrites(in directory, inout message);
+    if held >= 0 {
+        unlock_directory(held);
+    }
+    if written {
+        signed = period;
+        return;
+    }
+    reports(in "cannot renew the metadata: ", in message.as_slice());
+}
+
 // Answers connections to `listener` until the process is stopped.
 pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
     eff [
@@ -208,10 +284,34 @@ pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
         Ffi[ServeSys],
         Ffi[StdEnv]
     ] {
+    // An upload that was not committed is lost with the server that took it,
+    // and a `replay` left behind would stop every publication.
+    let held = lock_directory(in directory);
+    if held >= 0 {
+        discards(in directory, in STAGING);
+        discards(in directory, in REPLAY);
+        // A public registry's is written by its first renewal.
+        let mut message = ChunkSeq::new[u8]();
+        if !service.public && !rewrites(in directory, inout message) {
+            reports(in "cannot write what is served: ", in message.as_slice());
+        }
+        unlock_directory(held);
+    }
+    let mut signed: u64 = 0;
     loop {
-        let fd = accept(listener, 0, 0);
-        if fd >= 0 {
-            answer(fd, in directory, inout service);
+        if service.public {
+            renews(in directory, inout signed);
+        }
+        let mut err: u32 = 0;
+        if socket_wait(listener, false, IDLE_MS, inout err) > 0 {
+            let fd = accept(listener, 0, 0);
+            if fd >= 0 {
+                if kept_private(fd) {
+                    answer(fd, in directory, inout service);
+                } else {
+                    os_close(fd);
+                }
+            }
         }
     }
 }

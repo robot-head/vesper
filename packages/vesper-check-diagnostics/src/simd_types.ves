@@ -1,0 +1,220 @@
+// A SIMD kernel is instantiated at the concrete profile, scalar types
+// and lane counts it uses. Other generics (notably its effect row) remain
+// available to the ordinary function instantiator.
+use @vesper/ast::{
+    Ast,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    FnNode,
+    TYPE_NAMED,
+    arg_at,
+    ast_types_equal,
+    expr_at,
+    fn_node_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    type_at,
+};
+use @vesper/ast::resource_grades::{ends, starts};
+use @vesper/ast::simd::{
+    ELEMENT,
+    LANES,
+    SHAPE_ARITY,
+    element_bits,
+    signature_partner,
+    vector_builtin,
+    vector_lane_bits,
+};
+use @vesper/ast::simd_stack::scalar_result;
+use @vesper/check-collect::name_text;
+use @vesper/check-data::vector_methods::{MASK_PREFIX, VECTOR_PREFIX, receiver_path};
+use @vesper/check-data::world::{BITS_PER_BYTE, HALFWORD_BITS, WORD_BITS};
+use self::fn_instances::{enclosing_fn, inferred_arguments, unify, visible_let};
+
+pub enum Axis: _ {
+    Profile = 0,
+    Element = 1,
+    Count = 2,
+}
+
+pub copy struct Parameter {
+    kernel: u64,
+    position: u64,
+    name: u32,
+    axis: u8,
+}
+
+// Check an uncalled kernel at a representative shape. Choose 128 bits
+// when possible, respecting concrete arguments elsewhere in the signature.
+pub fn default_argument(in a: Ast, f: FnNode, p: Parameter) -> Str {
+    let element = p.axis == Axis::Element;
+    let other = signature_partner(in a, f, p.name, if element { ELEMENT } else { LANES });
+    let mut bits = if element {
+        element_bits(in a, other)
+    } else {
+        vector_lane_bits(in a, other)
+    };
+    if bits == 0 && other != none() {
+        bits = if element {
+            vector_lane_bits(in a, signature_partner(in a, f, other, LANES))
+        } else {
+            element_bits(in a, signature_partner(in a, f, other, ELEMENT))
+        };
+    }
+    if bits == widen_u64(BITS_PER_BYTE) {
+        if element { "u8" } else { "16" }
+    } else if bits == widen_u64(HALFWORD_BITS) {
+        if element { "u16" } else { "8" }
+    } else if bits == widen_u64(WORD_BITS) {
+        if element { "u64" } else { "2" }
+    } else {
+        if element { "u32" } else { "4" }
+    }
+}
+
+// A vector and its predicate carry the same shape arguments. An explicit
+// type fixes them even when the initializer is an opaque call.
+fn written_shape(in a: Ast, ty: u32) -> u32 {
+    if ty != none() {
+        let t = type_at(in a, ty);
+        if t.kind == TYPE_NAMED && vector_builtin(in a, t.a) && list_len(in a, t.b) == SHAPE_ARITY {
+            return t.b;
+        }
+    }
+    0
+}
+
+// Comparisons preserve the lane type and count in their result mask.
+// Conversions, dot products and scalar results need their own result type.
+fn preserves_shape(in name: Str) -> bool {
+    if scalar_result(in name) {
+        return false;
+    }
+    for op in [
+        "to_bits", "from_bits", "widen_f64", "nearest_f32", "widen_u16", "sum_quads", "dot",
+    ] {
+        if ends(in name, in op) {
+            return false;
+        }
+    }
+    true
+}
+
+// A call returning the type of an argument, e.g. twice(twice(x)), carries
+// its shape through both calls even before the first copy is specialized.
+fn result_operand(in a: Ast, name: u32, args: u32) -> u32 {
+    for i in 0..a.fns.len() {
+        let f = fn_node_at(in a, wrapping_u32(i));
+        if f.name != name || f.result == none() {
+            continue;
+        }
+        for j in 0..list_len(in a, f.params) {
+            if j >= list_len(in a, args) {
+                break;
+            }
+            let param = param_at(in a, list_at(in a, f.params, j));
+            if ast_types_equal(in a, f.result, param.ty) {
+                return arg_at(in a, list_at(in a, args, j)).expr;
+            }
+        }
+        break;
+    }
+    none()
+}
+
+// Follow aliases and shape-preserving expressions to a constructor or
+// annotation. This only supplies missing generic arguments. The ordinary
+// checker still validates every operation and every operand type.
+fn shape_arguments(in a: Ast, value: u32) -> u32 {
+    let mut id = value;
+    while id != none() {
+        let node = expr_at(in a, id);
+        if node.kind == EX_NAME {
+            if let Option::Some(stmt) = visible_let(in a, node, 0, a.stmts.len()) {
+                let shape = written_shape(in a, stmt.ty);
+                if shape != 0 {
+                    return shape;
+                }
+                id = stmt.value;
+                continue;
+            }
+            let caller = enclosing_fn(in a, node.start);
+            if caller != none() {
+                let f = fn_node_at(in a, caller);
+                for i in 0..list_len(in a, f.params) {
+                    let param = param_at(in a, list_at(in a, f.params, i));
+                    if param.name == node.a {
+                        return written_shape(in a, param.ty);
+                    }
+                }
+            }
+            break;
+        }
+        if node.kind != EX_CALL {
+            break;
+        }
+        let callee = expr_at(in a, node.a);
+        if callee.kind == EX_FIELD {
+            let name = name_text(in a, callee.b);
+            if !preserves_shape(in name.as_str())
+                || (receiver_path(in name.as_bytes(), false).is_empty()
+                    && receiver_path(in name.as_bytes(), true).is_empty())
+            {
+                break;
+            }
+            id = callee.a;
+        } else if callee.kind == EX_NAME {
+            let text = name_text(in a, callee.a);
+            let path = text.as_str();
+            if starts(in path, in VECTOR_PREFIX)
+                || starts(in path, in MASK_PREFIX)
+                || starts(in path, in "VVec::")
+                || starts(in path, in "VMask::")
+            {
+                if list_len(in a, node.b) == SHAPE_ARITY {
+                    return node.b;
+                }
+                if !preserves_shape(in path) || list_len(in a, node.c) == 0 {
+                    break;
+                }
+                id = arg_at(in a, list_at(in a, node.c, 0)).expr;
+            } else {
+                id = result_operand(in a, callee.a, node.c);
+            }
+        } else {
+            break;
+        }
+    }
+    0
+}
+
+pub fn inferred_shape(inout a: Ast, f: FnNode, id: u32) -> ChunkSeq[u32] {
+    let mut args = inferred_arguments(inout a, f, id);
+    let call = expr_at(in a, id);
+    for i in 0..list_len(in a, f.params) {
+        if i >= list_len(in a, call.c) {
+            break;
+        }
+        let formal = written_shape(in a, param_at(in a, list_at(in a, f.params, i)).ty);
+        if formal == 0 {
+            continue;
+        }
+        let value = arg_at(in a, list_at(in a, call.c, i)).expr;
+        let actual = shape_arguments(in a, value);
+        if actual != 0 {
+            for j in 0..SHAPE_ARITY {
+                unify(
+                    in a,
+                    f.generics,
+                    list_at(in a, formal, j),
+                    list_at(in a, actual, j),
+                    inout args,
+                );
+            }
+        }
+    }
+    args
+}

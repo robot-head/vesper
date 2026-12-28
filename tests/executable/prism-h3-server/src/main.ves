@@ -1,0 +1,1043 @@
+// A @vesper/prism-h3-server server answering HTTP/3 clients over loopback UDP,
+// in one thread: neither side blocks, so the test turns both until what it
+// waits for has happened.
+use @vesper-std/process::monotonic_nanos;
+use @vesper-test/prism-warp-endpoint-check::fixtures::{server_cert, server_key, test_ca};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/prism-h3::{ClientCore, EncoderConfig, H3ConfigAbi, Settings, client_core_new};
+use @vesper/prism-h3-endpoint::{EndpointConfig, ORIGINAL_PATH, endpoint_dispose, scheduled_attach};
+use @vesper/prism-h3-endpoint::service::{Service, service_begin, service_client_poll, service_new};
+use @vesper/prism-h3-linux::{Pending, flush_udp, pending_new, poll_udp, prepare_handshake};
+use @vesper/prism-h3-linux::turn::{Target, Targets, Tx, accept_udp, send_udp};
+use @vesper/prism-h3-server::{
+    H3Listening,
+    H3Server,
+    H3ServerConfig,
+    h3_close,
+    h3_connections,
+    h3_listen,
+    h3_port,
+    h3_server_config,
+    h3_step,
+};
+use @vesper/prism-h3-warp::{
+    event_bytes,
+    headers_add,
+    headers_new,
+    next_event,
+    next_field,
+    warp_events,
+    warp_request,
+};
+use @vesper/prism-h3-warp::events::{Event, EventBatch, EventKind};
+use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-http1::decoder::{header_find, header_value};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{BufferError, HandshakeError, QuicTls, quic_tls_client, quic_tls_close};
+use @vesper/warp-tls::channel::{
+    Channel,
+    ChannelError,
+    Progress,
+    channel_dispose,
+    channel_new,
+    channel_receive,
+    channel_verify,
+};
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::params::{ParamSpan, TransportParameterError, params_default, params_encode};
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-udp::{
+    BoundSocket,
+    DatagramError,
+    UdpPeer,
+    udp_bind,
+    udp_close,
+    udp_descriptor,
+    udp_peer,
+    udp_send_to,
+};
+
+const LOOPBACK: Str = "\x7f\x00\x00\x01";
+const HOST: Str = "warp.test";
+const ALPN: Str = "h3";
+// A time within the test certificates' validity, in Unix seconds.
+const NOW_SECS: u64 = 1893456000;
+const MTU: u64 = 1200;
+const RECEIVE_BYTES: u64 = 65536;
+const INITIAL_RTT_NS: u64 = 333000000;
+const RETIRE_NS: u64 = 1000000000;
+const HISTORY: u64 = 128;
+// The connection IDs a client opens with: the first it addresses the server
+// by, and its own. The server routes by them, so each client has its pair.
+const FIRST_ORIGINAL: Str = "original";
+const FIRST_SOURCE: Str = "client01";
+const SECOND_ORIGINAL: Str = "0riginal";
+const SECOND_SOURCE: Str = "client02";
+const THIRD_ORIGINAL: Str = "origina1";
+const THIRD_SOURCE: Str = "client03";
+const KEY_ID: u64 = 1;
+const NS_PER_MS: u64 = 1000000;
+const STEP_MS: i32 = 1;
+// How long the test waits for what it expects.
+const PATIENCE_MS: u64 = 20000;
+// Turns after which both sides have done everything they were going to.
+const SETTLE_TURNS: u64 = 100;
+const PACKETS_PER_TURN: u64 = 64;
+
+const CLIENT_STREAMS: u64 = 16;
+const STREAM_SLOTS: u64 = 48;
+const PEER_UNI_STREAMS: u64 = 8;
+const STREAM_DATA: u64 = 65536;
+const CONNECTION_DATA: u64 = 262144;
+const CLIENT_BYTES: u64 = 1048576;
+const QPACK_BYTES: u64 = 4096;
+
+// More than a stream's flow window, so that it takes several turns to arrive.
+const BIG_BYTES: u64 = 200000;
+const FILL: u8 = 120;
+const IDLE_MS: u64 = 500;
+const SERVER_LIMIT: u64 = 2;
+// `H3_REQUEST_CANCELLED` (RFC 9114 section 8.1).
+const CANCELLED: u64 = 0x10c;
+
+// The first byte of each request's path past its slash.
+const AT_ABORT: u8 = 97;
+const AT_BIG: u8 = 98;
+const AT_CLOSE: u8 = 99;
+const AT_ECHO: u8 = 101;
+const AT_STREAM: u8 = 115;
+const AT_COOKIE: u8 = 119;
+// A step the server would not finish waiting, were nothing to do at once.
+const LONG_MS: i32 = 5000;
+// The first byte of a 1-RTT packet, and what follows its connection ID in a
+// forged one.
+const SHORT_HEADER: u8 = 0x40;
+const FORGED_BYTES: u64 = 40;
+
+struct App {
+    // Requests the handler has seen, and those that named the test's host.
+    seen: u64,
+    named: u64,
+}
+
+fn app_new() -> App {
+    App { seen: 0, named: 0 }
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    app.seen = app.seen +% 1;
+    if request.request.head.names.len() > 0 {
+        app.named = app.named +% 1;
+    }
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == AT_ABORT {
+        return res.abort_on_peer_reset();
+    }
+    if kind == AT_STREAM {
+        return res.stream(200, in "text/plain");
+    }
+    if kind == AT_CLOSE {
+        let mut reply = res;
+        reply.close_connection();
+        return reply.text(200, in "bye");
+    }
+    if kind == AT_COOKIE {
+        let mut cookie = ChunkSeq::new[u8]();
+        if let Option::Some(at) = header_find(in request.request.head, in "cookie".as_bytes(), 0) {
+            cookie = header_value(in request.request.head, at);
+        }
+        return res.send(200, in "text/plain", in cookie.as_slice());
+    }
+    if kind == AT_BIG {
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(BIG_BYTES, FILL);
+        return res.send(200, in "application/octet-stream", in body.as_slice());
+    }
+    if kind == AT_ECHO {
+        return res.send(201, in "application/octet-stream", in request.request.body.as_slice());
+    }
+    res.text(200, in "hello")
+}
+
+// A client's UDP socket, or none where binding failed.
+linear enum ClientSocket {
+    SocketReady(BoundSocket),
+    SocketFailed,
+}
+
+// A client's connection past its handshake. Its socket stays with the caller,
+// since a linear value may not be held where a `Fail` can pass.
+struct Session {
+    to: UdpPeer,
+    tls: QuicTls,
+    channel: Channel,
+    pending: Pending,
+    service: Service,
+    core: ClientCore,
+    buffer: ChunkSeq[u8],
+    // The server has said it will take no more requests.
+    leaving: bool,
+}
+
+// What came back for one request.
+struct Reply {
+    kind: EventKind,
+    status: u64,
+    code: u64,
+    // The `content-length` the response declared, or 0.
+    declared: u64,
+    body: ChunkSeq[u8],
+}
+
+copy enum TestError {
+    TestClosed,
+    TestRefused,
+}
+
+fn now_ns() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_nanos().unwrap_or(0)
+}
+
+fn waited(since: u64) -> bool eff [Ffi[StdProcess]] {
+    now_ns() -% since > PATIENCE_MS *% NS_PER_MS
+}
+
+fn client_settings() -> H3ConfigAbi {
+    H3ConfigAbi {
+        settings: Settings {
+            qpack_max_table_capacity: QPACK_BYTES,
+            qpack_blocked_streams: CLIENT_STREAMS,
+            max_field_section_size: Option::Some(QPACK_BYTES),
+            enable_connect_protocol: false,
+            h3_datagram: false,
+            webtransport_max_sessions: Option::None,
+            no_rfc7540_priorities: true,
+        },
+        encoder: EncoderConfig {
+            max_table_capacity: QPACK_BYTES,
+            max_entry_share: QPACK_BYTES,
+            max_outstanding_sections: 16,
+        },
+        max_frame_payload: CLIENT_BYTES,
+        max_body_bytes: CLIENT_BYTES,
+        max_concurrent_requests: CLIENT_STREAMS,
+        max_peer_uni_streams: PEER_UNI_STREAMS,
+        max_blocked_bytes: CLIENT_BYTES,
+        max_stream_buffer: CLIENT_BYTES,
+        streaming_request_bodies: false,
+        stream_body_window: STREAM_DATA,
+        max_connection_buffer: CLIENT_BYTES,
+        incremental_quantum: MTU,
+        work_conserving: true,
+    }
+}
+
+fn client_parameters(in id: Slice[u8]) -> ChunkSeq[u8] eff [Fail[TransportParameterError]] {
+    let mut p = params_default();
+    p.max_udp_payload_size = MTU;
+    p.initial_max_data = CONNECTION_DATA;
+    p.initial_max_streams_bidi = CLIENT_STREAMS;
+    p.initial_max_streams_uni = PEER_UNI_STREAMS;
+    p.initial_max_stream_data_bidi_local = STREAM_DATA;
+    p.initial_max_stream_data_bidi_remote = STREAM_DATA;
+    p.initial_max_stream_data_uni = STREAM_DATA;
+    p.initial_source_connection_id = ParamSpan { present: true, start: 0, len: id.len() };
+    params_encode(p, in id, false)
+}
+
+fn turn(inout server: H3Server, inout app: App)
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[TcpNet], Ffi[StdProcess]] {
+    let _ = h3_step(inout server, inout app, answer, STEP_MS);
+}
+
+fn settle(inout server: H3Server, inout app: App)
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[TcpNet], Ffi[StdProcess]] {
+    for _ in 0..SETTLE_TURNS {
+        turn(inout server, inout app);
+    }
+}
+
+fn targets(to: UdpPeer) -> Targets {
+    Targets { first: Target { path: ORIGINAL_PATH, peer: to }, second: Option::None }
+}
+
+fn connect(
+    inout server: H3Server,
+    inout app: App,
+    in socket: BoundSocket,
+    port: u16,
+    in original: Str,
+    in source: Str,
+) -> Session
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError],
+        Fail[TransportParameterError],
+        Fail[TestError]
+    ] {
+    let to = udp_peer(in LOOPBACK.as_bytes(), port, 0);
+    let params = client_parameters(in source.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let mut tls = quic_tls_client(
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in params.as_slice(),
+        inout hello,
+    );
+    let mut channel = channel_new(
+        in tls,
+        in original.as_bytes(),
+        in source.as_bytes(),
+        MTU,
+        INITIAL_RTT_NS,
+        HISTORY,
+    );
+    let mut pending = pending_new(MTU);
+    let mut buffer = zeros(RECEIVE_BYTES);
+    let start = now_ns();
+    loop {
+        loop {
+            let ready = prepare_handshake(inout pending, inout channel, in tls, now_ns());
+            if ready.len == 0 || !flush_udp(inout pending, ready.path, in socket, to) {
+                break;
+            }
+        }
+        // The Finished has left.
+        if channel.progress == Progress::AttachApplication {
+            break;
+        }
+        if waited(start) {
+            Fail::raise(TestError::TestRefused);
+        }
+        turn(inout server, inout app);
+        loop {
+            let Option::Some(packet) = poll_udp(in socket, inout buffer.as_slice_mut()) else {
+                break;
+            };
+            let size = packet.size;
+            let _ = channel_receive(inout channel, inout tls, inout buffer[0..size], now_ns());
+            if channel.progress == Progress::VerifyServer {
+                let root = test_ca();
+                channel_verify(inout channel, inout tls, in root.as_slice(), NOW_SECS);
+            }
+        }
+    }
+    let config = EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: INITIAL_RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: KEY_ID,
+    };
+    let endpoint = scheduled_attach(
+        inout channel,
+        inout tls,
+        in params.as_slice(),
+        config,
+        now_ns(),
+    );
+    Session {
+        to,
+        tls,
+        channel,
+        pending,
+        service: service_new(sink endpoint, client_settings()),
+        core: client_core_new(client_settings()),
+        buffer,
+        leaving: false,
+    }
+}
+
+// Offer the server a connection past its limit, and answer whether it takes
+// none. Only the first datagram is sent.
+fn turned_away(inout server: H3Server, inout app: App, in socket: BoundSocket, port: u16) -> bool
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[FrameErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[AckErr],
+        Fail[DatagramError],
+        Fail[TransportParameterError]
+    ] {
+    let held = h3_connections(in server);
+    let params = client_parameters(in THIRD_SOURCE.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let mut tls = quic_tls_client(
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in params.as_slice(),
+        inout hello,
+    );
+    let mut channel = channel_new(
+        in tls,
+        in THIRD_ORIGINAL.as_bytes(),
+        in THIRD_SOURCE.as_bytes(),
+        MTU,
+        INITIAL_RTT_NS,
+        HISTORY,
+    );
+    let mut pending = pending_new(MTU);
+    let ready = prepare_handshake(inout pending, inout channel, in tls, now_ns());
+    let to = udp_peer(in LOOPBACK.as_bytes(), port, 0);
+    let sent = flush_udp(inout pending, ready.path, in socket, to);
+    settle(inout server, inout app);
+    channel_dispose(inout channel);
+    quic_tls_close(inout tls);
+    sent && h3_connections(in server) == held
+}
+
+// Send what the client has to send.
+fn flush(
+    inout session.{channel, pending, service.endpoint, tls, to}: Session,
+    in socket: BoundSocket,
+)
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[FrameErr],
+        Fail[RecoveryError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[DatagramError]
+    ] {
+    for _ in 0..PACKETS_PER_TURN {
+        let sent = send_udp(
+            inout session.pending,
+            inout session.channel,
+            inout session.service.endpoint,
+            in session.tls,
+            in socket,
+            in targets(session.to),
+            now_ns(),
+        );
+        match sent {
+            Tx::Sent(_) => {},
+            _ => break,
+        }
+    }
+}
+
+// Turn the server and the client once.
+fn pump(
+    inout session.{buffer, channel, core, pending, service, tls, to}: Session,
+    in socket: BoundSocket,
+    inout server: H3Server,
+    inout app: App,
+)
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError]
+    ] {
+    turn(inout server, inout app);
+    for _ in 0..PACKETS_PER_TURN {
+        let Option::Some(packet) = poll_udp(in socket, inout session.buffer.as_slice_mut()) else {
+            break;
+        };
+        let size = packet.size;
+        let _ = accept_udp(
+            inout session.channel,
+            inout session.service.endpoint,
+            inout session.tls,
+            in targets(session.to),
+            packet.peer,
+            inout session.buffer[0..size],
+            now_ns(),
+        );
+    }
+    if service_begin(inout session.service, now_ns()) {
+        let _ = service_client_poll(inout session.service, inout session.core);
+    }
+    flush(inout session, in socket);
+}
+
+// Send a request for `path`, and answer its stream.
+fn ask(
+    inout session.{buffer, channel, core, pending, service, tls, to}: Session,
+    in socket: BoundSocket,
+    inout server: H3Server,
+    inout app: App,
+    in method: Str,
+    in path: Str,
+    in body: Slice[u8],
+) -> u64
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError],
+        Fail[TestError]
+    ] {
+    let start = now_ns();
+    while !service_begin(inout session.service, now_ns()) {
+        if waited(start) {
+            Fail::raise(TestError::TestClosed);
+        }
+        pump(inout session, in socket, inout server, inout app);
+    }
+    let mut extra = headers_new();
+    headers_add(inout extra, in "x-test".as_bytes(), in "one".as_bytes(), false);
+    headers_add(inout extra, in "cookie".as_bytes(), in "x=1".as_bytes(), false);
+    headers_add(inout extra, in "cookie".as_bytes(), in "y=2".as_bytes(), false);
+    let sent = warp_request(
+        inout session.service.driver,
+        inout session.core,
+        in method.as_bytes(),
+        in "https".as_bytes(),
+        in HOST.as_bytes(),
+        in path.as_bytes(),
+        in "".as_bytes(),
+        in extra,
+        in body,
+        false,
+    );
+    let _ = service_client_poll(inout session.service, inout session.core);
+    match sent {
+        Result::Ok(id) => id,
+        Result::Err(_) => Fail::raise(TestError::TestRefused),
+    }
+}
+
+fn declared_length(in events: EventBatch, event: Event) -> u64 {
+    let mut cursor = event.headers;
+    let mut length: u64 = 0;
+    while cursor.count != 0 {
+        let Option::Some(field) = next_field(in events, inout cursor) else {
+            break;
+        };
+        let name = event_bytes(in events, field.name);
+        if name.as_slice().eq(in "content-length".as_bytes()) {
+            let value = event_bytes(in events, field.value);
+            for digit in value {
+                length = length *% 10 +% widen_u64(digit -% 48);
+            }
+        }
+    }
+    length
+}
+
+// Turn both sides until the response of stream `id` is over.
+fn response(
+    inout session: Session,
+    in socket: BoundSocket,
+    inout server: H3Server,
+    inout app: App,
+    id: u64,
+) -> Reply
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError],
+        Fail[TestError]
+    ] {
+    let start = now_ns();
+    loop {
+        let mut events = warp_events(inout session.core.conn);
+        let mut found: Option[Event] = Option::None;
+        loop {
+            let event = next_event(inout events);
+            if event.kind == EventKind::NoEvent {
+                break;
+            }
+            if event.kind == EventKind::PeerGoAway {
+                session.leaving = true;
+            }
+            if event.id == id
+                && (event.kind == EventKind::Response || event.kind == EventKind::ResponseFailed)
+            {
+                found = Option::Some(event);
+            }
+        }
+        if let Option::Some(event) = found {
+            return Reply {
+                kind: event.kind,
+                status: event.status,
+                code: event.code,
+                declared: declared_length(in events, event),
+                body: event_bytes(in events, event.body),
+            };
+        }
+        if waited(start) {
+            Fail::raise(TestError::TestClosed);
+        }
+        pump(inout session, in socket, inout server, inout app);
+    }
+}
+
+fn answered(in reply: Reply, status: u64, in body: Slice[u8]) -> bool {
+    reply.kind == EventKind::Response && reply.status == status && reply.body.as_slice().eq(in body)
+}
+
+// Release the client without closing its connection.
+fn leave(sink session: Session) eff [Ffi[Crypto]] {
+    let Session {
+        to: _,
+        tls,
+        channel,
+        pending: _,
+        service,
+        core: _,
+        buffer: _,
+        leaving: _,
+    } = session;
+    let mut ended = service;
+    endpoint_dispose(inout ended.endpoint);
+    let mut old = channel;
+    channel_dispose(inout old);
+    let mut secrets = tls;
+    quic_tls_close(inout secrets);
+}
+
+fn requests(
+    inout server: H3Server,
+    inout app: App,
+    in one: BoundSocket,
+    in two: BoundSocket,
+    port: u16,
+) -> i32
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[TcpNet],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError],
+        Fail[TransportParameterError],
+        Fail[TestError]
+    ] {
+    let none = ChunkSeq::new[u8]();
+    let mut first = connect(
+        inout server,
+        inout app,
+        in one,
+        port,
+        in FIRST_ORIGINAL,
+        in FIRST_SOURCE,
+    );
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "hello".as_bytes()) || reply.declared != 5 {
+        return 3;
+    }
+    if h3_connections(in server) != 1 || app.seen != 1 || app.named != 1 {
+        return 4;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "POST",
+        in "/e",
+        in "payload".as_bytes(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 201, in "payload".as_bytes()) || reply.declared != 7 {
+        return 5;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/b",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    let mut big = ChunkSeq::new[u8]();
+    big.resize(BIG_BYTES, FILL);
+    if !answered(in reply, 200, in big.as_slice()) || reply.declared != BIG_BYTES {
+        return 6;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "HEAD",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    // A `HEAD` response declares the length its `GET` would have, and has no
+    // content.
+    if !answered(in reply, 200, in none.as_slice()) || reply.declared != 5 {
+        return 7;
+    }
+    // Giving a request up resets its stream alone.
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/a",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if reply.kind != EventKind::ResponseFailed || reply.code != CANCELLED {
+        return 8;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/s",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 501, in none.as_slice()) {
+        return 9;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/w",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "x=1; y=2".as_bytes()) {
+        return 14;
+    }
+    // The turn that receives a request answers it, however long it may wait.
+    settle(inout server, inout app);
+    pump(inout first, in one, inout server, inout app);
+    let seen = app.seen;
+    let _ = ask(inout first, in one, inout server, inout app, in "GET", in "/", in none.as_slice());
+    flush(inout first, in one);
+    let _ = h3_step(inout server, inout app, answer, LONG_MS);
+    if app.seen != seen +% 1 {
+        return 15;
+    }
+    // A packet that does not authenticate is dropped, and its connection goes
+    // on.
+    let mut forged = ChunkSeq::new[u8]();
+    forged.push(SHORT_HEADER);
+    forged.extend(in first.channel.peer.as_slice());
+    forged.resize(forged.len() +% FORGED_BYTES, FILL);
+    let _ = udp_send_to(udp_descriptor(in one), first.to, in forged.as_slice());
+    settle(inout server, inout app);
+    if h3_connections(in server) != 1 {
+        return 18;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "hello".as_bytes()) {
+        return 19;
+    }
+    // Two connections share the port.
+    let mut second = connect(
+        inout server,
+        inout app,
+        in two,
+        port,
+        in SECOND_ORIGINAL,
+        in SECOND_SOURCE,
+    );
+    let id = ask(
+        inout second,
+        in two,
+        inout server,
+        inout app,
+        in "GET",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout second, in two, inout server, inout app, id);
+    if !answered(in reply, 200, in "hello".as_bytes()) || h3_connections(in server) != 2 {
+        return 10;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "hello".as_bytes()) {
+        return 11;
+    }
+    // A third is past the limit.
+    if !turned_away(inout server, inout app, in one, port) {
+        return 13;
+    }
+    // A response that closes its connection says so.
+    let id = ask(
+        inout second,
+        in two,
+        inout server,
+        inout app,
+        in "GET",
+        in "/c",
+        in none.as_slice(),
+    );
+    let reply = response(inout second, in two, inout server, inout app, id);
+    if !answered(in reply, 200, in "bye".as_bytes()) {
+        return 16;
+    }
+    for _ in 0..SETTLE_TURNS {
+        if !second.leaving {
+            pump(inout second, in two, inout server, inout app);
+            let mut events = warp_events(inout second.core.conn);
+            loop {
+                let event = next_event(inout events);
+                if event.kind == EventKind::NoEvent {
+                    break;
+                }
+                if event.kind == EventKind::PeerGoAway {
+                    second.leaving = true;
+                }
+            }
+        }
+    }
+    if !second.leaving {
+        return 17;
+    }
+    leave(sink first);
+    leave(sink second);
+    // Clients that are gone are dropped when the idle time runs out.
+    let start = now_ns();
+    while h3_connections(in server) != 0 && !waited(start) {
+        turn(inout server, inout app);
+    }
+    if h3_connections(in server) != 0 {
+        return 12;
+    }
+    0
+}
+
+fn client_socket() -> ClientSocket eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        ClientSocket::SocketReady(udp_bind(udp_peer(in LOOPBACK.as_bytes(), 0, 0), true))
+    } with {
+        return bound => bound,
+        raise(_, _) => ClientSocket::SocketFailed,
+    }
+}
+
+// Run the requests from two clients.
+fn exchange(inout server: H3Server, inout app: App, in one: BoundSocket, in two: BoundSocket) -> i32
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[TcpNet], Ffi[StdProcess]] {
+    let port = h3_port(in server);
+    handle closed: Fail[TestError],
+    crypto: Fail[CryptoError],
+    cipher: Fail[WcErr],
+    space: Fail[SpaceError],
+    received: Fail[ReceiveError],
+    frame: Fail[FrameErr],
+    stream: Fail[RecvErr],
+    buffer: Fail[BufferError],
+    recovery: Fail[RecoveryError],
+    wire: Fail[WireError],
+    shake: Fail[HandshakeError],
+    header: Fail[HdrErr],
+    channel: Fail[ChannelError],
+    route: Fail[RouteError],
+    ack: Fail[AckErr],
+    transport: Fail[WarpError],
+    bytes: Fail[DatagramError],
+    offer: Fail[TransportParameterError] in {
+        requests(inout server, inout app, in one, in two, port)
+    } with {
+        return v => v,
+        closed::raise(error, _) => if error == TestError::TestClosed {
+            20
+        } else {
+            21
+        },
+        crypto::raise(_, _) => 22,
+        cipher::raise(_, _) => 23,
+        space::raise(_, _) => 24,
+        received::raise(_, _) => 25,
+        frame::raise(_, _) => 26,
+        stream::raise(_, _) => 27,
+        buffer::raise(_, _) => 28,
+        recovery::raise(_, _) => 29,
+        wire::raise(_, _) => 30,
+        shake::raise(_, _) => 31,
+        header::raise(_, _) => 32,
+        channel::raise(_, _) => 33,
+        route::raise(_, _) => 34,
+        ack::raise(_, _) => 35,
+        transport::raise(_, _) => 36,
+        bytes::raise(_, _) => 37,
+        offer::raise(_, _) => 38,
+    }
+}
+
+fn run(inout app: App, config: H3ServerConfig) -> i32
+    eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[TcpNet], Ffi[StdProcess]] {
+    let certificate = server_cert();
+    let key = server_key();
+    let listening = h3_listen(
+        in LOOPBACK.as_bytes(),
+        0,
+        in certificate.as_slice(),
+        in key.as_slice(),
+        config,
+    );
+    match listening {
+        H3Listening::H3Failed(_) => 1,
+        H3Listening::H3Ready(ready) => {
+            let mut server = ready;
+            let code = match client_socket() {
+                ClientSocket::SocketFailed => 2,
+                ClientSocket::SocketReady(one) => match client_socket() {
+                    ClientSocket::SocketFailed => {
+                        udp_close(sink one);
+                        2
+                    },
+                    ClientSocket::SocketReady(two) => {
+                        let code = exchange(inout server, inout app, in one, in two);
+                        udp_close(sink one);
+                        udp_close(sink two);
+                        code
+                    },
+                },
+            };
+            h3_close(sink server);
+            code
+        },
+    }
+}
+
+fn main() -> i32 eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[TcpNet], Ffi[StdProcess]] {
+    let mut config = h3_server_config();
+    config.server.max_connections = SERVER_LIMIT;
+    config.server.idle_ms = IDLE_MS;
+    let mut app = app_new();
+    run(inout app, config)
+}
