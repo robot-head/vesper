@@ -27,12 +27,9 @@ use vesper_warp_umem::{SoftNic, SoftNicMode, UmemConfig};
 
 const MS: u64 = 1_000_000;
 const ALPN: &[u8] = b"h3";
-const TEST_CA: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
-const SERVER_CERT: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
-const SERVER_KEY: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
+const TEST_CA: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
+const SERVER_CERT: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
+const SERVER_KEY: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 const NOW_SECS: u64 = 1_893_456_000;
 
 #[derive(Default)]

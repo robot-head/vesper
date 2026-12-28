@@ -1,3 +1,4 @@
+| `loops.ves` | The trip counts of loops, for the realtime verifier |
 # @vesper/backend-checks
 
 The checks that run on emitted code: the native verifiers over the Cranelift
