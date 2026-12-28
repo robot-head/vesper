@@ -157,6 +157,60 @@ _COMMAND_LINE_GLOB = ":(glob)" + _COMMAND_LINE_PREFIX + "*" + _COMMAND_LINE_ENTR
 # is built into an executable like a command-line one, and its exit status is
 # the verdict. A mutant is caught when the executable exits non-zero.
 _EXECUTABLE_PREFIX = "tests/executable/"
+# Every program under `tests/executable` is replayed, with or without recorded
+# data, except these, which the sweep cannot run.
+_EXECUTABLE_GLOB = ":(glob)" + _EXECUTABLE_PREFIX + "*" + _COMMAND_LINE_ENTRY
+_NOT_REPLAYED = [
+    # Needs the Windows Hypervisor Platform; platforms.yml runs it.
+    "tests/executable/aether-whpx",
+    # Timed workloads, run with arguments by whoever measures.
+    "tests/executable/beacon-bench",
+    "tests/executable/beacon-otap-bench",
+    # Needs scalable vector hardware; scalable-vectors.yml runs it.
+    "tests/executable/simd-scalable",
+]
+# The compiler is not a path dependency of the programs it builds, so a change
+# under it also replays these, which between them cover what native code
+# generation does: drops, closures, handlers, layouts and wide values.
+_COMPILER_PACKAGE = "packages/vesper-cli"
+_COMPILER_SAMPLE = [_EXECUTABLE_PREFIX + name for name in [
+    "atomic-widths",
+    "boxed-enum-drops",
+    "boxed-struct-drops",
+    "compound-assign",
+    "deep-drops",
+    "dyn-effects",
+    "dyn-results",
+    "early-exit-drops",
+    "effect-box-args",
+    "enum-tag-widths",
+    "errdefer-linear",
+    "generic-specialization",
+    "handled-foreign-effect",
+    "handler-closures",
+    "handler-owned-resume",
+    "indirect-inout-struct",
+    "linear-clause-fail",
+    "local-closure-types",
+    "narrow-float-seq",
+    "narrow-signed-seq",
+    "native-captured-handlers",
+    "native-closures",
+    "native-owned-captures",
+    "native-wire-structs",
+    "out-storage",
+    "packed-option-narrow",
+    "recursive-drops",
+    "region-scalar",
+    "returned-value-drops",
+    "shared-values",
+    "simd",
+    "tuple-string-drops",
+    "wide-arrays",
+    "wide-bit-ops",
+    "wide-shifts",
+    "xmm-pressure",
+]]
 # Executable packages that need a device. `validate-gpu` runs them; this
 # task's sweep, which finds packages by their `data/`, does not.
 _DEVICE_PREFIX = "tests/gpu/"
@@ -197,11 +251,11 @@ _RUN_TIME_LIMIT_SECONDS = 30 * 60
 _EXCLUSIVE_REPLAYS = ["tests/cli/ffi-imports"]
 
 def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
-    paths = _GOLDEN_EXTENSIONS + [_COMMAND_LINE_GLOB]
+    paths = _GOLDEN_EXTENSIONS + [_COMMAND_LINE_GLOB, _EXECUTABLE_GLOB]
     tracked = capture(ctx, "git", ["ls-files", "-z", "--"] + paths, root).split("\x00")
     packages = {}
     for path in tracked:
-        if path.startswith(_COMMAND_LINE_PREFIX) and path.endswith(_COMMAND_LINE_ENTRY):
+        if path.startswith((_COMMAND_LINE_PREFIX, _EXECUTABLE_PREFIX)) and path.endswith(_COMMAND_LINE_ENTRY):
             package = path[:-len(_COMMAND_LINE_ENTRY)]
         elif _GOLDEN_DIRECTORY in path and not path.startswith(_WASM_PROBE_PREFIX):
             package = path.split(_GOLDEN_DIRECTORY)[0]
@@ -210,7 +264,7 @@ def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
         # A golden beside a Rust test has no replay package.
         if ctx.std.fs.exists(_join(_join(root, package), _MANIFEST)):
             packages[package] = True
-    return sorted(packages.keys())
+    return sorted([package for package in packages if package not in _NOT_REPLAYED])
 
 def _joined_fragments(ctx: TaskContext, root: str, package: str) -> list[str]:
     path = root + "/" + package + _JOIN_LIST
@@ -269,6 +323,8 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
     changed = _changed_files(ctx, root, base)
     if _TASK_FILE in changed:
         return packages
+    compiler = _closure(ctx, root, _COMPILER_PACKAGE)
+    compiler_changed = any([_path_in_dirs(path, compiler) for path in changed])
     selected = []
     for package in packages:
         directories = _closure(ctx, root, package)
@@ -278,7 +334,7 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
             directories = directories + _closure(ctx, root, LOOM_STEP_PACKAGE) + _SANDBOX_PINS
         if package.startswith(_WARP_KEYS_LINKED_PREFIXES):
             directories = directories + [WARP_KEYS_DIRECTORY]
-        if package.startswith(_COMMAND_LINE_PREFIX) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
+        if package.startswith(_COMMAND_LINE_PREFIX) or (compiler_changed and package in _COMPILER_SAMPLE) or any([path == directory or path.startswith(directory + "/") for path in changed for directory in directories]):
             selected.append(package)
     return selected
 

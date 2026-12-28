@@ -685,5 +685,10 @@ Make the fields `pub` in the library when the replay must check them.
 With `BASE_SHA` set, as in pull request CI, the task runs a library replay
 only when a file it depends on changed since the merge base: its own package,
 the packages its `Loom.toml` reaches, or `.aspect/goldens.axl`. The
-command-line replays always run. Without `BASE_SHA` every replay runs. Keep
+command-line replays always run. A change to `packages/vesper-cli` or a
+package it reaches also runs a fixed sample of `tests/executable` programs
+(`_COMPILER_SAMPLE`), since no program depends on the compiler that builds it.
+Without `BASE_SHA` every replay runs: every `tests/cli` driver, every package
+with recorded data and every `tests/executable` program, except those in
+`_NOT_REPLAYED`. Keep
 the rows per function low: each replayed row is CI time.
