@@ -304,6 +304,9 @@ pub struct HostSession {
     graph: ChunkSeq[u8],
     packaged: bool,
     retry_package_check: bool,
+    // The last check of a package with libraries failed with a report, not a
+    // decline: a build or run stops on it.
+    refused: bool,
     // The check of a source file or a package declined for the Stage 2 typer
     // to answer.
     typer_check: bool,
@@ -372,6 +375,7 @@ pub fn host_session_new() -> HostSession {
         graph: ChunkSeq::new[u8](),
         packaged: false,
         retry_package_check: false,
+        refused: false,
         typer_check: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
@@ -3771,6 +3775,12 @@ pub fn dh_retry_package_check(in s: HostSession) -> bool {
         && !s.exclusive
 }
 
+// Whether the last check of a package with libraries failed with a report that
+// stands, rather than declined.
+pub fn dh_refused(in s: HostSession) -> bool {
+    s.refused
+}
+
 // The same for the check before `vesper build`, whose CLI runs the full front
 // itself.
 pub fn dh_build_needs_package_check(in s: HostSession) -> bool {
@@ -4275,6 +4285,7 @@ fn library_lowering(in s: HostSession) -> Lowering {
 // is `NOT_YET`.
 fn vsys_run(
     inout s.{
+        refused,
         retry_package_check,
         typer_check,
         explain,
@@ -4320,6 +4331,7 @@ fn vsys_run(
 // It takes the merged module out of the session unless `keep` is set.
 fn check_libraries(
     inout s.{
+        refused,
         retry_package_check,
         typer_check,
         explain,
@@ -4336,6 +4348,7 @@ fn check_libraries(
     }: HostSession,
     keep: bool,
 ) -> i64 eff [Ffi[StdFs]] {
+    s.refused = false;
     let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
@@ -4373,15 +4386,18 @@ fn check_libraries(
     let mut copy = copy;
     let mut unproven = ChunkSeq::new[u8]();
     if !lower_package_contracts(inout copy, inout unproven) {
+        s.refused = true;
         return failed_with(inout s.text, in unproven.as_slice());
     }
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeRefused(why) => {
+            s.refused = true;
             return refused_buffer(inout s.text, in why.as_slice());
         },
         BridgeLowered::BridgeRejected(error) => {
             if error.code.as_bytes().is_empty() {
+                s.refused = true;
                 return refused_mistake(inout s.text, in error);
             }
             let help = ChunkSeq::new[u8]();
@@ -4430,6 +4446,7 @@ fn check_libraries(
             package_report(inout s)
         },
         ForeignDrops::DropsRefused(why) => {
+            s.refused = true;
             s.text.clear();
             s.text.extend(in DROP_REFUSED.as_bytes());
             s.text.extend(in why.as_slice());
