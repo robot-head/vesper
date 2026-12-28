@@ -39,13 +39,13 @@ use self::claim_types::{
     ENCLAVE_FLAG_DEBUG_DISABLED,
     ENCLAVE_FLAG_SMT_MITIGATED,
     GuestRuntimeClaims,
+    SnpTcbVersion,
     SupplyChainEvidence,
     TcbStatus,
     TeeArch,
     claims_from_runtime,
     ct_eq,
     report_data,
-    snp_tcb_from_u64,
 };
 use self::error::AttestError;
 use self::roots::{AmdProduct, AmdSigningKey, amd_ark, amd_intermediate, pinned_der};
@@ -136,8 +136,13 @@ fn cpuid_byte(in r: SnpReport, i: u64) -> u64 {
 // Check the Vesper report-data binding of a signature-verified report and
 // normalize it. SNP has no runtime measurement registers, so the
 // supply-chain digests are bound by report data only.
-pub fn snp_vesper_claims(in report: SnpReport, in runtime: GuestRuntimeClaims) -> AttestationClaims
-    eff [Fail[AttestError], Ffi[Crypto]] {
+// `product` is the processor the report's certificate names, which fixes the
+// order of its TCB version.
+pub fn snp_vesper_claims(
+    in report: SnpReport,
+    product: AmdProduct,
+    in runtime: GuestRuntimeClaims,
+) -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
     let expected = report_data(in runtime);
     if !ct_eq(in report.report_data.as_slice(), in expected.as_slice()) {
         Fail::raise(AttestError::AeBindingMismatch(WHAT_SNP_REPORT_DATA));
@@ -149,7 +154,14 @@ pub fn snp_vesper_claims(in report: SnpReport, in runtime: GuestRuntimeClaims) -
     if (report.policy & SNP_POLICY_SMT) == 0 {
         flags = flags | ENCLAVE_FLAG_SMT_MITIGATED;
     }
-    let tcb = snp_tcb_from_u64(report.reported_tcb);
+    let decoded = amd_tcb_decode(product, report.reported_tcb);
+    let tcb = SnpTcbVersion {
+        fmc: widen_u64(decoded.fmc.unwrap_or(0)),
+        bootloader: widen_u64(decoded.bootloader),
+        tee: widen_u64(decoded.tee),
+        snp: widen_u64(decoded.snp),
+        microcode: widen_u64(decoded.microcode),
+    };
     let mut claims = claims_from_runtime(
         TeeArch::ArchSnp,
         (tcb.tee) | (tcb.snp << 8),
@@ -230,7 +242,7 @@ pub fn verify_snp_report(
         in report.signature_r_s.as_slice(),
         WHAT_SNP_REPORT_VCEK,
     );
-    snp_vesper_claims(in report, in runtime)
+    snp_vesper_claims(in report, product, in runtime)
 }
 
 // The collateral of a KDS `cert_chain` response (`ASK` or `ASVK`, then
@@ -463,7 +475,7 @@ pub fn verify_snp_report_with_collateral(
     in runtime: GuestRuntimeClaims,
 ) -> (AttestationClaims, VerifiedSnpReport) eff [Fail[AttestError], Ffi[Crypto]] {
     let verified = verify_snp_collateral(in bytes, sink collateral, in root, now_ns, baseline);
-    let claims = snp_vesper_claims(in verified.report, in runtime);
+    let claims = snp_vesper_claims(in verified.report, verified.product, in runtime);
     (claims, verified)
 }
 

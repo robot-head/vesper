@@ -1,0 +1,181 @@
+// The claims of a Turin SEV-SNP report and the policy's floors on them. The
+// exit status is zero, or the number of the first check that failed.
+use @vesper/aegis::amd_policy::amd_tcb_to_raw;
+use @vesper/aegis::claim_types::{
+    AttestationClaims,
+    GuestRuntimeClaims,
+    SnpTcbVersion,
+    TeeArch,
+    report_data,
+};
+use @vesper/aegis::error::AttestError;
+use @vesper/aegis::names::snp_component_name as named;
+use @vesper/aegis::policy::{
+    AegisVerifyError,
+    TcbFloors,
+    policy_allow_arch,
+    policy_allow_measurement,
+    policy_new,
+    snp_component_name,
+    verify_attestation_claims,
+};
+use @vesper/aegis::roots::AmdProduct;
+use @vesper/aegis::snp_report::parse_snp_report;
+use @vesper/aegis::snp_verify::snp_vesper_claims;
+
+const REPORT_BYTES: u64 = 1184;
+const VERSION_AT: u64 = 0;
+const SIGNATURE_ALGO_AT: u64 = 52;
+const REPORT_DATA_AT: u64 = 80;
+const REPORTED_TCB_AT: u64 = 384;
+const CPUID_AT: u64 = 392;
+const REPORT_VERSION: u8 = 3;
+const ECDSA_P384: u8 = 1;
+const TURIN_FAMILY: u8 = 0x1A;
+const TURIN_MODEL: u8 = 2;
+const MILAN_FAMILY: u8 = 0x19;
+const MILAN_MODEL: u8 = 1;
+const MEASUREMENT_BYTES: u64 = 48;
+const DIGEST_BYTES: u64 = 32;
+const BINDING_BYTES: u64 = 48;
+// The reported SVNs, and a Turin floor that each one meets.
+const FMC: u64 = 1;
+const BOOTLOADER: u64 = 2;
+const TEE: u64 = 3;
+const SNP: u64 = 4;
+const MICROCODE: u64 = 80;
+// `tcb_svn` is the SNP SVN above the TEE SVN.
+const TCB_SVN: u64 = 1027;
+const COMPONENT_SNP: u64 = 2;
+const COMPONENT_FMC: u64 = 4;
+const ACCEPTED: u64 = 0;
+// What `judge` answers for any other refusal.
+const OTHER: u64 = 99;
+// A stale component's refusal, past which the component is added.
+const STALE: u64 = 100;
+
+fn filled(n: u64, value: u8) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(n, value);
+    bytes
+}
+
+fn runtime() -> GuestRuntimeClaims {
+    GuestRuntimeClaims {
+        channel_binding: filled(BINDING_BYTES, 196),
+        loom_lock_blake3: filled(DIGEST_BYTES, 16),
+        olean_spec_mif: filled(DIGEST_BYTES, 14),
+    }
+}
+
+// A report bound to `runtime`, unsigned, of the processor `family` and `model`
+// with the reported TCB word `tcb`.
+fn report(family: u8, model: u8, tcb: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    let mut bytes = filled(REPORT_BYTES, 0);
+    let _ = bytes.try_set(VERSION_AT, REPORT_VERSION);
+    let _ = bytes.try_set(SIGNATURE_ALGO_AT, ECDSA_P384);
+    let bound = report_data(in runtime());
+    for i in 0..bound.len() {
+        let _ = bytes.try_set(REPORT_DATA_AT +% i, bound.try_get(i).unwrap_or(0));
+    }
+    for i in 0..8 {
+        let _ = bytes.try_set(
+            REPORTED_TCB_AT +% i,
+            wrapping_u8(wrapping_shr_u64(tcb, wrapping_u32(i *% 8))),
+        );
+    }
+    let _ = bytes.try_set(CPUID_AT, family);
+    let _ = bytes.try_set(CPUID_AT +% 1, model);
+    bytes
+}
+
+fn floors(fmc: u64, snp: u64) -> SnpTcbVersion {
+    SnpTcbVersion { fmc, bootloader: BOOTLOADER, tee: TEE, snp, microcode: MICROCODE }
+}
+
+// What a policy with these component floors says of `claims`.
+fn judge(in claims: AttestationClaims, component_floors: SnpTcbVersion) -> u64 eff [Ffi[Crypto]] {
+    let rt = runtime();
+    let measurement = filled(MEASUREMENT_BYTES, 0);
+    let mut policy = match policy_new(
+        TcbFloors { tdx: 0, snp: TCB_SVN, cca: 0 },
+        Option::Some(component_floors),
+        0,
+        in rt.loom_lock_blake3.as_slice(),
+        in rt.olean_spec_mif.as_slice(),
+        false,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return OTHER,
+    };
+    policy_allow_arch(inout policy, TeeArch::ArchSnp);
+    if !policy_allow_measurement(inout policy, TeeArch::ArchSnp, in measurement.as_slice()) {
+        return OTHER;
+    }
+    handle Fail[AegisVerifyError] in {
+        verify_attestation_claims(in claims, in policy, in rt.channel_binding.as_slice());
+        ACCEPTED
+    } with {
+        return v => v,
+        raise(e, _) => match e {
+            AegisVerifyError::VeStaleSnpTcbComponent { component, actual, min_required } =>
+                STALE +% component,
+            _ => OTHER,
+        },
+    }
+}
+
+// The checks of a report of `product`, whose TCB floor on the FMC is `fmc`.
+fn check(product: AmdProduct, in bytes: Slice[u8], fmc: u64) -> i32 eff [Ffi[Crypto]] {
+    handle Fail[AttestError] in {
+        let parsed = parse_snp_report(in bytes);
+        let claims = snp_vesper_claims(in parsed, product, in runtime());
+        let decoded = match claims.snp_reported_tcb {
+            Option::Some(t) =>
+                t.fmc == fmc
+                    && t.bootloader == BOOTLOADER
+                    && t.tee == TEE
+                    && t.snp == SNP
+                    && t.microcode == MICROCODE,
+            Option::None => false,
+        };
+        if !decoded || claims.tcb_svn != TCB_SVN {
+            return 1;
+        }
+        if judge(in claims, floors(fmc, SNP)) != ACCEPTED {
+            return 2;
+        }
+        if judge(in claims, floors(fmc, SNP +% 1)) != STALE +% COMPONENT_SNP {
+            return 3;
+        }
+        if judge(in claims, floors(fmc +% 1, SNP)) != STALE +% COMPONENT_FMC {
+            return 4;
+        }
+        0
+    } with {
+        return v => v,
+        raise(_, _) => 5,
+    }
+}
+
+fn main() -> i32 eff [Ffi[Crypto]] {
+    let turin_word = amd_tcb_to_raw(true, FMC, BOOTLOADER, TEE, SNP, MICROCODE);
+    let turin = report(TURIN_FAMILY, TURIN_MODEL, turin_word);
+    let first = check(AmdProduct::ProductTurin, in turin.as_slice(), FMC);
+    if first != 0 {
+        return first;
+    }
+    let milan_word = amd_tcb_to_raw(false, 0, BOOTLOADER, TEE, SNP, MICROCODE);
+    let milan = report(MILAN_FAMILY, MILAN_MODEL, milan_word);
+    let second = check(AmdProduct::ProductMilan, in milan.as_slice(), 0);
+    if second != 0 {
+        return 10 +% second;
+    }
+    let expected = "fmc".as_bytes();
+    if !snp_component_name(COMPONENT_FMC).as_bytes().eq(in expected)
+        || !named(COMPONENT_FMC).as_bytes().eq(in expected)
+    {
+        return 20;
+    }
+    0
+}
