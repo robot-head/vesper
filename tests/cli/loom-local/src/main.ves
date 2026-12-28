@@ -55,6 +55,8 @@ use @vesper/github-oidc-fixture::{
 };
 use @vesper/loom-auth::{Request, member_text, mint_proof, parsed_object, text_claim};
 use @vesper/loom-fetch::{Limits, Url, UrlFault, no_roots, parse_url, submit};
+use @vesper/loom-publish::unexpired;
+use @vesper/tool-kit::same;
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -256,6 +258,15 @@ const SERVED_KEYS: Str = "/public/jwks.json";
 const KEYS_PATH: Str = "/jwks.json";
 const PAST: Str = "2001-01-01T00:00:00Z";
 const FAR: Str = "2999-01-01T00:00:00Z";
+const TIMESTAMP_METADATA: Str = "/public/tuf/timestamp.json";
+const ROOT_METADATA: Str = "/public/tuf/1.root.json";
+// What a metadata document's expiry follows, and how long the time is.
+const EXPIRES_MARKER: Str = "\"expires\":\"";
+const INSTANT_BYTES: u64 = 20;
+const HOUR: u64 = 3600;
+const DAY: u64 = 86400;
+// The most the clock moves between the registry's signing and the check.
+const SLACK: u64 = 600;
 const OVERWRITE: Str = "it is not written over";
 const NOT_LATER: Str = "EXPIRES is a later time";
 const SIGNED: Str = "signed the root";
@@ -273,6 +284,28 @@ const PUBLISH_SCOPE: Str = "publish:@acme/str";
 const OK_ANSWER: u64 = 200;
 const CREATED_ANSWER: u64 = 201;
 const REFUSED_ANSWER: u64 = 401;
+const MISSING_ANSWER: u64 = 404;
+const COMMIT: Str = "/v1/publish/commit";
+const FIRST_UPLOAD: Str = "{\"id\":1}";
+const FIFTH_UPLOAD: Str = "{\"id\":5}";
+const GIVEN_UP: Str = "no such upload";
+const NOTHING_SENT: Str = "nothing was uploaded";
+// One byte more than a proof identifier may have.
+const LONG_PROOF_ID: Str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+// The journal entries looked through for who made them.
+const JOURNAL_ENTRIES: u64 = 32;
+const JOURNAL_PREFIX: Str = "/journal/";
+const LEFT_BEHIND: Str = "/replay";
+const CHECKPOINT_FILE: Str = "/public/tlog/checkpoint";
+const FIRST_ENTRY: Str = "/journal/0.vpkg";
+const MISSING_ENTRY: Str = "cannot be read, or is missing";
+const FORGED_REQUEST: Str = "/forged.request";
+const FORGED_KEY: Str = "-----BEGIN PUBLIC KEY-----\nMFkw\"},\"x\":{\"\n-----END PUBLIC KEY-----\n";
+const FORGED_EXPIRES: Str = "2999-01-01T00:00:00Z";
+const NOT_A_KEY: Str = "the request holds no public key";
+const PUBLISHER_FILE: Str = ".publisher";
+const PUBLISHED_BY: Str = "{\"account\":\"alice\"}";
+const BY_REPOSITORY: Str = "\"repository_id\":\"";
 // Where the public registry and its key server listen, below the others.
 const PUBLIC_FIRST_PORT: u64 = 10000;
 const PUBLIC_PORTS: u64 = 9999;
@@ -708,6 +741,29 @@ fn unreachable(
     );
 }
 
+// Whether the journal of the registry in `directory` records an entry made by
+// someone described with `wanted`.
+fn records(in directory: Slice[u8], in wanted: Str) -> bool eff [Ffi[StdFs]] {
+    for number in 0..JOURNAL_ENTRIES {
+        let mut path = under(in directory, in JOURNAL_PREFIX);
+        let digits = decimal(number);
+        path.extend(in digits.as_slice());
+        path.extend(in PUBLISHER_FILE.as_bytes());
+        let mut held = false;
+        handle Fail[IoError] in {
+            let written = read_path(in path.as_slice());
+            held = holds(in written.as_slice(), in wanted);
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+        if held {
+            return true;
+        }
+    }
+    false
+}
+
 // Publishes and yanks through the server at `url`, which is running. With
 // `gvisor`, first tries to reach it from inside the sandbox.
 fn served_cases(
@@ -740,6 +796,13 @@ fn served_cases(
         in said.as_slice(),
         inout all,
     );
+    let rewritten = under(in registry, in CHECKPOINT_FILE);
+    expect(
+        is_file_path(in rewritten.as_slice()),
+        in "served: what a stopped publication left unwritten is written",
+        in said.as_slice(),
+        inout all,
+    );
     // The server has just answered outside the sandbox.
     if !gvisor.is_empty() {
         unreachable(
@@ -759,6 +822,12 @@ fn served_cases(
     expect(
         success(status) && holds(in said.as_slice(), in PUBLISHED),
         in "served: an upload",
+        in said.as_slice(),
+        inout all,
+    );
+    expect(
+        records(in registry, in PUBLISHED_BY),
+        in "served: who published is journalled",
         in said.as_slice(),
         inout all,
     );
@@ -903,6 +972,12 @@ fn github_cases(
         holds(in held.as_slice(), in SCOPE_HELD),
         in "GitHub: the scope's owner is kept",
         in held.as_slice(),
+        inout all,
+    );
+    expect(
+        records(in registry, in BY_REPOSITORY),
+        in "GitHub: the publishing repository is journalled",
+        in said.as_slice(),
         inout all,
     );
 
@@ -1489,6 +1564,13 @@ fn serving(
     }
     let time = unix_seconds().unwrap_or(0);
     let port = decimal(first_port +% time % PORTS);
+    // What a server stopped part way through a publication would leave.
+    let left = under(in registry, in LEFT_BEHIND);
+    create_dir_all_path(in left.as_slice());
+    let unwritten = under(in registry, in CHECKPOINT_FILE);
+    if let Option::Some(path) = String::from_utf8(in unwritten.as_slice()) {
+        remove_file(in path.as_str());
+    }
     let mut server = command_path(in tool);
     env_bytes(inout server, in TOOL_COMPILER, in compiler);
     env_bytes(inout server, in TOOL_CONFINE, in confine);
@@ -1699,6 +1781,116 @@ fn public_requests(in tool: Slice[u8], in port: Slice[u8], inout all: bool)
         in said.as_slice(),
         inout all,
     );
+    let body = asks_for(in PUBLIC_TOKEN.as_bytes());
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in "public-4",
+        inout said,
+    );
+    expect(
+        status == OK_ANSWER,
+        in "public: a refused request's proof is not used up",
+        in said.as_slice(),
+        inout all,
+    );
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in EXCHANGE,
+        in none,
+        in body.as_slice(),
+        in LONG_PROOF_ID,
+        inout said,
+    );
+    expect(
+        status == REFUSED_ANSWER,
+        in "public: a proof identifier too long to keep",
+        in said.as_slice(),
+        inout all,
+    );
+    // The account keeps a few uploads open: the first of five is given up.
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-5",
+        inout said,
+    );
+    let second = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-6",
+        inout said,
+    );
+    let third = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-7",
+        inout said,
+    );
+    let fourth = status == CREATED_ANSWER;
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in BEGIN,
+        in token.as_slice(),
+        in empty,
+        in "public-8",
+        inout said,
+    );
+    let fifth = status == CREATED_ANSWER;
+    expect(
+        second && third && fourth && fifth,
+        in "public: more uploads begin",
+        in said.as_slice(),
+        inout all,
+    );
+    let first_upload = text(in FIRST_UPLOAD);
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in COMMIT,
+        in token.as_slice(),
+        in first_upload.as_slice(),
+        in "public-9",
+        inout said,
+    );
+    expect(
+        status == MISSING_ANSWER && holds(in said.as_slice(), in GIVEN_UP),
+        in "public: the oldest open upload is given up",
+        in said.as_slice(),
+        inout all,
+    );
+    let last_upload = text(in FIFTH_UPLOAD);
+    let status = posts(
+        in port,
+        in public.as_slice(),
+        in COMMIT,
+        in token.as_slice(),
+        in last_upload.as_slice(),
+        in "public-10",
+        inout said,
+    );
+    expect(
+        status == MISSING_ANSWER && holds(in said.as_slice(), in NOTHING_SENT),
+        in "public: the newest upload stays open",
+        in said.as_slice(),
+        inout all,
+    );
 }
 
 // Starts a server of the registry in `registry` on `port`, with the key set at
@@ -1726,6 +1918,39 @@ fn server_of(
     stdio(inout server, stderr_stream(), null());
     process_group(inout server);
     server
+}
+
+// Whether the metadata at `path` expires between `least` and `most` seconds
+// after `time`.
+fn expires_within(in path: Slice[u8], time: u64, least: u64, most: u64) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let document = read_path(in path);
+    let marker = EXPIRES_MARKER.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..document.len() {
+        if i +% marker.len() +% INSTANT_BYTES <= document.len()
+            && same(in document.as_slice()[i..i +% marker.len()], in marker)
+        {
+            start = i +% marker.len();
+        }
+    }
+    if start == 0 {
+        return false;
+    }
+    let expires = document.as_slice()[start..start +% INSTANT_BYTES];
+    unexpired(in expires, time +% least) && !unexpired(in expires, time +% most)
+}
+
+// A public registry's metadata is good for a day or a week, so that an old copy
+// stops being taken.
+fn public_freshness(in kms: Kms, inout all: bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let time = unix_seconds().unwrap_or(0);
+    let timestamp = under(in kms.registry.as_slice(), in TIMESTAMP_METADATA);
+    let fresh = expires_within(in timestamp.as_slice(), time, DAY -% HOUR -% SLACK, DAY +% SLACK);
+    expect(fresh, in "public: a timestamp good for a day", in "".as_bytes(), inout all);
+    let root = under(in kms.registry.as_slice(), in ROOT_METADATA);
+    let signed = holds(in read_path(in root.as_slice()).as_slice(), in FAR);
+    expect(signed, in "public: the signed root's own date", in "".as_bytes(), inout all);
 }
 
 // Serves the public registry, with the test registry serving GitHub's keys.
@@ -1880,6 +2105,24 @@ fn public_cases(
     expect(asked, in "public: a root request", in said.as_slice(), inout all);
     let request = under(in kms.registry.as_slice(), in REQUEST_FILE);
     let root = under(in work, in SIGNED_ROOT);
+    // A request is written into the root as it stands.
+    let forged = under(in work, in FORGED_REQUEST);
+    write_path(in forged.as_slice(), in FORGED_KEY.as_bytes());
+    let taken = root_tool(
+        in root_program,
+        in SIGN_COMMAND,
+        in key.as_slice(),
+        in forged.as_slice(),
+        in root.as_slice(),
+        in FORGED_EXPIRES,
+        inout said,
+    );
+    expect(
+        !taken && holds(in said.as_slice(), in NOT_A_KEY),
+        in "public: a request that is not only a key",
+        in said.as_slice(),
+        inout all,
+    );
     let past = root_tool(
         in root_program,
         in SIGN_COMMAND,
@@ -1963,6 +2206,7 @@ fn public_cases(
         in said.as_slice(),
         inout all,
     );
+    public_freshness(in kms, inout all);
     public_served(in kms, in test_registry, in package, inout all);
 }
 
@@ -2460,6 +2704,20 @@ fn cases(
         in records.as_slice(),
         inout all,
     );
+    // A journal with a gap is not written past.
+    let entry = under(in registry.as_slice(), in FIRST_ENTRY);
+    let kept = read_path(in entry.as_slice());
+    if let Option::Some(path) = String::from_utf8(in entry.as_slice()) {
+        remove_file(in path.as_str());
+    }
+    let past_gap = withdraws(in tool.as_slice(), in registry.as_slice(), inout said);
+    expect(
+        !past_gap && holds(in said.as_slice(), in MISSING_ENTRY),
+        in "a journal with a missing entry",
+        in said.as_slice(),
+        inout all,
+    );
+    write_path(in entry.as_slice(), in kept.as_slice());
     let kms = Kms {
         tool: under(in tool.as_slice(), in ""),
         compiler: under(in compiler, in ""),

@@ -246,7 +246,7 @@ loom-local serve /tmp/registry --port 8787
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
 - `init` makes an empty registry and signs its TUF root into `root.json`. The root names a key of its own for the targets, snapshot and timestamp metadata, and only `init` reads the root key's seed: the registry runs on the daily keys and the signed root, as it would with the root key kept offline.
-- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead. The gate compares a release with the highest stable release below it that has its major number, and a prerelease is not compared. When a higher stable release with that major number is published, the new version has to be a patch of an earlier release with its minor number.
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
@@ -283,7 +283,9 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 | `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
 | `POST /v1/packages/@scope/name/owners` | Lists the accounts that hold a package, after adding or removing one |
 
-The server refuses a proof it has taken before. It remembers each for as long as the proof could be taken, and forgets them when it stops.
+The server refuses a proof it has taken before. It remembers each proof that came with a good token for as long as the proof could be taken, and forgets them when it stops.
+
+An account keeps four uploads open: beginning a fifth gives up the oldest. A `Loom.toml` may be 64 KiB and the archives of one package 512 MiB together, and an upload may not hold files under `.vesper/`, `packages/vesper-std/` or `share/vesper/std/`. The journal keeps who published or yanked each release as their identity token named them: for GitHub, the repository and owner ids, the workflow, the commit and the run.
 
 ### Signing in from GitHub Actions
 
@@ -342,9 +344,11 @@ vesper-loom-root sign root.key root.request root.json 2036-01-01T00:00:00Z   # o
 loom-local init /var/lib/registry --kms RING --root root.json --public-url https://registry.example.org
 ```
 
+A public registry's metadata expires, so that an old copy of it stops being taken: `timestamp.json` is good for a day and the other documents for a week. `serve` signs them again as it runs, the timestamp each hour and the rest each day, each time with higher version numbers. A server that is down for more than a day serves metadata that clients refuse until it runs again. The root's expiry is the date `sign` was given.
+
 `root.request` is the public half of the `loom-metadata` key and `root.json` is served to every client, so neither is secret. `root.key` is: whoever holds it can replace every key of the registry, and a root cannot be rotated, so a lost key or an expired root means a new registry that clients pin anew. `init` refuses a root that its own root key did not sign, that has expired, that trusts the test root key, or that does not name the ring's `loom-metadata` key.
 
-`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
+`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, one request at a time, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. That web server reads a request whole before passing it on, so it has to bound the size of a request, the time a client may take to send one and the connections one address may hold, as [`deploy/registry`](../deploy/registry/README.md#limits) does. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
 
 ## Running a program confined
 
@@ -501,7 +505,7 @@ Successful JSON output is `{"status":"resolved","solution":...}`. Solver errors 
 
 Lockfiles are written via a temporary file and atomic replacement after successful resolution and serialization. Staging names have a fixed short prefix independent of the destination filename, so a valid maximum-length output name remains usable. A resolution or temporary-write failure leaves an existing lockfile intact. As with the standalone calculus, capability checks validate declared metadata, not actual compiler-body authority. Package-qualified authority analysis and provenance verification remain separate integration gates. Unsupported optimization/attestation/vetting policies fail closed rather than being reported as enforced.
 
-The resolver uses bounded deterministic backtracking. It has no CDCL or Max-SMT engine, no performance targets and no external trust services.
+The resolver uses bounded deterministic backtracking. It goes back one choice at a time, so when a search uses up its budget it searches once more with the same budget, choosing the dependency with the fewest matching versions first. The second search can select other versions than an unbounded first one. A budget error names the package of the last conflict. The resolver has no CDCL or Max-SMT engine, no performance targets and no external trust services.
 
 ## Read-only locked resolution
 
