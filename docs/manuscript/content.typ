@@ -10248,7 +10248,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
 <ch-29>
 #chapter-deck[Region Codecs, SIMD JSON, Integer Compression, and Relative-Pointer Archives]
 
-*Vesper Wire and Json* (`@vesper/serde`, self-hosted in `crates/vesper-serde/vesper` together with its `json`, `compact`, and `archive` modules) cover region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. Request decoders and the `Json::parse_simd` path, alongside build-time OpenAPI and AsyncAPI schema compilers (#link(<ch-10-10>)[Section 11.10]), feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation per codec and workload.
+*Vesper Wire and Json* (`@vesper/serde`, self-hosted in `packages/vesper-serde` together with its `json`, `compact`, and `archive` modules) cover region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. Request decoders and the `Json::parse_simd` path, alongside build-time OpenAPI and AsyncAPI schema compilers (#link(<ch-10-10>)[Section 11.10]), feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation per codec and workload.
 
 === 32.1 Zero-Copy Serialization, SIMD Parsing, and Archive Guarantees
 <ch-29-1>
