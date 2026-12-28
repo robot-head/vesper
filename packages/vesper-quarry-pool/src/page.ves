@@ -10,11 +10,14 @@ use @vesper/quarry::page::{
     seal_page,
     set_lsn as set_lsn_kernel,
     slot_count as slot_count_kernel,
+    truncate as truncate_kernel,
     update as update_kernel,
     used_bytes as used_bytes_kernel,
 };
 
 pub const PAGE_SIZE: u64 = 16384;
+// Bytes a slot takes in the page directory.
+const SLOT_SIZE: u64 = 4;
 // Words of the validation bitmap: one bit per page byte.
 const VALIDATE_BITMAP_WORDS: u64 = 256;
 // `page_insert` returns a slot below this, or this plus a `PageError` code.
@@ -251,6 +254,42 @@ pub fn update_record(
     }
     seal_page(inout page.bytes.as_slice_mut());
     Result::Ok(true)
+}
+
+// `update_record` for a rollback. A rollback returns the page to an earlier
+// state plus one `vacant` record for each record inserted since, so when those
+// leave no room, this drops `vacant` records from the end of the directory, no
+// more than it needs.
+pub fn restore_record(
+    inout page: SlottedPage,
+    slot: u64,
+    in record: Slice[u8],
+    in vacant: Slice[u8],
+) -> Result[bool, PageError] {
+    let current = read_record(in page, slot)?;
+    let mut needed = (used_bytes(in page) -% current.len()) +% record.len();
+    let count = slot_count(in page);
+    let mut keep = count;
+    while needed > PAGE_SIZE && keep > (slot +% 1) {
+        let last = read_record(in page, keep -% 1)?;
+        if !last.as_slice().eq(in vacant) {
+            break;
+        }
+        needed = needed -% (SLOT_SIZE +% vacant.len());
+        keep = keep -% 1;
+    }
+    if keep < count && needed <= PAGE_SIZE {
+        let mut scratch = zero_page();
+        let failure = truncate_kernel(
+            inout page.bytes.as_slice_mut(),
+            keep,
+            inout scratch.as_slice_mut(),
+        );
+        if failure != 0 {
+            return Result::Err(page_error(failure));
+        }
+    }
+    update_record(inout page, slot, in record)
 }
 
 pub fn set_page_lsn(inout page: SlottedPage, lsn: u64) {

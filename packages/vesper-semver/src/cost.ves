@@ -1,0 +1,179 @@
+// A nonnegative affine function of the immutable inputs. The interface
+// numbers parameters by position. Missing trailing coefficients are zero.
+use self::check::{
+    Grade,
+    Param,
+    Pass,
+    Prim,
+    Ty,
+    TypeTag,
+    U8_MAX,
+    U16_MAX,
+    U32_MAX,
+    U64_MAX,
+    at,
+    cap_ceiling,
+    cap_effect,
+    cap_form,
+    cap_grade,
+    fn_param,
+    fn_param_count,
+    passing,
+    str_len,
+    str_off,
+};
+use self::contract::{CostForm, CostWord, MEASURE_COUNT};
+
+pub copy struct Linear {
+    pub base: u64,
+    pub count: u64,
+    first: u64,
+}
+
+// Every unsigned scalar has a positive maximum. Zero distinguishes an
+// unbounded length from those maxima and from an inadmissible parameter.
+pub const LENGTH: u64 = 0;
+const SLICE: Str = "std/core::type::Slice";
+const SNAPSHOT: Str = "@vesper-std/collections::type::sek::SeqSnap";
+const PULSE: Str = "::Pulse";
+const IMPORTED_PULSE: Str = "__Pulse";
+
+fn ends(in text: Slice[u8], in suffix: Str) -> bool {
+    text.len() >= suffix.len()
+        && text[text.len() -% suffix.len()..text.len()].eq(in suffix.as_bytes())
+}
+
+pub fn maximum(in w: ChunkSeq[u64], in t: Slice[u8], f: u64, k: u64) -> Option[u64] {
+    if k >= fn_param_count(in w, f) {
+        return Option::None;
+    }
+    let p = fn_param(in w, f, k);
+    let pass = passing(in w, p);
+    if pass != Pass::In && pass != Pass::Sink {
+        return Option::None;
+    }
+    let ty = at(in w, p, Param::Type);
+    let tag = at(in w, ty, Ty::Tag);
+    // A source precondition refines the input after grade admission.
+    // The meter still checks costs on the full unsigned parameter domain.
+    if tag == TypeTag::U64Range {
+        return Option::Some(U64_MAX);
+    }
+    if tag == TypeTag::Primitive {
+        return match at(in w, ty, Ty::Name) {
+            Prim::U8 => Option::Some(U8_MAX),
+            Prim::U16 => Option::Some(U16_MAX),
+            Prim::U32 => Option::Some(U32_MAX),
+            Prim::U64 => Option::Some(U64_MAX),
+            Prim::Usize => Option::Some(U64_MAX),
+            _ => Option::None,
+        };
+    }
+    if tag == TypeTag::Named && at(in w, ty, Ty::ArgCount) == 1 {
+        let id = at(in w, ty, Ty::Name);
+        let off = str_off(in w, id);
+        let name = t[off..off +% str_len(in w, id)];
+        if name.eq(in SLICE.as_bytes()) || name.eq(in SNAPSHOT.as_bytes()) {
+            return Option::Some(LENGTH);
+        }
+    }
+    Option::None
+}
+
+// A scalar work ceiling is also a bound on every path through the work.
+pub fn measure(in w: ChunkSeq[u64], c: u64, part: u64) -> Linear {
+    let form = cap_form(in w, c);
+    let value = cap_ceiling(in w, c);
+    if form == CostForm::Constant {
+        return Linear { base: value, count: 0, first: 0 };
+    }
+    let node = if form == CostForm::WorkSpan {
+        at(in w, value, part)
+    } else {
+        value
+    };
+    Linear {
+        base: at(in w, node, CostWord::Base),
+        count: at(in w, node, CostWord::Slopes),
+        first: node +% CostWord::First,
+    }
+}
+
+pub fn coefficient(in w: ChunkSeq[u64], x: Linear, k: u64) -> u64 {
+    if k < x.count { at(in w, x.first, k) } else { 0 }
+}
+
+pub fn measures(in w: ChunkSeq[u64], c: u64) -> u64 {
+    if cap_form(in w, c) == CostForm::WorkSpan {
+        MEASURE_COUNT
+    } else {
+        1
+    }
+}
+
+fn fits(room: u64, units: u64, rate: u64) -> bool {
+    rate == 0 || units <= room / rate
+}
+
+// Mirror the source grade check. The scalar part fits u64 on the whole
+// domain. Length terms are unbounded and are ordered by coefficient.
+pub fn valid_grade(in w: ChunkSeq[u64], in t: Slice[u8], f: u64, c: u64) -> bool {
+    if cap_form(in w, c) == CostForm::WorkSpan {
+        let id = cap_effect(in w, c);
+        let off = str_off(in w, id);
+        let name = t[off..off +% str_len(in w, id)];
+        if cap_grade(in w, c) == Grade::Exact
+            || (!ends(in name, in PULSE) && !ends(in name, in IMPORTED_PULSE))
+        {
+            return false;
+        }
+    }
+    for part in 0..measures(in w, c) {
+        let x = measure(in w, c, part);
+        if x.count > fn_param_count(in w, f) {
+            return false;
+        }
+        let mut room = U64_MAX -% x.base;
+        for i in 0..x.count {
+            let rate = coefficient(in w, x, i);
+            if rate != 0 {
+                let Option::Some(limit) = maximum(in w, in t, f, i) else {
+                    return false;
+                };
+                if !fits(room, limit, rate) {
+                    return false;
+                }
+                room = room -% rate *% limit;
+            }
+        }
+    }
+    true
+}
+
+// Maximize new - old over the old parameter box. For a positive slope
+// take the maximum, otherwise take zero. Spend the constant difference
+// as we go so neither a product nor a sum can overflow.
+pub fn covers(in w: ChunkSeq[u64], in t: Slice[u8], f: u64, old: u64, new: u64) -> Option[bool] {
+    let pair = measures(in w, old) == MEASURE_COUNT || measures(in w, new) == MEASURE_COUNT;
+    for part in 0..(if pair { MEASURE_COUNT } else { 1 }) {
+        let x = measure(in w, new, part);
+        let y = measure(in w, old, part);
+        if x.base > y.base {
+            return Option::Some(false);
+        }
+        let mut room = y.base -% x.base;
+        for i in 0..x.count {
+            let actual = coefficient(in w, x, i);
+            let allowed = coefficient(in w, y, i);
+            if actual > allowed {
+                let limit = maximum(in w, in t, f, i)?;
+                let delta = actual -% allowed;
+                if limit == LENGTH || !fits(room, limit, delta) {
+                    return Option::Some(false);
+                }
+                room = room -% delta *% limit;
+            }
+        }
+    }
+    Option::Some(true)
+}

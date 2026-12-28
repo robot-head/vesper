@@ -1,0 +1,304 @@
+// Properties of the request decoder: what it reports does not depend on how
+// the bytes of a stream are split into pushes, and arbitrary bytes are
+// decoded or refused.
+test {
+    use @vesper/prism-decoder::{Error, Limits};
+    use self::decoder::{
+        Decoder,
+        NextRequest,
+        Request,
+        decoder_end_input,
+        decoder_new,
+        decoder_next,
+        decoder_push,
+        header_count,
+        header_name,
+        header_value,
+    };
+
+    // Small enough that drawn requests reach every limit on a request's shape.
+    const MAX_HEAD: u64 = 96;
+    const MAX_HEADERS: u64 = 4;
+    const MAX_BODY: u64 = 12;
+    // Never reached: how much is queued at once does depend on the pushes.
+    const MAX_BUFFERED: u64 = 1048576;
+    const MAX_CHUNK: u64 = 24;
+    // The methods, targets, versions, headers and line ends a draw picks from.
+    const CHOICES: u8 = 8;
+    // Masks a draw to the choices of method and target a whole request takes.
+    const PLAIN_CHOICES: u8 = 3;
+    // The body lengths a whole request takes, from none up.
+    const BODY_LENGTHS: u64 = 4;
+    const LETTER_A: u64 = 97;
+
+    // What a trace marks its entries with.
+    // Opens every trace of a decoder that was made.
+    const STARTED: u64 = 0;
+    const DECODED: u64 = 1;
+    const REFUSED: u64 = 2;
+
+    @derive(Arbitrary)
+    copy enum Piece {
+        // A whole request: method, target, header and body choices.
+        Whole(u8, u8, u8, u8),
+        Method(u8),
+        Target(u8),
+        Version(u8),
+        Header(u8),
+        LineEnd(u8),
+        Byte(u8),
+    }
+
+    fn add(inout wire: ChunkSeq[u8], in s: Str) {
+        wire.extend(in s.as_bytes());
+    }
+
+    // Appends method number `at` of the choices.
+    fn add_method(inout wire: ChunkSeq[u8], at: u8) {
+        match at % CHOICES {
+            0 => add(inout wire, "GET "),
+            1 => add(inout wire, "POST "),
+            2 => add(inout wire, "HEAD "),
+            3 => add(inout wire, "OPTIONS "),
+            4 => add(inout wire, "PUT "),
+            5 => add(inout wire, "get "),
+            6 => add(inout wire, "CONNECT "),
+            _ => add(inout wire, " "),
+        }
+    }
+
+    // Appends target number `at` of the choices.
+    fn add_target(inout wire: ChunkSeq[u8], at: u8) {
+        match at % CHOICES {
+            0 => add(inout wire, "/"),
+            1 => add(inout wire, "/a?b=1"),
+            2 => add(inout wire, "*"),
+            3 => add(inout wire, "/x/y"),
+            4 => add(inout wire, "http://h/"),
+            5 => add(inout wire, "/%zz"),
+            6 => add(inout wire, ""),
+            _ => add(inout wire, "/ "),
+        }
+    }
+
+    // Appends version number `at` of the choices.
+    fn add_version(inout wire: ChunkSeq[u8], at: u8) {
+        match at % CHOICES {
+            0 => add(inout wire, " HTTP/1.1"),
+            1 => add(inout wire, " HTTP/1.1"),
+            2 => add(inout wire, " HTTP/1.1"),
+            3 => add(inout wire, " HTTP/1.0"),
+            4 => add(inout wire, " HTTP/2.0"),
+            5 => add(inout wire, "HTTP/1.1"),
+            6 => add(inout wire, " http/1.1"),
+            _ => add(inout wire, ""),
+        }
+    }
+
+    // Appends header number `at` of the choices.
+    fn add_header(inout wire: ChunkSeq[u8], at: u8) {
+        match at % CHOICES {
+            0 => add(inout wire, "Host: a"),
+            1 => add(inout wire, "Content-Length: 3"),
+            2 => add(inout wire, "Content-Length: 0"),
+            3 => add(inout wire, "Connection: close"),
+            4 => add(inout wire, "Transfer-Encoding: chunked"),
+            5 => add(inout wire, "X-Long: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            6 => add(inout wire, "Host:  b \t"),
+            _ => add(inout wire, "Expect: 100-continue"),
+        }
+    }
+
+    // Appends line end number `at` of the choices.
+    fn add_line_end(inout wire: ChunkSeq[u8], at: u8) {
+        match at % CHOICES {
+            0 => add(inout wire, "\r\n"),
+            1 => add(inout wire, "\r\n"),
+            2 => add(inout wire, "\r\n"),
+            3 => add(inout wire, "\r\n"),
+            4 => add(inout wire, "\r\n"),
+            5 => add(inout wire, "\n"),
+            6 => add(inout wire, "\r"),
+            _ => add(inout wire, "\r\r\n"),
+        }
+    }
+
+    fn wire_of(in pieces: ChunkSeq[Piece]) -> ChunkSeq[u8] {
+        let mut wire = ChunkSeq::new[u8]();
+        for i in 0..pieces.len() {
+            match pieces.try_get(i) {
+                Option::Some(Piece::Whole(method, target, header, body)) => {
+                    add_method(inout wire, method & PLAIN_CHOICES);
+                    add_target(inout wire, target & PLAIN_CHOICES);
+                    add(inout wire, " HTTP/1.1\r\nHost: h\r\n");
+                    add_header(inout wire, header);
+                    add(inout wire, "\r\n\r\n");
+                    for k in 0..(widen_u64(body) % BODY_LENGTHS) {
+                        wire.push(wrapping_u8(LETTER_A +% k));
+                    }
+                },
+                Option::Some(Piece::Method(at)) => add_method(inout wire, at),
+                Option::Some(Piece::Target(at)) => add_target(inout wire, at),
+                Option::Some(Piece::Version(at)) => add_version(inout wire, at),
+                Option::Some(Piece::Header(at)) => add_header(inout wire, at),
+                Option::Some(Piece::LineEnd(at)) => add_line_end(inout wire, at),
+                Option::Some(Piece::Byte(b)) => wire.push(b),
+                Option::None => (),
+            }
+        }
+        wire
+    }
+
+    fn code(e: Error) -> u64 {
+        match e {
+            Error::InvalidLimits => 1,
+            Error::AllocationFailed => 2,
+            Error::BufferedLimit => 3,
+            Error::HeadLimit => 4,
+            Error::HeaderCountLimit => 5,
+            Error::BodyLimit => 6,
+            Error::InvalidLineEnding => 7,
+            Error::InvalidRequestLine => 8,
+            Error::UnsupportedVersion => 9,
+            Error::InvalidTarget => 10,
+            Error::UnsupportedMethod => 11,
+            Error::InvalidHeader => 12,
+            Error::InvalidHost => 13,
+            Error::MissingHost => 14,
+            Error::DuplicateHost => 15,
+            Error::DuplicateContentLength => 16,
+            Error::MalformedContentLength => 17,
+            Error::AmbiguousFraming => 18,
+            Error::UnsupportedTransferCoding => 19,
+            Error::UnsupportedUpgrade => 20,
+            Error::UnsupportedExpectation => 21,
+            Error::InvalidConnection => 22,
+            Error::UnexpectedEof => 23,
+            Error::InputEnded => 24,
+            Error::Poisoned => 25,
+        }
+    }
+
+    fn add_bytes(inout trace: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
+        trace.push(bytes.len());
+        for i in 0..bytes.len() {
+            trace.push(widen_u64(bytes.try_get(i).unwrap_or(0)));
+        }
+    }
+
+    fn add_request(inout trace: ChunkSeq[u64], in request: Request) {
+        trace.push(DECODED);
+        trace.push(request.consumed);
+        trace.push(request.head.content_length);
+        trace.push(if request.head.is_head { 1 } else { 0 });
+        trace.push(if request.head.close { 1 } else { 0 });
+        add_bytes(inout trace, in request.head.method);
+        add_bytes(inout trace, in request.head.target);
+        let count = header_count(in request.head);
+        trace.push(count);
+        for i in 0..count {
+            let name = header_name(in request.head, i);
+            add_bytes(inout trace, in name);
+            let value = header_value(in request.head, i);
+            add_bytes(inout trace, in value);
+        }
+        add_bytes(inout trace, in request.body);
+    }
+
+    // Takes every request the queue holds. False once the decoder has refused.
+    fn drain(inout d: Decoder, inout trace: ChunkSeq[u64]) -> bool {
+        loop {
+            match decoder_next(inout d) {
+                NextRequest::RequestPending => return true,
+                NextRequest::RequestDecoded(request) => add_request(inout trace, in request),
+                NextRequest::RequestRefused(e) => {
+                    trace.push(REFUSED);
+                    trace.push(code(e));
+                    return false;
+                },
+            }
+        }
+    }
+
+    // Everything the decoder reports for `wire` pushed in pieces of the sizes
+    // `cuts` names, over and over: in one piece when `cuts` is empty.
+    fn trace_from(inout d: Decoder, in wire: ChunkSeq[u8], in cuts: ChunkSeq[u8]) -> ChunkSeq[u64] {
+        let mut trace = ChunkSeq::new[u64]();
+        trace.push(STARTED);
+        let mut at: u64 = 0;
+        let mut turn: u64 = 0;
+        while at < wire.len() {
+            let drawn = if cuts.is_empty() {
+                wire.len()
+            } else {
+                1 +% (widen_u64(cuts.try_get(turn).unwrap_or(0)) % MAX_CHUNK)
+            };
+            turn = if turn +% 1 < cuts.len() { turn +% 1 } else { 0 };
+            let left = wire.len() -% at;
+            let size = if drawn < left { drawn } else { left };
+            if let Option::Some(e) = decoder_push(inout d, in wire[at..(at +% size)]) {
+                trace.push(REFUSED);
+                trace.push(code(e));
+                return trace;
+            }
+            at = at +% size;
+            if !drain(inout d, inout trace) {
+                return trace;
+            }
+        }
+        decoder_end_input(inout d);
+        let _ = drain(inout d, inout trace);
+        trace
+    }
+
+    fn equal(in a: ChunkSeq[u64], in b: ChunkSeq[u64]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The trace of a new decoder, empty when the limits are refused.
+    fn trace_of(in wire: ChunkSeq[u8], in cuts: ChunkSeq[u8]) -> ChunkSeq[u64] {
+        handle Fail[Error] in {
+            let mut d = decoder_new(Limits {
+                max_head_bytes: MAX_HEAD,
+                max_headers: MAX_HEADERS,
+                max_body_bytes: MAX_BODY,
+                max_buffered_bytes: MAX_BUFFERED,
+            });
+            trace_from(inout d, in wire, in cuts)
+        } with {
+            return v => v,
+            raise(_e, _) => ChunkSeq::new[u64](),
+        }
+    }
+
+    fn same_trace(in wire: ChunkSeq[u8], in cuts: ChunkSeq[u8]) -> bool {
+        let whole = trace_of(in wire, in ChunkSeq::new[u8]());
+        let split = trace_of(in wire, in cuts);
+        !whole.is_empty() && equal(in whole, in split)
+    }
+
+    @fuzz_prop
+    fn prop_pushes_do_not_change_what_is_decoded(
+        in pieces: ChunkSeq[Piece],
+        in cuts: ChunkSeq[u8],
+    ) -> bool {
+        let wire = wire_of(in pieces);
+        same_trace(in wire, in cuts)
+    }
+
+    @fuzz_prop
+    fn prop_arbitrary_bytes_are_decoded_or_refused(
+        in wire: ChunkSeq[u8],
+        in cuts: ChunkSeq[u8],
+    ) -> bool {
+        same_trace(in wire, in cuts)
+    }
+}

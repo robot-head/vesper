@@ -48,6 +48,14 @@ export function mkUnit() { return { tag: 'unit' }; }
 export function mkChar(cp) { return { tag: 'char', val: Number(cp) }; }
 export function mkStr(val, heapId = null) { return { tag: 'str', val: String(val), heapId }; }
 
+// A value bound under a declared type takes that type: an unsuffixed literal
+// has none until then.
+export function coerceValue(value, ty) {
+  if (value?.tag === 'int' && !value.ty && Object.hasOwn(INT_SPECS, ty)) return mkInt(value.val, ty);
+  if (value?.tag === 'float' && ty === 'f32' && value.ty !== 'f32') return mkFloat(value.val, ty);
+  return value;
+}
+
 export class EffectSignal {
   constructor(effect, op, args, label = null) {
     this.effect = effect;
@@ -61,15 +69,26 @@ export function inferIntType(a, b) {
   return a?.ty || b?.ty || 'i64';
 }
 
+// The failure types and variants the runtime itself raises.
+export const RUNTIME_ERROR = 'RuntimeError';
+const DIVISION_BY_ZERO = 'DivisionByZero';
+const ARITH_OVERFLOW = 'ArithOverflow';
+const OVERFLOW = 'Overflow';
+const SHIFT_OPS = new Set(['<<', '>>', '<<%']);
+
+const failure = (enumName, variant) =>
+  new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
+
 export function evalIntBinOp(op, a, b) {
-  const ty = inferIntType(a, b);
+  // A shift has the type of its left operand, whatever the count's type.
+  const ty = SHIFT_OPS.has(op) ? inferIntType(a) : inferIntType(a, b);
   const lv = BigInt(a.val);
   const rv = BigInt(b.val);
   const { min, max, bits } = intBounds(ty);
 
   const check = res => {
     if (res < min || res > max) {
-      throw new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName: 'ArithOverflow', variant: 'Overflow', shape: 'unit', fields: {} }]);
+      throw failure(ARITH_OVERFLOW, OVERFLOW);
     }
     return mkInt(res, ty);
   };
@@ -79,11 +98,11 @@ export function evalIntBinOp(op, a, b) {
     case '-': return check(lv - rv);
     case '*': return check(lv * rv);
     case '/':
-      if (rv === 0n) throw new EffectSignal('Fail', 'raise', [mkInt(0n, ty)]);
+      if (rv === 0n) throw failure(RUNTIME_ERROR, DIVISION_BY_ZERO);
       if (min !== 0n && lv === min && rv === -1n) return check(max + 1n);
       return mkInt(lv / rv, ty);
     case '%':
-      if (rv === 0n) throw new EffectSignal('Fail', 'raise', [mkInt(0n, ty)]);
+      if (rv === 0n) throw failure(RUNTIME_ERROR, DIVISION_BY_ZERO);
       return mkInt(lv % rv, ty);
     case '+%': return mkInt(wrapInt(lv + rv, ty), ty);
     case '-%': return mkInt(wrapInt(lv - rv, ty), ty);
@@ -94,15 +113,12 @@ export function evalIntBinOp(op, a, b) {
     case '&': return mkInt(wrapInt(lv & rv, ty), ty);
     case '|': return mkInt(wrapInt(lv | rv, ty), ty);
     case '^': return mkInt(wrapInt(lv ^ rv, ty), ty);
+    // A count of the type's width or more raises, except for the wrapping shift.
     case '<<':
-    case '<<%': {
-      const sh = rv & (bits - 1n);
-      return mkInt(wrapInt(lv << sh, ty), ty);
-    }
-    case '>>': {
-      const sh = rv & (bits - 1n);
-      return mkInt(wrapInt(lv >> sh, ty), ty);
-    }
+    case '>>':
+      if (rv < 0n || rv >= bits) throw failure(ARITH_OVERFLOW, OVERFLOW);
+      return mkInt(wrapInt(op === '<<' ? lv << rv : lv >> rv, ty), ty);
+    case '<<%': return mkInt(wrapInt(lv << (rv & (bits - 1n)), ty), ty);
     case '==': return mkBool(lv === rv);
     case '!=': return mkBool(lv !== rv);
     case '<': return mkBool(lv < rv);
@@ -114,9 +130,11 @@ export function evalIntBinOp(op, a, b) {
 }
 
 export function evalFloatBinOp(op, a, b) {
-  const lv = Number(a.val);
-  const rv = Number(b.val);
-  const ty = a.ty === 'f32' && b.ty === 'f32' ? 'f32' : 'f64';
+  // There is no implicit conversion, so one `f32` operand types the other,
+  // which may be an unsuffixed literal.
+  const ty = a.ty === 'f32' || b.ty === 'f32' ? 'f32' : 'f64';
+  const lv = ty === 'f32' ? Math.fround(Number(a.val)) : Number(a.val);
+  const rv = ty === 'f32' ? Math.fround(Number(b.val)) : Number(b.val);
   switch (op) {
     case '+': case '+%': return mkFloat(lv + rv, ty);
     case '-': case '-%': return mkFloat(lv - rv, ty);
@@ -143,7 +161,7 @@ export function evalCast(op, val, targetTy) {
     const { min, max } = intBounds(targetTy);
     if (op === 'as?') {
       if (big < min || big > max) {
-        throw new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName: 'ArithOverflow', variant: 'Overflow', shape: 'unit', fields: {} }]);
+        throw failure(ARITH_OVERFLOW, OVERFLOW);
       }
       return mkInt(big, targetTy);
     }
@@ -241,6 +259,36 @@ export function valuesEqual(a, b) {
   return a.heapId !== undefined ? a.heapId === b.heapId : false;
 }
 
+// The most significant digits a binary32 needs to read back as itself.
+const F32_ROUND_TRIP_DIGITS = 9;
+
+function withoutExponent(text) {
+  const match = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (!match) return text;
+  const [, sign, lead, rest = '', power] = match;
+  const digits = lead + rest;
+  const point = 1 + Number(power);
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  return sign + digits + '0'.repeat(point - digits.length);
+}
+
+// A finite float as the compiler prints it: the shortest decimal that reads
+// back as the same value at its width, written without an exponent.
+function compilerFloat(val, ty) {
+  if (Object.is(val, -0)) return '-0';
+  let text = String(val);
+  if (ty === 'f32') {
+    for (let digits = 1; digits <= F32_ROUND_TRIP_DIGITS; digits++) {
+      const short = Number(val.toPrecision(digits));
+      if (Math.fround(short) === val) {
+        text = String(short);
+        break;
+      }
+    }
+  }
+  return withoutExponent(text);
+}
+
 export function formatOutput(v, heap = null) {
   if (!v || typeof v !== 'object') return String(v ?? '()');
   switch (v.tag) {
@@ -296,5 +344,66 @@ export function formatOutput(v, heap = null) {
       return `${prefix} { ${parts.join(', ')} }`;
     }
     default: return String(v.val ?? v.tag);
+  }
+}
+
+// The escapes of Rust's `{:?}`, which the compiler prints strings with.
+const SHORT_ESCAPES = { '\0': '\\0', '\t': '\\t', '\n': '\\n', '\r': '\\r', '\\': '\\\\', '"': '\\"' };
+const UNPRINTABLE = /^[\p{C}\p{Z}\p{Grapheme_Extend}]$/u;
+
+function debugString(text) {
+  const escaped = Array.from(text, ch => {
+    if (Object.hasOwn(SHORT_ESCAPES, ch)) return SHORT_ESCAPES[ch];
+    if (ch === ' ' || !UNPRINTABLE.test(ch)) return ch;
+    return `\\u{${ch.codePointAt(0).toString(16)}}`;
+  }).join('');
+  return `"${escaped}"`;
+}
+
+// A value as the compiler's `run` prints it, or null where the debugger does
+// not know that form, so that the two are not compared.
+export function compilerDisplay(v, heap = null) {
+  if (!v || typeof v !== 'object') return null;
+  const list = items => {
+    const parts = items.map(item => compilerDisplay(item, heap));
+    return parts.includes(null) ? null : parts;
+  };
+  switch (v.tag) {
+    case 'int':
+    case 'bool':
+    case 'unit': return formatOutput(v);
+    // A character literal is a `u32`, printed as its number.
+    case 'char': return String(v.val);
+    case 'str': return debugString(v.val);
+    case 'float': return Number.isFinite(v.val) ? compilerFloat(v.val, v.ty) : formatOutput(v);
+    case 'ghost': return compilerDisplay(v.inner, heap);
+    case 'tuple': {
+      const parts = list(v.items);
+      return parts && `(${parts.join(', ')})`;
+    }
+    case 'box': {
+      const cell = heap?.get(v.heapId);
+      const inner = cell ? compilerDisplay(cell.value, heap) : null;
+      return inner === null ? null : `Box(${inner})`;
+    }
+    case 'seq': {
+      const cell = heap?.get(v.heapId);
+      return cell ? `<ChunkSeq len=${cell.items.length}>` : null;
+    }
+    case 'struct':
+    case 'enum': {
+      if (v.isQuotient) return null;
+      const name = v.tag === 'struct' ? v.name : v.variant;
+      // The compiler writes fields by name, and positional ones by number.
+      const keys = Object.keys(v.fields || {});
+      const positional = keys.every(key => /^\d+$/.test(key));
+      keys.sort(positional ? (a, b) => Number(a) - Number(b) : undefined);
+      const parts = list(keys.map(key => v.fields[key]));
+      if (!parts) return null;
+      if (!keys.length) return name;
+      if (positional) return `${name}(${parts.join(', ')})`;
+      return `${name} { ${keys.map((key, i) => `${key}: ${parts[i]}`).join(', ')} }`;
+    }
+    default: return null;
   }
 }

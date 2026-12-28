@@ -28,6 +28,13 @@ use @vesper/check-data::util::{
     work_vectors,
 };
 use @vesper/native-backend::{macho_object, x86_64_coff_object};
+use @vesper/native-backend::aarch64::MAX_FRAME_BYTES;
+use @vesper/native-backend::dwarf::{
+    FUNCTION_WORDS,
+    FrameEvents,
+    macho_frame_section,
+    system_v_program,
+};
 use @vesper/native-backend::elf::{
     ABS32,
     RV_INSTRUCTION_BYTES,
@@ -43,6 +50,7 @@ use @vesper/native-backend::elf::{
     write_riscv64_elf,
     write_riscv64gc_linux_elf,
 };
+use @vesper/native-backend::macho::MACHO_SECTION_EH_FRAME;
 use self::bare::{BareTarget, Failure, bare_code};
 use self::builder::{Builder, new_builder};
 use self::codes::{RelocKind as K, RelocLibcall as L, RelocTarget as T};
@@ -269,6 +277,7 @@ const MACHO_SYMBOL_PREFIX: Str = "_";
 const MACHO_TEXT_SEGMENT: Str = "__TEXT";
 const MACHO_DATA_SEGMENT: Str = "__DATA";
 const MACHO_TEXT_SECTION: Str = "__text";
+const MACHO_FRAME_SECTION: Str = "__eh_frame";
 const MACHO_CONST_SECTION: Str = "__const";
 const MACHO_DATA_SECTION: Str = "__data";
 const MACHO_BSS_SECTION: Str = "__bss";
@@ -548,6 +557,7 @@ pub fn copy_module(in m: Module) -> Module {
         aarch64: m.aarch64,
         target: Target {
             aarch64: t.aarch64,
+            riscv64: t.riscv64,
             hardware_faults: t.hardware_faults,
             canonicalize_nans: t.canonicalize_nans,
             x86: t.x86,
@@ -603,7 +613,8 @@ pub fn module_new_target(
     if format != FORMAT_ELF && format != FORMAT_MACHO && format != FORMAT_COFF {
         return Option::None;
     }
-    let t = self::machine_cfg::target_flags(target_bits);
+    let mut t = self::machine_cfg::target_flags(target_bits);
+    t.riscv64 = bare == BareTarget::Rv64Linux;
     if bare == BareTarget::Hosted {
         if t.aarch64 == t.x86 || (format == FORMAT_COFF && t.aarch64) {
             return Option::None;
@@ -1214,6 +1225,15 @@ impl Module {
         let program = self::machine_cfg::hosted_program(in function, self.target, in self.decls);
         if program.ok {
             let facts = rejection(in function, self.target, in self.decls);
+            if self.target.aarch64 && facts.slot_bytes > MAX_FRAME_BYTES {
+                self.fail("define_function: the locals of one function take ");
+                push_decimal(inout self.error, facts.slot_bytes);
+                self.error
+                    .extend(in " bytes of stack, and an AArch64 frame holds at most ".as_bytes());
+                push_decimal(inout self.error, MAX_FRAME_BYTES);
+                self.error.extend(in "; move the largest array into a `ChunkSeq`".as_bytes());
+                return;
+            }
             self.fail("define_function: encoder rejected the machine program (records ");
             push_decimal(inout self.error, facts.records);
             self.error.extend(in ", stack slot bytes ".as_bytes());
@@ -1767,6 +1787,32 @@ impl Module {
         true
     }
 
+    pub fn define_byte_cfi(inout self, func: u32, inout rules: FrameEvents) -> bool {
+        let mut decl = match self.funcs.try_get(w(func)) {
+            Option::Some(f) => f,
+            Option::None => {
+                self.fail("define_function_cfi: unknown function");
+                return false;
+            },
+        };
+        if (self.format != FORMAT_ELF && self.format != FORMAT_MACHO)
+            || !decl.defined
+            || decl.dwarf
+            || decl.code_len == 0
+            || decl.unwind_len != 0
+        {
+            self.fail("define_function_cfi: invalid object format or definition");
+            return false;
+        }
+        let cfi = system_v_program(inout rules, decl.code_len, self.aarch64);
+        decl.unwind = self.unwinds.len();
+        decl.unwind_len = cfi.len();
+        decl.dwarf = true;
+        self.unwinds.extend(in cfi.as_slice());
+        self.funcs[? w(func)] = decl;
+        true
+    }
+
     // Describe the bytes `begin..end` of a function defined from bytes with
     // the Windows x64 `UNWIND_INFO` record `info`.
     pub fn define_byte_frame(
@@ -1910,9 +1956,26 @@ impl Module {
         system_v_frame_size(in self.unwinds[f.unwind..end], self.aarch64).unwrap_or(0)
     }
 
+    // Read a particular definition, including relocations to other
+    // functions in the module. The in-process linker follows these edges.
+    pub fn definition(in self, id: u32, inout code: ChunkSeq[u8]) -> bool {
+        let Option::Some(f) = self.funcs.try_get(w(id)) else {
+            return false;
+        };
+        if !f.defined || f.code_len == 0 {
+            return false;
+        }
+        code.extend(in self.code[f.code..(f.code +% f.code_len)]);
+        true
+    }
+
     pub fn last_relocs(in self) -> ChunkSeq[u64] {
+        self.function_relocs(self.last_function)
+    }
+
+    pub fn function_relocs(in self, id: u32) -> ChunkSeq[u64] {
         let mut words = ChunkSeq::new[u64]();
-        let f = match self.funcs.try_get(w(self.last_function)) {
+        let f = match self.funcs.try_get(w(id)) {
             Option::Some(d) => d,
             Option::None => return words,
         };
@@ -2320,6 +2383,54 @@ impl Module {
         labels
     }
 
+    // Mach-O's linker reads FDE targets in the object's address space.
+    // The first section is __text. The next file-backed section starts
+    // after alignment, and zerofill sections follow all file-backed data.
+    fn macho_frames(
+        in self,
+        in layout: Layout,
+        used: u64,
+        in func_at: Slice[u64],
+    ) -> Option[ChunkSeq[u8]] {
+        let mut rows = ChunkSeq::new[u64]();
+        for i in 0..self.funcs.len() {
+            let f = self.funcs.try_get(i)?;
+            if f.dwarf && f.linkage != LINKAGE_IMPORT {
+                rows.push(func_at.try_get(i)?);
+                rows.push(f.code_len);
+                rows.push(f.unwind);
+                rows.push(f.unwind_len);
+            }
+        }
+        if rows.is_empty() {
+            return Option::Some(ChunkSeq::new[u8]());
+        }
+        let mut address: u64 = 0;
+        for s in 0..SECTION_COUNT {
+            if s != SECTION_BSS && section_used(used, s) {
+                address = align_up(address, layout.align(s)) +% layout.size(s);
+            }
+        }
+        let base = align_up(address, WORD_BYTES);
+        let (encoded, places) = macho_frame_section(
+            in rows.as_slice(),
+            in self.unwinds.as_slice(),
+            self.aarch64,
+        );
+        if places.len() != rows.len() / FUNCTION_WORDS {
+            return Option::None;
+        }
+        let mut bytes = encoded;
+        for i in 0..places.len() {
+            let site = places.try_get(i)?;
+            let start = rows.try_get(i *% FUNCTION_WORDS)?;
+            if !bytes.try_write_u64_le(site, start -% (base +% site)) {
+                return Option::None;
+            }
+        }
+        Option::Some(bytes)
+    }
+
     // The Mach-O object for the layout `place_all` made: sections (empty
     // ones left out), `_`-prefixed symbols with the externals and the
     // undefined ones each in name order, and the relocations by section.
@@ -2338,8 +2449,13 @@ impl Module {
         // Which of the layout's sections the object keeps.
         let used = layout.used_sections(in data_section);
 
+        let frame = match self.macho_frames(in layout, used, in func_at) {
+            Option::Some(bytes) => bytes,
+            Option::None => return ChunkSeq::new[u8](),
+        };
         let payload_size = (layout.text.len() +% layout.rodata.len())
-            +% (layout.relro.len() +% layout.data.len());
+            +% (layout.relro.len() +% layout.data.len())
+            +% frame.len();
 
         // Sections: the request's words and where the layout's sections landed.
         let mut labels = take_vector[u8](inout work.bytes);
@@ -2387,6 +2503,20 @@ impl Module {
                 words.push(MACHO_SECTION_REGULAR);
                 payload_at = payload_at +% size;
             }
+        }
+
+        if !frame.is_empty() {
+            kept = kept +% 1;
+            words.push(payload_size +% labels.len());
+            words.push(MACHO_TEXT_SEGMENT.len());
+            labels.extend(in MACHO_TEXT_SEGMENT.as_bytes());
+            words.push(payload_size +% labels.len());
+            words.push(MACHO_FRAME_SECTION.len());
+            labels.extend(in MACHO_FRAME_SECTION.as_bytes());
+            words.push(payload_at);
+            words.push(frame.len());
+            words.push(WORD_BYTES);
+            words.push(MACHO_SECTION_EH_FRAME);
         }
 
         // Symbols, in declaration order: the functions, the data objects,
@@ -2598,13 +2728,15 @@ impl Module {
         // The text section moves in whole; the rest append after one
         // reservation, so no section is copied twice.
         let appended = ((layout.rodata.len() +% layout.relro.len()) +% layout.data.len())
-            +% (labels.len() +% texts.len());
+            +% (labels.len() +% texts.len())
+            +% frame.len();
         let mut bytes = ChunkSeq::new[u8]();
         swap(inout bytes, inout layout.text);
         bytes.reserve(appended);
         bytes.extend(in layout.rodata.as_slice());
         bytes.extend(in layout.relro.as_slice());
         bytes.extend(in layout.data.as_slice());
+        bytes.extend(in frame.as_slice());
         bytes.extend(in labels.as_slice());
         bytes.extend(in texts.as_slice());
         macho_object(in words.as_slice(), in bytes.as_slice())

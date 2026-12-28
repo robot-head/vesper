@@ -1,0 +1,212 @@
+// The four lanes of a structured assembly statement (§16.7). Keep the
+// source token ranges: whitespace is editable, while comments, role names,
+// mnemonics, immediate spellings, labels and unwind tags stay lossless.
+use self::check::{LINE_INSTRUCTION, Line, Program, SIGIL_CONTROL, SIGIL_FENCE, SIGIL_STACK};
+use self::lex::{TOKEN_END, TOKEN_NUMBER, Token, byte_at};
+
+const GUTTER: u64 = 4;
+const DESTINATION_MIN: u64 = 20;
+// Bound the padding a single very long operand can create on every line.
+const DESTINATION_MAX: u64 = 48;
+const SPINE_WIDTH: u64 = 2;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const NEWLINE: u8 = 10;
+const RETURN: u8 = 13;
+
+pub fn token(in toks: ChunkSeq[Token], i: u64) -> Token {
+    toks.try_get(i).unwrap_or(Token { kind: TOKEN_END, start: 0, end: 0, line: 0 })
+}
+
+pub fn spells(in src: Slice[u8], t: Token, in expected: Str) -> bool {
+    t.end -% t.start == expected.len() && src[t.start..t.end].eq(in expected.as_bytes())
+}
+
+pub fn hazard(in src: Slice[u8], t: Token) -> bool {
+    spells(in src, t, in ">>") || spells(in src, t, in "!!") || spells(in src, t, in "~~")
+}
+
+pub fn spine(in src: Slice[u8], t: Token) -> bool {
+    spells(in src, t, in "<-")
+        || spells(in src, t, in "<=")
+        || spells(in src, t, in "?")
+        || spells(in src, t, in "--")
+}
+
+// Recognize a file by its module declaration, even after line or doc
+// comments. Both module a::b and module @owner/name::b are legal.
+pub fn is_assembly(in src: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    while at < src.len() {
+        let c = byte_at(in src, at);
+        if c == SPACE || c == TAB || c == NEWLINE || c == RETURN {
+            at = at +% 1;
+        } else if c == b'/' && byte_at(in src, at +% 1) == b'/' {
+            while at < src.len() && byte_at(in src, at) != NEWLINE {
+                at = at +% 1;
+            }
+        } else {
+            break;
+        }
+    }
+    let word = "module".as_bytes();
+    if src.len() -% at <= word.len() || !src[at..(at +% word.len())].eq(in word) {
+        return false;
+    }
+    at = at +% word.len();
+    let c = byte_at(in src, at);
+    c == SPACE || c == TAB || c == RETURN || c == NEWLINE || c == b'@'
+}
+
+fn sigil_text(sigil: u64) -> Str {
+    match sigil {
+        SIGIL_CONTROL => ">>",
+        SIGIL_FENCE => "!!",
+        SIGIL_STACK => "~~",
+        _ => "",
+    }
+}
+
+fn pad(inout output: ChunkSeq[u8], to: u64) {
+    while output.len() < to {
+        output.push(SPACE);
+    }
+}
+
+fn adjacent(in src: Slice[u8], prev: Token, cur: Token, unary: bool) -> bool {
+    if unary && cur.kind == TOKEN_NUMBER {
+        return true;
+    }
+    spells(in src, cur, in ",")
+        || spells(in src, cur, in ":")
+        || spells(in src, cur, in "]")
+        || spells(in src, cur, in ")")
+        || spells(in src, cur, in "!")
+        || spells(in src, cur, in "=")
+        || spells(in src, cur, in "(")
+        || spells(in src, prev, in ":")
+        || spells(in src, prev, in "[")
+        || spells(in src, prev, in "(")
+        || spells(in src, prev, in "@")
+        || spells(in src, prev, in "#")
+        || spells(in src, prev, in "=")
+}
+
+fn lane(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Token],
+    start: u64,
+    stop: u64,
+    inout output: ChunkSeq[u8],
+) {
+    let mut prev = token(in toks, start);
+    let mut unary = false;
+    for i in start..stop {
+        let t = token(in toks, i);
+        if i != start && !adjacent(in src, prev, t, unary) {
+            output.push(SPACE);
+        }
+        output.extend(in src[t.start..t.end]);
+        unary = spells(in src, t, in "-")
+            && (i == start
+                || i == start +% 1
+                || spells(in src, prev, in ",")
+                || spells(in src, prev, in "=")
+                || spells(in src, prev, in "(")
+                || spells(in src, prev, in "["));
+        prev = t;
+    }
+}
+
+fn split(in src: Slice[u8], in toks: ChunkSeq[Token], line: Line) -> (u64, u64) {
+    let mut first = line.token_start;
+    if hazard(in src, token(in toks, first)) {
+        first = first +% 1;
+    }
+    for i in first..line.token_end {
+        if spine(in src, token(in toks, i)) {
+            return (first, i);
+        }
+    }
+    (first, line.token_end)
+}
+
+fn column(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Token],
+    in p: Program,
+    inout dest: ChunkSeq[u8],
+) -> u64 {
+    let mut width = DESTINATION_MIN;
+    for i in 0..p.lines.len() {
+        if let Option::Some(row) = p.lines.try_get(i) {
+            if row.kind == LINE_INSTRUCTION {
+                let (first, op) = split(in src, in toks, row);
+                dest.clear();
+                lane(in src, in toks, first, op, inout dest);
+                if dest.len() > width {
+                    width = dest.len();
+                    if width >= DESTINATION_MAX {
+                        return GUTTER +% DESTINATION_MAX +% 1;
+                    }
+                }
+            }
+        }
+    }
+    GUTTER +% width +% 1
+}
+
+pub fn grid(in src: Slice[u8], in toks: ChunkSeq[Token], in p: Program) -> ChunkSeq[u8] {
+    let mut output = ChunkSeq::new[u8]();
+    let op_column = column(in src, in toks, in p, inout output);
+    output.clear();
+    let mut cursor: u64 = 0;
+    for i in 0..p.lines.len() {
+        let row = match p.lines.try_get(i) {
+            Option::Some(row) => row,
+            Option::None => continue,
+        };
+        if row.kind != LINE_INSTRUCTION {
+            continue;
+        }
+        let start = token(in toks, row.token_start).start;
+        // Multiple @target attributes can share one source body.
+        if start < cursor {
+            continue;
+        }
+        let (first, op) = split(in src, in toks, row);
+        if op >= row.token_end {
+            continue;
+        }
+        let mut before = start;
+        while before > cursor
+            && (byte_at(in src, before -% 1) == SPACE || byte_at(in src, before -% 1) == TAB)
+        {
+            before = before -% 1;
+        }
+        output.extend(in src[cursor..before]);
+        if before > 0 && byte_at(in src, before -% 1) != NEWLINE {
+            output.push(NEWLINE);
+        }
+        let base = output.len();
+        let sigil = sigil_text(row.sigil);
+        if !sigil.is_empty() {
+            output.push(SPACE);
+            output.extend(in sigil.as_bytes());
+        }
+        pad(inout output, base +% GUTTER);
+        lane(in src, in toks, first, op, inout output);
+        if output.len() >= base +% op_column {
+            output.push(SPACE);
+        }
+        pad(inout output, base +% op_column);
+        let delimiter = token(in toks, op);
+        output.extend(in src[delimiter.start..delimiter.end]);
+        pad(inout output, base +% op_column +% SPINE_WIDTH);
+        output.push(SPACE);
+        lane(in src, in toks, op +% 1, row.token_end, inout output);
+        cursor = token(in toks, row.token_end -% 1).end;
+    }
+    output.extend(in src[cursor..src.len()]);
+    output
+}

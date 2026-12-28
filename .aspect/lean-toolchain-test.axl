@@ -1,6 +1,6 @@
 """Test toolchain installation without executable fixture scripts or downloads."""
 
-load("./lean-ci.axl", "install_lean_with", "install_logos_rust_with")
+load("./lean-ci.axl", "elan_digest", "install_lean_with", "install_logos_rust_with")
 load("./lib/process.axl", "command", "exit_code", "scratch_dir")
 
 def _equal(actual, expected):
@@ -11,7 +11,7 @@ def _scenario(ctx):
     root, kind, mode = ctx.args.tool_args
     log = []
     home = ctx.std.env.var("ELAN_HOME" if kind == "lean" else "CARGO_HOME") + "/bin"
-    installed = {"lean": mode != "install", "rust": mode != "install"}
+    installed = {"lean": mode not in ["install", "bad-archive"], "rust": mode != "install"}
     workspace = root
     arch = ctx.std.env.arch()
     suffix = "apple-darwin" if ctx.std.env.os() == "macos" else "unknown-linux-gnu"
@@ -30,13 +30,17 @@ def _scenario(ctx):
             _equal(argv[:4], ["--proto", "=https", "--tlsv1.2", "-fsSL"])
             _equal(argv[5], "-o")
             if kind == "lean":
-                _equal(argv[4], "https://github.com/leanprover/elan/releases/latest/download/elan-" + target + ".tar.gz")
+                _equal(argv[4], "https://github.com/leanprover/elan/releases/download/v4.5.0/elan-" + target + ".tar.gz")
             else:
                 base = ctx.std.env.var("RUSTUP_UPDATE_ROOT")
                 channel = (base.rstrip("/") + "/archive/3.1.4") if base else "https://static.rust-lang.org/rustup/dist"
                 _equal(argv[4], channel + "/" + target + "/rustup-init")
             ctx.std.fs.write(argv[6], "mock release")
             return ""
+        if name in ["sha256sum", "shasum"]:
+            _equal(env, {})
+            _equal(ctx.std.fs.read_to_string(argv[-1]), "mock release")
+            return ("0" * 64 if mode == "bad-archive" else elan_digest(ctx)) + "  " + argv[-1] + "\n"
         if name == "tar":
             _equal(env, {})
             _equal(argv, ["-xzf", argv[3] + "/elan.tar.gz", "-C", argv[3], "elan-init"])
@@ -86,6 +90,8 @@ def _test(ctx):
     root = scratch_dir(ctx, "vesper-lean-toolchain-test-")
     cwd = ctx.std.env.aspect_root_dir()
 
+    hasher = "sha256sum" if ctx.std.env.os() == "linux" else "shasum"
+
     def scenario(kind, mode, status, mirror = ""):
         workspace = root + "/" + kind + " toolchain"
         ctx.std.fs.create_dir_all(workspace)
@@ -107,7 +113,7 @@ def _test(ctx):
         if not status:
             calls = [call[0] for call in json.decode(ctx.std.fs.read_to_string(workspace + "/calls.json"))]
             if kind == "lean":
-                _equal(calls, (["curl", "tar", "elan-init"] if mode == "install" else []) + ["lean", "elan"])
+                _equal(calls, (["curl", hasher, "tar", "elan-init"] if mode == "install" else []) + ["lean", "elan"])
             else:
                 _equal(calls, (["curl", "rustup-init"] if mode == "install" else ["rustup"]) + ["rustup", "cargo"])
         if mode == "install":
@@ -119,6 +125,8 @@ def _test(ctx):
         scenario(kind, "bad-version", 17)
         scenario(kind, "empty", 1)
         scenario(kind, "install", 0)
+    # An archive with another digest is not unpacked.
+    scenario("lean", "bad-archive", 1)
     scenario("rust", "install", 0, "https://fixture.invalid/rustup/")
     return 0
 

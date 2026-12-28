@@ -1,0 +1,249 @@
+// A client that is still sending a request body when the response ends, is reset or turns
+// out malformed. The request side must end up finished or reset, and a delivered response
+// must not be followed by a failure. The exit status is the number of the first check that
+// fails.
+
+use @vesper/prism-h3::{
+    ClientCore,
+    ClientError,
+    DecoderConfig,
+    DecoderCore,
+    EncoderConfig,
+    H3ConfigAbi,
+    Huff,
+    Settings,
+    client_core_can_read_stream,
+    client_core_finish_body,
+    client_core_new,
+    client_core_register_request,
+    client_core_send_body,
+    client_core_stream_data,
+    client_core_stream_reset,
+    decoder_core_new,
+    encoder_core_new,
+    huff_new,
+};
+
+const STREAM: u64 = 0;
+const CMD_RESET: u64 = 2;
+const HEV_RESPONSE: u64 = 10;
+const HEV_FAILED: u64 = 13;
+const PEER_RESET_CODE: u64 = 0x10c;
+
+// HEADERS frames holding `:status 200` (QPACK static index 25), and the same with a
+// literal `content-length: 5` (static name index 4).
+const OK_HEADERS: [u8; 5] = [1, 3, 0, 0, 0xd9];
+const LENGTH_HEADERS: [u8; 8] = [1, 6, 0, 0, 0xd9, 0x54, 1, 0x35];
+
+fn config() -> H3ConfigAbi {
+    H3ConfigAbi {
+        settings: Settings {
+            qpack_max_table_capacity: 0,
+            qpack_blocked_streams: 0,
+            max_field_section_size: Option::Some(4096),
+            enable_connect_protocol: false,
+            h3_datagram: false,
+            webtransport_max_sessions: Option::None,
+            no_rfc7540_priorities: true,
+        },
+        encoder: EncoderConfig {
+            max_table_capacity: 0,
+            max_entry_share: 64,
+            max_outstanding_sections: 16,
+        },
+        max_frame_payload: 4096,
+        max_body_bytes: 4096,
+        max_concurrent_requests: 4,
+        max_peer_uni_streams: 4,
+        max_blocked_bytes: 4096,
+        max_stream_buffer: 4096,
+        streaming_request_bodies: false,
+        stream_body_window: 256,
+        max_connection_buffer: 8192,
+        incremental_quantum: 128,
+        work_conserving: true,
+    }
+}
+
+fn decoder() -> DecoderCore {
+    decoder_core_new(
+        DecoderConfig {
+            max_table_capacity: 0,
+            max_blocked_streams: 0,
+            max_field_section_size: 4096,
+            max_blocked_bytes: 4096,
+        },
+    )
+}
+
+// A client with a POST on stream 0 whose body is still open.
+fn uploading(in h: Huff) -> ClientCore {
+    let cfg = config();
+    let mut c = client_core_new(cfg);
+    let mut enc = encoder_core_new(cfg.encoder);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in ":methodPOST:schemehttps:authoritya:path/".as_bytes());
+    let mut meta = ChunkSeq::new[u64]();
+    meta.push(7);
+    meta.push(4);
+    meta.push(0);
+    meta.push(7);
+    meta.push(5);
+    meta.push(0);
+    meta.push(10);
+    meta.push(1);
+    meta.push(0);
+    meta.push(5);
+    meta.push(1);
+    meta.push(0);
+    client_core_register_request(
+        inout c,
+        inout enc,
+        in h,
+        STREAM,
+        false,
+        false,
+        false,
+        false,
+        false,
+        in bytes.as_slice(),
+        in meta.as_slice(),
+        in "".as_bytes(),
+    );
+    c
+}
+
+fn feed(inout c: ClientCore, in h: Huff, in bytes: Slice[u8], fin: bool) -> bool {
+    let mut dec = decoder();
+    client_core_stream_data(inout c, inout dec, in h, STREAM, in bytes, fin) == Result::Ok(())
+}
+
+fn reset_by_peer(inout c: ClientCore) {
+    let mut dec = decoder();
+    client_core_stream_reset(inout c, inout dec, STREAM, PEER_RESET_CODE);
+}
+
+fn send(inout c: ClientCore) -> bool {
+    client_core_send_body(inout c, STREAM, in "more".as_bytes()) == Result::Ok(())
+}
+
+fn finish(inout c: ClientCore) -> bool {
+    client_core_finish_body(inout c, STREAM) == Result::Ok(())
+}
+
+fn finish_queued(in c: ClientCore) -> bool {
+    c.conn.r#out.fin.try_get(0).unwrap_or(0) != 0
+}
+
+fn resets(in c: ClientCore) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..c.conn.cmd.kinds.len() {
+        if c.conn.cmd.kinds.try_get(i) == Option::Some(CMD_RESET) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn events(in c: ClientCore, kind: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..c.conn.hev.kinds.len() {
+        if c.conn.hev.kinds.try_get(i) == Option::Some(kind) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// The response ends first: the body can still be sent and finished, and then the stream is
+// gone.
+fn answered_early(in h: Huff) -> u64 {
+    let mut c = uploading(in h);
+    let ok = OK_HEADERS;
+    if !send(inout c) || !feed(inout c, in h, in ok[0..ok.len()], true) {
+        return 1;
+    }
+    if events(in c, HEV_RESPONSE) != 1 || client_core_can_read_stream(in c, STREAM) {
+        return 2;
+    }
+    // Nothing more is read once the response has ended.
+    if !feed(inout c, in h, in ok[0..ok.len()], true) || events(in c, HEV_RESPONSE) != 1 {
+        return 3;
+    }
+    if !send(inout c) || finish_queued(in c) {
+        return 4;
+    }
+    if !finish(inout c) || !finish_queued(in c) || resets(in c) != 0 {
+        return 5;
+    }
+    if send(inout c) || finish(inout c) {
+        return 6;
+    }
+    0
+}
+
+// The server resets a stream whose response was already delivered.
+fn reset_after_response(in h: Huff) -> u64 {
+    let mut c = uploading(in h);
+    let ok = OK_HEADERS;
+    if !feed(inout c, in h, in ok[0..ok.len()], true) {
+        return 7;
+    }
+    reset_by_peer(inout c);
+    if resets(in c) != 1 || events(in c, HEV_FAILED) != 0 || send(inout c) {
+        return 8;
+    }
+    0
+}
+
+// The server resets the stream before the response.
+fn reset_before_response(in h: Huff) -> u64 {
+    let mut c = uploading(in h);
+    reset_by_peer(inout c);
+    if resets(in c) != 1 || events(in c, HEV_FAILED) != 1 {
+        return 9;
+    }
+    0
+}
+
+// The response ends short of its content-length.
+fn short_response(in h: Huff) -> u64 {
+    let mut c = uploading(in h);
+    let short = LENGTH_HEADERS;
+    if !feed(inout c, in h, in short[0..short.len()], true) {
+        return 10;
+    }
+    if resets(in c) != 1 || events(in c, HEV_FAILED) != 1 || send(inout c) {
+        return 11;
+    }
+    0
+}
+
+// The stream ends before any response headers.
+fn no_response(in h: Huff) -> u64 {
+    let mut c = uploading(in h);
+    if !feed(inout c, in h, in "".as_bytes(), true) {
+        return 12;
+    }
+    if resets(in c) != 1 || events(in c, HEV_FAILED) != 1 || send(inout c) {
+        return 13;
+    }
+    0
+}
+
+pub fn main() -> u64 {
+    let h = huff_new();
+    let checks: [u64; 5] = [
+        answered_early(in h),
+        reset_after_response(in h),
+        reset_before_response(in h),
+        short_response(in h),
+        no_response(in h),
+    ];
+    for i in 0..5 {
+        if checks[i] != 0 {
+            return checks[i];
+        }
+    }
+    0
+}

@@ -2,6 +2,7 @@
 // generator is checked as a package and as a source file: the checker reads the
 // whole program, the loops that consume the generator included. A package's
 // `for` loop over a list may not move its element, or a part of it, out.
+// A package may not write data that cannot be written.
 use @vesper-std/fs::{IoError, create_dir_all, write};
 
 use self::run::{Answer, Context, problem, spawn};
@@ -58,6 +59,53 @@ const WHILE_MOVES: Str = "fn main() -> u64 {\n    let q = text();\n    let mut t
 const WHILE_REFILLS: Str = "fn main() -> u64 {\n    let mut q = text();\n    let mut total: u64 = 0;\n    let mut i: u64 = 0;\n    while i < 2 {\n        total = total +% take(sink q);\n        q = text();\n        i = i +% 1;\n    }\n    total +% take(sink q)\n}\n";
 const WHILE_LEAVES: Str = "fn main() -> u64 {\n    let q = text();\n    let mut total: u64 = 0;\n    while total < 1 {\n        total = take(sink q);\n        break;\n    }\n    total\n}\n";
 
+// Writes to data that cannot be written, moves out of a loop element, and
+// the allowed forms beside them.
+const RECORDS: Str = "struct Record { a: u64, names: ChunkSeq[u64] }\nimpl Record {\n    fn bump(inout self) {\n        self.a = self.a +% 1;\n    }\n}\nfn record() -> Record {\n    Record { a: 1, names: ChunkSeq::new[u64]() }\n}\nfn records() -> ChunkSeq[Record] {\n    let mut list = ChunkSeq::new[Record]();\n    list.push(record());\n    list\n}\nfn set(inout r: Record) {\n    r.a = 9;\n}\n";
+const WRITE_PUSH_ON_LET: Str = "fn main() -> u64 {\n    let s = ChunkSeq::new[u64]();\n    s.push(1);\n    s.len()\n}\n";
+const WRITE_METHOD_ON_LET: Str = "fn main() -> u64 {\n    let r = record();\n    r.bump();\n    r.a\n}\n";
+const WRITE_VIEW_OF_LET_ARRAY: Str = "fn main() -> u64 {\n    let a: [u64; 3] = [1, 2, 3];\n    let v = a[0..3];\n    match v.try_get_mut(0) {\n        Option::Some(x) => {\n            x = 11;\n        },\n        Option::None => {},\n    }\n    a[0]\n}\n";
+const WRITE_VIEW_OF_IN_SEQUENCE: Str = "fn poke(in s: ChunkSeq[u64]) {\n    let v = s.as_slice();\n    let _ = v.try_set(0, 11);\n}\nfn main() -> u64 {\n    let mut s = ChunkSeq::new[u64]();\n    s.push(1);\n    poke(in s);\n    s.len()\n}\n";
+const WRITE_TEMPORARY_VIEW: Str = "fn main() -> u64 {\n    let s = ChunkSeq::new[u64]();\n    let _ = s.as_slice().try_set(0, 9);\n    s.len()\n}\n";
+const WRITE_LOOP_ELEMENT_FIELD: Str = "fn mark(in list: ChunkSeq[Record]) {\n    for r in list {\n        r.a = 9;\n    }\n}\nfn main() -> u64 {\n    let list = records();\n    mark(in list);\n    list.len()\n}\n";
+const WRITE_LOOP_ELEMENT_INOUT: Str = "fn mark(in list: ChunkSeq[Record]) {\n    for r in list {\n        set(inout r);\n    }\n}\nfn main() -> u64 {\n    let list = records();\n    mark(in list);\n    list.len()\n}\n";
+const MOVE_LOOP_ELEMENT_DESTRUCTURED: Str = "fn main() -> u64 {\n    let list = records();\n    let mut total: u64 = 0;\n    for r in list {\n        let Record { a, names } = r;\n        total = total +% a +% names.len();\n    }\n    total\n}\n";
+const MOVE_LOOP_ELEMENT_UNCALLED: Str = "pub fn keep(in list: ChunkSeq[Record]) -> u64 {\n    let mut last = record();\n    for r in list {\n        last = r;\n    }\n    last.a\n}\nfn main() -> u64 {\n    0\n}\n";
+const MOVE_LOOP_ELEMENT_IF_RESULT: Str = "fn main() -> u64 {\n    let list = records();\n    let mut total: u64 = 0;\n    for r in list {\n        let taken = if total == 0 { r } else { record() };\n        total = total +% taken.a;\n    }\n    total\n}\n";
+const MOVE_LOOP_ELEMENT_MATCH_RESULT: Str = "fn main() -> u64 {\n    let list = records();\n    let mut total: u64 = 0;\n    for r in list {\n        let taken = match total == 0 {\n            true => r,\n            false => record(),\n        };\n        total = total +% taken.a;\n    }\n    total\n}\n";
+const WRITE_LOANED_IN_ARGUMENT: Str = "fn add(inout x: u64, y: u64) {\n    x = x +% y;\n}\nfn main() -> u64 {\n    let mut x: u64 = 1;\n    add(inout x, {\n        x += 2;\n        1\n    });\n    x\n}\n";
+const GENERATOR_VALUES: Str = "fn eat(sink s: ChunkSeq[u64]) -> u64 {\n    s.len()\n}\nfn main() -> u64 {\n    0\n}\n";
+const READ_AFTER_MOVING_ARM: Str = "gen fn read_after_the_arm(c: bool) -> u64 {\n    let s = ChunkSeq::new[u64]();\n    if c {\n        yield eat(sink s);\n    }\n    yield s.len();\n}\n";
+const MOVE_EACH_ROUND: Str = "gen fn moved_each_round() -> u64 {\n    let s = ChunkSeq::new[u64]();\n    loop {\n        yield eat(sink s);\n    }\n}\n";
+const READ_IN_OTHER_ARM: Str = "gen fn read_in_the_other_arm(c: bool) -> u64 {\n    let s = ChunkSeq::new[u64]();\n    if c {\n        yield eat(sink s);\n    } else {\n        /* a brace in a comment: { */\n        yield s.len();\n    }\n}\n";
+const MOVE_TWICE_IN_GENERATOR: Str = "fn eat(sink s: ChunkSeq[u64]) -> u64 {\n    s.len()\n}\ngen fn twice() -> u64 {\n    let s = ChunkSeq::new[u64]();\n    let a = eat(sink s);\n    yield a;\n    let b = eat(sink s);\n    yield b;\n}\nfn main() -> u64 {\n    let mut total: u64 = 0;\n    for x in twice() {\n        total = total +% x;\n    }\n    total\n}\n";
+const MOVE_PARAMETER_TWICE_IN_GENERATOR: Str = "fn eat(sink s: ChunkSeq[u64]) -> u64 {\n    s.len()\n}\ngen fn twice(sink s: ChunkSeq[u64]) -> u64 {\n    let a = eat(sink s);\n    yield a;\n    yield eat(sink s);\n}\nfn main() -> u64 {\n    let mut total: u64 = 0;\n    for x in twice(sink ChunkSeq::new[u64]()) {\n        total = total +% x;\n    }\n    total\n}\n";
+const VIEW_IN_STRUCT_FIELD: Str = "struct Holds { view: Slice[u64] }\nstruct Owner { names: ChunkSeq[u64] }\nfn holds() -> Holds {\n    let mut s = ChunkSeq::new[u64]();\n    s.push(1);\n    Holds { view: s.as_slice() }\n}\nfn owner() -> Owner {\n    Owner { names: ChunkSeq::new[u64]() }\n}\nfn main() -> u64 {\n    owner().names.len() +% holds().view.len()\n}\n";
+const WRITE_OWNED_PLACES: Str = "fn fill(inout s: ChunkSeq[u64]) {\n    s.push(2);\n    match s.try_get_mut(0) {\n        Option::Some(x) => {\n            x = 11;\n        },\n        Option::None => {},\n    }\n}\nfn main() -> u64 {\n    let mut s = ChunkSeq::new[u64]();\n    s.push(1);\n    fill(inout s);\n    let mut r = record();\n    r.bump();\n    let mut list = records();\n    let mut total: u64 = 0;\n    for held in list {\n        let a = held.a;\n        total = total +% a +% held.names.len();\n    }\n    for held in inout list {\n        held.a = 9;\n    }\n    total +% s.len() +% r.a\n}\n";
+// Collections built and used under different models (`[T-ModelBrand]`).
+const BRAND_DEPENDENCY: Str = "[dependencies]\n\"@vesper-std/collections\" = { version = \"^0.1\", path = \"";
+const BRAND_DEPENDENCY_END: Str = "/packages/vesper-std/collections\" }\n";
+const TREES: Str = "use @vesper-std/collections::btree::{CacheBTree, btree_new};\nmodel Rev: Ord for u64 { fn cmp(in self, in other: u64) -> Ordering { other.cmp(in self) } }\n";
+const TABLES: Str = "use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};\nmodel Odd: Hash for u64 { fn hash(in self) -> u64 { self *% 31 } }\n";
+const TREE_ARGUMENT: Str = "fn want(in t: CacheBTree[u64, u64]) -> u64 { match t.get(1) { Some(v) => v, None => 0 } }\nfn main() -> u64 { let t = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; want(in t) }\n";
+const TREE_RESULT: Str = "fn reversed() -> CacheBTree[u64, u64] { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }\nfn main() -> u64 { let t = reversed(); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_INSERT: Str = "fn main() -> u64 { let mut t = btree_new[u64, u64](); t.insert(1, 1); let n = { use model Rev; t.insert(2, 2); 1 }; n +% t.len() }\n";
+const TREE_CONSISTENT: Str = "fn keep[T: mod affine](sink x: T) -> T { x }\nfn read(in t: CacheBTree[u64, u64]) -> u64 { use model Rev; match t.get(1) { Some(v) => v, None => 0 } }\nfn size(in t: CacheBTree[u64, u64]) -> u64 { t.len() }\nfn main() -> u64 { let t = keep(sink { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }); let other = keep(sink btree_new[u64, u64]()); read(in t) +% size(in t) +% other.len() }\n";
+const TABLE_LOOKUP: Str = "fn main() -> u64 { let t = { use model Odd; let mut t = flat_table_new[u64, u64](); t.insert(1, 1); t }; match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TABLE_CONSISTENT: Str = "fn main() -> u64 { use model Odd; let mut t = flat_table_new[u64, u64](); t.insert(1, 1); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_GENERIC: Str = "fn keep[T](sink x: T) -> T { x }\nfn main() -> u64 { let t: CacheBTree[u64, u64] = keep(sink { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_HANDLER: Str = "effect Ask { fn ask() -> u64; }\nfn main() -> u64 { let a = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; handle Ask in { Ask::ask() } with { return x => x, Ask::ask(k) => { let v = match a.get(1) { Some(v) => v, None => 0 }; k(v) }, } }\n";
+const TREE_NEUTRAL: Str = "fn size(in t: CacheBTree[u64, u64]) -> u64 { t.len() }\nfn main() -> u64 { let a = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; let b = btree_new[u64, u64](); size(in a) +% size(in b) }\n";
+const TABLE_POSITIONAL: Str = "fn first(in t: FlatTable[u64, u64]) -> u64 { match t.key_at(0) { Some(k) => k, None => 0 } }\nfn main() -> u64 { let t = { use model Odd; let mut t = flat_table_new[u64, u64](); t.insert(1, 1); t }; first(in t) }\n";
+const TREE_LOOP: Str = "fn main() -> u64 { let t = loop { break { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; }; match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_METHOD: Str = "copy struct Factory { n: u64 }\nimpl Factory { fn make(in self) -> CacheBTree[u64, u64] { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t } }\nfn main() -> u64 { let f = Factory { n: 1 }; let t = f.make(); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_ASSOCIATED: Str = "copy struct Factory { n: u64 }\nimpl Factory { fn make() -> CacheBTree[u64, u64] { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t } }\nfn main() -> u64 { let t = Factory::make(); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_CLOSURE: Str = "fn main() -> u64 { let make = || { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; let t = make(); match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_CLOSURE_ARGUMENT: Str = "fn main() -> u64 { let look = |x: CacheBTree[u64, u64]| match x.get(1) { Some(v) => v, None => 0 }; let t = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; look(t) }\n";
+const TREE_HANDLED: Str = "effect Ask { fn ask() -> u64; }\nfn main() -> u64 { let t = handle Ask in { Ask::ask() } with { return x => { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }, Ask::ask(k) => k(1), }; match t.get(1) { Some(v) => v, None => 0 } }\n";
+const TREE_SWAP: Str = "fn main() -> u64 { let mut a = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; let mut t = btree_new[u64, u64](); swap(inout a, inout t); let n = match t.get(1) { Some(v) => v, None => 0 }; n +% a.len() }\n";
+const TREE_REPLACE: Str = "fn main() -> u64 { let mut a = { use model Rev; let mut t = btree_new[u64, u64](); t.insert(1, 1); t }; let t = replace(inout a, sink btree_new[u64, u64]()); let n = match t.get(1) { Some(v) => v, None => 0 }; n +% a.len() }\n";
+
 const TYPE_MISMATCH: Str = "E0200";
 const MOVE_OF_BORROWED: Str = "E0305";
 const UNHANDLED_EFFECT: Str = "E0401";
@@ -66,8 +114,21 @@ const LINEAR_DROPPED: Str = "E0302";
 const LINEAR_REUSED: Str = "E0303";
 const MOVED_IN_LOOP: Str = "E0312";
 const BORROWED_CAPTURE: Str = "E0320";
+const SHARED_WRITE: Str = "E0307";
+const IMMUTABLE_BINDING: Str = "E0313";
+const SECOND_CLASS_STORE: Str = "E1520";
+const SECOND_CLASS_VIEW: Str = "E1521";
 const CHECKED: Str = "checked ";
 const NO_CODE: Str = "";
+
+struct Case {
+    name: Str,
+    // The source is `declarations`, then `consumer`.
+    declarations: Str,
+    consumer: Str,
+    // The diagnostic `check` reports, or `NO_CODE` for a program it passes.
+    code: Str,
+}
 
 fn under(in directory: Str, in relative: Str) -> String {
     join3(in directory, in "/", in relative)
@@ -76,10 +137,16 @@ fn under(in directory: Str, in relative: Str) -> String {
 // The package of `source` named `name` in `directory`: its path.
 fn package_of(in directory: Str, in name: Str, in source: Str) -> String
     eff [Ffi[StdFs], Fail[IoError]] {
+    package_with(in directory, in name, in CHECK_MANIFEST, in source)
+}
+
+// `package_of` with the manifest `manifest_text`.
+fn package_with(in directory: Str, in name: Str, in manifest_text: Str, in source: Str) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
     let package = under(in directory, in name);
     create_dir_all(in under(in package.as_str(), in SOURCE_DIRECTORY).as_str());
     let manifest = under(in package.as_str(), in MANIFEST);
-    write(in manifest.as_str(), in CHECK_MANIFEST.as_bytes());
+    write(in manifest.as_str(), in manifest_text.as_bytes());
     let root = under(in package.as_str(), in ROOT_SOURCE);
     write(in root.as_str(), in source.as_bytes());
     package
@@ -161,6 +228,40 @@ fn both_forms(
     let source = join(in declarations, in consumer);
     let file = file_of(in directory, in name, in source.as_str());
     check(inout context, in directory, in file.as_str(), in code);
+}
+
+// Generators whose moves the check proves on their plain form, each a single
+// file.
+pub fn check_generator_moves(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "read_after_moving_arm",
+        declarations: GENERATOR_VALUES,
+        consumer: READ_AFTER_MOVING_ARM,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move_each_round",
+        declarations: GENERATOR_VALUES,
+        consumer: MOVE_EACH_ROUND,
+        code: MOVED_IN_LOOP,
+    });
+    cases.push(Case {
+        name: "read_in_other_arm",
+        declarations: GENERATOR_VALUES,
+        consumer: READ_IN_OTHER_ARM,
+        code: NO_CODE,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let file = file_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in file.as_str(), in case.code);
+        }
+    }
 }
 
 pub fn check_package_generators(inout context: Context)
@@ -376,4 +477,243 @@ pub fn check_package_loops(inout context: Context)
         in WHILE_LEAVES,
         in NO_CODE,
     );
+}
+
+pub fn check_package_writes(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "write-push-on-let",
+        declarations: RECORDS,
+        consumer: WRITE_PUSH_ON_LET,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-method-on-let",
+        declarations: RECORDS,
+        consumer: WRITE_METHOD_ON_LET,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-view-of-let-array",
+        declarations: RECORDS,
+        consumer: WRITE_VIEW_OF_LET_ARRAY,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-view-of-in-sequence",
+        declarations: RECORDS,
+        consumer: WRITE_VIEW_OF_IN_SEQUENCE,
+        code: IMMUTABLE_BINDING,
+    });
+    cases.push(Case {
+        name: "write-temporary-view",
+        declarations: RECORDS,
+        consumer: WRITE_TEMPORARY_VIEW,
+        code: SECOND_CLASS_VIEW,
+    });
+    cases.push(Case {
+        name: "write-loop-element-field",
+        declarations: RECORDS,
+        consumer: WRITE_LOOP_ELEMENT_FIELD,
+        code: SHARED_WRITE,
+    });
+    cases.push(Case {
+        name: "write-loop-element-inout",
+        declarations: RECORDS,
+        consumer: WRITE_LOOP_ELEMENT_INOUT,
+        code: SHARED_WRITE,
+    });
+    cases.push(Case {
+        name: "move-loop-element-destructured",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_DESTRUCTURED,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-uncalled",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_UNCALLED,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "write-loaned-in-argument",
+        declarations: RECORDS,
+        consumer: WRITE_LOANED_IN_ARGUMENT,
+        code: BORROWED_SOURCE_CHANGED,
+    });
+    cases.push(Case {
+        name: "move-twice-in-generator",
+        declarations: RECORDS,
+        consumer: MOVE_TWICE_IN_GENERATOR,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move-parameter-twice-in-generator",
+        declarations: RECORDS,
+        consumer: MOVE_PARAMETER_TWICE_IN_GENERATOR,
+        code: LINEAR_REUSED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-if-result",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_IF_RESULT,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "move-loop-element-match-result",
+        declarations: RECORDS,
+        consumer: MOVE_LOOP_ELEMENT_MATCH_RESULT,
+        code: MOVE_OF_BORROWED,
+    });
+    cases.push(Case {
+        name: "view-in-struct-field",
+        declarations: RECORDS,
+        consumer: VIEW_IN_STRUCT_FIELD,
+        code: SECOND_CLASS_STORE,
+    });
+    cases.push(Case {
+        name: "write-owned-places",
+        declarations: RECORDS,
+        consumer: WRITE_OWNED_PLACES,
+        code: NO_CODE,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let package = package_of(in directory.as_str(), in case.name, in source.as_str());
+            check(inout context, in directory.as_str(), in package.as_str(), in case.code);
+        }
+    }
+}
+
+pub fn check_package_brands(inout context: Context)
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
+    create_dir_all(in directory.as_str());
+    let dependency = join3(in BRAND_DEPENDENCY, in context.repo.as_str(), in BRAND_DEPENDENCY_END);
+    let manifest = join(in CHECK_MANIFEST, in dependency.as_str());
+    let mut cases = ChunkSeq::new[Case]();
+    cases.push(Case {
+        name: "brand-argument",
+        declarations: TREES,
+        consumer: TREE_ARGUMENT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-result",
+        declarations: TREES,
+        consumer: TREE_RESULT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-insert",
+        declarations: TREES,
+        consumer: TREE_INSERT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-consistent",
+        declarations: TREES,
+        consumer: TREE_CONSISTENT,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-table",
+        declarations: TABLES,
+        consumer: TABLE_LOOKUP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-table-consistent",
+        declarations: TABLES,
+        consumer: TABLE_CONSISTENT,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-generic",
+        declarations: TREES,
+        consumer: TREE_GENERIC,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-handler",
+        declarations: TREES,
+        consumer: TREE_HANDLER,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-neutral",
+        declarations: TREES,
+        consumer: TREE_NEUTRAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-positional",
+        declarations: TABLES,
+        consumer: TABLE_POSITIONAL,
+        code: NO_CODE,
+    });
+    cases.push(Case {
+        name: "brand-loop",
+        declarations: TREES,
+        consumer: TREE_LOOP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-method",
+        declarations: TREES,
+        consumer: TREE_METHOD,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-associated",
+        declarations: TREES,
+        consumer: TREE_ASSOCIATED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-closure",
+        declarations: TREES,
+        consumer: TREE_CLOSURE,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-closure-argument",
+        declarations: TREES,
+        consumer: TREE_CLOSURE_ARGUMENT,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-handled",
+        declarations: TREES,
+        consumer: TREE_HANDLED,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-swap",
+        declarations: TREES,
+        consumer: TREE_SWAP,
+        code: TYPE_MISMATCH,
+    });
+    cases.push(Case {
+        name: "brand-replace",
+        declarations: TREES,
+        consumer: TREE_REPLACE,
+        code: TYPE_MISMATCH,
+    });
+    for i in 0..cases.len() {
+        if let Option::Some(case) = cases.try_get(i) {
+            let source = join(in case.declarations, in case.consumer);
+            let package = package_with(
+                in directory.as_str(),
+                in case.name,
+                in manifest.as_str(),
+                in source.as_str(),
+            );
+            check(inout context, in directory.as_str(), in package.as_str(), in case.code);
+        }
+    }
 }

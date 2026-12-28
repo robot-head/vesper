@@ -4,6 +4,44 @@
 //! raw host pointer. Machine code, continuation entry points, and drop plans
 //! belong to the caller.
 
+pub capability HostPulse = Ffi[PulseSys];
+
+pub use @vesper-std/core::pulse::{Async, Cancel, Clock, Scope};
+pub use @vesper-std/io::{
+    IoError,
+    LoopbackNet,
+    MemoryStorage,
+    Net,
+    ShutdownHow,
+    SocketAddr,
+    Storage,
+    StorageFile,
+    StorageOpenFlags,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    loopback_net_add_host,
+    loopback_net_new,
+    memory_storage_durable_bytes,
+    memory_storage_new,
+    memory_storage_simulate_crash,
+    parse_socket_addr_v4,
+    socket_addr_v4,
+    socket_addr_v4_loopback,
+    socket_addr_v6_loopback,
+    storage_open_direct_rw,
+    storage_open_read,
+    storage_open_rw_create,
+    storage_read_exact_at,
+    storage_write_all_at,
+    tcp_read_exact,
+    tcp_write_all,
+    with_loopback_net,
+    with_memory_storage,
+};
+pub use self::net_host::{with_blocking_pulse_net, with_pulse_net};
+pub use self::storage_host::with_pulse_storage;
+
 pub use self::sys::pulse_sys::{EBADF_ERR, F_GETFL, c_close, fcntl};
 use @vesper/ffi::OsError;
 use self::sys::pulse_sys::{
@@ -1716,6 +1754,16 @@ fn worker_step(inout pool: SeededPool, w: u64) -> bool {
     true
 }
 
+// Steps the first worker that has a job, when one of them has.
+fn any_worker_steps(inout pool: SeededPool) -> bool {
+    for w in 0..pool.workers.len() {
+        if worker_step(inout pool, w) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
     pool.closed = true;
     let n = pool.workers.len();
@@ -1733,7 +1781,11 @@ pub fn run_seeded(inout pool: SeededPool) -> PoolOutput {
         }
         idle_rounds = idle_rounds +% 1;
         if idle_rounds >= limit {
-            break;
+            // Random picks can keep missing the one worker that has work.
+            if !any_worker_steps(inout pool) {
+                break;
+            }
+            idle_rounds = 0;
         }
     }
     let mut wstats: ChunkSeq[WorkerStats] = ChunkSeq::new();
@@ -1986,6 +2038,47 @@ fn io_deregister(in d: EpollDriver, fd: i32) -> u32 eff [Ffi[PulseSys]] {
     if ok { 0 } else { e }
 }
 
+// Epoll holds one registration for each descriptor, whatever waits on it: the
+// registration's token is the descriptor and its interest is the union of the
+// waiting requests'.
+const WANTS_READ: u32 = 1;
+const WANTS_WRITE: u32 = 2;
+
+fn wants_of(op: Operation) -> u32 {
+    if is_read(op) { WANTS_READ } else { WANTS_WRITE }
+}
+
+fn fd_token(fd: i32) -> u64 {
+    wrapping_u64(widen_i64(fd))
+}
+
+// What the waiting requests on `fd` want, leaving out request `except`; 0 when
+// none waits. Ids start at 1, so 0 leaves none out.
+fn io_wanted(in d: EpollDriver, fd: i32, except: u64) -> u32 {
+    let mut wants: u32 = 0;
+    for i in 0..d.waiting.len() {
+        let r = io_request_at(in d.waiting.as_slice(), i);
+        if r.fd == fd && r.id.bits != except {
+            wants = wants | wants_of(r.op);
+        }
+    }
+    wants
+}
+
+// Arm the registration of `fd` again for `wants`.
+fn io_rearm(in d: EpollDriver, fd: i32, wants: u32) -> (bool, u32) eff [Ffi[PulseSys]] {
+    let mut mask = EPOLLONESHOT | EPOLLRDHUP;
+    if (wants & WANTS_READ) != 0 {
+        mask = mask | EPOLLIN;
+    }
+    if (wants & WANTS_WRITE) != 0 {
+        mask = mask | EPOLLOUT;
+    }
+    let ev = make_epoll_event(mask, fd_token(fd));
+    let (rc, err) = int_outcome(epoll_ctl_add_mod(d.poller.fd, EPOLL_CTL_MOD, fd, in ev));
+    if rc >= 0 { (true, 0) } else { (false, err) }
+}
+
 // Submit a read into a buffer of `buffer.len()` bytes (its contents are
 // kept when the read fails) or a write of `buffer`, at `offset` (0 for a
 // stream). The request's id, or `Err` with the error; a rejected request
@@ -2030,31 +2123,41 @@ pub fn epoll_driver_submit(
         d.ready.push(c);
         return Result::Ok(id);
     }
-    let armed = epoll_arm(in d.poller, fd, op_interest(op), id.bits);
-    if armed.status == 2 {
-        d.arena.truncate(start);
-        return Result::Err(armed.errno);
+    let waiting = io_wanted(in d, fd, 0);
+    if waiting == 0 {
+        let armed = epoll_arm(in d.poller, fd, op_interest(op), fd_token(fd));
+        if armed.status == 2 {
+            d.arena.truncate(start);
+            return Result::Err(armed.errno);
+        }
+        if armed.status == 1 {
+            d.next = d.next +% 1;
+            let (ok, n, e) = io_positional(inout d, r);
+            d.ready.push(io_finish(r, ok, n, e));
+            return Result::Ok(id);
+        }
     }
-    if armed.status == 1 {
-        d.next = d.next +% 1;
-        let (ok, n, e) = io_positional(inout d, r);
-        d.ready.push(io_finish(r, ok, n, e));
-        return Result::Ok(id);
-    }
-    if offset != 0 {
-        // A stream has no position; refusing beats reading from somewhere
-        // other than the requested offset.
-        let _ = io_deregister(in d, fd);
-        d.arena.truncate(start);
-        return Result::Err(ESPIPE_ERR);
-    }
-    if (flags & O_NONBLOCK) == 0 {
+    // A stream has no position; refusing beats reading from somewhere other
+    // than the requested offset.
+    let mut refused: u32 = if offset != 0 { ESPIPE_ERR } else { 0 };
+    if refused == 0 && (flags & O_NONBLOCK) == 0 {
         let (rc, e) = int_outcome(fcntl(fd, F_SETFL, widen_i64(flags | O_NONBLOCK)));
         if rc < 0 {
-            let _ = io_deregister(in d, fd);
-            d.arena.truncate(start);
-            return Result::Err(e);
+            refused = e;
         }
+    }
+    if refused == 0 && waiting != 0 {
+        let (rearmed, e) = io_rearm(in d, fd, waiting | wants_of(op));
+        if !rearmed {
+            refused = e;
+        }
+    }
+    if refused != 0 {
+        if waiting == 0 {
+            let _ = io_deregister(in d, fd);
+        }
+        d.arena.truncate(start);
+        return Result::Err(refused);
     }
     d.next = d.next +% 1;
     d.waiting.push(r);
@@ -2093,7 +2196,13 @@ pub fn epoll_driver_cancel(inout d: EpollDriver, id: RequestId) -> Result[bool, 
         return Result::Ok(false);
     }
     let r = io_request_at(in d.waiting.as_slice(), i);
-    let e = io_deregister(in d, r.fd);
+    let rest = io_wanted(in d, r.fd, id.bits);
+    let e = if rest == 0 {
+        io_deregister(in d, r.fd)
+    } else {
+        let (_rearmed, e) = io_rearm(in d, r.fd, rest);
+        e
+    };
     if e != 0 {
         return Result::Err(e);
     }
@@ -2156,29 +2265,56 @@ fn io_wait(in d: EpollDriver, block: bool) -> (ChunkSeq[u64], u32) eff [Ffi[Puls
     }
 }
 
-// Perform one fired request. It always reaches `ready` or stays waiting;
-// an error here is a driver error, reported after the request itself has
+// Perform the requests of a fired descriptor, the reads and the writes each in
+// the order submitted, until one would block. Each reaches `ready` or stays
+// waiting; an error here is a driver error, reported after the requests have
 // been accounted for.
 fn io_service(inout d: EpollDriver, token: u64) -> u32 eff [Ffi[PulseSys]] {
-    let i = io_waiting_index(in d, token);
-    if i >= d.waiting.len() {
-        return io_error_unknown_event();
-    }
-    let r = io_request_at(in d.waiting.as_slice(), i);
-    let (ok, n, e) = io_streamed(inout d, r);
-    if !ok && e == EAGAIN_ERR {
-        let (rearmed, re) = epoll_rearm(in d.poller, r.fd, op_interest(r.op), r.id.bits);
-        if rearmed {
-            return 0;
+    let mut fd: i32 = -1;
+    let mut blocked: u32 = 0;
+    let mut i: u64 = 0;
+    while i < d.waiting.len() {
+        let r = io_request_at(in d.waiting.as_slice(), i);
+        if fd_token(r.fd) != token {
+            i = i +% 1;
+            continue;
+        }
+        fd = r.fd;
+        if (blocked & wants_of(r.op)) != 0 {
+            i = i +% 1;
+            continue;
+        }
+        let (ok, n, e) = io_streamed(inout d, r);
+        if !ok && e == EAGAIN_ERR {
+            blocked = blocked | wants_of(r.op);
+            i = i +% 1;
+            continue;
         }
         io_remove_waiting(inout d, i);
-        d.ready.push(io_finish(r, false, 0, re));
-        return re;
+        d.ready.push(io_finish(r, ok, n, e));
     }
-    io_remove_waiting(inout d, i);
-    let released = io_deregister(in d, r.fd);
-    d.ready.push(io_finish(r, ok, n, e));
-    released
+    if fd < 0 {
+        return io_error_unknown_event();
+    }
+    let rest = io_wanted(in d, fd, 0);
+    if rest == 0 {
+        return io_deregister(in d, fd);
+    }
+    let (rearmed, re) = io_rearm(in d, fd, rest);
+    if rearmed {
+        return 0;
+    }
+    let mut k: u64 = 0;
+    while k < d.waiting.len() {
+        let r = io_request_at(in d.waiting.as_slice(), k);
+        if r.fd == fd {
+            io_remove_waiting(inout d, k);
+            d.ready.push(io_finish(r, false, 0, re));
+        } else {
+            k = k +% 1;
+        }
+    }
+    re
 }
 
 // Collect what finished: fired registrations are serviced, then every
@@ -3036,40 +3172,11 @@ fn uring_complete(
     0
 }
 
-// Hand queued entries to the kernel and collect the posted completions.
-// `wait` waits for at least one when a request or cancellation is
-// outstanding. A failed wait returns no completions.
-pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi[PulseSys]] {
-    let mut r#out = UringPoll {
-        completions: ChunkSeq::new[IoCompletion](),
-        data: ChunkSeq::new[u8](),
-        error: 0,
-    };
-    if d.eventfd >= 0 {
-        // Reset the counter before harvesting, so a completion posted
-        // after this point signals the descriptor again.
-        uring_drain(d.eventfd);
-    }
-    let want: u64 = if wait && (d.requests.len() > 0 || d.cancellations.len() > 0) {
-        1
-    } else {
-        0
-    };
-    loop {
-        let e = uring_submit_entries(in d, want);
-        if e == EINTR_ERR {
-            continue;
-        }
-        if e != 0 {
-            r#out.error = e;
-            return r#out;
-        }
-        break;
-    }
-    // A short submit must wake an outside loop to flush the remaining SQEs.
-    if d.eventfd >= 0 && uring_queued(in d) != 0 {
-        uring_signal(d.eventfd);
-    }
+const EBUSY_ERR: u32 = 16;
+
+// Take every completion the ring holds into `out`, and answer how many there
+// were.
+fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[PulseSys]] {
     let head = uring_get_word(d.cq_head);
     let tail = uring_get_word(d.cq_tail);
     ring_fence();
@@ -3097,6 +3204,51 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
             r#out.error = e;
         }
     }
+    events.len()
+}
+
+// Hand queued entries to the kernel and collect the posted completions.
+// `wait` waits for at least one when a request or cancellation is
+// outstanding. A failed wait returns only what a refused submission collected.
+pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi[PulseSys]] {
+    let mut r#out = UringPoll {
+        completions: ChunkSeq::new[IoCompletion](),
+        data: ChunkSeq::new[u8](),
+        error: 0,
+    };
+    if d.eventfd >= 0 {
+        // Reset the counter before harvesting, so a completion posted
+        // after this point signals the descriptor again.
+        uring_drain(d.eventfd);
+    }
+    let want: u64 = if wait && (d.requests.len() > 0 || d.cancellations.len() > 0) {
+        1
+    } else {
+        0
+    };
+    let mut waiting = want;
+    loop {
+        let e = uring_submit_entries(in d, waiting);
+        if e == EINTR_ERR {
+            continue;
+        }
+        // Linux 5.5 to 5.12 refuses a submission while completions wait in the
+        // overflow list: make room by collecting what the ring holds.
+        if e == EBUSY_ERR && uring_harvest(inout d, inout r#out) != 0 {
+            waiting = 0;
+            continue;
+        }
+        if e != 0 {
+            r#out.error = e;
+            return r#out;
+        }
+        break;
+    }
+    // A short submit must wake an outside loop to flush the remaining SQEs.
+    if d.eventfd >= 0 && uring_queued(in d) != 0 {
+        uring_signal(d.eventfd);
+    }
+    let _ = uring_harvest(inout d, inout r#out);
     r#out
 }
 

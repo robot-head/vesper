@@ -1,11 +1,11 @@
 //! Stage 0 seed reproducibility evidence (`bootstrap/stage0_seed.lock`).
 //!
-//! There is no self-hosted compiler yet, so §42.2 Stage 1-3 artifacts do not
-//! exist. What can be checked today is the Rust seed: build it twice from
-//! clean target directories, compile a fixed corpus with each build and require
-//! bit-identical objects; and run the corpus through the Lean reference built
-//! with a non-Rust C compiler (Path B) and require the same results as the
-//! Path A executables. This module holds that record and its checks.
+//! The seed is the Rust compiler the bootstrap chain starts from. It is built
+//! twice from clean target directories, each build compiles a fixed corpus
+//! and the objects must be bit-identical, and the corpus run through the Lean
+//! reference built with a non-Rust C compiler (Path B) must give the results
+//! of the Path A executables. This module holds that record and its checks;
+//! [`crate::stage1`] holds the Stage 1 record that links to it.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

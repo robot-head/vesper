@@ -86,7 +86,8 @@ use @vesper/front::lex::{
     token_kind,
     token_start,
 };
-use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::{Lowered, assemble_file, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -132,7 +133,11 @@ use @vesper/check-names-packages::{
     assembly_sugar_horizon,
     resolve_sugar_imports_bytes,
 };
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/check-names-packages::load::{
+    PACKAGE_PRIVATE_MODULE,
+    simd_catalog_directory,
+    simd_catalog_name,
+};
 use @vesper/loom-calculus::loader::{
     DEP_HAS_PATH,
     DEP_NAME_END,
@@ -156,8 +161,16 @@ use @vesper/loom-calculus::loader::{
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
-use @vesper/loom-sources::{Pinned, root_releases};
-use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists, declares_codegen};
+use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
+use @vesper/loom-sources::manifest::{
+    HEAP_CAPABILITY,
+    NativeCode,
+    c_sources,
+    ceiling_lists,
+    declares_codegen,
+    has_native_code,
+    native_code,
+};
 use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
     HelperAlias,
@@ -173,6 +186,20 @@ use @vesper/sugar::driver::{
     plan_bootstrap_sugars,
 };
 use @vesper/sugar::reverse::reverse_declaration_checked_candidate_supported;
+use self::ceiling::{
+    Bound,
+    Declared,
+    ForeignName,
+    ImportItems,
+    Imported,
+    Written,
+    add_declared,
+    beyond,
+    bounds,
+    foreign_names,
+    import_items,
+    lists_foreign,
+};
 use self::lint_sugar::{
     LintSugarGraph,
     MAX_LINT_GRAPH_BYTES,
@@ -249,6 +276,8 @@ struct Ld {
     private_mods: ChunkSeq[u64],
     // The packages whose `capability_ceiling` omits `Alloc`.
     capped_pkgs: ChunkSeq[u64],
+    // The packages' manifests.
+    manifests: ChunkSeq[PackageManifest],
     // Module path segments (start, end).
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
@@ -261,11 +290,17 @@ struct Ld {
     lock_read: bool,
     lock_error: ChunkSeq[u8],
     locked: ChunkSeq[Pinned],
+    // The optional dependencies the root's `Loom.lock` switches on (read at
+    // most once).
+    activations_read: bool,
+    activations: ChunkSeq[Activated],
     // Whether the package being read is a registry release.
     in_registry: bool,
     // `.vsys` libraries: package (start, end), display (start, end), text
     // (start, end), first target, target count.
     vsys: ChunkSeq[u64],
+    asm_sources: ChunkSeq[ChunkSeq[u8]],
+    asm_imports: AssemblyImports,
     // Their per-target files: target, display (start, end), text (start,
     // end).
     vt: ChunkSeq[u64],
@@ -283,6 +318,8 @@ struct Ld {
     // The files holding the original texts of the modules whose sugar was
     // expanded.
     originals: ChunkSeq[u64],
+    // File number and length-prefixed verified input for each erasure.
+    contracts: ChunkSeq[u8],
     // The loader's error (`Err` of `Loader::package`) that ended the
     // read.
     error: ChunkSeq[u8],
@@ -302,6 +339,13 @@ struct Ld {
     lint_source_budget: u64,
     lint_graph_budget: u64,
     lint_source_too_large: bool,
+}
+
+// The manifest of package index `package`, and the package's shown path.
+struct PackageManifest {
+    package: u64,
+    shown: ChunkSeq[u8],
+    text: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -502,6 +546,12 @@ const NOT_VSYS: Str = "expected a .vsys file";
 const NOT_VASM: Str = "expected a .vasm file";
 const NOT_OBJECT: Str = "expected a C source (.c), an assembly source (.s, .S, .asm) or an object (.o, .obj)";
 const NOT_RELATIVE: Str = "expected a relative path inside the package, with `/` separators and no `..`";
+const OPTION_LIKE: Str = "expected a path whose names do not start with `-` or `@`, which a compiler reads as options";
+const C_SOURCES_FIELD: Str = "c_sources";
+const CEILING_EXCEEDED: Str = "E0700";
+const NATIVE_UNLISTED: Str = "a package with `vasm`, `objects` or `c_sources` needs an `Ffi[...]` entry in its `capability_ceiling`";
+const NATIVE_UNGRANTED: Str = "the `vasm`, `objects` or `c_sources` of ";
+const NATIVE_FORBIDDEN: Str = "a package with `forbid_unsafe_ffi = true` cannot have `vasm`, `objects` or `c_sources`";
 const NAMED_TWICE: Str = "named twice";
 const NO_FILE: Str = "no such file";
 const NO_TARGET_FILE: Str = "no such file for any target";
@@ -621,6 +671,8 @@ fn library_text(
     in source: Slice[u8],
     t: u64,
     wires: bool,
+    owner: SysOwner,
+    selected: bool,
     inout library: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let mut lowered = lower(in source, in target_triple(t).as_bytes());
@@ -634,6 +686,18 @@ fn library_text(
         let why = line_message(lowered.line, in lowered.message.as_slice());
         refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
+    }
+    if selected && l.tests {
+        let file = assemble_file(in source);
+        l.asm_imports.collect(
+            in file.assembly,
+            in file.library.as_slice(),
+            in l.t[owner.name_start..owner.name_end],
+            owner.index == ROOT_PACKAGE,
+        );
+        let mut checked = ChunkSeq::new[u8]();
+        checked.extend(in source);
+        l.asm_sources.push(sink checked);
     }
     library = lowered.library;
     true
@@ -1201,6 +1265,35 @@ fn plain_relative(in path: Slice[u8], windows: bool) -> bool {
     true
 }
 
+fn begins(in path: Slice[u8], in mark: Str) -> bool {
+    path.len() >= mark.len() && eq(in path[0..mark.len()], in mark.as_bytes())
+}
+
+const DASH: u8 = 45;
+const AT_SIGN: u8 = 64;
+
+// Whether a compiler reads a directory or file name of `path` as an option
+// (`-x`) or as a file of options (`@x`). A name that starts with a target mark
+// starts with the target's name instead.
+fn option_like(in path: Slice[u8]) -> bool {
+    let mut start = true;
+    for i in 0..path.len() {
+        let c = b(in path, i);
+        let rest = path[i..path.len()];
+        if start
+            && (c == DASH
+                || (c == AT_SIGN
+                    && !begins(in rest, in "@TARGET@")
+                    && !begins(in rest, in "@OS@")
+                    && !begins(in rest, in "@ARCH@")))
+        {
+            return true;
+        }
+        start = c == SLASH;
+    }
+    false
+}
+
 // `normalize(relative)` of a plain relative path: its components without
 // `.` and empty ones, joined by `/`.
 fn plain_key(in path: Slice[u8]) -> ChunkSeq[u8] {
@@ -1477,6 +1570,7 @@ const EMBED_HEAD: Str = "pub const ";
 const EMBED_TYPE: Str = ": Str = ";
 const EMBED_END: Str = ";\n";
 const EMBED_FILE: Str = "$embed.ves";
+const EMBED_FIELD: Str = "[embed]";
 const INVALID_EMBED: Str = "[embed] maps upper-case constant names to relative file paths";
 const EMBED_TAKEN: Str = "a package with an [embed] table cannot have a module named embed";
 
@@ -2129,6 +2223,14 @@ fn needs_standard_import(
     false
 }
 
+fn catalog_directory(in l: Ld, in name: Slice[u8]) -> ChunkSeq[u8] {
+    if let Option::Some(dir) = simd_catalog_directory(in l.standard_root.as_slice(), in name) {
+        return dir;
+    }
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    join(in l.standard_root.as_slice(), in name[prefix.len()..name.len()], l.windows)
+}
+
 fn standard_manifest_matches(in l: Ld, in dir: Slice[u8], in name: Slice[u8]) -> bool
     eff [Ffi[StdFs]] {
     let path = join(in dir, in MANIFEST_FILE_NAME.as_bytes(), l.windows);
@@ -2143,7 +2245,11 @@ fn standard_manifest_matches(in l: Ld, in dir: Slice[u8], in name: Slice[u8]) ->
     }
     let manifest = parse_manifest(in bytes.as_slice());
     if !manifest.ok
-        || !eq(in manifest.pool[manifest.name_start..manifest.name_end], in name)
+        || (!eq(in manifest.pool[manifest.name_start..manifest.name_end], in name)
+            && !simd_catalog_name(
+                in name,
+                in manifest.pool[manifest.name_start..manifest.name_end],
+            ))
         || !standard_manifest_admitted(in l, in manifest)
     {
         return false;
@@ -2218,9 +2324,7 @@ fn load_standard_imports(
             if l.standard_root.is_empty() {
                 return;
             }
-            let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-            let folder = start +% prefix.len();
-            let dir = join(in l.standard_root.as_slice(), in source[folder..end], l.windows);
+            let dir = catalog_directory(in l, in source[start..end]);
             if !standard_manifest_matches(in l, in dir.as_slice(), in source[start..end]) {
                 continue;
             }
@@ -2327,7 +2431,7 @@ fn registry_source(
         if l.standard_root.is_empty() || !standard_folder(in folder) {
             return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
         }
-        let dir = join(in l.standard_root.as_slice(), in folder, l.windows);
+        let dir = catalog_directory(in l, in name);
         if !standard_manifest_matches(in l, in dir.as_slice(), in name) {
             return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
         }
@@ -2583,6 +2687,13 @@ fn package_with_buffers(
     if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
         l.capped_pkgs.push(index);
     }
+    l.manifests.push(
+        sink PackageManifest {
+            package: index,
+            shown: copy(in shown, 0, shown.len()),
+            text: copy(in manifest_text.as_slice(), 0, manifest_text.len()),
+        },
+    );
     if index == ROOT_PACKAGE {
         l.standard_anchor.extend(in dir);
     }
@@ -2778,6 +2889,10 @@ fn package_with_buffers(
         match prepare_package_source(in text.as_slice(), in pins, inout why) {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
+                // Keep the very bytes the verifier accepted. Spans in the
+                // erased module refer to these same byte positions.
+                put(inout l.contracts, l.files.len() / FILE);
+                put_str(inout l.contracts, in text.as_slice());
                 if capture {
                     // No composite map for contract erasure plus includes.
                     l.lint_includes.clear();
@@ -2839,6 +2954,34 @@ fn package_with_buffers(
     if l.failed {
         return 0;
     }
+    match native_code(in manifest_text.as_slice()) {
+        NativeCode::NativeAllowed => {},
+        NativeCode::NativeUnlisted =>
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in NATIVE_UNLISTED.as_bytes()),
+        NativeCode::NativeForbidden =>
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in NATIVE_FORBIDDEN.as_bytes()),
+    }
+    let sources = c_sources(in manifest_text.as_slice());
+    for source in sources {
+        let path = source.as_slice();
+        if !object_extension(in path) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, NOT_OBJECT);
+        } else if !plain_relative(in path, l.windows) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, NOT_RELATIVE);
+        } else if option_like(in path) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, OPTION_LIKE);
+        }
+    }
+    // A release is read where the lock put it, so a path out of the package
+    // names a file of whoever builds it.
+    if l.in_registry {
+        for embed in embeds {
+            if !plain_relative(in embed.path.as_slice(), l.windows) {
+                path_error(inout l, in shown, EMBED_FIELD, in embed.path.as_slice(), NOT_RELATIVE);
+                return NO_PACKAGE;
+            }
+        }
+    }
     if !embeds.is_empty() {
         if embed_module_taken(in l, index, first_module) {
             manifest_error(inout l, in shown, INVALID_PACKAGE, in EMBED_TAKEN.as_bytes());
@@ -2880,6 +3023,10 @@ fn package_with_buffers(
             path_error(inout l, in shown, VASM_FIELD, in written, NOT_RELATIVE);
             continue;
         }
+        if option_like(in ps) {
+            path_error(inout l, in shown, VASM_FIELD, in written, OPTION_LIKE);
+            continue;
+        }
         let key = plain_key(in ps);
         if !first_seen(inout seen, in key.as_slice()) {
             path_error(inout l, in shown, VASM_FIELD, in written, NAMED_TWICE);
@@ -2913,6 +3060,8 @@ fn package_with_buffers(
                     in ttext.as_slice(),
                     t,
                     true,
+                    owner,
+                    t == l.host,
                     inout library,
                 ) {
                     refused = true;
@@ -2980,6 +3129,8 @@ fn package_with_buffers(
                     in source.as_slice(),
                     t,
                     t == 0,
+                    owner,
+                    t == l.host || (l.host == no_target() && t == 0),
                     inout library,
                 ) {
                     refused = true;
@@ -3034,6 +3185,10 @@ fn package_with_buffers(
         }
         if !plain_relative(in path, l.windows) {
             path_error(inout l, in shown, OBJECTS_FIELD, in path, NOT_RELATIVE);
+            continue;
+        }
+        if option_like(in path) {
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, OPTION_LIKE);
             continue;
         }
         let key = plain_key(in path);
@@ -3153,7 +3308,8 @@ fn package_with_buffers(
     l.dep_rows.push(sink ChunkSeq::new[u64]());
     l.opt_rows.push(sink ChunkSeq::new[u64]());
     l.stack.push(index);
-    // The dependencies, in name order; optional ones are not loaded.
+    // The dependencies, in name order. An optional one is loaded only when a
+    // feature the root's `Loom.lock` selects switches it on.
     let ndep = rd(in ms, inout at);
     for _k in 0..ndep {
         let (ds, de) = rd_str(in ms, inout at);
@@ -3163,7 +3319,12 @@ fn package_with_buffers(
         let (qs, qe) = rd_str(in ms, inout at);
         let dep_seq = copy(in ms, ds, de);
         let dep_name = dep_seq.as_slice();
-        if optional {
+        // A lint suite's root is made up, so no lockfile is beside it.
+        if optional && !l.activations_read && !l.root_dir.is_empty() {
+            l.activations_read = true;
+            l.activations = root_activations(in l.root_dir.as_slice());
+        }
+        if optional && !activates(in l.activations.as_slice(), in name, in dep_name) {
             let (ks, ke) = keep(inout l, in dep_name);
             if let Option::Some(rows) = l.opt_rows.try_get_mut(index) {
                 rows.push(l.opts.len());
@@ -3207,7 +3368,9 @@ fn package_with_buffers(
         }
         let dn0 = w(in l.pkgs.as_slice(), d *% PKG);
         let dn1 = w(in l.pkgs.as_slice(), (d *% PKG) +% PKG_NAME_END);
-        if !same_text(in l, dn0, dn1, in dep_name) {
+        if !same_text(in l, dn0, dn1, in dep_name)
+            && !simd_catalog_name(in dep_name, in l.t[dn0..dn1])
+        {
             let found_name = tx(in l, dn0, dn1);
             message.clear();
             message.extend(in "dependency ".as_bytes());
@@ -3499,7 +3662,8 @@ fn foreign_type_rows(in l: Ld, np: u64) -> ChunkSeq[u64] {
 
 // The graph's bytes `HostSession::assembled` takes: the input, then the `.vsys` libraries, the
 // objects, the original texts of the modules whose sugar was expanded and the
-// files of the packages whose `capability_ceiling` omits `Alloc`.
+// files of the packages whose `capability_ceiling` omits `Alloc`, followed
+// by the verified inputs for the interface exporter.
 fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3568,6 +3732,7 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
             put(inout o, w(in l.mods.as_slice(), a +% MOD_FILE));
         }
     }
+    o.extend(in l.contracts.as_slice());
     o
 }
 
@@ -5622,6 +5787,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         mods: ChunkSeq::new[u64](),
         private_mods: ChunkSeq::new[u64](),
         capped_pkgs: ChunkSeq::new[u64](),
+        manifests: ChunkSeq::new[PackageManifest](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
         root_dir: ChunkSeq::new[u8](),
@@ -5629,8 +5795,12 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         lock_read: false,
         lock_error: ChunkSeq::new[u8](),
         locked: ChunkSeq::new[Pinned](),
+        activations_read: false,
+        activations: ChunkSeq::new[Activated](),
         in_registry: false,
         vsys: ChunkSeq::new[u64](),
+        asm_sources: ChunkSeq::new[ChunkSeq[u8]](),
+        asm_imports: no_imports(),
         vt: ChunkSeq::new[u64](),
         objs: ChunkSeq::new[u64](),
         of: ChunkSeq::new[u64](),
@@ -5638,6 +5808,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
         originals: ChunkSeq::new[u64](),
+        contracts: ChunkSeq::new[u8](),
         error: ChunkSeq::new[u8](),
         overlays: ChunkSeq::new[SourceOverlay](),
         script_path: ChunkSeq::new[u8](),
@@ -5979,6 +6150,337 @@ pub fn read_lint_graph_with(
     )
 }
 
+// The package of module `m`.
+fn package_of(in l: Ld, m: u64) -> u64 {
+    w(in l.mods.as_slice(), m *% MODULE)
+}
+
+// Whether the program has module `m`'s test blocks.
+fn has_tests(in l: Ld, m: u64) -> bool {
+    l.tests && package_of(in l, m) == ROOT_PACKAGE
+}
+
+// The parts of module `m`'s expanded text that the templates of `g` wrote.
+fn written_parts(in g: Sg, m: u64) -> ChunkSeq[Written] {
+    let mut parts = ChunkSeq::new[Written]();
+    let r = w(in g.row_of.as_slice(), m);
+    if r == NO_ROW {
+        return parts;
+    }
+    let first = sm_field(in g, r, SM_FIRST_REGION);
+    for k in first..(first +% sm_field(in g, r, SM_REGIONS)) {
+        let hole = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+        let mut holes = ChunkSeq::new[u64]();
+        for j in hole..(hole +% row_field(in g.regions, RG, k, RG_HOLES)) {
+            holes.push(w(in g.holes.as_slice(), j *% HOLE));
+            holes.push(w(in g.holes.as_slice(), inc(j *% HOLE)));
+        }
+        parts.push(
+            sink Written {
+                start: row_field(in g.regions, RG, k, 0),
+                end: row_field(in g.regions, RG, k, RG_END),
+                scope: row_field(in g.regions, RG, k, RG_AUTHOR),
+                holes,
+            },
+        );
+    }
+    parts
+}
+
+// What the names that the graph's modules declare and import stand for, those
+// for foreign capabilities only. `g` has expanded the modules' sugar.
+fn graph_foreign_names(inout l: Ld, in g: Sg) -> ChunkSeq[ForeignName] {
+    let mut declared = ChunkSeq::new[Declared]();
+    let modules = l.mods.len() / MODULE;
+    for m in 0..modules {
+        let (start, end) = source_range(in l, m);
+        add_declared(
+            in l.t.as_slice()[start..end],
+            has_tests(in l, m),
+            m,
+            package_of(in l, m),
+            in written_parts(in g, m).as_slice(),
+            inout declared,
+        );
+    }
+    if declared.is_empty() {
+        return ChunkSeq::new[ForeignName]();
+    }
+    let mut items = ChunkSeq::new[ImportItems]();
+    for m in 0..modules {
+        let (start, end) = source_range(in l, m);
+        import_items(
+            in l.t.as_slice()[start..end],
+            has_tests(in l, m),
+            m,
+            in written_parts(in g, m).as_slice(),
+            inout items,
+        );
+    }
+    let mut texts = ChunkSeq::new[u64]();
+    for m in 0..modules {
+        let mut text = ChunkSeq::new[u8]();
+        for part in items {
+            if part.scope == m {
+                text.extend(in part.text.as_slice());
+            }
+        }
+        let (first, last) = keep(inout l, in text.as_slice());
+        texts.push(first);
+        texts.push(last);
+    }
+    let mut input = assembly_envelope(in l, in texts);
+    put(inout input, declared.len());
+    for row in declared {
+        put(inout input, row.scope);
+        put_str(inout input, in row.name.as_slice());
+        put(inout input, if row.public { 1 } else { 0 });
+    }
+    let mut imported = ChunkSeq::new[Imported]();
+    let edges = resolve_sugar_imports_bytes(in input.as_slice());
+    for edge in edges {
+        let scope = widen_u64(edge.caller_module);
+        imported.push(
+            sink Imported {
+                scope,
+                package: package_of(in l, scope),
+                name: copy(in edge.local_name.as_bytes(), 0, edge.local_name.as_bytes().len()),
+                source_scope: widen_u64(edge.definition_module),
+                source: copy(
+                    in edge.definition_name.as_bytes(),
+                    0,
+                    edge.definition_name.as_bytes().len(),
+                ),
+            },
+        );
+    }
+    foreign_names(in declared.as_slice(), in imported.as_slice())
+}
+
+// `package` and the packages its manifest depends on that are in the graph.
+fn package_and_dependencies(in l: Ld, package: u64) -> ChunkSeq[u64] {
+    let mut packages = ChunkSeq::new[u64]();
+    packages.push(package);
+    if let Option::Some(edges) = l.dep_rows.try_get(package) {
+        for row in edges.as_slice() {
+            packages.push(w(in l.deps.as_slice(), row +% DEP_INDEX));
+        }
+    }
+    packages
+}
+
+// `package` and all that it depends on, itself or through a dependency.
+fn package_closure(in l: Ld, package: u64) -> ChunkSeq[u64] {
+    let mut packages = ChunkSeq::new[u64]();
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(l.dep_rows.len(), false);
+    let _ = seen.try_set(package, true);
+    packages.push(package);
+    let mut at: u64 = 0;
+    while at < packages.len() {
+        let next = w(in packages.as_slice(), at);
+        at = at +% 1;
+        if let Option::Some(edges) = l.dep_rows.try_get(next) {
+            for row in edges.as_slice() {
+                let found = w(in l.deps.as_slice(), row +% DEP_INDEX);
+                if seen.try_get(found) == Option::Some(false) {
+                    let _ = seen.try_set(found, true);
+                    packages.push(found);
+                }
+            }
+        }
+    }
+    packages
+}
+
+// The package that `package`'s manifest depends on as `name`. An optional
+// dependency that is off is none, also when another package loads it.
+fn dependency_index(in l: Ld, package: u64, in name: Slice[u8]) -> Option[u64] {
+    if let Option::Some(edges) = l.dep_rows.try_get(package) {
+        for row in edges.as_slice() {
+            if same_text(
+                in l,
+                w(in l.deps.as_slice(), row +% DEP_NAME),
+                w(in l.deps.as_slice(), row +% DEP_ROW_NAME_END),
+                in name,
+            ) {
+                return Option::Some(w(in l.deps.as_slice(), row +% DEP_INDEX));
+            }
+        }
+    }
+    Option::None
+}
+
+// What is wrong with the effect rows of package index `package` when
+// the entries of `limit`, which name capabilities of `packages`, bound them;
+// empty when nothing is.
+fn row_past(
+    in l: Ld,
+    in g: Sg,
+    package: u64,
+    in limit: Bound,
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    for m in 0..l.mods.len() / MODULE {
+        if package_of(in l, m) != package {
+            continue;
+        }
+        let (start, end) = source_range(in l, m);
+        let found = beyond(
+            in l.t.as_slice()[start..end],
+            has_tests(in l, m),
+            m,
+            in written_parts(in g, m).as_slice(),
+            in limit.entries.as_slice(),
+            in packages,
+            in names,
+        );
+        if found.is_empty() {
+            continue;
+        }
+        let file = w(in l.mods.as_slice(), (m *% MODULE) +% MOD_FILE) *% FILE;
+        let display = tx(
+            in l,
+            w(in l.files.as_slice(), file),
+            w(in l.files.as_slice(), file +% FILE_DISPLAY_END),
+        );
+        message.extend(in "an effect row in ".as_bytes());
+        message.extend(in display.as_slice());
+        message.extend(in " names `".as_bytes());
+        message.extend(in found.as_slice());
+        if limit.forbids {
+            message.extend(in "`, which the package's `forbid_unsafe_ffi` refuses".as_bytes());
+        } else if limit.dependency.is_empty() {
+            message.extend(
+                in "`, which the package's `capability_ceiling` does not list".as_bytes(),
+            );
+        } else {
+            message.extend(in "`, which the `effects` of dependency ".as_bytes());
+            message.extend(in limit.dependency.as_slice());
+            message.extend(in " do not grant".as_bytes());
+        }
+        return message;
+    }
+    message
+}
+
+// What is wrong with the native code that package index `package` names when
+// `limit` is what a dependency edge above it grants; empty when nothing is.
+fn native_past(
+    in l: Ld,
+    package: u64,
+    in limit: Bound,
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if limit.dependency.is_empty()
+        || lists_foreign(in limit.entries.as_slice(), in packages, in names)
+    {
+        return message;
+    }
+    for manifest in l.manifests {
+        if manifest.package == package && has_native_code(in manifest.text.as_slice()) {
+            message.extend(in NATIVE_UNGRANTED.as_bytes());
+            message.extend(in manifest.shown.as_slice());
+            message.extend(
+                in " need an `Ffi[...]` entry in the `effects` of dependency ".as_bytes()
+            );
+            message.extend(in limit.dependency.as_slice());
+            return message;
+        }
+    }
+    message
+}
+
+// What the packages that `limit` of `manifest` bounds take past it; empty when
+// they take nothing. A ceiling bounds the manifest's own package. What a
+// dependency is granted bounds all that comes in with it.
+fn limit_past(
+    in l: Ld,
+    in g: Sg,
+    in manifest: PackageManifest,
+    in limit: Bound,
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let packages = package_and_dependencies(in l, manifest.package);
+    if limit.dependency.is_empty() {
+        return row_past(in l, in g, manifest.package, in limit, in packages.as_slice(), in names);
+    }
+    let Option::Some(first) = dependency_index(
+        in l,
+        manifest.package,
+        in limit.dependency.as_slice(),
+    ) else {
+        return ChunkSeq::new[u8]();
+    };
+    let bounded = package_closure(in l, first);
+    for package in bounded.as_slice() {
+        let native = native_past(in l, package, in limit, in packages.as_slice(), in names);
+        if !native.is_empty() {
+            return native;
+        }
+        let row = row_past(in l, in g, package, in limit, in packages.as_slice(), in names);
+        if !row.is_empty() {
+            return row;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The manifests and messages, in turn, of the packages whose effect rows take a
+// foreign capability past their own ceiling, and of those with a dependency that
+// brings in more than they grant it, in its rows or its native code.
+fn ceiling_errors(in l: Ld, in g: Sg, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut errors = ChunkSeq::new[ChunkSeq[u8]]();
+    for manifest in l.manifests {
+        let limits = bounds(in manifest.text.as_slice());
+        for limit in limits {
+            let message = limit_past(in l, in g, in manifest, in limit, in names);
+            if !message.is_empty() {
+                errors.push(copy(in manifest.shown.as_slice(), 0, manifest.shown.len()));
+                errors.push(sink message);
+            }
+        }
+    }
+    errors
+}
+
+// Compares the modules' rows, those that sugar of `g` wrote too, with the bounds
+// of the manifests.
+fn check_ceilings(inout l: Ld, in g: Sg) {
+    let names = graph_foreign_names(inout l, in g);
+    let errors = ceiling_errors(in l, in g, in names.as_slice());
+    let mut shown = ChunkSeq::new[u8]();
+    let mut second = false;
+    for error in errors {
+        if second {
+            manifest_error(inout l, in shown.as_slice(), CEILING_EXCEEDED, in error.as_slice());
+        } else {
+            shown.clear();
+            shown.extend(in error.as_slice());
+        }
+        second = !second;
+    }
+}
+
+// Where the source of module `m` starts and ends in the arena.
+fn source_range(in l: Ld, m: u64) -> (u64, u64) {
+    let file = w(in l.mods.as_slice(), (m *% MODULE) +% MOD_FILE) *% FILE;
+    (w(in l.files.as_slice(), file +% FILE_TEXT), w(in l.files.as_slice(), file +% FILE_TEXT_END))
+}
+
+// The read result for the manifest errors `l` holds.
+fn manifest_failure(in l: Ld) -> GraphRead {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, l.manifest_errors);
+    json.extend(in l.manifest_json.as_slice());
+    let text = copy(in l.manifest_text.as_slice(), 0, l.manifest_text.len());
+    GraphRead::GraphManifestErrors(l.manifest_errors, json, text)
+}
+
 fn read_graph_internal(
     inout s: HostSession,
     in input: Slice[u8],
@@ -6059,10 +6561,7 @@ fn read_graph_internal(
     };
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
-        let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put(inout json, l.manifest_errors);
-        json.extend(in l.manifest_json.as_slice());
-        return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
+        return manifest_failure(in l);
     }
     let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
     let mut graph_bytes = graph;
@@ -6097,6 +6596,10 @@ fn read_graph_internal(
                 return sugar_error(in l, in sugars);
             },
         }
+    }
+    check_ceilings(inout l, in sugars);
+    if l.manifest_errors != 0 {
+        return manifest_failure(in l);
     }
     // A graph whose modules use destination holes is assembled with them
     // declared (manuscript 4.4).
@@ -6137,6 +6640,8 @@ fn read_graph_internal(
     }
     // The graph's own bytes go to the host with the assembly (`HostSession::assembled`).
     let arg = graph_arg(in l, in graph_bytes.as_slice());
+    s.asm_sources = l.asm_sources;
+    s.asm_imports = l.asm_imports;
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
 }
 

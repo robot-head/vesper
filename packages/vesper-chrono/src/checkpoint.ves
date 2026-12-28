@@ -128,6 +128,43 @@ fn put_park(inout dest: ChunkSeq[u8], p: ParkPoint) {
     push_u64_le(inout dest, p.arg1);
 }
 
+fn within(what: LimitField, len: u64, max: u64) -> Result[(), CheckpointFault] {
+    if len > max {
+        return Result::Err(CheckpointFault::TooLarge { what, len, max });
+    }
+    Result::Ok(())
+}
+
+// Whether a checkpoint saved from `cp` loads under `limits`: the fault that
+// loading it would answer otherwise.
+pub fn check_checkpoint_limits(
+    in cp: ActivationCheckpoint,
+    limits: CheckpointLimits,
+) -> Result[(), CheckpointFault] {
+    within(LimitField::Frame, cp.data_at_park.len(), limits.max_data_bytes)?;
+    within(LimitField::Frame, cp.data.len(), limits.max_data_bytes)?;
+    if cp.has_stack {
+        within(LimitField::StackWords, cp.stack.words.len(), limits.max_stack_words)?;
+    }
+    within(LimitField::Journal, cp.journal.len(), limits.max_journal)?;
+    let entries = cp.journal.as_slice();
+    for i in 0..entries.len() {
+        match entries.try_get(i) {
+            Option::Some(entry) => {
+                within(LimitField::JournalFrame, entry.data.len(), limits.max_data_bytes)?;
+            },
+            Option::None => break,
+        }
+    }
+    if cp.has_image {
+        within(LimitField::Image, cp.image.len(), limits.max_image_bytes)?;
+    }
+    Result::Ok(())
+}
+
+// Writes `cp` whatever its size. The limits are applied when it is loaded, so
+// a caller that saves for a loader with `limits` asks
+// `check_checkpoint_limits` first.
 pub fn encode_checkpoint(in cp: ActivationCheckpoint) -> ChunkSeq[u8] {
     let mut dest = ChunkSeq::new[u8]();
     push_u64_le(inout dest, MAGIC);
@@ -481,5 +518,44 @@ test {
             },
             Result::Err(_) => false,
         }
+    }
+
+    // What the limits refuse on load is refused before saving, and larger
+    // limits admit both.
+    fn test_journal_past_the_limit_is_told_apart_before_saving() -> bool {
+        let mut cp = ActivationCheckpoint {
+            fiber_id: 1,
+            generation: 1,
+            park: ParkPoint { evidence_depth: 0, op: 0, flags: 0, arg0: 0, arg1: 0 },
+            data_at_park: ChunkSeq::new(),
+            data: ChunkSeq::new(),
+            has_stack: false,
+            stack: StackShape { anchor: 0, words: ChunkSeq::new() },
+            journal: ChunkSeq::new(),
+            has_image: false,
+            image: ChunkSeq::new(),
+        };
+        for i in 0..3 {
+            cp.journal
+                .push(JournalEntry { park: cp.park, data: ChunkSeq::new(), tag: 0, value: i });
+        }
+        let mut small = default_checkpoint_limits();
+        small.max_journal = 2;
+        let saved = match check_checkpoint_limits(in cp, small) {
+            Result::Err(CheckpointFault::TooLarge { what: LimitField::Journal, len: 3, max: 2 }) =>
+                true,
+            _ => false,
+        };
+        let bytes = encode_checkpoint(in cp);
+        let loaded = match decode_checked(in bytes.as_slice(), small) {
+            Result::Err(CheckpointFault::TooLarge { what: LimitField::Journal, len: 3, max: 2 }) =>
+                true,
+            _ => false,
+        };
+        let fits = match check_checkpoint_limits(in cp, default_checkpoint_limits()) {
+            Result::Ok(()) => true,
+            Result::Err(_) => false,
+        };
+        saved && loaded && fits
     }
 }
