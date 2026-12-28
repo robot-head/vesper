@@ -2,15 +2,17 @@
 // diagnostics the server published for the document and from its text, never
 // from the diagnostics or edits a client sends back.
 //
-// - A missing `;` (`E0002`) is inserted.
+// - A missing `;` (`E0002`) is inserted, unless an operator follows.
 // - A misspelled name (`E0201`) is replaced with a name the document declares
 //   and the error's place can see.
 // - An unconsumed linear value (`E0302`) is passed to a `sink self` method of
-//   its type, or destructured where no field can be linear. Neither is offered
-//   where the block's result uses the value.
+//   its type whose result can be dropped, or destructured where no field can be
+//   linear. Neither is offered where the block's result uses the value.
 // - A write to an `in` parameter (`E0307`) makes the parameter `inout`.
 // - A write to a `let` binding (`E0313`) declares it `let mut`.
 // - A missing effect (`E0401`, `E0700`) is added to the function's `eff` row.
+//   One with type arguments is offered only where the failing operation gives
+//   them: the type it raises, or the row of the function it calls.
 use @vesper-std/sugar::guard;
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
@@ -97,6 +99,7 @@ const EFFECT_MESSAGE: Str = "unhandled effect '";
 const CAPABILITY_MESSAGE: Str = "eff [";
 const CAPABILITY_CALL: Str = "] body calls '";
 const FAIL_EFFECT: Str = "Fail";
+const OPERATOR_STARTS: Str = "+-*/%&|^<>=.?!";
 const KIND_QUICKFIX: Str = "quickfix";
 
 // The significant tokens of a document.
@@ -308,28 +311,116 @@ fn function(in text: Slice[u8], in toks: Toks, offset: u64, in name: Slice[u8]) 
     best
 }
 
-// The effect to write for the one a message names. `Ffi$Host` is `Ffi[Host]`.
-// An effect with type arguments takes the ones the document writes for it, if
-// they agree.
-fn effect_text(
+// Whether the document writes type arguments for the effect `named`.
+fn takes_arguments(in text: Slice[u8], in toks: Toks, in named: Slice[u8]) -> bool {
+    if named.eq(in FAIL_EFFECT.as_bytes()) {
+        return true;
+    }
+    for i in 0..toks.kinds.len() {
+        if spelled(in text, in toks, i, in named) && kind_at(in toks, i +% 1) == k_l_bracket() {
+            return true;
+        }
+    }
+    false
+}
+
+// The one function of the document named by the token `callee`, or a header
+// that is not found when none or several are.
+fn only_function(in text: Slice[u8], in toks: Toks, callee: u64) -> Header {
+    let name = text[start_at(in toks, callee)..end_at(in toks, callee)];
+    let mut only = Header {
+        found: false,
+        name: NONE,
+        eff: NONE,
+        clause: NONE,
+        open: NONE,
+        close: NONE,
+    };
+    let mut count: u64 = 0;
+    for i in 0..toks.kinds.len() {
+        if kind_at(in toks, i) == k_fn() && spelled(in text, in toks, i +% 1, in name) {
+            only = header(in text, in toks, i);
+            count = count +% 1;
+        }
+    }
+    if count != 1 {
+        only.found = false;
+    }
+    only
+}
+
+// The type of the value that `Fail::raise(..)` at token `at` raises, when the
+// argument writes it: a struct literal or a variant.
+fn raised_type(in text: Slice[u8], in toks: Toks, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    if !spelled(in text, in toks, at +% 1, in "::".as_bytes())
+        || !spelled(in text, in toks, at +% 2, in "raise".as_bytes())
+        || kind_at(in toks, at +% 3) != k_l_paren()
+        || kind_at(in toks, at +% 4) != k_upper()
+    {
+        return false;
+    }
+    let after = at +% 5;
+    let end = if kind_at(in toks, after) == k_l_brace() {
+        closing(in toks, after)
+    } else if spelled(in text, in toks, after, in "::".as_bytes())
+        && kind_at(in toks, after +% 1) == k_upper()
+    {
+        if kind_at(in toks, after +% 2) == k_l_paren() {
+            closing(in toks, after +% 2)
+        } else {
+            after +% 1
+        }
+    } else {
+        NONE
+    };
+    if end == NONE || end +% 1 != closing(in toks, at +% 3) {
+        return false;
+    }
+    r#out.extend(in text[start_at(in toks, at +% 4)..end_at(in toks, at +% 4)]);
+    true
+}
+
+// The arguments of the effect `named` that the operation at the byte `site`
+// performs: the type it raises, or what the row of the function it calls
+// writes. The message names the effect alone, so nothing else tells them.
+fn performed_effect(
     in text: Slice[u8],
     in toks: Toks,
+    site: u64,
     in named: Slice[u8],
     inout r#out: ChunkSeq[u8],
 ) -> bool {
-    let mut generic = named.eq(in FAIL_EFFECT.as_bytes());
-    for i in 0..toks.kinds.len() {
-        if !spelled(in text, in toks, i, in named) || kind_at(in toks, i +% 1) != k_l_bracket() {
-            continue;
+    let at = token_from(in toks, site);
+    if named.eq(in FAIL_EFFECT.as_bytes()) && spelled(in text, in toks, at, in named) {
+        let mut raised = ChunkSeq::new[u8]();
+        if !raised_type(in text, in toks, at, inout raised) {
+            return false;
         }
-        // A declaration's parameters are not arguments to write.
-        if i > 0 && spelled(in text, in toks, i -% 1, in "effect".as_bytes()) {
-            generic = true;
+        r#out.extend(in named);
+        r#out.push(OPEN_BRACKET);
+        r#out.extend(in raised.as_slice());
+        r#out.push(CLOSE_BRACKET);
+        return true;
+    }
+    // A plain call, `name(..)`.
+    if kind_at(in toks, at) != k_lower() || kind_at(in toks, at +% 1) != k_l_paren() {
+        return false;
+    }
+    let callee = only_function(in text, in toks, at);
+    if !callee.found || callee.eff == NONE || kind_at(in toks, callee.eff +% 1) != k_l_bracket() {
+        return false;
+    }
+    let row_end = closing(in toks, callee.eff +% 1);
+    if row_end == NONE {
+        return false;
+    }
+    for i in (callee.eff +% 2)..row_end {
+        if !spelled(in text, in toks, i, in named) || kind_at(in toks, i +% 1) != k_l_bracket() {
             continue;
         }
         let close = closing(in toks, i +% 1);
         if close == NONE {
-            continue;
+            return false;
         }
         let written = text[start_at(in toks, i)..end_at(in toks, close)];
         if r#out.is_empty() {
@@ -338,11 +429,19 @@ fn effect_text(
             return false;
         }
     }
-    if !r#out.is_empty() {
-        return true;
-    }
-    if generic {
-        return false;
+    !r#out.is_empty()
+}
+
+// The effect to write for the one a message names. `Ffi$Host` is `Ffi[Host]`.
+fn effect_text(
+    in text: Slice[u8],
+    in toks: Toks,
+    site: u64,
+    in named: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool {
+    if takes_arguments(in text, in toks, in named) {
+        return performed_effect(in text, in toks, site, in named, inout r#out);
     }
     let mut split = false;
     for i in 0..named.len() {
@@ -362,6 +461,7 @@ fn effect_text(
 
 // Where to write `effect` in `header`'s row, and the text to insert there.
 fn row_edit(
+    in text: Slice[u8],
     in toks: Toks,
     header: Header,
     in effect: Slice[u8],
@@ -371,6 +471,20 @@ fn row_edit(
         let close = closing(in toks, header.eff +% 1);
         if close == NONE {
             return NONE;
+        }
+        // The effects of an open row come before its `| r`.
+        for i in (header.eff +% 2)..close {
+            if !spelled(in text, in toks, i, in "|".as_bytes()) {
+                continue;
+            }
+            if kind_at(in toks, i -% 1) == k_l_bracket() {
+                insert.extend(in effect);
+                put(inout insert, in " ");
+                return start_at(in toks, i);
+            }
+            put(inout insert, in ", ");
+            insert.extend(in effect);
+            return end_at(in toks, i -% 1);
         }
         let last = kind_at(in toks, close -% 1);
         if last == k_comma() {
@@ -521,6 +635,21 @@ fn title_of(in head: Str, in name: Slice[u8], in tail: Str) -> ChunkSeq[u8] {
     title
 }
 
+// Whether the byte at `at` starts an operator, so a statement cannot start
+// there.
+fn continues_expression(in text: Slice[u8], at: u64) -> bool {
+    let Option::Some(first) = text.try_get(at) else {
+        return false;
+    };
+    let operators = OPERATOR_STARTS.as_bytes();
+    for i in 0..operators.len() {
+        if operators.try_get(i) == Option::Some(first) {
+            return true;
+        }
+    }
+    false
+}
+
 // The fixes of one diagnostic.
 fn fix(
     inout r#out: ChunkSeq[u8],
@@ -535,7 +664,8 @@ fn fix(
 ) {
     if code.eq(in CODE_SYNTAX.as_bytes()) && starts_with(in message, in SEMICOLON_MESSAGE) {
         let next = token_from(in toks, site.start);
-        if next > 0 {
+        // Before an operator the statement goes on: `;` would not end it.
+        if next > 0 && !continues_expression(in text, site.start) {
             let at = end_at(in toks, next -% 1);
             let _ = put_action(
                 inout r#out,
@@ -706,11 +836,13 @@ fn fix(
     }
     let header = function(in text, in toks, site.start, in callee.as_slice());
     let mut effect = ChunkSeq::new[u8]();
-    if !header.found || !effect_text(in text, in toks, in named.as_slice(), inout effect) {
+    if !header.found
+        || !effect_text(in text, in toks, site.start, in named.as_slice(), inout effect)
+    {
         return;
     }
     let mut insert = ChunkSeq::new[u8]();
-    let at = row_edit(in toks, header, in effect.as_slice(), inout insert);
+    let at = row_edit(in text, in toks, header, in effect.as_slice(), inout insert);
     if at == NONE {
         return;
     }
@@ -885,6 +1017,23 @@ fn discardable(in text: Slice[u8], in toks: Toks, from: u64, to: u64) -> bool {
     true
 }
 
+// Whether a statement may drop the result of the method whose parameter list
+// ends before token `from`.
+fn result_discardable(in text: Slice[u8], in toks: Toks, from: u64) -> bool {
+    if !spelled(in text, in toks, from, in "->".as_bytes()) {
+        return true;
+    }
+    let mut to = from +% 1;
+    while to < toks.kinds.len()
+        && kind_at(in toks, to) != k_l_brace()
+        && kind_at(in toks, to) != k_eff()
+        && !contract_word(in text, in toks, to)
+    {
+        to = to +% 1;
+    }
+    discardable(in text, in toks, from +% 1, to)
+}
+
 // The ways to consume the value `name` of the type the token `ty` names: each
 // method of its `impl` that takes `sink self` and nothing else, or else a
 // destructuring of its struct.
@@ -925,6 +1074,7 @@ fn consumers(
                 && kind_at(in toks, j +% 3) == k_sink()
                 && kind_at(in toks, j +% 4) == k_self_kw()
                 && kind_at(in toks, j +% 5) == k_r_paren()
+                && result_discardable(in text, in toks, j +% 6)
             {
                 let method = text[start_at(in toks, j +% 1)..end_at(in toks, j +% 1)];
                 let mut call = ChunkSeq::new[u8]();
