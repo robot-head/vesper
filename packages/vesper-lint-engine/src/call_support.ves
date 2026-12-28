@@ -1,0 +1,137 @@
+// What the syntax-shape rule families (`bug_checks`, `call_checks`,
+// `shorter_checks`, `style_checks` and others) share: the questions they ask
+// about calls and names, and how they report a finding.
+use @vesper/ast::{Ast, EX_BLOCK, EX_CALL, EX_FIELD, EX_NAME, ExprNode, expr_at, list_len, none};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/lint::checks::{CheckedRule, check_id};
+
+use self::check_syntax::{call_argument, item_start, names_item};
+use self::idioms::{IdiomFinding, add_finding, expression_walk};
+
+const STREAM_PACKAGE: Str = "stream";
+
+// The called function's or method's name, or `none()`.
+pub fn callee_symbol(in ast: Ast, call: ExprNode) -> u32 {
+    let callee = expr_at(in ast, call.a);
+    if callee.kind == EX_NAME {
+        callee.a
+    } else if callee.kind == EX_FIELD {
+        callee.b
+    } else {
+        none()
+    }
+}
+
+// A method's receiver counts as its first operand.
+pub fn receiver_count(in ast: Ast, call: ExprNode) -> u64 {
+    if expr_at(in ast, call.a).kind == EX_FIELD {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn arity(in ast: Ast, call: ExprNode) -> u64 {
+    list_len(in ast, call.c) +% receiver_count(in ast, call)
+}
+
+pub fn operand(in ast: Ast, call: ExprNode, i: u64) -> u32 {
+    let skipped = receiver_count(in ast, call);
+    if i < skipped {
+        expr_at(in ast, call.a).a
+    } else {
+        call_argument(in ast, call, i -% skipped)
+    }
+}
+
+// Operand `i` of the call `id`, or `none()`.
+pub fn applied_to(in ast: Ast, id: u32, i: u64) -> u32 {
+    operand(in ast, expr_at(in ast, id), i)
+}
+
+// Whether `id` calls `name` on `count` operands.
+pub fn applies(in ast: Ast, id: u32, in name: Str, count: u64) -> bool {
+    if id == none() {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_CALL || arity(in ast, e) != count {
+        return false;
+    }
+    let symbol = callee_symbol(in ast, e);
+    symbol != none() && names_item(in ast, symbol, in name)
+}
+
+// The value of a block without statements, or `id` itself.
+pub fn sole(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return id;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_BLOCK && list_len(in ast, e.a) == 0 && e.b != none() {
+        e.b
+    } else {
+        id
+    }
+}
+
+pub fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
+    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
+}
+
+pub fn bytes_at(in bytes: Slice[u8], from: u64, in text: Str) -> bool {
+    let wanted = text.as_bytes();
+    for i in 0..wanted.len() {
+        if bytes.try_get(from +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn same_name(in ast: Ast, a: u32, b: u32) -> bool {
+    lint_name_bytes(in ast, a).as_slice().eq(in lint_name_bytes(in ast, b).as_slice())
+}
+
+// Whether the call is of `name` from the `stream` package.
+pub fn from_stream(in ast: Ast, call: ExprNode, in name: Str) -> bool {
+    let symbol = callee_symbol(in ast, call);
+    if symbol == none() || !names_item(in ast, symbol, in name) {
+        return false;
+    }
+    let text = lint_name_bytes(in ast, symbol);
+    let path = item_start(in text.as_slice());
+    let package = STREAM_PACKAGE.as_bytes().len();
+    for i in 0..path {
+        if i +% package <= path && bytes_at(in text.as_slice(), i, in STREAM_PACKAGE) {
+            return true;
+        }
+    }
+    false
+}
+
+// How many expressions under `root` name `name`.
+pub fn reads_of(in ast: Ast, root: u32, name: u32) -> u64 {
+    let mut count: u64 = 0;
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && same_name(in ast, e.a, name) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+pub fn redundant_flow(slot: u64) -> u64 {
+    check_id(CheckedRule::RedundantFlow, slot)
+}
+
+pub fn manual_combinator(slot: u64) -> u64 {
+    check_id(CheckedRule::ManualCombinator, slot)
+}
+
+pub fn report_at(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

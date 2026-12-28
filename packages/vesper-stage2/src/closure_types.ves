@@ -2,13 +2,12 @@
 use @vesper/place-ir-lower::ast::X_INDEX;
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
-use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u64_at, w};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
 use @vesper/check-data::world::mode_of;
 use @vesper/place-ir-lower::ast::{Ast, Ex, STRUCT_FIELD_WORDS, X_CALL, X_FIELD};
 use @vesper/place-ir-lower::lower::expression_nodes;
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::float_math::detfloat_context;
-use self::handler_rows::is_capability_effect;
 use self::tables::int_kind;
 use self::traits::fn_of;
 use self::typecheck::{
@@ -70,6 +69,8 @@ const IS_ERR_METHOD: Str = "is_err";
 const STATEMENT_WORDS: u64 = 3;
 const LET_STATEMENT: u64 = 1;
 const PLAIN_ASSIGN: Str = "=";
+const LOGICAL_AND: Str = "&&";
+const LOGICAL_OR: Str = "||";
 const STATEMENT_VALUE: u64 = 2;
 
 pub fn block_statement(in a: Ast, block: Ex, index: u64) -> (u64, u64, u64) {
@@ -83,27 +84,15 @@ pub fn inferred_detfloat_body(in tc: Tc, in a: Ast, e: Ex, expected: u32) -> boo
         && detfloat_context(in tc.types, in tc.names, tc.sugar_ambient_row)
 }
 
-// A local closure can declare a closed capability row without a contextual
-// function type. The native emitter and the source verifier both need its
-// complete signature, including the declared effects on the lifted body.
-pub fn explicit_capabilities(inout tc.{names, types}: Tc, in a: Ast, e: Ex, expected: u32) -> bool {
+// A local closure can declare a closed row without a contextual function
+// type. The native emitter and the source verifier both need its complete
+// signature, including the declared effects on the lifted body.
+pub fn declared_row(in tc: Tc, in a: Ast, e: Ex, expected: u32) -> bool {
     if tc.types.kind(expected) != TyKind::Infer {
         return false;
     }
     let row = tc.types.row(n32(a.x(add(e.x, CLOSURE_EFFECTS))));
-    if row.n == 0 || row.tail != 0 {
-        return false;
-    }
-    let mut text = take_vector[u8](inout tc.types.work.bytes);
-    for i in 0..w(row.n) {
-        let effect = tc.types.effect_at(add(w(row.a), i));
-        if !is_capability_effect(in tc.names, effect.name, inout text) {
-            return_vector[u8](inout tc.types.work.bytes, sink text);
-            return false;
-        }
-    }
-    return_vector[u8](inout tc.types.work.bytes, sink text);
-    true
+    row.n != 0 && row.tail == 0
 }
 
 fn integer(in tc: Tc, ty: u32) -> bool {
@@ -126,8 +115,16 @@ fn conditional(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u
     if e.kind == X_LITERAL {
         return e.a == Lit::Bool;
     }
-    e.kind == X_BINARY
-        && comparison(in tc.names, n32(e.a))
+    if e.kind != X_BINARY {
+        return false;
+    }
+    if logical(in tc.names, n32(e.a)) {
+        let next = depth -% 1;
+        return depth != 0
+            && conditional(in tc, in a, closure, e.b, typed, next)
+            && conditional(in tc, in a, closure, e.c, typed, next);
+    }
+    comparison(in tc.names, n32(e.a))
         && copy_body(in tc, in a, closure, e.b, typed, depth)
         && copy_body(in tc, in a, closure, e.c, typed, depth)
 }
@@ -217,9 +214,10 @@ fn copy_body(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool, depth: u64
     true
 }
 
-// The integer operators and comparisons that cannot fail: the checked ones
-// add `Fail` to a closure's row, which this inference does not write. The
-// lowered AST names `+%`, `-%` and `*%` after their `wrapping_` builtins.
+// The boolean and integer operators and comparisons that cannot fail: the
+// checked ones add `Fail` to a closure's row, which this inference does not
+// write. The lowered AST names `+%`, `-%` and `*%` after their `wrapping_`
+// builtins.
 fn total_operator(in names: Names, op: u32) -> bool {
     names.spells(op, in WRAPPING_ADD.as_bytes())
         || names.spells(op, in WRAPPING_SUB.as_bytes())
@@ -227,7 +225,12 @@ fn total_operator(in names: Names, op: u32) -> bool {
         || names.spells(op, in "&".as_bytes())
         || names.spells(op, in "|".as_bytes())
         || names.spells(op, in "^".as_bytes())
+        || logical(in names, op)
         || comparison(in names, op)
+}
+
+fn logical(in names: Names, op: u32) -> bool {
+    names.spells(op, in LOGICAL_AND.as_bytes()) || names.spells(op, in LOGICAL_OR.as_bytes())
 }
 
 fn comparison(in names: Names, op: u32) -> bool {

@@ -32,10 +32,17 @@
 // printed. A package with `.vsys` imports refuses `--tee` before any
 // check.
 //
+// A freestanding triple (`riscv64imac-unknown-none-elf`,
+// `aarch64-unknown-none`) builds a bootable image for that target's QEMU
+// `virt` board (freestanding.ves), which takes no hosted linker flags and
+// no `--tee` or `--target-features`.
+//
+// The verifier flags (`--verify*`) and `--verify-policy` add to the
+// verifiers the program's capabilities pick; the object is written only when
+// they all pass. `--codegen verified` is the front's (verified.ves).
+//
 // Everything else `build` takes says it is not here yet: `--target bpf`,
-// and the freestanding triples
-// (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
-// flags and `--codegen`.
+// and `--lib` for a freestanding triple.
 
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
 use @vesper-std/fmt::parse_u64;
@@ -133,7 +140,6 @@ use @vesper/driver::{
     slot_lib_name,
     slot_linker,
     slot_output,
-    slot_policy,
     slot_rust_binding,
     slot_rust_types,
     slot_target,
@@ -159,7 +165,8 @@ use @vesper/exe-builder::object::{
     beside,
     build_stats,
     object_from_request_with_origin,
-    park_request_optimized,
+    park_request_emit,
+    park_request_verified,
     parked_text,
 };
 use @vesper/export-build::{
@@ -204,10 +211,12 @@ use @vesper/stage2-native::{entry_linkable, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
 use self::bridge_inspect::inspect_archive;
 use self::embedded::{bridge_linux_script, bridge_linux_source};
+use self::freestanding::{freestanding_image, push_address};
 use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use self::root_directives::root_directives;
 use self::schema_build::park_schema_request;
-use self::single::{package_new, package_new_lib, package_remove};
+use self::single::{in_source_file, package_new, package_new_lib, package_remove};
+use self::verified_emit::policy_bytes;
 use self::wasm::build_wasm_package;
 
 native_effect NativeTerminal {
@@ -614,6 +623,13 @@ const NO_LINKER_OUTPUT: Str = "";
 const NUL: u8 = 0;
 const INPUT_SEP: Str = ": ";
 const BUILT: Str = "built ";
+// `built <path> (<triple> image for <board>, entry <address>)`, for a
+// freestanding image.
+const IMAGE_OPEN: Str = " (";
+const IMAGE_FOR: Str = " image for ";
+const IMAGE_ENTRY: Str = ", entry ";
+const IMAGE_CLOSE: Str = ")";
+const UNUSED_FLAGS: Str = "--verify, --tee, --target-features, --linker and --link-search do not apply to freestanding targets";
 
 // This build's own messages: why a build stopped here.
 const WHAT_NOT_YET: Str = "build";
@@ -646,7 +662,6 @@ const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
 // `vsys_commands::run`'s refusal of the options `exclusive` names for a
 // package with `.vsys` imports.
 const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
@@ -1102,6 +1117,9 @@ fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
+// No Pulse symbol: the linker's message names none of them.
+const NO_PULSE_SYM: Str = "";
+
 fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let sym = if contains_bytes(in diag, in PULSE_SESSION_RUN_SYM.as_bytes()) {
         PULSE_SESSION_RUN_SYM
@@ -1110,7 +1128,7 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     } else if contains_bytes(in diag, in PULSE_PARK_SYM.as_bytes()) {
         PULSE_PARK_SYM
     } else {
-        ""
+        NO_PULSE_SYM
     };
     let mut m = ChunkSeq::new[u8]();
     if !sym.is_empty() {
@@ -2190,13 +2208,6 @@ pub fn apply_target_features(in o: Options, in triple: Slice[u8], in object: Sli
     }
 }
 
-// The options that make `build` not take the command yet: the verifier
-// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
-// without `--tee`, which `build_executable` routes).
-fn untee_exclusive(in o: Options) -> bool {
-    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
-}
-
 // What `build` does not take here yet, or empty. `--no-ast-opt` and
 // `--no-ir-opt` alone are `emit`'s: `build` refuses them while the options
 // are parsed.
@@ -2213,14 +2224,11 @@ pub fn declined_emit(in o: Options) -> ChunkSeq[u8] {
 }
 
 fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
-    if (image && untee_exclusive(in o)) || has(in o, slot_codegen()) {
-        return str_bytes(in NOT_YET_EXCLUSIVE);
-    }
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
         if eq(in target.as_slice(), in TARGET_BPF)
             || is_wasi_target(true, in target.as_slice())
-            || (image && is_freestanding(in target.as_slice()))
+            || (image && lib_mode(in o) && is_freestanding(in target.as_slice()))
         {
             let mut what = str_bytes(in NOT_YET_TARGET);
             what.extend(in target.as_slice());
@@ -2471,6 +2479,14 @@ fn build_executable(
             },
         }
     }
+    // A policy that cannot be read or does not parse is refused before the
+    // check, never replaced by the default.
+    let policy = match policy_bytes(in o) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => {
+            return error(in message.as_slice());
+        },
+    };
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())
     } else {
@@ -2486,6 +2502,16 @@ fn build_executable(
         build_progress(inout ui, Event::BuildVizOptimize);
     } else {
         build_progress(inout ui, Event::BuildVizNoOptimize);
+    }
+    if is_freestanding(in triple.as_slice()) {
+        return build_freestanding(
+            in o,
+            in root,
+            in triple.as_slice(),
+            in path.as_slice(),
+            in object.as_slice(),
+            inout ui,
+        );
     }
     // `--tee` of a package is refused before any check when the
     // package has `.vsys` imports. Check the package
@@ -2504,13 +2530,22 @@ fn build_executable(
     }
     let mut region_entry = false;
     let reason = if schema {
-        park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
-    } else {
-        park_request_optimized(
+        park_schema_request(
             in root,
             in triple.as_slice(),
             in object.as_slice(),
             optimized,
+            o.verifiers,
+            in policy.as_slice(),
+        )
+    } else {
+        park_request_verified(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized,
+            o.verifiers,
+            in policy.as_slice(),
             inout region_entry,
         )
     };
@@ -2611,6 +2646,10 @@ fn build_executable(
             ) {
                 return EXIT_FAILED;
             }
+        }
+        if !package {
+            let located = in_source_file(in built.error.as_slice(), in root, in input.as_slice());
+            return error(in located.as_slice());
         }
         return error(in built.error.as_slice());
     }
@@ -2714,6 +2753,77 @@ fn build_executable(
         return wrapping_u64(measure_tee(in path.as_slice()));
     }
     EXIT_OK
+}
+
+// `vesper build` of the package at `root` for a bare-metal `triple`: the
+// image of its executable request (freestanding.ves), written at `path`.
+// `object` is where the request is parked.
+fn build_freestanding(
+    in o: Options,
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in path: Slice[u8],
+    in object: Slice[u8],
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
+    // `--linker` has a default, so one that names it is not given.
+    let linker = value(in o, slot_linker());
+    // An image is built without a verifier, so asking for one is refused.
+    if o.verifiers != 0
+        || o.tee
+        || has(in o, slot_target_features())
+        || !eq(in linker.as_slice(), in DEFAULT_C_DRIVER)
+        || has_link_search(in o)
+    {
+        return error(in UNUSED_FLAGS.as_bytes());
+    }
+    let optimized = o.optimize && o.ast_optimize;
+    let reason = park_request_emit(in root, in triple, in ENTRY.as_bytes(), in object, optimized);
+    if reason == STEP_IO {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        m.extend(in object);
+        m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+        return error(in m.as_slice());
+    }
+    // The request, or the front end's error.
+    let parked = parked_text(in object);
+    let plan_path = beside(in object, in LINK_SUFFIX);
+    remove_quietly(in plan_path.as_slice());
+    remove_quietly(in object);
+    if reason != OBJECT_BUILT {
+        return error(in parked.as_slice());
+    }
+    build_progress(inout ui, Event::BuildVizCodegen);
+    let image = freestanding_image(in parked.as_slice(), in triple, optimized);
+    if !image.built {
+        return error(in image.bytes.as_slice());
+    }
+    build_progress(inout ui, Event::BuildVizLink);
+    write_path(in path, in image.bytes.as_slice());
+    build_file_size(inout ui, Event::BuildVizLink, in path, in "artifact bytes");
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in BUILT.as_bytes());
+    line.extend(in path);
+    line.extend(in IMAGE_OPEN.as_bytes());
+    line.extend(in triple);
+    line.extend(in IMAGE_FOR.as_bytes());
+    line.extend(in image.board.as_bytes());
+    line.extend(in IMAGE_ENTRY.as_bytes());
+    push_address(inout line, image.entry);
+    line.extend(in IMAGE_CLOSE.as_bytes());
+    line.push(NEWLINE);
+    park_build_frame(inout ui);
+    write_stdout(in line.as_slice());
+    EXIT_OK
+}
+
+fn has_link_search(in o: Options) -> bool {
+    for i in 0..item_count(in o) {
+        if link_search_item(in o, i).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

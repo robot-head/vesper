@@ -15,7 +15,14 @@ use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNP
 use @vesper/codegen-calls::data::{Calls, calls_input_round_trip, read_calls};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar-emit::HANDLED;
-use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
+use @vesper/codegen-scalar-emit::body::{
+    DECLINE_BOX_FREESTANDING,
+    DECLINE_EMPTY_HEADER_FREESTANDING,
+    DECLINE_FREES_FREESTANDING,
+    DECLINE_GROWS_FREESTANDING,
+    NESTED_CALLS_SHIFT,
+    emit_body_words_why,
+};
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
@@ -134,6 +141,7 @@ use self::declare::{
     param_load_ty,
 };
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
+pub use self::freestanding::{FreestandingEntry, freestanding_entry};
 use self::generic::{
     HOMES_ENTRY,
     HOME_HEADER_WORDS,
@@ -244,6 +252,9 @@ const RESULT_WORDS_SHIFT: u32 = 32;
 const RESULT_WORD_BYTES: u64 = 8;
 const RESULT_ALIGN_SHIFT: u32 = 3;
 pub const MALFORMED: Str = "malformed native-lib request";
+// The audit reads x86_64 and aarch64 machine code, so a build that asks for it
+// for another target is refused.
+const NO_AUDIT: Str = "`ConstTime`, `Realtime` and `DetFloat` code is checked in its machine code, which supports x86_64 and aarch64 targets only";
 pub const UNKNOWN_FUNCTION: Str = "a definition names an unknown function";
 const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
 const NO_WALK_PROGRAM: Str = "the library IR pipeline refused the program: status ";
@@ -253,6 +264,9 @@ const DECLINED_BODY: Str = "the body hook declined a definition: ";
 // Follows the name: which `DECLINE_*` check of the emitter declined (0: the
 // body error or none).
 const DECLINED_WHY: Str = ": emit check ";
+// Precedes the definition the emitter declined for reaching a runtime a
+// freestanding image lacks.
+const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
 const DEFINE_FAILED: Str = "defining a function failed";
 const PASS_FAILED: Str = "a CLIF pass failed on a definition: ";
 const STEP_NOT_PORTED: Str = "a native_clif_opt step is not ported";
@@ -277,6 +291,13 @@ const WHY_SEPARATOR: Str = ": ";
 const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
+
+fn needs_heap(why: u64) -> bool {
+    why == DECLINE_EMPTY_HEADER_FREESTANDING
+        || why == DECLINE_BOX_FREESTANDING
+        || why == DECLINE_GROWS_FREESTANDING
+        || why == DECLINE_FREES_FREESTANDING
+}
 
 pub struct Reader {
     pub pos: u64,
@@ -658,11 +679,18 @@ fn define_one(
 
     if answer != HANDLED {
         builder_free(sink b);
-        err.extend(in DECLINED_BODY.as_bytes());
+        let heap = needs_heap(why);
+        if heap {
+            err.extend(in NEEDS_HEAP.as_bytes());
+        } else {
+            err.extend(in DECLINED_BODY.as_bytes());
+        }
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
-        err.extend(in DECLINED_WHY.as_bytes());
-        push_dec(inout err, why);
+        if !heap {
+            err.extend(in DECLINED_WHY.as_bytes());
+            push_dec(inout err, why);
+        }
         return err;
     }
     // On a native heap the lane that optimizes a definition seals and
@@ -762,9 +790,9 @@ fn define_one(
 
 // The deferred definition of instance `index`, up to its machine code: its
 // cold paths outlined by `cold` (the outliner's script; none for a
-// constant-time definition) and its scopes split. Its helpers are declared in
-// outline order. Answers how many cold helpers it has. Empty on success,
-// else the error.
+// constant-time definition) when `outline` is set, and its scopes split. Its
+// helpers are declared in outline order. Answers how many cold helpers it
+// has. Empty on success, else the error.
 fn prepare_deferred(
     inout m.{config.cc, raw}: Module,
     index: u64,
@@ -772,13 +800,16 @@ fn prepare_deferred(
     in cold: Option[ChunkSeq[u64]],
     in d: Declared,
     split: bool,
+    outline: bool,
 ) -> (u64, ChunkSeq[u8]) {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut helpers: u32 = 0;
     let mut has_cold = false;
     if let Option::Some(script) = cold {
-        has_cold = true;
-        helpers = outline_cold(inout b, inout m, in script.as_slice());
+        if outline {
+            has_cold = true;
+            helpers = outline_cold(inout b, inout m, in script.as_slice());
+        }
     }
     if helpers == invalid() || !fork_scopes(inout b, inout m, split && has_cold) {
         err.extend(in PASS_FAILED.as_bytes());
@@ -889,6 +920,9 @@ fn define_pending(
                     in script,
                     in d,
                     plain,
+                    // A freestanding image's traps and frames are read per
+                    // instance, so its cold paths stay where they are.
+                    !fs_log.keep,
                 );
                 helpers.push(made);
                 refusal = why;
@@ -2152,7 +2186,7 @@ pub fn object_bytes_with_origin(
 // pipeline in one heap: `library_walk` runs the library IR pipeline's first
 // segment and answers the walk file's header and then its program, which a
 // copy into one buffer would double (or `FAILED`'s error text); the inliner's runs
-// (`executable_inline_input` and on) and `executable_walk_hoist` take the
+// (`executable_inline_input` and on) and `library_walk_hoist` take the
 // walk file on from there, `library_facts` and `executable_main` plan the
 // whole program, `library_instance_batch` its generic instances, and
 // `library_object_batched` defines the object from the last walk file.
@@ -2386,7 +2420,7 @@ fn failed(in message: Slice[u8]) -> ChunkSeq[u8] {
 // do not fit in one. `executable_walk` declares the instances (for their
 // errors and the task's optimize flag) and runs the pipeline's first
 // segment (@vesper/library-ir `Walk::Optimize`); the inliner's runs
-// (`executable_inline_input` and on) and then `executable_walk_hoist` run
+// (`executable_inline_input` and on) and then `library_walk_hoist` run
 // the later ones over the walk file the last one wrote; `executable_object_walked` declares the instances
 // again and defines the object from the last walk file, answering as
 // `executable_object` does. A walk answer is `OK` and the walk file, or
@@ -2504,29 +2538,10 @@ pub fn executable_inline_checkpoint(
     (true, header, payload)
 }
 
-// Return the checkpoint header and payload separately so the writer can
-// publish them without allocating a second buffer for the program.
-pub fn executable_walk_hoist(in walk: Slice[u8]) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
-    if walk.len() < ((WALK_FILE_WORDS *% WORD_BYTES)) {
-        let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        error.extend(in MALFORMED_WALK.as_bytes());
-        return (false, ChunkSeq::new[u8](), error);
-    }
-    let rest = walk.try_read_u64_le(0).unwrap_or(0);
-    let optimize = walk.try_read_u64_le(WORD_BYTES).unwrap_or(0) != 0;
-    let from = (WALK_FILE_WORDS *% WORD_BYTES);
-    let to = walk.len();
-    let (status, r#out, _rest) = library_walk_segment(in walk[from..to], optimize, Walk::Hoist);
-    if status != IrStatus::Ok {
-        return (false, ChunkSeq::new[u8](), walk_refusal(status, in r#out.as_slice()));
-    }
-    let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_walk_header(inout header, rest, optimize);
-    (true, header, r#out)
-}
-
-// `executable_walk_hoist` for a walk file that the caller read from the heap
-// mark `floor` on and does not use again, which the state may take the room of.
+// `Walk::Hoist` of a walk file that the caller read from the heap mark `floor`
+// on and does not use again, which the state may take the room of. It returns
+// the checkpoint header and payload separately so the writer can publish them
+// without allocating a second buffer for the program.
 pub fn library_walk_hoist(in walk: Slice[u8], floor: u64) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) {
     if walk.len() < ((WALK_FILE_WORDS *% WORD_BYTES)) {
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3720,6 +3735,11 @@ pub fn define_into(
         Option::None => (),
     }
     if checking {
+        if arch != arch_x86_64() && arch != arch_aarch64() {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in NO_AUDIT.as_bytes());
+            return failure(sink message);
+        }
         let (first, last) = r.span(in req);
         if r.bad || last != req.len() {
             return malformed();

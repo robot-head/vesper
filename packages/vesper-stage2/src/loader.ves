@@ -228,6 +228,13 @@ fn eq_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // The quick source checks and the token scanners must agree on these names.
 const INCLUDE_STR_NAME: Str = "include_str";
 const WIRE_KEYWORD: Str = "wire";
+// A wire struct with a field of each kind a decoder reads. A sugar emits its
+// structs after the preludes are gathered, so these name what a decoder calls.
+const WIRE_DECODER_PROBE: Str = "wire struct WireProbe { const magic: ByteArray[1] = *b\"V\", a: u8, b: u16be, c: u32le, d: u64be, e: i8, f: i16le, g: i32be, h: i64le, i: usize, j: isize, k: ZeroPad[1] }";
+// The room `module_wire_decoders` leaves below a parse, and the longest
+// decoders' text it copies into it: the rest is the copy's header.
+const WIRE_DECODERS_RESERVE: u64 = 1048576;
+const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - 64;
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
 const ATOMIC_NAME: Str = "Atomic";
@@ -5465,12 +5472,16 @@ fn finish_graph(
     }
     // Before the preludes are gathered: a decoder widens and wraps.
     let wire_views = add_wire_views(inout files, inout mods, inout base_off, inout sp_src);
-    share = share && !wire_views;
+    share = share && wire_views == WireViews::Unused;
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
     // methods.
     let mut scratch = work_vectors();
-    let masks = gather_preludes(in mods.as_slice(), workers);
+    let mut masks = gather_preludes(in mods.as_slice(), workers);
+    if wire_views == WireViews::Called {
+        let decoders = module_wire_decoders(in WIRE_DECODER_PROBE.as_bytes());
+        merge_preludes(inout masks, scan_preludes(in decoders.as_slice(), workers));
+    }
     append_extra_intrinsics(masks, inout sp_src, inout scratch);
     append_float_prelude(masks, inout sp_src);
     append_string_prelude(in mods.as_slice(), inout sp_src);
@@ -5499,7 +5510,8 @@ fn finish_graph(
         inout files,
         inout mods,
     );
-    let encoded = prepare_sugar_graph(in pkgs, inout files, inout mods)?;
+    let projects = wire_views == WireViews::Called;
+    let encoded = prepare_sugar_graph(in pkgs, inout files, inout mods, projects)?;
     with_declared_holes(sink encoded, inout detail)
 }
 
@@ -5712,11 +5724,32 @@ fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, u64) {
 
 // The decoders of the wire structs the module text `source` declares, for the
 // projections (`@vesper/ast::wire_views`) of any module of the program.
+//
+// Finding them parses the module, and many modules of a large program name
+// `wire`: the self-built compiler frees nothing by itself, so the decoders are
+// copied below the parse and the heap goes back to them.
 fn module_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
     if !contains_word(in source, in WIRE_KEYWORD) {
-        return r#out;
+        return ChunkSeq::new[u8]();
     }
+    let mark = stage2_heap_mark();
+    if mark == 0 || stage2_heap_room() <= WIRE_DECODERS_RESERVE {
+        return parsed_wire_decoders(in source);
+    }
+    let _ = stage2_heap_swap(mark +% WIRE_DECODERS_RESERVE);
+    let decoders = parsed_wire_decoders(in source);
+    // Decoders too long for the room below the parse keep the parse.
+    if decoders.len() > WIRE_DECODERS_LIMIT {
+        return decoders;
+    }
+    let _ = stage2_heap_swap(mark);
+    let mut kept = ChunkSeq::with_capacity[u8](decoders.len());
+    kept.extend(in decoders.as_slice());
+    kept
+}
+
+fn parsed_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     let Option::Some(text) = String::from_utf8(in source) else {
         return r#out;
     };
@@ -5726,57 +5759,71 @@ fn module_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// Appends the decoders `text` still lacks for its wire structs.
+fn append_wire_decoders(inout text: ChunkSeq[u8]) {
+    // Looking for a decoder can parse an entire module, even when only a
+    // comment mentions wire. An empty result keeps no bytes, so none of that
+    // scratch stays on the heap.
+    let mark = stage2_heap_mark();
+    let decoders = module_wire_decoders(in text.as_slice());
+    if !decoders.is_empty() {
+        text.push(ROOT_EXTRA_BREAK);
+        text.extend(in decoders.as_slice());
+    } else if mark != 0 {
+        stage2_heap_reset(mark);
+    }
+}
+
+// What a program asks of the wire projections. A program that declares a
+// `WireLayoutError` of its own has none.
+copy enum WireViews {
+    Unused,
+    // It names their error and calls none.
+    Named,
+    Called,
+}
+
 // Appends to each module the decoders of its wire structs when the program
 // calls a projection, and their error to the preludes, then moves the file
-// bases past the longer texts. Whether the program asks for either and
-// declares no `WireLayoutError` of its own.
+// bases past the longer texts. The structs a sugar emits get theirs after
+// expansion.
 fn add_wire_views(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64,
     inout sp_src: ChunkSeq[u8],
-) -> bool {
+) -> WireViews {
     let mut named = false;
     let mut called = false;
     for mi in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(mi) {
             if declares_wire_view_error(in m.text.as_slice()) {
-                return false;
+                return WireViews::Unused;
             }
             named = named || names_wire_view(in m.text.as_slice());
             called = called || calls_wire_view(in m.text.as_slice());
         }
     }
     if !named {
-        return false;
+        return WireViews::Unused;
     }
     sp_src.extend(in WIRE_VIEW_ERROR_DECL.as_bytes());
     if !called {
-        return true;
+        return WireViews::Named;
     }
     let mut lens = ChunkSeq::new[u64]();
     lens.resize(files.len(), 0);
     for mi in 0..mods.len() {
         match mods.try_get_mut(mi) {
             Option::Some(m) => {
-                // Looking for a decoder can parse an entire module, even
-                // when only a comment mentions wire. An empty result keeps
-                // no bytes, so none of that scratch crosses this iteration.
-                let mark = stage2_heap_mark();
-                let decoders = module_wire_decoders(in m.text.as_slice());
-                if !decoders.is_empty() {
-                    m.text.push(ROOT_EXTRA_BREAK);
-                    m.text.extend(in decoders.as_slice());
-                } else if mark != 0 {
-                    stage2_heap_reset(mark);
-                }
+                append_wire_decoders(inout m.text);
                 let _ = lens.try_set(m.file, m.text.len());
             },
             Option::None => {},
         }
     }
     move_file_bases(inout files, in lens.as_slice(), inout base_off);
-    true
+    WireViews::Called
 }
 
 // Gives each file the base past the texts of the files before it, their
@@ -6538,6 +6585,7 @@ fn prepare_sugar_graph(
     in pkgs: ChunkSeq[PkgNode],
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
+    wire_projected: bool,
 ) -> Option[ChunkSeq[u8]] {
     if stage2_lanes() > 1 && mods.len() >= MIN_PREFLIGHT_MODULES {
         parallel_for(in mods.as_slice(), mods.len(), sugar_words);
@@ -6571,6 +6619,7 @@ fn prepare_sugar_graph(
         inout files,
         inout mods,
         possible_sugar,
+        wire_projected,
         inout kept,
     ) {
         Option::Some(size) => size,
@@ -6875,6 +6924,7 @@ fn prepare_sugar_graph_in_scratch(
     inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
     possible_sugar: bool,
+    wire_projected: bool,
     inout result: ChunkSeq[u8],
 ) -> Option[u64] {
     let mut catalogue = ChunkSeq::new[PackageSugarDefinition]();
@@ -7097,6 +7147,9 @@ fn prepare_sugar_graph_in_scratch(
                             source.text = kept_source;
                             source.rust_len = source.text.len() -% tail;
                             source.text.extend(in extra.as_slice());
+                            if wire_projected {
+                                append_wire_decoders(inout source.text);
+                            }
                         },
                         Option::None => return Option::None,
                     }
@@ -7680,7 +7733,7 @@ test {
             path.push(sink fixture_bytes(in "peer"));
             mods.push(sink module_entry(0, sink path, 2, fixture_bytes(in peer)));
         }
-        prepare_sugar_graph(in pkgs, inout files, inout mods)
+        prepare_sugar_graph(in pkgs, inout files, inout mods, false)
     }
 
     fn test_imported_sugar_policies_keep_caller_order() -> bool {

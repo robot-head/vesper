@@ -82,6 +82,7 @@ const BLOCK_ITEM_WORDS: u64 = 3;
 pub const LET_ITEM: u64 = 1;
 const LIFTED_PREFIX: Str = "$lifted_";
 const COPY_INFIX: Str = "$spec";
+const FAIL_RAISE: Str = "Fail::raise";
 const CAPTURE_SUFFIX: Str = "$capture";
 const COPY_SUFFIX: Str = "$copy";
 const HELD_SUFFIX: Str = "$held";
@@ -126,6 +127,12 @@ struct Target {
 
 fn intern_text(inout l.{ctx.names}: L, in bytes: ChunkSeq[u8]) -> u32 {
     l.ctx.names.intern(in bytes.as_slice())
+}
+
+fn intern_bytes_of(inout l.{ctx.names}: L, text: Str) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in text.as_bytes());
+    intern_text(inout l, in bytes)
 }
 
 fn text_of(in l: L, sym: u32) -> ChunkSeq[u8] {
@@ -438,6 +445,39 @@ fn pass_literal(inout a: Ast, id: u64, k: u64, literal: u64) {
     let _ = a.xs.try_set(add(node.b, inc(k *% 2)), literal);
 }
 
+// Whether a handled body or a clause under `root` returns: an expanded
+// closure has no return target of its own below a handler's frame.
+fn returns_under_handle(in l: L, root: u64) -> bool {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_HANDLE {
+            continue;
+        }
+        let h = l.ast.handler(node.a);
+        if returns(in l, h.body) {
+            return true;
+        }
+        // The `return` clause, then one clause for each operation.
+        for j in 0..inc(h.op_count) {
+            if returns(in l, l.ast.clause(add(h.return_clause, j)).body) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn returns(in l: L, root: u64) -> bool {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        if l.ast.ex(u64_at(in nodes, n)).kind == X_RETURN {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the native build handles the closure in its callee `fi` as it is,
 // so that no copy is needed. `lent` says the callee borrows it, and `followed`
 // names the functions it passes the closure through.
@@ -458,6 +498,9 @@ fn expands(inout l: L, fi: u64, in followed: Slice[Visit], in target: Target, le
     // other, which a native build does not compile: it takes a record of lent
     // scalar captures instead.
     if recurses && (!lent || function_params(in l, fi) < 2 || !fits_record(in l, target.ty)) {
+        return false;
+    }
+    if returns_under_handle(in l, l.ast.ex(target.literal).c) {
         return false;
     }
     for i in 0..target.captures.len() {
@@ -1571,6 +1614,36 @@ pub fn copy_field_captures(inout l: L) {
 }
 
 // Whether closures in `f` are rewritten and its calls specialized.
+// `return Fail::raise(e)` raises before it returns, so it is the raise alone.
+// The native build has no return out of a closure from under a handler, which
+// this spelling then does not need.
+fn drop_returns_of_raise(inout l: L) {
+    let raise = intern_bytes_of(inout l, FAIL_RAISE);
+    let count = l.ast.fns.len();
+    for fi in 0..count {
+        let f = l.ast.function(fi);
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let nodes = nodes_of(in l, f.body);
+        for n in 0..nodes.len() {
+            let id = u64_at(in nodes, n);
+            let node = l.ast.ex(id);
+            if node.kind != X_RETURN || node.a == NONE64 {
+                continue;
+            }
+            let value = l.ast.ex(node.a);
+            if value.kind != X_CALL {
+                continue;
+            }
+            let callee = l.ast.ex(value.a);
+            if callee.kind == X_NAME && n32(callee.a) == raise {
+                let _ = l.ast.exs.try_set(id, value);
+            }
+        }
+    }
+}
+
 fn specializes(f: FnR) -> bool {
     f.has_body && !f.constant && f.generic_count == 0 && f.body != NONE64
 }
@@ -1593,6 +1666,7 @@ fn rewrite_bound_closures(inout l: L, f: FnR) {
 // Rewrites the calls of the source functions that pass a closure literal their
 // callee cannot expand.
 pub fn specialize_closures(inout l: L) {
+    drop_returns_of_raise(inout l);
     copy_field_captures(inout l);
     let count = l.ast.fns.len();
     // Every function is rewritten before any is copied, so that a copy of a
