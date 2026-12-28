@@ -731,23 +731,103 @@ fn syntax_only(in pass: PassResult) -> bool {
 const PACKAGE_SIGIL: u8 = 64;
 const PATH_SEPARATOR: u8 = 47;
 
-// `policy <kind>: <message>` for a manifest the policy reader refuses, else
-// empty.
-pub fn lint_policy_refusal(in config: Str) -> ChunkSeq[u8] {
-    let refused = handle Fail[LintFail] in {
+const UNKNOWN_KIND: Str = "UnknownRule";
+
+fn policy_refusal_code(in config: Str) -> Option[u64] {
+    handle Fail[LintFail] in {
         let levels = read_hierarchical_policy(in config);
         let none: Option[u64] = Option::None;
         none
     } with {
         return v => v,
         raise(error, _) => Option::Some(policy_failure_code(error)),
+    }
+}
+
+// The key of the entry `line`, when the policy reader refuses it with
+// `code` as the only entry under `header`; else empty.
+fn refused_key(in header: ChunkSeq[u8], in line: ChunkSeq[u8], code: u64) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    let mut probe = ChunkSeq::new[u8]();
+    probe.extend(in header.as_slice());
+    probe.push(LINE_BREAK);
+    probe.extend(in line.as_slice());
+    let refused = match String::from_utf8(in probe.as_slice()) {
+        Option::Some(text) => policy_refusal_code(in text.as_str()),
+        Option::None => Option::None,
     };
+    if refused.unwrap_or(0) != code {
+        return key;
+    }
+    for b in line.as_slice() {
+        if b == EQUALS_BYTE {
+            break;
+        }
+        if b > SPACE_BYTE {
+            key.push(b);
+        }
+    }
+    key
+}
+
+// The first key of `config` that the policy reader refuses as an unknown
+// name, or empty.
+fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
+    let mut header = ChunkSeq::new[u8]();
+    let mut line = ChunkSeq::new[u8]();
+    for b in config.as_bytes() {
+        if b != LINE_BREAK {
+            if !line.is_empty() || b > SPACE_BYTE {
+                line.push(b);
+            }
+            continue;
+        }
+        if line.try_get(0).unwrap_or(0) == TABLE_OPEN {
+            header.clear();
+            header.extend(in line.as_slice());
+        } else if !line.is_empty() {
+            let key = refused_key(in header, in line, code);
+            if !key.is_empty() {
+                return key;
+            }
+        }
+        line.clear();
+    }
+    refused_key(in header, in line, code)
+}
+
+// A policy refusal's message, naming the unknown rule or group.
+fn policy_message(in config: Str, code: u64) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in policy_error_message(code).as_bytes());
+    if policy_error_kind(code).as_bytes().eq(in UNKNOWN_KIND.as_bytes()) {
+        let name = unknown_policy_name(in config, code);
+        if !name.is_empty() {
+            message.extend(in ": ".as_bytes());
+            message.extend(in name.as_slice());
+        }
+    }
+    message
+}
+
+fn refused_policy(in config: Str, code: u64) -> LintRun {
+    let mut run = failed_run(in "");
+    let message = policy_message(in config, code);
+    if let Option::Some(text) = String::from_utf8(in message.as_slice()) {
+        run.error = text;
+    }
+    run
+}
+
+// `policy <kind>: <message>` for a manifest the policy reader refuses, else
+// empty.
+pub fn lint_policy_refusal(in config: Str) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
-    if let Option::Some(code) = refused {
+    if let Option::Some(code) = policy_refusal_code(in config) {
         r#out.extend(in "policy ".as_bytes());
         r#out.extend(in policy_error_kind(code).as_bytes());
         r#out.extend(in ": ".as_bytes());
-        r#out.extend(in policy_error_message(code).as_bytes());
+        r#out.extend(in policy_message(in config, code).as_slice());
     }
     r#out
 }
@@ -2628,7 +2708,7 @@ pub fn lint_compiler_plan_with_sugars(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(error));
+        return refused_policy(in config, error);
     }
     let mut pass = if exact {
         surface_report(
@@ -3659,7 +3739,7 @@ pub fn lint_prepare_package_report_with_decline(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(error));
+        return refused_policy(in config, error);
     }
     let included = match checked {
         Option::Some(module) => !module.include_sites.is_empty(),
@@ -6963,7 +7043,7 @@ fn lint_prepare_target_mode(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(policy_error));
+        return refused_policy(in config, policy_error);
     }
     let mut before = analyze_pass(
         in bytes,
@@ -7062,7 +7142,7 @@ pub fn lint_prepare_checked_graph_with_origin(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(policy_error));
+        return refused_policy(in config, policy_error);
     }
     let no_includes = ChunkSeq::new[u64]();
     let before = analyze_package_pass(
@@ -7814,7 +7894,20 @@ fn prepare_lint_pass(
     }
 }
 
+const LINE_BREAK: u8 = 10;
+const SPACE_BYTE: u8 = 32;
+const EQUALS_BYTE: u8 = 61;
+const TABLE_OPEN: u8 = 91;
+
 test {
+    fn test_an_unknown_lint_name_is_named() -> bool {
+        let config = "[lints.vesper]\nunused_effect_capability = \"warn\"\nno_such_rule = \"deny\"\n";
+        contains(
+            in lint_policy_refusal(in config).as_slice(),
+            in "unknown Vesper lint name: no_such_rule",
+        )
+    }
+
     fn test_standalone_lint_document() -> bool {
         lint_document(in "[lints.vesper]\nunused_effect_capability='deny'")
             == LintDocument::PolicyDocument
