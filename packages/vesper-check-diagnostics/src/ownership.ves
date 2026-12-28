@@ -93,7 +93,7 @@ use self::projections::{
     receiver_projection,
 };
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
-use self::view_loans::{ViewLoan, gives_apart, view_loans};
+use self::view_loans::{ViewEscape, ViewLoan, gives_apart, view_loans};
 use self::linear::{
     SPAN_WIDTH,
     drain_checkpoint,
@@ -119,6 +119,7 @@ use self::linear::{
     FINDING_PROJECTION_OUTSIDE,
     FINDING_SHARED_WRITE,
     FINDING_SLICE_OVERLAP,
+    FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     clause_resumes,
     FailUnwind,
@@ -322,7 +323,7 @@ const OWNERSHIP_LENT: Str = "ownership-lent-view";
 const ROW_FUNCTION: u8 = 70;
 
 // An `inout` write of the place rooted at `root`, at `start..end`.
-copy struct Write {
+pub copy struct Write {
     root: u32,
     // A receiver borrow retains its call so that a confirmed builtin
     // mutation can point at the receiver's original place.
@@ -2043,7 +2044,7 @@ fn interval_of(in ck: Ck, e: u32) -> bool {
     false
 }
 
-// The writes, `inout` loans and moves of a place a bound view
+// The writes, `inout` loans and moves (`accesses`) of a place a bound view
 // (`let v = s.as_slice();`) was taken of, inside the view's scope: one E1531
 // row each, at the place the access names. A write of an interval or of a
 // place the view's source does not own as a `sink`/`inout` binding declines
@@ -2055,14 +2056,17 @@ fn view_source_findings(
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
 ) -> bool {
-    let loans = view_loans(inout ck);
+    let views = view_loans(inout ck);
+    for escape in views.escapes.as_slice() {
+        found.push(view_escape_finding(in ck, escape));
+    }
     let mut viewed = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     let checked = view_source_findings_with_buffers(
         in ck,
         in user,
         in spans,
-        in loans.as_slice(),
+        in views.loans.as_slice(),
         in writes,
         inout found,
         inout viewed,
@@ -2071,6 +2075,31 @@ fn view_source_findings(
     return_vector[u32](inout ck.work.ids, sink viewed);
     return_vector[u32](inout ck.work.ids, sink path);
     checked
+}
+
+// The E1531 row of a view that outlives what it reads: at the view, with the
+// binding of its owner when that is a local of the `handle` answering the view.
+fn view_escape_finding(in ck: Ck, escape: ViewEscape) -> FailUnwind {
+    let view = ck.ex(escape.view);
+    let mut row = FailUnwind {
+        kind: FINDING_VIEW_ESCAPE,
+        effect: NONE32,
+        start: view.start,
+        end: view.end,
+        name: NONE32,
+        binding_start: NONE64,
+        binding_end: NONE64,
+        use_start: 0,
+        use_end: 0,
+    };
+    if escape.owner != NONE32 {
+        let site = root_site(in ck, escape.owner);
+        row.name = place_root(in ck, escape.owner);
+        let (start, end) = binder_span(in ck, row.name, site);
+        row.binding_start = start;
+        row.binding_end = end;
+    }
+    row
 }
 
 fn view_source_findings_with_buffers(
@@ -8088,7 +8117,7 @@ fn places_apart_with_buffers(
 }
 
 // The place the write `wr` changes, or NONE32 when it is a bare name.
-fn written_place(in ck: Ck, wr: Write) -> u32 {
+pub fn written_place(in ck: Ck, wr: Write) -> u32 {
     if wr.receiver_call != NONE32 {
         return ck.ex(ck.ex(wr.receiver_call).x).x;
     }
@@ -8798,8 +8827,26 @@ pub fn maybe_ownership_error(
         }
     }
     // A bound view of a place keeps it from being written or moved while the
-    // view is in scope (E1531).
-    if !view_source_findings(inout ck, in user, in spans, in writes.as_slice(), inout found) {
+    // view is in scope (E1531). A `match` whose arms take parts of the place
+    // moves it like any other use, unless the place is lent: arms take nothing
+    // out of an `inout` parameter.
+    let mut accesses = ChunkSeq::with_capacity[Write](taken.len() +% writes.len());
+    for wr in taken.as_slice() {
+        if !borrowed_param_site(
+            in ck,
+            in user,
+            in spans,
+            wr.start,
+            wr.root,
+            wr.site,
+            true,
+            false,
+        ) {
+            accesses.push(wr);
+        }
+    }
+    accesses.extend(in writes.as_slice());
+    if !view_source_findings(inout ck, in user, in spans, in accesses.as_slice(), inout found) {
         return OWNERSHIP_VIEW_SOURCE;
     }
     if has_view_move(in found.as_slice()) && has_moved_use(in found.as_slice()) {
@@ -8954,7 +9001,7 @@ pub fn maybe_ownership_error(
     }
     lent_read_findings(inout ck, in proj, in writes.as_slice(), inout found);
     element_argument_findings(inout ck, in proj, in writes.as_slice(), inout found);
-    handler_loan_findings(inout ck, inout found);
+    handler_loan_findings(inout ck, in writes.as_slice(), inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
