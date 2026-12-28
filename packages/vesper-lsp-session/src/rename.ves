@@ -1,0 +1,441 @@
+// `textDocument/prepareRename` and `textDocument/rename` over
+// @vesper/lsp-features::rename. A local's rename edits its document. As with
+// references, the driver runs an item's rename over every module of its
+// package, and searches the rest of the repository for uses of a public one.
+
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp-features::MAX_OUTPUT_BYTES;
+use @vesper/lsp-features::json::{
+    CLOSE_BRACE,
+    CLOSE_BRACKET,
+    ITEM_SEPARATOR,
+    put,
+    put_range,
+    put_string,
+};
+use @vesper/lsp-features::refs::{
+    Providers,
+    SYMBOL_ITEM,
+    SYMBOL_LOCAL,
+    Scan,
+    Symbol,
+    at_u64,
+    cursor_new,
+    holds,
+    providers_new,
+    range_of,
+    refs_declares,
+    refs_item_uses,
+    refs_local_uses,
+    refs_offset,
+    refs_reexports,
+    refs_scan,
+    spans_new,
+};
+use @vesper/lsp-features::rename::{
+    Target,
+    rename_imports_name,
+    rename_is_public,
+    rename_local_problem,
+    rename_module_problem,
+    rename_name_problem,
+    rename_put_edits,
+    rename_reaches,
+    rename_target,
+};
+use @vesper/lsp::commands::{get, kind_is};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{Answer, invalid_params};
+use self::references::{
+    ReferencesSelection,
+    module_name,
+    references_selection,
+    source_of,
+    symbol_origin,
+};
+
+// LSP's `RequestFailed`.
+const CODE_REQUEST_FAILED: Str = "-32803";
+
+const UNSUPPORTED: Str = "only local bindings and this package's items can be renamed, not fields, methods, enum variants or aliases";
+const ELSEWHERE: Str = "rename the item from the module that declares it, in a package";
+const UNFOUND: Str = "the package does not declare this item in one module";
+const TOO_LARGE: Str = "the rename is too large to answer";
+const UNNAMED: Str = "the package's name cannot be read from its manifest, so other packages cannot be searched";
+const UNREAD: Str = "the rename cannot search ";
+const UNREADABLE: Str = "a module of the package cannot be read";
+const OUTSIDE: Str = "another package uses this item, and a rename does not reach it: ";
+
+// A rename request over an open document.
+pub struct RenameSelection {
+    pub at: ReferencesSelection,
+    pub new_name: ChunkSeq[u8],
+}
+
+// The request's document, position and new name, or None with the parameter
+// error written to `result`.
+pub fn rename_selection(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+) -> Option[RenameSelection] {
+    let at = references_selection(in doc, in body, params, in docs, inout result)?;
+    let name = get(in doc, in body, params, in "newName");
+    if name == NO_TOKEN || !kind_is(in doc, name, Kind::String) {
+        invalid_params(inout result, in "missing newName".as_bytes());
+        return Option::None;
+    }
+    let mut new_name = ChunkSeq::new[u8]();
+    decoded(in doc, in body, name, inout new_name);
+    Option::Some(RenameSelection { at, new_name })
+}
+
+fn request_failed(inout result: ChunkSeq[u8], in message: Slice[u8]) -> u64 {
+    result.truncate(0);
+    put(inout result, in "{\"code\":");
+    put(inout result, in CODE_REQUEST_FAILED);
+    put(inout result, in ",\"message\":");
+    put_string(inout result, in message);
+    result.push(CLOSE_BRACE);
+    Answer::AnsError
+}
+
+fn null_result(inout result: ChunkSeq[u8]) -> u64 {
+    result.truncate(0);
+    put(inout result, in "null");
+    Answer::AnsResult
+}
+
+fn target_at(
+    in scan: Scan,
+    in selection: ReferencesSelection,
+    in module: Slice[u8],
+) -> Option[Target] {
+    let text = selection.text.as_slice();
+    let at = refs_offset(in text, selection.line, selection.character)?;
+    rename_target(in scan, in text, at, in module)
+}
+
+// The range and text of the name a rename would change, or null.
+pub fn prepare_rename(in selection: ReferencesSelection, inout result: ChunkSeq[u8]) -> u64 {
+    let text = selection.text.as_slice();
+    let Option::Some(source) = source_of(in text) else {
+        return null_result(inout result);
+    };
+    let module = module_name(in selection.uri.as_slice());
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let Option::Some(target) = target_at(in scan, in selection, in module.as_slice()) else {
+        return null_result(inout result);
+    };
+    let mut cursor = cursor_new();
+    let range = range_of(
+        in text,
+        inout cursor,
+        at_u64(in scan.start.as_slice(), target.token),
+        at_u64(in scan.end.as_slice(), target.token),
+    );
+    result.truncate(0);
+    put(inout result, in "{\"placeholder\":");
+    put_string(inout result, in target.symbol.name.as_slice());
+    put(inout result, in ",\"range\":");
+    put_range(inout result, range);
+    result.push(CLOSE_BRACE);
+    Answer::AnsResult
+}
+
+// Appends `"uri":[edits]` to the changes of a `WorkspaceEdit`.
+fn add_changes(inout changes: ChunkSeq[u8], in uri: Slice[u8], in edits: Slice[u8]) {
+    if edits.is_empty() {
+        return;
+    }
+    if !changes.is_empty() {
+        changes.push(ITEM_SEPARATOR);
+    }
+    put_string(inout changes, in uri);
+    put(inout changes, in ":[");
+    changes.extend(in edits);
+    changes.push(CLOSE_BRACKET);
+}
+
+fn workspace_edit(in changes: Slice[u8], inout result: ChunkSeq[u8]) -> u64 {
+    result.truncate(0);
+    put(inout result, in "{\"changes\":{");
+    result.extend(in changes);
+    put(inout result, in "}}");
+    Answer::AnsResult
+}
+
+// The rename made in the requested document alone: a local, or an item of a
+// module that is in no package.
+pub fn rename_in_document(in selection: RenameSelection, inout result: ChunkSeq[u8]) -> u64 {
+    let text = selection.at.text.as_slice();
+    let new = selection.new_name.as_slice();
+    let Option::Some(source) = source_of(in text) else {
+        return request_failed(inout result, in TOO_LARGE.as_bytes());
+    };
+    let module = module_name(in selection.at.uri.as_slice());
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let Option::Some(target) = target_at(in scan, in selection.at, in module.as_slice()) else {
+        return request_failed(inout result, in UNSUPPORTED.as_bytes());
+    };
+    let symbol = target.symbol;
+    let old = symbol.name.as_slice();
+    if old.eq(in new) {
+        return null_result(inout result);
+    }
+    let mut problem = rename_name_problem(in old, in new);
+    let mut spans = spans_new();
+    if problem.is_empty() && symbol.kind == SYMBOL_LOCAL {
+        problem = rename_local_problem(in scan, in text, in symbol, in new);
+        refs_local_uses(in scan, in text, in symbol, inout spans);
+    } else if problem.is_empty() {
+        if !symbol.module.as_slice().eq(in module.as_slice())
+            || !refs_declares(in scan, in text, in old)
+        {
+            problem = ELSEWHERE;
+        } else {
+            problem = rename_module_problem(in scan, in text, in symbol, in new);
+        }
+        let providers = providers_new(in symbol.module.as_slice(), in symbol.name.as_slice());
+        refs_item_uses(
+            in scan,
+            in text,
+            in symbol,
+            in module.as_slice(),
+            in providers,
+            inout spans,
+        );
+    }
+    if !problem.is_empty() {
+        return request_failed(inout result, in problem.as_bytes());
+    }
+    let mut edits = ChunkSeq::new[u8]();
+    if !rename_put_edits(
+        inout edits,
+        in scan,
+        in text,
+        in spans,
+        in old,
+        in new,
+        MAX_OUTPUT_BYTES,
+    ) {
+        return request_failed(inout result, in TOO_LARGE.as_bytes());
+    }
+    let mut changes = ChunkSeq::new[u8]();
+    add_changes(inout changes, in selection.at.uri.as_slice(), in edits.as_slice());
+    workspace_edit(in changes.as_slice(), inout result)
+}
+
+// An item's rename over the modules of a package: what is renamed, to what.
+// The modules that provide the item and what the search has found are kept
+// beside it.
+pub struct PackageRename {
+    symbol: Symbol,
+    new_name: ChunkSeq[u8],
+}
+
+pub struct RenameFound {
+    changes: ChunkSeq[u8],
+    // Modules that declare the item under the name its uses import.
+    declarations: u64,
+    public: bool,
+    // The first reason to refuse the rename.
+    refusal: ChunkSeq[u8],
+}
+
+pub fn rename_found_new() -> RenameFound {
+    RenameFound {
+        changes: ChunkSeq::new[u8](),
+        declarations: 0,
+        public: false,
+        refusal: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn package_rename_providers(in job: PackageRename) -> Providers {
+    providers_new(in job.symbol.module.as_slice(), in job.symbol.name.as_slice())
+}
+
+// The package rename the request needs: none for a local, or for a request
+// that the document alone refuses.
+pub fn package_rename_new(in selection: RenameSelection) -> Option[PackageRename] {
+    let text = selection.at.text.as_slice();
+    let source = source_of(in text)?;
+    let module = module_name(in selection.at.uri.as_slice());
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let target = target_at(in scan, in selection.at, in module.as_slice())?;
+    let symbol = target.symbol;
+    let old = symbol.name.as_slice();
+    let new = selection.new_name.as_slice();
+    if symbol.kind != SYMBOL_ITEM
+        || old.eq(in new)
+        || !rename_name_problem(in old, in new).is_empty()
+    {
+        return Option::None;
+    }
+    let mut new_name = ChunkSeq::new[u8]();
+    new_name.extend(in new);
+    Option::Some(PackageRename { symbol, new_name })
+}
+
+fn refuse(inout refusal: ChunkSeq[u8], in message: Str, in path: Slice[u8]) {
+    if refusal.is_empty() {
+        put(inout refusal, in message);
+        if !path.is_empty() {
+            refusal.extend(in path);
+        }
+    }
+}
+
+// The module the renamed item is declared in, when `path` is the module it is
+// named by and only imports it too. An alias is not followed.
+pub fn package_rename_origin(
+    in job: PackageRename,
+    in path: Slice[u8],
+    in text: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    let origin = symbol_origin(in job.symbol, in path, in text)?;
+    if !origin.name.as_slice().eq(in job.symbol.name.as_slice()) {
+        return Option::None;
+    }
+    let mut module = ChunkSeq::new[u8]();
+    module.extend(in origin.module.as_slice());
+    Option::Some(module)
+}
+
+pub fn package_rename_follow(inout job.{symbol.module}: PackageRename, sink module: ChunkSeq[u8]) {
+    job.symbol.module = module;
+}
+
+// A file or directory at `path` could not be searched, so its uses are
+// unknown.
+pub fn package_rename_unread(inout found.{refusal}: RenameFound, in path: Slice[u8]) {
+    refuse(inout found.refusal, in UNREAD, in path);
+}
+
+// Records the module when it re-exports the item, and says whether it is new.
+// Every module is offered here, and again until none is, before any is
+// renamed.
+pub fn package_rename_reexport(
+    inout providers: Providers,
+    in path: Slice[u8],
+    in text: Slice[u8],
+) -> bool {
+    let Option::Some(source) = source_of(in text) else {
+        return false;
+    };
+    let module = module_name(in path);
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    refs_reexports(in scan, in text, in module.as_slice(), inout providers)
+}
+
+// Adds the edits of one module, whose document is `uri`.
+pub fn package_rename_module(
+    in job: PackageRename,
+    in providers: Providers,
+    inout found: RenameFound,
+    in uri: Slice[u8],
+    in path: Slice[u8],
+    in text: Slice[u8],
+) {
+    let old = job.symbol.name.as_slice();
+    if !holds(in text, in old) {
+        return;
+    }
+    let Option::Some(source) = source_of(in text) else {
+        refuse(inout found.refusal, in UNREADABLE, in "".as_bytes());
+        return;
+    };
+    let module = module_name(in path);
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let mut spans = spans_new();
+    refs_item_uses(
+        in scan,
+        in text,
+        in job.symbol,
+        in module.as_slice(),
+        in providers,
+        inout spans,
+    );
+    if module.as_slice().eq(in job.symbol.module.as_slice())
+        && refs_declares(in scan, in text, in old)
+    {
+        found.declarations = found.declarations +% 1;
+        found.public = rename_is_public(in scan, in text, in old);
+    }
+    if spans.start.is_empty() {
+        return;
+    }
+    let new = job.new_name.as_slice();
+    let mut edits = ChunkSeq::new[u8]();
+    let whole = rename_put_edits(
+        inout edits,
+        in scan,
+        in text,
+        in spans,
+        in old,
+        in new,
+        MAX_OUTPUT_BYTES,
+    );
+    // A module that only calls the item by an alias keeps its text.
+    if whole && edits.is_empty() {
+        return;
+    }
+    let problem = rename_module_problem(in scan, in text, in job.symbol, in new);
+    if !problem.is_empty() {
+        refuse(inout found.refusal, in problem, in "".as_bytes());
+        return;
+    }
+    add_changes(inout found.changes, in uri, in edits.as_slice());
+    if !whole || found.changes.len() >= MAX_OUTPUT_BYTES {
+        refuse(inout found.refusal, in TOO_LARGE, in "".as_bytes());
+    }
+}
+
+// Whether the rest of the repository has to be searched for uses.
+pub fn package_rename_public(in found: RenameFound) -> bool {
+    found.public && found.refusal.is_empty()
+}
+
+// Refuses the rename when the module at `path`, outside the package's
+// modules, uses the item. `package` is the last part of the package's name,
+// which every path into it holds.
+pub fn package_rename_outside(
+    in job: PackageRename,
+    inout found.{refusal}: RenameFound,
+    in path: Slice[u8],
+    in text: Slice[u8],
+    in package: Slice[u8],
+) {
+    if !found.refusal.is_empty() || !holds(in text, in package) {
+        return;
+    }
+    let Option::Some(source) = source_of(in text) else {
+        return;
+    };
+    let module = module_name(in path);
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    if rename_reaches(in scan, in text, in package)
+        && rename_imports_name(in scan, in text, in job.symbol.name.as_slice())
+    {
+        refuse(inout found.refusal, in OUTSIDE, in path);
+    }
+}
+
+// The package's manifest gives no name, so other packages' uses of a public
+// item cannot be searched for.
+pub fn package_rename_unnamed(inout found.{refusal}: RenameFound) {
+    refuse(inout found.refusal, in UNNAMED, in "".as_bytes());
+}
+
+pub fn package_rename_answer(in found: RenameFound, inout result: ChunkSeq[u8]) -> u64 {
+    if !found.refusal.is_empty() {
+        return request_failed(inout result, in found.refusal.as_slice());
+    }
+    if found.declarations != 1 {
+        return request_failed(inout result, in UNFOUND.as_bytes());
+    }
+    workspace_edit(in found.changes.as_slice(), inout result)
+}

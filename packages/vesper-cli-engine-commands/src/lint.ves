@@ -8,7 +8,8 @@ use @vesper-std/fs::IoError;
 use @vesper/cli-commands::{PrintFailed, arg, byte_at, fail, print, stdout_stream};
 use @vesper/driver::{Args, args_count, eq};
 use @vesper/driver::guidance::{explain_topic, render_features, render_lint_rules};
-use @vesper/driver::triple::{is_freestanding, is_wasi_target, vsys_target_index};
+use @vesper/driver::triple::{is_freestanding, is_source_target, is_wasi_target, vsys_target_index};
+use self::forge::push_json_str;
 
 const OPTION_PREFIX: u8 = 45;
 const MAX_CONFIG_PATH: u64 = 4096;
@@ -39,7 +40,67 @@ fn diverge_rejection(in value: Slice[u8]) -> Option[Str] {
     }
 }
 
-pub fn run_lint(in args: Args) -> i64
+const TARGET_CHECK_FAILED: Str = "lint --target requires a package that passes `vesper check --target` for that target";
+
+// A `lint` run that type-checks a target before it lints.
+pub struct TargetedLint {
+    // The file or directory the command names; empty for the current one.
+    pub path: ChunkSeq[u8],
+    pub target: ChunkSeq[u8],
+    pub json: bool,
+}
+
+// What `lint --target` type-checks first, or `None` for a run without that
+// check: no `--target`, an option that answers without linting a package
+// (`--isolated`, `--help`, `--explain` and the like), or a command line that
+// `run_lint` refuses.
+pub fn targeted_lint(in args: Args) -> Option[TargetedLint] {
+    let mut path = ChunkSeq::new[u8]();
+    let mut target = ChunkSeq::new[u8]();
+    let mut json = false;
+    let mut i: u64 = 1;
+    loop {
+        if i >= args_count(in args) {
+            break;
+        }
+        let value = arg(in args, i);
+        let text = value.as_slice();
+        if eq(in text, in "--target") || eq(in text, in "--config") {
+            i = i +% 1;
+            if i >= args_count(in args) || (eq(in text, in "--target") && !target.is_empty()) {
+                return Option::None;
+            }
+            if eq(in text, in "--target") {
+                let triple = arg(in args, i);
+                target.extend(in triple.as_slice());
+            }
+        } else if eq(in text, in "--json") {
+            json = true;
+        } else if !eq(in text, in "--fix") && !eq(in text, in "--semver-safe") {
+            if text.is_empty() || byte_at(in text, 0) == OPTION_PREFIX || !path.is_empty() {
+                return Option::None;
+            }
+            path.extend(in text);
+        }
+        i = i +% 1;
+    }
+    if is_source_target(in target.as_slice()) {
+        Option::Some(TargetedLint { path, target, json })
+    } else {
+        Option::None
+    }
+}
+
+// The report of a `lint --target` whose type check fails, after the check's
+// own diagnostics.
+pub fn refuse_targeted_lint(json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let config = ChunkSeq::new[u8]();
+    emit_invalid(json, in TARGET_CHECK_FAILED.as_bytes(), false, in config.as_slice())
+}
+
+// `types_unchecked` is set when the checker cannot answer for the package under
+// `--target`: the run is then reported as partial.
+pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     let mut json = false;
@@ -73,7 +134,7 @@ pub fn run_lint(in args: Args) -> i64
         if eq(in arg_text, in "--help") || eq(in arg_text, in "-h") {
             print(
                 stdout_stream(),
-                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH] [--target TRIPLE] [--isolated]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) offers edits for supported signatures after checked replay.\nSugar folds (L0501–L0503) use visible rules and the target's dependency graph.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nL0102 follows recursive calls and checked handler and callback effects, preserving open row tails.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\n--target selects the package source profile for analysis and autofix replay.\n--isolated analyzes one file without assembling its package. Syntax-only results are partial.\n"
+                in "Usage: vesper lint [FILE|DIR] [--json] [--fix] [--semver-safe] [--config PATH] [--target TRIPLE] [--isolated]\n\nCheck actual resolved effects and supported inout field accesses.\nUnused effects (L0102) may be removed only after complete candidate reparse/recheck.\nProjection narrowing (L0101) offers edits for supported signatures after checked replay.\nSugar folds (L0501–L0503) use visible rules and the target's dependency graph.\nWith no path (or a directory), lint every .ves source of the package: the nearest\nLoom.toml at or above the directory (else the directory itself); hidden, target/, bazel-*\nand nested-package directories are skipped, symlinks are not followed and any failed file fails.\n--semver-safe requires --fix and validates exported supported interface compatibility.\nL0102 follows recursive calls and checked handler and callback effects, preserving open row tails.\nInputs: regular UTF-8 files <=256 KiB; token/nesting/work budgets also apply.\nThe nearest package Loom.toml supplies policy; --config overrides discovery.\nAllow suppresses diagnostics and fixes; warn succeeds; remaining deny exits nonzero.\nFuture warn/allow lints are reported unavailable; future deny/plugins fail closed.\n--target selects the package source profile for analysis and autofix replay, and\nfirst checks the package as `vesper check --target` does: a refused package is not\nlinted, and one the checker cannot check yet is reported as partial.\n--isolated analyzes one file without assembling its package. Syntax-only results are partial.\n"
                     .as_bytes(),
             );
             return 0;
@@ -205,11 +266,7 @@ pub fn run_lint(in args: Args) -> i64
         i = i +% 1;
     }
     let target_text = target.as_slice();
-    if !target_text.is_empty()
-        && !is_wasi_target(true, in target_text)
-        && !is_freestanding(in target_text)
-        && vsys_target_index(in target_text).is_none()
-    {
+    if !target_text.is_empty() && !is_source_target(in target_text) {
         return emit_invalid(
             json,
             in "unsupported lint target triple".as_bytes(),
@@ -235,6 +292,7 @@ pub fn run_lint(in args: Args) -> i64
             json,
             has_config,
             in config.as_slice(),
+            types_unchecked,
         )
     } with {
         return v => v,
@@ -262,43 +320,4 @@ fn emit_invalid(json: bool, in error: Slice[u8], has_config: bool, in config: Sl
         print(stdout_stream(), in line.as_slice());
     }
     fail(in error)
-}
-
-fn push_json_str(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
-    r#out.push(34);
-    for i in 0..text.len() {
-        let byte = byte_at(in text, i);
-        if byte == 34 {
-            r#out.extend(in "\\\"".as_bytes());
-        } else if byte == 92 {
-            r#out.extend(in "\\\\".as_bytes());
-        } else if byte == 8 {
-            r#out.extend(in "\\b".as_bytes());
-        } else if byte == 12 {
-            r#out.extend(in "\\f".as_bytes());
-        } else if byte == 10 {
-            r#out.extend(in "\\n".as_bytes());
-        } else if byte == 13 {
-            r#out.extend(in "\\r".as_bytes());
-        } else if byte == 9 {
-            r#out.extend(in "\\t".as_bytes());
-        } else if byte < 32 {
-            r#out.extend(in "\\u00".as_bytes());
-            let high_nibble = byte >> 4;
-            let low_nibble = byte & 15;
-            r#out.push(hex_digit(high_nibble));
-            r#out.push(hex_digit(low_nibble));
-        } else {
-            r#out.push(byte);
-        }
-    }
-    r#out.push(34);
-}
-
-fn hex_digit(nibble: u8) -> u8 {
-    if nibble < 10 {
-        48 +% nibble
-    } else {
-        97 +% (nibble -% 10)
-    }
 }

@@ -2,8 +2,50 @@
 // Segment arrival (RFC 9293 §3.10.7)
 // ----------------------------------------------------------------
 
+use self::cc::{AckedPacket, CongestionEvent, LostPacket, RttSample};
+use self::checksum::verify_checksum;
+use self::conn::{
+    CcCmd,
+    CloseReason,
+    RecvOut,
+    RstSpec,
+    SentSeg,
+    State,
+    Tcb,
+    TcpFail,
+    cc_cmd,
+    cc_event,
+    is_some,
+    no_recv,
+    seg_bytes,
+    some_ips,
+    sq_get,
+    sq_pop_front,
+    sq_set,
+};
+use self::conn_ack::handle_ack;
+use self::conn_helpers::{
+    challenge_ack,
+    clock_iss,
+    enter_closed,
+    enter_established,
+    enter_time_wait,
+    fin_acked,
+    negotiate,
+    pipe,
+    queue_rst_reply,
+    recv_window,
+    reset_tcb,
+};
+use self::conn_text::{accept_text, consume_fin, process_fin};
+use self::int::{max32, max64, sat_add64, sat_sub64, shl32};
+use self::rtt::{rtt_rto_ns, rtt_sample};
+use self::segment::{ips_eq, ips_reversed, segment_parse, segment_seq_len};
+use self::seq::{seqmap_abs, seqmap_seq, sn_add, sn_ge, sn_gt, sn_in_window, sn_le, sn_lt};
+use self::wire::{Ips, Parsed, WireError, ack_bit, fin_bit, has, rst_bit, syn_bit, urg_bit};
+
 // A parsed segment and its payload `bytes[pay_off..pay_off + pay_len]`.
-copy struct Seg {
+pub copy struct Seg {
     h: Parsed,
     pay_off: u64,
     pay_len: u64,
@@ -11,7 +53,7 @@ copy struct Seg {
 
 // `dst[at..at + n] = src[from..from + n]`, skipping the bytes whose source
 // or destination is out of range. In range, one block copy.
-fn copy_into(in src: Slice[u8], from: u64, inout dst: Slice[u8], at: u64, n: u64) {
+pub fn copy_into(in src: Slice[u8], from: u64, inout dst: Slice[u8], at: u64, n: u64) {
     if n <= src.len()
         && from <= (src.len() -% n)
         && dst.try_copy_from(at, in src[from..(from +% n)])
@@ -28,7 +70,7 @@ fn copy_into(in src: Slice[u8], from: u64, inout dst: Slice[u8], at: u64, n: u64
     }
 }
 
-fn wire_err[T](e: WireError) -> Result[T, TcpFail] {
+pub fn wire_err[T](e: WireError) -> Result[T, TcpFail] {
     Result::Err(TcpFail::Wire(e))
 }
 
@@ -348,7 +390,7 @@ fn on_synchronized(
         if fin_acked(in t) {
             t.st = State::FinWait2;
         }
-    } else if t.st == State::Closing {
+    } else if t.st == State::SimultaneousClose {
         if fin_acked(in t) {
             enter_time_wait(inout t, now);
         } else {
@@ -400,7 +442,7 @@ fn opt_eq(a: Option[u64], b: u64) -> bool {
 }
 
 // Cumulative acknowledgment up to `ack_abs` (> snd_una).
-fn advance_una(inout t: Tcb, now: u64, ack_abs: u64) {
+pub fn advance_una(inout t: Tcb, now: u64, ack_abs: u64) {
     if ack_abs <= t.snd_una {
         return;
     }
@@ -473,13 +515,13 @@ fn advance_una(inout t: Tcb, now: u64, ack_abs: u64) {
     };
 }
 
-fn report_acked(inout t: Tcb, now: u64, s: SentSeg, bytes: u32) {
+pub fn report_acked(inout t: Tcb, now: u64, s: SentSeg, bytes: u32) {
     let packet = AckedPacket { pn: s.pn, sent_ns: s.sent_ns, bytes };
     let bytes_in_flight = pipe(in t);
     cc_event(inout t, CongestionEvent::Acked { packet, bytes_in_flight }, now);
 }
 
-fn mark_lost(inout t: Tcb, now: u64, i: u64) {
+pub fn mark_lost(inout t: Tcb, now: u64, i: u64) {
     let s = sq_get(in t, i);
     if s.lost || s.sacked {
         return;
@@ -492,7 +534,7 @@ fn mark_lost(inout t: Tcb, now: u64, i: u64) {
     cc_event(inout t, CongestionEvent::Lost { packet, bytes_in_flight }, now);
 }
 
-fn enter_recovery(inout t.{force_retx, recovery_point, stats.recoveries, snd_nxt}: Tcb) {
+pub fn enter_recovery(inout t.{force_retx, recovery_point, stats.recoveries, snd_nxt}: Tcb) {
     if !is_some(t.recovery_point) {
         t.recovery_point = Option::Some(t.snd_nxt);
         t.stats.recoveries = t.stats.recoveries +% 1;
