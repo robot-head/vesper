@@ -1,25 +1,36 @@
 // The steady state of the timing wheel, the PTO lease table and the EDT launch queue: insert,
 // cancel, park, acknowledge, submit and release at a fixed capacity. A run warms the three up and
 // then runs `rounds` more steps; `aspect acceptance test-warp-alloc` requires that those extra
-// steps allocate nothing.
+// steps allocate nothing. The steps are also declared `eff []`, so `vesper check`, which the task
+// runs first, refuses any call they make that could grow the heap, on any path.
 
 use @vesper/warp-wheel::{
+    ClockError,
     EdtCore,
+    HandleError,
     LeaseCore,
     PacketNumberSpace,
     WheelConfig,
     WheelConfigError,
     WheelCore,
+    clock_advance_by,
+    clock_advance_to,
     edt_core_new,
     edt_core_poll_release,
     edt_core_submit,
+    lease_core_contains,
     lease_core_new,
     lease_core_on_ack,
     lease_core_park,
     lease_core_poll_pto,
+    lease_core_rearm,
+    wheel_core_advance,
     wheel_core_cancel,
+    wheel_core_deadline,
     wheel_core_insert,
+    wheel_core_len,
     wheel_core_new,
+    wheel_core_next_wake_hint_ns,
     wheel_core_poll,
 };
 
@@ -108,7 +119,7 @@ fn poll_queue(inout q: EdtCore, inout c: Clocks) {
 }
 
 // One step of the wheel: near, middle, far and already due deadlines, then some cancels and a poll.
-fn step_wheel(inout w: WheelCore, inout c: Clocks) {
+fn step_wheel(inout w: WheelCore, inout c: Clocks) eff [] {
     for i in 0..INSERTS {
         let kind = next(inout c) % DEADLINE_KINDS;
         let draw = next(inout c);
@@ -136,7 +147,7 @@ fn step_wheel(inout w: WheelCore, inout c: Clocks) {
     poll_wheel(inout w, inout c);
 }
 
-fn step_packets(inout l: LeaseCore, inout q: EdtCore, inout c: Clocks) {
+fn step_packets(inout l: LeaseCore, inout q: EdtCore, inout c: Clocks) eff [] {
     for _ in 0..PARKS {
         let _ = lease_core_park(
             inout l,
@@ -163,6 +174,33 @@ fn step_packets(inout l: LeaseCore, inout q: EdtCore, inout c: Clocks) {
     poll_queue(inout q, inout c);
 }
 
+// The entry points the other steps leave out: moving the wheel without taking an entry, the queries,
+// a lease's new deadline and the checks of the virtual clock. A refused call answers 0.
+fn step_queries(inout w: WheelCore, inout l: LeaseCore, in c: Clocks) eff [] {
+    let _ = wheel_core_advance(inout w, c.wheel_ns);
+    let _ = wheel_core_next_wake_hint_ns(in w);
+    let _ = wheel_core_len(in w);
+    let _ = handle Fail[HandleError] in {
+        wheel_core_deadline(in w, c.held_index, c.held_generation)
+    } with {
+        return deadline => deadline,
+        raise(_, _) => 0,
+    };
+    let _ = lease_core_contains(in l, PacketNumberSpace::ApplicationData, c.packet);
+    let _ = lease_core_rearm(
+        inout l,
+        PacketNumberSpace::ApplicationData,
+        c.packet,
+        c.packet_ns +% PTO_NS,
+    );
+    let _ = handle Fail[ClockError] in {
+        clock_advance_to(c.wheel_ns, clock_advance_by(c.wheel_ns, PACKET_STEP_NS))
+    } with {
+        return now => now,
+        raise(_, _) => 0,
+    };
+}
+
 fn run(rounds: u64) -> u64 eff [Fail[WheelConfigError]] {
     let mut w = wheel_core_new(wheel_config(WHEEL_CAPACITY));
     let mut l = lease_core_new(wheel_config(QUEUE_CAPACITY));
@@ -182,6 +220,7 @@ fn run(rounds: u64) -> u64 eff [Fail[WheelConfigError]] {
     for _ in 0..WARMUP_STEPS +% rounds {
         step_wheel(inout w, inout c);
         step_packets(inout l, inout q, inout c);
+        step_queries(inout w, inout l, in c);
     }
     if c.fired == 0 || c.expired == 0 || c.released == 0 {
         FAILED
