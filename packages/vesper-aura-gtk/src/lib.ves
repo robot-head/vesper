@@ -102,7 +102,9 @@ use self::sys::aura_gtk::{
     gtk_css_provider_load_from_string,
     gtk_css_provider_new,
     gtk_css_section_get_start_location,
+    gtk_editable_get_position,
     gtk_editable_get_text,
+    gtk_editable_set_position,
     gtk_editable_set_text,
     gtk_entry_get_placeholder_text,
     gtk_entry_new,
@@ -292,6 +294,7 @@ use @vesper/aura::{
     reconciler_close_check,
     reconciler_close_state,
     reconciler_commit_check,
+    reconciler_edited,
     reconciler_mark_closed,
     reconciler_new,
     reconciler_prepare,
@@ -301,6 +304,7 @@ use @vesper/aura::{
     reconciler_widget,
     recorder_apply,
     recorder_dispatch,
+    recorder_edited,
     recorder_new,
 };
 use @vesper/ffi::{CStr, c_str};
@@ -438,6 +442,11 @@ const SIGNAL_UNBIND: Str = "unbind";
 const SIGNAL_PARSING_ERROR: Str = "parsing-error";
 const SIGNAL_CLICKED: Str = "clicked";
 const SIGNAL_CHANGED: Str = "changed";
+// What gtk_editable_set_position takes for the end of the text.
+const CURSOR_END: i32 = -1;
+// A UTF-8 byte that continues a character has these two high bits.
+const UTF8_CONTINUATION_MASK: u8 = 192;
+const UTF8_CONTINUATION: u8 = 128;
 const SIGNAL_ENTER: Str = "enter";
 const SIGNAL_CLOSE_REQUEST: Str = "close-request";
 // A close-request handler returns TRUE to keep the window open.
@@ -1104,6 +1113,20 @@ fn set_text(w: u64, in s: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
     }
 }
 
+// The characters in `got`, as GTK counts cursor positions: the UTF-8 bytes
+// that start one.
+fn char_count(in got: Option[CStr]) -> i32 {
+    let mut n: i32 = 0;
+    if let Option::Some(t) = got {
+        for byte in t.bytes.as_slice()[0..t.bytes.len() -% 1] {
+            if (byte & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION {
+                n = n +% 1;
+            }
+        }
+    }
+    n
+}
+
 // Apply (or with `has_value` false, reset to GTK's default) one property of
 // widget serial `serial`. False when GTK and the shadow disagree.
 fn set_property(
@@ -1182,6 +1205,13 @@ fn set_property(
         } else {
             "".as_bytes()
         };
+        // Writing the text the entry already holds would only move its cursor.
+        let held = gtk_editable_get_text(w);
+        let chars = char_count(in held);
+        if text_is(held, in s) {
+            return true;
+        }
+        let cursor = gtk_editable_get_position(w);
         // A programmatic value is not a user edit: block this widget's Changed
         // registration while setting it.
         let id = word(in ui.changed_id.as_slice(), serial);
@@ -1189,6 +1219,8 @@ fn set_property(
             g_signal_handler_block(w, id);
         }
         let ok = set_text(w, in s);
+        // A cursor at the end stays there; elsewhere it keeps its place.
+        gtk_editable_set_position(w, if cursor == chars { CURSOR_END } else { cursor });
         if id != 0 {
             g_signal_handler_unblock(w, id);
         }
@@ -2436,6 +2468,8 @@ pub fn next_event(inout ui: Gtk) -> Option[UiEvent] eff [Ffi[AuraGtk], Ffi[AuraG
         }
         match recorder_dispatch(in ui.shadow, ui.session, subscription) {
             Result::Ok(handler) => {
+                reconciler_edited(inout ui.core, subscription);
+                recorder_edited(inout ui.shadow, subscription);
                 ui.event_text_bytes.clear();
                 let start = word(in ui.pend_start.as_slice(), at);
                 let len = word(in ui.pend_len.as_slice(), at);
@@ -2488,7 +2522,7 @@ pub fn click(inout ui: Gtk, key: u64) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], 
 }
 
 // Type `text` into the entry mounted for `key`, as a user edit (it emits
-// `changed`). False if there is no such entry.
+// `changed`) that leaves the cursor after the text. False if there is no such entry.
 pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     match reconciler_widget(in ui.core, key) {
@@ -2496,11 +2530,28 @@ pub fn type_text(inout ui: Gtk, key: u64, in text: Slice[u8]) -> bool
             if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
                 return false;
             }
-            let ok = set_text(word(in ui.widget.as_slice(), serial), in text);
+            let w = word(in ui.widget.as_slice(), serial);
+            let ok = set_text(w, in text);
+            gtk_editable_set_position(w, CURSOR_END);
             collect(inout ui);
             ok
         },
         Option::None => false,
+    }
+}
+
+// The cursor of the entry mounted for `key`, in characters from the start.
+// None if there is no such entry.
+pub fn cursor_position(in ui: Gtk, key: u64) -> Option[u64] eff [Ffi[AuraGtk]] {
+    match reconciler_widget(in ui.core, key) {
+        Option::Some(serial) => {
+            if word(in ui.kind.as_slice(), serial) != KIND_INPUT {
+                return Option::None;
+            }
+            let w = word(in ui.widget.as_slice(), serial);
+            Option::Some(wrapping_u64(widen_i64(gtk_editable_get_position(w))))
+        },
+        Option::None => Option::None,
     }
 }
 
