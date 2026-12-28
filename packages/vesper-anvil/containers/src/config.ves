@@ -1,4 +1,5 @@
 use @vesper-std/toml::{Doc, parse};
+use @vesper-test/anvil::image_digest_offset;
 use self::{
     NamedPort,
     Readiness,
@@ -142,12 +143,7 @@ fn same(in value: Str, in wanted: Str) -> bool {
 fn read_limits(in doc: Doc, id: u32) -> Option[ServiceLimits] {
     let memory = field_integer(in doc, id, in "memory_limit_mib", 0);
     let port = field_integer(in doc, id, in "container_port", 0);
-    let probe = match doc.field(id, in "readiness_probe") {
-        Option::Some(field) => field,
-        Option::None => {
-            return Option::None;
-        },
-    };
+    let probe = doc.field(id, in "readiness_probe")?;
     let timeout = field_integer(in doc, probe, in "timeout_ms", wrapping_i64(DEFAULT_READY_MS));
     match (memory, port, timeout) {
         (Option::Some(mib), Option::Some(tcp), Option::Some(millis)) => {
@@ -186,17 +182,11 @@ fn read_ports(in doc: Doc, service: u32) -> Option[ChunkSeq[NamedPort]] {
                 return Option::None;
             },
         };
-        let number = match field_integer(in doc, value, in "container_port", 0) {
-            Option::Some(number) => number,
-            Option::None => {
-                return Option::None;
-            },
+        let Option::Some(number) = field_integer(in doc, value, in "container_port", 0) else {
+            return Option::None;
         };
-        let fields = match doc.table_fields(value) {
-            Option::Some(fields) => fields,
-            Option::None => {
-                return Option::None;
-            },
+        let Option::Some(fields) = doc.table_fields(value) else {
+            return Option::None;
         };
         if fields.len() != 2
             || !valid_port_name(in name.as_str())
@@ -229,10 +219,21 @@ fn read_readiness(in doc: Doc, service: u32, in ports: Slice[NamedPort]) -> Opti
             return Option::None;
         },
     };
+    let tcp = same(in kind.as_str(), in "tcp_banner");
+    let fields = doc.table_fields(probe)?;
+    for field in fields {
+        let key = field.name.as_slice();
+        if !key.eq(in "kind".as_bytes())
+            && !key.eq(in "timeout_ms".as_bytes())
+            && !(tcp && (key.eq(in "port".as_bytes()) || key.eq(in "banner".as_bytes())))
+        {
+            return Option::None;
+        }
+    }
     if same(in kind.as_str(), in "healthcheck") {
         return Option::Some(image_readiness());
     }
-    if !same(in kind.as_str(), in "tcp_banner") {
+    if !tcp {
         return Option::None;
     }
     let port = match field_string(in doc, probe, in "port") {
@@ -353,7 +354,12 @@ fn backend_choices(in doc: Doc, id: u32) -> Option[ChunkSeq[ServiceBackend]] {
     let field = match doc.field(id, in "backend_preference") {
         Option::Some(field) => field,
         Option::None => {
-            preferences.push(ServiceBackend::OciSocket);
+            // Prefer a private pod for an isolated network. A workstation
+            // can use Podman when given the original manifest bytes.
+            preferences.push(ServiceBackend::LinuxNamespace);
+            if doc.field(id, in "manifest_file").is_some() {
+                preferences.push(ServiceBackend::OciSocket);
+            }
             return Option::Some(preferences);
         },
     };
@@ -426,8 +432,7 @@ pub fn tcp_readiness(in service: Service) -> Option[u16] {
 
 pub fn supports_backend(in service: Service, backend: ServiceBackend, fresh_test: bool) -> bool {
     let scope_allowed = match service.reuse_scope {
-        ServiceReuse::BackendDefault => true,
-        ServiceReuse::IsolatedSuite => backend != ServiceBackend::OciSocket,
+        ServiceReuse::BackendDefault | ServiceReuse::IsolatedSuite => true,
         ServiceReuse::FreshTest => fresh_test,
         ServiceReuse::SnapshotFork => backend == ServiceBackend::AetherSnapshot,
     };
@@ -545,6 +550,9 @@ pub fn read_services(in source: Slice[u8]) -> Result[ChunkSeq[Service], ServiceC
         };
         match (field_string(in doc, id, in "oci_image"), manifest, read_options(in doc, id)) {
             (Option::Some(image), Option::Some(file), Option::Some(options)) => {
+                if let Result::Err(_) = image_digest_offset(in image.as_str()) {
+                    return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
+                }
                 if manifest_required && !local_file(in file.as_str()) {
                     return Result::Err(ServiceConfigError::InvalidServiceDefinition(index));
                 }
@@ -583,7 +591,7 @@ pub fn read_services(in source: Slice[u8]) -> Result[ChunkSeq[Service], ServiceC
 
 test {
     fn test_snapshot_fork_requires_the_snapshot_provider() -> bool {
-        let input = "[test-containers.db]\nbackend_preference = ['linux_netns', 'aether_microvm']\nreuse_scope = 'aether_snapshot_fork'\noci_image = 'image'\nmemory_limit_mib = 64\nexpose_ports = [{name = 'sql', container_port = 5432}]\nreadiness_probe = {kind = 'tcp_banner', port = 'sql', timeout_ms = 800}\n";
+        let input = "[test-containers.db]\nbackend_preference = ['linux_netns', 'aether_microvm']\nreuse_scope = 'aether_snapshot_fork'\noci_image = 'org/db@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\nexpose_ports = [{name = 'sql', container_port = 5432}]\nreadiness_probe = {kind = 'tcp_banner', port = 'sql', timeout_ms = 800}\n";
         let services = match read_services(in input.as_bytes()) {
             Result::Ok(items) => items,
             Result::Err(_) => return false,
@@ -601,6 +609,35 @@ test {
         select_backend(in services, choices) == Option::Some(ServiceBackend::AetherSnapshot)
     }
 
+    fn test_default_backend_uses_linux_for_named_tcp_probes() -> bool {
+        let input = "[test-containers.db]\noci_image = 'org/db@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\nexpose_ports = [{name = 'sql', container_port = 5432}]\nreadiness_probe = {kind = 'tcp_banner', port = 'sql'}";
+        let choices = AvailableBackends {
+            linux_namespace: true,
+            aether_snapshot: false,
+            oci_socket: true,
+            fresh_test: true,
+        };
+        match read_services(in input.as_bytes()) {
+            Result::Ok(services) =>
+                select_backend(in services, choices)
+                    == Option::Some(ServiceBackend::LinuxNamespace),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_probe_and_image_constraints_are_not_ignored() -> bool {
+        let unpinned = "[test-containers.db]\noci_image = 'org/db:latest'\nmemory_limit_mib = 64\nmanifest_file = 'db.json'\nreadiness_probe = {kind = 'healthcheck'}";
+        let ambiguous = "[test-containers.db]\noci_image = 'org/db@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmemory_limit_mib = 64\nmanifest_file = 'db.json'\nreadiness_probe = {kind = 'healthcheck', port = 'sql'}";
+        match read_services(in unpinned.as_bytes()) {
+            Result::Err(ServiceConfigError::InvalidServiceDefinition(0)) => {},
+            _ => return false,
+        }
+        match read_services(in ambiguous.as_bytes()) {
+            Result::Err(ServiceConfigError::InvalidServiceDefinition(0)) => true,
+            _ => false,
+        }
+    }
+
     fn test_manifest_file_path_rejects_traversal() -> bool {
         !local_file(in "../manifest.json")
             && !local_file(in "registry/../manifest.json")
@@ -609,7 +646,7 @@ test {
     }
 
     fn test_healthcheck_configuration() -> bool {
-        let source = "[test-containers.kafka]\noci_image = 'image'\nmanifest_file = 'registry/manifest.json'\nmemory_limit_mib = 64\ncontainer_port = 9092\nreadiness_probe = { kind = 'healthcheck', timeout_ms = 800 }\n";
+        let source = "[test-containers.kafka]\noci_image = 'org/db@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\nmanifest_file = 'registry/manifest.json'\nmemory_limit_mib = 64\ncontainer_port = 9092\nreadiness_probe = { kind = 'healthcheck', timeout_ms = 800 }\n";
         match read_services(in source.as_bytes()) {
             Result::Ok(services) => {
                 for service in services {

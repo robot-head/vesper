@@ -1,6 +1,6 @@
 use @vesper-std/env::var;
 use @vesper-std/fmt::text::parse_u64_str;
-use @vesper-std/fs::{FileId, IoError, canonicalize, read_nofollow_limit, same_file};
+use @vesper-std/fs::{FileId, IoError, arch_name, canonicalize, read_nofollow_limit, same_file};
 use @vesper-std/fs::sys::{os_close, os_file_id, os_open};
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_new_derive_key, digest_bytes};
 use @vesper-test/anvil::{IntegrationPlan, image_digest_offset};
@@ -11,6 +11,7 @@ use @vesper-test/anvil-containers::config::Service;
 use @vesper-test/anvil::oci::{ManifestDigest, OCI_MANIFEST_LIMIT_BYTES, verified_manifest_digest};
 use @vesper-test/anvil::verdict::{SuiteIdentity, VerdictKey, lookup_key};
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, add_arg, discard, prepare, run};
+use self::artifacts::SuiteVariable;
 use self::pod::PodLaunch;
 
 const CACHE_ENV: Str = "ANVIL_VERDICT_CACHE";
@@ -39,12 +40,7 @@ struct ToolInput {
 
 fn executable(in original: Str) -> Option[ToolInput] eff [Ffi[StdFs], Fail[IoError]] {
     let location = canonicalize(in original);
-    let path = match String::from_utf8(in location.as_slice()) {
-        Option::Some(path) => path,
-        Option::None => {
-            return Option::None;
-        },
-    };
+    let path = String::from_utf8(in location.as_slice())?;
     let before = read_nofollow_limit(in location.as_slice(), 0);
     let digest = match digest_executable(in path.as_str()) {
         Result::Ok(digest) => digest,
@@ -91,14 +87,15 @@ pub fn configured(
     plan: IntegrationPlan,
     in pod: Option[PodLaunch],
     in services: ChunkSeq[Service],
+    in bindings: ChunkSeq[SuiteVariable],
 ) -> Option[VerdictReuse] eff [Ffi[StdEnv], Ffi[StdFs]] {
-    let directory = match var(in CACHE_ENV) {
-        Option::Some(directory) => directory,
-        Option::None => {
-            return Option::None;
-        },
+    let Option::Some(directory) = var(in CACHE_ENV) else {
+        return Option::None;
     };
-    if directory.as_bytes().try_get(0) != Option::Some(SLASH) || !plan.cache_eligible() {
+    if directory.as_bytes().try_get(0) != Option::Some(SLASH)
+        || !plan.cache_eligible()
+        || arch_name().is_empty()
+    {
         return Option::None;
     }
     handle Fail[IoError] in {
@@ -131,6 +128,13 @@ pub fn configured(
                     return Option::None;
                 }
             },
+        }
+        // The sandbox digest binds the declared names and their ordering.
+        // Hash exactly the canonical executables exported to the consumer.
+        for binding in bindings {
+            if !add_tool(inout inputs, in binding.value.as_str()) {
+                return Option::None;
+            }
         }
         let mut bytes = ChunkSeq::new[u8]();
         for tool in inputs {
@@ -265,7 +269,7 @@ fn candidate(in reuse: VerdictReuse, sources: Digest, in label: Slice[u8]) -> Op
         binary_artifact: reuse.tools,
         test_sandbox: digest.finalize(),
     };
-    lookup_key(in reuse.plan, identity, in reuse.manifests, in "linux-native")
+    lookup_key(in reuse.plan, identity, in reuse.manifests, in arch_name())
 }
 
 pub copy struct VerdictCandidate {
