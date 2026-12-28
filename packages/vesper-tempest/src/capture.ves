@@ -1,0 +1,279 @@
+// Protocol code performs only its normal lexical effects. None of these
+// handlers reaches an ambient clock, disk or socket. The surrounding tier
+// decides which captured command becomes externally visible next.
+use self::history::{
+    OutcomeClass,
+    OutcomeKind,
+    Transport,
+    classify_op,
+    ERR_CRASH_UNCERTAIN,
+    ERR_PRECONDITION_FAILED,
+    ERR_TEMPORARILY_UNAVAILABLE,
+    ERR_TIMEOUT,
+    ERR_TXN_CONFLICT,
+};
+
+pub copy enum TempestTier {
+    StateSpace,
+    SimChaos,
+    Maelstrom,
+}
+
+pub copy enum EventKind {
+    Message,
+    Timer,
+    Restarted,
+}
+
+pub copy struct ActorEvent {
+    pub node: u64,
+    pub epoch: u64,
+    pub sender: u64,
+    pub client: Option[u64],
+    pub kind: EventKind,
+    pub payload: u64,
+}
+
+pub linear effect ChorusNet {
+    fn send(peer: u64, payload: u64);
+    fn reply(payload: u64);
+}
+
+pub linear effect Storage {
+    fn last_record() -> u64;
+    fn append_record(value: u64);
+    fn flush();
+    fn acquire(resource: u64);
+    fn retire(resource: u64);
+}
+
+pub linear effect Clock {
+    fn now_ns() -> u64;
+    fn arm(deadline: u64, payload: u64);
+}
+
+pub copy enum KvStoreError {
+    NotLeader,
+    CasMismatch,
+    TxnConflict,
+    RpcTimeout,
+    WalFlushUncertain,
+}
+
+impl OutcomeClass for KvStoreError {
+    fn classify_error(in self) -> OutcomeKind {
+        match self {
+            KvStoreError::NotLeader => OutcomeKind::DefiniteFail(ERR_TEMPORARILY_UNAVAILABLE),
+            KvStoreError::CasMismatch => OutcomeKind::DefiniteFail(ERR_PRECONDITION_FAILED),
+            KvStoreError::TxnConflict => OutcomeKind::DefiniteFail(ERR_TXN_CONFLICT),
+            KvStoreError::RpcTimeout => OutcomeKind::IndeterminateInfo(ERR_TIMEOUT),
+            KvStoreError::WalFlushUncertain => OutcomeKind::IndeterminateInfo(ERR_CRASH_UNCERTAIN),
+        }
+    }
+}
+
+pub copy enum OutCmd {
+    Send(u64, u64),
+    ReplyToClient(u64),
+    SetTimer(u64, u64),
+    AppendWal(u64),
+    FlushWal,
+    AcquireResource(u64),
+    RetireResource(u64),
+    ReadClock(u64),
+    LoadRecord(u64),
+}
+
+// One collector for all effects preserves program order, including a
+// reply between an append and a flush, and the prefix before a raise.
+linear effect Journal {
+    fn record(command: OutCmd);
+}
+
+pub struct Footprint {
+    pub reads: ChunkSeq[u64],
+    pub writes: ChunkSeq[u64],
+}
+
+pub struct Capture[S] {
+    pub after: S,
+    pub commands: ChunkSeq[OutCmd],
+    pub failure: Option[OutcomeKind],
+    pub footprint: Footprint,
+}
+
+fn touch(inout ids: ChunkSeq[u64], id: u64) {
+    for present in ids.as_slice() {
+        if id == present {
+            return;
+        }
+    }
+    let mut at = ids.len();
+    ids.push(id);
+    loop {
+        if at == 0 {
+            break;
+        }
+        let prev = ids.try_get(at -% 1).unwrap_or(id);
+        if prev < id {
+            break;
+        }
+        ids.try_set(at, prev);
+        at = at -% 1;
+    }
+    ids.try_set(at, id);
+}
+
+fn footprint(event: ActorEvent, in commands: Slice[OutCmd]) -> Footprint {
+    let mut result = Footprint { reads: ChunkSeq::new[u64](), writes: ChunkSeq::new[u64]() };
+    // A node owns its local storage, timers and incoming mailbox. Clients
+    // occupy the disjoint upper half of the scheduler's resource space.
+    touch(inout result.writes, event.node);
+    touch(inout result.reads, event.sender);
+    for command in commands {
+        match command {
+            OutCmd::Send(peer, _) => touch(inout result.writes, peer),
+            OutCmd::ReplyToClient(_) => {
+                if let Option::Some(id) = event.client {
+                    touch(inout result.writes, id | CLIENT_RESOURCE);
+                }
+            },
+            _ => {},
+        }
+    }
+    result
+}
+
+const CLIENT_RESOURCE: u64 = 0x8000000000000000;
+
+pub fn capture_step[S: mod copy, E: mod copy + OutcomeClass](
+    initial: S,
+    event: ActorEvent,
+    now: u64,
+    durable: u64,
+    actor: fn(inout S, ActorEvent) -> Unit eff [ChorusNet, Storage, Clock, Fail[E]],
+) -> Capture[S] {
+    let mut local = initial;
+    let (raised, commands) = handle Journal state log = ChunkSeq::new[OutCmd]() in {
+        handle ChorusNet in {
+            handle Clock in {
+                handle Storage state tail = durable in {
+                    handle Fail[E] in {
+                        actor(inout local, event);
+                        Option::None
+                    } with {
+                        return outcome => outcome,
+                        raise(error, _) => Option::Some(error),
+                    }
+                } with {
+                    return (value, _) => value,
+                    last_record(tail, k) => {
+                        Journal::record(OutCmd::LoadRecord(tail));
+                        k(tail, tail)
+                    },
+                    append_record(value, tail, k) => {
+                        Journal::record(OutCmd::AppendWal(value));
+                        k((), value)
+                    },
+                    flush(tail, k) => {
+                        Journal::record(OutCmd::FlushWal);
+                        k((), tail)
+                    },
+                    acquire(resource, tail, k) => {
+                        Journal::record(OutCmd::AcquireResource(resource));
+                        k((), tail)
+                    },
+                    retire(resource, tail, k) => {
+                        Journal::record(OutCmd::RetireResource(resource));
+                        k((), tail)
+                    },
+                }
+            } with {
+                return value => value,
+                now_ns(k) => {
+                    Journal::record(OutCmd::ReadClock(now));
+                    k(now)
+                },
+                arm(deadline, payload, k) => {
+                    Journal::record(OutCmd::SetTimer(deadline, payload));
+                    k(())
+                },
+            }
+        } with {
+            return value => value,
+            send(peer, payload, k) => {
+                Journal::record(OutCmd::Send(peer, payload));
+                k(())
+            },
+            reply(payload, k) => {
+                Journal::record(OutCmd::ReplyToClient(payload));
+                k(())
+            },
+        }
+    } with {
+        return (outcome, log) => (outcome, log),
+        record(command, log, k) => {
+            let mut next = log;
+            next.push(command);
+            k((), sink next)
+        },
+    };
+    let touched = footprint(event, in commands.as_slice());
+    let failure = match raised {
+        Option::Some(error) => Option::Some(classify_op(in error, Transport::Delivered)),
+        Option::None => Option::None,
+    };
+    Capture { after: local, commands, failure, footprint: touched }
+}
+
+test {
+    fn test_duplicate_send_preserves_other_footprints() -> bool {
+        let mut ids = ChunkSeq::new[u64]();
+        touch(inout ids, 3);
+        touch(inout ids, 1);
+        touch(inout ids, 1);
+        ids.len() == 2 && ids.try_get(1) == Option::Some(3)
+    }
+
+    fn handler(inout value: u64, event: ActorEvent)
+        eff [ChorusNet, Storage, Clock, Fail[KvStoreError]] {
+        value = Storage::last_record() +% event.payload;
+        Storage::append_record(value);
+        Clock::arm(Clock::now_ns() +% 1, Storage::last_record());
+        ChorusNet::send(2, value);
+        if event.payload == 0 {
+            Fail::raise(KvStoreError::WalFlushUncertain);
+        }
+        Storage::flush();
+        ChorusNet::reply(value);
+    }
+
+    // @case replies(7, true)
+    // @case raised_after_write(0, false)
+    fn test_lexical_capture(payload: u64, success: bool) -> bool {
+        let event = ActorEvent {
+            node: 0,
+            epoch: 1,
+            sender: 1,
+            client: Option::Some(3),
+            kind: EventKind::Message,
+            payload,
+        };
+        let result = capture_step[u64, KvStoreError](0, event, 10, 4, handler);
+        if result.after != 4 +% payload
+            || result.commands.try_get(4) != Option::Some(OutCmd::SetTimer(11, result.after))
+            || result.footprint.writes.try_get(1) != Option::Some(2)
+        {
+            return false;
+        }
+        if success {
+            result.commands.try_get(6) == Option::Some(OutCmd::FlushWal)
+                && result.commands.try_get(7) == Option::Some(OutCmd::ReplyToClient(11))
+                && result.failure.is_none()
+        } else {
+            result.commands.len() == 6
+                && result.failure
+                    == Option::Some(OutcomeKind::IndeterminateInfo(ERR_CRASH_UNCERTAIN))
+        }
+    }
+}

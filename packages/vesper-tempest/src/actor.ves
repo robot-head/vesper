@@ -1,0 +1,768 @@
+// StateSpace runs the captured effects of a handler in program order.
+// Each invocation starts at a delivery or timer. Its first perform is
+// applied immediately. Later performs are separate suspension points so
+// a crash can intervene between append, flush and reply.
+use @vesper-std/sugar::guard;
+use self::capture::{ActorEvent, Capture, EventKind, OutCmd};
+use self::epoch::{append, crash_and_recover, finish_flush, open_log, start_flush};
+use self::explore::Action;
+use self::history::OutcomeKind;
+use self::nemesis::{CrashChoice, GrudgeTopology, link_allowed};
+use self::symmetry::{Atom, Fact, TempestWorld, parts, world};
+
+pub copy enum Network {
+    Ordered,
+    UnorderedNonDuplicating,
+}
+
+pub copy struct ActorClusterSpec {
+    pub network: Network,
+    pub symmetry: bool,
+    pub max_permutations: u64,
+    pub max_torn_bytes: u32,
+    pub max_actions: u64,
+}
+
+pub copy enum ActorStep {
+    Deliver(u64),
+    DropMsg(u64),
+    FireTimer(u64),
+    Crash(u64, CrashChoice),
+    RecoverEpoch(u64),
+    HealLink(u64),
+    Resume(u64),
+}
+
+// Fact kind is part of the encoding. The identity-bearing fields of every
+// fact, including queued effects, are visible to the same rewrite plan.
+pub enum Relation: _ {
+    Replica,
+    Packet,
+    WakeAt,
+    Partitioned,
+    Durable,
+    Volatile,
+    OwnerLive,
+    OwnerLost,
+    Receipt,
+    FailedReply,
+    UncertainReply,
+    Controls,
+    Faulted,
+    Sending,
+    Answering,
+    Scheduling,
+    Writing,
+    Syncing,
+    Taking,
+    Returning,
+    ReadingClock,
+    ReadingStorage,
+    Rejecting,
+    Uncertain,
+}
+
+const RUNNING: u64 = 1;
+const STOPPED: u64 = 0;
+fn absent() -> Atom { Atom::Scalar(0) }
+
+const MAX_NODES: u64 = 16;
+const MAX_TEAR: u32 = 64;
+
+pub fn homogeneous(
+    nodes: u64,
+    clients: u64,
+    initial: u64,
+    drops: u64,
+    crashes: u64,
+) -> TempestWorld {
+    let mut w = world(nodes, clients);
+    for i in 0..nodes {
+        w.facts.push(Fact {
+            kind: Relation::Replica,
+            owner: Atom::NodeId(i),
+            peer: Atom::Scalar(RUNNING),
+            token: Atom::EpochToken(0),
+            position: initial,
+            data: Atom::Scalar(initial),
+        });
+    }
+    w.facts.push(Fact {
+        kind: Relation::Controls,
+        owner: absent(),
+        peer: Atom::Scalar(drops),
+        token: absent(),
+        position: 0,
+        data: Atom::Scalar(crashes),
+    });
+    w
+}
+
+pub fn value(atom: Atom) -> u64 {
+    let (_, payload) = parts(atom);
+    payload
+}
+
+fn client_atom(client: Option[u64]) -> Atom {
+    match client {
+        Option::Some(id) => Atom::ClientId(id),
+        Option::None => absent(),
+    }
+}
+
+fn client_id(token: Atom) -> Option[u64] {
+    match token {
+        Atom::ClientId(id) => Option::Some(id),
+        _ => Option::None,
+    }
+}
+
+pub fn lookup(in w: TempestWorld, kind: u64, owner: Atom) -> Option[Fact] {
+    for f in w.facts.as_slice() {
+        if f.kind == kind && f.owner == owner {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+pub fn local(in w: TempestWorld, node: u64) -> Option[u64] {
+    match lookup(in w, Relation::Replica, Atom::NodeId(node)) {
+        Option::Some(replica) => Option::Some(value(replica.data)),
+        Option::None => Option::None,
+    }
+}
+
+fn online(in w: TempestWorld, node: Atom) -> bool {
+    match lookup(in w, Relation::Replica, node) {
+        Option::Some(f) => value(f.peer) == RUNNING,
+        Option::None => false,
+    }
+}
+
+pub fn packet(
+    inout w.{facts}: TempestWorld,
+    src: u64,
+    dst: u64,
+    client: Option[u64],
+    payload: u64,
+    network: Network,
+) {
+    let mut position: u64 = 0;
+    let owner = Atom::NodeId(src);
+    let peer = Atom::NodeId(dst);
+    if network == Network::Ordered {
+        for f in w.facts.as_slice() {
+            if f.kind == Relation::Packet
+                && f.owner == owner
+                && f.peer == peer
+                && f.position >= position
+            {
+                position = f.position +% 1;
+            }
+        }
+    }
+    w.facts.push(Fact {
+        kind: Relation::Packet,
+        owner,
+        peer,
+        token: client_atom(client),
+        position,
+        data: Atom::Scalar(payload),
+    });
+}
+
+pub fn partition(inout w.{facts, nodes}: TempestWorld, topology: GrudgeTopology) {
+    for src in 0..w.nodes {
+        for dst in 0..w.nodes {
+            if !link_allowed(
+                topology,
+                wrapping_u32(w.nodes),
+                wrapping_u32(src),
+                wrapping_u32(dst),
+            ) {
+                w.facts.push(Fact {
+                    kind: Relation::Partitioned,
+                    owner: Atom::NodeId(src),
+                    peer: Atom::NodeId(dst),
+                    token: absent(),
+                    position: 0,
+                    data: absent(),
+                });
+            }
+        }
+    }
+}
+
+fn deliverable(in w: TempestWorld, f: Fact) -> bool {
+    if !online(in w, f.peer) || busy(in w, f.peer) {
+        return false;
+    }
+    for g in w.facts.as_slice() {
+        if g.owner == f.owner
+            && g.peer == f.peer
+            && (g.kind == Relation::Partitioned
+                || (g.kind == Relation::Packet && g.position < f.position))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn command(kind: u64) -> bool {
+    kind >= Relation::Sending && kind <= Relation::Uncertain
+}
+
+fn busy(in w: TempestWorld, node: Atom) -> bool {
+    for f in w.facts.as_slice() {
+        if f.owner == node && command(f.kind) {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_command(in w: TempestWorld, f: Fact) -> bool {
+    for other in w.facts.as_slice() {
+        if command(other.kind) && other.owner == f.owner && other.position < f.position {
+            return false;
+        }
+    }
+    true
+}
+
+fn count(in w: TempestWorld, node: Atom, kind: u64) -> u64 {
+    let mut n: u64 = 0;
+    for f in w.facts.as_slice() {
+        if f.owner == node && f.kind == kind {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn earliest(in w: TempestWorld) -> Option[u64] {
+    let mut at: Option[u64] = Option::None;
+    for f in w.facts.as_slice() {
+        if f.kind == Relation::WakeAt
+            && online(in w, f.owner)
+            && !busy(in w, f.owner)
+            && f.position <= at.unwrap_or(f.position)
+        {
+            at = Option::Some(f.position);
+        }
+    }
+    at
+}
+
+// Call on a canonical snapshot. The phases, sorted facts and ascending
+// node/cut positions give stable, zero-based action indices.
+pub fn enabled(in w: TempestWorld, spec: ActorClusterSpec) -> Option[ChunkSeq[ActorStep]] {
+    if w.nodes == 0 || w.nodes > MAX_NODES || spec.max_torn_bytes > MAX_TEAR {
+        return Option::None;
+    }
+    guard let Option::Some(control) = lookup(in w, Relation::Controls, absent()) else {
+        return Option::None;
+    };
+    let mut actions = ChunkSeq::new[ActorStep]();
+    let first_timer = earliest(in w);
+    let mut previous: Option[Fact] = Option::None;
+    let mut i: u64 = 0;
+    for f in w.facts.as_slice() {
+        if previous != Option::Some(f) {
+            if f.kind == Relation::Packet {
+                if deliverable(in w, f) {
+                    actions.push(ActorStep::Deliver(i));
+                }
+                if value(control.peer) > 0 {
+                    actions.push(ActorStep::DropMsg(i));
+                }
+            } else if f.kind == Relation::WakeAt
+                && first_timer == Option::Some(f.position)
+                && online(in w, f.owner)
+                && !busy(in w, f.owner)
+            {
+                actions.push(ActorStep::FireTimer(i));
+            } else if f.kind == Relation::Partitioned {
+                actions.push(ActorStep::HealLink(i));
+            } else if command(f.kind) && next_command(in w, f) {
+                actions.push(ActorStep::Resume(i));
+            }
+        }
+        previous = Option::Some(f);
+        i = i +% 1;
+    }
+    for node in 0..w.nodes {
+        let owner = Atom::NodeId(node);
+        if !online(in w, owner) {
+            actions.push(ActorStep::RecoverEpoch(node));
+        } else if value(control.data) > 0 {
+            let n = count(in w, owner, Relation::Volatile);
+            for whole in 0..(n +% 1) {
+                let max = if whole == n {
+                    0
+                } else {
+                    widen_u64(spec.max_torn_bytes)
+                };
+                for torn in 0..(max +% 1) {
+                    if actions.len() >= spec.max_actions {
+                        return Option::None;
+                    }
+                    actions.push(ActorStep::Crash(
+                        node,
+                        CrashChoice {
+                            persisted_records: wrapping_u32(whole),
+                            torn_bytes: wrapping_u32(torn),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    if actions.len() > spec.max_actions {
+        Option::None
+    } else {
+        Option::Some(actions)
+    }
+}
+
+// Faults are optional. Fair classes are invariant under id permutations.
+enum FairClass: _ {
+    Delivery,
+    Tick,
+    Restart,
+    Healing,
+    Continuation,
+}
+
+pub fn action(step: ActorStep, id: u64) -> Action {
+    let fairness: Option[u64] = match step {
+        ActorStep::Deliver(_) => Option::Some(FairClass::Delivery),
+        ActorStep::FireTimer(_) => Option::Some(FairClass::Tick),
+        ActorStep::RecoverEpoch(_) => Option::Some(FairClass::Restart),
+        ActorStep::HealLink(_) => Option::Some(FairClass::Healing),
+        ActorStep::Resume(_) => Option::Some(FairClass::Continuation),
+        _ => Option::None,
+    };
+    Action { id, fairness }
+}
+
+fn remove(inout w.{facts}: TempestWorld, index: u64) -> Option[Fact] {
+    let selected = w.facts.try_get(index);
+    if selected.is_some() {
+        if let Option::Some(last) = w.facts.pop() {
+            if index < w.facts.len() {
+                w.facts.try_set(index, last);
+            }
+        }
+    }
+    selected
+}
+
+fn change(inout w.{facts}: TempestWorld, fact: Fact) {
+    let mut i: u64 = 0;
+    for f in w.facts.as_slice() {
+        if f.owner == fact.owner && f.kind == fact.kind {
+            break;
+        }
+        i = i +% 1;
+    }
+    w.facts.try_set(i, fact);
+}
+
+pub fn latest(in w: TempestWorld, owner: Atom, durable_only: bool) -> u64 {
+    let mut end: u64 = 0;
+    let mut record: u64 = 0;
+    for f in w.facts.as_slice() {
+        if f.owner == owner
+            && f.position >= end
+            && (f.kind == Relation::Durable || (!durable_only && f.kind == Relation::Volatile))
+        {
+            record = value(f.data);
+            end = f.position;
+        }
+    }
+    record
+}
+
+fn record(node: Atom, lsn: u64, payload: u64, durable: bool) -> Fact {
+    Fact {
+        kind: if durable {
+            Relation::Durable
+        } else {
+            Relation::Volatile
+        },
+        owner: node,
+        peer: absent(),
+        token: absent(),
+        position: lsn,
+        data: Atom::Scalar(payload),
+    }
+}
+
+fn commit(inout w.{facts}: TempestWorld, owner: Atom) {
+    for i in 0..w.facts.len() {
+        if let Option::Some(f) = w.facts.try_get(i) {
+            if f.kind == Relation::Volatile && f.owner == owner {
+                w.facts.try_set(i, record(owner, f.position, value(f.data), true));
+            }
+        }
+    }
+}
+
+fn stage(node: Atom, client: Atom, order: u64, cmd: OutCmd) -> Fact {
+    let mut f = Fact {
+        kind: Relation::Writing,
+        owner: node,
+        peer: absent(),
+        token: client,
+        position: order,
+        data: absent(),
+    };
+    match cmd {
+        OutCmd::Send(to, payload) => {
+            f.kind = Relation::Sending;
+            f.peer = Atom::NodeId(to);
+            f.data = Atom::Scalar(payload);
+        },
+        OutCmd::ReplyToClient(payload) => {
+            f.kind = Relation::Answering;
+            f.data = Atom::Scalar(payload);
+        },
+        OutCmd::SetTimer(deadline, payload) => {
+            f.kind = Relation::Scheduling;
+            f.peer = Atom::Scalar(deadline);
+            f.data = Atom::Scalar(payload);
+        },
+        OutCmd::AppendWal(payload) => f.data = Atom::Scalar(payload),
+        OutCmd::FlushWal => f.kind = Relation::Syncing,
+        OutCmd::AcquireResource(resource) => {
+            f.kind = Relation::Taking;
+            f.data = Atom::Scalar(resource);
+        },
+        OutCmd::RetireResource(resource) => {
+            f.kind = Relation::Returning;
+            f.data = Atom::Scalar(resource);
+        },
+        OutCmd::ReadClock(now) => {
+            f.kind = Relation::ReadingClock;
+            f.data = Atom::Scalar(now);
+        },
+        OutCmd::LoadRecord(payload) => {
+            f.kind = Relation::ReadingStorage;
+            f.data = Atom::Scalar(payload);
+        },
+    }
+    f
+}
+
+fn invalid(inout w.{facts}: TempestWorld, owner: Atom) {
+    w.facts.push(Fact {
+        kind: Relation::Faulted,
+        owner,
+        peer: absent(),
+        token: absent(),
+        position: 0,
+        data: absent(),
+    });
+}
+
+fn obligation(inout w: TempestWorld, f: Fact) {
+    let mut index: u64 = 0;
+    for prior in w.facts.as_slice() {
+        if prior.kind == Relation::OwnerLive && prior.owner == f.owner && prior.data == f.data {
+            break;
+        }
+        index = index +% 1;
+    }
+    if f.kind == Relation::Taking && index == w.facts.len() {
+        if let Option::Some(local) = lookup(in w, Relation::Replica, f.owner) {
+            w.facts.push(Fact {
+                kind: Relation::OwnerLive,
+                owner: f.owner,
+                peer: absent(),
+                token: local.token,
+                position: 0,
+                data: f.data,
+            });
+        }
+    } else if f.kind == Relation::Returning && index < w.facts.len() {
+        remove(inout w, index);
+    } else {
+        invalid(inout w, f.owner);
+    }
+}
+
+fn perform_one(inout w: TempestWorld, f: Fact, now: u64, network: Network) {
+    if f.kind == Relation::Sending {
+        if value(f.peer) < w.nodes {
+            packet(
+                inout w,
+                value(f.owner),
+                value(f.peer),
+                client_id(f.token),
+                value(f.data),
+                network,
+            );
+        } else {
+            invalid(inout w, f.owner);
+        }
+    } else if f.kind == Relation::Scheduling {
+        w.facts.push(Fact {
+            kind: Relation::WakeAt,
+            owner: f.owner,
+            peer: absent(),
+            token: f.token,
+            position: value(f.peer),
+            data: f.data,
+        });
+    } else if f.kind == Relation::Writing {
+        let lsn = count(in w, f.owner, Relation::Durable)
+            +% count(in w, f.owner, Relation::Volatile)
+            +% 1;
+        w.facts.push(record(f.owner, lsn, value(f.data), false));
+    } else if f.kind == Relation::Syncing {
+        commit(inout w, f.owner);
+    } else if f.kind == Relation::Taking || f.kind == Relation::Returning {
+        obligation(inout w, f);
+    } else if f.kind == Relation::Answering
+        || f.kind == Relation::Rejecting
+        || f.kind == Relation::Uncertain
+    {
+        let kind = if f.kind == Relation::Answering {
+            Relation::Receipt
+        } else if f.kind == Relation::Rejecting {
+            Relation::FailedReply
+        } else {
+            Relation::UncertainReply
+        };
+        w.facts.push(Fact {
+            kind,
+            owner: f.token,
+            peer: f.owner,
+            token: absent(),
+            position: now,
+            data: f.data,
+        });
+    }
+}
+
+// The last perform is the ledger boundary. A still-live acquisition
+// during an invocation is permitted to become a LostOwner on crash.
+fn check_boundary(inout w: TempestWorld, owner: Atom) {
+    if !busy(in w, owner) && lookup(in w, Relation::OwnerLive, owner).is_some() {
+        invalid(inout w, owner);
+    }
+}
+
+fn capture_commands(
+    inout w: TempestWorld,
+    replica: Fact,
+    client: Atom,
+    now: u64,
+    network: Network,
+    in captured: Capture[u64],
+) {
+    let mut updated = replica;
+    updated.data = Atom::Scalar(captured.after);
+    change(inout w, updated);
+    let mut i: u64 = 0;
+    for cmd in captured.commands.as_slice() {
+        let f = stage(replica.owner, client, i, cmd);
+        if i == 0 {
+            perform_one(inout w, f, now, network);
+        } else {
+            w.facts.push(f);
+        }
+        i = i +% 1;
+    }
+    if let Option::Some(error) = captured.failure {
+        let (kind, code): (u64, u16) = match error {
+            OutcomeKind::DefiniteFail(c) => (Relation::Rejecting, c),
+            OutcomeKind::IndeterminateInfo(c) => (Relation::Uncertain, c),
+        };
+        let f = Fact {
+            kind,
+            owner: replica.owner,
+            peer: absent(),
+            token: client,
+            position: i,
+            data: Atom::Scalar(widen_u64(code)),
+        };
+        if i == 0 {
+            perform_one(inout w, f, now, network);
+        } else {
+            w.facts.push(f);
+        }
+    }
+    check_boundary(inout w, replica.owner);
+}
+
+// The sorted snapshot visits Durable before Volatile, in LSN order.
+// Reconstruct this node's medium using the session codec, and let the
+// recovery scanner (not the requested cut length) determine its prefix.
+fn crash(inout w.{facts}: TempestWorld, owner: Atom, cut: CrashChoice, now: u64) -> bool {
+    let mut log = open_log();
+    for f in w.facts.as_slice() {
+        if f.owner == owner && f.kind == Relation::Durable && !append(inout log, value(f.data)) {
+            return false;
+        }
+    }
+    if !start_flush(inout log, 0) || !finish_flush(inout log) {
+        return false;
+    }
+    for f in w.facts.as_slice() {
+        if f.owner == owner && f.kind == Relation::Volatile && !append(inout log, value(f.data)) {
+            return false;
+        }
+    }
+    if !start_flush(inout log, 1) {
+        return false;
+    }
+    guard let Option::Some(recovered) = crash_and_recover(inout log, cut) else {
+        return false;
+    };
+    let mut kept: u64 = 0;
+    for i in 0..w.facts.len() {
+        if let Option::Some(fact) = w.facts.try_get(i) {
+            let mut f = fact;
+            if f.kind == Relation::Packet && (f.owner == owner || f.peer == owner) {
+                continue;
+            }
+            if f.owner == owner {
+                if command(f.kind)
+                    || f.kind == Relation::WakeAt
+                    || f.kind == Relation::Durable
+                    || f.kind == Relation::Volatile
+                {
+                    continue;
+                }
+                if f.kind == Relation::Replica {
+                    f.peer = Atom::Scalar(STOPPED);
+                    f.data = Atom::Scalar(f.position);
+                } else if f.kind == Relation::OwnerLive {
+                    f.kind = Relation::OwnerLost;
+                    f.position = now;
+                }
+            }
+            w.facts.try_set(kept, f);
+            kept = kept +% 1;
+        }
+    }
+    w.facts.truncate(kept);
+    let mut lsn: u64 = 0;
+    for data in recovered.records.as_slice() {
+        lsn = lsn +% 1;
+        w.facts.push(record(owner, lsn, data, true));
+    }
+    true
+}
+
+pub fn valid(in w: TempestWorld) -> bool {
+    for f in w.facts.as_slice() {
+        if f.kind == Relation::Faulted {
+            return false;
+        }
+    }
+    true
+}
+
+// Apply a choice from enabled() to a copy of that same canonical world.
+pub fn apply(
+    inout w: TempestWorld,
+    step: ActorStep,
+    network: Network,
+    dispatch: fn(u64, ActorEvent, u64, u64) -> Capture[u64],
+) -> bool {
+    guard let Option::Some(settings) = lookup(in w, Relation::Controls, absent()) else {
+        return false;
+    };
+    let mut control = settings;
+    let mut event = ActorEvent {
+        node: 0,
+        epoch: 0,
+        sender: 0,
+        client: Option::None,
+        kind: EventKind::Message,
+        payload: 0,
+    };
+    match step {
+        ActorStep::DropMsg(index) => {
+            if value(control.peer) == 0 || remove(inout w, index).is_none() {
+                return false;
+            }
+            control.peer = Atom::Scalar(value(control.peer) -% 1);
+            change(inout w, control);
+            return true;
+        },
+        ActorStep::Crash(node, cut) => {
+            if value(control.data) == 0 {
+                return false;
+            }
+            control.data = Atom::Scalar(value(control.data) -% 1);
+            change(inout w, control);
+            return crash(inout w, Atom::NodeId(node), cut, control.position);
+        },
+        ActorStep::HealLink(index) => return remove(inout w, index).is_some(),
+        ActorStep::Resume(index) => {
+            guard let Option::Some(f) = remove(inout w, index) else {
+                return false;
+            };
+            perform_one(inout w, f, control.position, network);
+            check_boundary(inout w, f.owner);
+            return true;
+        },
+        ActorStep::RecoverEpoch(node) => {
+            event.node = node;
+            event.sender = node;
+            event.kind = EventKind::Restarted;
+        },
+        ActorStep::Deliver(index) | ActorStep::FireTimer(index) => {
+            guard let Option::Some(f) = remove(inout w, index) else {
+                return false;
+            };
+            event.sender = value(f.owner);
+            event.client = client_id(f.token);
+            event.payload = value(f.data);
+            if f.kind == Relation::WakeAt {
+                event.kind = EventKind::Timer;
+                event.node = event.sender;
+                if f.position > control.position {
+                    control.position = f.position;
+                    change(inout w, control);
+                }
+            } else {
+                event.node = value(f.peer);
+            }
+        },
+    }
+    let node = Atom::NodeId(event.node);
+    guard let Option::Some(row) = lookup(in w, Relation::Replica, node) else {
+        return false;
+    };
+    let mut replica = row;
+    let tail = if count(in w, node, Relation::Durable) +% count(in w, node, Relation::Volatile)
+        == 0
+    {
+        row.position
+    } else {
+        latest(in w, node, false)
+    };
+    if event.kind == EventKind::Restarted {
+        replica.token = Atom::EpochToken(value(row.token) +% 1);
+        replica.peer = Atom::Scalar(RUNNING);
+        replica.data = Atom::Scalar(tail);
+    }
+    event.epoch = value(replica.token);
+    let captured = dispatch(value(replica.data), event, control.position, tail);
+    capture_commands(
+        inout w,
+        replica,
+        client_atom(event.client),
+        control.position,
+        network,
+        in captured,
+    );
+    true
+}

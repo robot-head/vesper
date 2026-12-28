@@ -1,0 +1,127 @@
+// Closed batches of co-enabled actor invocations can use Crucible's
+// dynamic partial order reduction. Each invocation runs once. Arrival of
+// another message, a timer or a fault starts a new batch. Fairness checks
+// always retain the full graph, including cycle-closing edges.
+use @vesper/crucible::{
+    Choose,
+    Search,
+    search_backtrack,
+    search_child,
+    search_choose,
+    search_footprint,
+    search_key,
+    search_new,
+    search_prefix,
+    search_root,
+};
+use self::capture::Footprint;
+use self::scc::word;
+
+const NO_CACHE_KEY: u64 = 0xffffffffffffffff;
+const PROCESS_AND_FOOTPRINT: u64 = 2;
+
+pub struct Schedules {
+    pub width: u64,
+    pub count: u64,
+    pub order: ChunkSeq[u64],
+    pub limited: bool,
+}
+
+fn push_remaining(inout search: Search, in footprints: Slice[u64], initial: bool) {
+    let prefix = search_prefix(in search);
+    let mut ran = ChunkSeq::new[bool]();
+    ran.resize(footprints.len(), false);
+    for process in prefix.as_slice() {
+        ran.try_set(process, true);
+    }
+    let mut enabled = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    let remaining = footprints.len() -% prefix.len();
+    enabled.resize(remaining, 0);
+    next.resize(remaining *% PROCESS_AND_FOOTPRINT, 0);
+    let mut i: u64 = 0;
+    for process in 0..footprints.len() {
+        if !ran.try_get(process).unwrap_or(false) {
+            enabled.try_set(i, process);
+            let at = i *% PROCESS_AND_FOOTPRINT;
+            next.try_set(at, process);
+            next.try_set(at +% 1, word(in footprints, process));
+            i = i +% 1;
+        }
+    }
+    if initial {
+        search_root(inout search, in enabled.as_slice(), in next.as_slice(), NO_CACHE_KEY);
+    } else {
+        search_child(inout search, false, in enabled.as_slice(), in next.as_slice());
+        search_key(inout search, NO_CACHE_KEY);
+    }
+}
+
+pub fn schedules(in batch: Slice[Footprint], max_schedules: u64) -> Schedules {
+    let mut search = search_new(true, false, 0, false);
+    let empty = ChunkSeq::new[u64]();
+    let mut ids = ChunkSeq::new[u64]();
+    ids.resize(batch.len(), 0);
+    let mut i: u64 = 0;
+    for fp in batch {
+        let id = search_footprint(
+            inout search,
+            in fp.reads.as_slice(),
+            in fp.writes.as_slice(),
+            false,
+            in empty.as_slice(),
+        );
+        ids.try_set(i, id);
+        i = i +% 1;
+    }
+    push_remaining(inout search, in ids.as_slice(), true);
+    let mut result = Schedules {
+        width: batch.len(),
+        count: 0,
+        order: ChunkSeq::new[u64](),
+        limited: false,
+    };
+    loop {
+        let pick = search_choose(inout search);
+        if pick.code == Choose::Run {
+            push_remaining(inout search, in ids.as_slice(), false);
+        } else {
+            if pick.code == Choose::Quiesced {
+                if result.count == max_schedules {
+                    result.limited = true;
+                    break;
+                }
+                let prefix = search_prefix(in search);
+                result.order.extend(in prefix.as_slice());
+                result.count = result.count +% 1;
+            }
+            if !search_backtrack(inout search) {
+                break;
+            }
+        }
+    }
+    result
+}
+
+test {
+    fn writing(id: u64) -> Footprint {
+        let mut writes = ChunkSeq::new[u64]();
+        writes.push(id);
+        Footprint { reads: ChunkSeq::new[u64](), writes }
+    }
+
+    // @case independent(1, 2, 1, false)
+    // @case conflicting(0, 2, 2, false)
+    // @case incomplete(0, 1, 1, true)
+    fn test_batch_reduction(id: u64, limit: u64, count: u64, limited: bool) -> bool {
+        let mut batch = ChunkSeq::new[Footprint]();
+        batch.push(writing(0));
+        batch.push(writing(id));
+        let result = schedules(in batch.as_slice(), limit);
+        result.count == count
+            && result.limited == limited
+            && result.order.len() == count *% 2
+            && result.order.try_get(0) == Option::Some(0)
+            && result.order.try_get(1) == Option::Some(1)
+    }
+}
