@@ -106,6 +106,7 @@ use self::mirrors::{book_next, mirror_forget, mirror_pack, mirror_ready, mirror_
 use self::package_check::{
     PackageChecks,
     advance,
+    forget_documents,
     package_checks,
     route_change,
     route_close,
@@ -1129,7 +1130,21 @@ fn accept_mirror(
 // is not analyzed, and its notifications are ignored.
 // After a message too large to take, which may have changed any open
 // document: clears their diagnostics, forgets them and tells the user.
-fn drop_all(inout s: Server, limits: Plimits) -> Next {
+fn drop_all(
+    inout s.{
+        checked_docs,
+        error,
+        formatting_docs,
+        mirrors,
+        r#out,
+        packages,
+        payload,
+        published,
+        revisions,
+        snapshots
+    }: Server,
+    limits: Plimits,
+) -> Next eff [Ffi[StdProcess]] {
     for i in 0..doc_count(in s.formatting_docs) {
         let mut uri = ChunkSeq::new[u8]();
         let mut text = ChunkSeq::new[u8]();
@@ -1147,6 +1162,12 @@ fn drop_all(inout s: Server, limits: Plimits) -> Next {
     s.checked_docs = documents();
     s.formatting_docs = formatting_documents();
     reset_mirrors(inout s);
+    let mut outbox = ChunkSeq::new[u8]();
+    forget_documents(inout s.packages, inout outbox);
+    match send_outbox(inout s, limits, in outbox.as_slice()) {
+        Next::NextGo => {},
+        other => return other,
+    }
     let mut told = ChunkSeq::new[u8]();
     told.extend(in OVERSIZED_HEAD.as_bytes());
     push_u64(inout told, limits.max_body_bytes);
@@ -2000,6 +2021,12 @@ fn serve_live_with_views(
                 break;
             }
         }
+        if start >= KEEP_HANDLED {
+            let mut rest: ChunkSeq[u8] = ChunkSeq::new();
+            rest.extend(in pending[start..pending.len()]);
+            pending = rest;
+            start = 0;
+        }
         let mut cursor = Cursor { pos: 0 };
         let read = read_step(in pending[start..pending.len()], inout cursor, framing);
         let partial = match read.step {
@@ -2162,12 +2189,6 @@ fn serve_live_with_views(
                 ok = false;
                 break;
             }
-        }
-        if start >= KEEP_HANDLED {
-            let mut rest: ChunkSeq[u8] = ChunkSeq::new();
-            rest.extend(in pending[start..pending.len()]);
-            pending = rest;
-            start = 0;
         }
     }
     stop(inout s.packages);

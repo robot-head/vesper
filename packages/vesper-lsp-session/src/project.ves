@@ -663,8 +663,12 @@ fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) 
 }
 
 // The token after `->` in the declaration of the function at `decl` of
-// `module`, or NONE.
+// `module`, or NONE. A generator writes what it yields there, not what a call
+// of it returns.
 fn result_at(in module: Module, decl: u64) -> u64 {
+    if decl >= 2 && is(in module, decl -% 2, in "gen") {
+        return NONE;
+    }
     let mut at = decl +% 1;
     if is(in module, at, in "[") {
         at = closing(in module, at) +% 1;
@@ -708,9 +712,33 @@ fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Dec
     written_type(inout project, in module, at +% 2, depth)
 }
 
+// Whether the `use` of `module` that binds `written` imports the item `owner`.
+fn imports_as(in module: Module, in written: Slice[u8], in owner: Slice[u8]) -> bool {
+    let Option::Some(path) = bound_path(
+        in module.text.as_slice(),
+        in module.tokens.as_slice(),
+        in written,
+    ) else {
+        return false;
+    };
+    let count = path.segments.len();
+    if count == 0 {
+        return false;
+    }
+    let original = name_at(in module, path.segments.try_get(count -% 1).unwrap_or(NONE));
+    original.as_slice().eq(in owner)
+}
+
 // The method `name` in an `impl` block of the module `id` for the type `owner`
-// names.
-fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u8]) -> Decl {
+// names. With `foreign`, the type is declared elsewhere, and the block must be
+// for a name that `id` imports it as.
+fn method_in(
+    in project: Project,
+    id: u64,
+    in owner: Slice[u8],
+    foreign: bool,
+    in name: Slice[u8],
+) -> Decl {
     let module = open_module(in project, id);
     for i in 0..module.tokens.len() {
         if !is(in module, i, in "impl") {
@@ -722,7 +750,12 @@ fn method_in(in project: Project, id: u64, in owner: Slice[u8], in name: Slice[u
             continue;
         }
         let written = name_at(in module, target);
-        if !written.as_slice().eq(in owner) {
+        let matches = if foreign {
+            imports_as(in module, in written.as_slice(), in owner)
+        } else {
+            written.as_slice().eq(in owner)
+        };
+        if !matches {
             continue;
         }
         let close = closing(in module, open);
@@ -793,11 +826,12 @@ fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bo
     let module = open_module(in project, owner.module);
     let type_name = name_at(in module, owner.token);
     if is_called {
-        let own = method_in(in project, owner.module, in type_name.as_slice(), in name);
+        let own = method_in(in project, owner.module, in type_name.as_slice(), false, in name);
         if found(in own) {
             return own;
         }
-        let local = method_in(in project, 0, in type_name.as_slice(), in name);
+        let foreign = owner.module != 0;
+        let local = method_in(in project, 0, in type_name.as_slice(), foreign, in name);
         if found(in local) {
             return local;
         }
@@ -1027,7 +1061,8 @@ fn local_binding(in document: Module, at: u64) -> u64 {
             past_arm = true;
         } else if is(in document, i, in "=>") && depth == 0 && past_arm {
             i = arm_start(in document, i);
-        } else if is(in document, i, in "fn") {
+        } else if is(in document, i, in "fn") && !is(in document, i +% 1, in "(") {
+            // `fn(..)` writes a type; `fn name` starts the enclosing function.
             return NONE;
         } else if word_at(in document, i) {
             let other = name_at(in document, i);
@@ -1080,6 +1115,11 @@ fn called_function(inout project: Project, in document: Module, last: u64, depth
         let type_name = name_at(in document, callee -% 2);
         let owner = type_named(inout project, 0, in type_name.as_slice(), depth);
         return member(in project, in owner, in name.as_slice(), true);
+    }
+    // A parameter or local of that name is what is called, and what it returns
+    // is not followed.
+    if local_binding(in document, callee) != NONE {
+        return no_decl();
     }
     item(inout project, 0, in name.as_slice(), depth)
 }
