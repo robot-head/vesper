@@ -22,6 +22,8 @@ on:
       - .bazelrc
       - BUILD.bazel
       - MODULE.bazel
+      - bootstrap/compiler.json
+      - tools/bazel/bootstrap_vesper.bzl
       - tools/bazel/bootstrap_vesper.BUILD.bazel
       - tools/bazel/stage2_port_builder.bzl
   workflow_dispatch:
@@ -30,7 +32,7 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  actions: read
   pull-requests: read
 
 concurrency:
@@ -42,38 +44,24 @@ jobs:
     name: Approval
     uses: ./.github/workflows/ci-approval.yml
 
+  merge-gate:
+    name: Merge gate
+    needs: approval
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/merge-gate.yml
+
   object:
     name: macOS CLI object (Stage 2 on Linux)
-    needs: approval
+    needs: [approval, merge-gate]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - name: Check out the pull request head for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: .gate
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/actions
-            .aspect
-      - name: Set up Aspect for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
-        with:
-          launcher-version: '2026.52.3'
-          bazelrc-generate: 'false'
-          bazelisk-cache: 'false'
-          disk-cache: 'false'
-      - name: Merge gate
-        if: github.event_name == 'pull_request'
-        uses: ./.gate/.github/actions/merge-gate
-        with:
-          number: ${{ github.event.pull_request.number }}
-          base-ref: ${{ github.event.pull_request.base.ref }}
-          head-sha: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # The Stage 2 seed is in Git LFS.
           lfs: true
@@ -89,9 +77,7 @@ jobs:
 
   macos:
     needs: object
-    # The merge gate runs in `object`, which this job needs: on a pull request
-    # that cannot merge yet the gate cancels the run and fails that job.
-    if: ${{ github.event_name != 'pull_request' || needs.object.result == 'success' }}
+    if: ${{ !cancelled() && needs.object.result == 'success' }}
     name: macOS vesper from the Stage 2 object
     runs-on: macos-latest
     timeout-minutes: 60
@@ -100,13 +86,13 @@ jobs:
         shell: bash
     steps:
       - run: git config --global core.autocrlf false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/bazel
         with:
           cache-name: macos-stage2-driver
       - name: Build the Stage 2 driver with the pinned macOS vesper
         run: bazel build //:stage2_driver
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: macos-vesper-cli-object
           path: target/macos-cli/in
@@ -114,7 +100,7 @@ jobs:
         run: aspect ci link-stage2-cli -- target/macos-cli/in/inputs target/macos-cli/in/vesper.o target/macos-cli/in/vesper.plan target/macos-cli/vesper
       - name: Run vesper
         run: target/macos-cli/vesper --version
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: macos-vesper-cli
           path: target/macos-cli/vesper

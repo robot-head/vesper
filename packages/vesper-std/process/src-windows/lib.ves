@@ -1,5 +1,20 @@
 // @vesper-std/process (Windows): child processes directly over kernel32.
 use @vesper-std/fs::{IoError, error_of, invalid_input, program_not_found, write_zero};
+use @vesper-std/io::{
+    CommandParts,
+    ExitStatus as EffExitStatus,
+    IoError as EffIoError,
+    Output as EffOutput,
+    PipelineError as EffPipelineError,
+    ProcChild as EffProcChild,
+    ProcCommand as EffProcCommand,
+    Process,
+    command_into_parts,
+    io_error as eff_io_error,
+    proc_child_consume,
+    proc_child_from_token,
+};
+
 use @vesper/ffi::{OsError, c_wstr};
 use self::sys::os::{
     CREATE_NO_WINDOW,
@@ -82,15 +97,7 @@ use self::sys::os::{
     write_file,
 };
 
-pub copy struct ExitStatus {
-    pub code: i64,
-    pub signal: u32,
-    pub exited: bool,
-}
-
-pub fn success(s: ExitStatus) -> bool {
-    s.exited && s.code == 0
-}
+pub use @vesper-std/io::{ExitStatus, success};
 
 pub struct Output {
     pub status: ExitStatus,
@@ -111,6 +118,8 @@ pub fn capture() -> u32 { 1 }
 pub fn null() -> u32 { 2 }
 
 pub fn unsafe_batch_target() -> u32 { 16 }
+
+pub capability HostProcess = Ffi[StdProcess];
 
 const BATCH_INTERPRETER: Str = "cmd.exe";
 const BATCH_ARGUMENTS: Str = " /d /s /v:off /c \"";
@@ -1878,13 +1887,7 @@ pub linear struct Pipeline {
     stages: ChunkSeq[ProcCommand],
 }
 
-pub enum PipelineError {
-    PipelineSpawnFailed(u64, IoError),
-    PipelineWaitFailed(u64, IoError),
-    PipelineStageFailed(u64, ExitStatus),
-    PipelineTimedOut,
-    PipelineInterrupted(u32),
-}
+pub use @vesper-std/io::PipelineError;
 
 pub fn pipeline(sink first: ProcCommand) -> Pipeline {
     let mut stages = ChunkSeq::new[ProcCommand]();
@@ -2405,4 +2408,545 @@ fn counter_nanos(ticks: u64, frequency: u64) -> Option[u64] {
 /// Elapsed milliseconds from the platform monotonic clock.
 pub fn monotonic_millis() -> Option[u64] eff [Ffi[StdProcess]] {
     Option::Some(get_tick_count())
+}
+
+// ---------------------------------------------------------------------------
+// Default `Ffi[StdProcess]` handler for `@vesper-std/io::Process`.
+
+struct HostChildSlot {
+    active: bool,
+    h_process: u64,
+    stdin_h: u64,
+    stdout_h: u64,
+    stderr_h: u64,
+    stdout_buf: ChunkSeq[u8],
+    stderr_buf: ChunkSeq[u8],
+    waited: bool,
+    job: u64,
+    limit: u64,
+    cut: bool,
+}
+
+struct HostProcessTable {
+    children: ChunkSeq[HostChildSlot],
+}
+
+fn map_proc_err(e: IoError) -> EffIoError {
+    eff_io_error(e.kind, e.os)
+}
+
+fn map_proc_status(s: ExitStatus) -> EffExitStatus {
+    EffExitStatus { code: s.code, signal: s.signal, exited: s.exited }
+}
+
+fn pack_host_child(sink ch: ProcChild) -> HostChildSlot {
+    let ProcChild {
+        h_process,
+        stdin_h,
+        stdout_h,
+        stderr_h,
+        stdout_buf,
+        stderr_buf,
+        waited,
+        job,
+        limit,
+        cut,
+    } = ch;
+    HostChildSlot {
+        active: true,
+        h_process,
+        stdin_h,
+        stdout_h,
+        stderr_h,
+        stdout_buf,
+        stderr_buf,
+        waited,
+        job,
+        limit,
+        cut,
+    }
+}
+
+fn take_host_child(inout table: HostProcessTable, slot_id: u64) -> Option[ProcChild] {
+    match table.children.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return Option::None;
+            }
+            let mut out_copy = ChunkSeq::with_capacity[u8](slot.stdout_buf.len());
+            out_copy.extend(in slot.stdout_buf.as_slice());
+            slot.stdout_buf.clear();
+            let mut err_copy = ChunkSeq::with_capacity[u8](slot.stderr_buf.len());
+            err_copy.extend(in slot.stderr_buf.as_slice());
+            slot.stderr_buf.clear();
+            slot.active = false;
+            let ch = ProcChild {
+                h_process: slot.h_process,
+                stdin_h: slot.stdin_h,
+                stdout_h: slot.stdout_h,
+                stderr_h: slot.stderr_h,
+                stdout_buf: out_copy,
+                stderr_buf: err_copy,
+                waited: slot.waited,
+                job: slot.job,
+                limit: slot.limit,
+                cut: slot.cut,
+            };
+            slot.h_process = 0;
+            slot.stdin_h = 0;
+            slot.stdout_h = 0;
+            slot.stderr_h = 0;
+            slot.job = 0;
+            Option::Some(ch)
+        },
+        Option::None => Option::None,
+    }
+}
+
+fn restore_host_child(inout table: HostProcessTable, slot_id: u64, sink ch: ProcChild) {
+    let packed = pack_host_child(sink ch);
+    let _ = table.children.try_set(slot_id, sink packed);
+}
+
+fn host_command_from_parts(sink parts: CommandParts) -> Result[ProcCommand, EffIoError] {
+    let CommandParts {
+        program,
+        arg0,
+        args,
+        keys,
+        key_ends,
+        values,
+        value_ends,
+        ops,
+        clear_env,
+        dir,
+        has_dir,
+        has_nul,
+        stdin,
+        stdout,
+        stderr,
+        group,
+        hide_window: hide_win,
+        limit,
+    } = parts;
+    if has_nul {
+        return Result::Err(eff_io_error(invalid_input(), 0));
+    }
+    let mut cmd = command_arg0(in program.as_slice(), in arg0.as_slice());
+    for i in 0..args.len() {
+        if let Option::Some(item) = args.try_get(i) {
+            arg_bytes(inout cmd, in item.as_slice());
+        }
+    }
+    cmd.env_keys = keys;
+    cmd.env_key_ends = key_ends;
+    cmd.env_vals = values;
+    cmd.env_val_ends = value_ends;
+    cmd.env_ops = ops;
+    cmd.env_cleared = clear_env;
+    cmd.cwd = dir;
+    cmd.has_cwd = has_dir;
+    cmd.stdin_mode = stdin;
+    cmd.stdout_mode = stdout;
+    cmd.stderr_mode = stderr;
+    cmd.group = group;
+    cmd.no_window = hide_win;
+    cmd.limit = limit;
+    Result::Ok(cmd)
+}
+
+fn host_table_release_all(sink table: HostProcessTable) eff [HostProcess] {
+    let HostProcessTable { children } = table;
+    let mut table_rest = HostProcessTable { children };
+    for i in 0..table_rest.children.len() {
+        match take_host_child(inout table_rest, i) {
+            Option::Some(ch) => {
+                release(sink ch);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn host_proc_spawn(
+    inout table: HostProcessTable,
+    sink cmd: EffProcCommand,
+) -> Result[EffProcChild, EffIoError] eff [HostProcess] {
+    let host_cmd = match host_command_from_parts(command_into_parts(sink cmd)) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match spawn(sink host_cmd) {
+        Result::Ok(ch) => {
+            let token = table.children.len();
+            table.children.push(pack_host_child(sink ch));
+            Result::Ok(proc_child_from_token(token))
+        },
+        Result::Err(e) => Result::Err(map_proc_err(e)),
+    }
+}
+
+fn host_proc_spawn_to(
+    inout table: HostProcessTable,
+    sink cmd: EffProcCommand,
+    in destination: Slice[u8],
+) -> Result[EffProcChild, EffIoError] eff [HostProcess] {
+    let Option::Some(dest_str) = String::from_utf8(in destination) else {
+        let _ = command_into_parts(sink cmd);
+        return Result::Err(eff_io_error(invalid_input(), 0));
+    };
+    let host_cmd = match host_command_from_parts(command_into_parts(sink cmd)) {
+        Result::Ok(c) => c,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match spawn_stdout_to(sink host_cmd, in dest_str.as_str()) {
+        Result::Ok(ch) => {
+            let token = table.children.len();
+            table.children.push(pack_host_child(sink ch));
+            Result::Ok(proc_child_from_token(token))
+        },
+        Result::Err(e) => Result::Err(map_proc_err(e)),
+    }
+}
+
+fn host_proc_send_input(
+    inout table: HostProcessTable,
+    slot_id: u64,
+    in bytes: Slice[u8],
+    timeout_ms: u64,
+) -> Result[u64, EffIoError] eff [HostProcess] {
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            let mut live = ch;
+            let res = match send_input(inout live, in bytes, timeout_ms) {
+                Result::Ok(n) => Result::Ok(n),
+                Result::Err(e) => Result::Err(map_proc_err(e)),
+            };
+            restore_host_child(inout table, slot_id, sink live);
+            res
+        },
+        Option::None => Result::Err(eff_io_error(invalid_input(), 0)),
+    }
+}
+
+fn host_proc_close_input(inout table: HostProcessTable, slot_id: u64) eff [HostProcess] {
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            let mut live = ch;
+            close_input(inout live);
+            restore_host_child(inout table, slot_id, sink live);
+        },
+        Option::None => {},
+    }
+}
+
+fn host_proc_wait(inout table: HostProcessTable, slot_id: u64) -> Result[EffExitStatus, EffIoError]
+    eff [HostProcess] {
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            let mut live = ch;
+            let res = match wait(inout live) {
+                Result::Ok(s) => Result::Ok(map_proc_status(s)),
+                Result::Err(e) => Result::Err(map_proc_err(e)),
+            };
+            restore_host_child(inout table, slot_id, sink live);
+            res
+        },
+        Option::None => Result::Err(eff_io_error(invalid_input(), 0)),
+    }
+}
+
+fn host_proc_wait_timeout(
+    inout table: HostProcessTable,
+    slot_id: u64,
+    timeout_ms: u64,
+) -> Result[Option[EffExitStatus], EffIoError] eff [HostProcess] {
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            let mut live = ch;
+            let res = match wait_timeout(inout live, timeout_ms) {
+                Result::Ok(Option::Some(s)) => Result::Ok(Option::Some(map_proc_status(s))),
+                Result::Ok(Option::None) => Result::Ok(Option::None),
+                Result::Err(e) => Result::Err(map_proc_err(e)),
+            };
+            restore_host_child(inout table, slot_id, sink live);
+            res
+        },
+        Option::None => Result::Err(eff_io_error(invalid_input(), 0)),
+    }
+}
+
+fn host_proc_kill_tree(
+    inout table: HostProcessTable,
+    slot_id: u64,
+) -> Result[EffExitStatus, EffIoError] eff [HostProcess] {
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            let mut live = ch;
+            let res = match kill_tree(inout live) {
+                Result::Ok(s) => Result::Ok(map_proc_status(s)),
+                Result::Err(e) => Result::Err(map_proc_err(e)),
+            };
+            restore_host_child(inout table, slot_id, sink live);
+            res
+        },
+        Option::None => Result::Err(eff_io_error(invalid_input(), 0)),
+    }
+}
+
+fn host_proc_take_captured(
+    inout table: HostProcessTable,
+    slot_id: u64,
+) -> (ChunkSeq[u8], ChunkSeq[u8], bool) {
+    match table.children.try_get_mut(slot_id) {
+        Option::Some(slot) => {
+            if !slot.active {
+                return (ChunkSeq::new[u8](), ChunkSeq::new[u8](), false);
+            }
+            let mut out_bytes = ChunkSeq::with_capacity[u8](slot.stdout_buf.len());
+            out_bytes.extend(in slot.stdout_buf.as_slice());
+            slot.stdout_buf.clear();
+            let mut err_bytes = ChunkSeq::with_capacity[u8](slot.stderr_buf.len());
+            err_bytes.extend(in slot.stderr_buf.as_slice());
+            slot.stderr_buf.clear();
+            (out_bytes, err_bytes, slot.cut)
+        },
+        Option::None => (ChunkSeq::new[u8](), ChunkSeq::new[u8](), false),
+    }
+}
+
+fn host_proc_child_id(in table: HostProcessTable, slot_id: u64) -> u64 eff [HostProcess] {
+    match table.children.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.active && !slot.waited && slot.h_process != 0 {
+                widen_u64(get_process_id(slot.h_process))
+            } else {
+                0
+            }
+        },
+        Option::None => 0,
+    }
+}
+
+fn host_proc_release(inout table: HostProcessTable, sink child: EffProcChild) eff [HostProcess] {
+    let slot_id = proc_child_consume(sink child);
+    match take_host_child(inout table, slot_id) {
+        Option::Some(ch) => {
+            release(sink ch);
+        },
+        Option::None => {},
+    }
+}
+
+fn host_proc_stdout(in table: HostProcessTable, slot_id: u64) -> ChunkSeq[u8] {
+    match table.children.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.active {
+                let mut out_bytes = ChunkSeq::with_capacity[u8](slot.stdout_buf.len());
+                out_bytes.extend(in slot.stdout_buf.as_slice());
+                out_bytes
+            } else {
+                ChunkSeq::new[u8]()
+            }
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn host_proc_stderr(in table: HostProcessTable, slot_id: u64) -> ChunkSeq[u8] {
+    match table.children.try_get(slot_id) {
+        Option::Some(slot) => {
+            if slot.active {
+                let mut err_bytes = ChunkSeq::with_capacity[u8](slot.stderr_buf.len());
+                err_bytes.extend(in slot.stderr_buf.as_slice());
+                err_bytes
+            } else {
+                ChunkSeq::new[u8]()
+            }
+        },
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+fn host_proc_truncated(in table: HostProcessTable, slot_id: u64) -> bool {
+    match table.children.try_get(slot_id) {
+        Option::Some(slot) => slot.active && slot.cut,
+        Option::None => false,
+    }
+}
+
+fn host_proc_output_stream(in table: HostProcessTable, slot_id: u64) -> u64 {
+    match table.children.try_get(slot_id) {
+        Option::Some(slot) => if slot.active { slot.stdout_h } else { 0 },
+        Option::None => 0,
+    }
+}
+
+// The pipeline the parts describe, or the failure of the first stage that
+// cannot be converted.
+fn host_pipeline_from_parts(
+    sink stages: ChunkSeq[CommandParts]
+) -> Result[Pipeline, EffPipelineError] {
+    let mut rest = stages;
+    let mut rev = ChunkSeq::new[CommandParts]();
+    while let Option::Some(p) = rest.pop() {
+        rev.push(sink p);
+    }
+    let mut commands = ChunkSeq::new[ProcCommand]();
+    while let Option::Some(parts) = rev.pop() {
+        match host_command_from_parts(sink parts) {
+            Result::Ok(command) => commands.push(sink command),
+            Result::Err(e) => {
+                let stage = commands.len();
+                discard_stages(sink commands);
+                return Result::Err(EffPipelineError::PipelineSpawnFailed(stage, e));
+            },
+        }
+    }
+    if commands.is_empty() {
+        discard_stages(sink commands);
+        return Result::Err(EffPipelineError::PipelineSpawnFailed(
+            0,
+            eff_io_error(invalid_input(), 0),
+        ));
+    }
+    Result::Ok(Pipeline { stages: commands })
+}
+
+fn host_proc_run_pipeline(
+    sink stages: ChunkSeq[CommandParts],
+    timeout_ms: Option[u64],
+) -> Result[EffOutput, EffPipelineError] eff [HostProcess] {
+    let pipe = match host_pipeline_from_parts(sink stages) {
+        Result::Ok(pipe) => pipe,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match run_checked_timeout(sink pipe, timeout_ms) {
+        Result::Ok(o) => Result::Ok(EffOutput {
+            status: map_proc_status(o.status),
+            stdout: o.stdout,
+            stderr: o.stderr,
+        }),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+fn host_read_wait(stream: u64, max: u64, wait_ms: i64) -> Result[Option[ChunkSeq[u8]], EffIoError]
+    eff [HostProcess] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(max, 0);
+    match read_wait(stream, inout buf.as_slice_mut(), wait_ms) {
+        Result::Ok(got) => {
+            if got < 0 {
+                return Result::Ok(Option::None);
+            }
+            buf.truncate(wrapping_u64(got));
+            Result::Ok(Option::Some(buf))
+        },
+        Result::Err(e) => Result::Err(map_proc_err(e)),
+    }
+}
+
+pub fn with_host_process[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Process, e],
+) -> T eff [HostProcess, e] {
+    let initial = HostProcessTable { children: ChunkSeq::new[HostChildSlot]() };
+    handle Process state table = initial in {
+        task()
+    } with {
+        return (value, table) => {
+            host_table_release_all(sink table);
+            value
+        },
+        spawn(cmd, table, resume) => {
+            let mut next = table;
+            let res = host_proc_spawn(inout next, sink cmd);
+            resume(sink res, sink next)
+        },
+        spawn_stdout_to(cmd, destination, table, resume) => {
+            let mut next = table;
+            let res = host_proc_spawn_to(inout next, sink cmd, in destination.as_slice());
+            resume(sink res, sink next)
+        },
+        send_input(child, bytes, timeout_ms, table, resume) => {
+            let mut next = table;
+            let res = host_proc_send_input(inout next, child, in bytes.as_slice(), timeout_ms);
+            resume(res, sink next)
+        },
+        close_input(child, table, resume) => {
+            let mut next = table;
+            host_proc_close_input(inout next, child);
+            resume((), sink next)
+        },
+        wait_child(child, table, resume) => {
+            let mut next = table;
+            let res = host_proc_wait(inout next, child);
+            resume(res, sink next)
+        },
+        wait_timeout(child, timeout_ms, table, resume) => {
+            let mut next = table;
+            let res = host_proc_wait_timeout(inout next, child, timeout_ms);
+            resume(res, sink next)
+        },
+        kill_tree(child, table, resume) => {
+            let mut next = table;
+            let res = host_proc_kill_tree(inout next, child);
+            resume(res, sink next)
+        },
+        take_captured(child, table, resume) => {
+            let mut next = table;
+            let res = host_proc_take_captured(inout next, child);
+            resume(sink res, sink next)
+        },
+        child_stdout(child, table, resume) => resume(host_proc_stdout(in table, child), sink table),
+        child_stderr(child, table, resume) => resume(host_proc_stderr(in table, child), sink table),
+        child_truncated(child, table, resume) =>
+            resume(host_proc_truncated(in table, child), sink table),
+        child_output_stream(child, table, resume) =>
+            resume(host_proc_output_stream(in table, child), sink table),
+        run_pipeline(stages, timeout_ms, table, resume) => {
+            let res = host_proc_run_pipeline(sink stages, timeout_ms);
+            resume(sink res, sink table)
+        },
+        read_wait(stream, max, wait_ms, table, resume) => {
+            let res = host_read_wait(stream, max, wait_ms);
+            resume(sink res, sink table)
+        },
+        write_stream_all(stream, data, table, resume) => {
+            let res = match write_all(stream, in data.as_slice()) {
+                Result::Ok(n) => Result::Ok(n),
+                Result::Err(e) => Result::Err(map_proc_err(e)),
+            };
+            resume(res, sink table)
+        },
+        stdin_handle(table, resume) => resume(stdin_handle(), sink table),
+        stdout_handle(table, resume) => resume(stdout_handle(), sink table),
+        monotonic_nanos(table, resume) => resume(monotonic_nanos(), sink table),
+        unix_seconds(table, resume) => resume(unix_seconds(), sink table),
+        exit(code, table, resume) => {
+            exit(code);
+            resume((), sink table)
+        },
+        current_id(table, resume) => resume(id(), sink table),
+        command_status(code, table, resume) => resume(command_status(code), sink table),
+        block_command_sigpipe(table, resume) => {
+            block_command_sigpipe();
+            resume(Result::Ok(()), sink table)
+        },
+        component_receipt_verdict(m, r, p, table, resume) => {
+            resume(
+                component_receipt_verdict(in m.as_slice(), in r.as_slice(), in p.as_slice()),
+                sink table,
+            )
+        },
+        child_id(child, table, resume) => {
+            let id_val = host_proc_child_id(in table, child);
+            resume(id_val, sink table)
+        },
+        release(child, table, resume) => {
+            let mut next = table;
+            host_proc_release(inout next, sink child);
+            resume((), sink next)
+        },
+    }
 }

@@ -246,7 +246,7 @@ use @vesper/ffi-emit::{
     restore_u32_wire,
 };
 use @vesper/place-ir::tiled::tiled_runtime_name;
-use self::memory::{MemoryAccess, emit_memory_access, memory_access};
+use self::memory::{MemoryAccess, emit_memory_access, memory_access, release_method};
 use super::{
     BODY_ERROR,
     DECLINED,
@@ -5399,10 +5399,18 @@ impl Body {
             MemoryAccess::MaNone => false,
             _ => true,
         };
+        // Releasing a COM object is the one access that calls C, through the
+        // object's method table.
+        let releases = match access {
+            MemoryAccess::MaComRelease => true,
+            _ => false,
+        };
         // The callee is imported before a refusable call's check
         // (`foreign_import`, or the signature of an indirect call).
         let mut through_address = indirect || shared;
-        let callee = if accesses {
+        let callee = if releases {
+            import_signature(inout b, in m, sig).id
+        } else if accesses {
             ACCESS_NO_CALLEE
         } else if indirect {
             import_signature(inout b, in m, sig).id
@@ -5504,7 +5512,16 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if accesses {} else if through_address {
+        if releases {
+            let object = Value { id: at32(in work.args.as_slice(), 0) };
+            let method = release_method(inout b, object);
+            let _ = ins_call_indirect(
+                inout b,
+                SigRef { id: callee },
+                method,
+                in work.args.as_slice(),
+            );
+        } else if accesses {} else if through_address {
             let _ = ins_call_indirect(
                 inout b,
                 SigRef { id: callee },
@@ -14399,6 +14416,11 @@ impl Body {
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
+        // A tail resume leaves the clause, so it frees what the clause
+        // still owns first.
+        if tail {
+            self.drop_from(inout b, inout m, self.drop_base);
+        }
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);

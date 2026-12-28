@@ -1,0 +1,546 @@
+// `vesper build` for a bare-metal triple (`riscv64imac-unknown-none-elf`,
+// `aarch64-unknown-none`): the bootable ELF image of an executable request,
+// for the target's QEMU `virt` board.
+//
+// The request's code is generated for the board's ISA
+// (@vesper/native-lib `freestanding_object`) and linked with the entry stub
+// and the runtime object, which prints what `main` returns over the board's
+// UART (@vesper/codegen-freestanding and its runtime). An image is refused
+// unless every path through it fits the stack.
+
+use @vesper/codegen-freestanding::{
+    freestanding_error_text,
+    freestanding_link,
+    freestanding_stack,
+    freestanding_stub,
+};
+use @vesper/codegen-freestanding-runtime::freestanding_runtime;
+use @vesper/native-lib::{FreestandingEntry, freestanding_entry, freestanding_object};
+
+const TRIPLE_RISCV: Str = "riscv64imac-unknown-none-elf";
+
+// The `target` word of the freestanding packages' requests.
+const TARGET_RISCV: u64 = 0;
+const TARGET_AARCH64: u64 = 1;
+// Their `uart` words.
+const UART_NS16550: u64 = 0;
+const UART_PL011: u64 = 1;
+// Their exit-device words.
+const EXIT_SIFIVE_TEST: u64 = 0;
+const EXIT_SEMIHOSTING: u64 = 1;
+// What the AArch64 semihosting exit stub pushes.
+const SEMIHOSTING_STACK_BYTES: u64 = 16;
+
+// The QEMU `virt` boards.
+const RAM_BYTES: u64 = 134217728;
+const STACK_BYTES: u64 = 16384;
+const RISCV_RAM_BASE: u64 = 2147483648;
+const RISCV_UART_BASE: u64 = 268435456;
+const RISCV_EXIT_BASE: u64 = 1048576;
+const AARCH64_RAM_BASE: u64 = 1073741824;
+const AARCH64_IMAGE_BASE: u64 = 1074266112;
+const AARCH64_UART_BASE: u64 = 150994944;
+
+// What the code generator is asked for. AArch64 has its full backend, which
+// takes the hosted request's flags; only the unwind tables, which the static
+// linker does not read, are left out. RV64IMAC has the scalar encoder, which
+// takes its own flag set.
+const AARCH64_EXTRA_FLAGS: Str = ";unwind_info=false";
+const OPT_SPEED: Str = "opt_level=speed";
+const OPT_NONE: Str = "opt_level=none";
+const RISCV_FLAGS: Str = ";enable_probestack=false;unwind_info=true;preserve_frame_pointers=true;has_zca=true;has_zcd=false;vesper_definition_readback=traps";
+
+const ENTRY_NAME: Str = "main";
+const STUB_OBJECT: Str = "stub.o";
+const USER_OBJECT: Str = "vesper.o";
+const RUNTIME_OBJECT: Str = "runtime.o";
+const OBJECT_COUNT: u64 = 3;
+// Where an ELF64 header holds `e_flags`.
+const ELF_FLAGS_OFFSET: u64 = 48;
+
+// The reply status of the packages' entries.
+const STATUS_OK: u64 = 0;
+// A link reply's sections (address and size each), stack bottom and top and
+// image end come before its segments.
+const LINK_LAYOUT_WORDS: u64 = 11;
+const SEGMENT_WORDS: u64 = 5;
+// A linked symbol's address, size and binding, after its two names.
+const SYMBOL_WORDS: u64 = 3;
+const WORD_BYTES: u64 = 8;
+
+// Raw trap codes: the user codes the code generator gives its own traps, and
+// Cranelift's reserved codes.
+const TRAP_NO_MATCH: u64 = 1;
+const TRAP_INDEX: u64 = 2;
+const TRAP_NO_BRANCH: u64 = 3;
+const TRAP_SELECTOR: u64 = 4;
+const TRAP_STACK_OVERFLOW: u64 = 251;
+const TRAP_INTEGER_OVERFLOW: u64 = 252;
+const TRAP_HEAP: u64 = 253;
+const TRAP_DIVISION: u64 = 254;
+const TRAP_CONVERSION: u64 = 255;
+
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+const HEX_BASE: u64 = 16;
+const HEX_LETTER_A: u64 = 97;
+
+const MALFORMED: Str = "malformed freestanding reply";
+
+// What the build of an image answers: the image and where it starts, or the
+// error.
+pub struct Image {
+    pub built: bool,
+    // The ELF executable, or the error message when not built.
+    pub bytes: ChunkSeq[u8],
+    pub entry: u64,
+    pub board: Str,
+}
+
+struct Board {
+    target: u64,
+    // The triple the code generator knows the target by.
+    isa: Str,
+    name: Str,
+    ram_base: u64,
+    image_base: u64,
+    uart: u64,
+    uart_base: u64,
+    exit: u64,
+    exit_base: u64,
+    exit_stack: u64,
+}
+
+fn board_of(in triple: Slice[u8]) -> Board {
+    if same(in triple, in TRIPLE_RISCV) {
+        Board {
+            target: TARGET_RISCV,
+            isa: "riscv64",
+            name: "qemu-riscv64-virt",
+            ram_base: RISCV_RAM_BASE,
+            image_base: RISCV_RAM_BASE,
+            uart: UART_NS16550,
+            uart_base: RISCV_UART_BASE,
+            exit: EXIT_SIFIVE_TEST,
+            exit_base: RISCV_EXIT_BASE,
+            exit_stack: 0,
+        }
+    } else {
+        Board {
+            target: TARGET_AARCH64,
+            isa: "aarch64-unknown-none-elf",
+            name: "qemu-aarch64-virt",
+            ram_base: AARCH64_RAM_BASE,
+            image_base: AARCH64_IMAGE_BASE,
+            uart: UART_PL011,
+            uart_base: AARCH64_UART_BASE,
+            exit: EXIT_SEMIHOSTING,
+            exit_base: 0,
+            exit_stack: SEMIHOSTING_STACK_BYTES,
+        }
+    }
+}
+
+fn same(in bytes: Slice[u8], in text: Str) -> bool {
+    let want = text.as_bytes();
+    if bytes.len() != want.len() {
+        return false;
+    }
+    for i in 0..want.len() {
+        if bytes.try_get(i).unwrap_or(0) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push64(inout bytes_out: ChunkSeq[u8], value: u64) {
+    let at = bytes_out.len();
+    bytes_out.resize(at +% WORD_BYTES, 0);
+    let _ = bytes_out.try_write_u64_le(at, value);
+}
+
+fn put_str(inout bytes_out: ChunkSeq[u8], in bytes: Slice[u8]) {
+    push64(inout bytes_out, bytes.len());
+    bytes_out.extend(in bytes);
+}
+
+fn push_decimal(inout bytes_out: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        push_decimal(inout bytes_out, value / DECIMAL_BASE);
+    }
+    bytes_out.push(wrapping_u8(DIGIT_ZERO +% (value % DECIMAL_BASE)));
+}
+
+fn push_hex(inout bytes_out: ChunkSeq[u8], value: u64) {
+    if value >= HEX_BASE {
+        push_hex(inout bytes_out, value / HEX_BASE);
+    }
+    let digit = value % HEX_BASE;
+    if digit < DECIMAL_BASE {
+        bytes_out.push(wrapping_u8(DIGIT_ZERO +% digit));
+    } else {
+        bytes_out.push(wrapping_u8(HEX_LETTER_A +% (digit -% DECIMAL_BASE)));
+    }
+}
+
+// Append `address` as `0x<hex>`.
+pub fn push_address(inout bytes_out: ChunkSeq[u8], address: u64) {
+    bytes_out.extend(in "0x".as_bytes());
+    push_hex(inout bytes_out, address);
+}
+
+// A span of a reply.
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+struct Reply {
+    pos: u64,
+    bad: bool,
+}
+
+impl Reply {
+    fn word(inout self, in bytes: Slice[u8]) -> u64 {
+        match bytes.try_read_u64_le(self.pos) {
+            Option::Some(v) => {
+                self.pos = self.pos +% WORD_BYTES;
+                v
+            },
+            Option::None => {
+                self.bad = true;
+                0
+            },
+        }
+    }
+
+    fn span(inout self, in bytes: Slice[u8]) -> Span {
+        let len = self.word(in bytes);
+        let start = self.pos;
+        let end = start +% len;
+        if end < start || end > bytes.len() {
+            self.bad = true;
+            return Span { start: 0, end: 0 };
+        }
+        self.pos = end;
+        Span { start, end }
+    }
+
+    fn skip(inout self, in bytes: Slice[u8], words: u64) {
+        for _ in 0..words {
+            if self.bad {
+                return;
+            }
+            let _ = self.word(in bytes);
+        }
+    }
+}
+
+fn refused(in why: Slice[u8]) -> Image {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in why);
+    Image { built: false, bytes, entry: 0, board: "" }
+}
+
+fn refused_str(in why: Str) -> Image {
+    refused(in why.as_bytes())
+}
+
+// The sentence for the failed reply of a @vesper/codegen-freestanding entry.
+fn refused_reply(in reply: Slice[u8]) -> Image {
+    let text = freestanding_error_text(in reply);
+    refused(in text.as_slice())
+}
+
+// The hosted executable request with the image's triple and ISA flags.
+fn image_request(in request: Slice[u8], in board: Board, optimized: bool) -> ChunkSeq[u8] {
+    let mut r = Reply { pos: 0, bad: false };
+    let _triple = r.span(in request);
+    let hosted = r.span(in request);
+    let mut flags = ChunkSeq::new[u8]();
+    if board.target == TARGET_RISCV {
+        let level = if optimized { OPT_SPEED } else { OPT_NONE };
+        flags.extend(in level.as_bytes());
+        flags.extend(in RISCV_FLAGS.as_bytes());
+    } else {
+        flags.extend(in request[hosted.start..hosted.end]);
+        flags.extend(in AARCH64_EXTRA_FLAGS.as_bytes());
+    }
+    let mut image = ChunkSeq::new[u8]();
+    put_str(inout image, in board.isa.as_bytes());
+    put_str(inout image, in flags.as_slice());
+    image.extend(in request[r.pos..request.len()]);
+    image
+}
+
+// The message the trap handler prints for a raw trap code.
+fn trap_message(code: u64) -> ChunkSeq[u8] {
+    let text = if code == TRAP_NO_MATCH {
+        "no match arm or handler selector matched"
+    } else if code == TRAP_INDEX {
+        "index out of bounds"
+    } else if code == TRAP_NO_BRANCH {
+        "no branch of a conditional chain was taken"
+    } else if code == TRAP_SELECTOR {
+        "invalid resumption selector"
+    } else if code == TRAP_STACK_OVERFLOW {
+        "stack overflow"
+    } else if code == TRAP_INTEGER_OVERFLOW {
+        "integer overflow"
+    } else if code == TRAP_HEAP {
+        "memory access fault"
+    } else if code == TRAP_DIVISION {
+        "integer division by zero"
+    } else if code == TRAP_CONVERSION {
+        "bad conversion to integer"
+    } else {
+        ""
+    };
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in text.as_bytes());
+    if message.is_empty() {
+        message.extend(in "trap ".as_bytes());
+        push_decimal(inout message, code);
+    }
+    message
+}
+
+// The traps of the user object: each one's function (a span of the log), its
+// offset there and the index of its code among the distinct `codes`.
+struct Traps {
+    entry_id: u64,
+    found_entry: bool,
+    functions: ChunkSeq[Span],
+    offsets: ChunkSeq[u64],
+    messages: ChunkSeq[u64],
+    codes: ChunkSeq[u64],
+}
+
+// Read the per-function log of `freestanding_object`: per function its id,
+// symbol, code, trap words (offset and raw code pairs) and frame size.
+fn read_traps(in log: Slice[u8], count: u64, inout bad: bool) -> Traps {
+    let mut traps = Traps {
+        entry_id: 0,
+        found_entry: false,
+        functions: ChunkSeq::new[Span](),
+        offsets: ChunkSeq::new[u64](),
+        messages: ChunkSeq::new[u64](),
+        codes: ChunkSeq::new[u64](),
+    };
+    let mut r = Reply { pos: 0, bad: false };
+    for _ in 0..count {
+        if r.bad {
+            break;
+        }
+        let id = r.word(in log);
+        let symbol = r.span(in log);
+        let _code = r.span(in log);
+        let words = r.word(in log);
+        if same(in log[symbol.start..symbol.end], in ENTRY_NAME) {
+            traps.entry_id = id;
+            traps.found_entry = true;
+        }
+        let mut i: u64 = 0;
+        while i < words && !r.bad {
+            let offset = r.word(in log);
+            let code = r.word(in log);
+            let mut index = traps.codes.len();
+            for k in 0..traps.codes.len() {
+                if traps.codes.try_get(k).unwrap_or(0) == code {
+                    index = k;
+                    break;
+                }
+            }
+            if index == traps.codes.len() {
+                traps.codes.push(code);
+            }
+            traps.functions.push(symbol);
+            traps.offsets.push(offset);
+            traps.messages.push(index);
+            i = i +% 2;
+        }
+        let _frame_size = r.word(in log);
+    }
+    bad = r.bad;
+    traps
+}
+
+fn runtime_request(in board: Board, in result: (u64, u64), in traps: Traps) -> ChunkSeq[u8] {
+    let (kind, bits) = result;
+    let mut q = ChunkSeq::new[u8]();
+    push64(inout q, board.target);
+    push64(inout q, board.uart);
+    push64(inout q, board.uart_base);
+    put_str(inout q, in ENTRY_NAME.as_bytes());
+    push64(inout q, traps.entry_id);
+    push64(inout q, kind);
+    push64(inout q, bits);
+    // The entry handles its failures: no `Fail` instances and no record.
+    push64(inout q, 0);
+    push64(inout q, 0);
+    push64(inout q, 0);
+    push64(inout q, traps.codes.len());
+    for i in 0..traps.codes.len() {
+        let message = trap_message(traps.codes.try_get(i).unwrap_or(0));
+        put_str(inout q, in message.as_slice());
+    }
+    push64(inout q, traps.messages.len());
+    for i in 0..traps.messages.len() {
+        push64(inout q, traps.messages.try_get(i).unwrap_or(0));
+    }
+    q
+}
+
+// The object count and the three objects, as the link and the stack check
+// take them.
+fn put_objects(
+    inout q: ChunkSeq[u8],
+    in stub: Slice[u8],
+    in user: Slice[u8],
+    in runtime: Slice[u8],
+) {
+    push64(inout q, OBJECT_COUNT);
+    put_str(inout q, in STUB_OBJECT.as_bytes());
+    put_str(inout q, in stub);
+    put_str(inout q, in USER_OBJECT.as_bytes());
+    put_str(inout q, in user);
+    put_str(inout q, in RUNTIME_OBJECT.as_bytes());
+    put_str(inout q, in runtime);
+}
+
+// Link the objects, then refuse the image unless its stack is bounded.
+fn linked(
+    in board: Board,
+    in stub: Slice[u8],
+    in user: Slice[u8],
+    in runtime: Slice[u8],
+    in log: Slice[u8],
+    in traps: Traps,
+) -> Image {
+    let mut q = ChunkSeq::new[u8]();
+    push64(inout q, board.target);
+    push64(inout q, board.image_base);
+    push64(inout q, board.ram_base);
+    push64(inout q, RAM_BYTES);
+    push64(inout q, STACK_BYTES);
+    put_objects(inout q, in stub, in user, in runtime);
+    push64(inout q, traps.offsets.len());
+    for i in 0..traps.offsets.len() {
+        let function = traps.functions.try_get(i).unwrap_or(Span { start: 0, end: 0 });
+        put_str(inout q, in USER_OBJECT.as_bytes());
+        put_str(inout q, in log[function.start..function.end]);
+        push64(inout q, traps.offsets.try_get(i).unwrap_or(0));
+    }
+    let link_reply = freestanding_link(in q.as_slice());
+    let reply = link_reply.as_slice();
+    let mut r = Reply { pos: 0, bad: false };
+    if r.word(in reply) != STATUS_OK {
+        return refused_reply(in reply);
+    }
+    let entry = r.word(in reply);
+    r.skip(in reply, LINK_LAYOUT_WORDS);
+    let segments = r.word(in reply);
+    for _ in 0..segments {
+        r.skip(in reply, SEGMENT_WORDS);
+    }
+    let symbols = r.word(in reply);
+    for _ in 0..symbols {
+        if r.bad {
+            break;
+        }
+        let _object = r.span(in reply);
+        let _name = r.span(in reply);
+        r.skip(in reply, SYMBOL_WORDS);
+    }
+    let pcs = r.word(in reply);
+    r.skip(in reply, pcs);
+    let image = r.span(in reply);
+    if r.bad {
+        return refused_str(in MALFORMED);
+    }
+
+    let mut s = ChunkSeq::new[u8]();
+    push64(inout s, board.target);
+    push64(inout s, STACK_BYTES);
+    push64(inout s, board.exit_stack);
+    put_objects(inout s, in stub, in user, in runtime);
+    let stack_reply = freestanding_stack(in s.as_slice());
+    let mut depth = Reply { pos: 0, bad: false };
+    if depth.word(in stack_reply.as_slice()) != STATUS_OK {
+        return refused_reply(in stack_reply.as_slice());
+    }
+
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in reply[image.start..image.end]);
+    Image { built: true, bytes, entry, board: board.name }
+}
+
+// The image of the executable request `request` for the bare-metal `triple`.
+pub fn freestanding_image(in request: Slice[u8], in triple: Slice[u8], optimized: bool) -> Image
+    eff [Ffi[CodegenProgress]] {
+    let board = board_of(in triple);
+    let result = match freestanding_entry(in request) {
+        FreestandingEntry::BootResult(kind, bits) => (kind, bits),
+        FreestandingEntry::BootRefused(why) => return refused(in why.as_slice()),
+    };
+    let asked = image_request(in request, in board, optimized);
+    let object_reply = freestanding_object(in asked.as_slice());
+    let reply = object_reply.as_slice();
+    let mut r = Reply { pos: 0, bad: false };
+    let status = r.word(in reply);
+    let object = r.span(in reply);
+    if status != STATUS_OK {
+        return refused(in reply[object.start..object.end]);
+    }
+    let count = r.word(in reply);
+    let log = r.span(in reply);
+    if r.bad || object.end -% object.start < ELF_FLAGS_OFFSET +% WORD_BYTES {
+        return refused_str(in MALFORMED);
+    }
+    let mut bad = false;
+    let traps = read_traps(in reply[log.start..log.end], count, inout bad);
+    if bad || !traps.found_entry {
+        return refused_str(in MALFORMED);
+    }
+
+    let request = runtime_request(in board, in result, in traps);
+    let runtime_reply = freestanding_runtime(in request.as_slice());
+    let runtime = runtime_reply.as_slice();
+    let mut rt = Reply { pos: 0, bad: false };
+    let runtime_status = rt.word(in runtime);
+    let runtime_object = rt.span(in runtime);
+    if runtime_status != STATUS_OK {
+        return refused(in runtime[runtime_object.start..runtime_object.end]);
+    }
+
+    // The stub carries the user object's ELF flags, so the linker takes both.
+    let e_flags = match reply.try_read_u32_le(object.start +% ELF_FLAGS_OFFSET) {
+        Option::Some(v) => widen_u64(v),
+        Option::None => return refused_str(in MALFORMED),
+    };
+    let mut q = ChunkSeq::new[u8]();
+    push64(inout q, board.target);
+    push64(inout q, board.exit);
+    push64(inout q, board.exit_base);
+    push64(inout q, e_flags);
+    let stub_reply = freestanding_stub(in q.as_slice());
+    let stub = stub_reply.as_slice();
+    let mut sr = Reply { pos: 0, bad: false };
+    if sr.word(in stub) != STATUS_OK {
+        return refused_reply(in stub);
+    }
+    let stub_object = sr.span(in stub);
+    if rt.bad || sr.bad {
+        return refused_str(in MALFORMED);
+    }
+
+    linked(
+        in board,
+        in stub[stub_object.start..stub_object.end],
+        in reply[object.start..object.end],
+        in runtime[runtime_object.start..runtime_object.end],
+        in reply[log.start..log.end],
+        in traps,
+    )
+}

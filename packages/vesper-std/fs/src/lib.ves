@@ -11,7 +11,14 @@
 // - `walk`: sorted directory listings and recursive walks (`Entries`).
 // - `sys`: the operations over the C library.
 use self::sys::os as os;
+pub use self::host::{with_host_fs, with_host_stdio};
+
+pub capability HostFs = Ffi[StdFs];
 use self::sys::{
+    MODE_APPEND,
+    MODE_CREATE_NEW,
+    MODE_READ,
+    MODE_TRUNCATE,
     os_canonicalize,
     os_close,
     os_copy,
@@ -42,10 +49,7 @@ use self::sys::{
 // Why an operation failed. `kind` is one of the codes below
 // (`not_found()` and friends); `os` is the raw OS error (`errno`, or
 // `GetLastError` on Windows), 0 when there is none.
-pub copy struct IoError {
-    pub kind: u32,
-    pub os: u32,
-}
+pub use @vesper-std/io::IoError;
 
 pub fn not_found() -> u32 { 1 }
 
@@ -93,15 +97,6 @@ pub fn raise_kind[T](kind: u32) -> T eff [Fail[IoError]] {
     Fail::raise(IoError { kind, os: 0 })
 }
 
-// Open modes of `sys::open`.
-fn mode_read() -> u32 { 0 }
-
-fn mode_truncate() -> u32 { 1 }
-
-fn mode_create_new() -> u32 { 2 }
-
-fn mode_append() -> u32 { 3 }
-
 // What `metadata` reports. `kind` is `kind_file()`, `kind_dir()`,
 // `kind_symlink()` or `kind_other()`; the modification time is
 // `mtime_s` whole seconds since the Unix epoch plus `mtime_ns`. `mode`
@@ -140,7 +135,7 @@ pub fn read_path(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoErr
 pub fn read_path_limit(in path: Slice[u8], limit: u64) -> ChunkSeq[u8]
     eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let fd = os_open(in path, mode_read(), inout err);
+    let fd = os_open(in path, MODE_READ, inout err);
     if fd < 0 {
         return raise_io(err);
     }
@@ -186,7 +181,7 @@ pub struct Reader {
 // Open `path` for `read_chunk`.
 pub fn open_reader(in path: Slice[u8]) -> Reader eff [Ffi[StdFs], Fail[IoError]] {
     let mut err: u64 = 0;
-    let fd = os_open(in path, mode_read(), inout err);
+    let fd = os_open(in path, MODE_READ, inout err);
     if fd < 0 {
         return raise_io(err);
     }
@@ -276,11 +271,11 @@ fn write_stream(fd: i32, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
 
 // Write `data` as the whole file at `path`, creating it or truncating it.
 pub fn write(in path: Str, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    write_mode(in path.as_bytes(), in data, mode_truncate(), false);
+    write_mode(in path.as_bytes(), in data, MODE_TRUNCATE, false);
 }
 
 pub fn write_path(in path: Slice[u8], in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    write_mode(in path, in data, mode_truncate(), false);
+    write_mode(in path, in data, MODE_TRUNCATE, false);
 }
 
 // Append `data` to the file at `path`, creating it if needed.
@@ -289,13 +284,13 @@ pub fn append(in path: Str, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] 
 }
 
 pub fn append_path(in path: Slice[u8], in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    write_mode(in path, in data, mode_append(), false);
+    write_mode(in path, in data, MODE_APPEND, false);
 }
 
 // Write `data` to a new file at `path`: an `already_exists()` error if
 // there is one.
 pub fn create_new(in path: Str, in data: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    write_mode(in path.as_bytes(), in data, mode_create_new(), false);
+    write_mode(in path.as_bytes(), in data, MODE_CREATE_NEW, false);
 }
 
 // Append `n` in lower-case hexadecimal.
@@ -340,6 +335,10 @@ pub fn replace_compiler_output(
     replace_path_inner(in path, in data, in temporary, inout staged, false);
 }
 
+const TEMP_PREFIX: Str = ".vst-";
+const TEMP_SUFFIX: Str = ".tmp";
+const MAX_TEMP_COUNTER: u64 = 4294967295;
+
 fn replace_path_inner(
     in path: Slice[u8],
     in data: Slice[u8],
@@ -363,22 +362,15 @@ fn replace_path_inner(
             temp.extend(in temporary);
         } else {
             temp.extend(in path[0..cut]);
-            temp.push(46);
-            temp.push(118);
-            temp.push(115);
-            temp.push(116);
-            temp.push(45);
+            temp.extend(in TEMP_PREFIX.as_bytes());
             push_hex(inout temp, os_unique(n));
-            temp.push(46);
-            temp.push(116);
-            temp.push(109);
-            temp.push(112);
+            temp.extend(in TEMP_SUFFIX.as_bytes());
         }
-        fd = os_open(in temp.as_slice(), mode_create_new(), inout err);
+        fd = os_open(in temp.as_slice(), MODE_CREATE_NEW, inout err);
         if fd >= 0 {
             break;
         }
-        if !temporary.is_empty() || os_word_kind(err) != already_exists() || n >= 4294967295 {
+        if !temporary.is_empty() || os_word_kind(err) != already_exists() || n >= MAX_TEMP_COUNTER {
             return raise_io(err);
         }
         n = n +% 1;
@@ -599,12 +591,9 @@ pub fn set_permissions(in path: Str, mode: u32) eff [Ffi[StdFs], Fail[IoError]] 
     check(os_set_permissions(in path.as_bytes(), mode, inout err), err);
 }
 
-// Copy the file `from` to `to`, creating or truncating `to`, with the
-// permission bits of `from`, as `std::fs::copy`: the number of bytes
-// copied. `to` has those bits before any byte lands in it, and the copy
-// streams, so a file of any size copies in bounded memory. A source that
-// is not a regular file (after following symbolic links) is an
-// `invalid_input()` error.
+// Copy a regular file in bounded memory and return the bytes copied.
+// Follow source links. Refuse a symbolic link at the destination and
+// set its permissions to the source's before writing the first byte.
 pub fn copy(in from: Str, in to: Str) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let m = metadata(in from);
     if m.kind != kind_file() {
@@ -773,7 +762,8 @@ fn kind_text(kind: u32) -> Str {
 }
 
 // The architecture this package was built for: `arch_x86_64()`,
-// `arch_aarch64()` or `arch_wasm32()` (the vsys file's `ARCH`).
+// `arch_aarch64()`, `arch_wasm32()` or `arch_riscv64()` (the vsys file's
+// `ARCH`).
 pub fn arch() -> u32 { os::ARCH }
 
 pub fn arch_x86_64() -> u32 { 1 }
@@ -781,6 +771,8 @@ pub fn arch_x86_64() -> u32 { 1 }
 pub fn arch_aarch64() -> u32 { 2 }
 
 pub fn arch_wasm32() -> u32 { 3 }
+
+pub fn arch_riscv64() -> u32 { 4 }
 
 // `std::env::consts::ARCH` of the target: the architecture's name.
 pub fn arch_name() -> Str {
@@ -791,6 +783,8 @@ pub fn arch_name() -> Str {
         "aarch64"
     } else if host_arch == arch_wasm32() {
         "wasm32"
+    } else if host_arch == arch_riscv64() {
+        "riscv64"
     } else {
         ""
     }

@@ -90,9 +90,23 @@ fn bodies(source: &str) -> BTreeMap<String, String> {
         if name.is_empty() {
             continue;
         }
-        let Some(open) = source[at..].find('{').map(|o| at + o) else {
+        // A parameter projection such as `inout l.{mask, wheel}` also
+        // contains braces. Only a brace outside the parameters starts a body.
+        let mut parens = 0usize;
+        let Some(open) = source[at..].bytes().position(|byte| match byte {
+            b'(' => {
+                parens += 1;
+                false
+            }
+            b')' => {
+                parens = parens.saturating_sub(1);
+                false
+            }
+            _ => byte == b'{' && parens == 0,
+        }) else {
             break;
         };
+        let open = at + open;
         let mut depth = 0usize;
         let mut end = open;
         for (i, b) in bytes.iter().enumerate().skip(open) {
@@ -183,6 +197,12 @@ fn steady_state_vesper_paths_never_allocate() {
             "{root} can reach an allocation: {found:?}"
         );
     }
+}
+
+#[test]
+fn projected_parameters_do_not_hide_allocations() {
+    let fns = bodies("fn drain(inout l.{mask, wheel}: LeaseCore) { ChunkSeq::new[u64]() }");
+    assert!(!reachable_allocations(&fns, "drain").is_empty());
 }
 
 #[test]
