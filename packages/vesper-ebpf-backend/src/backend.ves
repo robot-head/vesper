@@ -44,13 +44,14 @@ use @vesper/ebpf::program::ProgramType;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::asm::{Asm, MapRow, asm_new, slot_off};
-use self::extra::{Extra, XEff, XFn, XOp, XParam};
+use self::extra::{Extra, XEff, XFn, XOp, XParam, XWireField, XWireKind};
 use self::loops::{
     BPF_MAX_LOOPS,
     BRANCH_ELSE_WORD,
     JUMP_ARGS_WORD,
     Loops,
     MATCH_ARMS_WORD,
+    WIDEN_U16,
     WIDEN_U32,
     WIDEN_U64,
     carried,
@@ -114,11 +115,14 @@ const S_U32: u8 = 1;
 const S_U64: u8 = 2;
 const S_I64: u8 = 3;
 const S_BOOL: u8 = 4;
+const S_U16: u8 = 5;
+// A packet view: the address of its first byte in the packet.
+const S_VIEW: u8 = 6;
 const S_NONE: u8 = 255;
 const REP_UNIT: u8 = 0;
 const REP_SCALAR: u8 = 1;
-const REP_ENUM: u8 = 6;
-const REP_OPT: u8 = 7;
+const REP_ENUM: u8 = 8;
+const REP_OPT: u8 = 9;
 const REP_BAD: u8 = 255;
 
 // Locations.
@@ -149,8 +153,28 @@ const MO_OUTPUT: u8 = 4;
 const MO_RESERVE: u8 = 5;
 const MO_SUBMIT: u8 = 6;
 const MO_DISCARD: u8 = 7;
-// The bits of a `u8` or `bool`.
+// `backend.action` of an XDP program, and where `struct xdp_md` keeps the
+// packet's start and end.
+const ACTION_XDP: u8 = 0;
+const XDP_MD_DATA: i16 = 0;
+const XDP_MD_DATA_END: i16 = 4;
+// The same two fields of a TC program's `__sk_buff`.
+const SKB_DATA: i16 = 76;
+const SKB_DATA_END: i16 = 80;
+// The words of a tuple pattern that hold its arity and its first element.
+const TUPLE_PATTERN_ARITY_WORD: u64 = 3;
+const TUPLE_PATTERN_FIRST_WORD: u64 = 4;
+// The largest wire struct a view reads: a load's offset is a signed 16 bits.
+const MAX_VIEW_BYTES: u64 = 32767;
+// Widths of a wire struct's integer fields, in bytes.
+const BYTE_WIDTH: u64 = 1;
+const HALF_WIDTH: u64 = 2;
+const WORD_WIDTH: u64 = 4;
+const DOUBLE_WIDTH: u64 = 8;
+const BITS_PER_BYTE: u64 = 8;
+// The bits of a `u8` or `bool`, and of a `u16`.
 const U8_MASK: i32 = 0xff;
+const U16_MASK: i32 = 0xffff;
 // The smallest ring buffer, one page.
 const RINGBUF_MIN_BYTES: u32 = 4096;
 
@@ -293,8 +317,7 @@ pub struct G {
     stubs: ChunkSeq[u64],
     // the deepest loop nesting of each function
     depths: ChunkSeq[u64],
-    // the structs that stand for a reserved ring buffer record
-    slot_types: ChunkSeq[u32],
+    stands: Stands,
     value_count: u64,
     value_types: ChunkSeq[u32],
     loc_kinds: ChunkSeq[u8],
@@ -309,6 +332,7 @@ pub struct G {
     local_names: ChunkSeq[u32],
     local_slot: ChunkSeq[u32],
     local_rep: ChunkSeq[u8],
+    local_ty: ChunkSeq[u32],
     // local symbol -> local index + 1
     local_by_name: ChunkSeq[u32],
     key_slot: u32,
@@ -370,7 +394,12 @@ pub fn g_new() -> G {
         base: R10,
         stubs: ChunkSeq::new[u64](),
         depths: ChunkSeq::new[u64](),
-        slot_types: ChunkSeq::new[u32](),
+        stands: Stands {
+            slots: ChunkSeq::new[u32](),
+            views: ChunkSeq::new[u32](),
+            packet_ctx: 0,
+            view_method: 0,
+        },
         value_count: 0,
         value_types: ChunkSeq::new[u32](),
         loc_kinds: ChunkSeq::new[u8](),
@@ -385,6 +414,7 @@ pub fn g_new() -> G {
         local_names: ChunkSeq::new[u32](),
         local_slot: ChunkSeq::new[u32](),
         local_rep: ChunkSeq::new[u8](),
+        local_ty: ChunkSeq::new[u32](),
         local_by_name: ChunkSeq::new[u32](),
         key_slot: 0,
         val_slot: 0,
@@ -628,6 +658,8 @@ fn scalar_of(inout ctx.{types, world.k}: Ctx, ty: u32) -> u8 {
     let known = ctx.world.k;
     if node.name == known.u8_ {
         S_U8
+    } else if node.name == known.u16_ {
+        S_U16
     } else if node.name == known.u32_ {
         S_U32
     } else if node.name == known.u64_ {
@@ -690,11 +722,23 @@ fn type_name(in ctx: Ctx, ty: u32) -> u32 {
     ctx.types.name(ty)
 }
 
-// Whether `name` is one of `slot_types`: a value of it is the address of a
-// ring buffer record, held like a `u64`.
-fn is_slot_type(in slot_types: Slice[u32], name: u32) -> bool {
-    for i in 0..slot_types.len() {
-        if slot_types.try_get(i).unwrap_or(0) == name {
+// The structs the backend does not lay out: each stands for an address or for
+// nothing at run time.
+pub struct Stands {
+    // a reserved ring buffer record, held like a `u64`
+    slots: ChunkSeq[u32],
+    // the wire structs, held as the address of a view into the packet
+    views: ChunkSeq[u32],
+    // the packet context, which is the program's context register; 0 when the
+    // source does not name it
+    packet_ctx: u32,
+    // the context's view method, or 0
+    view_method: u32,
+}
+
+fn one_of(in names: Slice[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(0) == name {
             return true;
         }
     }
@@ -702,7 +746,7 @@ fn is_slot_type(in slot_types: Slice[u32], name: u32) -> bool {
 }
 
 // `repr` without its error: the representation, or REP_BAD.
-fn repr_of(inout ctx.{types, names, world}: Ctx, in slot_types: Slice[u32], ty: u32) -> u8 {
+fn repr_of(inout ctx.{types, names, world}: Ctx, in stands: Stands, ty: u32) -> u8 {
     let defaulted = default_type(inout ctx.types, ty);
     let scalar = scalar_of(inout ctx, defaulted);
     if scalar != S_NONE {
@@ -711,6 +755,11 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, in slot_types: Slice[u32], ty: 
     let node = ctx.types.node(defaulted);
     if node.kind == TyKind::Tuple && node.n == 0 {
         return REP_UNIT;
+    }
+    // `let ... else` hands its one binding out of the match as a tuple
+    if node.kind == TyKind::Tuple && node.n == 1 {
+        let element = ctx.types.arg(defaulted, 0);
+        return repr_of(inout ctx, in stands, element);
     }
     if node.kind == TyKind::Named
         && node.n == 0
@@ -726,13 +775,22 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, in slot_types: Slice[u32], ty: 
         }
         let inner_ty = default_type(inout ctx.types, arg_ty);
         let inner = ctx.types.node(inner_ty);
-        if inner.kind == TyKind::Named && is_slot_type(in slot_types, inner.name) {
+        if inner.kind == TyKind::Named && one_of(in stands.slots.as_slice(), inner.name) {
             return add8(REP_OPT, S_U64);
+        }
+        if inner.kind == TyKind::Named && one_of(in stands.views.as_slice(), inner.name) {
+            return add8(REP_OPT, S_VIEW);
         }
         return REP_BAD;
     }
-    if node.kind == TyKind::Named && is_slot_type(in slot_types, node.name) {
+    if node.kind == TyKind::Named && one_of(in stands.slots.as_slice(), node.name) {
         return add8(REP_SCALAR, S_U64);
+    }
+    if node.kind == TyKind::Named && one_of(in stands.views.as_slice(), node.name) {
+        return add8(REP_SCALAR, S_VIEW);
+    }
+    if node.kind == TyKind::Named && stands.packet_ctx != 0 && node.name == stands.packet_ctx {
+        return REP_UNIT;
     }
     if node.kind == TyKind::Named && node.n == 0 {
         let adt_id = ctx.world.lookup(node.name);
@@ -761,7 +819,7 @@ fn fieldless(in world: World, adt: Adt) -> bool {
 
 // `repr`: the representation of `ty`, or the TYPE error (REP_BAD).
 fn repr(
-    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message, slot_types}: G,
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, message, stands}: G,
     inout ctx.{names, types, world}: Ctx,
     ty: u32,
     function: u32,
@@ -769,7 +827,7 @@ fn repr(
     s0: u64,
     s1: u64,
 ) -> u8 {
-    let rep = repr_of(inout ctx, in backend.slot_types.as_slice(), ty);
+    let rep = repr_of(inout ctx, in backend.stands, ty);
     if rep == REP_BAD {
         let defaulted = default_type(inout ctx.types, ty);
         fail(inout backend, R_TYPE, function, has_span, s0, s1);
@@ -777,7 +835,7 @@ fn repr(
         display(in ctx.types, in ctx.names, defaulted, inout backend.message);
         txt(
             inout backend.message,
-            "` is outside the eBPF subset (u8, u32, u64, i64, bool, Unit, field-less enums, Option of a scalar)",
+            "` is outside the eBPF subset (u8, u16, u32, u64, i64, bool, Unit, field-less enums, Option of a scalar)",
         );
     }
     rep
@@ -874,6 +932,13 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     for i in 0..program.fn_count() {
         set_by_symbol(inout backend.ir_by_name, program.function(i).name, inc32(n32(i)));
     }
+    backend.stands.packet_ctx = extra.packet_ctx;
+    backend.stands.view_method = extra.view_method;
+    for i in 0..extra.wires.len() {
+        if let Option::Some(wire) = extra.wires.try_get(i) {
+            backend.stands.views.push(wire.name);
+        }
+    }
     let entry = extra.entry;
     let entry_index = extra.fn_index(entry);
     if entry_index == 0 {
@@ -884,14 +949,6 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         return false;
     }
     let entry_fn = extra.func(entry_index -% 1);
-    if entry_fn.param_count != 0 {
-        fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
-        txt(
-            inout backend.message,
-            "an eBPF entry takes no parameters; packet bytes are read through the `Packet` effect",
-        );
-        return false;
-    }
     let result_name = type_name(in ctx, entry_fn.result);
     if is(in ctx.names, result_name, "XdpAction") {
         backend.action = 0;
@@ -913,6 +970,21 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     }
     if !check_action(inout backend, in ctx, in extra, result_name) {
         return false;
+    }
+    for k in 0..entry_fn.param_count {
+        let param = extra.param(add(entry_fn.param_start, k));
+        let node = ctx.types.node(param.ty);
+        let context = extra.packet_ctx != 0
+            && node.kind == TyKind::Named
+            && node.name == extra.packet_ctx;
+        if !context || backend.action != ACTION_XDP {
+            fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
+            txt(
+                inout backend.message,
+                "an eBPF entry takes no parameters but an XDP program's `in pkt: XdpPacketCtx`; packet bytes are read through it or the `Packet` effect",
+            );
+            return false;
+        }
     }
     // Reachable functions, entry first (depth-first order).
     let mut traversal = CallTraversal {
@@ -970,6 +1042,9 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                     continue;
                 }
                 let callee = pos32(in program, inst.a);
+                if callee == extra.view_method {
+                    continue;
+                }
                 if ir_index(in backend, callee) != 0 {
                     traversal.found.push(callee);
                     continue;
@@ -1771,8 +1846,8 @@ fn ringbuf_effect(
         backend.message.extend(in named.as_slice());
         return false;
     }
-    if slot != NONE32 && !is_slot_type(in backend.slot_types.as_slice(), slot) {
-        backend.slot_types.push(slot);
+    if slot != NONE32 && !one_of(in backend.stands.slots.as_slice(), slot) {
+        backend.stands.slots.push(slot);
     }
     let index = backend.map_defs.len();
     let map_sym = ctx.names.intern(in map_name.as_slice());
@@ -2111,7 +2186,10 @@ fn calls_of(inout backend: G, in ctx: Ctx, in program: Program, k: u64) -> bool 
                 continue;
             }
             let callee = pos32(in program, inst.a);
-            if ir_index(in backend, callee) == 0 || in_tails(in backend, k, inst.dest, tail_start) {
+            if ir_index(in backend, callee) == 0
+                || callee == backend.stands.view_method
+                || in_tails(in backend, k, inst.dest, tail_start)
+            {
                 continue;
             }
             insert_sorted(inout backend.callees, callee_start, callee, in ctx.names);
@@ -2507,6 +2585,7 @@ fn reset_fn(
         local_names,
         local_rep,
         local_slot,
+        local_ty,
         region,
         reprs,
         slot_count,
@@ -2535,6 +2614,7 @@ fn reset_fn(
     backend.local_names.clear();
     backend.local_slot.clear();
     backend.local_rep.clear();
+    backend.local_ty.clear();
     backend.block_labels.clear();
     backend.entry_labels.clear();
     backend.callback_labels.clear();
@@ -2721,7 +2801,7 @@ fn check_signature(inout backend: G, inout ctx.{names, types, world}: Ctx) -> bo
     }
     if rep >= REP_OPT {
         let payload = rep -% REP_OPT;
-        if payload != S_U8 && payload != S_U32 && payload != S_BOOL {
+        if payload != S_U8 && payload != S_U16 && payload != S_U32 && payload != S_BOOL {
             fn_err(inout backend, R_CALL);
             txt(
                 inout backend.message,
@@ -2770,6 +2850,7 @@ fn allocate(
         if local_pos != 0 {
             set32(inout backend.local_slot, local_pos -% 1, slot);
             set8(inout backend.local_rep, local_pos -% 1, rep);
+            set32(inout backend.local_ty, local_pos -% 1, ty);
         } else {
             set_by_symbol(
                 inout backend.local_by_name,
@@ -2779,6 +2860,7 @@ fn allocate(
             backend.local_names.push(local_name);
             backend.local_slot.push(slot);
             backend.local_rep.push(rep);
+            backend.local_ty.push(ty);
         }
     }
     let mut uses_map = false;
@@ -3411,7 +3493,7 @@ fn forget_carried(inout backend: G, in program: Program, func: FnRow, region: u6
         }
         let rep = u8_at(in backend.local_rep, local_pos -% 1);
         // a flag or an enum tag has few values, and an `Option`'s is one
-        if rep < REP_SCALAR || rep >= add8(REP_SCALAR, S_BOOL) {
+        if rep < REP_SCALAR || (rep >= add8(REP_SCALAR, S_BOOL) && rep != add8(REP_SCALAR, S_U16)) {
             continue;
         }
         let scalar = rep -% REP_SCALAR;
@@ -3425,7 +3507,9 @@ fn forget_carried(inout backend: G, in program: Program, func: FnRow, region: u6
             }
         }
         if scalar == S_U8 {
-            backend.asm.alu64(AluOp::And, R2, Operand::Imm(255));
+            backend.asm.alu64(AluOp::And, R2, Operand::Imm(U8_MASK));
+        } else if scalar == S_U16 {
+            backend.asm.alu64(AluOp::And, R2, Operand::Imm(U16_MASK));
         }
         st(inout backend, slot, R2);
     }
@@ -3702,12 +3786,21 @@ fn instruction(
         );
         return false;
     }
+    if op == Op::Tuple && program.op(operand_at) == 1 {
+        let element = pos32(in program, inc(operand_at));
+        let mut dest: u32 = 0;
+        let mut ok = true;
+        if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+            return ok;
+        }
+        let parts = rep_slots(vrep(in backend, inst.dest));
+        return copy_to(inout backend, in ctx, dest, element, parts, s0, s1);
+    }
     if op == Op::Read {
         let root = pos32(in program, operand_at);
-        if program.path(program.op(inc(operand_at))).n != 0 {
-            err_at(inout backend, R_OPERATION, s0, s1);
-            txt(inout backend.message, "field projections are not supported");
-            return false;
+        let path = program.op(inc(operand_at));
+        if program.path(path).n != 0 {
+            return field_read(inout backend, in ctx, in program, in extra, inst, root, path);
         }
         let local_pos = local_index(in backend, root);
         if local_pos == 0 {
@@ -3795,10 +3888,15 @@ fn instruction(
             backend.asm.alu64(AluOp::Xor, R1, Operand::Imm(1));
         } else if is(in ctx.names, unary_op, "-") && rep == add8(REP_SCALAR, S_I64) {
             backend.asm.alu64(AluOp::Neg, R1, Operand::Imm(0));
-        } else if is(in ctx.names, unary_op, WIDEN_U32) || is(in ctx.names, unary_op, WIDEN_U64) {
+        } else if is(in ctx.names, unary_op, WIDEN_U16)
+            || is(in ctx.names, unary_op, WIDEN_U32)
+            || is(in ctx.names, unary_op, WIDEN_U64)
+        {
             let source = vrep(in backend, pos32(in program, inc(operand_at)));
             if source == add8(REP_SCALAR, S_U8) || source == add8(REP_SCALAR, S_BOOL) {
                 backend.asm.alu64(AluOp::And, R1, Operand::Imm(U8_MASK));
+            } else if source == add8(REP_SCALAR, S_U16) {
+                backend.asm.alu64(AluOp::And, R1, Operand::Imm(U16_MASK));
             } else if source == add8(REP_SCALAR, S_U32) {
                 // a 32-bit move clears the upper half
                 backend.asm.alu32(AluOp::Mov, R1, Operand::Reg(R1));
@@ -3858,6 +3956,13 @@ fn binary(inout backend: G, inout ctx: Ctx, in program: Program, inst: InstRow) 
     }
     let eq = is(in ctx.names, bin_op, "==");
     let ne = is(in ctx.names, bin_op, "!=");
+    if operand == add8(REP_SCALAR, S_VIEW) || operand == add8(REP_OPT, S_VIEW) {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        backend.message.push(96);
+        sym(inout backend.message, in ctx.names, bin_op);
+        txt(inout backend.message, "` on a packet view; its fields are read one by one");
+        return false;
+    }
     if operand >= REP_OPT && operand != REP_BAD {
         if !(eq || ne) {
             err_at(inout backend, R_OPERATION, s0, s1);
@@ -4008,7 +4113,10 @@ fn arith(
         backend.asm.alu32(alu, R1, Operand::Reg(R2));
     } else if scalar == S_U8 {
         backend.asm.alu64(alu, R1, Operand::Reg(R2));
-        backend.asm.alu64(AluOp::And, R1, Operand::Imm(255));
+        backend.asm.alu64(AluOp::And, R1, Operand::Imm(U8_MASK));
+    } else if scalar == S_U16 {
+        backend.asm.alu64(alu, R1, Operand::Reg(R2));
+        backend.asm.alu64(AluOp::And, R1, Operand::Imm(U16_MASK));
     } else {
         backend.asm.alu64(alu, R1, Operand::Reg(R2));
     }
@@ -4086,6 +4194,10 @@ fn bind(
         backend.message.push(96);
         return false;
     }
+    if kind == Pat::Tuple && program.op(add(at, TUPLE_PATTERN_ARITY_WORD)) == 1 {
+        let element = add(at, TUPLE_PATTERN_FIRST_WORD);
+        return bind(inout backend, in ctx, in program, element, value, s0, s1);
+    }
     err_at(inout backend, R_OPERATION, s0, s1);
     txt(inout backend.message, "tuple patterns");
     false
@@ -4104,6 +4216,9 @@ fn call(
     let callee = pos32(in program, inst.a);
     let args = inc(inst.a);
     let nargs = program.op(args);
+    if callee == backend.stands.view_method {
+        return view_prefix(inout backend, in ctx, in extra, inst);
+    }
     let eop_pos = eop_index(in backend, callee);
     if eop_pos != 0 {
         return effect_op(inout backend, in ctx, in program, eop_at(in backend, eop_pos -% 1), inst);
@@ -4235,6 +4350,162 @@ fn arg_value(in program: Program, inst: InstRow, k: u64) -> u32 {
     pos32(in program, add(inc(inst.a), add(2, k *% 4)))
 }
 
+// `pkt.view_wire_prefix[W]()`: `Some` of the address of the packet's first
+// byte when the packet holds a whole `W`. The verifier keeps the checked
+// range with the address, so a field load needs no further check.
+fn view_prefix(inout backend: G, in ctx: Ctx, in extra: Extra, inst: InstRow) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    if backend.action != ACTION_XDP {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(
+            inout backend.message,
+            "`view_wire_prefix` reads an XDP program's packet; other programs read bytes through the `Packet` effect",
+        );
+        return false;
+    }
+    let inner = option_of(in ctx, in ctx.names, vty(in backend, inst.dest));
+    let found = if inner == NONE32 {
+        Option::None
+    } else {
+        extra.wire(type_name(in ctx, inner))
+    };
+    let Option::Some(wire) = found else {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(inout backend.message, "`view_wire_prefix[W]` takes a `wire struct` W of fixed size");
+        return false;
+    };
+    if wire.size > MAX_VIEW_BYTES {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(inout backend.message, "a packet view reads at most 32767 bytes");
+        return false;
+    }
+    let none = backend.asm.label();
+    let done = backend.asm.label();
+    backend.asm.ldx(Size::W, R2, R9, XDP_MD_DATA);
+    backend.asm.ldx(Size::W, R3, R9, XDP_MD_DATA_END);
+    backend.asm.mov_reg(R4, R2);
+    backend.asm.add_i(R4, wrapping_i32(wrapping_i64(wire.size)));
+    backend.asm.jmp_reg(JmpOp::Gt, R4, R3, none);
+    st(inout backend, inc32(dest), R2);
+    st_imm(inout backend, dest, 1);
+    backend.asm.ja(done);
+    if !asm_err_bind(inout backend, none) {
+        return false;
+    }
+    st_imm(inout backend, dest, 0);
+    st_imm(inout backend, inc32(dest), 0);
+    asm_err_bind(inout backend, done)
+}
+
+// The field `name` of wire struct `of`.
+fn wire_field(in extra: Extra, of: u32, name: u32) -> Option[XWireField] {
+    let wire = extra.wire(of)?;
+    for i in 0..wire.field_count {
+        if let Option::Some(field) = extra.wire_fields.try_get(add(wire.field_start, i)) {
+            if field.name == name {
+                return Option::Some(field);
+            }
+        }
+    }
+    Option::None
+}
+
+fn projection_error(
+    inout backend.{err, err_fn, err_has_span, err_rule, err_s0, err_s1, f_name, message}: G,
+    s0: u64,
+    s1: u64,
+) {
+    err_at(inout backend, R_OPERATION, s0, s1);
+    txt(inout backend.message, "field projections are not supported but of a packet view");
+}
+
+// A read of `root.a.b` where `root` is a packet view: a load from the packet
+// in the field's byte order.
+fn field_read(
+    inout backend: G,
+    in ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    inst: InstRow,
+    root: u32,
+    path: u64,
+) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let local_pos = local_index(in backend, root);
+    if local_pos == 0 || u8_at(in backend.local_rep, local_pos -% 1) != add8(REP_SCALAR, S_VIEW) {
+        projection_error(inout backend, s0, s1);
+        return false;
+    }
+    let mut of = type_name(in ctx, u32_at(in backend.local_ty, local_pos -% 1));
+    let mut offset: u64 = 0;
+    let mut field = XWireField {
+        name: 0,
+        kind: XWireKind::XFieldBytes,
+        offset: 0,
+        width: 0,
+        big: false,
+        nested: 0,
+    };
+    let depth = program.path(path).n;
+    for k in 0..depth {
+        let Option::Some(next) = wire_field(in extra, of, program.path_name(path, k)) else {
+            projection_error(inout backend, s0, s1);
+            return false;
+        };
+        field = next;
+        offset = add(offset, field.offset);
+        of = field.nested;
+    }
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    let slot = u32_at(in backend.local_slot, local_pos -% 1);
+    match field.kind {
+        XWireKind::XFieldBytes => true,
+        XWireKind::XFieldNested => {
+            ld_slot(inout backend, R1, slot);
+            backend.asm.add_i(R1, wrapping_i32(wrapping_i64(offset)));
+            st(inout backend, dest, R1);
+            true
+        },
+        XWireKind::XFieldSigned if field.width != DOUBLE_WIDTH => {
+            err_at(inout backend, R_OPERATION, s0, s1);
+            txt(
+                inout backend.message,
+                "signed fields but `i64` are not supported on the eBPF target",
+            );
+            false
+        },
+        _ => {
+            let size = if field.width == BYTE_WIDTH {
+                Size::B
+            } else if field.width == HALF_WIDTH {
+                Size::H
+            } else if field.width == WORD_WIDTH {
+                Size::W
+            } else {
+                Size::DW
+            };
+            ld_slot(inout backend, R2, slot);
+            backend.asm.ldx(size, R1, R2, wrapping_i16(wrapping_i64(offset)));
+            if field.big && field.width != BYTE_WIDTH {
+                backend.asm.endian(Endian::ToBe, wrapping_u8(field.width *% BITS_PER_BYTE), R1);
+            }
+            st(inout backend, dest, R1);
+            true
+        },
+    }
+}
+
 // `effect`: a recognised effect operation.
 fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst: InstRow) -> bool {
     let s0 = inst.s0;
@@ -4249,8 +4520,16 @@ fn effect_op(inout backend: G, in ctx: Ctx, in program: Program, eop: EOp, inst:
         if !has_dest {
             return true;
         }
-        let data: i16 = if backend.action == 0 { 0 } else { 76 };
-        let data_end: i16 = if backend.action == 0 { 4 } else { 80 };
+        let data = if backend.action == ACTION_XDP {
+            XDP_MD_DATA
+        } else {
+            SKB_DATA
+        };
+        let data_end = if backend.action == ACTION_XDP {
+            XDP_MD_DATA_END
+        } else {
+            SKB_DATA_END
+        };
         let none = backend.asm.label();
         let done = backend.asm.label();
         backend.asm.ldx(Size::W, R2, R9, data);
