@@ -31,7 +31,7 @@ pub enum ClockError {
     },
     /// The requested movement overflows `u64` nanoseconds or exceeds the
     /// supported range ([`crate::MAX_TIME_NS`]).
-    OutOfRange,
+    TimeOutOfRange,
 }
 
 impl fmt::Display for ClockError {
@@ -44,7 +44,7 @@ impl fmt::Display for ClockError {
                 f,
                 "clock moved backwards from {now_ns} ns to {requested_ns} ns"
             ),
-            Self::OutOfRange => f.write_str("time is outside the supported nanosecond range"),
+            Self::TimeOutOfRange => f.write_str("time is outside the supported nanosecond range"),
         }
     }
 }

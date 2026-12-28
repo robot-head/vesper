@@ -12,10 +12,13 @@ use self::claim_types::{
     arch_from_tag,
     arch_tag,
     snp_tcb_to_u64,
+    tcb_status_code,
+    tcb_status_from_code,
 };
 use @vesper/crypto::HashAlg;
 use self::PErr;
 use self::claims::check_policy;
+use self::intel_policy::intel_tcb_acceptance_allows;
 use self::sigs::digest;
 
 // The kinds `check_policy` fails with, in the order of the checks.
@@ -112,7 +115,12 @@ pub struct RelyingPartyPolicy {
     // Reject evidence whose supply-chain digests are not hardware register
     // measured.
     pub require_register_replay: bool,
+    // The codes of the Intel TCB statuses accepted (`tcb_status_code`).
+    pub accepted_tcb_statuses: ChunkSeq[u64],
 }
+
+// A policy that allows no architecture and no measurement, and accepts only
+// platforms whose Intel TCB status is up to date.
 
 pub fn policy_new(
     tcb_floors: TcbFloors,
@@ -131,6 +139,8 @@ pub fn policy_new(
     loom.extend(in expected_loom_blake3);
     let mut olean = ChunkSeq::new[u8]();
     olean.extend(in expected_olean_mif);
+    let mut accepted = ChunkSeq::new[u64]();
+    accepted.push(tcb_status_code(TcbStatus::TcbUpToDate));
     Option::Some(RelyingPartyPolicy {
         allowed_archs: ChunkSeq::new[TeeArch](),
         tcb_floors,
@@ -141,11 +151,30 @@ pub fn policy_new(
         expected_loom_blake3: loom,
         expected_olean_mif: olean,
         require_register_replay,
+        accepted_tcb_statuses: accepted,
     })
 }
 
 pub fn policy_allow_arch(inout p.{allowed_archs}: RelyingPartyPolicy, arch: TeeArch) {
     p.allowed_archs.push(arch);
+}
+
+// Accepts platforms of the Intel TCB status `status` too. A revoked TCB is
+// refused whatever the policy accepts.
+pub fn policy_accept_tcb_status(
+    inout p.{accepted_tcb_statuses}: RelyingPartyPolicy,
+    status: TcbStatus,
+) {
+    p.accepted_tcb_statuses.push(tcb_status_code(status));
+}
+
+// Refuses the Intel TCB status with the code `status` unless `policy` accepts
+// it.
+pub fn check_tcb_status(in policy: RelyingPartyPolicy, status: u64) -> Unit
+    eff [Fail[AegisVerifyError]] {
+    if !intel_tcb_acceptance_allows(status, in policy.accepted_tcb_statuses.as_slice()) {
+        Fail::raise(AegisVerifyError::VeTcbStatusNotAccepted(tcb_status_from_code(status)));
+    }
 }
 
 // Allows the normalized boot measurement `m` for `arch`; false (and nothing

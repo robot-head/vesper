@@ -57,7 +57,7 @@ is declined.
 ### `sys module` documents
 
 A `.vsys` document is read by the `.vsys` reader (`@vesper/vsys`), not the
-Vesper checker, unless it opens as a `sys library`. `publish_sys_module`
+Vesper checker. `publish_sys_module`
 (`sys_module.ves`) reports the refusal the compiler would report for the file
 on the host's target, or `checked` when the compiler accepts it. A refusal the
 manuscript does not number has the code `E0115`.
@@ -103,14 +103,71 @@ its gates:
 | --- | --- |
 | `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
 | `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
+| `textDocument/references` | `references.ves` |
+| `textDocument/prepareRename`, `textDocument/rename` | `rename.ves` |
 | `textDocument/hover` | `hover.ves` |
 | `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
 | `textDocument/codeLens` | `lenses.ves` |
-| `textDocument/codeAction` | `actions.ves` |
+| `textDocument/codeAction` | `actions.ves`, `extract.ves` |
 | `vesper/macroPreview` | `preview.ves` |
 | `vesper/recoveryStatus` | `recovery_status.ves` |
 | `vesper/signatureSearch` | `search.ves`, `query.ves`, `snapshot.ves` |
 | `workspace/executeCommand` (`vesper.proofAudit`) | `command.ves`, `ledger.ves` |
+
+### Extract function
+
+A code action request over a non-empty selection, whose `context.only` allows
+`refactor.extract.function`, offers to move the selected statements or
+expression into a new function placed after the enclosing function or `impl`
+block. A value the selection only needs some fields of is passed as a field
+projection (`inout stats.{hits, total}`), the modes follow how the selection
+uses each value, and the new function declares the effects the checker asks
+for. An action is offered only when the checker accepts both the document and
+the edited source; a selection that returns, breaks or uses `?` out of itself
+has none. Neither does a selection in a function with a `use` of its own or an
+attribute other than `@allow`, which can change what the moved code means.
+
+A document in a package is checked together with the package, which takes as
+long as two package checks or more, so it gets the action only for a request
+the user made (`context.only`, or `triggerKind` 1), not for an automatic one.
+
+### Find references
+
+`textDocument/references` lists the uses of a local binding (a parameter, a
+pattern binding or a generic parameter) or of a top-level item (a function,
+type, effect, trait or constant). Fields, methods and enum variants have no
+result.
+
+A local's uses come from its document. An item's uses come from every `.ves`
+file under the package's `src`, including uses through `use` lists, aliases,
+`module::item` paths and re-exports, with an open document read as the editor
+holds it. Modules of other packages are not searched. The request reads
+tokens and the syntax tree, so it does not need the package to check. For a
+document outside `src`, or outside a package, only its own uses are listed.
+
+### Rename
+
+`textDocument/rename` renames what find references resolves: a local binding,
+or an item of this package. `textDocument/prepareRename` answers null on
+anything else, including fields, methods, enum variants, aliases and items of
+other packages. A local's rename edits its document. An item's rename edits
+every module under the package's `src` that uses it. A `{ name }` shorthand in
+a struct literal or pattern becomes `name: new`, so the field keeps its name.
+
+The request is refused, with the reason as its error message, when:
+
+- The new name is not an identifier, is a reserved word, or does not start in
+  the same case as the old one.
+- The new name is already used in the local's top-level declaration, or, for
+  an item, in any module the rename changes.
+- A module that uses the name does not parse or cannot be read.
+- The item is `main`, or has an `@export` or `@link_name` attribute.
+- The item is public and a file elsewhere in the repository imports it from
+  this package. The repository is the nearest directory above the package that
+  holds `.git`.
+- The document is in no package and imports the item from another module.
+
+The rename does not run the checker. Uses in other repositories are not seen.
 
 Completion and inlay hints work on a document the checker rejects: the module
 is typed with its diagnostics kept, and the Lens request layer runs over that

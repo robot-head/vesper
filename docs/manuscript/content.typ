@@ -78,7 +78,7 @@ Read Chapters 1–5 for the core notation, then follow the chapter links for ind
     [PL foundations, proposed LL(2) grammar, $lambda_(upright("Vesper"))$ 4-axis `ModeVec` lattice, `@0` ghost linearity, `in`/`inout`/`out`/`sink` field & slice projections, liquid refinements, one-shot lexical & pomonoid-graded effects, guarded clocks, quotients, *Pact* traits (`@vesper/pact`, self-hosted), and *Forge* `sugar` enforestation and WASI macros (`packages/vesper-forge`, `packages/vesper-sugar`, Wasmtime C API via `.vsys`).],
     [*Part II: Compiler, Proofs & Governance*],
     [#link(<part-2>)[Chapters 8--12]],
-    [5-stage self-hosted compiler (`packages/vesper-front`, `vesper-ast`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, and `vesper-native-backend`), *Lean 4 Proof Extractor* (`packages/vesper-lean-extract`), *Verified Bootstrap & DDC* (Wasm seed, `packages/vesper-verified-codegen`, independent Rust auditor `vesper-codegen-verified`, and `crates/vesper-oracles`), *Vesper Loom* (`vesper-loom-*` packages and `.vsys` Wasmtime sandbox), and *SemVer Variance* (`@vesper/semver`).],
+    [5-stage self-hosted compiler (`packages/vesper-front`, `vesper-ast`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, and `vesper-native-backend`), *Lean 4 Proof Extractor* (`packages/vesper-lean-extract`), *Verified Bootstrap & DDC* (Wasm seed, `tools/ddc-path-b`, `@vesper/verified-codegen`, `@vesper/rewrite-cert`, and `@vesper/ddc-audit`), *Vesper Loom* (`vesper-loom-*` packages and `.vsys` Wasmtime sandbox), and *SemVer Variance* (`@vesper/semver`).],
     [*Part III: Core Runtime Substrates*],
     [#link(<part-3>)[Chapters 13--17]],
     [*Strata* regions, slabs & `tiled(N)` AoSoA (`@vesper/alloc`), *Vector* portable & scalable SIMD (`@vesper/simd`), *Pulse* fiber runtime & `SimPulse` (`.vsys` `io_uring`/epoll/kqueue/IOCP + Vesper scheduler, `@vesper/simpulse`), *Bridge* `wire struct`, `.vsys` & MPK FFI (`@vesper/bridge`, `@vesper/vsys`), and *Nexus* WasmFX & linear WIT plugins (`.vsys` Wasmtime C API, `@vesper/nexus`).],
@@ -321,7 +321,7 @@ AttrArg        ::= LowerIdent ( '=' Expr )? | Expr ;
 
 Item           ::= Vis? ( StructDecl | EnumDecl | QuotientDecl | TypeAliasDecl
                         | EffectDecl | TraitDecl | ImplDecl | ModelDecl
-                        | MeasureDecl | SugarDecl | MacroDecl | FnDecl
+                        | MeasureDecl | SugarDecl | FnDecl
                         | GenFnDecl | ConstDecl )
                  | EffectAliasDecl | CapabilityDecl | ItemSugar ;
 ItemSugar      ::= LowerIdent PhraseHead* SugarGroup ;   (* `test "name" { ... }` *)
@@ -408,8 +408,6 @@ SugarHole      ::= HolePass? '$' LowerIdent ':' HoleSort
 HolePass       ::= 'in' | 'inout' | 'out' | 'sink' ;   (* omitted defaults to 'in' *)
 HoleSort       ::= 'ident' | 'pat' | 'ty' | 'expr' | 'expr_syntax' | 'tag_value'
                  | 'place' | 'block' | 'scope' ;
-MacroDecl      ::= 'macro' LowerIdent '{' MacroRule+ '}' ;
-MacroRule      ::= '(' SugarAtom* ')' '=>' Block ;
 ConstDecl      ::= 'const' UpperIdent ':' Type '=' Expr ';' ;  (* 'const' is contextual *)
 
 (* ==================== 4. FUNCTIONS, PROJECTIONS & STRONG UPDATES ======= *)
@@ -540,7 +538,7 @@ PostfixExpr    ::= ( PrimaryExpr | ReceiverCall ) PostfixOp* ;
 ReceiverCall   ::= '(' PassMode Expr ')' '.' LowerIdent TypeArgs?
                    '(' ArgList? ')' ;
 PostfixOp      ::= '(' ArgList? ')'                    (* value or effect call *)
-                 | '!' '(' ArgList? ')'                (* declarative macro invocation *)
+                 | '!' '(' ArgList? ')'                (* call sugar invocation *)
                  | TypeArgs '(' ArgList? ')'           (* generic instantiation *)
                  | '[' '?' Expr ']'                    (* total sequence index *)
                  | '[' IndexSel ']'                    (* LL(2) slice or tile projection *)
@@ -1194,60 +1192,84 @@ At a sharing boundary, `[M-ContendStrip]` retains only consequences justified un
 === 4.6 End-to-End Showcase: Parallel DMA Staging with Ghost Permissions
 <ch-4-6>
 
-The function below combines ABI-transparent scalar refinements, `@0` `ghost linear` DMA slot permissions, parallel `[T-OutSplitSlice]` destination initialization, strong `~>` refinement updates, and a Sundance-discharged exact arena budget that removes runtime bump-limit branches:
+The module below combines an ABI-transparent scalar refinement, a `@0` `ghost linear` DMA slot permission, disjoint `[T-OutSplitSlice]` destination slices, a strong `~>` refinement update, and two parallel summaries that each allocate from a scoped region of fixed size:
 
 ```vesper
-// 1. ABI-transparent refined scalar (8-byte niche-packed Option[AlignedLen64]):
-type AlignedLen64 = { n: usize | n > 0 && (n & 63) == 0 && n <= 4096 };
+use @vesper-std/core::pulse::Pulse;
 
-// 2. Zero-bit ghost linear DMA permission + LIFO hardware interrupt guard:
-ghost linear struct DmaSlotPerm[@slot: u32] {}
+// 1. ABI-transparent refined scalar:
+type AlignedLen64 = {
+    n: usize | n > 0 && (n & 63) == 0 && n <= 4096
+};
+
+// 2. Zero-bit ghost linear DMA permission and LIFO interrupt guard:
+ghost linear struct DmaSlotPerm {}
 linear + lifo struct IrqGuard { saved_psr: usize }
 
-// 3. Zero-cost quotient hiding uncompacted AoSoA Z-Set internals via Lean 4 Quot.sound:
-pub affine quotient ZSet[K: Ord] = repr TiledSeq[ZEntry[K]] modulo same_consolidated_weights {
-    @respects
-    pub fn total_weight(in self) -> i64 eff [] {
-        self.repr.sum_weights_simd()
-    }
+const FRAMES_PER_SHARD: usize = 16;
+
+copy struct RawFrame {
+    len: u64,
+    tag: u64,
 }
 
-// 4. Parallel zero-copy DMA initialization + graded region + strong `~>` update:
-pub fn stage_parallel_dma_batch[P: IsaProfile, @slot: u32, @count: usize](
-    out dst_pkt: AlignedByteArray[4096],
-    in src_frames: Slice[RawFrame, @count],
-    inout stats: ShardStats[@slot, @prev_pkts] ~> ShardStats[@slot, @(prev_pkts + 1)],
-    ghost sink perm: DmaSlotPerm[@slot],
-) -> ghost DmaStagedReceipt[@slot]
-eff [Scope, Isa[P], Stack @ <= 384]
-where
-    count <= 32
-{
-    // Sundance proves `64 * count <= 2048`, allowing Stage 4 `egglog` to elide all bump checks:
-    let crc_summary = Region::scoped_exact[2048](|cap scratch|
-        eff [scratch: Region @ <= 64 * count, Isa[P]]
-    {
-        let mut hashes = RegionVec::with_exact_cap[u64, @count](in scratch);
-        for i in 0..count {
-            // `i < count` proven by loop-range interval / QF_UFBV -> bounds check on `src_frames[i]` elided;
-            // strong `~>` update advances `hashes` static length each iteration.
-            hashes.push_unchecked_refined(simd_hash64[P](in src_frames[i]));
+struct ShardStats {
+    slot: u32,
+    pkts: u64,
+}
+
+const HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+fn hash64(in f: RawFrame) -> u64 {
+    wrapping_mul(wrapping_add(f.len, f.tag), HASH_MIX)
+}
+
+// A scratch region with an exact budget, freed when the closure returns.
+// The budget is a literal:
+fn summarize(in frames: [RawFrame; FRAMES_PER_SHARD]) -> u64 {
+    Region::scoped_exact(64, |cap scratch| {
+        let acc = scratch.box(0u64);
+        for f in frames {
+            scratch.set(acc, scratch.get(acc) ^ hash64(in f));
         }
-        hashes.xor_fold[P]()
-    });
+        scratch.get(acc)
+    })
+}
 
-    // Split uninitialized `out dst_pkt[0..4096]` into disjoint `[0..64)` and `[64..4096)` slices:
-    let mid: usize is 64..=64 = 64;
-    Pulse::scope(|inout s| eff [Scope, Isa[P]] {
-        let f_hdr  = s.spawn(|| eff []       { write_dma_header(out dst_pkt[0..mid], crc_summary) });
-        let f_body = s.spawn(|| eff [Isa[P]] { pack_frames_simd[P](out dst_pkt[mid..4096], in src_frames) });
-        (f_hdr.join(), f_body.join())
-    });
+// `out` slices: each must be fully initialized before its function returns.
+fn write_dma_header(out hdr: Slice[u8], crc: u64) {
+    let fill: u8 = if crc == 0 { 0 } else { 1 };
+    hdr.fill(fill);
+}
 
-    // Discharge 0-bit linear ghost token and advance refined `stats` packet count:
+fn pack_frames(out body: Slice[u8], in frames: [RawFrame; FRAMES_PER_SHARD]) {
+    let fill: u8 = if frames[0].len == 0 { 0 } else { 2 };
+    body.fill(fill);
+}
+
+// The `~>` update proves that the count advances by exactly one:
+fn record_staged_packet(
+    inout stats: ShardStats ~> {
+        t: ShardStats | t.slot == stats.slot && t.pkts == stats.pkts +% 1
+    },
+) {
+    stats.pkts = wrapping_add(stats.pkts, 1);
+}
+
+// 3. Parallel summaries and disjoint `out` slices:
+pub fn stage_parallel_dma_batch(
+    out dst_pkt: [u8; 4096],
+    in low_frames: [RawFrame; FRAMES_PER_SHARD],
+    in high_frames: [RawFrame; FRAMES_PER_SHARD],
+    ghost sink perm: DmaSlotPerm,
+) {
+    let (low, high) = Pulse::scope(|| summarize(in low_frames), || summarize(in high_frames));
+    // The two slices are disjoint and cover `out dst_pkt`:
+    write_dma_header(out dst_pkt[0..64], low ^ high);
+    pack_frames(out dst_pkt[64..4096], in low_frames);
+
+    // Spend the permission: a second staging with it is a compile error.
     let ghost DmaSlotPerm {} = perm;
-    stats.record_staged_packet();
-    ghost DmaStagedReceipt {}
 }
 ```
 
@@ -1280,7 +1302,7 @@ The ungraded handler rule requires state-frame safety and lexical discharge in a
 
 
 + Captured delimited continuations (`k`) carry mode $q + upright("pinned") + upright("lifo")$ with $q in {upright("affine"), upright("linear")}$, never `copy`, and brand their handler label $l$ so `k` cannot escape the clause frame (`E0405`). When `state` is omitted ($tau_s = upright("Unit")$), surface syntax permits 2-binder clauses `op(y, k) => ...` (or 1-binder `raise(err) => ...` when an affine continuation `k` is unused) and 1-binder `return x => ...`. For abortable effects such as `effect Fail[Err]` ($q = upright("affine")$), `raise(err, s, k) => Err(err)` drops `k` soundly via `discard`. For non-abortable effects such as `linear effect Storage` ($q = upright("linear")$), every clause must resume `k` exactly once, either inline (tail-resumptive fusion) or by parking the linear fiber handle in a completion table (`io_uring`, `kqueue`, or IOCP).
-+ Because $e_(upright("body"))$ may perform `op_i` repeatedly inside loops, ambient bindings $Gamma_h$ captured directly by handler clauses must be `copy`. Unique or `linear` handler state (such as a submission ring or bump cursor) threads linearly through the explicit state parameter $s :_((1, bold(m)_s)) tau_s$. The source checker also lets the clauses of a handler without `state` borrow an affine binding of $Gamma_h$. A clause moves such a binding only if it never names its continuation, so that it runs at most once, and no clause that does name its continuation uses the binding, because that clause may go on after the move; the `return` clause runs once and follows the same rule. Any other move by a clause is `E0312`.
++ Because $e_(upright("body"))$ may perform `op_i` repeatedly inside loops, ambient bindings $Gamma_h$ captured directly by handler clauses must be `copy`. Unique or `linear` handler state (such as a submission ring or bump cursor) threads linearly through the explicit state parameter $s :_((1, bold(m)_s)) tau_s$. The source checker also lets the clauses of a handler without `state` borrow an affine binding of $Gamma_h$. A clause moves such a binding only if it never names its continuation, so that it runs at most once, and no clause that does name its continuation uses the binding, because that clause may go on after the move; the `return` clause runs once and follows the same rule. Any other move by a clause is `E0312`. While the handled body runs, it may not replace an affine place that a clause names, by an assignment or by lending it `inout` to a function that may replace it (`E0301`). It may change the contents of such a sequence or box, and the clause sees the change.
 + The capability label $l$ is scoped to $e_(upright("body"))$ and discharged from the outer effect row $epsilon$. Any closure capturing $l$ records $l : E^q$ in its function type (`[T-Abs]`, `[T-LentAbs]`), keeping capabilities inside their defining handler frame.
 + *Per-effect lowering strategy:* Stage 5 selects handler representation from the capability's resumption qualifier $q$ and call-frequency profile (#link("https://doi.org/10.1145/3763177")[Ma et al.]; #link("https://doi.org/10.1145/3747529")[Muhcu et al.]). Rare abortive `affine` handlers (`Fail[E]`, `Cancel`) emit call-site *stack hoppers* carrying static provenance tables, incurring zero register pressure and zero mainline instructions when no effect is raised; reified continuation capture sets require distinct effect names so stack traversal resolves the target label uniquely without dynamic evidence bubbling. High-frequency `linear` handlers (`Emit[T]`, `Storage`, `Net`) pass direct capability pointers in registers against stable stack prompts, yielding $O(1)$ tail-resumptive dispatch and $O(1)$ access to stack-allocated `state s` frames.
 
@@ -1738,7 +1760,7 @@ The proposed lowering adds no overhead to functions without `escrow` projections
 - A single Vesper `trait` abstracts over modal bounds (`mod linear`), parameter passing modes (`in`, `inout`, `out`, `sink`), and lexical effect rows (`eff [r]`), avoiding separate trait families for synchronous, asynchronous, fallible, and ownership-mode variants (`Iterator` vs. `AsyncIterator`, `From` vs. `TryFrom`, `FnMut` vs. `FnOnce`).
 - Pact pairs orphan-checked anonymous `impl` blocks (preserving *Global Model Uniqueness (GMU)* across dependency graphs) with explicit named `model` declarations and zero-sized type branding (`[T-ModelBrand]`) for local third-party adaptation without `newtype` wrapper indirection.
 - Because second-class borrows never escape, `inout writer: dyn ByteSink[r]` lowers to a 16-byte `(data_ptr, vtable_ptr)` register pair requiring no heap allocation. It forwards active `EvidenceVector` pointers (`r15` / `x28`) and supports `sink self` consumption through a move-vtable slot. Object safety, the second-class rules, coercion, and vtable layout are specified in #link(<ch-6-3>)[Section 7.3].
-- Procedural and derive macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. Stage 2 (`vesper forge wasm` in `packages/vesper-forge-engine` and `packages/vesper-cli-engine-commands`) and the Wasm macro host (`vesper-forge-runner` and `vesper-loom-host`, calling Wasmtime's C API directly via `.vsys`) run them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access. On Linux x86-64 the caching macro host `@vesper/forge-runner` (`packages/vesper-forge-runner`) runs components through `vesper-loom-step serve` (`packages/vesper-loom-step`), the sandbox of `@vesper/loom-host`.
+- Component macros (`#[wasm_macro]`) distribute as precompiled `wasm32-wasip2` WebAssembly Components. Stage 2 (`vesper forge wasm` in `packages/vesper-forge-engine` and `packages/vesper-cli-engine-commands`) and the Wasm macro host (`vesper-forge-runner` and `vesper-loom-host`, calling Wasmtime's C API directly via `.vsys`) run them with deterministic instruction-fuel metering, epoch-zero clocks, and zero ambient filesystem or network access. On Linux x86-64 the caching macro host `@vesper/forge-runner` (`packages/vesper-forge-runner`) runs components through `vesper-loom-step serve` (`packages/vesper-loom-step`), the sandbox of `@vesper/loom-host`.
 - User-defined syntactic sugar (`sugar`) rewrites Stage 1 `PhraseSkeleton` CST nodes without modifying parser tables on `import`, so *Vesper Stylus* (#link(<ch-18>)[Chapter 19]) formats unexpanded sugar before import resolution. Under `[WF-SugarPass]`, a rule may not mutate, initialize, or consume a caller place unless the call site writes the matching `inout`, `out`, or `sink` keyword. Rules marked `@lean_notation` emit Lean 4 `@[app_unexpander]` mirrors in `Notations.lean`.
 - Identifier tokens combine Flatt scope sets with quotation-time pre-resolved `DefId` targets. Post-expansion confinement (`[T-MacroConfinement]`) forbids any macro or `sugar` rule from injecting capabilities outside its declared `emits` or `macro_emits_effects` ceiling.
 
@@ -1783,17 +1805,57 @@ When `S` is an in-memory `TiledSeq` (`r1 = []`) and `f` is pure (`r2 = []`), `fo
 Pact balances global coherence and third-party extensibility using two conformance tiers:
 
 + Anonymous canonical `impl Trait for Type` blocks (Tier 1) participate in implicit typeclass search and obey the *Covered-First Orphan Rule*: package $P$ may declare an anonymous `impl[A] Trait[T_1, ..., T_n] for T_0` if and only if either `Trait` is defined in $P$ or the first uncovered type constructor in $(T_0, T_1, dots, T_n)$ is defined in $P$. Type variables and capability labels canonicalize to de Bruijn indices (`?0`, `?1`) inside an SLG tabled solver with lazy associated-type normalization and coinductive cycle termination.
-+ Named lexical `model` declarations (Tier 2) adapt an upstream type (`@std/uuid::Uuid`) to an upstream trait (`@vesper-wire/codec::WireCodec`) without `newtype` wrappers, bound lexically via `use model`:
++ Named lexical `model` declarations (Tier 2) adapt a type to a trait, either of which may come from another package, without `newtype` wrappers, bound lexically via `use model`:
 
 ```vesper
-pub model BigEndianUuidCodec: WireCodec for Uuid {
-    fn encode(in self, inout r#out: ByteSlice) -> Result[usize, EncodeError] { ... }
-    fn decode(in raw: ByteSlice) -> Result[Uuid, DecodeError] { ... }
+const UUID_BYTES: usize = 16;
+
+pub trait WireCodec {
+    fn encode(in self) -> [u8; UUID_BYTES];
 }
 
-fn write_partition_ids(in ids: Slice[Uuid], inout buf: ByteSlice) -> Result[usize, EncodeError] {
-    use model BigEndianUuidCodec; // Lexically binds WireCodec[Uuid] with zero wrapper overhead
-    encode_slice(in ids, inout buf)
+pub copy struct Uuid {
+    high: u64,
+    low: u64,
+}
+
+// Adapts `Uuid` to `WireCodec` without a wrapper type:
+pub model BigEndianUuidCodec: WireCodec for Uuid {
+    fn encode(in self) -> [u8; UUID_BYTES] {
+        let h = self.high;
+        let l = self.low;
+        [
+            (h >> 56) as% u8,
+            (h >> 48) as% u8,
+            (h >> 40) as% u8,
+            (h >> 32) as% u8,
+            (h >> 24) as% u8,
+            (h >> 16) as% u8,
+            (h >> 8) as% u8,
+            h as% u8,
+            (l >> 56) as% u8,
+            (l >> 48) as% u8,
+            (l >> 40) as% u8,
+            (l >> 32) as% u8,
+            (l >> 24) as% u8,
+            (l >> 16) as% u8,
+            (l >> 8) as% u8,
+            l as% u8,
+        ]
+    }
+}
+
+fn encode_all[T: WireCodec](in items: ChunkSeq[T]) -> ChunkSeq[[u8; UUID_BYTES]] {
+    let mut frames = ChunkSeq::new[[u8; UUID_BYTES]]();
+    for item in items {
+        frames.push(item.encode());
+    }
+    frames
+}
+
+fn write_partition_ids(in ids: ChunkSeq[Uuid]) -> ChunkSeq[[u8; UUID_BYTES]] {
+    use model BigEndianUuidCodec; // Binds `WireCodec` for `Uuid` in this scope
+    encode_all(in ids)
 }
 ```
 
@@ -1843,12 +1905,15 @@ The front end makes these traits and `Emit` available on demand, treating `Strea
 === 7.4 Vesper Forge: Two-Way Hygiene and WASI Macro Confinement
 <ch-6-4>
 
-Vesper Forge supports both zero-startup declarative syntax rules (`macro`) over typed grammar categories (`expr`, `pat`, `ty`, `place_tree`, `eff_row`, `item`) and precompiled `wasm32-wasip2` components (`#[wasm_macro]`) receiving pre-parsed `CstArena` and `AdtSchema` WIT records in under 50 microseconds. Because WASI sandboxes run deterministically without I/O or wall clocks, macro expansion is memoized as a pure `(MacroWasmBlake3, InputAstBlake3) -> OutputAst` query across keystrokes and builds.
+Vesper Forge has two macro forms beside `sugar` (#link(<ch-6-sugar>)[Section 7.5]). Both are expression macros that `vesper forge` expands and checks, and `vesper check` and `vesper build` refuse a program that declares one (`E0145`).
+
+- A declarative macro is a typed template, `macro name($x: expr) -> expr { quote { ... } }`, invoked as `name!(e)`. `vesper forge check` expands it and checks the result, `expand` writes the expanded source, `lean` extracts it, and `migrate` converts the declaration and its calls to call sugar.
+- A component macro is a declaration `#[wasm_macro(entry = "name")] macro name() -> expr;`. `vesper forge wasm` runs that entry of a prebuilt `wasm32-wasip2` component under a fuel limit and checks the expression it writes under the same rules. The component receives no parsed input, and Vesper does not compile such a component from Vesper source.
 
 Every CST identifier carries `(Symbol, Span, ScopeSet, Option[PreResolvedDefId])`:
 
 - Expansion $k$ stamps a fresh `ScopeMark(k)` onto introduced tokens; a local binder `let x` binds reference `x` iff $"marks"("binder") subset.eq "marks"("reference")$.
-- Paths inside `quote { @vesper-wire/hash::WireHash::hash_into(...) }` resolve their target `DefId` when the macro package compiles, requiring no hidden re-exports in caller packages.
+- A name that a `quote` introduces resolves at the macro declaration, so a local of the same name at the call site does not capture it.
 - Post-expansion auditing (`[T-MacroConfinement]`) bars any macro from smuggling unauthorized effect capabilities into a privileged caller:
 
 #_infer(
@@ -1918,35 +1983,6 @@ The gate report has no separators. A declaration or source record occupies two w
 The host resolves each rejection against the original operation, its expansion origins and the authority and grant tables. For every expansion in the fragment, a missing macro policy or caller ceiling forces rejection with the corresponding violation, even if the expansion generated no operation. A graph fault supplies one violation for each expansion origin. The host returns the distinct violations in key order if any occur. Otherwise it returns one stamp per expansion in key order and keeps the original order of the audits and source operations. On success it returns the original fragment with the supplied session and graph version and the audit schema version from the host declaration. Each stamp names its own expansion, macro and caller with both matching registry versions. The proof assumes the registry versions, one token position per operation, valid note numbering and the host key orders. It establishes these results for the decoded records. Checking that compiled Rust implements the source operations remains separate.
 
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
-
-```vesper
-// Defined in `@vesper/serde-derive` (`wasm32-wasip2`, `macro_emits_effects = []`)
-#[wasm_macro(derive = WireHash, emits_effects = [])]
-pub fn derive_wire_hash(in schema: AdtSchema) -> Result[CstItem, MacroDiag] {
-    if schema.nominal_mode == Mode::Linear {
-        return Err(MacroDiag::error(
-            schema.span,
-            "WireHash requires shared `in self`; confirm linear obligation permits hashing",
-        ));
-    }
-
-    let field_stmts = schema.fields.map(|in f| {
-        let fname = f.ident;
-        quote_stmt! {
-            @vesper-wire/hash::WireHash::hash_into(in self.$fname, inout h);
-        }
-    });
-
-    let ty_name = schema.ident;
-    Ok(quote_item! {
-        impl @vesper-wire/hash::WireHash for $ty_name {
-            fn hash_into[H: @vesper-wire/hash::Hasher](in self, inout h: H) eff [] {
-                $..field_stmts
-            }
-        }
-    })
-}
-```
 
 === 7.5 Skeletal Enforestation and Substructural `sugar` Calculus
 <ch-6-sugar>
@@ -2063,68 +2099,129 @@ Four rules govern `sugar` well-formedness, block-tail continuation splicing, eff
 
 #_compact-listing[
 ```vesper
-// 1. Block-tail `defer` and `guard let` defined in `@vesper-std/sugar`:
-pub sugar defer : stmt {
+// 1. Block-tail `defer` and `guard let`, as `@vesper-std/sugar` defines them:
+pub sugar defer: stmt {
     rule (defer $cleanup:block $..rest:scope) => {
         {
-            let __exit = $..rest;   // Exit value: Normal(v), Return(r), Break(b), or Raise(e)
+            let exit = $..rest; // Normal(v), Return(r), Break(b) or Raise(e)
             $cleanup;
-            __exit.resume()
+            exit.resume()
         }
     }
 }
 
-pub sugar guard : stmt {
-    rule (guard let $pat:pat = $rhs:expr else $diverge:block ; $..rest:stmts) => {
+pub sugar guard: stmt {
+    rule (guard let $pat:pat = $rhs:expr else $diverge:block; $..rest:stmts) => {
         match $rhs {
-            $pat => { $..rest },
-            _    => $diverge, // Stage 2 checks `$diverge : Never`
+            $pat => {
+                $..rest
+            },
+            _ => {
+                let rejected: Never = $diverge; // `$diverge` cannot return
+                rejected
+            },
         }
     }
 }
 
-// 2. Multi-clause transaction sugar enforcing `[WF-SugarPass]` on `inout $db`:
-pub sugar with_txn : expr emits eff [Storage] {
-    rule (
-        with_txn $tx:ident on inout $db:place $body:block
-        on_error($err:pat) $recover:block
-    ) => {
+// 2. Fallible pipeline sugar:
+@lean_notation
+pub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {
+    rule ($lhs:expr |?> $callee:ident($..args:args)) => {
         {
-            let mut $tx = @vesper-quarry/txn::Storage::begin(inout $db);
-            let __res = handle Fail in $body with {
-                return(v)   => Ok(v),
-                raise(e, _) => Err(e),
+            let piped = $lhs?;
+            $callee(piped, $..args)
+        }
+    }
+}
+
+// The most rows one `append` stages.
+const MAX_APPEND_ROWS: u64 = 4;
+
+pub copy enum QuarryErr {
+    EmptyFrame,
+    Full,
+}
+
+pub struct Shard {
+    rows: u64,
+    frames: u64,
+}
+
+// Rows staged by one transaction. Dropping it without a commit is a type error.
+pub linear struct Txn {
+    staged: u64,
+}
+
+fn commit(sink tx: Txn, inout shard: Shard) -> u64 {
+    let Txn { staged } = tx;
+    shard.rows = shard.rows +% staged;
+    staged
+}
+
+fn discard(sink tx: Txn) {
+    let Txn { staged } = tx;
+}
+
+fn append(inout tx: Txn, len: u64) eff [Fail[QuarryErr]] {
+    if len > MAX_APPEND_ROWS {
+        Fail::raise(QuarryErr::Full);
+    }
+    tx.staged = tx.staged +% len;
+}
+
+// 3. A multi-clause transaction sugar. `[WF-SugarPass]` requires `inout` at the call site, because the template
+// writes `$db`, and each path of the template writes it at most once:
+pub sugar with_txn: expr {
+    rule (with_txn $tx:ident on inout $db:place $body:block on_error($err:pat) $recover:block) => {
+        {
+            let mut $tx = Txn {
+                staged: 0
             };
-            match __res {
-                Ok(v)     => { $tx.commit(inout $db); Ok(v) }
-                Err($err) => { $tx.rollback(inout $db); $recover }
+            let res = handle Fail[QuarryErr] in {
+                Result::Ok($body)
+            } with {
+                return value => value,
+                raise(error, _) => Result::Err(error),
+            };
+            match res {
+                Result::Ok(_) => Result::Ok(commit(sink $tx, inout $db)),
+                Result::Err($err) => {
+                    discard(sink $tx);
+                    $recover
+                },
             }
         }
     }
 }
 
-// 3. Fallible pipeline sugar mirrored 1-to-1 into Lean 4 `Notations.lean`:
-@lean_notation
-pub sugar pipe_try : infix(`|?>`, pipeline, left) emits eff [Fail] {
-    rule ($lhs:expr |?> $callee:ident ( $..args:args )) => {
-        $callee($lhs?, $..args)
+fn frame_len(frame: Option[u64]) -> Result[u64, QuarryErr] {
+    guard let Option::Some(len) = frame else {
+        return Err(QuarryErr::EmptyFrame);
+    };
+    Ok(len)
+}
+
+fn clamp(len: u64) -> u64 {
+    if len > MAX_APPEND_ROWS {
+        MAX_APPEND_ROWS
+    } else {
+        len
     }
 }
 
-// Call site — formatted natively by `vesper fmt` before import resolution;
-// omitting `inout` before `shard.db` is statically rejected by `[WF-SugarPass]`:
-pub fn ingest_packet(
-    inout shard: DbShard,
-    in frame: ByteSlice,
-) -> Result[CommitReceipt, QuarryErr] eff [Storage, Fail[QuarryErr]] {
-    guard let Some(hdr) = frame |?> decode_hdr(in shard.cfg) else {
-        return Err(QuarryErr::EmptyFrame);
-    };
-    defer { shard.metrics.frames_processed += 1; }
-    with_txn tx on inout shard.db {
-        tx.append_verified(in hdr)?
-    } on_error(e) {
-        Err(e)
+// Call site: `vesper fmt` formats it before import resolution, and writing
+// `on shard` without `inout` matches no rule of `with_txn`.
+pub fn ingest_packet(inout shard: Shard, frame: Option[u64]) -> Result[u64, QuarryErr]
+    eff [Fail[QuarryErr]] {
+    defer {
+        shard.frames = shard.frames +% 1;
+    }
+    let size = frame_len(frame) |?> clamp();
+    with_txn tx on inout shard {
+        append(inout tx, size);
+    } on_error(error) {
+        Result::Err(error)
     }
 }
 ```
@@ -2137,7 +2234,7 @@ The compiler supports the single-resume protocol shown above. Nested cleanups ru
 === 7.6 Standard Library Sugar Catalog (`@vesper-std/*`)
 <ch-6-std-sugar>
 
-The standard library sugars have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, `ScratchArena` scopes, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each rule ships in `@vesper-std/{sugar,core,bytes,verify}` and expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability.
+The standard library sugars have two jobs. They move ad hoc syntax out of the compiler core, and they remove the ceremony around Vesper's substructural guardrails: `linear` unwinds, `out` slot initialization, scratch regions, `Pulse::scope` fork-join, `@ lifo` guards, and `@0` ghost proofs. Each rule ships in `@vesper-std/{sugar,core,bytes,verify}` and expands under `[WF-SugarPass]` and `[T-SugarEffectHonesty]` (#link(<ch-6-sugar>)[Section 7.5]), so none can hide a mutation or a capability.
 
 #figure(
   table(
@@ -2148,12 +2245,12 @@ The standard library sugars have two jobs. They move ad hoc syntax out of the co
     [`@vesper-std/sugar::ensure`], [`ensure len <= 4096 else Err::TooBig;`], [`TailSugarStmt` (`emits eff [Fail]`)], [Replaces `if !(...) { Fail::raise(...) }` and mirrors to a one-line guard in `Notations.lean`.],
     [`@vesper-std/sugar::guard`], [`guard let Some(x) = e else { ... };`], [`TailSugarStmt` (`$diverge : Never`)], [Removes rightward `match` drift while keeping path-sensitive refinements in $Phi$.],
     [`@vesper-std/core::mem::emplace`], [`emplace out pkt { ver: 1, ... };`], [`TailSugarStmt` (`out $p:place`)], [Field-by-field `out` place initialization with struct-literal ergonomics and no stack temporary.],
-    [`@vesper-std/core::scratch::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Scopes a bounded `ScratchArena` in a flat lexical block.],
+    [`@vesper-std/core::scratch::scratch`], [`scratch arena[4096] { ... }`], [`ClauseSugarExpr`], [Scopes a fixed-capacity region in a flat lexical block.],
     [`@vesper-std/core::holding::holding_lifo`], [`holding_lifo g = acquire_lifo_guard(1) { ... }`], [`ClauseSugarExpr` (`$body:scope`)], [Pairs `@ lifo` guard acquisition with reverse-order release on normal, early-return, and `Fail` paths.],
     [`@vesper-std/core::pulse::par`], [`par { a(out s[0..k]) } and { b(...) }`], [`ClauseSugarExpr`], [Expands two-arm fork-join blocks to `Pulse::scope` with `[T-OutSplitSlice]` and `[T-CallProj]`.],
     [`@vesper-std/core::pulse::within`], [`within 5.ms() { ... } on_timeout { ... }`], [`ClauseSugarExpr` (`emits eff [Clock]`)], [Handles `Cancel` locally and requires an explicit timeout recovery arm at the call site.],
     [`@vesper-std/bytes::bits::bits`], [`bits{ version: 4 = 4, length: 12 = n }`], [`TaggedDelimExpr`], [Packs width-annotated bitfields with checked masks and shifts into a `u64` word, or `None` when a value does not fit.],
-    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@0` ghost, `@lean_notation`)], [Chains intermediate arithmetic equalities and bounds at no runtime cost, mirrored to a Lean `calc` block.],
+    [`@vesper-std/verify::ghost_calc`], [`ghost calc { a == b; <= c }`], [`TailSugarStmt` (`@lean_notation`)], [Chains an intermediate arithmetic equality and bound that the checker must prove, mirrored to a Lean `calc` block.],
   ),
   kind: table,
 )
@@ -2224,39 +2321,64 @@ fn append_wal_verified(inout db: Db, in batch: Batch) -> Receipt eff [Storage, F
 
 ==== Zero-Copy Memory Ergonomics: `emplace`, `swap`, and `scratch` (`@vesper-std/core`)
 
-Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` flattens nested scratch-arena scopes (#link(<ch-12-2>)[Section 13.2]). `emplace` uses the repetition hole `$( ... ),+` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
+Writing directly into an `out` destination (#link(<ch-4-4>)[Section 4.4]) avoids intermediate stack slots, which matters under eBPF and interrupt-handler `Stack @ <= 512` budgets. `scratch` opens a fixed-capacity region (#link(<ch-12-2>)[Section 13.2]) in one line. `emplace` uses the repetition hole `$( ... ),+` of the `SugarHole` production (#link(<ch-2-2>)[Section 2.2]).
 
 #_compact-listing[
 ```vesper
+use @vesper-std/core::swap as swap_values;
+
 // Struct placement into an `out` slot (`OutInitTree` tracks fieldwise writes):
 pub sugar emplace: stmt {
-    rule (emplace out $dst:place { $( $field:ident : $val:expr ),+ $(,)? };) => {
-        { $( $dst.$field = $val; )+ }
+    rule (
+        emplace out $dst:place {
+            $($field:ident: $value:expr),+
+        };
+    ) => {
+        {
+            $($dst.$field = $value;)+
+        }
     }
 }
 
-// Symmetric in-place swap under `[WF-SugarPass]` (`inout` required on both places):
+// Symmetric in-place swap: `[WF-SugarPass]` requires `inout` on both places.
 pub sugar swap: stmt {
-    rule (swap inout $a:place, inout $b:place;) => {
-        @vesper-std/core::swap(inout $a, inout $b);
+    rule (swap inout $left:place with inout $right:place;) => {
+        {
+            swap_values(inout $left, inout $right);
+        }
     }
 }
 
-// Flat lexical `ScratchArena` scope (`@vesper-std/core::scratch`):
-pub sugar scratch: expr emits eff [Alloc] {
-    rule (scratch $arena:ident [ $bytes:expr ] $body:block) => {
-        @vesper-std/core::scratch::with_scratch_bytes($bytes, |inout $arena| $body)
+// A flat lexical region with a fixed capacity in bytes:
+pub sugar scratch: expr {
+    rule (scratch $arena:ident[$bytes:pat] $body:block) => {
+        region $arena($bytes) $body
     }
+}
+
+const REPLY_MAGIC: u64 = 0x5653_5031;
+const REPLY_ITEMS: u64 = 32;
+
+pub struct ReplyFrame {
+    magic: u64,
+    count: u64,
+    crc: u64,
 }
 
 // Usage:
-fn build_reply(out pkt: ReplyFrame, in items: Slice[u64, @n]) where n <= 32 {
+fn build_reply(out pkt: ReplyFrame, in items: [u64; REPLY_ITEMS]) {
     let checksum = scratch tmp[256] {
-        let mut acc = ScratchVec::with_cap[u64](inout tmp, items.len());
-        acc.extend_hashed(in items);
-        acc.fold_xor()
+        let acc = tmp.box(0u64);
+        for item in items {
+            tmp.set(acc, tmp.get(acc) ^ item);
+        }
+        tmp.get(acc)
     };
-    emplace out pkt { magic: 0x5653_5031, count: narrow_u32(items.len()), crc: checksum };
+    emplace out pkt {
+        magic: REPLY_MAGIC,
+        count: REPLY_ITEMS,
+        crc: checksum
+    };
 }
 ```
 ]
@@ -2352,7 +2474,7 @@ Beyond control flow and memory helpers, `sugar` gives Vesper's specialized subsy
     [`@vesper-std/core::txn::transact`], [`transact inout bbr on[E] returning[T] { ... }`], [`ClauseSugarExpr` (`inout $p:place`)], [Opt-in snapshot rollback on top of the default keep-writes behavior (#link(<ch-4-3>)[Section 4.3]) when `$p : copy`, with exact `Stack` accounting for the snapshot.],
     [`@vesper-std/core::chorus::{send, recv, close}`], [`send req on sink ch; recv ack from sink ch;`], [`TailSugarStmt` (`sink $ch:place`)], [Threads linear session-type transitions (`Send` to `Recv` to `End`) without manual `let ch = ...` rebinding.],
     [`@vesper-std/core::secret::ct_if`], [`ct_if mask { a } else { b }`], [`ClauseSugarExpr`], [Writes a secret-dependent choice as `if`/`else` while expanding to branchless `ct_select` with no `brif`.],
-    [`@vesper-std/core::fip::morph`], [`morph sink node { Black(n) => Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
+    [`@vesper-std/core::fip::morph`], [`morph sink node { Color::Black(n) => Color::Red(n) }`], [`ClauseSugarExpr` (`sink $p:place`)], [Rewrites an owned `Box` variant in place under `@fip` reuse checking.],
     [`@vesper-std/core::silicon::modify_reg`], [`modify_reg inout uart.cr { .txe = 1, .rxe = 1 };`], [`TailSugarStmt` (`inout $r:place`)], [Coalesces multi-field MMIO updates into one `read_for_update`, ALU setters, and one `write`; rejects `W1C` registers statically.],
     [`@vesper-std/core::focus::focus`], [`focus{ inout app.{ a, b }, in.{ c } => step(dt) }`], [`TaggedDelimExpr`], [Lends named disjoint fields of one local to a single named call under `[T-CallProj]` without repeating the path.],
     [`@vesper/flux::zset`], [`zset{ r.v => 1 | r in batch if { r.ok } }`], [`TaggedDelimExpr`], [Compiles weighted relational comprehensions to sequential Z-set insertions with optional filter guards.],
@@ -2431,11 +2553,23 @@ Keep-writes is Vesper's default for `inout` across an abort (#link(<ch-4-3>)[Sec
 #_compact-listing[
 ```vesper
 // 1. Opt-in rollback over keep-writes (`@vesper-std/core::txn`; the place must be `copy`):
+fn snapshot[T: mod copy](in value: T) -> T {
+    value
+}
+
+fn restore[T: mod copy](inout dst: T, value: T) {
+    dst = value;
+}
+
 pub sugar transact: expr emits eff [Fail] {
-    rule (transact inout $target:ident $(.$field:ident)* on[$error:ty] returning[$ok:ty] $body:block) => {
+    rule (
+        transact inout $target:ident $(.$field:ident)* on[$error:ty] returning[$ok:ty] $body:block
+    ) => {
         {
             let before = snapshot(in $target $(.$field)*);
-            let outcome: Result[$ok, $error] = handle Fail[$error] in { $body } with {
+            let outcome: Result[$ok, $error] = handle Fail[$error] in {
+                $body
+            } with {
                 return value => Result::Ok(value),
                 raise(failure, _) => Result::Err(failure),
             };
@@ -2452,17 +2586,59 @@ pub sugar transact: expr emits eff [Fail] {
 
 // 2. Allocation-free `@fip` in-place variant rewrite (`@vesper-std/core::fip`):
 pub sugar morph: expr {
-    rule (morph sink $node:place { $( $pat:pat => $body:expr ),+ $(,)? }) => {
-        match *$node {
-            $( $pat => Box::new($body) ),+
+    rule (
+        morph sink $node:place {
+            $($source:pat => $target:expr_syntax),+
+        }
+    ) => {
+        {
+            let Box(value) = $node;
+            Box::new(
+                match value {
+                    $($source => $target),+
+                }
+            )
         }
     }
 }
 
 // Usage:
-transact inout bbr_model on[IoErr] returning[Pacing] {
-    bbr_model.advance_round(in sample)?;
-    bbr_model.probe_bw(in rtt)? // if `probe_bw` raises Fail, `bbr_model` is restored
+copy struct Pacing {
+    rate: u64,
+    rounds: u64,
+}
+
+copy struct Stale {
+    sample: u64,
+}
+
+fn advance(inout model: Pacing, sample: u64) -> u64 eff [Fail[Stale]] {
+    transact inout model on[Stale] returning[u64] {
+        model.rounds = model.rounds +% 1;
+        if sample < model.rate {
+            // `model` is restored before the failure leaves `advance`
+            Fail::raise(
+                Stale {
+                    sample
+                }
+            );
+        }
+        model.rate = sample;
+        sample
+    }
+}
+
+enum Color {
+    Black(u64),
+    Red(u64),
+}
+
+@fip
+fn recolor(sink node: Box[Color]) -> Box[Color] eff [] {
+    morph sink node {
+        Color::Black(n) => Color::Red(n),
+        Color::Red(n) => Color::Black(n)
+    }
 }
 ```
 ]
@@ -2570,7 +2746,7 @@ The sugars in this section target the places where Vesper code is noisiest: reso
     [`@vesper-std/core::config::update`], [`update cfg { port = 80, tls = true }`], [`ClauseSugarExpr`], [Copy-and-assign sequences for `copy` configuration structs.],
     [`@vesper-std/core::transition::transition`], [`transition sink conn from[Handshake] to[Open] { accept(sink conn) }`], [`TailSugarStmt` (`sink $name:ident`)], [Checked typestate change of an owned binding: the block consumes it at the source type, and the rest of the enclosing block sees it at the destination type.],
     [`@vesper-std/verify::assert_because`], [`assert len <= cap because lemma_bounded(in buf);`], [`TailSugarStmt` (`@lean_notation`)], [Assertions paired with an explicit proof witness, mirrored to Lean `Notations.lean`.],
-    [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip(x: Frame) { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `pub fn` harnesses.],
+    [`@vesper-std/core::anvil::{test, prop}`], [`test wal_replay { ... }`, `prop roundtrip[x: u64] { ... }`], [`ItemSugar`], [Test and property-check item declarations expanding to `test { }` blocks.],
   ),
   kind: table,
 )
@@ -2665,7 +2841,7 @@ Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-ch
 #chapter-deck[Compilation, Proof Extraction, Bootstrap, Package Policies, and Compatibility]
 
 #_part-summary("Part II Architectural Scope")[
-  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage self-hosted compiler pipeline, the Vesper package layout, and the boundary with the remaining Rust code. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes the WebAssembly seed bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] covers *Vesper Loom* package policies, build confinement, cross-platform single-file scripting, and hermetic schema code generation. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms carry separate trust boundaries and do not yet establish end-to-end compiler correctness.
+  Part II follows source code through compilation, verification, and distribution. #link(<ch-7>)[Chapter 8] presents the five-stage self-hosted compiler pipeline, the Vesper package layout, and the boundary with the remaining Rust code. #link(<ch-8>)[Chapter 9] explains extraction from `PlaceIr` to Lean 4 and the proof-admission checks. #link(<ch-9>)[Chapter 10] describes the WebAssembly seed bootstrap, rewrite witnesses, and diverse double-compiling. #link(<ch-10>)[Chapter 11] follows *Vesper Loom* from dependency selection and registry checks to sandboxed builds, single-file scripts, and generated modules. #link(<ch-11>)[Chapter 12] distinguishes source-interface compatibility from binary compatibility. These mechanisms carry separate trust boundaries and do not yet establish end-to-end compiler correctness.
 ]
 
 #figure(
@@ -2675,8 +2851,8 @@ Across the self-hosted implementation, `@vesper/check-pact` (`packages/vesper-ch
     table.header([*Chapter*], [*Title*], [*Subsystems and Self-Hosted Packages*]),
     [#link(<ch-7>)[Chapter 8]], [Compiler Pipeline and Self-Hosted Workspace], [`packages/vesper-front`, `vesper-ast`, `vesper-sugar`, `vesper-check-*`, `vesper-place-ir`, `vesper-egraph`, `vesper-codegen-*`, `vesper-cranelift-native`, `vesper-native-backend`, `@vesper/cli`],
     [#link(<ch-8>)[Chapter 9]], [Prophecy-Free Lean 4 Proof Extractor], [`PlaceIr` to `EffM` state lenses, `Types`/`Funs`/`Specs`/`Proofs.lean`, `.olean` zero-`sorryAx` gate (`packages/vesper-lean-extract`)],
-    [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`packages/vesper-stage2`, `bootstrap/stage2-seed/stage2.wasm` under Wasmtime, `@vesper/cranelift-native`, `@vesper/verified-codegen`, diverse Rust DDC auditor (`vesper-codegen-verified`) and `crates/vesper-oracles`],
-    [#link(<ch-10>)[Chapter 11]], [Hermetic Package Management, Scripting, and Schema Codegen (Vesper Loom)], [`Loom.toml`, `Loom.lock`, `[[codegen]]` Protobuf/OpenAPI/AsyncAPI WASI steps, `//!` script headers, `capability_ceiling`, `@vesper/loom-*`, Wasmtime `.vsys`, `vesper-crypto-sys`, `@vesper-std/{fs,env,process}`],
+    [#link(<ch-9>)[Chapter 10]], [Verified Bootstrap and Diverse Double-Compiling], [`packages/vesper-stage2`, the Wasmtime seed build, `tools/ddc-path-b`, `@vesper/verified-codegen`, `@vesper/rewrite-cert`, `@vesper/ddc-audit` and `@vesper/ddc-release`],
+    [#link(<ch-10>)[Chapter 11]], [Vesper Loom: Packages, Scripts, and Build Confinement], [`Loom.toml`, `Loom.lock`, `@vesper/loom-solver`, `@vesper/loom-calculus`, `@vesper/loom-sync`, `@vesper/loom-host`, `//!` script headers, `@vesper-std/process`, `[[codegen]]` and `@vesper-codegen/build`],
     [#link(<ch-11>)[Chapter 12]], [Mathematical SemVer and Interface Subtyping], [`mif:blake3`, `[SV-Fn]`, `[SV-Refine-Pre/Post]`, `[SV-Grade]`, broken-caller witness synthesis (`packages/vesper-semver`)],
   ),
   kind: table,
@@ -2694,13 +2870,13 @@ Vesper's compiler and supporting tools share a self-hosted package workspace. Th
 Compilation lowers `.ves` modules through five deterministic stages targeting native code and pure Lean 4 verification models from the same checked IR:
 
 + *Stage 1: Resilient Lexing and Lossless `PhraseSkeleton` CST (`packages/vesper-front`, `packages/vesper-ast`).* A zero-copy Vesper lexer feeds an import-free LL(2) recursive-descent parser that constructs a lossless Concrete Syntax Tree, including open `PhraseSkeleton` clause, operator, and tagged-literal nodes (#link(<ch-2-1>)[Section 2.1]). Editor diagnostics and incremental rebuilds cache results in Vesper memo tables.
-+ *Stage 2: Skeletal Enforestation and Bidirectional Modal Elaboration (`packages/vesper-sugar`, `packages/vesper-check-*`, `@vesper/pact`, `packages/vesper-forge-engine`).* Stratified `sugar` rules enforest under `[WF-SugarPass]` (#link(<ch-6-sugar>)[Section 7.5]), hygienic `macro` definitions expand, and fuel-metered `wasm32-wasip2` `#[wasm_macro]` components run under `[T-MacroConfinement]`. Surface syntax lowers into $lambda_(upright("Vesper"))$ HIR while the modular checker packages (`vesper-check-core-typing`, `vesper-check-effects`, `vesper-check-regions-seqs`, `vesper-check-fip`, `vesper-check-tensor-types`, `vesper-check-layout`, `vesper-check-names-packages`, `vesper-check-pact`, `vesper-check-dyn`, and `vesper-check-loops-atomics`) resolve tabled trait and model goals, run bidirectional inference with mode crossing (`[T-Cross]`), and unify lexical effect rows.
++ *Stage 2: Skeletal Enforestation and Bidirectional Modal Elaboration (`packages/vesper-sugar`, `packages/vesper-check-*`, `@vesper/pact`, `packages/vesper-forge-engine`).* Stratified `sugar` rules enforest under `[WF-SugarPass]` (#link(<ch-6-sugar>)[Section 7.5]), `vesper forge` expands hygienic `macro` definitions, and fuel-metered `wasm32-wasip2` `#[wasm_macro]` components run under `[T-MacroConfinement]`. Surface syntax lowers into $lambda_(upright("Vesper"))$ HIR while the modular checker packages (`vesper-check-core-typing`, `vesper-check-effects`, `vesper-check-regions-seqs`, `vesper-check-fip`, `vesper-check-tensor-types`, `vesper-check-layout`, `vesper-check-names-packages`, `vesper-check-pact`, `vesper-check-dyn`, and `vesper-check-loops-atomics`) resolve tabled trait and model goals, run bidirectional inference with mode crossing (`[T-Cross]`), and unify lexical effect rows.
 + *Stage 3: Place Capability Graph, LIFO, and Refinement VC Solver (`packages/vesper-place-ir`, `packages/vesper-check-*`, `packages/vesper-verify-source`).* Checked HIR runs bounded AST integer simplifications (`packages/vesper-optimize`, 18 algebraic rules) and lowers into basic-block `PlaceIr`. A Place Capability Graph solver checks field trees and slice intervals, while the bounded interval engine and `QF_UFBV` bit-vector / Coma proof solvers discharge two invariants:
   - Alias-XOR-mutability: no active `inout` or `out` projection overlaps a sibling `in`, `inout`, `out`, or `sink` projection (`[T-CallProj]`, `[T-CallSliceProj]`, `E0301`).
   - Linear, `out`, and LIFO exhaustion: every `linear` binding is consumed once across all normal and `Fail` unwind edges (`[T-Let]`, `[T-Match]`, `E0302`/`E0402`), every `out` destination is initialized before an `Ok` return, and every `lifo` guard releases in strict stack order (`E0315`).
-+ *Stage 4: IR Optimization and Equality Saturation (`packages/vesper-egraph`, `packages/vesper-ir-opt`, `packages/vesper-ir-inline`, `packages/vesper-bounds-hoist`).* Before backend lowering destroys source-level place structure, Stage 5B Lean extraction forks off validated `PlaceIr` (for pure functions) and CPS-translated HIR (`HandlerCPS`, for effectful handlers). On the code-emission path, Vesper's e-graph and IR optimization passes (`packages/vesper-egraph`, `vesper-ir-inline`, `vesper-ir-opt`, `vesper-bounds-hoist`) fuse tail-resumptive handlers, hoist proven loop bounds checks, inline across modules, and emit checkable integer rewrite witnesses (#link(<ch-9>)[Chapter 10]).
++ *Stage 4: IR Optimization and Equality Saturation (`packages/vesper-egraph`, `packages/vesper-ir-opt`, `packages/vesper-ir-inline`, `packages/vesper-bounds-hoist`).* Before backend lowering destroys source-level place structure, Stage 5B Lean extraction forks off validated `PlaceIr` (for pure functions) and CPS-translated HIR (`HandlerCPS`, for effectful handlers). On the code-emission path, Vesper's e-graph and IR optimization passes (`packages/vesper-egraph`, `vesper-ir-inline`, `vesper-ir-opt`, `vesper-bounds-hoist`) fuse tail-resumptive handlers, hoist proven loop bounds checks, and inline across modules. For integer expressions, `@vesper/optimize` checks an in-memory witness before installing an arithmetic rewrite (#link(<ch-9-5>)[Section 10.5]).
 + *Stage 5: Dual Native and Verification Backends (`packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, `packages/vesper-native-backend`, `packages/vesper-verified-codegen`, `packages/vesper-lean-extract`).*
-  - *Stage 5A (Native, Wasm, eBPF, and JIT Codegen):* Erases `@0` ghost bindings, clocks, and refinement predicates. The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli` and the `vesper-<tool>` toolchain binaries built through `@vesper/exe-builder`) lowers through `packages/vesper-codegen-*` and uses the pure-Vesper instruction selector and register allocator in `packages/vesper-cranelift-native` and `packages/vesper-native-backend` to emit ELF, Mach-O, and COFF objects for `x86_64` and `AArch64` directly without linking `vesper-cranelift-sys` (`packages/vesper-wasm-backend`, `packages/vesper-wit-component`, and `packages/vesper-ebpf-backend` cover `wasm32-wasip2` and Linux `eBPF`). Direct certified codegen for `x86_64`, `AArch64`, and `RV64` lives in `packages/vesper-verified-codegen`, audited independently by the Rust crates `crates/vesper-codegen-verified` and `tools/cranelift-oracles/native-machine`.
+  - *Stage 5A (Native, Wasm, eBPF, and JIT Codegen):* Erases `@0` ghost bindings, clocks, and refinement predicates. The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli` and the `vesper-<tool>` toolchain binaries built through `@vesper/exe-builder`) lowers through `packages/vesper-codegen-*` and uses the pure-Vesper instruction selector and register allocator in `packages/vesper-cranelift-native` and `packages/vesper-native-backend` to emit ELF, Mach-O, and COFF objects for `x86_64` and `AArch64` directly without linking `vesper-cranelift-sys` (`packages/vesper-wasm-backend`, `packages/vesper-wit-component`, and `packages/vesper-ebpf-backend` cover `wasm32-wasip2` and Linux `eBPF`). For `x86_64`, `AArch64`, and `RV64`, `packages/vesper-verified-codegen` also emits machine code directly. #link(<ch-9-4>)[Section 10.4] shows how to check its output against the Lean machine models.
   - *Stage 5B (Prophecy-Free Lean 4 Extraction):* `packages/vesper-lean-extract` translates pure `PlaceIr` functions and `HandlerCPS` effectful functions, keeping `@0` ghost witnesses and surface refinements intact, into pure state-passing Lean 4 definitions and kernel-audited `.olean` certificates (#link(<ch-8>)[Chapter 9]).
 
 === 8.2 Self-Hosted Workspace and Rust-Exit Boundaries
@@ -2723,7 +2899,7 @@ A Vesper replacement for Rust code in a crate becomes the default, and the Rust 
 Two kinds of Rust remain by design:
 
 + *Thin C-ABI shims over vetted Rust libraries where C replacements are not used:* `vesper-cranelift-sys` (isolated in the manual oracle workspace `tools/cranelift-oracles/cranelift-sys` as a C-ABI shim over Cranelift; the shipped compiler links without it) and `vesper-crypto-sys` (`@vesper/warp-tls` implements TLS 1.3 in Vesper, with `tools/warp-oracles/vesper-warp-tls` isolated as an independent `rustls` differential oracle).
-+ *Intentionally diverse Rust implementations kept for independence:* `vesper-codegen-verified`, the independent Diverse Double-Compiling fixed-point and quorum auditor (#link(<ch-9-5>)[Section 10.5]); `vesper-native-machine` (`tools/cranelift-oracles/native-machine`), the independent native machine-semantics reference oracle; and `crates/vesper-oracles`, which hosts the `*42` differential test oracles for arithmetic, resources, Lean, and lexing.
++ *Intentionally diverse Rust implementations kept for independence:* `vesper-codegen-verified`, a separate fixed-point and quorum auditor that refuses rewrite certificates (for the Vesper auditor that checks them, see #link(<ch-9-5>)[Section 10.5]); `vesper-native-machine` (`tools/cranelift-oracles/native-machine`), the independent native machine-semantics reference oracle; and `crates/vesper-oracles`, which hosts the `*42` differential test oracles for arithmetic, resources, Lean, and lexing.
 
 Elsewhere under `crates/`, Rust holds boundary glue and public Rust types, OS and hardware bindings, and test harnesses that compare Vesper code against a Rust or external reference. Each crate's README says which of its parts are Vesper.
 
@@ -2797,7 +2973,7 @@ The extractor (`packages/vesper-lean-extract`) translates a checked subset into 
 
 A zero-`sorryAx` count does not prove validity: user axioms, opaque or unsafe definitions, compiler substitutions, and trusted native evaluation can bypass it. Sound admission requires fresh kernel replay, a transitive axiom allowlist, inspection of executable substitutions, expected theorem signatures, and justified satisfiable assumptions.
 
-The CLI implements fresh kernel replay and explicit axiom policies. It rejects `sorryAx`, older compiler-trust axiom names, and Lean 4.35-generated axioms carrying a `_native` namespace component even when explicitly allowlisted.
+The CLI implements fresh kernel replay and explicit axiom policies. It rejects `sorryAx`, older compiler-trust axiom names, and Lean 4.37.1-generated axioms carrying a `_native` namespace component even when explicitly allowlisted.
 
 For explicit extraction contract bindings, the auditor checks the replayed theorem type against the generated contract constant and rejects extra hypotheses. It also requires a closed witness of the generated existential input precondition and restricts axioms to `propext`, `Classical.choice`, and `Quot.sound`, ruling out contracts proved from contradictory preconditions or custom axioms. Termination, executable substitution checks, extraction correctness, and correspondence to native code remain open obligations.
 
@@ -2823,7 +2999,7 @@ For explicit extraction contract bindings, the auditor checks the replayed theor
     [One-shot lexical effects (`eff [...]`) lower to *Freer Interaction-Tree monads (`EffM`)* and pure state-folding interpreters (#link("https://eprint.iacr.org/2026/899")[VCVio] style).],
     [*Modular Proof Caching*],
     [Ad-hoc subproject rebuilds vulnerable to axiom and toolchain drift.],
-    [*Vesper Loom* caches kernel-audited `.olean` certificates in `~/.vesper/store/` (`OLEAN_CERTS`) with `mif:blake3` early cutoff and `0 sorryAx` gates.],
+    [`vesper proof-audit` can store a report and matching `.olean` files in Loom. Storage alone grants no approval for reuse (#link(<ch-10-5>)[Section 11.5]).],
   ),
   kind: table,
 )
@@ -2862,7 +3038,7 @@ inductive EffM : EffRowSig -> Type -> Type 1 where
 + *Loops, Termination, and Predicate-Transformer Adequacy:* Proposed CFG lowering carries mutated locals through tail-recursive functions and turns `decreases` clauses into Lean termination obligations. Compositional weakest-precondition reasoning over `HandlerCPS` and recursive stream loops connects denotational predicate transformers to operational step-and-cost execution via adequacy theorems (#link("https://doi.org/10.1145/3828674")[Watanabe, Ikebuchi, and Kori]). The measured-tail model in Appendix A proves agreement with fuelled execution given a strict decrease at each recursive step.
   - *Function measures:* A function with a body may state its termination measure after `ensures`, as in `fn ack(m: u64, n: u64) -> u64 decreases m, n { ... }`. Each component is built from unsigned integer parameters passed `in` or `sink`, integer literals, `+`, `-`, `*` and parentheses; several components compare lexicographically. The clause erases: `check` and the native build ignore it, and it proves nothing until extraction. The extracted definition carries `termination_by` with the measure in `Nat`, so subtraction stops at zero, and Lean must prove that every recursive call lowers it, or the module is rejected. Every function a measured function recurses through needs a terminating definition, from its own measure or an inferred one. Lean sees what an `if` condition establishes, but not which value a literal `match` arm excludes, nor the result of a checked operator such as `n - 1` under `Fail[ArithOverflow]`, so a recursive argument built from either cannot be proved to decrease. Extraction of a measured function takes no loops, and returns are its tail expressions.
   - *Loop measures:* A `while` loop may write `decreases` with no `invariant`: `check` and the native build ignore it, as they do a function's, and it needs no `sugar` import. A `while` loop extracts from a function with effects when the function names every effect in a closed row, uses no `handle`, closure or function value; its definitions are then polymorphic in the monad and report the function's own `inout` parameters before each point that may abort, and any other function with effects that loops is refused. A `decreases` clause on a `while` loop is proved in Lean when the function is not a generator, neither the loop nor a loop it holds has a `match` or closure, and the measure has a function measure's shape over unsigned integers of at most 64 bits that are live where the loop starts and that no loop it holds writes. The loop's header then extracts to a `termination_by` definition with the rest of its body written inside it, each branch condition there is a hypothesis of the termination goals, and a measure that Lean cannot prove rejects the module. The goals also assume the comparisons that the loop's `invariant` joins with `&&`, where each side has a measure's shape over the same integers; other parts of an invariant are not translated. Such a loop extracts to a definition that tests those comparisons on each iteration and runs a `partial` copy of the loop where they do not hold, which leaves its result unchanged. Lean therefore proves termination only for the states where the invariant holds. It does not prove that the invariant holds: `vesper verify` proves that. A loop held by another, which has a measure or sits in a loop that has one, extracts to a definition of its own that runs to the loop's end and returns the locals it writes that are read afterwards; the code around it calls that definition and goes on, so each loop of a nest has its own measure. In a function that calls itself, each measured loop extracts to a definition of its own in this way, when its body makes no call back into the function; the function itself stays `partial` unless it has a termination proof of its own. Such a definition ends in one place, so a loop that holds a `return` does not extract this way. Any other loop extracts to `partial` definitions, and its measure is not translated.
-+ *Surface Sugar Preservation (`Notations.lean`):* `sugar` rules annotated with `@lean_notation` (#link(<ch-6-sugar>)[Section 7.5]) are designed to emit companion Lean 4 `syntax`, `macro_rules`, and `@[app_unexpander]` declarations that unfold by `rfl` to the extracted `PlaceIr` term, letting `Specs.lean` proof states display surface notation. `Notations.lean` emission is not implemented yet.
++ *Surface Sugar Preservation (`Notations.lean`):* `vesper emit --emit lean-notations FILE` writes a `Notations.lean` module for the `sugar` rules of the source file annotated with `@lean_notation` (#link(<ch-6-sugar>)[Section 7.5]), and nothing when it has none. The module imports `«FILE».Funs`, where `FILE` is the source file name without its extension, and holds a Lean 4 `syntax` production and `macro_rules` arm for each rule. A rule that reduces to one helper call also has an `@[app_unexpander]`, so proof goals show the surface notation. A guard rule, `if $cond { $..rest } else { Fail::raise($err) }`, expands to an `if` whose failing branch raises. A template shape that the translation does not cover is copied as written, and Lean may reject it. `--emit lean` does not write this module.
 
 === 9.3 End-to-End Verification Showcase: `WriteTxn` and `append_batch`
 <ch-8-3>
@@ -2948,96 +3124,166 @@ vesper verify program.ves --extract --proofs proofs.lean \
   --theorem Example.correct --lean /path/to/lean --json
 ```
 
-Both commands require the pinned Lean 4.35.0 toolchain and real input files. Pass `--allow-axiom` only for assumptions a theorem is meant to depend on. Neither a zero exit status nor a textual zero-`sorryAx` count admits a proof: the checker validates the structured audit output and requested theorem inventory, rejects failed or panicking checker runs, and enforces the transitive axiom policy. The toolchain and artifact parser remain trusted, and because Lean source elaboration can execute proof scripts, disabled initializers during artifact replay do not turn source compilation into an OS sandbox.
+Both commands require the pinned Lean 4.37.1 toolchain and real input files. Pass `--allow-axiom` only for assumptions a theorem is meant to depend on. Neither a zero exit status nor a textual zero-`sorryAx` count admits a proof: the checker validates the structured audit output and requested theorem inventory, rejects failed or panicking checker runs, and enforces the transitive axiom policy. The toolchain and artifact parser remain trusted, and because Lean source elaboration can execute proof scripts, disabled initializers during artifact replay do not turn source compilation into an OS sandbox.
 
-== 10. Verified Bootstrap, Rewrite Witnesses, and Diverse Double-Compiling
+== 10. Verified Bootstrap and Diverse Double-Compiling
 <ch-9>
-#chapter-deck[Self-Hosting, WebAssembly Seed Bootstrap, Optimization Witnesses, and Build-Chain Trust]
+#chapter-deck[What self-builds, rewrite witnesses and an independent compiler can establish]
 
-Vesper aims to validate both user programs and the compiler that builds them. This chapter covers self-hosting, the committed WebAssembly bootstrap seed, optimization witnesses, direct code generation, and diverse double-compiling. Current Lean artifacts and examples do not yet establish end-to-end compiler correctness or remove build-chain trust. Assessing the trusted computing base (TCB) still requires auditing the compiler, runtime, proof checker, system libraries, and hardware.
+Suppose a compiler replaces `(x + 1) * 0` with `0` for every `u8` input. At `x = 255` the addition must raise `Fail[ArithOverflow]` before the multiplication runs. The replacement returns zero. A compiler with this mistake can build a byte-for-byte copy of itself. Even two independent builds can agree if the mistake is in the compiler source.
 
-=== 10.1 Five Pillars of Toolchain Verification
+Does the executable correspond to the source we inspected? Does the translation described by that source preserve the behavior of the program? We can follow the first question through the bootstrap and the second through the failing addition.
+
+=== 10.1 Evidence for a Compiler Build
 <ch-9-1>
 
-These five mechanisms are design targets. #link(<appendix-a>)[Appendix A] identifies the implemented proofs and the assumptions they require.
+The independent Lean evaluator in `lean/BootstrapDdc/Reference.lean` parses a scalar subset of Vesper and reports the result of `main` modulo 256. A return value of 256 gives the same exit status as zero. A full-word comparison distinguishes them. The Rust oracles in `crates/vesper-oracles` and the executable Lean models in #link(<appendix-a>)[Appendix A] give test harnesses independent ways to compute expected results.
 
-+ *Executable Lean 4 Reference Oracle and Diverse Rust Oracles:* #link(<appendix-a>)[Appendix A] describes the finite Lean 4 reference checker and evaluator checked by the Lean kernel, while the sealed Logos checker independently replays exported declarations. For differential testing, `crates/vesper-oracles` is written in Rust on purpose as an independent suite of `*42` differential oracles (arithmetic, resource, Lean, and lexer) used by *Vesper Crucible* (#link(<ch-21>)[Chapter 22]). Keeping those oracles in a separate language prevents shared compiler bugs from masking each other.
-+ *Proof-Producing Equality Saturation (`EgglogRewriteWitness`):* The witness format records rule IDs, substitutions, and congruence steps for linear-time replay before code emission. `lean/RewriteWitness.lean` proves rewrites for bounded integer expressions with overflow failure; `@fip` constructor-reuse and TMC destination-passing rewrites model uninitialized hole ownership $(ell + i) mapsto bot$ via Simuliris relational separation logic (#link("https://doi.org/10.1145/3704915")[Allain et al.]), and tail-resumptive handler-fusion witnesses follow parameterized relational handler refinement (`blaze`, #link("https://iris-project.org/pdfs/2026-popl-blaze.pdf")[de Vilhena et al.]) so discarded continuations cannot silently leak owned state; SIMD (#link(<ch-13>)[Chapter 14]), `@fip` constructor reuse (#link(<ch-12-4>)[Section 13.4]), graded bump-check elision, and handler fusion need separate refinement proofs in the production certificate replay gate. `lean/FunctionalBehavior.lean` proves properties of small models of the usage-grade, constructor-hole, chunk-density, capability-scope, case-of-case and `$sync` extraction rules, apart from the compiler, and `@vesper/rewrite-cert` (`packages/vesper-rewrite-cert`) replays serialized `VRWC\x01` certificate chains of bounded integer identities, `@fip` destination-hole traces and handler refinements. The AST optimizer replays a rewrite's integer rule steps as such a chain before it installs the rewrite; no build keeps a chain, and no stage emits one for destination holes or handler refinements.
-+ *Dual-Tier Backend Soundness (Pure-Vesper Native + `@vesper/verified-codegen`):*
-  - *Pure-Vesper Native and Oracle-Shim Tiers:* The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli`) lowers through `packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, and `packages/vesper-native-backend` with SSA constant-time taint checks (#link(<ch-27-5>)[Section 30.5]) to emit `x86_64` and `AArch64` ELF, Mach-O, and COFF objects directly without linking `vesper-cranelift-sys` (which lives only in the manual oracle workspace `tools/cranelift-oracles/cranelift-sys`). Physical timing behavior requires separate hardware measurement.
-  - *Direct Verified Backend:* `@vesper/verified-codegen` (`packages/vesper-verified-codegen`) emits `x86_64`, `AArch64`, and `RV64` machine code accompanied by range and flow certificates by default, cross-checked against `tools/cranelift-oracles/native-machine`. #link(<appendix-a>)[Appendix A] distinguishes the checked slot-IR simulation from the modeled machine instructions. General correspondence from `PlaceIr` to emitted binaries remains open.
-+ *Hermetic Self-Hosting and Self-Verification (`packages/vesper-stage2`, `packages/vesper-cli`):* Pure checking and lowering passes run under restricted `Loom.toml` capability ceilings (`["Fail", "Alloc"]`), isolating host filesystem and process authority to the outer CLI driver. Proving that the production type checker and place solver refine `HasType`, `CallProjValid`, `FrameSafe`, and *Theorem 2* remains a separate correspondence obligation.
-+ *Diverse Double-Compiling (DDC):* A full Wheeler DDC check compiles the compiler source with an independent reference compiler to produce `stage1_B`, runs `stage1_B` on the same source to produce `stage2_B`, and compares `stage2_B` against the self-compiled `stage2_A` under documented determinism assumptions. Note the exact TCB boundary: any pipeline where Path B consumes `PlaceIr` or Lean definitions extracted by `Stage 0` still trusts the Stage 0 front end unless Path B independently parses `.ves` source; moreover, Lean-generated C depends on Lean's runtime, so CompCert compilation of Path B remains an open design target. The fixed-point and quorum gate (`crates/vesper-codegen-verified`) is written in Rust so the auditor remains independent of the Vesper compiler it checks.
+Before choosing a check, decide what must agree. For the opening example we must distinguish a returned zero from an overflow. For a reproducible build we want every byte of the component to match.
 
-=== 10.2 Reproducible Multi-Stage Bootstrap Topology (Zig-Style WebAssembly Seed)
+#table(
+  columns: (25%, 37%, 38%),
+  align: (left, left, left),
+  table.header([*Check*], [*What is compared*], [*What agreement establishes*]),
+  [Differential test], [A compiler result and a separately computed reference result.], [Agreement on the observations and inputs the test covers.],
+  [Rewrite witness], [A typed expression, a candidate replacement, and a derivation relating them.], [The step satisfies the rule and its checked premises.],
+  [Backend simulation], [An intermediate program and the instructions selected for it, starting in related states.], [For the modeled rows, both executions give related results or the same failure under the operand and memory assumptions.],
+  [Self-build], [A compiler component and the component it builds from its own sources.], [This build reproduces the component with the chosen inputs.],
+  [Diverse double-compiling (DDC)], [The candidate compiler and the result of a second build through an independent compiler.], [Under the independence and correctness assumptions in #link(<ch-9-2>)[Section 10.2], the candidate corresponds to the specified source.],
+)
+
+=== 10.2 The Stage 2 Fixed Point and Diverse Double-Compiling
 <ch-9-2>
 
-The repository boots from a committed WebAssembly compiler seed. No Rust compiler takes part in the self-build chain:
+The seed in `bootstrap/stage2-seed/stage2.wasm` is itself a build of `@vesper/stage2`, packaged as a WASI 0.2 component. Wasmtime runs it to build the same package from the working tree. Here *Stage 2* names the compiler. The letters A, B, and C name successive builds of that compiler. They are separate from the pipeline stages in #link(<ch-7-1>)[Section 8.1].
 
-- *`Stage 0` (`bootstrap/stage2-seed/stage2.wasm` on Wasmtime):* The committed seed is the Stage 2 compiler (`@vesper/stage2`, `packages/vesper-stage2`) as a WASI 0.2 component, executed deterministically under the pinned Wasmtime CLI (in-process or precompiled `.cwasm`). The C11 core-Wasm interpreter `bootstrap/seed/runner/vwasm.c` is an independent second runner in C11.
-- *`Stage 1` (`@vesper-lang/compiler`):* The Stage 1 front end in `packages/vesper-compiler` is built from source. `bootstrap/stage1.lock` pins its results on the bootstrap corpus, and `vwasm` must reproduce every one.
-- *`Stage 2` fixed point (`aspect acceptance test-stage2-fixed-point`):* The seed builds generation A of `@vesper/stage2` from the current sources. If A equals the seed, the seed rebuilds itself. Otherwise A builds B and B builds C; B and C must be byte-identical, and every compiler package built by A and by B must match. The resulting compiler builds the shipped `vesper` executable.
-- *DDC comparison (proposed):* Form `stage1_B = compileRef(compilerSrc)` and `stage2_B = exec(stage1_B, compilerSrc)`, then compare `stage2_B` with `stage2_A`. Neither a fixed point alone nor a one-stage reference comparison establishes DDC. The lockfile below is illustrative and records no actual attestation:
+Fix a source tree $S$ and a recipe for producing a WebAssembly component. Write $F(K)$ for the component that compiler $K$ builds from $S$ with that recipe. Starting from the committed seed $K_0$, the full chain is
 
-```toml
-# bootstrap/stage2.lock — Hermetic Fixed-Point & Diverse Double-Compile Anchor
-[bootstrap]
-compiler_package     = "@vesper-lang/compiler"
-version              = "1.0.0"
-seed_wasm_path       = "bootstrap/stage2-seed/stage2.wasm"
-source_merkle_blake3 = "blake3:7a19e4c0f82b31d69a04e581c3b72f109e84d2a16c5b30f9e1d2a4c8b7f60123"
-lean_spec_mif        = "mif:blake3:3c8e91a204f7b5d1e6c28094a7b3d5f18290e4c6b1a3f5d790e2c4a6b8d0f1e2"
-allowed_lean_axioms  = ["propext", "Quot.sound", "Classical.choice"]
+$ A = F(K_0), quad B = F(A), quad C = F(B). $
 
-[fixed_point_quorum]
-path_a_stage2_blake3      = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-path_a_stage3_blake3      = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-path_b_lean_compcert_ddc  = "blake3:e9f01b4c8d2a76543210fedcba9876543210fedcba9876543210fedcba987654"
-lila_builder_signatures   = 3
-aegis_tdx_snp_attested    = true
-```
+A fixed point is a component $K$ for which $F(K) = K$. The equality is over the bytes of the WebAssembly component. Wasmtime can precompile a component to a host-specific `.cwasm` file to run it faster. The comparison uses the original `.wasm` files.
 
-=== 10.3 Self-Hosted Hermetic Compiler Driver (`packages/vesper-stage2`)
++ If A matches the seed, the acceptance test rebuilds A with itself and compares the result with A.
++ If A differs from the seed, the test builds B and C and requires B and C to match. A seed can therefore be out of date and still serve as a starting point.
++ The test also builds the CLI with the final compiler and checks that the front end releases its assembly storage. When it has both A and B, it compares their results on the compiler-package probes. The probes record either the emitted bytes or a refusal. Two identical refusals show agreement, even though neither build produced a component.
+
+*An independent path.* In #link("https://dwheeler.com/trusting-trust/")[Wheeler's diverse double-compiling procedure], a trusted, diverse compiler builds the source of the compiler's parent. That result builds the compiler under examination. For a self-parenting compiler the two source trees are the same. Write $R(S)$ for the native compiler built by the independent toolchain. The following table names the artifacts used in the comparison.
+
+#table(
+  columns: (28%, 34%, 38%),
+  align: (left, left, left),
+  table.header([*Starting compiler*], [*First build*], [*Second build*]),
+  [Path A, seed $K_0$], [`stage1_A` is $A = F(K_0)$.], [`stage2_A` is $B = F(A)$.],
+  [Path B, reference $R$], [`stage1_B` is $R(S)$.], [`stage2_B` is $F(R(S))$.],
+)
+
+On *Path A*, generation B is the second build. *Path B* starts with the reference compiler in `tools/ddc-path-b`. Written in Vesper, it reads local Loom manifests and parses the Stage 2 source with its own lexer and parser. It resolves calls, instantiates generic functions and emits unoptimized C11. CompCert compiles the result and its runtime into `stage1_B`. The two first builds even have different formats. `stage1_A` is a WebAssembly component and `stage1_B` is a native executable.
+
+Run both first builds on $S$ with the WebAssembly recipe. Both should make the instruction choices described by the source. Compare `stage2_A` with `stage2_B`. Once the additional self-build `stage3_A` agrees with `stage2_A`, comparing `stage3_A` with `stage2_B` gives the same test.
+
+*Where does independence enter the argument?* Taking `PlaceIr` from the seed would carry any mistake in its parser into both builds. The reference compiler starts from source bytes. Its parser and translation cover the subset used by Stage 2. The argument assumes that translation is faithful. CompCert's correctness theorem for supported C programs begins at the C boundary.
+
+The native Vesper compiler used to build the translator is also a trusted input. If that compiler descends from the seed, both paths can inherit a fault from their common ancestor. In that case a match still tests two implementations of the translation. A claim that rules out a compromised seed also needs an independent reason to trust the translator executable, its runtime, the toolchain and the hosts.
+
+=== 10.3 Controlling the Inputs to the Self-Hosted Driver
 <ch-9-3>
 
-```vesper
-// Illustrative self-hosted single-unit verified driver sketch (capability_ceiling = ["Fail"] in Loom.toml)
-// Illustrative only: rule ID and target index alone cannot justify a rewrite.
-// A production witness must include substitutions, congruence paths, and
-// certificates for any arithmetic or ownership side conditions.
-copy struct RewriteStepWire {
-    rule_id: u16,
-    target_node_idx: u32,
-    subst_arity: u16,
-}
+To reproduce the self-build, run these commands at the repository root with Git LFS, Aspect, and Wasmtime 51.0.1 available.
 
-pub fn compile_unit_verified[P: IsaProfile](
-    in src_bytes: ByteSlice,
-    in ceiling: CapabilityCeiling,
-    inout out_elf: ByteSliceMut,
-) -> Result[UnitArtifactDigests, CompileDiag] eff [Isa[P], Fail[CompileDiag]] {
-    Region::scoped(16_777_216, |cap pass_arena| {
-        let cst = Syntax::parse_lossless_ll2[P](in pass_arena, in src_bytes)?;
-        let typed_hir = HirChecker::infer_and_constrain(in pass_arena, in cst, in ceiling)?;
-        let place_ir = PcgSolver::lower_and_verify_exhaustion(in pass_arena, in typed_hir)?;
-
-        let (opt_ir, witness_steps) = EgglogOpt::saturate_with_witness(in pass_arena, in place_ir);
-        WitnessChecker::verify_equational_chain(in place_ir, in opt_ir, in witness_steps)?;
-
-        let code_len = VerifiedCodegen::emit_elf_deterministic(
-            in pass_arena,
-            in opt_ir,
-            inout out_elf,
-        )?;
-        Ok(UnitArtifactDigests::compute_blake3[P](in place_ir, in out_elf.prefix(code_len)))
-    })
-}
+```sh
+git lfs pull --include=bootstrap/stage2-seed/stage2.wasm
+aspect bootstrap stage2 -- which
+aspect acceptance test-stage2-fixed-point
 ```
 
-=== 10.4 Lean 4 Forward Simulation and DDC Fixed-Point Proofs
+`which` checks the Wasmtime version and prints the executable path. The test runs the seed with `packages/vesper-stage2` as the package, `main` as the entry, and a separate output path for each generation. It sets `VESPER_STAGE2_HEAP_PAGES` to 262144 for the compiler it builds. The heap setting is part of the output. Changing it between generations changes the program being compared.
+
+The driver in `packages/vesper-stage2/src/lib.ves` reads its arguments and environment, loads the package graph, checks the assembled modules, lowers the entry and emits WebAssembly. By default it wraps the core module as a component. Setting `VESPER_STAGE2_CORE` requests the core module alone. Two files can therefore contain the same function bodies and still differ because only one has the component wrapper. Check the output form, source and dependency trees, entry, target, tool versions, and environment before interpreting a mismatch.
+
+The driver's `main` declares `Ffi[StdEnv]` and `Ffi[StdFs]`. The host chooses which directories the guest can open. Bazel stages the declared package inputs inside the directory it makes available to Wasmtime. The local acceptance test makes the repository available. Within the compiler, `@vesper/optimize` declares a `["Fail", "Alloc"]` capability ceiling. That ceiling governs the optimizer. It cannot tell a reviewer which files the driver read. #link(<ch-10-5>)[Section 11.5] describes host confinement.
+
+*Which output is covered?* Bazel uses generation B to build the executable builder, the port builder, and the CLI component. The executable builder produces the native CLI object, which the host toolchain links. The fixed-point test on Path A runs through the WebAssembly seed and its descendants. The reference translator and the audit tools are separate native Vesper packages.
+
+- `aspect manuscript release-builders` compares fresh A and B components with Bazel's and checks the CLI core and both builders against builds made by A and C.
+- `aspect manuscript bootstrap-evidence` compares the uncomposed CLI core byte for byte, composes the receipt checker and foreign-call stub, and compares the Lean extractions from the two CLIs. It also checks the executable WebAssembly for the write-ahead log in #link(<ch-1-4>)[Section 1.4] across generations. Agreement on these files leaves the native linker and the other release artifacts to check separately.
+
+*Running the independent build.* On Linux the native adapter for `stage1_B` applies the path and resource checks from `@vesper/loom-sandbox`. It closes inherited descriptors above standard error and installs a system-call filter before reading the input image. The guest reads an in-memory tree under `/source`, including embedded preludes and WASI source variants. It can write one component at `/out/stage2.wasm`. It cannot open host files, connect to the network or start another process. Exceeding the fuel, memory or time budget fails the build. The translator, CompCert and linker run outside this sandbox.
+
+*Stage 1* in `bootstrap/stage1.lock` is a separate front-end measurement on x86-64 Linux. `@vesper/stage1-runner` uses a Stage 2-built CLI to compare the evaluator and the native and verified backends on syntax-tree digests and a lexer probe. Neither build path starts from this lock.
+
+=== 10.4 From a Rewrite to the Selected Instructions
 <ch-9-4>
 
-The composition schema below assumes both witness soundness and backend simulation. It proves only their composition; it supplies neither premise, nor machine semantics, operational simulation, or a DDC result.
+A rewrite must preserve the possibility of failure. In `lean/RewriteWitness.lean` an expression of integer kind `k` maps an environment to `Option (Value k)`. A successful evaluation returns `some v`. Checked overflow returns `none`. The predicate `Total x` means that `x` produces a value in every environment.
+
+Adding zero on the right leaves the evaluation of the left operand intact. If `x` fails, so does `x + 0`. Replacing `x * 0` by a constant removes the evaluation of `x`. The proof needs the extra premise `hx`.
+
+#block(breakable: false)[
+```lean
+-- lean/RewriteWitness.lean
+theorem r06_mul_zero {k : Kind} (x : Sem k) (hx : Total x) :
+    checked .mul x (zero k) = zero k := by
+  funext env
+  obtain ⟨v, hv⟩ := hx env
+  simp only [checked, zero, const, hv]
+  exact cMulZero v
+```
+]
+
+Take `x` in the theorem to stand for the entire addition in the opening example. The environment assigning 255 to the input refutes `Total x`. If the addition wraps instead, `255 +% 1` is zero and the addition is total for every byte. The wrapping version can discard the sum.
+
+*The backend has a separate obligation.* The ordinary native compiler and the direct backend selected by `vesper build --codegen verified` take different paths. In the direct backend, `@vesper/verified-input` requires a certificate for the lowered program. `@vesper/verified-codegen` tracks the ranges of values in frame slots. A write replaces the facts about its destination. At a branch the facts reaching each successor must justify the operands read there. If ordinary range analysis fails on a program with branches, the generator can retry with facts guarded by the branch conditions. The validator checks the range facts before emission.
+
+A range certificate can justify a program that overflows. Both inputs to the byte addition are in range. What must follow is the overflow exit. In this example the instruction after the addition is a deliberate fault. Reaching it would give the wrong failure.
+
+#block(breakable: false)[
+```lean
+-- lean/CodegenComposition.lean
+def overflowExample : List Lir :=
+  [.const 0 255, .const 1 1, .arith .add .u8 2 0 1, .trap .fault]
+
+/-- The final fault is unreachable because checked addition aborts first. -/
+theorem overflow_example (s : Store) :
+    Admissible overflowExample s ∧ execute overflowExample s = .abort .overflow := by
+  simp [overflowExample, Admissible, DataRow, Typed, lirStep, execute,
+    checkedArith, fits, InRange, Kind.lo, Kind.hi, upd, Res.bind]
+
+theorem compiled_overflow_example (s : Store) (m : Mach) (related : Rel s m) :
+    run (compile overflowExample) m = .abort .overflow := by
+  simpa using (abort_skips_suffix overflowExample [] s m
+    (overflow_example s).1 related .overflow (overflow_example s).2).2
+```
+]
+
+Here `Rel` says that the machine words encode the corresponding slot values. Only reachable rows need admissible operands. Since the addition aborts, the final trap has no effect. This proves a fact about instruction selection. To follow the failure in the emitted code we need to know which branch the machine takes.
+
+*Following the failure branch.* Consider subtraction of one from zero in a 64-bit word. Both processors set every bit of the result to one. The unsigned operation needs a borrow. The signed operation produces $-1$, which fits. The same result bits therefore lead to different decisions.
+
+#table(
+  columns: (22%, 26%, 26%, 26%),
+  align: (left, left, left, left),
+  table.header([*Instruction*], [*Updated flags*], [*Unsigned branch*], [*Signed branch*]),
+  [AArch64 `SUBS`], [`N=1 Z=0 C=0 V=0`], [`B.LO` takes the edge.], [`B.VS` falls through.],
+  [x86-64 `SUB`], [`CF=1 OF=0 ZF=0`], [`JB` takes the edge.], [`JO` falls through.],
+)
+
+AArch64 sets carry when there is *no* borrow. On x86-64 carry records a borrow. In `lean/CodegenFailureEdges.lean`, `sub_flags` proves that these bits are complementary and that the two overflow flags agree. `add_branches` and `sub_branches` relate each decision to the range of the mathematical result. Signed multiplication compares the upper half of the product with the sign extension of the lower half. For $-1$, both are all ones. Unsigned multiplication traps for any nonzero upper half. The proof of `checked_failure` computes the decision from the selected instructions, decodes the branch in the accepted image and checks where it transfers control.
+
+An address needs a different argument. Suppose an allocation occupies words 20 through 24. A view starting two words into it and spanning three words admits offsets 0, 1 and 2. Offset 3 names word 25, outside the allocation even if there is more heap. In `lean/CodegenHeapBounds.lean`, the allocation check and the view check together imply the word-index bound used by the RV64 load and store simulation. #link(<appendix-a>)[Appendix A] states the memory and frame assumptions.
+
+#block(breakable: false)[
+*Checking the emitted bytes.* Given a self-hosted CLI component named `vesper.wasm`, run the following checks.
+
+```sh
+aspect ci test-verified-encodings --compiler ./vesper.wasm
+aspect ci test-verified-images --compiler ./vesper.wasm
+```
+
+The first command compares individual encodings, including large RV64 heap offsets, with the Lean models. The second builds `frame_image.ves` with and without optimization for AArch64, x86-64 and RV64. Lean reads the complete function body from each executable and checks it against 89 rows. It then changes one bit in each nonempty row in turn and requires rejection. On Linux with the corresponding processors or emulators, the task also runs the images and two further programs that exercise arithmetic and region bounds. All three programs must return 42.
+]
+
+#block(breakable: false)[
+*Composition.* Fix an input and choose an `Outcome` that distinguishes all observations of interest, including overflow. For the following theorem, `h_witness_sound` must cover every rewrite the checker accepts, and `h_backend_sim` must cover every successful emission.
 
 ```lean
 -- lean/BootstrapDdc.lean
@@ -3047,747 +3293,871 @@ theorem end_to_end_verified_codegen_simulation
     (evalMach : Mach -> Outcome)
     (verifyWitness : Ir -> Ir -> Bool)
     (emitMach      : Ir -> Option Mach)
-    (h_witness_sound : forall ir1 ir2, verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
+    (h_witness_sound : forall ir1 ir2,
+      verifyWitness ir1 ir2 = true -> evalIr ir2 = evalIr ir1)
     (h_backend_sim   : forall opt m, emitMach opt = some m -> evalMach m = evalIr opt)
     (srcIr optIr : Ir) (machBin : Mach)
     (hw : verifyWitness srcIr optIr = true)
     (hc : emitMach optIr = some machBin) :
     evalMach machBin = evalIr srcIr := by
   rw [h_backend_sim optIr machBin hc, h_witness_sound srcIr optIr hw]
-
 ```
+]
 
-=== 10.5 Rewrite-Witness Validator and DDC Gate (`crates/vesper-codegen-verified`, Intentionally Rust)
+Read the last line from left to right. The backend premise replaces the machine result with the result of the optimized program. The witness premise replaces that result with the original one. An `Outcome` containing only a return word could lose the very distinction we need. For a stateful handler, the observations may also have to include the final state, the order of effects, and the resources left live. The theorem composes the two premises for the chosen observations. Each concrete checker and backend still has to meet its premise.
+
+=== 10.5 Replaying a Witness and Auditing a Build
 <ch-9-5>
 
-While the production verified code generator itself lives in Vesper (`packages/vesper-verified-codegen`), `crates/vesper-codegen-verified` is written in Rust on purpose. Auditing a self-hosted compiler's bootstrap fixed point and rewrite certificates with a tool compiled by that same compiler would collapse the independence DDC requires. Keeping the auditor in Rust, alongside the `*42` differential oracles in `crates/vesper-oracles`, preserves a separate implementation and toolchain across the audit boundary:
+*The optimizer's witness.* For a typed integer expression, `@vesper/optimize` uses `@vesper/egraph` to search for an equivalent expression. The search produces a candidate and an in-memory `Cert`. The checker in `witness.ves` binds the source variables and their types, checks the term table, and compares the input term with the source. A proof row gives the endpoints of an equality. It can apply a rule with a substitution, use reflexivity, reverse or compose earlier equalities, or lift equalities through the same operator. This last step, congruence, preserves the distinction between checked and wrapping arithmetic.
 
-#_compact-listing[
-```rust
-// crates/vesper-codegen-verified/src/{lib,audit}.rs (intentionally diverse Rust DDC auditor)
-#![forbid(unsafe_code)]
-use std::collections::BTreeSet;
+For example, consider a checked byte expression with input `x`. The following two rows suffice to justify replacing `(x + 0) * 0` by zero.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TeeEvidence {
-    None,
-    /// First 32 bytes of verified TDX / SEV-SNP report data must bind the fixed-point digest.
-    VerifiedReportData([u8; 64]),
+#table(
+  columns: (13%, 32%, 55%),
+  align: (left, left, left),
+  table.header([*Row*], [*Equality*], [*Justification*]),
+  [1], [`x + 0 = x`], [Rule 1 removes the right zero. The result is an input variable, which is total.],
+  [2], [`(x + 0) * 0 = 0`], [Rule 6 binds its discarded operand to `x + 0`. Row 1 equates this operand with a total leaf and supplies the guard.],
+)
+
+The conclusion must connect the certificate's input to its output. The checker then compares that output with the actual candidate. If we change the source to `(x + 1) * 0`, the original input term fails to match. Changing the term as well leaves row 1 without a valid rule. In Lean, `Dag.guarded_example` constructs both rows. `Dag.replay_sound` proves that each row preserves evaluation if it refers only to earlier checked rows and satisfies its rule. `Dag.overflow_cannot_replay` uses the input 255 to rule out *any* such proof of the unsafe replacement.
+
+The optimizer shares a work and storage budget between search and replay. A failed check or exhausted budget leaves the candidate replacement uninstalled.
+
+*From a site to bytes.* Before installing an arithmetic rewrite, the optimizer encodes its step, decodes it, and checks the decoded proof against both expressions. A successful installation adds the same bytes to the module's chain. A version 2 chain begins with the four bytes `VRWC`, a version byte and a little-endian `u16` step count. Each step has a tag and a source site. The checker accepts 1 through 4,096 steps in at most 1 MiB. An unknown tag, a truncated record or trailing bytes cause rejection.
+
+An integer step stores terms and equalities in two tables. Entries refer back to earlier entries so several proofs can share a subexpression. Suppose a step changes the left child of a multiplication. A congruence row cites the proof for the left child and a reflexive proof for the unchanged right child. The checker reconstructs both parents with the same operator, width and overflow behavior. Changing checked multiplication to wrapping multiplication at that point fails replay.
+
+The Vesper library `@vesper/rewrite-cert` defines `RewriteStepWire`. Alongside integer equalities it encodes and replays four kinds of side condition. For each, `lean/RewriteWitness.lean` states the assumptions that connect the record to the operation.
+
+- *Destination passing* (`@fip`). A trace records when a block opens, the sort of each hole, and the depth at which a value is available (#link(<ch-4-4>)[Section 4.4]). Filling a constructor consumes its hole and opens fresh holes for its fields. A successful block must fill them exactly once. An inner value cannot escape by filling an older hole. A failing block can explicitly abandon holes.
+- *Region allocation* (`Region @ <= B`). Each request charges the space needed to reach the next aligned address as well as the requested bytes. At address 5, a four-byte request aligned to four uses seven bytes of the grade. The final charge bounds every prefix because the cursor never moves backwards.
+- *Handlers.* Tail fusion requires one linear resumption in tail position. The two evaluations return the same result and final state. A step that discards frames instead needs a count of zero live linear resources in those frames.
+- *SIMD.* A wrapping pointwise operation can fill a 128-bit vector when enough elements remain. The operation and both source indices for each lane must agree with the scalar loop. Four `u32` lanes fit. Three remaining elements require separate treatment.
+
+The function `allocate_once` in `tests/fixtures/lean_extract/arena/` starts at 8 and requests four bytes. Its return clause computes `100 * address + cursor`. With a limit of 12 the result is 812. The optimizer reads the installed address and cursor back from the tree and records two steps at the same site, a tail resumption with one word of state and a region charge of four bytes. Lower the limit to 11. The request takes the exhaustion branch, the cursor stays at 8 and the function returns 808. The original certificate still passes in isolation. Only a check against the changed source can detect the mismatch.
+
+*Replaying a compiler output.* Save this program as `checked.ves`.
+
+#block(breakable: false)[
+```vesper
+fn simplify(x: i64) -> i64 eff [Fail[ArithOverflow]] {
+    x + 0
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RewriteEvidence {
-    None,
-    Certificates(Vec<u8>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuditReport {
-    pub fixed_point: blake3::Hash,
-    pub verified_keys: BTreeSet<String>,
-    pub verified_operators: BTreeSet<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BootstrapVerifyError {
-    LockNotAtFixedPoint,
-    SourceMerkleMismatch { locked: blake3::Hash, actual: blake3::Hash },
-    LeanSpecMismatch { locked: blake3::Hash, actual: blake3::Hash },
-    DisallowedLeanAxiom { axiom: String },
-    TamperedDigest { field: &'static str, locked: blake3::Hash, actual: blake3::Hash },
-    StageFixedPointDivergence { stage2: blake3::Hash, stage3: blake3::Hash },
-    DdcCrossCompilerMismatch { stage3_path_a: blake3::Hash, stage3_path_b_ddc: blake3::Hash },
-    InsufficientLilaBuilderQuorum { actual: usize, min_required: usize },
-    BuilderSignatureRejected { codes: Vec<String> },
-    MissingTeeAttestation,
-    TeeReportDataMismatch,
-    RewriteCheckerNotWired,
-}
-
-/// Placeholder hook: equational rewrite certificates are checked in `@vesper/optimize` / Lean,
-/// so supplying unverified certificate bytes to this standalone crate fails closed.
-pub fn verify_rewrite_certificate_chain(_certificates: &[u8]) -> Result<(), BootstrapVerifyError> {
-    Err(BootstrapVerifyError::RewriteCheckerNotWired)
-}
-
-/// Checks source Merkle root, Lean spec & axiom allowlist, Stage 2 == Stage 3 fixed point,
-/// Path A == Path B DDC equality, locked digests, deduplicated operator quorum, and TEE binding.
-pub fn audit_ddc_bootstrap_quorum(
-    lock: &BootstrapLock,
-    evidence: &BootstrapEvidence<'_>,
-) -> Result<AuditReport, BootstrapVerifyError> {
-    lock.validate()?;
-    let source_root = crate::source_merkle(evidence.source_files)?;
-    if source_root != lock.bootstrap.source_merkle {
-        return Err(BootstrapVerifyError::SourceMerkleMismatch {
-            locked: lock.bootstrap.source_merkle,
-            actual: source_root,
-        });
+pub fn main() -> i64 {
+    handle Fail[ArithOverflow] in {
+        simplify(7)
+    } with {
+        return x => x,
+        raise(_e, _) => 1,
     }
-    let spec = blake3::hash(evidence.lean_spec);
-    if spec != lock.bootstrap.lean_spec {
-        return Err(BootstrapVerifyError::LeanSpecMismatch {
-            locked: lock.bootstrap.lean_spec,
-            actual: spec,
-        });
-    }
-    if let Some(axiom) = evidence
-        .lean_axioms_used
-        .iter()
-        .find(|a| !lock.bootstrap.allowed_lean_axioms.iter().any(|b| b == *a))
-    {
-        return Err(BootstrapVerifyError::DisallowedLeanAxiom { axiom: (*axiom).to_owned() });
-    }
-    let stage2 = blake3::hash(evidence.stage2);
-    let stage3 = blake3::hash(evidence.stage3);
-    if stage2 != stage3 {
-        return Err(BootstrapVerifyError::StageFixedPointDivergence { stage2, stage3 });
-    }
-    let path_b = blake3::hash(evidence.path_b_ddc);
-    if stage3 != path_b {
-        return Err(BootstrapVerifyError::DdcCrossCompilerMismatch {
-            stage3_path_a: stage3,
-            stage3_path_b_ddc: path_b,
-        });
-    }
-    if stage3 != lock.fixed_point_quorum.path_a_stage3 {
-        return Err(BootstrapVerifyError::TamperedDigest {
-            field: "path_a_stage3_blake3",
-            locked: lock.fixed_point_quorum.path_a_stage3,
-            actual: stage3,
-        });
-    }
-    let verified = verify_attestations(
-        evidence.builders.bundle,
-        evidence.builders.policy,
-        &expected_build_identity(lock, source_root, stage2, evidence.stage3, &evidence.builders)?,
-        evidence.builders.now,
-    )
-    .map_err(|codes| BootstrapVerifyError::BuilderSignatureRejected { codes })?;
-    // Distinct operators (`BTreeSet`), matching `distinctOperators` in `lean/BootstrapDdc.lean`:
-    if verified.operators.len() < lock.fixed_point_quorum.lila_builder_signatures {
-        return Err(BootstrapVerifyError::InsufficientLilaBuilderQuorum {
-            actual: verified.operators.len(),
-            min_required: lock.fixed_point_quorum.lila_builder_signatures,
-        });
-    }
-    if lock.fixed_point_quorum.aegis_tdx_snp_attested {
-        match evidence.tee {
-            TeeEvidence::None => return Err(BootstrapVerifyError::MissingTeeAttestation),
-            TeeEvidence::VerifiedReportData(report) if report[..32] != *stage3.as_bytes() => {
-                return Err(BootstrapVerifyError::TeeReportDataMismatch);
-            }
-            TeeEvidence::VerifiedReportData(_) => {}
-        }
-    }
-    if let RewriteEvidence::Certificates(bytes) = &evidence.rewrite {
-        verify_rewrite_certificate_chain(bytes)?;
-    }
-    Ok(AuditReport {
-        fixed_point: stage3,
-        verified_keys: verified.keys,
-        verified_operators: verified.operators,
-    })
 }
 ```
 ]
 
-== 11. Vesper Loom: Hermetic Package Governance and Supply-Chain Confinement
+From the repository root, use the native self-hosted CLI to build the program and a separate Vesper reader. The program returns 7. The reader prints the site, the term indices and the rule that justifies the replacement.
+
+```sh
+VESPER_WASM_REWRITE_CERT=1 vesper build --target wasm32-wasip2 checked.ves -o checked.wasm
+wasmtime run --invoke 'main()' checked.wasm
+vesper build tools/ddc-path-b/replay -o replay
+./replay checked.wasm.vrwc
+```
+
+For `checked.ves` the line `2 = 0 rule 1 0` says that term 2 equals term 0 by rule 1 with term 0 substituted for its variable. Here, 0 is the index of `x`. The literal zero has its own entry, term 1.
+
+A single-source Wasm build can record arithmetic rewrites and the closed allocator specialization. The driver refuses a package build or an empty chain when evidence is requested. The library can also construct and check destination and SIMD steps directly. Its `verify_certificates` entry accepts both the version 1 prefix format and version 2. The audit uses `verify_rewrite_certificate_chain`, which requires version 2. A standalone reader can check the facts in a record. It needs the original program to check a claim such as linearity at a particular site. The Lean proofs start from decoded steps and assume faithful decoding.
+
+*The bootstrap audit.* Anyone can write the same digest in three fields of a lock. To check a lock against the build, `@vesper/ddc-audit` first measures the inputs and the compiler artifacts. Its `audit_ddc_bootstrap_quorum` then checks the binding for each program and platform.
+
++ *Source and specification.* The reader requires a strictly ordered list of paths under `/source`. It hashes each relative path and its contents with their lengths, then hashes the count and the ordered leaf digests. To detect an omitted file, the test reader uses `@vesper-std/toml` to follow the Stage 2 dependencies from the checkout. It requires the image to contain exactly those files and compares their bytes. The auditor hashes the Lean interfaces for `BootstrapDdc` and `RewriteWitness` and checks the theorem names and axiom lists in their reports. Only `propext` and `Quot.sound` are permitted. A report records the result of a proof check. Section 9.4 describes how to replay the proof.
++ *Compiler artifacts.* The auditor computes BLAKE3 digests and compares the bytes of `stage2_A` with `stage3_A`, then `stage3_A` with `stage2_B`. It reconstructs the canonical lock from the measurements and checks it byte for byte. Provenance still matters. Copying one file to three paths would pass the comparisons.
++ *Builder signatures.* A Lila statement binds the package, version, source tree, derivation, target, builder, sandbox contract and output. The verifier checks signatures, key validity and statement times. It requires at least three distinct operators and honors any higher minimum in the registry. If one operator holds two of three keys, only two operators have vouched for the build.
++ *Report data.* The first 32 bytes contain the fixed-point digest. The second 32 commit to the lock, build recipe, native compiler, proof inputs, platform and exact certificate. This commitment also identifies the signed derivation. Changing the platform or even one step changes the expected statement.
+
+*Hardware verification.* `audit_ddc_release` in `@vesper/ddc-release` asks Aegis to authenticate an Intel TDX quote or an AMD SEV-SNP report and its collateral. It checks the platform's security version, rejects debug mode and compares the measurements with the relying party's pins. Only then does it check the report data and builder quorum. The relying party supplies the release lock, pins, registry and time independently. A test build uses a different derivation, so its signatures cannot authorize a release.
+
+*Running the audit with test evidence.* On Linux, install the tools listed in `tools/ddc-path-b/README.md` and choose a fresh output directory. Run these commands from the repository root.
+
+```sh
+aspect bootstrap test-ddc --work target/ddc-test
+cmp target/ddc-test/stage3_A.wasm target/ddc-test/stage2_B.wasm
+aspect bootstrap replay-ddc --work target/ddc-test
+```
+
+The task compares the three compiler components and uses each path to compile the transaction example from Section 1.4. The CLI built by `stage3_A` compiles the examples. The audit binds four of their certificates to the build. Two come from `checked.ves` and the allocator. The other two illustrate the difference between a name and a literal. In `chain.ves`, the optimizer treats `SCALE` as an input. It can simplify `(x + 0) * SCALE` to `x * SCALE`. In `literal.ves`, the test substitutes the value zero for `SCALE` before compilation. Rule 6 applies. Both programs still have to report overflow for `(x + 1) * 0` at 255.
+
+*Checking every input.* The separate test `all-bytes.ves` evaluates `(x + 0) * SCALE` and `(x + 1) * SCALE` for every byte. The task runs it with and without optimization, then repeats both runs with the literal zero in place of `SCALE`. For 0 through 254 both products return zero. At 255 the first returns zero and the second must raise. The test returns the number of inputs that pass. Read the full return word, 256. A process exit status would give zero for both a complete success and a failure on the first input.
+
+*Reading an audit result.* In `test-evidence.json` compare the three compiler digests. The self-build requests no AST rewrites. Look for eight bindings, one for each of the four examples on each of the two platforms. Each binding needs three distinct operators. The task uses public test keys and simulated report data. `replay-ddc` builds a fresh reader from the checkout and checks the saved evidence without running the supplied executables or signing new statements.
+
+If the two Path A digests differ, the auditor reports `StageFixedPointDivergence`. If they agree but Path B differs, it reports `DdcCrossCompilerMismatch`. Additional signatures cannot resolve either disagreement.
+
+In `lean/BootstrapDdc.lean`, `gate_accepts_only_fixed_point` establishes equality of the recorded and computed digests and a quorum of distinct operators in the model. `gate_accepts_identical_artifacts` needs an explicit injectivity assumption to infer artifact equality from digest equality. `two_build_bytes` takes the two byte equalities directly. That is the form of evidence available when the three files are in hand.
+
+The theorem `two_build_ddc` separates the two executions on Path B. It lets the reference compiler's output have a different type from the final artifact. Given the stated provenance of the builds, faithful reference compilation on this source, and the digest assumption, the accepted compiler and its self-build both equal the specified compiler. A bug in the specified translation survives this comparison. Return to the opening example. Every build might produce a program that always returns zero. The input 255 tells us that the program must raise an overflow, and the witness checker tells us exactly which premise the change lacks.
+
+== 11. Vesper Loom: Packages, Scripts, and Build Confinement
 <ch-10>
-#chapter-deck[Dependency Resolution, Registry Protocol, Capability Policies, Build Sandboxes, Cross-Platform Scripting, and Schema Code Generation]
+#chapter-deck[Version Selection, Capability Ceilings, Release Evidence, and Generated Code]
 
-*Vesper Loom* (`packages/vesper-loom-*` / `@vesper/loom-*` and `packages/vesper-tool-publish`, exposed through the `vesper` CLI) integrates dependency resolution, package registry publication, build execution, artifact distribution, and `.olean` proof caching into the compiler pipeline. Its policies bound package capabilities, verify registry provenance, confine build scripts, and support reproducible builds. This chapter details those policies and their enforcement boundaries; package policies alone do not guarantee supply-chain security.
+A program that imports a math library can acquire a network dependency without changing a line of its own source. The library might enable a feature in another package, or a newer release might ask for a wider grant. *Vesper Loom* gives the author two places to record a decision. The manifest, `Loom.toml`, sets the bounds on a choice. The lockfile, `Loom.lock`, records a particular choice.
 
-=== 11.1 Formal Foundations of Package Resolution and Supply-Chain Security
+Three questions arise when reviewing that lockfile. Which releases satisfy the manifest? What authority reaches the program through those releases? Which bytes does the compiler actually read? Sections #link(<ch-10-1>)[11.1]–#link(<ch-10-3>)[11.3] answer them in turn. The distinction matters for a local catalog, which anyone can write, and for a registry, where `vesper fetch` checks evidence before it writes a catalog. Sections #link(<ch-10-4>)[11.4]–#link(<ch-10-5>)[11.5] follow the selected packages through inspection and publication. The rest of the chapter applies the same questions to a single script and to a package that generates code.
+
+=== 11.1 Choosing a Version from a Catalog
 <ch-10-1>
+
+The package in `examples/loom` has one root and one dependency. Its entire manifest reads
+
+```toml
+[package]
+name = "@example/app"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = []
+
+[dependencies]
+"@example/math" = { version = "^1.0", effects = [] }
+```
+
+The catalog offers `@example/math` at `1.0.0` and `1.1.0`. Both declarations have empty ceilings. Starting in the repository root, choose a fresh output path for the snapshot and run
+
+```text
+vesper resolve examples/loom/Loom.toml --catalog examples/loom/catalog.json -o math.lock
+vesper graph math.lock --package @example/math --invert
+```
+
+The first command selects `1.1.0`. Both releases satisfy the semantic version (SemVer) requirement `^1.0` and the empty grant. The solver tries the newer one first. The second command starts at `@example/math` and finds the application that depends on it. `--invert` changes the direction of the search. The report still prints the edge as `@example/app -> @example/math`. This catalog contains declarations only. You can inspect the graph without an archive, but this lockfile supplies no registry source to compile.
+
+==== Selection and failure
+
+A request consists of a root manifest, a set of requested root features (`--features a,b`) and a finite catalog of package manifests and system versions. `@vesper/loom-solver` assigns one version to each reachable package name. Two versions of a name can be candidates. Two requirements on the same name must share a selection. For example, an additional active requirement `<1.1.0` forces the choice back to `1.0.0`. If another edge needs `^2.0`, neither entry in this catalog works.
+
++ Start with the root. Expand requested features and collect the version constraints of the active edges (#link(<ch-10-2>)[Section 11.2]). Each comparator in a requirement must hold. A prerelease also needs a comparator with a prerelease on the same major, minor and patch.
++ Recompute that closure for each partial assignment. Discard branches that already conflict. For the next unassigned dependency, try matching candidates in descending version order and search each branch in depth before its siblings.
++ Once all package names have selections, take the newest catalog version of each required system library that satisfies all its constraints. System versions use the same SemVer comparison. The solver does no host library discovery.
++ Submit the complete selection to `@vesper/loom-calculus`. Return the first valid graph with no unused selections. Otherwise backtrack.
+
+The distinction between an exhausted catalog and an exhausted search budget is observable. In `--json` output, `unsatisfiable` reports that the search finds no solution. `budget_exhausted` leaves the answer open. The budget defaults to 100,000 decisions. Use `--max-decisions` with a positive integer to change it. Invalid inputs and unsupported policies have separate errors. Only `-o` writes a new snapshot. The tool stages the bytes before replacing the destination, so a failed solve leaves the existing file intact.
+
+==== Policy and choice
+
+The CLI calls `resolve` for a fresh search and `validate_locked` for a pinned selection. In `[resolver.policy]` a nonempty `optimize` list, a positive `min_repro_attestations` or `block_unvetted_namespaces = true` asks for a policy these paths cannot enforce. Such a root returns `unsupported_policy`. A dependency with an unsupported policy cannot supply an accepted selection.
+
+The library also exposes `resolve_optimized`. Given objectives and candidate metadata, it scores complete solutions lexicographically. Objectives cover known vulnerabilities, capability surface, duplicate majors, staleness and trust cost. The solution and decision limits can stop the search with a best candidate so far. A bounded result alone gives no proof of global optimality. Neither entry point calls an SMT solver.
+
+=== 11.2 Active Dependencies and Capability Ceilings
+<ch-10-2>
+
+A dependency declaration states both what to select and how much authority to allow it. The package's `capability_ceiling` bounds the whole package. The edge's `effects` bounds what may enter through that dependency. A reader needs both bounds. A server that uses `Net` itself can still require that its math library have `effects = []`.
+
+==== Which edges count
+
+A request for a feature activates the features it names. Its `deps` can enable optional dependencies, `sys_deps` adds native requirements, and `enables_effects` adds capabilities. A mandatory dependency is always active. Each active edge forwards its own `features` to the selected dependency. Across paths, requests for a shared package accumulate by union. A new request can therefore activate an edge in a package the solver has already visited.
+
+For example, suppose both a renderer and an exporter import the same codec. Only the exporter requests the codec's `compression` feature. The resolver selects one codec with compression enabled. The renderer must also admit that selection, even if it never calls the compression routines. Removing the feature request can remove an optional dependency from the next solve. An unknown feature is a diagnostic.
+
+==== What each edge must allow
+
+Write $C(p)$ for the declared ceiling of package $p$, $E(p)$ for the effects enabled by its selected features, and $G(e)$ for the grant on edge $e$. Compute the least family of sets $R$ satisfying
+
+$ R(p) = C(p) union E(p) union union.big_(e : p arrow.r q) R(q). $
+
+Start each row at $C(p) union E(p)$. When a child's row gains a capability, add it to each parent's row and schedule each changed parent. The result contains exactly the capabilities named along finite paths, including the path of length zero. A declaration counts even when the implementation happens to make no call that uses it.
+
+For every reached package and every active occurrence of an edge, the checks are
+
+$ R(p) subset.eq C(p) quad quad R(q) subset.eq G(e) quad (e : p arrow.r q). $
+
+The first check catches a transitive requirement outside the package ceiling (`CapabilityEscalation`). The second catches a dependency that exceeds a particular grant (`EdgeCapabilityEscalation`). Parallel edges are checked separately. A wider grant on one cannot repair a narrower grant on another. If the package sets `forbid_unsafe_ffi` to `true`, a reachable capability whose head is `Ffi` or `UnsafeFfi` produces `UnsafeFfiForbidden`. The head ends just before the first `[`, or at the end of the spelling.
+
+The two inclusions have a useful consequence. Every row starts with the package's ceiling and, for an accepted graph, ends equal to it. A library that declares `Net` therefore asks its clients to admit `Net`, even when a particular call site only uses arithmetic.
+
+Try this variation on #link(<ch-10-1>)[the math example] in a copy of the manifest and catalog. Change `capability_ceiling` to `["Net"]` in the application and in the manifest for `@example/math` version `1.1.0`. Leave `1.0.0` pure. Keep `effects = []` on the application's dependency. The package check at the application succeeds for either candidate. Only the edge check distinguishes them.
 
 #figure(
   table(
-    columns: (23%, 27%, 50%),
-    align: (left, left, left),
-    table.header([*Research Domain*], [*Foundational Literature*], [*Normative Mechanism in Vesper Loom*]),
-    [*Polyglot Package Calculus*],
-    [#link("https://arxiv.org/abs/2602.18602")[Package Managers à la Carte] (Gibb, Ferris, Allsopp, Gazagnaire, and Madhavapeddy, ICFP 2026)],
-    [Mechanizes root inclusion, dependency closure, and version uniqueness in Lean 4, reducing monotonic features and native `.vsys` packages into one unified IR.],
-    [*CDCL & Max-SMT Resolution*],
-    [#link("https://arxiv.org/abs/2203.13737")[Flexible and Optimal Dependency Management via Max-SMT] (`PacSolve`, Pinckney et al.); #link("https://arxiv.org/abs/2608.15886")[SMTpip] (SCAM 2026); `PubGrub` & `Resolvo` CDCL],
-    [Pairs sub-50ms CDCL version solving and incompatibility derivation trees with exact Max-SMT optimization over CVEs, capability surface, and staleness.],
-    [*Capability-Bounded Auditing*],
-    [#link("https://arxiv.org/abs/2602.06466")[Auditing Rust Crates Effectively] (`CargoScan`, ESOP 2026); #link("https://arxiv.org/abs/2512.12553")[Cargo Sherlock] (FormaliSE 2026)],
-    [Enforces static `capability_ceiling` lattices across every dependency edge (proving *No Authority Amplification*) and bounds maintainer trust costs.],
-    [*Cross-Language Boundaries*],
-    [Cross-language vulnerability migration in the Rust supply chain (citation details require verification)],
-    [Replaces opaque `*-sys` build scripts and hidden linker flags with declarative `.vsys` modules visible to SBOMs, CVE reachability, and MPK sandboxes.],
-    [*Hermetic Reproducibility*],
-    [#link("https://arxiv.org/abs/2501.15919")[Does Functional Package Management Enable Reproducible Builds at Scale? Yes] (MSR 2025); #link("https://luj.fr/notes/20260522T000000==public--decade-of-software-reproducibility__research.org")[A Decade of Software Reproducibility in the Nix Package Ecosystem] (EMSE 2026); #link("https://arxiv.org/abs/2601.20662")[Lila] (2026)],
-    [Uses input-addressed `BLAKE3` derivations and independent builder attestations. Unlike Lila's centralized trust store, `@vesper/loom-quorum` enforces $k$-of-$n$ digest agreement across distinct `operator_group` domains with signed equivocation proofs.],
-    [*Anti-Slopsquatting Defense*],
-    [#link("https://www.usenix.org/conference/usenixsecurity25/presentation/spracklen")[Package Hallucinations by Code Generating LLMs] (Spracklen et al., USENIX Security 2025)],
-    [Mandates Sigstore OIDC-scoped `@org/pkg` namespaces, TUF metadata, and edit-distance/conflation quarantine gates during `vesper add`.],
-    [*Registry Provenance & Tiled Logs*],
-    [#link("https://rust-lang.github.io/rfcs/2789-sparse-index.html")[Cargo Sparse Index (RFC 2789)]; #link("https://arxiv.org/html/2605.03309v2")[Cryptographic Registry Provenance] (2026); #link("https://words.filippo.io/keyserver-tlog/")[C2SP Tiled Logs & Witness Protocol] (2026); #link("https://openssf.org/blog/2025/12/19/catching-malicious-package-releases-using-a-transparency-log/")[OpenSSF Rekor v2 & TUF] (2025)],
-    [Separates CDN-served static reads (HTTP sparse index, domain-separated `BLAKE3` CAS blobs, 256-entry C2SP `tlog-tiles`, and consistent-snapshot TUF delegations) from an outside OIDC/DPoP publication service that replays Stage 2 compilation, `vesper semver`, and `.olean` proofs before signing `vesper.registry.countersig.v1`.],
+    columns: (25%, 26%, 49%),
+    table.header([*Requirement*], [*Decision limit*], [*Result*]),
+    [`^1.0`], [Default], [The edge excludes `1.1.0`. Backtracking finds `1.0.0`.],
+    [`^1.0`], [`--max-decisions 1`], [`budget_exhausted`. The solver has no decision left to try `1.0.0`.],
+    [`^1.1`], [Default], [`unsatisfiable`. The sole candidate fails with `EdgeCapabilityEscalation` for `Net`.],
   ),
   kind: table,
 )
 
-=== 11.2 Six Core Architectural Guarantees of Vesper Loom
-<ch-10-2>
+Granting `effects = ["Net"]` would make `1.1.0` eligible. This edit changes what the application author permits the dependency to do. It deserves separate review from the version change.
 
-+ *Compile-Time Lexical Capability Ceilings:* All external authority in Vesper appears as `eff [...]` capabilities or explicit `.vsys` `Ffi[Lib]` bindings. Every `Loom.toml` manifest declares a `capability_ceiling` (`effects = []` for pure codecs and parsers) and per-dependency `effects` grants. The compiler checks that no module instantiates an OS handler or calls FFI outside its ceiling, that each dependency's effective capabilities fit within both its edge `effects` grant and the consumer's `capability_ceiling`, and that minor updates escalating `effects` abort with a *Capability Escalation Error*.
-+ *Hermetic `wasm32-wasip2` Build Sandboxes (`build.ves`) and Declarative `.vsys`:* Code generators (`build.ves`) compile to deterministic WebAssembly Components executed inside Wasmtime with instruction-fuel metering, no network sockets, epoch-zero clocks, and read-only preopened input directories plus `$OUT_DIR`. Native C libraries bind through declarative `.vsys` manifests (#link(<ch-15-3>)[Section 16.3]) lowered directly into the Package Calculus graph.
-+ *Merkle Interface Fingerprints (`mif:blake3`) and Early Cutoff:* Type-checking and `.vhir` interface validation depend on a dependency's `mif:blake3` interface digest rather than its implementation body hash. For native object caching (#link(<ch-10-7>)[Section 11.7]), leaf dependencies with ABI-stable scalar signatures reuse the caller's compiled `.o` on body-only edits and relink, whereas generic, inlined, or layout-coupled dependencies include their implementation digest in the caller's codegen key; `vesper semver` (#link(<ch-11>)[Chapter 12]) blocks undeclared breaking changes at publish time.
-+ *Dual-Engine Resolution (CDCL Fast Path + Weighted Policy Optimizer):* Routine resolution runs Vesper's CDCL/PubGrub solver (`packages/vesper-loom-solver`) with incompatibility proofs explaining modal, effect-ceiling, and version conflicts. A root manifest's `[resolver] optimize` list makes `vesper resolve` minimize lexicographic CVE, capability-weight, duplicate-major, and staleness objectives over the finite candidate lattice. The search calls no SMT solver; refinement obligations go to the Sundance solver.
-+ *OIDC-Scoped Namespaces, Registry Countersignatures, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via short-lived keyless OIDC or WebAuthn DPoP tokens and registry-origin countersignatures (`vesper.registry.countersig.v1`) recorded in a C2SP tiled transparency log (`tlog-tiles@v1.0.0`) and consistent-snapshot TUF delegations (`@vesper/loom-tuf`). During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder receipts across distinct `operator_group` domains (`@vesper/loom-quorum`) matching the exact `BLAKE3` output digest.
-+ *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
+The resolver checks declarations. The compiler checks calls against effect rows (#link(<ch-5>)[Chapter 5]) and checks for heap growth in packages whose ceiling omits `Alloc` (#link(<ch-12-1>)[Section 13.1]). It also compares each function's row with the declarations. `vesper check` and the builds report `E0700` when a row names an `Ffi` capability that the package's ceiling does not list, or that a dependency edge does not grant. An edge bounds the package it selects and every package that one depends on. A package that declares no ceiling is held to the edges alone. One that sets `forbid_unsafe_ffi = true` may name no `Ffi` capability, also when its ceiling lists one. An effect-row alias counts as the entries of its row, and a function that sugar writes counts in the module that uses the sugar. Neither check establishes what a native library does once called (#link(<ch-15>)[Chapter 16]).
 
-Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `validated_packages` proves last occurrence in the supplied order and correct package numbering for valid candidates and a fresh table. The generated manifest checker can append reports and bytes to the pool. It leaves the candidate and package tables unchanged. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
+==== What the Lean proof establishes
 
-Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
+Two worklists account for most of the argument. Feature requests travel to dependencies. Once the active edges are fixed, required capabilities travel back to dependents. A feature refresh reaches a new package or saves at least one new feature. A cached visit consumes a queued entry. The capability pass starts with at most $n$ packages and each further enqueue needs a previously absent bit. For $n$ packages and $c$ capability columns its queue needs at most $n + n c$ entries. Both arguments allow cycles in the tables, even though the source loader rejects cyclic package imports.
 
-The capability pass marks manifest ceilings, dependency effects and feature effects. The feature pass marks default requests, dependency requests, feature names, subfeatures and root requests. Given valid packed intervals, in-range feature names and fresh indices, `prepare_indices` verifies the generated initializer through both traversals and row setup.
+#figure(
+  table(
+    columns: (27%, 73%),
+    table.header([*Stage*], [*Results in `LoomCorrespondence`*]),
+    [Input tables],
+    [`validated_packages` checks the scan that diagnoses a repeated selection and retains the last index. `package_selected` connects package numbers to those entries. `prepare_indices` and `initial_rows` cover the dense columns and empty work rows.],
+    [Feature expansion],
+    [`root_request` and `default_request` add requests to a row. `visit_features` gives the closure under nested requests. `visit_requirements` and `visit_dependencies` give the initial capability set and active dependency occurrences in input order.],
+    [Dispatch],
+    [`requirement_match` covers comparator and prerelease tests. `mismatch_report` gives the bytes of a version mismatch. Even a mismatched selected dependency receives requests during diagnosis. `dispatch_rows` and `dispatch_queue` describe the transfers.],
+    [Scheduling],
+    [`visit_complete` covers a visit, including the ordered, deduplicated native requirements. `schedule_complete` establishes agreement of requested and saved rows at termination. `scheduled_graph` and `scheduled_snapshot` connect those visits to the retained edge spans and the graph checked at commit.],
+    [Capabilities and reports],
+    [`checked_reports` relates the reverse index, finite-path closure and package and edge decisions. `checked_foreign` treats the foreign-authority diagnostic separately. `checked_snapshot` gives the stored requirements. `checked_finish` preserves diagnostic codes through sorting and deduplication. A graph is committed only for an empty diagnostic range.],
+  ),
+  kind: table,
+)
 
-Loom assigns capability and feature columns separately. Each pass visits string IDs in increasing order, gives each marked ID the next column and clears that mark. `dense_indices` proves both passes for a fresh destination list and maps and marks of the declared size. `numbered_features` supplies the lookup guarantees for requests whose IDs were marked.
+`checked_complete` gives two separate tests. The new diagnostics contain neither a package nor an edge escalation exactly when the declaration graph has a solution under `ReleaseContract.Checked`. Committing the graph requires more. Every new diagnostic and every earlier diagnostic for the same snapshot must be absent. A version mismatch, for instance, can prevent commitment even when all capability checks succeed. The two stages of `scheduled_snapshot` share one sufficient fuel bound.
 
-Before processing roots, Loom clears both feature matrices, the required capability rows, the reachability and queue flags and the previous edge ranges. `LoomCorrespondence.initial_rows` establishes their initial values for representable dimensions. A selected root adds its requested features to the corresponding package row and enqueues that package. A visit adds the selected manifest’s default features to the same row. `root_request` and `default_request` verify these updates given valid packed intervals and dense feature indices.
+These results concern extracted operations on decoded tables. They assume valid spans and identifiers, ordered feature tables where lookup requires them, initialized scratch space and enough representable storage. #link(<app-a-1>)[Appendix A.1] gives the individual statements and dependencies. They leave open the connection from arbitrary manifest bytes to those preconditions, completeness of version search, external SemVer conformance, registry authentication and native execution.
 
-Within one package, Loom follows nested feature references until no new request remains. A name enters the queue only once. An undeclared target remains requested and produces a diagnostic. For a selected manifest with strictly increasing feature names, valid table indices and dense feature columns, `visit_features` proves that the final row contains exactly the names reachable from earlier requests or defaults. Cycles need no special case.
-
-A visit marks the package reached. It reuses a previous node only on a repeat visit with a cached node and an unchanged feature row. Otherwise Loom saves the expanded features, clears the package’s requirement row and adds its declared capabilities. `visit_start` proves the saved row agrees with the feature closure in either case. On a refresh, only declared features present in the saved row contribute dependency names, capabilities and system requirements. `visit_requirements` proves the resulting capability row is the union of the package ceiling and the effects of those reachable features.
-
-On a refreshed visit, Loom records mandatory dependencies and the optional dependencies named by reachable features. `visit_dependencies` proves that these indices retain input order, including parallel occurrences. A missing package produces a diagnostic. A version mismatch also produces a diagnostic and still forwards requested features. A transfer to a selected dependency takes the union of the target request row and the dependency’s requested features. `transfer_features` proves that the transfer appends the target to the queue exactly when the package is unreached or its request row grows. `dispatch_rows` and `dispatch_queue` extend these results to the complete dependency list. After dispatch, Loom clears marks for every dependency name in the manifest's features. Repeated names leave the marks clear. Loom sorts the native edge indices by name ID and then requirement text ID. It retains one request per ID pair, checks the selected native versions and reports missing or mismatched versions. `visit_complete` covers one call with valid input tables and enough storage. The final block records the start and length of each of the package's two edge spans.
-
-With enough space for the feature queue and edge buffers, a refresh either reaches a package for the first time or saves another feature. A cache hit consumes a queue entry. A reached package with unsaved requests still has a pending queue entry. Consequently, when the loop ends, each reached package's requested and saved feature rows agree. The proof of `schedule_complete` allows cycles and repeated entries.
-
-Given valid decoded dependency and budget spans, initialized storage and clear work flags, `scheduled_graph` derives the packed forward table and its budget obligations from the visits. A refresh appends a run of dependency indices and preserves every other package's run. Repeated refreshes may leave unused indices in the buffer. With space for nodes and diagnostics, `scheduled_snapshot` composes the generated calls `run_visits` and `complete_snapshot` at a common fuel bound. It relates the committed snapshot and the escalation decision to the graph produced by the queue.
-
-The generated prerelease comparison terminates for any pair of IDs. `prerelease_order` relates equal IDs, absence and the identifier comparison to the generated fuel companion. The emitted version matcher requires all comparators to pass. For a prerelease it also requires a comparator with the same major, minor and patch and a nonempty prerelease. `requirement_match` proves both conditions using the generated identifier order. For valid source intervals and representable pool growth, `mismatch_report` proves the exact bytes and interval of the version mismatch report.
-
-The Loom worklist starts from the declared capabilities of each active package and the effects of its selected features. Loom counts the parents of each target, assigns them a contiguous interval and then fills those intervals. A changed row can cause an earlier package to be visited again. Each requeue requires at least one previously absent bit, so even a cycle needs at most `np + np * nc` queue entries for `np` packages and `nc` capability columns. `LoomCorrespondence.checked_reports` derives the reverse index, the exact finite-path requirements and the ceiling and budget decision from the packed forward dependency records, initial rows and package and dependency selections. Every live occurrence of a dependency must satisfy its own budget. The emitted scans restore all marks for reuse and collect missing IDs in column order. Before snapshot sorting, the new diagnostics contain no package or edge escalation exactly when the graph admits a checked solution. Foreign authority warnings are separate. Given valid initial capability spellings, `LoomCorrespondence.checked_foreign` shows that a package forbidding foreign authority receives one warning before sorting exactly when a required capability has head `Ffi` or `UnsafeFfi`. The head ends at the first opening bracket or the end of the spelling. For any diagnostic array and range supplied to snapshot commit, `LoomCorrespondence.checked_snapshot` shows that reading each new node’s requirement interval yields exactly the IDs of the capabilities it uses along finite paths. The snapshot records a graph when the supplied diagnostic count is zero. The generated finish call sorts the diagnostic indices, removes duplicates and writes the snapshot. Given space for the index buffers, `LoomCorrespondence.checked_finish` proves that the committed range retains exactly the codes in the earlier suffix and the new reports. An empty range enables the graph. `LoomCorrespondence.checked_complete` establishes the same results at one generated entry, from the return of feature selection through snapshot commit. The proof assumes valid, representable inputs. Initial packing, feature selection, diagnostic order and text, and the compiler’s authority audit remain open.
-
-=== 11.3 Declarative Manifest (`Loom.toml`) and Lockfile (`Loom.lock`)
+=== 11.3 From `Loom.toml` to a Checked Source Tree
 <ch-10-3>
 
-`Loom.toml` parses in under 1 millisecond with no Turing-complete evaluation:
+==== Local and registry dependencies
+
+A `path` in `[dependencies]` names a directory relative to the declaring manifest. A version constraint still applies. A registry dependency has no `path`. Building with it requires a lockfile that identifies the release and a local copy of that release.
+
+Take two sibling directories, `app` and `math`. Use the one-function math package from #link(<ch-10-6>)[Section 11.6]. Suppose a registry also supplies `@example/codec` at `2.0.0` with an empty ceiling and an `identity` function. #link(<ch-10-5>)[Section 11.5] shows how to serve this release locally. Start `app/Loom.toml` with
 
 ```toml
 [package]
-name = "@robot-head/krabka-wal"
-version = "0.4.0"
+name = "@example/app"
+version = "0.1.0"
 edition = "2026"
-license = "Apache-2.0"
-capability_ceiling = ["Storage", "Net", "Clock", "Fail"]
-forbid_unsafe_ffi = true
-
-[features]
-# Features are strictly monotonic and additive over capabilities:
-io_uring = { enables_effects = ["Storage"], sys_deps = ["liburing ^2.6.0"] }
-compression = { deps = ["@vesper-compression/lz4-pure"] }
+capability_ceiling = []
 
 [dependencies]
-"@vesper-core/bytes" = { version = "^1.3.0", effects = [] }
-"@vesper-compression/lz4-pure" = { version = "^2.1.0", effects = [], optional = true }
-"@vesper-io/uring-reactor" = { version = "^0.9.2", effects = ["Storage", "Fail"] }
-
-[build-sandbox]
-script = "build.ves"
-wasi_read_paths = ["proto/"]
-fuel_limit = 50_000_000
-allow_network = false
-
-[resolver.policy]
-optimize = ["zero_cve", "min_capability_surface", "min_dup_majors", "min_staleness"]
-min_repro_attestations = 2
-block_unvetted_namespaces = true
-
-[verification]
-export_lean4_specs = ["src/wal_txn.ves"]
+"@example/math" = { version = "^1.0", effects = [], path = "../math" }
+"@example/codec" = { version = "^2.0", effects = [] }
 ```
 
-*Path and registry dependencies.* A `[dependencies]` entry with a `path` names a local package directory relative to the manifest: `"@demo/geometry" = { version = "^0.1", path = "../geometry" }`. An entry without `path` resolves against the sparse registry mapped to its `@scope` in `[registries]` (defaulting to `[registries.default]` when the scope is not privately pinned), or an explicit `registry = "name"` target whose scope policy covers `@scope`. In both forms, the selected manifest or countersigned sparse-index record must declare the exact package name and a version satisfying `version`. The checker assembles the root package and its dependency closure into one compilation unit. Package cycles, duplicate definitions for the same package identity, or unmapped registry names fail with an error. `vesper check`, `run`, `jit`, `build`, and `emit` reach no registry. For a dependency without `path` they read the release that the `Loom.lock` beside the root manifest records from `.vesper/sources/` in the same directory, after checking that the archive there hashes to the recorded `source_id` and that the unpacked tree holds exactly the archive's files. A release that is absent from the lockfile, not fetched or changed fails with `E0115`. A registry package takes every dependency from that lockfile, whatever `path` it names, except `@vesper-std` packages, which come from the installed standard library. `vesper check`, `run`, `jit`, `build`, and `emit` accept a package directory in place of a source file.
-
-*Embedded files.* An `[embed]` table compiles files into a package. Each entry names a constant and a file by its path from the manifest, which may lead outside the package:
-
-```toml
-[embed]
-BUILTIN_TRAITS = "../vesper-std/core/preludes/builtin_traits.ves"
-```
-
-The package's modules import each constant from the module `self::embed`, as in `use self::embed::BUILTIN_TRAITS;`. It is a `pub const` of type `Str` holding the file's text, and packages that depend on this one cannot import it. A name is an upper-case constant name and a path is relative. The build fails when an entry is neither, a file cannot be read, or the package has its own module named `embed`.
-
-*Modules and imports (implemented in `packages/vesper-check-names-packages`, porting `src/packages.rs`).* Imports use the `UseDecl` production of #link(<ch-2-2>)[Section 2.2]. A package's modules are its files `src/**/*.ves`: `src/lib.ves` or `src/main.ves` is the root module, and `src/a/b.ves` is module `a::b`. Each module sees its own top-level declarations and the items it imports. A `UseDecl` names a package, a module path, and one item or a braced list of items, each optionally renamed with `as`. After `@`, adjacent components in `@scope::name` identify the `@scope/name` entry in `[dependencies]`; source also accepts `@scope/name` with the same package identity. Use `self` for the importing package. A path that starts with `sys::` names a module of the importing package's `sys` tree, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` import the same constant of the module that `[vsys.os]` mounts.
+Append the registry settings described below. The application uses both dependencies in `app/src/main.ves`.
 
 ```vesper
-use @vesper-std::collections::{ChunkSeq, CacheBTree};
+use @example/math::{square};
+use @example/codec::{identity};
+
+pub fn main() -> i64 {
+    if identity(square(7)) == 49 { 0 } else { 1 }
+}
+```
+
+From `app` with no lockfile, run
+
+```text
+vesper fetch
+vesper resolve --catalog Loom.catalog.json -o Loom.lock
+vesper fetch
+vesper resolve --catalog Loom.catalog.json --locked
+vesper check .
+vesper run .
+```
+
+The first fetch builds the catalog, including reachable path manifests. There is no pinned source to download. Resolution chooses the codec and writes the lockfile. The second fetch refreshes the catalog and stages sources for the pins. Locked validation tests the choice against the refreshed catalog. If metadata changes between fetches, this check can fail. Review the change before choosing a replacement.
+
+The last two commands work offline. The program returns `0`. Try adding a comment to the staged `src/lib.ves` of the codec. The next `vesper check .` stops with `E0115` even though the function still computes the same result. Restore the original bytes before continuing.
+
+==== Optional dependencies in a solve
+
+In a copy of `app`, add `optional = true` inside the codec's dependency entry. Append this table to the manifest.
+
+```toml
+[features]
+compression = { deps = ["@example/codec"] }
+```
+
+Without a feature request the resolver selects only the application and the math package. The following commands select the codec too, keeping the result in a separate file.
+
+```text
+vesper resolve --catalog Loom.catalog.json --features compression -o compression.lock
+vesper resolve --catalog Loom.catalog.json --features compression --locked --lockfile compression.lock
+```
+
+Omitting `--features compression` from the second command gives `locked_features_mismatch`. The root feature request belongs to the snapshot.
+
+Checking and building read the selection from the root's `Loom.lock`. An optional dependency that a selected feature names in `deps` is loaded like a mandatory one; any other optional dependency is not loaded, and importing it is `E0111`. With no `Loom.lock`, or one resolved without `--features compression`, the example gives `E0111` at `use @example/codec::{identity};`. To build it with the feature, resolve into `Loom.lock`.
+
+```text
+vesper resolve --catalog Loom.catalog.json --features compression -o Loom.lock
+vesper fetch
+vesper check .
+```
+
+==== Registry routing and evidence
+
+A `[registries.corp]` table with `scopes = ["@example"]` reserves that scope for `corp`. A second reservation for the same scope fails, as does an explicit `registry` pointing elsewhere. An unreserved scope uses an explicitly named unrestricted registry or, in its absence, `[registries.default]` with no scope restriction. Failure to find a route is an error. Failure to fetch from the selected registry does not send the name to a fallback server.
+
+The manifest supplies `index_url`, `tlog_url`, `cas_url` and a trusted `tuf_root_sha256`. A reader has to obtain that initial pin independently of the data being verified. The local test server in #link(<ch-10-5>)[Section 11.5] prints a configuration for its own test keys. The Update Framework (TUF) identifies the authorized targets and their freshness. A transparency log lets a client check that the registry has made a particular revision visible to its witnesses.
+
++ *Index.* `@vesper/loom-sync` follows dependencies from the root and local manifests. It reads `/index/@scope/name/records.ndjson` for reachable registry packages. One JSON line describes one revision. For a given name and version the signed release fields must agree across revisions and the log positions must be distinct. The highest position determines the current withdrawal state.
++ *Keys and versions.* `@vesper/loom-tuf` starts at the pinned `1.root.json`, verifies root rotation, timestamp, snapshot and targets metadata, and checks delegated package targets. `registry-keys.json` identifies the countersigning key, log origin, log key and witness policy. The package's `versions.json` binds each available version to its source and interface digests. Expiry checks depend on the clock. Rollback checks depend on retaining the client's trusted state.
++ *Record and log.* The client verifies the registry's `vesper.registry.countersig.v1` signature, verifies a witness-cosigned checkpoint and checks that the record's leaf occurs at `tlog_seq` in that log. The log covers the withdrawal state. For a release that is not tombstoned, both object identifiers must match the delegated target. A signed index entry by itself is insufficient.
++ *Withdrawal.* A yanked release stays available only if the input lock already holds the same name, version and `source_id`. A tombstone excludes the release even then. An offline compiler cannot learn of a new withdrawal from an old lockfile. Refreshing the catalog and validating the lock supply that check.
+
+The registry library expresses admission for a *single edge* as `[L-RegAdmit]`. Let $e$ request name $a$, version range $v$ and features $F$ from package $p$. Write $D(r,F)$ for the record's ceiling plus the effects of the requested features, the declared `default` feature if present and their nested requests. $upright("Features")$ requires all these names to exist. $upright("Evidence")$ combines the countersignature, log inclusion and matching TUF digests above. $upright("Pin")$ compares all three pin fields.
+
+#_infer(
+  "[L-RegAdmit]",
+  $upright("Route")(a) = R quad r in upright("Index")(R,a) quad upright("Version")(r) models v \
+    upright("Evidence")(R,r) quad not upright("Tombstone")(r) quad (not upright("Yanked")(r) or upright("Pin")(L,r)) \
+    upright("Features")(r,F) quad D(r,F) subset.eq G(e) inter C(p) \
+    upright("ForbidFFI")(p) arrow.r.double upright("ForbidFFI")(r)$,
+  $p, L tack.r upright("admit")(e,r) : upright("VerifiedDep")(a, upright("Version")(r), upright("MIF")(r))$,
+)
+
+`@vesper/loom-registry` takes the verified evidence as input to `admit`. Its caller supplies the `locked` flag. The fetch path establishes that fact by comparing the pin fields above. A caller who passes a hand-written `--catalog` to `resolve` takes responsibility for its contents. A successful solve cannot recreate the evidence checked during a fetch.
+
+The command-line workflow divides the checks between `fetch`, which verifies records, and `resolve`, which checks a whole graph with shared dependencies. This can give a different answer from the library for a single edge. The library's `admit` requests a feature named `default` whenever the record declares it. In a catalog solve the name alone has no such effect. If the codec declares it, request it explicitly with `features = ["default"]` in its dependency entry. The lock records the selected features.
+
+==== Reading and validating the lock
+
+The schema-versioned JSON snapshot records `roots`, `packages` (selected manifests and feature sets) and `system_packages`. Registry selections add `releases` rows. For the codec in this example the row answers four different questions.
+
+#figure(
+  table(
+    columns: (38%, 62%),
+    table.header([*Fields*], [*Meaning*]),
+    [`name`, `version`, `registry`, `countersig`],
+    [Which release the index at this URL vouches for and the signature attached to it.],
+    [`source_id`, `interface_id`, `interface_mif`],
+    [The archive blob, the exported interface blob and the interface fingerprint. A private body edit can change the first while preserving the public contract.],
+    [`effective_capabilities`],
+    [The selected manifest's ceiling and enabled feature effects, omitted for an empty set. The full path calculation belongs to the graph check.],
+    [`tlog_seq`, `tuf_snapshot`],
+    [The position and snapshot observed at fetch time. A later catalog can advance these without changing the pinned identity.],
+  ),
+  kind: table,
+)
+
+`--locked` performs no search and writes no file. It requires the same root, root requests and selected metadata, recomputes the active feature closure and checks native versions, edge budgets and package ceilings. Extra roots, injected features, unused selections and missing candidates fail validation. In a registry row it compares the first three groups of fields above. Neither a builder receipt nor a Lean certificate is part of the row. A newer eligible release in the catalog leaves a valid choice pinned. `--lockfile` selects a different input file for this check.
+
+Use `--baseline` for a different decision. It validates an earlier snapshot, resolves afresh and compares the two graphs before writing output. Their nonempty root identities must agree. The comparison rejects newly required capabilities, widened ceilings or grants and relaxation of `forbid_unsafe_ffi`. Moving `Net` from one dependency to another can fail even if the root's union is unchanged. Widening an unused grant can fail too. The guard checks the selected result once. It does not search again for a less privileged alternative.
+
+==== Staging and loading sources
+
+`vesper fetch` writes the catalog *before* it downloads archives. If an archive is unavailable, the new catalog can still support another solve. A missing default lockfile means there are no pins. A missing file named explicitly by `--lockfile` is an error. By default the client keeps its registry state in `~/.vesper/registry` and shared objects in `~/.vesper/store`. `--state` and `--store` select other directories.
+
+For `source_id = b3v1:source:blob:<hex>` the client verifies the archive digest, caches the bytes and places the archive at `.vesper/sources/<prefix>/<hex>.vpkg`. Here `<hex>` is the full 64-digit digest and `<prefix>` its first two digits. The unpacked tree occupies the adjacent directory named `<hex>`. The client uses copy-on-write clones where available and copies otherwise. Once all selected sources are staged, it can remove an intact workspace copy held by neither the root lock nor the lock used for this run. Changed trees stay in place. This cleanup leaves the shared store alone.
+
+`vesper check`, `run`, `jit`, `build` and `emit` accept a package directory. Their loader makes no registry request. `@vesper/loom-verify` compares the archive with the pinned `source_id` and checks the unpacked files against the archive. A missing pin, missing source or changed tree gives `E0115`. Replacing an unpacked file while keeping the archive leaves a detectable mismatch. Replacing the lock itself changes the trust input, which is why review of the lock matters. `vesper check --target <triple>` checks the sources and `.vsys` conditions that another target selects, such as the `src-windows` directory for `x86_64-pc-windows-msvc`, on any host.
+
+For a registry package the loader ignores development paths in its manifest. It takes dependencies from the root lock, except for `@vesper-std` packages supplied with the compiler. `vesper check --as-published` and `vesper emit --emit interface --as-published` apply this rule to a package directory. The loader checks names and versions, rejects conflicting definitions of a package and rejects cycles when it assembles the source modules.
+
+==== Modules, imports and visibility
+
+A package gives a collection of source files a common root. `src/lib.ves` or `src/main.ves` is the root module. A file `src/a/b.ves` supplies module `a::b`. The package assembler, `@vesper/check-names-packages`, resolves a name in the module that uses it. A declaration in another file needs an import or a qualified path, even within one package.
+
+*Imports.* A `UseDecl` (#link(<ch-2-2>)[Section 2.2]) can name an item or a braced list of items. Use `as` to give an item a local name. With the corresponding dependencies and modules present, all three of the following are imports.
+
+```vesper
+use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @demo::geometry::shapes::{Shape, area as shape_area};
 use self::util::clamp;
 ```
 
-Public (`pub`) functions, types, effects, constants, value enums, traits, and named models can be imported. Declarations without `pub` stay private to their module. Importing a constant `NAME` binds it as a value, and importing a value enum `E` binds each member as `E::M` (§2.2, value enums). Importing an enum or effect brings its variants or operations into scope. Variant and operation names share one namespace per program, so two modules cannot declare the same one.
+The first path uses the spelling of a dependency in `Loom.toml`. The second uses `@scope::name`, which identifies the same package as `@scope/name`. The last starts at the importing package. In a private import, if there is no item of the requested name, an alias can also name a submodule. For example, `use @vesper-std/collections::flat_table as ft;` makes `ft::FlatTable` available. A module alias starts with a lower-case letter and follows the same visibility rules as the full path.
 
-Trait and model names are scoped to their declaring modules. Import a public trait or model to use its short name, or write a qualified path. A model imported under an alias can be selected with `with model Alias { ... }`. Canonical conformances and inherent implementations remain attached to the types and traits they implement, and inherent `impl` blocks for one type may be split across modules that import the type.
+*Paths.* A qualified reference can begin with `self::`, `super::` or a dependency name. Each `super` moves up one module. The longest matching module prefix determines where to look for the next item. A suffix can then select an associated function or variant, as in `self::codec::shape::Point::new(3)` or `self::codec::shape::Tag::Small(n)`. A `[vsys.os]` entry mounts a system module at `sys::os`, so `use sys::os::{AT_FDCWD};` and `use self::sys::os::{AT_FDCWD};` select the same constant. A `.vsys` library is not an item: every module in the package calls it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`) with no import. `Lib::f` is the function that `use self::sys::<module>::f` imports, with the same parameters, result and contract checks. The C declaration behind it has no name in source code.
 
-Importing a name that is already declared or imported in the module is an ambiguity error, and unimported declarations from other modules stay out of scope. A `UseDecl` or qualified path in a standalone file checked outside a package produces `E0110`.
+*Visibility.* A top-level declaration without `pub` is private to its module. Public functions, types, effects, constants, value enums, traits and named models can be imported. Importing an enum or effect makes its variants or operations available. A value enum `E` exposes its members as `E::M`. Variant and operation names must be unique in their shared program namespace.
 
-A private import with `as` can alias a submodule when lookup finds no item with that name: `use @vesper-std::collections::flat_table as ft;` binds `ft` as a path root so `ft::FlatTable` names the public type. Aliases use lower-case names, binding one alias to two modules raises `E0113`, and items reached through an alias obey normal visibility rules.
+Functions occupy the value namespace and effects the type namespace. Structs and enums occupy both. An import binds only the namespaces of its target. For instance, importing a function with `use self::reader::u64;` changes the meaning of `u64(x)` while `u64` in type position still denotes the scalar.
 
-*Component imports.* A `sys module` whose link is `link wasm_import "namespace:package/interface@version";` declares functions of that WebAssembly component interface. `vesper build --target wasm32-wasip2` imports into the component each of them that the program calls, under its Vesper name with `_` written `-`, or under its `@link_name`, which may also name a resource's method (`[method]descriptor.read`) or the drop of a handle (`[resource-drop]descriptor`). Their parameters are numbers and `bool`, their results numbers, or `Validated[bool]` for a `bool`, and they have no error contract. A native build refuses a package with such a module. The interfaces `vesper:std/host@0.1.0` and `vesper:run/foreign@0.1.0` are the compiler's own: a module that links one declares host functions the compiler provides to the standard library or to `vesper run`, and imports no component of its own.
+An imported model can be selected by its local name in `with model Alias { ... }`. Canonical conformances remain attached to their types and traits. Modules that import a type can each supply part of its inherent implementation.
 
-*World components.* When `VESPER_WASM_WORLD` names a WIT file whose world exports one interface, `vesper build --target wasm32-wasip2` writes a component of that world. The package's root module supplies each function of the interface as a `pub fn` of the same name with `_` written `-`, and its parameter and result types have the shape of the WIT types. The component reaches its host only through `link wasm_import` modules, whose interfaces the WIT file that `VESPER_WASM_WORLD_IMPORTS` names declares, and it imports only the interfaces the program calls and those they take types from.
+*Re-exports.* `pub use` exposes its bindings as items of the importing module. Following a chain of re-exports leads to the original declaration. A library exports the public functions of its root module. For example, `pub use self::frontier::{advance, merge as frontier_merge};` at the root exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. Each re-exported item gets one exported name. Other submodule items retain internal names.
 
-*Namespaces.* Functions live in the value namespace, effects in the type namespace, and structs and enums in both (a struct name is both a type and a constructor, and `E::V` starts from the type). An import binds its name only in the namespaces of the target item, so `use self::reader::u64;` binds `u64(x)` to the imported function while `u64` in type position still names the scalar type.
-
-*Built-in names.* Every module sees these built-in names without a `use`: `Atomic`, `MemoryOrder`, `Shared`, `AtomicBox`, `AppendBuffer`, `parallel_for`, `Trace`, `ActiveSpan`, `SpanContext`, `TelemetryAttr`, `Telemetrable`, `Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, `Emit`, `Region`, `Hole`, `ReuseSlot`, `Abandoned`, `fill_leaf`, `abandon`, `abandon_more`, `abandon_filled`, `unbox`, `Arbitrary`, `FuzzSource`, `draw_bytes`, `arbitrary_value`, `Tensor`, `Dims`, `KvCachePool`, `KvPageLease`, `ActiveKvSeq` and `KvOomError`. A module's own item or import of one of these names takes the built-in's place in that module only. Every other module still sees the built-in. Two cases differ, both in the root module of the package being checked: a `pub` item, which is exported under its name, and a stream trait or `Emit`, which `for` and `gen` reach by name. The package's other modules import such an item to use it (`E0111` without the import), as they do any root item.
-
-*Qualified paths.* Anywhere an item name may appear (expression, struct literal, type, effect row, or pattern), a `Path` may begin with a `PathRoot`: `self::` for the package root, `super::` for the parent module, or `@scope::name::` for a dependency. Consecutive `super` segments walk up parent modules. The longest prefix matching a module selects that module, the next segment names the item, and remaining segments name an associated function or variant, as in `self::codec::shape::Point::new(3)` and `self::codec::shape::Tag::Small(n)`. Paths need no `use` and follow import visibility rules: the item must be `pub` outside its own module (`E0112`), and unknown modules, unknown items, or `super` above the package root raise `E0111`. A `.vsys` library is not an item: every module in the package calls it directly (`Lib::f(..)`, `eff [Ffi[Lib]]`) with no import.
-
-*Re-exports.* `pub use` binds names like `use` and exposes them as items of the importing module; chains of re-exports resolve to the original item. A library package exports the `pub` functions of its root module, so re-exporting a submodule or dependency function from the root (`pub use self::frontier::{advance, merge as frontier_merge};`) exports `vesper_<library>_advance` and `vesper_<library>_frontier_merge`. Each re-exported item has one exported name; re-exporting it twice from the root raises `E0113`. Non-re-exported submodule items stay internal under collision-free internal names.
-
-Each resolved node in `Loom.lock` records four cryptographic anchors: `source_blake3` (domain-separated `b3v1:source:blob:...` Merkle digest of the canonical `.vpkg` archive), `interface_mif` (`mif:blake3:...` digest of exported types, `ModeVec` bounds, projections, refinements, and effect rows alongside `b3v1:interface:blob:...`), `effective_capabilities` (verified transitive effect set), and `provenance` (scoped registry origin URL, `vesper.registry.countersig.v1` signature, C2SP transparency-log sequence `tlog_seq`, TUF snapshot version, `Lila` builder receipts, and optional `.olean` certificate digest). For each registry release it selects from a catalog that `vesper fetch` wrote, `vesper resolve` adds a row to the lockfile's `releases` array with the release's `source_id`, `interface_id`, `interface_mif`, registry index URL, countersignature, `tlog_seq`, TUF snapshot version and, when it holds any, `effective_capabilities`; `--locked` refuses a row that differs from the catalog in anything but `tlog_seq` and the snapshot version. A row records no builder receipt or certificate digest.
-
-==== Scope-Mapped Registries, Static Sparse Index, and `[L-RegAdmit]`
-
-Workspace or user configuration maps `@scope` prefixes directly to registry endpoints so private scopes never leak queries or fall back to the public index (eliminating cross-registry dependency-confusion ambiguity). `vesper fetch [Loom.toml] [-o Loom.catalog.json]` acts on `[registries]`: it fetches the index of every package that the manifest and its `path` dependencies can reach, refuses a record that fails the countersignature, transparency-inclusion or TUF version-digest check, leaves out tombstoned releases and yanked ones that the current lockfile does not hold, and writes what remains to a catalog that `vesper resolve --catalog` reads. For each release the current lockfile holds and no tombstone removes, it then downloads the `.vpkg` from the registry's `cas_url`, refuses one whose `b3v1:source:blob` digest is not the signed `source_id`, keeps the archive in `~/.vesper/store/`, places it at `.vesper/sources/<2hex>/<64hex>.vpkg` beside the root manifest and unpacks it at `.vesper/sources/<2hex>/<64hex>/`. Where the file system can make copy-on-write clones (`FICLONE`, `clonefile`), the workspace's archive and files are clones of blobs in the store; elsewhere they are copies. When every locked source is in place, it removes from `.vesper/sources/` each release that neither the `Loom.lock` beside the root manifest nor the lockfile of the run holds, provided the archive hashes to its digest and the unpacked tree holds nothing but that archive's files; anything else there stays, and nothing is removed from the store, which workspaces share. The solver applies the capability premises of `[L-RegAdmit]` to that catalog as to any other. The command is the `vesper-fetch` program of `packages/vesper-tool-fetch`, which ships with the compiler.
-
-```toml
-[registries.default]
-index_url = "https://index.vesper-lang.org"
-cas_url = "https://cas.vesper-lang.org"
-api_url = "https://api.registry.vesper-lang.org"
-tlog_url = "https://tlog.vesper-lang.org"
-tuf_root_sha256 = "8f4e9b2c1d7a6e5f0c3b4a9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f"
-
-[registries.corp]
-scopes = ["@acme"]
-index_url = "https://loom-index.internal.acme.example"
-cas_url = "https://loom-cas.internal.acme.example"
-api_url = "https://loom-api.internal.acme.example"
-tlog_url = "https://loom-tlog.internal.acme.example"
-tuf_root_sha256 = "3c1a7f9e2b4d8c6a0e5f1b3d7a9c2e4f6b8d0a1c3e5f7b9d1a3c5e7f9b0d2e4a"
-```
-
-When `@acme` is bound to `corp`, every `@acme/*` dependency resolves exclusively through `corp` even if `registry = "corp"` is omitted on individual edges; declaring `@acme/*` against another registry fails statically.
-
-The read data plane exposes four immutable or monotonically growing static HTTP trees served directly from object storage and edge CDNs with zero read-path application compute:
-
-- *Sparse Package Index (`/index/@scope/name/records.ndjson`):* Following #link("https://rust-lang.github.io/rfcs/2789-sparse-index.html")[Cargo RFC 2789], `vesper fetch` fetches only the newline-delimited JSON files for scopes and packages reachable from the root manifest, using `If-None-Match` / `ETag` conditional requests. Unlike traditional registries that index only version constraints, each deterministic sorted-key NDJSON line embeds the compiler-extracted capability and interface summary verified by the outside publishing service so the CDCL solver rejects capability escalations before downloading any archive. The example record is wrapped for reading; in the file it is one line:
-
-```json
-{"capability_ceiling": ["Fail", "Storage"],
- "deps": [{"effects": [], "features": [], "name": "@vesper-core/bytes", "optional": false, "req": "^1.3.0"}],
- "edition": "2026",
- "features": {"io_uring": {"deps": [], "enables_effects": ["Storage"], "sys_deps": ["liburing ^2.6.0"]}},
- "forbid_unsafe_ffi": true,
- "interface_id": "b3v1:interface:blob:4a7d...",
- "interface_mif": "mif:blake3:9c2e...",
- "name": "@vesper-io/uring-reactor",
- "olean_id": "b3v1:artifact:blob:7f1b...",
- "publisher_oidc": {"issuer": "https://token.actions.githubusercontent.com", "repository": "vesper-io/uring-reactor", "workflow_ref": "refs/tags/v0.9.2"},
- "registry_countersig": "ed25519:vesper.registry.countersig.v1:...",
- "source_id": "b3v1:source:blob:1e8a...",
- "tlog_seq": 184920,
- "tombstone": false,
- "v": 1,
- "vers": "0.9.2",
- "yanked": false}
-```
-
-- *Domain-Separated Content-Addressed Blobs (`/cas/b3v1/{source,interface,artifact}/<2hex>/<64hex>`):* Matching `@vesper/tool-publish` and `@vesper/loom-admission`, every blob digest uses BLAKE3 `derive_key` domain separation: `"vesper-loom-cas 2026-11 v1 source blob"` (`b3v1:source:blob:<64hex>`, canonical `.vpkg` archive capped at `MAX_SOURCE_BYTES = 4_194_304`), `"vesper-loom-cas 2026-11 v1 interface blob"` (`b3v1:interface:blob:<64hex>`, extracted `.vhir` signature bundle capped at `MAX_SMALL_JSON_BYTES = 1_048_576`), and `"vesper-loom-cas 2026-11 v1 artifact blob"` (`b3v1:artifact:blob:<64hex>`, Lean 4 `.olean` proof bundles and quorum-admitted WASI/native artifacts capped at `MAX_BLOB_BYTES = 67_108_864`). All CAS objects carry `Cache-Control: public, max-age=31536000, immutable` and are re-hashed into `~/.vesper/store/` before extraction.
-- *Consistent-Snapshot TUF Metadata (`/tuf/`):* Under `<index_url>/tuf/`, serves `<N>.root.json`, `timestamp.json`, `<V>.snapshot.json`, `<V>.targets.json`, percent-encoded per-package delegated target roles `<V>.%40scope%2Fname.json` and, under `targets/`, consistent targets `<sha256hex>.<target>`. `tuf_root_sha256` pins `1.root.json`. The target `registry-keys.json` names the countersignature key and the log's origin, key and witness policy; the delegated role `@scope/name` signs `@scope/name/versions.json`, the `source_id` and `interface_id` of each version. The files are verified by `@vesper/loom-tuf`, preventing freeze, rollback, and mix-and-match attacks across CDN caches.
-- *Static Tiled Transparency Log (`/tlog/checkpoint` and `/tlog/tile/<L>/<N>[.p/<W>]`):* Exposes a 256-entry C2SP `tlog-tiles@v1.0.0` Merkle tree of every publication, yank, key-delegation, equivocation, and tombstone record alongside witness-cosigned checkpoints.
-
-A consumer package $P$ admits a registry candidate record $r$ on dependency edge $e = (s \/ n, phi_"req", epsilon_"grant", F)$ against optional prior lockfile $L$ and quorum-witnessed log checkpoint $C$ only when scope routing, registry countersignature, transparency inclusion, TUF freshness, withdrawal policy, and `No Authority Amplification` all hold (`[L-RegAdmit]`):
-
-#_infer(
-  "[L-RegAdmit]",
-  $upright("reg_of")(s) = R quad r in upright("SparseIdx")(R, s \/ n) quad upright("vers")(r) models phi_"req" quad not upright("tombstone")(r) \ (not upright("yanked")(r) or upright("Locked")(L, s \/ n, upright("vers")(r))) quad upright("Verify")_(upright("pk")(R))(upright("countersig")(r)) \ upright("TLogIncl")(C, upright("tlog_seq")(r), r) quad upright("TufValid")(R, s \/ n, upright("vers")(r), upright("source_id")(r), upright("interface_id")(r)) \ upright("ceiling")(r) union.sq upright("feat_eff")(r, F) subset.eq.sq epsilon_"grant" inter.sq cal(C)_P quad (upright("forbid_ffi")(P) arrow.r.double upright("forbid_ffi")(r))$,
-  $P ; L ; C tack.r upright("admit")(e, r) : upright("VerifiedDep")(s \/ n, upright("vers")(r), upright("interface_mif")(r))$,
+#figure(
+  table(
+    columns: (18%, 82%),
+    table.header([*Diagnostic*], [*Name or package error*]),
+    [`E0110`], [A package import or qualified package path appears in a standalone file outside a package.],
+    [`E0111`], [Lookup fails, an import names an optional dependency that no selected feature enables, a name needs an import, or `super` goes above the package root.],
+    [`E0112`], [The selected item is private to another module.],
+    [`E0113`], [An import collides with a binding, a module alias names two modules or the root re-exports an item twice.],
+  ),
+  kind: table,
 )
 
-A top-level `vsys_artifact` array records the digest of each prebuilt foreign archive that a `sys module` (`[vsys.<name>]`) links. Each row names the `package` and its `module`, the `target` triple, the `kind` (`static` or `bundled`), the `archive` file name and the `blake3` digest of the file's bytes, as 64 lower-case hex digits. `vesper resolve --locked` refuses a row that names a package the lock does not select, a path in place of a file name, a placeholder of all zeros, or an archive that already has a row. `vesper vsys digest <file>` prints the digest of a file in that form. `check_vsys_artifact` of `@vesper/manifest-core` admits archive bytes only when a row records their digest. `vesper build` checks every `link static` archive it takes from a `--link-search` directory against the root package's rows before it links. A module whose package declares `[package] objects` takes its static library from those, and a `link bundled` module is built from its `[vsys.<name>] c_sources`; neither needs a row. Nor does a module whose `[vsys.<name>]` table sets `workspace_archive = true`, which says that the workspace builds its archive, so that the bytes can differ from one build to the next. The key counts only in the root package and in a package that it reaches by `path` dependencies. `vesper audit` lists each module of a solution that sets the key under `workspace_archives`.
+==== Names supplied by the compiler
 
-```json
-"vsys_artifact": [
-  {
-    "package": "@vesper/lz4-sys",
-    "module": "lz4",
-    "target": "x86_64-unknown-linux-gnu",
-    "kind": "static",
-    "archive": "liblz4.a",
-    "blake3": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-  }
+The preludes supply names to modules without a `use`. A module can bind a name locally and leave its meaning elsewhere unchanged. A public root declaration can retain its name when no generated prelude claims it. Other modules then import the root item in the usual way. The stream traits and `Emit` are also special because `for` and `gen` refer to them by name.
+
+#block(breakable: false)[
+#figure(
+  table(
+    columns: (26%, 74%),
+    table.header([*Prelude*], [*Names*]),
+    [Core], [`Eq`, `Ord`, `Hash`, `Ordering`],
+    [Concurrency], [`Atomic`, `MemoryOrder`, `Shared`, `AtomicBox`, `AppendBuffer`, `parallel_for`],
+    [Tracing], [`Trace`, `ActiveSpan`, `SpanContext`, `TelemetryAttr`, `Telemetrable`],
+    [Streams], [`Stream`, `EffStream`, `TryStream`, `IntoStream`, `Sink`, `Emit`],
+    [Regions and reuse], [`Region`, `Hole`, `ReuseSlot`, `Abandoned`, `fill_leaf`, `abandon`, `abandon_more`, `abandon_filled`, `unbox`],
+    [Test data], [`Arbitrary`, `FuzzSource`, `draw_bytes`, `arbitrary_value`],
+    [Tensors and caches], [`Tensor`, `Dims`, `KvCachePool`, `KvPageLease`, `ActiveKvSeq`, `KvOomError`],
+  ),
+  kind: table,
+)
 ]
+
+An `[embed]` table compiles file contents into `Str` constants in `self::embed`. For instance, the `@vesper/preludes` manifest includes this entry.
+
+```toml
+[embed]
+CORE_TRAITS = "../vesper-std/core/preludes/builtin_traits.ves"
 ```
 
-`vesper audit` reports what each capability alias in a locked manifest stands for. It reads the root module (`src/lib.ves`, else `src/main.ves`) of each root package beside the snapshot and of each package reached from it by `path` dependencies. A capability string of a package's ceiling, dependency grants or features that names a capability of that package or of one it depends on is listed under `capabilities` with the leaves `Ffi[@package::module]` it grants. When several of those packages declare the name, all their leaves are listed.
+A module of this package can write `use self::embed::CORE_TRAITS;`. The generated constant is public inside the package. A dependent package cannot import it. A name must be an upper-case constant name. The path must be relative to the manifest. It may refer outside a package that the build reads from the workspace, but not outside one that comes from a registry. The build needs the file at that path. An unreadable file or an existing module named `embed` is an error.
+
+==== Component imports and exports
+
+A `sys module` with `link wasm_import "namespace:package/interface@version";` declares functions of a WebAssembly component interface. For `vesper build --target wasm32-wasip2`, each called function becomes an import. The default external name replaces underscores with hyphens. An `@link_name` can also select a resource method such as `[method]descriptor.read` or a handle drop such as `[resource-drop]descriptor`. The supported signatures take numbers or booleans and return numbers or `Validated[bool]` for a Boolean result. They have no error contract. A native build refuses such a module.
+
+The compiler supplies `vesper:std/host@0.1.0` and `vesper:run/foreign@0.1.0` to the standard library and `vesper run`. These names identify compiler host functions. They introduce no additional component dependency.
+
+When `VESPER_WASM_WORLD` names a WebAssembly Interface Types (WIT) file whose world exports one interface, the package's root supplies its functions as `pub fn` declarations. The names correspond under the same underscore-to-hyphen conversion and the parameter and result types must match the WIT shapes. `VESPER_WASM_WORLD_IMPORTS` names the WIT declarations of the host interfaces. The component imports the interfaces it calls and those needed for their types.
+
+==== Native archives and capability aliases
+
+A native library raises two separate questions. Which bytes reach the linker? Which effects can reach the library? Consider the first question in `tests/fixtures/sys_modules/archive_locked`. Its `[vsys.native]` module declares `link static "triple";`. The top-level `vsys_artifact` array in its lockfile includes this record for Linux on x86-64.
 
 ```json
-"capabilities": [
-  {
-    "package": "@acme/app",
-    "capability": "Fs",
-    "grants": ["Ffi[@vesper-std/fs::os]"]
-  }
-]
+{
+  "package": "@vesper-test/sys-archive",
+  "module": "native",
+  "target": "x86_64-unknown-linux-gnu",
+  "kind": "static",
+  "archive": "libtriple.a",
+  "blake3": "3ba363b1c314e158a3ed3769a2d8c73272b3a01da712c43ecc25af2e4295a3bb"
+}
 ```
 
-=== 11.4 `vesper` Toolchain CLI Surface
+Run `vesper vsys digest lib/libtriple.a` inside the fixture. The 64 lower-case hex digits match the row. The archive contains only its header. The build therefore passes the digest check and reaches the linker, which cannot find `triple`. An identity check alone says nothing about which symbols the archive defines.
+
+`vesper resolve --locked` checks the rows for selected packages, a supported `kind` (`static` or `bundled`), a filename without a directory, a valid nonzero digest and unique archive keys. `check_vsys_artifact` in `@vesper/manifest-core` checks the actual bytes. For `link static`, `vesper build` checks archives taken from a `--link-search` directory against the root lock.
+
+There are three cases where the build supplies the bytes itself. A package can declare `objects` under `[package]`. A `link bundled` module can compile its `c_sources`. A system module can set `workspace_archive = true` to use an archive built in the workspace. This last exception applies to the root and packages reached by local `path` dependencies. `vesper audit` lists these exceptions under `workspace_archives`.
+
+Native code runs in the program's process whether or not a call reaches it. A C file can have a constructor, and an assembly routine can take the name of a library function. A package that lists `vasm`, `objects` or `c_sources` and declares a `capability_ceiling` therefore needs an `Ffi` entry in it, and `forbid_unsafe_ffi = true` refuses the three lists. A dependency edge with an `effects` list needs an `Ffi` entry, or the name of a foreign capability, before the package it selects, or one that package depends on, can have them. A directory or file name in them cannot start with `-` or `@`, which a C compiler reads as options.
+
+For the second question, inspect `tests/fixtures/capability_aliases/os/src/lib.ves`. Its root declares
+
+```vesper
+pub capability Fs = Ffi[Os];
+pub capability Disk = Fs;
+pub capability Raw = Ffi[raw_os];
+```
+
+The audit reads the root modules of the packages beside the snapshot and those reached by `path` dependencies. Its `capabilities` report expands aliases in package ceilings, grants and feature effects. Both `Disk` and `Fs` reach `Ffi[@cap/os::Os]`, while `Raw` reaches `Ffi[@cap/os::raw_os]`. If several relevant packages declare the same alias, the report includes all their leaves. #link(<ch-15-3>)[Section 16.3] describes the system module boundary.
+
+=== 11.4 Inspecting a Package and Building It
 <ch-10-4>
 
-`vesper --help` and the per-command help in `packages/vesper-cli*` (replacing `src/main.rs`) define the current command list and flags. The CLI includes `forge`, `grammar`, `verify`, `fuzz`, `migrate`, `replay`, `ebpf`, `fmt`, `highlight`, `shot`, `lint`, `doc`, `test`, `bench`, `check`, `run`, `jit`, `build`, `emit`, `resolve`, `graph`, `sbom`, `audit`, `top`, `json`, `traceparent`, `simd`, `proof-audit`, `attest`, `cas`, `semver`, `publish`, and `lsp`. `publish` writes an offline publication receipt and uploads nothing. The registry commands `login`, `yank`, and `owner`, and the network half of `publish`, are not implemented yet. Each command accepts the flags and subcommands documented by its own help.
+For the application in #link(<ch-10-1>)[Section 11.1], run the following checks against `math.lock`. The first needs the original inputs. The other two can run with just the snapshot.
 
-*Direct script invocation.* `vesper SCRIPT.ves [ARGS...]` runs a script directly, as does an extensionless file with a shebang. Pass `vesper run --aot SCRIPT.ves -- ARGS...` to force the native tier explicitly; the same entry accepts `--jit` and `--sandbox`, forwarding arguments after `--` to the script. Multi-module packages use `vesper run`, `vesper jit`, or `vesper build` against a `Loom.toml` directory.
+```text
+vesper resolve examples/loom/Loom.toml --catalog examples/loom/catalog.json --locked --lockfile math.lock
+vesper graph math.lock --json
+vesper sbom math.lock
+```
 
-*Build progress.* `vesper build` writes progress to standard error. When standard error is redirected (as in CI), the default is an append-only 24-bit ANSI stream. On an interactive terminal, `auto` uses synchronized updates and picks 24-bit color when `COLORTERM=truecolor` or `COLORTERM=24bit`, falling back to indexed color. `TERM=linux` and `TERM=xterm-color` select basic color, and a nonempty `NO_COLOR` or `TERM=dumb` switches to monochrome. The default palette is Vesper Dusk; `VESPER_THEME=dawn` selects Vesper Dawn.
+`vesper graph` displays reachable packages, selected features, declared ceilings, required capabilities and system requirements. `--package` restricts the view to a dependency closure and `--invert` follows dependents. Filtering the view keeps each node's requirements from the full graph. Use `--dot` for a Graphviz diagram or `--json` for a report with the original edge identities and unused selections.
 
-`--ui=ansi` forces append-only output, `--ui=live` forces synchronized updates, and `VESPER_BUILD_UI` supplies the default when no flag is passed. `--simple`, `--ui=simple`, `VESPER_BUILD_UI=simple`, and `--json` suppress the progress visualizer. Progress rows name each stage reached and end with a pass/fail row, while build summaries stay on standard output and diagnostics and exit statuses remain unchanged. The subsection below (#link(<app-b-7>)[Terminal Build Visualizer]) specifies the terminal rendering rules and pipeline phase names.
+`vesper sbom` writes a software bill of materials in CycloneDX 1.6 format to standard output. It emits one component per reachable selection and records direct dependencies. A native requirement in that inventory describes the snapshot. It does not show which library the host actually loads. For an advisory check, give `vesper audit` the snapshot, a local advisory catalog (`--catalog`) and a policy (`--policy`). Findings and unknown coverage both produce a nonzero exit status. The catalog's freshness and coverage are part of the review.
+
+For a package, pass the directory containing `Loom.toml`. From inside `app` in #link(<ch-10-3>)[Section 11.3], `vesper check .` checks the package, `vesper run .` evaluates it and `vesper build . -o demo` links a native executable. `vesper jit .` compiles and runs the package in memory. A package with `.vsys` libraries takes this last path even under `run`. A package can pass `check` and build successfully even if it uses an operation the evaluator cannot run. For a standalone script, pass the file directly as in #link(<ch-10-6>)[Section 11.6].
+
+`vesper build` writes progress to standard error and the build summary to standard output. `--simple`, `--ui=simple`, `VESPER_BUILD_UI=simple` and `--json` suppress the visualizer. A nonempty `NO_COLOR` or `TERM=dumb` selects monochrome. Otherwise `--ui=ansi` selects append-only output and `--ui=live` requests synchronized updates. `VESPER_BUILD_UI` supplies the mode when no flag selects one. By default a terminal gets live output and redirected standard error gets an append-only stream.
 
 ==== Terminal Build Visualizer
 <app-b-7>
 
-The terminal header uses the linear amber, projection cyan, and effect iris swatches of Vesper Chroma (#link(<ch-20>)[Chapter 21]). Active phases use a triangular marker, completion uses an emerald circle, and failure uses a rose diamond; monochrome rendering preserves those shapes. A terminal that reports a light background through the last index of `COLORFGBG` selects the Dawn palette. The TrueColor renderer uses the sRGB values of the Chroma swatches in its SGR parameters and resets the style after each colored span.
+The driver renders phase frames with `@vesper/build-viz`. It uses the Chroma colors from #link(<ch-20>)[Chapter 21] and keeps distinct markers for active, completed and failed phases in monochrome. `VESPER_THEME=dawn` or a terminal reporting a light background in `COLORFGBG` selects Dawn. The default palette is Dusk. A terminal advertising `COLORTERM=truecolor` or `24bit` gets 24-bit color, with indexed color as the fallback and basic color for `TERM=linux` or `xterm-color`.
 
-Phase names match work in the selected build path. `loom·graph` covers package loading, `forge·parse` covers the front end, and `check·place` covers semantic checking. A library export uses `export·abi`, and an optimizing build can report `fusion·opt`. `codegen·isa` identifies target code generation, `verify·s5` identifies native verification, and `link·seal` identifies a separate link step. A build reports only the phases its driver reaches.
+Only phases reached by this build appear. `loom·graph` covers package loading, `forge·parse` the front end, `check·place` semantic checks, `export·abi` library exports and `fusion·opt` optimization. `codegen·isa` identifies code generation, `verify·s5` native verification and `link·seal` linking. Counts such as emitted functions, object bytes and linked libraries describe that invocation.
 
-The CLI driver renders phase frames through `@vesper/cli-build-ui`. Live mode displays a compact row below 80 terminal columns, with an inline progress strip starting at 26 columns. From 80 columns the second row carries the progress strip and abbreviated phase labels; at 120 columns the frame adds a phase count and a third row with the full phase labels. The driver reads terminal width from the host when available, falling back to `COLUMNS` or an 88-column default.
+Live mode uses a compact row below 80 columns, with room for a progress strip from 26 columns. At 80 columns a second row carries the strip and abbreviated phase labels. At 120 columns the display adds a phase count and a third row of full labels. The driver uses the terminal width when available, then `COLUMNS`, then 88 columns. Append-only mode leaves earlier lines in place.
 
-Phase updates repaint the frame in place between paired DEC synchronized-update sequences, preserving the last frame before another writer sends output to standard error. OSC 9;4 reports progress in the terminal tab on the primary screen, and completion or a build failure clears tab progress. On Unix the driver clears tab progress and restores the cursor on interruption when the signal has its default disposition. On Windows the console control handler performs the same cleanup before letting normal control handling continue. Append-only mode emits no cursor or tab controls.
-
-The visualizer reports source size for a standalone file, object size after code generation, artifact size after linking, and exported function counts for libraries, marking a disabled optimizer with a slate badge. It reports CST tokens, Forge expansion use, checked functions, emitted and optimized Cranelift functions, vectorized loops, generated cold helpers, Bridge link inputs, and—on `--codegen verified` builds—instruction count, code size, and range-certificate validation. During code generation, the native CLI samples terminal width and completed function definitions every 50 milliseconds and rechecks width on phase transitions.
-
-In TrueColor modes, terminal diagnostics highlight source excerpts with the active Chroma palette while keeping messages and spans in the standard layout, placing curly underlines on mapped ownership spans (mapped back through Forge expansion to the original declaration). Simple, monochrome, and JSON modes emit uncolored diagnostic text. Planned telemetry additions cover package capability ceilings, schema-step derivation keys, parse recovery counts, discharged linear obligations, verified disjoint projections, interface and component composition metrics, and TDX RTMR or Arm CCA REM digests.
-
-=== 11.5 Confinement, WASI Sandbox, and Content-Addressed Store (`@vesper/loom-*`)
+=== 11.5 Confinement, Content Identity and Publication
 <ch-10-5>
 
-Vesper Loom is self-hosted across Vesper packages with thin C/OS boundaries and no Rust `redb` dependency:
+A build step can run with very little authority and still emit the wrong code. A digest can identify that code exactly and say nothing about who built it. Loom separates the controls on execution, the identity of the resulting bytes and the decision to accept a release.
 
-- `@vesper/loom-calculus`, `@vesper/loom-solver`, `@vesper/cas-store`, `@vesper/loom-trust`, and `@vesper/loom-audit` run natively in Vesper (`packages/vesper-loom-*` and `packages/vesper-cas-store`). On every dependency edge `P -> D`, `@vesper/loom-calculus` enforces `No Authority Amplification`: `D`'s effective capability set and `allow_unsafe_ffi` flag must be subsets of both the edge's declared `effects` grant in `P`'s `Loom.toml` and `P`'s own `capability_ceiling`, rejecting transitive escalations with a typed `ConfinementViolation`.
-- `@vesper/cas-store` maintains the four content-addressed store namespaces (`DERIVATIONS`, `MIF_CACHE`, `OLEAN_CERTS`, and `LILA_QUORUM`) under `~/.vesper/store/` with domain-separated BLAKE3 digests, atomic staging-file renames, and read-time digest verification.
-- `@vesper/loom-host` drives the Wasmtime C API directly through `.vsys` declarations, configuring deterministic instruction-fuel metering (`consume_fuel`), disabling ambient sockets and clocks, mounting declared inputs read-only, and exposing only `/out` (`$OUT_DIR`) for writable `wasm32-wasip2` build steps and macros.
-- `@vesper/loom-host` (`packages/vesper-loom-host`) is the same sandbox hosted from Vesper, on Linux x86-64, macOS AArch64 and Windows x86-64: it drives Wasmtime through `@vesper/wasmtime`, gives a guest its WASI interfaces through `@vesper/wasi-host`, and bounds fuel, memory, tables, instances, standard output and output directories. A component result larger than the C API lifts in one call, a list of about 2.8 million bytes, stops the run with `ResultTooLarge`, and each table is bounded by `max_table_elements` divided by `max_tables`. A guest has 1 MiB of native stack, on a stack of Wasmtime's own. Fuel consumption for the same step is higher on macOS and Windows than on Linux: Wasmtime maps a guest's initial memory copy-on-write on Linux, and elsewhere copies it at instantiation.
-- `@vesper/loom-tuf` (`packages/vesper-loom-tuf`) implements sans-I/O and HTTP/1.1 TUF verification (`root.json`, `<N>.root.json` root-chain rotation, `timestamp.json`, `<V>.snapshot.json`, `targets.json`, percent-encoded scope delegations `<V>.%40org%2Fpkg.json`, consistent target paths `<sha256hex>.<target>`, and persisted `Checkpoint` state) over Vesper JSON and `vesper-crypto-sys` Ed25519 verification.
-- `@vesper/loom-quorum` (`packages/vesper-loom-quorum`) evaluates $k$-of-$n$ builder and transparency-witness receipts (`MAX_OPERATORS = 64`, `MAX_RECEIPTS = 512`, `MAX_EQUIVOCATIONS = 128`), counting at most one receipt per `operator_group` so keys operated by a single infrastructure provider cannot satisfy a multi-party threshold, and returning `QuorumDecision::{Reached, Pending, Equivocated, SplitQuorum}` with signed `EquivocationProof` pairs whenever an active key signs two distinct digests for one derivation key.
-- `@vesper/loom-admission` and `@vesper/tool-publish` (`packages/vesper-loom-admission`, `packages/vesper-tool-publish`) compute domain-separated admission digests (`vesper.loom.admission.{expected,policy,bundle,context,report}.v1`) and deterministic two-space sorted-key JSON publication receipts, combining `@vesper/semver-core` interface compatibility checks (with concrete broken-caller witnesses), CycloneDX 1.6 SBOM correlation, `@vesper/audit-core` zero-blocking-vulnerability OSV checks, Lean 4 `.olean` proof replay, and builder quorum admission as an offline gate.
+==== Running a component
 
-==== Split Registry Service, Six-Phase Atomic Publication, and `[L-RegPublish]`
+`[build-sandbox]` declares a script, the relative `wasi_read_paths` it may read and a `fuel_limit`. Manifest validation rejects `allow_network = true`. A manifest declaration alone does not execute a script. The `vesper-loom-step` program runs a supplied component through `@vesper/loom-host`. #link(<sec:loom-codegen-showcase>)[Section 11.10] gives a concrete invocation.
 
-Static object storage and local client tools cannot safely serve as the write authority of a public or enterprise registry on their own. An outside stateful verification and coordination service (`api.registry.vesper-lang.org`) is required for five duties that cannot be delegated to an untrusted publisher workstation or CI runner:
+The host drives Wasmtime through `@vesper/wasmtime`. `@vesper/wasi-host` provides the WebAssembly System Interface (WASI). The guest sees read-only input directories and an initially empty writable `/out`. Input mount points must be normalized and disjoint from each other and from the output. The step command sets both clocks and the random seed to zero and grants no network access. It checks the component protocol, meters fuel and bounds memory, instances, tables, standard streams and output files. Each table gets at most `max_table_elements` divided by `max_tables`. The guest has 1 MiB of native stack. A return value too large for Wasmtime to lift in a single call traps with `ResultTooLarge`.
 
-+ *Linearizable Version-Slot Uniqueness and Append-Only Ordering:* Enforcing that `(@scope/name, version)` is claimed at most once under concurrent uploads and assigning strictly monotonic sequence numbers in the C2SP transparency log.
-+ *Live OIDC / WebAuthn Authentication and RFC 9449 DPoP Binding:* Validating short-lived CI OIDC JWTs (GitHub Actions, GitLab CI, Buildkite, CircleCI) against live JWKS endpoints and scoping rules—or interactive FIDO2/WebAuthn passkey ceremonies—bound via #link("https://www.rfc-editor.org/info/rfc9449/")[RFC 9449 Demonstrating Proof-of-Possession (DPoP)] to an ephemeral client Ed25519 keypair so intercepted bearer tokens cannot be replayed, eliminating long-lived static publish tokens.
-+ *Zero-Trust Compiler, SemVer, and Lean 4 Replay:* Re-running Vesper's Stage 2 frontend, `build.ves` / `[[codegen]]` WASI sandboxes, `.vhir` `mif:blake3` extraction, `capability_ceiling` inference, `vesper semver` compatibility against the prior release, and Lean 4 `.olean` kernel checking inside an isolated gVisor or microVM sandbox with zero network egress. The registry never trusts client-claimed `capability_ceiling`, `interface_mif`, or SemVer metadata; following #link("https://arxiv.org/html/2605.03309v2")[Cryptographic Registry Provenance], it signs `vesper.registry.countersig.v1` inside HSM/KMS over the server-recomputed digests and verified OIDC claims.
-+ *Anti-Slopsquatting Namespace Quarantine:* Evaluating edit distance (Damerau-Levenshtein and Unicode confusables) against popular scopes and packages, organization age, and verified OIDC repository linkage before allocating a first `@scope` or `@scope/name` slot.
-+ *Online TUF Snapshot/Timestamp Key Custody:* Holding offline-delegated online TUF `snapshot`, `timestamp`, and per-scope target keys inside HSM/KMS and advancing TUF metadata atomically with sparse-index updates.
+The command writes into a staging directory and exposes the destination only on success. A rejected step cannot supply a partial module to the next stage. The command executes the guest on every invocation. Any reuse of an earlier result requires a separate cache decision.
 
-`vesper publish` executes a six-phase state machine across the local toolchain and the outside service, ensuring that partial failures leave zero orphaned index records or unlogged blobs. The service and the phases that reach it are not implemented yet.
+==== Identifying and admitting an artifact
 
-+ *Phase 1 — Local Pre-Flight & Canonical `.vpkg` Synthesis (`@vesper/tool-publish`):* Strips git-ignored and transient build paths, normalizes tar/zstd headers (`mtime = 0`, `uid = 0`, `gid = 0`, lexicographically sorted UTF-8 paths), verifies `MAX_SOURCE_BYTES` (`4 MiB`) and `MAX_BLOB_BYTES` (`64 MiB`), runs local `vesper check`, `vesper semver`, CycloneDX 1.6 SBOM generation, and OSV vulnerability auditing, and emits a local admission bundle (`vesper.loom.admission.bundle.v1`).
-+ *Phase 2 — Keyless OIDC / WebAuthn Exchange (`POST /v1/auth/oidc/exchange`):* Exchanges the CI OIDC JWT (or interactive WebAuthn assertion) plus an ephemeral Ed25519 DPoP public key for a 15-minute capability token scoped strictly to `publish:@scope/name`. First-time package creation also passes the anti-slopsquatting similarity and repository-binding gate.
-+ *Phase 3 — Staging Upload & Zero-Network Hermetic Replay (`POST /v1/publish/begin`, `PUT /v1/publish/upload/:id`, `POST /v1/publish/commit`):* Uploads the canonical `.vpkg` (and optional `.olean` proof archive) to an ephemeral staging prefix with `Content-Digest` verification. An isolated zero-network sandbox worker unpacks `.vpkg`, executes any `build.ves` or `[[codegen]]` steps under deterministic Wasmtime fuel limits (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), recomputes `source_id`, `interface_id`, `interface_mif`, and transitive `capability_ceiling` (confirming they match the uploaded manifest), replays `vesper semver` against the latest non-yanked release in the same major track (returning HTTP `422` RFC 9457 `application/problem+json` with a synthetic broken-caller witness on undeclared modal, effect-row, projection, or refinement breaks), and checks exported `.olean` certificates against the declared Lean 4 theorem signatures.
-+ *Phase 4 — Serializable Slot Claim, Immutable CAS Write, and `vesper.registry.countersig.v1`:* Promotes `source_id`, `interface_id`, and `olean_id` blobs to `/cas/b3v1/{source,interface,artifact}/` using conditional `If-None-Match: "*"` writes, claims `(@scope/name, version)` inside a serializable database transaction (returning HTTP `409 Conflict` if already occupied), and signs `vesper.registry.countersig.v1` in HSM/KMS over `(name, vers, source_id, interface_id, interface_mif, capability_ceiling, forbid_unsafe_ffi, publisher_oidc, timestamp)`.
-+ *Phase 5 — C2SP Tiled Transparency Log Append & Witness Quorum:* Appends the countersigned release entry to the 256-entry C2SP `tlog-tiles@v1.0.0` Merkle log, writes updated `/tlog/tile/<L>/<N>` objects, and collects cosigned tree-head checkpoints from a threshold of independent C2SP witnesses verified under `@vesper/loom-quorum` (`operator_group` independence), binding `tlog_seq` into the index record.
-+ *Phase 6 — Consistent-Snapshot TUF Rotation & Conditional Sparse-Index Swap:* Signs the updated percent-encoded TUF target delegation `<V>.%40scope%2Fname.json`, advances `<V>.snapshot.json` and `timestamp.json`, and appends the canonical NDJSON line to `/index/@scope/name/records.ndjson` via conditional object-storage `If-Match` `ETag` replacement. Because CAS blobs, transparency tiles, and TUF delegations land *before* the sparse-index swap, concurrent `vesper resolve` clients never observe a dangling `source_id` or unlogged version.
+A content-addressed store (CAS) names an object by its domain, kind and digest. `@vesper/cas-store` separates `source`, `interface` and `artifact` and distinguishes a blob from a tree. The compressed source archive, its unpacked tree, the compiler's exported interface and a native executable thus have different identities. A `mif:blake3` fingerprint describes an interface. It cannot stand in for the implementation bytes used to produce an executable.
 
-The server-side publication transition from an authenticated staging bundle $B$ under registry state $Sigma$ and baseline release $r_"prev"$ satisfies `[L-RegPublish]`:
+`vesper cas put-blob` and `put-tree` take an explicit domain and store. `vesper cas verify` rehashes the named object and checks the encoding of a tree. `vesper cas materialize` checks the referenced objects as it constructs a fresh destination, trying reflinks and falling back to copies. An existing destination is refused. The store assumes a protected root. Anyone who supplies an object and its expected identifier can make them agree.
+
+A *derivation* names the inputs to a build. `@vesper/loom-cas-codec` encodes the output domain, builder and version, optional target, options and named input object identifiers. The store derives a BLAKE3 key from this encoding. `store_publish_derivation` checks the output domain and the presence of the inputs and output before associating that key with the output identifier. Repeating the association succeeds. A different output for the same key is a conflict. An undeclared input, such as a file read outside the declared tree, can explain such a conflict.
+
+To evaluate an independent build, `vesper attest verify` takes an expected identity, a key policy, an attestation bundle and the artifact itself. `@vesper/loom-trust` checks signatures, validity intervals, revocation and the required number of distinct operator groups. A second key for the same group gives no extra vote. The policy author supplies the grouping. The command also hashes the supplied artifact. The signed source tree, derivation, builder, target and sandbox describe the claimed build. Checking the bundle does not rerun that build.
+
+#block(breakable: false)[
+Try the public test fixture in `packages/vesper-loom-trust/tests/fixtures`. From that directory run
+
+```text
+vesper attest verify --expected identity.json --policy policy.json \
+  --bundle bundle.json --artifact artifact.bin --at 299 --json
+```
+
+At Unix second 299 the report lists `operator-a` and `operator-b` and gives the status `verified`. Change only the time to 300. Both statements expire at that instant. The bytes still match, but neither operator counts. The command rejects the bundle. Without `--at` the host clock supplies the time.
+]
+
+`vesper attest import` repeats the checks under the current policy and clock. On acceptance it stores the bytes it checked in the CAS. A report from an earlier `verify` cannot authorize an import.
+
+`@vesper/loom-quorum` separately models receipt collection. It can report `Reached`, `Pending`, `Equivocated` or `SplitQuorum`. Conflicting digests for the same derivation from one group are evidence of disagreement within that group. The caller authenticates the receipts. Neither that decision nor a successful `attest import` installs an executable or grants permanent cache trust.
+
+The same distinction applies to Lean artifacts. With `--store DIR`, `vesper proof-audit` stores an accepted audit report and the matching `.olean` files. Even a report with `kernel_replayed: true` and `accepted: true` has `cache_eligible: false`. The kernel checks the named theorems. Connecting those theorems to a particular program requires separate evidence (#link(<ch-8-4>)[Section 9.4]).
+
+==== What `vesper publish` writes
+
+For a package directory, `vesper publish` checks the package, packs it and writes a local receipt. The following forms illustrate progressively stronger checks. The final invocation assumes the earlier interface and version belong to the release being replaced.
+
+```text
+vesper publish library --vpkg library.vpkg -o package.json
+vesper publish library --initial --store objects -o first.json
+vesper publish library --baseline old.vhir --old-version 1.0.0 -o release.json
+```
+
+The `.vpkg` archive is a zstd-compressed `ustar` stream. Files appear in byte order of their paths with mode `0644` and zero owner, group and modification time. The limits are 4 MiB compressed and 64 MiB unpacked. The packer applies repository ignore rules and omits build products, version-control metadata and nested packages. It rejects remaining symlinks, special files, nonportable names and ASCII case collisions. Review the file list in the receipt. An ignored file can still be tracked by Git and absent from the archive.
+
+The basic receipt records the package, version, files, archive size and `source_id`. A release mode adds `interface_id`, `interface_mif` and the SemVer decision. `--initial` skips the comparison with a prior release. `--baseline` here names a `.vhir` interface, whereas the option of the same name on `resolve` names a solution snapshot. #link(<ch-11>)[Chapter 12] explains why a policy-compatible update can still break an existing caller.
+
+#figure(
+  table(
+    columns: (40%, 60%),
+    table.header([*Optional inputs to `publish`*], [*Additional evidence in the receipt*]),
+    [`--solution`],
+    [A checked solution for the manifest and its CycloneDX inventory.],
+    [`--advisories` and `--audit-policy` with the solution],
+    [An audit against the supplied advisory data and policy.],
+    [`--olean-root`, `--olean-module` and one or more `--theorem` arguments],
+    [Kernel replay of the named theorems. The caller chooses the claims. The axiom allowance starts empty.],
+    [`--expected`, `--policy` and `--bundle`],
+    [A builder quorum check bound to the source *tree* of the unpacked archive. `--artifact` also compares the supplied output bytes with the expected artifact digest.],
+  ),
+  kind: table,
+)
+
+The receipt describes only the gates requested. These commands send nothing to a registry and claim no version slot.
+
+==== Replaying a release in a test registry
+
+`@vesper/loom-publish` holds a test registry in memory and signs with seeds its caller supplies, which can name keys in a Cloud KMS key ring for the daily signatures. `@vesper/loom-replay` unpacks an upload into a fresh workspace, selects the newest published dependency satisfying each requirement without backtracking, and invokes the compiler with `--as-published`. The registry uses the exported interface for its release check. It refuses an export failure or an occupied name and version. A successful publication makes the blobs, index record, witnessed log and TUF metadata available for the client in #link(<ch-10-3>)[Section 11.3].
+
+`loom-local` keeps this registry in a directory on Linux and macOS. Its directory commands trust the local caller. The test identity provider and registry use *public test seeds*. Anyone can produce those signatures. Use a separate directory and a test package you control.
+
+For #link(<ch-10-3>)[the registry example], make a third directory `codec` beside `app` and `math`. Give it the same manifest as `math` with the name `@example/codec` and version `2.0.0`. Its `src/lib.ves` needs just this function.
+
+```vesper
+pub fn identity(value: i64) -> i64 { value }
+```
+
+Build `loom-local` from `packages/vesper-loom-local`. See `docs/package-workflows.md` for the command and required libraries. Set `VESPER_COMPILER` to the compiler path. On Linux put `vesper-confine` beside the compiler or set `VESPER_CONFINE` to its path. From the parent directory, with a fresh registry path, run
+
+```text
+loom-local init registry
+loom-local publish registry codec
+loom-local serve registry --port 8787
+```
+
+Publication uses Landlock on Linux to restrict the compiler's file and socket access. It shares the host kernel. Setting `VESPER_CONFINE` to `vesper-gvisor` runs the compiler under gVisor, whose kernel answers its system calls, where `runsc` is installed. On macOS or a Linux system without Landlock, appending `--unconfined` to the publish command runs the compiler with the caller's rights. Reserve that option for a trusted test package.
+
+`serve` listens on the loopback address. Copy the printed table into `app/Loom.toml`, change its heading to `[registries.corp]` and add `scopes = ["@example"]` in that table. Leave the server running while fetching the package. Its printed root is suitable only for this test.
+
+To see a withdrawal, stop the server, run `loom-local yank registry @example/codec 2.0.0` and start the server again. A yank appends a revision and leaves the slot occupied. Fetching and validating the existing pin still succeeds. In a fresh copy of `app` with just the manifest and source, the first fetch omits the yanked release. With no other matching version, resolution fails with `no_candidate`.
+
+The HTTP interface accepts uploads, yanks and changes of a package's owners with an action-specific token bound to a client key and a proof of possession on each request. The server remembers proofs only while running and processes one request at a time. This setup exercises the protocol on one machine. With the test provider it cannot establish a publisher's real identity. `serve --github-keys` takes GitHub Actions identity tokens in its place and keeps each scope to the GitHub owner of the same name. `init --kms` puts the daily signing keys in Cloud KMS, while the root and witness keys stay public test keys.
+
+==== Adding, withdrawing and sharing a package
+
+Four commands work against a registry without the server's directory. With the test registry still serving, delete the codec's entry from a copy of `app/Loom.toml`, along with the lockfile, and run
+
+```text
+vesper add @example/codec --manifest app/Loom.toml
+```
+
+The command reads the registry's table, verifies the served evidence as `vesper fetch` does and writes `"@example/codec" = { version = "^2.0.0", effects = [] }`. A release whose ceiling or requested features ask for a capability that `--effects` does not grant is refused, and the manifest stays as it was. The command selects one release for one dependency. The graph check remains the work of `resolve`.
+
+`vesper login`, `vesper yank @scope/name@VERSION --reason TEXT` and `vesper owner list|add|remove` send requests to the `api_url` of the registry. A registry signs in GitHub Actions workflows, so each command asks the runner for an identity token in a job with `id-token: write`, or takes the token in `VESPER_ID_TOKEN`. No credential is stored. `login` only reports the account that the registry reads from the token. The server checks that account against the package's owners for every yank and owner change.
+
+==== Requirements for hosted publication
+
+`[L-RegPublish]` specifies what a hosted registry would have to establish in addition to local replay. For an uploaded bundle $B$, let $a$ be the scoped package name and $v$ its version. The service must authenticate the principal and its right to publish $a$, enforce namespace policy, reserve a unique slot, replay the compiler and required proof checks in isolation, and compare the interface with the applicable prior release. It signs the recomputed record $r$. The commit must make a witnessed log entry and matching TUF targets available before exposing that record in the index.
 
 #_infer(
   "[L-RegPublish]",
-  $upright("AuthDPoP")(Sigma, t_"dpop", s \/ n, u_"oidc") quad (s \/ n, v) in.not upright("slots")(Sigma) \ upright("QuarantineOk")(Sigma, s \/ n, u_"oidc") quad (r_"prev" != bot arrow.r.double upright("SemVerOk")(v, r_"prev", I_"new")) \ upright("SandboxReplay")(B) = upright("Ok")(h_"src", h_"ifc", m_"mif", cal(C), f_"ffi", I_"new") \ sigma = upright("Sign")_(upright("sk")(Sigma))(s \/ n, v, h_"src", h_"ifc", m_"mif", cal(C), f_"ffi", u_"oidc") \ (Sigma', k_"log", C') = upright("TLogWitnessAppend")(Sigma, sigma)$,
-  $Sigma tack.r upright("publish")(t_"dpop", B, s \/ n, v) arrow.r (Sigma'[(s \/ n, v) mapsto r], C')$,
+  $upright("Authorized")(Sigma,u,a) quad upright("NamespaceOK")(Sigma,u,a) quad (a,v) in.not upright("Slots")(Sigma) \
+    upright("Replay")(B,a,v) = I quad upright("ReleaseOK")(Sigma,a,v,I) \
+    r = upright("Sign")(Sigma,u,a,v,I) quad upright("Commit")(Sigma,r) = (Sigma',C')$,
+  $Sigma tack.r upright("publish")(u,B,a,v) arrow.r (Sigma',C')$,
 )
 
-#figure(
-  table(
-    columns: (27%, 17%, 22%, 34%),
-    align: (left, left, left, left),
-    table.header([*Plane & Endpoint*], [*Auth / Cache*], [*Primary Payload*], [*Verification & Status Contract*]),
-    [`GET /index/@scope/:name/records.ndjson`],
-    [Public CDN (`ETag` revalidate)],
-    [Append-only deterministic NDJSON lines],
-    [Carries `capability_ceiling`, `interface_mif`, `tlog_seq`, and `registry_countersig` for zero-archive solving.],
-    [`GET /cas/b3v1/:kind/:p2/:hex64`],
-    [Public CDN (`immutable`, 1 yr)],
-    [Canonical `.vpkg`, `.vhir`, `.olean`, or artifact],
-    [Domain-separated BLAKE3 re-verified on write into `~/.vesper/store/`; HTTP `451` / `410` if tombstoned.],
-    [`GET /tuf/:role` & `GET /tlog/tile/...`],
-    [Public CDN (versioned paths)],
-    [Consistent TUF JSON & 256-leaf C2SP tiles],
-    [Verified by `@vesper/loom-tuf` and `@vesper/loom-quorum` witness checkpoints before `[L-RegAdmit]`.],
-    [`POST /v1/auth/oidc/exchange`],
-    [OIDC JWT or WebAuthn + DPoP],
-    [Ambient CI token + ephemeral Ed25519 key],
-    [Issues 15-min DPoP-bound `publish:@scope/name` token; HTTP `403` on scope mismatch or quarantine block.],
-    [`POST /v1/publish/{begin,commit}` & `PUT .../upload/:id`],
-    [DPoP capability token],
-    [`.vpkg` archive ($lt.eq 64$ MiB) + local receipt],
-    [Zero-network Stage 2 + SemVer + `.olean` replay; `201` with signed receipt, `409` duplicate slot, `422` witness.],
-    [`POST /v1/packages/@scope/:name/attestations`],
-    [Registered `Lila` operator key],
-    [Signed `(drv_key, artifact_id, triple)` receipt],
-    [Evaluated by `@vesper/loom-quorum`; promotes binary artifact on quorum or logs `EquivocationProof` on split.],
-    [`POST /v1/packages/@scope/:name/:ver/yank`],
-    [DPoP maintainer token],
-    [Signed withdrawal reason (`yanked = true`)],
-    [Appends transparency-log & NDJSON revision; preserves CAS blobs so existing `Loom.lock` builds succeed.],
-  ),
-  caption: [Static CDN read-plane paths and outside publishing service HTTP endpoints.],
-  kind: table,
-)
+Here $I$ includes the recomputed digests, interface and capability declarations. `Commit` must serialize competing requests for the same slot. A failure before visibility must leave no selectable record pointing at missing bytes. A reader can then check the resulting record against checkpoint $C'$ using `[L-RegAdmit]`. The rule is a design requirement. The toolchain supplies no hosted service, WebAuthn exchange, namespace quarantine or automated tombstone authority, and GitHub Actions is the only external identity provider its local server accepts. A local receipt and a test registry each cover only part of these premises.
 
-*Independent `Lila` builder attestations and immutable lifecycle governance.* Precompiled native archives and cached `wasm32-wasip2` plugins never become installable from a single builder upload. Independent `Lila` builders fetch the published `b3v1:source:blob` from the CDN, run the hermetic derivation, and post signed receipts to `/v1/packages/@scope/:name/attestations`. The outside service evaluates receipts with `@vesper/loom-quorum`: an artifact becomes visible only on `QuorumDecision::Reached` across `min_repro_attestations` distinct `operator_group` domains, whereas `QuorumDecision::Equivocated` appends the two conflicting signatures (`EquivocationProof`) to the transparency log and revokes the offending operator key. Similarly, published releases are never mutated or silently deleted: `vesper yank` appends a logged `yanked = true` entry that excludes the version from fresh solves while keeping `/cas/b3v1/*` blobs readable for pinned `Loom.lock` files (`[L-RegAdmit]`), whereas confirmed malware triggers a dual-control security tombstone (`tombstone = true` with a signed incident digest in the C2SP log and TUF target removal) that serves HTTP `451` / `410` on CAS blob fetches while keeping the historical Merkle tree auditable.
-
-=== 11.6 Cross-Platform Script Entry, Host Launchers, and Embedded `loom` Headers
+=== 11.6 Running and Locking a Single File
 <ch-10-6>
 
-Repository automation often falls back to `sh`, `bash`, PowerShell, Batch, or Python scripts whose ambient authority, word splitting, and platform-specific quoting weaken the safety guarantees enforced in compiled code (compare `.aspect/automation-policy.axl`, which restricts ad-hoc interpreter scripts in this repository). Vesper lets single-file `.ves` programs run directly on Linux, macOS, and Windows under the same four-axis modal ownership (#link(<ch-3>)[Chapter 3]), lexical `capability_ceiling` lattices (#link(<ch-10-2>)[Section 11.2]), and content-addressed derivations (#link(<ch-10-5>)[Section 11.5]) as multi-module Loom packages, without shipping a dynamically typed interpreter or leaving build directories next to scripts.
+A short program can put its manifest at the top of its source. This changes where to look for the dependency declarations. It leaves the same question for a reviewer as a package does. If two people run the file, which version of each library does each person load?
 
-*Implementation status.* The script runner (`packages/vesper-cli*`, porting `src/script_commands.rs` and `src/packages/script.rs`) launches single files through cached native AOT, in-process JIT, or the `vesper-script-sandbox` WASI host. It synthesizes an in-memory Loom root, resolves local dependencies, and derives typed argument parsing and command literals. Native scripts use `@vesper-std/{fs,env,process}`, including the linear pipeline API.
+==== The boundary between launcher and script
 
-==== Host Entry Dispatch Across Linux, macOS, and Windows
+On Linux and macOS, an executable file with `#!/usr/bin/env vesper` on its first line can run as `./tool.ves` with `vesper` on `PATH`. Invoking `vesper tool.ves` directly also works, as does `vesper.exe tool.ves` on Windows. The direct launcher recognizes a `.ves` path or a file beginning with a shebang. The reader accepts an initial UTF-8 byte order mark. To let the operating system recognize the shebang, put `#!` at byte zero.
 
-Operating systems handle executable text launch, interpreter flags, console windows, and code signing differently. An LF-terminated `#!/usr/bin/env vesper` works on POSIX hosts; on Windows, pass the same `.ves` file to `vesper.exe`.
+The direct form takes one optional tier flag before the file. Everything after the path belongs to the script. In the `run` form put the script arguments after `--`. These calls pass the same two arguments to the example in #link(<ch-10-9>)[Section 11.9].
 
-#figure(
-  table(
-    columns: (17%, 27%, 28%, 28%),
-    align: (left, left, left, left),
-    table.header([*Mechanism*], [*Linux (ELF / POSIX)*], [*macOS (Darwin / Apple Silicon)*], [*Windows 10/11 (NT PE32+)*]),
-    [*Direct launch*],
-    [`chmod +x tool.ves` via kernel `fs/binfmt_script.c` (`BINPRM_BUF_SIZE = 256` bytes); optional `binfmt_misc` magic registration.],
-    [`chmod +x tool.ves` via XNU `imgact_shell` (512-byte `#!` buffer); `#!/usr/bin/env vesper` works without GNU `env -S`.],
-    [`vesper.exe tool.ves`. `register-vesper-scripts.ps1` adds the per-user `.ves` association.],
-    [*Shebang flags*],
-    [`#!/usr/bin/env -S vesper --sandbox` selects WASI where `env -S` is available. A `[script]` tier also works with the portable shebang.],
-    [`/usr/bin/env -S` supported on macOS 12+; `[script]` keys in `//!` remain preferred for strict POSIX portability.],
-    [`CreateProcessW` launches the interpreter executable. Vesper reads `[script]` defaults from the `//!` header.],
-    [*Subsystem & TTY*],
-    [Inherits parent `stdin`/`stdout`/`stderr` fds and controlling TTY; `SIGPIPE` reset to `SIG_DFL` on child spawn.],
-    [Same POSIX fd inheritance; cached `arm64` Mach-O binaries receive mandatory `-adhoc_codesign` (`LC_CODE_SIGNATURE`) before `execve`.],
-    [`vesper.exe` (`WINDOWS_CUI`) for console use. `vesperw.exe` (`WINDOWS_GUI`) starts an adjacent `vesper.exe` without a console window.],
-    [*`argv` & `env` ABI*],
-    [Raw byte vectors read from `__libc_stack_end` and `environ` (`packages/vesper-std/env`, `OS = 1`).],
-    [`_NSGetArgc`, `_NSGetArgv`, `_NSGetEnviron`, `_NSGetExecutablePath` via `libSystem` (`OS = 2`).],
-    [`GetCommandLineW`, `GetEnvironmentStringsW`, `GetModuleFileNameW` decoded to WTF-8 (`OS = 3`, `kernel32`).],
-    [*Signal / abort*],
-    [AOT and sandbox launch preserve the PID and controlling terminal. Checked pipelines forward `SIGINT` and `SIGTERM` to active stage groups.],
-    [Same `execve` and pipeline signal behavior.],
-    [`Ctrl+C` and `Ctrl+Break` terminate the launcher's private Job Object. Child processes join the job on creation.],
-  ),
-  kind: table,
-)
+```text
+vesper --aot stamp.ves --out-path revision.txt
+vesper run --aot stamp.ves -- --out-path revision.txt
+```
 
-Two platform quirks shape the launcher. On Linux, `execve(2)` passes everything after the interpreter path as one argument, so `#!/usr/bin/env vesper` hands the launcher the script path and the script's own arguments cleanly. Putting `tier = "sandbox"` inside `[script]` in the `//!` header selects the sandbox while keeping the shebang portable; where `env -S` is available, a single tier flag may precede the script path and everything after the path goes to the script verbatim (in agent mode, overriding to native execution requires an explicit `run --aot` or `jit` command). On Windows, `vesper.exe` runs directly without a `.cmd` trampoline, and on macOS ARM64, the native linker applies an ad hoc signature before the cache publishes the binary (#link(<ch-10-7>)[Section 11.7]).
+The distinction matters for `--help` and for options that happen to have the same spelling on both sides. A plain `vesper run` also handles packages and ordinary source files. For a file, a shebang, a leading `loom` fence, scripting syntax or an explicit script option can select the script launcher.
 
-==== Embedded `loom` Frontmatter and Ephemeral Package Synthesis
+==== An embedded manifest and a reproducible check
 
-A standalone `.ves` script becomes a hermetic compilation unit by embedding a `Loom.toml` subset inside a leading `//!` inner-doc fence:
+#block(breakable: false)[
+Make a directory `math` next to `check.ves`. Give `math/Loom.toml` this manifest.
 
+```toml
+[package]
+name = "@example/math"
+version = "1.1.0"
+edition = "2026"
+capability_ceiling = []
+```
+
+The entire contents of `math/src/lib.ves` are
+
+```vesper
+pub fn square(x: i64) -> i64 { wrapping_mul(x, x) }
+```
+]
+
+Save the following as `check.ves`. The `//!` lines enclose a TOML document. The `path` starts at the script's directory, so the library travels with the script if the directory moves.
+
+#block(breakable: false)[
 ````vesper
 #!/usr/bin/env vesper
-//! Synchronizes generated wire schemas and verifies clean git state.
 //! ```loom
 //! edition = "2026"
-//! capability_ceiling = [
-//!     "Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdEnv]", "Ffi[StdProcess]",
-//! ]
-//! forbid_unsafe_ffi = false
-//!
-//! [dependencies."@vesper-std/env"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdEnv]"]
-//!
-//! [dependencies."@vesper-std/fs"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdFs]"]
-//!
-//! [dependencies."@vesper-std/process"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdProcess]"]
-//!
-//! [script]
-//! tier = "aot"          # "aot" | "jit" | "sandbox"
-//! lock = "inline"       # or companion "sync-schemas.ves.lock"
+//! capability_ceiling = []
+//! [dependencies]
+//! "@example/math" = { version = "^1.0", path = "math" }
 //! ```
+use @example/math::{square};
+
+fn main() -> i64 {
+    if square(7) == 49 { 0 } else { 1 }
+}
 ````
 
-The frontmatter parser reuses Loom's manifest types and validation to synthesize an in-memory `@script/root` package under three rules:
+```text
+vesper resolve --embed check.ves
+vesper run --locked check.ves
+```
+]
 
-+ *Default standard packages.* Without a fence, `use` can import `@vesper-std/env`, `@vesper-std/fs`, or `@vesper-std/process`. The default native ceiling permits `Fail`, `Alloc`, and those three Bridge libraries; sandbox mode drops `StdProcess`. Any other dependency requires an explicit declaration and a local `path`. Set `VESPER_STD_PATH` when standard packages live outside the compiler checkout or share directory.
-+ *Lock pinning.* `vesper resolve --embed SCRIPT.ves` writes `source_blake3` and `interface_mif` digests for the resolved dependency variants into the inline `[lock]` table, and the runner also reads an adjacent `.ves.lock`. `--locked` requires entries covering the full resolved closure. Re-resolve for the target variant if dependency sources or interfaces differ by platform.
-+ *Intersection with CLI Confinement Flags:* When an operator or agent runs `vesper run --sandbox --capability-ceiling="Fail,Alloc,Ffi[StdFs]" untrusted.ves`, the effective ceiling is the lattice meet $cal(C)_"script" inter.sq cal(C)_"cli"$. Any script header or dependency requesting authority outside $cal(C)_"cli"$ is rejected statically before codegen:
+The first command checks the local dependency graph and rewrites the fence in place. Inspect the new `[lock."@example/math"]` entry. Its `source_blake3` identifies the selected source and `interface_mif` identifies the module interface. The second command verifies the entries and exits with status zero. It prints nothing.
+
+Add a comment to `math/src/lib.ves` and repeat just the second command. The interface still exports the same `square`. The source digest changes, so the run stops with `E0115: source lock mismatch for @example/math`. Restoring the original bytes restores the match. To accept a change, review the new source and run `resolve --embed` again.
+
+A script can instead keep its `[lock]` table in `check.ves.lock`. The `[script]` key `lock` selects `"inline"` or the companion filename. Selecting the companion while supplying inline entries is an error. A nonempty lock is checked even on an ordinary run. With `--locked` the set of entries must equal the full dependency closure, including transitive dependencies. A script without dependencies has an empty closure. A recorded interface fingerprint is an additional check. It cannot replace the source digest.
+
+==== Authority in the header
+
+For a fenced script let $C_S$ be the declared ceiling, $C_O$ the operator's bound from `--capability-ceiling`, and $D$ the active dependency occurrences. Write $"admit"(C_S, e)$ for the package and edge checks of #link(<ch-10-2>)[Section 11.2] at occurrence $e$. The script rule separates the declaration from the effects $epsilon$ of the entry point.
 
 #_infer(
   "[Script-Ceiling]",
-  $upright("header")(S) = (cal(C)_S, overline(D_i)) quad cal(C)_S subset.eq.sq cal(C)_"cli" \ forall i, quad upright("verify_edge")(cal(C)_S, D_i) = upright("Ok") quad emptyset ; emptyset tack.r e_"main" : tau ! epsilon quad epsilon subset.eq.sq cal(C)_S$,
-  $cal(C)_"cli" tack.r S : upright("ConfinedScript")(tau, epsilon)$,
+  $C_S subset.eq C_O quad (forall e in D, "admit"(C_S, e)) \ Gamma tack.r S."main" : tau ! epsilon quad epsilon subset.eq C_S$,
+  $C_O tack.r S : upright("ConfinedScript")(tau, epsilon)$,
 )
 
-=== 11.7 Content-Addressed Script Caching and Execution Tiers
+The first premise rejects a fence that asks for more than the operator allows, even when `main` never exercises the extra authority. An omitted operator bound adds no restriction. The rule states a necessary condition. The launcher also limits the forms of dependencies and effects each execution path supports. A ceiling never opens an operating-system handle.
+
+=== 11.7 Script Execution and Isolation
 <ch-10-7>
 
-Compiled languages make poor scripts when cold linking takes hundreds of milliseconds and scatters target directories across working trees, while pure interpreters give up static checks and native throughput. Vesper routes script execution through `@vesper/cas-store` across three explicit tiers.
-
-==== Shebang-Agnostic `BLAKE3` Derivation Keys and Zero-Pollution Materialization
-
-In AOT or WASI mode, `vesper` computes a domain-separated `DerivationInputs` record (`@vesper/loom-cas-codec`, `Domain::Artifact`) and keeps compiled outputs out of the source directory:
-
-$ k_"script" = upright("BLAKE3")_(upright("vesper.script.v1"))(upright("norm")(S) parallel upright("triple") parallel upright("compiler-id") parallel upright("tier") parallel cal(C)_"eff" parallel limits(parallel)_i upright("digest")(D_i)) $
-
-The normalizer strips any leading BOM and shebang and normalizes CRLF to LF in trivia, while literal bytes stay intact in the digest and original source coordinates stay intact for diagnostics.
-
-- Moving a script or changing its shebang reuses the cached artifact whenever dependency inputs and execution tier match.
-- The executable cache keys on dependency implementation digests. For leaf packages with ordinary by-value Boolean or narrow integer parameters and scalar or unit results, AOT also caches the caller object separately against the dependencies' `mif:blake3` fingerprints (#link(<ch-10-2>)[Section 11.2]): body-only edits reuse the caller object and relink, while interface changes invalidate it. Other dependencies remain part of the caller's implementation inputs.
-- Cached binaries live under per-user OS cache roots (`$XDG_CACHE_HOME/vesper/scripts` on Linux, `~/Library/Caches/org.vesper-lang/scripts` on macOS, `%LOCALAPPDATA%\Vesper\Cache\scripts` on Windows). Each binary is written to a staging file, fsynced, ad-hoc signed on `aarch64-apple-darwin`, atomically renamed into place, and rehashed on read by `@vesper/cas-store` (quarantining corrupted blobs automatically).
-
-==== Three Execution Tiers: Cached AOT, In-Process JIT, and WASI Sandbox
+The launcher selects a tier, checks whether it supports the source, and then runs the program. An explicit `run --aot`, `run --jit` or `run --sandbox` selects a tier. Otherwise the launcher consults `tier` in `[script]`. With `VESPER_AGENT_MODE=1` the default is the sandbox, even for a direct invocation with a tier flag or a header requesting native execution. Selecting another tier in that mode requires an explicit command such as `vesper run --aot` or `vesper jit`. A caller that controls the entire command line can make that choice.
 
 #figure(
   table(
-    columns: (18%, 22%, 28%, 32%),
-    align: (left, left, left, left),
-    table.header([*Execution Tier*], [*Backend & Dispatch*], [*Cold / Warm Profile*], [*Authority & Isolation Boundary*]),
-    [*Tier A: Cached AOT* (`--aot`, default)],
-    [`packages/vesper-codegen-*` -> native ELF / signed Mach-O / PE32+ in `@vesper/cas-store`.],
-    [Cold compile + link cached once; warm run dispatches straight from CAS (`< 5 ms` target).],
-    [Static `capability_ceiling` + `.vsys` symbol allowlist; Unix `execve(2)` replaces launcher process in place (preserving PID and signals).],
-    [*Tier B: Direct JIT* (`--jit`, implemented)],
-    [In-process JIT linker; binds `.vsys` via `dlsym` / `LoadLibraryW`.],
-    [No object-file emission or system linker invocation; suited for rapid edit-run loops.],
-    [Static `capability_ceiling`. Shares the address space of the `vesper` process.],
-    [*Tier C: WASI Sandbox* (`--sandbox`)],
-    [`packages/vesper-wasm-backend` -> `wasm32-wasip2` inside Wasmtime (`vesper-script-sandbox` via `.vsys`).],
-    [Cached `.wasm` component in CAS; deterministic fuel metering (`--fuel`).],
-    [Wasmtime isolation with directory preopens and named environment variables. Process creation and sockets are unavailable.],
+    columns: (26%, 34%, 40%),
+    table.header([*Source*], [*Selection*], [*Execution*]),
+    [Pure function with no dependencies],
+    [Default, `--aot` or `--jit`],
+    [The front end checks the file. The evaluator calls a parameterless `main` returning an integer or `Unit`.],
+    [Pure script with local path dependencies],
+    [Default, `--aot` or `--jit`],
+    [The loader checks a temporary package and any lock against the local closure. The evaluator runs the checked program.],
+    [Standard scripting libraries, `cmd` or `@cli`],
+    [Default or `--aot`],
+    [The driver builds and runs a native executable in a temporary package. The standard libraries must be available to the driver.],
+    [Self-contained script in the sandbox subset],
+    [`--sandbox`],
+    [The driver builds a temporary WebAssembly component. `vesper-script-sandbox` runs it with Wasmtime.],
   ),
   kind: table,
 )
 
-Tier C runs components through `vesper-script-sandbox` (`packages/vesper-tool-script-sandbox`). The driver compiles them with `packages/vesper-wasm-backend`, which lowers `StdEnv` and `StdFs` to `wasi:cli/environment` and `wasi:filesystem/types`. Setting `VESPER_AGENT_MODE=1` defaults scripts to `--sandbox` unless `--aot` or `--jit` is passed explicitly.
+A tier flag alone tells little about how a pure file runs. In particular the `--jit` spelling on the evaluator path gives no promise of native code generation. The native script path and the sandbox path remove their temporary products after use. Neither provides a persistent script executable cache.
 
-=== 11.8 Portable OS Abstractions: Paths, Text Encoding, Filesystems, and Linear Processes
+==== Native imports
+
+Without a fence the native launcher supplies the scripting libraries it needs from `@vesper-std`. Its default ceiling includes `Fail`, `Alloc`, `Ffi[StdEnv]`, `Ffi[StdFs]` and `Ffi[StdProcess]`. Set `VESPER_STD_PATH` to the directory containing the standard packages if the launcher cannot find them. A fenced native script has to declare the standard dependencies it uses and allow their required effects.
+
+Use the path dependency form in #link(<ch-10-6>)[Section 11.6] to check a local source lock. The native standard-library path rejects combinations with arbitrary path dependencies or a script lock. It also declines an operator ceiling on an unfenced standard-library script. Use a package when a program needs a larger dependency graph and native services together.
+
+==== What crosses the sandbox boundary
+
+To see an exit status pass through the host, put `fn main() -> i64 { 7 }` in `seven.ves` and run
+
+```text
+vesper run --sandbox --fuel 1000000 seven.ves
+```
+
+The result is status 7. This execution path supports a restricted, dependency-free input. A standard-library import, a nonempty list of capabilities in the header or unsupported effect syntax can prevent component construction. Adding a host grant does not extend this source subset.
+
+The flags `--allow-read DIR` and `--allow-write DIR` preopen a directory under its own name. The latter permits changes. `--allow-env NAME` passes a named variable if set. Arguments and environment values must be UTF-8. Grants and `--fuel` require the sandbox tier. The host limits each linear memory to 64 MiB and meters execution in fuel units. A trap, including exhaustion of fuel, gives status 1 and a diagnostic on standard error.
+
+The guest inherits standard output and error. Standard input is closed, and the host provides neither sockets nor process creation. It supplies the system clocks and randomness. These last two inputs distinguish a script run from the reproducible build step in #link(<ch-10-5>)[Section 11.5]. Running a script in isolation does not make its result a function of the source alone.
+
+==== When could two builds share an artifact?
+
+Consider applying the derivation scheme of #link(<ch-10-5>)[Section 11.5] to a script. At a minimum the key must distinguish the source $S$, the target $T$, compiler identity $V$, tier $M$, effective ceiling $C$ and ordered dependency identities $D$.
+
+$ K = "BLAKE3"("encode"("script", S, T, V, M, C, D)). $
+
+Here $"encode"$ separates fields and their lengths. An executable depends on implementation bytes. An unchanged interface may justify reusing a checked caller while still requiring a new link. The comment experiment in #link(<ch-10-6>)[Section 11.6] illustrates why a key made entirely of interface fingerprints cannot certify the source of an executable. Arguments, directory grants and environment values belong to each invocation. Even a verified executable would have to receive them afresh.
+
+=== 11.8 Paths, File Replacement and Child Processes
 <ch-10-8>
 
-Cross-platform scripts routinely break on four OS seams: non-UTF-8 or unpaired-surrogate paths, `MAX_PATH` and sharing locks on Windows, non-atomic file writes across crashes, and orphaned grandchild processes or pipe deadlocks. Vesper's standard scripting packages (`@vesper-std/env`, `@vesper-std/fs`, and `@vesper-std/process`) handle these seams in pure Vesper over minimal platform `.vsys` bindings (`sys/os.vsys` in each).
+A script that writes a revision stamp needs to pass a filename to the operating system, collect the output of a command and publish the bytes. Each operation has a different failure mode. Text conversion can lose the name, a process can exit unsuccessfully, and a writer can fail after a replacement becomes visible.
 
-==== WTF-8 `OsStr` Representation and Extended-Length Path Normalization
+==== Names and text
 
-POSIX treats filenames, `argv`, and environment variables as arbitrary non-NUL byte slices, while Windows NT uses 16-bit `wchar_t` slices that can hold unpaired UTF-16 surrogates (`0xD800`..`0xDFFF`). Requiring strict UTF-8 at startup breaks scripts in legacy-locale directories or with raw binary arguments, while using UTF-16 everywhere slows down Linux and macOS string handling.
+On Unix a filename can contain bytes that are invalid UTF-8. On Windows an argument can contain an unpaired UTF-16 surrogate. The Windows libraries use WTF-8 to carry those code units across a byte interface. Ordinary UTF-8 text has the same bytes in both representations.
 
-In `@vesper-std/env`, `arg_bytes` and `var_bytes` encode Windows UTF-16 as WTF-8 so unpaired surrogates survive round trips, while `arg` and `var` validate UTF-8 before returning a `String`.
+Choose the interface according to what the program needs to preserve.
 
-- `@vesper-std/script` constructs owned `OsStr` values from raw bytes or UTF-8 text. `OsStr::to_utf8` returns a validated `String` or `Utf8Error`, and `OsStr::with_bytes` lends the underlying buffer to a callback. An `in OsStrView` parameter borrows a byte slice and accepts `Str` or `String` directly in constant time with no allocation; views cannot be stored or returned.
-- For long drive-absolute and UNC paths on Windows, `@vesper-std/fs` normalizes separators along with `.` and `..` segments inside the drive or share root, then adds `\\?\` or `\\?\UNC\`. Explicit verbatim and device paths keep their original spelling, and relative paths keep native Windows resolution.
-- `fs::walk::walk` and `fs::walk::list_dir` (`packages/vesper-std/fs/src/walk.ves`) normalize relative entry paths to `/` and sort entries lexicographically by raw byte order before yielding `Entries`, giving identical traversal order across Linux `ext4`/`XFS` (hash-indexed `getdents64`), macOS `APFS`, and Windows `NTFS`.
+- `@vesper-std/env` offers `arg_bytes` and `var_bytes` for native values. The convenience functions `arg` and `var` return `Option[String]`. A failed conversion and an absent value can both yield `None`.
+- `OsStr` in `@vesper-std/script` owns a sequence of bytes. Use `with_bytes` to borrow them through a callback, `into_bytes` to take ownership, and `to_utf8` to request a checked conversion.
+- `@vesper-std/fs` pairs text operations such as `replace` with byte operations such as `replace_path`. A program copying files with arbitrary native names can keep the names as bytes throughout. A format that requires text should report a conversion failure at the boundary.
 
-==== Crash-Safe Atomic File Replacement and POSIX Delete Semantics on Windows
+==== Publishing a file
 
-`@vesper-std/fs` provides `replace` for string paths and `replace_path` for byte paths, both reporting I/O errors through `Fail[IoError]`. Each writes a sibling staging file, flushes it, and atomically replaces the target (using `MoveFileExW` on Windows). Readers that open files with `FILE_SHARE_DELETE` can coexist with replacement.
+Opening a stamp file for truncation exposes an empty file until the writer supplies the new bytes. `replace` stages a file in the destination directory, writes and flushes the contents, then replaces the directory entry. On a filesystem with atomic rename, a reader opening the name sees either the old contents or the complete new ones. An open descriptor can still refer to the old file.
 
-==== Linear Process Handles (`ProcChild`), Process Trees, and Non-Blocking Pipe Drain
+Visibility and durability are separate. On Unix the library syncs the parent directory after the rename. If that sync fails, the operation can report an error with the new file already visible. On Windows the library flushes the staged file and calls `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`. Sharing restrictions can prevent replacement. A caller that must recover after an error should inspect the destination before assuming it still holds the old bytes.
 
-`@vesper-std/process` declares `ProcCommand` and `ProcChild` as linear types, with `wait(inout child)` borrowing the live handle and `release(sink child)` consuming it. The checker rejects dropping a linear `ProcChild`. Because `wait` borrows the handle and reports `IoError` via `Result`, callers keep ownership for cleanup, and `release` consumes the handle and cleans up any unwaited child.
+==== A child that exits still has an owner
 
-Killing only a direct child PID leaves grandchildren (such as compiler workers spawned by `make` or `cargo`) running as orphaned background processes holding CI pipes open. `@vesper-std/process` unifies process-tree termination across kernels (`process_group` and `kill_tree`):
+`spawn` consumes a linear `ProcCommand`. On success it returns a linear `ProcChild`. A child can finish while the parent still owns its handle and the bytes collected from its pipes. The library reflects this distinction in the parameter modes (#link(<ch-3>)[Chapter 3]).
 
 #figure(
   table(
-    columns: (21%, 26%, 26%, 27%),
-    align: (left, left, left, left),
-    table.header([*Process Aspect*], [*Linux*], [*macOS*], [*Windows*]),
-    [*Spawn syscall*],
-    [`posix_spawnp` + `pipe2(..., O_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
-    [`posix_spawnp` + `pipe` + `fcntl(FD_CLOEXEC)` (`POSIX_SPAWN_SETSIGDEF` + `SETSIGMASK`).],
-    [`CreateProcessW` (`CREATE_UNICODE_ENVIRONMENT`) with non-inheritable parent pipe `HANDLE`s.],
-    [*Tree isolation*],
-    [`POSIX_SPAWN_SETPGROUP` (`pgid = 0`) places child at root of dedicated process group.],
-    [`POSIX_SPAWN_SETPGROUP` (`pgid = 0`) isolates child process group atomically at spawn.],
-    [`CREATE_SUSPENDED` -> `CreateJobObjectW` (`KILL_ON_JOB_CLOSE`) -> `AssignProcessToJobObject` -> `ResumeThread`.],
-    [*`kill_tree` & timeout*],
-    [`kill(-pid, SIGKILL)` + `waitpid(WNOHANG)` against `clock_gettime(CLOCK_MONOTONIC = 1)`.],
-    [`kill(-pid, SIGKILL)` + `waitpid(WNOHANG)` against `clock_gettime(CLOCK_MONOTONIC = 6)`.],
-    [`TerminateJobObject(job, 1)` + `WaitForSingleObject` against `GetTickCount64` (`u64` ms).],
-    [*Deadlock-free I/O*],
-    [Concurrent `O_NONBLOCK` / `poll(2)` drain of `stdout` and `stderr` pipes before final reap.],
-    [Same interleaved non-blocking drain across both capture pipes.],
-    [`PeekNamedPipe` + chunked `ReadFile` polling loop draining `stdout`/`stderr` concurrently.],
+    columns: (31%, 36%, 33%),
+    table.header([*Operation*], [*Observation*], [*Remaining obligation*]),
+    [`wait(inout child)`],
+    [A successful wait returns the exit status and drains captured output. A second wait fails.],
+    [Read any required bytes, then release the handle.],
+    [`wait_timeout(inout child, ms)`],
+    [`Ok(None)` means the time limit elapsed before completion and drain.],
+    [Wait again, terminate the child or release it. The handle stays live.],
+    [`kill_tree(inout child)`],
+    [Terminates and reaps the child. With process grouping it also targets the group or job.],
+    [Release the handle even after successful termination.],
+    [`release(sink child)`],
+    [Closes resources and performs cleanup for an unwaited child.],
+    [The handle is consumed.],
   ),
   kind: table,
 )
 
-On Windows (`packages/vesper-std/process/src-windows/lib.ves`), spawning with `CREATE_SUSPENDED` and assigning the child to a Job Object *before* `ResumeThread` closes the race window where a fast child spawns a grandchild outside the job before `AssignProcessToJobObject` runs.
+Request `process_group` on the command before spawning if cancellation should reach descendants. Unix uses a fresh process group. Windows starts the process suspended, assigns it to a Job Object and resumes it. A process that escapes the group can keep a pipe open. Code that needs a deadline should bound the wait as well as the amount of captured data.
 
-=== 11.9 Injection-Free Command Sugar, `@cli` Argument Typing, and Formal Safety
+A parent that reads stdout to exhaustion before looking at stderr can stall if the child fills stderr. The wait path services both captured streams. `capture_limit` bounds the amount retained per stream while draining continues. For a single command, `output` handles the child internally, supplies null input and captures both streams. It raises `Fail[IoError]` on launch or wait failure. A child that exits with a nonzero status still produces an `Output`. Check its status before using the bytes.
+
+=== 11.9 Command Arguments and Typed Options
 <ch-10-9>
 
-Shell command injection (`CWE-78`) happens when user or file inputs are concatenated into a command string parsed by a shell. Vesper scripts build `ProcCommand` values with `cmd"..."` and `@vesper-std/script`, keeping the executable and each argument separate.
+==== One interpolation, one argument
 
-==== Compile-Time Tokenized `cmd"..."` Literals, `BatBadBut` Defense, and Kernel Pipelines
+A `cmd"..."` expression builds a `ProcCommand`. The frontend recognizes the adjacent tag and string (#link(<ch-2-2>)[Section 2.2]), splits the static text on unquoted whitespace and removes the single or double quotes used for grouping. Doubled braces `{{` and `}}` denote literal braces. Interpolations evaluate in source order. Their results are never scanned again for word boundaries.
 
-`cmd"..."` uses the `TaggedDelimExpr` slot (`TagIdent` adjacent to `"..."`, #link(<ch-2-2>)[Section 2.2]). The frontend splits static words on unquoted ASCII whitespace, groups static text inside single or double quotes, treats `{{` and `}}` as literal braces, and keeps each runtime interpolation inside its own argument slot.
+```vesper
+cmd"git log -n {limit} --grep={query} -- *{paths}"
+```
 
-In `cmd"git log -n {limit} --grep={query} -- *{paths}"`, `git`, `log`, and `-n` are fixed arguments, `{limit}` becomes one argument, and `--grep={query}` stays a single argument even if `query` contains spaces, quotes, or shell metacharacters. A standalone `*{paths}` splices one argument per slice element. `IntoOsStr` converts strings, OS bytes, 64-bit integers, and booleans, and interpolations evaluate in order before constructing the linear `ProcCommand` directly without invoking a shell (`[T-Cmd-NoSplit]`):
+Take `limit` to be 5, `query` to be `fix dates`, and `paths` to be a `Slice[String]` containing `old notes.txt` and `-draft`. The executable is `git` and the seven following arguments are
+
+```text
+["log", "-n", "5", "--grep=fix dates", "--", "old notes.txt", "-draft"]
+```
+
+The prefix `--grep=` and the text of `query` occupy a single slot. A standalone splice `*{paths}` adds one argument for each element of the slice. An empty slice adds none. A splice cannot supply the program name or part of a word. `IntoOsStr` supplies conversions for `OsStr`, `String`, `Str`, `i64`, `u64` and `bool`.
+
+For the rule below, `CmdArg` denotes one word built from literal fragments and convertible values, or a splice of a slice of convertible values. The program $p$ occupies a single word. The contexts split according to the ownership rules for the interpolations. Constructing the command allocates storage. Starting the process separately requires `Ffi[StdProcess]`.
 
 #_infer(
   "[T-Cmd-NoSplit]",
-  $Gamma = Gamma_0 convolve.o Gamma_1 convolve.o dots.c convolve.o Gamma_k quad Gamma_0 tack.r p_0 : upright("IntoOsStr") ! epsilon_0 \ forall j in 1..k, quad Gamma_j tack.r e_j : upright("CmdArg") ! epsilon_j$,
-  $Gamma tack.r upright("cmd\"")p_0 space dots.c space {e_j}upright("\"") :_((1, bold(m)_"lin")) upright("ProcCommand") ! (epsilon_0 union.sq limits(union.sq)_j epsilon_j union.sq {upright("Alloc")})$,
+  $Gamma = Gamma_0 convolve.o dots.c convolve.o Gamma_k quad Gamma_0 tack.r p : upright("IntoOsStr") ! epsilon_0 \ forall j in 1..k, quad Gamma_j tack.r e_j : upright("CmdArg") ! epsilon_j$,
+  $Gamma tack.r upright("cmd")(p, e_1, dots.c, e_k) :_((1, bold(m)_"lin")) upright("ProcCommand") ! (limits(union.sq)_(j=0)^k epsilon_j union.sq {upright("Alloc")})$,
 )
 
-On Windows, processes receive a single UTF-16 command line. `append_win_arg` quotes empty or whitespace-containing arguments, encodes $n$ backslashes as $2n+1$ before an embedded quote, and doubles trailing backslashes before the closing quote. Before invoking `CreateProcessW`, `spawn` resolves bare executable names against `PATH` and `PATHEXT` (`SearchPathW`) so extensionless invocations that resolve to `.bat` or `.cmd` scripts are caught alongside explicit `.bat`/`.cmd` paths and rejected with `unsafe_batch_target()` (`BatBadBut` mitigation). For explicit batch invocation, `win_cmd_batch(command)` requires a drive-absolute batch path, pins `cmd.exe` to `GetSystemDirectoryW`, disables AutoRun (`/d`) and delayed expansion, quotes each argument separately, and rejects percent signs, literal quotes, CR/LF, and control characters other than tabs.
+There is no implicit shell. A semicolon in `query` stays in the argument. Git still interprets the pattern it receives and parses its own options. The literal `--` in the example tells Git to treat `-draft` as a path. A different program may use a different convention. Choosing a trusted executable and validating the meaning of its inputs remain the caller's responsibilities.
 
-Joining two `ProcCommand` values with `|` consumes both and produces a linear `Pipeline`, and chaining another `|` appends the next stage. Each stage's stdout connects to the next stage's stdin through a kernel pipe (with an explicit inherited handle list on Windows). `run_checked(pipeline)` returns the final stage's status and captured streams, and `run_checked_timeout(pipeline, Option::Some(ms))` enforces a shared deadline. Launch failures, nonzero exits, and timeouts terminate and reap all remaining children, reporting stage failures by zero-based index in script order. On Linux and macOS, the script thread defers `SIGINT` and `SIGTERM` while launching and waiting, forwards any pending signal to active stage process groups, reaps remaining children, and restores the inherited signal mask so the signal follows the caller's disposition (returning `PipelineInterrupted(signal)` if the caller catches it and resumes).
+==== Windows command lines and pipelines
 
-==== Declarative `@cli` Argument Derivation and Cross-Platform Script Example
+On Windows `CreateProcessW` takes a command line. For a conventional argument parser, `append_win_arg` quotes an empty word or one containing a space, tab or quote. A run of $n$ backslashes before a literal quote becomes $2n+1$ backslashes followed by the quote. At the end of a quoted word the run doubles so the closing quote still terminates the word.
 
-In a single-file script, `@cli` on a non-generic configuration struct derives a zero-argument entry point that parses native `argv`, constructs the struct, and calls `main` (which takes one `in` or `sink` configuration parameter and returns an integer or `Unit`).
+Executable lookup treats a bare name without an extension as a candidate for `.exe`. The ordinary spawn path refuses `.bat` and `.cmd` targets with `unsafe_batch_target()`. The explicit `win_cmd_batch` path takes a drive-absolute batch filename and uses the system command interpreter. It rejects percent signs, literal quotes and command-breaking controls. Batch interpretation is a separate argument language.
 
-`snake_case` fields become `--kebab-case` options. A field gets a short option from its first letter when no other field shares that initial and the letter is free. Value options accept `--long=value`, `--long value`, `-s=value`, and `-s value`. `bool` fields act as switches defaulting to `false`, remaining value fields take positional arguments in declaration order, and the first `--` stops option parsing.
+The expression `cmd"producer" | cmd"consumer"` consumes two commands to form a linear `Pipeline`. Another `|` appends a stage. The library connects each stage's stdout to the next stage's stdin with a pipe. `run_checked` inspects all stages and returns the final stage's output on success. A failing producer can therefore fail the pipeline even when the consumer exits successfully. Stage errors use zero-based indexes in source order. `run_checked_timeout` with `Option::Some(ms)` gives the whole pipeline one deadline. The runner cleans up the remaining children on failure.
 
-`String` fields require valid UTF-8, while `OsStr` fields preserve raw native bytes (including WTF-8 on Windows). Integer fields parse decimal with overflow checks and optionally enforce `is MIN..=MAX` bounds before `main` runs. Value fields are required unless typed as `Option[T]`. Unknown options, duplicate fields, and missing or invalid values print usage to stderr and exit with status 2; `-h` and `--help` print the struct and `///` field docs to stdout and exit without running `main`. Any explicit capability ceiling must grant `Fail`, `Alloc`, `Ffi[StdEnv]`, and `Ffi[StdFs]` to the generated parser.
+==== A revision stamp with `@cli`
 
-The build-stamp script below combines `@cli`, `cmd"..."`, and atomic file replacement:
+A script can derive a parser from a structure. A field named `out_path` gives `--out-path` and, when its initial is unique, `-o`. The letter `h` is reserved for help. Boolean fields are switches, `Option` permits omission, and integer conversion checks the type's range and any declared inclusive bounds. Positional values fill available non-switch fields. `--` ends option recognition. Use `String` for a UTF-8 argument and `OsStr` for a native byte value.
 
-````vesper
+Save the following as `stamp.ves` and run it inside a Git checkout with a commit. The unfenced script uses the native libraries of #link(<ch-10-7>)[Section 11.7].
+
+#block(breakable: false)[
+```vesper
 #!/usr/bin/env vesper
-//! Writes the current Git revision to a build-stamp file.
-//! ```loom
-//! edition = "2026"
-//! capability_ceiling = [
-//!     "Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdEnv]", "Ffi[StdProcess]",
-//! ]
-//! [dependencies."@vesper-std/env"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdEnv]"]
-//! [dependencies."@vesper-std/fs"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdFs]"]
-//! [dependencies."@vesper-std/process"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdProcess]"]
-//! [dependencies."@vesper-std/script"]
-//! version = "^0.1.0"
-//! effects = ["Fail", "Alloc", "Ffi[StdEnv]", "Ffi[StdFs]"]
-//! ```
-
-use @vesper-std/fs::{IoError, replace_path};
+use @vesper-std/fs::{IoError, replace};
 use @vesper-std/process::{output, success};
-use @vesper-std/script::{OsStr};
 
 /// Write the current Git revision to a build-stamp file.
 @cli
 struct StampArgs {
     /// Destination file to replace atomically.
-    out_path: OsStr,
+    out_path: String,
 }
 
-fn main(sink args: StampArgs) -> i64 eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
-    let StampArgs { out_path } = args;
-    let path = out_path.into_bytes();
+fn main(in args: StampArgs) -> i64 eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
     handle Fail[IoError] in {
         let revision = output(cmd"git rev-parse --verify HEAD");
         if success(revision.status) {
-            replace_path(in path.as_slice(), in revision.stdout.as_slice());
+            replace(in args.out_path.as_str(), in revision.stdout.as_slice());
             0
         } else {
             1
@@ -3797,12 +4167,23 @@ fn main(sink args: StampArgs) -> i64 eff [Alloc, Ffi[StdFs], Ffi[StdProcess]] {
         raise(error, resume) => 1,
     }
 }
-````
+```
 
-==== Mechanized Safety Sketch: Windows Quoting Bijection and Child Conservation
+```text
+vesper stamp.ves --help
+vesper stamp.ves --out-path revision.txt
+```
+]
 
-The Lean codec proves both round trips for a canonical quoted command line, using separate rules for the program token (which excludes literal quotes) and ordinary arguments (all excluding NUL). The process model verifies that normal script completion leaves no live child or owned handle, assuming host cleanup succeeds on release.
+The first call prints help and exits with status zero. Omitting the required destination produces a usage diagnostic and status 2. The second call lends the parsed structure to `main`, which borrows the destination string for `replace`. Git's stdout, including its final newline, becomes the file contents. A failed Git command leaves the destination alone. The `Fail` handler maps an I/O failure to status 1. The script has no need to parse the revision as text.
 
+==== What the two models cover
+
+The first two `ScriptSafety` theorems below concern the canonical quoting codec. The program token excludes literal quotes and every word excludes NUL. Decoding an encoding recovers the words. Conversely every line accepted by this decoder is the canonical encoding of its result. Programs with their own command-line parsers fall outside these hypotheses.
+
+The process model tracks two lists, owned handles and running children. Observing an exit removes the child from the running list. Releasing a handle removes it from both lists, modeling successful host cleanup. Every running child has an owned handle. Since `finishScript` accepts only an empty handle list, normal completion also leaves no running child in the model. This argument assumes the host performs the modeled actions successfully.
+
+#block(breakable: false)[
 ```lean
 -- lean/ScriptSafety.lean
 theorem win_quote_parse_roundtrip (prog : List Char) (args : List (List Char))
@@ -3817,377 +4198,209 @@ theorem win_parse_quote_roundtrip (text : List Char) (argv : List (List Char))
 theorem linear_child_conservation (actions : List ProcAction) (final : ProcState)
     (finished : finishScript actions = some final) : final.handles = [] ∧ final.running = []
 ```
+]
 
-=== 11.10 Hermetic Build-Time Schema Code Generation: Protocol Buffers, OpenAPI, and AsyncAPI
+=== 11.10 Generating Code from Protocol Schemas
 <ch-10-10>
 
-*Review limitation:* The offline WASI step runner (`vesper-loom-build`), component sandbox (`@vesper/loom-host`, `wit/sandbox.wit` `vesper:sandbox/step@0.1.0`), two-pass content-addressed input snapshotting (`@vesper/cas-store`), SIMD JSON primitives (`vesper-serde`, porting to Vesper), and strict explicit-presence Protobuf codec (`vesper-grammar`, profile `vesper.protobuf.explicit-presence/1`, porting to Vesper) are implemented. Declarative `[[codegen]]` tables in `Loom.toml`, virtual `self::gen::*` package module mounting in `packages/vesper-check-names-packages` (`src/packages.rs`), schema-origin `.ves.map` span sidecars, and the `@vesper-codegen/{protobuf,openapi,asyncapi}` WASI schema compilers described below are proposed specifications flagged for manuscript owner review.
-
-Polyglot systems typically define wire messages, HTTP contracts, and event topologies in external schemas: #link("https://protobuf.dev/editions/overview/")[Protocol Buffers (`proto2`, `proto3`, and Editions)], #link("https://spec.openapis.org/oas/v3.1.1.html")[OpenAPI 3.1], and #link("https://www.asyncapi.com/docs/reference/specification/v3.0.0")[AsyncAPI 3.0]. Conventional build-time generators (`prost-build` / `tonic-build`, `openapi-generator`, `progenitor`, and ad-hoc `AsyncAPI` templates) break systems-language guarantees in four ways:
-
-+ Running host `protoc`, Node, or JVM tools from Turing-complete `build.rs` scripts exposes builds to ambient network access, host-PATH version drift, and unpinned descriptors (#link(<ch-10-1>)[Section 11.1]).
-+ Generated DTOs either allocate strings, byte slices, and repeated fields on `GlobalAlloc` (`String` and `Vec<T>`) or thread viral `'de` lifetime parameters through every struct and service trait for zero-copy decoding.
-+ Standard HTTP, gRPC, and broker stubs erase response completion, streaming duality, and delivery acknowledgments to unit-returning callbacks or droppable futures, letting handlers return undeclared HTTP status codes, drop half-closed streams, or exit a Kafka/NATS consumer without acknowledging or dead-lettering its offset lease.
-+ Textual `include!(concat!(env!("OUT_DIR"), "/..."))` splices bypass module-level early cutoff, hide capability escalations inside generated helpers, and break IDE `goto-definition` and SemVer links back to the originating schema field or endpoint.
-
-Vesper Loom runs external schema compilation as deterministic, zero-network `wasm32-wasip2` build steps (`StepKind::BuildScript`). Emitted `.ves` modules mount into explicit package paths (`self::gen::*`), target lexical `r: Region` arenas (#link(<ch-12>)[Chapter 13]) and substructural *Prism* / *Chorus* / *Flux* obligations (#link(<ch-33>)[Chapters 36]--#link(<ch-36>)[39]), and stay within the package's `capability_ceiling` (#link(<ch-10-2>)[Section 11.2]).
+The generator and its output run at different times. The generator reads the schema during a build. The functions it writes run later, with the authority of the application. A generator can need read access to a directory of schemas while producing a pure data type. It can also write a function that attempts to open a socket without ever opening one itself. Confining the generator addresses the first situation. Checking the generated module addresses the second.
 
 #figure(
   table(
-    columns: (1.18fr, 1.42fr, 1.38fr, 1.82fr),
-    align: (left, left, left, left),
-    table.header(
-      [*Dimension*],
-      [*`prost-build` / `tonic-build` (`build.rs`)*],
-      [*`buf` / `openapi-generator` (Checked-In CLI)*],
-      [*Vesper Loom `[[codegen]]` (`wasm32-wasip2`)*],
-    ),
-    [*Execution Confinement*],
-    [Unsandboxed host `build.rs` + external `protoc` binary],
-    [External CLI outside compiler dependency graph],
-    [Fuel-metered `vesper:sandbox/step@0.1.0` WASI component (`network = "denied"`, epoch `0`)],
-    [*Cache & Early Cutoff*],
-    [Timestamp `rerun-if-changed`; comment edits recompile package],
-    [Manual regeneration; stale git diffs on schema edits],
-    [`drv:b3v1` CAS derivation + `mif:blake3` early cutoff on unchanged generated `.vhir`],
-    [*Memory & Lifetimes*],
-    [`GlobalAlloc` `String` / `Vec<T>` or viral `'a` lifetimes],
-    [Heap-allocated DTO graphs, `Box<T>` cycles, `serde` `Cow`],
-    [Lifetime-free `RegionStr[r]`, `RegionSlice[r, u8]`, `PackedSeq[r, T]`, `TiledSeq` (`AoSoA`)],
-    [*Service & Stream Typing*],
-    [Droppable `Future`s; arbitrary `Status` codes at runtime],
-    [Untyped status maps; unacknowledged broker callbacks],
-    [Linear `Responder` typestates, `Chorus` `Session` streams, linear `DeliveryLease` acks],
-    [*Capability Authority*],
-    [Generated code inherits full package ambient OS/FFI authority],
-    [Unchecked runtime HTTP/socket calls in generated SDKs],
-    [Checked `[T-CodegenConfinement]`: `caps <= emits_effects inter capability_ceiling`],
-    [*IDE & Diagnostic Spans*],
-    [`OUT_DIR` file paths detached from `.proto` definitions],
-    [Static files with no compiler link to source schema],
-    [Read-only `self::gen::*` VFS mounts + `.ves.map` spans to `.proto` tags / JSON Pointers],
+    columns: (24%, 37%, 39%),
+    table.header([*Decision*], [*Evidence*], [*Who acts on it*]),
+    [Which generator?],
+    [A version requirement, a build lock, an admitted release and the component bytes.],
+    [The host supplies admission. The request preparer checks the selected version and component identity.],
+    [What may it see?],
+    [The declared mounts, arguments, fuel limit and output bound.],
+    [The planner checks names and paths. The runner enforces access and resource limits.],
+    [What did it write?],
+    [One source file and, when present, its source map.],
+    [The output loader validates files, boundaries and provenance.],
+    [What may the result do?],
+    [The step's `emits_effects` and the package's `capability_ceiling`.],
+    [Stage 2 checks the generated source in the owning package.],
   ),
-  caption: [Comparison of Loom hermetic build-time schema generation against host build scripts and external CLI generators.],
   kind: table,
+  caption: [How the schema build libraries divide responsibility between the host, the runner and Stage 2.],
 ) <tab:loom-schema-codegen>
 
-==== Declarative `[[codegen]]` Pipelines, Derivation Keys, and Authority Confinement <sec:loom-codegen-confinement>
+==== Declaring a step and checking its authority <sec:loom-codegen-confinement>
 
-A package declares schema compilation steps in `[[codegen]]` tables inside `Loom.toml`. Each entry lowers to a validated `BuildRequest` (`BUILD_REQUEST_VERSION = 1` in `vesper-loom-build`) targeting a locked `wasm32-wasip2` generator package:
+There are two manifest readers to distinguish. The schema planner understands `[build-dependencies]` and `[[codegen]]`. The ordinary package loader rejects `[build-dependencies]` as an unknown field (`E0115`). Both `vesper check` and the preliminary package check in `vesper build` stop there, even with a build context. To run the generators, use #link(<sec:loom-codegen-showcase>)[the direct commands below].
+
+#block(breakable: false)[
+For a package with `Alloc` in its ceiling and a file `schemas/ledger.proto`, `read_plan` in `@vesper-codegen/planning` accepts the following tables in `Loom.toml`.
 
 ```toml
-[package]
-name = "@acme/payment-gateway"
-version = "0.6.0"
-edition = "2026"
-capability_ceiling = ["Net", "Auth", "LedgerRpc", "EventBus", "Fail"]
-forbid_unsafe_ffi = true
-
 [build-dependencies]
-"@vesper-codegen/protobuf" = { version = "^0.4.0", wasm_step = true }
-"@vesper-codegen/openapi"  = { version = "^0.4.0", wasm_step = true }
-"@vesper-codegen/asyncapi" = { version = "^0.4.0", wasm_step = true }
+"@vesper-codegen/protobuf" = { version = "^0.1", wasm_step = true }
 
 [[codegen]]
-name = "ledger_proto"
+name = "rpc"
 plugin = "@vesper-codegen/protobuf"
 entry = "compile-proto"
-inputs = [{ host = "schemas/proto", guest = "/in/proto" }]
-sources = ["/in/proto/acme/ledger/v1/ledger.proto"]
-mount_module = "gen::ledger_v1"
-emits_effects = ["LedgerRpc", "Fail"]
-fuel_limit = 50_000_000
-max_output_bytes = 4_194_304
+mount_module = "gen::rpc"
+inputs = [{ host = "schemas", guest = "/in/schema" }]
+sources = ["/in/schema/ledger.proto"]
+fuel_limit = 50000000
+max_output_bytes = 65536
+emits_effects = ["Alloc"]
 options = { profile = "explicit-presence/1", emit = "types,chorus-client" }
-
-[[codegen]]
-name = "public_rest_api"
-plugin = "@vesper-codegen/openapi"
-entry = "compile-oas31"
-inputs = [{ host = "schemas/openapi", guest = "/in/openapi" }]
-sources = ["/in/openapi/payments.oas31.json"]
-mount_module = "gen::rest_v1"
-emits_effects = ["Auth", "Net", "Fail"]
-fuel_limit = 50_000_000
-max_output_bytes = 4_194_304
-options = { emit = "types,prism-server", problem_details = "rfc9457" }
-
-[[codegen]]
-name = "settlement_events"
-plugin = "@vesper-codegen/asyncapi"
-entry = "compile-asyncapi30"
-inputs = [
-  { host = "schemas/asyncapi", guest = "/in/asyncapi" },
-  { host = "schemas/proto",    guest = "/in/proto" },
-]
-sources = ["/in/asyncapi/settlement.asyncapi30.json"]
-mount_module = "gen::events_v1"
-emits_effects = ["EventBus", "Fail"]
-fuel_limit = 50_000_000
-max_output_bytes = 4_194_304
-options = { emit = "types,consumer,flux-source", delivery = "linear-lease" }
 ```
+]
 
-Every `[[codegen]]` step enforces four invariants:
+There are three namespaces here. `schemas` is a host directory relative to the package. `/in/schema/ledger.proto` is the guest's name for the input. `self::gen::rpc` is the application's path to the resulting module. Changing one name need not change the other two. A build dependency supplies a component to the runner. An ordinary library imported by the generated code, such as `@vesper-codegen/core`, still belongs in the application's `[dependencies]`.
 
-+ *Two-Pass Input Snapshotting and Complete Derivation Keys (`drv:b3v1`):* Before instantiation, `vesper-loom-build::Runner` checks the generator binary via the artifact classification of `@vesper/loom-sandbox` (accepting only `ArtifactKind::Component` for `wasm32-wasip2` and rejecting `Preview1Module` or native ELF inputs) and snapshots each `host` directory twice into `@vesper/cas-store` (`Domain::Source`), aborting if concurrent edits make the two Merkle trees diverge. The derivation key binds the component `Artifact` digest, canonical invocation JSON, every `mount:<guest>` `Source` tree digest, `Determinism` (`wall_clock_ns = 0`, `monotonic_ns = 0`, `random_seed = 0`), all `ResourceLimits` and `TransportLimits` fields, `network = "denied"`, and `user.<key>` options. Version strings and `.vhir` digests never stand in for exact schema or plugin bytes.
-+ *Dual-Firewall Early Cutoff (`drv:b3v1` + `mif:blake3`):* On a `drv:b3v1` hit, Loom re-verifies the stored `ResultManifest` (`vesper-loom-build/result/v1`) and materializes `/out` via OS reflinks without starting Wasmtime. Editing a prose `description` or comment in `.proto` or `payments.oas31.json` changes `mount:/in/...` and reruns the WASI generator in milliseconds; if the emitted `.ves` declarations keep the same `FileSignatureMif` / `mif:blake3` fingerprint (#link(<ch-10-2>)[Section 11.2], #link(<ch-17-3>)[Section 18.3]), downstream packages and sibling modules skip recompilation.
-+ *Explicit Virtual Module Mounting (`self::gen::*`) and `[T-CodegenConfinement]`:* Each `[[codegen]]` step writes canonical UTF-8 `.ves` files (plus optional `.ves.map` provenance sidecars) into its isolated `/out` directory. The package loader mounts that tree read-only at `self::<mount_module>`, forbidding path collisions with hand-written `src/**/*.ves` modules, nested `//!` script headers, `unsafe ffi` blocks, and `.vsys` declarations. Generated declarations are parsed and type-checked as normal Vesper items bounded by the step's declared authority:
+*Planning.* The planner requires a declared `wasm_step` plugin, distinct step names, positive limits, and sources below the declared guest mounts. A host path cannot be absolute or contain a parent component. A guest mount must be below `/in`. Module mounts begin with `gen::` and must be disjoint. For example, `gen::rpc` and `gen::rpc::v2` would both claim part of the same tree. Checking a path's spelling leaves the runner responsible for the filesystem objects it opens, including symbolic links.
+
+*Admission.* `lower_locked_schema_package` in `@vesper-codegen/build` reads the plan and checks it against the build lock and admitted releases. The CLI's schema driver expects `VESPER_LOOM_BUILD_CONTEXT` to contain the absolute path to a TOML file controlled by the host. This file supplies absolute paths for `build_lock`, `runner` and `cache`, plus a `[[release]]` entry with `name`, `version`, `component` and `artifact` for each admitted generator. The component path is absolute. The canonical artifact identifier starts with `b3v1:artifact:blob:`. A package manifest alone cannot supply this decision.
+
+For each step the scheduler requires a unique matching release. The lock must select that version for the plugin's root requirement. The host code checks the WebAssembly component header and recomputes the Artifact Blob identifier over the bytes. Substituting other bytes at the same path breaks this check. Supplying a new file and its matching digest proves only that they agree. This is why the host, independently of the package, decides which releases to admit.
+
+*Execution.* The scheduler validates the requests before executing them in declaration order. Each has a private directory with `component.wasm` and `request.json`. The request specifies the input mounts, arguments, options, limits and a denial of network access. The host-supplied runner must accept `run --cache DIR --request FILE --out DIR`. The direct command in #link(<sec:loom-codegen-showcase>)[the worked example] takes a component and individual flags. `vesper-loom-step` cannot accept the scheduler's request file directly. A cache path alone gives no guarantee of reuse. The build library removes the working directory after handing the modules to Stage 2.
+
+*Loading.* The output directory holds `mod.ves` and optionally `mod.ves.map`, within the declared byte limit. An extra file is an error. The loader checks the mount against other steps and the compiler's discovered modules. The virtual module joins name resolution and type checking in the owning package. Copying the same text into a handwritten source file would bypass the generated module's specific policy.
+
+For a step $g$ let $A_g$ be `emits_effects`, $C$ the package ceiling and $epsilon_d$ the effect row of a generated declaration $d$. The rule records the effect check for a module $M$ after a successful plan and load. The predicate $"safe"(M)$ includes the generated-source restrictions.
 
 #_infer(
   "[T-CodegenConfinement]",
-  $G = upright("codegen_step")(P, m) quad M_(upright("gen")) = upright("parse_cst")(upright("out_tree")(G)) quad upright("no_ffi_or_vsys")(M_(upright("gen"))) \ forall d in upright("decls")(M_(upright("gen"))), quad Delta ; Sigma ; Phi tack.r d : upright("ok") \ upright("caps")(d) subset.eq upright("emits_effects")(G) inter upright("capability_ceiling")(P)$,
-  $P tack.r upright("mount")(m, M_(upright("gen"))) : upright("ConfinedGenModule")(upright("emits_effects")(G))$,
+  $A_g subset.eq C quad "safe"(M) \ forall d in M, quad Gamma tack.r d : tau_d ! epsilon_d quad epsilon_d subset.eq A_g inter C$,
+  $Gamma tack.r "mount"(g, M) : "ok"$,
 )
 
-  Setting `emits_effects = []` for a pure wire-types step means even a compromised schema plugin cannot smuggle `Net`, `Storage`, or `Ffi` calls into a privileged service; only `Fail[CodecError]` or caller-supplied lexical `r: Region` capabilities can appear in generated codec signatures.
-+ *Provenance Sidecars (`.ves.map`), Lens Navigation, and Lint Partitioning:* Alongside `/out/mod.ves`, schema compilers emit compact span tables mapping generated item and field byte ranges back to `(input_mount_path, schema_line_col, schema_pointer)` (for example, `acme.ledger.v1.AuthorizeReq.amount_cents` at `field = 3`, or `#/paths/~1v1~1authorizations/post`). *Vesper Lens* (#link(<ch-17-4>)[Section 18.4]) shows the generated preview in a read-only virtual document and routes `textDocument/definition` to the originating `.proto`, OpenAPI, or AsyncAPI line. `vesper lint` (#link(<ch-18-6>)[Section 19.6]) marks generated items `source_owned: false` (`excluded_generated_bodies`) so style lints stay quiet on generated identifiers while modal kinding (`[K-Adt]`), PCG linear exhaustion, and capability checks stay active.
+The planner requires $A_g subset.eq C$. `stage2_lower_dir_with_codegen` rejects script headers and `unsafe ffi` in the source. It checks the rows it resolves for annotations and operations against both bounds. Foreign effects are prohibited even if both lists grant them. With `emits_effects = []` the library rejects `pub fn value() -> i64 eff [Alloc] { 7 }` even when the package allows `Alloc`.
 
-==== Canonical Schema-to-Vesper Type, Region, and Protocol Lowering <sec:loom-schema-lowering>
+Heap growth needs a separate check. With both bounds empty, `lower_schema_outputs` accepts a generated function that omits `eff`, creates a `ChunkSeq[u8]` and calls `push`. For the same source in an ordinary package with that ceiling, `vesper check` reports `E0700` (#link(<ch-12-1>)[Section 13.1]).
 
-All three schema compilers follow the same lowering model: borrow immutable wire slices into a lexical `r: Region` arena without `'de` lifetimes, validate structural and numeric invariants during decoding before domain logic runs, and represent protocol completion or broker acknowledgment as `Mode::Linear` obligations. #link(<tab:schema-type-mapping>)[Table 11.6] summarizes the cross-schema mapping.
+==== From wire fields to Vesper types <sec:loom-schema-lowering>
 
+The generators in `packages/vesper-schema-*` implement bounded profiles. Each takes a guest path and arguments specific to its entry point. The inputs here come from `tests/fixtures/loom-protocol-codegen/schemas`.
+
+#block(breakable: false)[
 #figure(
   table(
-    columns: (1.12fr, 1.38fr, 1.42fr, 1.88fr),
-    align: (left, left, left, left),
-    table.header(
-      [*Schema Construct*],
-      [*Protocol Buffers (`proto2`/`3`/Editions)*],
-      [*OpenAPI 3.1 (JSON Schema 2020-12)*],
-      [*AsyncAPI 3.0 & Target Vesper Representation*],
-    ),
-    [*Strings & Bytes*],
-    [`string`, `bytes`],
-    [`type: "string"`, `format: "byte"|"binary"`],
-    [`RegionStr[r]` (zero-copy UTF-8 slice or arena-unescaped), `RegionSlice[r, u8]` (`0` `GlobalAlloc`)],
-    [*Integers & Bounds*],
-    [`uint32/64`, `sint32/64`, `fixed32/64`, `int32/64`],
-    [`type: "integer"`, `minimum`, `maximum`],
-    [Exact-width scalars (`u32`, `u64`, `i32`, `i64`); schema bounds lower to `T is MIN..=MAX` or `{ v: T | phi }`],
-    [*Presence & `null`*],
-    [`explicit-presence/1` vs. Editions implicit scalars],
-    [`required` vs. omitted vs. `type: ["T", "null"]`],
-    [`T` (required), `Option[T]` (optional), `PatchField[T]` (`Absent | Null | Value(T)` for HTTP `PATCH`)],
-    [*Sums & Unions*],
-    [`oneof`, closed `enum` vs. open `enum`],
-    [Discriminated `oneOf`, `anyOf`, `enum`],
-    [`copy enum` (closed) or `open enum` (`UnknownWire(i32)` under `[SV-Enum-Open]` for wire evolution)],
-    [*Collections & Cycles*],
-    [`repeated T` (packed scalar / LEN), `map<K,V>`],
-    [`type: "array"`, `maxItems`, `additionalProperties`],
-    [`PackedSeq[r, T]` / `RegionSeq[r, T]`, `FlatMap[r, K, V]`, `TiledSeq[T]` (`@vesper.tiled`); SCC cycles use `RegionBox[r, T]`],
-    [*Unknown Data*],
-    [Strict reject vs. `UnparsedFields[r]`],
-    [`unevaluatedProperties: false` vs. `RawJsonView[r]`],
-    [Profile-governed: rejected in canonical signing profiles; preserved as `RegionSlice[r, u8]` in proxy profiles],
-    [*Operations & Transport*],
-    [`service` unary & streaming gRPC / Connect RPCs],
-    [`paths` operations, parameters, `securitySchemes`, status map],
-    [`Prism` `@route` traits + linear `<Op>Responder` (`HeadersPending -> ResponseSent`); `Chorus` `Session` streams; `AsyncAPI` `DeliveryLease` + `Flux` `ZSet` adapters],
+    columns: (27%, 34%, 39%),
+    table.header([*Input and entry point*], [*Selection*], [*Generated interface*]),
+    [`ledger.proto` \ `compile-proto`],
+    [`explicit-presence/1` with `types,chorus-client`. Service `test.rpc.Demo` has unary, upload, watch and chat methods.],
+    [Request and response records, codecs and RPC operations. The bidirectional `Chat` method has a linear reply value.],
+    [`api.json` \ `compile-oas31`],
+    [`#/paths/~1items/post` and record name `Store`. In a JSON Pointer, `~1` denotes the slash in `/items`.],
+    [`SchemaStoreRequest` and a linear `OpenApiStoreResponder`. The declared success response supplies `status_204`.],
+    [`events.json` \ `compile-asyncapi30`],
+    [`#/operations/subscribe` and record name `Event`. The operation receives a message with a required Boolean field.],
+    [`SchemaEvent` and a linear `DeliveryEventLease`. A consumer returns a settlement for a partition and offset.],
   ),
-  caption: [Canonical lowering of Protocol Buffers, OpenAPI 3.1, and AsyncAPI 3.0 constructs into Vesper types, lexical regions, and substructural protocol obligations.],
   kind: table,
+  caption: [How the same build interface carries three different protocol contracts.],
 ) <tab:schema-type-mapping>
+]
 
-Each schema family handles its own format-specific edge cases during lowering:
+*Presence.* In `ledger.proto` the field `bool value = 1` becomes `field_value: Option[bool]` under the explicit-presence profile. `None`, `Some(false)` and `Some(true)` are distinct values. In this profile an encoder can represent an explicit false with tag 1 and a zero payload. An absent value contributes no field. For the two JSON documents a required `ready` property becomes `field_ready: bool`. A missing required property fails decoding. Treating it as `false` would erase the distinction the contract makes.
 
-+ *Protocol Buffers and gRPC / Connect (`@vesper-codegen/protobuf`):* Because standard Protobuf has no single canonical encoding (#link("https://protobuf.dev/programming-guides/encoding/")[Protobuf Encoding Specification]), `@vesper-codegen/protobuf` requires an explicit `profile`:
-  - *`explicit-presence/1` (Canonical Signing & Ledger Profile):* Targets `@vesper-parse/grammar`'s strict non-malleable codec (`vesper-grammar`, #link(<ch-30-3>)[Section 33.3]). Field numbers must lie in $1 .. 2^(29) - 1$ outside `19000..=19999`, wire tags must appear in strictly ascending order, singular fields lower to `Option[T]` (distinguishing absent `Option::None` from `Option::Some(0)` or `Option::Some("")`), repeated numeric scalars require one non-empty packed segment, unknown fields and duplicate singular tags fail immediately, and framed decoders return `(Msg[r], UnconsumedTail)` so `[T-Let]` blocks trailing-byte smuggling.
-  - *`editions-wire/1` (Interoperable Rolling-Upgrade Profile):* Supports `proto3` and #link("https://protobuf.dev/reference/protobuf/edition-2024-spec/")[Protobuf Edition 2023/2024] feature resolution (`features.field_presence`, `features.enum_type`, `features.repeated_field_encoding`). Open enums lower to `open enum Status { Active = 1, ..., UnknownWire(i32) }` (`[SV-Enum-Open]`, #link(<ch-11-2>)[Section 12.2]), out-of-order tags sort into deterministic slots during arena decoding, and unrecognized tags capture into `unknown_fields: UnparsedFields[r]` under `unknown_policy = "preserve"` so intermediaries do not drop newer peer fields.
-  - *Cycle Breaking, `AoSoA` Projection, and Streaming RPCs:* Tarjan's strongly connected components (SCC) algorithm runs over the `FileDescriptorSet` graph, rejecting infinite unboxed recursion and inserting `RegionBox[r, Child[r]]` along minimal feedback edges while checking `HARD_DEPTH` (`64`). Annotating a high-volume telemetry message with `option (vesper.layout) = "tiled(16)"` emits a `tiled(16) struct` (#link(<ch-12-5>)[Section 13.5]) and a vectorized batch decoder (`@vesper-obs/beacon` OTLP ingestion, #link(<ch-31-3>)[Section 34.3]). For `service` blocks, unary RPCs emit colorless traits over *Prism* `GrpcResponder[Resp, HeadersPending]`, and streaming RPCs emit *Chorus* `Mode::Linear` `Session` protocols (`Send[Req, Recv[Resp, End]]`, #link(<ch-34-2>)[Section 37.2]) so open streams cannot be dropped without sending trailers.
+*Profiles.* Choose the Protobuf profile with the peers in mind. The strict numeric codec rejects unknown, duplicate and out-of-order tags. A peer that accepts ordinary Protobuf messages can have different rules. The `editions-wire/1` generator supports preservation of unknown occurrences on its supported shapes. A request for RPC output under that profile requires `unknown_policy = "preserve"`. Agreeing on the schema while choosing different presence or unknown-field rules can still change which messages pass.
 
-+ *OpenAPI 3.1 and HTTP Service Contracts (`@vesper-codegen/openapi`):* Built on `@vesper-wire/json`'s two-stage safe SIMD JSON cursor (#link(<ch-29-3>)[Section 32.3]) and *Vesper Prism* (#link(<ch-33>)[Chapter 36]):
-  - *JSON Schema 2020-12 Algebra and Early Refinement Checks:* Short property keys ($lt.eq 7$ ASCII bytes) compile into 1-cycle SWAR 64-bit mask-and-compare tables with precomputed `JsonSizeBound` ceilings. Discriminated `oneOf` unions lower to tagged `enum` variants without double-buffering, `allOf` compositions flatten into single structs after property compatibility checks, and `type: ["string", "null"]` in `PATCH` bodies lowers to three-state `PatchField[RegionStr[r]]` (`Omitted | ClearNull | Set(RegionStr[r])`). Numeric, length, and cardinality constraints (`minimum`, `maximum`, `minLength`, `maxLength`, `maxItems`) lower to Vesper range refinements (`u32 is 1..=MAX_PAGE_LIMIT`) and bounded arena sequences checked during Stage 2 cursor extraction, returning #link("https://www.rfc-editor.org/info/rfc9457/")[RFC 9457 `application/problem+json`] errors before business logic runs.
-  - *Security Capabilities and Exhaustive Status Typestates:* OpenAPI `securitySchemes` (`Bearer`, OAuth 2.0 scopes, mutual TLS) map to lexical capability effects (`eff [Auth]` or scoped grant tokens such as `PaymentsWriteGrant`, #link(<ch-33-3>)[Section 36.3]) instead of raw string headers. Each operation (`operationId: createAuthorization`) generates a `linear struct CreateAuthorizationResponder[HeadersPending]` whose consuming methods cover only the HTTP status codes and media types declared in `responses` (such as `.created_201(in body)`, `.conflict_409(in problem)`, `.unprocessable_422(in problem)`). Returning an undeclared status or leaving an error branch unanswered fails at compile time.
+*Completion.* Sending an intermediate `Chat` response returns a reply value for the next send. Finishing consumes it and returns trailers. The `Store` responder is consumed by the operation that constructs the chosen reply. A delivery lease offers `ack`, `nack_retry` with a backoff, and `dead_letter` with a reason. Each consumes the lease. A settlement value records a decision. A transport must still deliver the response or commit the broker offset. Linearity alone cannot guarantee delivery across a network failure.
 
-+ *AsyncAPI 3.0 Event Channels and Linear Delivery Leases (`@vesper-codegen/asyncapi`):* #link("https://www.asyncapi.com/docs/reference/specification/v3.0.0")[AsyncAPI 3.0] separates reusable `channels` (topic parameters and Kafka, NATS JetStream, AMQP, MQTT, or WebSocket `bindings`) from directional `operations` (`action: "send"` vs. `action: "receive"`), and allows `messages` whose `schemaFormat` references JSON Schema, Avro, or Protobuf descriptors mounted in sibling `/in/*` directories:
-  - *`Mode::Linear` Broker Delivery Leases:* Durable-broker `receive` traits pass `(in env: EventEnvelope[r, Payload[r]], sink lease: DeliveryLease[TopicTag])`. Because `DeliveryLease` has kind `mod linear`, `[T-Let]` (#link(<ch-4-2>)[Section 4.2]) prevents returning or propagating `?` across an unguarded fallible call without discharging `lease` through `(sink lease).ack()`, `(sink lease).nack_retry(backoff_ms)`, or `(sink lease).dead_letter(reason)`. Because `DbTxn` and `DeliveryLease` are both `Mode::Linear`, *Pulse*'s `[T-Let]` cancel-safety law (#link(<ch-33-2>)[Section 36.2]) also blocks asynchronous `Cancel::check()?` preemption between database commit and broker acknowledgment.
-  - *Request-Reply Correlation and `Flux` Z-Set Sources:* Operations with an AsyncAPI 3.0 `reply` block compile into correlated *Chorus* two-party `Session` endpoints, while partitioned log channels (`bindings.kafka.key`) can emit *Vesper Flux* (#link(<ch-36-2>)[Section 39.2]) `ZSet` ingestion adapters paired with linear `FrontierTicket` watermark progression.
+*Origins.* A source map relates generated byte ranges to guest inputs. `schema_origin` takes a zero-based byte offset. A covered position has a guest path, a one-based line and byte column, and protocol-specific information. A gap inherits no location from the preceding range. For a JSON operation the loader checks the pointer against the request. A tool following a definition needs the matching source snapshot to convert its byte position to editor coordinates. A guest path in a map gives no permission to open an arbitrary host path.
 
-==== End-to-End Showcase: Multi-Schema Payment Gateway (`Protobuf` + `OpenAPI 3.1` + `AsyncAPI 3.0`) <sec:loom-codegen-showcase>
+==== A consumer of all three generated modules <sec:loom-codegen-showcase>
 
-Take the `@acme/payment-gateway` service from the `Loom.toml` manifest above: it accepts HTTP `POST /v1/authorizations` requests defined in OpenAPI 3.1, calls an internal ledger quorum over canonical Protobuf (`explicit-presence/1`), and consumes asynchronous settlement events defined in AsyncAPI 3.0 while referencing the shared Protobuf `MoneyWire` message:
+The generator can run independently of the scheduler. Start in a fresh directory containing a copy of `tests/fixtures/loom-protocol-codegen/schemas` named `schemas`. In the following command replace `/work/vesper` with the absolute path of a checkout containing the Stage 2 seed. Wasmtime maps the checkout to `/src` and the current directory to `/out` for the compiler. The `loom_step` argument selects the build-step interface.
 
 ```text
-// 1. schemas/proto/acme/ledger/v1/ledger.proto (mounted read-only at /in/proto)
-edition = "2023";
-package acme.ledger.v1;
-
-message AuthorizeLedgerReq {
-  string idempotency_key = 1;
-  uint64 account_id      = 2;
-  int64  amount_cents    = 3;
-}
-
-message AuthorizeLedgerResp {
-  uint64 ledger_seq = 1;
-  bool   approved   = 2;
-}
-
-// 2. schemas/openapi/payments.oas31.json (excerpt, mounted at /in/openapi)
-// POST /v1/authorizations -> operationId: createAuthorization
-// security: [{ bearerOrdersWrite: [] }]
-// body: { idempotency_key: str(1..64), account_id: u64, amount_cents: 1..10_000_000 }
-// responses: 201 -> AuthReceiptJson, 409 -> ProblemDetails, 422 -> ProblemDetails
-
-// 3. schemas/asyncapi/settlement.asyncapi30.json (excerpt, mounted at /in/asyncapi)
-// channel: payments.settlement.v1 (bindings.kafka: key = account_id)
-// operation onSettlementCaptured: action = "receive", delivery = "linear-lease"
+wasmtime run --dir /work/vesper::/src --dir .::/out \
+  --env VESPER_STAGE2_SANDBOX_WIT=/src/crates/vesper-loom-sandbox/wit/sandbox.wit \
+  /work/vesper/bootstrap/stage2-seed/stage2.wasm \
+  /src/packages/vesper-schema-protobuf /out/protobuf.wasm loom_step
 ```
 
-During `vesper build`, the three sandboxed WASI steps populate `/out` and mount `self::gen::{ledger_v1, rest_v1, events_v1}` with zero `GlobalAlloc` types and explicit named bounds:
+This produces `protobuf.wasm`. To run it, use `vesper-loom-step` from `packages/vesper-loom-step`, linked against the Wasmtime C library. With the program on `PATH` and `rpc` absent, run
 
-#_compact-listing[
-```vesper
-// Read-only virtual mounts: self::gen::{ledger_v1, rest_v1, events_v1}
-// Provenance sidecars (*.ves.map) map items back to .proto tags / JSON Pointers.
-
-pub const MIN_AUTH_CENTS: i64        = 1;
-pub const MAX_AUTH_CENTS: i64        = 10_000_000;
-pub const MAX_IDEMPOTENCY_LEN: usize = 64;
-pub const HTTP_CREATED: u16          = 201;
-pub const HTTP_CONFLICT: u16         = 409;
-
-// @vesper-codegen/protobuf (explicit-presence/1, effects = ["LedgerRpc", "Fail"]):
-pub copy struct AuthorizeLedgerReq[r: Region] {
-    pub idempotency_key: Option[RegionStr[r]], // field 1 (explicit presence)
-    pub account_id: Option[u64],               // field 2
-    pub amount_cents: Option[i64],             // field 3
-}
-
-pub copy struct AuthorizeLedgerResp {
-    pub ledger_seq: Option[u64],
-    pub approved: Option[bool],
-}
-
-// @vesper-codegen/openapi (SWAR SIMD JSON + RFC 9457 + linear Responder):
-pub copy struct CreateAuthBody[r: Region] {
-    pub idempotency_key: RegionStr[r],
-    pub account_id: u64,
-    pub amount_cents: i64 is MIN_AUTH_CENTS..=MAX_AUTH_CENTS,
-}
-
-pub copy struct AuthReceiptJson {
-    pub ledger_seq: u64,
-}
-
-// Typestate responder permits ONLY declared OpenAPI status codes (201, 409, 422):
-pub linear struct CreateAuthorizationResponder {
-    inner: Responder[HeadersPending],
-}
-
-impl CreateAuthorizationResponder {
-    pub fn created_201(sink self, in body: AuthReceiptJson) -> ResponseSent eff [Net] {
-        let CreateAuthorizationResponder { inner } = self;
-        (sink inner).json_status(HTTP_CREATED, in body)
-    }
-
-    pub fn conflict_409(
-        sink self,
-        in problem: ProblemDetails,
-    ) -> ResponseSent eff [Net] {
-        let CreateAuthorizationResponder { inner } = self;
-        (sink inner).problem_status(HTTP_CONFLICT, in problem)
-    }
-
-    pub fn unprocessable_422(
-        sink self,
-        in problem: ProblemDetails,
-    ) -> ResponseSent eff [Net] {
-        let CreateAuthorizationResponder { inner } = self;
-        (sink inner).problem_status(HTTP_UNPROCESSABLE_ENTITY, in problem)
-    }
-}
-
-// @vesper-codegen/asyncapi (Kafka channel binding + Mode::Linear DeliveryLease):
-pub copy struct SettlementCapturedEvent[r: Region] {
-    pub ledger_seq: u64,
-    pub account_id: u64,
-    pub trace_id: RegionStr[r],
-}
-
-pub linear struct SettlementDeliveryLease {
-    partition: u32,
-    offset: u64,
-}
-
-impl SettlementDeliveryLease {
-    pub fn ack(sink self) -> Unit eff [EventBus] {
-        let SettlementDeliveryLease { partition, offset } = self;
-        EventBus::commit_offset(partition, offset)
-    }
-
-    pub fn dead_letter(sink self, in reason: Str) -> Unit eff [EventBus] {
-        let SettlementDeliveryLease { partition, offset } = self;
-        EventBus::route_dlq(partition, offset, in reason)
-    }
-}
+```text
+vesper-loom-step --component protobuf.wasm --entry compile-proto --out rpc \
+  --input /in/schema=schemas --fuel 50000000 --max-output-bytes 65536 -- \
+  /in/schema/ledger.proto explicit-presence/1 types,chorus-client
 ```
-]
 
-Hand-written code in `src/gateway.ves` implements the generated OpenAPI and AsyncAPI contracts against the Protobuf client without `Alloc` in `eff [...]`:
+This call gives the component read access to the fixture directory. Only the three arguments after `--` belong to the selected entry point. Inspect `rpc/mod.ves` and `rpc/mod.ves.map`. The first file contains the Vesper declarations. The second identifies their source locations. Replacing `ledger.proto` with `api.json` in the last line gives the Protobuf parser an invalid input. With a fresh output path the rejected step publishes neither file.
 
-#_compact-listing[
+The repository's `aspect acceptance test-loom-protocol-codegen` exercises all three cases in the table. It runs each component twice, compares the source and available maps byte for byte and checks a rejected request. It copies the successful sources into `src/gen` in a temporary package and checks the following consumer. This exercises the generated interfaces independently of the host-supplied build context.
+
+#block(breakable: false)[
 ```vesper
-// src/gateway.ves — Zero-global-heap implementation over generated schema modules
-use self::gen::rest_v1::{
-    AuthReceiptJson, CreateAuthBody, CreateAuthorizationResponder,
-};
-use self::gen::ledger_v1::{AuthorizeLedgerReq, AuthorizeLedgerResp, LedgerClient};
-use self::gen::events_v1::{SettlementCapturedEvent, SettlementDeliveryLease};
+use self::gen::events::SchemaEvent;
+use self::gen::rest::SchemaStoreRequest;
+use self::gen::rpc::Proto_ptest_prpc_pRequest;
 
-pub fn handle_create_authorization[P: IsaProfile, r: Region](
-    in arena: RegionCap[r],
-    in body: CreateAuthBody[r],
-    sink res: CreateAuthorizationResponder,
-) -> ResponseSent eff [r: Region, Isa[P], Auth, LedgerRpc, Net, Fail[GatewayError]] {
-    let _grant = Auth::require_orders_write()?;
-
-    // Zero-copy slice transfer from OpenAPI arena view into canonical Protobuf request:
-    let rpc_req = AuthorizeLedgerReq {
-        idempotency_key: Option::Some(body.idempotency_key),
-        account_id: Option::Some(body.account_id),
-        amount_cents: Option::Some(body.amount_cents),
-    };
-
-    let rpc_resp: AuthorizeLedgerResp = LedgerClient::authorize(in arena, in rpc_req)?;
-    match (rpc_resp.approved, rpc_resp.ledger_seq) {
-        (Option::Some(true), Option::Some(seq)) => {
-            (sink res).created_201(in AuthReceiptJson { ledger_seq: seq })
-        }
-        _ => {
-            let prob = ProblemDetails::conflict("ledger rejected hold");
-            (sink res).conflict_409(in prob)
-        }
-    }
-}
-
-pub fn on_settlement_captured[r: Region](
-    in _arena: RegionCap[r],
-    in evt: SettlementCapturedEvent[r],
-    sink lease: SettlementDeliveryLease,
-) -> Unit eff [EventBus] {
-    // [T-Let] enforces exact-once discharge of `lease` on every control-flow branch:
-    if evt.ledger_seq == 0 {
-        (sink lease).dead_letter(in "invalid zero ledger sequence")
+pub fn main() -> u64 {
+    let request = Proto_ptest_prpc_pRequest { field_value: Option::Some(true) };
+    let rest = SchemaStoreRequest { field_ready: true };
+    let event = SchemaEvent { field_ready: true };
+    if request.field_value == Option::Some(true) && rest.field_ready && event.field_ready {
+        42
     } else {
-        (sink lease).ack()
+        0
     }
 }
 ```
 ]
 
-==== Schema Evolution Gates (`vesper semver`), Projection Lenses (`vesper migrate`), and Formal Invariants <sec:loom-codegen-evolution>
+The successful branch returns 42. Constructing the three records tests that the field names, presence conventions and module paths agree with the consumer. No HTTP request or broker connection is needed. To see where application policy enters, consider a consumer that retries an event when its payload is not ready.
 
-Safe wire schema evolution involves two distinct compatibility checks: *wire-level protocol compatibility* (whether old and new peers can decode each other's bytes) and *source-level Vesper interface subtyping* (`I_new <=_pub I_old` in #link(<ch-11>)[Chapter 12], whether downstream Vesper packages still compile and keep modal and effect invariants):
+#block(breakable: false)[
+```vesper
+use self::gen::events::{DeliveryEventLease, DeliveryEventSettlement, SchemaEvent};
 
-+ *Dual Wire-and-Source SemVer Gate (`vesper semver --schema-baseline`):* Renumbering a Protobuf field from `2` to `5` leaves the generated Vesper field names and `.vhir` `mif:blake3` digest unchanged, which would silently corrupt wire traffic under source SemVer alone. Conversely, adding an optional field to a closed struct is wire-compatible in Protobuf and JSON but breaks downstream Vesper pattern matches or struct literals unless the generated record carries `@non_exhaustive` builder or rest-pattern projections (#link(<ch-2-surface-revision>)[Section 2.3]). Loom's proposed release gate runs both checks together:
-  - *Descriptor Wire Audit:* Rejects reused field numbers or names missing from `reserved` sets, changed Protobuf wire types (`varint` vs. `fixed64`), removed OpenAPI `required` responses, tightened input refinements ($phi_(upright("old")) arrow.double.not phi_(upright("new"))$), and narrowed AsyncAPI broker bindings.
-  - *Generated `.vhir` Subtyping Audit (`vesper semver`):* Checks that additive schema changes map to Minor-compatible Vesper interface evolutions. Adding `Refunded = 4` to an `open enum` under `editions-wire/1` passes `[SV-Enum-Open]` (#link(<ch-11-2>)[Section 12.2]) because `copy subset.eq.sq copy`, whereas switching an AsyncAPI channel from best-effort (`copy` receipt) to `delivery = "linear-lease"` (`mod linear`) requires a `Major` bump because callers can no longer drop the delivery handle.
-+ *Multi-Version Coexistence and Generated Projection Lenses (`vesper migrate`):* When a service supports concurrent schema majors (such as `acme.ledger.v1` and `acme.ledger.v2`, or date-pinned OpenAPI revisions), mounting each revision at a separate virtual module (`gen::ledger_v1` and `gen::ledger_v2`) prevents symbol collisions. `@vesper-codegen/*` can also emit total `Upcast[V1, V2]` and fallible `TryDowncast[V2, V1]` projections for *Vesper Crucible*'s differential fuzzer (`vesper migrate`, #link(<ch-21-3>)[Section 22.3]).
-+ *Lean confinement and tag-reservation model:* The modeled mount checks declared effects against both the package ceiling and the generator's declared effects. The Protobuf model tracks active and retired field numbers within one message lineage, preserves disjointness, and keeps every reservation across accepted revisions.
+fn settle(
+    in event: SchemaEvent,
+    sink lease: DeliveryEventLease,
+    backoff_ms: u64,
+) -> DeliveryEventSettlement {
+    if event.field_ready {
+        (sink lease).ack()
+    } else {
+        (sink lease).nack_retry(backoff_ms)
+    }
+}
+```
+]
 
+Import `begin_delivery_Event` from `self::gen::events`. In `main`, bind `let event = SchemaEvent { field_ready: false };` and call `settle(in event, begin_delivery_Event(3, 12), 250)`. This requests a retry after 250 milliseconds for partition 3, offset 12. With `field_ready: true` the handler chooses acknowledgement. Either branch consumes the lease once. A permanent failure could instead consume it with `dead_letter` and attach a reason.
+
+Test both values of `field_ready` with different offsets. If the ready branch acknowledges a new lease and leaves its parameter untouched, `vesper check` reports `E0309` because only the other branch consumes the parameter. For a different mistake, insert `let _ = (sink lease).ack();` immediately before the existing `ack`. The package check accepts this double use. The native build rejects it when it rechecks linear balance after optimization (`E0414`, #link(<ch-7>)[Chapter 8]). Check the native build as well as the source when testing a handler.
+
+==== Wire compatibility and source compatibility <sec:loom-codegen-evolution>
+
+Consider a Protobuf field `uint64 account_id = 2`. Moving it to tag 5 can leave the generated Vesper field name and type unchanged. A peer looking for tag 2 nevertheless misses the value. Conversely, a peer that skips unknown fields can tolerate a new field while a Vesper caller constructing a complete record literal may need to supply another initializer. A strict decoder may reject the extra tag as well. Review a protocol change in each direction in which data flows.
+
+Check the schemas and the exported Vesper interfaces together.
+
+```text
+vesper semver old.vhir new.vhir --schema-baseline old.proto --schema-candidate new.proto
+```
+
+The command checks the schemas first. On success it passes the interface arguments to the ordinary comparison of #link(<ch-11>)[Chapter 12]. The accepted pairs are Protobuf source files, binary `FileDescriptorSet` files (`.pb` or `.binpb`), and OpenAPI 3.1 JSON documents within the scalar release profile. The two sides must have the same format. There is no corresponding AsyncAPI comparison in this command. A refused comparison can indicate an input outside the supported profile.
+
+For the Protobuf source comparison, a retained field number must keep its name, type spelling, cardinality and compatible presence. Removing a field requires reserving both its old number and its name. Existing reservations must remain covered. A message that retires `account_id` can record
+
+```text
+reserved 2;
+reserved "account_id";
+```
+
+The reservations keep another writer from assigning the number or name a different meaning. They cannot recover a value an older peer expects. Where two application versions must coexist, give their generated modules separate paths such as `gen::ledger_v1` and `gen::ledger_v2`. Specify the conversion between them, including what happens to information the older version cannot represent.
+
+==== The scope of the proofs
+
+`SchemaCodegenSafety` models two decisions. First, `mount` takes the handwritten effects, a list of effect rows from the generated declarations and the two bounds as inputs. On success every effect in the combined list belongs to the package ceiling, and every generated effect belongs to the step's allowance. The theorem assumes the supplied rows. It leaves their extraction, the foreign-effect check, the sandbox and the runner outside the proof.
+
+Second, the tag model follows one Protobuf message lineage. An allocation must choose a number from 1 through $2^29 - 1$, excluding 19,000 through 19,999 and every active or reserved tag. Retiring a tag moves it from the active list to the reserved list. Starting with disjoint lists, every accepted sequence preserves disjointness and keeps every original reservation. This result concerns numbers. The name check and the behavior of concrete encoders and peers require separate arguments.
+
+#block(breakable: false)[
 ```lean
 -- lean/SchemaCodegenSafety.lean
 theorem codegen_authority_non_amplification
@@ -4204,6 +4417,11 @@ theorem revisions_preserve_reservations {hist next : DescriptorHistory}
     (disjoint : WireDisjoint hist) (steps : Revisions hist next) :
     WireDisjoint next ∧ ∀ tag ∈ hist.reservedTags, tag ∈ next.reservedTags
 ```
+]
+
+Suppose `@example/math` in #link(<ch-10-1>)[Section 11.1] ships `1.1.1` with a new implementation of `square`. The range `^1.0` admits it. A valid lock still selects `1.1.0`. If you choose the update, check the source digest and the grant separately. A new implementation can keep the same signature and ceiling while returning the wrong result. The script in #link(<ch-10-6>)[Section 11.6] tests one input, `7`. It tells you whether that call returns `49`.
+
+There is another question you can ask before running any client. Will the new interface still accept the calls that the old one accepted? #link(<ch-11>)[Chapter 12] gives the rules for that comparison.
 
 == 12. Mathematical SemVer Variance and Interface Subtyping
 <ch-11>
@@ -4350,7 +4568,7 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. The process supplies the heap, so the `main` of an executable or a script may declare `Alloc` without handling it. Five boundaries forbid heap growth, directly or through any function the body calls or names:
+Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. The process supplies the heap, so the `main` of an executable or a script may declare `Alloc` without handling it. `ConstTime`, `Realtime`, `DetFloat` and `ConstDenorm` have no operations to handle, and neither does an effect declared without any, unless it is `linear`, generic or `Trace`, so `main` may declare these too. Five boundaries forbid heap growth, directly or through any function the body calls or names:
 
 - an explicit empty row, `eff []`;
 - `@fip`, which builds its cells in the ones it consumes;
@@ -4593,9 +4811,10 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
   - *Disjoint element borrows:* A call argument `s[i]` lent `in` or `inout` borrows the place of element `i` of the sequence place `s` (`[T-CallProj]` with an element segment). It overlaps `s` itself and any other element of `s` that may be the same one, and is disjoint from an element `s[j]` when `i` and `j` are distinct integer literals, so `swap(inout s[0], inout s[1])` and `f(inout s[0], in s[1])` are accepted. When the indices are not distinct literals and one of the borrows is `inout`, the call checks them at run time: those indices are evaluated first, in argument order, and if two of them are equal the call raises `Fail[RuntimeError]` `IndexOutOfBounds` before any argument is lent, as an index past the end does, so `f(inout s[i], in s[j])` means "two different elements". `s.swap(i, j)` on an `inout` sequence or slice exchanges two elements in place (`swap(inout s[i], inout s[j])` when `i != j`); it raises `IndexOutOfBounds` when either index is out of range and is a no-op when `i == j < s.len()`. _Paths through an element:_ a field path through an element, `s[i].f.g`, is a place: `s[i].f.g = v` (and compound assignment) writes the field in place, `f(inout s[i].f)` and `f(in s[i].f)` lend it, `s[i].f.m()` borrows it as a receiver, and `s[i].f` reads a copy field of a non-copy element. Each means the element view `match s.try_get_mut(i) { Some(x) => .., None => raise }` (`try_get` for an `in` borrow or a read) around the assignment, call or read with `x.f.g` in place of the path, where `raise` is `Fail::raise(RuntimeError::IndexOutOfBounds)`: one bounds check, then the element's address. The index, and any value operand that mentions `s`, is evaluated before the view lends `s`; other operands are evaluated inside it, so they may not use `s` (`E0301`), and two paths through elements of one sequence in one call are refused (`E0301`). A path through an element needs the effect `Fail[RuntimeError]` even where bounds facts would prove the index in range. _A field of a lent receiver:_ `f(in st, inout st.err)` stays refused (`E0301`): an `in` borrow of `st` reaches every field, so the callee could read `st.err` while it is written. Pass the fields the callee reads instead of `st`, or a struct that does not contain `err`.
   - *Byte scans:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.sum_be16()`, the sum modulo $2^64$ of its big-endian 16-bit words `s[2k] << 8 | s[2k + 1]`, where an odd last byte counts as `s[n - 1] << 8` (folding the sum gives the RFC 1071 one's-complement checksum); `s.eq(in t)`, whether the byte slice `t` has the same length and bytes as `s`; `s.cmp(in t)`, the three-way lexicographic order of the bytes of `s` and `t` as an `i32` that is `-1`, `0` or `1`, where a proper prefix orders first (C `memcmp` over the shorter length, then the lengths); and `s.find_byte(b)`, the index of the first byte equal to `b` as an `Option[u64]`. All four are total and only read, so `t` may be a view of `s`'s own sequence. Byte slices have no `<` operators: `s.cmp(in t)` answers a three-way question with one scan.
   - *Byte classes and ASCII case:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.find_either(a, b)`, the index of the first byte equal to `a` or to `b`; `s.find_not_in(lo, hi, high)`, the index of the first byte outside a byte class, where a byte `x < 64` is in the class when bit `x` of the `u64` `lo` is set, a byte `64 <= x < 128` when bit `x - 64` of the `u64` `hi` is set, and a byte `x >= 128` when the `bool` `high` holds (so `s.find_not_in(lo, hi, high)` is `None` exactly when every byte is in the class; optimized code on x86-64 without SSSE3 tests one byte at a time but skips a run of one repeated class byte 16 bytes per step, so `s.find_not_in(1, 0, false)`, the all-zero test, reads 16 bytes per step on every native target); and `s.eq_ignore_ascii_case(in t)`, whether `t` has the same length and the same bytes as `s` once ASCII `A`-`Z` are mapped to `a`-`z` (no other byte changes). The two searches return an `Option[u64]`. A `ChunkSeq[u8]` `out` has `out.extend_ascii_lowercase(in src)`, which appends the bytes of the slice `src` with `A`-`Z` mapped to `a`-`z`. All four are total; `t` may be a view of `s`'s own sequence, while `src` may not be a view of `out`'s (`E0301`), as for `extend`. A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.make_ascii_lowercase(lo, hi)`, which maps `A`-`Z` to `a`-`z` in `s[lo..hi]` where they are (lowercasing part of a sequence in place); it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_make_ascii_lowercase` is its total form (`false`, nothing written).
-- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). Like a slice, `Str` is never a type argument or a component of another type (`ChunkSeq[Str]`, `Option[Str]`, `Fail[Str]`), even for static text (`E1530`), except the array of string literals a `for` loop iterates, and a type parameter takes `Str` only where it may take `Slice[T]`. _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
+- *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). Like a slice, `Str` is never a type argument or a component of another type (`ChunkSeq[Str]`, `Option[Str]`, `Fail[Str]`), even for static text (`E1530`), except the array of string literals a `for` loop iterates, and a type parameter takes `Str` only where it may take `Slice[T]`. _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. An exclusive view (`let mut v = s.as_slice_mut();`), a binding whose value is a view that a block, `if`, `match`, `loop` or `handle` answers, and a `match` arm that binds a view its scrutinee holds each borrow every place they may view under the same rule, and an assignment to an exclusive view borrows the places of its new value too. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
 - *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths; module `ascii`, the ASCII bytes by name), `@vesper-std/num` (`WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK` and `DECIMAL_BASE`, with `capability_ceiling = []`) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each except `@vesper-std/num` declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull or empty leaves in place rather than merging them; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` names the value's slot in the dense `vals` sequence (the absent position `u64::MAX` for a missing key), and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(t.position(k))`), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces regenerate byte for byte from these implementations.
-- *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` module each (capabilities `StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. There is no separate `Fs` or `Process` effect because a `.vsys` capability already names one module and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern resource` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
+- *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` module each (capabilities `StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. A `.vsys` capability names one module and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern resource` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
+- *I/O effects (`@vesper-std/io`):* the effects `Stdio`, `Env`, `Fs`, `Process`, `Net` and `Storage`, and the types they share (`IoError`, `ExitStatus`, `Metadata`, `SocketAddr`, and linear tokens for open files, children and sockets). The package imports no `.vsys` module, so code written against it needs no capability and runs under whatever handler is installed. An operation takes owned sequences and `u64` handle tokens; the functions of the package take borrowed paths and typed handles. Each effect has a deterministic in-memory handler for tests: `with_captured_stdio`, `with_memory_env`, `with_memory_fs`, `with_mock_process`, `with_loopback_net` and `with_memory_storage`. The host handlers answer an effect from the operating system: `with_host_stdio` and `with_host_fs` (`@vesper-std/fs`, capability `HostFs`), `with_host_env` (`@vesper-std/env`, `HostEnv`) and `with_host_process` (`@vesper-std/process`, `HostProcess`). `Net` and `Storage` have no host handler in the standard packages. `vesper check` accepts every handler, while `vesper build` refuses some of them, the host handlers for standard streams among them (#link("https://github.com/robot-head/vesper/issues/10881")[issue 10881]).
 - *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the assembly library `StdCpu` (`src/cpu.vasm`, #link(<ch-15-7>)[Section 16.7]). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (reads `pmevcntr<index>_el0` by its name for `0 <= index < 31`, returning `0` when `index >= 31`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. Each is a routine of `cpu.vasm` for System V or Win64 `x86_64`, or for `AArch64`, so objects and executables link nothing else for it. A build that reaches a function of the other architecture fails, and the evaluator, `vesper run` and `vesper jit` refuse them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
 - *Compiler data packages (`packages/vesper-std/`):* `@vesper-std/arena` has the typed index `Idx[T]` (a copy `u32` position with `Eq`, `Ord` and `Hash`) and `Arena[T]` (`alloc`, `get` as an `Option`, `get_or`, `set` returning `false` for an index the arena never handed out, `contains`, `next_idx`, `at`, `truncate`, `clear`), with `idx_none()` (`u32::MAX`), which no access accepts and `alloc` returns once `2^32 - 1` values exist, and the dense side table `IdxMap[K, V]` (`get` reads the default given at creation where unset, `set` grows it). `Arena[T]` and `IdxMap[K, V]` may hold values that are not copy: `alloc` and `IdxMap::put` move a value in (`put` at an existing index or the next one, returning the value it displaced, or the value itself when it would leave a gap), `idx_map_owning(dflt)` creates such a table, and values are read in place through element views of `items` and `vals`; `get`, `get_or`, `set` and `at` need a copy value type. `@vesper-std/graph` is a directed graph over `u32` node ids, built by `GraphBuilder` (`add_node`, `add_edge`, which keeps parallel edges and self-loops and refuses non-nodes, `build`) and frozen into successor and predecessor lists in edge insertion order; module `scc` (Tarjan, iterative, components numbered in completion order, which is a reverse topological order of the condensation), `topo` (Kahn's order, sources first-in first-out from the lowest id, with one cycle reported as a node path when the graph is cyclic), `dom` (Cooper-Harvey-Kennedy immediate dominators from a root; the root is its own `idom`, an unreached node has `none()`) and `reach` (`reachable_from`, `reachable_from_all`, `reaches`, `postorder`, `reverse_postorder`). Every algorithm visits nodes in id order and edges in list order, so every result is a function of the edges and their order. `@vesper-std/intern` maps strings to dense `Symbol` ids in first-insertion order (`intern`, `lookup`, `symbol_len`, `symbol_eq`, `resolve_into`, which appends the text to a `String`, and `span` into one shared text buffer), both directions in expected `O(1)`. `@vesper-std/hash` has module `blake3` (BLAKE3 hash, keyed hash and key derivation, one-shot and incremental through `Blake3` with extendable output, as the copy `Digest` of four little-endian words) and module `fast` (`fnv1a64`, `fnv1a32`, `xxh64` and the finalizers `mix64` and `hash_pair`), all portable Vesper. `@vesper-std/hash-sys` computes the same BLAKE3 values by linking the official BLAKE3 C implementation directly through its `.vsys` module `blake3`, capability `Blake3` (a `linear extern resource Hasher` with `sink` release), with functions carrying `eff [Ffi[Blake3]]`. These packages are total and deterministic; BLAKE3 matches the official test vectors in the evaluator, the JIT and executables.
 - *`SlotArena[r, V]` and `RegionRef[r, T]` (Capability-Branded Graph Handles):* Generational `NodeId[r]` keys branded by region `r` prevent cross-arena index bugs at compile time, and `RegionRef[r, T]` supports cyclic graphs (CFGs, intrusive LRU caches) mediated via `inout r`.
@@ -5122,7 +5341,7 @@ headers = ["stdio.h"]
 A module of the package imports the functions with `use self::sys::stdio::{fclose, fopen, fread};`. Here `fopen` answers `Result[Option[File], OsError]`, and `File` is a `linear` value, so dropping it without `fclose` is an error (`E0302`).
 
 - *Modules and Packages:* The `path` of a `[vsys.<name>]` table is relative and inside the package directory, with `/` separators and no `..`, and its file opens with `sys module`. The module mounts at `sys::<name>` in the declaring package and is private to it unless the table sets `visibility = "pub"`. Loading a package graph reads the modules of every package in it, so a dependency brings its own imports: `vesper build`, `vesper build --lib`, `vesper check` and `vesper jit` see them, and no consumer repeats their text. Type, constant and function names are scoped to the module. Two modules with functions whose library has the same name, the module's or the capability its header declares, are an error. A library build's root module may set how it links one with `@export(vsys Name direct)` or `@export(vsys Name isolated(mpk))`, optionally with `rust=<path>`; the handler is `direct` otherwise.
-- *Loom Supply-Chain Confinement:* The functions of a module perform `Ffi[<name>]`, the module's name, or the capability its header declares, as `sys module os capability StdFs;` does. A package that calls one declares it in its `Loom.toml` `capability_ceiling`; pure packages (`effects = []`) cannot link or invoke foreign symbols.
+- *Loom Supply-Chain Confinement:* The functions of a module perform `Ffi[<name>]`, the module's name, or the capability its header declares, as `sys module os capability StdFs;` does. A package that calls one declares it in its `Loom.toml` `capability_ceiling`; pure packages (`effects = []`) cannot link or invoke foreign symbols. The same ceiling answers for the native files a package brings (#link(<ch-10-3>)[Section 11.3]).
 - *Link Directives and Targets:* `link system "c";` and `link dynamic "lz4";` name a shared library, `link static "x";` a static archive, `link bundled;` one that `vesper build` compiles from the table's `c_sources`, `link framework "Metal";` a macOS framework, `link wasm_import "namespace:package/interface@version";` a WebAssembly component interface, and `link none;` a module of layouts and constants alone. `@cfg(...)` selects declarations, `link` directives included, by `os`, `arch`, `family`, `env`, `ptr_width` and `endian`, combined with `all`, `any` and `not`, so one module gives each target its own layouts and signatures. Inactive declarations are parsed on every target and take no part in name resolution or layout.
 - *Constants, Scalars and Layouts:* A module declares typed constants (`const O_CREAT: c_int = 0o100;`), closed `enum`s, bitmask `flags` over an unsigned carrier, and C layouts with `c struct`, `c union` and `opaque c struct Name (size = S, align = A);`, whose fields may be fixed arrays and may carry `@offset`, `@size` and `@align` assertions. The C scalar aliases (`c_char`, `c_schar`, `c_uchar`, `c_short`, `c_ushort`, `c_int`, `c_uint`, `c_long`, `c_ulong`, `c_size`, `c_ssize` and `c_wchar`) have the target's widths. Source code imports a constant, as in `use self::sys::os::{O_CREAT};`. `@link_name("...")` gives the C name where it differs from the Vesper one, and `vesper vsys verify-headers` checks the declarations against the headers a table names.
 - *`Validated[T]` Boundary Checking:* A function returns an integer, a float or `Unit` as C gave it. A result with bit patterns that are not values is checked at the boundary: `Validated[bool]`, `Validated[E]` of an `enum E` and `Validated[(v: T where p)]` of an integer answer `Result[_, ForeignInvalid]`, and a resource or function pointer is returned as `Option[R]`, or for a pointer-sized one also as `Validated[R]`, or as `AssumeValid[R]`, which traps on an invalid value. In `(v: T where p)`, `p` compares `v` with integer literals and constants, joined by `&&`; some value of `T` satisfies it, and it excludes none between two that do. A `callback` returns no refined scalar (`E0115`).
@@ -5153,7 +5372,34 @@ A module of the package imports the functions with `use self::sys::stdio::{fclos
       if left > 0 { 1 } else { 0 }
   });
   ```
-- *C Function Pointers and Loaders:* `fnptr Name(params) -> R;` declares a pointer to a function that C hands out. A function answers it as `Option[Name]` or `AssumeValid[Name]`, and source code calls it with `f.call(...)`, which performs the module's `Ffi` like any foreign call and takes no `CStr`, `CWStr`, slice or callback. `dynload Table { ... }` declares a set of such pointers as one `copy struct` whose `load_with` fills it from a loader of addresses such as `dlsym` or `vkGetInstanceProcAddr`; a member marked `@optional` is an `Option`, and a missing required one is an error. A package that must run where a library may be missing declares only the platform loader and such a table, so nothing of the library is resolved at link time. That the loader answers the declared signature is the binding author's responsibility. An exported library function may take or return a `fnptr` value, or a `copy` value that holds one: Rust receives the opaque word `vesper_port_abi::FnPtr`, a distinct type per pointer type, which it can hold, compare and hand back but cannot call (§16.6). The Rust bindings can build one from any word, so a generated function that takes one is an `unsafe fn`: its caller vouches that each pointer is one the library returned, unchanged, and that the library supplying its target stays loaded for every call Vesper makes through it. An `isolated` library cannot call through a function pointer (`E0835`).
+- *C Function Pointers and Loaders:* `fnptr Name(params) -> R;` declares a pointer to a function that C hands out. A function answers it as `Option[Name]` or `AssumeValid[Name]`, and source code calls it with `f.call(...)`, which performs the module's `Ffi` like any foreign call and takes no `CStr`, `CWStr`, slice or callback. `Name::from_raw(address)` makes one from an address that source code holds, such as an entry of a vtable: `None` for 0, else the pointer. It also performs the module's `Ffi`, and the caller is responsible for the address being a function of the declared signature. `dynload Table { ... }` declares a set of such pointers as one `copy struct` whose `load_with` fills it from a loader of addresses such as `dlsym` or `vkGetInstanceProcAddr`; a member marked `@optional` is an `Option`, and a missing required one is an error. A package that must run where a library may be missing declares only the platform loader and such a table, so nothing of the library is resolved at link time. That the loader answers the declared signature is the binding author's responsibility. An exported library function may take or return a `fnptr` value, or a `copy` value that holds one: Rust receives the opaque word `vesper_port_abi::FnPtr`, a distinct type per pointer type, which it can hold, compare and hand back but cannot call (§16.6). The Rust bindings can build one from any word, so a generated function that takes one is an `unsafe fn`: its caller vouches that each pointer is one the library returned, unchanged, and that the library supplying its target stays loaded for every call Vesper makes through it. An `isolated` library cannot call through a function pointer (`E0835`).
+- *COM Interfaces:* `interface Name : Base (iid = "...") { @slot(n) fn method(params) -> R; }` declares an object a library hands out as a pointer whose first word points at a table of methods, the Windows COM layout. In `sys::<name>`, `Name` is a resource whose carrier is that pointer as a `usize`, with 0 as its only invalid value, so it has the conversions of a foreign resource: `from_raw`, `as_raw` and `into_raw`. It is `affine` unless declared `linear`. Each method of the interface and of its bases is a method of the value: `v.method(...)` reads the pointer in slot `n` of the object's table and calls it with the object's pointer as the first argument. A method performs `Ffi[<name>]` and takes what a `fnptr` call takes, so no `CStr`, `CWStr`, slice or callback; an `in` argument of an interface type passes its pointer, and an `Option[Name]` result is checked for `NULL`. A chain of bases declares each slot once and each method name once, and declares `IUnknown::Release`, a method with no parameters and a `u32` result, at `@slot(2)`. Dropping an `affine` value calls it, so dropping performs `Ffi[<name>]` as a resource's `drop` function does; called by name it takes `self` as `sink`, so the object is released once. A `linear` value must be given up by that method or by `into_raw`. `from_raw` takes over one reference to the object. `Name::iid()` is the interface id as the module's `c struct Guid`, which a module with an interface declares as 16 bytes of unsigned integers or arrays of them, with no gap. A method table holds a method in every slot, which is the binding author's responsibility, as are the signatures. A wasm32 target refuses an interface, and the evaluator refuses to run a method call.
+
+  ```
+  // sys/dxgi.vsys
+  c struct Guid {
+      data1: u32,
+      data2: u16,
+      data3: u16,
+      data4: [u8; 8],
+  }
+
+  @abi("system")
+  interface IUnknown (iid = "00000000-0000-0000-c000-000000000046") {
+      @slot(2) fn release() -> u32;
+  }
+
+  @abi("system")
+  interface SwapChain : IUnknown (iid = "94d99bdb-f1f8-4ab0-b236-7da0170edab1") {
+      @slot(8) fn present(sync_interval: u32, flags: u32) -> i32;
+  }
+
+  // A caller: `chain` is released when it leaves scope.
+  let Option::Some(chain) = SwapChain::from_raw(address) else {
+      return false;
+  };
+  chain.present(1, 0) == 0
+  ```
 - *Slices Lent to C:* A `*const [T]`, `*mut [T]` or `*out [T]` parameter of integers with `@len_elems(n)` or `@len_bytes(n)` takes a `Slice[T]`: C receives the address of its elements, and the wrapper passes its length where C declares `n`, so foreign code reads or writes the caller's bytes, for example an AEAD sealing a packet buffer. A length that several slices share, or that a type narrower than 64 bits holds, needs an error contract: the wrapper answers the error without calling C when the lengths differ or do not fit. A `@retains` pointer, which C keeps after the call, takes a `PinnedBuf[T]` instead (below).
 - *Assembly Objects:* A package may also carry native code the compiler does not generate, such as a context switch, a `wrpkru` gate or a CPU-feature probe: `objects = ["asm/switch-@TARGET@.S", "asm/switch-@TARGET@.asm"]` under `[package]` names C sources (`.c`), assembly sources (`.s`, `.S`, or MASM `.asm` for Windows; `.asm` on another target is refused) and prebuilt objects (`.o`, `.obj`). Paths are relative and inside the package directory, with `/` separators and no `..`, and may contain `@OS@` (`linux`, `macos`, `windows`), `@ARCH@` (`x86_64`, `aarch64`) or `@TARGET@` (the triple). A per-target entry links nothing for a target that has no file for it, so `.S` and `.asm` entries sit side by side, and at least one target must have one. The objects provide the package's own `link static` modules, which declare the functions they define by their C names: when `vesper build` links an executable that calls such a module, it compiles or assembles each of the package's sources for the object target (on Unix with the C compiler driver that links, which compiles `.c` at `-O2` and runs the C preprocessor over `.S`; on Windows with `cl` (else `clang`) for `.c`, `ml64` or `llvm-ml` for `.asm` and `clang` for `.s` and `.S`) and links the objects in place of `lib<name>.a` or `<name>.lib`. An entry takes no compiler flags, so a C source that needs an instruction set or renamed symbols sets them itself (a `target` pragma, `#define`) and includes the file it wraps; `@vesper-std/hash-sys` builds the official BLAKE3 C implementation this way. `vesper build --lib`, `vesper jit`, `vesper run` and the evaluator of `vesper test` do not compile or load package objects. `jit` and `run` refuse a program that calls such a module before running it. `test` builds a selected package test that reaches such a call into a program of its own, as `vesper build` does, and runs it: the test passes when it returns `true`, `Ok` or nothing, and fails when it returns `false` or `Err`, when the program does not exit cleanly, or when it runs longer than 60 seconds. The report says when such a program is built unchecked because the check declines the package. A test that cannot be built this way (one with parameters or another result type, or one whose build fails) is reported as not run, with the reason: the run passes or fails on the other tests, and fails when none of the selected tests can run.
 - *Linking and Loading Libraries:* An executable links each library it calls by its link name (`<name>.lib` on Windows, an import library or a static archive; `c` and `m` come from the C runtime every executable links). `vesper jit`, `vesper run` and `vesper test` (excluding `--doc`) bind every library from the shared library its link name names: `c` (with `m`, `pthread` and `dl`) from the running process on Unix or `ucrtbase.dll` then `msvcrt.dll` on Windows, and any other name from the `--link-search` directories first and then the system's search path (`lib<name>.so`, `lib<name>.dylib` or `<name>.dll`); a library that does not load, lacks a symbol, or resolves a symbol to a different address than another imported library is refused before running. `vesper run` marshals each call's source values into the C ABI the module's declarations define.
@@ -5197,7 +5443,7 @@ ABI `vesper.native.export-abi/3`, which a library opts into with the module attr
 
 A handle type's fields may also hold a `ChunkSeq` whose elements own memory (other handle types, `String`s, boxes), and boxed objects `Box[dyn Trait]` (§7.3), directly or inside an `Option`. The handle stays opaque to the host: its binding reports such a sequence's length and whether a boxed slot holds an object, never their contents, and dropping the handle from the host drops every element, each boxed value through its vtable's drop word. Such a sequence never crosses on its own, as a parameter or a result, and a slice of non-copy elements is refused.
 
-ABI `vesper.native.export-abi/4`, which a library opts into with `@export(abi 4)` (optionally `@export(abi 4 options)`), keeps every v3 form and object and carries compiler trees, in both directions. *Owned trees:* each handle type whose fields are all copy values, `String`s, `Box[T]`s, `Option[T]`s, `ChunkSeq`s of copy values or of handle types, or other such handle types gets an owned Rust mirror `<Type>Tree` (`Box`, `String`, `Vec` and `Option` in place of the Vesper forms, the same variants and field names). `<Type>::encode(&tree)` builds the Vesper value once, its boxes, sequences and strings allocated by the library (the runtime gains `vesper_<lib>_box_new(size)`, a zeroed box, beside `seq_new`), and the handle that holds it frees it once as any handle does; `<Type>::decode` copies a value into a tree once. A Vesper function walks an encoded tree through an `in` parameter with borrowed matching (§4.3), without moving or copying it. *Lent views:* the handle views of v2 read a value in place; v4 also reads a `ChunkSeq` of handle elements in place, as `<Elem>Seq` views whose elements are `<Elem>Ref` views, so Rust walks a whole Vesper tree without a copy. *Lent Rust handles:* an `in` parameter of a `.vsys` resource `H` held as one pointer-sized word with `invalid = 0` (§16.3) is the address of a Rust value, made with `unsafe { H::lend(&value) }` in the binding, where the caller vouches that the value has the type the accessors read; Vesper passes the word only to the library's own imports, whose symbols the linking crate implements over the same Rust type (the `// @export vsys direct rust=<path>` directive), and never reads, stores or frees it. Such a handle crosses only as an `in` parameter. A tree form names no Vesper address, so the layout rules of v1 are the only contract between the encoder, the decoder and the drop glue: a tag word then the active variant's fields, a box as the address of its pointee's words, a sequence as its header `{len, cap, data}` with `len` elements of the element's size, and a string as `{len, cap, data}`.
+ABI `vesper.native.export-abi/4`, which a library opts into with `@export(abi 4)` (optionally `@export(abi 4 options)`), keeps every v3 form and object and carries compiler trees, in both directions. *Owned trees:* each handle type whose fields are all copy values, `String`s, `Box[T]`s, `Option[T]`s, `ChunkSeq`s of copy values or of handle types, or other such handle types gets an owned Rust mirror `<Type>Tree` (`Box`, `String`, `Vec` and `Option` in place of the Vesper forms, the same variants and field names). `<Type>::encode(&tree)` builds the Vesper value once, its boxes, sequences and strings allocated by the library (the runtime gains `vesper_<lib>_box_new(size)`, a zeroed box, beside `seq_new`), and the handle that holds it frees it once as any handle does; `<Type>::decode` copies a value into a tree once. A Vesper function walks an encoded tree through an `in` parameter with borrowed matching (§4.3), without moving or copying it. *Lent views:* the handle views of v2 read a value in place; v4 also reads a `ChunkSeq` of handle elements in place, as `<Elem>Seq` views whose elements are `<Elem>Ref` views, so Rust walks a whole Vesper tree without a copy. *Lent Rust handles:* an `in` parameter of a `.vsys` resource `H` held as one pointer-sized word with `invalid = 0` (§16.3) is the address of a Rust value, made with `unsafe { H::lend(&value) }` in the binding, where the caller vouches that the value has the type the accessors read; Vesper passes the word only to the library's own imports, whose symbols the linking crate implements over the same Rust type (the `// @export vsys <Module> direct rust=<path>` directive), and never reads, stores or frees it. Such a handle crosses only as an `in` parameter. A tree form names no Vesper address, so the layout rules of v1 are the only contract between the encoder, the decoder and the drop glue: a tag word then the active variant's fields, a box as the address of its pointee's words, a sequence as its header `{len, cap, data}` with `len` elements of the element's size, and a string as `{len, cap, data}`.
 
 === 16.7 Hermetic Structured Assembly (`.vasm`): Visual Dataflow, Static ABI Verification, and Direct Encoding
 <ch-15-7>
@@ -5938,7 +6184,7 @@ end Vesper.VasmClobberSafety
 <ch-16>
 #chapter-deck[WebAssembly Continuations, Resource Lifecycles, and Host/Guest Views]
 
-*Vesper Nexus* (`@vesper-wasm/nexus`, in `packages/vesper-nexus`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-10-2>)[Section 11.2] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
+*Vesper Nexus* (`@vesper-wasm/nexus`, in `packages/vesper-nexus`) handles the WebAssembly Component Model target (`wasm32-wasip2` and `wasip3`) and multi-tenant plugin execution. It extends the compile-time macro sandbox in #link(<ch-6-4>)[Section 7.4] to runtime plugins. Nexus calls Wasmtime's C API directly through `.vsys` and parses `.wit` interfaces with the Vesper WIT reader (`packages/vesper-wit-component`), with no Rust `wasmtime` or `wit-parser` wrapper crate. The design maps one-shot effects to WasmFX continuations (`cont.new`, `resume`, `suspend`), tracks WIT `resource` lifecycles with `Mode::Linear`, and uses Hardware Domain-1 shared rings for host/guest payloads. Each mechanism requires the isolation and lifetime checks described below.
 
 === 17.1 WebAssembly Component, Continuation, and Resource Guarantees
 <ch-16-1>
@@ -6112,7 +6358,7 @@ Trailing member accesses (`tx.`) or partial calls (`tx.commit(`) lower to `HirEx
 <ch-17-3>
 Vesper Lens organizes incremental checking into five Vesper memo-table query layers protected by two early-cutoff firewalls so keystroke latency stays independent of total workspace size:
 
-1. *Versioned UTF-16 Snapshot Synchronization and CST Reparsing (`@vesper/lsp-documents`):* Applies incremental UTF-16 `didChange` range edits onto bounded in-memory document snapshots (refusing pathological causal-explosion buffers cleanly with `VESPER_ANALYSIS_UNAVAILABLE`) and reparses modified blocks into lossless CST nodes.
+1. *Versioned UTF-16 Snapshot Synchronization and CST Reparsing (`@vesper/lsp-session`):* Applies incremental UTF-16 `didChange` range edits onto bounded in-memory document snapshots (refusing pathological causal-explosion buffers cleanly with `VESPER_ANALYSIS_UNAVAILABLE`) and reparses modified blocks into lossless CST nodes.
 2. *File Signature Merkle Fingerprint (`FileSignatureMif`, Firewall A):* Extracts top-level item headers (struct fields, enum variants, trait definitions, effect signatures, and function parameter/effect signatures) while stripping function bodies. Because most editing keystrokes modify statements inside a function body without changing its signature, `FileSignatureMif` stays identical and downstream modules remain valid.
 3. *Deterministic WASI Macro Memoization (`expand_forge_macros`):* Evaluates pure `(MacroWasmBlake3, InputCstBlake3) -> OutputCst` queries cached in Vesper memo tables and `~/.vesper/store/`.
 4. *Per-Function Mode, Pact, and PCG Checking (`infer_fn_body_hir` and `check_fn_pcg`):* Runs bidirectional OxCaml-style mode crossing (`[T-Cross]`), SLG tabled canonical trait resolution (`@vesper/pact`), and forward `PcgState` dataflow strictly for the single edited `FnId` in under 0.7 milliseconds.
@@ -6137,7 +6383,7 @@ Across CLI (`vesper check --json`) and LSP `publishDiagnostics`, Vesper standard
 
 === 18.5 Self-Hosted Implementation Architecture (`@vesper/lsp-*` and `@vesper/span`)
 <ch-17-5>
-The language server is factored across self-hosted Vesper packages (`packages/vesper-lsp`, `vesper-lsp-server`, `vesper-lsp-documents`, `vesper-lsp-features`, `vesper-lsp-diagnostics`, `vesper-lsp-proof-run`, and `crates/vesper-span/vesper`). `@vesper/span` converts byte spans to LSP UTF-16 line/column coordinates (handling surrogate pairs, CRLF, and non-printable fallbacks deterministically) and attaches `source_blake3` digests to every `publishDiagnostics` notification while refusing to reflect client-supplied code-action edits (`diagnostics.axl`). `@vesper/lsp-features` ranks `sink self` methods that discharge live `Mode::Linear` bindings ahead of effect-escalating candidates, and `@vesper/lsp-proof-run` dispatches background Coma and Lean contract checks (`E0711`--`E0713`, `W0704`) as editor CodeLenses.
+The language server is factored across self-hosted Vesper packages (`packages/vesper-lsp`, `vesper-lsp-server`, `vesper-lsp-session`, `vesper-lsp-features`, `vesper-lsp-publish`, `vesper-lsp-format`, `vesper-lsp-proof-run`, and `vesper-span`). `@vesper/span` converts byte spans to LSP UTF-16 line/column coordinates (handling surrogate pairs, CRLF, and non-printable fallbacks deterministically) and attaches `source_blake3` digests to every `publishDiagnostics` notification while refusing to reflect client-supplied code-action edits (`diagnostics.axl`). `@vesper/lsp-features` ranks `sink self` methods that discharge live `Mode::Linear` bindings ahead of effect-escalating candidates, and `@vesper/lsp-proof-run` dispatches background Coma and Lean contract checks (`E0711`--`E0713`, `W0704`) as editor CodeLenses.
 
 
 == 19. Vesper Stylus and Lint: CST Formatting and Static Analysis
@@ -6155,7 +6401,7 @@ Rust's `cargo clippy` runs on HIR and MIR without modal kinds, disjoint field-tr
 Vesper Lint (`@vesper/lint`) ships inside the static `vesper` binary and queries `CheckedProgram` (resolved `FieldTree` read/write footprints, PCG loans, residual `eff` rows, and escape sets) across six diagnostic families (`L01xx`--`L06xx`, cataloged with formal soundness rules in #link(<ch-18-6>)[Sections 19.6] and #link(<ch-18-7>)[19.7]):
 
 + *Substructural & Pass-Mode Minimization (`L0101`--`L0105`):* Narrows overbroad `inout` field footprints under a single binder (`inout shard: WorkerShard` -> `inout shard.{metrics, config}: WorkerShard`, preserving function arity while freeing unreferenced fields for caller `[T-CallProj]` borrows), contracts unused capabilities from `eff [...]` (`L0102`), and demotes read-only `inout` or `copy` `sink` parameters to `in` (`L0103`).
-+ *Arena Demotion & `@fip` Reuse (`L0204`--`L0205`):* Flags non-escaping `Alloc` collections eligible for bounded `Region` storage (requiring a verified capacity bound and matching failure semantics before removing `Alloc`) and identifies `@fip` constructor-reuse opportunities (#link(<ch-12-4>)[Section 13.4]).
++ *Arena Demotion & `@fip` Reuse (`L0204`--`L0205`):* Flags non-escaping `Alloc` collections eligible for bounded `Region` storage (requiring a verified capacity bound and matching failure semantics before removing `Alloc`) and identifies `@fip` constructor-reuse opportunities (#link(<ch-12-4>)[Section 13.4]). The rule reports a box or a sequence with a stated capacity; the opt-in `unsized_region_demotion` check reports a sequence that grows without one.
 + *Loan Hazards, Canonicalization, Package Authority & Sugar Folding (`L03xx`--`L06xx`):* Detects checked arithmetic inside active loan hazards (`L0301`), algebraic/SIMD simplifications (`L0302`), unused `Loom.toml` `capability_ceiling` grants (`L0401`), compile-graph `sugar` folding (`L0501`--`L0503`), and curated correctness/performance idioms (`L0601`--`L0633`).
 
 Every `--fix` candidate verifies `ScopeSet` hygiene, interior comment preservation (suppressing automatic sugar folding when a replaced span contains non-trivial interior comments), optional `--semver-safe` public-interface stability, and full `check(parse(S'))` + idempotent `stylus::format(S')` replay before writing edits.
@@ -6423,7 +6669,10 @@ missed_fip_opportunity     = "warn"     # L0205
 vesper lint src/lib.ves                          # Human-readable multi-span diagnostics
 vesper lint src/lib.ves --fix --semver-safe      # Hygiene- & SemVer-gated CST autofixes
 vesper lint src/lib.ves --json --config ci.toml  # Machine-readable JSON report (schema_version 1)
+vesper lint . --target x86_64-pc-windows-msvc    # Lint the package's Windows sources
 ```
+
+In a package, `vesper lint --target <triple>` first checks the package as `vesper check --target <triple>` does. It lints the sources and `.vsys` conditions that the target selects. A package that the check refuses is not linted, and the run is invalid. A package that the checker cannot check yet is linted and reported as partial, never as passed.
 
 Across the C ABI boundary between the Vesper CLI layer and host I/O (`hc_lint_run`), standard-output write failures (such as broken pipes or `/dev/full` redirection) are caught before unwinding across `extern "C"`; the toolchain exits with code `101` without aborting. Oversized inputs deterministically return structured `LintError` diagnostics (`"type complexity limit"` or `"candidate byte limit"`) without stack overflow or unbounded intermediate allocation.
 
@@ -7098,10 +7347,14 @@ Several rules also hold named checks for code that a form of the language writes
     [`L0103`],
     [`write_only_inout`],
     [A private function only writes an `inout` struct, so the parameter can be `out` and its callers need no placeholder value.],
-    [advice],
+    [`--fix`],
     [`L0103`],
     [`colorless_callback`],
     [A callback parameter with no effect row is only called, so the function can take a row variable `[e: eff]`.],
+    [advice],
+    [`L0204`],
+    [`unsized_region_demotion`],
+    [A sequence with no stated capacity grows and stays local. The rule itself reports allocations whose size is stated.],
     [advice],
     [`L0205`],
     [`rebuilt_variant`],
@@ -7671,7 +7924,7 @@ let task = kernel_next_task_choosing(inout kernel, FuzzSource::draw_schedule(1))
 
 The evaluator also runs a tape symbolically. Each of its first 64 value choices is a bit vector, and the arithmetic on integers up to 64 bits and on `bool`, the comparisons, casts and patterns that depend on those choices, with the `assume_guard` conditions and the `bool` it returns, form the path the case takes. For a tape that reaches a new branch, the fuzzer turns each branch of its path the other way and solves for choices that follow it, with `@vesper/sundance`'s bit-vector circuits and SAT search, so a guard such as `x *% 3 +% 7 == 1000` is passed too. Every other operation, signed division and remainder among them, keeps the value the run computed. A branch whose circuit passes the size or search limit, or that shifts a signed value right by a drawn amount, is left to mutation.
 
-`--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters.
+`--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters. A scalar parameter is a `bool` or an integer of at most 64 bits. A scalar target whose result is `bool` fails when it returns `false`, except under `--differential`, where it fails when the two results differ.
 
 A file under a package's `src/` that has `use` imports is checked and run as a module of that package, so its target may call what it imports. `--native` and `--native-coverage` take a file that imports no package.
 
@@ -7907,6 +8160,8 @@ theorem reverse_watch_finds_latest_mutation (xs : List Nat) (t h : Nat)
 === 24.1 Deterministic Hardware Microbenchmarking and Regression Guarantees
 <ch-23-1>
 Metronome reads hardware counters in user space through `x86_64` RDPMC over mapped `perf_event_open` pages (opened via `.vsys`), macOS Apple Silicon kpc counters, and AArch64 `PMCCNTR_EL0`, at an estimated ~12 cycles per read. Counters cover retired instructions, reference cycles, cache misses, branch mispredictions, and Intel/Arm Top-Down Microarchitecture Analysis (TMA) slots. A separate SSA + `SimPulse` virtual-cost mode (`vesper bench --deterministic`) targets 0.00 percent variance. Comparisons against Criterion (5–15 percent wall-clock variance on shared CI) and `iai-callgrind` (20x–50x slowdown) require specified experiments, and deterministic model costs do not establish constant native execution time.
+
+`vesper bench` measures checked source kernels: nongeneric functions with scalar parameters and results that are pure except for `eff [Isa[..]]`, started from a pure entry that takes no arguments. Bodies may loop (`for` over an integer range, `while`, `loop`) and hold fixed-width `Vec` and `Mask` locals (#link(<ch-13>)[Chapter 14]). A looping kernel first runs once in the evaluator and is refused unless it returns within 50,000,000 steps, and one command stops measuring after 10 seconds. The evaluator runs the fixed-width x86-64 profiles and no scalable ones, so a looping kernel is also refused when it asks `Isa::supported` about `Avx2` or `Avx512` on a host that lacks it, or about `Sve2` or `Rvv1` on a host that has it. `--asm` and `--expect-vectorized` read the optimized CLIF, so they describe the code that is measured. `--expect-vectorized` passes when a measured function has a vector instruction, and fails for a scalar loop.
 
 Subtle 3 to 8 percent benchmark shifts in C++ and Rust often turn out to be artifacts of 64-byte instruction-cache alignment or BTB aliasing when unrelated code changes link order (Curtsinger and Berger, _Stabilizer_). When running `vesper bench --compare`, Metronome compiles baseline and candidate libraries (`vesper build --lib` linked by `@vesper/layout-runner`, or in-process JIT modules) and alternates paired `A, B, B, A` (_Tango_-style) measurement quanta on a core-pinned thread while varying function entry-point padding offsets modulo 4 KiB across epochs (_Stabilizer_-style) to cancel thermal drift and instruction-cache alignment bias.
 
@@ -8997,9 +9252,9 @@ theorem step_conserves_total (op : Op) (s : State) :
 <ch-25-1>
 Ring reservations and acquired kernel references are modeled as linear values (`linear struct BpfRingSlot[T]`, `linear struct BpfSocketRef`). Acquisitions such as `bpf_ringbuf_reserve`, `bpf_kptr_xchg`, and `bpf_sk_lookup_tcp` pair with terminal releases (`bpf_ringbuf_submit`, `bpf_ringbuf_discard`, `bpf_sk_release`). Under `[T-Let]`, every control-flow branch must discharge the obligation, and *Lens* (#link(<ch-17>)[Chapter 18]) reports missing releases before kernel loading. Theorem 2 applies only to its formal fragment and does not verify the full eBPF integration.
 
-The Linux kernel eBPF verifier requires explicit `pkt_ptr + offset <= data_end` pointer comparisons before packet dereferences, and invalidates all packet pointers across packet-resizing helpers (`bpf_xdp_adjust_head`, `bpf_xdp_adjust_tail`). Vesper eBPF lowers `pkt.view_wire_at[W](offset)` into canonical `r_cursor = r_data + offset; if r_cursor + sizeof(W) > r_data_end goto bail` BPF sequences shielded from range-destroying passes, while typing packet-resizing helpers as `inout pkt: XdpPacketCtx` so `[T-CallProj]` statically ends every live `in hdr` packet view before `data`/`data_end` reload.
+The Linux kernel eBPF verifier requires explicit `pkt_ptr + offset <= data_end` pointer comparisons before packet dereferences, and invalidates all packet pointers across packet-resizing helpers (`bpf_xdp_adjust_head`, `bpf_xdp_adjust_tail`). In `vesper build --target bpf`, an XDP program takes its context as `in pkt: XdpPacketCtx`, and `pkt.view_wire_prefix[W]()` returns `Option[W]` for a `wire struct` `W`: it is `None` when the packet is shorter than `W`, after the guard `if data + sizeof(W) > data_end`. The value is a view, not a copy: each field read loads from the packet in the field's declared byte order, so a `u16be` field reads as a native `u16`. Fields of nested wire structs are read through them, `ByteArray` and `ZeroPad` fields hold `()`, and `i64` is the one signed type a view reads. A view is not compared or written through. Off the eBPF target the method returns `None`. Views at an offset (`view_wire_at`) and the packet-resizing helpers are not implemented.
 
-Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with no heap allocation, while #link(<ch-8-2>)[Section 9.2]'s `decreases` annotations compile to `bpf_loop` or verifier-certified bounded open-coded iterators.
+Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with no heap allocation. A `for` loop over a range with constant bounds compiles to one `bpf_loop` call, which the verifier checks as a callback rather than once per iteration; such a loop runs at most 8,388,607 times. Every other loop (`while`, `loop`, a range with a computed bound, or tail self-recursion) keeps its back edge, and the program loads only when the verifier can bound it.
 
 Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@btf_core` emits Compile-Once-Run-Everywhere (CO-RE) BTF field relocations without `bindgen` or host `clang`. Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
@@ -9063,6 +9318,8 @@ linear effect BpfMaps {
     fn discard_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T]) -> Unit;
 }
 ```
+
+`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
 
 === 28.3 Line-Rate XDP SYN-Flood Mitigator and Zero-Copy User-Space Consumer
 <ch-25-3>
@@ -9163,7 +9420,7 @@ Under `vesper build --unikernel`, hosted I/O handlers are replaced by *Silicon* 
 
 Forking thousands of serverless workers or agent sandboxes from a single memory snapshot creates a well-known cryptographic hazard in C, Go, and Rust guests: clones wake with identical CSPRNG state, identical TLS and QUIC packet-number counters, and identical session IDs, leading to AEAD nonce reuse on the first transmitted packet. `Mode::Linear` typestates alone do not prevent clone state reuse. Quiescing a unikernel (`AetherVm::quiesce_and_fork_snapshot`) consumes active *Vesper Vault* `AeadSealer` handles (`sink old_sealer`, #link(<ch-27-3>)[Section 30.3]) and suspends the VM until hypervisor wake yields a `Mode::Linear SnapshotResumeTicket` carrying the new 128-bit hardware VM Generation ID (VMGENID). The guest must derive a fresh sealer after resume and tear down inherited transport sessions before the fork, because reseeding does not rotate negotiated peer keys.
 
-Standard Firecracker `userfaultfd` (UFFD) lazy restore faults 4 KiB pages reactively over Unix domain sockets, stalling guest vCPUs on cold misses and duplicating read-only code and weights across VMs. Aether connects its host page server directly to *Vesper Loom*'s BLAKE3 content-addressed store (`~/.vesper/store/`, #link(<ch-10-2>)[Section 11.2]). Immutable `.text`/`.rodata` segments and *Vesper Tensor* quantized weights (#link(<ch-41>)[Chapter 44]) map across up to 50,000 concurrent microVMs on one bare-metal host via shared memfd `UFFDIO_CONTINUE` mappings, while mutable `VirtualArena` working-set pages stream proactively in 2 MiB batches via `io_uring` before vCPU entry.
+Standard Firecracker `userfaultfd` (UFFD) lazy restore faults 4 KiB pages reactively over Unix domain sockets, stalling guest vCPUs on cold misses and duplicating read-only code and weights across VMs. Aether connects its host page server directly to *Vesper Loom*'s BLAKE3 content-addressed store (`~/.vesper/store/`, #link(<ch-10-5>)[Section 11.5]). Immutable `.text`/`.rodata` segments and *Vesper Tensor* quantized weights (#link(<ch-41>)[Chapter 44]) map across up to 50,000 concurrent microVMs on one bare-metal host via shared memfd `UFFDIO_CONTINUE` mappings, while mutable `VirtualArena` working-set pages stream proactively in 2 MiB batches via `io_uring` before vCPU entry.
 
 Packed virtqueues originated in VirtIO 1.1; the guest driver and host VMM use #link("https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html")[VirtIO 1.2] packed virtqueues (`virtio-net`, `virtio-blk`, `virtio-vsock`) typed with padding-free `wire struct` descriptors (#link(<ch-15-2>)[Section 16.2]) and `Mode::Linear VirtqDescLease` obligations. Under Theorem 2, descriptor slots cannot leak on malformed frames, wrap over in-flight DMA buffers, or suffer hypervisor double-fetch TOCTOU races. Inside Intel TDX or AMD SEV-SNP confidential VMs, the driver reuses *Vesper Aegis* single-fetch bounce semantics (#link(<ch-28>)[Chapter 31]).
 
@@ -9318,9 +9575,11 @@ fn verify_tag_16_ct(
 }
 ```
 
+*Status:* Partly implemented. `@vesper/vault` declares `SecU8`, `SecU32`, `SecU64` and `SecMask64` as copy structs with named methods; `ConstTime::scope(in input, body)` takes a function of the input with the closed row `eff [ConstTime]`, sets `PSTATE.DIT` on an AArch64 processor with FEAT_DIT, and runs the function unchanged elsewhere; a scope cannot suspend, so no mode is saved across a fiber switch. A `ConstTime` function reads no slice: `load_sec_u64le` and `slot_load_sec_u64le` load a word before one, and `verify_tag_16_ct` loads the tag words and compares them in `verify_tag_words_ct`. `SecretSlot` holds bytes rather than a typed key, and `Vault::shred` zeroes the pages with volatile stores and a fence, reads them back, unmaps them, and zeroes 8 KiB of stack and the caller-saved registers. `AeadSealer` owns its key slot, chooses the algorithm at run time, and mints `NonceTicket` values that name their sealer. `open_in_place` consumes a linear `CiphertextFrame` and returns a linear `VerifiedPlaintext` or an error, and a sealer refuses an `AES-256-GCM` record longer than $2^14$ bytes. `SecVec`, `SecretSlab`, `split_wire_mut` framing and a machine-code audit of the constant-time functions are not implemented, and another package can name the fields of `AeadSealer` and `NonceTicket`. `packages/vesper-vault/README.md` lists what is and is not guaranteed.
+
 === 30.3 Linear `NonceTicket` AEAD Sealer and Post-Quantum `X25519MLKEM768` Session
 <ch-27-3>
-To prevent nonce reuse and enforce cipher-specific wear-out limits, `AeadSealer` constructs deterministic 96-bit AEAD nonces as `u32be(epoch) || u64be(seq)` (matching Aether's fork-epoch domain separation in #link(<ch-26-4>)[Section 29.4]) and mints one single-use `NonceTicket` per record. Rather than waiting for 64-bit counter wrap-around, `mint_nonce` enforces each cipher's NIST SP 800-38D / RFC 8446 §5.5 safety ceiling `Alg::MAX_RECORDS_BEFORE_REKEY` (for example, $2^(23.5)$ full-sized records for `AES-256-GCM` to keep multi-target collision advantage below $2^(-32)$), forcing key rotation well before birthday bounds degrade authenticity:
+To prevent nonce reuse and enforce cipher-specific wear-out limits, `AeadSealer` constructs deterministic 96-bit AEAD nonces as `u32be(epoch) || u64be(seq)` (matching Aether's fork-epoch domain separation in #link(<ch-26-4>)[Section 29.4]) and mints one single-use `NonceTicket` per record. Rather than waiting for 64-bit counter wrap-around, `mint_nonce` enforces each cipher's NIST SP 800-38D / RFC 8446 §5.5 safety ceiling `Alg::MAX_RECORDS_BEFORE_REKEY` (for `AES-256-GCM`, $2^(24.5)$ full-sized records of $2^14$ bytes each, the figure of RFC 8446 §5.5, which keeps a safety margin of about $2^(-57)$ for authenticated encryption under one key), forcing key rotation well before birthday bounds degrade authenticity:
 
 ```vesper
 // Wire header for encrypted WAL or RPC frames (28 bytes exact, 0 implicit padding):
@@ -9440,7 +9699,7 @@ Malicious hypervisors attack C and Rust enclaves through *double-fetch TOCTOU* b
 
 Under Intel TDX (`TDG.MEM.PAGE.ACCEPT`) and AMD SEV-SNP (`PVALIDATE`), accepting a Guest Physical Address (GPA) range twice or reading unaccepted dynamic pages enables VMM page-remapping and replay attacks. Aegis models hotplugged or remapped ranges as `Mode::Linear` obligations (`linear struct UnacceptedGpaRange`) that must be validated once and zero-initialized before yielding addressable `PrivateEnc` pages. Derived sealing keys live in *Vesper Vault* `AeadKeySlot` handles (#link(<ch-27-2>)[Section 30.2]) that shred on teardown.
 
-Conventional remote attestation quotes (`TDREPORT`, `SNP_GUEST_REQUEST`, Arm CCA `CCA_TOKEN`) prove only an opaque boot binary hash (`MRTD` / `MEASUREMENT`), which leaves relying parties trusting out-of-band build pipelines. Combined with *Vesper Loom*'s reproducible derivations (#link(<ch-10-2>)[Section 11.2]) and *Lean 4* `.olean` proof certificates (#link(<ch-8-4>)[Section 9.4]), `vesper build --tee` extends Runtime Measurement Registers with the `Loom.lock` Merkle digest (`RTMR[2]`) and the exported `lean_spec_mif` theorem fingerprint (`RTMR[3]`). Remote clients can then check cryptographically that an enclave runs audited, zero-`sorryAx` verified Vesper code.
+Conventional remote attestation quotes (`TDREPORT`, `SNP_GUEST_REQUEST`, Arm CCA `CCA_TOKEN`) prove only an opaque boot binary hash (`MRTD` / `MEASUREMENT`), which leaves relying parties trusting out-of-band build pipelines. Combined with *Vesper Loom*'s reproducible derivations (#link(<ch-10-5>)[Section 11.5]) and *Lean 4* `.olean` proof certificates (#link(<ch-8-4>)[Section 9.4]), Vesper binds a quote to the dependency set and the proofs it was built from. `vesper build --tee` writes `<executable>.tee.json`, which records the value a zeroed TDX register holds after one extension with the executable's BLAKE3 digest, and the same for a CCA REM. For a package with a `Loom.lock` it also records the lockfile's BLAKE3 digest and the value `RTMR[2]` holds after one extension with it. The build performs no hardware extension: a guest extends its own registers. Extending `RTMR[3]` with the Lean theorem interface digest `lean_spec_mif`, which lets remote clients check that an enclave runs audited, zero-`sorryAx` verified code, is proposed: no build emits that digest.
 
 Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) models enclave ingress pipelines and RA-TLS relying-party verifiers to prove that hypervisor mutations to shared memory after `snapshot_from_host_bounce` cannot affect enclave state or control flow.
 
@@ -9845,7 +10104,7 @@ theorem telemetry_point_json_roundtrip (pt : TelemetryPoint) :
 <ch-30>
 #chapter-deck[Canonical Encodings, Secret Parsing, Arrow IPC Views, and Stream Tails]
 
-*Vesper Grammar* (`@vesper/grammar`, self-hosted in `crates/vesper-grammar/vesper`) covers binary formats, protocol framing, codecs, and an LL($k$)/PEG grammar compiler. Supported formats include Protocol Buffers (paired with hermetic `.proto` build-time code generation in #link(<ch-10-10>)[Section 11.10]), Cap'n Proto, and Apache Arrow IPC. The design draws on *Vest* (_Verified, Secure, High-Performance Parsing and Serialization for Rust_, Cai et al., USENIX Security 2025) and *EverParse / ASN1\** (_Provably Correct Non-Malleable Parsing for ASN.1 DER_, Ni et al., ACM CCS 2025). Contracts cover canonical encodings (`@wire_grammar(canonical = true)`), secret parsing (`@secret_grammar`), Domain-1 views, and linear `UnconsumedTail` leases; each requires evidence for its supported format and fragment.
+*Vesper Grammar* (`@vesper/grammar`, self-hosted in `packages/vesper-grammar`) covers binary formats, protocol framing, codecs, and an LL($k$)/PEG grammar compiler. Supported formats include Protocol Buffers (paired with hermetic `.proto` build-time code generation in #link(<ch-10-10>)[Section 11.10]), Cap'n Proto, and Apache Arrow IPC. The design draws on *Vest* (_Verified, Secure, High-Performance Parsing and Serialization for Rust_, Cai et al., USENIX Security 2025) and *EverParse / ASN1\** (_Provably Correct Non-Malleable Parsing for ASN.1 DER_, Ni et al., ACM CCS 2025). Contracts cover canonical encodings (`@wire_grammar(canonical = true)`), secret parsing (`@secret_grammar`), Domain-1 views, and linear `UnconsumedTail` leases; each requires evidence for its supported format and fragment.
 
 === 33.1 Canonical Non-Malleability, Secret Parsing, and Arrow IPC Guarantees
 <ch-30-1>
@@ -9857,7 +10116,7 @@ Parsing decrypted PKCS\#8 private keys, TLS 1.3 inner plaintexts, or *Vesper Aeg
 
 Grammar validates *Apache Arrow IPC* `RecordBatch` envelopes in place over *Hardware Domain-1* `DmaSlab` pages (#link(<ch-12-3>)[Section 13.3]). Its 64-byte-aligned validity bitmaps and value buffers feed *Vesper Vector* `VVec` registers (#link(<ch-13>)[Chapter 14]) directly, with no per-message heap vectors or atomic reference counts. It also decodes *Protobuf* wire streams via SIMD tag and varint dispatch directly into 16-wide *Vesper Strata* `TiledSeq` (`AoSoA`) cache tiles inside a lexical `Region`.
 
-Ignoring trailing bytes after a framed message is a common root cause of HTTP/2, gRPC, and Kafka request-smuggling bugs. `parse_framed` returns `(Msg, UnconsumedTail)` where `linear struct UnconsumedTail` is `Mode::Linear`. Under Theorem 2 and `[T-Let]`, callers must either assert end-of-frame emptiness (`assert_eof`) or pass `UnconsumedTail` to the next pipelined frame on *Vesper Pulse* or *Vesper Warp* streams (#link(<ch-14>)[Chapter 15] and #link(<ch-32>)[Chapter 35]). Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) checks *Parser-Serializer Mutual Inversion* and *Byte-Unique Non-Malleability*.
+Ignoring trailing bytes after a framed message is a common root cause of HTTP/2, gRPC, and Kafka request-smuggling bugs. `fr_parse_framed` returns a frame's payload range with an `UnconsumedTail`, a `linear struct`. Under Theorem 2 and `[T-Let]`, callers must either assert end-of-frame emptiness (`assert_exact_eof`) or take its bounds (`advance_stream_cursor`) to parse the next pipelined frame on *Vesper Pulse* or *Vesper Warp* streams (#link(<ch-14>)[Chapter 15] and #link(<ch-32>)[Chapter 35]). Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) checks *Parser-Serializer Mutual Inversion* and *Byte-Unique Non-Malleability*.
 
 === 33.2 Padding-Free Arrow IPC Buffers, Linear UnconsumedTail Leases, and Canonical Combinators
 <ch-30-2>
@@ -9877,27 +10136,24 @@ wire struct ArrowFieldNodeWire {
 }
 
 // Mode::Linear trailing-byte lease: prevents silent trailing-data truncation & request smuggling!
-linear struct UnconsumedTail {
-    next_offset: usize,
-    total_len: usize,
+pub linear struct UnconsumedTail {
+    next_offset: u64,
+    total_len: u64,
 }
 
 impl UnconsumedTail {
-    // Discharges linear obligation ONLY if zero trailing bytes remain in the authenticated frame:
-    fn assert_exact_eof(sink self) -> Result[Unit, ParseError] eff [Fail[ParseError]] {
+    // Raises TrailingBytes at the first byte left over, with the number of bytes left in `a`:
+    pub fn assert_exact_eof(sink self) eff [Fail[GErr]] {
         let UnconsumedTail { next_offset, total_len } = self;
         if next_offset != total_len {
-            Fail::raise(ParseError::TrailingBytesForbidden {
-                remaining: (total_len - next_offset) as u32,
-            });
+            Fail::raise(GErr { kind: TRAILING_BYTES, offset: next_offset, a: total_len -% next_offset, b: 0 });
         }
-        Ok(())
     }
 
-    // Transfers exact pipelined remainder to the next frame parser in a stream loop:
-    fn advance_stream_cursor(sink self) -> (usize, usize) {
+    // The remainder's (start, end) in the input the frame came from, for the next frame parser:
+    pub fn advance_stream_cursor(sink self) -> P2 {
         let UnconsumedTail { next_offset, total_len } = self;
-        (next_offset, total_len)
+        P2 { a: next_offset, b: total_len }
     }
 }
 
@@ -10000,7 +10256,7 @@ theorem canonical_leb128_2byte_rejects_overlong
 
 === 33.5 Canonical Non-Malleable LEB128 Decoder and Arrow Buffer Verifier (`@vesper/grammar`)
 <ch-30-5>
-`@vesper/grammar` (`crates/vesper-grammar/vesper`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for `@wire_grammar(canonical = true)` combinators, constant-time length-bounded `@secret_grammar` cursors, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators.
+`@vesper/grammar` (`packages/vesper-grammar`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for `@wire_grammar(canonical = true)` combinators, constant-time length-bounded `@secret_grammar` cursors, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators.
 
 
 == 34. Vesper Beacon: Distributed TraceContext and OTLP-Arrow Telemetry
@@ -10156,7 +10412,7 @@ theorem stream_noninterference (fp : String → Nat) (cap : Nat) (d : List Strin
 
 === 34.5 Self-Hosted Telemetry and OTLP-Arrow Core (`@vesper/beacon`)
 <ch-31-5>
-`@vesper/beacon` (`packages/vesper-beacon`) implements zero-allocation 55-byte W3C `traceparent` v00 parsing (rejecting uppercase hex and all-zero `trace_id`/`span_id` values per specification), linear `ActiveSpan` completion into 16-row `SpanTileRow` AoSoA rings, and 256-bucket core-local octave-subdivided logarithmic histograms (`FastLogHistogram`, under 2% relative error across nanosecond-to-hour ranges in 2 KiB of L1 cache with zero atomic contention via `inout shard.telemetry`). `packages/vesper-beacon-arrow` serializes dictionary-compressed OTLP-Arrow (`OTAP`) batches and streams them over *Prism* HTTP/2 gRPC.
+`@vesper/beacon` (`packages/vesper-beacon`) implements zero-allocation 55-byte W3C `traceparent` v00 parsing (rejecting uppercase hex and all-zero `trace_id`/`span_id` values per specification), linear `ActiveSpan` completion into 16-row `SpanTileRow` AoSoA rings, and 496-bin core-local log-linear histograms (`FastLogHistogram`: values below 16 are exact, and each octave above splits into 8 bins, so a bin is at most 12.5% of its lower bound wide and its midpoint is within about 6% of any value in it, across all of `u64`; counts and one exemplar span id per bin take about 8 KiB, with no atomic contention through `inout`). `packages/vesper-beacon-arrow` serializes dictionary-compressed OTLP-Arrow (`OTAP`) batches and streams them over *Prism* HTTP/2 gRPC.
 
 
 == 35. Vesper Warp: Kernel-Bypass QUIC/TCP and BBRv3 Networking
@@ -10541,7 +10797,13 @@ For end-to-end resilience and production inspection, `vesper test --sim` runs th
 
 === 36.6 Self-Hosted Router and Runtime Core (`@vesper/prism`)
 <ch-33-6>
-`@vesper/prism` (`packages/vesper-prism`) and `@vesper/prism-h3` (`packages/vesper-prism-h3`) are Vesper-only packages with no Rust crate counterparts. `@vesper/prism` implements the compressed radix-tree route matcher, typed path-segment extraction, `Responder` typestate transitions (`HeadersPending -> StreamingBody | UpgradedWebSocket -> ResponseSent`, including `RST_STREAM` / `STOP_SENDING` peer-disconnect disposal), and the `@route` effect-row auditor that rejects unintended global `Alloc` dependencies in favor of per-request `req: Region` arenas; `@vesper/prism-h3` layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams.
+The Prism packages are Vesper-only, with no Rust crate counterparts.
+
+`@vesper/prism` (`packages/vesper-prism`) is the server a program starts. It serves HTTP/1.1 and RFC 6455 WebSocket over TCP on Linux and macOS, many connections on one thread, with limits on the number of connections, on how long a request may take to arrive and on how long a connection may be silent. `server_listen` opens it. `serve`, or one `server_step` at a time, calls the program's handler with the decoded request and a `linear` `Responder[HeadersPending]`, which the handler turns into the `ResponseSent` it returns. An abortable effect cannot be performed while the responder is live (`E0402`). `examples/prism-server` is a complete program.
+
+`res.upgrade_websocket(in request)` accepts a WebSocket handshake, and `serve_websocket`, or `server_step_websocket`, then calls a second handler once for each thing that happens to the session: it opens, a text or binary message arrives, it closes. The call takes a `linear` `WsSession` and returns the `WsReply` it turns into, by `keep` or `close_gracefully`, so no path leaves the session undecided. Sessions are event-driven rather than a loop inside the request handler, because the server runs on one thread. `server_send_text` and `server_send_binary` push to a session from outside its calls. `@vesper/prism-websocket` holds the handshake value and the frame codec. No extension, such as compression, is negotiated.
+
+`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. HTTP/2 stops at framing (`@vesper/prism-http2`) and HPACK (`@vesper/prism-hpack`). Streaming response bodies, per-request `Region` arenas and the `@route` effect-row auditor are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
@@ -10750,7 +11012,7 @@ theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
 
 === 38.1 Compile-Time SQL, Buffer-Pool Pin Conservation, and AoSoA Guarantees
 <ch-35-1>
-`@sql` replays `migrations/*.sql` DDL into an in-memory catalog and checks SQL syntax, join nullability, bind-parameter types, and output `AoSoA` schemas at compile time. The macro executes in *Forge*'s fuel-metered `wasm32-wasip2` Wasmtime sandbox (`macro_emits_effects = []`; #link(<ch-10-2>)[Section 11.2] and #link(<ch-6-4>)[Section 7.4]) using only declared migration inputs, with no network or ambient filesystem access. The 100-microsecond check target requires a stated catalog and workload.
+`@sql` replays `migrations/*.sql` DDL into an in-memory catalog and checks SQL syntax, join nullability, bind-parameter types, and output `AoSoA` schemas at compile time. The macro executes in *Forge*'s fuel-metered `wasm32-wasip2` Wasmtime sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4] and #link(<ch-10-5>)[Section 11.5]) using only declared migration inputs, with no network or ambient filesystem access. The 100-microsecond check target requires a stated catalog and workload.
 
 Conventional C++ and Rust storage engines (`SQLite`, `RocksDB`, `redb`, `LeanStore`) guard cached 4 KiB and 16 KiB B+Tree pages with atomic pin counts (`Arc` or `AtomicU32`). Atomic pins cause cross-core cache-line contention on root and internal pages and risk buffer-pool exhaustion when an error path skips an unpin. Quarry pairs optimistic lock-coupling (`PageEpoch`) for latch-free internal traversal with `linear struct PagePin[Access]` (`Shared` or `Exclusive`) for leaf mutations and scans. Under Theorem 2 and `[T-Let]`, every pinned frame must be released via `pool.unpin(sink pin)` or `pool.unpin_dirty(sink pin, wal_lsn)` on every control-flow path.
 
@@ -11854,6 +12116,8 @@ linear effect RtBus {
 <ch-40-3>
 Decorating a callback with `@realtime` adds `Realtime` to its effect row, so Stage 3 rejects suspending and allocating effects and `vesper build` runs the Stage 5 realtime verifier over everything the callback calls. The attribute takes two optional arguments, each a positive integer. `stack_budget_bytes` bounds the worst-case stack depth of the callback, its own frame plus the deepest chain of callees: a build whose emitted frames need more fails with `rt-stack-budget`. Stack depth is a property of machine frames, so `vesper check` and `vesper run` accept the argument without measuring it. A `--verify-policy` root that states its own budget overrides the attribute's. A function that the build does not emit on its own, because it is inlined into its callers or unreachable from the entry, is reported and its budget is not measured. `period_us` states the callback period in microseconds. It is a declaration only: no stage computes execution time or checks a deadline.
 
+Every loop the realtime verifier reaches needs a bound. A native build derives one from the emitted code for a loop that compares a counter with a constant and moves it by a constant step on every iteration, such as `for i in 0..4`, a `for` over a fixed-size array or `while i < 8 { i = i +% 1; }`. The counter must not be able to wrap around before the test fails, so `while i <= u64::MAX` has no bound. A loop without a derived bound, such as one over a sequence of unknown length, fails with `rt-unbounded-loop` at the loop, unless a `--verify-policy` gives its function a bound in `loop_bounds`. The policy's `max_loop_iterations` limits either bound; the derived bound of nested loops is the product of their trip counts, and a trip count or product larger than `u64::MAX` is not a bound. Bounds are derived from optimized code, so under `--no-opt` a loop needs a policy bound. `vesper check` and `vesper run` do not bound loops.
+
 The quantum below declares a 4 KiB stack budget and a 1333 µs period, and processes sample-accurate parameter sub-slices with *Vesper Vector* (`VVec`, #link(<ch-13>)[Chapter 14]):
 
 ```vesper
@@ -12139,7 +12403,9 @@ The first three developments compute aggregate kinds by joining effective field 
 
 `lean/CodegenValidation.lean` provides an executable conservative range validator for finite data-row streams. It propagates kinds through constants, arithmetic, comparisons, and copies between frame areas, replacing stale destination facts on every write. Its `validation_sound` theorem establishes the straight-line simulation's semantic operand obligations for every initial store satisfying the supplied facts without executing a concrete store. `validated_closed_program` removes input-range assumptions for accepted programs starting with no facts. Checked examples cover overflow, aliased destinations, frame copies, stale-fact rejection, and unrepresentable Boolean operands. Successful remainder results retain a proved range, including the signed minimum divided by minus one; control rows and calls are rejected by this straight-line validator. The production backend uses the separate flow validator described below.
 
-`lean/CodegenFlowValidation.lean` checks range and guarded certificates across branches and back edges. Its framed checker validates call entry and return summaries, including non-returning calls. `CodegenFailScope.ScopedVariants.checked_scoped_guarded_entry_prefixes` proves finite-prefix simulation from a certified entry through caught failures. `CodegenCallEncoding` checks selected call, jump, and zero-branch encodings for AArch64, RV64, and x86-64 under their displacement bounds, and its row-order layout relates both successors of a zero branch to physical offsets. The self-hosted code generator retries failed range checks with guarded analysis for branched programs, including the mixed enum and implicit `Fail` fixtures. Signed and unsigned reads of heap words and selected failure payloads establish full-width range facts while preserving the selected machine word. Verified builds require a certificate by default. The RV64 heap-row simulation assumes that the word index lies in the allocated heap; heap-bound verification and full compiler correspondence remain open.
+`lean/CodegenFlowValidation.lean` checks range and guarded certificates across branches and back edges. Its framed checker validates call entry and return summaries, including non-returning calls. `CodegenFailScope.ScopedVariants.checked_scoped_guarded_entry_prefixes` proves finite-prefix simulation from a certified entry through caught failures. `CodegenCallEncoding` checks selected call, jump, and zero-branch encodings for AArch64, RV64, and x86-64 under their displacement bounds, and its row-order layout relates both successors of a zero branch to physical offsets. The self-hosted code generator retries failed range checks with guarded analysis for branched programs, including the mixed enum and implicit `Fail` fixtures. Signed and unsigned reads of heap words and selected failure payloads establish full-width range facts while preserving the selected machine word. Verified builds require a certificate by default.
+
+For RV64, `lean/CodegenHeapBounds.lean` derives the heap-row premise from a checked allocation and a view of that allocation. The allocator reserves seven global words. The remaining capacity bounds the sum of its cursor and the requested word count. The view check relates the pointer in the source slot to the allocation start plus a skip, bounds the view by the allocation and checks the offset against the view. Under frame correspondence, the effective word is in the heap and its address is aligned, does not wrap and lies outside the frame. The caller must establish that this allocation is live and that the view describes the actual access.
 
 For finite balanced calls, `FrameBytes.checked_scoped_frame_bytes` in `lean/CodegenCallEncoding.lean` checks the AArch64 and x86-64 stack effects of encoded calls, frame entry, selected stores, and returns, while the separate call-entry proof covers non-returning summaries. These results assume the compacted row layout without extra abort stubs, reachable targets, frames smaller than $2^24$ bytes, and an accessible stack with nonwrapping addresses separate from the heap. This stack model takes ordinary control edges and result values from the source execution. In `lean/CodegenFrameImage.lean`, `FrameImage.checked_scoped_image` derives the same stack effects from checked function-body bytes. For RV64, `Rv64CompactedBodyTrace.simulates_image` executes balanced traces with nested calls and caught failures from checked function-body bytes under the frame and memory correspondence, the reload invariant, and the trace’s bounds and scratch-state premises.
 
@@ -12147,7 +12413,7 @@ For each target, fixing the checker inputs determines at most one accepted byte 
 
 In `lean/CodegenImageExit.lean`, the image checks imply that linked calls are in range. For RV64, the image must have an aligned base and fit without address wraparound. A relational postcondition lets the callee’s result and return site depend on its initial scratch state, while still requiring a source trace for each such state. Nested calls can reach an uncaught data failure: on AArch64 and x86-64, the proof follows stack changes and explicit trap branches, and uncaught exits stop at supplied external addresses before the stub or operating system runs.
 
-For a failing data row, `lean/CodegenFailureEdges.lean` locates the first failing operation after reload elimination and shows that its prefix preserves memory. On AArch64 and x86-64 it decodes the actual branch and computes the handler or external exit address from the abstract operation inputs, leaving the preceding native arithmetic and flag updates outside the proof.
+For a failing data row, `lean/CodegenFailureEdges.lean` locates the first failing operation after reload elimination and shows that the prefix leading to it preserves memory. The model computes AArch64 NZCV and the relevant x86-64 overflow, carry and zero flags from the selected instruction prefix. It checks the taken condition and decodes the branch in the accepted image to recover the handler or external exit address. Register tests read the indicated words directly. These results start from related input registers and cover the emitted instruction patterns in the model.
 
 The matrix below describes local properties of the listed models, not proofs of the corresponding full implementation. In particular, capsule admission assumes the supplied graph evidence, slice coverage does not imply initialized memory, and ghost list filtering is not operational erasure equivalence (Section A.4 identifies the separate operational model). Refinement snapshots connect directly to the effect-place encoding: `RefinementPlaces.heap_post_is_lens_post` identifies the heap assignment predicate with the lens contract, and `heap_patch_preserves_refinements` proves it for patching through any resolved heap-field lens. The additional `lean/TypedPlaceRefinements.lean` bridge uses the values, field writes, frames, and resolved borrow slots of `MetatheoryPlaces`. Its `stack_snapshot_and_borrow_soundness` combines an exact snapshot postcondition with the borrow invariant and per-identity resource balance; initialized roots and same-typed replacement values justify its lens laws. Exchanging a linear payload must return or consume the old owner, because a logical snapshot alone does not make overwriting it safe. The proof rejects assignment over a live linear root and shows why an uninitialized path cannot use the same lens laws. For simultaneous updates, `RefinementPlaces.together_lawful` requires independent getters and commuting setters, which two aliased names do not satisfy. `TypedPlaceRefinements.swap_refinement_and_ownership` snapshots both fields together and preserves identity counts and freshness. `frame_swap_matches_lens` and `own_swap_operational_step` identify that update with the mutable-place machine's swap step, including a worked exchange of two linear handles. Allocation and a source dependent-type checker remain open.
 
@@ -14173,7 +14439,9 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [#_matrix-citations("", "FiberLease", "Vesper.FiberLease.Worker", "dispatch_decoded", "dispatch_strict", "interrupted", "validates_exactly", "fault_iff", "validated_attempts", "validated_history", chapter: 1)],
   [Lean reads the Rust dispatch guards and rejects both a truncated import and an appended return. After any number of cancellation wrappers, exactly the events matching the supplied task state reach the cancellation check. All others fault.],
   [#_evidence("QueueCorrespondence", "initial", "push", "spawn", "yielded", "io", "read", "narrow", "empty", "pop")],
-  [The emitted scheduler appends fresh, yielded and completed slots in order. Pop returns the first live slot and resets an exhausted queue. Array lengths, including the result of each push, must fit in a word.],
+  [The emitted scheduler appends fresh, yielded and completed slots in order. Pop returns the first live slot. Once the consumed slots are at least as many as the live ones, it moves the live entries to the front and drops the rest, and for $n$ entries left behind the emitted fuel equation succeeds at depths of at least $3 n + 8$. Array lengths, including the result of each push, must fit in a word.],
+  [#_evidence("QueueCorrespondence", "shift_round", "shift_stop", "shift_fuel", "stop_fuel", "compact_suffix")],
+  [Each pass of the compaction loop moves one live entry forward. Opening that loop at its back edge gives the live suffix in order, independently of the residual function, and the emitted fuel equation reaches the same state.],
   [#_evidence("QueueCorrespondence", "mark_head", "advance", "finish", "cancel_suffix", "cancel_all", "short_suffix", "cancel_short")],
   [Cancellation marks exactly the live suffix. For $n$ pending entries the emitted fuel equation succeeds precisely at depths of at least $3 n + 4$.],
   [#_evidence("QueueCorrespondence", "round_more", "round_done", "executable_suffix", "cancel_exact")],
@@ -14272,8 +14540,45 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The effect checker's extracted call test passes exactly when the callee carries every capability of the caller, so accepted calls keep the first function's capabilities down a call chain of any length. It does not cover the effect-graph model or how the checker reads a row.],
   [#_evidence("ReleaseContract", "passing_mode_by_value_or_pointer", "emitted_abi_chain_tables")],
   [Compatible upgrades keep by-value and by-pointer passing modes, and required symbol-table lookups carry across two consecutive upgrades.],
-  [#_evidence("BootstrapDdc", "end_to_end_verified_codegen_simulation", "ddc_eliminates_seed_trojan_on_compiler", "gate_accepts_only_fixed_point", "gate_eliminates_seed_trojan")],
-  [In the bootstrap and DDC model, an accepted quorum gate implies a Stage 2 and Stage 3 fixed point and, under reference-compiler agreement, rules out seed divergence. Verified witnesses compose with backend simulation.],
+)
+
+*Evidence for #link(<ch-9>)[Chapter 10].* The left column gives the file under `lean/`, the namespace and the theorem names. For example, after importing `RewriteWitness`, use `#check Vesper.RewriteWitness.Dag.replay_sound` to inspect the hypotheses of the replay theorem.
+
+#let _build-evidence(module, ns, ..names) = [
+  #text(weight: "bold", size: 8pt, module + ".lean")
+  #linebreak()
+  #text(style: "italic", size: 8pt, "Vesper." + ns)
+  #linebreak()
+  #_matrix-citations("", module, "Vesper." + ns, chapter: 10, ..names.pos())
+]
+
+#table(
+  columns: (46%, 54%),
+  align: (left, left),
+  inset: (x: 7pt, y: 5pt),
+  table.header([*Chapter 10 theorems*], [*Guarantees and assumptions*]),
+  [#_build-evidence("BootstrapDdc", "BootstrapDdc", "gate_accepts_only_fixed_point", "gate_accepts_identical_artifacts", "attested_obligations", "two_build_bytes", "two_build_ddc")],
+  [Agreement of the digests, a quorum of distinct operators and the modeled evidence checks. Compiler correspondence assumes provenance and a faithful independent build. Direct comparison supplies the equality that the digest proof derives from injectivity.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness", "congr_checked", "congr_wrapping", "guarded_mul_zero_at", "r06_mul_zero")],
+  [Equalities lift through the same typed operator. Removing the discarded operand of a checked multiplication requires a proof that the operand always returns.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Dag", "replay_sound", "conclusion_sound", "guarded_example", "overflow_cannot_replay")],
+  [Each decoded row preserves evaluation under every substitution permitted by the rule. A proof can justify the product with a total operand. It cannot erase the overflowing addition.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Destination", "write_once", "no_age_escape", "filled_on_return", "closed_on_exit")],
+  [The hole trace respects single filling and the depth of values. Each hole in a returning block is filled. A failed block may also close a hole by abandoning it.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Region", "bump_elision", "accepted_bumps", "word_gap_exact", "word_gap_aligned", "wire_bumps", "installed_byte_bump")],
+  [For power-of-two alignments the word mask computes the least padding. The grade covers padding and data at every step, and the address fits a word.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Handler", "tail_fusion", "abort_preserves_live")],
+  [Tail fusion preserves the answer and threaded state. Discarding frames with no live linear values preserves the total live count.],
+  [#_build-evidence("RewriteWitness", "RewriteWitness.Simd", "map_refines_scalar")],
+  [A full vector of matching lanes reads in bounds and returns the scalar results in order.],
+  [#_build-evidence("CodegenFailureEdges", "CodegenCallEncoding.FailureEdges", "add_flags", "sub_flags", "add_branches", "sub_branches", "mul_branches", "unsigned_mul_branches", "neg_branches", "division_branches", "narrow_branches", "zero_branches")],
+  [The instruction prefixes compute the branch conditions on related input words. The arithmetic tests characterize both the overflow and the in-range cases.],
+  [#_build-evidence("CodegenFailureEdges", "CodegenCallEncoding.FailureEdges", "high_signed_word", "checked_failure", "checked_caught_edge", "checked_uncaught_edge")],
+  [Starting from the related input words, the modeled instruction prefix sets the flags for a failing row and the decoded branch reaches the linked target.],
+  [#_build-evidence("CodegenHeapBounds", "VerifiedCodegen.Rv64.Sem.HeapBounds", "heap_alloc", "physical_word", "allocation_success", "allocated_row_sim", "checked_compacted_prefix")],
+  [The allocation checks and pointer origins establish heap bounds through a compacted RV64 trace. A valid frame supplies the aligned, disjoint physical layout.],
+  [#_build-evidence("BootstrapDdc", "BootstrapDdc", "end_to_end_verified_codegen_simulation", "ddc_eliminates_seed_trojan_on_compiler", "gate_eliminates_seed_trojan")],
+  [The abstract simulations compose when their observations agree. The bootstrap results assume a faithful reference computation.],
 )
 
 === A.2 Core Substructural Calculus and PCG Disjointness (`lean/MetatheoryAppendix.lean`)
@@ -14281,7 +14586,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
 
 ```lean
 -- lean/MetatheoryAppendix.lean
--- Appendix A model from the refreshed §41 design, repaired for Lean 4.35.
+-- Appendix A model from the refreshed §41 design, repaired for Lean 4.37.1.
 -- This is the source's small one-binding calculus, not the production compiler.
 -- tLet forces an empty residual frame. Closed programs terminate with preserved
 -- result types and exhaust each freshly minted identity exactly once.

@@ -1468,6 +1468,8 @@ fn entry_value(inout d: D, in src: Slice[u8], x: Ent, t: u64) -> bool {
 const LINTS_TABLE: Str = "lints";
 const VERIFY_TABLE: Str = "verify";
 const EMBED_TABLE: Str = "embed";
+const BUILD_DEPENDENCIES_TABLE: Str = "build-dependencies";
+const CODEGEN_STEPS: Str = "codegen";
 
 // Anvil, lint and the contract gate read their tables from the original
 // document. None of their policy belongs in the production dependency graph's
@@ -1475,11 +1477,17 @@ const EMBED_TABLE: Str = "embed";
 fn tool_table(in doc: Doc, entry: Ent, schema: u64) -> bool {
     let kind = node(in doc.nodes, entry.child).kind;
     let name = doc.text[entry.koff..(entry.koff +% entry.klen)];
+    // Build plugins have a separate resolution and lock. Only the schema
+    // planner consumes their requirements and step tables.
+    if schema == S_MANIFEST && kind == K_AOT && name.eq(in CODEGEN_STEPS.as_bytes()) {
+        return true;
+    }
     if schema == S_MANIFEST
         && (kind == K_TABLE || kind == K_INLINE)
         && (name.eq(in LINTS_TABLE.as_bytes())
             || name.eq(in VERIFY_TABLE.as_bytes())
-            || name.eq(in EMBED_TABLE.as_bytes()))
+            || name.eq(in EMBED_TABLE.as_bytes())
+            || name.eq(in BUILD_DEPENDENCIES_TABLE.as_bytes()))
     {
         return true;
     }
@@ -1958,6 +1966,27 @@ test {
         let (before_ok, before) = manifest_from_toml(in production.as_bytes());
         let (after_ok, after) = manifest_from_toml(in combined.as_slice());
         before_ok && after_ok && before.as_slice().eq(in after.as_slice())
+    }
+
+    fn test_schema_steps_and_plugin_requirements_are_separate_from_runtime_deps() -> bool {
+        let package = "[package]\nname = '@test/service'\nversion = '0.1.0'\nedition = '2026'\ncapability_ceiling = ['Alloc']\n[dependencies]\n'@test/core' = {version = '^0.1'}\n";
+        let build = "[build-dependencies]\n'@vesper-codegen/protobuf' = {version = '^0.1', wasm_step = true}\n[[codegen]]\nname = 'rpc'\nemits_effects = ['Alloc']\n[[codegen]]\nname = 'rest'\nemits_effects = []\n";
+        let mut combined = ChunkSeq::new[u8]();
+        combined.extend(in package.as_bytes());
+        combined.extend(in build.as_bytes());
+        let (before_ok, before) = manifest_from_toml(in package.as_bytes());
+        let (after_ok, after) = manifest_from_toml(in combined.as_slice());
+        before_ok && after_ok && before.as_slice().eq(in after.as_slice())
+    }
+
+    fn test_schema_tables_are_only_excluded_in_their_top_level_forms() -> bool {
+        let scalar = "build-dependencies = true\n[package]\nname = '@test/service'\nversion = '0.1.0'\nedition = '2026'\n";
+        let table = "[package]\nname = '@test/service'\nversion = '0.1.0'\nedition = '2026'\n[codegen]\n";
+        let nested = "[package]\nname = '@test/service'\nversion = '0.1.0'\nedition = '2026'\n[[package.codegen]]\n";
+        let (scalar_ok, _) = manifest_from_toml(in scalar.as_bytes());
+        let (table_ok, _) = manifest_from_toml(in table.as_bytes());
+        let (nested_ok, _) = manifest_from_toml(in nested.as_bytes());
+        !scalar_ok && !table_ok && !nested_ok
     }
 
     fn test_verify_trusted_pins_are_excluded_from_manifest_json() -> bool {

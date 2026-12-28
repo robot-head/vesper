@@ -1,0 +1,132 @@
+// C11 storage primitives. A nonmoving allocator keeps outstanding loans
+// alive when a container grows. Element widths come from sizeof on the
+// translated types. No host layout is assumed for an application record.
+use self::gen::Gen;
+use self::abi::{delegate, hook, line, open_fn, primitive};
+
+fn buffers(inout g: Gen) {
+    line(inout g, in "extern void *GC_malloc(size_t);extern void *GC_malloc_atomic(size_t);");
+    line(inout g, in "static void *allocate(v_u64 n,v_u64 size){");
+    line(inout g, in "if(!size||n>V_NO_LIMIT/size)v_panic(\"allocation overflow\");");
+    line(inout g, in "if(!n)return NULL;");
+    line(inout g, in "void *p=size<sizeof(void*)?GC_malloc_atomic(n*size):GC_malloc(n*size);");
+    line(inout g, in "if(!p)v_panic(\"allocation failure\");return p;}");
+    primitive(
+        inout g,
+        in "v_seq v_view(const void *data,v_u64 n)",
+        in "v_seq v={(void*)data,n,n};return v;",
+    );
+    primitive(
+        inout g,
+        in "v_seq v_capacity(v_u64 n,v_u64 w)",
+        in "v_seq v={allocate(n,w),0,n};return v;",
+    );
+    open_fn(inout g, in "v_seq v_sub(v_seq v,v_u64 lo,v_u64 hi,v_u64 w)");
+    line(inout g, in "if(lo>hi||hi>v.len)v_panic(\"invalid slice bounds\");");
+    line(inout g, in "if(lo)v.data=(v_u8*)v.data+lo*w;v.len=hi-lo;v.cap=v.len;return v;}");
+    let grow = hook(inout g, in "bytes::grow");
+    open_fn(inout g, in "void v_reserve(v_seq *v,v_u64 more,v_u64 w)");
+    line(inout g, in "if(v->len<=v->cap&&more<=v->cap-v->len)return;");
+    g.db.lex.n
+        .template(inout g.runtime, in "v_u64 n=$(0,v->len,v->cap,more);\n", grow.call, 0, 0, 0);
+    line(inout g, in "if(!n)v_panic(\"capacity overflow\");");
+    line(
+        inout g,
+        in "void *p=allocate(n,w);if(v->len)memcpy(p,v->data,v->len*w);v->data=p;v->cap=n;}",
+    );
+    primitive(
+        inout g,
+        in "void v_push(v_seq *v,const void *x,v_u64 w)",
+        in "v_reserve(v,1,w);memcpy((v_u8*)v->data+v->len*w,x,w);v->len++;",
+    );
+    primitive(
+        inout g,
+        in "void v_extend(v_seq *v,v_seq src,v_u64 w)",
+        in "if(!src.len)return;v_reserve(v,src.len,w);memmove((v_u8*)v->data+v->len*w,src.data,src.len*w);v->len+=src.len;",
+    );
+    open_fn(inout g, in "void v_resize(v_seq *v,v_u64 n,const void *x,v_u64 w)");
+    line(inout g, in "if(n>v->len)v_reserve(v,n-v->len,w);");
+    line(inout g, in "for(v_u64 i=v->len;i<n;i++)memcpy((v_u8*)v->data+i*w,x,w);v->len=n;}");
+    primitive(
+        inout g,
+        in "v_u8 v_copy_into(v_seq dst,v_u64 at,v_seq src,v_u64 w)",
+        in "if(at>dst.len||src.len>dst.len-at)return 0;if(src.len)memmove((v_u8*)dst.data+at*w,src.data,src.len*w);return 1;",
+    );
+    primitive(
+        inout g,
+        in "v_u8 v_fill(v_seq dst,v_u64 at,v_u64 n,const void *x,v_u64 w)",
+        in "if(at>dst.len||n>dst.len-at)return 0;for(v_u64 i=0;i<n;i++)memcpy((v_u8*)dst.data+(at+i)*w,x,w);return 1;",
+    );
+    primitive(
+        inout g,
+        in "v_i32 v_compare(v_seq a,v_seq b,v_u64 w)",
+        in "v_u64 n=a.len<b.len?a.len:b.len;int c=n?memcmp(a.data,b.data,n*w):0;return c?c:(a.len>b.len)-(a.len<b.len);",
+    );
+    primitive(
+        inout g,
+        in "v_u64 *v_atomic(v_u64 x)",
+        in "v_u64 *p=allocate(1,sizeof(x));*p=x;return p;",
+    );
+}
+
+fn exceptions(inout g.{header, runtime}: Gen) {
+    line(inout g, in "static void *raised;static v_u64 raised_size;");
+    primitive(
+        inout g,
+        in "void v_raise(v_u32 code,const void *x,v_u64 n)",
+        in "raised=allocate(1,n);raised_size=n;memcpy(raised,x,n);v_fault=code;",
+    );
+    primitive(
+        inout g,
+        in "void v_recover(void *x,v_u64 n)",
+        in "if(!raised||raised_size!=n)v_panic(\"invalid exception payload\");memcpy(x,raised,n);raised=NULL;",
+    );
+}
+
+fn byte_access(inout g: Gen) {
+    delegate(inout g, in "v_u8 v_push_char(v_seq *s,v_u32 c)", in "bytes::append_char", in "s,c");
+    delegate(inout g, in "v_u8 v_boundary(v_seq s,v_u64 i)", in "bytes::boundary", in "s,i");
+    let valid = hook(inout g, in "bytes::valid");
+    open_fn(inout g, in "v_u8 v_string(v_seq s,v_seq *dst)");
+    g.db.lex.n.template(inout g.runtime, in "if(!$(0,s))return 0;\n", valid.call, 0, 0, 0);
+    line(inout g, in "*dst=v_capacity(s.len,1);v_extend(dst,s,1);return 1;}");
+    let read = hook(inout g, in "bytes::read_num");
+    open_fn(inout g, in "v_u8 v_read_num(v_seq s,v_u64 i,v_u32 n,v_u8 le,void *p)");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "v_seq dst=v_view(p,n);return $(0,s,i,le,&dst);}\n",
+        read.call,
+        0,
+        0,
+        0,
+    );
+    delegate(
+        inout g,
+        in "v_u8 v_write_num(v_seq s,v_u64 i,v_u32 n,v_u8 le,const void *p)",
+        in "bytes::write_num",
+        in "&s,i,le,v_view(p,n)",
+    );
+    primitive(
+        inout g,
+        in "v_u8 v_find_byte(v_seq s,v_u8 b,v_u64 *at)",
+        in "if(!s.len)return 0;const v_u8 *p=memchr(s.data,b,s.len);if(!p)return 0;*at=p-(const v_u8*)s.data;return 1;",
+    );
+    delegate(
+        inout g,
+        in "v_u8 v_find_either(v_seq s,v_u8 a,v_u8 b,v_u64 *at)",
+        in "bytes::find_either",
+        in "s,a,b,at",
+    );
+    delegate(
+        inout g,
+        in "v_u8 v_find_not_in(v_seq s,v_u64 lo,v_u64 hi,v_u8 high,v_u64 *at)",
+        in "bytes::find_not_in",
+        in "s,lo,hi,high,at",
+    );
+}
+
+pub fn storage(inout g: Gen) {
+    buffers(inout g);
+    exceptions(inout g);
+    byte_access(inout g);
+}

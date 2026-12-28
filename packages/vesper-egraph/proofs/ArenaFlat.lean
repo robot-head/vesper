@@ -131,19 +131,18 @@ def Cpu.step (s : Cpu) : Op → Cpu
   | .test r => s.compare (s.regs r) 0
   | .cmp r t => s.compare (s.regs r) (s.regs t)
   | .setEq d => s.setcc d Flags.zero
-  | .setBE d => s.setcc d Flags.belowEq
   | .add d r => s.alu d (s.regs d + s.regs r)
   | .sub d r => s.alu d (s.regs d - s.regs r)
-  | .divRCX =>
+  | .div src =>
     let lo := s.regs .ax
-    let v := s.regs .cx
+    let v := s.regs src
     { (s.write .ax (lo / v)).write .dx (lo % v) with
       flags := none, valid := s.valid && s.regs .dx == 0 && v != 0 }
-  | .cmoveR8RDX =>
+  | .cmove d src =>
     match s.flags with
-    | some f => s.write .r8 (if f.zero then s.regs .dx else s.regs .r8)
+    | some f => s.write d (if f.zero then s.regs src else s.regs d)
     | none => {s with valid := false}
-  | .cmpRCXOne => s.compare (s.regs .cx) someTag
+  | .cmpOne r => s.compare (s.regs r) someTag
   | .setEBXOne => s.write .bx someTag
   | .storeSome => s.store (offset (s.regs .sp) someSlot) someTag
 
@@ -311,8 +310,8 @@ theorem Rel.arith (h : Rel p initial m s) (d r : Reg) (op : UInt64 → UInt64 �
   rw [hd,hr]
   exact h.alu _ _ trivial
 
-theorem Rel.divide (h : Rel p initial m s) (ok : m.divide.valid = true) :
-    Rel p initial m.divide (s.step .divRCX) := by
+theorem Rel.divide (h : Rel p initial m s) (src : Reg) (ok : (m.divide src).valid = true) :
+    Rel p initial (m.divide src) (s.step (.div src)) := by
   simp only [Machine.divide,Cpu.step,h.reg] at *
   split at ok <;> try contradiction
   rename_i hi lo v hd ha hc
@@ -354,17 +353,16 @@ theorem Rel.step (h : Rel p initial m s) (op : Op) (ok : (m.step op).valid = tru
   | test r => rw [Cpu.step,h.reg]; exact h.compare _ (.word 0) ok
   | cmp r t => simp only [Cpu.step,h.reg]; exact h.compare _ _ ok
   | setEq d => exact h.setcc d Flags.zero ok
-  | setBE d => exact h.setcc d Flags.belowEq ok
   | add d r => exact h.arith d r (· + ·) ok
   | sub d r => exact h.arith d r (· - ·) ok
-  | divRCX => exact h.divide ok
-  | cmoveR8RDX =>
+  | div src => exact h.divide src ok
+  | cmove d src =>
     simp only [Machine.step,Cpu.step,h.reg,h.flags] at *
     split at ok <;> try contradiction
-    rename_i f x y hf hd hr
-    rw [hf,hd,hr]
+    rename_i f x y hf hs hd
+    rw [hf,hs,hd]
     exact h.write _ _ trivial
-  | cmpRCXOne => rw [Cpu.step,h.reg]; exact h.compare _ (.word someTag) ok
+  | cmpOne r => rw [Cpu.step,h.reg]; exact h.compare _ (.word someTag) ok
   | setEBXOne => exact h.write .bx (.word someTag) trivial
   | storeSome => exact h.store _ _ (.word someTag) trivial ok
 
@@ -400,7 +398,6 @@ def beforeRet (program : Image) : Nat → Label → Cpu → Option Cpu
       | some f => if test f then go yes else go no
       | none => none
     match edge with
-    | .je y n => branch Flags.zero y n
     | .jne y n => branch Flags.zero n y
     | .ja y n => branch Flags.belowEq n y
     | .jmp y | .fall y => go y

@@ -11,12 +11,6 @@ use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
 use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
-    TYPING_BOUNDS,
-    TYPING_CONFORMANCE,
-    TYPING_GENERATOR,
-    TYPING_MODEL_USES,
-    TYPING_OTHER_FRONTEND,
-    TYPING_TRAIT,
     checked_declarations,
     decls_bytes_of,
     has_generator,
@@ -58,10 +52,13 @@ use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
-use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
+use @vesper/check-diagnostics::type_alias::{
+    AliasExpansion,
+    expand_erased_type_aliases,
+    expand_type_aliases,
+};
 use @vesper/check-lower-input::{
     RunLowering,
-    TYPING_DETAIL_BASE,
     TensorModule,
     checked_all,
     checked_all_for_graph,
@@ -106,19 +103,11 @@ use @vesper/driver::{
 };
 use @vesper/driver::cli::cli_help;
 use @vesper/driver::triple::vsys_target_abi;
-use @vesper/export-build::direct_inline_sources;
 use @vesper/ffi-drops::generate::has_drop_functions;
-use @vesper/ffi-rewrite::{
-    BridgeLowered,
-    bridge_declined,
-    bridge_lower,
-    bridge_needs_frontend,
-    decline_detail,
-    decline_name,
-};
+use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
-use @vesper/vsys::{library_name, parse_library};
-use @vesper/vsys::lexer::VsysError;
+use @vesper/vsys::{mounted_descriptor, mounted_domains};
+use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
@@ -152,7 +141,12 @@ use @vesper/ast::merge::ast_merge;
 use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/check-data::util::copy_seq;
-use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
+use @vesper/driver::{
+    demangle_text,
+    format_unlocated_error,
+    localize_diagnostics_stream,
+    package_diagnostics_json,
+};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
@@ -324,7 +318,6 @@ pub struct HostSession {
     // The loaded package carries `.vsys` libraries.
     vsys: bool,
     vsys_target: u64,
-    inline_vsys: ChunkSeq[ChunkSeq[u8]],
     // The command, and whether an option this host does not answer for a
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
@@ -334,6 +327,8 @@ pub struct HostSession {
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
     quiet: bool,
+    // A check that succeeds prints nothing: the one `lint --target` runs.
+    silent_success: bool,
     // The first package diagnostic, as `code: message`, of a quiet load.
     first: ChunkSeq[u8],
     // Decline messages say why (`VESPER_DECLINE_WHY`).
@@ -346,6 +341,8 @@ pub struct HostSession {
     // The name a `.vsys` package's check is reported under, when the graph
     // that holds it is gone (`dh_retry_session`).
     package_name: ChunkSeq[u8],
+    // Buffers that stand in for source files of the package (`dh_set_overlays`).
+    overlays: ChunkSeq[u8],
 }
 
 // An empty session.
@@ -377,17 +374,31 @@ pub fn host_session_new() -> HostSession {
         fuel: 0,
         vsys: false,
         vsys_target: VSYS_REFERENCE_TARGET,
-        inline_vsys: ChunkSeq::new[ChunkSeq[u8]](),
         command: 0,
         native: false,
         exclusive: false,
         quiet: false,
+        silent_success: false,
         first: ChunkSeq::new[u8](),
         explain: false,
         observed: ChunkSeq::new[u8](),
         observed_truncated: false,
         package_name: ChunkSeq::new[u8](),
+        overlays: ChunkSeq::new[u8](),
     }
+}
+
+// The buffers a package load reads in place of files: records of a file's
+// canonical path and its text, each a little-endian word of length and the
+// bytes.
+pub fn dh_set_overlays(inout s.{overlays}: HostSession, sink records: ChunkSeq[u8]) {
+    s.overlays = records;
+}
+
+pub fn dh_overlays(in s: HostSession) -> ChunkSeq[u8] {
+    let mut records = ChunkSeq::new[u8]();
+    records.extend(in s.overlays.as_slice());
+    records
 }
 
 pub fn dh_set_diagnostic_dawn(inout s.{diagnostic_dawn}: HostSession, dawn: Option[bool]) {
@@ -404,40 +415,20 @@ pub fn dh_set_quiet(inout s.{quiet}: HostSession) {
     s.quiet = true;
 }
 
+// Print nothing for a check that succeeds.
+pub fn dh_set_silent_success(inout s.{silent_success}: HostSession) {
+    s.silent_success = true;
+}
+
+pub fn dh_reports_success(in s: HostSession) -> bool {
+    !s.silent_success
+}
+
 // The first diagnostic of a quiet load, as `code: message`.
 pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     text.extend(in s.first.as_slice());
     text
-}
-
-// The libraries a standalone file declares for the host's `.vsys` target,
-// for a command that takes no `--target`.
-pub fn dh_standalone_library_texts(in source: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
-    let mut copy = ChunkSeq::new[u8]();
-    copy.extend(in source);
-    let no_target = ChunkSeq::new[u8]();
-    let selected = standalone_vsys_target(false, in no_target.as_slice());
-    match direct_inline_sources(in copy, in target_triple(selected).as_bytes()) {
-        Option::Some(texts) => texts,
-        Option::None => ChunkSeq::new[ChunkSeq[u8]](),
-    }
-}
-
-// Keep the libraries that a standalone file declares in `// @export vsys`
-// directives, read for the `.vsys` target `selected`. A directive the Bridge
-// checker cannot take leaves the file to the ordinary checker.
-pub fn dh_adopt_standalone_imports(
-    inout s.{inline_vsys}: HostSession,
-    in source: ChunkSeq[u8],
-    selected: u64,
-) {
-    if let Option::Some(texts) = direct_inline_sources(
-        in source,
-        in target_triple(selected).as_bytes(),
-    ) {
-        s.inline_vsys = texts;
-    }
 }
 
 // Record that the loaded package carries `.vsys` libraries.
@@ -448,25 +439,6 @@ pub fn dh_set_vsys(inout s.{vsys}: HostSession) {
 // Whether the loaded package carries `.vsys` libraries.
 pub fn dh_has_vsys(in s: HostSession) -> bool {
     s.vsys
-}
-
-// A root module that declares its libraries only in `// @export vsys`
-// directives has `.vsys` libraries too, as a native build reads it. A
-// directive the Bridge checker cannot take leaves the session as it is.
-pub fn dh_adopt_inline_imports(inout s.{graph, inline_vsys, vsys, vsys_target}: HostSession) {
-    if s.vsys {
-        return;
-    }
-    let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
-    if let Option::Some(texts) = direct_inline_sources(
-        in root,
-        in target_triple(s.vsys_target).as_bytes(),
-    ) {
-        if !texts.is_empty() {
-            s.vsys = true;
-            s.inline_vsys = texts;
-        }
-    }
 }
 
 // `text` on stdout (1) or stderr (2); a failed write is dropped
@@ -610,41 +582,8 @@ fn declined_code(inout s.{explain, text}: HostSession, in why: Str, code: u64) -
     if s.explain {
         s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
         s.text.extend(in decline_name(code).as_bytes());
-        let detail = decline_detail(code);
-        if detail != 0 {
-            s.text.extend(in DECLINE_NAME_SEPARATOR.as_bytes());
-            s.text.extend(in typing_detail_name(detail).as_bytes());
-            if detail >= TYPING_DETAIL_BASE {
-                let number = fmt{
-                    new;
-                    write_u64(detail -% TYPING_DETAIL_BASE)
-                };
-                s.text.extend(in number.as_slice());
-            }
-        }
     }
     answer
-}
-
-// Why the first Bridge pass's typing did not come back (`detail` of a
-// `slice-types` decline): the frontend syntax that keeps the module from core
-// typing, or the checker's typing decline code after this text.
-fn typing_detail_name(detail: u64) -> Str {
-    if detail == TYPING_BOUNDS {
-        "typing: bounded generics"
-    } else if detail == TYPING_MODEL_USES {
-        "typing: model uses"
-    } else if detail == TYPING_CONFORMANCE {
-        "typing: a conformance"
-    } else if detail == TYPING_TRAIT {
-        "typing: a used trait"
-    } else if detail == TYPING_OTHER_FRONTEND {
-        "typing: other frontend syntax"
-    } else if detail == TYPING_GENERATOR {
-        "typing: a generator"
-    } else {
-        "typing: declined, code "
-    }
 }
 
 // `declined` with the checker's own reason after `why`.
@@ -665,6 +604,15 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
     }
 }
 
+// The count and the fields of the check of the session's loaded source, or
+// None when the checker declines it. Nothing is printed.
+pub fn dh_checked_fields(inout s: HostSession) -> Option[(u64, ChunkSeq[u8])] {
+    if check_frontend(inout s) != PASS_DONE {
+        return Option::None;
+    }
+    Option::Some((s.count, dh_check_fields(in s)))
+}
+
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
@@ -682,13 +630,6 @@ fn check_frontend(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
-    if !s.inline_vsys.is_empty() {
-        let parsed = lower_source(in text.as_str());
-        // A file that does not parse gets the ordinary checker's diagnostics.
-        if parsed.p.d.code.is_empty() && parsed.desync == 0 {
-            return check_standalone_libraries(inout s, in text.as_str(), in parsed.ast);
-        }
-    }
     let mut original = false;
     let result = if !s.expansion.is_empty() {
         let ast = lower_source(in text.as_str()).ast;
@@ -1338,9 +1279,8 @@ pub fn dh_verified_package(in s: HostSession) -> Option[(String, Option[Ast])] {
 
 // The session's parse for lowering: the module as `session_ast` parses it
 // and whether it holds generators. A module with generators is answered when
-// `generators` and the source is one file, lowered by `lower_shells` (its
-// deferred shells become frames and `next` bodies); otherwise it is None,
-// which the lowering passes decline.
+// `generators`, lowered by `lower_shells` (its deferred shells become frames
+// and `next` bodies); otherwise it is None, which the lowering passes decline.
 fn lowering_parse(
     in s: HostSession,
     in text: Str,
@@ -1358,7 +1298,8 @@ fn lowering_parse(
         return Option::None;
     }
     // The checker has proved the source contracts; lowering reads plain types.
-    let parsed = if has_source_contracts(in parsed) {
+    let erased = has_source_contracts(in parsed);
+    let parsed = if erased {
         match contract_free_module(in parsed) {
             Option::Some(erased) => erased,
             Option::None => return Option::None,
@@ -1368,7 +1309,12 @@ fn lowering_parse(
     };
     // Lowering reads alias-free types; the checker has already accepted the uses.
     let parsed = if parsed.type_aliases.len() != 0 {
-        match expand_type_aliases(in parsed) {
+        let expansion = if erased {
+            expand_erased_type_aliases(in parsed)
+        } else {
+            expand_type_aliases(in parsed)
+        };
+        match expansion {
             AliasExpansion::AliasExpanded(expanded) => expanded,
             _ => return Option::None,
         }
@@ -1378,7 +1324,7 @@ fn lowering_parse(
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
     }
-    if !generators || s.packaged {
+    if !generators {
         return Option::None;
     }
     match lower_shells(in text, sink parsed) {
@@ -1448,8 +1394,8 @@ fn lowering_as_written(
     }
 }
 
-// `lowering_module`, answering a single-file module with generators when
-// `generators` (the Lean extraction's world holds their frames).
+// `lowering_module`, answering a module with generators when `generators`
+// (the Lean extraction's world holds their frames).
 fn lowering_module_of(
     in s: HostSession,
     generators: bool,
@@ -1857,6 +1803,11 @@ pub fn dh_declined_generator(in s: HostSession) -> bool {
         && !s.packaged
         && is_declined(in s.text.as_slice())
         && session_has_generator(in s)
+}
+
+// Whether the last failed pass declined the program instead of refusing it.
+pub fn dh_is_declined(in s: HostSession) -> bool {
+    is_declined(in s.text.as_slice())
 }
 
 // Whether the session's text is a decline, not the program's own error.
@@ -2611,7 +2562,9 @@ pub fn dh_graph_files(in s: HostSession) -> ChunkSeq[u8] {
 }
 
 // The semantic check's primary diagnostics and labels, before rendering.
-// The script launcher includes their raw spans in its error summary.
+// The script launcher includes their raw spans in its error summary. After a
+// quiet load that found package errors, their `package_diagnostics_json`
+// stream: the count, then each one's file, code, message and span.
 pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
     let mut fields = ChunkSeq::new[u8]();
     fields.extend(in s.fields.as_slice());
@@ -2623,6 +2576,12 @@ pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
 pub fn dh_localize_fields(in s: HostSession, in fields: Slice[u8]) -> ChunkSeq[u8] {
     let files = dh_graph_files(in s);
     localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in fields)
+}
+
+// `text` with the names of the session's merged module spelled as their
+// authors write them.
+pub fn dh_shown_names(in s: HostSession, in text: Slice[u8]) -> ChunkSeq[u8] {
+    demangle_text(in text, in s.pairs.as_slice())
 }
 
 // The displays of the files whose local sugar the loader expanded: their
@@ -3447,30 +3406,15 @@ pub copy enum LintGraphCheck {
 }
 
 pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> LintGraphCheck {
-    let root = graph_text(in s.graph.as_slice(), GraphText::RootSource);
-    let inline = match direct_inline_sources(in root, in target_triple(s.vsys_target).as_bytes()) {
-        Option::Some(texts) => texts,
-        Option::None => return LintGraphCheck::LintGraphInvalid,
-    };
-    if !inline.is_empty() {
-        s.vsys = true;
-    }
-    s.inline_vsys = inline;
     if s.vsys {
         if !report {
             return LintGraphCheck::LintGraphInvalid;
         }
         // Use the same Bridge lowering as check. Keep that exact AST in
         // the session for authority, typed facts and per-file reporting.
-        let mut retry = false;
-        let lowered = match vsys_ast_for(in s, inout retry) {
+        let lowered = match vsys_ast_for(in s) {
             Option::Some(module) => module,
-            Option::None => {
-                if retry {
-                    return LintGraphCheck::LintGraphDeclined;
-                }
-                return LintGraphCheck::LintGraphInvalid;
-            },
+            Option::None => return LintGraphCheck::LintGraphInvalid,
         };
         s.merged.clear();
         s.merged.push(sink lowered);
@@ -3518,6 +3462,7 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
     let mut kept = host_session_new();
     kept.text.extend(in s.text.as_slice());
     kept.json = s.json;
+    kept.silent_success = s.silent_success;
     kept.vsys = s.vsys;
     if !s.package_name.is_empty() {
         kept.package_name.extend(in s.package_name.as_slice());
@@ -3567,10 +3512,7 @@ pub fn dh_build_needs_package_check(in s: HostSession) -> bool {
 // A standalone file above the seed's aggregate budget still passes the
 // ordinary checker before a compiler report. It has no package imports;
 // `libraries` are the ones its own directives declare.
-pub fn dh_lint_standalone_graph(
-    in source: Slice[u8],
-    in libraries: ChunkSeq[ChunkSeq[u8]],
-) -> bool {
+pub fn dh_lint_standalone_graph(in source: Slice[u8]) -> bool {
     let text = match String::from_utf8(in source) {
         Option::Some(text) => text,
         Option::None => return false,
@@ -3578,9 +3520,6 @@ pub fn dh_lint_standalone_graph(
     let lowered = lower_source(in text.as_str());
     if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
         return false;
-    }
-    if !libraries.is_empty() {
-        return libraries_check_clean(in libraries, in text.as_str(), in lowered.ast);
     }
     let mut retry = false;
     let capped = ChunkSeq::new[u64]();
@@ -3592,32 +3531,6 @@ pub fn dh_lint_standalone_graph(
     ) {
         CheckedFields::Fields(count, _fields) => count == 0,
         CheckedFields::Declined(_reason) => retry,
-    }
-}
-
-// Whether a standalone file passes the Bridge lowering of its module against
-// `libraries` and the checker, without a diagnostic.
-fn libraries_check_clean(
-    in libraries: ChunkSeq[ChunkSeq[u8]],
-    in source: Str,
-    in module: Ast,
-) -> bool {
-    if bridge_declined(in libraries) != 0 {
-        return false;
-    }
-    let mut copy = ast_clone_in_heap(in module);
-    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
-        copy = rewritten;
-    }
-    let lowered = match bridge_lower(in libraries, in source, sink copy) {
-        BridgeLowered::BridgeModule(a) => a,
-        _ => return false,
-    };
-    let mut retry = false;
-    let capped = ChunkSeq::new[u64]();
-    match checked_all_for_graph(in source, in lowered, in capped.as_slice(), inout retry) {
-        CheckedFields::Fields(count, _fields) => count == 0,
-        CheckedFields::Declined(_reason) => false,
     }
 }
 
@@ -3838,11 +3751,6 @@ impl HostSession {
     }
 }
 
-const VSYS_TARGET_MARK: Str = "@TARGET@";
-const VSYS_ABI_MARK: Str = "@ABI@";
-
-// Whether `from` is the bytes of `text` at `at` (the caller has checked the
-// bounds).
 // The byte at `at`, or 0 past the end (the native body hook refuses `text[at]`
 // on a slice).
 fn byte_at(in text: Slice[u8], at: u64) -> u8 {
@@ -3852,6 +3760,8 @@ fn byte_at(in text: Slice[u8], at: u64) -> u8 {
     }
 }
 
+// Whether `from` is the bytes of `text` at `at` (the caller has checked the
+// bounds).
 fn same_bytes(in text: Slice[u8], at: u64, in from: Slice[u8]) -> bool {
     for k in 0..from.len() {
         if byte_at(in text, at +% k) != byte_at(in from, k) {
@@ -3861,32 +3771,10 @@ fn same_bytes(in text: Slice[u8], at: u64, in from: Slice[u8]) -> bool {
     true
 }
 
-// `text` with each `from` replaced by `to`.
-fn replace_all(in text: Slice[u8], in from: Slice[u8], in to: Slice[u8]) -> ChunkSeq[u8] {
-    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut at: u64 = 0;
-    let n = text.len();
-    let m = from.len();
-    for _ in 0..n {
-        if at >= n {
-            break;
-        }
-        let end = at +% m;
-        if m != 0 && end <= n && same_bytes(in text, at, in from) {
-            r#out.extend(in to);
-            at = end;
-        } else {
-            r#out.push(byte_at(in text, at));
-            at = at +% 1;
-        }
-    }
-    r#out
-}
-
-// The `.vsys` libraries of a package graph as `PackageVsys::source_for` reads
-// them for the selected target, in graph order; `None` when a per-target
-// import has no file for it.
-fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+// The mounted libraries (@vesper/vsys `mounted_library`) of a package graph
+// for the selected target, in graph order; `None` when a per-target import has
+// no file for it.
+fn graph_mounted_libraries(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     let mut at: u64 = 0;
     let input_len = read_word(in graph, inout at);
     at = at +% input_len;
@@ -3915,19 +3803,27 @@ fn graph_vsys_sources(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[Chu
                 return Option::None;
             }
         }
-        let with_target = replace_all(
-            in graph[start..end],
-            in VSYS_TARGET_MARK.as_bytes(),
-            in target_triple(selected).as_bytes(),
-        );
-        let with_abi = replace_all(
-            in with_target.as_slice(),
-            in VSYS_ABI_MARK.as_bytes(),
-            in vsys_target_abi(wrapping_u32(selected)).as_bytes(),
-        );
-        texts.push(sink with_abi);
+        let mut library = ChunkSeq::new[u8]();
+        library.extend(in graph[start..end]);
+        texts.push(sink library);
     }
     Option::Some(texts)
+}
+
+// The canonical descriptors of the graph's libraries for the selected target.
+fn graph_descriptors(in graph: Slice[u8], selected: u64) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    let libraries = graph_mounted_libraries(in graph, selected)?;
+    let mut descriptors = ChunkSeq::new[ChunkSeq[u8]]();
+    for library in libraries.as_slice() {
+        descriptors.push(
+            mounted_descriptor(
+                in library.as_slice(),
+                in target_triple(selected).as_bytes(),
+                in vsys_target_abi(wrapping_u32(selected)).as_bytes(),
+            ),
+        );
+    }
+    Option::Some(descriptors)
 }
 
 // How many `.vsys` libraries a graph has: the count after its input. A graph
@@ -3962,61 +3858,16 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
 // libraries (the module `check` types against them), for an engine that
 // checks it itself; none when the Bridge lowering declines the package.
 pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
-    let mut retry = false;
-    vsys_ast_for(in s, inout retry)
+    vsys_ast_for(in s)
 }
 
 pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
     if let Option::Some(s) = sessions.try_get(0) {
         if s.vsys {
-            return session_vsys_sources(in s);
+            return graph_descriptors(in s.graph.as_slice(), s.vsys_target);
         }
     }
     Option::Some(ChunkSeq::new[ChunkSeq[u8]]())
-}
-
-// Direct exports can mirror a manifest library for standalone builds.
-// Pair identical bodies one-for-one after target and ABI substitution.
-// Different declarations and duplicates within one source still reach Bridge.
-fn take_mirror(
-    in body: Slice[u8],
-    in imports: Slice[ChunkSeq[u8]],
-    inout paired: Slice[bool],
-) -> bool {
-    let mut i: u64 = 0;
-    for candidate in imports {
-        if !paired.try_get(i).unwrap_or(true) && candidate.as_slice().eq(in body) {
-            return paired.try_set(i, true);
-        }
-        i = i +% 1;
-    }
-    false
-}
-
-fn session_vsys_sources(
-    in s.{graph, inline_vsys, vsys_target}: HostSession
-) -> Option[ChunkSeq[ChunkSeq[u8]]] {
-    let imports = graph_vsys_sources(in s.graph.as_slice(), s.vsys_target)?;
-    if s.inline_vsys.is_empty() {
-        return Option::Some(imports);
-    }
-    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut paired = ChunkSeq::with_capacity[bool](imports.len());
-    paired.resize(imports.len(), false);
-    for body in s.inline_vsys.as_slice() {
-        if take_mirror(in body.as_slice(), in imports.as_slice(), inout paired.as_slice_mut()) {
-            continue;
-        }
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in body.as_slice());
-        texts.push(sink text);
-    }
-    for body in imports.as_slice() {
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in body.as_slice());
-        texts.push(sink text);
-    }
-    Option::Some(texts)
 }
 
 // The handler word of a `Direct` library in the evaluator's library table
@@ -4024,24 +3875,8 @@ fn session_vsys_sources(
 const LIBRARY_HANDLER_DIRECT: u64 = 0;
 const WORD_SHIFT_STEP: u32 = 8;
 const WORD_SHIFT_END: u32 = 64;
-
-// A descriptor's canonical bytes and whether it links statically.
-struct EncodedLibrary {
-    bytes: ChunkSeq[u8],
-    statically: bool,
-}
-
-fn encoded_library(in text: Slice[u8]) -> Option[EncodedLibrary] {
-    handle Fail[VsysError] in {
-        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-        let mut statically = false;
-        let bytes = parse_library(in text, inout names, inout statically);
-        Option::Some(EncodedLibrary { bytes, statically })
-    } with {
-        return v => v,
-        raise(_e, _k) => Option::None,
-    }
-}
+// The link mode a static library's descriptor records.
+const LINK_STATIC: Str = "static";
 
 // `bytes` as a length word and its bytes packed little-endian into words.
 fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
@@ -4073,37 +3908,30 @@ pub struct VsysLibrary {
     statically: bool,
 }
 
-// The name `sys library <name> (` declares in `text`, or none.
-fn library_name_of(in text: Slice[u8]) -> Option[ChunkSeq[u8]] {
-    handle Fail[VsysError] in {
-        Option::Some(library_name(in text))
-    } with {
-        return v => v,
-        raise(_e, _k) => Option::None,
-    }
-}
-
 // The `.vsys` libraries of the session's package and its dependencies, for
 // the evaluator's host. None when the package has none or one does not parse.
 pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
-    let texts = session_vsys_sources(in s)?;
-    if texts.is_empty() {
+    let descriptors = graph_descriptors(in s.graph.as_slice(), s.vsys_target)?;
+    if descriptors.is_empty() {
         return Option::None;
     }
     let mut libraries = ChunkSeq::new[VsysLibrary]();
-    for text in texts.as_slice() {
-        let name = library_name_of(in text.as_slice())?;
-        let encoded = encoded_library(in text.as_slice())?;
+    for descriptor in descriptors.as_slice() {
+        let facts = descriptor_facts(in descriptor.as_slice())?;
+        let linked = facts.link.as_slice();
+        let statically = linked.eq(in LINK_STATIC.as_bytes());
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in facts.name.as_slice());
         let mut words = ChunkSeq::new[u64]();
         words.push(LIBRARY_HANDLER_DIRECT);
-        push_text_words(inout words, in encoded.bytes);
-        libraries.push(VsysLibrary { name, words, statically: encoded.statically });
+        push_text_words(inout words, in descriptor);
+        libraries.push(VsysLibrary { name, words, statically });
     }
     Option::Some(libraries)
 }
 
-fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
-    let texts = match session_vsys_sources(in s) {
+fn vsys_ast_for(in s: HostSession) -> Option[Ast] {
+    let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return Option::None,
     };
@@ -4130,18 +3958,14 @@ fn vsys_ast_for(in s: HostSession, inout retry: bool) -> Option[Ast] {
     match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
-        BridgeLowered::BridgeDeclined(reason) => {
-            retry = bridge_needs_frontend(reason);
-            Option::None
-        },
+        BridgeLowered::BridgeDeclined(_) => Option::None,
     }
 }
 
 // The session's module with its `.vsys` libraries lowered, over the joined
 // source.
 fn library_lowering(in s: HostSession) -> Lowering {
-    let mut retry = false;
-    let module = match vsys_ast_for(in s, inout retry) {
+    let module = match vsys_ast_for(in s) {
         Option::Some(module) => module,
         Option::None => return Lowering::LowerDeclined,
     };
@@ -4179,12 +4003,12 @@ fn vsys_run(
         exclusive,
         fields,
         graph,
-        inline_vsys,
         include_tests,
         json,
         merged,
         packaged,
         quiet,
+        silent_success,
         vsys_target,
         pairs
     }: HostSession,
@@ -4199,7 +4023,7 @@ fn vsys_run(
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
     let result = check_libraries(inout s, extract);
-    if result == PASS_DONE && !extract {
+    if result == PASS_DONE && !extract && !s.silent_success {
         report_checked_package(in name.as_slice(), s.json);
     }
     result
@@ -4222,7 +4046,6 @@ fn check_libraries(
         diagnostic_dawn,
         fields,
         graph,
-        inline_vsys,
         json,
         merged,
         quiet,
@@ -4231,7 +4054,7 @@ fn check_libraries(
     }: HostSession,
     keep: bool,
 ) -> i64 eff [Ffi[StdFs]] {
-    let texts = match session_vsys_sources(in s) {
+    let texts = match graph_descriptors(in s.graph.as_slice(), s.vsys_target) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_VSYS_NO_SOURCES),
     };
@@ -4274,7 +4097,6 @@ fn check_libraries(
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
         BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
         BridgeLowered::BridgeDeclined(code) => {
-            s.retry_package_check = bridge_needs_frontend(code);
             return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code);
         },
     };
@@ -4320,15 +4142,16 @@ fn check_libraries(
 const LINE_END: u8 = 10;
 const INDENT_BYTE: u8 = 32;
 
-// The `DOMAIN_DIRECTIVE` lines of the session's library texts, without their
+// The `DOMAIN_DIRECTIVE` lines of the session's libraries, without their
 // indentation and prefix.
 fn resource_domains(in s: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
     let mut domains = ChunkSeq::new[ChunkSeq[u8]]();
-    let texts = match session_vsys_sources(in s) {
-        Option::Some(texts) => texts,
+    let libraries = match graph_mounted_libraries(in s.graph.as_slice(), s.vsys_target) {
+        Option::Some(libraries) => libraries,
         Option::None => return domains,
     };
-    for body in texts.as_slice() {
+    for library in libraries.as_slice() {
+        let body = mounted_domains(in library.as_slice());
         push_domains(in body.as_slice(), inout domains);
     }
     domains
@@ -4353,61 +4176,15 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
     }
 }
 
-// The declarations a standalone file's directives hold.
-fn standalone_vsys_texts(in s.{inline_vsys}: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
-    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
-    for body in s.inline_vsys.as_slice() {
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in body.as_slice());
-        texts.push(sink text);
-    }
-    texts
-}
-
-// `check_libraries` for a standalone file: the Bridge lowering of its one
-// module against the libraries its directives declare.
-fn check_standalone_libraries(inout s: HostSession, in source: Str, in module: Ast) -> i64 {
-    let texts = standalone_vsys_texts(in s);
-    let bridge_reason = bridge_declined(in texts);
-    if bridge_reason != 0 {
-        return declined_code(inout s, WHY_VSYS_BRIDGE_DECLINED, bridge_reason);
-    }
-    let mut copy = ast_clone_in_heap(in module);
-    if let Option::Some(rewritten) = option_try_module(in source, in copy) {
-        copy = rewritten;
-    }
-    let mut unproven = ChunkSeq::new[u8]();
-    if !lower_package_contracts(inout copy, inout unproven) {
-        return failed_with(inout s.text, in unproven.as_slice());
-    }
-    let lowered = match bridge_lower(in texts, in source, sink copy) {
-        BridgeLowered::BridgeModule(a) => a,
-        BridgeLowered::BridgeRefused(why) => return refused_buffer(inout s.text, in why.as_slice()),
-        BridgeLowered::BridgeDeclined(code) =>
-            return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, code),
-    };
-    let mut retry = false;
-    let capped = ChunkSeq::new[u64]();
-    match checked_all_for_graph(in source, in lowered, in capped.as_slice(), inout retry) {
-        CheckedFields::Fields(count, fields) => {
-            if count == 0 && !s.expansion.is_empty() {
-                s.source = expanded_source(in s.expansion);
-            }
-            s.count = count;
-            s.fields = fields;
-            PASS_DONE
-        },
-        CheckedFields::Declined(reason) =>
-            declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice()),
-    }
-}
-
 // `check_libraries` for `vesper build`.
 pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s, false)
 }
 
 pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if s.silent_success {
+        return true;
+    }
     if s.vsys {
         let name = if s.package_name.is_empty() {
             match graph_root_name(in s.graph.as_slice()) {
@@ -4581,6 +4358,7 @@ impl HostSession {
     pub fn assembled(
         inout self.{
             explain,
+            fields,
             first,
             graph,
             merged,
@@ -4709,7 +4487,8 @@ impl HostSession {
                 has_help,
                 in help.as_slice(),
             );
-            if self.json {
+            // A quiet load keeps the diagnostics for its caller.
+            if self.json || self.quiet {
                 put_len_bytes(inout stream, in located.display.as_slice());
                 put_len_bytes(inout stream, in code.as_slice());
                 put_len_bytes(inout stream, in message.as_slice());
@@ -4737,6 +4516,7 @@ impl HostSession {
             }
         }
         if self.quiet {
+            self.fields = stream;
             return wrapping_i64(count);
         }
         if self.json {
@@ -4856,26 +4636,6 @@ test {
         count == 2 && overrides && at == table.len() && root.as_slice().eq(in "module".as_bytes())
     }
 
-    fn test_bridge_mirrors_match_once_and_keep_conflicting_declarations() -> bool {
-        let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
-        let mut body = ChunkSeq::new[u8]();
-        body.extend(in "direct".as_bytes());
-        imports.push(sink body);
-        let mut paired = ChunkSeq::new[bool]();
-        paired.push(false);
-        !take_mirror(in "different".as_bytes(), in imports.as_slice(), inout paired.as_slice_mut())
-            && take_mirror(
-                in "direct".as_bytes(),
-                in imports.as_slice(),
-                inout paired.as_slice_mut(),
-            )
-            && !take_mirror(
-                in "direct".as_bytes(),
-                in imports.as_slice(),
-                inout paired.as_slice_mut(),
-            )
-    }
-
     fn test_bridge_source_uses_selected_target_only() -> bool {
         let mut graph = ChunkSeq::new[u8]();
         put_u64(inout graph, 0);
@@ -4889,16 +4649,15 @@ test {
         graph_test_bytes(inout graph, in "wrong");
         put_u64(inout graph, 3);
         graph_test_bytes(inout graph, in "lib-windows.vsys");
-        graph_test_bytes(inout graph, in "@TARGET@ @ABI@");
-        let chosen = match graph_vsys_sources(in graph.as_slice(), 3) {
+        graph_test_bytes(inout graph, in "windows");
+        let chosen = match graph_mounted_libraries(in graph.as_slice(), 3) {
             Option::Some(texts) => match texts.try_get(0) {
-                Option::Some(text) =>
-                    text.as_slice().eq(in "x86_64-pc-windows-msvc win64".as_bytes()),
+                Option::Some(text) => text.as_slice().eq(in "windows".as_bytes()),
                 Option::None => false,
             },
             Option::None => false,
         };
-        chosen && match graph_vsys_sources(in graph.as_slice(), 2) {
+        chosen && match graph_mounted_libraries(in graph.as_slice(), 2) {
             Option::Some(_) => false,
             Option::None => true,
         }

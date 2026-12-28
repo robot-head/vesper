@@ -1,0 +1,97 @@
+// Unsigned conformance vectors, separate from the compiler examples.
+// Check both limits through a native reader as well as the unit evaluator.
+use @vesper/rewrite-cert::{
+    MAX_CERT_BYTES,
+    MAX_STEPS,
+    RegionProof,
+    Request,
+    RewriteStepWire,
+    CertReason,
+    cert_error_reason,
+    cert_reason_text,
+    encode_chain,
+    verify_rewrite_certificate_chain,
+};
+use @vesper-std/fs::{IoError, create_new, error_text};
+use @vesper/rewrite-cert::chain_cases::{arithmetic, mixed};
+use @vesper/tool-kit::report_error;
+
+const REQUEST_BYTES: u64 = 16;
+// Header (7), two linear handlers (9 each) and the allocation prefix (39).
+const FIXED_BYTES: u64 = 64;
+
+fn boundary() -> ChunkSeq[RewriteStepWire] {
+    let mut rows = ChunkSeq::new[RewriteStepWire]();
+    rows.push(RewriteStepWire::WireTailFuse(0, true, 1));
+    rows.push(RewriteStepWire::WireTailFuse(1, true, 1));
+    let count = (MAX_CERT_BYTES -% FIXED_BYTES) / REQUEST_BYTES;
+    let mut requests = ChunkSeq::with_capacity[Request](count);
+    for _ in 0..count {
+        requests.push(Request { size: 1, alignment: 1 });
+    }
+    let r = RegionProof { base: 0, used: 0, capacity: count, grade: count, requests };
+    rows.push(RewriteStepWire::WireAllocate(2, sink r));
+    rows
+}
+
+fn emit_vector(in name: Str, in rows: ChunkSeq[RewriteStepWire], exact: bool) -> bool
+    eff [Fail[IoError], Ffi[StdFs]] {
+    let mut data = match encode_chain(in rows) {
+        Result::Ok(b) => b,
+        Result::Err(error) => {
+            report_error(in cert_reason_text(cert_error_reason(error)).as_bytes());
+            return false;
+        },
+    };
+    if let Result::Err(_) = verify_rewrite_certificate_chain(in data.as_slice()) {
+        return false;
+    }
+    create_new(in name, in data.as_slice());
+    if exact {
+        if data.len() != MAX_CERT_BYTES {
+            return false;
+        }
+        data.push(0);
+        create_new(in "too-large.vrwc", in data.as_slice());
+        return match verify_rewrite_certificate_chain(in data.as_slice()) {
+            Result::Err(e) => cert_error_reason(e) == CertReason::CertTooLarge,
+            _ => false,
+        };
+    }
+    true
+}
+
+fn generate() -> bool eff [Fail[IoError], Ffi[StdFs]] {
+    let catalog = arithmetic();
+    let domains = mixed();
+    let bytes = boundary();
+    let mut steps = ChunkSeq::new[RewriteStepWire]();
+    for i in 0..widen_u64(MAX_STEPS) {
+        steps.push(RewriteStepWire::WireTailFuse(wrapping_u32(i), true, 1));
+    }
+    if !emit_vector(in "arithmetic.vrwc", in catalog, false)
+        || !emit_vector(in "mixed.vrwc", in domains, false)
+        || !emit_vector(in "max-bytes.vrwc", in bytes, true)
+        || !emit_vector(in "max-steps.vrwc", in steps, false)
+    {
+        return false;
+    }
+    steps.push(RewriteStepWire::WireTailFuse(widen_u32(MAX_STEPS), true, 1));
+    match encode_chain(in steps) {
+        Result::Err(e) => cert_error_reason(e) == CertReason::CertCountRange,
+        Result::Ok(_) => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        if generate() { 0 } else { 1 }
+    } with {
+        return code => code,
+        raise(e, _) => {
+            let msg = error_text(e);
+            report_error(in msg.as_slice());
+            1
+        },
+    }
+}

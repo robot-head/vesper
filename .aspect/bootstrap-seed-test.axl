@@ -1,6 +1,6 @@
 """Check deterministic seed and Stage 1 preparation through the bootstrap CLI."""
 
-load("./lib/process.axl", "check", "root_path")
+load("./lib/process.axl", "capture", "check", "root_path")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
 _BOOTSTRAP_TARGET = "//crates/vesper-codegen-verified:bin/vesper-bootstrap"
@@ -46,16 +46,24 @@ def _mock_stage1(ctx, root, cwd, tool, argv):
             return int(ctx.std.env.var("STRICT_STATUS") or "0")
     return 0
 
+def _seed_commit(ctx, root):
+    check(ctx, "git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+                       "commit", "--allow-empty", "-qm", "fixture"], root)
+
 def _mock_stage0(ctx, root, cwd, tool, argv):
     log = json.encode([tool, argv, ctx.std.env.var("SOURCE_DATE_EPOCH"), ctx.std.env.var("CARGO_ENCODED_RUSTFLAGS")])
     equal(ctx.std.fs.try_append(root + "/stage0.log", log + "\n"), True)
     if tool == "cargo":
         if argv[0] == "build":
+            equal(cwd, root + "/rust source")
             equal(argv[1:6], ["--locked", "--profile", "dev", "--bin", "vesper"])
             target = argv[7]
             equal(ctx.std.fs.exists(target), False)
             _copy_executable(ctx, target + "/debug/vesper")
+            if ctx.std.env.var("VESPER_FIXTURE_CHANGE_SEED"):
+                _seed_commit(ctx, cwd)
         else:
+            equal(cwd, root)
             equal(argv[:2], ["run", "--quiet"])
             options = argv[argv.index("seed-lock") + 1:]
             opts = {options[i]: options[i + 1] for i in range(0, len(options), 2)}
@@ -79,7 +87,7 @@ def _mock_stage0(ctx, root, cwd, tool, argv):
         if argv == ["--print-prefix"]:
             ctx.std.io.stdout.write(root + "/lean toolchain\n")
         elif argv == ["--version"]:
-            ctx.std.io.stdout.write("Lean (version 4.35.0, Release)\n")
+            ctx.std.io.stdout.write("Lean (version 4.37.1, Release)\n")
         else:
             equal((argv[0], argv[2], cwd), ("-c", "BootstrapDdc/Reference.lean", root + "/lean"))
             ctx.std.fs.write(root_path(cwd, argv[1]), "C source")
@@ -96,8 +104,9 @@ def _mock_stage0(ctx, root, cwd, tool, argv):
                 equal(argv, [path_b + "/reference.o", "-L" + library, "-lleanshared", "-Wl,-rpath," + library, "-o", path_b + "/vesperc-lean-ddc"])
             _copy_executable(ctx, root_path(cwd, argv[-1]))
     elif tool == "rustc":
+        equal(cwd, root + "/rust source")
         equal(argv, ["--version"])
-        ctx.std.io.stdout.write("rustc 1.100.0 (fixture)\n")
+        ctx.std.io.stdout.write("rustc 1.101.0 (fixture)\n")
     else:
         equal(tool, "vesperc-lean-ddc")
         equal(argv, ["bootstrap/corpus/a.ves", "bootstrap/corpus/b.ves"])
@@ -179,25 +188,45 @@ def _stage0(ctx, workspace, launcher):
     write_fixture(ctx, root + "/bootstrap/corpus/b.ves", "b")
     write_fixture(ctx, root + "/bootstrap/corpus/a.ves", "a")
     write_fixture(ctx, root + "/lean/BootstrapDdc/Reference.lean", "fixture")
-    check(ctx, "git", ["init", "-q"], root)
-    check(ctx, "git", ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
-                       "commit", "-qm", "base", "--allow-empty"], root)
     env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-stage0", WORK = "seed scratch",
-               OUT = "recorded lock", PROFILE = "dev", SOURCE_DATE_EPOCH = "1717", CC_B = "gcc", VESPER_LEAN = "")
+               OUT = "recorded lock", PROFILE = "dev", SOURCE_DATE_EPOCH = "1717", CC_B = "gcc", VESPER_LEAN = "", VESPER_RUST_SEED_ROOT = "")
     ctx.std.fs.write(root + "/stage0.log", "")
     command = ["bootstrap", "run"]
+    missing = invoke_fixture(ctx, command, cwd, 2, env)
+    contains("rust-compiler-final", missing.stderr)
+    equal(ctx.std.fs.read_to_string(root + "/stage0.log"), "")
+    equal(ctx.std.fs.exists(root + "/recorded lock"), False)
+    seed = root + "/rust source"
+    write_fixture(ctx, seed + "/src/main.rs", "fn main() {}")
+    check(ctx, "git", ["init", "-q"], seed)
+    env["VESPER_RUST_SEED_ROOT"] = "rust source"
+    dirty = invoke_fixture(ctx, command, cwd, 2, env)
+    contains("clean Rust seed checkout", dirty.stderr)
+    equal(ctx.std.fs.read_to_string(root + "/stage0.log"), "")
+    check(ctx, "git", ["add", "src/main.rs"], seed)
+    _seed_commit(ctx, seed)
+    moved = invoke_fixture(ctx, command, cwd, 2, dict(env, VESPER_FIXTURE_CHANGE_SEED = "1"))
+    contains("Rust seed checkout changed during the build", moved.stderr)
+    equal(ctx.std.fs.exists(root + "/recorded lock"), False)
+    ctx.std.fs.write(root + "/stage0.log", "")
     invoke_fixture(ctx, command, cwd, env = env)
-    equal(ctx.std.fs.exists(root + "/seed scratch/target"), False)
     lock = json.decode(ctx.std.fs.read_to_string(root + "/recorded lock"))
+    equal(lock["--base-commit"], capture(ctx, "git", ["rev-parse", "HEAD"], seed).strip())
     equal([lock[name] for name in ["--rustc", "--profile", "--epoch", "--lean", "--cc"]],
-          ["rustc 1.100.0", "dev", "1717", "Lean 4.35.0", "gcc fixture"])
+          ["rustc 1.101.0", "dev", "1717", "Lean 4.37.1", "gcc fixture"])
     rows = [json.decode(row) for row in ctx.std.fs.read_to_string(root + "/stage0.log").splitlines()]
     equal([row[0] for row in rows], [
         "lean", "cargo", "cargo", "seed-a", "seed-b", "seed-a", "a", "seed-a", "seed-b", "seed-a", "b",
         "lean", "gcc", "gcc", "vesperc-lean-ddc", "rustc", "lean", "gcc", "cargo",
     ])
     equal(all([row[2] == "1717" for row in rows]), True)
-    contains("--remap-path-prefix=" + root + "=/vesper", rows[1][3].split("\x1f"))
+    for row, side in [(rows[1], "a"), (rows[2], "b")]:
+        target = root + "/seed scratch/target-" + side
+        equal(row[1][-1], target)
+        equal(ctx.std.fs.exists(target), False)
+        flags = row[3].split("\x1f")
+        contains("--remap-path-prefix=" + seed + "=/vesper", flags)
+        equal(flags[-1], "--remap-path-prefix=" + target + "=/vesper/target/bootstrap/target")
     invoke_fixture(ctx, command, cwd, 2, dict(env, VESPER_LEAN = "missing-lean"))
     invoke_fixture(ctx, command, cwd, 2, dict(env, CC_B = "missing-cc"))
 
