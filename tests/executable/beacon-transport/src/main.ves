@@ -95,6 +95,9 @@ const UNREAD_FAILED: i32 = 33;
 const SILENT_FAILED: i32 = 34;
 const SHED_FAILED: i32 = 35;
 const QUEUE_BYTES_FAILED: i32 = 36;
+const BUSY_FAILED: i32 = 37;
+const UNREAD_REPLY_FAILED: i32 = 38;
+const STOPPED_FAILED: i32 = 39;
 // What the recording of several streams delivers.
 const STREAM_BATCHES: u64 = 4;
 const STREAM_EXPORTS: u64 = 2;
@@ -102,6 +105,12 @@ const STREAM_EXPORTS: u64 = 2;
 // (CANCEL) that gives the stream up instead, both as the recording spells them.
 const ENDS_THIRD: Str = "000000000100000007";
 const RESETS_THIRD: Str = "00000403000000000700000008";
+// In the recording of one stream, the initial window of the SETTINGS the client
+// opens with, and one that takes no reply.
+const CLIENT_WINDOW: Str = "000400200000";
+const NO_WINDOW: Str = "000400000000";
+// The reads that carry the two batches of that recording's first connection.
+const BATCH_READS: u64 = 2;
 // The time of the recorded log record.
 const RECORDED_TIME: u64 = 5;
 const SETTLE_ROUNDS: u64 = 10;
@@ -115,6 +124,10 @@ const PINGS_AT_ONCE: u64 = 4096;
 const FLOOD_BYTES: u64 = 67108864;
 const FLOOD_STALLS: u64 = 50;
 const SETUP_MS: u64 = 100;
+// Longer than the gaps between the steps of a test, and how many times over a
+// busy connection lasts.
+const SHORT_IDLE_MS: u64 = 300;
+const IDLE_PERIODS: u64 = 3;
 const NEWLINE: u8 = 10;
 // The golden's line kinds: `C` and `S`.
 const OPEN: u8 = 67;
@@ -532,16 +545,18 @@ fn begins(in bytes: Slice[u8], at: u64, in wanted: Slice[u8]) -> bool {
     true
 }
 
-// The recording of several streams, with the third one reset if `reset`.
-// False if it holds no end of that stream to replace.
-fn streams_recording(reset: bool, inout text: ChunkSeq[u8]) -> bool {
-    let recorded = include_str("data/tonic-streams.golden").as_bytes();
-    let wanted = ENDS_THIRD.as_bytes();
+// `recorded` with each `wanted` replaced by `instead`. False if it has none.
+fn replaced(
+    in recorded: Slice[u8],
+    in wanted: Slice[u8],
+    in instead: Slice[u8],
+    inout text: ChunkSeq[u8],
+) -> bool {
     let mut at: u64 = 0;
     let mut found = false;
     while at < recorded.len() {
-        if reset && begins(in recorded, at, in wanted) {
-            text.extend(in RESETS_THIRD.as_bytes());
+        if begins(in recorded, at, in wanted) {
+            text.extend(in instead);
             at = at +% wanted.len();
             found = true;
         } else {
@@ -549,7 +564,37 @@ fn streams_recording(reset: bool, inout text: ChunkSeq[u8]) -> bool {
             at = at +% 1;
         }
     }
-    found == reset
+    found
+}
+
+// The recording of several streams, with the third one reset if `reset`.
+// False if it holds no end of that stream to replace.
+fn streams_recording(reset: bool, inout text: ChunkSeq[u8]) -> bool {
+    let recorded = include_str("data/tonic-streams.golden").as_bytes();
+    if !reset {
+        text.extend(in recorded);
+        return true;
+    }
+    replaced(in recorded, in ENDS_THIRD.as_bytes(), in RESETS_THIRD.as_bytes(), inout text)
+}
+
+// The bytes of the first `reads` recorded reads.
+fn first_reads(in text: Slice[u8], reads: u64, inout bytes: ChunkSeq[u8]) {
+    let mut start: u64 = 0;
+    let mut left = reads;
+    for end in 0..text.len() {
+        if left == 0 {
+            return;
+        }
+        if text.try_get(end).unwrap_or(0) != NEWLINE {
+            continue;
+        }
+        if text.try_get(start).unwrap_or(0) == SEND {
+            unhex(in text[start +% 2..end], inout bytes);
+            left = left -% 1;
+        }
+        start = end +% 1;
+    }
 }
 
 // Write all of `bytes` and let the receiver answer.
@@ -790,6 +835,117 @@ fn queue_counts_bytes() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
     played && arrivals == 1
 }
 
+// A client that keeps exporting keeps its connection, although each of its
+// calls has ended by the time the receiver looks at the clock.
+fn busy_connection_is_kept() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut config = receiver_config();
+    config.idle_ms = SHORT_IDLE_MS;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut e = exporter_new(
+        address(receiver_port(in r)),
+        in AUTHORITY.as_bytes(),
+        in "gzip".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let request: [u8; 2] = [10, 0];
+    let began = socket_now_ms();
+    let mut good = true;
+    while good && socket_now_ms() -% began < SHORT_IDLE_MS *% IDLE_PERIODS {
+        good = export(inout r, inout e, Service::ExportLogs, in request[0..2]) == OK
+            && took_request(inout r, Service::ExportLogs, in request[0..2]);
+    }
+    exporter_close(inout e);
+    receiver_close(inout r);
+    good
+}
+
+// A client that takes no reply to its batches and then says nothing loses its
+// connection after `idle_ms`.
+fn unread_reply_is_idle() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut text = ChunkSeq::new[u8]();
+    if !replaced(
+        in golden().as_bytes(),
+        in CLIENT_WINDOW.as_bytes(),
+        in NO_WINDOW.as_bytes(),
+        inout text,
+    ) {
+        return false;
+    }
+    let mut config = receiver_config();
+    config.idle_ms = SHORT_IDLE_MS;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let fd = match socket_connect(in address(receiver_port(in r)), TIMEOUT_POLL_MS) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut batches = ChunkSeq::new[u8]();
+    first_reads(in text.as_slice(), BATCH_READS, inout batches);
+    let sent = put(inout r, fd, in batches.as_slice()) && took_logs(inout r, 1, RECORDED_TIME);
+    let began = socket_now_ms();
+    let mut closed = false;
+    while !closed && socket_now_ms() -% began < SHORT_IDLE_MS *% IDLE_PERIODS {
+        if let Result::Err(_) = receiver_step(inout r, STEP_MS) {
+            break;
+        }
+        let mut reply = ChunkSeq::new[u8]();
+        if let Result::Err(_) = socket_receive(fd, inout reply, READ_BYTES) {
+            closed = true;
+        }
+    }
+    socket_close_fd(fd);
+    receiver_close(inout r);
+    sent && closed
+}
+
+// A receiver that stops refuses the next batch of an open stream at once, also
+// with no room left in its queue.
+fn full_receiver_stops() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut config = receiver_config();
+    config.max_queued_bytes = 1;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut s = match sender_new(
+        address(receiver_port(in r)),
+        Service::ArrowLogs,
+        in AUTHORITY.as_bytes(),
+        in "zstd".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut under = encoder(default_config());
+    let mut batches = ChunkSeq::new[BatchArrowRecords]();
+    let d = logs(1);
+    for _ in 0..2 {
+        let _ = encode(inout under, Signal::Logs, in d, inout batches);
+    }
+    let first = match batches.try_get(0) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return false,
+    };
+    let second = match batches.try_get(1) {
+        Option::Some(batch) => batch_bytes(in batch),
+        Option::None => return false,
+    };
+    let queued = deliver(inout r, inout s, in first.as_slice()) == OK;
+    receiver_stop(inout r);
+    let refused = deliver(inout r, inout s, in second.as_slice()) == UNAVAILABLE;
+    sender_close(inout s);
+    receiver_close(inout r);
+    queued && refused
+}
+
 // A receiver that serves TLS and takes only a client with a certificate and
 // the token.
 fn secured_config() -> Option[ReceiverConfig] {
@@ -1019,6 +1175,15 @@ pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     }
     if !queue_counts_bytes() {
         return QUEUE_BYTES_FAILED;
+    }
+    if !busy_connection_is_kept() {
+        return BUSY_FAILED;
+    }
+    if !unread_reply_is_idle() {
+        return UNREAD_REPLY_FAILED;
+    }
+    if !full_receiver_stops() {
+        return STOPPED_FAILED;
     }
     let secured = secure();
     if secured != 0 {

@@ -235,6 +235,8 @@ struct Peer {
     // A stream waits for queue space, and every reply has left.
     holding: bool,
     flushed: bool,
+    // A stream waits for the queue, and not for the peer to take its replies.
+    waiting: bool,
     // A call was admitted, and when the connection last had something to
     // show for itself: the accept, then input, or a wait for the queue, while
     // a call is open.
@@ -255,7 +257,8 @@ struct PeerStream {
     held_id: i64,
     reason: ChunkSeq[u8],
     since_ms: u64,
-    // The stream's next message stays unread until the queue has room.
+    // The stream waits until the queue has room: for its held batch, or to
+    // read its next message.
     waiting: bool,
     // Trailers follow once the queued reply leaves.
     finishing: bool,
@@ -376,6 +379,7 @@ fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64, now_ms: u64) -> P
         ids: ChunkSeq::new[u32](),
         holding: false,
         flushed: true,
+        waiting: false,
         admitted: false,
         active_ms: now_ms,
         unread_bytes: 0,
@@ -567,7 +571,8 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
         }
     }
     peer_drive(inout r, inout p, now);
-    if (received || p.holding) && p.admitted && !p.streams.is_empty() {
+    // `ids` has the streams this step served, also the ones it finished.
+    if (received && !p.ids.is_empty() || p.waiting) && p.admitted {
         p.active_ms = now;
     }
     peer_flush(inout p);
@@ -697,7 +702,7 @@ fn peer_admit(
         dead,
         pending
     }: Peer,
-    inout s.{held, held_id, holding, reason, since_ms}: PeerStream,
+    inout s.{held, held_id, holding, reason, since_ms, waiting}: PeerStream,
     now: u64,
 ) -> bool {
     peer_pump(inout p);
@@ -714,7 +719,8 @@ fn peer_admit(
         (now -% s.since_ms) *% NANOS_PER_MILLI,
         r.config.admission_ms *% NANOS_PER_MILLI,
     );
-    if status == WAIT_ADMISSION || status == WAIT_CREDIT {
+    s.waiting = status == WAIT_ADMISSION;
+    if s.waiting || status == WAIT_CREDIT {
         return false;
     }
     if status != OK {
@@ -825,7 +831,8 @@ fn stream_drive(
             peer_finish(inout p, UNIMPLEMENTED);
         } else if arrow(service) {
             peer_reply(in r, inout p);
-            s.waiting = r.queued_bytes +% r.held_bytes >= r.config.max_queued_bytes;
+            // A closing receiver refuses the message, so it needs no room.
+            s.waiting = !r.closing && r.queued_bytes +% r.held_bytes >= r.config.max_queued_bytes;
             if s.waiting {
                 return;
             }
@@ -867,7 +874,8 @@ fn peer_drive(
         pending,
         streams,
         turns,
-        unread_bytes
+        unread_bytes,
+        waiting
     }: Peer,
     now: u64,
 ) {
@@ -893,6 +901,7 @@ fn peer_drive(
         }
     }
     p.holding = false;
+    p.waiting = false;
     p.flushed = true;
     p.held_bytes = 0;
     loop {
@@ -903,6 +912,7 @@ fn peer_drive(
                 if call_select(inout p.call, s.id) {
                     stream_drive(inout r, inout p, inout s, now);
                     p.holding = p.holding || s.holding || s.waiting;
+                    p.waiting = p.waiting || s.waiting;
                     p.flushed = p.flushed && call_flushed(in p.call);
                     if !call_close_stream(inout p.call) {
                         for item in s.held {
