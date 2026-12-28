@@ -18,7 +18,6 @@ compact writer (`json.ves`) rather than `@vesper/serde`.
 | Proof code lenses, proof ledgers, `vesper.proofAudit` results and `vesper/proofStatus` notices | `lsp_proof_lenses` | `proof_lenses.ves` |
 | Lens request bookkeeping: debouncer, pending requests, cancel tokens | `lsp_lens_state` | `lens_state.ves` |
 | Anvil code actions | `lsp_anvil_actions` | `anvil.ves` |
-| Extract function: the parameters, borrow modes, field projections, results and effect row of a selection, and the edited source. A checker chooses among the candidates | `extract_plan`, `extract_render` | `extract.ves` |
 | Benchmark code lenses and `vesper.runBenchmark` | `run_benchmark` | `benchmark.ves` |
 | Macro preview | `lsp_macro_preview` | `macro_preview.ves` |
 | The recovery gate: limits, source identity, syntax diagnostic bound, declaration, site and token census, checked before any complete item is parsed | `lsp_recovery_gate` | `recovery.ves` |

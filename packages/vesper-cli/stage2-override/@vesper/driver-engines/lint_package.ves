@@ -26,7 +26,6 @@ use @vesper/driver-front::host::{
     compiler_joined_source,
     compiler_root_modules,
     compiler_root_source,
-    dh_checked_fields,
     dh_has_vsys,
     dh_lint_compiler_input,
     dh_lint_expansion_matches,
@@ -44,7 +43,6 @@ use @vesper/driver-front::host::{
     dh_session_ast,
     dh_session_text,
     dh_set_quiet,
-    dh_shown_names,
     host_session_new,
     lint_foreign_sources,
     stage2_heap_mark,
@@ -112,17 +110,7 @@ use @vesper/lint-engine::{
     replay_report,
     retain_operators,
 };
-use @vesper/lsp-session::{
-    PackageSelection,
-    edited_text,
-    package_actions,
-    package_extract_action,
-    package_extract_candidate,
-    package_extract_new,
-    package_extract_refused,
-    package_extract_types,
-    unhandled_effects,
-};
+use @vesper/lsp-session::{PackageSelection, package_actions};
 use @vesper/stage2::loader::{lint_derived_source, lint_has_descriptors, standalone_lint_graph};
 use self::lint_transaction::PackageEdit;
 
@@ -538,15 +526,6 @@ pub fn clean_open_suite(
     }
 }
 
-// A sidecar names offsets in the on-disk source. A versioned edit cannot
-// update its mapping atomically with the open document.
-fn has_source_map(in file: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut sidecar = ChunkSeq::new[u8]();
-    sidecar.extend(in file);
-    sidecar.extend(in ".map".as_bytes());
-    is_file_path(in sidecar.as_slice())
-}
-
 // Each alternative starts from the same open document, including any
 // unsaved changes. Check both the import and the fold as one overlay.
 pub fn package_lens(
@@ -566,7 +545,12 @@ pub fn package_lens(
     if file.is_empty() {
         return false;
     }
-    if has_source_map(in file.as_slice()) {
+    // A sidecar names offsets in the on-disk source. A versioned edit
+    // cannot update its mapping atomically with the open document.
+    let mut sidecar = ChunkSeq::new[u8]();
+    sidecar.extend(in file.as_slice());
+    sidecar.extend(in ".map".as_bytes());
+    if is_file_path(in sidecar.as_slice()) {
         return false;
     }
     let target = "".as_bytes();
@@ -667,116 +651,6 @@ pub fn package_lens(
         accepted.push(ok);
     }
     package_actions(in selection, in plan, in accepted.as_slice(), inout result)
-}
-
-// The extract-function action of a package document, added to `r#out`: the
-// package must check as it stands and with the extraction as its overlay.
-pub fn package_extract(
-    in root: Slice[u8],
-    in path: Slice[u8],
-    windows: bool,
-    in selection: PackageSelection,
-    inout r#out: ChunkSeq[u8],
-) eff [Ffi[StdFs]] {
-    let Option::Some(found) = package_extract_new(in selection) else {
-        return;
-    };
-    let mut job = found;
-    let file = handle Fail[IoError] in {
-        canonicalize_path(in path)
-    } with {
-        return v => v,
-        raise(_, _) => ChunkSeq::new[u8](),
-    };
-    if file.is_empty() || has_source_map(in file.as_slice()) {
-        return;
-    }
-    let target = "".as_bytes();
-    let mut session = host_session_new();
-    dh_set_quiet(inout session);
-    match read_lint_overlay(
-        inout session,
-        in root,
-        in target,
-        windows,
-        in file.as_slice(),
-        in selection.text.as_slice(),
-    ) {
-        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
-            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
-            if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
-                return;
-            }
-        },
-        _ => return,
-    }
-    let Option::Some((0, _)) = dh_checked_fields(inout session) else {
-        return;
-    };
-    let Option::Some(base) = dh_lint_module_base(
-        in session,
-        in file.as_slice(),
-        in selection.text.as_slice(),
-    ) else {
-        return;
-    };
-    let Option::Some(merged) = dh_session_text(in session) else {
-        return;
-    };
-    let Option::Some(ast) = dh_session_ast(in session, in merged.as_str()) else {
-        return;
-    };
-    if !package_extract_types(inout job, in merged.as_str(), in ast, base) {
-        return;
-    }
-    loop {
-        let Option::Some(render) = package_extract_candidate(inout job) else {
-            return;
-        };
-        let scratch = stage2_heap_mark();
-        let mut clean = false;
-        let mut checked = false;
-        let mut next = host_session_new();
-        dh_set_quiet(inout next);
-        match read_lint_overlay(
-            inout next,
-            in root,
-            in target,
-            windows,
-            in file.as_slice(),
-            in edited_text(in render),
-        ) {
-            GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
-                let words = assembled_words_from(
-                    sink assembly,
-                    in graph.as_slice(),
-                    in origins,
-                    true,
-                );
-                if next.assembled(in words.as_slice(), in bytes.as_slice()) == 0 {
-                    if let Option::Some((count, fields)) = dh_checked_fields(inout next) {
-                        checked = true;
-                        clean = count == 0;
-                        if !clean {
-                            let mangled = unhandled_effects(count, in fields.as_slice());
-                            let unhandled = dh_shown_names(in next, in mangled.as_slice());
-                            package_extract_refused(inout job, in unhandled.as_slice());
-                        }
-                    }
-                }
-            },
-            _ => {},
-        }
-        // A candidate that does not load or check gives way to the next shape.
-        if !checked {
-            package_extract_refused(inout job, in "".as_bytes());
-        }
-        stage2_heap_reset(scratch);
-        if clean {
-            package_extract_action(in job, in selection, in render, inout r#out);
-            return;
-        }
-    }
 }
 
 // Whether the manifest's authority was measured against the checked module.
