@@ -453,8 +453,8 @@ impl Pair {
         assert!(tls::listener_register(&mut listener, SERVER, &[]).is_err());
         self.step();
         assert!(self.server.migrate(NEXT_PATH, self.now).is_err());
-        assert_eq!(self.client.destination_sequence(), 0);
-        assert_eq!(self.server.destination_sequence(), 0);
+        assert_eq!(self.client.destination_sequence(), Some(0));
+        assert_eq!(self.server.destination_sequence(), Some(0));
         let mut reset = vec![0x41; 32];
         reset.extend(SERVER_TOKEN);
         assert!(self.client.matches_reset(&reset));
@@ -515,7 +515,7 @@ impl Pair {
         assert!(retried);
         for ep in [&self.client, &self.server] {
             assert_eq!(ep.current_path(), NEXT_PATH);
-            assert_eq!(ep.destination_sequence(), 1);
+            assert_eq!(ep.destination_sequence(), Some(1));
         }
         self.wire = alternate;
         self.step();

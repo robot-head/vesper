@@ -35,6 +35,7 @@ use @vesper/check-core-typing::exprs::{
     field_path,
     first_span,
     fn_index,
+    index_binder_starts,
     index_spans,
     is_foreign_operation,
     match_guard,
@@ -1409,7 +1410,8 @@ fn relends_shared_callback(in ck: Ck, in user: ChunkSeq[u8], a: Ex, id: u32) -> 
 
 // Whether the parameter declared at `site` is passed `in`.
 fn shared_param_site(in ck: Ck, in user: ChunkSeq[u8], site: u64) -> bool {
-    for i in 0..ck.params.len() {
+    let mut params = ck.param_starts.first_at(ck.params.len(), site);
+    while let Option::Some(i) = ck.param_starts.step(ck.params.len(), inout params) {
         let p = ck.param(i);
         if p.start == site && p.pass == P_IN && marked(in user, wrapping_u32(i)) {
             return true;
@@ -1433,7 +1435,8 @@ fn inout_callback_site(in ck: Ck, in user: ChunkSeq[u8], site: u64) -> bool {
     if site == NONE64 {
         return false;
     }
-    for i in 0..ck.params.len() {
+    let mut params = ck.param_starts.first_at(ck.params.len(), site);
+    while let Option::Some(i) = ck.param_starts.step(ck.params.len(), inout params) {
         if ck.param(i).start == site && inout_callback_param(in ck, in user, i) {
             return true;
         }
@@ -3106,11 +3109,34 @@ fn indexed_name_inside(in ck: Ck, in uses: NameUses, root: u32, start: u64, end:
         return names_inside(in ck, root, start, end);
     }
     let mut id = u32_at(in uses.heads, widen_u64(root));
+    let mut seen: u64 = 0;
     while id != NONE32 {
+        // A name such as `s` is used all over the module, and the span is
+        // short: walk its expressions instead.
+        if seen == NAME_CHAIN_LIMIT {
+            return name_in_span(in ck, root, start, end);
+        }
         if ck.ex_start(id) >= start && ck.ex_end(id) <= end {
             return true;
         }
         id = u32_at(in uses.next, widen_u64(id));
+        seen = seen +% 1;
+    }
+    false
+}
+
+// The uses of a name that `indexed_name_inside` follows before it walks the
+// span.
+const NAME_CHAIN_LIMIT: u64 = 64;
+
+// Whether an expression inside `start..end` is the name `root`.
+fn name_in_span(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
+    let mut inside = ck.inside(start, end);
+    while let Option::Some(at) = ck.step_inside(inout inside) {
+        let id = wrapping_u32(at);
+        if ck.ex_kind(id) == E_NAME && ck.ex_x(id) == root {
+            return true;
+        }
     }
     false
 }
@@ -4330,7 +4356,8 @@ fn shared_write(
         }
     }
     let mut shared = false;
-    for i in 0..ck.params.len() {
+    let mut params = ck.param_starts.first_at(ck.params.len(), site);
+    while let Option::Some(i) = ck.param_starts.step(ck.params.len(), inout params) {
         let p = ck.param(i);
         if p.start == site
             && p.name == target.x
@@ -7397,7 +7424,8 @@ fn in_iterable(in ck: Ck, around: Ex, inner: Ex) -> bool {
 
 // The span of the binder that starts at `site` (`NONE64` start when none).
 fn binder_span(in ck: Ck, root: u32, site: u64) -> (u64, u64) {
-    for i in 0..ck.pat_extras.len() {
+    let mut pats = ck.pat_starts.first_at(ck.pat_extras.len(), site);
+    while let Option::Some(i) = ck.pat_starts.step(ck.pat_extras.len(), inout pats) {
         match ck.pat_extras.try_get(i) {
             Option::Some(x) => {
                 if x.start == site && x.name == root && x.end > x.start {
@@ -7407,7 +7435,8 @@ fn binder_span(in ck: Ck, root: u32, site: u64) -> (u64, u64) {
             Option::None => {},
         }
     }
-    for i in 0..ck.params.len() {
+    let mut params = ck.param_starts.first_at(ck.params.len(), site);
+    while let Option::Some(i) = ck.param_starts.step(ck.params.len(), inout params) {
         let p = ck.param(i);
         if p.start == site && p.name == root {
             return (p.start, p.end);
@@ -8279,6 +8308,7 @@ pub fn maybe_ownership_error(
     let mut shared_assignments = take_vector[u32](inout ck.work.ids);
     let mut reborrows = take_vector[u32](inout ck.work.ids);
     let mut outside = take_vector[u32](inout ck.work.ids);
+    index_binder_starts(inout ck);
     let spans = function_spans(in ck);
     element_loop_findings(inout ck, inout unwinds);
     // Projections of parameters (E0300, E0304). The use maps are built once

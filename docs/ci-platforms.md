@@ -55,8 +55,8 @@ fails the run when the environment requires no reviewer.
 
 ## Linux checks
 
-Each job runs on an `ubuntu-24.04` runner (4 vCPUs, 16 GB). Its first steps
-are the merge gate, then `.github/actions/linux-check`, which runs
+Each test job runs on an `ubuntu-24.04` runner (4 vCPUs, 16 GB). After the
+merge gate, each job uses `.github/actions/linux-check`, which runs
 `aspect ci prepare-runner` (frees about 30 GB of disk and adds a large swap
 file, so a test that peaks past 11 GiB pages instead of being killed) and
 `aspect ci reclaim-disk`. Bazel uses `--config=gha`: local tests share 4 CPUs
@@ -70,7 +70,8 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
-| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; then it starts Platforms for the pull request |
+| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source` |
+| Dispatch native checks | Starts Platforms for a same-repository pull request after acceptance passes |
 
 The test jobs run `aspect ci bazel-tests` with `--test_summary=short`, which
 prints each target's time; split a job when it nears the limit.
@@ -81,12 +82,16 @@ run.
 
 ### The merge gate
 
-`.github/actions/merge-gate` (`aspect ci merge-gate`) is the first step of
-every job that runs on pull requests. A pull request that cannot merge yet
-gets no CI: when its base is not `main`, its branch carries another open pull
-request's commits, or it conflicts with `main`, the gate cancels every Actions
-run for that push and fails with the reason. Push again once the parent has
-merged.
+After approval each pull request workflow calls `.github/workflows/merge-gate.yml`
+once. The gate runs `.github/actions/merge-gate` from `main` and fetches the
+pull request commit for comparison. It cancels the runs for that commit and
+reports the reason if the base differs from `main`, the branch carries
+another open pull request's commits, or it conflicts with `main`.
+
+Only the merge gate and the separate Platforms dispatch job have
+`actions: write`. The build and test jobs wait for the gate and have
+read-only Actions access. External actions and reusable workflows use full
+commit SHAs, checked by `aspect ci check-automation-policy`.
 
 The gate also rejects a pull request that changes the generated
 `docs/maintenance/rust-census.md` together with anything else. Status changes
@@ -102,16 +107,16 @@ merge base with `origin/main`. The job's tag filters still apply. A job with
 nothing affected passes without running Bazel, and so does one whose selection
 holds no test it runs.
 
-The whole job runs instead:
+The job runs its full set of tests in the following cases.
 
-- on main and scheduled runs;
-- when a commit message on the branch has `[ci full]`;
-- when the branch changes something every target can see: `MODULE.bazel`, a
-  `.bazelrc`, any `.bzl` file, `tools/bazel/`, a `Cargo.toml` or `Cargo.lock`,
-  `linux-checks.yml`, `lean-toolchain`, or the runner's own tasks
-  (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`);
-- when the selection cannot be worked out: no merge base, a failed query, or
-  a changed BUILD file whose package does not load.
+- The workflow runs on main or on a schedule.
+- A commit message on the branch has `[ci full]`.
+- The branch changes shared inputs such as `MODULE.bazel`,
+  `bootstrap/compiler.json`, a `.bazelrc`, any `.bzl` file, `tools/bazel/`,
+  a `Cargo.toml` or `Cargo.lock`, `linux-checks.yml`, `lean-toolchain`, or
+  the runner's own tasks (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`).
+- The selector cannot find a merge base, a query fails, or Bazel cannot
+  load the package of a changed BUILD file.
 
 A changed BUILD file, or a deleted file, starts the query from every rule of
 its package. A test that reads a file outside its Bazel inputs is invisible to
@@ -137,8 +142,8 @@ inputs, tag it `lean_replay` only if those inputs are in the scope list.
 
 Platforms runs on pushes to main, nightly, on merge queue groups and by
 dispatch. Pull requests do not trigger it directly: once
-`Native and acceptance scripts` passes and no other Linux job has failed, that
-job dispatches Platforms on the branch with `pull_request` set, and the macOS
+`Native and acceptance scripts` passes and no other Linux job has failed,
+`Dispatch native checks` starts Platforms on the branch with `pull_request` set, and the macOS
 and Windows jobs report on the pull request head. Never start Platforms by
 hand (`AGENTS.md`); leave hand dispatches to a maintainer.
 

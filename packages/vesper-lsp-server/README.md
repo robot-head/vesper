@@ -17,6 +17,12 @@ when the session declines: a document it cannot analyze publishes a
 `-32003`, "Checked source analysis is unavailable". Notifications for a
 `Loom.toml` manifest are ignored.
 
+`src/package_check.ves` runs `vesper check` as a child process over the open
+buffers, for documents whose diagnostics the session cannot answer alone: those
+of a package, and a file outside every package that is past the session's
+analysis bounds. The check's report answers for them, so the editor shows what
+a batch check shows.
+
 `serve_live` reads its `Client` as bytes arrive and writes its frames itself,
 with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
 of `@vesper-std/process`. `serve_stdio_native` serves standard input and
