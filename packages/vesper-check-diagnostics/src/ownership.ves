@@ -63,7 +63,13 @@ use @vesper/check-core-typing::methods::{
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-data::id_slots::{empty_ids, id_at};
-use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, OUT_STORAGE, SEQUENCE_IS_EMPTY};
+use @vesper/check-data::names::{
+    CHECKED_INDEX,
+    CHECKED_INDEX_MUT,
+    OUT_STORAGE,
+    SEQUENCE_IS_EMPTY,
+    SEQ_LEN,
+};
 use @vesper/check-data::row_slots::{
     RowSlots,
     empty_slots,
@@ -7918,10 +7924,22 @@ fn passed_elsewhere(in ck: Ck, in proj: Projections, place: u32, mention: u32) -
     false
 }
 
+// Whether the place `place` is the receiver of `len` or `is_empty`.
+fn length_read(in ck: Ck, place: u32) -> bool {
+    match id_at(in ck.field_parents, widen_u64(place)) {
+        Option::Some(parent) => {
+            call_of_callee(in ck, parent).is_some()
+                && (is_method(in ck, ck.ex(parent).y, SEQ_LEN)
+                    || is_method(in ck, ck.ex(parent).y, SEQUENCE_IS_EMPTY))
+        },
+        Option::None => false,
+    }
+}
+
 // A read, inside the arms of a `match` on `try_get_mut`, of the sequence the
 // view lends or of a place that holds it: the loan lasts until the `match`
-// ends (E0301). A write there is found with the other writes. The value of a
-// store `s[?i] = value` may read `s`.
+// ends (E0301). A write there is found with the other writes. A store
+// `s[?i] = value` is such a match, whose value may read only the length of `s`.
 fn lent_read_findings(
     inout ck: Ck,
     in proj: Projections,
@@ -7940,7 +7958,8 @@ fn lent_read_findings(
             continue;
         }
         let callee = ck.ex(call.x);
-        if !is_method(in ck, callee.y, TRY_GET_MUT) || !element_view_call(in ck, call) {
+        let store = is_method(in ck, callee.y, CHECKED_INDEX_MUT);
+        if !(store || is_method(in ck, callee.y, TRY_GET_MUT)) || !element_view_call(in ck, call) {
             continue;
         }
         lent.clear();
@@ -7977,7 +7996,10 @@ fn lent_read_findings(
             }
             path.clear();
             let _ = field_chain(in ck, place, inout path);
-            if !paths_overlap(in lent, in path) || passed_elsewhere(in ck, in proj, callee.x, e) {
+            if !paths_overlap(in lent, in path)
+                || passed_elsewhere(in ck, in proj, callee.x, e)
+                || store && length_read(in ck, place)
+            {
                 continue;
             }
             let at = ck.ex(place);
