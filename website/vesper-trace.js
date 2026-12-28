@@ -81,11 +81,19 @@ class ContinueSignal {}
 class HandlerAbort { constructor(handlerId, value) { this.handlerId = handlerId; this.value = value; } }
 class NonTailResumeSuspend { constructor(replyVal, newState, hasNewState) { this.replyVal = replyVal; this.newState = newState; this.hasNewState = hasNewState; } }
 
+const TRACE_MILLIS = 3000;
+const CLOCK_CHECK_STEPS = 256;
+
+function* rangeValues(lo, end, ty) {
+  for (let cur = lo; cur < end; cur += 1n) yield mkInt(cur, ty);
+}
+
 export class Tracer {
-  constructor(ast, { maxSteps = 1500, maxFuel = 80000 } = {}) {
+  constructor(ast, { maxSteps = 1500, maxFuel = 80000, maxMillis = TRACE_MILLIS } = {}) {
     this.ast = ast;
     this.maxSteps = maxSteps;
     this.maxFuel = maxFuel;
+    this.deadline = Date.now() + maxMillis;
     this.fuel = 0;
     this.recording = true;
     this.lastHeapNote = '';
@@ -122,6 +130,11 @@ export class Tracer {
 
   tick() {
     if (++this.fuel > this.maxFuel) throw new Error('Execution fuel budget exceeded (80,000 steps).');
+    // The trace runs on the page's thread, and a step's cost grows with the
+    // state it copies, so time is bounded as well as steps.
+    if (this.fuel % CLOCK_CHECK_STEPS === 0 && Date.now() > this.deadline) {
+      throw new Error('Execution time budget exceeded (3 seconds).');
+    }
   }
 
   record(line, kind, summary) {
@@ -758,9 +771,8 @@ export class Tracer {
           const lo = BigInt(iterVal.lo.val);
           const hi = BigInt(iterVal.hi.val);
           const ty = iterVal.lo.ty || iterVal.hi.ty || 'u64';
-          for (let cur = lo; iterVal.inclusive ? cur <= hi : cur < hi; cur += 1n) {
-            elements.push(mkInt(cur, ty));
-          }
+          // Lazily, so that the step budget stops a long range.
+          elements = rangeValues(lo, iterVal.inclusive ? hi + 1n : hi, ty);
         } else if (iterVal.tag === 'array' || iterVal.tag === 'tuple') {
           elements = iterVal.items;
         } else if (iterVal.tag === 'seq') {
@@ -829,6 +841,7 @@ export class Tracer {
       case 'array_repeat': {
         const v = this.evalExpr(expr.value, frame);
         const cnt = Number(this.evalExpr(expr.count, frame).val);
+        if (cnt > this.maxFuel) throw new Error('Array too long for the debugger.');
         return { tag: 'array', items: Array.from({ length: cnt }, () => deepCloneValue(v)) };
       }
 
