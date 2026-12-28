@@ -18,7 +18,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::lower::lower_source;
 use self::isolate::{bound, declared, edits};
-use self::source::{function_of, name_bytes};
+use self::source::{NEWLINE, OPEN_PAREN, function_of, name_bytes};
 
 const EXPECT: Str = "assert";
 const EXPECT_EQ: Str = "assert_eq";
@@ -34,6 +34,9 @@ const EQUAL: Str = ") == (";
 const DIFFERENT: Str = ") != (";
 const BLOCK: Str = "let _ = {\n";
 const END_BLOCK: Str = "\n};\n";
+const COMMA: u8 = 44;
+const SLASH: u8 = 47;
+const STAR: u8 = 42;
 
 pub struct Expansion {
     source: ChunkSeq[u8],
@@ -157,8 +160,37 @@ fn module_binds(in a: Ast, in name: Slice[u8]) -> bool {
     declared(in a, symbol.id()) || imported(in a, in name)
 }
 
+// The first `wanted` byte in `from..limit` outside a comment, or `limit`.
+// Block comments nest.
+fn delimiter(in src: Slice[u8], from: u64, limit: u64, wanted: u8) -> u64 {
+    let mut at = from;
+    let mut line = false;
+    let mut depth = 0u64;
+    while at < limit {
+        let c = src.try_get(at).unwrap_or(0);
+        let next = src.try_get(at +% 1).unwrap_or(0);
+        if line {
+            line = c != NEWLINE;
+        } else if c == SLASH && next == STAR {
+            depth = depth +% 1;
+            at = at +% 1;
+        } else if depth != 0 {
+            if c == STAR && next == SLASH {
+                depth = depth -% 1;
+                at = at +% 1;
+            }
+        } else if c == SLASH && next == SLASH {
+            line = true;
+        } else if c == wanted {
+            return at;
+        }
+        at = at +% 1;
+    }
+    limit
+}
+
 // An authored binding always wins over the implicit test assertions.
-fn checks(in a: Ast, in base: Ast) -> ChunkSeq[Check] {
+fn checks(in a: Ast, in base: Ast, in src: Slice[u8]) -> ChunkSeq[Check] {
     let mut items = ChunkSeq::new[Check]();
     for i in 0..a.exprs.len() {
         let call = expr_at(in a, wrapping_u32(i));
@@ -192,13 +224,24 @@ fn checks(in a: Ast, in base: Ast) -> ChunkSeq[Check] {
         }
         let x = expr_at(in a, left.expr);
         let y = expr_at(in a, right.expr);
+        // An expression's span leaves out the parentheses around it, so an
+        // argument is the authored text between the call's delimiters.
+        let close = widen_u64(call.end) -% 1;
+        let lhs = delimiter(in src, widen_u64(f.end), close, OPEN_PAREN) +% 1;
+        let lhs_end = delimiter(in src, widen_u64(x.end), close, COMMA);
+        let rhs = if single { lhs } else { lhs_end +% 1 };
+        let rhs_end = if single {
+            lhs_end
+        } else {
+            delimiter(in src, widen_u64(y.end), close, COMMA)
+        };
         items.push(Check {
             start: widen_u64(call.start),
             end: widen_u64(call.end),
-            lhs: widen_u64(x.start),
-            lhs_end: widen_u64(x.end),
-            rhs: widen_u64(y.start),
-            rhs_end: widen_u64(y.end),
+            lhs,
+            lhs_end,
+            rhs,
+            rhs_end,
             equality,
         });
     }
@@ -301,7 +344,7 @@ fn inline_body(
     if block.kind != EX_BLOCK || block.end <= block.start || widen_u64(block.end) > src.len() {
         return;
     }
-    let items = checks(in a, in base);
+    let items = checks(in a, in base, in src);
     // Only a generated statement wrapper may discard a trailing value.
     // The checker still forbids discarding an outstanding linear value.
     let discard = generated && block.b != none();
