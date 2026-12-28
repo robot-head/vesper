@@ -14,6 +14,7 @@ use self::h3_link::{
     client_send,
     connection_code,
     control_opening,
+    deliver,
     drained,
     field,
     h3_config,
@@ -118,6 +119,9 @@ const SMALL_STREAM_BUFFER: u64 = 64;
 const REFUSED_BYTES: u64 = 128;
 
 // The priorities of the checks, as RFC 9218 urgencies.
+// One request more than the 18 priorities and the request that stays open.
+const LATE_REQUESTS: u64 = 19;
+const STREAM_ID_STEP: u64 = 4;
 const URGENT: u8 = 1;
 const DEFAULT_URGENCY: u8 = 3;
 const LAZY: u8 = 6;
@@ -472,6 +476,44 @@ fn priority_update_overrides_the_header() -> bool eff [Fail[WarpError]] {
     let one = turns(in order.as_slice(), first);
     let two = turns(in order.as_slice(), second);
     one.found && two.found && two.last < one.first
+}
+
+// Updates for requests that have finished do not keep later ones out. A
+// server of one request at a time keeps 18 priorities.
+fn finished_requests_give_up_their_priorities() -> bool eff [Fail[WarpError]] {
+    let mut cfg = h3_config();
+    cfg.max_concurrent_requests = 1;
+    let mut r = raw_client(cfg);
+    // Every request past the first is refused, and so finished.
+    for _ in 0..LATE_REQUESTS {
+        let _ = open_with(inout r, false, in "\x01".as_bytes());
+    }
+    if !serve(inout r) {
+        return false;
+    }
+    let mut bytes = control_opening();
+    for i in 1..LATE_REQUESTS {
+        let frame = urgent_update(i *% STREAM_ID_STEP);
+        bytes.extend(in frame.as_slice());
+    }
+    let control = open_with(inout r, true, in bytes.as_slice());
+    if !serve(inout r) {
+        return false;
+    }
+    let next = LATE_REQUESTS *% STREAM_ID_STEP;
+    let frame = urgent_update(next);
+    deliver(inout r.raw, inout r.sd.io, inout r.wire, control, in frame.as_slice())
+        && serve(inout r)
+        && server_core_priority(in r.s, next).urgency == URGENT
+}
+
+fn urgent_update(element_id: u64) -> ChunkSeq[u8] {
+    let update = PriorityUpdate {
+        push: false,
+        element_id,
+        priority: Priority { urgency: URGENT, incremental: false },
+    };
+    h3_priority_update_encode(update)
 }
 
 // The server's connection error after a raw client's control stream sends
@@ -988,6 +1030,8 @@ pub fn h3_schedule_failure() -> u64 {
             10
         } else if !an_upload_over_the_stream_buffer_is_refused_whole() {
             11
+        } else if !finished_requests_give_up_their_priorities() {
+            12
         } else {
             0
         }
