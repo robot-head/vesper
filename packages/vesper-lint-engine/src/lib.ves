@@ -7627,6 +7627,62 @@ fn prepare_lint_pass(
         native_regions,
         lexical_sugar_edits,
     );
+    // A repair that does not check on its own is left out, so one bad repair
+    // does not hold back the rest of the file.
+    let mut rejected = ChunkSeq::new[u64]();
+    if after.declined || !after.error.as_bytes().is_empty() {
+        for i in 0..before.items.len() {
+            if !scheduled_finding.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            let mut alone = ChunkSeq::new[PlannedEdit]();
+            for edit in scheduled.as_slice() {
+                if edit.finding == i {
+                    alone.push(edit);
+                }
+            }
+            if alone.is_empty() {
+                continue;
+            }
+            let one = apply_scheduled(in bytes, in before, in alone.as_slice());
+            if one.declined || !one.error.as_bytes().is_empty() {
+                return one;
+            }
+            let checked = analyze_pass(
+                in one.candidate.as_slice(),
+                in levels.as_slice(),
+                semver_safe,
+                native_regions,
+                lexical_sugar_edits,
+            );
+            if checked.declined || !checked.error.as_bytes().is_empty() {
+                rejected.push(i);
+                let _ = scheduled_finding.try_set(i, false);
+            }
+        }
+        if rejected.is_empty() {
+            return failed_run(in "autofix candidate failed recheck");
+        }
+        let mut sound = ChunkSeq::new[PlannedEdit]();
+        for edit in scheduled.as_slice() {
+            if scheduled_finding.try_get(edit.finding).unwrap_or(false) {
+                sound.push(edit);
+            }
+        }
+        scheduled = sound;
+        let applied_sound = apply_scheduled(in bytes, in before, in scheduled.as_slice());
+        if applied_sound.declined || !applied_sound.error.as_bytes().is_empty() {
+            return applied_sound;
+        }
+        candidate = applied_sound.candidate;
+        after = analyze_pass(
+            in candidate.as_slice(),
+            in levels.as_slice(),
+            semver_safe,
+            native_regions,
+            lexical_sugar_edits,
+        );
+    }
     apply_generated_ranges(inout after, in candidate.as_slice(), in generated);
     apply_authority(inout after, in levels.as_slice(), authority_complete, in unused_authority);
     if after.declined || !after.error.as_bytes().is_empty() {
@@ -7787,7 +7843,7 @@ fn prepare_lint_pass(
     let provenance = policy_provenance(in config, in origin);
     let mut layout = empty_layout();
     layout.narrowed = narrowed;
-    let out_bytes = render_report(
+    let mut out_bytes = render_report(
         inout layout,
         in before,
         in after,
@@ -7799,6 +7855,18 @@ fn prepare_lint_pass(
         applied,
         semver_safe,
     );
+    if !json {
+        for i in rejected {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            put(inout out_bytes, in "lint: skipped the repair for ");
+            put(inout out_bytes, in code_text(item.code));
+            put(inout out_bytes, in " at ");
+            push_decimal(inout out_bytes, item.start);
+            put(inout out_bytes, in "..");
+            push_decimal(inout out_bytes, item.end);
+            put(inout out_bytes, in ": the file does not check with it\n");
+        }
+    }
     LintRun {
         partial: false,
         declined: false,
@@ -8683,6 +8751,56 @@ test {
             && !repeat.declined
             && repeat.error.as_bytes().len() == 0
             && repeat.candidate.len() == 0
+    }
+
+    fn test_one_bad_repair_leaves_the_rest_applied() -> bool {
+        let source = "fn f(c: bool) -> bool { if c { true } else { false } }\nfn g(c: bool) -> bool { if c { false } else { true } }";
+        let (levels, failure) = handle Fail[LintFail] in {
+            (read_hierarchical_policy(in ""), 0u64)
+        } with {
+            raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+        };
+        let mut before = analyze_pass(
+            in source.as_bytes(),
+            in levels.as_slice(),
+            false,
+            true,
+            false,
+        );
+        // Spoil the first repair's text so that it cannot check.
+        let mut spoiled = false;
+        for i in 0..before.items.len() {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            if !spoiled && item.has_edit && item.edit_kind == EDIT_REPLACE {
+                let bad = ")".as_bytes().try_get(0).unwrap_or(0);
+                let _ = before.reps.try_set(item.rep_at, bad);
+                spoiled = true;
+            }
+        }
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let authority = ChunkSeq::new[u8]();
+        let run = prepare_lint_pass(
+            in source.as_bytes(),
+            false,
+            in "",
+            in anonymous_policy(),
+            true,
+            false,
+            in generated.as_slice(),
+            in levels,
+            sink before,
+            false,
+            true,
+            false,
+            false,
+            in authority.as_slice(),
+        );
+        failure == 0
+            && spoiled
+            && run.error.as_bytes().len() == 0
+            && contains(in run.candidate.as_slice(), in "(!c)")
+                != contains(in run.candidate.as_slice(), in "(c)")
+            && contains(in run.stdout.as_slice(), in "skipped the repair for L0621")
     }
 
     fn test_search_folds_before_rechecking_forwarded_modes() -> bool {
