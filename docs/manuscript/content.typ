@@ -1808,8 +1808,10 @@ Pact balances global coherence and third-party extensibility using two conforman
 + Named lexical `model` declarations (Tier 2) adapt a type to a trait, either of which may come from another package, without `newtype` wrappers, bound lexically via `use model`:
 
 ```vesper
+const UUID_BYTES: usize = 16;
+
 pub trait WireCodec {
-    fn encode(in self) -> [u8; 16];
+    fn encode(in self) -> [u8; UUID_BYTES];
 }
 
 pub copy struct Uuid {
@@ -1819,7 +1821,7 @@ pub copy struct Uuid {
 
 // Adapts `Uuid` to `WireCodec` without a wrapper type:
 pub model BigEndianUuidCodec: WireCodec for Uuid {
-    fn encode(in self) -> [u8; 16] {
+    fn encode(in self) -> [u8; UUID_BYTES] {
         let h = self.high;
         let l = self.low;
         [
@@ -1843,15 +1845,15 @@ pub model BigEndianUuidCodec: WireCodec for Uuid {
     }
 }
 
-fn encode_all[T: WireCodec](in items: ChunkSeq[T]) -> ChunkSeq[[u8; 16]] {
-    let mut frames = ChunkSeq::new[[u8; 16]]();
+fn encode_all[T: WireCodec](in items: ChunkSeq[T]) -> ChunkSeq[[u8; UUID_BYTES]] {
+    let mut frames = ChunkSeq::new[[u8; UUID_BYTES]]();
     for item in items {
         frames.push(item.encode());
     }
     frames
 }
 
-fn write_partition_ids(in ids: ChunkSeq[Uuid]) -> ChunkSeq[[u8; 16]] {
+fn write_partition_ids(in ids: ChunkSeq[Uuid]) -> ChunkSeq[[u8; UUID_BYTES]] {
     use model BigEndianUuidCodec; // Binds `WireCodec` for `Uuid` in this scope
     encode_all(in ids)
 }
@@ -2354,6 +2356,9 @@ pub sugar scratch: expr {
     }
 }
 
+const REPLY_MAGIC: u64 = 0x5653_5031;
+const REPLY_ITEMS: u64 = 32;
+
 pub struct ReplyFrame {
     magic: u64,
     count: u64,
@@ -2361,7 +2366,7 @@ pub struct ReplyFrame {
 }
 
 // Usage:
-fn build_reply(out pkt: ReplyFrame, in items: [u64; 32]) {
+fn build_reply(out pkt: ReplyFrame, in items: [u64; REPLY_ITEMS]) {
     let checksum = scratch tmp[256] {
         let acc = tmp.box(0u64);
         for item in items {
@@ -2370,8 +2375,8 @@ fn build_reply(out pkt: ReplyFrame, in items: [u64; 32]) {
         tmp.get(acc)
     };
     emplace out pkt {
-        magic: 0x5653_5031,
-        count: 32,
+        magic: REPLY_MAGIC,
+        count: REPLY_ITEMS,
         crc: checksum
     };
 }
