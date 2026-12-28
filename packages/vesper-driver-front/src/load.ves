@@ -842,6 +842,11 @@ fn trusted_pins(in text: Slice[u8]) -> Option[ChunkSeq[ChunkSeq[u8]]] {
 // `RAW_SHARED_CAPABILITY` (`E0825`).
 pub const SHARED_HANDOFF_REFUSAL: Str = "E0825 `Shared::into_raw` and `Shared::from_raw` are restricted to `@vesper-std/sync` and packages whose Loom.toml `capability_ceiling` lists `SyncRaw`";
 const SHARED_HANDOFF_PACKAGE: Str = "@vesper-std/sync";
+
+pub fn heap_capped(in manifest: Slice[u8]) -> bool {
+    ceiling_lists(in manifest, in HEAP_CAPABILITY) == Option::Some(false)
+}
+
 fn shared_handoff_admitted(in name: Slice[u8], in manifest: Slice[u8]) -> bool {
     eq(in name, in SHARED_HANDOFF_PACKAGE.as_bytes())
         || ceiling_lists(in manifest, in RAW_SHARED_CAPABILITY) == Option::Some(true)
@@ -2321,7 +2326,7 @@ const NO_STANDARD_PACKAGE: Str = ": no standard package of that name is installe
 const NO_SUITE_REGISTRY: Str = " has no `path`, and a lint suite reads no registry";
 
 // Where a dependency is read from.
-struct DependencySource {
+pub struct DependencySource {
     dir: ChunkSeq[u8],
     shown: ChunkSeq[u8],
     // How an error about it spells the directory.
@@ -2380,6 +2385,57 @@ fn path_source(
             registry: false,
             standard: false,
         },
+    )
+}
+
+// Documentation and package loading share resolution, including how a
+// published manifest's author's path is ignored. A single resolver keeps
+// the lock selection and standard package catalog stable across the graph.
+pub struct DependencyResolver {
+    loader: Ld,
+}
+
+pub fn dependency_resolver(in root: Slice[u8]) -> DependencyResolver {
+    let mut loader = new_ld(false, false, sink ChunkSeq::new[u8](), os() == os_windows());
+    record_root(inout loader, in root, in root);
+    loader.standard_anchor.extend(in root);
+    DependencyResolver { loader }
+}
+
+fn dependency_source(
+    inout l: Ld,
+    in dir: Slice[u8],
+    in shown: Slice[u8],
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+    has_path: bool,
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if has_path && !l.in_registry {
+        path_source(in l, in dir, in shown, in name, in path)
+    } else {
+        registry_source(inout l, in name, in requirement)
+    }
+}
+
+pub fn resolve_dependency(
+    inout resolver: DependencyResolver,
+    in dir: Slice[u8],
+    registry: bool,
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+    has_path: bool,
+    in path: Slice[u8],
+) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    resolver.loader.in_registry = registry;
+    dependency_source(
+        inout resolver.loader,
+        in dir,
+        in dir,
+        in name,
+        in requirement,
+        has_path,
+        in path,
     )
 }
 
@@ -2651,7 +2707,7 @@ fn package_with_buffers(
     };
     let index = np;
     let handoff = shared_handoff_admitted(in name, in manifest_text.as_slice());
-    if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
+    if heap_capped(in manifest_text.as_slice()) {
         l.capped_pkgs.push(index);
     }
     l.manifests.push(
@@ -3296,11 +3352,15 @@ fn package_with_buffers(
         let path_seq = copy(in ms, ps, pe);
         let requirement = ms[qs..qe];
         // A registry package's own `path`s name its author's directories.
-        let source = if has_path && !l.in_registry {
-            path_source(in l, in dir, in nshown.as_slice(), in dep_name, in path_seq.as_slice())
-        } else {
-            registry_source(inout l, in dep_name, in requirement)
-        };
+        let source = dependency_source(
+            inout l,
+            in dir,
+            in nshown.as_slice(),
+            in dep_name,
+            in requirement,
+            has_path,
+            in path_seq.as_slice(),
+        );
         let source = match source {
             Result::Ok(source) => source,
             Result::Err(why) => {

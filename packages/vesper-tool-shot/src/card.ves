@@ -1,11 +1,12 @@
 // The pipeline of `vesper shot`:
 // read and split the source, highlight it, resolve its callouts against the
 // checker's facts, lay out the card and write it.
-use self::args::Args;
+use self::args::{Args, EXT_HTML, EXT_PNG, EXT_SVG, Format, byte, format_name};
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, error_text};
 use @vesper-std/process::monotonic_nanos;
 use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
+use @vesper/chroma-kit::palette::{PALETTE_NAME_DAWN, PALETTE_NAME_DUSK, theme_valid};
 use @vesper/shot-core::callouts::{Pins, pins_empty};
 use @vesper/shot-core::card_font::open_card_font;
 use @vesper/shot-core::directives::{
@@ -18,15 +19,14 @@ use @vesper/shot-core::directives::{
 };
 use @vesper/shot-core::font::{Font, font_empty};
 use @vesper/shot-core::limits::MAX_SOURCE_BYTES;
-use @vesper/shot-core::png::encode_png;
-use @vesper/shot-core::raster::paint_scene;
+use @vesper/shot-core::raster::paint_png;
 use @vesper/shot-core::scene::{Scene, build_code_card_scene, scene_empty};
 use @vesper/shot-core::svg::render_svg;
 use @vesper/shot-core::ucd::first_unshaped;
 use @vesper/tool-kit::{json_bool, json_string, push_decimal};
-use self::args::byte;
 use self::cache::{cache_key, key_hex};
-use self::facts::{highlight_and_pins, highlighted_empty};
+use self::facts::{HighlightedCard, highlight_and_pins};
+use self::html::render_snippet;
 use self::store::{Cache, cache_empty, open_cache, publish_cache};
 
 const DEFAULT_DPI: u64 = 4;
@@ -44,14 +44,10 @@ const DECIMAL_BASE: u64 = 10;
 const ZERO_CHAR: u64 = 48;
 const UPPER_A_OFFSET: u64 = 55;
 const DOT: u8 = 46;
-const FORMAT_SVG: u64 = 1;
-const FORMAT_PNG: u64 = 2;
 const CACHE_OFF: Str = "off";
 const CACHE_HIT: Str = "hit";
 const CACHE_MISS: Str = "miss";
 const JSON_NULL: Str = "null";
-const THEME_ID_DUSK: Str = "vesper-dusk";
-const THEME_ID_DAWN: Str = "vesper-dawn";
 
 // `hit`, `miss` (a store was in use and the card was drawn) or `off`.
 fn cache_state(in cache: Cache) -> Str {
@@ -145,27 +141,45 @@ fn push_code_point(inout r#out: ChunkSeq[u8], value: u64) {
 
 fn theme_id(theme: u64) -> Str {
     if theme == THEME_DAWN {
-        THEME_ID_DAWN
+        PALETTE_NAME_DAWN
     } else {
-        THEME_ID_DUSK
+        PALETTE_NAME_DUSK
     }
 }
 
-// Runs the tool: false, with the error's text in `failure`.
+fn format_of(in output: Slice[u8]) -> u64 {
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    extension_range(in output, inout start, inout end);
+    if same_range(in output, start, end, in EXT_SVG) {
+        Format::Svg
+    } else if same_range(in output, start, end, in EXT_PNG) {
+        Format::Png
+    } else if same_range(in output, start, end, in EXT_HTML) {
+        Format::Html
+    } else {
+        0
+    }
+}
+
+// Verify one displayed program before looking up either output in the store.
 pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
     let output = args.output.as_slice();
-    let mut ext_from: u64 = 0;
-    let mut ext_to: u64 = 0;
-    extension_range(in output, inout ext_from, inout ext_to);
-    let mut format: u64 = 0;
-    if same_range(in output, ext_from, ext_to, in "svg") {
-        format = FORMAT_SVG;
-    } else if same_range(in output, ext_from, ext_to, in "png") {
-        format = FORMAT_PNG;
-    } else {
+    let format = format_of(in output);
+    if args.has_output && format == 0 {
         failure.extend(in "the output must end in .svg or .png".as_bytes());
         return false;
+    }
+    if !args.html.is_empty() {
+        if format_of(in args.html.as_slice()) != Format::Html {
+            failure.extend(in "--html requires a .html file".as_bytes());
+            return false;
+        }
+        if format == Format::Html {
+            failure.extend(in "only one HTML output may be given".as_bytes());
+            return false;
+        }
     }
     let input = args.input.as_slice();
     let mut size: u64 = 0;
@@ -204,10 +218,14 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
         return false;
     }
     let mut pins = pins_empty();
-    let mut highlighted = highlighted_empty();
-    if !highlight_and_pins(in doc, args.verify, inout highlighted, inout pins, inout failure) {
+    let Option::Some(highlighted) = highlight_and_pins(
+        in doc,
+        args.verify,
+        inout pins,
+        inout failure,
+    ) else {
         return false;
-    }
+    };
     let mut theme = THEME_DUSK;
     if args.has_theme {
         theme = args.theme;
@@ -231,36 +249,85 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
         file_name_range(in input, inout name_from, inout name_to);
         title.extend(in input[name_from..name_to]);
     }
-    let mut font = font_empty();
-    let reason = open_card_font(inout font);
-    if !reason.is_empty() {
-        failure.extend(in "shot font: ".as_bytes());
-        failure.extend(in reason.as_bytes());
+    if !theme_valid(theme) {
+        failure.extend(in "shot theme failed contrast or sRGB fallback checks".as_bytes());
         return false;
     }
-    let mut unshaped = first_unshaped(in font.ucd, in title.as_slice());
-    if unshaped.is_none() {
-        unshaped = first_unshaped(in font.ucd, in doc.display.as_slice());
+    if args.has_output
+        && !write_output(
+            in args,
+            in output,
+            format,
+            in doc,
+            in highlighted,
+            in pins,
+            in title.as_slice(),
+            theme,
+            dpi,
+            inout failure,
+        )
+    {
+        return false;
     }
-    if unshaped.is_none() {
-        unshaped = first_unshaped(in font.ucd, in pins.text.as_slice());
-    }
-    match unshaped {
-        Option::Some(c) => {
-            failure.extend(in "vesper-shot cannot shape U+".as_bytes());
-            push_code_point(inout failure, c);
-            failure.extend(in " yet; take it out of the card".as_bytes());
+    args.html.is_empty()
+        || write_output(
+            in args,
+            in args.html.as_slice(),
+            Format::Html,
+            in doc,
+            in highlighted,
+            in pins,
+            in title.as_slice(),
+            theme,
+            dpi,
+            inout failure,
+        )
+}
+
+fn write_output(
+    in args: Args,
+    in output: Slice[u8],
+    format: u64,
+    in doc: ShotDocument,
+    in highlighted: HighlightedCard,
+    in pins: Pins,
+    in title: Slice[u8],
+    theme: u64,
+    dpi: u64,
+    inout failure: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CasSys], Ffi[Blake3]] {
+    let mut font = font_empty();
+    if format != Format::Html {
+        let reason = open_card_font(inout font);
+        if !reason.is_empty() {
+            failure.extend(in "shot font: ".as_bytes());
+            failure.extend(in reason.as_bytes());
             return false;
-        },
-        Option::None => {},
+        }
+        let mut unshaped = first_unshaped(in font.ucd, in title);
+        if unshaped.is_none() {
+            unshaped = first_unshaped(in font.ucd, in doc.display.as_slice());
+        }
+        if unshaped.is_none() {
+            unshaped = first_unshaped(in font.ucd, in pins.text.as_slice());
+        }
+        match unshaped {
+            Option::Some(c) => {
+                failure.extend(in "vesper-shot cannot shape U+".as_bytes());
+                push_code_point(inout failure, c);
+                failure.extend(in " yet; take it out of the card".as_bytes());
+                return false;
+            },
+            Option::None => {},
+        }
     }
     let key = cache_key(
         in doc,
         in highlighted,
         in pins,
         theme_id(theme),
-        in title.as_slice(),
-        format == FORMAT_PNG,
+        in title,
+        format,
         dpi,
         args.embed_font,
         in font,
@@ -271,7 +338,7 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
     if !open_cache(
         in args,
         in doc.display.as_slice(),
-        format == FORMAT_PNG,
+        format,
         in key_text.as_slice(),
         inout cache,
         inout failure,
@@ -286,13 +353,25 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
     let mut image = ChunkSeq::new[u8]();
     if cache.hit {
         image.extend(in cache.image.as_slice());
+    } else if format == Format::Html {
+        let Option::Some(snippet) = render_snippet(
+            in title,
+            in doc.display.as_slice(),
+            in highlighted,
+            in pins,
+            theme,
+        ) else {
+            failure.extend(in "cannot render the annotated HTML snippet".as_bytes());
+            return false;
+        };
+        image = snippet;
     } else {
         if !build_code_card_scene(
-            in title.as_slice(),
+            in title,
             in doc.display.as_slice(),
             in doc.line_starts,
             in highlighted.spans,
-            in highlighted.live,
+            in highlighted.highlight.live,
             in pins,
             theme,
             dpi,
@@ -302,20 +381,19 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
         ) {
             return false;
         }
-        if format == FORMAT_PNG {
+        if format == Format::Png {
             let pixels = (scene.width_px *% dpi) *% (scene.height_px *% dpi);
             if pixels > MAX_RASTER_PIXELS {
                 failure.extend(in "shot limit exceeded: raster pixels".as_bytes());
                 return false;
             }
-            let pm = paint_scene(in scene, in font, dpi);
-            image = encode_png(in pm.data.as_slice(), pm.width, pm.height);
+            image = paint_png(in scene, in font, dpi);
         } else {
             image = render_svg(in scene, in font, args.embed_font);
         }
-        if !publish_cache(in cache, in image.as_slice(), inout failure) {
-            return false;
-        }
+    }
+    if !cache.hit && !publish_cache(in cache, in image.as_slice(), inout failure) {
+        return false;
     }
     let elapsed = match monotonic_nanos() {
         Option::Some(t) => t -% started,
@@ -337,16 +415,18 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
         line.extend(in cache_state(in cache).as_bytes());
         line.extend(in "\",\"callouts\":".as_bytes());
         push_decimal(inout line, pins.lines.len());
-        if format == FORMAT_PNG {
-            line.extend(in ",\"dpi\":".as_bytes());
+        line.extend(in ",\"dpi\":".as_bytes());
+        if format == Format::Png {
             push_decimal(inout line, dpi);
-            line.extend(in ",\"format\":\"png\",\"height\":".as_bytes());
         } else {
-            line.extend(in ",\"dpi\":null,\"format\":\"svg\",\"height\":".as_bytes());
-        }
-        if cache.hit {
             line.extend(in JSON_NULL.as_bytes());
-        } else if format == FORMAT_PNG {
+        }
+        line.extend(in ",\"format\":\"".as_bytes());
+        line.extend(in format_name(format).as_bytes());
+        line.extend(in "\",\"height\":".as_bytes());
+        if cache.hit || format == Format::Html {
+            line.extend(in JSON_NULL.as_bytes());
+        } else if format == Format::Png {
             push_decimal(inout line, scene.height_px *% dpi);
         } else {
             push_decimal(inout line, scene.height_px);
@@ -362,9 +442,9 @@ pub fn render_card(in args: Args, inout failure: ChunkSeq[u8]) -> bool
         line.extend(in "\",\"verified\":".as_bytes());
         json_bool(inout line, args.verify);
         line.extend(in ",\"width\":".as_bytes());
-        if cache.hit {
+        if cache.hit || format == Format::Html {
             line.extend(in JSON_NULL.as_bytes());
-        } else if format == FORMAT_PNG {
+        } else if format == Format::Png {
             push_decimal(inout line, scene.width_px *% dpi);
         } else {
             push_decimal(inout line, scene.width_px);

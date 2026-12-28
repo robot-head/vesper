@@ -23,6 +23,8 @@
 //
 // In a package, go to a type, a field and a method declared in another module
 // and in a path dependency.
+//
+// Full semantic tokens follow edits to the open buffer.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -49,10 +51,20 @@ const CAPTURE_BYTES: u64 = 2097152;
 const MANIFEST: Str = "[package]\nname = \"@test/suite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const LIBRARY: Str = "pub fn number() -> i64 { 1 }\n";
 const SUITE: Str = "fn main() -> i64 { 0 }\n";
-const INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{}}}";
+const INIT: Str = r#"{"jsonrpc":"2.0","method":"initialize","id":"begin","params":{"capabilities":{"textDocument":{"semanticTokens":{"requests":{"full":true}}}}}}"#;
+const INITIALIZED: Str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#;
+const INIT_REPLY: Str = r#"{"jsonrpc":"2.0","id":"begin","result":"#;
+const PROVIDER: Str = r#""semanticTokensProvider":{"#;
 const OPEN_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"file://";
 // The buffer names a function that does not exist.
 const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}}";
+// A partially typed declaration replaces the old snapshot. Count the
+// emoji as two UTF-16 units and the CRLF as a single line break.
+const TOKENS_EDIT_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"version":2,"uri":"file://"#;
+const TOKENS_EDIT_TAIL: Str = r#""},"contentChanges":[{"text":"// 🦀\r\nfn"}]}}"#;
+const TOKENS_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/semanticTokens/full","id":-17,"params":{"textDocument":{"uri":"file://"#;
+const TOKENS_TAIL: Str = r#""}}}"#;
+const TOKENS_FRAME: Str = "Content-Length: 67\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":-17,\"result\":{\"data\":[0,0,5,16,0,1,0,2,0,0]}}";
 const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
 const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
 // A comment line, repeated to make a document larger than the session analyzes.
@@ -163,13 +175,23 @@ fn put(in dir: Str, in relative: Str, in text: Str) eff [Ffi[StdFs], Fail[IoErro
     write(in file.as_str(), in text.as_bytes());
 }
 
+fn for_document(in head: Str, in file: Str, in tail: Str) -> String {
+    let mut body = String::new();
+    body.push_str(in head);
+    body.push_str(in file);
+    body.push_str(in tail);
+    body
+}
+
 fn requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool eff [Ffi[StdProcess]] {
-    let mut opened = String::new();
-    opened.push_str(in OPEN_HEAD);
-    opened.push_str(in file);
-    opened.push_str(in OPEN_TAIL);
+    let opened = for_document(in OPEN_HEAD, in file, in OPEN_TAIL);
+    let edited = for_document(in TOKENS_EDIT_HEAD, in file, in TOKENS_EDIT_TAIL);
+    let tokens = for_document(in TOKENS_HEAD, in file, in TOKENS_TAIL);
     write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in INITIALIZED.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in edited.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in tokens.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
@@ -214,15 +236,20 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
     put(in dir, in "Loom.toml", in MANIFEST);
     put(in dir, in "src/lib.ves", in LIBRARY);
     put(in dir, in "tests/consumer.ves", in SUITE);
-    let mut proc = match server(in cli, in dir) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
     };
-    let sent = if completing {
-        completion_requests(inout proc, in under(in dir, in "src/main.ves").as_str())
-    } else {
-        requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str())
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
     };
+    let sent = requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str());
     end_input(inout proc);
     let output = match finish(sink proc) {
         Result::Ok(v) => v,
@@ -232,8 +259,12 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         Completion::Exited(status) => status.exited && status.code == 0,
         _ => false,
     };
-    let answered = contains(in output.stdout_bytes.as_slice(), in wanted)
-        && contains(in output.stdout_bytes.as_slice(), in STOPPED);
+    let data = output.stdout_bytes.as_slice();
+    let answered = contains(in data, in INIT_REPLY)
+        && contains(in data, in PROVIDER)
+        && contains(in data, in UNKNOWN_NAME)
+        && contains(in data, in TOKENS_FRAME)
+        && contains(in data, in STOPPED);
     if !sent || !normal || !answered {
         write_stderr(in output.stderr_bytes.as_slice());
         write_stderr(in output.stdout_bytes.as_slice());

@@ -1,0 +1,466 @@
+// The lexer supplies the original doc-comment ranges. Wrapper names are
+// reserved across the file and the verdict maps every diagnostic back to
+// these ranges, including multi-byte columns and the module comment.
+use @vesper-std/bytes::ascii::NEWLINE;
+use @vesper-std/bytes::views::find;
+use @vesper/ast::lower::lower_source;
+use @vesper/forge-engine::chroma::{checked_expansion, expand_sugar_snippet};
+use @vesper/test-runner::{
+    doctest_extract_words,
+    doctest_generate_words,
+    doctest_verdict_words,
+    doctest_wrappers_words,
+};
+use @vesper/test-runner::inline::{Expansion, assertion_name, expand, original};
+use @vesper/test-runner::seeded::{SIMPULSE, elaborate};
+use @vesper/test-runner::source::{function_of, name_bytes};
+use @vesper/test-runner::words::{
+    Cursor,
+    cursor_new,
+    next_flag,
+    next_text,
+    next_word,
+    put_flag,
+    put_text,
+    put_word,
+    status_error,
+};
+use super::doc_check::{
+    BAD_EXPANSION,
+    NOT_UTF8,
+    admit,
+    check_source,
+    entries_owned,
+    fn_in_range,
+    preflight,
+};
+use super::doc_report::{Diagnostic, Example, Plan, bytes};
+use super::doc_sim::{
+    Simulation,
+    declared_simulation,
+    scoped_simulation,
+    signatures,
+    wrapper_effects,
+};
+
+pub const MAX_SOURCE_BYTES: u64 = 131072;
+const MAX_SNIPPET_BYTES: u64 = 16384;
+const MAX_EXAMPLES: u64 = 64;
+const MAX_COMBINED_BYTES: u64 = 524288;
+const MERGED_LIMIT: Str = "doctest merged source byte limit";
+const BAD_ENTRY: Str = "merged positive module check/provenance failed";
+
+copy struct Line {
+    start: u64,
+    end: u64,
+}
+
+struct Fence {
+    offset: u64,
+    expected: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+    sim: Simulation,
+    lines: ChunkSeq[Line],
+}
+
+fn read_fence(inout c: Cursor) -> Fence {
+    let offset = next_word(inout c);
+    let _has_expected = next_flag(inout c);
+    let expected = next_text(inout c);
+    let _has_entry = next_flag(inout c);
+    let entry = next_text(inout c);
+    let active = next_flag(inout c);
+    let seed = next_word(inout c);
+    let devices = next_word(inout c);
+    let count = next_word(inout c);
+    let mut lines = ChunkSeq::new[Line]();
+    for _ in 0..count {
+        let start = next_word(inout c);
+        let end = next_word(inout c);
+        lines.push(Line { start, end });
+    }
+    Fence { offset, expected, entry, sim: Simulation { active, seed, devices, start_ns: 0 }, lines }
+}
+
+fn optional_text(inout buf: ChunkSeq[u8], in text: Slice[u8]) {
+    put_flag(inout buf, !text.is_empty());
+    if !text.is_empty() {
+        put_text(inout buf, in text);
+    }
+}
+
+fn lines(inout buf: ChunkSeq[u8], in source: Slice[u8], in f: Fence) {
+    put_word(inout buf, f.lines.len());
+    for line in f.lines.as_slice() {
+        put_text(inout buf, in source[line.start..line.end]);
+    }
+}
+
+fn wrappers(in text: Str, in fences: Slice[Fence]) -> Cursor {
+    let ast = lower_source(in text).ast;
+    let mut count = 0u64;
+    for i in 0..ast.m_items.len() {
+        if function_of(in ast, i).is_some() {
+            count = count +% 1;
+        }
+    }
+    let mut req = ChunkSeq::new[u8]();
+    put_word(inout req, count);
+    for i in 0..ast.m_items.len() {
+        if let Option::Some(f) = function_of(in ast, i) {
+            put_text(inout req, in name_bytes(in ast, f.name).as_slice());
+        }
+    }
+    put_word(inout req, fences.len());
+    for i in 0..fences.len() {
+        if let Option::Some(f) = fences.try_get(i) {
+            optional_text(inout req, in f.entry.as_slice());
+            lines(inout req, in text.as_bytes(), in f);
+        }
+    }
+    cursor_new(sink doctest_wrappers_words(in req.as_slice()))
+}
+
+fn fenced_code(in source: Slice[u8], in f: Fence) -> ChunkSeq[u8] {
+    let mut raw = ChunkSeq::new[u8]();
+    for line in f.lines.as_slice() {
+        raw.extend(in source[line.start..line.end]);
+        raw.push(NEWLINE);
+    }
+    raw
+}
+
+fn scoped_lines(
+    inout req: ChunkSeq[u8],
+    in source: Slice[u8],
+    in f: Fence,
+    inout sim: Simulation,
+) -> bool {
+    if sim.active || !f.expected.is_empty() || find(in source, in SIMPULSE.as_bytes()).is_none() {
+        return false;
+    }
+    let mut raw = fenced_code(in source, in f);
+    let Option::Some(scope) = elaborate(inout raw) else {
+        return false;
+    };
+    let Option::Some(spec) = scoped_simulation(in source, scope) else {
+        return false;
+    };
+    sim = spec;
+    put_word(inout req, f.lines.len());
+    let mut start = 0u64;
+    for line in f.lines.as_slice() {
+        let end = start +% (line.end -% line.start);
+        put_text(inout req, in raw[start..end]);
+        start = end +% 1;
+    }
+    true
+}
+
+fn generated(
+    in source: Slice[u8],
+    in f: Fence,
+    in wrapper: Slice[u8],
+    inout sim: Simulation,
+) -> Cursor {
+    let mut req = ChunkSeq::new[u8]();
+    put_text(inout req, in source);
+    if !scoped_lines(inout req, in source, in f, inout sim) {
+        lines(inout req, in source, in f);
+    }
+    put_text(inout req, in wrapper);
+    optional_text(inout req, in f.entry.as_slice());
+    put_flag(inout req, !f.expected.is_empty());
+    wrapper_effects(inout req, sim.devices);
+    cursor_new(sink doctest_generate_words(in req.as_slice()))
+}
+
+fn verdict(
+    inout req: ChunkSeq[u8],
+    in f: Fence,
+    in ds: Slice[Diagnostic],
+    in expanded: Expansion,
+    own: bool,
+) -> Example {
+    put_word(inout req, ds.len());
+    for i in 0..ds.len() {
+        if let Option::Some(d) = ds.try_get(i) {
+            put_text(inout req, in d.code.as_slice());
+            put_text(inout req, in d.message.as_slice());
+            put_word(inout req, original(in expanded, d.start));
+            put_word(inout req, original(in expanded, d.end));
+        }
+    }
+    optional_text(inout req, in f.expected.as_slice());
+    put_flag(inout req, own);
+    let mut v = cursor_new(sink doctest_verdict_words(in req.as_slice()));
+    let line = next_word(inout v);
+    let column = next_word(inout v);
+    let count = next_word(inout v);
+    let mut diagnostics = ChunkSeq::new[Diagnostic]();
+    for _ in 0..count {
+        let code = next_text(inout v);
+        let message = next_text(inout v);
+        let start = next_word(inout v);
+        let end = next_word(inout v);
+        let ln = next_word(inout v);
+        let col = next_word(inout v);
+        diagnostics.push(Diagnostic { code, message, start, end, line: ln, column: col });
+    }
+    let mut e = Example {
+        line,
+        column,
+        expected: bytes(in f.expected.as_slice()),
+        entry: ChunkSeq::new[u8](),
+        run_as: ChunkSeq::new[u8](),
+        assertions: expanded.assertions,
+        sim: f.sim,
+        diagnostics,
+        passed: false,
+        message: ChunkSeq::new[u8](),
+        from: 0,
+        to: 0,
+    };
+    if next_flag(inout v) {
+        e.passed = next_flag(inout v);
+        e.message = next_text(inout v);
+    }
+    e
+}
+
+// A positive example may declare sugar. Its fragment is expanded under the
+// compiler's sugar policy and checked before the module around it is.
+// Negative examples keep the source their diagnostics point into.
+fn expand_positive(
+    inout module: ChunkSeq[u8],
+    start: u64,
+    inout checked: u64,
+) -> Result[(), ChunkSeq[u8]] {
+    let mut fragment = ChunkSeq::new[u8]();
+    fragment.extend(in module[start..module.len()]);
+    let Option::Some(expanded) = expand_sugar_snippet(in fragment)? else {
+        return Result::Ok(());
+    };
+    if expanded.text.len() > MAX_SNIPPET_BYTES
+        || start +% expanded.text.len() > MAX_COMBINED_BYTES
+    {
+        return Result::Err(bytes(in MERGED_LIMIT.as_bytes()));
+    }
+    let text = admit(in expanded.text.as_slice(), inout checked)?;
+    let Option::Some(expansion) = checked_expansion(
+        in fragment.as_slice(),
+        sink text,
+        sink expanded.map,
+        in expanded.regions,
+    ) else {
+        return Result::Err(bytes(in BAD_EXPANSION.as_bytes()));
+    };
+    module.truncate(start);
+    module.extend(in expansion.text.as_bytes());
+    Result::Ok(())
+}
+
+fn append(
+    inout plan.{entries, examples, file, marker, merged}: Plan,
+    in root: Slice[u8],
+    in source: Slice[u8],
+    in f: Fence,
+    in wrapper: Slice[u8],
+    declared_devices: bool,
+    inout checked: u64,
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut sim = f.sim;
+    if declared_devices
+        && !sim.active
+        && f.expected.is_empty()
+        && find(in source, in SIMPULSE.as_bytes()).is_none()
+    {
+        let code = fenced_code(in source, in f);
+        if let Option::Some(spec) = declared_simulation(in code.as_slice()) {
+            sim = spec;
+        }
+    }
+    let mut gen = generated(in source, in f, in wrapper, inout sim);
+    if let Option::Some(error) = status_error(inout gen) {
+        return Option::Some(error);
+    }
+    let generated_module = next_text(inout gen);
+    let start = next_word(inout gen);
+    if generated_module.len() > MAX_COMBINED_BYTES {
+        return Option::Some(bytes(in MERGED_LIMIT.as_bytes()));
+    }
+    let mut req = ChunkSeq::new[u8]();
+    put_text(inout req, in source);
+    put_word(inout req, f.offset);
+    put_word(inout req, f.lines.len());
+    for line in f.lines.as_slice() {
+        put_word(inout req, line.start);
+        put_word(inout req, line.end -% line.start);
+    }
+    put_word(inout req, start);
+    let code = next_word(inout gen);
+    put_word(inout req, code);
+    let segments = next_word(inout gen);
+    put_word(inout req, segments);
+    for _ in 0..segments {
+        put_word(inout req, next_word(inout gen));
+        put_word(inout req, next_word(inout gen));
+    }
+    let entry = if next_flag(inout gen) {
+        next_text(inout gen)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if !entry.is_empty() {
+        if let Result::Err(error) = preflight(in generated_module[start..generated_module.len()]) {
+            return Option::Some(error);
+        }
+    }
+    // Every isolated assertion needs a checked failure function. The
+    // shared module needs only one per file, even at the fence limit.
+    let marker = if plan.marker.is_empty() {
+        assertion_name(in wrapper)
+    } else {
+        bytes(in plan.marker.as_slice())
+    };
+    let mut expanded = expand(
+        sink generated_module,
+        start,
+        code,
+        in entry.as_slice(),
+        in wrapper,
+        in marker.as_slice(),
+    );
+    let runtime = if expanded.renamed {
+        bytes(in wrapper)
+    } else {
+        bytes(in entry.as_slice())
+    };
+    if f.expected.is_empty() && !expanded.assertions {
+        if let Result::Err(error) = expand_positive(inout expanded.source, start, inout checked) {
+            return Option::Some(error);
+        }
+    }
+    let module = expanded.source.as_slice();
+    let ds = match check_source(in root, in plan.file.as_slice(), in module, inout checked) {
+        Result::Ok(items) => items,
+        Result::Err(error) => return Option::Some(error),
+    };
+    let mut own = false;
+    let mut valid_devices = true;
+    if !entry.is_empty() && ds.is_empty() {
+        if let Option::Some(text) = String::from_utf8(in module) {
+            let ast = lower_source(in text.as_str()).ast;
+            own = fn_in_range(in ast, in runtime.as_slice(), start, module.len());
+            valid_devices = signatures(in ast, sim.devices);
+        }
+    }
+    let mut e = verdict(inout req, in f, in ds.as_slice(), in expanded, own);
+    e.sim = sim;
+    if own && !valid_devices {
+        e.message = bytes(
+            in "SimPulse requires linear device operations with u64 arguments and result".as_bytes()
+        );
+    }
+    if e.message.is_empty() && own {
+        let mut end = module.len();
+        if e.assertions {
+            if plan.marker.is_empty() {
+                plan.marker = marker;
+            } else {
+                end = expanded.marker_at;
+            }
+        }
+        if plan.merged.len() +% 1 +% (end -% start) > MAX_COMBINED_BYTES {
+            return Option::Some(bytes(in MERGED_LIMIT.as_bytes()));
+        }
+        plan.merged.push(NEWLINE);
+        e.from = plan.merged.len();
+        plan.merged.extend(in module[start..end]);
+        e.to = plan.merged.len();
+        e.entry = entry;
+        e.run_as = runtime;
+        plan.entries = plan.entries +% 1;
+    }
+    plan.examples.push(sink e);
+    Option::None
+}
+
+pub fn plan_file(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in source: Slice[u8],
+    in prefix: Slice[u8],
+    declared_devices: bool,
+    inout checked: u64,
+) -> Result[Plan, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Result::Err(bytes(in "doctest source byte limit".as_bytes()));
+    }
+    let mut input = ChunkSeq::new[u8]();
+    put_text(inout input, in source);
+    put_word(inout input, MAX_SNIPPET_BYTES);
+    put_word(inout input, MAX_EXAMPLES);
+    let mut c = cursor_new(sink doctest_extract_words(in input.as_slice()));
+    if let Option::Some(error) = status_error(inout c) {
+        return Result::Err(error);
+    }
+    let n = next_word(inout c);
+    let mut plan = Plan {
+        file: bytes(in file),
+        prefix: bytes(in prefix),
+        marker: ChunkSeq::new[u8](),
+        merged: bytes(in source),
+        base: ChunkSeq::new[Diagnostic](),
+        examples: ChunkSeq::new[Example](),
+        entries: 0,
+    };
+    if n == 0 {
+        return Result::Ok(plan);
+    }
+    plan.base = check_source(in root, in file, in source, inout checked)?;
+    if !plan.base.is_empty() {
+        return Result::Ok(plan);
+    }
+    let mut fences = ChunkSeq::new[Fence]();
+    for _ in 0..n {
+        fences.push(sink read_fence(inout c));
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Result::Err(bytes(in NOT_UTF8.as_bytes())),
+    };
+    let mut names = wrappers(in text.as_str(), in fences.as_slice());
+    if let Option::Some(error) = status_error(inout names) {
+        return Result::Err(error);
+    }
+    let _wrapper_count = next_word(inout names);
+    for i in 0..n {
+        if let Option::Some(f) = fences.try_get(i) {
+            let wrapper = next_text(inout names);
+            if let Option::Some(error) = append(
+                inout plan,
+                in root,
+                in source,
+                in f,
+                in wrapper.as_slice(),
+                declared_devices,
+                inout checked,
+            ) {
+                return Result::Err(error);
+            }
+        }
+    }
+    if plan.entries > 0 {
+        if !entries_owned(in plan) {
+            return Result::Err(bytes(in BAD_ENTRY.as_bytes()));
+        }
+        if root.is_empty() {
+            let merged = check_source(in root, in file, in plan.merged.as_slice(), inout checked)?;
+            if !merged.is_empty() {
+                return Result::Err(bytes(in BAD_ENTRY.as_bytes()));
+            }
+        }
+    }
+    Result::Ok(plan)
+}

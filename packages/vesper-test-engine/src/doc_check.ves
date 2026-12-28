@@ -1,0 +1,305 @@
+// Check the item and each example in the original module's namespace.
+// A failure to check is never a diagnostic that can satisfy compile_fail.
+use @vesper/ast::{Ast, lower_wire_fields};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-diagnostics::{CheckedFields, skip_diag_tail};
+use @vesper/check-lower-input::checked_all;
+use @vesper/cli-commands::join;
+use @vesper/driver-front::assemble::FileMap;
+use @vesper/driver-front::check::check;
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::host::{
+    HostSession,
+    dh_check_fields,
+    dh_file_text,
+    dh_first_diagnostic,
+    dh_has_vsys,
+    dh_localize_fields,
+    dh_session_ast,
+    dh_session_text,
+    host_session_new,
+};
+use @vesper/driver-front::load::{SourceOverlay, package_display};
+use @vesper/editor-guard::{admits_direct, codex_trip_of, hard_limits};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/test-runner::{doctest_guard_words, doctest_preflight_words};
+use @vesper/test-runner::source::function_of;
+use @vesper/test-runner::util::{WORD_BYTES, location};
+use @vesper/test-runner::words::{cursor_new, put_text, put_word, status_error};
+use super::{below_root, load_quietly};
+use super::doc_report::{Diagnostic, Plan, bytes};
+use super::evaluate::{lowered_package_pass, lowered_program, lowered_program_of};
+
+const MAX_TOTAL_CHECK_BYTES: u64 = 8388608;
+const MAX_TOKENS: u64 = 8192;
+const MAX_NESTING: u64 = 32;
+const MAX_SEGMENT_TOKENS: u64 = 128;
+const MAX_DECLARATIONS: u64 = 128;
+const MAX_NOMINAL_EXPANSION: u64 = 8192;
+pub const BAD_EXPANSION: Str = "expanded example did not pass the sugar policy and type checks";
+pub const NOT_UTF8: Str = "doctest source is not UTF-8";
+const NO_CHECK: Str = "the checker could not verify this doctest";
+const NO_MODULE: Str = "the doctest package could not be loaded";
+const OTHER_FILE: Str = "doctest check failed outside the documented module";
+const UNMAPPED: Str = "doctest diagnostic cannot be mapped to the original source";
+
+pub fn fn_in_range(in ast: Ast, in name: Slice[u8], from: u64, to: u64) -> bool {
+    let symbol = match ast.names.lookup_view(in name) {
+        Option::Some(sym) => sym.id(),
+        Option::None => return false,
+    };
+    for i in 0..ast.m_items.len() {
+        if let Option::Some(f) = function_of(in ast, i) {
+            if f.name == symbol && widen_u64(f.start) >= from && widen_u64(f.end) <= to {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn word(in b: Slice[u8], inout at: u64) -> u64 {
+    let value = b.try_read_u64_le(at).unwrap_or(0);
+    at = at +% WORD_BYTES;
+    value
+}
+
+fn field(in b: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let n = word(in b, inout at);
+    let start = at;
+    at = at +% n;
+    bytes(in b[start..at])
+}
+
+fn diagnostics(
+    in fields: Slice[u8],
+    in source: Slice[u8],
+    in root: Slice[u8],
+    in file: Slice[u8],
+) -> Result[ChunkSeq[Diagnostic], ChunkSeq[u8]] {
+    let mut ds = ChunkSeq::new[Diagnostic]();
+    let mut at = 0u64;
+    let count = word(in fields, inout at);
+    for _ in 0..count {
+        if !root.is_empty() {
+            let path = field(in fields, inout at);
+            let shown = package_display(in root);
+            let from = below_root(in shown.as_slice(), in path.as_slice()).unwrap_or(path.len());
+            if !path.as_slice()[from..path.len()].eq(in file) {
+                return Result::Err(bytes(in OTHER_FILE.as_bytes()));
+            }
+        }
+        let code = field(in fields, inout at);
+        let message = field(in fields, inout at);
+        let start = word(in fields, inout at);
+        let end = word(in fields, inout at);
+        skip_diag_tail(in fields, inout at);
+        let (line, column) = location(in source, start);
+        ds.push(Diagnostic { code, message, start, end, line, column });
+    }
+    Result::Ok(ds)
+}
+
+fn session_error(in session: HostSession, sink why: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let error = dh_first_diagnostic(in session);
+    if !error.is_empty() {
+        return error;
+    }
+    if !why.is_empty() {
+        return why;
+    }
+    bytes(in NO_MODULE.as_bytes())
+}
+
+fn package_check(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in source: Slice[u8],
+) -> Result[ChunkSeq[Diagnostic], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut session = host_session_new();
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    overlays.push(SourceOverlay { path: join(in root, in file, false), text: bytes(in source) });
+    let mut maps = ChunkSeq::new[FileMap]();
+    let mut why = ChunkSeq::new[u8]();
+    if !load_quietly(inout session, in root, false, sink overlays, inout maps, inout why) {
+        return Result::Err(session_error(in session, sink why));
+    }
+    let shown = package_display(in root);
+    let path = join(in shown.as_slice(), in file, false);
+    let text = match dh_file_text(in session, in path.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Result::Err(bytes(in NO_MODULE.as_bytes())),
+    };
+    let status = check(inout session);
+    if status < 0 {
+        return Result::Err(bytes(in NO_CHECK.as_bytes()));
+    }
+    if status == 0 {
+        return Result::Ok(ChunkSeq::new[Diagnostic]());
+    }
+    if !text.as_bytes().eq(in source) {
+        return Result::Err(bytes(in UNMAPPED.as_bytes()));
+    }
+    let fields = dh_check_fields(in session);
+    let local = dh_localize_fields(in session, in fields.as_slice());
+    if local.as_slice().try_read_u64_le(0).unwrap_or(0) == 0 {
+        return Result::Err(session_error(in session, sink why));
+    }
+    diagnostics(in local.as_slice(), in source, in root, in file)
+}
+
+// Apply the lexical limits before lowering even a temporary snippet for
+// expansion. Reuse the source words for the nominal guard in check_source.
+pub fn preflight(in source: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut request = ChunkSeq::new[u8]();
+    put_text(inout request, in source);
+    let mark = request.len();
+    put_word(inout request, MAX_TOKENS);
+    put_word(inout request, MAX_NESTING);
+    put_word(inout request, MAX_SEGMENT_TOKENS);
+    put_word(inout request, MAX_DECLARATIONS);
+    let mut pre = cursor_new(sink doctest_preflight_words(in request.as_slice()));
+    if let Option::Some(error) = status_error(inout pre) {
+        return Result::Err(error);
+    }
+    request.truncate(mark);
+    Result::Ok(request)
+}
+
+// An example's text within the limits that hold before any type inference.
+// `Ok(None)` is a source that does not parse.
+fn bounded(in source: Slice[u8], inout checked: u64) -> Result[Option[String], ChunkSeq[u8]] {
+    if source.len() > MAX_TOTAL_CHECK_BYTES -% checked {
+        return Result::Err(bytes(in "doctest total check-byte limit".as_bytes()));
+    }
+    checked = checked +% source.len();
+    let mut request = preflight(in source)?;
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Result::Err(bytes(in NOT_UTF8.as_bytes())),
+    };
+    let parsed = parse_for(in text.as_str(), false);
+    if diagnostic_count(in parsed) != 0 {
+        return Result::Ok(Option::None);
+    }
+    put_word(inout request, MAX_DECLARATIONS);
+    put_word(inout request, MAX_NOMINAL_EXPANSION);
+    let mut guard_result = cursor_new(sink doctest_guard_words(in request.as_slice()));
+    if let Option::Some(error) = status_error(inout guard_result) {
+        // The simple nominal guard rejects even a constant-size generic
+        // call. The editor's structural growth analysis can prove a bound
+        // for these, including tuples, generic applications and direct
+        // calls of generic functions. Preserve the doctest limit on the
+        // expanded type tree.
+        let mut limits = hard_limits();
+        limits.type_nodes = MAX_NOMINAL_EXPANSION;
+        let mut module = lower_source(in text.as_str());
+        if codex_trip_of(inout module.ast, in limits) != 0
+            && !admits_direct(inout module.ast, limits)
+        {
+            return Result::Err(error);
+        }
+    }
+    Result::Ok(Option::Some(text))
+}
+
+// The same limits for a sugar expansion, which has to parse.
+pub fn admit(in source: Slice[u8], inout checked: u64) -> Result[String, ChunkSeq[u8]] {
+    match bounded(in source, inout checked)? {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(bytes(in BAD_EXPANSION.as_bytes())),
+    }
+}
+
+pub fn check_source(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    in source: Slice[u8],
+    inout checked: u64,
+) -> Result[ChunkSeq[Diagnostic], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let Option::Some(text) = bounded(in source, inout checked)? else {
+        let Option::Some(broken) = String::from_utf8(in source) else {
+            return Result::Err(bytes(in NOT_UTF8.as_bytes()));
+        };
+        let fields = syntax_fields(in parse_for(in broken.as_str(), false));
+        return diagnostics(in fields.as_slice(), in source, in "".as_bytes(), in file);
+    };
+    if !root.is_empty() {
+        return package_check(in root, in file, in source);
+    }
+    match checked_all(in text.as_str()) {
+        CheckedFields::Declined(_) => Result::Err(bytes(in NO_CHECK.as_bytes())),
+        CheckedFields::Fields(count, fields) => if count == 0 {
+            Result::Ok(ChunkSeq::new[Diagnostic]())
+        } else {
+            diagnostics(in fields.as_slice(), in source, in root, in file)
+        },
+    }
+}
+
+pub fn entries_owned(in plan: Plan) -> bool {
+    let text = match String::from_utf8(in plan.merged.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    for i in 0..plan.examples.len() {
+        if let Option::Some(e) = plan.examples.try_get(i) {
+            if !e.entry.is_empty() && !fn_in_range(in ast, in e.run_as.as_slice(), e.from, e.to) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn single(in source: Slice[u8]) -> Option[L] {
+    let text = String::from_utf8(in source)?;
+    let no_drop = ChunkSeq::new[u64]();
+    lowered_program(in text.as_str(), in no_drop.as_slice())
+}
+
+// The positive fragments are overlaid together only after isolated checking.
+// The same assembled graph that passes checking supplies the program.
+pub fn shared(in root: Slice[u8], in plans: ChunkSeq[Plan]) -> Result[L, ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    for i in 0..plans.len() {
+        if let Option::Some(plan) = plans.try_get(i) {
+            if !plan.merged.is_empty() {
+                overlays.push(SourceOverlay {
+                    path: join(in root, in plan.file.as_slice(), false),
+                    text: bytes(in plan.merged.as_slice()),
+                });
+            }
+        }
+    }
+    let mut session = host_session_new();
+    let mut maps = ChunkSeq::new[FileMap]();
+    let mut why = ChunkSeq::new[u8]();
+    if !load_quietly(inout session, in root, false, sink overlays, inout maps, inout why) {
+        return Result::Err(session_error(in session, sink why));
+    }
+    if dh_has_vsys(in session) {
+        return Result::Err(bytes(in "doctests cannot call foreign libraries".as_bytes()));
+    }
+    if check(inout session) != 0 {
+        return Result::Err(bytes(in "merged positive package failed checking".as_bytes()));
+    }
+    let joined = match dh_session_text(in session) {
+        Option::Some(text) => text,
+        Option::None => return Result::Err(bytes(in NO_MODULE.as_bytes())),
+    };
+    let mut assembled = match dh_session_ast(in session, in joined.as_str()) {
+        Option::Some(ast) => ast,
+        Option::None => return Result::Err(bytes(in NO_MODULE.as_bytes())),
+    };
+    lower_wire_fields(inout assembled);
+    match lowered_program_of(in joined.as_str(), in assembled) {
+        Option::Some(program) => Result::Ok(program),
+        Option::None => match lowered_package_pass(in joined.as_str(), in assembled) {
+            Option::Some((program, _)) => Result::Ok(program),
+            Option::None => Result::Err(bytes(in "doctest package cannot be lowered".as_bytes())),
+        },
+    }
+}

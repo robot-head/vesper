@@ -1,0 +1,548 @@
+// The Tier 1 facts of `vesper tool-facts chroma` and how they decorate Tier 0's
+// spans.
+use self::mini::{array_first, array_next, boolean, field, is_null, is_string, number, read_string};
+use self::model::{
+    CLASS_COMMENT_TRIVIA,
+    CLASS_EFFECT_ABORTABLE,
+    CLASS_EFFECT_LINEAR,
+    CLASS_FIELD_LEAF_MUT,
+    CLASS_FIELD_LEAF_READ,
+    CLASS_LINEAR_BINDING,
+    CLASS_TYPE_NOMINAL,
+    CLASS_WHITESPACE,
+    FLAG_MUTATED_LEAF,
+    Highlight,
+    TIER_LOSSLESS,
+    TIER_SEMANTIC,
+    core_highlight,
+    no_fallback,
+    on_boundary,
+    tier0_highlight,
+};
+
+// The most hover rows the wire's 32-bit index can address (`u32::MAX` is
+// "no hover").
+const MAX_HOVER_ROWS: u64 = 4294967294;
+
+// A byte range of the source.
+pub copy struct Range {
+    pub start: u64,
+    pub end: u64,
+}
+
+// The facts: the effects (names in `names`, as ranges), field leaves, hover
+// rows and linear bindings.
+pub struct Facts {
+    pub effect_start: ChunkSeq[u64],
+    pub effect_end: ChunkSeq[u64],
+    pub effect_linear: ChunkSeq[bool],
+    pub names: ChunkSeq[u8],
+    pub leaf_start: ChunkSeq[u64],
+    pub leaf_end: ChunkSeq[u64],
+    pub leaf_mutated: ChunkSeq[bool],
+    pub hover_start: ChunkSeq[u64],
+    pub hover_end: ChunkSeq[u64],
+    pub hover_emission: ChunkSeq[Option[bool]],
+    pub title_start: ChunkSeq[u64],
+    pub title_end: ChunkSeq[u64],
+    pub texts: ChunkSeq[u8],
+    // Per binding: its mint range, hover row and discharge range (each absent
+    // when the answer has `null`), and the first and count of its occurrences
+    // in `occ_*`.
+    pub mint_start: ChunkSeq[u64],
+    pub mint_end: ChunkSeq[u64],
+    pub bind_hover: ChunkSeq[Option[u64]],
+    pub discharge: ChunkSeq[Option[Range]],
+    pub occ_first: ChunkSeq[u64],
+    pub occ_count: ChunkSeq[u64],
+    pub occ_start: ChunkSeq[u64],
+    pub occ_end: ChunkSeq[u64],
+}
+
+fn facts_new() -> Facts {
+    Facts {
+        effect_start: ChunkSeq::new[u64](),
+        effect_end: ChunkSeq::new[u64](),
+        effect_linear: ChunkSeq::new[bool](),
+        names: ChunkSeq::new[u8](),
+        leaf_start: ChunkSeq::new[u64](),
+        leaf_end: ChunkSeq::new[u64](),
+        leaf_mutated: ChunkSeq::new[bool](),
+        hover_start: ChunkSeq::new[u64](),
+        hover_end: ChunkSeq::new[u64](),
+        hover_emission: ChunkSeq::new[Option[bool]](),
+        title_start: ChunkSeq::new[u64](),
+        title_end: ChunkSeq::new[u64](),
+        texts: ChunkSeq::new[u8](),
+        mint_start: ChunkSeq::new[u64](),
+        mint_end: ChunkSeq::new[u64](),
+        bind_hover: ChunkSeq::new[Option[u64]](),
+        discharge: ChunkSeq::new[Option[Range]](),
+        occ_first: ChunkSeq::new[u64](),
+        occ_count: ChunkSeq::new[u64](),
+        occ_start: ChunkSeq::new[u64](),
+        occ_end: ChunkSeq::new[u64](),
+    }
+}
+
+// The `{"end":E,"start":S}` at `at`, or None when either number is missing.
+fn range_at(in b: Slice[u8], at: u64) -> Option[Range] {
+    let Option::Some(start_at) = field(in b, at, in "start") else {
+        return Option::None;
+    };
+    let Option::Some(start) = number(in b, start_at) else {
+        return Option::None;
+    };
+    let Option::Some(end_at) = field(in b, at, in "end") else {
+        return Option::None;
+    };
+    let Option::Some(end) = number(in b, end_at) else {
+        return Option::None;
+    };
+    Option::Some(Range { start, end })
+}
+
+// `facts` (the `"facts"` member of an answer) read into a `Facts`, or None
+// when it is not the shape `WireFacts` has.
+pub fn read_facts(in b: Slice[u8], at: u64) -> Option[Facts] {
+    let mut f = facts_new();
+    let Option::Some(effects) = field(in b, at, in "effects") else {
+        return Option::None;
+    };
+    let Option::Some(leaves) = field(in b, at, in "field_leaves") else {
+        return Option::None;
+    };
+    let Option::Some(hovers) = field(in b, at, in "hovers") else {
+        return Option::None;
+    };
+    let Option::Some(bindings) = field(in b, at, in "linear_bindings") else {
+        return Option::None;
+    };
+    let mut e = array_first(in b, effects)?;
+    while let Option::Some(effect) = e {
+        let Option::Some(name) = field(in b, effect, in "name") else {
+            return Option::None;
+        };
+        let Option::Some(linear) = field(in b, effect, in "linear") else {
+            return Option::None;
+        };
+        if !is_string(in b, name) {
+            return Option::None;
+        }
+        let from = f.names.len();
+        read_string(in b, name, inout f.names);
+        f.effect_start.push(from);
+        f.effect_end.push(f.names.len());
+        f.effect_linear.push(boolean(in b, linear)?);
+        e = array_next(in b, effect)?;
+    }
+    let mut l = array_first(in b, leaves)?;
+    while let Option::Some(leaf) = l {
+        let Option::Some(span) = field(in b, leaf, in "span") else {
+            return Option::None;
+        };
+        let Option::Some(mutated) = field(in b, leaf, in "mutated") else {
+            return Option::None;
+        };
+        let Option::Some(range) = range_at(in b, span) else {
+            return Option::None;
+        };
+        f.leaf_start.push(range.start);
+        f.leaf_end.push(range.end);
+        f.leaf_mutated.push(boolean(in b, mutated)?);
+        l = array_next(in b, leaf)?;
+    }
+    let mut h = array_first(in b, hovers)?;
+    while let Option::Some(hover) = h {
+        let Option::Some(span) = field(in b, hover, in "span") else {
+            return Option::None;
+        };
+        let Option::Some(text) = field(in b, hover, in "text") else {
+            return Option::None;
+        };
+        if !is_string(in b, text) {
+            return Option::None;
+        }
+        let Option::Some(range) = range_at(in b, span) else {
+            return Option::None;
+        };
+        let from = f.texts.len();
+        read_string(in b, text, inout f.texts);
+        f.hover_start.push(range.start);
+        f.hover_end.push(range.end);
+        let emission = match field(in b, hover, in "emits_linear") {
+            Option::Some(at) => Option::Some(boolean(in b, at)?),
+            Option::None => Option::None,
+        };
+        f.hover_emission.push(emission);
+        f.title_start.push(from);
+        f.title_end.push(f.texts.len());
+        h = array_next(in b, hover)?;
+    }
+    let mut k = array_first(in b, bindings)?;
+    while let Option::Some(binding) = k {
+        let Option::Some(mint_at) = field(in b, binding, in "mint") else {
+            return Option::None;
+        };
+        let Option::Some(occurrences) = field(in b, binding, in "occurrences") else {
+            return Option::None;
+        };
+        let Option::Some(mint) = range_at(in b, mint_at) else {
+            return Option::None;
+        };
+        let mut discharge: Option[Range] = Option::None;
+        match field(in b, binding, in "discharge") {
+            Option::Some(at_discharge) => {
+                if !is_null(in b, at_discharge) {
+                    discharge = range_at(in b, at_discharge);
+                    if discharge.is_none() {
+                        return Option::None;
+                    }
+                }
+            },
+            Option::None => (),
+        }
+        let mut hover_row: Option[u64] = Option::None;
+        match field(in b, binding, in "hover") {
+            Option::Some(at_hover) => {
+                if !is_null(in b, at_hover) {
+                    hover_row = number(in b, at_hover);
+                    if hover_row.is_none() {
+                        return Option::None;
+                    }
+                }
+            },
+            Option::None => (),
+        }
+        if let Option::Some(row) = hover_row {
+            if row >= f.hover_start.len() {
+                return Option::None;
+            }
+        }
+        let first_occurrence = f.occ_start.len();
+        let mut o = array_first(in b, occurrences)?;
+        while let Option::Some(occurrence) = o {
+            let Option::Some(range) = range_at(in b, occurrence) else {
+                return Option::None;
+            };
+            f.occ_start.push(range.start);
+            f.occ_end.push(range.end);
+            o = array_next(in b, occurrence)?;
+        }
+        f.mint_start.push(mint.start);
+        f.mint_end.push(mint.end);
+        f.bind_hover.push(hover_row);
+        f.discharge.push(discharge);
+        f.occ_first.push(first_occurrence);
+        f.occ_count.push(f.occ_start.len() -% first_occurrence);
+        k = array_next(in b, binding)?;
+    }
+    Option::Some(f)
+}
+
+// Whether `start..end` is a range of `text` on character boundaries
+// (`check_range`).
+fn range_ok(in text: Slice[u8], start: u64, end: u64) -> bool {
+    if start > end || end > text.len() {
+        return false;
+    }
+    on_boundary(in text, start) && on_boundary(in text, end)
+}
+
+// The first range of `f` that is not in `text`, in `check_range`'s order:
+// bindings (mint, occurrences, discharge), leaves, then hovers. Its bounds
+// are in `bad`; false when every range is in the source.
+pub fn first_bad_range(
+    in text: Slice[u8],
+    in f: Facts,
+    inout bad_start: u64,
+    inout bad_end: u64,
+) -> bool {
+    for k in 0..f.mint_start.len() {
+        let mint_start = f.mint_start.try_get(k).unwrap_or(0);
+        let mint_end = f.mint_end.try_get(k).unwrap_or(0);
+        if !range_ok(in text, mint_start, mint_end) {
+            bad_start = mint_start;
+            bad_end = mint_end;
+            return true;
+        }
+        let first_occurrence = f.occ_first.try_get(k).unwrap_or(0);
+        for o in 0..f.occ_count.try_get(k).unwrap_or(0) {
+            let at = first_occurrence +% o;
+            let from = f.occ_start.try_get(at).unwrap_or(0);
+            let to = f.occ_end.try_get(at).unwrap_or(0);
+            if !range_ok(in text, from, to) {
+                bad_start = from;
+                bad_end = to;
+                return true;
+            }
+        }
+        match f.discharge.try_get(k).unwrap_or(Option::None) {
+            Option::Some(range) => {
+                if !range_ok(in text, range.start, range.end) {
+                    bad_start = range.start;
+                    bad_end = range.end;
+                    return true;
+                }
+            },
+            Option::None => (),
+        }
+    }
+    for k in 0..f.leaf_start.len() {
+        let from = f.leaf_start.try_get(k).unwrap_or(0);
+        let to = f.leaf_end.try_get(k).unwrap_or(0);
+        if !range_ok(in text, from, to) {
+            bad_start = from;
+            bad_end = to;
+            return true;
+        }
+    }
+    for k in 0..f.hover_start.len() {
+        let from = f.hover_start.try_get(k).unwrap_or(0);
+        let to = f.hover_end.try_get(k).unwrap_or(0);
+        if !range_ok(in text, from, to) {
+            bad_start = from;
+            bad_end = to;
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the bytes `text[a..z]` spell `names[from..to]`.
+fn spells(in text: Slice[u8], a: u64, z: u64, in names: Slice[u8], from: u64, to: u64) -> bool {
+    if (z -% a) != (to -% from) {
+        return false;
+    }
+    for k in 0..(z -% a) {
+        if text.try_get(a +% k).unwrap_or(0) != names.try_get(from +% k).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// Token starts are ordered. Never rescan the file for each hover, field
+// or occurrence of a linear binding.
+fn lower_bound(in starts: Slice[u64], target: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = starts.len();
+    while lo < hi {
+        let middle = lo +% wrapping_shr_u64(hi -% lo, 1);
+        if starts.try_get(middle).unwrap_or(0) < target {
+            lo = middle +% 1;
+        } else {
+            hi = middle;
+        }
+    }
+    lo
+}
+
+fn exact(in starts: Slice[u64], in ends: Slice[u64], start: u64, end: u64) -> Option[u64] {
+    let i = lower_bound(in starts, start);
+    if starts.try_get(i) == Option::Some(start) && ends.try_get(i) == Option::Some(end) {
+        Option::Some(i)
+    } else {
+        Option::None
+    }
+}
+
+fn hover_applicable(class: u64) -> bool {
+    class != CLASS_WHITESPACE && class != CLASS_COMMENT_TRIVIA
+}
+
+// Whether `f` has more hover rows than the wire's index addresses.
+pub fn too_many_hovers(in f: Facts) -> bool {
+    f.hover_start.len() > MAX_HOVER_ROWS
+}
+
+// `highlight_tier1`'s decoration of `h` (Tier 0's spans of `text`) with the
+// facts `f`, whose ranges are already known to be in the source. The
+// effects, leaves and bindings override one another in that order.
+pub fn decorate(
+    inout h.{
+        classes,
+        flags,
+        hover_end,
+        hover_start,
+        hovers,
+        live,
+        texts,
+        tier,
+        title_end,
+        title_start,
+        ends,
+        starts
+    }: Highlight,
+    in text: Slice[u8],
+    in f: Facts,
+) {
+    let n = h.starts.len();
+    let rows = f.hover_start.len();
+    // Hovers first, so the more specific facts below override their ids.
+    for row in 0..rows {
+        let from = f.hover_start.try_get(row).unwrap_or(0);
+        let to = f.hover_end.try_get(row).unwrap_or(0);
+        let first_span = lower_bound(in h.starts.as_slice(), from);
+        if let Option::Some(linear) = f.hover_emission.try_get(row).unwrap_or(Option::None) {
+            // Only the invocation head carries the sugar's emitted effect.
+            // A typed hole elsewhere in the phrase keeps its own hover.
+            if h.starts.try_get(first_span) == Option::Some(from)
+                && h.ends.try_get(first_span) == Option::Some(to)
+            {
+                let class = if linear {
+                    CLASS_EFFECT_LINEAR
+                } else {
+                    CLASS_EFFECT_ABORTABLE
+                };
+                h.classes.try_set(first_span, class);
+                h.hovers.try_set(first_span, Option::Some(row));
+            }
+            continue;
+        }
+        for i in first_span..n {
+            if h.ends.try_get(i).unwrap_or(0) > to {
+                break;
+            }
+            if hover_applicable(h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE)) {
+                let _ok = h.hovers.try_set(i, Option::Some(row));
+            }
+        }
+    }
+    for i in 0..n {
+        let class = h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE);
+        if class != CLASS_TYPE_NOMINAL
+            && class != CLASS_EFFECT_LINEAR
+            && class != CLASS_EFFECT_ABORTABLE
+        {
+            continue;
+        }
+        // The last fact of a name wins.
+        let mut found = false;
+        let mut linear = false;
+        for e in 0..f.effect_start.len() {
+            if spells(
+                in text,
+                h.starts.try_get(i).unwrap_or(0),
+                h.ends.try_get(i).unwrap_or(0),
+                in f.names.as_slice(),
+                f.effect_start.try_get(e).unwrap_or(0),
+                f.effect_end.try_get(e).unwrap_or(0),
+            ) {
+                found = true;
+                linear = f.effect_linear.try_get(e).unwrap_or(false);
+            }
+        }
+        if found {
+            let next = if linear {
+                CLASS_EFFECT_LINEAR
+            } else {
+                CLASS_EFFECT_ABORTABLE
+            };
+            let _ok = h.classes.try_set(i, next);
+        }
+    }
+    for k in 0..f.leaf_start.len() {
+        let found = exact(
+            in h.starts.as_slice(),
+            in h.ends.as_slice(),
+            f.leaf_start.try_get(k).unwrap_or(0),
+            f.leaf_end.try_get(k).unwrap_or(0),
+        );
+        if let Option::Some(i) = found {
+            if f.leaf_mutated.try_get(k).unwrap_or(false) {
+                let _ok = h.classes.try_set(i, CLASS_FIELD_LEAF_MUT);
+                let old = h.flags.try_get(i).unwrap_or(0);
+                let _flag = h.flags.try_set(i, old | FLAG_MUTATED_LEAF);
+            } else {
+                let _ok = h.classes.try_set(i, CLASS_FIELD_LEAF_READ);
+                let old = h.flags.try_get(i).unwrap_or(0);
+                let _ = h.flags.try_set(i, old -% (old & FLAG_MUTATED_LEAF));
+            }
+        }
+    }
+    for k in 0..f.mint_start.len() {
+        let first_occurrence = f.occ_first.try_get(k).unwrap_or(0);
+        let count = f.occ_count.try_get(k).unwrap_or(0);
+        // Live from minting to the consuming use (or to the last use seen).
+        let mut live_end = f.mint_end.try_get(k).unwrap_or(0);
+        match f.discharge.try_get(k).unwrap_or(Option::None) {
+            Option::Some(range) => {
+                live_end = range.end;
+            },
+            Option::None => {
+                if count != 0 {
+                    let mut latest: u64 = 0;
+                    for o in 0..count {
+                        let end = f.occ_end.try_get(first_occurrence +% o).unwrap_or(0);
+                        if end > latest {
+                            latest = end;
+                        }
+                    }
+                    live_end = latest;
+                }
+            },
+        }
+        let hover = f.bind_hover.try_get(k).unwrap_or(Option::None);
+        // The mint, then each occurrence.
+        for o in 0..(count +% 1) {
+            let (from, to) = if o == 0 {
+                (f.mint_start.try_get(k).unwrap_or(0), f.mint_end.try_get(k).unwrap_or(0))
+            } else {
+                let at = first_occurrence +% (o -% 1);
+                (f.occ_start.try_get(at).unwrap_or(0), f.occ_end.try_get(at).unwrap_or(0))
+            };
+            let found = exact(in h.starts.as_slice(), in h.ends.as_slice(), from, to);
+            if let Option::Some(i) = found {
+                let _ok = h.classes.try_set(i, CLASS_LINEAR_BINDING);
+                let _live = h.live.try_set(i, to <= live_end);
+                match hover {
+                    Option::Some(row) => {
+                        if row < rows {
+                            let _set = h.hovers.try_set(i, hover);
+                        }
+                    },
+                    Option::None => (),
+                }
+            }
+        }
+    }
+    h.hover_start.extend(in f.hover_start.as_slice());
+    h.hover_end.extend(in f.hover_end.as_slice());
+    h.title_start.extend(in f.title_start.as_slice());
+    h.title_end.extend(in f.title_end.as_slice());
+    h.texts.extend(in f.texts.as_slice());
+    h.tier = TIER_SEMANTIC;
+}
+
+// The checker returns one facts object for the exact snapshot it checked.
+// In-process clients (Lens and the tour) use the same decoder, range checks
+// and precedence as the tool-facts clients.
+pub fn semantic_highlight(in source: Str, in answer: Slice[u8]) -> Option[Highlight] {
+    highlight_answer(in source, in answer, true)
+}
+
+// Static core fragments use the binding-only response of the first
+// tool-facts schema. Both paths check the same byte ranges.
+pub fn binding_highlight(in source: Str, in answer: Slice[u8]) -> Option[Highlight] {
+    highlight_answer(in source, in answer, false)
+}
+
+fn highlight_answer(in source: Str, in answer: Slice[u8], surface: bool) -> Option[Highlight] {
+    let at = field(in answer, 0, in "facts")?;
+    let facts = read_facts(in answer, at)?;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    if first_bad_range(in source.as_bytes(), in facts, inout start, inout end)
+        || too_many_hovers(in facts)
+    {
+        return Option::None;
+    }
+    let mut h = if surface {
+        tier0_highlight(in source, TIER_LOSSLESS, no_fallback())?
+    } else {
+        core_highlight(in source)?
+    };
+    decorate(inout h, in source.as_bytes(), in facts);
+    Option::Some(h)
+}

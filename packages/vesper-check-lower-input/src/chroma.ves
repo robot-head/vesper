@@ -1,16 +1,11 @@
-// Chroma's Tier 1 semantic facts (design §43, src/highlight_facts.rs) over
-// the word AST and the Vesper checker's facts: the hover text of every
-// parameter and `let` binding, the linear bindings with their uses, the
-// FieldTree leaves, and the world's effects, as the JSON `vesper tool-facts
-// chroma` prints under `"facts"` (src/tool_facts/chroma.rs; keys in the
-// order serde_json writes a `Value`).
+// The "facts" object of `vesper tool-facts chroma` (manuscript §21).
+// Binding hovers use the checker's expression types, mode bounds and
+// function signatures. Place reads distinguish transfers and projections,
+// including the terminal use of a linear binding.
 //
-// The collector walks the module the way `Collector` does, with the types the
-// checker recorded by expression span (`world.types`, the typed world's
-// `expr_types`), `World::mode` (`mode_of`) and the declared functions
-// (`World::functions`, the typed world's function table). A construct whose
-// declared type this port cannot spell yet (function types, effect rows,
-// integer literals) makes the whole collection decline.
+// Annotated output also locates wire fields and lexical capabilities.
+// Expanded sugar uses checked coordinates for scope lookup, then maps the
+// finished facts back to the source the author sees.
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
@@ -24,6 +19,8 @@ use @vesper/ast::{
     GenericNode,
     ImplNode,
     ItemNode,
+    PROJECTION_BRANCH_PATH,
+    PROJECTION_BRANCH_WORDS,
     ParamNode,
     StmtNode,
     expr_at,
@@ -33,11 +30,28 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
+use @vesper/ast::sugar_effects::lower_emitted;
 use @vesper/check-collect::name_text;
 use @vesper/check-core-typing::exprs::{Ck, fn_index};
-use @vesper/check-data::types::{EffNode, TyKind, display, substitute, vars_new};
+use @vesper/check-data::types::{EffNode, TyKind, TyPass, display, substitute, vars_new};
 use @vesper/check-data::util::{n32, return_vector, take_vector, w};
 use @vesper/check-data::world::{Bounds, EffectRow, bounds_new, constructor, mode_of};
+use @vesper/check-tensor-types::wire_members;
+use @vesper/front::kinds::{
+    k_colon,
+    k_comma,
+    k_dot,
+    k_eff,
+    k_handle,
+    k_l_brace,
+    k_l_bracket,
+    k_r_brace,
+    k_r_bracket,
+    k_upper,
+};
+use @vesper/place-ir::{Op, Program, READ_PASS_AT};
+use self::chroma_origins::{Origins, source_span};
+use self::chroma_sites::{Site, at_or_after, logical_start, site_at, sites, spelling, spells_name};
 
 const NONE: u32 = 4294967295;
 const NOT_FOUND: u64 = 18446744073709551615;
@@ -45,6 +59,7 @@ const NO_CONSTRUCTOR: u64 = 18446744073709551615;
 const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
 const PAIR_WORDS: u64 = 2;
+const COMMA: u8 = 44;
 
 const MODE_COPY: u8 = 0;
 const MODE_AFFINE: u8 = 1;
@@ -52,9 +67,7 @@ const MODE_LINEAR: u8 = 2;
 const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
-const PASS_IN_LEN: u64 = 2;
-const PASS_INOUT_LEN: u64 = 5;
-const PASS_SINK_LEN: u64 = 4;
+const PASS_UNKNOWN: u8 = 255;
 
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_IMPL: u8 = 4;
@@ -99,13 +112,7 @@ const WIRE_PRELUDE_TENSOR: Str = "Tensor";
 const SELF_NAME: Str = "self";
 const PATH_SEPARATOR: Str = "::";
 const PATH_SEPARATOR_LEN: u64 = 2;
-const UNDERSCORE: u8 = 95;
 const ASCII_ZERO: u8 = 48;
-const ASCII_NINE: u8 = 57;
-const ASCII_UPPER_A: u8 = 65;
-const ASCII_UPPER_Z: u8 = 90;
-const ASCII_LOWER_A: u8 = 97;
-const ASCII_LOWER_Z: u8 = 122;
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
 const COLON: u8 = 58;
@@ -114,9 +121,48 @@ const DECIMAL_BASE: u64 = 10;
 const HEX_BASE: u8 = 16;
 const HEX_LETTER_OFFSET: u8 = 87;
 
+// The same place reads the ownership checker consumes. Index by the
+// closing byte of the place, so x and x.field in x.field never alias.
+// The start check excludes a generated read enclosing a real identifier.
+pub copy struct Access {
+    start: u64,
+    pass: u8,
+}
+
+pub fn place_access(in program: Program, bytes: u64) -> ChunkSeq[Access] {
+    let mut table = ChunkSeq::new[Access]();
+    for i in 0..program.insts.len() {
+        let inst = program.inst(i);
+        if inst.op != Op::Read || inst.s0 >= inst.s1 || inst.s1 > bytes {
+            continue;
+        }
+        if table.is_empty() {
+            table.resize(bytes, Access { start: 0, pass: PASS_UNKNOWN });
+        }
+        let pass = wrapping_u8(program.op(inst.a +% READ_PASS_AT));
+        table.try_set(inst.s1 -% 1, Access { start: inst.s0, pass });
+    }
+    table
+}
+
+fn access(in c.{reads}: Col, start: u32, end: u32) -> u8 {
+    if start < end {
+        if let Option::Some(read) = c.reads.try_get(w(end) -% 1) {
+            if read.start == w(start) {
+                return read.pass;
+            }
+        }
+    }
+    PASS_UNKNOWN
+}
+
 // The collector's state: the source, the typed world, the facts so far and
 // the bindings of the function being walked.
 struct Col {
+    annotations: bool,
+    origins: Origins,
+    reads: ChunkSeq[Access],
+    tokens: ChunkSeq[Site],
     src: ChunkSeq[u8],
     ck: Ck,
     // The generic bounds of the function being walked.
@@ -138,10 +184,12 @@ struct Col {
     b_start: ChunkSeq[u64],
     b_end: ChunkSeq[u64],
     b_linear: ChunkSeq[bool],
+    b_projected: ChunkSeq[bool],
     b_hover: ChunkSeq[u32],
     occ_owner: ChunkSeq[u32],
     occ_start: ChunkSeq[u64],
     occ_end: ChunkSeq[u64],
+    occ_consumed: ChunkSeq[bool],
     active: ChunkSeq[u32],
     // The finished linear binding facts, comma separated.
     linear_json: ChunkSeq[u8],
@@ -150,13 +198,6 @@ struct Col {
 
 fn byte(in bytes: Slice[u8], i: u64) -> u8 {
     bytes.try_get(i).unwrap_or(0)
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    (b >= ASCII_ZERO && b <= ASCII_NINE)
-        || (b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z)
-        || (b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z)
-        || b == UNDERSCORE
 }
 
 fn text_bytes(in text: Str) -> ChunkSeq[u8] {
@@ -179,29 +220,18 @@ fn spells_at(in src: ChunkSeq[u8], at: u64, in word: ChunkSeq[u8]) -> bool {
     true
 }
 
-// The start of the first whole-word occurrence of `word` in `src[start..end]`
-// (the range's edges count as boundaries), or NOT_FOUND.
-fn find_word(in src: ChunkSeq[u8], start: u64, end: u64, in word: ChunkSeq[u8]) -> u64 {
-    let len = word.len();
-    if end > src.len() || start > end || len == 0 || len > (end -% start) {
-        return NOT_FOUND;
+// The original binding protocol indexes the interned name (after r#).
+// Annotated renderers always use the complete token, including its prefix.
+fn name_start(in c.{annotations, src}: Col, token: Site) -> u64 {
+    if c.annotations {
+        token.start
+    } else {
+        logical_start(in c.src, token.start, token.end)
     }
-    let last = end -% len;
-    let mut at = start;
-    loop {
-        if at > last {
-            return NOT_FOUND;
-        }
-        if spells_at(in src, at, in word) {
-            let after = at +% len;
-            let before_ok = at == start || !is_ident_byte(byte(in src.as_slice(), at -% 1));
-            let after_ok = after == end || !is_ident_byte(byte(in src.as_slice(), after));
-            if before_ok && after_ok {
-                return at;
-            }
-        }
-        at = at +% 1;
-    }
+}
+
+fn find_word(in c.{tokens, src}: Col, start: u64, end: u64, in word: ChunkSeq[u8]) -> Option[Site] {
+    spelling(in c.tokens, in c.src, start, end, in word.as_slice(), false)
 }
 
 fn is_self(in name: ChunkSeq[u8]) -> bool {
@@ -282,18 +312,10 @@ fn pass_name(pass: u8) -> Str {
         "in"
     } else if pass == PASS_INOUT {
         "inout"
+    } else if pass == TyPass::Out {
+        "out"
     } else {
         "sink"
-    }
-}
-
-fn pass_len(pass: u8) -> u64 {
-    if pass == PASS_IN {
-        PASS_IN_LEN
-    } else if pass == PASS_INOUT {
-        PASS_INOUT_LEN
-    } else {
-        PASS_SINK_LEN
     }
 }
 
@@ -307,8 +329,9 @@ fn is_known(in c: Col, ty: u32) -> bool {
     ty != NONE && c.ck.ctx.types.node(ty).kind != TyKind::Infer
 }
 
-// The checker type spelled by the AST type `ty` (`NONE` or an Infer node is
-// `Type::Infer`). A form this port cannot spell declines the collection.
+// Reconstruct the declared type, including function parameter modes and
+// effect rows. An inferred type can be filled from the checked expression.
+// Unknown type forms decline the collection.
 fn from_ast(inout c: Col, in ast: Ast, ty: u32) -> u32 {
     let mut args = take_vector[u32](inout c.ck.work.ids);
     let mut passes = take_vector[u8](inout c.ck.work.bytes);
@@ -449,14 +472,17 @@ fn expr_type(in c: Col, e_start: u32, e_end: u32) -> u32 {
 
 // Adds a hover row; its index.
 fn hover(
-    inout c.{hover_at, hover_end, hover_len, hover_start, texts}: Col,
+    inout c.{hover_at, hover_end, hover_len, hover_start, origins, src, texts}: Col,
     start: u64,
     end: u64,
     in text: ChunkSeq[u8],
 ) -> u32 {
+    let Option::Some(site) = source_span(in c.origins, in c.src.as_slice(), start, end) else {
+        return NONE;
+    };
     let id = n32(c.hover_start.len());
-    c.hover_start.push(start);
-    c.hover_end.push(end);
+    c.hover_start.push(site.start);
+    c.hover_end.push(site.end);
     c.hover_at.push(c.texts.len());
     c.hover_len.push(text.len());
     c.texts.extend(in text.as_slice());
@@ -464,11 +490,12 @@ fn hover(
 }
 
 fn add_binding(
-    inout c.{active, b_end, b_hover, b_linear, b_name, b_start}: Col,
+    inout c.{active, b_end, b_hover, b_linear, b_name, b_projected, b_start}: Col,
     name: u32,
     start: u64,
     end: u64,
     linear: bool,
+    projected: bool,
     hover_id: u32,
 ) {
     let id = n32(c.b_name.len());
@@ -476,6 +503,7 @@ fn add_binding(
     c.b_start.push(start);
     c.b_end.push(end);
     c.b_linear.push(linear);
+    c.b_projected.push(projected);
     c.b_hover.push(hover_id);
     c.active.push(id);
 }
@@ -498,17 +526,17 @@ fn bind_with_buffers(
     inout text: ChunkSeq[u8],
 ) {
     let spelled = text_bytes(name_text(in ast, name));
-    let at = find_word(in c.src, start, end, in spelled);
-    if at == NOT_FOUND {
+    let Option::Some(mint) = find_word(in c, start, end, in spelled) else {
         return;
-    }
-    let mint_end = at +% spelled.len();
+    };
+    let at = name_start(in c, mint);
+    let mint_end = mint.end;
     let m = mode(in c, ty);
     let known = is_known(in c, ty);
     let mut hover_id = NONE;
     if known {
         text.clear();
-        text.extend(in spelled.as_slice());
+        text.extend(in c.src[at..mint_end]);
         put_text(inout text, " : ");
         put_type(in c, ty, inout text);
         put_text(inout text, " (mod ");
@@ -516,7 +544,7 @@ fn bind_with_buffers(
         put_text(inout text, ")");
         hover_id = hover(inout c, at, mint_end, in text);
     }
-    add_binding(inout c, name, at, mint_end, known && m == MODE_LINEAR, hover_id);
+    add_binding(inout c, name, at, mint_end, known && m == MODE_LINEAR, false, hover_id);
 }
 
 // The constructor `name` names, as `World::constructor` finds it: the ADT
@@ -620,28 +648,203 @@ fn close(inout c.{active}: Col, mark: u64) {
     c.active.truncate(mark);
 }
 
-// Marks each field identifier of a chain rooted at a name as a leaf, written
-// when `write`; whether the chain is rooted at a name.
-fn leaves(inout c: Col, in ast: Ast, e_id: u32, write: bool) -> bool {
-    let e = expr_at(in ast, e_id);
-    if e.kind == EX_FIELD {
-        if !leaves(inout c, in ast, e.a, write) {
-            return false;
+// Resolve a reference against the innermost active binding. This also
+// keeps a local that shadows a projected parameter from inheriting its tree.
+fn binding_for(in c.{active, b_name, b_start}: Col, name: u32, start: u32) -> Option[u32] {
+    let mut i = c.active.len();
+    while i > 0 {
+        i = i -% 1;
+        let id = c.active.try_get(i)?;
+        if c.b_name.try_get(w(id))? == name && c.b_start.try_get(w(id))? <= w(start) {
+            return Option::Some(id);
         }
-        let spelled = text_bytes(name_text(in ast, e.b));
-        let end = widen_u64(e.end);
-        let len = spelled.len();
-        if end >= len {
-            let start = end -% len;
-            if spells_at(in c.src, start, in spelled) {
-                c.leaf_start.push(start);
-                c.leaf_end.push(end);
-                c.leaf_written.push(write);
-            }
-        }
-        true
+    }
+    Option::None
+}
+
+fn exclusive_pass(pass: u8) -> bool {
+    pass == TyPass::Inout || pass == TyPass::Out || pass == TyPass::Sink
+}
+
+fn mark_member(
+    inout c.{leaf_start, leaf_end, leaf_written, origins, src}: Col,
+    start: u64,
+    end: u64,
+    pass: u8,
+) -> bool {
+    let Option::Some(site) = source_span(in c.origins, in c.src.as_slice(), start, end) else {
+        return false;
+    };
+    c.leaf_start.push(site.start);
+    c.leaf_end.push(site.end);
+    c.leaf_written.push(exclusive_pass(pass));
+    true
+}
+
+// Only a projected place or a call argument has a pass to explain. A
+// normal selection on a whole value has no disjoint loan of its own.
+fn record_leaf(inout c: Col, start: u64, end: u64, pass: u8, in path: ChunkSeq[u8], ty: u32) {
+    if !mark_member(inout c, start, end, pass) {
+        return;
+    }
+    let exclusive = exclusive_pass(pass);
+    let mut text = take_vector[u8](inout c.ck.work.bytes);
+    put_text(inout text, "FieldTree · ");
+    if exclusive {
+        put_text(inout text, "exclusive ");
     } else {
-        e.kind == EX_NAME
+        put_text(inout text, "shared ");
+    }
+    put_text(inout text, pass_name(pass));
+    text.push(SPACE_BYTE);
+    text.extend(in path.as_slice());
+    if ty != NONE && is_known(in c, ty) {
+        put_text(inout text, ": ");
+        put_type(in c, ty, inout text);
+    }
+    let _ = hover(inout c, start, end, in text);
+    return_vector[u8](inout c.ck.work.bytes, sink text);
+}
+
+fn field_use(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
+    let e = expr_at(in ast, e_id);
+    let mut root = expr_at(in ast, e.a);
+    while root.kind == EX_FIELD {
+        root = expr_at(in ast, root.a);
+    }
+    if root.kind != EX_NAME {
+        return;
+    }
+    let name = name_text(in ast, e.b);
+    let end = w(e.end);
+    let Option::Some(leaf) = spelling(
+        in c.tokens,
+        in c.src,
+        w(root.end),
+        end,
+        in name.as_str().as_bytes(),
+        true,
+    ) else {
+        return;
+    };
+    if leaf.end != end {
+        return;
+    }
+    let ty = expr_type(in c, e.start, e.end);
+    let checked = access(in c, e.start, e.end);
+    let read = if checked == PASS_UNKNOWN {
+        argument
+    } else {
+        checked
+    };
+    let pass = if !c.annotations {
+        // The binding table reports assignment and argument syntax.
+        if write || argument == PASS_INOUT || argument == PASS_SINK {
+            TyPass::Inout
+        } else {
+            TyPass::In
+        }
+    } else if read == TyPass::Sink && is_known(in c, ty) && mode(in c, ty) != MODE_COPY {
+        TyPass::Sink
+    } else if read == TyPass::Inout || read == TyPass::Out {
+        read
+    } else if read == PASS_UNKNOWN && write {
+        TyPass::Inout
+    } else {
+        TyPass::In
+    };
+    let partitioned = match binding_for(in c, root.a, root.start) {
+        Option::Some(id) => c.b_projected.try_get(w(id)).unwrap_or(false),
+        Option::None => false,
+    };
+    let projected = c.annotations && (partitioned || argument != PASS_UNKNOWN);
+    let mut path = take_vector[u8](inout c.ck.work.bytes);
+    let mut after_dot = false;
+    for i in at_or_after(in c.tokens, w(root.start))..c.tokens.len() {
+        let token = site_at(in c.tokens, i);
+        if token.end > end {
+            break;
+        }
+        if projected {
+            path.extend(in c.src[token.start..token.end]);
+        } else if after_dot {
+            // The whole path is read or written together. For a split
+            // tree, only the terminal name selects an individual loan.
+            let start = name_start(in c, token);
+            let _ = mark_member(inout c, start, token.end, pass);
+        }
+        after_dot = token.kind == k_dot();
+    }
+    if projected {
+        record_leaf(inout c, leaf.start, leaf.end, pass, in path, ty);
+    }
+    return_vector[u8](inout c.ck.work.bytes, sink path);
+}
+
+// Flattened projection paths arrive in source order. Match only the
+// terminal name of each path. A shared prefix such as a.{b, c} occurs
+// once in the source and twice in the checked paths.
+fn projection(
+    inout c: Col,
+    in ast: Ast,
+    root: u32,
+    path_id: u32,
+    pass: u8,
+    from: u64,
+    limit: u64,
+) -> u64 {
+    let count = list_len(in ast, path_id);
+    if count == 0 {
+        return from;
+    }
+    let name = name_text(in ast, list_at(in ast, path_id, count -% 1));
+    let Option::Some(leaf) = spelling(
+        in c.tokens,
+        in c.src,
+        from,
+        limit,
+        in name.as_str().as_bytes(),
+        true,
+    ) else {
+        return limit;
+    };
+    let mut path = take_vector[u8](inout c.ck.work.bytes);
+    path.extend(in name_text(in ast, root).as_str().as_bytes());
+    for k in 0..(count -% 1) {
+        put_text(inout path, ".");
+        path.extend(in name_text(in ast, list_at(in ast, path_id, k)).as_str().as_bytes());
+    }
+    put_text(inout path, ".");
+    path.extend(in c.src[leaf.start..leaf.end]);
+    record_leaf(inout c, leaf.start, leaf.end, pass, in path, NONE);
+    return_vector[u8](inout c.ck.work.bytes, sink path);
+    leaf.end
+}
+
+fn param_projections(inout c: Col, in ast: Ast, p: ParamNode, after_name: u64) {
+    let mut from = after_name;
+    for i in 0..list_len(in ast, p.projections) {
+        let pass = if i < list_len(in ast, p.projection_passes) {
+            wrapping_u8(list_at(in ast, p.projection_passes, i))
+        } else {
+            p.pass
+        };
+        let path = list_at(in ast, p.projections, i);
+        from = projection(inout c, in ast, p.name, path, pass, from, w(p.end));
+    }
+}
+
+fn arg_projections(inout c: Col, in ast: Ast, a: ArgNode, limit: u64) {
+    let root = expr_at(in ast, a.expr);
+    if root.kind != EX_NAME {
+        return;
+    }
+    let mut from = w(root.end);
+    for i in 0..(list_len(in ast, a.projections) / PROJECTION_BRANCH_WORDS) {
+        let at = i *% PROJECTION_BRANCH_WORDS;
+        let pass = wrapping_u8(list_at(in ast, a.projections, at));
+        let path = list_at(in ast, a.projections, at +% PROJECTION_BRANCH_PATH);
+        from = projection(inout c, in ast, root.a, path, pass, from, limit);
     }
 }
 
@@ -683,50 +886,50 @@ fn callee_of(in c: Col, in ast: Ast, callee_id: u32) -> Callee {
     Callee { function: NONE, offset: 0 }
 }
 
-// The passing mode of parameter `index` of function `function`, or 255.
+// The passing mode of parameter `index` of function `function`, or PASS_UNKNOWN.
 fn param_pass(in c: Col, function: u32, index: u64) -> u8 {
     if function == NONE {
-        return 255;
+        return PASS_UNKNOWN;
     }
     let Option::Some(sig) = c.ck.fns.try_get(w(function)) else {
-        return 255;
+        return PASS_UNKNOWN;
     };
     if index >= w(sig.param_count) {
-        return 255;
+        return PASS_UNKNOWN;
     }
     match c.ck.params.try_get(w(sig.param_start) +% index) {
         Option::Some(p) => p.pass,
-        Option::None => 255,
+        Option::None => PASS_UNKNOWN,
     }
 }
 
 fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
+    visit(inout c, in ast, e_id, write, PASS_UNKNOWN);
+}
+
+fn visit(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
     let e = expr_at(in ast, e_id);
     if e.kind == EX_NAME {
+        let Option::Some(id) = binding_for(in c, e.a, e.start) else {
+            return;
+        };
         let spelled = text_bytes(name_text(in ast, e.a));
-        let mut i = c.active.len();
-        loop {
-            if i == 0 {
-                break;
-            }
-            i = i -% 1;
-            let id = c.active.try_get(i).unwrap_or(NONE);
-            let at = w(id);
-            if c.b_name.try_get(at).unwrap_or(NONE) == e.a
-                && c.b_start.try_get(at).unwrap_or(0) <= widen_u64(e.start)
-            {
-                if spells_at(in c.src, widen_u64(e.start), in spelled)
-                    && (widen_u64(e.start) +% spelled.len()) == widen_u64(e.end)
-                {
-                    c.occ_owner.push(id);
-                    c.occ_start.push(widen_u64(e.start));
-                    c.occ_end.push(widen_u64(e.end));
-                }
-                break;
+        if spells_name(in c.src, w(e.start), w(e.end), in spelled.as_slice()) {
+            if let Option::Some(site) = source_span(
+                in c.origins,
+                in c.src.as_slice(),
+                w(e.start),
+                w(e.end),
+            ) {
+                c.occ_owner.push(id);
+                c.occ_start.push(site.start);
+                c.occ_end.push(site.end);
+                let consumed = access(in c, e.start, e.end) == TyPass::Sink;
+                c.occ_consumed.push(consumed);
             }
         }
     } else if e.kind == EX_FIELD {
-        let _ = leaves(inout c, in ast, e_id, write);
+        field_use(inout c, in ast, e_id, write, argument);
         let mut root = e.a;
         loop {
             let r = expr_at(in ast, root);
@@ -771,24 +974,26 @@ fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
         let callee = expr_at(in ast, e.a);
         if callee.kind == EX_FIELD {
             let receiver_pass = param_pass(in c, resolved.function, 0);
-            let writes = receiver_pass != 255 && receiver_pass != PASS_IN;
-            expr(inout c, in ast, callee.a, writes);
+            visit(inout c, in ast, callee.a, false, receiver_pass);
         } else {
             expr(inout c, in ast, e.a, false);
         }
         for i in 0..list_len(in ast, e.c) {
             let a = arg_at(in ast, list_at(in ast, e.c, i));
             // An argument without a mode keyword takes its parameter's mode.
-            let mut pass: u8 = 255;
+            let mut pass: u8 = PASS_UNKNOWN;
             if a.explicit {
                 pass = a.pass;
             } else {
                 pass = param_pass(in c, resolved.function, resolved.offset +% i);
             }
-            expr(inout c, in ast, a.expr, pass == PASS_INOUT || pass == PASS_SINK);
+            visit(inout c, in ast, a.expr, false, pass);
+            if c.annotations {
+                arg_projections(inout c, in ast, a, w(e.end));
+            }
         }
     } else if e.kind == EX_INDEX {
-        expr(inout c, in ast, e.a, write);
+        visit(inout c, in ast, e.a, write, argument);
         expr(inout c, in ast, e.b, false);
     } else if e.kind == EX_TRY {
         expr(inout c, in ast, e.a, false);
@@ -905,10 +1110,12 @@ fn function_with_buffers(
     c.b_start.truncate(0);
     c.b_end.truncate(0);
     c.b_linear.truncate(0);
+    c.b_projected.truncate(0);
     c.b_hover.truncate(0);
     c.occ_owner.truncate(0);
     c.occ_start.truncate(0);
     c.occ_end.truncate(0);
+    c.occ_consumed.truncate(0);
     c.active.truncate(0);
     for i in 0..list_len(in ast, f.params) {
         let p = param_at(in ast, list_at(in ast, f.params, i));
@@ -918,26 +1125,15 @@ fn function_with_buffers(
             ty = from_ast(inout c, in ast, self_ty);
         }
         let m = mode(in c, ty);
-        // Skip the pass keyword before searching for the name.
-        let span = widen_u64(p.end) -% widen_u64(p.start);
-        let keyword = if pass_len(p.pass) < span {
-            pass_len(p.pass)
-        } else {
-            span
-        };
-        let search = widen_u64(p.start) +% keyword;
-        let mut at = find_word(in c.src, search, widen_u64(p.end), in name);
-        if at == NOT_FOUND {
-            at = find_word(in c.src, widen_u64(p.start), widen_u64(p.end), in name);
-        }
-        if at == NOT_FOUND {
+        let Option::Some(mint) = find_word(in c, w(p.start), w(p.end), in name) else {
             continue;
-        }
-        let mint_end = at +% name.len();
+        };
+        let at = name_start(in c, mint);
+        let mint_end = mint.end;
         text.clear();
         put_text(inout text, pass_name(p.pass));
         text.push(SPACE_BYTE);
-        text.extend(in name.as_slice());
+        text.extend(in c.src[at..mint_end]);
         text.push(COLON);
         text.push(SPACE_BYTE);
         put_type(in c, ty, inout text);
@@ -945,17 +1141,39 @@ fn function_with_buffers(
         put_text(inout text, mode_name(m));
         put_text(inout text, ")");
         let hover_id = hover(inout c, at, mint_end, in text);
+        if c.annotations {
+            param_projections(inout c, in ast, p, mint_end);
+        }
         add_binding(
             inout c,
             p.name,
             at,
             mint_end,
             p.pass == PASS_SINK && m == MODE_LINEAR,
+            list_len(in ast, p.projections) != 0,
             hover_id,
         );
     }
     if f.body != none() {
         expr(inout c, in ast, f.body, false);
+    }
+    // Scope lookup above compares expanded coordinates. Only now can a
+    // mint move to the origin of its capture, or disappear if generated.
+    for i in 0..c.b_name.len() {
+        if c.b_linear.try_get(i) != Option::Some(true) {
+            continue;
+        }
+        let start = c.b_start.try_get(i).unwrap_or(0);
+        let end = c.b_end.try_get(i).unwrap_or(0);
+        match source_span(in c.origins, in c.src.as_slice(), start, end) {
+            Option::Some(site) => {
+                c.b_start.try_set(i, site.start);
+                c.b_end.try_set(i, site.end);
+            },
+            Option::None => {
+                c.b_linear.try_set(i, false);
+            },
+        }
     }
     emit_linear(inout c, in ast);
 }
@@ -974,6 +1192,8 @@ fn emit_linear(
         b_start,
         occ_end,
         occ_owner,
+        annotations,
+        occ_consumed,
         occ_start
     }: Col,
     in ast: Ast,
@@ -996,6 +1216,8 @@ fn emit_linear_with_buffers(
         b_start,
         occ_end,
         occ_owner,
+        annotations,
+        occ_consumed,
         occ_start
     }: Col,
     in ast: Ast,
@@ -1043,7 +1265,17 @@ fn emit_linear_with_buffers(
                     c.occ_start.try_get(o).unwrap_or(0),
                     c.occ_end.try_get(o).unwrap_or(0),
                 );
-                discharge = o;
+                // Multiple control-flow paths may each consume the mint.
+                // The single range in this protocol bounds those endpoints
+                // in source order, independent of the order of AST traversal.
+                if !c.annotations
+                    || c.occ_consumed.try_get(o).unwrap_or(false)
+                        && (discharge == NOT_FOUND
+                            || c.occ_end.try_get(o).unwrap_or(0)
+                                > c.occ_end.try_get(discharge).unwrap_or(0))
+                {
+                    discharge = o;
+                }
             }
         }
         put_text(inout c.linear_json, "{\"discharge\":");
@@ -1160,6 +1392,173 @@ fn conf_at(in ast: Ast, i: u32) -> ConfNode {
     )
 }
 
+// One hover per token that can carry a callout. The layout evaluator
+// supplies offsets (including explicit padding and nested structures).
+// The lexer supplies only the spelling and locations in the declaration.
+fn wire_hovers(
+    inout c.{
+        ck.work.bytes,
+        hover_at,
+        hover_end,
+        hover_len,
+        hover_start,
+        origins,
+        src,
+        texts,
+        tokens
+    }: Col,
+    in ast: Ast,
+) {
+    let members = wire_members(in ast);
+    let mut at: u64 = 0;
+    let mut name = site_at(in c.tokens, at);
+    let mut text = take_vector[u8](inout c.ck.work.bytes);
+    for i in 0..members.len() {
+        let Option::Some(member) = members.try_get(i) else {
+            break;
+        };
+        if member.index == 0 {
+            at = at_or_after(in c.tokens, member.declaration_start);
+            while at < c.tokens.len() && site_at(in c.tokens, at).kind != k_l_brace() {
+                at = at +% 1;
+            }
+            if at == 0 || at == c.tokens.len() {
+                break;
+            }
+            name = site_at(in c.tokens, at -% 1);
+            at = at +% 1;
+        }
+        while at < c.tokens.len()
+            && site_at(in c.tokens, at).kind != k_colon()
+            && site_at(in c.tokens, at).kind != k_r_brace()
+        {
+            at = at +% 1;
+        }
+        if at == 0 || site_at(in c.tokens, at).kind != k_colon() {
+            break;
+        }
+        let field = site_at(in c.tokens, at -% 1);
+        at = at +% 1;
+        let ty = site_at(in c.tokens, at);
+        let mut last = ty;
+        while at < c.tokens.len()
+            && site_at(in c.tokens, at).kind != k_comma()
+            && site_at(in c.tokens, at).kind != k_r_brace()
+        {
+            last = site_at(in c.tokens, at);
+            at = at +% 1;
+        }
+        text.clear();
+        put_text(inout text, "wire ");
+        text.extend(in c.src[name.start..name.end]);
+        put_text(inout text, ".");
+        text.extend(in c.src[field.start..field.end]);
+        put_text(inout text, ": ");
+        text.extend(in c.src[ty.start..last.end]);
+        put_text(inout text, " · bytes ");
+        put_decimal(inout text, member.offset);
+        put_text(inout text, "..");
+        put_decimal(inout text, member.end);
+        let _ = hover(inout c, field.start, field.end, in text);
+        let _ = hover(inout c, ty.start, ty.end, in text);
+        let last_member = match members.try_get(i +% 1) {
+            Option::Some(next) => next.index == 0,
+            Option::None => true,
+        };
+        if last_member {
+            text.clear();
+            put_text(inout text, "wire struct ");
+            text.extend(in c.src[name.start..name.end]);
+            put_text(inout text, " · ");
+            put_decimal(inout text, member.end);
+            put_text(inout text, " bytes");
+            let _ = hover(inout c, name.start, name.end, in text);
+        }
+    }
+    return_vector[u8](inout c.ck.work.bytes, sink text);
+}
+
+// Only names resolved in the checked effect table get capability
+// descriptions. Skip nested type arguments, even if they share a spelling
+// with a capability. No hover is synthesized for a partial bracket pair.
+fn effect_hovers(
+    inout c.{
+        ck.ctx.names,
+        ck.ctx.world,
+        ck.work.bytes,
+        hover_at,
+        hover_end,
+        hover_len,
+        hover_start,
+        origins,
+        src,
+        texts,
+        tokens
+    }: Col,
+) {
+    let mut text = take_vector[u8](inout c.ck.work.bytes);
+    let mut at: u64 = 0;
+    while at < c.tokens.len() {
+        let head = site_at(in c.tokens, at);
+        at = at +% 1;
+        let handler = head.kind == k_handle();
+        if !handler && (head.kind != k_eff() || site_at(in c.tokens, at).kind != k_l_bracket()) {
+            continue;
+        }
+        let mut depth: u64 = 0;
+        let mut end = head.end;
+        let mut known = false;
+        let mut abortable = false;
+        while at < c.tokens.len() {
+            let token = site_at(in c.tokens, at);
+            if handler && token.kind != k_upper() {
+                break;
+            }
+            at = at +% 1;
+            end = token.end;
+            if token.kind == k_l_bracket() {
+                depth = depth +% 1;
+            } else if token.kind == k_r_bracket() {
+                if depth == 0 {
+                    break;
+                }
+                depth = depth -% 1;
+            } else if token.kind == k_upper() && (handler || depth == 1) {
+                let symbol = c.ck.ctx.names.lookup(in c.src[token.start..token.end]);
+                if symbol != NONE {
+                    let index = c.ck.ctx.world.effect_index(symbol);
+                    if index != NONE {
+                        known = true;
+                        text.clear();
+                        if c.ck.ctx.world.effect_row(index).linear {
+                            put_text(inout text, "linear effect ");
+                        } else {
+                            abortable = true;
+                            put_text(inout text, "abortable checkpoint ");
+                        }
+                        text.extend(in c.src[token.start..token.end]);
+                        let _ = hover(inout c, token.start, token.end, in text);
+                    }
+                }
+            }
+            if handler || depth == 0 {
+                break;
+            }
+        }
+        if known && depth == 0 {
+            text.clear();
+            text.extend(in c.src[head.start..end]);
+            if abortable {
+                put_text(inout text, " · abortable checkpoint");
+            } else {
+                put_text(inout text, " · linear");
+            }
+            let _ = hover(inout c, head.start, head.end, in text);
+        }
+    }
+    return_vector[u8](inout c.ck.work.bytes, sink text);
+}
+
 // The effects of the world, by name, as `{"linear":l,"name":n}` rows.
 fn effects_json(inout c: Col) -> ChunkSeq[u8] {
     let mut order = take_vector[u64](inout c.ck.work.words);
@@ -1211,6 +1610,61 @@ fn effects_json_with_buffers(in c: Col, inout order: ChunkSeq[u64]) -> ChunkSeq[
     json
 }
 
+// Parse the same row as the sugar policy checker. A mixed capability row
+// is an abortable checkpoint if any of its named effects can abort.
+fn emission_linear(inout c.{ck.ctx.names, ck.ctx.world}: Col, in row: Slice[u8]) -> Option[bool] {
+    let lowered = lower_emitted(in row);
+    if !lowered.p.d.code.is_empty() || lowered.ast.fns.len() != 1 {
+        return Option::None;
+    }
+    let ast = lowered.ast;
+    let fx = effects_at(in ast, fn_at(in ast, 0).effects);
+    let count = list_len(in ast, fx.instances);
+    if count == 0 {
+        return Option::None;
+    }
+    for i in 0..count {
+        let e = effect_at(in ast, list_at(in ast, fx.instances, i));
+        let spelled = text_bytes(name_text(in ast, e.name));
+        let name = c.ck.ctx.names.intern(in spelled.as_slice());
+        let id = c.ck.ctx.world.effect_index(name);
+        if id == NONE || !c.ck.ctx.world.effect_row(id).linear {
+            return Option::Some(false);
+        }
+    }
+    Option::Some(true)
+}
+
+fn emit_sugar_hovers(
+    inout c.{ck.ctx.names, ck.ctx.world, hover_start, origins.emissions, origins.rows}: Col,
+    inout json: ChunkSeq[u8],
+) {
+    let mut any = !c.hover_start.is_empty();
+    for i in 0..c.origins.emissions.len() {
+        let Option::Some(site) = c.origins.emissions.try_get(i) else {
+            continue;
+        };
+        let row = c.origins.rows.as_slice()[site.row_from..site.row_to];
+        let Option::Some(linear) = emission_linear(inout c, in row) else {
+            continue;
+        };
+        if any {
+            json.push(COMMA);
+        }
+        any = true;
+        put_text(inout json, "{\"emits_linear\":");
+        put_text(inout json, if linear { "true" } else { "false" });
+        put_text(inout json, ",\"span\":");
+        put_range(inout json, site.start, site.end);
+        put_text(inout json, ",\"text\":");
+        let mut label = ChunkSeq::new[u8]();
+        put_text(inout label, "emits ");
+        label.extend(in row);
+        put_json_string(inout json, in label.as_slice());
+        put_text(inout json, "}");
+    }
+}
+
 // The tensor prelude's linear effects `check::check` adds to the world of a
 // module that declares a `wire struct` (`tensor_types::active` elaborates it),
 // unless the module declares them itself.
@@ -1238,18 +1692,24 @@ fn bytes_less(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
     a.len() < b.len()
 }
 
-// The `"facts"` object of `vesper tool-facts chroma` for the module `ast`
-// parsed from `source` and typed as `ck`, or None when this port cannot spell
-// the module's types yet.
+// Collect the module parsed from `source` and typed as `ck`. If a declared
+// type cannot be represented, the caller falls back to syntax highlighting.
 pub fn collect_chroma(
     in source: Str,
     in ast: Ast,
     sink ck: Ck,
     wire_prelude: bool,
+    sink origins: Origins,
+    sink reads: ChunkSeq[Access],
+    annotations: bool,
 ) -> Option[ChunkSeq[u8]] {
     let mut src: ChunkSeq[u8] = ChunkSeq::new[u8]();
     src.extend(in source.as_bytes());
     let mut c = Col {
+        annotations,
+        origins,
+        reads,
+        tokens: sites(in source),
         src,
         ck,
         bounds: bounds_new(),
@@ -1266,10 +1726,12 @@ pub fn collect_chroma(
         b_start: ChunkSeq::new[u64](),
         b_end: ChunkSeq::new[u64](),
         b_linear: ChunkSeq::new[bool](),
+        b_projected: ChunkSeq::new[bool](),
         b_hover: ChunkSeq::new[u32](),
         occ_owner: ChunkSeq::new[u32](),
         occ_start: ChunkSeq::new[u64](),
         occ_end: ChunkSeq::new[u64](),
+        occ_consumed: ChunkSeq::new[bool](),
         active: ChunkSeq::new[u32](),
         linear_json: ChunkSeq::new[u8](),
         linear_any: false,
@@ -1300,6 +1762,12 @@ pub fn collect_chroma(
     put_text(inout json, "{\"facts\":{\"effects\":[");
     if wire_prelude {
         add_wire_prelude_effects(inout c);
+    }
+    if c.annotations {
+        if wire_prelude {
+            wire_hovers(inout c, in ast);
+        }
+        effect_hovers(inout c);
     }
     let effects = effects_json(inout c);
     json.extend(in effects.as_slice());
@@ -1339,6 +1807,7 @@ pub fn collect_chroma(
         put_json_string(inout json, in c.texts[at..(at +% len)]);
         put_text(inout json, "}");
     }
+    emit_sugar_hovers(inout c, inout json);
     put_text(inout json, "],\"linear_bindings\":[");
     json.extend(in c.linear_json.as_slice());
     put_text(inout json, "]}}");

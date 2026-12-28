@@ -10,8 +10,7 @@ use @vesper/highlight::{
     css_class_name_id,
     css_stylesheet,
     html_render,
-    tier0,
-    tier0_tokens,
+    tier0_utf8,
     verify_lossless_spans,
 };
 use @vesper/highlight::brand::{
@@ -36,7 +35,11 @@ use @vesper/highlight::budget::{
     highlight_tier0_tokens_with_limit,
     highlight_tier0_with_limit,
 };
+use @vesper/highlight::directives::card_analysis_source;
 use @vesper/highlight::errors::{ChromaError, describe_error};
+use @vesper/highlight::facts::semantic_highlight;
+use @vesper/highlight::html::{HtmlPin, render_annotated, render_fragment};
+use @vesper/highlight::model::{TIER_LOSSLESS, no_fallback, tier0_highlight, wire_records};
 use @vesper/highlight::palette::{
     ChromaPalette,
     PALETTE_DAWN,
@@ -55,6 +58,7 @@ use @vesper/highlight::palette::{
     relative_luminance,
     role_css_var,
     role_name,
+    stylesheet as theme_stylesheet,
     swatch_for_class,
     swatch_new,
     swatch_of,
@@ -63,9 +67,22 @@ use @vesper/highlight::palette::{
     vesper_dawn,
     vesper_dusk,
 };
+use @vesper/highlight::verification::{
+    comment_contrast,
+    ensures_comment_contrast,
+    ensures_partition_complete,
+    ensures_partition_step,
+    ensures_primary_contrast,
+    ensures_span_follows,
+    partition_complete,
+    partition_step,
+    primary_contrast,
+    span_follows,
+};
 use @vesper/highlight::wire::{
     FLAG_LIGATURE,
     FLAG_LINEAR_UNDERLINE,
+    FLAG_MUTATED_LEAF,
     FLAG_RECOVERED,
     NO_HOVER,
     RECORD_BYTES,
@@ -76,14 +93,18 @@ use @vesper/highlight::wire::{
 
 // Token classes, the frozen discriminants of the wire record.
 const CLASS_KEYWORD_CONTROL: u64 = 0;
+const CLASS_PASS_MODE_IN: u64 = 2;
 const CLASS_PASS_MODE_SINK: u64 = 4;
 const CLASS_LINEAR_BINDING: u64 = 5;
 const CLASS_FIELD_LEAF_MUT: u64 = 6;
 const CLASS_FIELD_LEAF_READ: u64 = 7;
+const CLASS_EFFECT_LINEAR: u64 = 8;
 const CLASS_EFFECT_ABORTABLE: u64 = 9;
 const CLASS_TYPE_NOMINAL: u64 = 10;
+const CLASS_FUNCTION_IDENT: u64 = 12;
 const CLASS_LITERAL_SCALAR: u64 = 13;
 const CLASS_DOC_PROOF_ANCHOR: u64 = 14;
+const CLASS_PUNCT_LIGATURE: u64 = 15;
 const CLASS_COMMENT_TRIVIA: u64 = 16;
 const CLASS_WHITESPACE: u64 = 17;
 const CLASS_COUNT: u64 = 18;
@@ -361,10 +382,10 @@ fn check_budget() -> bool {
     let empty_refusal = span_refusal(0, in empty.as_slice());
     is_text(in cst.as_slice(), in "source has 64 bytes; the limit is 16")
         && is_text(in tokens.as_slice(), in "source has 3 bytes; the limit is 2")
-        && within.len() == 0
+        && within.is_empty()
         && is_text(in short_refusal.as_slice(), in "spans cover 3 of 4 source bytes")
         && is_text(in backwards_refusal.as_slice(), in "span starts at byte 3, expected 3")
-        && empty_refusal.len() == 0
+        && empty_refusal.is_empty()
 }
 
 // The verdict of the lossless verifier over the spans `(start, end)` of a source
@@ -375,29 +396,30 @@ fn verdict(length: u64, in starts: Slice[u64], in ends: Slice[u64]) -> u8 {
     verify_lossless_spans(length, in starts, in ends, inout failure.as_slice_mut())
 }
 
+fn pair(a: u64, b: u64) -> ChunkSeq[u64] {
+    let mut values = ChunkSeq::with_capacity[u64](2);
+    values.push(a);
+    values.push(b);
+    values
+}
+
 fn two_spans(length: u64, a: u64, b: u64, c: u64, d: u64) -> u8 {
-    let mut starts = ChunkSeq::new[u64]();
-    starts.push(a);
-    starts.push(c);
-    let mut ends = ChunkSeq::new[u64]();
-    ends.push(b);
-    ends.push(d);
+    let starts = pair(a, c);
+    let ends = pair(b, d);
     verdict(length, in starts.as_slice(), in ends.as_slice())
 }
 
 // Gaps, overlaps, backwards spans and short coverage are refused.
 fn check_verifier() -> bool {
-    let none = ChunkSeq::new[u64]();
-    let mut zero = ChunkSeq::new[u64]();
-    zero.push(0);
-    let mut three = ChunkSeq::new[u64]();
-    three.push(3);
+    let bounds = pair(0, 3);
     two_spans(4, 0, 2, 2, 4) == 0
+        && two_spans(4, 0, 0, 0, 4) == 0
+        && two_spans(4, 0, 4, 4, 4) == 0
         && two_spans(4, 0, 2, 3, 4) == 1
         && two_spans(4, 0, 2, 1, 4) == 1
         && two_spans(4, 0, 3, 3, 2) == 1
-        && verdict(4, in zero.as_slice(), in three.as_slice()) == 2
-        && verdict(0, in none.as_slice(), in none.as_slice()) == 0
+        && verdict(4, in bounds[0..1], in bounds[1..2]) == 2
+        && verdict(0, in bounds[0..0], in bounds[0..0]) == 0
 }
 
 fn digest(in words: Slice[u64]) -> u64 {
@@ -458,11 +480,863 @@ fn class_of(in source: Str, in words: Slice[u64], in token: Str) -> u64 {
     CLASS_COUNT
 }
 
-// Unclosed effect rows, many effect names, many declarations and long mode
-// chains stay linear: a quadratic path would not finish.
-fn check_adversarial() -> bool {
-    let rows = repeated(in "fn f() -> u64 eff [ A, ", ADVERSARIAL_REPEATS);
-    let mut names = ChunkSeq::new[u8]();
+fn role_is(in source: Str, in name: Str, class: u64, both: bool) -> bool {
+    let mut ok = true;
+    let tree = cst_words(in source, inout ok);
+    if !ok || class_of(in source, in tree.as_slice(), in name) != class {
+        return false;
+    }
+    if both {
+        let tokens = token_words(in source, inout ok);
+        return ok && class_of(in source, in tokens.as_slice(), in name) == class;
+    }
+    true
+}
+
+// The browser consumes packed words directly from a UTF-8 buffer. Check
+// every boundary, class and flag against the lossless syntax tree, and
+// check the ambiguous name separately so both cannot silently regress.
+fn browser_role(in source: Str, in name: Str, expected: u64) -> bool {
+    let mut ok = true;
+    let tree = cst_words(in source, inout ok);
+    let candidate = handle Fail[Refused] in {
+        tier0_utf8(in source.as_bytes())
+    } with {
+        return words => words,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(stream) = candidate else {
+        return false;
+    };
+    let guest = stream.words;
+    if !ok
+        || tree.len() != guest.len()
+        || class_of(in source, in tree.as_slice(), in name) != expected
+    {
+        return false;
+    }
+    for i in 0..tree.len() {
+        if guest.try_get(i) != tree.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Keep type and effect arguments separate from indexing, literal
+// fields and capability labels as a user edits a signature.
+fn check_type_arguments() -> bool {
+    browser_role(
+        in "fn f(inout s.{key}: TiledSeq[Entry, arena]) { }",
+        in "arena",
+        CLASS_TYPE_NOMINAL,
+    )
+        && browser_role(
+            in "enum Slot[r: Region] { Empty, Full(Holder[r]) }",
+            in "Holder",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "enum Event { Map(fn(u64) -> u64), Held(u64, Holder[arena]) }",
+            in "arena",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "type Slot = Holder[arena];", in "arena", CLASS_TYPE_NOMINAL)
+        && browser_role(in "type Callback = f", in "f", CLASS_TYPE_NOMINAL)
+        && browser_role(in "struct Step { next: fn(u64) -> u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn wrap[r: Region](in b: RegionBox[r, u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f(cb: fn(Holder[arena])) {}", in "arena", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let s = Full(TABLE[i]); }", in "i", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "enum Step { Done(u64), lazy Twice(x: u64) => Step::Done(wrapping_add(x, x)) }",
+            in "x",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn read(in s.{hits}: TiledSeq[Entry, arena], next: Holder[other]) {}",
+            in "other",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "type Handler = holder[arena];", in "arena", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "enum Batch { Empty, More(Pair[u64, Holder[arena], epoch]) }",
+            in "epoch",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn read() { identity[(Holder[arena], Holder[other])](item); }",
+            in "other",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "impl Trait for Holder[arena] {}", in "arena", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "fn read() { let x = Record { value: TABLE[i] }; }",
+            in "i",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn read() { let x = table[(index +% 1)]; }",
+            in "index",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { let bus = Bus { handlers: Seq::new[Box[dyn FnMut(i64) -> i64]]() }; }",
+            in "i64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn f() eff [Clock, Store[key, value]] {}", in "key", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "type Handler = Box[fn() eff [Clock, row]];",
+            in "row",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(cb: fn(in Holder[r]) -> u64 eff [Lookup[arena]]) {}",
+            in "arena",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn f(cb: fn() eff [Ffi[os]]) {}", in "os", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "fn f() { let n = Pair { x: (u64, u64), y: 1 }; }",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(in "fn f() -> u64eff[arena: Region] { 0 }", in "arena", CLASS_TYPE_NOMINAL)
+}
+
+// An incomplete signature cannot invalidate type nodes in earlier items.
+fn check_browser_roles() -> bool {
+    check_type_arguments()
+        && browser_role(
+            in "// λ\nfn len(ghost in self) -> ghost u64 { 0 }",
+            in "u64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn f[e: eff]() eff [Clock, e] { }", in "e", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f[eff e]() eff [Clock, e] { }", in "e", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f() { paint(color, u64); }", in "u64", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "fn f() { let b = bits{ from record(inout x); }; }",
+            in "from",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { let values = sum{ (x, y) | (x, y) in zip{ xs, ys } }; }",
+            in "zip",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { if ok { return; }\n    defer { clean() } }",
+            in "defer",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { trace_span \"run\" schema 0 attempt { run() } telemetry { log() } }",
+            in "telemetry",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { ensure valid(input) else reject(); }",
+            in "ensure",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { holding guard = lock { write(guard); } }",
+            in "lock",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(x: Point) -> [Point as self::left::Score]::Out { x }",
+            in "as",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { let v = Box::new[dyn self::right::Read](b); }",
+            in "dyn",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn f(in a: @vesper/check-names-packages::Assembly) {}",
+            in "names",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(in "fn f( -> u64 { 1 }", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f( -> u64 { let x = \"é🦀", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f( -> u64 eff [Fail[u64]] {", in "u64", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn é() -> i64 { 0 }", in "i64", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn éè() -> u64 { 0 }", in "u64", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn éè() {}\nfn f() -> u64 { 0 }", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "fn f() { unknown!{ fn other() -> i64 { 42 } } }",
+            in "i64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "gen fn f() { yield; }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "gen fn f() { if ok { yield } }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "fn f() { let yield = 1; yield; }", in "yield", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f(yield: i64) -> i64 { yield - 1 }", in "yield", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f(yield: bool) { if yield { } }", in "yield", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f() { let g = gen { yield; }; }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(
+            in "fn f(v: Count) -> u64 { let Count { yield } = v; yield }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f() { { let yield = 1; yield; }; yield; }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(in "fn f() { bump x; }", in "bump", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "fn f() { audit 7; }", in "audit", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "fn f() { let WriteTxn { slot } = tx; }", in "slot", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "@shot(title = 'Tx')\nlinear struct Tx { slot: u64 }",
+            in "shot",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "@shot(title = 'Tx')\nlinear struct Tx { slot: u64 }",
+            in "u64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn first() -> custom { value() }\nfn broken( -> u32 {",
+            in "custom",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn first() -> custom { value() }\nfn text() { \"unfinished",
+            in "custom",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn save(in value: u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "copy struct Data { name: cus", in "cus", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let value: par", in "par", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { Data { name: value } }", in "value", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f[N: dim, T: copy]() {}", in "dim", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "macro keep($x: expr) -> expr { quote { $x } }\nfn next(",
+            in "expr",
+            CLASS_PASS_MODE_IN,
+        )
+}
+
+fn check_browser_type_slots() -> bool {
+    browser_role(in "fn save(inout state.{size}: State, in limit: u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn size(inout state.{size}: State) -> u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let mut value: par", in "par", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let mut value: width = 0; }", in "width", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "fn f(in value: width, next: height) -> quantity eff [Clock] {}",
+            in "quantity",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn f(inout state.{size}: input, in limit: u6) {}",
+            in "input",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "fn f() { let value = first[u64](1u64, 2u64);",
+            in "u64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn f() eff [Fail[u64]] {", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "copy struct Data[N: dim] { name: text, len: count }",
+            in "text",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(
+            in "copy struct Data[N: dim] { name: text, len: count }",
+            in "dim",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { Data { name: text, len: count } }",
+            in "text",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { let mut d: Data = Data { name: text }; }",
+            in "text",
+            CLASS_PASS_MODE_IN,
+        )
+}
+
+fn check_browser_names() -> bool {
+    browser_role(in "fn f(inout state.{copy, linear}: Data) {}", in "copy", CLASS_FIELD_LEAF_MUT)
+        && browser_role(
+            in "fn f(inout state.{meta.with, normal}: Data) {}",
+            in "with",
+            CLASS_FIELD_LEAF_MUT,
+        )
+        && browser_role(in "fn f(inout state.{size}: Data) {}", in "state", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn f(inout effect.{size}: Data) {}", in "size", CLASS_FIELD_LEAF_MUT)
+        && browser_role(in "fn f(inout x.{handle}: Data) {}", in "handle", CLASS_FIELD_LEAF_MUT)
+        && browser_role(in "fn f(in state: u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f(in state: Type) -> Type { state }", in "state", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "fn f(linear: u64, copy: u64) { if linear == copy { } }",
+            in "linear",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { handle Log state count = 0 in { } with { return v => v } }",
+            in "state",
+            CLASS_KEYWORD_CONTROL,
+        )
+}
+
+fn check_browser_phrases() -> bool {
+    browser_role(in "observe Audit { run(); }", in "observe", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "fn run() { listen Audit { } }", in "listen", CLASS_KEYWORD_CONTROL)
+        && browser_role(
+            in "fn run() { let observe x = value; }",
+            in "observe",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn run() { let unwrap { value } = x; }",
+            in "unwrap",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(in "fn run() { let mut x = Item {}; }", in "x", CLASS_PASS_MODE_IN)
+        && browser_role(in "fn run() { let ghost hidden = 7; }", in "ghost", CLASS_PASS_MODE_IN)
+}
+
+fn check_generator_bindings() -> bool {
+    browser_role(
+        in "fn f(yield: u64, inout state.{size}: State) -> u64 { yield }",
+        in "yield",
+        CLASS_PASS_MODE_IN,
+    )
+        && browser_role(
+            in "fn f(inout state.{yield}: State) -> u64 { state.yield }",
+            in "yield",
+            CLASS_FIELD_LEAF_MUT,
+        )
+        && browser_role(
+            in "fn f(inout state.{count, yield}: State) -> u64 { state.yield }",
+            in "yield",
+            CLASS_FIELD_LEAF_MUT,
+        )
+        && browser_role(
+            in "fn f(yield: u64, inout state.{size}: State) { state.size = yield; }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f(c: Counter) { let Counter { yield: count } = c; yield; }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f(c: Counter) { if let Some(yield) = c { consume(yield); } yield; }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(c: Counter) -> u64 { match c { Counter { yield } => yield } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f(c: Counter) { match c { Good(yield) => finish(yield), Bad => { yield; } } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(in "fn f(yield: u64) { yield (1); }", in "yield", CLASS_PASS_MODE_IN)
+        && browser_role(in "gen fn f() { yield sql\"SELECT 1\"; }", in "sql", CLASS_FUNCTION_IDENT)
+        && browser_role(
+            in "fn unpair(x: (u64, u64)) -> u64 { match x { (yield, right) => yield } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn extract(x: Pair) -> u64 { match x { Pair { right, left: yield } => yield } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(c: Counter) -> u64 { match c { Good(yield) if allow(yield) => yield, _ => 0 } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f(c: Counter) { match c { Good(yield) => { consume(yield); } Bad => { yield; } } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { let f = |yield: u64| -> u64 { yield }; f(1) }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f() { let id = |yield: u64| { yield }; yield; }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f() { let g = |yield: u64| pass(yield); }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f() { yield from @scope/pkg::iterator(); }",
+            in "from",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "gen fn f() { yield items[0]; yield (a, b); yield [u64]; }",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn callbacks() { yield |x: u64| x; yield || { 7 }; }",
+            in "yield",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "gen fn values() { yield @sample/stream::item(); }",
+            in "yield",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn or(yield: bool, other: bool) -> bool { yield || other }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn mask(yield: u64, other: u64) -> u64 { yield | other }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+}
+
+fn check_surface_roles() -> bool {
+    let tuple = "enum Reply { Row((u32, i64)), Code(u64) }";
+    let short = "fn f() { let Option::Some(n) = read(in nested(0)) /* value */ else { return; }; }";
+    let guard = "fn f() { guard let Option::Some(x) = value else { return; }; }";
+    let refinement = "type Length = { v: u64 | v != u64::MAX };";
+    let condition = "fn f() { if let Option::Some(x) = input { write(x); } }";
+    let transfer = "fn f() { send item on sink ch; }";
+    let cleanup = "fn f() { errdefer(wrap(1)) on[Fault] returning[u64] { go() } commit(total) { total } }";
+    let tagged = "fn f() { let v = match re\"foo\" { _ => wrap!(1) }; }";
+    role_is(in tuple, in "u32", CLASS_TYPE_NOMINAL, true)
+        && role_is(in tuple, in "u64", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "fn f() -> (bool, i64) { }", in "bool", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "fn f(in s: dyn Read) {}", in "dyn", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "fn f() { paint(u64); }", in "u64", CLASS_PASS_MODE_IN, true)
+        && role_is(in short, in "read", CLASS_FUNCTION_IDENT, true)
+        && role_is(in guard, in "guard", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in guard, in "value", CLASS_PASS_MODE_IN, true)
+        && role_is(in condition, in "input", CLASS_PASS_MODE_IN, true)
+        && role_is(in refinement, in "v", CLASS_PASS_MODE_IN, true)
+        && role_is(in refinement, in "u64", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "fn f() { while let Some(n) = gen { } }", in "gen", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f(in p: module::Packet) {}", in "module", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f(in r: RegionBox[k, Tx]) {}", in "k", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "type Read = fn(in u64) -> bool;", in "u64", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "use self::file::{open as open_file};", in "open", CLASS_PASS_MODE_IN, true)
+        && role_is(in "type Lower = i16 is 0..;", in "i16", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "type Bin = fn(in T, in u64);", in "u64", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "type Run = fn() eff [Ffi[os]];", in "os", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() -> ghost u64 { 1 }", in "u64", CLASS_TYPE_NOMINAL, false)
+        && role_is(
+            in "native_effect Fs { Ffi[StdFs] }",
+            in "native_effect",
+            CLASS_KEYWORD_CONTROL,
+            true,
+        )
+        && role_is(
+            in "sugar add: infix(`.+`, additive, left) { rule ($x:expr .+ $y:expr) => { add($x, $y) } }",
+            in "left",
+            CLASS_KEYWORD_CONTROL,
+            true,
+        )
+        && role_is(in cleanup, in "errdefer", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in cleanup, in "on", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in cleanup, in "returning", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in cleanup, in "commit", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "gen fn f() { yield from once[T](); }", in "once", CLASS_PASS_MODE_IN, true)
+        && role_is(in cleanup, in "wrap", CLASS_FUNCTION_IDENT, true)
+        && role_is(in "fn f() { if ready(0) { f() } }", in "ready", CLASS_FUNCTION_IDENT, true)
+        && role_is(in transfer, in "send", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in transfer, in "item", CLASS_PASS_MODE_IN, true)
+        && role_is(in transfer, in "ch", CLASS_PASS_MODE_IN, true)
+        && role_is(in tagged, in "re", CLASS_FUNCTION_IDENT, true)
+        && role_is(in tagged, in "wrap", CLASS_FUNCTION_IDENT, true)
+        && role_is(in "fn f() { send(in json { name }); }", in "json", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "test { fn eq() -> bool { true } }", in "test", CLASS_KEYWORD_CONTROL, true)
+}
+
+fn check_loop_bindings() -> bool {
+    browser_role(
+        in "gen fn f(q: Items) { for yield in q { use_value(yield); } yield; }",
+        in "yield",
+        CLASS_PASS_MODE_IN,
+    )
+        && browser_role(
+            in "fn f(q: Items) { for yield in 0..count(in q) { use_value(yield); } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(q: Items) { for (a, yield, b) in q { use_value(yield); } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(q: Items) { for Option::Some(yield) in q { use_value(yield); } }",
+            in "for",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f(q: Items) { for Point { n: yield } in q { use_value(yield); } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f(q: Items) { for Point { yield: n } in q { yield; } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(q: Items) { for yield in q { for i in q { use_value(yield); } } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(inout q: Items) { for yield in inout q { sink_it(in yield); } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(q: Items) { for yield in q { let x = yield - 1; } }",
+            in "yield",
+            CLASS_PASS_MODE_IN,
+        )
+}
+
+fn check_phrase_operands() -> bool {
+    browser_role(in "fn f() { audit source.code; }", in "audit", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "fn f() { emit Audit::save(value); }", in "emit", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "copy schema Packet { stream: u64 }", in "schema", CLASS_KEYWORD_CONTROL)
+        && browser_role(
+            in "affine stream Cursor { batch: Seq[Row] }",
+            in "stream",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "linear stream Cursor { batch: Seq[Row] }",
+            in "stream",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(pair: Pair) { let first x: u64 = pair; }",
+            in "first",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { until let Some(value) = input { f() } }",
+            in "until",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { until let Some(value) = input { f() } }",
+            in "input",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "gen fn f() -> u64 { iter from once[T](value); }",
+            in "once",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(in "fn f() { print sql\"line\"; }", in "sql", CLASS_FUNCTION_IDENT)
+}
+
+fn check_field_expressions() -> bool {
+    browser_role(
+        in "fn f(sink slot: Packet) { let Packet { value: u64 } = slot; }",
+        in "u64",
+        CLASS_PASS_MODE_IN,
+    )
+        && browser_role(
+            in "copy struct Packet { count u64, label: u64 }",
+            in "u64",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn read() - > u64 { 42 }", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "fn f(u64: u64, n: u64) -> bool { if n > u64 { true } else { false } }",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(a: u64) { let x = Packet { meta: gen{ yield 7 }, len: 4 }; }",
+            in "gen",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f(a: u64) { let x = Packet { meta: sql\"Hi\", len: 4 }; }",
+            in "sql",
+            CLASS_FUNCTION_IDENT,
+        )
+        && browser_role(
+            in "fn f(x: Packet) { let Packet { value: Thing { value: u64 }, label } = x; use_value(label); }",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(a: u64) { let x = Packet { meta: wrap value { a }, len: 4 }; }",
+            in "wrap",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn apply() { handle Counter state count = initial in { step() } with { return (n, count) => n } }",
+            in "initial",
+            CLASS_PASS_MODE_IN,
+        )
+}
+
+fn check_partial_annotations() -> bool {
+    browser_role(in "fn f(pair: (u64, u", in "u", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f(a: Option[u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let g = |a: u64, yield: u", in "u", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let g = gen -> u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f() { let g = |x| -> u", in "u", CLASS_TYPE_NOMINAL)
+        && browser_role(in "gen fn f() { yield [u64", in "u64", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "fn f(c: Count) -> Count { Count { yield: c.yield, gen: c.gen } }",
+            in "gen",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "fn f(x: u64) { let record = Count { value: (x +% 1) }; }",
+            in "record",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "copy struct Packet { count int, label: u64 }",
+            in "int",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "wire struct Head { age: u32b", in "u32b", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn scan(in tx: u6", in "u6", CLASS_TYPE_NOMINAL)
+        && browser_role(
+            in "wire struct Header { size: u32l, mask: u64be }",
+            in "u32l",
+            CLASS_TYPE_NOMINAL,
+        )
+        && browser_role(in "fn read() -> u64eff [Clock] { 0 }", in "u64eff", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f(p air: (u64, u64)) {}", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(in "f n unpack(x: (u64, bool)) -> u64 { 0 }", in "bool", CLASS_TYPE_NOMINAL)
+        && browser_role(in "fn f(x: (u 64, u64)) {}", in "u64", CLASS_TYPE_NOMINAL)
+        && browser_role(in "gen fn f() { yield [u64; }", in "u64", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "fn f() { let item = Pack { count: u64, kind: 4 }; }",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+        )
+        && browser_role(
+            in "sugar gate: stmt { rule (ifx $x:expr) => { $x } } fn f() { ifx a { b } }",
+            in "ifx",
+            CLASS_KEYWORD_CONTROL,
+        )
+}
+
+fn check_nested_phrases() -> bool {
+    browser_role(in "gen fn f() { yield\"x\"; }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "gen fn f() { yield yield; }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(in "gen fn f() { yield yield 2; }", in "yield", CLASS_KEYWORD_CONTROL)
+        && browser_role(
+            in "gen fn f() { yield yield from values(); }",
+            in "from",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "gen fn f() { yield from yield from values(); }",
+            in "from",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(in "gen fn f(from: u64) { yield from; }", in "from", CLASS_PASS_MODE_IN)
+        && browser_role(
+            in "gen fn f(q: Items) { for head item in q { use_value(item); } }",
+            in "head",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "gen fn f(q: Items) { for (item, head rest) in q { use_value(item); } }",
+            in "head",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f(x: Packet) { let Packet { value: get n } = x; }",
+            in "get",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(in "fn f() { audit x > 0; }", in "audit", CLASS_KEYWORD_CONTROL)
+        && browser_role(
+            in "fn f() { with_state in system { yield; } }",
+            in "with_state",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(
+            in "fn f() { until let Some(yield) = c { consume(yield); } yield; }",
+            in "until",
+            CLASS_KEYWORD_CONTROL,
+        )
+        && browser_role(in "const LIMIT: u64 = 8;", in "const", CLASS_PASS_MODE_IN)
+        && browser_role(in "gen f n f() { yield 2; }", in "yield", CLASS_PASS_MODE_IN)
+}
+
+fn compact_role(in source: Str, in name: Str, expected: u64) -> bool {
+    let candidate = handle Fail[Refused] in {
+        tier0_utf8(in source.as_bytes())
+    } with {
+        return words => words,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(stream) = candidate else {
+        return false;
+    };
+    class_of(in source, in stream.words.as_slice(), in name) == expected
+}
+
+// Incomplete declarations and broken names can have more than one
+// interpretation. Check the standalone guest's conservative choice
+// separately from syntax recovery in a full tree.
+fn check_ambiguous_edits() -> bool {
+    compact_role(in "fnx make(a: u64) {}", in "fnx", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { xlet Pair { a } = p; }", in "xlet", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { ifx a { b } }", in "ifx", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { x slot }", in "x", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { x let Write { n } = w; }", in "x", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { x packet.count = n; }", in "x", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f() { x = step(n)x; }", in "step", CLASS_FUNCTION_IDENT)
+        && compact_role(in "fn f(v: u6x4) {}", in "u6x4", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f(v: xPacket) {}", in "xPacket", CLASS_PASS_MODE_IN)
+        && compact_role(in "fn f(v: xu64) {}", in "xu64", CLASS_PASS_MODE_IN)
+}
+
+fn check_card_source() -> bool {
+    let src = "\r\n\t@shot(title='It\\'s 🦀 — //', theme=\"dawn\", dpi=4)\r\nfn main() -> u64 { 42 }\r\n  //^! answer\r\n";
+    let want = "\r\n\t//hot(title='It\\'s 🦀 — //', theme=\"dawn\", dpi=4)\r\nfn main() -> u64 { 42 }\r\n  //^! answer\r\n";
+    let Option::Some(checked) = card_analysis_source(in src.as_bytes()) else {
+        return false;
+    };
+    is_text(in checked.as_slice(), in want)
+        && checked.len() == src.len()
+        && browser_role(in src, in "'It\\'s 🦀 — //'", CLASS_LITERAL_SCALAR)
+        && browser_role(
+            in "@shot(theme='vesper-dusk')\nfn f() {}",
+            in "'vesper-dusk'",
+            CLASS_LITERAL_SCALAR,
+        )
+        && browser_role(
+            in "@shot(title='unfinished\nfn f() {}",
+            in "'unfinished",
+            CLASS_PUNCT_LIGATURE,
+        )
+        && browser_role(
+            in "@shot(title='Title')\nfn f() { let x = 'bad'; }",
+            in "'bad'",
+            CLASS_PUNCT_LIGATURE,
+        )
+        && browser_role(in "fn f() { let x = 'bad'; }", in "'bad'", CLASS_PUNCT_LIGATURE)
+        && card_analysis_source(in "@shot(dpi=9)\nfn f() {}".as_bytes()).is_none()
+        && card_analysis_source(in "@shot(title='x')\n@shot()\nfn f() {}".as_bytes()).is_none()
+        && card_analysis_source(in "@shot(theme='winter')\nfn f() {}".as_bytes()).is_none()
+        && card_analysis_source(in "fn f() {}\n@shot(title='x')\nfn g() {}".as_bytes()).is_none()
+        && card_analysis_source(in "// @shot(title='x')\nfn f() {}".as_bytes()).is_none()
+        && card_analysis_source(in "@shot(title='x')\n//^?\nfn f() {}".as_bytes()).is_none()
+}
+
+fn check_surface_syntax() -> bool {
+    let decl = "pub sugar unless: stmt emits eff [Fail | Cancel] { rule (unless $p:expr $b:block) => { if $p $b } }";
+    let rule = "sugar send: stmt { rule (send $item:expr on sink $dst:ident;) => { write($item); } }";
+    let phrase = "fn f() { unless valid { open() } otherwise { close() } }";
+    let generator = "gen fn rows() -> u64 { yield from child(); yield 1; }";
+    let ordinary = "fn gen(yield: u64, from: u64) -> u64 { let gen = yield; gen +% from }";
+    let numbered = "gen fn seq() { yield 2u64; yield 1.5f32; }";
+    let forwarded = "gen fn items() { yield from inout cursor; }";
+    let split = "fn edit(inout p.{meta.count, body.items, last}: Packet) {}";
+    let tags = "fn f() { sql\"<hello>\"; json{ name } }";
+    check_surface_roles()
+        && role_is(in decl, in "sugar", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in decl, in "unless", CLASS_FUNCTION_IDENT, true)
+        && role_is(in decl, in "rule", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in decl, in "emits", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in decl, in "Cancel", CLASS_EFFECT_ABORTABLE, true)
+        && role_is(in rule, in "item", CLASS_PASS_MODE_IN, true)
+        && role_is(in rule, in "expr", CLASS_PASS_MODE_IN, true)
+        && role_is(in rule, in "on", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in rule, in "dst", CLASS_PASS_MODE_IN, true)
+        && role_is(in rule, in "ident", CLASS_PASS_MODE_IN, true)
+        && role_is(in rule, in "write", CLASS_FUNCTION_IDENT, true)
+        && role_is(
+            in "fn f() { ensure ok else raise(); }",
+            in "ensure",
+            CLASS_KEYWORD_CONTROL,
+            true,
+        )
+        && role_is(
+            in "fn main( -> u32 eff [Fail[u64]] { let tx = Storage::begin(",
+            in "u64",
+            CLASS_PASS_MODE_IN,
+            true,
+        )
+        && role_is(in "fn main() -> u32 eff [Fail[u64]] { 0 }", in "u64", CLASS_TYPE_NOMINAL, true)
+        && role_is(in "fn f() eff [Ffi[os]] {}", in "os", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { let a = TABLE[i]; }", in "i", CLASS_PASS_MODE_IN, true)
+        && role_is(in phrase, in "unless", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in phrase, in "otherwise", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in phrase, in "valid", CLASS_PASS_MODE_IN, true)
+        && role_is(in tags, in "sql", CLASS_FUNCTION_IDENT, true)
+        && role_is(in tags, in "json", CLASS_FUNCTION_IDENT, true)
+        && role_is(in tags, in "name", CLASS_PASS_MODE_IN, true)
+        && role_is(in split, in "meta", CLASS_PASS_MODE_IN, true)
+        && role_is(in split, in "body", CLASS_PASS_MODE_IN, true)
+        && role_is(in split, in "count", CLASS_FIELD_LEAF_MUT, true)
+        && role_is(in split, in "items", CLASS_FIELD_LEAF_MUT, true)
+        && role_is(in split, in "last", CLASS_FIELD_LEAF_MUT, true)
+        && role_is(in generator, in "gen", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in generator, in "yield", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in generator, in "from", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in numbered, in "yield", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in numbered, in "2u64", CLASS_LITERAL_SCALAR, true)
+        && role_is(in numbered, in "1.5f32", CLASS_LITERAL_SCALAR, true)
+        && role_is(in forwarded, in "from", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "gen fn f() { yield state; }", in "yield", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "gen fn f() { yield 'a'; }", in "yield", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "fn f() { while gen { } }", in "gen", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { for n in gen { } }", in "gen", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { gen -> u64 { yield 1; } }", in "gen", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "fn f() { gen eff [Fail] { } }", in "gen", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "fn f() { gen { } }", in "gen", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in ordinary, in "gen", CLASS_FUNCTION_IDENT, true)
+        && role_is(in ordinary, in "yield", CLASS_PASS_MODE_IN, true)
+        && role_is(in ordinary, in "from", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { yield(); }", in "yield", CLASS_FUNCTION_IDENT, true)
+        && role_is(in "fn f() { if gen { } }", in "gen", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { let sugar = 0; }", in "sugar", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn f() { unless flag {", in "unless", CLASS_KEYWORD_CONTROL, true)
+        && role_is(in "fn f() { rule(1); }", in "rule", CLASS_FUNCTION_IDENT, true)
+        && role_is(in "fn f() { if ready{} }", in "ready", CLASS_PASS_MODE_IN, true)
+        && role_is(in "fn main( -> u64 eff [Fail[u64]] {", in "u64", CLASS_PASS_MODE_IN, true)
+        && lossless(in "sugar unless: stmt emits eff [Fail |")
+        && lossless(in "fn f() { sql\"unterminated 🦀")
+        && lossless(in "fn f() { unless flag { check( } otherwise {")
+}
+
+fn many_names() -> ChunkSeq[u8] {
+    let name_bytes = "E4999, ".len();
+    let mut names = ChunkSeq::with_capacity[u8](
+        "fn f() eff [] {}".len() +% ADVERSARIAL_NAMES *% name_bytes
+    );
     append_bytes(inout names, in "fn f() eff [");
     for i in 0..ADVERSARIAL_NAMES {
         append_bytes(inout names, in "E");
@@ -470,9 +1344,13 @@ fn check_adversarial() -> bool {
         append_bytes(inout names, in ", ");
     }
     append_bytes(inout names, in "] {}");
-    let names = owned(in names.as_slice());
-    let mut declarations = ChunkSeq::new[u8]();
-    for i in 0..ADVERSARIAL_REPEATS {
+    names
+}
+
+fn many_declarations(count: u64) -> ChunkSeq[u8] {
+    let row_bytes = "effect E19999 { }\nfn f19999() eff [E19999] { }\n".len();
+    let mut declarations = ChunkSeq::with_capacity[u8](count *% row_bytes);
+    for i in 0..count {
         append_bytes(inout declarations, in "effect E");
         append_number(inout declarations, i);
         append_bytes(inout declarations, in " { }\nfn f");
@@ -481,6 +1359,36 @@ fn check_adversarial() -> bool {
         append_number(inout declarations, i);
         append_bytes(inout declarations, in "] { }\n");
     }
+    declarations
+}
+
+// An effect declaration is stronger evidence than a row mention. There
+// can be many more declarations than inferred names in an unfinished
+// snippet. A later declaration must also classify earlier uses.
+fn declared_effects() -> bool {
+    let mut declarations = many_declarations(300);
+    append_bytes(
+        inout declarations,
+        in "fn use_late(in value: E3000) eff [E300] { }\nlinear effect E300 { }\n",
+    );
+    let program = owned(in declarations.as_slice());
+    let source = program.as_str();
+    let mut row = many_names();
+    append_bytes(inout row, in "\nlinear effect E4999 { }\n");
+    let row_program = owned(in row.as_slice());
+    browser_role(in source, in "E300", CLASS_EFFECT_LINEAR)
+        && role_is(in source, in "E299", CLASS_EFFECT_ABORTABLE, true)
+        && role_is(in source, in "E3000", CLASS_TYPE_NOMINAL, true)
+        && browser_role(in row_program.as_str(), in "E4999", CLASS_EFFECT_LINEAR)
+}
+
+// Unclosed effect rows, many effect names, many declarations and long mode
+// chains stay linear: a quadratic path would not finish.
+fn check_adversarial() -> bool {
+    let rows = repeated(in "fn f() -> u64 eff [ A, ", ADVERSARIAL_REPEATS);
+    let names = many_names();
+    let names = owned(in names.as_slice());
+    let declarations = many_declarations(ADVERSARIAL_REPEATS);
     let declarations = owned(in declarations.as_slice());
     let chain = repeated(in "portable + ", ADVERSARIAL_REPEATS);
     let mut in_fn = ChunkSeq::new[u8]();
@@ -494,6 +1402,7 @@ fn check_adversarial() -> bool {
         && lossless(in rows.as_str())
         && class_of(in names.as_str(), in name_words.as_slice(), in "E0") == CLASS_EFFECT_ABORTABLE
         && class_of(in names.as_str(), in name_words.as_slice(), in "E4999") == CLASS_TYPE_NOMINAL
+        && declared_effects()
         && lossless(in declarations.as_str())
         && lossless(in chain.as_str())
         && lossless(in in_fn.as_str())
@@ -577,9 +1486,10 @@ fn check_wire() -> bool {
     let spans = one(span);
     let record = wire_bytes(in spans.as_slice(), inout ok);
     let layout: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 5, 0, 5, 0, 10, 11, 12, 13];
-    let mut expected = ChunkSeq::new[u8]();
-    for k in 0..16 {
-        expected.push(layout[k]);
+    for k in 0..RECORD_BYTES {
+        if record.try_get(k) != Option::Some(layout[k]) {
+            return false;
+        }
     }
     let back = decoded(in record.as_slice(), inout ok);
     let plain = Span {
@@ -615,7 +1525,7 @@ fn check_wire() -> bool {
     let huge_spans = one(huge);
     let huge = encode_refusal(in huge_spans.as_slice());
     ok
-        && same_bytes(in record.as_slice(), in expected.as_slice())
+        && record.len() == RECORD_BYTES
         && back.len() == 1
         && same_span(back.try_get(0).unwrap_or(plain), span)
         && both.len() == 2 * RECORD_BYTES
@@ -632,6 +1542,136 @@ fn check_wire() -> bool {
         && is_text(
             in huge.as_slice(),
             in "span 8589934592..8589934593 does not fit the 32-bit wire fields",
+        )
+}
+
+// Dynamic clients share one checked decoration. This transcript contains
+// a mint, two projections, a terminal sink, and a sugar emission following
+// multibyte text and mixed line endings. Every offset is a byte offset.
+fn check_semantics() -> bool eff [Ffi[StdFs]] {
+    let source = "fn f() { let x = g(); x.a = x.b; eat(sink x); }\r\n// 🦀 <>&\"\nskip {}\r";
+    let answer = r#"{"facts":{
+      "effects":[],
+      "field_leaves":[{"span":{"start":24,"end":25},"mutated":true},
+                      {"span":{"start":30,"end":31},"mutated":false}],
+      "hovers":[{"span":{"start":13,"end":14},"text":"x : T<&> \"linear\""},
+                {"span":{"start":62,"end":66},"text":"emits eff [Fail | Cancel]","emits_linear":false}],
+      "linear_bindings":[{"mint":{"start":13,"end":14},"discharge":{"start":42,"end":43},
+         "hover":0,"occurrences":[{"start":22,"end":23},{"start":28,"end":29},{"start":42,"end":43}]}]
+    }}"#;
+    let Option::Some(h) = semantic_highlight(in source, in answer.as_bytes()) else {
+        return report(false, in "valid facts declined");
+    };
+    let bytes = wire_records(in h);
+    let mut ok = true;
+    let spans = decoded(in bytes.as_slice(), inout ok);
+    let mut live: u64 = 0;
+    let mut checked: u64 = 0;
+    for span in spans.as_slice() {
+        if span.is_live_linear {
+            if span.hover != 0 || widen_u64(span.class) != CLASS_LINEAR_BINDING {
+                return report(false, in "linear id");
+            }
+            live = live +% 1;
+        }
+        if span.start == 24 {
+            if widen_u64(span.class) != CLASS_FIELD_LEAF_MUT
+                || (span.flags & FLAG_MUTATED_LEAF) == 0
+            {
+                return report(false, in "mutated leaf");
+            }
+            checked = checked +% 1;
+        } else if span.start == 30 {
+            if widen_u64(span.class) != CLASS_FIELD_LEAF_READ
+                || (span.flags & FLAG_MUTATED_LEAF) != 0
+            {
+                return report(false, in "read leaf");
+            }
+            checked = checked +% 1;
+        } else if span.start == 62 {
+            if widen_u64(span.class) != CLASS_EFFECT_ABORTABLE || span.hover != 1 {
+                return report(false, in "emission");
+            }
+            checked = checked +% 1;
+        }
+    }
+    if !report(ok && spans.len() == h.starts.len(), in "wire count")
+        || !report(live == 4, in "lifetime occurrences")
+        || !report(checked == 3, in "leaves and invocation")
+    {
+        return false;
+    }
+    let fragment = render_fragment(in source.as_bytes(), in h, in "dusk".as_bytes(), false, false);
+    let interactive = render_fragment(
+        in source.as_bytes(),
+        in h,
+        in "dusk".as_bytes(),
+        false,
+        true,
+    );
+    if !is_text(in copied_text(in fragment.as_slice()).as_slice(), in source)
+        || !is_text(in copied_text(in interactive.as_slice()).as_slice(), in source)
+        || contains(in fragment.as_slice(), in "data-vc-sym")
+        || contains(in fragment.as_slice(), in "tabindex")
+        || occurrences(in interactive.as_slice(), in "tabindex=\"0\"") != 2
+        || !contains(in interactive.as_slice(), in ":is(:hover,:focus)")
+        || !contains(in interactive.as_slice(), in "content:attr(title)")
+        || occurrences(in fragment.as_slice(), in " vc-lin-live\"") != live
+        || occurrences(in interactive.as_slice(), in " vc-lin-live\" data-vc-sym=\"0\"") != live
+    {
+        return report(false, in "static and interactive fragments");
+    }
+    let label = "<tag> \"x\" &";
+    let mut pins = ChunkSeq::new[HtmlPin]();
+    pins.push(HtmlPin {
+        line: 0,
+        start: 13,
+        end: 14,
+        query: true,
+        label_from: 0,
+        label_to: label.len(),
+    });
+    let html = render_annotated(
+        in source.as_bytes(),
+        in h,
+        in "dawn".as_bytes(),
+        true,
+        in pins.as_slice(),
+        in label.as_bytes(),
+    );
+    let page = html.as_slice();
+    let copied = code_text(in page, false);
+    report(is_text(in copied.as_slice(), in source), in "annotated textContent")
+        && report(
+            occurrences(in page, in " vc-lin-live\" data-vc-sym=\"0\"") == live,
+            in "linear html",
+        )
+        && occurrences(in page, in ".vc:has(") == 1
+        && contains(in page, in "emits eff [Fail | Cancel]")
+        && contains(in page, in "T&lt;&amp;&gt; &quot;linear&quot;")
+        && contains(in page, in "aria-label=\"&lt;tag&gt; &quot;x&quot; &amp;\"")
+}
+
+fn rejects(in answer: Str) -> bool {
+    match semantic_highlight(in "π", in answer.as_bytes()) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn check_bad_facts() -> bool {
+    rejects(in r#"{"facts":{"effects":false,"field_leaves":[],"hovers":[],"linear_bindings":[]}}"#)
+        && rejects(
+            in r#"{"facts":{"effects":[{"linear":0,"name":"Fail"}],"field_leaves":[],"hovers":[],"linear_bindings":[]}}"#
+        )
+        && rejects(
+            in r#"{"facts":{"effects":[],"field_leaves":[{"span":{"start":1,"end":2},"mutated":true}],"hovers":[],"linear_bindings":[]}}"#
+        )
+        && rejects(
+            in r#"{"facts":{"effects":[],"field_leaves":[],"hovers":[{"text":"oops","span":{"start":0,"end":18446744073709551616}}],"linear_bindings":[]}}"#
+        )
+        && rejects(
+            in r#"{"facts":{"effects":[],"field_leaves":[],"hovers":[],"linear_bindings":[{"mint":{"start":0,"end":2},"hover":0,"occurrences":[]}]}}"#
         )
 }
 
@@ -660,7 +1700,7 @@ fn magnitude(value: f64) -> f64 {
 }
 
 fn audits_pass(palette: ChromaPalette) -> bool {
-    if gate_refusal(palette).len() != 0 || fallback_refusal(palette).len() != 0 {
+    if !gate_refusal(palette).is_empty() || !fallback_refusal(palette).is_empty() {
         return false;
     }
     let audits = audit_foreground(palette);
@@ -731,6 +1771,76 @@ fn named(in name: Str, id: u8) -> bool {
     }
 }
 
+// The kernel model orders the two luminances and cross-multiplies.
+// Use division in both directions as an independent oracle over the
+// full integer domain, including equality at each contrast threshold.
+const MAX_LUMINANCE: u64 = 1000;
+const WCAG_OFFSET: u64 = 50;
+const PRIMARY_RATIO: u64 = 7;
+const COMMENT_NUMERATOR: u64 = 9;
+const COMMENT_DENOMINATOR: u64 = 2;
+
+fn check_contrast_domain() -> bool {
+    for a in 0..(MAX_LUMINANCE +% 1) {
+        for b in 0..(MAX_LUMINANCE +% 1) {
+            let x = a +% WCAG_OFFSET;
+            let y = b +% WCAG_OFFSET;
+            let primary = x / PRIMARY_RATIO >= y || y / PRIMARY_RATIO >= x;
+            let comment = (x *% COMMENT_DENOMINATOR) / COMMENT_NUMERATOR >= y
+                || (y *% COMMENT_DENOMINATOR) / COMMENT_NUMERATOR >= x;
+            let fg = wrapping_u32(a);
+            let bg = wrapping_u32(b);
+            if primary_contrast(fg, bg) != primary
+                || comment_contrast(fg, bg) != comment
+                || !ensures_primary_contrast(fg, bg, primary)
+                || ensures_primary_contrast(fg, bg, !primary)
+                || !ensures_comment_contrast(fg, bg, comment)
+                || ensures_comment_contrast(fg, bg, !comment)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+const SMALL_PARTITION_LIMIT: u64 = 32;
+
+fn check_partition_steps() -> bool {
+    for cursor in 0..(SMALL_PARTITION_LIMIT +% 1) {
+        for start in 0..(SMALL_PARTITION_LIMIT +% 1) {
+            for end in 0..(SMALL_PARTITION_LIMIT +% 1) {
+                let follows = span_follows(cursor, start, end);
+                if !ensures_span_follows(cursor, start, end, follows)
+                    || ensures_span_follows(cursor, start, end, !follows)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    for size in 0..(SMALL_PARTITION_LIMIT +% 1) {
+        for cursor in 0..(SMALL_PARTITION_LIMIT +% 1) {
+            let complete = partition_complete(cursor, size);
+            if complete != (cursor == size)
+                || !ensures_partition_complete(cursor, size, complete)
+                || ensures_partition_complete(cursor, size, !complete)
+            {
+                return false;
+            }
+            for end in 0..(SMALL_PARTITION_LIMIT +% 1) {
+                let valid = partition_step(cursor, end, size);
+                if !ensures_partition_step(cursor, end, size, valid)
+                    || ensures_partition_step(cursor, end, size, !valid)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn check_palettes() -> bool {
     let dusk = vesper_dusk();
     let mut bad_rose = vesper_dusk();
@@ -755,7 +1865,7 @@ fn check_palettes() -> bool {
         && is_text(in comment.as_slice(), in "#B0B4BE fails its contrast gate")
         && is_text(in amber.as_slice(), in "#B85200 fails its contrast gate")
         && contrast_ratio(0x7A85A0, DUSK_CARD) < AA_RATIO
-        && gate_refusal(dim_comment).len() == 0
+        && gate_refusal(dim_comment).is_empty()
         && contains(in drift.as_slice(), in "OKLCH coordinates give #")
         && contains(in drift.as_slice(), in ", fallback is #FFB454")
         && contrast_ratio(0xB85200, DAWN_CARD) < AA_RATIO
@@ -825,87 +1935,95 @@ fn check_stylesheet() -> bool {
             return false;
         }
     }
+    let website = theme_stylesheet(true);
+    let stable = theme_stylesheet(false);
+    let web = website.as_slice();
     css.len() <= STYLESHEET_TARGET_BYTES
+        && stable.as_slice().eq(in css)
+        && web.len() <= STYLESHEET_TARGET_BYTES
         && contains(in css, in ".vc{white-space:pre;")
+        && contains(in web, in "--vc-fg:var(--vc-fg-primary)")
+        && contains(in web, in "--vc-eff:var(--vc-effect)")
+        && contains(in web, in "color:var(--vc-fg)")
+        && contains(in web, in "color:var(--vc-eff,var(--vc-effect))")
         && contains(in css, in ".vc-gutter,.vc-twoslash-pin{user-select:none}")
         && contains(in css, in ".vc-cr{font-size:0;line-height:0}")
         && contains(in css, in ".vc-cr-br::after{content:\"\\A\"}")
         && is_text(in role_name(ROLE_COMMENT_SLATE).as_bytes(), in "comment_slate")
 }
 
-// The HTML of `source` split into the spans ending at `ends` with `classes`,
-// without hover rows.
-fn html(
-    in source: Str,
-    in ends: Slice[u64],
-    in classes: Slice[u64],
-    in theme: Str,
-    line_numbers: bool,
-) -> ChunkSeq[u8] {
-    let mut starts = ChunkSeq::new[u32]();
-    let mut stops = ChunkSeq::new[u32]();
-    let mut kinds = ChunkSeq::new[u32]();
-    let mut live = ChunkSeq::new[u8]();
-    let mut hovers = ChunkSeq::new[u32]();
-    let mut start: u64 = 0;
-    for i in 0..ends.len() {
-        let end = ends.try_get(i).unwrap_or(0);
-        starts.push(wrapping_u32(start));
-        stops.push(wrapping_u32(end));
-        kinds.push(wrapping_u32(classes.try_get(i).unwrap_or(CLASS_WHITESPACE)));
-        live.push(0);
-        hovers.push(NO_HOVER);
-        start = end;
+// Columns of the no-hover renderer. Populate these directly for both
+// synthetic byte splits and the real classifier, including split CRLF.
+struct HtmlSpans {
+    starts: ChunkSeq[u32],
+    ends: ChunkSeq[u32],
+    kinds: ChunkSeq[u32],
+    live: ChunkSeq[u8],
+    hovers: ChunkSeq[u32],
+}
+
+fn html_spans(n: u64) -> HtmlSpans {
+    HtmlSpans {
+        starts: ChunkSeq::with_capacity[u32](n),
+        ends: ChunkSeq::with_capacity[u32](n),
+        kinds: ChunkSeq::with_capacity[u32](n),
+        live: ChunkSeq::with_capacity[u8](n),
+        hovers: ChunkSeq::with_capacity[u32](n),
     }
+}
+
+fn add_html_span(inout spans: HtmlSpans, end: u64, class: u64) {
+    let start = spans.ends.try_get(spans.ends.len() -% 1).unwrap_or(0);
+    spans.starts.push(start);
+    spans.ends.push(wrapping_u32(end));
+    spans.kinds.push(wrapping_u32(class));
+    spans.live.push(0);
+    spans.hovers.push(NO_HOVER);
+}
+
+fn html(in source: Str, in spans: HtmlSpans, in theme: Str, line_numbers: bool) -> ChunkSeq[u8] {
     let none = ChunkSeq::new[u8]();
     let no_rows = ChunkSeq::new[u32]();
     let mut buffer = ChunkSeq::with_capacity[u8](HTML_BUFFER_BYTES);
     buffer.resize(HTML_BUFFER_BYTES, 0);
     let length = html_render(
         in source.as_bytes(),
-        theme.as_bytes().len() != 0,
+        !theme.as_bytes().is_empty(),
         in theme.as_bytes(),
         0,
         line_numbers,
-        in starts.as_slice(),
-        in stops.as_slice(),
-        in kinds.as_slice(),
-        in live.as_slice(),
-        in hovers.as_slice(),
+        in spans.starts.as_slice(),
+        in spans.ends.as_slice(),
+        in spans.kinds.as_slice(),
+        in spans.live.as_slice(),
+        in spans.hovers.as_slice(),
         in none.as_slice(),
         in no_rows.as_slice(),
         in no_rows.as_slice(),
         inout buffer.as_slice_mut(),
     );
-    let mut page = ChunkSeq::with_capacity[u8](length);
-    for i in 0..length {
-        page.push(buffer.try_get(i).unwrap_or(0));
-    }
-    page
+    buffer.truncate(length);
+    buffer
 }
 
 // Every byte its own whitespace span, as independently supplied spans may be.
 fn split_html(in source: Str, line_numbers: bool) -> ChunkSeq[u8] {
-    let mut ends = ChunkSeq::new[u64]();
-    let mut classes = ChunkSeq::new[u64]();
-    for i in 0..source.as_bytes().len() {
-        ends.push(i +% 1);
-        classes.push(CLASS_WHITESPACE);
+    let mut spans = html_spans(source.len());
+    for i in 0..source.len() {
+        add_html_span(inout spans, i +% 1, CLASS_WHITESPACE);
     }
-    html(in source, in ends.as_slice(), in classes.as_slice(), in "", line_numbers)
+    html(in source, in spans, in "", line_numbers)
 }
 
 fn highlighted_html(in source: Str, in theme: Str, line_numbers: bool) -> ChunkSeq[u8] {
     let mut ok = true;
     let words = cst_words(in source, inout ok);
-    let mut ends = ChunkSeq::new[u64]();
-    let mut classes = ChunkSeq::new[u64]();
+    let mut spans = html_spans(words.len());
     for i in 0..words.len() {
         let word = words.try_get(i).unwrap_or(0);
-        ends.push(word & END_MASK);
-        classes.push(class_of_word(word));
+        add_html_span(inout spans, word & END_MASK, class_of_word(word));
     }
-    html(in source, in ends.as_slice(), in classes.as_slice(), in theme, line_numbers)
+    html(in source, in spans, in theme, line_numbers)
 }
 
 fn entity(in page: Slice[u8], at: u64, in name: Str) -> bool {
@@ -916,6 +2034,11 @@ fn entity(in page: Slice[u8], at: u64, in name: Str) -> bool {
 // What copying the block gives: the text outside the gutters (which
 // `user-select: none` hides), with the tags removed and the entities decoded.
 fn copied_text(in page: Slice[u8]) -> ChunkSeq[u8] {
+    code_text(in page, true)
+}
+
+// Reading code.textContent does not consult CSS or skip hidden elements.
+fn code_text(in page: Slice[u8], skip_gutters: bool) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     let mut at: u64 = find(in page, in "<code>", 0) +% 6;
     let stop = find(in page, in "</code></pre>", 0);
@@ -940,7 +2063,7 @@ fn copied_text(in page: Slice[u8]) -> ChunkSeq[u8] {
                 } else {
                     hidden = hidden +% 1;
                 }
-            } else if contains(in tag, in "vc-gutter") {
+            } else if skip_gutters && contains(in tag, in "vc-gutter") {
                 hidden = 1;
             }
             at = close +% 1;
@@ -997,6 +2120,21 @@ fn one_gutter(in source: Str) -> bool {
         && same_bytes(in copied.as_slice(), in source.as_bytes())
 }
 
+fn interactive_numbers() -> bool {
+    let source = "// one\r\n\n\r4\n\n\n7\n\n\n// ten <&>\n";
+    let Option::Some(h) = tier0_highlight(in source, TIER_LOSSLESS, no_fallback()) else {
+        return false;
+    };
+    let page = render_fragment(in source.as_bytes(), in h, in "".as_bytes(), true, true);
+    let html = page.as_slice();
+    occurrences(in html, in "data-vc-line=") == 10
+        && contains(in html, in "content:attr(data-vc-line)")
+        && contains(in html, in "data-vc-line=\" 1 \"></span>")
+        && contains(in html, in "data-vc-line=\"10 \"></span>")
+        && is_text(in code_text(in html, false).as_slice(), in source)
+        && is_text(in copied_text(in html).as_slice(), in source)
+}
+
 fn check_line_endings() -> bool {
     let mixed = "A\rB\nC\r\nD<&>\"";
     let five = split_html(in "\r\n\rx\nz\ry", true);
@@ -1006,13 +2144,10 @@ fn check_line_endings() -> bool {
     // A CR LF split across two differently styled spans keeps the gutter
     // outside both.
     let pair = "x\r\ny\rz";
-    let mut ends = ChunkSeq::new[u64]();
-    ends.push(2);
-    ends.push(6);
-    let mut classes = ChunkSeq::new[u64]();
-    classes.push(CLASS_KEYWORD_CONTROL);
-    classes.push(CLASS_LITERAL_SCALAR);
-    let styled = html(in pair, in ends.as_slice(), in classes.as_slice(), in "", true);
+    let mut spans = html_spans(2);
+    add_html_span(inout spans, 2, CLASS_KEYWORD_CONTROL);
+    add_html_span(inout spans, 6, CLASS_LITERAL_SCALAR);
+    let styled = html(in pair, in spans, in "", true);
     let styled_copy = copied_text(in styled.as_slice());
     split_is(
         in mixed,
@@ -1025,6 +2160,7 @@ fn check_line_endings() -> bool {
             in "<pre class=\"vc\" data-vc-tier=\"0\"><code>A<span class=\"vc-cr vc-cr-br\">&#13;</span>B\nC<span class=\"vc-cr\">&#13;</span>\nD&lt;&amp;&gt;&quot;</code></pre>\n",
         )
         && split_is(in "", true, in "<pre class=\"vc\" data-vc-tier=\"0\"><code></code></pre>\n")
+        && interactive_numbers()
         && one_gutter(in "a\r")
         && one_gutter(in "a\n")
         && one_gutter(in "a\r\n")
@@ -1162,7 +2298,7 @@ fn check_brand() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
     let mut heavy_root = canonical_master();
     heavy_root.root_weight_px = 200;
     ok
-        && checked_in.len() != 0
+        && !checked_in.is_empty()
         && same_bytes(in master.as_slice(), in checked_in.as_slice())
         && whole_svg(in solar.as_slice())
         && whole_svg(in stencil.as_slice())
@@ -1242,10 +2378,27 @@ fn report(passed: bool, in name: Str) -> bool eff [Ffi[StdFs]] {
 pub fn behaviour_passes() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
     let prefixes = report(check_prefixes(), in "prefixes");
     let budget = report(check_budget(), in "budget");
+    let surface = report(check_surface_syntax(), in "surface syntax");
+    let browser = report(check_browser_roles(), in "browser roles");
+    let generators = report(check_generator_bindings(), in "generator bindings");
+    let browser_type_slots = report(check_browser_type_slots(), in "browser type slots");
+    let browser_names = report(check_browser_names(), in "browser contextual names");
+    let browser_phrases = report(check_browser_phrases(), in "browser phrase heads");
+    let loops = report(check_loop_bindings(), in "loop bindings");
+    let operands = report(check_phrase_operands(), in "phrase operands");
+    let fields = report(check_field_expressions(), in "field expressions");
+    let slots = report(check_partial_annotations(), in "partial annotations");
+    let context = report(check_nested_phrases(), in "nested phrases");
+    let edits = report(check_ambiguous_edits(), in "ambiguous compact edits");
+    let cards = report(check_card_source(), in "card analysis source");
     let verifier = report(check_verifier(), in "lossless verifier");
     let ceilings = report(check_ceilings(), in "ceilings");
     let adversarial = report(check_adversarial(), in "adversarial");
     let wire = report(check_wire(), in "wire");
+    let semantic = report(check_semantics(), in "checked token clients");
+    let bad_facts = report(check_bad_facts(), in "malformed semantics");
+    let palette_domain = report(check_contrast_domain(), in "all luminance pairs");
+    let partition = report(check_partition_steps(), in "source partition steps");
     let palettes = report(check_palettes(), in "palettes");
     let brand = report(check_brand(), in "brand");
     let stylesheet = report(check_stylesheet(), in "stylesheet");
@@ -1254,10 +2407,27 @@ pub fn behaviour_passes() -> bool eff [Ffi[StdEnv], Ffi[StdFs]] {
     let sys_modules = report(check_sys_modules(), in "sys modules");
     prefixes
         && budget
+        && surface
+        && browser
+        && generators
+        && browser_type_slots
+        && browser_names
+        && browser_phrases
+        && loops
+        && operands
+        && fields
+        && slots
+        && context
+        && edits
+        && cards
         && verifier
         && ceilings
         && adversarial
         && wire
+        && semantic
+        && bad_facts
+        && palette_domain
+        && partition
         && palettes
         && brand
         && stylesheet
