@@ -19,9 +19,11 @@ use @vesper-std/bytes::ascii::{
     SPACE,
     TAB,
 };
+use @vesper-std/bytes::views::ends_with;
 use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
 use @vesper-std/fs::{
     IoError,
+    canonicalize_path,
     error_text,
     process_id,
     read_path_limit,
@@ -58,6 +60,10 @@ const NIBBLE_BITS_SHIFT: u64 = 4;
 const U64_HEX_DIGITS: u64 = 16;
 const NIBBLE_MASK: u8 = 15;
 const JSON_INDENT: Str = "  ";
+// The names of the files a tool never writes over, and what it says instead.
+const SOURCE_SUFFIX: Str = ".ves";
+const MANIFEST_NAME: Str = "Loom.toml";
+const OUTPUT_IS_SOURCE: Str = ": refusing to write output over a source file or manifest";
 
 // A pass borrows whole vectors so recursive operations get independent storage.
 pub fn take_vector[T](inout pool: ChunkSeq[ChunkSeq[T]]) -> ChunkSeq[T] {
@@ -484,4 +490,43 @@ pub fn read_bounded(
         },
         Option::None => true,
     }
+}
+
+// Whether the file `path` names, by any name, is one a tool never writes over:
+// an existing Vesper source file or manifest.
+fn holds_source(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let target = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let found = match target {
+        Option::Some(found) => found,
+        Option::None => return false,
+    };
+    let bytes = found.as_slice();
+    if ends_with(in bytes, in SOURCE_SUFFIX.as_bytes()) {
+        return true;
+    }
+    let manifest = MANIFEST_NAME.as_bytes();
+    if !ends_with(in bytes, in manifest) || bytes.len() <= manifest.len() {
+        return false;
+    }
+    match bytes.try_get(bytes.len() -% manifest.len() -% 1) {
+        Option::Some(before) => before == SLASH || before == BACKSLASH,
+        Option::None => false,
+    }
+}
+
+// The message that refuses to write output to `path`, when a source or a
+// manifest is there.
+pub fn source_refusal(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !holds_source(in path) {
+        return Option::None;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in path);
+    message.extend(in OUTPUT_IS_SOURCE.as_bytes());
+    Option::Some(message)
 }

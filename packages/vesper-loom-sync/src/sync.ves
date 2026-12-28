@@ -33,12 +33,14 @@ use @vesper/manifest-core::parse_manifest;
 use self::remote::{
     ACCEPTED,
     LogSite,
+    Run,
     current_checkpoint,
     get,
     log_policy,
     logged,
     make_directories,
     needs_roots,
+    new_run,
     pinned_root,
     read_or_empty,
     signed_target,
@@ -211,6 +213,7 @@ fn config(in manifest: Manifest, at: u64) -> Result[RegistryConfig, ChunkSeq[u8]
                     index_url: copy_of(in found.index_url.as_slice()),
                     tlog_url: copy_of(in found.tlog_url.as_slice()),
                     cas_url: copy_of(in found.cas_url.as_slice()),
+                    api_url: copy_of(in found.api_url.as_slice()),
                     root_sha256: copy_of(in found.root_sha256.as_slice()),
                 },
             )
@@ -373,6 +376,7 @@ fn trust(
     in roots: Roots,
     in state: Slice[u8],
     in cache: Slice[u8],
+    inout run: Run,
 ) -> Result[Trusted, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let found = config(in manifest, registry)?;
     let pin = found.root_sha256.as_slice();
@@ -396,6 +400,7 @@ fn trust(
         in KEYS_TARGET.as_bytes(),
         in roots,
         in directory.as_slice(),
+        inout run,
     )?;
     let keys = match parse_keys(in signed.bytes.as_slice()) {
         Result::Ok(keys) => keys,
@@ -447,6 +452,7 @@ fn vouches_for(
     in package: Served,
     in trusted: Trusted,
     in roots: Roots,
+    inout run: Run,
 ) -> Result[Vouched, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let found = config(in manifest, package.registry)?;
     let mut target = copy_of(in package.name.as_slice());
@@ -457,6 +463,7 @@ fn vouches_for(
         in target.as_slice(),
         in roots,
         in trusted.home.as_slice(),
+        inout run,
     )?;
     match parse_vouches(in signed.bytes.as_slice()) {
         Result::Ok(vouches) => Result::Ok(Vouched { vouches, snapshot: signed.snapshot }),
@@ -500,6 +507,52 @@ fn check_record(
         return Result::Err(
             release_failure(in record, in "the digests are not those the registry signed"),
         );
+    }
+    Result::Ok(true)
+}
+
+// Refuses a package's index when it leaves out a version the registry signed,
+// or gives an older record of one than the newest: a release, or a yank, that
+// whoever serves the index holds back.
+fn check_current(
+    in records: Slice[Record],
+    in chosen: Slice[u64],
+    in package: Served,
+    in vouches: Vouches,
+    inout behind: bool,
+) -> Result[bool, ChunkSeq[u8]] {
+    for v in 0..vouches.versions.len() {
+        if let Option::Some(vouch) = vouches.versions.try_get(v) {
+            if !vouch.listed {
+                continue;
+            }
+            let mut current = false;
+            for c in 0..chosen.len() {
+                let at = chosen.try_get(c).unwrap_or(records.len());
+                if at < package.first || at >= package.end {
+                    continue;
+                }
+                if let Option::Some(record) = records.try_get(at) {
+                    if same_bytes(in record.vers.as_slice(), in vouch.vers.as_slice())
+                        && record.tlog_seq == vouch.tlog_seq
+                    {
+                        current = true;
+                    }
+                }
+            }
+            if !current {
+                behind = true;
+                let mut subject = copy_of(in package.name.as_slice());
+                put(inout subject, " ");
+                subject.extend(in vouch.vers.as_slice());
+                return Result::Err(
+                    about(
+                        in subject.as_slice(),
+                        in "the index is not the one the registry signed; it may be out of date",
+                    ),
+                );
+            }
+        }
     }
     Result::Ok(true)
 }
@@ -566,6 +619,20 @@ pub struct Synced {
 // states what was verified.
 pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
     eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    // Indexes are read before the metadata, so a release published between the
+    // two leaves an index behind it: everything is read once more.
+    let mut behind = false;
+    let first = synced_once(in request, inout behind);
+    if !behind {
+        return first;
+    }
+    let mut still = false;
+    synced_once(in request, inout still)
+}
+
+// `sync`, once; `behind` says that an index was older than the signed metadata.
+fn synced_once(in request: SyncRequest, inout behind: bool) -> Result[Synced, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
     let json = parse(in request.manifest.as_slice(), in MANIFEST_FILE.as_bytes())?;
     let manifest = read_manifest(in json.as_slice())?;
     let pins = pins_of(in request.lock.as_slice())?;
@@ -595,6 +662,7 @@ pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
     )?;
 
     let mut trusted: ChunkSeq[Trusted] = ChunkSeq::new[Trusted]();
+    let mut run = new_run();
     for i in 0..served.len() {
         if let Option::Some(package) = served.try_get(i) {
             if trusted_at(in trusted.as_slice(), package.registry) == Option::None {
@@ -606,6 +674,7 @@ pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
                         in roots,
                         in request.home.as_slice(),
                         in cache.as_slice(),
+                        inout run,
                     )?,
                 );
             }
@@ -634,7 +703,20 @@ pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
             };
             if let Option::Some(registry) = trusted.try_get(held) {
                 let found = config(in manifest, package.registry)?;
-                let signed = vouches_for(in manifest, in package, in registry, in roots)?;
+                let signed = vouches_for(
+                    in manifest,
+                    in package,
+                    in registry,
+                    in roots,
+                    inout run,
+                )?;
+                let _ = check_current(
+                    in records.as_slice(),
+                    in chosen.as_slice(),
+                    in package,
+                    in signed.vouches,
+                    inout behind,
+                )?;
                 for c in 0..chosen.len() {
                     let at = chosen.try_get(c).unwrap_or(records.len());
                     if at < package.first || at >= package.end {

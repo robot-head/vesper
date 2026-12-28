@@ -38,17 +38,23 @@ use @vesper/cli-commands::tool::{
 use @vesper/cli-commands::verify::run_verify;
 use @vesper/cli-engine-commands::doc::run_doc;
 use @vesper/cli-engine-commands::forge::run_forge;
-use @vesper/cli-engine-commands::lint::{codegen_lint_package, run_lint, run_lint_with};
-use @vesper/cli-engine-commands::test::{codegen_test_package, run_test, run_test_with};
+use @vesper/cli-engine-commands::lint::{codegen_lint_package, refuse_codegen_lint, run_lint};
+use @vesper/cli-engine-commands::test::{
+    check_test_options,
+    codegen_test_package,
+    run_test,
+    run_test_with,
+};
 use @vesper/cli-platform::native_effect;
 use @vesper/driver-front::{BuildCheck, check_package_build, check_package_run};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
-use self::build::{is_front_build, run_build};
+use self::build::{is_front_build, refused_output, run_build};
 use self::ebpf::run_ebpf;
-use self::front::{check_package_with_stage2, front_command};
+use self::front::{CHECK, check_package_with_stage2, front_command};
 use self::integration::integration;
+use self::lint_target::{LintGate, lint_target_gate};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::schema_build::{generated_lint_overlays, generated_test_options};
 use self::script::{Launched, launch};
@@ -76,7 +82,6 @@ const NOT_YET: Str = ": not yet supported by vesper\n";
 const ERROR_PREFIX: Str = "vesper: ";
 const BUILD: Str = "build";
 // The compile commands the front answers (front.ves).
-const CHECK: Str = "check";
 const EMIT: Str = "emit";
 const RUN: Str = "run";
 const JIT: Str = "jit";
@@ -103,6 +108,7 @@ const EBPF: Str = "ebpf";
 // configures background proof runs for the lenses, which the session does
 // not support, so a process that sets it is declined.
 const LSP: Str = "lsp";
+const LSP_HELP: Str = "Usage: vesper lsp\n\nRun the language server over standard input and output.\n";
 const LENS_BACKGROUND_ENV: Str = "VESPER_LENS_BACKGROUND_MS";
 // The hidden evaluator host `vesper-sim` starts (sim_host.ves).
 const SIM_HOST: Str = "sim-host";
@@ -254,8 +260,8 @@ fn arguments_after_command() -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     args
 }
 
-// The engine command `name` (`DOC`, `FORGE`, `LINT` or `TEST`) over the
-// command's arguments `args`.
+// The engine command `name` (`DOC`, `FORGE` or `TEST`) over the command's
+// arguments `args`.
 fn run_engine(in name: Slice[u8], in args: Args) -> i64
     eff [
         Ffi[StdFs],
@@ -271,23 +277,19 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
     if eq(in name, in FORGE) {
         return run_forge(in args);
     }
-    if eq(in name, in LINT) {
-        // A package with `[[codegen]]` steps is checked and its modules
-        // generated before it is linted.
-        return match codegen_lint_package(in args) {
-            Option::Some(root) => match generated_lint_overlays(in root.as_slice()) {
-                Result::Ok(records) => run_lint_with(in args, in records.as_slice()),
-                Result::Err(code) => code,
-            },
-            Option::None => run_lint(in args),
-        };
-    }
     // A package with `[[codegen]]` steps is checked and its modules generated
     // before its tests run.
     match codegen_test_package(in args) {
-        Option::Some(root) => match generated_test_options(in root.as_slice()) {
-            Result::Ok(options) => run_test_with(in args, in options.as_slice()),
-            Result::Err(code) => code,
+        Option::Some(root) => {
+            // A command line `test` refuses runs no generator.
+            let refused = check_test_options(in args);
+            if refused != 0 {
+                return refused;
+            }
+            match generated_test_options(in root.as_slice()) {
+                Result::Ok(options) => run_test_with(in args, in options.as_slice()),
+                Result::Err(code) => code,
+            }
         },
         Option::None => run_test(in args),
     }
@@ -300,6 +302,39 @@ fn engine_command(in name: Slice[u8]) -> u64
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
+    } with {
+        return v => v,
+        raise(failure, _) => print_panic(failure),
+    };
+    wrapping_u64(code)
+}
+
+// `vesper lint` over `args`. A package with `[[codegen]]` steps is checked and
+// its modules generated before it is linted.
+fn lint_package(in args: Args, types_unchecked: bool) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[PrintFailed]] {
+    match codegen_lint_package(in args) {
+        Option::Some(request) =>
+            match generated_lint_overlays(in request.root.as_slice(), in request.target.as_slice())
+        {
+            Result::Ok(records) => run_lint(in args, types_unchecked, in records.as_slice()),
+            Result::Err(code) => if request.json {
+                refuse_codegen_lint()
+            } else {
+                code
+            },
+        },
+        Option::None => run_lint(in args, types_unchecked, in "".as_bytes()),
+    }
+}
+
+// The exit status of `lint`. `types_unchecked` is set when the check of its
+// target could not answer (`lint_target_gate`).
+fn lint_command(types_unchecked: bool) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands]] {
+    let args = command_args();
+    let code = handle Fail[PrintFailed] in {
+        lint_package(in args, types_unchecked)
     } with {
         return v => v,
         raise(failure, _) => print_panic(failure),
@@ -418,6 +453,12 @@ fn route() -> u64
         Launched::LaunchDeclined => return not_yet(in name),
         Launched::LaunchNone => (),
     }
+    if eq(in name, in BUILD) || eq(in name, in EMIT) {
+        let args = command_args();
+        if let Option::Some(code) = refused_output(in args) {
+            return code;
+        }
+    }
     if eq(in name, in BUILD) {
         let args = command_args();
         // Keep the checked session for single files and verified packages.
@@ -432,15 +473,16 @@ fn route() -> u64
         }
         return run_build(in args, schema);
     }
-    if eq(in name, in RUN) || eq(in name, in JIT) {
-        // A package with system libraries is checked before it runs too.
+    if eq(in name, in RUN) || eq(in name, in JIT) || eq(in name, in EMIT) {
+        // A package with system libraries is checked before it runs or is
+        // emitted too.
         let args = command_args();
         if let Option::Some(code) = refused_package(in args, check_package_run(in args)) {
             return code;
         }
         return front_command();
     }
-    if eq(in name, in CHECK) || eq(in name, in EMIT) {
+    if eq(in name, in CHECK) {
         return front_command();
     }
     if eq(in name, in MIGRATE) {
@@ -449,6 +491,10 @@ fn route() -> u64
         }
     }
     if eq(in name, in LSP) {
+        if arg_count() > ARG_COMMAND +% 1 && is_help(in arg(ARG_COMMAND +% 1).as_slice()) {
+            write_stdout(in LSP_HELP.as_bytes());
+            return EXIT_OK;
+        }
         return lsp_command();
     }
     if eq(in name, in SIM) {
@@ -465,7 +511,12 @@ fn route() -> u64
     }
     if eq(in name, in LINT) {
         @vesper-std/process::block_command_sigpipe();
-        return engine_command(in name);
+        let types_unchecked = match lint_target_gate(in command_args()) {
+            LintGate::LintRefused(code) => return code,
+            LintGate::LintChecked => false,
+            LintGate::LintUnchecked => true,
+        };
+        return lint_command(types_unchecked);
     }
     if eq(in name, in TEST) {
         let args = command_args();

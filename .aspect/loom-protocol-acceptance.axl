@@ -21,6 +21,7 @@ test {
 }
 """
 _GUEST_MOUNT = "/in/schema"
+_UNUSED_MOUNT = "/in/unused"
 _SOURCE = "mod.ves"
 _MAP = "mod.ves.map"
 _GUEST_REJECTION = "GuestFailed"
@@ -37,6 +38,7 @@ _CASES = [
         args = ["explicit-presence/1", "types,chorus-client"],
         bad_filename = "api.json",
         bad_args = ["explicit-presence/1", "types,chorus-client"],
+        bad_reason = "the schema uses something outside the supported subset",
         declaration = "pub linear struct Grpctest_prpc_pDemo_pChatReply",
         requires_map = False,
     ),
@@ -49,6 +51,7 @@ _CASES = [
         args = ["#/paths/~1items/post", "Store"],
         bad_filename = "api.json",
         bad_args = ["#/paths/~1items/get", "Store"],
+        bad_reason = "#/paths/~1items/get: there is no operation here",
         declaration = "pub linear struct OpenApiStoreResponder",
         requires_map = True,
     ),
@@ -61,6 +64,7 @@ _CASES = [
         args = ["#/operations/subscribe", "Event"],
         bad_filename = "events.json",
         bad_args = ["#/operations/missing", "Event"],
+        bad_reason = "#/operations/missing: there is no operation here",
         declaration = "pub linear struct DeliveryEventLease",
         requires_map = True,
     ),
@@ -132,6 +136,7 @@ def _case(ctx: TaskContext, root: str, scratch: str, runner, wasmtime: str, seed
     bad = work + "/rejected"
     status = command(ctx, runner.program, _arguments(root, wasm, case.entry, case.bad_filename, case.bad_args, bad), root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     _require(ctx, not status.status.success and _GUEST_REJECTION in status.stderr, case.package + ": expected guest rejection\n" + status.stderr)
+    _require(ctx, case.bad_reason in status.stderr, case.package + ": expected the reason for the rejection\n" + status.stderr)
     for name in [_SOURCE, _MAP]:
         _require(ctx, not ctx.std.fs.exists(bad + "/" + name), case.package + ": rejected request published " + name)
     ctx.std.io.stdout.write(case.package + " guest passed determinism and rejection checks\n")
@@ -148,12 +153,18 @@ def _request_checks(ctx: TaskContext, root: str, scratch: str, runner):
     fs.create_dir_all(schemas)
     fs.copy(root + _FIXTURE + "/schemas/" + case.filename, schemas + "/" + case.filename)
     host_path = capture(ctx, "realpath", [schemas], root).strip()
+    fs.create_dir_all(work + "/unused")
+    unused_path = capture(ctx, "realpath", [work + "/unused"], root).strip()
+    mounts = [
+        {"host_path": host_path, "guest_path": _GUEST_MOUNT},
+        {"host_path": unused_path, "guest_path": _UNUSED_MOUNT},
+    ]
     document = json.encode({
         "version": 1,
         "component": "component.wasm",
         "entry": case.entry,
         "args": [_GUEST_MOUNT + "/" + case.filename] + case.args,
-        "inputs": [{"host_path": host_path, "guest_path": _GUEST_MOUNT}],
+        "inputs": mounts,
         "options": {"emit": case.args[1], "profile": case.args[0]},
         "limits": {"fuel": _FUEL, "max_output_bytes": _MAX_OUTPUT_BYTES},
         "network": "denied",
@@ -178,8 +189,8 @@ def _request_checks(ctx: TaskContext, root: str, scratch: str, runner):
     _require(ctx, not result.status.success and "overlaps the cache" in result.stderr and not fs.exists(nested), "cache wrote into schema inputs\n" + result.stderr)
     check(ctx, runner.program, args + [dest], root, runner.environment)
     check(ctx, "cmp", [work + "/first/" + _SOURCE, dest + "/" + _SOURCE], root)
-    # A corrupt hit must fail closed. Reordering the options and changing
-    # the destination still select the same derivation.
+    # A corrupt hit must fail closed. Reordering the options or the mounts and
+    # changing the destination still select the same derivation.
     records = []
     directory = cache + "/derivations/v1"
     for shard in fs.read_dir(directory):
@@ -193,7 +204,10 @@ def _request_checks(ctx: TaskContext, root: str, scratch: str, runner):
     options = '"emit":"%s","profile":"%s"' % (case.args[1], case.args[0])
     reordered = '"profile":"%s","emit":"%s"' % (case.args[0], case.args[1])
     _require(ctx, options in document, "unexpected protocol request encoding")
-    fs.write(request, document.replace(options, reordered))
+    rows = ",".join([json.encode(row) for row in mounts])
+    swapped = ",".join([json.encode(row) for row in reversed(mounts)])
+    _require(ctx, rows in document, "unexpected protocol request encoding")
+    fs.write(request, document.replace(options, reordered).replace(rows, swapped))
     hit = work + "/replay"
     result = command(ctx, runner.program, args + [hit], root, runner.environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     _require(ctx, not result.status.success and "corrupt derivation" in result.stderr, "corrupt cache hit was not refused\n" + result.stderr)

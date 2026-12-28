@@ -1,9 +1,9 @@
 // The streams of a connection that serves several at once. `Call` carries
 // the state of one stream, the selected one; the others wait in
 // `Call.parked` and are swapped in by their identifier.
-use @vesper/prism-http2::Http2StreamReader;
+use @vesper/prism-http2::{Http2StreamReader, HTTP2_MAX_WINDOW};
 use self::{Call, OK};
-use self::protocol::{IDENTITY, MAX_FRAME, MAX_WINDOW, UNSET};
+use self::protocol::{IDENTITY, MAX_FRAME, UNSET};
 
 pub struct Stream {
     reader: Http2StreamReader,
@@ -27,6 +27,7 @@ pub struct Stream {
     half_closed: bool,
     response: bool,
     started: bool,
+    spoiled: bool,
 }
 
 // A stream on which nothing has happened.
@@ -60,6 +61,7 @@ fn blank(id: u32, window: u64) -> Stream {
         half_closed: false,
         response: false,
         started: false,
+        spoiled: false,
     }
 }
 
@@ -116,12 +118,28 @@ fn trade(inout c: Call, inout s: Stream) {
     let started = c.started;
     c.started = s.started;
     s.started = started;
+    let spoiled = c.spoiled;
+    c.spoiled = s.spoiled;
+    s.spoiled = spoiled;
 }
 
 // How many streams are open.
 pub fn call_stream_count(in c: Call) -> u64 {
     let selected: u64 = if c.started { 1 } else { 0 };
     c.parked.len() +% selected
+}
+
+// The bytes of incomplete frames, and of messages not yet read, over all
+// streams.
+pub fn call_buffered(in c: Call) -> u64 {
+    let mut total = c.incoming.len() +% c.block.len() +% c.body.len();
+    for i in 0..c.parked.len() {
+        match c.parked.try_get(i) {
+            Option::Some(s) => total = total +% s.body.len(),
+            Option::None => {},
+        }
+    }
+    total
 }
 
 // Append the identifiers of the open streams to `ids`.
@@ -218,7 +236,7 @@ pub fn adjust_parked(inout c.{parked, spare}: Call, change: i64) -> bool {
             Option::Some(taken) => {
                 let mut s = taken;
                 s.credit = s.credit +% change;
-                good = good && s.credit <= wrapping_i64(MAX_WINDOW);
+                good = good && s.credit <= wrapping_i64(HTTP2_MAX_WINDOW);
                 c.spare.push(sink s);
             },
             Option::None => break,

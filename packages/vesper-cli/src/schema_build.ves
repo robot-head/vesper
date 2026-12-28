@@ -6,7 +6,7 @@ use @vesper-codegen/scheduler::{RunDirectories, ScheduleError};
 use @vesper-codegen/stage2::{LoweredSchema, SchemaHandoffError};
 use @vesper-std/env::var;
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{IoError, process_id};
+use @vesper-std/fs::{IoError, exists, process_id};
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver::{
@@ -24,6 +24,7 @@ use @vesper/driver-front::{
     GENERATED_MODULE_OPTION,
     check_schema_inputs,
     error,
+    overlays_saved,
     print,
     push_generated_overlay,
     stdout_stream,
@@ -34,6 +35,8 @@ use @vesper/driver-front::load::{package_error_stream, source_os};
 use @vesper/exe-builder::object::{park_front_error, park_lowered_request_optimized};
 use @vesper/export-build::{foreign_sources, target_os};
 use self::single::scratch_directory;
+use super::build::host_triple;
+use super::vsys::TARGET_OPTION;
 
 const CONTEXT_ENV: Str = "VESPER_LOOM_BUILD_CONTEXT";
 const WORKSPACE_PREFIX: Str = "/vesper-schema-";
@@ -67,6 +70,7 @@ const UNLOCKED_STEP: Str = "invalid schema invocation or unpinned generator at s
 const RUNNER_FAILED: Str = "schema runner failed at step ";
 const LOWERING_FAILED: Str = "could not mount the generated schema modules";
 const CLEANUP_FAILED: Str = "could not remove the schema codegen workspace";
+const WORKSPACE_LEFT: Str = "; note: could not remove the schema codegen workspace ";
 
 fn problem(in detail: Str) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
@@ -88,7 +92,6 @@ fn schedule_error(reason: ScheduleError) -> ChunkSeq[u8] {
         ScheduleError::RunnerStart(index, _)
         | ScheduleError::RunnerWait(index, _)
         | ScheduleError::RunnerExit(index, _) => step_problem(in RUNNER_FAILED, index),
-        ScheduleError::ScheduleCleanup(_) => problem(in CLEANUP_FAILED),
         _ => problem(in SCHEDULE_FAILED),
     }
 }
@@ -96,8 +99,12 @@ fn schedule_error(reason: ScheduleError) -> ChunkSeq[u8] {
 // Check and build use one locked execution path. The host supplies the
 // absolute build context and the prior admission decision for each release.
 // The scheduler exclusively creates and owns its private workspace.
-fn lower_generated(in root: Slice[u8], in os: Slice[u8]) -> Result[LoweredSchema, ChunkSeq[u8]]
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+fn lower_generated(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    // The target's triple: the host's, without `--target`.
+    in triple: Slice[u8],
+) -> Result[LoweredSchema, ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     guard let Option::Some(root_text) = String::from_utf8(in root) else {
         return Result::Err(problem(in ROOT_INVALID));
     };
@@ -145,7 +152,7 @@ fn lower_generated(in root: Slice[u8], in os: Slice[u8]) -> Result[LoweredSchema
     guard let Option::Some(workspace) = String::from_utf8(in path.as_slice()) else {
         return Result::Err(problem(in ROOT_INVALID));
     };
-    guard let Option::Some(foreign) = foreign_sources(in root, in os) else {
+    guard let Option::Some(foreign) = foreign_sources(in root, in os, in triple) else {
         return Result::Err(problem(in FOREIGN_INPUT_FAILED));
     };
     let directories = RunDirectories {
@@ -167,7 +174,14 @@ fn lower_generated(in root: Slice[u8], in os: Slice[u8]) -> Result[LoweredSchema
         Result::Err(error) => Result::Err(match error {
             SchemaBuildError::SchemaManifestRead(_) | SchemaBuildError::SchemaManifestPlan =>
                 problem(in PLAN_FAILED),
-            SchemaBuildError::SchemaScheduleFailed(reason) => schedule_error(reason),
+            SchemaBuildError::SchemaScheduleFailed(reason) => {
+                let mut message = schedule_error(reason);
+                if exists(in directories.workspace.as_str()) {
+                    message.extend(in WORKSPACE_LEFT.as_bytes());
+                    message.extend(in directories.workspace.as_str().as_bytes());
+                }
+                message
+            },
             SchemaBuildError::SchemaLoweringFailed(
                 SchemaHandoffError::SchemaCompilerDiagnostic(text),
                 _,
@@ -177,6 +191,8 @@ fn lower_generated(in root: Slice[u8], in os: Slice[u8]) -> Result[LoweredSchema
         }),
     }
 }
+
+const UNSAVED_BUFFERS: Str = "cannot check a package with schema steps over unsaved buffers";
 
 // Stage 2's policy diagnostics keep their original codes in JSON.
 // A loader failure without a code belongs to the package manifest.
@@ -203,6 +219,11 @@ fn schema_diagnostic(in path: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8] 
 
 pub fn check_schema_package(in session: HostSession, in o: Options) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    // Generated modules are built from the files on disk, so this check cannot
+    // answer for an edited buffer.
+    if !overlays_saved(in session) {
+        return error(in UNSAVED_BUFFERS.as_bytes());
+    }
     let status = check_schema_inputs(in o);
     if status != 0 {
         return status;
@@ -211,8 +232,13 @@ pub fn check_schema_package(in session: HostSession, in o: Options) -> i64
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
         return error(in UNSUPPORTED_TARGET.as_bytes());
     };
+    let triple = if has(in o, slot_target()) {
+        target
+    } else {
+        host_triple()
+    };
     let root = value(in o, slot_input());
-    match lower_generated(in root.as_slice(), in os.as_slice()) {
+    match lower_generated(in root.as_slice(), in os.as_slice(), in triple.as_slice()) {
         Result::Ok(_) => if dh_report_checked_package(in session, in root.as_slice()) {
             0
         } else {
@@ -251,8 +277,13 @@ fn generated(in o: Options) -> Result[ChunkSeq[Generated], i64]
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
         return Result::Err(error(in UNSUPPORTED_TARGET.as_bytes()));
     };
+    let triple = if has(in o, slot_target()) {
+        target
+    } else {
+        host_triple()
+    };
     let root = value(in o, slot_input());
-    match lower_generated(in root.as_slice(), in os.as_slice()) {
+    match lower_generated(in root.as_slice(), in os.as_slice(), in triple.as_slice()) {
         Result::Ok(lowered) => {
             let mut found = ChunkSeq::new[Generated]();
             for mount in lowered.mounts {
@@ -285,12 +316,16 @@ pub fn generated_overlays(in o: Options) -> Result[ChunkSeq[u8], i64]
 }
 
 // The generated modules of the package directory `root`, for a command that
-// reads its own options.
-fn generated_in(in root: Slice[u8]) -> Result[ChunkSeq[Generated], i64]
+// reads its own options. `target` is its `--target` value, empty for the host.
+fn generated_in(in root: Slice[u8], in target: Slice[u8]) -> Result[ChunkSeq[Generated], i64]
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut args = args_new();
     args_push(inout args, in CHECK_COMMAND.as_bytes());
     args_push(inout args, in root);
+    if !target.is_empty() {
+        args_push(inout args, in TARGET_OPTION.as_bytes());
+        args_push(inout args, in target);
+    }
     let parsed = parse(in args);
     if parsed.status != parsed_ok() {
         return Result::Err(error(in ROOT_INVALID.as_bytes()));
@@ -299,10 +334,12 @@ fn generated_in(in root: Slice[u8]) -> Result[ChunkSeq[Generated], i64]
 }
 
 // The records that mount the generated modules `vesper lint` reads in the
-// package directory `root`.
-pub fn generated_lint_overlays(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    let found = generated_in(in root)?;
+// package directory `root` for `target`, empty for the host.
+pub fn generated_lint_overlays(
+    in root: Slice[u8],
+    in target: Slice[u8],
+) -> Result[ChunkSeq[u8], i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let found = generated_in(in root, in target)?;
     Result::Ok(overlay_records(in found.as_slice()))
 }
 
@@ -310,7 +347,7 @@ pub fn generated_lint_overlays(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
 // directory `root`.
 pub fn generated_test_options(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    let found = generated_in(in root)?;
+    let found = generated_in(in root, in "".as_bytes())?;
     let mut packed = ChunkSeq::new[u8]();
     for one in found {
         packed.extend(in GENERATED_MODULE_OPTION.as_bytes());
@@ -333,7 +370,7 @@ pub fn park_schema_request(
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let scratch = stage2_heap_mark();
     let os = target_os(in triple);
-    let result = match lower_generated(in root, in os.as_slice()) {
+    let result = match lower_generated(in root, in os.as_slice(), in triple) {
         Result::Ok(lowered) => park_lowered_request_optimized(
             sink lowered.program,
             in triple,

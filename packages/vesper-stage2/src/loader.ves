@@ -25,6 +25,7 @@ use @vesper/check-collect::floats::{
     float_uses_mask,
 };
 use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
+use @vesper/check-collect::widths::public_byte_order_source;
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -44,9 +45,20 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
-use @vesper/loom-sources::{Pinned, root_releases, selected_release, source_tree};
-use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists};
+use @vesper/check-names-packages::load::{
+    PACKAGE_PRIVATE_MODULE,
+    simd_catalog_directory,
+    simd_catalog_name,
+};
+use @vesper/loom-sources::{
+    Pinned,
+    activates,
+    root_activations,
+    root_releases,
+    selected_release,
+    source_tree,
+};
+use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, NativeCode, ceiling_lists, native_code};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -103,6 +115,7 @@ use @vesper-std/fs::{
     read_path,
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
+use @vesper-std/toml::{Doc, parse as parse_toml};
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
     for k in 0..8 {
@@ -227,10 +240,12 @@ const WIRE_KEYWORD: Str = "wire";
 // A wire struct with a field of each kind a decoder reads. A sugar emits its
 // structs after the preludes are gathered, so these name what a decoder calls.
 const WIRE_DECODER_PROBE: Str = "wire struct WireProbe { const magic: ByteArray[1] = *b\"V\", a: u8, b: u16be, c: u32le, d: u64be, e: i8, f: i16le, g: i32be, h: i64le, i: usize, j: isize, k: ZeroPad[1] }";
-// The room `module_wire_decoders` leaves below a parse, and the longest
-// decoders' text it copies into it: the rest is the copy's header.
+// The room `module_wire_decoders` leaves below a parse, what of it the copy's
+// sequence header and alignment may take, and so the longest decoders' text it
+// copies there.
 const WIRE_DECODERS_RESERVE: u64 = 1048576;
-const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - 64;
+const WIRE_DECODERS_HEADER_BYTES: u64 = 64;
+const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - WIRE_DECODERS_HEADER_BYTES;
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
 const ATOMIC_NAME: Str = "Atomic";
@@ -395,20 +410,6 @@ fn trim_range(in s: Slice[u8], start: u64, end0: u64) -> (u64, u64) {
     (a, z)
 }
 
-// Parse `"..."` starting at or after `from` within `..end0`.
-fn parse_quoted(in s: Slice[u8], from: u64, end0: u64) -> (u64, u64, bool) {
-    let q1 = find_byte(in s, from, end0, 34);
-    if q1 >= end0 {
-        return (0, 0, false);
-    }
-    let a = q1 +% 1;
-    let q2 = find_byte(in s, a, end0, 34);
-    if q2 >= end0 {
-        return (0, 0, false);
-    }
-    (a, q2, true)
-}
-
 const PATH_SLASH: u8 = 47;
 const PATH_BACKSLASH: u8 = 92;
 const PATH_COLON: u8 = 58;
@@ -517,12 +518,8 @@ struct DepSpec {
     optional: bool,
 }
 
-const OBJECT_LIST_END: u8 = 93;
-// `parse_manifest`'s section number for `[verify]`.
-const MANIFEST_VERIFY_SECTION: u8 = 3;
-const MANIFEST_VERIFY_HEADER: Str = "[verify]";
+const MANIFEST_VERIFY_TABLE: Str = "verify";
 const MANIFEST_TRUSTED_KEY: Str = "trusted";
-const OBJECT_COMMENT: u8 = 35;
 const QUOTE_BYTE: u8 = 34;
 // The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
 // function's name.
@@ -536,8 +533,6 @@ const DIGIT_SIX_BYTE: u8 = 54;
 const FLOAT_SUFFIX_F: u64 = 1;
 const FLOAT_SUFFIX_TENS: u64 = 2;
 const FLOAT_SUFFIX_ONES: u64 = 3;
-// A TOML literal string's quote (`'`), which has no escapes.
-const LITERAL_QUOTE_BYTE: u8 = 39;
 
 struct Manifest {
     name: ChunkSeq[u8],
@@ -575,13 +570,6 @@ struct SysModuleSpec {
     // Whether the workspace builds the module's `link static` archive, so
     // Loom.lock records no digest for it.
     workspace_archive: bool,
-}
-
-// The `c_sources` of the `[vsys.<name>]` table `name`, which may come before
-// its `path`.
-struct ModuleSources {
-    name: ChunkSeq[u8],
-    paths: ChunkSeq[ChunkSeq[u8]],
 }
 
 // A module `mount_sys_modules` read for a target: its package, name, `.vsys`
@@ -665,245 +653,144 @@ fn dep_before(in deps: Slice[DepSpec], i: u64, j: u64) -> bool {
     }
 }
 
-// A list of paths, such as `objects`, that starts at `from` (after the
-// `=`), as the quoted paths up to its closing bracket, which may be on a later line; a `#`
-// comment runs to the end of its line. Where the line after the bracket
-// starts.
-fn read_object_list(in text: Slice[u8], from: u64, inout objects: ChunkSeq[ChunkSeq[u8]]) -> u64 {
-    let mut at = from;
-    loop {
-        if at >= text.len() {
-            return text.len();
-        }
-        let b = byte_at(in text, at);
-        if b == OBJECT_LIST_END {
-            let nl = find_byte(in text, at, text.len(), NEWLINE);
-            return nl +% 1;
-        }
-        if b == OBJECT_COMMENT {
-            at = find_byte(in text, at, text.len(), NEWLINE);
-            continue;
-        }
-        if b == QUOTE_BYTE || b == LITERAL_QUOTE_BYTE {
-            let close = find_byte(in text, at +% 1, text.len(), b);
-            if close >= text.len() {
-                return text.len();
-            }
-            let mut path = ChunkSeq::new[u8]();
-            path.extend(in text[(at +% 1)..close]);
-            objects.push(sink path);
-            at = close +% 1;
-            continue;
-        }
-        at = at +% 1;
-    }
-}
-
-const MANIFEST_MODULES_HEADER: Str = "[vsys]";
-const MANIFEST_MODULE_PREFIX: Str = "[vsys.";
-const MANIFEST_MODULES_SECTION: u8 = 4;
-const MANIFEST_MODULE_SECTION: u8 = 5;
-const MANIFEST_EMBED_HEADER: Str = "[embed]";
-const MANIFEST_EMBED_SECTION: u8 = 6;
+const MANIFEST_PACKAGE_TABLE: Str = "package";
+const MANIFEST_DEPENDENCIES_TABLE: Str = "dependencies";
+const MANIFEST_MODULES_TABLE: Str = "vsys";
+const MANIFEST_EMBED_TABLE: Str = "embed";
+const MANIFEST_NAME_KEY: Str = "name";
+const MANIFEST_VSYS_KEY: Str = "vsys";
+const MANIFEST_VASM_KEY: Str = "vasm";
+const MANIFEST_OBJECTS_KEY: Str = "objects";
 const MANIFEST_PATH_KEY: Str = "path";
 const MANIFEST_VERSION_KEY: Str = "version";
 const MANIFEST_OPTIONAL_KEY: Str = "optional";
-const MANIFEST_TRUE: Str = "true";
 const MANIFEST_SOURCES_KEY: Str = "c_sources";
 const MANIFEST_VISIBILITY_KEY: Str = "visibility";
 const MANIFEST_PUBLIC: Str = "pub";
 const MANIFEST_WORKSPACE_ARCHIVE_KEY: Str = "workspace_archive";
-const CLOSE_BRACKET: u8 = 93;
-const EQUALS_BYTE: u8 = 61;
 
-// The range of the quoted value of `wanted` in the inline table of
-// `text[start..end]`, and whether it has one.
-fn inline_value(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> (u64, u64, bool) {
-    let key = wanted.len();
-    let mut at = start;
-    loop {
-        if at >= end {
-            return (0, 0, false);
-        }
-        if (at +% key) <= end && eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
-            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
-            if equals < end {
-                let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
-                if ok {
-                    return (a, z, true);
-                }
-            }
-        }
-        at = at +% 1;
-    }
-}
-
-fn push_module(inout modules: ChunkSeq[SysModuleSpec], in name: Slice[u8], in path: Slice[u8]) {
-    let mut name_copy = ChunkSeq::new[u8]();
-    name_copy.extend(in name);
-    let mut path_copy = ChunkSeq::new[u8]();
-    path_copy.extend(in path);
-    let sources = ChunkSeq::new[ChunkSeq[u8]]();
-    modules.push(
-        SysModuleSpec {
-            name: name_copy,
-            path: path_copy,
-            sources,
-            public: false,
-            workspace_archive: false,
+// The string `key` of the table `table`; empty when it has none.
+fn manifest_text(in doc: Doc, table: u32, in key: Str) -> ChunkSeq[u8] {
+    match doc.field(table, in key) {
+        Option::Some(value) => match doc.string_bytes(value) {
+            Option::Some(text) => text,
+            Option::None => ChunkSeq::new[u8](),
         },
-    );
+        Option::None => ChunkSeq::new[u8](),
+    }
 }
 
-// Whether the boolean value that starts at `from`, the `=` behind it, is `true`.
-fn is_true_value(in text: Slice[u8], from: u64, end: u64) -> bool {
-    let (start, stop) = trim_range(in text, from, end);
-    let wanted = MANIFEST_TRUE.len();
-    (start +% wanted) <= stop
-        && eq_bytes(in text[start..(start +% wanted)], in MANIFEST_TRUE.as_bytes())
+// The strings of the list `key` of the table `table`, after those in `list`.
+fn manifest_list(in doc: Doc, table: u32, in key: Str, inout list: ChunkSeq[ChunkSeq[u8]]) {
+    let Option::Some(array) = doc.field(table, in key) else {
+        return;
+    };
+    let Option::Some(values) = doc.array_values(array) else {
+        return;
+    };
+    for value in values {
+        if let Option::Some(text) = doc.string_bytes(value) {
+            list.push(sink text);
+        }
+    }
 }
 
-// Whether the inline table of `text[start..end]` sets the boolean `wanted`.
-fn inline_flag(in text: Slice[u8], start: u64, end: u64, wanted: Str) -> bool {
-    let key = wanted.len();
-    let mut at = start;
+// Whether the table `table` sets `key` to `true`.
+fn manifest_flag(in doc: Doc, table: u32, in key: Str) -> bool {
+    match doc.field(table, in key) {
+        Option::Some(value) => doc.boolean(value) == Option::Some(true),
+        Option::None => false,
+    }
+}
+
+// The dependencies of `[dependencies]`: a table each, or a requirement alone.
+fn manifest_dependencies(in doc: Doc, table: u32, inout deps: ChunkSeq[DepSpec]) {
+    let mut index: u64 = 0;
     loop {
-        if (at +% key) > end {
-            return false;
-        }
-        if eq_bytes(in text[at..(at +% key)], in wanted.as_bytes()) {
-            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
-            if equals < end && is_true_value(in text, equals +% 1, end) {
-                return true;
-            }
-        }
-        at = at +% 1;
+        let Option::Some(name) = doc.entry_name(table, index) else {
+            return;
+        };
+        let Option::Some(value) = doc.entry_value(table, index) else {
+            return;
+        };
+        let requirement = match doc.string_bytes(value) {
+            Option::Some(text) => text,
+            Option::None => manifest_text(in doc, value, in MANIFEST_VERSION_KEY),
+        };
+        deps.push(
+            sink DepSpec {
+                name,
+                path: manifest_text(in doc, value, in MANIFEST_PATH_KEY),
+                requirement,
+                optional: manifest_flag(in doc, value, in MANIFEST_OPTIONAL_KEY),
+            },
+        );
+        index = index +% 1;
     }
 }
 
-// Reads the `c_sources` list that starts at `from`, the `=` behind it, for the
-// module `name`; returns where the list ends.
-fn read_module_sources(
-    in text: Slice[u8],
-    from: u64,
-    in name: Slice[u8],
-    inout lists: ChunkSeq[ModuleSources],
-) -> u64 {
-    let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
-    let end = read_object_list(in text, from, inout paths);
-    let mut name_copy = ChunkSeq::new[u8]();
-    name_copy.extend(in name);
-    lists.push(sink ModuleSources { name: name_copy, paths });
-    end
-}
-
-// Where the value of `c_sources` starts in the inline table of
-// `text[start..end]`, and whether it has one.
-fn inline_sources(in text: Slice[u8], start: u64, end: u64) -> (u64, bool) {
-    let key = MANIFEST_SOURCES_KEY.len();
-    let mut at = start;
+// The `[vsys.<name>]` modules that name a file.
+fn manifest_modules(in doc: Doc, table: u32) -> ChunkSeq[SysModuleSpec] {
+    let mut modules = ChunkSeq::new[SysModuleSpec]();
+    let mut index: u64 = 0;
     loop {
-        if (at +% key) > end {
-            return (0, false);
+        let Option::Some(name) = doc.entry_name(table, index) else {
+            return modules;
+        };
+        let Option::Some(value) = doc.entry_value(table, index) else {
+            return modules;
+        };
+        index = index +% 1;
+        let path = manifest_text(in doc, value, in MANIFEST_PATH_KEY);
+        if path.is_empty() {
+            continue;
         }
-        if eq_bytes(in text[at..(at +% key)], in MANIFEST_SOURCES_KEY.as_bytes()) {
-            let equals = find_byte(in text, at +% key, end, EQUALS_BYTE);
-            if equals < end {
-                return (equals +% 1, true);
-            }
-        }
-        at = at +% 1;
+        let mut sources = ChunkSeq::new[ChunkSeq[u8]]();
+        manifest_list(in doc, value, in MANIFEST_SOURCES_KEY, inout sources);
+        let visibility = manifest_text(in doc, value, in MANIFEST_VISIBILITY_KEY);
+        modules.push(
+            sink SysModuleSpec {
+                name,
+                path,
+                sources,
+                public: eq_bytes(in visibility.as_slice(), in MANIFEST_PUBLIC.as_bytes()),
+                workspace_archive: manifest_flag(in doc, value, in MANIFEST_WORKSPACE_ARCHIVE_KEY),
+            },
+        );
     }
 }
 
-// Gives each module the `c_sources` its table lists.
-fn attach_sources(
-    in modules: Slice[SysModuleSpec],
-    in lists: Slice[ModuleSources],
-) -> ChunkSeq[SysModuleSpec] {
-    let mut r#out = ChunkSeq::new[SysModuleSpec]();
-    for i in 0..modules.len() {
-        if let Option::Some(module) = modules.try_get(i) {
-            let mut sources = ChunkSeq::new[ChunkSeq[u8]]();
-            for k in 0..lists.len() {
-                if let Option::Some(list) = lists.try_get(k) {
-                    if eq_bytes(in list.name.as_slice(), in module.name.as_slice()) {
-                        for p in 0..list.paths.len() {
-                            if let Option::Some(path) = list.paths.try_get(p) {
-                                sources.push(copy_bytes_seq(in path));
-                            }
-                        }
-                    }
-                }
-            }
-            r#out.push(
-                SysModuleSpec {
-                    name: copy_bytes_seq(in module.name),
-                    path: copy_bytes_seq(in module.path),
-                    sources,
-                    public: module.public,
-                    workspace_archive: module.workspace_archive,
-                },
-            );
+// The `NAME = "path"` entries of `[embed]`.
+fn manifest_embeds(in doc: Doc, table: u32) -> ChunkSeq[EmbedSpec] {
+    let mut embeds = ChunkSeq::new[EmbedSpec]();
+    let mut index: u64 = 0;
+    loop {
+        let Option::Some(name) = doc.entry_name(table, index) else {
+            return embeds;
+        };
+        let Option::Some(value) = doc.entry_value(table, index) else {
+            return embeds;
+        };
+        index = index +% 1;
+        if let Option::Some(path) = doc.string_bytes(value) {
+            embeds.push(sink EmbedSpec { name, path });
         }
     }
-    r#out
 }
 
-fn names_module(in names: Slice[ChunkSeq[u8]], in wanted: Slice[u8]) -> bool {
-    for name in names {
-        if eq_bytes(in name.as_slice(), in wanted) {
+// Whether an entry names a file outside the package.
+fn embeds_outside(in embeds: Slice[EmbedSpec]) -> bool {
+    for embed in embeds {
+        let path = slashed(in embed.path.as_slice());
+        let inside = normalize_dir(in ".".as_bytes(), in path.as_slice());
+        if path_prefix_len(in path.as_slice()) != 0
+            || eq_bytes(in inside.as_slice(), in "..".as_bytes())
+            || starts_with(in inside.as_slice(), in "../".as_bytes())
+        {
             return true;
         }
     }
     false
-}
-
-// `modules` with each one `public` names importable by dependents, and each
-// one `workspace` names marked as linking an archive the workspace builds.
-fn publish_modules(
-    sink modules: ChunkSeq[SysModuleSpec],
-    in public: Slice[ChunkSeq[u8]],
-    in workspace: Slice[ChunkSeq[u8]],
-) -> ChunkSeq[SysModuleSpec] {
-    if public.is_empty() && workspace.is_empty() {
-        return modules;
-    }
-    let mut published = ChunkSeq::with_capacity[SysModuleSpec](modules.len());
-    for i in 0..modules.len() {
-        if let Option::Some(m) = modules.try_get(i) {
-            let exported = names_module(in public, in m.name.as_slice());
-            let built = names_module(in workspace, in m.name.as_slice());
-            published.push(
-                SysModuleSpec {
-                    name: copy_bytes_seq(in m.name),
-                    path: copy_bytes_seq(in m.path),
-                    sources: joined_paths(in "".as_bytes(), in m.sources.as_slice()),
-                    public: exported,
-                    workspace_archive: built,
-                },
-            );
-        }
-    }
-    published
-}
-
-// Reads the `NAME = "path"` line of `[embed]` at `text[start..end]`.
-fn read_embed(in text: Slice[u8], start: u64, end: u64, inout embeds: ChunkSeq[EmbedSpec]) {
-    let equals = find_byte(in text, start, end, EQUALS_BYTE);
-    if equals >= end {
-        return;
-    }
-    let (ka, kz) = trim_range(in text, start, equals);
-    let (a, z, ok) = parse_quoted(in text, equals +% 1, end);
-    if !ok {
-        return;
-    }
-    let mut name = ChunkSeq::new[u8]();
-    name.extend(in text[ka..kz]);
-    let mut path = ChunkSeq::new[u8]();
-    path.extend(in text[a..z]);
-    embeds.push(sink EmbedSpec { name, path });
 }
 
 fn copy_embeds(in embeds: Slice[EmbedSpec]) -> ChunkSeq[EmbedSpec] {
@@ -919,193 +806,47 @@ fn copy_embeds(in embeds: Slice[EmbedSpec]) -> ChunkSeq[EmbedSpec] {
     copied
 }
 
-fn parse_manifest(in text: Slice[u8]) -> Manifest {
-    let mut pkg_name = ChunkSeq::new[u8]();
-    let mut deps = ChunkSeq::new[DepSpec]();
-    let mut dependency_names = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut vsys = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut vasm = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut objects = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut trusted = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut modules = ChunkSeq::new[SysModuleSpec]();
-    let mut embeds = ChunkSeq::new[EmbedSpec]();
-    let mut module_sources = ChunkSeq::new[ModuleSources]();
-    let mut module_name = ChunkSeq::new[u8]();
-    let mut public_modules = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut workspace_modules = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut sec: u8 = 0;
-    let mut pos: u64 = 0;
-    loop {
-        if pos >= text.len() {
-            break;
-        }
-        let nl = find_byte(in text, pos, text.len(), 10);
-        let (la, lz) = trim_range(in text, pos, nl);
-        pos = nl +% 1;
-        if la >= lz || byte_at(in text, la) == 35 {
-            continue;
-        }
-        if byte_at(in text, la) == 91 {
-            let line = text[la..lz];
-            if eq_bytes(in line, in "[package]".as_bytes()) {
-                sec = 1;
-            } else if eq_bytes(in line, in "[dependencies]".as_bytes()) {
-                sec = 2;
-            } else if eq_bytes(in line, in MANIFEST_VERIFY_HEADER.as_bytes()) {
-                sec = MANIFEST_VERIFY_SECTION;
-            } else if eq_bytes(in line, in MANIFEST_MODULES_HEADER.as_bytes()) {
-                sec = MANIFEST_MODULES_SECTION;
-            } else if eq_bytes(in line, in MANIFEST_EMBED_HEADER.as_bytes()) {
-                sec = MANIFEST_EMBED_SECTION;
-            } else if starts_with(in line, in MANIFEST_MODULE_PREFIX.as_bytes())
-                && line.len() > MANIFEST_MODULE_PREFIX.len()
-                && byte_at(in line, line.len() -% 1) == CLOSE_BRACKET
-            {
-                sec = MANIFEST_MODULE_SECTION;
-                let start = MANIFEST_MODULE_PREFIX.len();
-                let end = line.len() -% 1;
-                module_name.clear();
-                module_name.extend(in line[start..end]);
-            } else {
-                sec = 0;
-            }
-            continue;
-        }
-        if sec == 1 {
-            let eq = find_byte(in text, la, lz, 61);
-            if eq < lz {
-                let (ka, kz) = trim_range(in text, la, eq);
-                if eq_bytes(in text[ka..kz], in "name".as_bytes()) {
-                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
-                    if ok {
-                        pkg_name.clear();
-                        pkg_name.extend(in text[a..z]);
-                    }
-                } else if eq_bytes(in text[ka..kz], in "vsys".as_bytes()) {
-                    pos = read_object_list(in text, eq +% 1, inout vsys);
-                } else if eq_bytes(in text[ka..kz], in "vasm".as_bytes()) {
-                    pos = read_object_list(in text, eq +% 1, inout vasm);
-                } else if eq_bytes(in text[ka..kz], in "objects".as_bytes()) {
-                    // A list of quoted paths that may span lines: up to
-                    // its closing bracket, `#` comments skipped.
-                    pos = read_object_list(in text, eq +% 1, inout objects);
-                }
-            }
-        } else if sec == MANIFEST_EMBED_SECTION {
-            read_embed(in text, la, lz, inout embeds);
-        } else if sec == MANIFEST_VERIFY_SECTION {
-            let eq = find_byte(in text, la, lz, 61);
-            if eq < lz {
-                let (ka, kz) = trim_range(in text, la, eq);
-                if eq_bytes(in text[ka..kz], in MANIFEST_TRUSTED_KEY.as_bytes()) {
-                    pos = read_object_list(in text, eq +% 1, inout trusted);
-                }
-            }
-        } else if sec == MANIFEST_MODULE_SECTION || sec == MANIFEST_MODULES_SECTION {
-            let eq = find_byte(in text, la, lz, EQUALS_BYTE);
-            if eq < lz {
-                let (ka, kz) = trim_range(in text, la, eq);
-                if sec == MANIFEST_MODULES_SECTION {
-                    // `name = { path = "..." }`.
-                    let (qa, qz, found) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
-                    if found {
-                        push_module(inout modules, in text[ka..kz], in text[qa..qz]);
-                    }
-                    let (from, listed) = inline_sources(in text, eq +% 1, lz);
-                    if listed {
-                        let _ = read_module_sources(
-                            in text,
-                            from,
-                            in text[ka..kz],
-                            inout module_sources,
-                        );
-                    }
-                    let (va, vz, visible) = inline_value(
-                        in text,
-                        eq +% 1,
-                        lz,
-                        MANIFEST_VISIBILITY_KEY,
-                    );
-                    if visible && eq_bytes(in text[va..vz], in MANIFEST_PUBLIC.as_bytes()) {
-                        let mut exported = ChunkSeq::new[u8]();
-                        exported.extend(in text[ka..kz]);
-                        public_modules.push(sink exported);
-                    }
-                    if inline_flag(in text, eq +% 1, lz, MANIFEST_WORKSPACE_ARCHIVE_KEY) {
-                        let mut built = ChunkSeq::new[u8]();
-                        built.extend(in text[ka..kz]);
-                        workspace_modules.push(sink built);
-                    }
-                } else if eq_bytes(in text[ka..kz], in MANIFEST_PATH_KEY.as_bytes()) {
-                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
-                    if ok {
-                        push_module(inout modules, in module_name.as_slice(), in text[a..z]);
-                    }
-                } else if eq_bytes(in text[ka..kz], in MANIFEST_SOURCES_KEY.as_bytes()) {
-                    pos = read_module_sources(
-                        in text,
-                        eq +% 1,
-                        in module_name.as_slice(),
-                        inout module_sources,
-                    );
-                } else if eq_bytes(in text[ka..kz], in MANIFEST_VISIBILITY_KEY.as_bytes()) {
-                    let (a, z, ok) = parse_quoted(in text, eq +% 1, lz);
-                    if ok && eq_bytes(in text[a..z], in MANIFEST_PUBLIC.as_bytes()) {
-                        public_modules.push(sink copy_bytes_seq(in module_name));
-                    }
-                } else if eq_bytes(in text[ka..kz], in MANIFEST_WORKSPACE_ARCHIVE_KEY.as_bytes()) {
-                    if is_true_value(in text, eq +% 1, lz) {
-                        workspace_modules.push(sink copy_bytes_seq(in module_name));
-                    }
-                }
-            }
-        } else if sec == 2 {
-            let eq = find_byte(in text, la, lz, 61);
-            if eq < lz {
-                let (rka, rkz) = trim_range(in text, la, eq);
-                let (ka, kz, kok) = parse_quoted(in text, rka, rkz);
-                let (da, dz) = if kok { (ka, kz) } else { (rka, rkz) };
-                if starts_with(in text[da..dz], in STANDARD_PACKAGE_PREFIX.as_bytes()) {
-                    push_unique_name(inout dependency_names, in text[da..dz]);
-                }
-                let (pa, pz, found_path) = inline_value(in text, eq +% 1, lz, MANIFEST_PATH_KEY);
-                let (ra, rz, found_version) = inline_value(
-                    in text,
-                    eq +% 1,
-                    lz,
-                    MANIFEST_VERSION_KEY,
-                );
-                let mut dn = ChunkSeq::new[u8]();
-                dn.extend(in text[da..dz]);
-                let mut dp = ChunkSeq::new[u8]();
-                if found_path {
-                    dp.extend(in text[pa..pz]);
-                }
-                let mut requirement = ChunkSeq::new[u8]();
-                if found_version {
-                    requirement.extend(in text[ra..rz]);
-                }
-                let optional = inline_flag(in text, eq +% 1, lz, MANIFEST_OPTIONAL_KEY);
-                deps.push(sink DepSpec { name: dn, path: dp, requirement, optional });
-            }
+// What Stage 2 reads of a `Loom.toml`, or `None` when `text` is not TOML. The
+// check decodes the file with the same parser, so it reads the same tables.
+fn parse_manifest(in text: Slice[u8]) -> Option[Manifest] {
+    let doc = parse_toml(in text);
+    let root = doc.root_id()?;
+    let mut manifest = Manifest {
+        name: ChunkSeq::new[u8](),
+        deps: ChunkSeq::new[DepSpec](),
+        dependency_names: ChunkSeq::new[ChunkSeq[u8]](),
+        vsys: ChunkSeq::new[ChunkSeq[u8]](),
+        objects: ChunkSeq::new[ChunkSeq[u8]](),
+        trusted: ChunkSeq::new[ChunkSeq[u8]](),
+        modules: ChunkSeq::new[SysModuleSpec](),
+        embeds: ChunkSeq::new[EmbedSpec](),
+    };
+    if let Option::Some(package) = doc.field(root, in MANIFEST_PACKAGE_TABLE) {
+        manifest.name = manifest_text(in doc, package, in MANIFEST_NAME_KEY);
+        // A `.vasm` file declares a library as a `.vsys` file does; the
+        // `.vsys` files come first, whichever key the manifest writes first.
+        manifest_list(in doc, package, in MANIFEST_VSYS_KEY, inout manifest.vsys);
+        manifest_list(in doc, package, in MANIFEST_VASM_KEY, inout manifest.vsys);
+        manifest_list(in doc, package, in MANIFEST_OBJECTS_KEY, inout manifest.objects);
+    }
+    if let Option::Some(table) = doc.field(root, in MANIFEST_DEPENDENCIES_TABLE) {
+        manifest_dependencies(in doc, table, inout manifest.deps);
+    }
+    for dependency in manifest.deps {
+        if starts_with(in dependency.name.as_slice(), in STANDARD_PACKAGE_PREFIX.as_bytes()) {
+            push_unique_name(inout manifest.dependency_names, in dependency.name.as_slice());
         }
     }
-    // A `.vasm` file declares a library as a `.vsys` file does; the
-    // `.vsys` files come first, whichever key the manifest writes first.
-    for i in 0..vasm.len() {
-        if let Option::Some(path) = vasm.try_get(i) {
-            let mut copy = ChunkSeq::new[u8]();
-            copy.extend(in path.as_slice());
-            vsys.push(sink copy);
-        }
+    if let Option::Some(table) = doc.field(root, in MANIFEST_VERIFY_TABLE) {
+        manifest_list(in doc, table, in MANIFEST_TRUSTED_KEY, inout manifest.trusted);
     }
-    let mounted = attach_sources(in modules.as_slice(), in module_sources.as_slice());
-    let modules = publish_modules(
-        sink mounted,
-        in public_modules.as_slice(),
-        in workspace_modules.as_slice(),
-    );
-    Manifest { name: pkg_name, deps, dependency_names, vsys, objects, trusted, modules, embeds }
+    if let Option::Some(table) = doc.field(root, in MANIFEST_MODULES_TABLE) {
+        manifest.modules = manifest_modules(in doc, table);
+    }
+    if let Option::Some(table) = doc.field(root, in MANIFEST_EMBED_TABLE) {
+        manifest.embeds = manifest_embeds(in doc, table);
+    }
+    Option::Some(manifest)
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -1783,7 +1524,9 @@ fn override_deps(in pkgs: Slice[PkgNode], in name: Slice[u8], inout deps: ChunkS
     let mpath = join_path(in dir.as_slice(), in "Loom.toml".as_bytes());
     match try_read_file(in mpath.as_slice()) {
         Option::Some(text) => {
-            let m = parse_manifest(in text.as_slice());
+            let Option::Some(m) = parse_manifest(in text.as_slice()) else {
+                return;
+            };
             let extra = resolved_deps(in dir.as_slice(), in m.deps.as_slice());
             for i in 0..extra.len() {
                 match extra.try_get(i) {
@@ -1838,8 +1581,15 @@ fn standard_directory(in name: Slice[u8], in keys: PackageKeys) -> Option[ChunkS
     if root.is_empty() {
         return Option::None;
     }
+    Option::Some(catalog_directory(in root.as_slice(), in name))
+}
+
+fn catalog_directory(in root: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    if let Option::Some(dir) = simd_catalog_directory(in root, in name) {
+        return dir;
+    }
     let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-    Option::Some(join_path(in root.as_slice(), in name[prefix.len()..name.len()]))
+    join_path(in root, in name[prefix.len()..name.len()])
 }
 
 // The graph of the package at `root_dir`. A `registry` package names its
@@ -1862,7 +1612,13 @@ fn load_pkg_graph(
     let Option::Some(mbytes) = try_read_file(in mpath.as_slice()) else {
         return Option::None;
     };
-    let manifest = parse_manifest(in mbytes.as_slice());
+    let manifest = parse_manifest(in mbytes.as_slice())?;
+    // The check reports these; no build goes past them.
+    if native_code(in mbytes.as_slice()) != NativeCode::NativeAllowed
+        || (registry && embeds_outside(in manifest.embeds.as_slice()))
+    {
+        return Option::None;
+    }
     if pkgs.is_empty() {
         keys.root.clear();
         keys.root.extend(in norm.as_slice());
@@ -1941,7 +1697,14 @@ fn load_pkg_graph(
             Option::Some(d) => {
                 let selected = registry || d.path.is_empty();
                 if selected && d.optional {
-                    continue;
+                    let activations = root_activations(in keys.root.as_slice());
+                    if !activates(
+                        in activations.as_slice(),
+                        in name_copy.as_slice(),
+                        in d.name.as_slice(),
+                    ) {
+                        continue;
+                    }
                 }
                 let standard = registry
                     && starts_with(in d.name.as_slice(), in STANDARD_PACKAGE_PREFIX.as_bytes());
@@ -2607,13 +2370,13 @@ fn standard_dependency(
     inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode],
 ) -> Option[u64] eff [Ffi[StdFs]] {
-    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-    let dir = join_path(in root, in name[prefix.len()..name.len()]);
+    let dir = catalog_directory(in root, in name);
     let norm = normalize_dir(in ".".as_bytes(), in dir.as_slice());
     let mpath = join_path(in norm.as_slice(), in "Loom.toml".as_bytes());
     let bytes = try_read_file(in mpath.as_slice())?;
-    let manifest = parse_manifest(in bytes.as_slice());
-    if !eq_bytes(in manifest.name.as_slice(), in name)
+    let manifest = parse_manifest(in bytes.as_slice())?;
+    if (!eq_bytes(in manifest.name.as_slice(), in name)
+        && !simd_catalog_name(in name, in manifest.name.as_slice()))
         || !manifest.vsys.is_empty()
         || !manifest.objects.is_empty()
         || !manifest.modules.is_empty()
@@ -2624,7 +2387,7 @@ fn standard_dependency(
     if !is_dir_path(in src.as_slice()) {
         return Option::None;
     }
-    if keys.names.find_row(in name) != Option::None {
+    if keys.names.find_row(in manifest.name.as_slice()) != Option::None {
         return keys.directories.find_row(in norm.as_slice());
     }
     load_pkg_graph(in norm.as_slice(), false, inout keys, inout pkgs)
@@ -2662,7 +2425,10 @@ fn attach_standard_imports(
     let manifest = if let Option::Some(pkg) = pkgs.try_get(owner) {
         let path = join_path(in pkg.dir.as_slice(), in "Loom.toml".as_bytes());
         match try_read_file(in path.as_slice()) {
-            Option::Some(bytes) => parse_manifest(in bytes.as_slice()),
+            Option::Some(bytes) => match parse_manifest(in bytes.as_slice()) {
+                Option::Some(manifest) => manifest,
+                Option::None => return true,
+            },
             Option::None => return true,
         }
     } else {
@@ -2979,8 +2745,11 @@ fn kind_min_str(kind_idx: u64) -> Str {
     }
 }
 
+// The integer kinds a builtin's suffix names (`kind_name_of`).
+const INTEGER_KINDS: u64 = 12;
+
 fn parse_kind_suffix(in s: Slice[u8], start: u64) -> u64 {
-    for i in 0..12 {
+    for i in 0..INTEGER_KINDS {
         if eq_bytes(in s[start..s.len()], in kind_name_of(i).as_bytes()) {
             return i;
         }
@@ -3024,6 +2793,94 @@ fn match_intrinsic_token(in tok: Slice[u8]) -> u64 {
         return 999;
     }
     ((fam *% 12) +% ki)
+}
+
+// The byte-order builtins' families, in `PreludeMasks.byte_orders` order. A
+// name's bit is its family times `INTEGER_KINDS`, plus its kind.
+const TO_LE_BYTES: u64 = 0;
+const TO_BE_BYTES: u64 = 1;
+const FROM_LE_BYTES: u64 = 2;
+const FROM_BE_BYTES: u64 = 3;
+const BYTE_ORDER_FAMILIES: u64 = FROM_BE_BYTES + 1;
+
+fn byte_order_prefix(family: u64) -> Str {
+    if family == TO_LE_BYTES {
+        "to_le_bytes_"
+    } else if family == TO_BE_BYTES {
+        "to_be_bytes_"
+    } else if family == FROM_LE_BYTES {
+        "from_le_bytes_"
+    } else {
+        "from_be_bytes_"
+    }
+}
+
+// The bit of byte-order builtin `tok`, or none.
+fn byte_order_bit(in tok: Slice[u8]) -> u64 {
+    for fam in 0..BYTE_ORDER_FAMILIES {
+        let prefix = byte_order_prefix(fam).as_bytes();
+        if tok.len() > prefix.len() && eq_bytes(in tok[0..prefix.len()], in prefix) {
+            let ki = parse_kind_suffix(in tok, prefix.len());
+            if ki < INTEGER_KINDS {
+                return wrapping_shl_u64(1, wrapping_u32(fam *% INTEGER_KINDS +% ki));
+            }
+        }
+    }
+    0
+}
+
+// Each byte-order builtin in `mask`, as `public_byte_order_source` writes it.
+fn append_byte_orders(mask: u64, inout r#out: ChunkSeq[u8]) {
+    for fam in 0..BYTE_ORDER_FAMILIES {
+        for ki in 0..INTEGER_KINDS {
+            if (mask & wrapping_shl_u64(1, wrapping_u32(fam *% INTEGER_KINDS +% ki))) != 0 {
+                let mut name = String::new();
+                name.push_str(in byte_order_prefix(fam));
+                name.push_str(in kind_name_of(ki));
+                let text = public_byte_order_source(in name.as_str());
+                r#out.extend(in text.as_bytes());
+            }
+        }
+    }
+}
+
+// The byte-order builtins `src` names and does not define, read from its code:
+// comments and string literals are skipped.
+fn scan_byte_orders(in src: Slice[u8]) -> u64 {
+    let n = src.len();
+    let mut used: u64 = 0;
+    let mut defined: u64 = 0;
+    let mut after_fn = false;
+    let mut pos: u64 = 0;
+    while pos < n {
+        let b = byte_at(in src, pos);
+        if b == QUOTE_BYTE || b == SLASH_BYTE {
+            let (next, skipped) = next_code_byte(in src, pos);
+            if skipped != 0 {
+                pos = next;
+                continue;
+            }
+        }
+        if b == SLASH_BYTE && pos +% 1 < n && byte_at(in src, pos +% 1) == STAR_BYTE {
+            pos = block_comment_end(in src, pos);
+            continue;
+        }
+        if !is_ident_byte(b) {
+            pos = pos +% 1;
+            after_fn = after_fn && is_space_byte(b);
+            continue;
+        }
+        let start = pos;
+        pos = identifier_end(in src, pos);
+        let tok = src[start..pos];
+        if after_fn {
+            defined = defined | byte_order_bit(in tok);
+        } else {
+            used = used | byte_order_bit(in tok);
+        }
+        after_fn = eq_bytes(in tok, in "fn".as_bytes());
+    }
+    used & ~defined
 }
 
 fn next_code_byte(in src: Slice[u8], pos0: u64) -> (u64, u64) {
@@ -3442,6 +3299,7 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
 copy struct PreludeMasks {
     intrinsic_lo: u64,
     intrinsic_hi: u64,
+    byte_orders: u64,
     floats: u64,
     float_defs: u64,
     options: u64,
@@ -3455,6 +3313,7 @@ fn empty_prelude_masks() -> PreludeMasks {
     PreludeMasks {
         intrinsic_lo: 0,
         intrinsic_hi: 0,
+        byte_orders: 0,
         floats: 0,
         float_defs: 0,
         options: 0,
@@ -3468,6 +3327,7 @@ fn empty_prelude_masks() -> PreludeMasks {
 fn merge_preludes(inout all: PreludeMasks, part: PreludeMasks) {
     all.intrinsic_lo = all.intrinsic_lo | part.intrinsic_lo;
     all.intrinsic_hi = all.intrinsic_hi | part.intrinsic_hi;
+    all.byte_orders = all.byte_orders | part.byte_orders;
     all.floats = all.floats | part.floats;
     all.float_defs = all.float_defs | part.float_defs;
     all.options = all.options | part.options;
@@ -3538,6 +3398,7 @@ fn scan_lexical_preludes(
     let (intrinsic_lo, intrinsic_hi, streams, stream_defs, generators, flags) = scan_item_names(
         in src
     );
+    let byte_orders = scan_byte_orders(in src);
     let mut options: u64 = 0;
     let mut option_defs: u64 = 0;
     let atomic = scan_methods_and_atomics(in src, inout options, inout option_defs);
@@ -3547,6 +3408,7 @@ fn scan_lexical_preludes(
     PreludeMasks {
         intrinsic_lo,
         intrinsic_hi,
+        byte_orders,
         floats,
         float_defs,
         options,
@@ -3659,6 +3521,7 @@ fn append_extra_intrinsics(
         }
     }
     return_vector[bool](inout scratch.flags, sink need);
+    append_byte_orders(masks.byte_orders, inout r#out);
 }
 
 // Which of the option prelude's methods `tok` names: 0 `is_some`, 1
@@ -4649,8 +4512,10 @@ pub fn lint_override_dir(in root: Slice[u8]) -> ChunkSeq[u8] {
 // An override's dependency fragment is consumed by its enclosing compiler
 // graph. A real nested package keeps its own manifest and lint policy.
 pub fn lint_override_fragment(in text: Slice[u8]) -> bool {
-    let manifest = parse_manifest(in text);
-    manifest.name.is_empty() && !manifest.deps.is_empty()
+    match parse_manifest(in text) {
+        Option::Some(manifest) => manifest.name.is_empty() && !manifest.deps.is_empty(),
+        Option::None => false,
+    }
 }
 
 // Collects, before package `pi`'s own modules, the override files the root
@@ -7574,6 +7439,7 @@ test {
 
     use @vesper/check-names-packages::{
         assembly_begin_bytes,
+        assemble_all_bytes,
         assemble_next_bytes,
         assembly_metadata,
         assembly_parse_errors,
@@ -7584,6 +7450,7 @@ test {
     use @vesper-std/arena::{idx_from_raw};
     use @vesper-std/intern::{symbol_from_id};
     use self::sugar_policy::{decode};
+    use self::simd_check::{check_package_vectors};
 
     fn fixture_bytes(in text: Str) -> ChunkSeq[u8] {
         let mut source = ChunkSeq::new[u8]();
@@ -7678,6 +7545,61 @@ test {
             mods.push(sink module_entry(0, sink path, 2, fixture_bytes(in peer)));
         }
         prepare_sugar_graph(in pkgs, inout files, inout mods, false)
+    }
+
+    fn package_vector_diagnostic(
+        in caller: Str,
+        in library: Str,
+        in peer: Str,
+        in expected: Str,
+    ) -> bool {
+        let Option::Some(bytes) = fixture_graph_callers(in caller, in library, in peer) else {
+            return false;
+        };
+        let mut a = assembly_begin_bytes(in bytes.as_slice());
+        let modules = assemble_all_bytes(inout a, in bytes.as_slice());
+        if assembly_parse_errors(in a) != 0 {
+            return false;
+        }
+        let mut detail = ChunkSeq::new[u8]();
+        let ok = check_package_vectors(
+            in a,
+            in bytes.as_slice(),
+            in modules.as_slice(),
+            false,
+            inout detail,
+        );
+        if expected.is_empty() {
+            ok && detail.is_empty()
+        } else {
+            !ok && starts_with(in detail.as_slice(), in expected.as_bytes())
+        }
+    }
+
+    fn test_imported_simd_call_requires_its_own_guard() -> bool {
+        let library = "pub fn sum() -> u64 eff [Isa[Avx2]] { Vec::splat[u64, 4](2).reduce_add() }";
+        let unchecked = "use @fixture/dep::sum; pub fn main() -> u64 { sum() }";
+        let guarded = "use @fixture/dep::sum; pub fn main() -> u64 { if Isa::supported[Avx2]() { sum() } else { 0 } }";
+        package_vector_diagnostic(in unchecked, in library, in "", in "E1403")
+            && package_vector_diagnostic(in guarded, in library, in "", in "")
+    }
+
+    fn test_scalar_entry_errors_do_not_decide_the_simd_check() -> bool {
+        let separate = "fn other(in t: Str) -> Option[u8] { t.try_byte_at(0i64) } fn f() eff [Isa[Avx2]] { let _ = Vec::splat[u64, 4](1); }";
+        let mixed = "fn bad() -> u64 { 1i64 } fn kernel() -> u32 { Vec::splat[u32, 4](0).reduce_add() }";
+        let typed = "fn kernel() -> u64 eff [Isa[Avx2]] { Vec::splat[u32, 4](0).reduce_add() }";
+        package_vector_diagnostic(in separate, in "", in "", in "")
+            && package_vector_diagnostic(in mixed, in "", in "", in "E1403")
+            && package_vector_diagnostic(in typed, in "", in "", in "E0200")
+    }
+
+    fn test_simd_scope_follows_parent_imports_and_aliases() -> bool {
+        let root = "pub fn count() -> u64 eff [Isa[Sve2]] { Sve2::active_mask[u8](0, 3).count_ones() }";
+        let caller = "use super::count; pub fn other() -> u64 { count() }";
+        let alias = "pub type Register = VVec[Sve2, u16];";
+        let user = "use @fixture/dep::Register; struct State { saved: Register }";
+        package_vector_diagnostic(in root, in "", in caller, in "E1403")
+            && package_vector_diagnostic(in user, in alias, in "", in "E1405")
     }
 
     fn test_imported_sugar_policies_keep_caller_order() -> bool {

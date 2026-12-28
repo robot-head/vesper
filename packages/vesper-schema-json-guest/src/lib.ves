@@ -1,4 +1,5 @@
 use @vesper-codegen/schema-json::{Family, JsonBudget, classify};
+use @vesper-codegen/schema-json::annotations::blank_annotations;
 use @vesper-codegen/schema-json::schema_emit::identifier;
 use @vesper-codegen/schema-json::schema_map::{
     LOOM_RECORD_MAX_FIELDS,
@@ -8,7 +9,7 @@ use @vesper-codegen/schema-json::schema_map::{
     emit_record_files,
 };
 use @vesper-codegen/schema-json::schema_origins::valid_guest_path;
-use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged};
+use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, remove_staged, write_stderr};
 
 const SOURCE_OUTPUT: Str = "/out/mod.ves";
 const MAP_OUTPUT: Str = "/out/mod.ves.map";
@@ -17,6 +18,9 @@ pub const STEP_SUCCESS: u32 = 0;
 pub const STEP_FAILURE: u32 = 1;
 const MAX_INPUT_BYTES: u64 = 65536;
 const MAX_POINTER_BYTES: u64 = 2048;
+const LF: u8 = 10;
+const UNREADABLE_DOCUMENT: Str = "the input is not a readable document of the expected kind (OpenAPI 3.1 or AsyncAPI 3.0, at most 65536 bytes of JSON)";
+const UNSUPPORTED_RECORD: Str = ": this schema is not supported as a record";
 
 pub fn budget() -> JsonBudget {
     JsonBudget {
@@ -70,6 +74,25 @@ pub fn write_outputs(in output: RecordFiles) -> bool eff [Ffi[StdFs]] {
         remove_staged(in SOURCE_OUTPUT.as_bytes());
     }
     wrote_map
+}
+
+// Say on standard error why the step fails; the step runner passes it on.
+pub fn report(in reason: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in reason);
+    line.push(LF);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return value => value,
+        raise(_error, _resume) => (),
+    }
+}
+
+// The document as the code generators read it: descriptive keywords do not
+// make a schema unsupported.
+pub fn without_annotations(in input: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    blank_annotations(in input, budget())
 }
 
 // Reads are limited to regular files under the sandbox's input mount.
@@ -139,7 +162,14 @@ pub fn compile_record_step(
     {
         return STEP_FAILURE;
     }
-    let input = match read_schema_document(family, in source) {
+    let document = match read_schema_document(family, in source) {
+        Option::Some(value) => value,
+        Option::None => {
+            report(in UNREADABLE_DOCUMENT.as_bytes());
+            return STEP_FAILURE;
+        },
+    };
+    let input = match without_annotations(in document.as_slice()) {
         Option::Some(value) => value,
         Option::None => return STEP_FAILURE,
     };
@@ -152,7 +182,13 @@ pub fn compile_record_step(
         file_limits(),
     ) {
         Option::Some(value) => value,
-        Option::None => return STEP_FAILURE,
+        Option::None => {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in pointer.as_bytes());
+            why.extend(in UNSUPPORTED_RECORD.as_bytes());
+            report(in why.as_slice());
+            return STEP_FAILURE;
+        },
     };
     if write_outputs(in output) {
         STEP_SUCCESS

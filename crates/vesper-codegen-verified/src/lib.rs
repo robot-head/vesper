@@ -15,9 +15,10 @@
 //! - It does not verify TEE quotes. A caller that verified a quote with
 //!   `vesper-aegis` passes the quote's report data; this crate checks only that
 //!   it binds the fixed-point digest.
-//! - There is no self-hosted compiler yet, so no real Stage 2 / Stage 3 exists.
-//!   The Stage 0 seed reproducibility evidence is recorded separately in
-//!   [`seed`] (`bootstrap/stage0_seed.lock`).
+//! - It records no Stage 2 / Stage 3 fixed point of the self-hosted compiler.
+//!   It holds the Stage 0 seed evidence ([`seed`],
+//!   `bootstrap/stage0_seed.lock`) and the Stage 1 frontend evidence
+//!   ([`stage1`], `bootstrap/stage1.lock`).
 #![forbid(unsafe_code)]
 
 mod audit;

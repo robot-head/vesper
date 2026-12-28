@@ -989,21 +989,34 @@ fn schedule_push(inout s: Schedule, after: u64, m: u64, per_step: u64, interval:
     s.rescales.push(count);
 }
 
-// The configured rescales, then the decided ones.
+// The configured rescales and the decided ones, in the order of their epochs:
+// a later run may configure one past a decision an earlier run recorded.
 fn schedule_of(in cfg: ClusterConfig, in decided: ChunkSeq[LiveRescale]) -> Schedule
     eff [Fail[ClusterError]] {
     let mut s = schedule_new(cfg.workers);
-    for i in 0..cfg.live_rescales.len() {
-        let r = match cfg.live_rescales.try_get(i) {
-            Option::Some(r) => r,
-            Option::None => LiveRescale { after_epoch: 0, workers: 0 },
+    let none = LiveRescale { after_epoch: 0, workers: 0 };
+    let mut i: u64 = 0;
+    let mut j: u64 = 0;
+    while i < cfg.live_rescales.len() || j < decided.len() {
+        let configured = i < cfg.live_rescales.len()
+            && (j >= decided.len()
+                || cfg.live_rescales.try_get(i).unwrap_or(none).after_epoch
+                    <= decided.try_get(j).unwrap_or(none).after_epoch);
+        let r = if configured {
+            let r = cfg.live_rescales.try_get(i).unwrap_or(none);
+            if r.workers == 0 || r.workers > MAX_WORKERS {
+                Fail::raise(ClusterError::ClusterWorkers);
+            }
+            if remainder(checked_add(r.after_epoch, 1), cfg.checkpoint_interval) != 0 {
+                Fail::raise(ClusterError::ClusterRescaleSchedule);
+            }
+            i = i +% 1;
+            r
+        } else {
+            let r = decided.try_get(j).unwrap_or(none);
+            j = j +% 1;
+            r
         };
-        if r.workers == 0 || r.workers > MAX_WORKERS {
-            Fail::raise(ClusterError::ClusterWorkers);
-        }
-        if remainder(checked_add(r.after_epoch, 1), cfg.checkpoint_interval) != 0 {
-            Fail::raise(ClusterError::ClusterRescaleSchedule);
-        }
         schedule_push(
             inout s,
             r.after_epoch,
@@ -1011,18 +1024,6 @@ fn schedule_of(in cfg: ClusterConfig, in decided: ChunkSeq[LiveRescale]) -> Sche
             cfg.migration_bins_per_step,
             cfg.checkpoint_interval,
         );
-    }
-    for i in 0..decided.len() {
-        match decided.try_get(i) {
-            Option::Some(d) => schedule_push(
-                inout s,
-                d.after_epoch,
-                d.workers,
-                cfg.migration_bins_per_step,
-                cfg.checkpoint_interval,
-            ),
-            Option::None => {},
-        }
     }
     s
 }

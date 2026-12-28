@@ -36,7 +36,7 @@ addition, subtraction and multiplication. The test checks the results of
 wrapping, saturating and checked operations. It also checks malformed
 source trees and refusals of invalid mount images.
 
-The full test needs Git LFS, Wasmtime 51.0.1, WAC 0.12.1, Lean 4.35.0,
+The full test needs Git LFS, Wasmtime 51.0.1, WAC 0.12.1, Lean 4.37.1,
 `sha256sum` and the static library used by `@vesper/crypto`. Aspect
 locates the library through the workspace Bazel target. Alternatively
 pass `--crypto-archive /absolute/path/to/libvesper_crypto_sys.a` to any

@@ -10,11 +10,155 @@ vesper emit examples/interfaces/v2.ves --emit interface --package @example/recei
 vesper semver /tmp/receipts-v1.vhir /tmp/receipts-v2.vhir --json
 ```
 
-The example strengthens `Receipt` from linear to copy and classifies as a compatible minor change. Export `v3-breaking.ves` with the same package namespace and compare against v2 to see an added `Fail[u32]` requirement classified as major. Breaking and unknown results exit nonzero; `--json` still writes the structured report to stdout. Caller witnesses are descriptions, not compiler-checked source snippets.
+The move from `linear` to `copy` lets a caller do more with a `Receipt`. The comparison returns `minor`. Export `v3-breaking.ves` under the same package name and compare it with v2 to see why the extra `Fail[u32]` requirement gives `major`. Without version flags, `major` and `unknown` exit nonzero. With `--json`, the command still writes the report to standard output. Each `caller_witness` describes a caller or an obligation in words. [Chapter 12](https://vesper-lang.org/docs/chapter-12.html) works through the reports.
 
-Export runs after parsing/checking and before optimization. Its deterministic JSON includes declared public contracts, not source spans, bodies or parameter/local names. Ordinary source declarations are public; `pub` is accepted explicitly for functions, methods, ordinary structs, enums, effects, and their fields. Private visibility and access enforcement are not implemented. Builtins retain reserved `std/core` identities. `--package` supplies an identity namespace, not authenticated namespace ownership.
+Export runs after checking and before optimization. A single file uses the namespace given by `--package` and includes builtins such as `std/core::effect::Fail`. Calling a prelude helper in a function body does not add the helper to the file’s exports. A directory uses its manifest and exports the package’s public declarations and root re-exports. A `sys` module contributes its public names only when its manifest entry sets `visibility = "pub"`. Compare like inputs. For a package release, export the whole directory both times. Mixing the two forms can report removed builtins. Both preserve checked grades and heap guarantees. The directory also supplies the package ceiling. A supplied name does not authenticate its owner.
 
-The `.vhir` suffix here denotes an experimental schema/semantics-versioned source-contract DTO, not a binary ABI, MIF hash, artifact-cache key, proof certificate, or finalized interchange format. Named/latent capability scopes, effectful arrows, captured generic arrows and named enum payloads remain explicit Unsupported contracts; even identical unsupported exports cannot certify compatibility.
+The experimental `.vhir` JSON describes source contracts. A declaration can have a structured form or a normalized written signature, including for an effectful function argument or an enum with named payloads. An `unsupported` entry makes even a comparison with the same file `unknown`. Binary layout and calling conventions require separate evidence.
+
+The interface records a public alias's expanded type and a public
+constant's declared type. For integers and Booleans that a pattern can
+name, it includes the folded value. A change from `3` to `1 + 2` keeps
+the same value. A change to `4` can break an array length or a match
+and requires a major release.
+
+For a function with an input `n: u8`, the exporter writes
+`Fuel @ <= 2 * n + 1` as `"ceiling":[1,2]`. This fits a caller's old
+limit of 511 units. A limit of 510 fails at 255. The report includes a
+caller with the old limit, which you can check with `--caller`. A
+`Pulse` pair records work and span separately. With `Fuel @ exact`,
+a change to the inferred cost can require a major release even when
+the written signature stays the same.
+
+A public `wire struct` includes its byte layout in the source interface.
+The signature records the checked offsets, type and byte order of each
+field, explicit padding, constant values, nested layouts, size and alignment.
+Changing the magic bytes from `*b"VES"` to `*b"VEN"` reports `E0720`
+even though both fields occupy three bytes.
+
+To check an external schema, pass `--schema-baseline OLD` and `--schema-candidate NEW` together. Use a pair of OpenAPI 3.1 scalar contracts, AsyncAPI Kafka channel descriptions, Protobuf source files or Protobuf descriptor sets. The CLI checks the schema pair first. A rejected pair stops the command even when the version numbers allow a breaking source change.
+
+For example, removing `uint64 id = 2;` from a Protobuf message requires
+both `reserved 2;` and `reserved "id";` in its place. Later versions must
+keep those reservations. Reusing either the name or the number gives
+`E0720`, even with a major bump and `--abi` on the same command.
+
+### Check an actual caller
+
+For a breaking issue, look for `caller_source` next to `caller_witness`. The former is a generated Vesper client. It can keep a linear value live across a call, hold a field loan, install an old handler or supply a counterexample from a failed implication. A rejected `vesper publish` includes the examples in `details.release_report.comparison.issues`. Save one as `client.ves` to try the same source against both releases. Some obligations have only a description, including ones too large to print.
+
+For example, narrowing `where (n & 1) == 0` to `where (n & 3) == 0` on a `u64` produces a caller that passes 2. With `Fuel @ <= n` on the function, that caller reserves two units. To check an increase in cost on a variable input, the generated caller keeps the old `where` condition. A checked word counterexample uses the same input values in the diagnostic and in the generated Vesper. A standalone `ensures` promise marked `proof_only_post` can weaken while both versions still compile with the caller. The report distinguishes this contract change from a rejection by the type checker.
+
+A change to a default can break a call with no change to the function body. Suppose `count[r: eff = []]() -> u64 eff [r]` gets a default of `[Fail[u32]]`. A pure caller of `count()` gets `E0401`. A caller that writes `count[eff []]()` keeps its choice. When testing a type default, bind the result first with `let value = empty();`. An expected result type on the call itself can supply the argument by inference.
+
+For the receipt example you can also write your own `client.ves`.
+
+```vesper
+fn main() -> u64 {
+    let Receipt { id } = receipt(42);
+    id
+}
+```
+
+```text
+vesper semver examples/interfaces/v2.ves examples/interfaces/v3-breaking.ves --caller client.ves --json
+```
+
+The command exports both libraries and checks the same caller against each.
+For two source files it appends the caller to copies. For two package
+directories it creates a downstream package, so the caller must import
+the library. A caller can also import packages from the library’s
+nonoptional local dependency graph. For example, a client that passes
+`SeqSnap` can import it from `@vesper-std/collections`. Each check
+uses that revision’s copy of the dependency. If the library drops it,
+the caller keeps the baseline copy.
+
+A rejected baseline or a failure outside the caller stops
+the comparison. A rejection at the candidate call adds `SV-Caller`.
+Here `caller_check` contains `E0401` and the byte span in `client.ves`.
+A successful caller check covers only that use.
+
+To tie the check to two saved interfaces, pass the `.vhir` files as the
+positional inputs and supply `--source-baseline OLD --source-candidate NEW`.
+Use the same `--package` as in the original file exports. A mismatch
+between either export and its sources stops the command.
+
+For a package with a target-specific source directory, pass the same
+`--target` to `vesper emit --emit interface` and `vesper semver`. For example,
+`vesper semver before after --target x86_64-pc-windows-msvc --caller client.ves`
+uses `src-windows` where present and `src` otherwise, even on a Linux host.
+The compiler selects the same source tree for the downstream check and
+for a native build requested with `--abi`.
+
+### Check a native library
+
+Use the same library name and target for both releases.
+
+```text
+vesper build --lib --lib-name receipts --embed-abi old.ves -o old.o
+vesper build --lib --lib-name receipts --embed-abi new.ves -o new.o
+vesper semver --abi old.o new.o --json
+```
+
+Each library output is one relocatable object, even if you name it
+`libreceipts.a` or leave off the extension. The command reads ELF, Mach-O
+and COFF objects. Extract individual members before comparing archives.
+
+The private record binds a source interface and native ABI to the object
+bytes. The command verifies the digest and symbols and checks the recorded
+target against the processor and object format. It then compares source
+promises, exported signatures and ordered layouts. Parameter names do
+not affect a positional call. Swapping two fields can yield `E0720` even
+for identical source interfaces.
+`abi_check.evidence` identifies what the command checked.
+
+| Evidence | Inputs |
+| --- | --- |
+| `embedded` | Two objects with embedded records |
+| `objects` | Two objects and the source pair that reproduces them byte for byte |
+| `rebuilt` | Two source files or package roots built by the command |
+| `manifests` | Two native JSON declarations, with no object verification |
+
+To compare two native manifests, save each library's JSON with
+`vesper build --lib --interface FILE`, then run
+`vesper semver --abi old.json new.json --json`. Each function's
+foreign libraries must occur in the manifest. Functions, constant
+getters, runtime services and destructors share one set of link names.
+A duplicate symbol, an invalid parameter passing mode or an inconsistent
+layout gives `E0720` before the release policy can accept a version.
+
+A producer can also describe an export in JSON.
+
+```json
+{
+  "exports": [{
+    "name": "total",
+    "signature": "x86_64-linux/C/total(u64)->u64",
+    "fields": "id,total",
+    "model": "ReceiptV1",
+    "size": 16,
+    "alignment": 8,
+    "offsets": [0, 8],
+    "bound": 10,
+    "exact": false
+  }]
+}
+```
+
+With two such lists, `vesper semver --abi old.json new.json --json`
+checks every old name. Reducing the bound to 9 is compatible here.
+Changing the offsets to `[8, 0]` gives `E0720`. The report contains
+`compatible` and `diagnostics`. The producer supplies the identities
+and layout. These lists cannot establish the source-level version bump,
+so omit both version flags. Use the same format on both sides.
+
+For objects without records, add `--source-baseline old.ves`,
+`--source-candidate new.ves` and `--lib-name receipts`. For a cross-build,
+supply the original `--target` too. To require both a saved source
+comparison and a native comparison, use `vesper semver old.vhir new.vhir
+--abi-baseline old.o --abi-candidate new.o`. Each embedded source
+interface must match its supplied file. A record by itself does not
+authenticate the builder or prove the behavior of the machine code.
 
 ### Release-version policy
 
@@ -22,7 +166,7 @@ The `.vhir` suffix here denotes an experimental schema/semantics-versioned sourc
 vesper semver /tmp/receipts-v1.vhir /tmp/receipts-v2.vhir --old-version 1.0.0 --new-version 1.1.0 --json
 ```
 
-Supplying both version flags checks whether the proposed release bump covers the actual interface classification. Patch requires at least a patch increase, Minor at least a minor increase, and Major a numeric major increase. Larger bumps are allowed. Unknown interface comparisons always fail, including across a major bump. Without these flags, the command reports only the source-compatibility classification.
+Supplying both version flags checks whether the proposed release bump covers the actual interface classification. Patch requires at least a patch increase, Minor at least a minor increase, and Major a numeric major increase. Larger bumps are allowed. Unknown interface comparisons always fail, including across a major bump. Without the version flags, the command reports the comparison alone.
 
 Release policy version 1 compares SemVer precedence, so changing build metadata alone is not an increase. It applies the same conservative numeric-component rules to `0.x`; there is no automatic exception for breaking pre-1.0 changes. Prerelease comparisons are explicitly unsupported by this policy. Invalid version strings and unpaired/duplicate flags are errors.
 
@@ -35,7 +179,7 @@ vesper publish path/to/package --vpkg /tmp/package.vpkg
 vesper publish path/to/package --store /tmp/cas -o /tmp/receipt.json --json
 ```
 
-Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. It uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds.
+Given a directory, `vesper publish` reads its `Loom.toml`, runs `vesper check` on the package and builds its `.vpkg` source archive. Without `--registry` or `--url` (see [registry commands](#registry-commands)) it uploads nothing and needs no registry. `--vpkg` writes the archive, `--store` puts it into a local CAS directory as a source blob, and `-o` writes the receipt. The receipt has `status: "packaged"`, the package name and version, `source_id`, `archive_bytes`, the list of `files` and the `cas` record; the text output also lists every file, so read it to see what the archive holds.
 
 With a release mode, a directory is also held to the SemVer gate:
 
@@ -45,7 +189,29 @@ vesper publish path/to/package --initial
 vesper publish path/to/package --baseline old-package.vhir --old-version 1.0.0
 ```
 
-The interface holds the public items of the package's own modules and what its root module re-exports, not its dependencies' items. It names each item `<package>::<kind>::<name>`, with the module path in `<name>` as in `@scope/name::fn::module::item`, and a dependency's type under the dependency's package. The receipt adds `interface_id`, `interface_mif` and `semver_gate`, and `--store` also keeps the interface blob. The next release takes this release's `vesper emit --emit interface` output as its `--baseline`. A public trait, a conformance, a generator function, a declaration with a trait bound and any declaration the structured form cannot describe are listed with their written signature (`"declaration": "signature"`). Changing one needs a major release; adding one needs a minor release, except that a new conformance for every type to an existing trait needs a major release. The interface also marks each function that does not grow the heap, whether it writes `eff []` or the package's `capability_ceiling` omits `Alloc`, and letting one grow the heap needs a major release. A declaration whose signature holds a constant expression is listed as `unsupported`: the package can publish with `--initial`, and a later release with `--baseline` is rejected, because an unsupported entry cannot be compared. Private ones leave the interface as it is. With `--solution <Loom.lock>`, a directory's snapshot is checked against its `Loom.toml` and the receipt holds its CycloneDX SBOM in `gates.sbom`. `--advisories` with `--audit-policy` audits that snapshot, refuses a release with findings and puts the report in `gates.audit`. `--olean-root` with `--olean-module` and `--theorem` replays those theorems in the Lean kernel and puts the report in `gates.proof_audit`. `--expected` with `--policy` and `--bundle` checks the builder quorum and puts the report in `gates.attestation`. The expected identity's `source_tree` is the id that `vesper cas put-tree --domain source` gives the unpacked archive. A directory reads its own `Loom.toml` and refuses `--manifest`.
+The interface holds the public items of the package's own modules and
+its root re-exports. It names each item `<package>::<kind>::<name>`,
+with the module path in `<name>`, as in `@scope/name::fn::module::item`.
+A dependency's type keeps its defining package. The receipt adds
+`interface_id`, `interface_mif` and `semver_gate`. With `--store` it also
+keeps the interface blob. The next release takes this release's
+`vesper emit --emit interface` output as its `--baseline`.
+
+The exporter uses a written signature (`"declaration": "signature"`)
+for traits, conformances, generators, aliases, constants and items with
+trait bounds. Changing a signature requires a major release. Adding one
+requires a minor release, except that a new conformance for every type
+to an existing trait requires a major release. The interface marks
+functions that cannot grow the heap, whether they write `eff []` or the
+package's `capability_ceiling` omits `Alloc`. Losing that guarantee also
+requires a major release.
+
+When the exporter cannot represent a public contract, it records an
+`unsupported` entry. A package with such an entry can publish with
+`--initial`. A subsequent release with `--baseline` fails because the
+comparison is unknown.
+
+With `--solution <Loom.lock>`, a directory's snapshot is checked against its `Loom.toml` and the receipt holds its CycloneDX SBOM in `gates.sbom`. `--advisories` with `--audit-policy` audits that snapshot, refuses a release with findings and puts the report in `gates.audit`. `--olean-root` with `--olean-module` and `--theorem` replays those theorems in the Lean kernel and puts the report in `gates.proof_audit`. `--expected` with `--policy` and `--bundle` checks the builder quorum and puts the report in `gates.attestation`. The expected identity's `source_tree` is the id that `vesper cas put-tree --domain source` gives the unpacked archive. A directory reads its own `Loom.toml` and refuses `--manifest`.
 
 `--as-published` makes `vesper check` and `vesper emit --emit interface` read a package directory as a registry release, as whoever depends on it reads it: its `path` dependencies are not followed, `@vesper-std/` dependencies come from the compiler's catalog, and every other dependency is the release that `Loom.lock` selects under `.vesper/sources/`. A test registry uses it to export a release's interface from the uploaded archive.
 
@@ -80,7 +246,7 @@ loom-local serve /tmp/registry --port 8787
 The build links `vesper_crypto_sys` and `vesper_warp_keys`, as [`@vesper/loom-fetch`](../packages/vesper-loom-fetch/README.md) does; `<crypto>` and `<warp-keys>` are the directories that hold them.
 
 - `init` makes an empty registry and signs its TUF root into `root.json`. The root names a key of its own for the targets, snapshot and timestamp metadata, and only `init` reads the root key's seed: the registry runs on the daily keys and the signed root, as it would with the root key kept offline.
-- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead.
+- `publish` packs a package directory as `vesper publish` does, exports the release's interface from the archive, holds it to the SemVer gate, and signs the index record, the transparency log and the TUF metadata. It runs the compiler that `VESPER_COMPILER` names, or the `vesper` beside the program or on `PATH`, under the `vesper-confine` that `VESPER_CONFINE` names or that sits beside the compiler. `--unconfined` runs the compiler with your own rights instead. The gate compares a release with the highest stable release below it that has its major number, and a prerelease is not compared. When a higher stable release with that major number is published, the new version has to be a patch of an earlier release with its minor number.
 - `yank` withdraws a release: it logs and indexes its record again as yanked. New resolutions pass it over, a lockfile that holds it still fetches it, and the version stays taken. There is no way to take a yank back.
 - `serve` answers on 127.0.0.1, on port 8787 unless `--port` names another, and prints the `[registries.default]` table for a consumer's `Loom.toml`. A new publication shows without a restart.
 
@@ -110,12 +276,16 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 | Endpoint | Does |
 | --- | --- |
 | `POST /v1/auth/oidc/exchange` | Gives a capability token for an identity token |
+| `POST /v1/auth/oidc/whoami` | Names the account of an identity token |
 | `POST /v1/publish/begin` | Opens an upload |
 | `PUT /v1/publish/upload/:id` | Takes the archive |
 | `POST /v1/publish/commit` | Publishes it: 201, 409 for a taken version, 422 for a refused release |
 | `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
+| `POST /v1/packages/@scope/name/owners` | Lists the accounts that hold a package, after adding or removing one |
 
-The server refuses a proof it has taken before. It remembers each for as long as the proof could be taken, and forgets them when it stops.
+The server refuses a proof it has taken before. It remembers each proof that came with a good token for as long as the proof could be taken, and forgets them when it stops.
+
+An account keeps four uploads open: beginning a fifth gives up the oldest. A `Loom.toml` may be 64 KiB and the archives of one package 512 MiB together, and an upload may not hold files under `.vesper/`, `packages/vesper-std/` or `share/vesper/std/`. The journal keeps who published or yanked each release as their identity token named them: for GitHub, the repository and owner ids, the workflow, the commit and the run.
 
 ### Signing in from GitHub Actions
 
@@ -128,11 +298,34 @@ loom-local serve /tmp/registry --github-keys github-keys.json
 
 `--github-keys` names a file or a URL that holds GitHub's key set. A public registry reads the one GitHub publishes, at `https://token.actions.githubusercontent.com/.well-known/jwks`, unless the option names another. The server reads the set at start, and does not start without a usable key. It reads the set again after an hour, and when no key of it signed a token, at most once a minute. A set that no read has replaced for a day is not trusted: exchanges answer 503.
 
-The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the registry's audience, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`. The audience is a public registry's URL, such as `https://registry.example.org`, and `vesper-local-registry` on a test registry.
+The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the registry's audience, and passes it to `loom-local upload` or `yank` in `VESPER_ID_TOKEN`. The [registry commands](#registry-commands) ask for the token themselves. The audience is a public registry's URL, such as `https://registry.example.org`, and `vesper-local-registry` on a test registry.
 
 A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime.
 
 A grant is not enough on its own. A workflow may act on `@scope/name` only if the scope is its repository owner's GitHub name, ignoring case, so only workflows of GitHub's `acme` reach `@acme/...`. The first time it gives a capability token for a scope, the server writes the owner's numeric id to the `scopes` file in the directory, and from then on refuses an account of that name with another id. It also refuses a new scope that differs from a recorded one, or from `std`, only by case, `-`, `_` or the lookalikes `0 1 3 4 5 7` for `o l e a s t`. Names without a scope are refused. A GitHub name that starts with a digit has no scope it can use, because a scope starts with a letter.
+
+## Registry commands
+
+`vesper publish --registry`, `vesper add`, `vesper login`, `vesper yank` and `vesper owner` are what a package's users and authors run against a registry. `vesper-registry`, built from `packages/vesper-tool-registry` with the same libraries as `loom-local`, serves them from beside `vesper` or from `PATH`. It runs on Linux and macOS.
+
+```sh
+vesper publish path/to/package --registry default
+vesper add @scope/name --effects Alloc
+vesper login
+vesper yank @scope/name@1.0.0 --reason "a bad build"
+vesper owner add @scope/name owner/repository
+```
+
+`add @scope/name[@REQUIREMENT]` takes the registry from the `[registries]` table of `Loom.toml`, verifies what it serves as `vesper fetch` does, picks the newest release that meets the requirement and writes it into `[dependencies]`. Without a requirement it writes `^` and that version. `--effects` lists the capabilities granted to the dependency and `--features` the features requested. A release that asks for a capability that was not granted is refused and nothing is written, as is a grant outside the package's own `capability_ceiling`. A package forbids unsafe FFI unless its manifest says `forbid_unsafe_ffi = false`, and one that does takes neither a release that asks for foreign code nor one that turns the ban off. `--registry` names a registry, `--manifest` the file to edit and `--state` the registry state directory, `~/.vesper/registry` otherwise.
+
+`publish`, `login`, `yank` and `owner` send requests to the registry's `api_url`, taken from `--url` or from `Loom.toml`:
+
+- `publish PACKAGE_DIR` sends the package's `.vpkg` archive to the registry named by `--registry` or `--url`. `--registry NAME` reads the `[registries]` table of the package's own `Loom.toml`, or of the file `--manifest` names. The registry runs its own checks; none of the local release gates run.
+- `login` checks that the registry accepts this job's identity and prints the account.
+- `yank` withdraws a release. It requires a reason.
+- `owner list`, `owner add` and `owner remove` show and change the accounts that may publish and yank a package. A package keeps at least one owner, and where the registry takes GitHub's tokens, an owner is a repository of the account that has the scope.
+
+A registry signs in GitHub Actions workflows. In a job with `permissions: id-token: write` the commands ask the runner for an identity token for the registry's audience; `VESPER_ID_TOKEN` gives a token that is already at hand, such as one from a test registry. Nothing is stored. Anywhere else the commands say that they cannot sign in, and why.
 
 ## A public registry
 
@@ -153,9 +346,11 @@ vesper-loom-root sign root.key root.request root.json 2036-01-01T00:00:00Z   # o
 loom-local init /var/lib/registry --kms RING --root root.json --public-url https://registry.example.org
 ```
 
+A public registry's metadata expires, so that an old copy of it stops being taken: `timestamp.json` is good for a day and the other documents for a week. `serve` signs them again as it runs, the timestamp each hour and the rest each day, each time with higher version numbers. A server that is down for more than a day serves metadata that clients refuse until it runs again. The root's expiry is the date `sign` was given.
+
 `root.request` is the public half of the `loom-metadata` key and `root.json` is served to every client, so neither is secret. `root.key` is: whoever holds it can replace every key of the registry, and a root cannot be rotated, so a lost key or an expired root means a new registry that clients pin anew. `init` refuses a root that its own root key did not sign, that has expired, that trusts the test root key, or that does not name the ring's `loom-metadata` key.
 
-`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
+`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, one request at a time, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. That web server reads a request whole before passing it on, so it has to bound the size of a request, the time a client may take to send one and the connections one address may hold, as [`deploy/registry`](../deploy/registry/README.md#limits) does. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
 
 ## Running a program confined
 
@@ -163,13 +358,13 @@ loom-local init /var/lib/registry --kms RING --root root.json --public-url https
 vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...
 ```
 
-`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
+`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. They change no file's mode, owner, times or extended attributes, not even under a `--write` path. Of the files and sockets that `vesper-confine` was started with, they inherit only standard input, output and error. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
 
 It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
 ### Under gVisor
 
-`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
+`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. `runsc` inherits standard input, output and error and no other open file or socket. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
 
 ```sh
 vesper build packages/vesper-tool-gvisor -o vesper-gvisor
@@ -319,7 +514,7 @@ Successful JSON output is `{"status":"resolved","solution":...}`. Solver errors 
 
 Lockfiles are written via a temporary file and atomic replacement after successful resolution and serialization. Staging names have a fixed short prefix independent of the destination filename, so a valid maximum-length output name remains usable. A resolution or temporary-write failure leaves an existing lockfile intact. As with the standalone calculus, capability checks validate declared metadata, not actual compiler-body authority. Package-qualified authority analysis and provenance verification remain separate integration gates. Unsupported optimization/attestation/vetting policies fail closed rather than being reported as enforced.
 
-The resolver uses bounded deterministic backtracking. It has no CDCL or Max-SMT engine, no performance targets and no external trust services.
+The resolver uses bounded deterministic backtracking. It goes back one choice at a time, so when a search uses up its budget it searches once more with the same budget, choosing the dependency with the fewest matching versions first. The second search can select other versions than an unbounded first one. A budget error names the package of the last conflict. The resolver has no CDCL or Max-SMT engine, no performance targets and no external trust services.
 
 ## Read-only locked resolution
 
