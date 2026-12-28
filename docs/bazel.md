@@ -279,6 +279,11 @@ remote cache, run targets, not `//...`:
 | Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay, Lean replay 2 |
 | `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
 
+Pull request checks do not run a package's own tests. The scheduled run of
+"Native and acceptance scripts" on main runs them for every package, with
+`aspect acceptance test-packages`, which also lists the packages that cannot
+pass and why.
+
 `AGENTS.md` lists the formatting and lint commands every pull request needs.
 
 ## CI configurations

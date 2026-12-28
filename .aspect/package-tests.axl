@@ -1,0 +1,226 @@
+"""`aspect acceptance test-packages`: run the unit tests of every package.
+
+`test-goldens` runs the tests of the replay packages only. This task runs
+`vesper test` on every package under `packages/` and `crates/` whose sources
+declare a test, and fails when one of its tests fails or none of them ran.
+Three lists name what cannot pass yet. `_KNOWN_FAILING` packages run and
+must still fail, and `_FAILING_TESTS` tests must be exactly the failures of
+their package, so both lists only shrink. `_NOT_RUN` packages are left out
+unless one is named as an argument: each needs something the runner does not
+have, or takes too long to be refused.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "command", "memory_capped_workers", "root_path", "run_pool_spooled")
+
+_BINARY_VARIABLE = "VESPER_GOLDEN_BINARY"
+_MANIFEST = "/Loom.toml"
+_SOURCES = [":(glob)packages/**/*.ves", ":(glob)crates/**/*.ves"]
+# A line that declares tests: a `test` block or a test attribute.
+_TEST_PATTERN = "^[[:space:]]*(test([[:space:]]+\"[^\"]*\")?[[:space:]]*\\{|@test|@fuzz_prop)"
+_FUEL = "2000000000"
+_MIB_PER_WORKER = 4096
+_RESERVE_MIB = 3072
+_TIME_LIMIT_SECONDS = 30 * 60
+
+# The issue that tracks the packages and tests listed below.
+_ISSUE = "#11403"
+_DECLINED = "vesper test declines it"
+_DECLINED_SLOWLY = "vesper test declines it, after minutes of loading"
+_ASSEMBLY = "it calls assembly, which vesper test cannot run (#11098)"
+_PMC = "it reads a CPU counter that the evaluator cannot call"
+
+# Package: why none of its tests pass.
+_KNOWN_FAILING = {
+    "crates/vesper-ignis-vulkan/vesper/present": _DECLINED,
+    "crates/vesper-ignis/vesper/windows": _DECLINED,
+    "packages/vesper-aegis": _ASSEMBLY,
+    "packages/vesper-aether-entropy": _ASSEMBLY,
+    "packages/vesper-ast": _DECLINED,
+    "packages/vesper-backend-checks-input": _DECLINED,
+    "packages/vesper-bench-kernel/timing": _PMC,
+    "packages/vesper-bench-pmu": _PMC,
+    "packages/vesper-bench-pmu/rdpmc/counter": _ASSEMBLY,
+    "packages/vesper-bench-run": _DECLINED,
+    "packages/vesper-cli/stage2-override/@vesper/driver-engines": _DECLINED,
+    "packages/vesper-codegen-scalar": _DECLINED,
+    "packages/vesper-codegen-scalar/emit": _DECLINED,
+    "packages/vesper-cranelift-native": _DECLINED,
+    "packages/vesper-flux/ingestion-kernel": _DECLINED,
+    "packages/vesper-prism-h3-warp": _ASSEMBLY,
+    "packages/vesper-pulse": "vesper test finds no test in it",
+    "packages/vesper-std/stream": _DECLINED,
+    "packages/vesper-sundance": _DECLINED,
+    "packages/vesper-warp-tls": _ASSEMBLY,
+}
+
+# Package: the tests of it that fail.
+_FAILING_TESTS = {
+    "packages/vesper-lsp-proof-run/integration": ["test_observed_trigger_growth_points_to_the_order_law_use"],
+    "packages/vesper-run-input": ["test_host_imports_cannot_authorize_ordinary_effects"],
+    "packages/vesper-schema-codegen": ["test_descriptor_codec_emits_singular_enum_fields", "test_emits_typed_nested_and_framed_decoders"],
+    "packages/vesper-sugar": ["test_import_replays_all_tail_rules_before_ranking", "test_opaque_abort_channels_are_diagnosed_before_execution", "test_prospective_tail_import_replays_each_distinct_site"],
+}
+
+# Package: why it is left out.
+_NOT_RUN = {
+    "crates/vesper-ignis-vulkan/vesper/anvil/consumer": "needs the Vulkan probe that the Anvil tasks build",
+    "crates/vesper-ignis-vulkan/vesper/device": "needs libvulkan",
+    "crates/vesper-ignis/vesper/shader-wasi": "needs Windows libraries",
+    "packages/vesper-anvil/cache/tests/consumer": "needs the directories the Anvil task sets up",
+    "packages/vesper-anvil/tests/diagnostics": "needs the compiler path the Anvil task sets",
+    "packages/vesper-aura-gtk/anvil/consumer": "needs the GTK probe that the Anvil tasks build",
+    "packages/vesper-check-diagnostics": _DECLINED_SLOWLY,
+    "packages/vesper-cli": _DECLINED_SLOWLY,
+    "packages/vesper-driver-front": _DECLINED_SLOWLY,
+    "packages/vesper-export-build": _DECLINED_SLOWLY,
+    "packages/vesper-flux/tests/kafka-anvil/consumer": "needs the Kafka client that the Anvil task builds",
+    "packages/vesper-lint-engine": "runs longer than the time limit",
+    "packages/vesper-lsp-server": _DECLINED_SLOWLY,
+    "packages/vesper-lsp-session": _DECLINED_SLOWLY,
+    "packages/vesper-sim-host": _DECLINED_SLOWLY,
+    "packages/vesper-stage2": _DECLINED_SLOWLY,
+    "packages/vesper-test-engine": _DECLINED_SLOWLY,
+    "packages/vesper-verify-source/integration": "runs longer than the time limit",
+}
+
+def _package_of(source: str, manifests: dict) -> str:
+    """The nearest directory above `source` that holds a manifest, or ""."""
+    directory = source.rpartition("/")[0]
+    for _ in range(source.count("/")):
+        if directory + _MANIFEST in manifests:
+            return directory
+        directory = directory.rpartition("/")[0]
+    return ""
+
+def _tested_packages(sources: list[str], manifests: dict) -> list[str]:
+    packages = {}
+    for source in sources:
+        package = _package_of(source, manifests)
+        if package:
+            packages[package] = True
+    return sorted(packages.keys())
+
+def _failures(succeeded: bool, report: str) -> struct:
+    """The failed tests of a `vesper test --json` run, or why it ran none."""
+    decoded = json.try_decode(report, None)
+    if type(decoded) != "dict" or "files" not in decoded:
+        return struct(refusal = "no test ran: the package was refused", failed = [], total = 0)
+    tests = [test for entry in decoded["files"] for test in entry["tests"]]
+    failed = sorted([test["name"] for test in tests if not test["passed"]])
+    refusal = ""
+    if not tests:
+        refusal = "no test ran"
+    elif not failed and not succeeded:
+        refusal = "the run failed"
+    return struct(refusal = refusal, failed = failed, total = len(tests))
+
+def _judge(package: str, run: struct, known: dict, failing: dict) -> str:
+    """The error a package's run makes, or ""."""
+    if package in known:
+        if run.refusal or run.failed:
+            return ""
+        return package + ": passes now, so remove it from _KNOWN_FAILING"
+    if run.refusal:
+        return package + ": " + run.refusal
+    listed = failing.get(package, [])
+    new = [name for name in run.failed if name not in listed]
+    if new:
+        return "%s: %d of %d tests failed, such as %s" % (package, len(run.failed), run.total, new[0])
+    fixed = [name for name in listed if name not in run.failed]
+    if fixed:
+        return "%s: %s passes now or is gone, so remove it from _FAILING_TESTS" % (package, fixed[0])
+    return ""
+
+def _test_packages(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    listed = capture(ctx, "git", ["grep", "-z", "-l", "-E", _TEST_PATTERN, "--"] + _SOURCES, root)
+    tracked = capture(ctx, "git", ["ls-files", "-z", "--", ":(glob)**" + _MANIFEST], root)
+    manifests = {path: True for path in tracked.split("\x00") if path}
+    packages = _tested_packages([path for path in listed.split("\x00") if path], manifests)
+    if not packages:
+        fail("no package declares a test")
+    for package in list(_KNOWN_FAILING) + list(_FAILING_TESTS) + list(_NOT_RUN):
+        if package not in packages:
+            fail("A list of package tests names a package with no test: " + package)
+    for package in ctx.args.tool_args:
+        if package not in packages:
+            fail("Not a package with tests: " + package)
+    if ctx.args.tool_args:
+        packages = ctx.args.tool_args
+    else:
+        for package in sorted(_NOT_RUN):
+            ctx.std.io.stdout.write("%s: not run, %s (%s)\n" % (package, _NOT_RUN[package], _ISSUE))
+        packages = [package for package in packages if package not in _NOT_RUN]
+    given = ctx.std.env.var(_BINARY_VARIABLE)
+    vesper = root_path(root, given) if given else executable(ctx, root, VESPER)
+    workers = memory_capped_workers(ctx, root, _MIB_PER_WORKER, _RESERVE_MIB)
+    results = run_pool_spooled(
+        ctx,
+        packages,
+        workers,
+        lambda _idx, package: command(ctx, vesper, ["test", package, "--fuel", _FUEL, "--json"], root),
+        time_limit_seconds = _TIME_LIMIT_SECONDS,
+    )
+    errors = []
+    for package, result in zip(packages, results):
+        if result.timed_out:
+            run = struct(refusal = "did not finish in %d seconds" % _TIME_LIMIT_SECONDS, failed = [], total = 0)
+        else:
+            run = _failures(result.status.success, result.stdout)
+        error = _judge(package, run, _KNOWN_FAILING, _FAILING_TESTS)
+        if error:
+            errors.append(error)
+            ctx.std.io.stderr.write(result.stderr)
+        elif run.refusal or run.failed:
+            why = _KNOWN_FAILING.get(package, ", ".join(run.failed) + " fail")
+            ctx.std.io.stdout.write("%s: known, %s (%s)\n" % (package, why, _ISSUE))
+    ctx.std.io.stdout.write("package tests: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
+    for error in errors:
+        ctx.std.io.stderr.write(error + "\n")
+    return 1 if errors else 0
+
+test_packages = task(
+    kind = "test-packages",
+    group = ["acceptance"],
+    summary = "Run the unit tests of every package that declares one",
+    implementation = _test_packages,
+    args = {"tool_args": args.trailing_var_args(description = "Optional package directories")},
+)
+
+def _equal(actual, expected):
+    if actual != expected:
+        fail("Expected %r, got %r" % (expected, actual))
+
+def _report(passed: list[bool]) -> str:
+    return json.encode({"files": [{"tests": [{"name": "t%d" % index, "passed": ok} for index, ok in enumerate(passed)]}]})
+
+def _test(ctx: TaskContext) -> int:
+    manifests = {"packages/a/Loom.toml": True, "packages/a/b/Loom.toml": True}
+    _equal(_tested_packages(["packages/a/src/x.ves", "packages/a/b/src/y.ves", "packages/loose.ves"], manifests), ["packages/a", "packages/a/b"])
+    passed = _failures(True, _report([True, True]))
+    empty = _failures(True, _report([]))
+    refused = _failures(False, "")
+    one = _failures(False, _report([True, False]))
+    _equal((passed.refusal, passed.failed), ("", []))
+    _equal(empty.refusal, "no test ran")
+    _equal(refused.refusal, "no test ran: the package was refused")
+    _equal((one.refusal, one.failed, one.total), ("", ["t1"], 2))
+    _equal(_failures(False, _report([True])).refusal, "the run failed")
+    _equal(_judge("p", passed, {}, {}), "")
+    _equal(_judge("p", empty, {}, {}), "p: no test ran")
+    _equal(_judge("p", empty, {"p": "why"}, {}), "")
+    _equal(_judge("p", passed, {"p": "why"}, {}), "p: passes now, so remove it from _KNOWN_FAILING")
+    _equal(_judge("p", one, {}, {}), "p: 1 of 2 tests failed, such as t1")
+    _equal(_judge("p", one, {}, {"p": ["t1"]}), "")
+    _equal(_judge("p", one, {}, {"p": ["t0"]}), "p: 1 of 2 tests failed, such as t1")
+    _equal(_judge("p", passed, {}, {"p": ["t1"]}), "p: t1 passes now or is gone, so remove it from _FAILING_TESTS")
+    ctx.std.io.stdout.write("Passed package test selection and verdict cases\n")
+    return 0
+
+test_package_tests = task(
+    kind = "package-tests",
+    group = ["ci", "tests"],
+    summary = "Verify which packages test-packages runs and how it judges them",
+    implementation = _test,
+)
