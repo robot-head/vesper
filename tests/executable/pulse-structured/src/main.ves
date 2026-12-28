@@ -47,6 +47,8 @@ const MIXED_SCOPE: u64 = 32;
 const QUEUED_CHILDREN: u64 = 33;
 const RECORD_CHILDREN: u64 = 34;
 const NESTED_QUEUE: u64 = 35;
+const TIMED_RACE: u64 = 36;
+const BOUND_TASK: u64 = 37;
 const SIBLING_COUNT: u64 = 4;
 const NESTED_COUNT: u64 = 8;
 const STACK_DEPTH: u64 = 15_000;
@@ -810,6 +812,81 @@ fn installed_scope() -> bool {
     }
 }
 
+// Expiry inside a candidate must stop it at the checkpoint. Checking
+// only after the pair returns would deliver the same timeout too late.
+pub fn test_timed_race() -> bool {
+    let reached = Atomic::new(0u64);
+    let continued = Atomic::new(0u64);
+    let outcome = handle parent: Cancel in {
+        handle Cancel in {
+            handle Clock state now = 0u64 in {
+                Pulse::timeout(
+                    DAY_NS,
+                    || {
+                        Pulse::race[u64](
+                            || {
+                                Clock::sleep_ns(DAY_NS);
+                                // The explicit label bypasses the deadline.
+                                parent.check();
+                                reached.store(1, MemoryOrder::Release);
+                                Cancel::check();
+                                continued.store(1, MemoryOrder::Release);
+                                Option::None
+                            },
+                            || Option::None,
+                        )
+                    },
+                )
+            } with {
+                return (value, _) => value,
+                now_ns(now, k) => k(now, now),
+                sleep_ns(d, now, k) => k((), now +% d),
+            }
+        } with {
+            return value => value,
+            check(k) => k(()),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    match outcome {
+        Result::Ok(_) => false,
+        Result::Err(_) =>
+            reached.load(MemoryOrder::Acquire) == 1 && continued.load(MemoryOrder::Acquire) == 0,
+    }
+}
+
+// A local task keeps its handler both on a direct loan and when a race
+// captures it. Only timeout's final check sees each expired deadline.
+pub fn test_bound_task() -> bool {
+    let (results, elapsed) = handle Cancel in {
+        handle Clock state now = 0u64 in {
+            let mut task = || eff [Cancel, Clock] {
+                Clock::sleep_ns(DAY_NS);
+                Cancel::check();
+                Clock::sleep_ns(1);
+                Option::Some(42u64)
+            };
+            let direct = Pulse::timeout(DAY_NS, inout task);
+            let raced = Pulse::timeout(DAY_NS, || Pulse::race[u64](in task, || Option::None));
+            (direct, raced)
+        } with {
+            return (value, now) => (value, now),
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    let duration = DAY_NS +% 1;
+    match results {
+        (Result::Err(_), Result::Err(_)) => elapsed == duration +% duration,
+        _ => false,
+    }
+}
+
 fn interrupted() -> bool {
     let answer = handle Cancel in {
         handle Clock state now = 0u64 in {
@@ -997,6 +1074,12 @@ pub fn main() -> u64 {
     }
     if !deadline() {
         return DEADLINE;
+    }
+    if !test_timed_race() {
+        return TIMED_RACE;
+    }
+    if !test_bound_task() {
+        return BOUND_TASK;
     }
     if !first_success() {
         return FIRST_SUCCESS;

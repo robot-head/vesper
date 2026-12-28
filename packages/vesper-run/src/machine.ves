@@ -513,6 +513,9 @@ pub copy struct Cl {
     ty: u32,
     cap_start: u64,
     cap_count: u64,
+    // Re-lending a Pulse block to a race candidate must not reattach
+    // its creator's unlabelled Cancel before the candidate installs one.
+    cancel_at_call: bool,
     // its evidence `evs[ev_start..ev_start + ev_count]`
     ev_start: u64,
     ev_count: u64,
@@ -8930,7 +8933,7 @@ fn find_static(inout machine: M, key: u32) -> Option[u64] {
 // function type `ty`: per effect instance, its `$cap`/`$fncap:` handler,
 // and with `ambient` evidence (a call's parameter) the caller's handler
 // of each other instance, or all of them for an open row.
-fn push_bound(inout machine: M, ty: u32, ambient: bool) {
+fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
     let node = machine.ctx.types.node(ty);
     if node.kind != TyKind::Fn {
         return;
@@ -8948,6 +8951,11 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
                 alias: 0,
                 label_alias: w(effect_node.label),
             });
+            continue;
+        }
+        if cancel_at_call
+            && machine.ctx.names.spells(effect_node.name, in PULSE_CANCEL.as_bytes())
+        {
             continue;
         }
         let bound = effect_node.label != 0 && bound_label(in machine, effect_node.label -% 1);
@@ -8972,7 +8980,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
         }
     }
     if ambient && row.tail != 0 {
-        push_scoped_evidence(inout machine, false);
+        push_scoped_evidence(inout machine, cancel_at_call);
     }
 }
 
@@ -9096,8 +9104,10 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
     }
     let start = machine.evs.len();
     let mut callee = n32(value.payload);
+    let mut cancel_at_call = false;
     if value.tag == T_CLOS {
         let closure = cl_at(in machine, value.payload);
+        cancel_at_call = closure.cancel_at_call;
         copy_evidence(inout machine, closure.ev_start, closure.ev_count);
     } else if value.tag == T_BOUND {
         let bound = bd_at(in machine, value.payload);
@@ -9105,7 +9115,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
         copy_evidence(inout machine, bound.ev_start, bound.ev_count);
     }
     let fresh = machine.evs.len();
-    push_bound(inout machine, ty, ambient);
+    push_bound(inout machine, ty, ambient, cancel_at_call);
     if machine.evs.len() == fresh {
         machine.evs.truncate(start);
         return value;
@@ -9119,6 +9129,7 @@ fn bind_evidence(inout machine: M, value: Val, ty: u32, ambient: bool) -> Val {
             ty: closure.ty,
             cap_start: closure.cap_start,
             cap_count: closure.cap_count,
+            cancel_at_call,
             ev_start: start,
             ev_count: count,
         });
@@ -9144,6 +9155,7 @@ fn without_evidence(inout machine: M, value: Val) -> Val {
             ty: closure.ty,
             cap_start: closure.cap_start,
             cap_count: closure.cap_count,
+            cancel_at_call: closure.cancel_at_call,
             ev_start: 0,
             ev_count: 0,
         });
@@ -9251,8 +9263,15 @@ fn push_evidence_frame(inout machine.{stack}: M, start: u64, count: u64) {
 fn cl_at(in machine: M, id: u64) -> Cl {
     match machine.closures.try_get(id) {
         Option::Some(found) => found,
-        Option::None =>
-            Cl { site: 0, ty: NONE32, cap_start: 0, cap_count: 0, ev_start: 0, ev_count: 0 },
+        Option::None => Cl {
+            site: 0,
+            ty: NONE32,
+            cap_start: 0,
+            cap_count: 0,
+            cancel_at_call: false,
+            ev_start: 0,
+            ev_count: 0,
+        },
     }
 }
 
@@ -9330,16 +9349,17 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
     // The evidence in its lexical scope (`$effect:` keys of its environment),
     // after the handler each `$cap` instance of its type names.
     let ev_start = machine.evs.len();
-    push_bound(inout machine, inst.ty, false);
-    let checkpoint = machine.program
+    let cancel_at_call = machine.program
         .pulse_block(in machine.ctx.names, machine.frame.func_index, inst_id);
-    push_scoped_evidence(inout machine, checkpoint);
+    push_bound(inout machine, inst.ty, false, cancel_at_call);
+    push_scoped_evidence(inout machine, cancel_at_call);
     let id = machine.closures.len();
     machine.closures.push(Cl {
         site: at,
         ty: inst.ty,
         cap_start,
         cap_count: machine.clos_names.len() -% cap_start,
+        cancel_at_call,
         ev_start,
         ev_count: machine.evs.len() -% ev_start,
     });

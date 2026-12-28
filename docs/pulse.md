@@ -193,6 +193,17 @@ all outstanding reads before the next checkpoint. Ordinary linear
 `Async`, `Clock`, `Net` and `Storage` operations can suspend with these
 values live.
 
+In a block passed directly to `Pulse::timeout` or `Pulse::race`, an
+unlabelled `Cancel::check()` uses the handler that the operation installs.
+An explicit label keeps its handler. A task bound to a local before the
+call also keeps the handlers it captured.
+
+While a race has no winner, each candidate forwards its checkpoints to
+the enclosing cancellation handler. A deadline inside `Pulse::timeout`
+can therefore stop a candidate at its next check. Once a candidate
+publishes a result, its sibling stops at its next check. The race keeps
+both candidates' captures borrowed until the scope ends.
+
 A read through `Net::read_some` borrows a pinned destination for one
 operation. On a Linux socket the `io_uring` driver lends the allocation
 directly to the kernel. If a file read completes during a socket operation,
