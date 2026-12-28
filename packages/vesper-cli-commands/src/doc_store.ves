@@ -26,11 +26,15 @@ use self::{join, json_bool, json_string, push_decimal, same};
 use self::doc_audit::Audit;
 use self::verification_store::default_store;
 
-const DEFAULT_STORE: Str = "default";
+pub const DEFAULT_STORE: Str = "default";
+
+pub fn default_path() -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
+    default_store(os() == os_windows())
+}
 
 pub fn store_path(sink path: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
     if same(in path.as_slice(), in DEFAULT_STORE.as_bytes()) {
-        return default_store(os() == os_windows());
+        return default_path();
     }
     Option::Some(path)
 }
@@ -41,6 +45,8 @@ const EXTRACT_BUILDER: Str = "vesper-verify-extract";
 const EXTRACT_VERSION: Str = "1";
 const EXTRACT_OPTIONS: u64 = 6;
 const ARTIFACT: u8 = 3;
+const INTERFACE: u8 = 2;
+const MIF_PREFIX: Str = "mif:blake3:";
 const BLOB: u8 = 1;
 const ID_PREFIX: Str = "b3v1:artifact:blob:";
 const OBJECTS: Str = "objects/v1/artifact/blob";
@@ -73,7 +79,7 @@ pub fn bounded(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[
     }
 }
 
-fn directory(in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
+pub fn directory(in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
     if create {
         guard let Option::Some(dir) = String::from_utf8(in path) else {
             return false;
@@ -97,7 +103,7 @@ fn directory(in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
     }
 }
 
-fn absent(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn absent(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let _ = symlink_metadata_path(in path);
         false
@@ -108,7 +114,7 @@ fn absent(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 // Reject traversal and symlinks, including intermediate components.
-fn safe(in root: Slice[u8], in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
+pub fn safe(in root: Slice[u8], in path: Slice[u8], create: bool) -> bool eff [Ffi[StdFs]] {
     if path.is_empty() || path.len() > MAX_PATH {
         return false;
     }
@@ -150,6 +156,15 @@ fn blob(in data: Slice[u8]) -> Digest {
     blake3_derive_key(in context(ARTIFACT, BLOB), in data)
 }
 
+// Loom identifies a module interface by the domain-separated hash of
+// the exact exported interface bytes, including its versioned schema.
+pub fn interface_mif(in data: Slice[u8]) -> String {
+    let mut name = String::new();
+    name.push_str(in MIF_PREFIX);
+    digest_hex(blake3_derive_key(in context(INTERFACE, BLOB), in data), inout name);
+    name
+}
+
 fn id(hash: Digest) -> ChunkSeq[u8] {
     blob_id(ARTIFACT, hash)
 }
@@ -171,7 +186,7 @@ fn save(in store: Slice[u8], in rel: Slice[u8], in data: Slice[u8]) -> bool eff 
     }
 }
 
-fn identical(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn identical(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     match bounded(in path, data.len()) {
         Option::Some(actual) => same(in data, in actual.as_slice()),
         Option::None => false,
@@ -217,6 +232,19 @@ fn matches_object(in store: Slice[u8], in rel: Slice[u8], in data: Slice[u8]) ->
     identical(in path.as_slice(), in data)
 }
 
+fn extract_encoding(source: Digest, in options: Strs) -> ChunkSeq[u8] {
+    let input = blob_id(SOURCE, source);
+    let mut fields = strs_new();
+    push(inout fields, in EXTRACT_BUILDER.as_bytes());
+    push(inout fields, in EXTRACT_VERSION.as_bytes());
+    for i in 0..count(in options) {
+        let field = get(in options, i);
+        push(inout fields, in field.as_slice());
+    }
+    push(inout fields, in "lean_bundle".as_bytes());
+    encode_fields(in fields, EXTRACT_OPTIONS, in input)
+}
+
 pub fn publish_extract(in cert: Certificate, inout result: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Ffi[StdEnv]] {
     guard let Option::Some(store) = store_path(seq(in cert.path.as_slice())) else {
@@ -226,16 +254,7 @@ pub fn publish_extract(in cert: Certificate, inout result: ChunkSeq[u8]) -> bool
         return false;
     }
     let source = blake3_derive_key(in context(SOURCE, BLOB), in cert.bundle.as_slice());
-    let input = blob_id(SOURCE, source);
-    let mut fields = strs_new();
-    push(inout fields, in EXTRACT_BUILDER.as_bytes());
-    push(inout fields, in EXTRACT_VERSION.as_bytes());
-    for i in 0..count(in cert.options) {
-        let field = get(in cert.options, i);
-        push(inout fields, in field.as_slice());
-    }
-    push(inout fields, in "lean_bundle".as_bytes());
-    let enc = encode_fields(in fields, EXTRACT_OPTIONS, in input);
+    let enc = extract_encoding(source, in cert.options);
     if enc.is_empty() {
         return false;
     }
@@ -286,6 +305,20 @@ pub fn publish_extract(in cert: Certificate, inout result: ChunkSeq[u8]) -> bool
             Option::None => return false,
         };
     }
+    // Publish the discovery record last. A reader can only use it after
+    // reopening and verifying this exact immutable Loom derivation.
+    if cert.for_codex {
+        let index = self::doc_extract::index(in cert, in hex(source).as_bytes());
+        let directory = self::doc_extract::directory_for(in cert.options);
+        let path = join(
+            in directory.as_slice(),
+            in hex(blake3(in index.as_slice())).as_bytes(),
+            false,
+        );
+        if index.is_empty() || !save(in store.as_slice(), in path.as_slice(), in index.as_slice()) {
+            return false;
+        }
+    }
     if cert.json {
         put_str(inout result, in ",\"olean_certificate\":{\"store\":");
         json_string(inout result, in store.as_slice());
@@ -298,6 +331,36 @@ pub fn publish_extract(in cert: Certificate, inout result: ChunkSeq[u8]) -> bool
         put_str(inout result, in "}}\n");
     }
     true
+}
+
+pub fn extract_objects(
+    in store: Slice[u8],
+    in bundle: Slice[u8],
+    in options: Strs,
+    size: u64,
+) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] eff [Ffi[StdFs]] {
+    if !self::doc_audit::digest(in bundle) || size == 0 || size > MAX_OLEAN {
+        return Option::None;
+    }
+    let dir = join(in SOURCE_OBJECTS.as_bytes(), in bundle[0..SHARD_LEN], false);
+    let rel = join(in dir.as_slice(), in bundle, false);
+    if !safe(in store, in rel.as_slice(), false) {
+        return Option::None;
+    }
+    let path = join(in store, in rel.as_slice(), false);
+    let lean = bounded(in path.as_slice(), self::doc_audit::MAX_AUDIT)?;
+    let source = blake3_derive_key(in context(SOURCE, BLOB), in lean.as_slice());
+    if !same(in bundle, in hex(source).as_bytes()) {
+        return Option::None;
+    }
+    let enc = extract_encoding(source, in options);
+    if enc.is_empty() {
+        return Option::None;
+    }
+    let key = blake3_derive_key(in DERIVATION_CONTEXT, in enc.as_slice());
+    let record = shard(in DERIVATIONS, key);
+    let bytes = fetch(in store, in record.as_slice(), in enc.as_slice(), size)?;
+    Option::Some((lean, bytes))
 }
 
 fn encoding(
@@ -391,16 +454,89 @@ fn fetch(
     Option::Some(bytes)
 }
 
+// A page derivation binds one portable output path to one source
+// snapshot. Use exactly the Loom CAS v1 object and derivation format
+// used for OLEAN_CERTS. A missing record is a miss. A present record
+// with different bytes is an error, even when the length matches.
+const DOC_BUILDER: Str = "vesper-codex-page";
+const DOC_VERSION: Str = "1";
+const DOC_OPTIONS: u64 = 1;
+
+pub fn prepare_store(in store: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir_all_path(in store);
+        directory(in store, false)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+pub fn page_record(in snapshot: Slice[u8], in page: Slice[u8]) -> ChunkSeq[u8] {
+    let mut fields = strs_new();
+    push(inout fields, in DOC_BUILDER.as_bytes());
+    push(inout fields, in DOC_VERSION.as_bytes());
+    push(inout fields, in "path".as_bytes());
+    push(inout fields, in page);
+    push(inout fields, in "snapshot".as_bytes());
+    let input = id(blob(in snapshot));
+    encode_fields(in fields, DOC_OPTIONS, in input)
+}
+
+pub fn page_object(in store: Slice[u8], in data: Slice[u8]) -> ChunkSeq[u8] {
+    let rel = shard(in OBJECTS, blob(in data));
+    join(in store, in rel.as_slice(), false)
+}
+
+pub fn store_object(in store: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let rel = shard(in OBJECTS, blob(in data));
+    save(in store, in rel.as_slice(), in data)
+}
+
+fn page_derivation(in enc: Slice[u8]) -> ChunkSeq[u8] {
+    shard(in DERIVATIONS, blake3_derive_key(in DERIVATION_CONTEXT, in enc))
+}
+
+pub fn store_page(in store: Slice[u8], in enc: Slice[u8], in data: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    if enc.is_empty() || !store_object(in store, in data) {
+        return false;
+    }
+    let rel = page_derivation(in enc);
+    let bytes = record(blob(in data), in enc);
+    save(in store, in rel.as_slice(), in bytes.as_slice())
+}
+
+pub enum Cached {
+    Miss,
+    Corrupt,
+    Page(ChunkSeq[u8]),
+}
+
+pub fn cached_page(in store: Slice[u8], in enc: Slice[u8], limit: u64) -> Cached eff [Ffi[StdFs]] {
+    let rel = page_derivation(in enc);
+    if enc.is_empty() || !safe(in store, in rel.as_slice(), true) {
+        return Cached::Corrupt;
+    }
+    let path = join(in store, in rel.as_slice(), false);
+    if absent(in path.as_slice()) {
+        return Cached::Miss;
+    }
+    match fetch(in store, in rel.as_slice(), in enc, limit) {
+        Option::Some(data) => Cached::Page(data),
+        Option::None => Cached::Corrupt,
+    }
+}
+
 // Only bundle builds keep a snapshot of the checked bytes. Never reopen a
 // CAS object between verifying a certificate and writing its download.
 pub struct Downloads {
-    enabled: bool,
     names: Strs,
     data: Strs,
 }
 
-pub fn downloads(enabled: bool) -> Downloads {
-    Downloads { enabled, names: strs_new(), data: strs_new() }
+pub fn downloads() -> Downloads {
+    Downloads { names: strs_new(), data: strs_new() }
 }
 
 pub const CERT_DIR: Str = "certs";
@@ -410,6 +546,7 @@ pub fn certificates(
     in report: Slice[u8],
     in store: Slice[u8],
     in root: Slice[u8],
+    bundle: bool,
     inout files: Downloads,
     inout links: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
@@ -454,8 +591,7 @@ pub fn certificates(
         let rel = shard(in DERIVATIONS, key);
         let dest = join(in store, in rel.as_slice(), false);
         let missing = absent(in dest.as_slice());
-        let mut href = ChunkSeq::new[u8]();
-        let mut object_id = ChunkSeq::new[u8]();
+        let mut present: Option[ChunkSeq[u8]] = Option::None;
         if publish || !missing {
             let found = if publish {
                 if !safe(in root, in path.as_slice(), false) {
@@ -496,48 +632,83 @@ pub fn certificates(
                     return false;
                 }
             }
-            if files.enabled {
-                put_str(inout href, in CERT_DIR);
-                href.push(SLASH);
-                href.extend(in hash.as_slice());
-                put_str(inout href, in ".olean");
-                if !contains(in files.names, in href.as_slice()) {
-                    if (files.data.bytes.len() +% data.len()) > MAX_OLEAN {
-                        return false;
-                    }
-                    push(inout files.names, in href.as_slice());
-                    push(inout files.data, in data.as_slice());
+            present = Option::Some(data);
+        }
+        if !link(in a, i, in present, bundle, inout files, inout links) {
+            return false;
+        }
+    }
+    true
+}
+
+fn certificate_path(in hash: Slice[u8]) -> ChunkSeq[u8] {
+    let mut href = ChunkSeq::new[u8]();
+    put_str(inout href, in CERT_DIR);
+    href.push(SLASH);
+    href.extend(in hash);
+    put_str(inout href, in ".olean");
+    href
+}
+
+// Both store-olean and verify --extract link only the bytes whose length,
+// raw BLAKE3 hash and CAS identity have been checked.
+pub fn link(
+    in a: Audit,
+    i: u64,
+    in present: Option[ChunkSeq[u8]],
+    bundle: bool,
+    inout files: Downloads,
+    inout links: ChunkSeq[u8],
+) -> bool {
+    let path = get(in a.paths, i);
+    let size = a.sizes.try_get(i).unwrap_or(0);
+    let hash = get(in a.digests, i);
+    let mut href = ChunkSeq::new[u8]();
+    let mut object_id = ChunkSeq::new[u8]();
+    if let Option::Some(payload) = present {
+        let data = payload.as_slice();
+        if data.len() != size || !same(in hex(blake3(in data)).as_bytes(), in hash.as_slice()) {
+            return false;
+        }
+        let object = blob(in data);
+        if bundle {
+            href = certificate_path(in hash.as_slice());
+            if !contains(in files.names, in href.as_slice()) {
+                if (files.data.bytes.len() +% data.len()) > MAX_OLEAN {
+                    return false;
                 }
+                push(inout files.names, in href.as_slice());
+                push(inout files.data, in data);
             }
-            put_str(inout object_id, in ID_PREFIX);
-            object_id.extend(in hex(object).as_bytes());
         }
-        if !links.is_empty() {
-            links.push(COMMA);
-        }
-        put_str(inout links, in "{\"module\":");
-        json_string(inout links, in a.module.as_slice());
-        put_str(inout links, in ",\"artifact_inventory_blake3\":");
-        json_string(inout links, in a.inventory.as_slice());
-        put_str(inout links, in ",\"path\":");
-        json_string(inout links, in path.as_slice());
-        put_str(inout links, in ",\"bytes\":");
-        push_decimal(inout links, size);
-        put_str(inout links, in ",\"blake3\":");
-        json_string(inout links, in hash.as_slice());
-        if !object_id.is_empty() {
-            put_str(inout links, in ",\"status\":\"linked\",\"object_id\":");
-            json_string(inout links, in object_id.as_slice());
-        } else {
-            put_str(inout links, in ",\"status\":\"missing\",\"object_id\":null");
-        }
-        if href.is_empty() {
-            put_str(inout links, in ",\"href\":null}");
-        } else {
-            put_str(inout links, in ",\"href\":");
-            json_string(inout links, in href.as_slice());
-            put_str(inout links, in "}");
-        }
+        put_str(inout object_id, in ID_PREFIX);
+        object_id.extend(in hex(object).as_bytes());
+    }
+    if !links.is_empty() {
+        links.push(COMMA);
+    }
+    put_str(inout links, in "{\"module\":");
+    json_string(inout links, in a.module.as_slice());
+    put_str(inout links, in ",\"artifact_inventory_blake3\":");
+    json_string(inout links, in a.inventory.as_slice());
+    put_str(inout links, in ",\"path\":");
+    json_string(inout links, in path.as_slice());
+    put_str(inout links, in ",\"bytes\":");
+    push_decimal(inout links, size);
+    put_str(inout links, in ",\"blake3\":");
+    json_string(inout links, in hash.as_slice());
+    if !object_id.is_empty() {
+        put_str(inout links, in ",\"status\":\"linked\",\"object_id\":");
+        json_string(inout links, in object_id.as_slice());
+    } else {
+        put_str(inout links, in ",\"status\":\"missing\",\"object_id\":null");
+    }
+    if href.is_empty() {
+        put_str(inout links, in ",\"href\":null}");
+    } else {
+        put_str(inout links, in ",\"href\":");
+        json_string(inout links, in href.as_slice());
+        put_str(inout links, in "}");
     }
     true
 }

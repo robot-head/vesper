@@ -1,0 +1,352 @@
+// A case starts as a checked fence. Its result can only come from its
+// own entry, after the batch has passed the same checks a second time.
+use @vesper-std/bytes::ascii::{
+    CLOSE_BRACE,
+    CLOSE_BRACKET,
+    COMMA,
+    NEWLINE,
+    OPEN_BRACE,
+    OPEN_BRACKET,
+};
+use @vesper/cli-commands::{json_bool, json_key, json_string, push_decimal};
+use @vesper/test-runner::report::doc_text;
+use @vesper/test-runner::words::{cursor_new, next_text, put_flag, put_text, put_word, status_error};
+use super::Run;
+use super::doc_sim::{Execution, Simulation};
+
+pub struct Diagnostic {
+    code: ChunkSeq[u8],
+    message: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    line: u64,
+    column: u64,
+}
+
+pub struct Example {
+    line: u64,
+    column: u64,
+    expected: ChunkSeq[u8],
+    entry: ChunkSeq[u8],
+    run_as: ChunkSeq[u8],
+    assertions: bool,
+    sim: Simulation,
+    diagnostics: ChunkSeq[Diagnostic],
+    passed: bool,
+    message: ChunkSeq[u8],
+    // The entry must still belong to this range in the shared module.
+    from: u64,
+    to: u64,
+}
+
+pub struct Plan {
+    file: ChunkSeq[u8],
+    prefix: ChunkSeq[u8],
+    marker: ChunkSeq[u8],
+    merged: ChunkSeq[u8],
+    base: ChunkSeq[Diagnostic],
+    examples: ChunkSeq[Example],
+    entries: u64,
+}
+
+pub copy struct Batch {
+    modules: u64,
+    functions: u64,
+    entries: u64,
+    runs: u64,
+    max_work: u64,
+}
+
+pub fn empty_batch() -> Batch {
+    Batch { modules: 0, functions: 0, entries: 0, runs: 0, max_work: 0 }
+}
+
+pub copy struct Format {
+    json: bool,
+    directory: bool,
+}
+
+pub struct Output {
+    bytes: ChunkSeq[u8],
+    files: u64,
+    examples: u64,
+    failed: u64,
+    batch: Batch,
+}
+
+pub const NO_EXAMPLES: Str = "no Vesper documentation examples found";
+const DOC_FAILED: Str = "documentation tests failed";
+const NULL: Str = "null";
+const EVALUATOR: Str = "evaluator";
+const SIMPULSE: Str = "sim_pulse";
+const CHECKER: Str = "checker";
+const REPEATED: Str = "executed repeatedly on the reference evaluator";
+const REPLAYED: Str = "executed and replayed on SimPulse";
+
+pub fn bytes(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in value);
+    result
+}
+
+pub fn error_run(in path: Slice[u8], in message: Slice[u8], json: bool) -> Run {
+    let mut stdout = ChunkSeq::new[u8]();
+    if json {
+        stdout.extend(in "{\"error\":".as_bytes());
+        json_string(inout stdout, in message);
+        json_key(inout stdout, in "file", false);
+        json_string(inout stdout, in path);
+        stdout.extend(in ",\"passed\":false}\n".as_bytes());
+    }
+    Run { declined: false, stdout, error: bytes(in message) }
+}
+
+pub fn begin(format: Format) -> Output {
+    let mut r = Output {
+        bytes: ChunkSeq::new[u8](),
+        files: 0,
+        examples: 0,
+        failed: 0,
+        batch: empty_batch(),
+    };
+    if format.json {
+        if format.directory {
+            r.bytes.extend(in "{\"mode\":\"doc\",\"files\":[".as_bytes());
+        } else {
+            r.bytes.extend(in "{\"mode\":\"doc\",\"report\":".as_bytes());
+        }
+    }
+    r
+}
+
+fn number(inout buf: ChunkSeq[u8], in key: Str, value: u64) {
+    json_key(inout buf, in key, false);
+    push_decimal(inout buf, value);
+}
+
+fn batch_json(inout buf: ChunkSeq[u8], batch: Batch) {
+    if batch.entries == 0 {
+        buf.extend(in NULL.as_bytes());
+        return;
+    }
+    buf.extend(in "{\"module_count\":".as_bytes());
+    push_decimal(inout buf, batch.modules);
+    number(inout buf, in "compilation_count", batch.modules);
+    number(inout buf, in "defined_functions", batch.functions);
+    number(inout buf, in "entry_count", batch.entries);
+    number(inout buf, in "runs", batch.runs);
+    number(inout buf, in "max_entry_work", batch.max_work);
+    buf.push(CLOSE_BRACE);
+}
+
+fn diagnostics(inout buf: ChunkSeq[u8], in ds: Slice[Diagnostic], json: bool) {
+    if json {
+        buf.push(OPEN_BRACKET);
+    } else {
+        put_word(inout buf, ds.len());
+    }
+    for i in 0..ds.len() {
+        if let Option::Some(d) = ds.try_get(i) {
+            if json {
+                if i != 0 {
+                    buf.push(COMMA);
+                }
+                buf.push(OPEN_BRACE);
+                json_key(inout buf, in "code", true);
+                json_string(inout buf, in d.code.as_slice());
+                json_key(inout buf, in "message", false);
+                json_string(inout buf, in d.message.as_slice());
+                number(inout buf, in "start", d.start);
+                number(inout buf, in "end", d.end);
+                number(inout buf, in "line", d.line);
+                number(inout buf, in "column", d.column);
+                buf.push(CLOSE_BRACE);
+            } else {
+                put_word(inout buf, d.line);
+                put_word(inout buf, d.column);
+                put_text(inout buf, in d.code.as_slice());
+                put_text(inout buf, in d.message.as_slice());
+            }
+        }
+    }
+    if json {
+        buf.push(CLOSE_BRACKET);
+    }
+}
+
+fn nullable(inout buf: ChunkSeq[u8], in value: Slice[u8]) {
+    if value.is_empty() {
+        buf.extend(in NULL.as_bytes());
+    } else {
+        json_string(inout buf, in value);
+    }
+}
+
+fn example_json(
+    inout buf: ChunkSeq[u8],
+    i: u64,
+    in e: Example,
+    in run: Execution,
+    passed: bool,
+    in message: Slice[u8],
+) {
+    if i != 0 {
+        buf.push(COMMA);
+    }
+    buf.extend(in "{\"index\":".as_bytes());
+    push_decimal(inout buf, i);
+    number(inout buf, in "line", e.line);
+    number(inout buf, in "column", e.column);
+    json_key(inout buf, in "passed", false);
+    json_bool(inout buf, passed);
+    json_key(inout buf, in "expected_code", false);
+    nullable(inout buf, in e.expected.as_slice());
+    json_key(inout buf, in "entry", false);
+    nullable(inout buf, in e.entry.as_slice());
+    json_key(inout buf, in "engine", false);
+    if e.entry.is_empty() {
+        json_string(inout buf, in CHECKER.as_bytes());
+    } else if !e.sim.active {
+        json_string(inout buf, in EVALUATOR.as_bytes());
+    } else {
+        json_string(inout buf, in SIMPULSE.as_bytes());
+        buf.extend(in ",\"sim\":{\"seed\":".as_bytes());
+        push_decimal(inout buf, e.sim.seed);
+        if e.sim.start_ns != 0 {
+            number(inout buf, in "start_ns", e.sim.start_ns);
+        }
+        number(inout buf, in "devices", e.sim.devices);
+        number(inout buf, in "events", run.events);
+        number(inout buf, in "now_ns", run.now_ns);
+        json_key(inout buf, in "replayed", false);
+        json_bool(inout buf, run.passed);
+        buf.push(CLOSE_BRACE);
+    }
+    json_key(inout buf, in "message", false);
+    json_string(inout buf, in message);
+    json_key(inout buf, in "result", false);
+    if run.passed {
+        json_string(inout buf, in run.message.as_slice());
+    } else {
+        buf.extend(in NULL.as_bytes());
+    }
+    json_key(inout buf, in "diagnostics", false);
+    diagnostics(inout buf, in e.diagnostics.as_slice(), true);
+    buf.push(CLOSE_BRACE);
+}
+
+pub fn file_start(inout buf: ChunkSeq[u8], in plan: Plan, json: bool) {
+    if json {
+        buf.extend(in "{\"file\":".as_bytes());
+        json_string(inout buf, in plan.file.as_slice());
+        json_key(inout buf, in "base_diagnostics", false);
+    } else {
+        put_text(inout buf, in plan.file.as_slice());
+    }
+    diagnostics(inout buf, in plan.base.as_slice(), json);
+    if json {
+        buf.extend(in ",\"examples\":[".as_bytes());
+    } else {
+        put_word(inout buf, plan.examples.len());
+    }
+}
+
+pub fn example(
+    inout buf: ChunkSeq[u8],
+    json: bool,
+    i: u64,
+    in e: Example,
+    in run: Execution,
+) -> bool {
+    let passed = if e.entry.is_empty() {
+        e.passed
+    } else {
+        run.passed
+    };
+    let message = if e.entry.is_empty() {
+        bytes(in e.message.as_slice())
+    } else if !run.passed {
+        bytes(in run.message.as_slice())
+    } else if !e.sim.active {
+        bytes(in REPEATED.as_bytes())
+    } else {
+        bytes(in REPLAYED.as_bytes())
+    };
+    if json {
+        example_json(inout buf, i, in e, in run, passed, in message.as_slice());
+    } else {
+        put_word(inout buf, i);
+        put_word(inout buf, e.line);
+        put_word(inout buf, e.column);
+        put_flag(inout buf, passed);
+        put_text(inout buf, in message.as_slice());
+        put_flag(inout buf, run.passed);
+        if run.passed {
+            put_text(inout buf, in run.message.as_slice());
+        }
+        diagnostics(inout buf, in e.diagnostics.as_slice(), false);
+    }
+    passed
+}
+
+pub fn file_end(
+    inout output.{bytes, examples, failed, files}: Output,
+    inout buf: ChunkSeq[u8],
+    total: u64,
+    passed: bool,
+    json: bool,
+    batch: Option[Batch],
+) {
+    if json {
+        if output.files != 0 {
+            output.bytes.push(COMMA);
+        }
+        buf.push(CLOSE_BRACKET);
+        json_key(inout buf, in "passed", false);
+        json_bool(inout buf, passed);
+        if let Option::Some(summary) = batch {
+            json_key(inout buf, in "batch", false);
+            batch_json(inout buf, summary);
+        }
+        buf.push(CLOSE_BRACE);
+        output.bytes.extend(in buf.as_slice());
+    } else {
+        let mut text = cursor_new(sink doc_text(in buf.as_slice()));
+        if let Option::Some(error) = status_error(inout text) {
+            output.failed = output.failed +% 1;
+            output.bytes.extend(in error.as_slice());
+        } else {
+            output.bytes.extend(in next_text(inout text).as_slice());
+        }
+    }
+    if !passed {
+        output.failed = output.failed +% 1;
+    }
+    output.files = output.files +% 1;
+    output.examples = output.examples +% total;
+}
+
+pub fn finish(sink output: Output, format: Format, in path: Slice[u8]) -> Run {
+    if output.examples == 0 && output.failed == 0 {
+        return error_run(in path, in NO_EXAMPLES.as_bytes(), format.json);
+    }
+    let passed = output.failed == 0;
+    if format.json {
+        if format.directory {
+            output.bytes.push(CLOSE_BRACKET);
+            json_key(inout output.bytes, in "batch", false);
+            batch_json(inout output.bytes, output.batch);
+        }
+        number(inout output.bytes, in "total", output.examples);
+        json_key(inout output.bytes, in "passed", false);
+        json_bool(inout output.bytes, passed);
+        output.bytes.push(CLOSE_BRACE);
+        output.bytes.push(NEWLINE);
+    }
+    let error = if passed {
+        ChunkSeq::new[u8]()
+    } else {
+        bytes(in DOC_FAILED.as_bytes())
+    };
+    Run { declined: false, stdout: output.bytes, error }
+}

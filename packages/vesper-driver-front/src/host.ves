@@ -1083,6 +1083,34 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
     } else {
         s.original.as_slice()
     };
+    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
+    export_package_interface(
+        in text.as_str(),
+        sink parsed,
+        in package,
+        in s.root_public.as_slice(),
+        in s.pairs.as_slice(),
+        capped,
+        in original,
+        s.packaged,
+    )
+}
+
+// Emit and Codex consume the same checked, assembled module. In particular
+// marks for unsupported declarations and the source names of re-exports
+// must survive a version comparison, just as in the published interface.
+// `original` is the source as written, before verification erased its
+// clauses, and `public_only` keeps the exports to `publics`.
+pub fn export_package_interface(
+    in text: Str,
+    sink parsed: Ast,
+    in package: Slice[u8],
+    in publics: Slice[u8],
+    in pairs: Slice[u8],
+    capped: bool,
+    in original: Slice[u8],
+    public_only: bool,
+) -> Option[ChunkSeq[u8]] {
     let slots = destination_slots(in parsed);
     let mut marks = ChunkSeq::new[u8]();
     let parsed = if parsed.type_aliases.len() == 0 {
@@ -1099,14 +1127,13 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
         Option::Some(surface) => headers(in surface, in parsed, in original, in text.as_bytes()),
         Option::None => headers(in parsed, in parsed, in original, in text.as_bytes()),
     };
-    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
     if parsed.traits.len() != 0
         || parsed.effect_decls.len() != 0
         || parsed.confs.len() != 0
         || !parsed.constants.is_empty()
         || has_mode_spec(in parsed)
     {
-        let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+        let bounded = heap_bounded(in text, in parsed, capped);
         // A written type can omit trailing arguments too. Expand them
         // before recording the signature. Keep the synthetic brand types
         // out of the projected module's count of source declarations.
@@ -1118,27 +1145,27 @@ pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[Chu
             source_exports(inout marks, in parsed, in bounded.as_slice());
         }
     }
-    let parsed = project_interface(sink parsed, in text.as_str())?;
-    let mut parsed = interface_items(in text.as_str(), sink parsed);
+    let parsed = project_interface(sink parsed, in text)?;
+    let mut parsed = interface_items(in text, sink parsed);
     restore_destinations(inout parsed, in slots.as_slice());
     // Elaboration appends type nodes for model identities. Their uses
     // belong to the contract only where a public declaration names one.
     let source_adts = parsed.adts.len();
     elaborate_model_brands(inout parsed);
-    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+    let bounded = heap_bounded(in text, in parsed, capped);
     projected_exports(inout marks, in parsed, in bounded.as_slice());
     let (d, origins) = interface_input(sink parsed, source_adts)?;
     let w = world_of(sink d);
     let input = interface_stream(in w, in package);
     let joined = source_interface(
         in input.as_slice(),
-        in s.root_public.as_slice(),
+        in publics,
         in marks.as_slice(),
-        s.packaged,
+        public_only,
         sink contracts,
         sink origins,
     );
-    Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
+    Option::Some(written_names(in joined.as_slice(), in package, in pairs))
 }
 
 // A shell can omit its yield type. Type borrowed streams in place.
@@ -2511,6 +2538,10 @@ impl HostSession {
     pub fn keep_original(inout self.{original}, in source: Slice[u8]) {
         self.original.clear();
         self.original.extend(in source);
+    }
+
+    pub fn matches_original(in self.{original}, in source: Slice[u8]) -> bool {
+        self.original.as_slice().eq(in source)
     }
 
     pub fn parsed(inout self.{source, words}, in words: Slice[u64], in source: Slice[u8]) -> i64 {
