@@ -38,12 +38,9 @@ const MS: u64 = 1_000_000;
 const SETTLE_STEPS: u64 = 50;
 const CREDIT_WINDOW: usize = endpoint::wire::WINDOW as usize;
 const ALPN: &[u8] = b"h3";
-const TEST_CA: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
-const SERVER_CERT: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
-const SERVER_KEY: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
+const TEST_CA: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
+const SERVER_CERT: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
+const SERVER_KEY: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 /// 2030-01-01, inside the fixtures' validity.
 const NOW_SECS: u64 = 1_893_456_000;
 
@@ -2081,7 +2078,7 @@ mod preferred {
             }
             assert!(client_first);
             assert_eq!(net.client.current_path(), PREFERRED_PATH);
-            assert_eq!(net.client.destination_sequence(), 1);
+            assert_eq!(net.client.destination_sequence(), Some(1));
             assert_eq!(net.server.current_path(), PREFERRED_PATH);
             for peer in [&mut net.client, &mut net.server] {
                 assert_eq!(
@@ -2138,7 +2135,7 @@ mod preferred {
                 follow.then_some(tls::ConnectionEvent::PathFailed)
             );
             assert_eq!(net.client.poll_connection_event(), None);
-            assert_eq!(net.client.destination_sequence(), 0);
+            assert_eq!(net.client.destination_sequence(), Some(0));
             assert_eq!(net.client.current_path(), ORIGINAL_PATH);
             assert_eq!(net.server.current_path(), ORIGINAL_PATH);
             transfer(&mut net);

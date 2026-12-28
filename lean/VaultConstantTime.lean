@@ -5,21 +5,21 @@
      `VaultSpec.verifyTag16Ct` (xor the two 64-bit halves, or them, then the
      branchless zero test `((x ||| -x) >>> 63) == 0`) equals equality on all
      2^256 input pairs, by relating the zero test to the top bit of the
-     folded word and its modular negation. It mirrors
-     `vesper_vault::verify_tag_16_ct` and `SecU64::ct_is_zero`, but it is a
-     theorem about this Lean definition, not about the Rust code or the
-     machine code compiled from it.
+     folded word and its modular negation. It mirrors `verify_tag_words_ct`
+     and `SecU64::ct_is_zero` of `@vesper/vault`, but it is a theorem about
+     this Lean definition, not about the Vesper source or the machine code
+     compiled from it.
 
   2. `trace_independent`: non-interference for a small register machine
      with an explicit `LeakageTrace` semantics. Every step emits the program
      counter, any memory address, the operands of a variable-latency divide
      and the condition of a branch. A program accepted by `WellTyped` (the
-     same rules the Cranelift verifier in crates/vesper-vault enforces: no
-     secret branch condition, no secret address, no secret divide operand,
-     taint propagated through ALU and select) produces identical traces from
+     rules of the compiler's `eff [ConstTime]` checks: no secret branch
+     condition, no secret address, no secret divide operand, taint
+     propagated through ALU and select) produces identical traces from
      any two states that agree on public registers and public memory. The
      theorem is about this modelled machine, not about Cranelift IR or the
-     Rust verifier, and it excludes declassification.
+     compiler's checks, and it excludes declassification.
 
   `tagKernel` is the tag comparison written for the machine; `tagKernel_ct`
   instantiates the theorem for it.
