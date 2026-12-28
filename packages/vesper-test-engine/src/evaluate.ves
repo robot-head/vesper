@@ -601,11 +601,14 @@ fn outcome_of(sink answer: RunOutput) -> Outcome {
 pub enum Negative {
     // The expectation was met: the message, `matched CODE`.
     NegativeMatched(ChunkSeq[u8]),
+    // It was not: what was expected and what the check found.
+    NegativeFailed(ChunkSeq[u8]),
     // The Vesper checker does not answer the isolated function.
-    NegativeDeclined,
+    NegativeUnanswered,
 }
 
 const BYTE_SPACE: u8 = 32;
+const BYTE_QUOTE: u8 = 34;
 const FLAG_SET: u64 = 1;
 // In `push_diag_fields`' layout, after a diagnostic's code and message: the
 // span's start and end, the related count (`DIAGNOSTIC_SPAN_BYTES` in all
@@ -614,8 +617,15 @@ const SPAN_END_OFFSET: u64 = 8;
 const RELATED_COUNT_OFFSET: u64 = 16;
 const DIAGNOSTIC_SPAN_BYTES: u64 = 24;
 const LABEL_TEXT_OFFSET: u64 = 16;
-// `verify_expect_error`'s first outcome word.
+// `verify_expect_error`'s outcome word.
 const OUTCOME_MATCHED: u64 = 0;
+const OUTCOME_NO_DIAGNOSTICS: u64 = 1;
+const OUTCOME_PARSE_ERROR: u64 = 2;
+const OUTCOME_CODE_MISMATCH: u64 = 3;
+const OUTCOME_PRIMARY_MISMATCH: u64 = 4;
+const OUTCOME_MESSAGE_MISMATCH: u64 = 5;
+// Where the words that follow the outcome start.
+const RESULT_DETAIL: u64 = 2;
 // `verify_expect_error` answers the status word, then the outcome.
 const RESULT_STATUS: u64 = 0;
 const RESULT_OUTCOME: u64 = 1;
@@ -686,6 +696,135 @@ fn verify_input(
     input
 }
 
+// The text at word `at` of `verify_expect_error`'s answer (its length, then
+// the bytes packed into words), and `at` moved past it.
+fn outcome_text(in words: Slice[u64], inout at: u64) -> ChunkSeq[u8] {
+    let len = words.try_get(at).unwrap_or(0);
+    at = at +% 1;
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut word: u64 = 0;
+    for i in 0..len {
+        if i % WORD_BYTES == 0 {
+            word = words.try_get(at).unwrap_or(0);
+            at = at +% 1;
+        }
+        text.push(wrapping_u8(word & BYTE_MASK));
+        word = wrapping_shr_u64(word, BYTE_BITS);
+    }
+    text
+}
+
+// Adds the `count` texts at word `at`, separated by commas, in quotes when
+// `quoted`.
+fn push_texts(
+    inout message: ChunkSeq[u8],
+    in words: Slice[u64],
+    inout at: u64,
+    count: u64,
+    quoted: bool,
+) {
+    if count == 0 {
+        push_text(inout message, in "none");
+    }
+    for i in 0..count {
+        if i != 0 {
+            push_text(inout message, in ", ");
+        }
+        let text = outcome_text(in words, inout at);
+        if quoted {
+            message.push(BYTE_QUOTE);
+        }
+        message.extend(in text.as_slice());
+        if quoted {
+            message.push(BYTE_QUOTE);
+        }
+    }
+}
+
+// What a failed expectation of `code` says, from `verify_expect_error`'s
+// answer `words`.
+fn mismatch_message(in code: Slice[u8], in words: Slice[u64]) -> ChunkSeq[u8] {
+    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_text(inout message, in "expected ");
+    message.extend(in code);
+    let mut at = RESULT_DETAIL;
+    if outcome == OUTCOME_NO_DIAGNOSTICS {
+        push_text(inout message, in ", but the function checks clean");
+    } else if outcome == OUTCOME_PARSE_ERROR {
+        push_text(inout message, in ", got a parse error: ");
+        // The first of them: its code flag and code, then its message.
+        at = at +% 1;
+        let has_code = words.try_get(at).unwrap_or(0) == FLAG_SET;
+        at = at +% 1;
+        if has_code {
+            let found = outcome_text(in words, inout at);
+            message.extend(in found.as_slice());
+            message.push(BYTE_SPACE);
+        }
+        push_texts(inout message, in words, inout at, 1, false);
+    } else if outcome == OUTCOME_CODE_MISMATCH {
+        let _ = outcome_text(in words, inout at);
+        push_text(inout message, in ", got ");
+        let count = words.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        push_texts(inout message, in words, inout at, count, false);
+    } else if outcome == OUTCOME_MESSAGE_MISMATCH {
+        let _ = outcome_text(in words, inout at);
+        push_text(inout message, in " with a message containing ");
+        push_texts(inout message, in words, inout at, 1, true);
+        push_text(inout message, in ", got ");
+        let count = words.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        push_texts(inout message, in words, inout at, count, true);
+    } else {
+        // A primary or a related span.
+        let _ = outcome_text(in words, inout at);
+        let primary = outcome == OUTCOME_PRIMARY_MISMATCH;
+        push_text(
+            inout message,
+            in if primary {
+                " with a primary span containing "
+            } else {
+                " with a related span containing "
+            },
+        );
+        push_texts(inout message, in words, inout at, 1, true);
+        push_text(inout message, in ", got ");
+        let mut count: u64 = 1;
+        if !primary {
+            count = words.try_get(at).unwrap_or(0);
+            at = at +% 1;
+        }
+        push_texts(inout message, in words, inout at, count, true);
+    }
+    message
+}
+
+// `verify_expect_error` of the `count` diagnostics `fields` holds, whose
+// spans index `text`, against `spec`.
+pub fn expectation_verdict(
+    in text: Slice[u8],
+    in spec: Slice[u8],
+    count: u64,
+    in fields: Slice[u8],
+) -> Negative {
+    let input = verify_input(in text, in spec, count, in fields);
+    let words = verify_expect_error(in input.as_slice());
+    let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
+    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
+    let spec_code = read_text(in spec, 0);
+    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
+        return Negative::NegativeFailed(
+            mismatch_message(in spec_code.as_slice(), in words.as_slice()),
+        );
+    }
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    push_text(inout message, in "matched ");
+    message.extend(in spec_code.as_slice());
+    Negative::NegativeMatched(message)
+}
+
 // `check_isolated_item` of the module item `item` and `verify_expect_error`:
 // the module without the `expect_error` functions `drop` lists plus that
 // one, checked, and the diagnostics verified against `spec`.
@@ -700,30 +839,15 @@ pub fn run_negative(
     let (count, fields) = if regions.is_empty() {
         match check_fields(in text, in isolated, true) {
             ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
-            ModuleChecks::ModuleUnanswered => return Negative::NegativeDeclined,
+            ModuleChecks::ModuleUnanswered => return Negative::NegativeUnanswered,
         }
     } else {
         // A sugar authority violation can itself be the expected diagnostic.
         let mut mapped = false;
         match checked_regions(in text, in isolated, in regions, inout mapped) {
             CheckedFields::Fields(count, fields) => (count, fields),
-            CheckedFields::Declined(_) => return Negative::NegativeDeclined,
+            CheckedFields::Declined(_) => return Negative::NegativeUnanswered,
         }
     };
-    let input = verify_input(in text.as_bytes(), in spec, count, in fields.as_slice());
-    let words = verify_expect_error(in input.as_slice());
-    // The status word, then the outcome. A failed expectation is a
-    // declined, as a rule the checker does not cover
-    // is, rather than reported
-    // as a failure.
-    let status = words.try_get(RESULT_STATUS).unwrap_or(RESULT_MISSING);
-    let outcome = words.try_get(RESULT_OUTCOME).unwrap_or(RESULT_MISSING);
-    if status != STATUS_OK || outcome != OUTCOME_MATCHED {
-        return Negative::NegativeDeclined;
-    }
-    let spec_code = read_text(in spec, 0);
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    push_text(inout message, in "matched ");
-    message.extend(in spec_code.as_slice());
-    Negative::NegativeMatched(message)
+    expectation_verdict(in text.as_bytes(), in spec, count, in fields.as_slice())
 }
