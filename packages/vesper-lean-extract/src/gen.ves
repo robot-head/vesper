@@ -8,7 +8,7 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
-use @vesper/check-data::names::{OUT_STORAGE, PULSE_SCHEDULER};
+use @vesper/check-data::names::{OUT_STORAGE, PULSE_JOIN_HANDLE, PULSE_SCHEDULER};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, Vars, substitute, vars_new};
 use @vesper/check-data::util::{
     ENVIRONMENT_RECORD_PREFIX,
@@ -828,10 +828,10 @@ impl G {
     // Several instantiations of a higher-order effect can coexist.
     // Look through an inner dictionary of a different result type.
     // A masked installation stops the search at the lexical boundary.
-    fn unlabeled_cap(in self, in ast: Ast, id: u64, name: u32) -> Cap {
+    fn unlabeled_cap(in self, in ast: Ast, id: u64, name: u32, inferred: u32) -> Cap {
         let at = call_types_at(in ast, id);
         let n = ast.x(id, at);
-        if n == 0 {
+        if n == 0 && inferred == NONE32 {
             return self.cap_in(in self.unlabeled, name);
         }
         let mut i = self.unlabeled.len();
@@ -845,6 +845,12 @@ impl G {
             }
             if cap.removed || cap.inst.arg_count == 0 {
                 return cap;
+            }
+            if n == 0 {
+                if cap.inst.arg_count == 1 && self.earg(cap.inst, 0) == inferred {
+                    return cap;
+                }
+                continue;
             }
             let mut same = n == cap.inst.arg_count;
             for j in 0..n {
@@ -5194,7 +5200,17 @@ fn call(
         let mut eff = NONE32;
         let mut op = NONE32;
         split_op(inout builder, callee_name, inout eff, inout op);
-        let cap = gen.unlabeled_cap(in ctx.ast, expr_id, eff);
+        // An omitted spawn argument is still fixed by the checked
+        // JoinHandle[T]. A nearer Scope[U] can have a different result.
+        let result = type_of(in ctx, expr_id);
+        let inferred = if spells(in builder, eff, in PULSE_SCHEDULER)
+            && spells(in builder, types.name(result), in PULSE_JOIN_HANDLE)
+        {
+            types.arg(result, 0)
+        } else {
+            NONE32
+        };
+        let cap = gen.unlabeled_cap(in ctx.ast, expr_id, eff, inferred);
         if !cap.removed {
             let label = cap.inst.label;
             let mut layer = NONE64;
@@ -6488,7 +6504,14 @@ fn callback_operand(
     let pure_arrow = actual != NONE32
         && types.node(actual).kind == TyKind::Fn
         && !effectful_fn_type(in types, actual);
-    if evidence && literal && !pure_arrow {
+    // A pure installer body can construct an effectful closure that
+    // captures an outer Scope. Such a closure still needs the caller's
+    // monad even when the installer never invokes it.
+    let row = types.row(types.node(target).r2);
+    let nursery = types.arity(target) == 0
+        && row.n == 1
+        && spells(in builder, types.effect_at(w(row.a)).name, in PULSE_SCHEDULER);
+    if evidence && literal && (!pure_arrow || nursery) {
         return closure(inout builder, inout types, in ctx, inout gen, id, target, inout buffer);
     }
     let value = expr(inout builder, inout types, in ctx, inout gen, id, inout buffer);
@@ -6513,7 +6536,6 @@ fn callback_operand(
         return callable;
     }
     let mut binders = empty();
-    let row = types.row(types.node(target).r2);
     for _ in 0..w(row.n) {
         let hole = infer(inout builder);
         binders.push(anonymous(inout builder, B_EXPLICIT, hole));
@@ -8219,7 +8241,8 @@ fn closure(
     }
     let fnode = types.node(fn_ty);
     let row = types.row(fnode.r2);
-    let effectful = row.n > 0 || row.tail != 0;
+    let lifted = target != NONE32 && row.n == 0 && row.tail == 0;
+    let effectful = lifted || row.n > 0 || row.tail != 0;
     let param_count = ctx.ast.x(expr_id, 1);
     let body = ctx.ast.x(expr_id, add(2, param_count));
     let free_count = ctx.ast.x(expr_id, add(3, param_count));
@@ -8383,7 +8406,10 @@ fn closure(
     };
     gen.restore(saved);
     let tmp = temp(inout builder, inout gen);
-    let run = if effectful {
+    let run = if lifted {
+        let action_ty = app1(inout builder, gen.monad, result_ty);
+        ascribe(inout builder, body_action, action_ty)
+    } else if effectful {
         body_action
     } else {
         gapp1(inout builder, in "Id", in "run", body_action)

@@ -156,11 +156,16 @@ instances explicitly, such as `eff [Scope[T]]` or
 an `Async` handler with
 `Pulse::with_scope[u64](|| Pulse::with_scope[bool](|| test_mixed()))`.
 Installing just one leaves an unhandled effect (`E0401`). A helper can install
-one instance and forward the other in its row. A bare `Scope` with
-no typed child request can use any enclosing nursery. A child that
-yields or checks cancellation uses the handlers at its invocation.
-The compiler rejects a callback that would erase a captured capability
-from its creator (`E0403`).
+one instance and forward the other in its row. When the function's row
+specifies `Scope[u64]`, `Scope::spawn_scoped(|| 42u64)` can use that
+instance inside `Pulse::with_scope[bool]`. Write `Scope::spawn_scoped[bool]`
+to select the local handler. The [scope tests](../tests/cli/sim-fibers-live/data/scope_lint.ves.in)
+exercise both calls in the same callback.
+
+A bare `Scope` with no typed child request can use any enclosing nursery.
+A child that yields or checks cancellation uses the handlers at its
+invocation. The compiler rejects a callback that would erase a captured
+capability from its creator (`E0403`).
 
 The lower-level [worker pool](../packages/vesper-pulse/pool) accepts
 portable and pinned continuations. `PoolStep::PoolJoin` parks the caller
