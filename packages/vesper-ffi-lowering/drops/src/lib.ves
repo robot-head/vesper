@@ -28,6 +28,9 @@ const FRAME_NAME: Str = "_generator_frame_";
 const METHOD_FRAME_NAME: Str = "_generator_method_frame_";
 const DOLLAR: u8 = 36;
 const APOSTROPHE: u8 = 39;
+const UNDERSCORE: u8 = 95;
+// The bytes of the `__` before the module in a generated type's name.
+const MODULE_SEPARATOR_BYTES: u64 = 2;
 // The words before a lowered parameter's projections (name, pass, count),
 // and in all beside them (those, its type and its two span words).
 const PARAM_HEAD_WORDS: u64 = 3;
@@ -104,6 +107,23 @@ fn push_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
     let hi = names.end(sym);
     for i in lo..hi {
         r#out.push(u8_at(in names.text, i));
+    }
+}
+
+// The name of a `.vsys` type as its declaration writes it, without the suffix
+// of the module that the generated library adds.
+fn push_declared(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
+    let start = names.start(sym);
+    let mut end = names.end(sym);
+    let mut at = start;
+    while at +% MODULE_SEPARATOR_BYTES <= names.end(sym) {
+        if u8_at(in names.text, at) == UNDERSCORE && u8_at(in names.text, at +% 1) == UNDERSCORE {
+            end = at;
+        }
+        at = at +% 1;
+    }
+    for k in start..end {
+        r#out.push(u8_at(in names.text, k));
     }
 }
 
@@ -767,6 +787,8 @@ fn refuse_unplaced(
     fi: u64,
     in handles: ChunkSeq[u32],
     inout err: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
 ) -> bool {
     let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
     let func = program.function(fi);
@@ -794,6 +816,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' discards a handle with a drop import with `_` inside a pattern; bind it to a name so it is released",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -847,6 +871,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' moves a handle with a drop import into a closure; a dropped closure does not release it, so pass the handle to the closure's call instead",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -1108,8 +1134,9 @@ fn apply_plan(
 pub enum Insertion {
     // The calls, for the effect row check.
     Inserted(ChunkSeq[DropSite]),
-    // A release has no place, with why.
-    Unplaced(ChunkSeq[u8]),
+    // A release has no place: why, the function, and the source span of the
+    // instruction at fault, empty when it is the function as a whole.
+    Unplaced(ChunkSeq[u8], u32, u64, u64),
 }
 
 // Inserts the drop calls of the handles with a drop import into the lowered
@@ -1144,7 +1171,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
                     inout err,
                     in "' uses that generator; open and release the handle between two `yield`s, or keep it outside the generator",
                 );
-                return Insertion::Unplaced(err);
+                return Insertion::Unplaced(err, func.name, 0, 0);
             }
             holding = holding || holds_one(inout ctx, ty, in handles.types);
         }
@@ -1153,8 +1180,18 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
         }
         let before = sites.len();
         release_wildcards(inout ctx, inout program, fi, in handles, inout sites);
-        if !refuse_unplaced(inout ctx, in program, fi, in handles.types, inout err) {
-            return Insertion::Unplaced(err);
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        if !refuse_unplaced(
+            inout ctx,
+            in program,
+            fi,
+            in handles.types,
+            inout err,
+            inout start,
+            inout end,
+        ) {
+            return Insertion::Unplaced(err, func.name, start, end);
         }
         let mut plan = ChunkSeq::new[HandleDrop]();
         if !handle_drop_plan(
@@ -1169,7 +1206,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             push_str(inout err, in "the drops of the handles in '");
             push_sym(inout err, in ctx.names, func.name);
             push_str(inout err, in "' cannot be placed");
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, 0, 0);
         }
         if !plan.is_empty()
             && !apply_plan(
@@ -1182,7 +1219,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
                 inout err,
             )
         {
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, 0, 0);
         }
         emitted = emitted || !plan.is_empty() || sites.len() != before;
     }
@@ -1233,7 +1270,7 @@ pub fn row_message(in names: Names, site: DropSite) -> ChunkSeq[u8] {
     r#out.push(APOSTROPHE);
     push_sym(inout r#out, in names, site.graph);
     push_str(inout r#out, in "' may drop a `");
-    push_sym(inout r#out, in names, site.handle);
+    push_declared(inout r#out, in names, site.handle);
     push_str(inout r#out, in "`, which calls its drop import; add Ffi[");
     let start = if sym_starts_with(in names, site.effect, in EFFECT_PREFIX) {
         add(names.start(site.effect), EFFECT_PREFIX.as_bytes().len())

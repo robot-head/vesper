@@ -1,7 +1,7 @@
 // The releases of `.vsys` handles with a drop import over a lowered program
 // (@vesper/ffi-drops): the drop calls every engine runs, and what `check`
-// reports when a release has no place or its function's effect row lacks the
-// library's effect (E0401).
+// reports when a release has no place (E0302) or its function's effect row
+// lacks the library's effect (E0401).
 
 use @vesper/ast::Ast;
 use @vesper/check-collect::has_generator;
@@ -23,7 +23,10 @@ const INPUT_PRODUCED: u64 = 1;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
-const DIAG_CODE: Str = "E0401";
+// The code of a release with no place: the handle would go unreleased.
+const UNPLACED_CODE: Str = "E0302";
+// The code of a function whose effect row lacks a release's effect.
+const ROW_CODE: Str = "E0401";
 // A diagnostic with no related spans and no help text.
 const NO_RELATED: u64 = 0;
 const NO_HELP: u64 = 0;
@@ -43,8 +46,6 @@ pub fn release_foreign_handles(inout l.{ast, ctx, program}: L) -> Insertion {
 pub enum ForeignDrops {
     // Its diagnostics, as their count and fields (none for a clean module).
     DropsChecked(u64, ChunkSeq[u8]),
-    // A release with no place, with why.
-    DropsRefused(ChunkSeq[u8]),
     // The module did not lower.
     DropsDeclined,
 }
@@ -97,7 +98,17 @@ fn drops_of(in source: Str, in a: Ast) -> ForeignDrops {
     }
     let sites = match release_foreign_handles(inout l) {
         Insertion::Inserted(sites) => sites,
-        Insertion::Unplaced(why) => return ForeignDrops::DropsRefused(why),
+        Insertion::Unplaced(why, graph, start, end) => {
+            let mut fields = ChunkSeq::new[u8]();
+            put_word(inout fields, 1);
+            let (from, to) = if start == 0 && end == 0 {
+                body_span(in l.ast, graph)
+            } else {
+                (start, end)
+            };
+            put_diagnostic(inout fields, UNPLACED_CODE, in why.as_slice(), from, to);
+            return ForeignDrops::DropsChecked(1, fields);
+        },
     };
     let functions = declared_functions(in l.ast, in l.ctx.types, true);
     let missing = missing_rows(in l.ctx.types, in functions, in sites);
@@ -109,24 +120,38 @@ fn drops_of(in source: Str, in a: Ast) -> ForeignDrops {
             continue;
         };
         let message = row_message(in l.ctx.names, site);
-        let at = l.ast.fn_index(site.graph);
-        let mut start: u64 = 0;
-        let mut end: u64 = 0;
-        if at != NO_FUNCTION {
-            let body = l.ast.ex(l.ast.function(at).body);
-            start = body.s0;
-            end = body.s1;
-        }
-        put_word(inout fields, DIAG_CODE.as_bytes().len());
-        fields.extend(in DIAG_CODE.as_bytes());
-        put_word(inout fields, message.len());
-        fields.extend(in message.as_slice());
-        put_word(inout fields, start);
-        put_word(inout fields, end);
-        put_word(inout fields, NO_RELATED);
-        put_word(inout fields, NO_HELP);
+        let (start, end) = body_span(in l.ast, site.graph);
+        put_diagnostic(inout fields, ROW_CODE, in message.as_slice(), start, end);
     }
     ForeignDrops::DropsChecked(missing.len(), fields)
+}
+
+// The source span of the body of the function `name`, empty when `a` has no
+// function of that name.
+fn body_span(in a: Ast, name: u32) -> (u64, u64) {
+    let at = a.fn_index(name);
+    if at == NO_FUNCTION {
+        return (0, 0);
+    }
+    let body = a.ex(a.function(at).body);
+    (body.s0, body.s1)
+}
+
+fn put_diagnostic(
+    inout fields: ChunkSeq[u8],
+    code: Str,
+    in message: Slice[u8],
+    start: u64,
+    end: u64,
+) {
+    put_word(inout fields, code.as_bytes().len());
+    fields.extend(in code.as_bytes());
+    put_word(inout fields, message.len());
+    fields.extend(in message);
+    put_word(inout fields, start);
+    put_word(inout fields, end);
+    put_word(inout fields, NO_RELATED);
+    put_word(inout fields, NO_HELP);
 }
 
 // The bytes of the words after the first, the lowering input they carry.
