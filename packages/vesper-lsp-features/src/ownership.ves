@@ -74,6 +74,15 @@ use self::proof_types::{effect_at, effects_at, ty_at};
 
 const NONE: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// The completion tier of a candidate the frame allows: a struct field, or a
+// method that needs no badge.
+const TIER_FRAME_COMPATIBLE: u8 = 1;
+// `constructor` packs an ADT's index above a variant's, each in half a word.
+const CTOR_ADT_SHIFT: u32 = 32;
+const CTOR_VARIANT_MASK: u64 = 4294967295;
+// The LSP `CompletionItemKind`s of the candidates.
+const KIND_METHOD: u64 = 2;
+const KIND_FIELD: u64 = 5;
 
 // `MAX_WORK` and `MAX_BINDINGS` of lens.rs.
 const MAX_WORK: u64 = 262144;
@@ -728,8 +737,8 @@ fn constructor_fields(
     if found == NONE64 {
         return;
     }
-    let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, 32)));
-    let variant = ctx.world.variant(found & 4294967295);
+    let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, CTOR_ADT_SHIFT)));
+    let variant = ctx.world.variant(found & CTOR_VARIANT_MASK);
     let mut params = take_vector[u32](inout ctx.types.work.ids);
     for i in 0..w(adt.gn) {
         let generic = ctx.world.generic(w(adt.ga) +% i);
@@ -2320,8 +2329,9 @@ fn cmp_blob(in bytes: Slice[u8], a: u64, al: u64, b: u64, bl: u64) -> i64 {
 
 // `View::complete_member` and `rank_methods_within`, as `C` and `M` rows.
 // Ranked member completions for a receiver (`View::complete_member`):
-// the binding (NONE64: none), and per candidate its tier, label (in the
-// input), detail and badge (pooled; badge length NONE64: none) in `order`.
+// the binding (NONE64: none), and per candidate, a method or a struct field,
+// its tier, label, detail and badge (pooled; badge length NONE64: none) in
+// `order`.
 struct Ranked {
     binding: u64,
     tier: ChunkSeq[u8],
@@ -2330,6 +2340,7 @@ struct Ranked {
     detail_at: ChunkSeq[u64],
     detail_len: ChunkSeq[u64],
     badge_len: ChunkSeq[u64],
+    is_field: ChunkSeq[u8],
     pool: ChunkSeq[u8],
     order: ChunkSeq[u64],
 }
@@ -2343,6 +2354,7 @@ fn ranked_new() -> Ranked {
         detail_at: ChunkSeq::new[u64](),
         detail_len: ChunkSeq::new[u64](),
         badge_len: ChunkSeq::new[u64](),
+        is_field: ChunkSeq::new[u8](),
         pool: ChunkSeq::new[u8](),
         order: ChunkSeq::new[u64](),
     }
@@ -2420,6 +2432,8 @@ fn rank_members(
             w(g32(in callees.fn_pass_start.as_slice(), fn_index)),
         )
             == PASS_SINK;
+        let label_at = ranked.pool.len();
+        put_blob(inout ranked.pool, in bytes, name_at +% prefix_len, len -% prefix_len);
         let start = ranked.pool.len();
         signature(
             inout work,
@@ -2434,7 +2448,7 @@ fn rank_members(
         let detail_len = ranked.pool.len() -% start;
         let inst_start = w(g32(in sigs.inst_start.as_slice(), fn_index));
         let inst_count = w(g32(in sigs.inst_count.as_slice(), fn_index));
-        let mut tier: u8 = 1;
+        let mut tier: u8 = TIER_FRAME_COMPATIBLE;
         let mut badged = false;
         if has_ceiling {
             let mut outside = take_vector[u8](inout work.bytes);
@@ -2506,7 +2520,7 @@ fn rank_members(
             }
         }
         ranked.tier.push(tier);
-        ranked.label_at.push(name_at +% prefix_len);
+        ranked.label_at.push(label_at);
         ranked.label_len.push(len -% prefix_len);
         ranked.detail_at.push(start);
         ranked.detail_len.push(detail_len);
@@ -2517,6 +2531,38 @@ fn rank_members(
                 NONE64
             }
         );
+        ranked.is_field.push(0);
+    }
+    // The named fields of a struct receiver, each valid to read in any frame,
+    // with its declared type.
+    let node = ctx.types.node(ty);
+    let found = if node.kind == CT_NAMED {
+        constructor(in ctx.world, node.name, node.name)
+    } else {
+        NONE64
+    };
+    if found != NONE64 {
+        let adt = ctx.world.adt(wrapping_u32(wrapping_shr_u64(found, CTOR_ADT_SHIFT)));
+        let variant = ctx.world.variant(found & CTOR_VARIANT_MASK);
+        if !adt.is_enum && adt.name == node.name && variant.named {
+            for i in 0..w(variant.fc) {
+                let field = ctx.world.field(w(variant.fa) +% i);
+                let label_at = ranked.pool.len();
+                ctx.names.write(field.name, inout ranked.pool);
+                let label_len = ranked.pool.len() -% label_at;
+                let start = ranked.pool.len();
+                ctx.names.write(field.name, inout ranked.pool);
+                put(inout ranked.pool, in ": ");
+                type_display(in ctx.types, in ctx.names, field.ty, inout ranked.pool);
+                ranked.tier.push(TIER_FRAME_COMPATIBLE);
+                ranked.label_at.push(label_at);
+                ranked.label_len.push(label_len);
+                ranked.detail_at.push(start);
+                ranked.detail_len.push(ranked.pool.len() -% start);
+                ranked.badge_len.push(NONE64);
+                ranked.is_field.push(1);
+            }
+        }
     }
     // Stable order by tier, then label.
     for i in 0..ranked.tier.len() {
@@ -2531,7 +2577,7 @@ fn rank_members(
             let before = cur_tier < prev_tier
                 || (cur_tier == prev_tier
                     && cmp_blob(
-                        in bytes,
+                        in ranked.pool.as_slice(),
                         g64(in ranked.label_at.as_slice(), i),
                         g64(in ranked.label_len.as_slice(), i),
                         g64(in ranked.label_at.as_slice(), prev_row),
@@ -2608,9 +2654,9 @@ fn complete_member(
         put(inout r#out, in "M\t");
         put_tier(inout r#out, g8(in ranked.tier.as_slice(), i));
         r#out.push(9);
-        put_blob(
+        put_pool(
             inout r#out,
-            in bytes,
+            in ranked.pool,
             g64(in ranked.label_at.as_slice(), i),
             g64(in ranked.label_len.as_slice(), i),
         );
@@ -3552,12 +3598,21 @@ fn completion(
         let mut detail = take_vector[u8](inout work.bytes);
         put_pool(inout detail, in ranked.pool, detail_at, detail_len);
         put_string(inout r#out, in detail.as_slice());
-        put(inout r#out, in ",\"kind\":2,\"label\":");
-        let label_at = g64(in ranked.label_at.as_slice(), i);
-        put_string(
+        put(inout r#out, in ",\"kind\":");
+        put_u64(
             inout r#out,
-            in bytes[label_at..(label_at +% g64(in ranked.label_len.as_slice(), i))],
+            if g8(in ranked.is_field.as_slice(), i) == 0 {
+                KIND_METHOD
+            } else {
+                KIND_FIELD
+            },
         );
+        put(inout r#out, in ",\"label\":");
+        let label_at = g64(in ranked.label_at.as_slice(), i);
+        let mut label = take_vector[u8](inout work.bytes);
+        put_pool(inout label, in ranked.pool, label_at, g64(in ranked.label_len.as_slice(), i));
+        put_string(inout r#out, in label.as_slice());
+        return_vector[u8](inout work.bytes, sink label);
         let badge_len = g64(in ranked.badge_len.as_slice(), i);
         if badge_len != NONE64 {
             put(inout r#out, in ",\"labelDetails\":{\"description\":");

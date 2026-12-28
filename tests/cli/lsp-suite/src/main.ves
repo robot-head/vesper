@@ -1,6 +1,13 @@
 // Open a buffer with an error in a file of a package's `tests/` directory.
 // `vesper lsp` checks such a file as a consumer of its package, publishes the
 // error and stays up.
+//
+// Open a buffer outside the package's sources that is larger than the one-file
+// session analyzes, with an error its file on disk does not have. `vesper lsp`
+// publishes the error from a check of the file over the buffer.
+//
+// Complete a member of a struct value, where an enum has a variant of the
+// struct's name. `vesper lsp` offers the struct's field.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -12,6 +19,7 @@ use @vesper-test/blackbox::{
     end_input,
     finish,
     prepare,
+    read_frame_timeout,
     start_piped,
     write_frame,
 };
@@ -32,7 +40,20 @@ const OPEN_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\"
 const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}}";
 const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
 const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
+// A comment line, repeated to make a document larger than the session analyzes.
+const PADDING: Str = "// padding past the size bound of the one-file session\n";
+const PADDING_TEXT: Str = "// padding past the size bound of the one-file session\\n";
+const PADDING_LINES: u64 = 1000;
+const CLEAN_MAIN: Str = "fn main() -> i64 { 0 }\n";
+const LARGE_FILE: Str = "loose/large.ves";
+const LARGE_TAIL: Str = "fn main() -> i64 { missing_name() }\\n\"}}}";
+const TEXT_HEAD: Str = "\",\"text\":\"";
 const UNKNOWN_NAME: Str = "\"code\":\"E0201\"";
+// A buffer that reads a struct field, and a completion request after `s.`.
+const FIELDS_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:fields\",\"text\":\"enum Other { Shard }\\nstruct Shard { metrics: u64 }\\nfn main(in s: Shard) -> u64 { s.metrics }\\n\"}}}";
+const FIELDS_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:fields\"},\"position\":{\"line\":2,\"character\":32}}}";
+const FIELD_LABEL: Str = "\"label\":\"metrics\"";
+const FIELD_KIND: Str = "\"kind\":5";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
 
 fn contains(in data: Slice[u8], in needle: Str) -> bool {
@@ -72,24 +93,32 @@ fn requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool eff [Ffi[Std
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
 
+// `vesper lsp` started in `dir`, with its pipes open.
+fn server(in cli: Str, in dir: Str) -> Option[BlackBoxProc] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    match start_piped(sink spec) {
+        Result::Ok(v) => Option::Some(v),
+        Result::Err(_) => Option::None,
+    }
+}
+
 fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     create_dir_all(in under(in dir, in "src").as_str());
     create_dir_all(in under(in dir, in "tests").as_str());
     put(in dir, in "Loom.toml", in MANIFEST);
     put(in dir, in "src/lib.ves", in LIBRARY);
     put(in dir, in "tests/consumer.ves", in SUITE);
-    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
-    let mut spec = match prepare(in cli, in dir, limits) {
-        Result::Ok(v) => v,
-        Result::Err(_) => return false,
-    };
-    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
-        discard(sink spec);
-        return false;
-    }
-    let mut proc = match start_piped(sink spec) {
-        Result::Ok(v) => v,
-        Result::Err(_) => return false,
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
     };
     let sent = requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str());
     end_input(inout proc);
@@ -111,6 +140,119 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
     true
 }
 
+fn repeated(in line: Str) -> String {
+    let mut text = String::new();
+    for _ in 0..PADDING_LINES {
+        text.push_str(in line);
+    }
+    text
+}
+
+// Sends the large buffer and reads frames until one reports the unknown name,
+// which only a check of the whole document does.
+fn large_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in TEXT_HEAD);
+    let padding = repeated(in PADDING_TEXT);
+    opened.push_str(in padding.as_str());
+    opened.push_str(in LARGE_TAIL);
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn large_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in under(in dir, in "loose").as_str());
+    let mut disk = repeated(in PADDING);
+    disk.push_str(in CLEAN_MAIN);
+    put(in dir, in LARGE_FILE, in disk.as_str());
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = large_requests(inout proc, in under(in dir, in LARGE_FILE).as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Sends `first` and reads frames until one holds `wanted` and `also`, then
+// stops the server.
+fn exchange(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in first: Str,
+    in second: Str,
+    in wanted: Str,
+    in also: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in first.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in second.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in wanted) && contains(in frame.as_slice(), in also) {
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn field_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = exchange(
+        inout proc,
+        in FIELDS_OPEN,
+        in FIELDS_COMPLETION,
+        in FIELD_LABEL,
+        in FIELD_KIND,
+    );
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -123,6 +265,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let dir = path(in scratch);
     let pass = handle Fail[IoError] in {
         session(in cli.as_str(), in dir.as_str())
+            && large_session(in cli.as_str(), in dir.as_str())
+            && field_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,
