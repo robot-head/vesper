@@ -1,0 +1,126 @@
+// SHA-1 (FIPS 180-4), which the RFC 6455 handshake names. It proves that the
+// server read the client's key; it secures nothing.
+
+const WORD_MASK: u64 = 0xffffffff;
+const WORD_BITS: u32 = 32;
+const BYTE_BITS: u32 = 8;
+const WORD_BYTES: u64 = 4;
+const BLOCK_BYTES: u64 = 64;
+const BLOCK_WORDS: u64 = 16;
+const ROUNDS: u64 = 80;
+// Rounds that share one function and constant.
+const STAGE_ROUNDS: u64 = 20;
+const LENGTH_BYTES: u64 = 8;
+const PAD_BYTE: u8 = 128;
+const INIT_A: u64 = 0x67452301;
+const INIT_B: u64 = 0xefcdab89;
+const INIT_C: u64 = 0x98badcfe;
+const INIT_D: u64 = 0x10325476;
+const INIT_E: u64 = 0xc3d2e1f0;
+const K_CHOOSE: u64 = 0x5a827999;
+const K_PARITY: u64 = 0x6ed9eba1;
+const K_MAJORITY: u64 = 0x8f1bbcdc;
+const K_PARITY_AGAIN: u64 = 0xca62c1d6;
+const ROTATE_SCHEDULE: u32 = 1;
+const ROTATE_A: u32 = 5;
+const ROTATE_B: u32 = 30;
+// The schedule mixes the words this far back.
+const BACK_NEAR: u64 = 3;
+const BACK_MIDDLE: u64 = 8;
+const BACK_FAR: u64 = 14;
+
+copy struct State {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+}
+
+fn rotate(x: u64, by: u32) -> u64 {
+    let left = wrapping_shl_u64(x, by);
+    let right = wrapping_shr_u64(x, WORD_BITS -% by);
+    (left | right) & WORD_MASK
+}
+
+fn word(in words: Slice[u64], i: u64) -> u64 {
+    words.try_get(i).unwrap_or(0)
+}
+
+fn mix(round: u64, s: State) -> (u64, u64) {
+    let stage = round / STAGE_ROUNDS;
+    if stage == 0 {
+        ((s.b & s.c) | ((s.b ^ WORD_MASK) & s.d), K_CHOOSE)
+    } else if stage == 1 {
+        (s.b ^ s.c ^ s.d, K_PARITY)
+    } else if stage == 2 {
+        ((s.b & s.c) | (s.b & s.d) | (s.c & s.d), K_MAJORITY)
+    } else {
+        (s.b ^ s.c ^ s.d, K_PARITY_AGAIN)
+    }
+}
+
+fn compress(in block: Slice[u8], h: State) -> State {
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..BLOCK_WORDS {
+        let mut value: u64 = 0;
+        for j in 0..WORD_BYTES {
+            let at = i *% WORD_BYTES +% j;
+            value = wrapping_shl_u64(value, BYTE_BITS) | widen_u64(block.try_get(at).unwrap_or(0));
+        }
+        words.push(value);
+    }
+    for i in BLOCK_WORDS..ROUNDS {
+        let value = word(in words.as_slice(), i -% BACK_NEAR)
+            ^ word(in words.as_slice(), i -% BACK_MIDDLE)
+            ^ word(in words.as_slice(), i -% BACK_FAR)
+            ^ word(in words.as_slice(), i -% BLOCK_WORDS);
+        words.push(rotate(value, ROTATE_SCHEDULE));
+    }
+    let mut s = h;
+    for i in 0..ROUNDS {
+        let (f, k) = mix(i, s);
+        let next = (rotate(s.a, ROTATE_A) +% f +% s.e +% k +% word(in words.as_slice(), i))
+            & WORD_MASK;
+        s = State { a: next, b: s.a, c: rotate(s.b, ROTATE_B), d: s.c, e: s.d };
+    }
+    State {
+        a: (h.a +% s.a) & WORD_MASK,
+        b: (h.b +% s.b) & WORD_MASK,
+        c: (h.c +% s.c) & WORD_MASK,
+        d: (h.d +% s.d) & WORD_MASK,
+        e: (h.e +% s.e) & WORD_MASK,
+    }
+}
+
+fn push_big_endian(inout r#out: ChunkSeq[u8], value: u64, bytes: u64) {
+    for i in 0..bytes {
+        let shift = wrapping_u32(bytes -% 1 -% i) *% BYTE_BITS;
+        r#out.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+    }
+}
+
+// The 20-byte digest of `data`.
+pub fn sha1(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in data);
+    message.push(PAD_BYTE);
+    while message.len() % BLOCK_BYTES != BLOCK_BYTES -% LENGTH_BYTES {
+        message.push(0);
+    }
+    push_big_endian(inout message, data.len() *% widen_u64(BYTE_BITS), LENGTH_BYTES);
+    let mut h = State { a: INIT_A, b: INIT_B, c: INIT_C, d: INIT_D, e: INIT_E };
+    let mut start: u64 = 0;
+    while start < message.len() {
+        let end = start +% BLOCK_BYTES;
+        h = compress(in message[start..end], h);
+        start = end;
+    }
+    let mut digest = ChunkSeq::new[u8]();
+    push_big_endian(inout digest, h.a, WORD_BYTES);
+    push_big_endian(inout digest, h.b, WORD_BYTES);
+    push_big_endian(inout digest, h.c, WORD_BYTES);
+    push_big_endian(inout digest, h.d, WORD_BYTES);
+    push_big_endian(inout digest, h.e, WORD_BYTES);
+    digest
+}

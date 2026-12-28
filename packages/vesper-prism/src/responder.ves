@@ -6,12 +6,16 @@
 
 use @vesper/prism-http1::connection::RequestId;
 use @vesper/prism-http1::response::{Response, response_close, response_header, response_new};
+use @vesper/prism-http1::routing::ParsedRequest;
 use @vesper/prism-response-wire::push_decimal;
+use self::handshake::{Handshake, handshake_check, handshake_response};
 
 const JSON_TYPE: Str = "application/json";
 const PROBLEM_TYPE: Str = "application/problem+json";
 const TEXT_TYPE: Str = "text/plain; charset=utf-8";
 
+const OK_STATUS: u64 = 200;
+const BAD_REQUEST: u64 = 400;
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
 // The first byte a JSON string holds unescaped.
@@ -38,6 +42,8 @@ pub linear struct Responder[S] {
 pub linear struct ResponseSent {
     id: RequestId,
     response: Response,
+    // The `101` of an upgrade, which replaces `response`, or nothing.
+    upgrade: ChunkSeq[u8],
 }
 
 // The server makes one responder for each request it hands to a handler.
@@ -45,10 +51,11 @@ pub fn responder_new(id: RequestId) -> Responder[HeadersPending] {
     Responder { id, fields: ChunkSeq::new[Field](), close: false }
 }
 
-// The request the receipt answers, and its response.
-pub fn response_sent_take(sink sent: ResponseSent) -> (RequestId, Response) {
-    let ResponseSent { id, response } = sent;
-    (id, response)
+// The request the receipt answers, its response, and the `101` that replaces
+// the response when the handler upgraded.
+pub fn response_sent_take(sink sent: ResponseSent) -> (RequestId, Response, ChunkSeq[u8]) {
+    let ResponseSent { id, response, upgrade } = sent;
+    (id, response, upgrade)
 }
 
 fn owned(in bytes: Slice[u8]) -> ChunkSeq[u8] {
@@ -92,7 +99,50 @@ impl Responder[HeadersPending] {
         if close {
             response_close(inout response);
         }
-        ResponseSent { id, response }
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8]() }
+    }
+
+    // Accept a WebSocket handshake, with any fields already added, such as
+    // `Sec-WebSocket-Protocol`. The session then goes to the message handler
+    // of `serve_websocket`; a server that has none answers 501. A request
+    // that is not a handshake gets 400, and a field HTTP does not allow gets
+    // 500. A browser lets any site open a session with the user's cookies:
+    // check `Origin` first.
+    pub fn upgrade_websocket(sink self, in request: ParsedRequest) -> ResponseSent {
+        match handshake_check(in request) {
+            Handshake::HandshakeAccepted(accept) => {
+                let Responder { id, fields, close: _ } = self;
+                let mut upgrade = ChunkSeq::new[u8]();
+                handshake_response(inout upgrade, in accept.as_slice());
+                // The server checks the added fields by framing this
+                // response, which it does not send.
+                let none = ChunkSeq::new[u8]();
+                let mut response = response_new(OK_STATUS, in none.as_slice());
+                for i in 0..fields.len() {
+                    if let Option::Some(field) = fields.try_get(i) {
+                        response_header(
+                            inout response,
+                            in field.name.as_slice(),
+                            in field.value.as_slice(),
+                        );
+                        upgrade.extend(in field.name.as_slice());
+                        upgrade.extend(in ": ".as_bytes());
+                        upgrade.extend(in field.value.as_slice());
+                        upgrade.extend(in "\r\n".as_bytes());
+                    }
+                }
+                upgrade.extend(in "\r\n".as_bytes());
+                ResponseSent { id, response, upgrade }
+            },
+            // RFC 6455 asks for 426 here, which the response encoder does
+            // not frame.
+            Handshake::HandshakeOtherVersion => {
+                let mut reply = self;
+                reply.header(in "Sec-WebSocket-Version", in "13".as_bytes());
+                reply.problem(BAD_REQUEST, "unsupported WebSocket version")
+            },
+            Handshake::HandshakeRefused => self.problem(BAD_REQUEST, "not a WebSocket handshake"),
+        }
     }
 
     pub fn text(sink self, status: u64, in body: Str) -> ResponseSent {

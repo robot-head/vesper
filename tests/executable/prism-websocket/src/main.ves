@@ -1,0 +1,591 @@
+// A @vesper/prism WebSocket server and its clients over loopback, in one
+// thread: neither side blocks, so each helper turns the server while it sends
+// or waits.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-websocket::{CLOSE_ABNORMAL, CLOSE_NORMAL, CLOSE_PROTOCOL_ERROR, CLOSE_TOO_BIG};
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    ServerError,
+    server_close,
+    server_config,
+    server_connections,
+    server_listen,
+    server_port,
+    server_send_binary,
+    server_send_text,
+    server_step,
+    server_step_websocket,
+};
+use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
+use @vesper/tcp::{
+    NetError,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a helper waits for what it expects.
+const PATIENCE_MS: u64 = 10000;
+const READ_BYTES: u64 = 65536;
+// A message this long, asked for often enough, overflows both the socket
+// buffers and the server's queue.
+const BIG_BYTES: u64 = 1048576;
+const BIG_REQUESTS: u64 = 12;
+const BIG_HEADER_BYTES: u64 = 10;
+const SHORT_MS: u64 = 400;
+const SMALL_MESSAGE: u64 = 8;
+const LONG_PAYLOAD: u64 = 300;
+const FILL: u8 = 120;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const LETTER_A: u8 = 97;
+const TEN: u8 = 10;
+
+// The first byte of the path picks what the handler does.
+const AT_INJECT: u8 = 105;
+const AT_PROTOCOL: u8 = 112;
+const AT_WEBSOCKET: u8 = 119;
+
+// Client frames: the first byte is the FIN bit and the opcode.
+const TEXT: u8 = 129;
+const BINARY: u8 = 130;
+const TEXT_START: u8 = 1;
+const CONTINUATION_END: u8 = 128;
+const CLOSE: u8 = 136;
+const PING: u8 = 137;
+const PONG: u8 = 138;
+const MASK_BIT: u8 = 128;
+const LENGTH_IN_TWO: u8 = 126;
+const MAX_SHORT: u64 = 125;
+
+struct App {
+    // The session that opened last, how many opened and closed, and the code
+    // of the last close.
+    session: u64,
+    opened: u64,
+    closed: u64,
+    code: u16,
+}
+
+fn app_new() -> App {
+    App { session: 0, opened: 0, closed: 0, code: 0 }
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == AT_WEBSOCKET {
+        return res.upgrade_websocket(in request);
+    }
+    if kind == AT_PROTOCOL {
+        let mut reply = res;
+        reply.header(in "Sec-WebSocket-Protocol", in "chat".as_bytes());
+        return reply.upgrade_websocket(in request);
+    }
+    if kind == AT_INJECT {
+        let mut reply = res;
+        reply.header(in "X-Trace", in "a\r\nSet-Cookie: b".as_bytes());
+        return reply.upgrade_websocket(in request);
+    }
+    res.text(200, in "hi")
+}
+
+fn event(inout app: App, in happened: WsEvent, sink session: WsSession) -> WsReply {
+    let mut ws = session;
+    match happened {
+        WsEvent::WsOpened => {
+            app.session = ws.id();
+            app.opened = app.opened +% 1;
+            ws.send_text(in "welcome".as_bytes());
+        },
+        WsEvent::WsText(body) => {
+            if body.as_slice().eq(in "bye".as_bytes()) {
+                ws.send_text(in "bye then".as_bytes());
+                return ws.close_gracefully(CLOSE_NORMAL);
+            }
+            if body.as_slice().eq(in "big".as_bytes()) {
+                let mut big = ChunkSeq::new[u8]();
+                big.resize(BIG_BYTES, FILL);
+                ws.send_binary(in big.as_slice());
+            } else {
+                ws.send_text(in body.as_slice());
+            }
+        },
+        WsEvent::WsBinary(body) => ws.send_binary(in body.as_slice()),
+        WsEvent::WsClosed(code) => {
+            app.closed = app.closed +% 1;
+            app.code = code;
+        },
+    }
+    ws.keep()
+}
+
+struct Peer {
+    fd: i32,
+    got: ChunkSeq[u8],
+    closed: bool,
+}
+
+fn connect(port: u16) -> Peer eff [Ffi[TcpNet]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    };
+    Peer { fd, got: ChunkSeq::new[u8](), closed: fd < 0 }
+}
+
+fn turn(inout server: Server, inout app: App) eff [Ffi[TcpNet]] {
+    let _ = server_step_websocket(inout server, inout app, answer, event, STEP_MS);
+}
+
+fn listen(config: ServerConfig) -> Result[Server, ServerError] eff [Ffi[TcpNet]] {
+    server_listen(in loopback(ANY_PORT), config)
+}
+
+fn receive(inout peer: Peer) eff [Ffi[TcpNet]] {
+    if peer.closed {
+        return;
+    }
+    match socket_receive(peer.fd, inout peer.got, READ_BYTES) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+}
+
+fn send(inout server: Server, inout app: App, in peer: Peer, in bytes: Slice[u8]) -> bool
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    while sent < bytes.len() {
+        if socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        match socket_transmit(peer.fd, in bytes, inout sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        turn(inout server, inout app);
+    }
+    true
+}
+
+// Wait for `count` bytes, or for the server to close.
+fn wait_for(inout server: Server, inout app: App, inout peer: Peer, count: u64) eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while peer.got.len() < count && !peer.closed && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+        receive(inout peer);
+    }
+}
+
+fn consume(inout peer: Peer, count: u64) {
+    let mut rest = ChunkSeq::new[u8]();
+    let end = peer.got.len();
+    rest.extend(in peer.got[count..end]);
+    peer.got = rest;
+}
+
+// The next bytes from the server are exactly `expected`; they are consumed.
+fn expect(inout server: Server, inout app: App, inout peer: Peer, in want: Slice[u8]) -> bool
+    eff [Ffi[TcpNet]] {
+    let count = want.len();
+    wait_for(inout server, inout app, inout peer, count);
+    if peer.got.len() < count {
+        return false;
+    }
+    let same = peer.got[0..count].eq(in want);
+    consume(inout peer, count);
+    same
+}
+
+// The server closes with nothing more sent.
+fn expect_closed(inout server: Server, inout app: App, inout peer: Peer) -> bool eff [Ffi[TcpNet]] {
+    wait_for(inout server, inout app, inout peer, 1);
+    peer.closed && peer.got.is_empty()
+}
+
+fn nibble(digit: u8) -> u8 {
+    if digit >= DIGIT_0 && digit <= DIGIT_9 {
+        digit -% DIGIT_0
+    } else {
+        digit -% LETTER_A +% TEN
+    }
+}
+
+fn hex(in text: Str) -> ChunkSeq[u8] {
+    let digits = text.as_bytes();
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < digits.len() {
+        let high = widen_u64(nibble(digits.try_get(at).unwrap_or(0)));
+        let low = widen_u64(nibble(digits.try_get(at +% 1).unwrap_or(0)));
+        bytes.push(wrapping_u8(high *% 16 +% low));
+        at = at +% 2;
+    }
+    bytes
+}
+
+fn expect_hex(inout server: Server, inout app: App, inout peer: Peer, in text: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let want = hex(in text);
+    expect(inout server, inout app, inout peer, in want.as_slice())
+}
+
+// A masked client frame.
+fn frame(first: u8, in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let mask = hex(in "37fa213d");
+    let mut wire = ChunkSeq::new[u8]();
+    wire.push(first);
+    let length = payload.len();
+    if length <= MAX_SHORT {
+        wire.push(MASK_BIT | wrapping_u8(length));
+    } else {
+        wire.push(MASK_BIT | LENGTH_IN_TWO);
+        wire.push(wrapping_u8(length / 256));
+        wire.push(wrapping_u8(length));
+    }
+    wire.extend(in mask.as_slice());
+    for i in 0..length {
+        let key = mask.try_get(i % 4).unwrap_or(0);
+        wire.push(payload.try_get(i).unwrap_or(0) ^ key);
+    }
+    wire
+}
+
+fn say(
+    inout server: Server,
+    inout app: App,
+    in peer: Peer,
+    first: u8,
+    in payload: Slice[u8],
+) -> bool eff [Ffi[TcpNet]] {
+    let wire = frame(first, in payload);
+    send(inout server, inout app, in peer, in wire.as_slice())
+}
+
+fn handshake(in path: Str, in key: Str, in version: Str) -> ChunkSeq[u8] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in "GET ".as_bytes());
+    request.extend(in path.as_bytes());
+    request.extend(
+        in " HTTP/1.1\r\nHost: a\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n"
+            .as_bytes(),
+    );
+    request.extend(in "Sec-WebSocket-Version: ".as_bytes());
+    request.extend(in version.as_bytes());
+    request.extend(in "\r\n".as_bytes());
+    if !key.as_bytes().is_empty() {
+        request.extend(in "Sec-WebSocket-Key: ".as_bytes());
+        request.extend(in key.as_bytes());
+        request.extend(in "\r\n".as_bytes());
+    }
+    request.extend(in "\r\n".as_bytes());
+    request
+}
+
+const KEY: Str = "dGhlIHNhbXBsZSBub25jZQ==";
+const SWITCHED: Str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+// The unmasked "welcome" text frame.
+const WELCOME: Str = "810777656c636f6d65";
+
+// Connect, upgrade and read the greeting.
+fn open(inout server: Server, inout app: App, inout peer: Peer) -> bool eff [Ffi[TcpNet]] {
+    let request = handshake(in "/ws", in KEY, in "13");
+    send(inout server, inout app, in peer, in request.as_slice())
+        && expect(inout server, inout app, inout peer, in SWITCHED.as_bytes())
+        && expect_hex(inout server, inout app, inout peer, in WELCOME)
+}
+
+// Messages both ways, then the client closes.
+fn talk(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let mut peer = connect(server_port(in server));
+    let mut long = ChunkSeq::new[u8]();
+    long.resize(LONG_PAYLOAD, FILL);
+    let mut echoed = hex(in "827e012c");
+    echoed.extend(in long.as_slice());
+    let normal = hex(in "03e8");
+    let code = if !open(inout server, inout app, inout peer) || app.opened != 1 {
+        1
+    } else if !say(inout server, inout app, in peer, TEXT, in "Hello".as_bytes())
+        || !expect_hex(inout server, inout app, inout peer, in "810548656c6c6f")
+    {
+        2
+    } else if !say(inout server, inout app, in peer, TEXT_START, in "Hel".as_bytes())
+        || !say(inout server, inout app, in peer, PING, in "p".as_bytes())
+        || !say(inout server, inout app, in peer, CONTINUATION_END, in "lo".as_bytes())
+        || !expect_hex(inout server, inout app, inout peer, in "8a0170810548656c6c6f")
+    {
+        3
+    } else if !say(inout server, inout app, in peer, BINARY, in long.as_slice())
+        || !expect(inout server, inout app, inout peer, in echoed.as_slice())
+    {
+        4
+    } else if !server_send_text(inout server, app.session, in "news".as_bytes())
+        || !server_send_binary(inout server, app.session, in "n".as_bytes())
+        || server_send_text(inout server, app.session +% 1, in "news".as_bytes())
+        || !expect_hex(inout server, inout app, inout peer, in "81046e65777382016e")
+    {
+        5
+    } else if !say(inout server, inout app, in peer, CLOSE, in normal.as_slice())
+        || !expect_hex(inout server, inout app, inout peer, in "880203e8")
+    {
+        6
+    } else if server_send_text(inout server, app.session, in "late".as_bytes()) {
+        7
+    } else if app.closed != 1 || app.code != CLOSE_NORMAL {
+        8
+    } else if !expect_closed(inout server, inout app, inout peer) {
+        9
+    } else {
+        0
+    };
+    socket_close_fd(peer.fd);
+    code
+}
+
+// The server closes, the peer breaks the protocol, or the peer just leaves.
+fn endings(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let normal = hex(in "03e8");
+    let mut asked = connect(server_port(in server));
+    let mut code: i32 = 0;
+    if !open(inout server, inout app, inout asked)
+        || !say(inout server, inout app, in asked, TEXT, in "bye".as_bytes())
+        || !expect_hex(inout server, inout app, inout asked, in "8108627965207468656e880203e8")
+    {
+        code = 10;
+    } else if !say(inout server, inout app, in asked, TEXT, in "ignored".as_bytes())
+        || !say(inout server, inout app, in asked, CLOSE, in normal.as_slice())
+        || !expect_closed(inout server, inout app, inout asked)
+    {
+        code = 11;
+    } else if app.closed != 2 || app.code != CLOSE_NORMAL {
+        code = 12;
+    }
+    socket_close_fd(asked.fd);
+    if code != 0 {
+        return code;
+    }
+    let mut broken = connect(server_port(in server));
+    if !open(inout server, inout app, inout broken)
+        || !send(inout server, inout app, in broken, in "ab".as_bytes())
+        || !expect_hex(inout server, inout app, inout broken, in "880203ea")
+        || !expect_closed(inout server, inout app, inout broken)
+    {
+        code = 13;
+    } else if app.closed != 3 || app.code != CLOSE_PROTOCOL_ERROR {
+        code = 14;
+    }
+    socket_close_fd(broken.fd);
+    if code != 0 {
+        return code;
+    }
+    let mut leaver = connect(server_port(in server));
+    if !open(inout server, inout app, inout leaver) {
+        code = 15;
+    }
+    socket_close_fd(leaver.fd);
+    let start = socket_now_ms();
+    while code == 0 && app.closed != 4 && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+    }
+    if code == 0 && (app.closed != 4 || app.code != CLOSE_ABNORMAL) {
+        code = 16;
+    }
+    code
+}
+
+// A peer that reads late still gets every message.
+fn backpressure(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let mut peer = connect(server_port(in server));
+    let mut code: i32 = 0;
+    if !open(inout server, inout app, inout peer) {
+        code = 20;
+    }
+    let mut asked = ChunkSeq::new[u8]();
+    for i in 0..BIG_REQUESTS {
+        let one = frame(TEXT, in "big".as_bytes());
+        asked.extend(in one.as_slice());
+    }
+    if code == 0 && !send(inout server, inout app, in peer, in asked.as_slice()) {
+        code = 21;
+    }
+    let want = BIG_REQUESTS *% (BIG_BYTES +% BIG_HEADER_BYTES);
+    if code == 0 {
+        wait_for(inout server, inout app, inout peer, want);
+        if peer.got.len() != want {
+            code = 22;
+        }
+    }
+    socket_close_fd(peer.fd);
+    code
+}
+
+// A request on its own connection that is answered and closed, or left in
+// HTTP.
+fn answered(inout server: Server, inout app: App, in request: Slice[u8], in reply: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let mut peer = connect(server_port(in server));
+    let got = send(inout server, inout app, in peer, in request)
+        && expect(inout server, inout app, inout peer, in reply.as_bytes());
+    socket_close_fd(peer.fd);
+    got
+}
+
+fn refusals(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let opened = app.opened;
+    let no_key = handshake(in "/ws", in "", in "13");
+    let old = handshake(in "/ws", in KEY, in "8");
+    let plain = "GET /ws HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes();
+    let injected = handshake(in "/inject", in KEY, in "13");
+    let mut early = handshake(in "/ws", in KEY, in "13");
+    early.extend(in "x".as_bytes());
+    let protocol = handshake(in "/protocol", in KEY, in "13");
+    // An upgrade the handler does not take up is answered as HTTP.
+    let h2c = "GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n".as_bytes();
+    if !answered(inout server, inout app, in no_key.as_slice(), in "HTTP/1.1 400 ") {
+        30
+    } else if !answered(inout server, inout app, in plain, in "HTTP/1.1 400 ") {
+        31
+    } else if !answered(
+        inout server,
+        inout app,
+        in old.as_slice(),
+        in "HTTP/1.1 400 Bad Request\r\ncontent-type: application/problem+json\r\nsec-websocket-version: 13\r\n",
+    ) {
+        32
+    } else if !answered(inout server, inout app, in injected.as_slice(), in "HTTP/1.1 500 ") {
+        33
+    } else if !answered(inout server, inout app, in early.as_slice(), in "HTTP/1.1 400 ") {
+        34
+    } else if !answered(inout server, inout app, in h2c, in "HTTP/1.1 200 OK\r\n") {
+        37
+    } else if app.opened != opened {
+        35
+    } else if !answered(
+        inout server,
+        inout app,
+        in protocol.as_slice(),
+        in "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n",
+    ) {
+        36
+    } else {
+        0
+    }
+}
+
+// A server run with `server_step` has nowhere to send a session.
+fn without_sessions() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match listen(server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 40,
+    };
+    let mut app = app_new();
+    let mut peer = connect(server_port(in server));
+    let request = handshake(in "/ws", in KEY, in "13");
+    let want = "HTTP/1.1 501 ".as_bytes();
+    let mut sent: u64 = 0;
+    let start = socket_now_ms();
+    while peer.got.len() < want.len() && !peer.closed && socket_now_ms() -% start <= PATIENCE_MS {
+        let _ = socket_transmit(peer.fd, in request.as_slice(), inout sent);
+        let _ = server_step(inout server, inout app, answer, STEP_MS);
+        receive(inout peer);
+    }
+    let count = want.len();
+    let code: i32 = if peer.got.len() < count || !peer.got[0..count].eq(in want) {
+        41
+    } else {
+        0
+    };
+    socket_close_fd(peer.fd);
+    server_close(inout server);
+    code
+}
+
+// A message over the limit closes its session, and a silent peer is pinged,
+// kept while it answers and dropped once it does not.
+fn limits() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.max_message_bytes = SMALL_MESSAGE;
+    config.idle_ms = SHORT_MS;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 50,
+    };
+    let mut app = app_new();
+    let mut large = connect(server_port(in server));
+    let mut code: i32 = 0;
+    if !open(inout server, inout app, inout large)
+        || !say(inout server, inout app, in large, TEXT, in "ninebytes".as_bytes())
+        || !expect_hex(inout server, inout app, inout large, in "880203f1")
+        || app.code != CLOSE_TOO_BIG
+    {
+        code = 51;
+    }
+    socket_close_fd(large.fd);
+    let mut quiet = connect(server_port(in server));
+    if code == 0 && !open(inout server, inout app, inout quiet) {
+        code = 52;
+    }
+    // Answer pings for longer than `idle_ms`.
+    let start = socket_now_ms();
+    while code == 0 && socket_now_ms() -% start < SHORT_MS *% 2 {
+        if !expect_hex(inout server, inout app, inout quiet, in "8900")
+            || !say(inout server, inout app, in quiet, PONG, in "".as_bytes())
+        {
+            code = 53;
+        }
+    }
+    if code == 0
+        && (!expect_hex(inout server, inout app, inout quiet, in "8900")
+            || !expect_closed(inout server, inout app, inout quiet))
+    {
+        code = 54;
+    } else if code == 0 && app.code != CLOSE_ABNORMAL {
+        code = 55;
+    }
+    socket_close_fd(quiet.fd);
+    server_close(inout server);
+    code
+}
+
+pub fn main() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match listen(server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 60,
+    };
+    let mut app = app_new();
+    let mut code = talk(inout server, inout app);
+    if code == 0 {
+        code = endings(inout server, inout app);
+    }
+    if code == 0 {
+        code = backpressure(inout server, inout app);
+    }
+    if code == 0 {
+        code = refusals(inout server, inout app);
+    }
+    server_close(inout server);
+    if code == 0 && server_connections(in server) != 0 {
+        code = 61;
+    }
+    if code == 0 {
+        code = without_sessions();
+    }
+    if code == 0 {
+        code = limits();
+    }
+    code
+}
