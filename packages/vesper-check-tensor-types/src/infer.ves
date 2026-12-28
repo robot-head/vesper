@@ -77,6 +77,7 @@ use self::kinds::{
     collect_kinds,
     collect_row_kinds,
     confn,
+    declared_ty,
     declares_shaped_adt,
     diag_truncate_to,
     effdecln,
@@ -142,6 +143,7 @@ use self::codes::{
     ARG_DIM,
     ARG_DTYPE,
     ARG_TY,
+    CLAUSE_SEPARATOR,
     CLOSE_BRACKET,
     CLOSE_PAREN,
     C_DIM,
@@ -605,7 +607,7 @@ fn signature_as(
     for i in 0..list_len(in ast, func.params) {
         let param = paramn(in ast, list_at(in ast, func.params, i));
         let written = param_type(in ctx, in ast, list_at(in ast, func.params, i), in state);
-        let param_ty = scope_ty(inout state, in ctx, in ast, written);
+        let param_ty = declared_ty(inout state, in ctx, in ast, written);
         if param_ty == NONE {
             let code = err_code(in state);
             let message_start = state.diag_text.len();
@@ -625,7 +627,7 @@ fn signature_as(
         param_tys.push(param_ty);
         param_passes.push(param.pass);
     }
-    let result = scope_ty(inout state, in ctx, in ast, func.result);
+    let result = declared_ty(inout state, in ctx, in ast, func.result);
     if result == NONE {
         let code = err_code(in state);
         let message_start = state.diag_text.len();
@@ -827,7 +829,7 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
                     ctx.variant_field_tys.push(wire_ty);
                     continue;
                 }
-                let field_ty = scope_ty(inout state, in ctx, in ast, field.ty);
+                let field_ty = declared_ty(inout state, in ctx, in ast, field.ty);
                 if field_ty != NONE {
                     let field_kind = ty_node(in state, field_ty).kind;
                     if adt.mode != MODE_LINEAR && (field_kind == T_LEASE || field_kind == T_SEQ) {
@@ -3653,7 +3655,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let mut param_tys = take_vector[u32](inout state.vectors.ids);
         for i in 0..list_len(in ast, node.a) {
             let param = paramn(in ast, list_at(in ast, node.a, i));
-            let mut param_ty = scope_ty(inout state, in ctx, in ast, param.ty);
+            let mut param_ty = declared_ty(inout state, in ctx, in ast, param.ty);
             if param_ty == NONE {
                 err_last(inout state, C_KIND, widen_u64(param.start), widen_u64(param.end));
                 param_ty = state.unknown;
@@ -3712,7 +3714,8 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             if i != 0 {
                 op_name = operation_name(inout state, effect_name, nm(in state, clause.name));
             }
-            let declared = clause_types(inout state, in ctx, op_name, state_ty);
+            let clause_id = list_at(in ast, node.e, i);
+            let declared = clause_types(inout state, in ctx, op_name, state_ty, clause_id);
             for j in 0..list_len(in ast, clause.pats) {
                 let mut pat_ty = state.unknown;
                 if i == 0 && j == 1 && state_ty != NONE {
@@ -3846,12 +3849,30 @@ fn single_item(item: u32) -> ChunkSeq[u32] {
     items
 }
 
+// The name of the dimension `generic` of `operation` in the clause `clause`.
+fn clause_dim(inout state.{names}: St, operation: u32, generic: u32, clause: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    state.names.write(operation, inout text);
+    put(inout text, in PATH_SEPARATOR);
+    state.names.write(generic, inout text);
+    put(inout text, in CLAUSE_SEPARATOR);
+    push_decimal(inout text, widen_u64(clause));
+    state.names.intern(in text.as_slice())
+}
+
 // The types a clause of operation `op_name` binds: its parameters, then the
 // handler's state (of type `state_ty`, unless NONE), then the continuation,
 // which takes the operation's result and the next state. The operation's
-// generics stand for themselves, apart from the caller's. Empty for a clause
-// without a declared signature.
-fn clause_types(inout state: St, in ctx: Cx, op_name: u32, state_ty: u32) -> ChunkSeq[u32] {
+// generics stand for themselves, apart from the caller's and from those of
+// every other clause (`clause` numbers this one). Empty for a clause without a
+// declared signature.
+fn clause_types(
+    inout state: St,
+    in ctx: Cx,
+    op_name: u32,
+    state_ty: u32,
+    clause: u32,
+) -> ChunkSeq[u32] {
     let mut r#out = ChunkSeq::new[u32]();
     let mut row = NONE;
     if op_name != NONE {
@@ -3865,7 +3886,8 @@ fn clause_types(inout state: St, in ctx: Cx, op_name: u32, state_ty: u32) -> Chu
     for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
         let generic = u32_at(in ctx.sig_generic_names, starts +% i);
         let kind = u8_at(in ctx.sig_generic_kinds, starts +% i);
-        let rigid = operation_name(inout state, u32_at(in ctx.sig_names, widen_u64(row)), generic);
+        let operation = u32_at(in ctx.sig_names, widen_u64(row));
+        let rigid = clause_dim(inout state, operation, generic, clause);
         if kind == KD_DIM {
             let dim = dim_var(inout state, rigid);
             set_dim(inout subst, generic, dim);
@@ -4402,7 +4424,7 @@ fn constant_types(inout state: St, inout ctx: Cx, in ast: Ast) {
         }
         ctx.scope_names.clear();
         ctx.scope_kinds.clear();
-        let ty = scope_ty(inout state, in ctx, in ast, constant.ty);
+        let ty = declared_ty(inout state, in ctx, in ast, constant.ty);
         if ty == NONE {
             let code = err_code(in state);
             let message_start = state.diag_text.len();
