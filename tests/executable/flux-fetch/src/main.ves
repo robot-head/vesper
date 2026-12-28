@@ -1,11 +1,13 @@
 // The Fetch decoder gives each recorded reply its recorded answer: the same
 // records in every codec, the same hidden aborted transactions and the same
 // refusals of damaged batches. The Produce encoder writes the recorded batch
-// in each codec, and its records come back whole.
+// in each codec, and its records come back whole. A batch stamped with the
+// broker's append time gives its records that time.
 
 use @vesper/flux-client::{Fetched, client_fetch};
 use @vesper/flux-client::encode::records_batch;
 use @vesper/flux-codec-text::{digest, next_line, put_word, repeated, same};
+use @vesper/flux-records::batch_frame;
 use @vesper/flux-wire::KwErr;
 
 const WORD_BYTES: u64 = 8;
@@ -40,6 +42,12 @@ const COPIES: u64 = 3;
 const NULL_EVERY: u64 = 13;
 const VALUE_TEXTS: u64 = 3;
 const HEADER_NAME: Str = "trace";
+// The attributes of a batch stamped with the broker's append time, and the
+// times of its producer and its broker.
+const LOG_APPEND_TIME: i64 = 8;
+const PRODUCER_TIME: i64 = 1000;
+const APPEND_TIME: i64 = 5000;
+const NO_PRODUCER: i64 = -1;
 
 fn word_at(in bytes: Slice[u8], start: u64) -> u64 {
     let mut value: u64 = 0;
@@ -388,7 +396,48 @@ fn every_codec_stops_at_the_limit() -> bool {
     all
 }
 
+// One record: its length, attributes, timestamp and offset deltas, no key, the
+// value "v" and no headers, the numbers as zigzag varints.
+fn one_record() -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::new[u8]();
+    record.push(14);
+    record.push(0);
+    record.push(0);
+    record.push(0);
+    record.push(1);
+    record.push(2);
+    record.push(b'v');
+    record.push(0);
+    record
+}
+
+// The time of the record of a batch with `attributes`, as a Fetch reads it.
+fn record_time(attributes: i64) -> i64 {
+    let record = one_record();
+    handle Fail[KwErr] in {
+        let batch = batch_frame(
+            in record.as_slice(),
+            attributes,
+            1,
+            PRODUCER_TIME,
+            APPEND_TIME,
+            NO_PRODUCER,
+            NO_PRODUCER,
+            NO_PRODUCER,
+        );
+        let reply = reply_of(in batch.as_slice());
+        let fetched = client_fetch(in reply.as_slice(), 0, MAX_DECODED, false);
+        row(in fetched.records.as_slice(), TIMESTAMP_WORD)
+    } with {
+        return value => value,
+        raise(_, _) => NO_PRODUCER,
+    }
+}
+
 pub fn main() -> u64 {
+    if record_time(0) != PRODUCER_TIME || record_time(LOG_APPEND_TIME) != APPEND_TIME {
+        return EXIT_ROUND_TRIP;
+    }
     if !every_codec_round_trips() || !every_codec_stops_at_the_limit() {
         return EXIT_ROUND_TRIP;
     }

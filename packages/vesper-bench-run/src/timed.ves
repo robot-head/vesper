@@ -41,6 +41,7 @@ use self::events_report::{events_text, write_events};
 use self::observed::{observed_consistent, write_pmu};
 use self::pmu::provider_name;
 use self::report::{
+    REASON_BODY_TOO_SHORT,
     RankSource,
     decimal_string,
     decision_name,
@@ -104,6 +105,25 @@ pub fn extras_new() -> Extras {
 
 fn put(inout o: ChunkSeq[u8], in text: Str) {
     o.extend(in text.as_bytes());
+}
+
+// A time gate needs windows this long: a shorter one is mostly the timer's own
+// cost and step.
+const MIN_GATED_WINDOW_NANOS: u64 = 1000;
+const TOO_SHORT_NOTE: Str = "gate: a measured window is under 1000 ns, too short for the timer; raise --iterations\n";
+// An epoch gives each arm two windows.
+const ARM_WINDOWS: u64 = 2;
+
+// Whether either arm's mean window is too short to gate on.
+fn windows_too_short(in pairs: Slice[Sample]) -> bool {
+    let mut baseline: u64 = 0;
+    let mut candidate: u64 = 0;
+    for pair in pairs {
+        baseline = baseline +% pair.baseline;
+        candidate = candidate +% pair.candidate;
+    }
+    let floor = pairs.len() *% ARM_WINDOWS *% MIN_GATED_WINDOW_NANOS;
+    baseline < floor || candidate < floor
 }
 
 enum Analysed {
@@ -250,13 +270,21 @@ pub fn time_outcome(
         Metric::MetricInstructions => observed.instruction_pairs.as_slice(),
     };
     let threshold = gate_threshold(in o);
-    let analysis = match analyse(in selected, threshold) {
+    let mut analysis = match analyse(in selected, threshold) {
         Analysed::Done(a) => a,
         Analysed::AnalysisFailed(e) => {
             port_error_text(e, inout error);
             return false;
         },
     };
+    let too_short = o.has_threshold
+        && analysis.has_interval
+        && metric == Metric::MetricTime
+        && windows_too_short(in report.pairs.as_slice());
+    if too_short {
+        analysis.decision = Decision::Inconclusive;
+        analysis.reason = REASON_BODY_TOO_SHORT;
+    }
     let status = status_name(o.has_threshold, analysis.decision);
     let median = regression_bp_bounds(analysis.median_upper);
     let mut w = json_out(false);
@@ -359,6 +387,9 @@ pub fn time_outcome(
     put(inout outcome.text, in status);
     put(inout outcome.text, in "\n");
     put(inout outcome.text, in DISPATCH_NOTE);
+    if too_short {
+        put(inout outcome.text, in TOO_SHORT_NOTE);
+    }
     if counted {
         put(inout outcome.text, in "PMU: ");
         put(inout outcome.text, in provider_name(o.provider));

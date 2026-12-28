@@ -1,7 +1,8 @@
 // Builds the probes of the Quarry durable store, write-ahead log, buffer pool
 // and devices and runs each on the scripts of data/*.golden, comparing what it
 // prints with the recorded transcript. $VESPER names the compiler, $VESPER_REPO
-// the repository.
+// the repository. It first checks, on the simulated device, what no script can
+// say: the power failing while the store recovers from a killed process.
 //
 // A data file is a sequence of cases: a line `@script`, the probe's script, a
 // line `@output`, and the transcript the probe must print.
@@ -11,6 +12,30 @@ use @vesper-std/process::success;
 use @vesper-test/blackbox::{Captured, Completion};
 use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path};
 use @vesper-test/cli::{capture_program, scratch_parent};
+use @vesper/quarry-device::{
+    CrashChoice,
+    Device,
+    FileId,
+    device_of_sim,
+    sim_bytes,
+    sim_crash,
+    sim_crash_after,
+    sim_len,
+    sim_new,
+    sim_write_at,
+};
+use @vesper/quarry-durable::{
+    DbLimits,
+    Opening,
+    RecordId,
+    db_begin,
+    db_commit,
+    db_get_committed,
+    db_insert,
+    db_into_device,
+    db_open,
+    db_update,
+};
 use @vesper/tool-kit::print;
 
 const COMPILER_VARIABLE: Str = "VESPER";
@@ -45,6 +70,22 @@ struct Suite {
 }
 
 const SUITES: u64 = 5;
+
+// The store of the power-cut check: a pool smaller than the records' pages,
+// so that recovery writes data pages before it ends.
+const CUT_POOL_FRAMES: u64 = 2;
+const CUT_MAX_PAGES: u64 = 100;
+const CUT_MAX_WAL_BYTES: u64 = 4000000;
+const CUT_MAX_ACTIVE: u64 = 4;
+// One record a page.
+const CUT_RECORDS: u64 = 3;
+const CUT_RECORD_BYTES: u64 = 10000;
+const OLD_VALUE: u8 = 1;
+const NEW_VALUE: u8 = 2;
+// The seeded cuts tried, each after one of the first device operations of the
+// recovery.
+const CUT_RUNS: u64 = 400;
+const CUT_POINTS: u64 = 20;
 
 fn owned(in text: Str) -> String {
     let mut r#out = String::new();
@@ -301,7 +342,107 @@ fn replay_suite(in suite: Suite, in compiler: Str, in repo: Str, in dir: Str) ->
     matched && cases >= suite.least
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn cut_limits() -> DbLimits {
+    DbLimits {
+        pool_frames: CUT_POOL_FRAMES,
+        max_pages: CUT_MAX_PAGES,
+        max_wal_bytes: CUT_MAX_WAL_BYTES,
+        max_active_txns: CUT_MAX_ACTIVE,
+    }
+}
+
+fn cut_record(fill: u8) -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::new[u8]();
+    record.resize(CUT_RECORD_BYTES, fill);
+    record
+}
+
+// The device after a transaction that inserts the records, and after a second
+// one that updates them all if `updated`.
+fn cut_history(updated: bool) -> Device eff [Ffi[QuarryOs]] {
+    let Opening { db, ok: _, error: _, report: _ } = db_open(
+        device_of_sim(sink sim_new()),
+        cut_limits(),
+        1,
+    );
+    let mut db = db;
+    let mut ids = ChunkSeq::new[RecordId]();
+    if let Result::Ok(t) = db_begin(inout db) {
+        for _ in 0..CUT_RECORDS {
+            if let Result::Ok(id) = db_insert(inout db, in t, in cut_record(OLD_VALUE).as_slice()) {
+                ids.push(id);
+            }
+        }
+        let _ = db_commit(inout db, sink t);
+    }
+    if updated {
+        if let Result::Ok(t) = db_begin(inout db) {
+            for id in ids.as_slice() {
+                let _ = db_update(inout db, in t, id, in cut_record(NEW_VALUE).as_slice());
+            }
+            let _ = db_commit(inout db, sink t);
+        }
+    }
+    db_into_device(sink db)
+}
+
+// The process is killed after it wrote the second commit to the log and before
+// the sync, and the power fails while the next start recovers: the store then
+// holds all of that transaction or none of it.
+fn recovery_survives_a_power_cut() -> bool eff [Ffi[QuarryOs]] {
+    let before = cut_history(false);
+    let after = cut_history(true);
+    let Result::Ok(len) = sim_len(in before.sim, FileId::Wal) else {
+        return false;
+    };
+    let wal = sim_bytes(in after.sim, FileId::Wal);
+    if wal.len() <= len {
+        return false;
+    }
+    for run in 0..CUT_RUNS {
+        let mut medium = sim_crash(in before.sim, CrashChoice::KeepUnsynced, 0);
+        // The second commit's log bytes, written and not synced.
+        let _ = sim_write_at(inout medium, FileId::Wal, len, in wal[len..wal.len()]);
+        sim_crash_after(inout medium, 1 +% run % CUT_POINTS);
+        let Opening { db, ok: _, error: _, report: _ } = db_open(
+            device_of_sim(sink medium),
+            cut_limits(),
+            2,
+        );
+        let died = db_into_device(sink db);
+        let left = sim_crash(in died.sim, CrashChoice::Subset, run);
+        let Opening { db, ok, error: _, report: _ } = db_open(
+            device_of_sim(sink left),
+            cut_limits(),
+            3,
+        );
+        let mut db = db;
+        if !ok {
+            return false;
+        }
+        let mut old: u64 = 0;
+        let mut new: u64 = 0;
+        for page in 0..CUT_RECORDS {
+            if let Result::Ok(Option::Some(record)) = db_get_committed(
+                inout db,
+                RecordId { page, slot: 0 },
+            ) {
+                if record.try_get(0) == Option::Some(OLD_VALUE) {
+                    old = old +% 1;
+                }
+                if record.try_get(0) == Option::Some(NEW_VALUE) {
+                    new = new +% 1;
+                }
+            }
+        }
+        if old != CUT_RECORDS && new != CUT_RECORDS {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[QuarryOs]] {
     let compiler = match var(in COMPILER_VARIABLE) {
         Option::Some(compiler) => compiler,
         Option::None => return EXIT_DIFFERED,
@@ -316,7 +457,10 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Result::Err(_) => return EXIT_DIFFERED,
     };
     let dir = path(in scratch);
-    let mut matched = true;
+    let mut matched = recovery_survives_a_power_cut();
+    if !matched {
+        let _ = print(in "a power cut during recovery left half a transaction\n".as_bytes());
+    }
     for i in 0..SUITES {
         let suite = suite_at(i);
         if !replay_suite(in suite, in compiler.as_str(), in repo.as_str(), in dir.as_str()) {

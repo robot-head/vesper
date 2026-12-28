@@ -4,9 +4,14 @@ use @vesper/beacon-arrow-grpc::{
     Call,
     Exchange,
     INSECURE_AUTH,
+    INVALID_TOKEN,
+    OVER_LIMIT,
+    RECONNECT,
+    RPC_FAILED,
+    STATUS_TIMEOUT,
+    STREAM_CLOSED,
     Service,
     WAIT_CREDIT,
-    RPC_FAILED,
     WAIT_STATUS,
     call_compression,
     call_drain,
@@ -18,6 +23,7 @@ use @vesper/beacon-arrow-grpc::{
     call_open,
     call_ready,
     call_reopen,
+    call_reopened,
     call_take_message,
     exchange_cleartext,
     exchange_configure,
@@ -26,6 +32,7 @@ use @vesper/beacon-arrow-grpc::{
     exchange_flush,
     exchange_new,
     exchange_reconnect,
+    exchange_refusal,
     exchange_retired,
     exchange_status_code,
     exchange_status_message,
@@ -38,6 +45,7 @@ use @vesper/tcp::{
     socket_close_fd,
     socket_connect,
     socket_now_ms,
+    socket_peer_gone,
     socket_receive,
     socket_transmit,
     wait_add,
@@ -56,18 +64,25 @@ use self::security::{
     security_trust,
 };
 
-// Results past the gRPC codes of `@vesper/beacon-arrow-grpc`: no connection,
-// a connection that dropped, and a protocol failure.
-// `sender_step` and `exporter_step` have more to do. No gRPC status takes this
-// value, so a receiver's answer is never read as a wait.
+// `sender_step` and `exporter_step` answer `OK`, the gRPC status the receiver
+// refused with, `INVALID_TOKEN` or `INSECURE_AUTH` of
+// `@vesper/beacon-arrow-grpc`, or one of these, which no gRPC status takes.
+// They have more to do.
 pub const SEND_PENDING: u64 = 99;
+// No receiver took the request, so sending it again cannot store it twice.
 pub const SEND_UNREACHABLE: u64 = 100;
+// The connection or stream ended without an answer. The receiver may have the
+// request.
 pub const SEND_LOST: u64 = 101;
+// The receiver broke the protocol.
 pub const SEND_BROKEN: u64 = 102;
 pub const SEND_TIMEOUT: u64 = 103;
 // The receiver's certificate or handshake was not accepted, or it refused
 // this end's.
 pub const SEND_UNTRUSTED: u64 = 104;
+// The request, or what the receiver sent, passed `max_message` or a limit of
+// the connection.
+pub const SEND_OVER_LIMIT: u64 = 105;
 
 const OK: u64 = 0;
 const READ_BYTES: u64 = 65536;
@@ -92,6 +107,25 @@ fn link_new() -> Link {
         sent: 0,
         set: wait_set(),
         security: security_new(),
+    }
+}
+
+// What a code of `@vesper/beacon-arrow-grpc` answers. Those codes share their
+// numbers with gRPC statuses, so none of them leaves but the two past the
+// statuses, which say the token was not sent.
+fn failure(code: u64) -> u64 {
+    if code == INVALID_TOKEN || code == INSECURE_AUTH {
+        code
+    } else if code == STATUS_TIMEOUT {
+        SEND_TIMEOUT
+    } else if code == RECONNECT {
+        SEND_UNREACHABLE
+    } else if code == STREAM_CLOSED {
+        SEND_LOST
+    } else if code == OVER_LIMIT {
+        SEND_OVER_LIMIT
+    } else {
+        SEND_BROKEN
     }
 }
 
@@ -267,7 +301,8 @@ fn sender_fail(
     code
 }
 
-// Advance one batch without blocking. `SEND_PENDING` asks for another call
+// Advance one batch. With a connection open it does not block; opening one
+// waits for the peer, within the timeout. `SEND_PENDING` asks for another call
 // with the same batch. `OK` is its acknowledgement. Any other result ends
 // the stream, and so can the peer after an acknowledgement:
 // `sender_streaming` tells which.
@@ -290,6 +325,10 @@ pub fn sender_step(
     if !s.token.is_empty() && !s.allow_insecure && !secured(in s.conn.security) {
         return INSECURE_AUTH;
     }
+    // The timeout covers connecting, so it starts first.
+    if !s.sending {
+        s.started_ms = socket_now_ms();
+    }
     if s.conn.fd < 0 {
         if !secured(in s.conn.security) {
             exchange_cleartext(inout s.exchange);
@@ -303,10 +342,7 @@ pub fn sender_step(
         }
     }
     let now = socket_now_ms();
-    if !s.sending {
-        s.sending = true;
-        s.started_ms = now;
-    }
+    s.sending = true;
     let preface = exchange_flush(inout s.exchange, true);
     let mut input = ChunkSeq::new[u8]();
     let moved = link_move(inout s.conn, in preface.as_slice(), inout input);
@@ -369,7 +405,11 @@ fn sender_settle(
     }
     s.sending = false;
     if code != OK {
-        return sender_fail(inout s, code);
+        let answer = match exchange_refusal(in s.exchange) {
+            Option::Some(status) => status,
+            Option::None => failure(code),
+        };
+        return sender_fail(inout s, answer);
     }
     let status = exchange_status_code(in s.exchange);
     if exchange_retired(in s.exchange) {
@@ -490,6 +530,12 @@ pub fn exporter_authorize(
     e.allow_insecure = allow_insecure;
 }
 
+// Whether the last export, or the one under way, went on a connection that an
+// export had gone on before.
+pub fn exporter_reused(in e: Exporter) -> bool {
+    call_reopened(in e.call)
+}
+
 pub fn exporter_close(
     inout e.{call, conn.fd, conn.pending, conn.sent, max_message, requested, used}: Exporter
 ) eff [Ffi[TcpNet]] {
@@ -507,7 +553,25 @@ fn exporter_fail(
     code
 }
 
-// Advance one export without blocking. `SEND_PENDING` asks for another call
+// Whether the connection of the last export takes the next one: the receiver
+// has neither closed it nor said it is going, and the call can open another
+// stream. Nothing of the next request has left, so a new connection can take
+// this one's place.
+fn exporter_reuse(inout e.{call, conn.fd, conn.pending, conn.security, conn.sent}: Exporter) -> bool
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut input = ChunkSeq::new[u8]();
+    let none = ChunkSeq::new[u8]();
+    if link_move(inout e.conn, in none.as_slice(), inout input) != OK {
+        return false;
+    }
+    if !input.is_empty() && call_feed(inout e.call, in input.as_slice()) != OK {
+        return false;
+    }
+    !socket_peer_gone(e.conn.fd) && call_reopen(inout e.call) == OK
+}
+
+// Advance one export. With a connection open it does not block; opening one
+// waits for the peer, within the timeout. `SEND_PENDING` asks for another call
 // with the same request. On `OK`, `response` holds the reply.
 pub fn exporter_step(
     inout e.{
@@ -531,22 +595,24 @@ pub fn exporter_step(
     service: Service,
     in request: Slice[u8],
 ) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    if e.used && !e.requested {
+        if exporter_reuse(inout e) {
+            e.used = false;
+            e.started_ms = socket_now_ms();
+        } else {
+            exporter_close(inout e);
+        }
+    }
     if e.conn.fd < 0 {
+        // The timeout covers connecting, so it starts first.
+        e.started_ms = socket_now_ms();
         let opened = link_open(inout e.conn, in e.address, wrapping_i32(e.timeout_ms));
         if opened != OK {
             return opened;
         }
-        e.started_ms = socket_now_ms();
     }
     let now = socket_now_ms();
     if !e.requested {
-        if e.used {
-            if call_reopen(inout e.call) != OK {
-                return exporter_fail(inout e, SEND_BROKEN);
-            }
-            e.used = false;
-            e.started_ms = now;
-        }
         if call_ready(in e.call) {
             if !e.compression.is_empty() {
                 let _ = call_compression(inout e.call, in e.compression.as_slice());
@@ -561,7 +627,7 @@ pub fn exporter_step(
                 e.allow_insecure,
             );
             if sent != OK {
-                return exporter_fail(inout e, sent);
+                return exporter_fail(inout e, failure(sent));
             }
             e.requested = true;
         }
@@ -577,10 +643,20 @@ pub fn exporter_step(
     let mut input = ChunkSeq::new[u8]();
     let moved = link_move(inout e.conn, in frames.as_slice(), inout input);
     if moved != OK {
-        return exporter_fail(inout e, moved);
+        // A connection that dropped before the request was queued took none
+        // of it.
+        let answer = if moved == SEND_LOST && !e.requested {
+            SEND_UNREACHABLE
+        } else {
+            moved
+        };
+        return exporter_fail(inout e, answer);
     }
-    if !input.is_empty() && call_feed(inout e.call, in input.as_slice()) != OK {
-        return exporter_fail(inout e, SEND_BROKEN);
+    if !input.is_empty() {
+        let fed = call_feed(inout e.call, in input.as_slice());
+        if fed != OK {
+            return exporter_fail(inout e, failure(fed));
+        }
     }
     if e.requested {
         let code = call_export_response(inout e.call);

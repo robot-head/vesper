@@ -11,6 +11,7 @@
 
 use @vesper/check-data::diag::Diags;
 use @vesper/check-data::util::u8_at;
+use @vesper/check-tensor-types::elaborate_ast::Elaborated;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
@@ -63,6 +64,17 @@ pub fn post_new() -> Post {
         text: ChunkSeq::new[u8](),
         rows: ChunkSeq::new[PostRow](),
         rels: ChunkSeq::new[PostRel](),
+    }
+}
+
+// `end`, or the end of the line `start` is on when `source` ends before it.
+fn end_in(in source: Slice[u8], start: u64, end: u64) -> u64 {
+    if start >= source.len() || end <= source.len() {
+        return end;
+    }
+    match source[start..source.len()].find_byte(NEWLINE) {
+        Option::Some(length) => start +% length,
+        Option::None => source.len(),
     }
 }
 
@@ -503,6 +515,24 @@ impl Post {
         }
     }
 
+    // Ends each row and label that starts in `source` and ends after it at its
+    // first line: the code generated from a `gen fn` ends past the source.
+    pub fn end_within(inout self.{rels, rows}, in source: Slice[u8]) {
+        for i in 0..self.rows.len() {
+            let mut row = row_at(in self.rows.as_slice(), i);
+            row.end = end_in(in source, row.start, row.end);
+            let _ = self.rows.try_set(i, row);
+        }
+        for i in 0..self.rels.len() {
+            let Option::Some(found) = self.rels.try_get(i) else {
+                continue;
+            };
+            let mut rel = found;
+            rel.end = end_in(in source, rel.start, rel.end);
+            let _ = self.rels.try_set(i, rel);
+        }
+    }
+
     fn same_range(in self, a: u64, b: u64, c: u64, d: u64) -> bool {
         if (b -% a) != (d -% c) {
             return false;
@@ -643,4 +673,61 @@ pub fn mentions_any(in source: Str, in words: Str) -> bool {
         }
     }
     false
+}
+
+fn read_u64_le(in bytes: Slice[u8], inout pos: u64) -> u64 {
+    let mut word: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = widen_u64(bytes.try_get(pos +% k).unwrap_or(0));
+        word = word | wrapping_shl_u64(byte, wrapping_u32(k *% BYTE_BITS));
+    }
+    pos = pos +% WORD_BYTES;
+    word
+}
+
+fn copy_span(
+    in bytes: Slice[u8],
+    inout pos: u64,
+    in lowered: Elaborated,
+    inout r#out: ChunkSeq[u8],
+) {
+    let start = read_u64_le(in bytes, inout pos);
+    let end = read_u64_le(in bytes, inout pos);
+    put_u64_le(inout r#out, lowered.remap_start(start, end));
+    put_u64_le(inout r#out, lowered.remap_end(start, end));
+}
+
+fn copy_len_bytes(in bytes: Slice[u8], inout pos: u64, inout r#out: ChunkSeq[u8]) {
+    let len = read_u64_le(in bytes, inout pos);
+    put_u64_le(inout r#out, len);
+    for i in 0..len {
+        r#out.push(bytes.try_get(pos +% i).unwrap_or(0));
+    }
+    pos = pos +% len;
+}
+
+// `fields`' bytes over a tensor module's lowering, with each span pointed back
+// at the source.
+pub fn remapped_fields(in bytes: Slice[u8], in lowered: Elaborated) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut pos: u64 = 0;
+    let count = read_u64_le(in bytes, inout pos);
+    put_u64_le(inout r#out, count);
+    for _ in 0..count {
+        copy_len_bytes(in bytes, inout pos, inout r#out);
+        copy_len_bytes(in bytes, inout pos, inout r#out);
+        copy_span(in bytes, inout pos, in lowered, inout r#out);
+        let rels = read_u64_le(in bytes, inout pos);
+        put_u64_le(inout r#out, rels);
+        for _ in 0..rels {
+            copy_span(in bytes, inout pos, in lowered, inout r#out);
+            copy_len_bytes(in bytes, inout pos, inout r#out);
+        }
+        let help = read_u64_le(in bytes, inout pos);
+        put_u64_le(inout r#out, help);
+        if help == HELP_PRESENT {
+            copy_len_bytes(in bytes, inout pos, inout r#out);
+        }
+    }
+    r#out
 }

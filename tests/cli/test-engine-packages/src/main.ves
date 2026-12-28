@@ -2,8 +2,19 @@
 // module declares a sugar, another uses it, and the declaring module's test has a `@case` row. The
 // run must pass. The same run with an option the engine does not take must be refused and, with
 // $VESPER_DECLINE_WHY set, say why. A run of tests/fixtures/test_engine_expect, which tests a private
-// item and holds two `expect_error` tests and a `@case` row, must report all four and fail the one
-// whose function checks clean.
+// item and holds three `expect_error` tests, one in a one-line block, and a `@case` row, must report
+// all five and fail the one whose function checks clean. A run of tests/fixtures/test_engine_asm
+// must pass both the test that reaches no `.vasm` routine and the one that does.
+// The run of tests/fixtures/test_engine_suites, which `--no-cache` keeps to its unit tests, must say
+// that its suite of `@case` rows did not run. A run with `--engines all` must say that only the
+// evaluator ran.
+//
+// Each file of tests/fixtures/test_engine_review must fail its run with the report named here:
+// a SimPulse test that returns `Err` fails, and under `--mutate` a property test that never calls
+// the mutated function kills nothing. tests/fixtures/test_engine_review/comment_app drops a linear
+// value, so its run must report E0302 although a comment of its dependency names expect_error.
+// A misspelled argument of `@test` must be refused, and a test that runs out of fuel must name
+// `--fuel`, and a test that did not run must fail the run under `--fail-not-run`.
 use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, write_stderr};
 use @vesper-test/blackbox::{
@@ -27,23 +38,54 @@ const TIMEOUT_MS: u64 = 300000;
 const CAPTURE_BYTES: u64 = 1048576;
 const PACKAGE: Str = "/tests/fixtures/test_engine_sugar";
 const EXPECT_PACKAGE: Str = "/tests/fixtures/test_engine_expect";
+const ASSEMBLY_PACKAGE: Str = "/tests/fixtures/test_engine_asm";
+const SUITES_PACKAGE: Str = "/tests/fixtures/test_engine_suites";
+// What the run of `ASSEMBLY_PACKAGE` must say.
+const EVALUATED_TEST: Str = "PASS test_without_the_routine (ok) [evaluator]";
+// Its engine is the evaluator where the host loads assembly, else a native build.
+const ROUTINE_TEST: Str = "PASS test_through_the_routine (ok)";
+// What the run of `SUITES_PACKAGE` says of its suite.
+const SKIPPED_SUITES: Str = "the suites in tests/ did not run";
 // What the run of `EXPECT_PACKAGE` must say.
 const EXPECTED_FAILURE: Str = "expected E0101, but the function checks clean";
-const EXPECTED_SUMMARY: Str = "tests: 3 passed, 1 failed";
+const EXPECTED_SUMMARY: Str = "tests: 4 passed, 1 failed";
+// What a run with `--engines all` must say.
+const EVALUATOR_ONLY: Str = "runs the evaluator only";
+const ENGINES_OPTION: Str = "--engines";
+const ALL_ENGINES: Str = "all";
 const TEST_COMMAND: Str = "test";
 const NO_CACHE_FLAG: Str = "--no-cache";
 const UNSUPPORTED_FLAG: Str = "--link-search";
 // The reason the engine must give for the refusal.
 const EXPECTED_REASON: Str = "an option or path this engine does not take";
+// The files of tests/fixtures/test_engine_review, and what their runs must say.
+const SIM_ERR_FILE: Str = "/tests/fixtures/test_engine_review/sim_err.ves";
+const SIM_ERR_REPORT: Str = "FAIL torn_wal (SimPulse test 'torn_wal' returned Err(9) under TornWalSector";
+const MUTATE_FILE: Str = "/tests/fixtures/test_engine_review/mutate_property.ves";
+const MUTATE_REPORT: Str = "0 killed, 2 survived";
+const MUTATE_FLAG: Str = "--mutate";
+const COMMENT_PACKAGE: Str = "/tests/fixtures/test_engine_review/comment_app";
+const COMMENT_REPORT: Str = "E0302";
+const ARGUMENT_FILE: Str = "/tests/fixtures/test_engine_review/unknown_argument.ves";
+const ARGUMENT_REPORT: Str = "has an unknown @test argument 'casess'";
+const FUEL_FILE: Str = "/tests/fixtures/test_engine_review/out_of_fuel.ves";
+const FUEL_REPORT: Str = "execution fuel exhausted; `--fuel N` gives each test more";
+const NOT_RUN_FILE: Str = "/tests/fixtures/test_engine_review/not_run.ves";
+const NOT_RUN_REPORT: Str = "NOT RUN other";
+const FAIL_NOT_RUN_FLAG: Str = "--fail-not-run";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
-// What a run answered: its exit code, whether its error output gives the reason for a refusal, and
-// whether its report holds the expected failure and summary.
+// What a run answered: its exit code, whether its error output gives the reason for a refusal,
+// says that the suites did not run or that only the evaluator ran, and whether its report holds the
+// expected failure and summary or both tests of the assembly package.
 copy struct Answer {
     code: i64,
     explained: bool,
     reported: bool,
+    skipped: bool,
+    built: bool,
+    one_engine: bool,
 }
 
 fn say(in text: Str) eff [Ffi[StdFs]] {
@@ -111,14 +153,63 @@ fn answer(in compiler: Str, in package: Str, in extra: Str, in value: Str) -> Op
                 in captured.stderr_bytes.as_slice(),
                 in EXPECTED_REASON.as_bytes(),
             );
+            let skipped = contains(
+                in captured.stderr_bytes.as_slice(),
+                in SKIPPED_SUITES.as_bytes(),
+            );
+            let one_engine = contains(
+                in captured.stderr_bytes.as_slice(),
+                in EVALUATOR_ONLY.as_bytes(),
+            );
             let report = captured.stdout_bytes.as_slice();
             let reported = contains(in report, in EXPECTED_FAILURE.as_bytes())
                 && contains(in report, in EXPECTED_SUMMARY.as_bytes());
-            Option::Some(Answer { code: status.code, explained, reported })
+            let built = contains(in report, in EVALUATED_TEST.as_bytes())
+                && contains(in report, in ROUTINE_TEST.as_bytes());
+            Option::Some(
+                Answer { code: status.code, explained, reported, skipped, built, one_engine },
+            )
         } else {
             Option::None
         },
         _ => Option::None,
+    }
+}
+
+// Whether `test` of the file `file` of the repository at `repo`, with `flag` when not empty, fails
+// and its report holds `want`.
+fn fails_saying(in compiler: Str, in repo: Str, in file: Str, in flag: Str, in want: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut path = String::new();
+    path.push_str(in repo);
+    path.push_str(in file);
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in compiler, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let mut good = pass_variable(inout spec, in PATH_VARIABLE);
+    good = good && pass_variable(inout spec, in HOME_VARIABLE);
+    good = good && add_arg(inout spec, in TEST_COMMAND) == Result::Ok(());
+    if !flag.as_bytes().is_empty() {
+        good = good && add_arg(inout spec, in flag) == Result::Ok(());
+    }
+    good = good && add_arg(inout spec, in path.as_str()) == Result::Ok(());
+    good = good && add_arg(inout spec, in NO_CACHE_FLAG) == Result::Ok(());
+    if !good {
+        discard(sink spec);
+        return false;
+    }
+    let captured = match run(sink spec) {
+        Result::Ok(captured) => captured,
+        Result::Err(_) => return false,
+    };
+    match captured.completion {
+        Completion::Exited(status) =>
+            status.exited
+                && status.code != 0
+                && contains(in captured.stdout_bytes.as_slice(), in want.as_bytes()),
+        _ => false,
     }
 }
 
@@ -150,6 +241,17 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::None => false,
     };
     let mut failures = expect(passed, in "the tests of the sugar package");
+    let engines = answer(
+        in compiler.as_str(),
+        in package.as_str(),
+        in ENGINES_OPTION,
+        in ALL_ENGINES,
+    );
+    let told = match engines {
+        Option::Some(ran) => ran.code == 0 && ran.one_engine,
+        Option::None => false,
+    };
+    failures = failures +% expect(told, in "the note that `--engines all` runs the evaluator only");
     let refused = answer(
         in compiler.as_str(),
         in package.as_str(),
@@ -169,6 +271,88 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::None => false,
     };
     failures = failures +% expect(reported, in "the report of the `expect_error` package");
+    let mut assembly = String::new();
+    assembly.push_str(in repo.as_str());
+    assembly.push_str(in ASSEMBLY_PACKAGE);
+    let built = match answer(in compiler.as_str(), in assembly.as_str(), in "", in "") {
+        Option::Some(ran) => ran.code == 0 && ran.built,
+        Option::None => false,
+    };
+    failures = failures +% expect(built, in "the tests of the assembly package");
+    let mut suites = String::new();
+    suites.push_str(in repo.as_str());
+    suites.push_str(in SUITES_PACKAGE);
+    let noted = match answer(in compiler.as_str(), in suites.as_str(), in "", in "") {
+        Option::Some(ran) => ran.code == 0 && ran.skipped,
+        Option::None => false,
+    };
+    failures = failures +% expect(noted, in "the note that a suite of `@case` rows did not run");
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in SIM_ERR_FILE,
+                in "",
+                in SIM_ERR_REPORT,
+            ),
+            in "a SimPulse test that returns `Err`",
+        );
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in MUTATE_FILE,
+                in MUTATE_FLAG,
+                in MUTATE_REPORT,
+            ),
+            in "the mutants a property test leaves",
+        );
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in COMMENT_PACKAGE,
+                in "",
+                in COMMENT_REPORT,
+            ),
+            in "a package error beside a dependency comment that names expect_error",
+        );
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in ARGUMENT_FILE,
+                in "",
+                in ARGUMENT_REPORT,
+            ),
+            in "a misspelled argument of `@test`",
+        );
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in FUEL_FILE,
+                in "",
+                in FUEL_REPORT,
+            ),
+            in "the hint of a test that runs out of fuel",
+        );
+    failures = failures
+        +% expect(
+            fails_saying(
+                in compiler.as_str(),
+                in repo.as_str(),
+                in NOT_RUN_FILE,
+                in FAIL_NOT_RUN_FLAG,
+                in NOT_RUN_REPORT,
+            ),
+            in "a test that did not run under `--fail-not-run`",
+        );
     if failures == 0 {
         EXIT_PASSED
     } else {

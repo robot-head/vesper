@@ -24,6 +24,7 @@ use self::error::{
     LIMIT_VOCAB,
     NOSUP_GGUF_ARCHITECTURE,
     NOSUP_GGUF_LLAMA_EXPORT_NEEDS_INTERLEAVED_ROPE,
+    NOSUP_GGUF_ROPE_SCALING,
     NOSUP_GGUF_TOKENIZER,
     NOSUP_NON_UTF_8_VOCABULARY_PIECE,
     NOSUP_PARTIAL_ROTARY_EMBEDDING,
@@ -88,6 +89,11 @@ const HEAD_COUNT_KV_KEY: Str = "llama.attention.head_count_kv";
 const CONTEXT_LENGTH_KEY: Str = "llama.context_length";
 const ROPE_DIMENSION_COUNT_KEY: Str = "llama.rope.dimension_count";
 const ROPE_FREQ_BASE_KEY: Str = "llama.rope.freq_base";
+// The keys that ask for RoPE positions to be rescaled.
+const ROPE_SCALING_PREFIX: Str = "llama.rope.scaling.";
+const ROPE_SCALING_TYPE_KEY: Str = "llama.rope.scaling.type";
+const ROPE_SCALE_LINEAR_KEY: Str = "llama.rope.scale_linear";
+const ROPE_SCALING_NONE: Str = "none";
 const RMS_EPSILON_KEY: Str = "llama.attention.layer_norm_rms_epsilon";
 const TOKENIZER_MODEL_KEY: Str = "tokenizer.ggml.model";
 const TOKENIZER_TOKENS_KEY: Str = "tokenizer.ggml.tokens";
@@ -183,6 +189,34 @@ fn expect_name(in g: Gguf, in key: Slice[u8], in expected: Slice[u8], code: u32)
             _ => Fail::raise(missing_tensor(in key)),
         },
         None => Fail::raise(missing_tensor(in key)),
+    }
+}
+
+// Whether the file asks for RoPE positions to be rescaled. A scaling type of
+// `none` asks for nothing.
+fn scales_rope(in entries: Metadata) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if let Some(at) = entries.find(in ROPE_SCALING_TYPE_KEY.as_bytes()) {
+        if let Some(v) = entries.values.try_get(at) {
+            if let MetaString(s) = v {
+                if s.as_slice().eq(in ROPE_SCALING_NONE.as_bytes()) {
+                    return false;
+                }
+            }
+        }
+    }
+    let prefix = ROPE_SCALING_PREFIX.as_bytes();
+    for i in 0..entries.keys.count() {
+        let from = entries.keys.start(i);
+        let to = entries.keys.end(i);
+        if to - from >= prefix.len()
+            && entries.keys.bytes[from..from + prefix.len()].eq(in prefix)
+        {
+            return true;
+        }
+    }
+    match entries.find(in ROPE_SCALE_LINEAR_KEY.as_bytes()) {
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -357,11 +391,18 @@ fn add_used(inout used: Strings, layer: u64, part: Str)
 // `attention.head_count_kv`, `attention.layer_norm_rms_epsilon`,
 // `rope.freq_base` and `rope.dimension_count`, which must equal the head
 // width. Without `output.weight` the classifier is the embedding. A tensor the
-// model does not read is rejected.
+// model does not read is rejected, and so is RoPE position scaling (any
+// `llama.rope.scaling.*` key, unless its type is `none`, and
+// `llama.rope.scale_linear`).
 pub fn model_from_gguf(in g: Gguf, in file: Slice[u8]) -> Model
     eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
     let config = read_config(in g);
     config.validate();
+    // Positions are not rescaled here, so a model that asks for it is refused
+    // rather than run with the wrong rotations.
+    if scales_rope(in g.metadata) {
+        Fail::raise(TensorError::Unsupported(NOSUP_GGUF_ROPE_SCALING, 0));
+    }
     match find_key(in g, in ROPE_DIMENSION_COUNT_KEY.as_bytes()) {
         Some(at) => match g.metadata.values.try_get(at) {
             Some(v) => {
@@ -688,4 +729,24 @@ pub fn tokenizer_from_gguf(in g: Gguf) -> Tokenizer
         }
     }
     new_tokenizer(sink pieces, sink scores, longest)
+}
+
+test {
+    // Whether a file whose one string key is `key` asks for scaling.
+    fn asks(in key: Str, in value: Str) -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut entries = metadata();
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in value.as_bytes());
+        entries.add(in key.as_bytes(), MetaValue::MetaString(sink text));
+        scales_rope(in entries)
+    }
+
+    @test
+    fn rope_scaling_keys_are_noticed() -> bool eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        asks(in "llama.rope.scaling.type", in "linear")
+            && asks(in "llama.rope.scaling.factor", in "4")
+            && asks(in "llama.rope.scale_linear", in "4")
+            && !asks(in "llama.rope.scaling.type", in "none")
+            && !asks(in "llama.rope.freq_base", in "10000")
+    }
 }

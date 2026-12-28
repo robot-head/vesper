@@ -296,6 +296,8 @@ enum Waiting {
 }
 
 struct Walker {
+    // Whether `WFI` and `WFE` take an atom.
+    wfx: bool,
     max_instructions: u64,
     pc: Option[u64],
     waiting: Waiting,
@@ -382,6 +384,18 @@ fn walker_push_pending(
     }
 }
 
+// `ISB` with any option, `WFE` and `WFI`.
+const A64_ISB_MASK: u32 = 0xffff_f0ff;
+const A64_ISB: u32 = 0xd503_30df;
+const A64_WFE: u32 = 0xd503_205f;
+const A64_WFI: u32 = 0xd503_207f;
+
+// Whether `insn` takes an atom though execution goes on to the next one: an
+// ISB, and a WFE or WFI where the trace unit traces those (`wfx`).
+fn takes_atom(insn: u32, wfx: bool) -> bool {
+    (insn & A64_ISB_MASK) == A64_ISB || (wfx && (insn == A64_WFE || insn == A64_WFI))
+}
+
 struct WalkOut {
     ip: u64,
     flow: A64Flow,
@@ -394,8 +408,9 @@ fn is_sequential(in f: A64Flow) -> bool {
     }
 }
 
+// The next instruction from `pc` on that takes an atom.
 fn walk_to_branch(
-    inout w.{instructions, max_instructions, pc}: Walker,
+    inout w.{instructions, max_instructions, pc, wfx}: Walker,
     in img: CodeImage,
     element_index: u64,
 ) -> Result[WalkOut, EteFlowError] {
@@ -416,7 +431,7 @@ fn walk_to_branch(
             Option::Some(f) => f,
             Option::None => return Result::Err(EteFlowError::UnsupportedInsn { ip, insn }),
         };
-        if is_sequential(in flow) {
+        if is_sequential(in flow) && !takes_atom(insn, w.wfx) {
             ip = ip +% A64_INSN_BYTES;
         } else {
             return Result::Ok(WalkOut { ip, flow });
@@ -425,7 +440,17 @@ fn walk_to_branch(
 }
 
 fn walker_atom(
-    inout w.{instructions, max_instructions, open, pc, pending_hi, pending_lo, ts, waiting}: Walker,
+    inout w.{
+        instructions,
+        max_instructions,
+        open,
+        pc,
+        pending_hi,
+        pending_lo,
+        ts,
+        waiting,
+        wfx
+    }: Walker,
     in img: CodeImage,
     executed: bool,
     i: u64,
@@ -436,7 +461,14 @@ fn walker_atom(
     };
     let ip = wo.ip;
     match wo.flow {
-        A64Flow::Sequential => Result::Ok(0),
+        // A barrier or a wait: it always executes and branches nowhere.
+        A64Flow::Sequential => {
+            if !executed {
+                return Result::Err(EteFlowError::UnexpectedNotTaken { ip, element_index: i });
+            }
+            w.pc = Option::Some(ip +% A64_INSN_BYTES);
+            Result::Ok(0)
+        }
         A64Flow::Conditional { target } => {
             let to = if executed {
                 target
@@ -662,7 +694,27 @@ pub fn reconstruct(
     in image: CodeImage,
     in limits: FlowLimits,
 ) -> Result[FlowTrace, EteFlowError] {
+    walk_elements(in elements, in image, in limits, false)
+}
+
+// `reconstruct` for a trace unit that also gives `WFI` and `WFE` an atom
+// (`TRCIDR2.WFXMODE`).
+pub fn reconstruct_wfx_traced(
+    in elements: Slice[EteElementAt],
+    in image: CodeImage,
+    in limits: FlowLimits,
+) -> Result[FlowTrace, EteFlowError] {
+    walk_elements(in elements, in image, in limits, true)
+}
+
+fn walk_elements(
+    in elements: Slice[EteElementAt],
+    in image: CodeImage,
+    in limits: FlowLimits,
+    wfx: bool,
+) -> Result[FlowTrace, EteFlowError] {
     let mut w = Walker {
+        wfx,
         max_instructions: limits.max_instructions,
         pc: Option::None,
         waiting: Waiting::WaitNothing,
@@ -702,4 +754,67 @@ pub fn reconstruct(
         overflows: w.overflows,
         stopped_at,
     })
+}
+
+test {
+    const BASE: u64 = 0x1000;
+    // The `cbz` after the first instruction, which the trace says fell through.
+    const FIRST_CBZ: u64 = 0x1004;
+    const INSN_ISB: u32 = 0xd503_3fdf;
+    const INSN_WFI: u32 = 0xd503_207f;
+    // cbz w0, #8
+    const INSN_CBZ: u32 = 0x3400_0040;
+    const INSN_NOP: u32 = 0xd503_201f;
+
+    // `first`, two `cbz` and a `nop`.
+    fn image_of(first: u32) -> CodeImage {
+        let mut code = ChunkSeq::new[u8]();
+        let words: [u32; 4] = [first, INSN_CBZ, INSN_CBZ, INSN_NOP];
+        for i in 0..4 {
+            let word = widen_u64(words[i]);
+            for k in 0..4 {
+                code.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(8 *% k))));
+            }
+        }
+        single_code_image(BASE, inout code)
+    }
+
+    // E then N from the start: whether the first `cbz` is the one not taken.
+    fn falls_through(first: u32, wfx: bool) -> bool {
+        let image = image_of(first);
+        let mut elements = ChunkSeq::new[EteElementAt]();
+        elements.push(EteElementAt {
+            offset: 0,
+            element: EteElement::Address { address: BASE, isa: InstructionSet::Is0 },
+        });
+        elements.push(EteElementAt { offset: 1, element: EteElement::Atom { executed: true } });
+        elements.push(EteElementAt { offset: 2, element: EteElement::Atom { executed: false } });
+        let limits = default_flow_limits();
+        let walked = if wfx {
+            reconstruct_wfx_traced(in elements.as_slice(), in image, in limits)
+        } else {
+            reconstruct(in elements.as_slice(), in image, in limits)
+        };
+        let mut found = false;
+        if let Result::Ok(flow) = walked {
+            for i in 0..flow.branches.len() {
+                if let Option::Some(b) = flow.branches.try_get(i) {
+                    if let BranchKind::Conditional {
+                        taken
+                    } = b.kind {
+                        found = found || (b.from == FIRST_CBZ && !taken);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn test_isb_takes_an_atom() -> bool {
+        falls_through(INSN_ISB, false)
+    }
+
+    fn test_wfi_takes_an_atom_only_where_it_is_traced() -> bool {
+        falls_through(INSN_WFI, true) && !falls_through(INSN_WFI, false)
+    }
 }
