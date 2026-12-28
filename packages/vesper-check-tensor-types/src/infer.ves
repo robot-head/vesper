@@ -766,6 +766,22 @@ fn adt_with_variant(in state: St, in ctx: Cx, variant: u32, enums: bool) -> u32 
     NONE
 }
 
+// The info row of the enum that the path `name` gives the variant `variant`,
+// or of the first enum that has one where the path names none, or NONE.
+fn variant_enum(inout state: St, in ctx: Cx, name: u32, variant: u32) -> u32 {
+    if name != variant {
+        let tail = state.names.size(variant) +% PATH_SEPARATOR_LEN;
+        let cut = state.names.size(name) -% tail;
+        let qualifier = name_prefix(inout state, name, cut);
+        let named = last_segment(inout state, qualifier);
+        let row = at32(in ctx.info_rows, named);
+        if row != NONE && info_variant(in state, in ctx, row, variant) != NONE {
+            return row;
+        }
+    }
+    adt_with_variant(in state, in ctx, variant, true)
+}
+
 // `adt_subst(info, args)` of an Adt type `ty`.
 fn adt_subst(in state: St, in ctx: Cx, info_row: u32, ty: u32) -> Subst {
     let mut subst = subst_new();
@@ -1241,12 +1257,22 @@ fn open_type(in state: St, ty: u32) -> bool {
             && state.names.byte(node.primary, 0) == QUESTION)
 }
 
+// Whether `dim`, or `dtype` below, is a variable made for a value that holds
+// nothing, as `None` is.
 fn open_dim(in state: St, dim: u32) -> bool {
     let node = dim_node(in state, dim);
     node.factor_count == 1
         && node.coeff == 1
         && state.names.size(dim_var_at(in state, dim, 0)) > 0
         && state.names.byte(dim_var_at(in state, dim, 0), 0) == QUESTION
+}
+
+fn open_dtype(in state: St, dtype: u32) -> bool {
+    if dtype < DT_BLOCK || (dtype & DT_VAR_BIT) != DT_VAR_BIT {
+        return false;
+    }
+    let name = (dtype -% DT_BLOCK) >> 1;
+    state.names.size(name) > 0 && state.names.byte(name, 0) == QUESTION
 }
 
 // `first` with the parts it leaves open taken from `second`, which agrees with
@@ -1275,7 +1301,9 @@ fn merged(inout state: St, first: u32, second: u32) -> u32 {
             items.push(tag);
             if tag == ARG_TY {
                 items.push(merged(inout state, left, right));
-            } else if tag == ARG_DIM && open_dim(in state, left) {
+            } else if (tag == ARG_DIM && open_dim(in state, left))
+                || (tag == ARG_DTYPE && open_dtype(in state, left))
+            {
                 items.push(right);
             } else {
                 items.push(left);
@@ -1925,7 +1953,7 @@ fn unit_variant(inout state: St, inout ctx: Cx, name: u32, expected: u32) -> u32
         return adt1(inout state, state.option_name, state.never);
     }
     let variant = last_segment(inout state, name);
-    let info_row = adt_with_variant(in state, in ctx, variant, true);
+    let info_row = variant_enum(inout state, in ctx, name, variant);
     if info_row == NONE {
         return NONE;
     }
@@ -2631,7 +2659,7 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
     }
     // A tuple-variant constructor of a user enum.
     let variant = last_segment(inout state, name);
-    let info_row = adt_with_variant(in state, in ctx, variant, true);
+    let info_row = variant_enum(inout state, in ctx, name, variant);
     if info_row != NONE {
         let adt = u32_at(in ctx.info_names, widen_u64(info_row));
         let variant_row = info_variant(in state, in ctx, info_row, variant);
@@ -4028,7 +4056,12 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     if kind == EX_RETURN {
         let mut value_ty = state.unit;
         if node.a != NONE {
-            value_ty = expr(inout state, inout ctx, in ast, node.a, ctx.return_want);
+            let want = if ctx.return_want != NONE {
+                ctx.return_want
+            } else {
+                ctx.return_ty
+            };
+            value_ty = expr(inout state, inout ctx, in ast, node.a, want);
         }
         if ctx.return_want != NONE {
             expect_s(
@@ -4036,6 +4069,20 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
                 in ctx,
                 in ast,
                 ctx.return_want,
+                value_ty,
+                node.a,
+                start,
+                end,
+                in "returned value",
+            );
+        } else if ctx.return_ty == NONE {
+            ctx.return_ty = value_ty;
+        } else {
+            ctx.return_ty = join(
+                inout state,
+                in ctx,
+                in ast,
+                ctx.return_ty,
                 value_ty,
                 node.a,
                 start,
@@ -4106,11 +4153,20 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let outer_return = ctx.return_want;
         let outer_want = ctx.loop_want;
         let outer_break = ctx.break_ty;
-        ctx.return_want = declared_ret;
+        let outer_returned = ctx.return_ty;
+        // With no result annotation, the returns are collected.
+        ctx.return_want = if ret_ty == state.unknown {
+            NONE
+        } else {
+            declared_ret
+        };
+        ctx.return_ty = NONE;
         ctx.loop_want = NONE;
         ctx.break_ty = NONE;
         let closure_body_ty = expr(inout state, inout ctx, in ast, node.e, ret_ty);
+        let returned = ctx.return_ty;
         ctx.return_want = outer_return;
+        ctx.return_ty = outer_returned;
         ctx.loop_want = outer_want;
         ctx.break_ty = outer_break;
         expect_s(
@@ -4128,6 +4184,19 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let mut fn_ret_ty = ret_ty;
         if ret_ty == state.unknown {
             fn_ret_ty = closure_body_ty;
+            if returned != NONE {
+                fn_ret_ty = join(
+                    inout state,
+                    in ctx,
+                    in ast,
+                    returned,
+                    closure_body_ty,
+                    node.e,
+                    widen_u64(expr_at(in ast, node.e).start),
+                    widen_u64(expr_at(in ast, node.e).end),
+                    in "closure body",
+                );
+            }
         }
         let checked = mk_ty(inout state, T_FN, 0, fn_ret_ty, in param_tys);
         return_vector[u32](inout state.vectors.ids, sink param_tys);
@@ -4257,6 +4326,7 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
     if func.body != NONE {
         let ret_ty = u32_at(in ctx.sig_results, widen_u64(row));
         ctx.return_want = ret_ty;
+        ctx.return_ty = NONE;
         ctx.loop_want = NONE;
         ctx.break_ty = NONE;
         let body_ty = expr(inout state, inout ctx, in ast, func.body, ret_ty);
