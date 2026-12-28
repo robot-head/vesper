@@ -1,6 +1,6 @@
 // Source Stack ceilings for the verified Unix calling conventions.
 use @vesper/check-data::names::{ESCROW_MEM, REAPER_GRADES, reaper_grade};
-use @vesper/check-lower-input::lowered_from_source;
+use @vesper/check-lower-input::{has_vector_guard, lowered_from_source, valid_vector_stack_source};
 use @vesper/coma::contract::{INVALID, REFUTED, UNKNOWN, VERIFIED};
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
@@ -48,6 +48,8 @@ use self::boolean_contract::{
 use self::word_effects::EFFECT_ROW;
 
 pub const STACK: Str = "Stack";
+const ISA: Str = "Isa";
+const DISPATCH_SIMD: Str = "dispatch_simd";
 const REQUIRES: Str = "requires";
 const ENSURES: Str = "ensures";
 
@@ -66,17 +68,155 @@ pub fn present(in tokens: Tokens, in src: Slice[u8]) -> bool {
     false
 }
 
+// A profile can precede or follow the Stack entry. Its bound can be a
+// named constant or an expression. Leave the row in the source for the
+// ordinary checker, which resolves the profile and validates its bound.
+fn after_isa(in tokens: Tokens, in src: Slice[u8], i: u64) -> Option[u64] {
+    if !token_spells(in tokens, i, in src, in ISA) {
+        return Option::None;
+    }
+    let open = next(in tokens, i);
+    let profile = next(in tokens, open);
+    let close = next(in tokens, profile);
+    if at(in tokens, open) != k_l_bracket()
+        || at(in tokens, profile) != k_upper()
+        || at(in tokens, close) != k_r_bracket()
+    {
+        return Option::None;
+    }
+    let mark = next(in tokens, close);
+    if at(in tokens, mark) != k_at() {
+        return Option::Some(mark);
+    }
+    let relation = next(in tokens, mark);
+    if at(in tokens, relation) != k_le() {
+        return Option::None;
+    }
+    let from = next(in tokens, relation);
+    let mut pos = from;
+    while pos < tokens.kind.len() {
+        let k = at(in tokens, pos);
+        if k == k_comma() || k == k_r_bracket() {
+            if pos == from {
+                return Option::None;
+            }
+            return Option::Some(pos);
+        }
+        if k == k_l_brace() || k == k_semi() || k == k_eof() {
+            break;
+        }
+        pos = next(in tokens, pos);
+    }
+    Option::None
+}
+
+// Return the Stack entry and the comma before it, or the opening
+// bracket if it is first. This lets erasure keep adjacent ISA entries.
+fn stack_position(in tokens: Tokens, in src: Slice[u8], open: u64) -> Option[(u64, u64)] {
+    if at(in tokens, open) != k_l_bracket() {
+        return Option::None;
+    }
+    let mut previous = open;
+    let mut entry = next(in tokens, open);
+    loop {
+        if token_spells(in tokens, entry, in src, in STACK) {
+            return Option::Some((entry, previous));
+        }
+        previous = after_isa(in tokens, in src, entry)?;
+        if at(in tokens, previous) != k_comma() {
+            return Option::None;
+        }
+        entry = next(in tokens, previous);
+    }
+}
+
 pub fn at_effect(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
     if !token_spells(in tokens, i, in src, in EFFECT_ROW) {
         return false;
     }
-    let open = next(in tokens, i);
-    let resource = next(in tokens, open);
+    let Option::Some((resource, _)) = stack_position(in tokens, in src, next(in tokens, i)) else {
+        return false;
+    };
     let grade = next(in tokens, resource);
-    at(in tokens, open) == k_l_bracket()
-        && token_spells(in tokens, resource, in src, in STACK)
-        && at(in tokens, grade) == k_at()
-        && at(in tokens, next(in tokens, grade)) == k_le()
+    at(in tokens, grade) == k_at() && at(in tokens, next(in tokens, grade)) == k_le()
+}
+
+// Run once per file. The source bound check is necessary but cannot
+// establish a native frame size. Only measure() supplies that evidence.
+pub fn validate_simd(in tokens: Tokens, in src: Slice[u8]) -> Option[Report] {
+    for i in 0..tokens.kind.len() {
+        if at_effect(in tokens, in src, i) && simd_stack(in tokens, in src, i) {
+            let Option::Some(text) = String::from_utf8(in src) else {
+                return Option::Some(unlocated(INVALID));
+            };
+            return match valid_vector_stack_source(in text.as_str()) {
+                Option::Some(true) => Option::None,
+                Option::Some(false) => Option::Some(unlocated(INVALID)),
+                Option::None => Option::Some(unlocated(UNKNOWN)),
+            };
+        }
+    }
+    Option::None
+}
+
+// A probe or dispatch in another function cannot change this body's
+// verifier. Confirm a candidate with the compiler's lexical resolution.
+fn guarded_body(in tokens: Tokens, in src: Slice[u8], open: u64) -> bool {
+    if at(in tokens, open) != k_l_brace() {
+        return false;
+    }
+    let mut depth: u64 = 1;
+    let mut i = next(in tokens, open);
+    let mut candidate = false;
+    while i < tokens.kind.len() {
+        let k = at(in tokens, i);
+        if k == k_l_brace() {
+            depth = depth +% 1;
+        } else if k == k_r_brace() {
+            depth = depth -% 1;
+            if depth == 0 {
+                return candidate
+                    && has_vector_guard(
+                        in src,
+                        w32(in tokens.start, open),
+                        token_end(in tokens, i),
+                    );
+            }
+        } else if token_spells(in tokens, i, in src, in ISA)
+            || token_spells(in tokens, i, in src, in DISPATCH_SIMD)
+        {
+            candidate = true;
+        }
+        i = next(in tokens, i);
+    }
+    false
+}
+
+// The source checker accounts for SIMD spill slots. Select it for a
+// profile in the effect row, regardless of order, or a guarded body.
+pub fn simd_stack(in tokens: Tokens, in src: Slice[u8], i: u64) -> bool {
+    let mut pos = next(in tokens, i);
+    let mut depth: u64 = 0;
+    while pos < tokens.kind.len() {
+        let k = at(in tokens, pos);
+        if k == k_l_bracket() {
+            depth = depth +% 1;
+        } else if k == k_r_bracket() {
+            if depth <= 1 {
+                return guarded_body(in tokens, in src, next(in tokens, pos));
+            }
+            depth = depth -% 1;
+        } else if k == k_l_brace() || k == k_semi() || k == k_eof() {
+            return false;
+        } else if depth == 1
+            && token_spells(in tokens, pos, in src, in ISA)
+            && at(in tokens, next(in tokens, pos)) == k_l_bracket()
+        {
+            return true;
+        }
+        pos = next(in tokens, pos);
+    }
+    false
 }
 
 fn at(in tokens: Tokens, i: u64) -> u8 {
@@ -113,10 +253,7 @@ fn grade_at(in p: Parser, in src: Slice[u8], name_pos: u64) -> Option[u64] {
             && token_spells(in p.tokens, pos, in src, in EFFECT_ROW)
         {
             let open = next(in p.tokens, pos);
-            let resource = next(in p.tokens, open);
-            if at(in p.tokens, open) == k_l_bracket()
-                && token_spells(in p.tokens, resource, in src, in STACK)
-            {
+            if stack_position(in p.tokens, in src, open).is_some() {
                 return Option::Some(pos);
             }
             return Option::None;
@@ -199,7 +336,10 @@ fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[Ceiling] {
     if !take_word(inout p, in src, in EFFECT_ROW) || !take(inout p, k_l_bracket()) {
         return Option::None;
     }
-    let entry_start = w32(in p.tokens.start, p.pos);
+    let open = next(in p.tokens, row_token);
+    let (resource, previous) = stack_position(in p.tokens, in src, open)?;
+    p.pos = resource;
+    let entry_start = w32(in p.tokens.start, resource);
     if !take_word(inout p, in src, in STACK)
         || !take(inout p, k_at())
         || !take(inout p, k_le())
@@ -216,11 +356,17 @@ fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[Ceiling] {
     if !valid {
         return Option::None;
     }
+    let grade_end = p.last_end;
     if take(inout p, k_r_bracket()) {
+        let alone = previous == open;
         return Option::Some(Ceiling {
             bytes: bytes,
-            erase_start: row_start,
-            erase_end: p.last_end,
+            erase_start: if alone {
+                row_start
+            } else {
+                w32(in p.tokens.start, previous)
+            },
+            erase_end: if alone { p.last_end } else { grade_end },
             first_token: row_token,
             last_token: p.pos,
         });
@@ -229,7 +375,7 @@ fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[Ceiling] {
     if !take(inout p, k_comma()) {
         return Option::None;
     }
-    // The ordinary checker still reads the quarantine entries, so only the
+    // The ordinary checker still reads the other entries, so only the
     // Stack entry and its comma leave the text. The contract parser reads
     // no effect row, so the whole row leaves its tokens.
     let mut entry = Ceiling {
@@ -240,7 +386,9 @@ fn ceiling(inout p: Parser, in src: Slice[u8]) -> Option[Ceiling] {
         last_token: separator +% 1,
     };
     loop {
-        if !quarantine_entry(inout p, in src) {
+        if let Option::Some(end) = after_isa(in p.tokens, in src, p.pos) {
+            p.pos = end;
+        } else if !quarantine_entry(inout p, in src) {
             return Option::None;
         }
         if !take(inout p, k_r_bracket()) {
@@ -402,4 +550,24 @@ pub fn check(
         )
     };
     Option::Some((name, report))
+}
+
+test {
+    use self::{DEFAULT_SEARCH_BUDGET, check_boolean_file};
+
+    fn test_isa_and_stack_grades_are_order_independent() -> bool {
+        let first = "fn f() -> u64 eff [Stack @ <= 1024, Isa[Sve2] @ <= 2048] { VVec::splat[Sve2, u64](1).reduce_add() }";
+        let last = "fn f() -> u64 eff [Isa[Sve2] @ <= 2048, Stack @ <= 1024] { VVec::splat[Sve2, u64](1).reduce_add() }";
+        let measured = check_boolean_file(in first, DEFAULT_SEARCH_BUDGET);
+        // A backend without the final vector frame reports UNKNOWN.
+        (measured == UNKNOWN || measured == VERIFIED)
+            && check_boolean_file(in last, DEFAULT_SEARCH_BUDGET) == measured
+    }
+
+    fn test_erasing_a_ceiling_cannot_hide_a_missing_vlen() -> bool {
+        let first = "fn f() -> u64 eff [Stack @ <= 1024, Isa[Sve2]] { VVec::splat[Sve2, u64](1).reduce_add() }";
+        let last = "fn f() -> u64 eff [Isa[Sve2], Stack @ <= 1024] { VVec::splat[Sve2, u64](1).reduce_add() }";
+        check_boolean_file(in first, DEFAULT_SEARCH_BUDGET) == INVALID
+            && check_boolean_file(in last, DEFAULT_SEARCH_BUDGET) == INVALID
+    }
 }

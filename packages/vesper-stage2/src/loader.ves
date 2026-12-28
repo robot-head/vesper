@@ -45,7 +45,11 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/check-names-packages::load::{
+    PACKAGE_PRIVATE_MODULE,
+    simd_catalog_directory,
+    simd_catalog_name,
+};
 use @vesper/loom-sources::{
     Pinned,
     activates,
@@ -1577,8 +1581,15 @@ fn standard_directory(in name: Slice[u8], in keys: PackageKeys) -> Option[ChunkS
     if root.is_empty() {
         return Option::None;
     }
+    Option::Some(catalog_directory(in root.as_slice(), in name))
+}
+
+fn catalog_directory(in root: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    if let Option::Some(dir) = simd_catalog_directory(in root, in name) {
+        return dir;
+    }
     let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-    Option::Some(join_path(in root.as_slice(), in name[prefix.len()..name.len()]))
+    join_path(in root, in name[prefix.len()..name.len()])
 }
 
 // The graph of the package at `root_dir`. A `registry` package names its
@@ -2359,13 +2370,13 @@ fn standard_dependency(
     inout keys: PackageKeys,
     inout pkgs: ChunkSeq[PkgNode],
 ) -> Option[u64] eff [Ffi[StdFs]] {
-    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-    let dir = join_path(in root, in name[prefix.len()..name.len()]);
+    let dir = catalog_directory(in root, in name);
     let norm = normalize_dir(in ".".as_bytes(), in dir.as_slice());
     let mpath = join_path(in norm.as_slice(), in "Loom.toml".as_bytes());
     let bytes = try_read_file(in mpath.as_slice())?;
     let manifest = parse_manifest(in bytes.as_slice())?;
-    if !eq_bytes(in manifest.name.as_slice(), in name)
+    if (!eq_bytes(in manifest.name.as_slice(), in name)
+        && !simd_catalog_name(in name, in manifest.name.as_slice()))
         || !manifest.vsys.is_empty()
         || !manifest.objects.is_empty()
         || !manifest.modules.is_empty()
@@ -2376,7 +2387,7 @@ fn standard_dependency(
     if !is_dir_path(in src.as_slice()) {
         return Option::None;
     }
-    if keys.names.find_row(in name) != Option::None {
+    if keys.names.find_row(in manifest.name.as_slice()) != Option::None {
         return keys.directories.find_row(in norm.as_slice());
     }
     load_pkg_graph(in norm.as_slice(), false, inout keys, inout pkgs)
@@ -7427,6 +7438,7 @@ test {
 
     use @vesper/check-names-packages::{
         assembly_begin_bytes,
+        assemble_all_bytes,
         assemble_next_bytes,
         assembly_metadata,
         assembly_parse_errors,
@@ -7437,6 +7449,7 @@ test {
     use @vesper-std/arena::{idx_from_raw};
     use @vesper-std/intern::{symbol_from_id};
     use self::sugar_policy::{decode};
+    use self::simd_check::{check_package_vectors};
 
     fn fixture_bytes(in text: Str) -> ChunkSeq[u8] {
         let mut source = ChunkSeq::new[u8]();
@@ -7531,6 +7544,61 @@ test {
             mods.push(sink module_entry(0, sink path, 2, fixture_bytes(in peer)));
         }
         prepare_sugar_graph(in pkgs, inout files, inout mods, false)
+    }
+
+    fn package_vector_diagnostic(
+        in caller: Str,
+        in library: Str,
+        in peer: Str,
+        in expected: Str,
+    ) -> bool {
+        let Option::Some(bytes) = fixture_graph_callers(in caller, in library, in peer) else {
+            return false;
+        };
+        let mut a = assembly_begin_bytes(in bytes.as_slice());
+        let modules = assemble_all_bytes(inout a, in bytes.as_slice());
+        if assembly_parse_errors(in a) != 0 {
+            return false;
+        }
+        let mut detail = ChunkSeq::new[u8]();
+        let ok = check_package_vectors(
+            in a,
+            in bytes.as_slice(),
+            in modules.as_slice(),
+            false,
+            inout detail,
+        );
+        if expected.is_empty() {
+            ok && detail.is_empty()
+        } else {
+            !ok && starts_with(in detail.as_slice(), in expected.as_bytes())
+        }
+    }
+
+    fn test_imported_simd_call_requires_its_own_guard() -> bool {
+        let library = "pub fn sum() -> u64 eff [Isa[Avx2]] { Vec::splat[u64, 4](2).reduce_add() }";
+        let unchecked = "use @fixture/dep::sum; pub fn main() -> u64 { sum() }";
+        let guarded = "use @fixture/dep::sum; pub fn main() -> u64 { if Isa::supported[Avx2]() { sum() } else { 0 } }";
+        package_vector_diagnostic(in unchecked, in library, in "", in "E1403")
+            && package_vector_diagnostic(in guarded, in library, in "", in "")
+    }
+
+    fn test_scalar_entry_errors_do_not_decide_the_simd_check() -> bool {
+        let separate = "fn other(in t: Str) -> Option[u8] { t.try_byte_at(0i64) } fn f() eff [Isa[Avx2]] { let _ = Vec::splat[u64, 4](1); }";
+        let mixed = "fn bad() -> u64 { 1i64 } fn kernel() -> u32 { Vec::splat[u32, 4](0).reduce_add() }";
+        let typed = "fn kernel() -> u64 eff [Isa[Avx2]] { Vec::splat[u32, 4](0).reduce_add() }";
+        package_vector_diagnostic(in separate, in "", in "", in "")
+            && package_vector_diagnostic(in mixed, in "", in "", in "E1403")
+            && package_vector_diagnostic(in typed, in "", in "", in "E0200")
+    }
+
+    fn test_simd_scope_follows_parent_imports_and_aliases() -> bool {
+        let root = "pub fn count() -> u64 eff [Isa[Sve2]] { Sve2::active_mask[u8](0, 3).count_ones() }";
+        let caller = "use super::count; pub fn other() -> u64 { count() }";
+        let alias = "pub type Register = VVec[Sve2, u16];";
+        let user = "use @fixture/dep::Register; struct State { saved: Register }";
+        package_vector_diagnostic(in root, in "", in caller, in "E1403")
+            && package_vector_diagnostic(in user, in alias, in "", in "E1405")
     }
 
     fn test_imported_sugar_policies_keep_caller_order() -> bool {

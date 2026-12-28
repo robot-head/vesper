@@ -4,6 +4,7 @@
 
 use @vesper/ast::{ARRAY_LITERAL, LATER_TYPE_NAME};
 use @vesper/ast::contracts::{PRIVATE_REPR_FIELD, REPR_FIELD};
+use @vesper/ast::simd::ISA;
 use @vesper/check-core-typing::ints::{Lit as IntegerLit, fits as integer_fits, int_unsigned};
 use @vesper/check-core-typing::regions::type_contains_capability;
 use @vesper/check-core-typing::relations::{
@@ -84,6 +85,7 @@ use @vesper/check-data::world::{
     field_step,
     known_new,
     mode_of,
+    profile_vector,
     region_sequence_layout,
     world_new,
 };
@@ -2053,10 +2055,23 @@ fn type_region_closure_with_buffers(
             || (!inferred_copy_body(in tc, in a, e)
                 && !inferred_total_body(inout tc, in a, e, result)))
     {
-        // Preserve the checked result of a callback that supplies the
-        // callee's type argument. Returning the original hole here loses
-        // the substitution before infer sees the actual argument.
-        if ordinary_signature && tc.types.kind(signature.r) == TyKind::Infer {
+        // A callback can supply both a result type and an effect row.
+        // An open contextual row is a hole, as in a profile kernel
+        // taking a copy fn(T) -> U eff [r]. Leaving r in the argument
+        // would make the caller itself appear generic during planning.
+        let mut row = signature.r2;
+        if ordinary_signature && tc.types.row(row).tail != 0 {
+            if (flags & CLOSURE_INFER_EFFECTS) == 0 {
+                row = n32(a.x(e.x +% CLOSURE_EFFECTS));
+            } else if inferred_copy_body(in tc, in a, e)
+                || inferred_total_body(inout tc, in a, e, result)
+            {
+                row = tc.types.empty_row;
+            }
+        }
+        if ordinary_signature
+            && (row != signature.r2 || tc.types.kind(signature.r) == TyKind::Infer)
+        {
             return tc.types.mk_with(
                 TyKind::Fn,
                 signature.mode,
@@ -2064,7 +2079,7 @@ fn type_region_closure_with_buffers(
                 in params,
                 in passes,
                 result,
-                signature.r2,
+                row,
                 0,
             );
         }
@@ -8247,6 +8262,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         && qf != tc.world.k.tiled_seq
                                         && qf != tc.world.k.vec
                                         && qf != tc.world.k.mask
+                                        && !profile_vector(in tc.names, qf)
+                                        && !tc.names
+                                            .spells(qf, in ISA.as_bytes())
+                                            // During instance discovery P::lanes and
+                                    // P::active_mask still carry their generic
+                                    // qualifier. Resolve those after substitution.
+                                    && u32_at(in tc.tr.isa_params, w(tc.cur_fn)) != qf +% 1
                                         && find_effect_method(in a, qf, sf).is_none()
                                     {
                                         find_fn(in a, sf)

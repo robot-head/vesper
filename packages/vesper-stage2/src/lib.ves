@@ -106,6 +106,7 @@ use @vesper/check-names-packages::{
     assembly_root_source,
     assembly_take_parsed,
 };
+use @vesper/ir-opt::simd::optimize_vectors;
 use @vesper/library-ir::drops::plan_counted_releases;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir::{Program, reads_counts, remove_scope_ends};
@@ -266,10 +267,11 @@ use self::ghost::{
 };
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::check_region_signatures;
+use self::simd_check::check_package_vectors;
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
-const INVALID_PROFILE: Str = "E1401 profile vectors require a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
+const INVALID_PROFILE: Str = "E1401 profile vectors require Baseline128, Avx2, Avx512, Sve2 or Rvv1 and a supported SIMD lane type";
 // A builtin sequence has no user conformance to a bound's trait; that is
 // a type error (E0200) at the instantiation, not E0608.
 const CHUNK_SEQ_NAME: Str = "ChunkSeq";
@@ -1385,7 +1387,7 @@ fn lower_dir_with_modules(
 pub struct LibraryFront {
     assembly: Assembly,
     modules: ChunkSeq[AssembledModule],
-    ghost_error: Option[ChunkSeq[u8]],
+    source_error: Option[ChunkSeq[u8]],
     had_ghosts: bool,
     spans_wires: bool,
     declarations: Option[CollectedProgram],
@@ -1711,8 +1713,9 @@ fn assemble_front(
     let mut detail = ChunkSeq::new[u8]();
     let spans_wires = lower_module_wires(inout mods, inout detail);
     let had_ghosts = has_package_ghosts(in mods);
-    let ghost_error = if !detail.is_empty()
+    let source_error = if !detail.is_empty()
         || (had_ghosts && !check_package_ghosts(in a, in encoded, inout mods, inout detail))
+        || !check_package_vectors(in a, in encoded, in mods.as_slice(), false, inout detail)
     {
         Option::Some(detail)
     } else {
@@ -1725,7 +1728,7 @@ fn assemble_front(
     LibraryFront {
         assembly: a,
         modules: mods,
-        ghost_error,
+        source_error,
         had_ghosts,
         spans_wires,
         declarations: Option::None,
@@ -1913,7 +1916,7 @@ fn optimize_library_front_with(
     let LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
-        ghost_error,
+        source_error,
         had_ghosts,
         spans_wires,
         declarations: first_declarations,
@@ -1926,7 +1929,7 @@ fn optimize_library_front_with(
     let unmarked = LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
-        ghost_error,
+        source_error,
         had_ghosts,
         spans_wires,
         declarations: first_declarations,
@@ -2024,7 +2027,7 @@ fn optimize_library_front_with(
     let front = LibraryFront {
         assembly: a,
         modules: mods,
-        ghost_error: Option::None,
+        source_error: Option::None,
         had_ghosts,
         spans_wires,
         declarations,
@@ -2354,7 +2357,7 @@ fn lower_assembled_with_modules(
     let LibraryFront {
         assembly: a0,
         modules: mods,
-        ghost_error,
+        source_error,
         had_ghosts: _had_ghosts,
         spans_wires: _spans_wires,
         declarations: declarations,
@@ -2371,7 +2374,7 @@ fn lower_assembled_with_modules(
         append_parse_diagnostics(in a, inout err);
         return (Option::None, err);
     }
-    if let Option::Some(detail) = ghost_error {
+    if let Option::Some(detail) = source_error {
         return (Option::None, detail);
     }
     let original = if generated.is_empty() {
@@ -2668,6 +2671,9 @@ fn lower_checked_library(
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
     erase_carried_regions(inout low);
+    if !rust_shape {
+        let _ = optimize_vectors(inout low.program, inout low.ctx.names);
+    }
     if !insert_foreign_drops(inout low.ctx, inout low.program, in low.ast, in foreign, inout err) {
         return (Option::None, err);
     }
@@ -3269,7 +3275,7 @@ fn front_with_traits(
     }
     let mut instances = !first.tr.traits.is_empty()
         || !first.tr.confs.is_empty()
-        || !first.tr.isa_params.is_empty();
+        || !first.tr.specialized.is_empty();
     if specialize_generics {
         for i in 0..first.fns.len() {
             if let Option::Some(f) = first.fns.try_get(i) {
@@ -3733,6 +3739,13 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     detail.clear();
     if !check_package_ghosts(in a, in encoded.as_slice(), inout mods, inout detail)
+        || !check_package_vectors(
+            in a,
+            in encoded.as_slice(),
+            in mods.as_slice(),
+            !native,
+            inout detail,
+        )
         || !check_contracts(inout mods, inout detail)
         || !prepare_modules(inout mods, prelude, inout detail)
     {
@@ -3939,6 +3952,7 @@ fn stage2_lower_entry_impl(
     }
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
+    let _ = optimize_vectors(inout low.program, inout low.ctx.names);
     // `plan_counted_releases` releases at the marks, which only a program that
     // can read a count needs.
     if low.scope_ends && !reads_counts(in low.program, in low.ctx.names) {

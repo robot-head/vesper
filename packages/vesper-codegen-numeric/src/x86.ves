@@ -34,6 +34,7 @@ use @vesper/cranelift-native::api::{
     ins_ushr,
     isa_profile_enabled,
     isa_triple_arch,
+    isa_windows_fastcall,
     linkage_local,
     module_get_data,
     module_get_function,
@@ -43,9 +44,10 @@ use @vesper/cranelift-native::api::{
     ty_i64,
     vals1,
 };
-use @vesper/simd-code::x86::x86_profiles_code;
-use super::rt::rt_k;
-use super::shapes::{P_AVX2, P_AVX512};
+use @vesper/simd-code::x86::{VNNI_BIT, avx512_io_code, packed_fma_code, x86_profiles_code};
+use super::rt::{rt_k, vals4};
+use super::scalable::{call_function, define_code};
+use super::shapes::{E_F64, P_AVX2, P_AVX512, P_BASELINE128, elem_bits, elem_name};
 
 const PROBE_NAME: Str = "vesper$x86$profiles";
 // The word holding the probe's answer, zero until the first query.
@@ -53,6 +55,51 @@ const ANSWER_NAME: Str = "vesper$x86$profile_bits";
 const WORD_BYTES: u64 = 8;
 const CODE_ALIGN: u64 = 16;
 const PLAIN: u32 = 0;
+const MASKED_LOAD: Str = "vesper$x86$load_masked$";
+const MASKED_STORE: Str = "vesper$x86$store_masked$";
+const YMM_FMA: Str = "vesper$x86$fma256$";
+const ZMM_FMA: Str = "vesper$x86$fma512$";
+const KERNEL_PARAMS: u64 = 4;
+const BYTE_BITS: u64 = 8;
+
+pub copy enum Kernel {
+    MaskedIo(bool),
+    Fused(bool),
+}
+
+pub fn register_kernel(
+    inout builder.{raw}: Builder,
+    inout module: Module,
+    elem: u32,
+    op: Kernel,
+    first: Value,
+    second: Value,
+    third: Value,
+    fourth: Value,
+) -> Value {
+    let mut name = ChunkSeq::new[u8]();
+    let prefix = match op {
+        Kernel::MaskedIo(store) => if store { MASKED_STORE } else { MASKED_LOAD },
+        Kernel::Fused(zmm) => if zmm { ZMM_FMA } else { YMM_FMA },
+    };
+    name.extend(in prefix.as_bytes());
+    let lane = elem_name(elem);
+    name.extend(in lane.as_bytes());
+    let function = match module_get_function(in module, name.as_slice()) {
+        Option::Some(found) => found,
+        Option::None => {
+            let windows = isa_windows_fastcall(in module);
+            let code = match op {
+                Kernel::MaskedIo(store) =>
+                    avx512_io_code(widen_u64(elem_bits(elem)) / BYTE_BITS, store, windows),
+                Kernel::Fused(zmm) => packed_fma_code(elem == E_F64, zmm, windows),
+            };
+            define_code(inout module, in name, KERNEL_PARAMS, in code)
+        },
+    };
+    let args = vals4(first, second, third, fourth);
+    call_function(inout builder, in module, function, in args)
+}
 
 fn probe_function(inout module: Module) -> FuncId {
     let name = PROBE_NAME.as_bytes();
@@ -130,6 +177,13 @@ fn profile_bit(
     ins_band_imm(inout builder, shifted, 1)
 }
 
+// A separate query even in an Avx512 codegen unit. BW, DQ, F and VL
+// do not imply VNNI. Reuse the profile probe's cached CPUID result.
+pub fn vnni_supported(inout builder.{raw}: Builder, inout module: Module) -> Option[Value] {
+    let data = answer_word(inout module)?;
+    Option::Some(profile_bit(inout builder, inout module, data, VNNI_BIT))
+}
+
 // 1 when the running CPU has `profile`, else 0. None for a profile that is
 // not an x86-64 one the object lacks: the caller answers from the object's ISA.
 pub fn x86_supported(
@@ -137,7 +191,7 @@ pub fn x86_supported(
     inout module: Module,
     profile: u32,
 ) -> Option[Value] {
-    if (profile != P_AVX2 && profile != P_AVX512)
+    if (profile != P_BASELINE128 && profile != P_AVX2 && profile != P_AVX512)
         || isa_triple_arch(in module) != arch_x86_64()
         || isa_profile_enabled(in module, profile)
     {
