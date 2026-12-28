@@ -331,6 +331,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-prism-hpack",
     "packages/vesper-prism-http1",
     "packages/vesper-prism-http2",
+    "packages/vesper-prism-http2-connection",
     "packages/vesper-prism-response",
     "packages/vesper-prism-response-wire",
     "packages/vesper-prism-router",
