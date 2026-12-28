@@ -1,29 +1,37 @@
-// A registry kept in a directory, for testing on one machine:
+// A registry kept in a directory:
 //
-//     init DIR [--kms RING]     an empty registry; with a Cloud KMS key ring,
-//                               its daily keys are those in the ring
+//     init DIR [--kms RING]     an empty test registry; with a Cloud KMS key
+//                               ring, its daily keys are those in the ring
+//     root-request DIR --kms RING
+//                               what a public registry's offline root is signed
+//                               over
+//     init DIR --kms RING --root FILE --public-url URL
+//                               an empty public registry, under that root
 //     publish DIR PACKAGE_DIR   one release, its interface exported from the
 //                               packed archive by the confined compiler
 //     yank DIR NAME VERSION     withdraw a release from new resolutions
-//     serve DIR [--port N] [--github-keys FILE]
+//     serve DIR [--port N] [--github-keys FILE|URL]
 //                               on 127.0.0.1, with the write endpoints; with
 //                               GitHub's key set, its workflows sign in
 //     grant DIR ACCOUNT NAME    let an account publish and yank a package
-//     login ACCOUNT             an identity token for the account
+//     login ACCOUNT             a test identity token for the account
 //     upload URL PACKAGE_DIR    publish through a server
 //     yank URL NAME VERSION REASON
 //                               withdraw a release through a server
 //
-// Its signing seeds, and the test identity provider's, are fixed and public. It
-// is not a registry to share: with `--kms` the daily signatures come from Cloud
-// KMS, but the root and witness keys are still the test ones.
+// A test registry's signing seeds, and the test identity provider's, are fixed
+// and public: it is not a registry to share. A public one signs with a Cloud KMS
+// key ring and a witness key of its own, under a root signed elsewhere, takes
+// GitHub Actions tokens alone, and is reached through a web server that ends
+// TLS in front of it.
 use self::api::{grant, new_service};
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/sugar::guard;
-use @vesper/loom-auth::github_keys_ok;
+use @vesper/crypto::{CryptoError, random};
 use @vesper/loom-publish::{TestRegistry, root_digest};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
 use @vesper/tool-kit::{
+    Arguments,
     EXIT_FAILED,
     EXIT_OK,
     argument,
@@ -35,11 +43,14 @@ use @vesper/tool-kit::{
     same,
 };
 use self::client::{identity, uploads, yanks_at};
-use self::disk::{initialize, load, write_public};
+use self::disk::{initialize, load, public_url, root_request, write_public};
+use self::keys::token_seed;
 use self::release::{Outcome, Tools, find_tools, now, release, retract, say};
 use self::serve::{listen_local, serve};
+use self::signers::{GITHUB_KEYS_URL, reread, signers};
+use self::site::{secure_url, server_url};
 
-const HELP: Str = "Usage: loom-local init DIR [--kms RING] | publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR, for testing on this machine. Its keys are fixed and public: anyone can sign what it signs, and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead.\nWith --kms, the daily keys are those in the Google Cloud KMS key ring RING, projects/P/locations/L/keyRings/R, reached through gcloud (VESPER_GCLOUD, or gcloud on PATH). The root and witness keys are still the test ones.\nupload and yank URL take an identity token from VESPER_ID_TOKEN.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key in FILE, and ACCOUNT is the repository, owner/name.\n";
+const HELP: Str = "Usage: loom-local init DIR [--kms RING [--root FILE --public-url URL]] | root-request DIR --kms RING\n       loom-local publish DIR PACKAGE_DIR [--unconfined] | yank DIR NAME VERSION | serve DIR [--port N] [--unconfined] [--github-keys FILE|URL]\n       loom-local grant DIR ACCOUNT NAME | login ACCOUNT | upload URL PACKAGE_DIR | yank URL NAME VERSION REASON\n\nA registry kept in DIR. Without --public-url it is a test registry, served to this machine: its keys are fixed and public, so anyone can sign what it signs and sign in to it as anyone.\nThe compiler is VESPER_COMPILER, or the vesper beside this program or on PATH.\nPublishing runs it under VESPER_CONFINE, or the vesper-confine beside the compiler. --unconfined runs it with your own rights instead, on a test registry alone.\nWith --kms, the daily keys are those in the Google Cloud KMS key ring RING, projects/P/locations/L/keyRings/R, reached through gcloud (VESPER_GCLOUD, or gcloud on PATH).\nA public registry is known by URL, https://HOST. root-request writes DIR/root.request, vesper-loom-root signs it into the root FILE away from the server, and init takes that root. serve listens on 127.0.0.1 for the web server that answers URL.\nupload and yank URL take an identity token from VESPER_ID_TOKEN; URL is https, or http://127.0.0.1:PORT.\nWith --github-keys, the server takes GitHub Actions tokens signed by a key of FILE or URL, and ACCOUNT is the repository, owner/name. A public registry reads GitHub's own unless told otherwise.\n";
 const OPTION_HELP: Str = "--help";
 const COMMAND_INIT: Str = "init";
 const COMMAND_PUBLISH: Str = "publish";
@@ -48,7 +59,13 @@ const COMMAND_SERVE: Str = "serve";
 const COMMAND_GRANT: Str = "grant";
 const COMMAND_LOGIN: Str = "login";
 const COMMAND_UPLOAD: Str = "upload";
+const COMMAND_ROOT_REQUEST: Str = "root-request";
 const OPTION_KMS: Str = "--kms";
+const OPTION_ROOT: Str = "--root";
+const OPTION_PUBLIC_URL: Str = "--public-url";
+// The bytes of a capability token seed.
+const TOKEN_SEED_BYTES: u64 = 32;
+const LOCAL_PREFIX: Str = "http://127.0.0.1:";
 const RING_PREFIX: Str = "projects/";
 const OPTION_PORT: Str = "--port";
 const OPTION_UNCONFINED: Str = "--unconfined";
@@ -112,20 +129,20 @@ fn publishes(
     outcome == Outcome::ChangeDone
 }
 
-fn url_line(inout r#out: ChunkSeq[u8], in key: Str, port: u64) {
+fn url_line(inout r#out: ChunkSeq[u8], in key: Str, in url: Slice[u8]) {
     r#out.extend(in key.as_bytes());
-    r#out.extend(in " = \"http://127.0.0.1:".as_bytes());
-    push_decimal(inout r#out, port);
+    r#out.extend(in " = \"".as_bytes());
+    r#out.extend(in url);
     r#out.extend(in "\"\n".as_bytes());
 }
 
-// What a consumer adds to its Loom.toml.
-fn configuration(in registry: TestRegistry, port: u64) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+// What a consumer of the registry at `url` adds to its Loom.toml.
+fn configuration(in registry: TestRegistry, in url: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
     let mut r#out = ChunkSeq::new[u8]();
     r#out.extend(in "[registries.default]\n".as_bytes());
-    url_line(inout r#out, in "index_url", port);
-    url_line(inout r#out, in "cas_url", port);
-    url_line(inout r#out, in "tlog_url", port);
+    url_line(inout r#out, in "index_url", in url);
+    url_line(inout r#out, in "cas_url", in url);
+    url_line(inout r#out, in "tlog_url", in url);
     r#out.extend(in "tuf_root_sha256 = \"".as_bytes());
     let pin = root_digest(in registry);
     r#out.extend(in pin.as_slice());
@@ -133,27 +150,28 @@ fn configuration(in registry: TestRegistry, port: u64) -> ChunkSeq[u8] eff [Ffi[
     r#out
 }
 
-// GitHub's key set from the file at `path`; false when it holds no usable key.
-fn read_keys(in path: Slice[u8], inout keys: ChunkSeq[u8], inout message: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs]] {
-    handle Fail[IoError] in {
-        keys = read_path(in path);
+// The seed capability tokens are signed with: a public registry's is new each
+// time it is served. False when none can be had.
+fn token_key(public: bool, inout seed: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    if !public {
+        seed = token_seed();
+        return true;
+    }
+    seed.resize(TOKEN_SEED_BYTES, 0);
+    handle Fail[CryptoError] in {
+        random(inout seed.as_slice_mut());
+        true
     } with {
         return v => v,
-        raise(_, _) => (),
+        raise(_, _) => false,
     }
-    if !github_keys_ok(in keys.as_slice()) {
-        say(inout message, in "no usable key in the GitHub key set");
-        return false;
-    }
-    true
 }
 
 fn serves(
     in directory: Slice[u8],
     port: u64,
     confined: bool,
-    in keys_path: Slice[u8],
+    in keys_place: Slice[u8],
     inout message: ChunkSeq[u8],
 ) -> bool
     eff [
@@ -165,6 +183,15 @@ fn serves(
         Ffi[FetchSys],
         Ffi[ServeSys]
     ] {
+    let url = public_url(in directory);
+    let public = !url.is_empty();
+    if public && !confined {
+        say(
+            inout message,
+            in "a public registry runs the compiler confined; --unconfined is not taken",
+        );
+        return false;
+    }
     let mut held = ChunkSeq::new[TestRegistry]();
     let mut count: u64 = 0;
     if !load(in directory, inout held, inout count, inout message) {
@@ -173,8 +200,24 @@ fn serves(
     guard let Option::Some(registry) = held.pop() else {
         return false;
     };
-    let mut github_keys = ChunkSeq::new[u8]();
-    if !keys_path.is_empty() && !read_keys(in keys_path, inout github_keys, inout message) {
+    let mut place = ChunkSeq::new[u8]();
+    place.extend(in keys_place);
+    if place.is_empty() && public {
+        place.extend(in GITHUB_KEYS_URL.as_bytes());
+    }
+    let github = !place.is_empty();
+    let mut keys = signers(sink place);
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    if github && !reread(inout keys, time) {
+        say(inout message, in "no usable key in the GitHub key set");
+        return false;
+    }
+    let mut seed = ChunkSeq::new[u8]();
+    if !token_key(public, inout seed) {
+        say(inout message, in "cannot make a token key");
         return false;
     }
     let listener = listen_local(port);
@@ -182,10 +225,24 @@ fn serves(
         say(inout message, in "cannot listen on the port");
         return false;
     }
+    let mut local = ChunkSeq::new[u8]();
+    local.extend(in LOCAL_PREFIX.as_bytes());
+    push_decimal(inout local, port);
+    let mut base = server_url(in local.as_slice());
     let mut banner = ChunkSeq::new[u8]();
-    banner.extend(in WARNING.as_bytes());
-    banner.extend(in "serving on 127.0.0.1; a consumer's Loom.toml takes:\n\n".as_bytes());
-    let text = configuration(in registry, port);
+    if public {
+        base.clear();
+        base.extend(in url.as_slice());
+        banner.extend(in "serving on 127.0.0.1:".as_bytes());
+        push_decimal(inout banner, port);
+        banner.extend(in " for the web server at ".as_bytes());
+        banner.extend(in url.as_slice());
+        banner.extend(in "; a consumer's Loom.toml takes:\n\n".as_bytes());
+    } else {
+        banner.extend(in WARNING.as_bytes());
+        banner.extend(in "serving on 127.0.0.1; a consumer's Loom.toml takes:\n\n".as_bytes());
+    }
+    let text = configuration(in registry, in base.as_slice());
     banner.extend(in text.as_slice());
     // Without the compiler or its confinement the registry is still read.
     let mut tools = Tools { compiler: ChunkSeq::new[u8](), confine: ChunkSeq::new[u8]() };
@@ -196,9 +253,90 @@ fn serves(
         banner.extend(in "\n".as_bytes());
     }
     let _ = print(in banner.as_slice());
-    let mut service = new_service(port, sink tools, sink unavailable, sink github_keys);
+    let mut service = new_service(
+        sink base,
+        public,
+        sink tools,
+        sink unavailable,
+        sink keys,
+        sink seed,
+    );
     serve(listener, in directory, inout service);
     true
+}
+
+// What `init` was asked to make.
+struct Options {
+    ring: ChunkSeq[u8],
+    root: ChunkSeq[u8],
+    url: ChunkSeq[u8],
+}
+
+// Takes the options of `init DIR ...`; false when they are not ones it has.
+fn init_options(in args: Arguments, count: u64, inout options: Options) -> bool {
+    let mut at: u64 = 2;
+    while at +% 1 < count {
+        let option = argument(in args, at);
+        let value = argument(in args, at +% 1);
+        if same(in option.as_slice(), in OPTION_KMS.as_bytes()) && names_ring(in value.as_slice()) {
+            options.ring = value;
+        } else if same(in option.as_slice(), in OPTION_ROOT.as_bytes()) {
+            options.root = value;
+        } else if same(in option.as_slice(), in OPTION_PUBLIC_URL.as_bytes()) {
+            options.url = value;
+        } else {
+            return false;
+        }
+        at = at +% 2;
+    }
+    let public = !options.url.is_empty();
+    at == count && public == !options.root.is_empty() && !(public && options.ring.is_empty())
+}
+
+// Makes the registry `options` asks for in `directory`.
+fn initializes(in directory: Slice[u8], sink options: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3]] {
+    let public = !options.url.is_empty();
+    let mut url = ChunkSeq::new[u8]();
+    let mut root = ChunkSeq::new[u8]();
+    if public {
+        url = server_url(in options.url.as_slice());
+        if !secure_url(in url.as_slice()) {
+            say(inout message, in "the public URL is https://HOST, with no path");
+            return false;
+        }
+        handle Fail[IoError] in {
+            root = read_path(in options.root.as_slice());
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+        if root.is_empty() {
+            say(inout message, in "cannot read the root");
+            return false;
+        }
+    }
+    let time = now(inout message);
+    if time == 0
+        || !initialize(
+            in directory,
+            time,
+            in options.ring.as_slice(),
+            in url.as_slice(),
+            in root.as_slice(),
+            inout message,
+        )
+    {
+        return false;
+    }
+    if !public {
+        return print(in WARNING.as_bytes());
+    }
+    let mut said = ChunkSeq::new[u8]();
+    said.extend(in "a public registry for ".as_bytes());
+    said.extend(in url.as_slice());
+    said.extend(in "\n".as_bytes());
+    print(in said.as_slice())
 }
 
 fn refused_usage(inout message: ChunkSeq[u8]) -> bool {
@@ -225,20 +363,24 @@ pub fn main() -> u64
         print(in HELP.as_bytes())
     } else if count < 2 {
         refused_usage(inout message)
-    } else if same(in command.as_slice(), in COMMAND_INIT.as_bytes())
-        && (count == 2 || count == 4)
-    {
+    } else if same(in command.as_slice(), in COMMAND_INIT.as_bytes()) {
+        let mut options = Options {
+            ring: ChunkSeq::new[u8](),
+            root: ChunkSeq::new[u8](),
+            url: ChunkSeq::new[u8](),
+        };
+        if init_options(in args, count, inout options) {
+            initializes(in directory.as_slice(), sink options, inout message)
+        } else {
+            refused_usage(inout message)
+        }
+    } else if same(in command.as_slice(), in COMMAND_ROOT_REQUEST.as_bytes()) && count == 4 {
         let option = argument(in args, 2);
         let ring = argument(in args, 3);
-        let asks = same(in option.as_slice(), in OPTION_KMS.as_bytes())
-            && names_ring(in ring.as_slice());
-        if count == 4 && !asks {
-            refused_usage(inout message)
+        if same(in option.as_slice(), in OPTION_KMS.as_bytes()) && names_ring(in ring.as_slice()) {
+            root_request(in directory.as_slice(), in ring.as_slice(), inout message)
         } else {
-            let time = now(inout message);
-            time != 0
-                && initialize(in directory.as_slice(), time, in ring.as_slice(), inout message)
-                && print(in WARNING.as_bytes())
+            refused_usage(inout message)
         }
     } else if same(in command.as_slice(), in COMMAND_LOGIN.as_bytes()) && count == 2 {
         identity(in directory.as_slice(), inout message)

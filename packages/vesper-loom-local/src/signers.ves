@@ -1,0 +1,123 @@
+// GitHub's key set, which signs the identity tokens of its workflows: read
+// from a file or from a URL, and read again as it ages, since GitHub changes
+// its keys.
+use self::site::{HTTP_PREFIX, HTTPS_PREFIX};
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/loom-auth::github_keys_ok;
+use @vesper/loom-fetch::{Limits, Roots, Url, UrlFault, fetch, no_roots, parse_url, system_roots};
+use @vesper/tool-kit::same;
+use self::http::LOOPBACK;
+
+// Where GitHub publishes the keys.
+pub const GITHUB_KEYS_URL: Str = "https://token.actions.githubusercontent.com/.well-known/jwks";
+// A set this old is read again.
+const REFRESH_SECONDS: u64 = 3600;
+// The least time between two reads, so that bad tokens cause no flood.
+const RETRY_SECONDS: u64 = 60;
+// A set this old, which no read has replaced, is not trusted.
+const STALE_SECONDS: u64 = 86400;
+const FETCH_LIMITS: Limits = Limits { max_bytes: 65536, connect_ms: 5000, io_ms: 5000 };
+const AGENT: Str = "vesper-loom-local";
+const OK_ANSWER: u64 = 200;
+
+pub struct Signers {
+    // The file or URL the set comes from; empty when there is none.
+    pub place: ChunkSeq[u8],
+    pub keys: ChunkSeq[u8],
+    // When the set was last read, and last asked for.
+    fetched: u64,
+    tried: u64,
+}
+
+pub fn signers(sink place: ChunkSeq[u8]) -> Signers {
+    Signers { place, keys: ChunkSeq::new[u8](), fetched: 0, tried: 0 }
+}
+
+fn begins(in text: Slice[u8], in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    text.len() >= wanted.len() && text[0..wanted.len()].eq(in wanted)
+}
+
+// What the server at `url` answers: an `https` one, verified against the
+// system's roots, or one on this machine.
+fn fetched_from(in url: Url) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let none = ChunkSeq::new[u8]();
+    if !url.secure && !same(in url.host.as_slice(), in LOOPBACK.as_bytes()) {
+        return none;
+    }
+    let roots: Roots = if url.secure {
+        match system_roots() {
+            Result::Ok(found) => found,
+            Result::Err(_) => return none,
+        }
+    } else {
+        no_roots()
+    };
+    let etag = ChunkSeq::new[u8]();
+    match fetch(in url, in roots, in AGENT, in etag.as_slice(), FETCH_LIMITS) {
+        Result::Ok(response) => {
+            if response.status == OK_ANSWER {
+                let mut body = ChunkSeq::new[u8]();
+                body.extend(in response.body.as_slice());
+                body
+            } else {
+                none
+            }
+        },
+        Result::Err(_) => none,
+    }
+}
+
+fn held_at(in place: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let mut found = ChunkSeq::new[u8]();
+    if begins(in place, in HTTPS_PREFIX) || begins(in place, in HTTP_PREFIX) {
+        let parsed: Result[Url, UrlFault] = parse_url(in place);
+        if let Result::Ok(url) = parsed {
+            found = fetched_from(in url);
+        }
+        return found;
+    }
+    handle Fail[IoError] in {
+        found = read_path(in place);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    found
+}
+
+// Reads the set again at `time`. False, keeping the set there is, when what is
+// read holds no usable key.
+pub fn reread(inout signers.{fetched, keys, place, tried}: Signers, time: u64) -> bool
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    signers.tried = time;
+    let found = held_at(in signers.place.as_slice());
+    if !github_keys_ok(in found.as_slice()) {
+        return false;
+    }
+    signers.keys = found;
+    signers.fetched = time;
+    true
+}
+
+fn may_ask(in signers: Signers, time: u64) -> bool {
+    time >= signers.tried +% RETRY_SECONDS
+}
+
+// Reads the set again when it has aged.
+pub fn freshen(inout signers: Signers, time: u64) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    if time >= signers.fetched +% REFRESH_SECONDS && may_ask(in signers, time) {
+        let _ = reread(inout signers, time);
+    }
+}
+
+// Reads the set again for a token none of its keys signed, as after GitHub
+// changes them. False when it was asked for too lately or cannot be read.
+pub fn rotated(inout signers: Signers, time: u64) -> bool
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    may_ask(in signers, time) && reread(inout signers, time)
+}
+
+pub fn stale(in signers: Signers, time: u64) -> bool {
+    time >= signers.fetched +% STALE_SECONDS
+}

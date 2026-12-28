@@ -1,0 +1,496 @@
+// End-to-end wire tests. Rule IDs are fixtures for the external format.
+use self::{
+    ArithOp,
+    CertReason,
+    HoleSort,
+    IntWidth,
+    IntegerProof,
+    Lane,
+    Proof,
+    ProofKind,
+    RegionProof,
+    Request,
+    RewriteStepWire,
+    SimdProof,
+    Substitution,
+    TermWire,
+    cert_error_reason,
+    cert_error_step,
+    decode_chain,
+    encode_chain,
+    integer_proof,
+    push_close_block,
+    push_fill_ctor,
+    push_fill_leaf,
+    push_open_block,
+    push_fail_block,
+    push_give_up,
+    verify_rewrite_certificate_chain,
+};
+use self::dag::{FOLD_W_MUL, MAX_DAG_DEPTH, check_integer};
+
+fn rule(from: u16, to: u16, id: u8, subst: Substitution, guard: Option[u16]) -> Proof {
+    Proof { from, to, kind: ProofKind::WireApply(id, subst, guard) }
+}
+
+// The arithmetic example from the chapter. A proof of x + 0 = x
+// certifies that the erased left operand cannot overflow.
+fn product(premise: Option[u16]) -> IntegerProof {
+    let mut p = integer_proof(IntWidth::CertU8, 3, 1, 1);
+    p.terms.push(TermWire::WireInput(0));
+    p.terms.push(TermWire::WireConst(0));
+    p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, 0, 1));
+    p.terms.push(TermWire::WireChecked(ArithOp::CertMul, 2, 1));
+    p.proofs.push(rule(2, 0, 1, Substitution::WireOne(0), Option::None));
+    p.proofs.push(rule(3, 1, 6, Substitution::WireOne(2), premise));
+    p
+}
+
+fn nested() -> IntegerProof {
+    let mut p = integer_proof(IntWidth::CertI64, 3, 0, 3);
+    p.terms.push(TermWire::WireInput(0));
+    p.terms.push(TermWire::WireConst(0));
+    p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, 0, 1));
+    p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, 2, 1));
+    p.proofs.push(rule(2, 0, 1, Substitution::WireOne(0), Option::None));
+    p.proofs.push(Proof { from: 1, to: 1, kind: ProofKind::WireRefl });
+    p.proofs.push(Proof { from: 3, to: 2, kind: ProofKind::WireCongruence(0, 1) });
+    p.proofs.push(Proof { from: 3, to: 0, kind: ProofKind::WireTransitivity(2, 0) });
+    p
+}
+
+fn supplies(age: u32) -> RewriteStepWire {
+    let mut trace = ChunkSeq::new[u8]();
+    let parent = HoleSort::CertBoxedCell;
+    let leaf = HoleSort::CertInlineField;
+    push_open_block(inout trace, 10, parent);
+    push_fill_ctor(inout trace, 10, parent, 11, 1, leaf);
+    push_fill_leaf(inout trace, 11, leaf, age);
+    push_close_block(inout trace);
+    RewriteStepWire::WireDestination(1, 4, sink trace)
+}
+
+fn bumps(grade: u64, alignment: u64) -> RewriteStepWire {
+    let mut requests = ChunkSeq::new[Request]();
+    requests.push(Request { size: 1, alignment });
+    requests.push(Request { size: 4, alignment: 4 });
+    let r = RegionProof { base: 1, used: 4, capacity: 15, grade, requests };
+    RewriteStepWire::WireAllocate(4, sink r)
+}
+
+fn vector(remaining: u64, op: ArithOp, last: u8, width: IntWidth) -> RewriteStepWire {
+    let mut lanes = ChunkSeq::with_capacity[Lane](4);
+    for i in 0..3 {
+        lanes.push(Lane { left: wrapping_u8(i), right: wrapping_u8(i) });
+    }
+    lanes.push(Lane { left: 3, right: last });
+    let p = SimdProof { width, scalar: ArithOp::CertAdd, vector: op, remaining, lanes };
+    RewriteStepWire::WireVectorize(5, sink p)
+}
+
+pub fn mixed() -> ChunkSeq[RewriteStepWire] {
+    let mut steps = ChunkSeq::new[RewriteStepWire]();
+    steps.push(RewriteStepWire::WireInteger(7, product(Option::Some(0))));
+    steps.push(RewriteStepWire::WireInteger(9, nested()));
+    steps.push(supplies(1));
+    steps.push(RewriteStepWire::WireTailFuse(2, true, 2));
+    steps.push(RewriteStepWire::WireAbort(3, 0));
+    steps.push(bumps(11, 4));
+    steps.push(vector(4, ArithOp::CertAdd, 3, IntWidth::CertU32));
+    steps
+}
+
+fn theorem(width: IntWidth, id: u8) -> IntegerProof {
+    let mut p = integer_proof(width, 5, 0, 0);
+    p.terms.push(TermWire::WireInput(0));
+    p.terms.push(TermWire::WireInput(1));
+    p.terms.push(TermWire::WireInput(2));
+    p.terms.push(TermWire::WireConst(0));
+    p.terms.push(TermWire::WireConst(1));
+    let mut operands = Substitution::WireOne(0);
+    if id == 1 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, 0, 3));
+    } else if id == 2 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, 3, 0));
+    } else if id == 3 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertSub, 0, 3));
+    } else if id == 4 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertMul, 0, 4));
+    } else if id == 5 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertMul, 4, 0));
+    } else if id == 6 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertMul, 0, 3));
+        p.output = 3;
+    } else if id == 7 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertMul, 3, 0));
+        p.output = 3;
+    } else if id == 8 {
+        p.terms.push(TermWire::WireChecked(ArithOp::CertSub, 0, 0));
+        p.output = 3;
+    } else if id == 9 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertAdd, 0, 3));
+    } else if id == 10 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertSub, 0, 3));
+    } else if id == 11 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertMul, 0, 4));
+    } else if id == 12 || id == 13 {
+        let op = if id == 12 {
+            ArithOp::CertAdd
+        } else {
+            ArithOp::CertMul
+        };
+        p.terms.push(TermWire::WireWrapping(op, 0, 1));
+        p.terms.push(TermWire::WireWrapping(op, 1, 0));
+        operands = Substitution::WireTwo(0, 1);
+        p.output = 6;
+    } else if id == 14 || id == 15 {
+        let op = if id == 14 {
+            ArithOp::CertAdd
+        } else {
+            ArithOp::CertMul
+        };
+        p.terms.push(TermWire::WireWrapping(op, 0, 1));
+        p.terms.push(TermWire::WireWrapping(op, 5, 2));
+        p.terms.push(TermWire::WireWrapping(op, 1, 2));
+        p.terms.push(TermWire::WireWrapping(op, 0, 7));
+        operands = Substitution::WireThree(0, 1, 2);
+        p.input = 6;
+        p.output = 8;
+    } else if id == 16 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertAdd, 0, 1));
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertSub, 5, 1));
+        operands = Substitution::WireTwo(0, 1);
+        p.input = 6;
+    } else if id == 17 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertMul, 0, 3));
+        p.output = 3;
+    } else if id == 18 {
+        p.terms.push(TermWire::WireWrapping(ArithOp::CertSub, 0, 0));
+        p.output = 3;
+    } else {
+        let op = if id == 19 || id == 22 {
+            ArithOp::CertAdd
+        } else if id == 20 || id == 23 {
+            ArithOp::CertSub
+        } else {
+            ArithOp::CertMul
+        };
+        p.terms.push(TermWire::WireConst(7));
+        p.terms.push(TermWire::WireConst(4));
+        if id <= 21 {
+            p.terms.push(TermWire::WireChecked(op, 5, 6));
+        } else {
+            p.terms.push(TermWire::WireWrapping(op, 5, 6));
+        }
+        p.terms.push(TermWire::WireConst(
+            if op == ArithOp::CertAdd {
+                11
+            } else if op == ArithOp::CertSub {
+                3
+            } else {
+                28
+            }
+        ));
+        operands = Substitution::WireTwo(5, 6);
+        p.input = 7;
+        p.output = 8;
+    }
+    p.proofs.push(rule(p.input, p.output, id, operands, Option::None));
+    p
+}
+
+// The evaluator and native test exporters share the same fixtures.
+// No example, key or registry enters the verification path.
+fn after_last_rule() -> u64 {
+    widen_u64(FOLD_W_MUL) +% 1
+}
+
+pub fn arithmetic() -> ChunkSeq[RewriteStepWire] {
+    let mut rows = ChunkSeq::new[RewriteStepWire]();
+    let mut widths = ChunkSeq::new[IntWidth]();
+    widths.push(IntWidth::CertU8);
+    widths.push(IntWidth::CertU32);
+    widths.push(IntWidth::CertU64);
+    widths.push(IntWidth::CertI64);
+    for width in widths.as_slice() {
+        for i in 1..after_last_rule() {
+            let site = wrapping_u32(rows.len());
+            let p = theorem(width, wrapping_u8(i));
+            rows.push(RewriteStepWire::WireInteger(site, sink p));
+        }
+    }
+    rows
+}
+
+test {
+    fn round_trip(in steps: ChunkSeq[RewriteStepWire]) -> bool {
+        let cert = match encode_chain(in steps) {
+            Result::Ok(data) => data,
+            Result::Err(_) => return false,
+        };
+        if let Result::Err(_) = verify_rewrite_certificate_chain(in cert.as_slice()) {
+            return false;
+        }
+        let decoded = match decode_chain(in cert.as_slice()) {
+            Result::Ok(rows) => rows,
+            Result::Err(_) => return false,
+        };
+        if steps.len() != decoded.len() {
+            return false;
+        }
+        match encode_chain(in decoded) {
+            Result::Ok(data) => data.as_slice().eq(in cert.as_slice()),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_round_trip_all_domains() -> bool {
+        let steps = mixed();
+        round_trip(in steps)
+    }
+
+    // Split the exhaustive prefix sweep across bounded evaluator runs.
+    // @case offset_0(0)
+    // @case offset_1(1)
+    // @case offset_2(2)
+    // @case offset_3(3)
+    // @case offset_4(4)
+    // @case offset_5(5)
+    // @case offset_6(6)
+    // @case offset_7(7)
+    // @case offset_8(8)
+    // @case offset_9(9)
+    // @case offset_10(10)
+    // @case offset_11(11)
+    fn test_no_prefix_or_trailing_data_is_a_chain(offset: u64) -> bool {
+        let steps = mixed();
+        let mut bytes = match encode_chain(in steps) {
+            Result::Ok(data) => data,
+            Result::Err(_) => return false,
+        };
+        let mut i = offset;
+        while i < bytes.len() {
+            if let Result::Ok(_) = verify_rewrite_certificate_chain(in bytes[0..i]) {
+                return false;
+            }
+            i = i +% 12;
+        }
+        bytes.push(0);
+        match verify_rewrite_certificate_chain(in bytes.as_slice()) {
+            Result::Err(e) =>
+                cert_error_step(e) == steps.len()
+                    && cert_error_reason(e) == CertReason::CertTrailing,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn refused(sink step: RewriteStepWire, reason: CertReason) -> bool {
+        let mut steps = ChunkSeq::new[RewriteStepWire]();
+        steps.push(RewriteStepWire::WireTailFuse(0, true, 1));
+        steps.push(sink step);
+        match encode_chain(in steps) {
+            Result::Err(e) => cert_error_step(e) == 1 && cert_error_reason(e) == reason,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_side_conditions() -> bool {
+        refused(RewriteStepWire::WireTailFuse(0, false, 1), CertReason::CertFusionNotLinear)
+            && refused(RewriteStepWire::WireAbort(1, 1), CertReason::CertAbandonedResource)
+            && refused(RewriteStepWire::WireAbort(u32::MAX, 0), CertReason::CertMissingSite)
+            && refused(supplies(2), CertReason::CertAgeEscape)
+            && refused(bumps(10, 4), CertReason::CertRegion)
+            && refused(bumps(12, 4), CertReason::CertRegion)
+            && refused(bumps(11, 3), CertReason::CertRegion)
+            && refused(bumps(11, 0), CertReason::CertRegion)
+            && refused(vector(3, ArithOp::CertAdd, 3, IntWidth::CertU32), CertReason::CertSimd)
+            && refused(vector(4, ArithOp::CertMul, 3, IntWidth::CertU32), CertReason::CertSimd)
+            && refused(vector(4, ArithOp::CertAdd, 2, IntWidth::CertU32), CertReason::CertSimd)
+            && refused(vector(4, ArithOp::CertAdd, 3, IntWidth::CertU8), CertReason::CertSimd)
+    }
+
+    fn test_failed_sibling_has_no_right_to_consume_a_new_hole() -> bool {
+        let mut trace = ChunkSeq::new[u8]();
+        let sort = HoleSort::CertInlineField;
+        push_open_block(inout trace, 1, sort);
+        push_give_up(inout trace, 1);
+        push_fail_block(inout trace);
+        push_open_block(inout trace, 2, sort);
+        push_close_block(inout trace);
+        refused(RewriteStepWire::WireDestination(11, 5, sink trace), CertReason::CertUnfilledClose)
+    }
+
+    fn test_unrelated_and_forward_equalities_are_not_totality_proofs() -> bool {
+        if !refused(RewriteStepWire::WireInteger(7, product(Option::None)), CertReason::CertGuard)
+            || !refused(
+                RewriteStepWire::WireInteger(7, product(Option::Some(1))),
+                CertReason::CertGuard,
+            )
+            || !refused(
+                RewriteStepWire::WireInteger(7, product(Option::Some(u16::MAX))),
+                CertReason::CertGuard,
+            )
+        {
+            return false;
+        }
+        let mut p = product(Option::Some(0));
+        p.proofs.try_set(0, Proof { from: 0, to: 0, kind: ProofKind::WireRefl });
+        if !refused(RewriteStepWire::WireInteger(7, sink p), CertReason::CertGuard) {
+            return false;
+        }
+        let mut p = nested();
+        p.proofs.try_set(0, rule(2, 0, 1, Substitution::WireOne(0), Option::Some(0)));
+        refused(RewriteStepWire::WireInteger(7, sink p), CertReason::CertGuard)
+    }
+
+    fn test_rule_identifiers_are_closed() -> bool {
+        let mut a = nested();
+        a.proofs.try_set(0, rule(2, 0, 0, Substitution::WireOne(0), Option::None));
+        let mut b = nested();
+        b.proofs.try_set(0, rule(2, 0, u8::MAX, Substitution::WireOne(0), Option::None));
+        refused(RewriteStepWire::WireInteger(7, sink a), CertReason::CertRule)
+            && refused(RewriteStepWire::WireInteger(7, sink b), CertReason::CertRule)
+    }
+
+    fn test_proof_order_substitutions_and_roots() -> bool {
+        let mut a = nested();
+        a.terms.try_set(2, TermWire::WireChecked(ArithOp::CertAdd, 3, 1));
+        if !refused(RewriteStepWire::WireInteger(0, sink a), CertReason::CertDagIndex) {
+            return false;
+        }
+        let mut b = nested();
+        b.proofs.try_set(2, Proof { from: 3, to: 2, kind: ProofKind::WireCongruence(1, 0) });
+        if !refused(RewriteStepWire::WireInteger(0, sink b), CertReason::CertContext) {
+            return false;
+        }
+        let mut c = nested();
+        c.proofs.try_set(2, Proof { from: 3, to: 2, kind: ProofKind::WireCongruence(0, 2) });
+        if !refused(RewriteStepWire::WireInteger(0, sink c), CertReason::CertPremise) {
+            return false;
+        }
+        let mut d = nested();
+        d.proofs.try_set(0, rule(2, 0, 1, Substitution::WireTwo(0, 1), Option::None));
+        if !refused(RewriteStepWire::WireInteger(0, sink d), CertReason::CertSubstitution) {
+            return false;
+        }
+        let mut e = nested();
+        e.proofs.try_set(0, rule(2, 0, 1, Substitution::WireOne(1), Option::None));
+        if !refused(RewriteStepWire::WireInteger(0, sink e), CertReason::CertRuleMismatch) {
+            return false;
+        }
+        let mut f = nested();
+        f.conclusion = 2;
+        if !refused(RewriteStepWire::WireInteger(0, sink f), CertReason::CertConclusion) {
+            return false;
+        }
+        let mut g = nested();
+        g.proofs.push(Proof { from: 0, to: 3, kind: ProofKind::WireSymmetry(4) });
+        refused(RewriteStepWire::WireInteger(0, sink g), CertReason::CertPremise)
+    }
+
+    fn single_bump(
+        base: u64,
+        used: u64,
+        cap: u64,
+        grade: u64,
+        size: u64,
+        alignment: u64,
+    ) -> RewriteStepWire {
+        let mut requests = ChunkSeq::new[Request]();
+        requests.push(Request { size, alignment });
+        RewriteStepWire::WireAllocate(6, RegionProof { base, used, capacity: cap, grade, requests })
+    }
+
+    fn test_alignment_and_overflow() -> bool {
+        if !refused(single_bump(u64::MAX, 0, 1, 1, 0, 1), CertReason::CertRegion)
+            || !refused(single_bump(0, 8, 7, 0, 0, 1), CertReason::CertRegion)
+            || !refused(single_bump(0, 0, u64::MAX, u64::MAX, u64::MAX, 0), CertReason::CertRegion)
+            || !refused(
+                single_bump(0, 1, u64::MAX, u64::MAX -% 1, u64::MAX, 8),
+                CertReason::CertRegion,
+            )
+        {
+            return false;
+        }
+        let mut cases = ChunkSeq::new[RewriteStepWire]();
+        for bit in 0..64 {
+            let align = wrapping_shl_u64(1, wrapping_u32(bit));
+            // The allocation starts at 1. After padding the payload is
+            // at exactly align, and the grade for a byte is exactly align.
+            cases.push(single_bump(1, 0, align, align, 1, align));
+            if !refused(single_bump(1, 0, align, align -% 1, 1, align), CertReason::CertRegion) {
+                return false;
+            }
+        }
+        round_trip(in cases)
+    }
+
+    fn test_shared_subtrees_have_a_depth_bound() -> bool {
+        let n = MAX_DAG_DEPTH -% 1;
+        let mut p = integer_proof(IntWidth::CertU32, n, n, 0);
+        p.terms.push(TermWire::WireInput(1));
+        for i in 0..widen_u64(n) {
+            let x = wrapping_u16(i);
+            p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, x, x));
+        }
+        p.proofs.push(Proof { from: n, to: n, kind: ProofKind::WireRefl });
+        if let Result::Err(_) = check_integer(in p) {
+            return false;
+        }
+        p.terms.push(TermWire::WireChecked(ArithOp::CertAdd, n, n));
+        refused(RewriteStepWire::WireInteger(7, sink p), CertReason::CertDagDepth)
+    }
+
+    fn test_full_width_folds() -> bool {
+        let mut rows = ChunkSeq::new[RewriteStepWire]();
+        let mut u = integer_proof(IntWidth::CertU64, 2, 3, 0);
+        let max: i128 = 18446744073709551615;
+        u.terms.push(TermWire::WireConst(max));
+        u.terms.push(TermWire::WireConst(max));
+        u.terms.push(TermWire::WireWrapping(ArithOp::CertMul, 0, 1));
+        u.terms.push(TermWire::WireConst(1));
+        u.proofs.push(rule(2, 3, 24, Substitution::WireTwo(0, 1), Option::None));
+        if let Result::Err(_) = check_integer(in u) {
+            return false;
+        }
+        u.terms.try_set(2, TermWire::WireChecked(ArithOp::CertMul, 0, 1));
+        u.proofs.try_set(0, rule(2, 3, 21, Substitution::WireTwo(0, 1), Option::None));
+        if !refused(RewriteStepWire::WireInteger(0, sink u), CertReason::CertRuleMismatch) {
+            return false;
+        }
+        let mut s = integer_proof(IntWidth::CertI64, 2, 0, 0);
+        s.terms.push(TermWire::WireConst(-9223372036854775808));
+        s.terms.push(TermWire::WireConst(-1));
+        s.terms.push(TermWire::WireWrapping(ArithOp::CertMul, 0, 1));
+        s.proofs.push(rule(2, 0, 24, Substitution::WireTwo(0, 1), Option::None));
+        rows.push(RewriteStepWire::WireInteger(9, sink s));
+        round_trip(in rows)
+    }
+
+    // @case byte_width(0)
+    // @case word_width(1)
+    // @case long_width(2)
+    // @case signed_width(3)
+    fn test_all_theorems(n: u8) -> bool {
+        let width = if n == 0 {
+            IntWidth::CertU8
+        } else if n == 1 {
+            IntWidth::CertU32
+        } else if n == 2 {
+            IntWidth::CertU64
+        } else {
+            IntWidth::CertI64
+        };
+        let mut steps = ChunkSeq::new[RewriteStepWire]();
+        for i in 1..after_last_rule() {
+            let id = wrapping_u8(i);
+            steps.push(RewriteStepWire::WireInteger(wrapping_u32(i), theorem(width, id)));
+            let mut wrong = theorem(width, id);
+            wrong.terms.try_set(widen_u64(wrong.input), TermWire::WireInput(99));
+            if let Result::Ok(_) = check_integer(in wrong) {
+                return false;
+            }
+        }
+        round_trip(in steps)
+    }
+}

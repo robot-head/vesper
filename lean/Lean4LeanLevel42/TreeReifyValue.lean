@@ -79,6 +79,7 @@ theorem tree_reify_value (ρ : Valuation) (t : Tree) :
     rw [reify_children_fold_value] at hf
     simp only [reifyOptionValue, Option.elim, Nat.max_zero] at hf
     rw [Tree.reify]
+    dsimp only
     split
     next h =>
       rw [levelValue_ofNat]
