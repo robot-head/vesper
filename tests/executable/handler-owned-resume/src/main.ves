@@ -1,0 +1,421 @@
+//! Tail resumptions that leave a clause holding memory, operations that
+//! borrow memory, arguments a clause keeps, string arguments, and closures
+//! with their own handlers passed to a function. The exit status is the number of the first case that
+//! fails, or 0.
+
+effect Get {
+    fn get(v: u64) -> u64;
+}
+
+effect Make {
+    fn make(v: u64) -> ChunkSeq[u64];
+}
+
+effect Wrap {
+    fn wrap(v: u64) -> Pair;
+}
+
+effect Measure {
+    fn measure(in data: ChunkSeq[u8]) -> u64;
+    fn count(in pair: Pair) -> u64;
+}
+
+effect Name {
+    fn name_len(in key: Str) -> u64;
+}
+
+effect Keep {
+    fn keep(sink data: ChunkSeq[u64]) -> u64;
+}
+
+effect Grow {
+    fn grow(sink data: ChunkSeq[u64]) -> ChunkSeq[u64];
+}
+
+struct Seen {
+    items: ChunkSeq[u64],
+    total: u64,
+}
+
+struct Pair {
+    items: ChunkSeq[u64],
+    extra: u64,
+}
+
+const ROUNDS: u64 = 4;
+// The round whose clause answers without resuming.
+const LEAVES_AT: u64 = 2;
+const LEFT_BONUS: u64 = 100;
+const APPENDED: u64 = 9;
+
+const TEMPORARY_CASE: i32 = 1;
+const EITHER_CASE: i32 = 2;
+const STRUCT_CASE: i32 = 3;
+const MATCHED_CASE: i32 = 4;
+const BORROWED_CASE: i32 = 5;
+const BORROWED_STRUCT_CASE: i32 = 6;
+const STRING_CASE: i32 = 7;
+const PASSED_BACK_CASE: i32 = 8;
+const LEFT_CASE: i32 = 9;
+const CLOSURE_CASE: i32 = 10;
+const KEPT_CASE: i32 = 11;
+const RETURNS_CASE: i32 = 12;
+const STRUCT_STATE_CASE: i32 = 13;
+
+fn total_of_gets() -> u64 eff [Get] {
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        total = total +% Get::get(i);
+    }
+    total
+}
+
+fn one_item(v: u64) -> ChunkSeq[u64] {
+    let mut items = ChunkSeq::new[u64]();
+    items.push(v);
+    items
+}
+
+// A clause that builds a sequence, reads it and resumes.
+fn temporary() -> u64 {
+    handle Get in {
+        total_of_gets()
+    } with {
+        return x => x,
+        get(v, k) => {
+            let items = one_item(v);
+            let n = items.len() +% v;
+            k(n)
+        },
+    }
+}
+
+fn lengths_of_makes() -> u64 eff [Make] {
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        let made = Make::make(i);
+        total = total +% made.len();
+    }
+    total
+}
+
+// Two sequences, of which the resumption takes one.
+fn either() -> u64 {
+    handle Make in {
+        lengths_of_makes()
+    } with {
+        return x => x,
+        make(v, k) => {
+            let short = one_item(v);
+            let mut long = one_item(v);
+            long.push(v);
+            if v % 2 == 0 {
+                k(sink short)
+            } else {
+                k(sink long)
+            }
+        },
+    }
+}
+
+fn sum_of_wraps() -> u64 eff [Wrap] {
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        let pair = Wrap::wrap(i);
+        total = total +% pair.items.len() +% pair.extra;
+    }
+    total
+}
+
+fn wrapped() -> u64 {
+    handle Wrap in {
+        sum_of_wraps()
+    } with {
+        return x => x,
+        wrap(v, k) => {
+            let items = one_item(v);
+            let pair = Pair { items, extra: v };
+            k(sink pair)
+        },
+    }
+}
+
+fn maybe_items(v: u64) -> Option[ChunkSeq[u64]] {
+    if v > 1 {
+        Option::Some(one_item(v))
+    } else {
+        Option::None
+    }
+}
+
+fn matched() -> u64 {
+    handle Get in {
+        total_of_gets()
+    } with {
+        return x => x,
+        get(v, k) => {
+            let found = maybe_items(v);
+            match found {
+                Option::Some(items) => k(items.len()),
+                Option::None => k(0),
+            }
+        },
+    }
+}
+
+fn measures() -> u64 eff [Measure] {
+    let mut data = ChunkSeq::new[u8]();
+    data.push(1);
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        total = total +% Measure::measure(in data);
+        data.push(2);
+    }
+    total
+}
+
+fn counts() -> u64 eff [Measure] {
+    let pair = Pair { items: one_item(1), extra: ROUNDS };
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        total = total +% Measure::count(in pair);
+    }
+    total
+}
+
+fn borrowed() -> u64 {
+    handle Measure in {
+        measures()
+    } with {
+        return x => x,
+        measure(data, k) => k(data.len()),
+        count(pair, k) => k(pair.items.len()),
+    }
+}
+
+fn borrowed_struct() -> u64 {
+    handle Measure in {
+        counts()
+    } with {
+        return x => x,
+        measure(data, k) => k(data.len()),
+        count(pair, k) => k(pair.items.len() +% pair.extra),
+    }
+}
+
+fn key_length(in key: Str) -> u64 eff [Name] {
+    Name::name_len(in key)
+}
+
+fn string_argument() -> u64 {
+    handle Name in {
+        key_length("abc") +% key_length("de")
+    } with {
+        return x => x,
+        name_len(key, k) => k(key.len()),
+    }
+}
+
+fn grown() -> u64 eff [Grow] {
+    let mut items = ChunkSeq::new[u64]();
+    for i in 0..ROUNDS {
+        items.push(i);
+        items = Grow::grow(sink items);
+    }
+    items.len()
+}
+
+// The operation's own argument, taken by the clause and given back.
+fn passed_back() -> u64 {
+    handle Grow in {
+        grown()
+    } with {
+        return x => x,
+        grow(data, k) => {
+            let mut more = data;
+            more.push(APPENDED);
+            k(sink more)
+        },
+    }
+}
+
+// One path leaves the handled block while the clause holds a sequence.
+fn left() -> u64 {
+    handle Get in {
+        total_of_gets()
+    } with {
+        return x => x,
+        get(v, k) => {
+            let items = one_item(v);
+            if v == LEAVES_AT {
+                items.len() +% LEFT_BONUS
+            } else {
+                let n = items.len();
+                k(n)
+            }
+        },
+    }
+}
+
+fn apply(inout body: fn() -> u64) -> u64 {
+    body()
+}
+
+fn closure_with_handler() -> u64 {
+    apply(
+        || {
+            handle Get in {
+                total_of_gets()
+            } with {
+                return x => x,
+                get(v, k) => k(v +% 1),
+            }
+        }
+    )
+}
+
+fn keeps() -> u64 eff [Keep] {
+    let mut total = 0;
+    for i in 0..ROUNDS {
+        total = total +% Keep::keep(one_item(i));
+    }
+    total
+}
+
+// Clauses that read an argument and never move it, or read the state.
+fn kept() -> u64 {
+    let unread = handle Keep in {
+        keeps()
+    } with {
+        return x => x,
+        keep(data, k) => k(data.len()),
+    };
+    let start = ChunkSeq::new[u64]();
+    let held = handle Keep state seen = start in {
+        keeps()
+    } with {
+        return (x, seen) => x +% seen.len(),
+        keep(data, seen, k) => {
+            let mut more = seen;
+            more.push(data.len());
+            k(data.len(), sink more)
+        },
+    };
+    unread +% held
+}
+
+// A struct state that each operation of a loop takes apart and rebuilds.
+fn struct_state() -> u64 {
+    let start = Seen { items: ChunkSeq::new[u64](), total: 0 };
+    handle Keep state seen = start in {
+        keeps()
+    } with {
+        return (x, seen) => seen.total +% seen.items.len(),
+        keep(data, seen, k) => {
+            let Seen { items, total } = seen;
+            let mut more = items;
+            more.push(data.len());
+            let next = Seen { items: more, total: total +% data.len() };
+            k(data.len(), sink next)
+        },
+    }
+}
+
+fn positive(v: u64) -> Result[u64, u64] {
+    if v > 0 { Result::Ok(v) } else { Result::Err(v) }
+}
+
+// A `return` leaves the closure from inside its handled body.
+fn returns_early(start: u64) -> u64 {
+    apply(
+        || {
+            handle Fail[u64] in {
+                let found = match positive(start) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return e +% LEFT_BONUS,
+                };
+                if found > LEFT_BONUS {
+                    Fail::raise(found)
+                } else {
+                    found
+                }
+            } with {
+                return v => v,
+                raise(e, _) => e,
+            }
+        }
+    )
+}
+
+fn with_get(inout body: fn() -> u64 eff [Get]) -> u64 {
+    handle Get in {
+        body()
+    } with {
+        return x => x,
+        get(v, k) => k(v),
+    }
+}
+
+// A `return` of a raise, in a closure whose caller handles an effect.
+fn raises_under_wrapper() -> u64 {
+    with_get(
+        || {
+            handle Fail[u64] in {
+                let found = match positive(Get::get(0)) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Fail::raise(e),
+                };
+                found
+            } with {
+                return v => v,
+                raise(e, _) => e +% LEFT_BONUS,
+            }
+        }
+    )
+}
+
+fn main() -> i32 {
+    if temporary() != 10 {
+        return TEMPORARY_CASE;
+    }
+    if either() != 6 {
+        return EITHER_CASE;
+    }
+    if wrapped() != 10 {
+        return STRUCT_CASE;
+    }
+    if matched() != 2 {
+        return MATCHED_CASE;
+    }
+    if borrowed() != 10 {
+        return BORROWED_CASE;
+    }
+    if borrowed_struct() != 20 {
+        return BORROWED_STRUCT_CASE;
+    }
+    if string_argument() != 5 {
+        return STRING_CASE;
+    }
+    if passed_back() != 8 {
+        return PASSED_BACK_CASE;
+    }
+    if left() != 101 {
+        return LEFT_CASE;
+    }
+    if closure_with_handler() != 10 {
+        return CLOSURE_CASE;
+    }
+    if kept() != 12 {
+        return KEPT_CASE;
+    }
+    if returns_early(0) != 100
+        || returns_early(ROUNDS) != ROUNDS
+        || raises_under_wrapper() != LEFT_BONUS
+    {
+        return RETURNS_CASE;
+    }
+    if struct_state() != 8 {
+        return STRUCT_STATE_CASE;
+    }
+    0
+}
