@@ -1,0 +1,101 @@
+// What `derivedFrom`, peripheral arrays and `alternateRegister` load as.
+use @vesper/silicon-host::model::{DeviceModel, SvdError, access_code};
+
+const ACCESS_READ_ONLY_CODE: u64 = 1;
+
+// A device holding `peripherals`, with 32-bit registers.
+fn model_of(in peripherals: Str) -> Option[DeviceModel] {
+    let mut s = String::new();
+    s.push_str("<device><name>D</name><size>32</size><peripherals>");
+    s.push_str(in peripherals);
+    s.push_str("</peripherals></device>");
+    handle Fail[SvdError] in {
+        Option::Some(DeviceModel::from_svd(in s.as_bytes()))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn refused(in peripherals: Str) -> bool {
+    match model_of(in peripherals) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+// Whether the register `path` is at `address` with `fields` fields.
+fn holds(in model: DeviceModel, in path: Str, address: u64, fields: u64) -> bool {
+    if let Option::Some(at) = model.register_path(in path) {
+        if let Option::Some(r) = model.register(at) {
+            return r.address == address && r.fields.len() == fields;
+        }
+    }
+    false
+}
+
+// Whether the field `field` of register `path` is read-only and `width` bits.
+fn read_only(in model: DeviceModel, in path: Str, in field: Str, width: u64) -> bool {
+    let mut found = false;
+    if let Option::Some(at) = model.register_path(in path) {
+        if let Option::Some(r) = model.register(at) {
+            for f in r.fields {
+                if f.name.as_str() == field {
+                    found = f.width == width && access_code(f.access) == ACCESS_READ_ONLY_CODE;
+                }
+            }
+        }
+    }
+    found
+}
+
+// Clusters, peripheral arrays, chains of registers and fields, and names
+// reached through another peripheral.
+fn inherited() -> bool {
+    let model = model_of(
+        in "<peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers><register><name>R0</name><addressOffset>0</addressOffset><fields><field><name>E</name><bitOffset>0</bitOffset><bitWidth>3</bitWidth><access>read-only</access></field><field derivedFrom='E'><name>G</name><bitOffset>8</bitOffset></field></fields></register><register derivedFrom='R0'><name>R1</name><addressOffset>4</addressOffset></register><register derivedFrom='R1'><name>R2</name><addressOffset>8</addressOffset></register><cluster><name>A</name><addressOffset>0x10</addressOffset><register><name>R</name><addressOffset>4</addressOffset></register></cluster><cluster derivedFrom='A'><name>B</name><addressOffset>0x100</addressOffset></cluster></registers></peripheral><peripheral><name>Q</name><baseAddress>0x2000</baseAddress><registers><register derivedFrom='P.R2'><name>R3</name><addressOffset>0</addressOffset></register><register derivedFrom='P.B.R'><name>R4</name><addressOffset>4</addressOffset></register></registers></peripheral><peripheral><dim>2</dim><dimIncrement>0x400</dimIncrement><name>UART%s</name><baseAddress>0x3000</baseAddress><registers><register><name>R</name><addressOffset>4</addressOffset></register></registers></peripheral>",
+    );
+    if let Option::Some(m) = model {
+        return holds(in m, in "P.R2", 0x1008, 2)
+            && read_only(in m, in "P.R2", in "G", 3)
+            && holds(in m, in "P.B_R", 0x1104, 1)
+            && holds(in m, in "Q.R3", 0x2000, 2)
+            && read_only(in m, in "Q.R3", in "E", 3)
+            && holds(in m, in "Q.R4", 0x2004, 1)
+            && holds(in m, in "UART0.R", 0x3004, 1)
+            && holds(in m, in "UART1.R", 0x3404, 1);
+    }
+    false
+}
+
+// A name that is not there, a cycle, and a cluster inside itself.
+fn broken_refused() -> bool {
+    refused(
+        in "<peripheral><name>P</name><baseAddress>0</baseAddress><registers><register derivedFrom='NOPE'><name>R</name><addressOffset>0</addressOffset></register></registers></peripheral>",
+    )
+        && refused(
+            in "<peripheral><name>P</name><baseAddress>0</baseAddress><registers><register derivedFrom='B'><name>A</name><addressOffset>0</addressOffset></register><register derivedFrom='A'><name>B</name><addressOffset>4</addressOffset></register></registers></peripheral>",
+        )
+        && refused(
+            in "<peripheral><name>P</name><baseAddress>0</baseAddress><registers><cluster><name>A</name><addressOffset>0</addressOffset><register><name>R</name><addressOffset>0</addressOffset></register><cluster derivedFrom='A'><name>X</name><addressOffset>4</addressOffset></cluster></cluster></registers></peripheral>",
+        )
+}
+
+// Two views of one address load when one names the other; a third does not.
+fn alternates() -> bool {
+    let pair = model_of(
+        in "<peripheral><name>T</name><baseAddress>0x1000</baseAddress><registers><register><name>OUT</name><addressOffset>0x18</addressOffset></register><register><name>IN</name><alternateRegister>OUT</alternateRegister><addressOffset>0x18</addressOffset></register></registers></peripheral>",
+    );
+    if let Option::Some(m) = pair {
+        return holds(in m, in "T.OUT", 0x1018, 1)
+            && holds(in m, in "T.IN", 0x1018, 1)
+            && refused(
+                in "<peripheral><name>T</name><baseAddress>0x1000</baseAddress><registers><register><name>OUT</name><addressOffset>0x18</addressOffset></register><register><name>IN</name><alternateRegister>OUT</alternateRegister><addressOffset>0x18</addressOffset></register><register><name>OTHER</name><addressOffset>0x18</addressOffset></register></registers></peripheral>",
+            );
+    }
+    false
+}
+
+pub fn derivation_holds() -> bool {
+    inherited() && broken_refused() && alternates()
+}
