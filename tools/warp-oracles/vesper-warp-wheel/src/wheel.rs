@@ -223,7 +223,7 @@ pub enum AdvanceError {
         requested_ns: u64,
     },
     /// `now_ns` exceeds [`MAX_TIME_NS`].
-    OutOfRange,
+    TimeOutOfRange,
 }
 
 impl fmt::Display for AdvanceError {
@@ -236,7 +236,7 @@ impl fmt::Display for AdvanceError {
                 f,
                 "wheel clock cannot move backwards from {now_ns} ns to {requested_ns} ns"
             ),
-            Self::OutOfRange => f.write_str("time exceeds MAX_TIME_NS"),
+            Self::TimeOutOfRange => f.write_str("time exceeds MAX_TIME_NS"),
         }
     }
 }

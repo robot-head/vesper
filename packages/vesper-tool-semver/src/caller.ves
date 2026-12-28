@@ -1,0 +1,517 @@
+// Check one unchanged caller with both revisions. For files the caller is
+// appended to a private copy. For packages it is a downstream module with
+// exact local dependencies. The compiler never executes caller code.
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    create_dir,
+    create_new,
+    error_text,
+    is_dir_path,
+    read_path,
+};
+use @vesper-std/process::{Output, arg, arg_bytes, success};
+use @vesper/codegen-export::record::DEFAULT_PACKAGE;
+use @vesper/json-doc::json::{
+    ARRAY,
+    STRING,
+    failed,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    u64_value,
+    unique_field,
+};
+use @vesper/semver::{CallerCheck, Q};
+use @vesper/semver-core::{Enc, new_enc, read_interface};
+use @vesper/semver::check::record_break;
+use @vesper/semver::written::take;
+use self::artifact::{
+    NativeRequest,
+    PACKAGE_OPTION,
+    build_native,
+    ends_with,
+    native_request,
+    object_path,
+    select_target,
+};
+use self::compiler::{Compiler, ask, child, cleanup, invocation, workspace};
+use self::dependencies::{MANIFEST, Pin, dependencies};
+
+const LIBRARY: Str = "library.ves";
+const WITH_CALLER: Str = "with-caller.ves";
+const BASELINE: Str = "baseline";
+const CANDIDATE: Str = "candidate";
+const SOURCE_DIR: Str = "src";
+const MAIN_FILE: Str = "src/main.ves";
+const WINDOWS_MAIN_FILE: Str = "src\\main.ves";
+const PACKAGE_PREFIX: Str = "[package]\nname = \"@semver/caller\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\n";
+const EMIT: Str = "emit";
+const EMIT_OPTION: Str = "--emit";
+const INTERFACE: Str = "interface";
+const CHECK: Str = "check";
+const JSON: Str = "--json";
+const NEWLINE: u8 = b'\n';
+const SEMANTIC_FAILURE: i64 = 1;
+const DIAGNOSTIC_PREFIX: u8 = b'E';
+const CODE: Str = "code";
+const MESSAGE: Str = "message";
+const FILE: Str = "file";
+const SPAN: Str = "span";
+const START: Str = "start";
+const END: Str = "end";
+const CALLER_RULE: Str = "SV-Caller";
+const GENERATOR: Str = "gen fn ";
+const AFFINE_GENERATOR: Str = "affine gen fn ";
+const LINEAR_GENERATOR: Str = "linear gen fn ";
+
+pub struct Sources {
+    pub native: NativeRequest,
+    pub caller: ChunkSeq[u8],
+    pub package: ChunkSeq[u8],
+    pub baseline: ChunkSeq[u8],
+    pub candidate: ChunkSeq[u8],
+}
+
+pub fn sources() -> Sources {
+    Sources {
+        native: native_request(),
+        caller: ChunkSeq::new[u8](),
+        package: ChunkSeq::new[u8](),
+        baseline: ChunkSeq::new[u8](),
+        candidate: ChunkSeq::new[u8](),
+    }
+}
+
+fn checked(in request: Sources) -> CallerCheck {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in request.caller.as_slice());
+    CallerCheck { path, code: ChunkSeq::new[u8](), message: ChunkSeq::new[u8](), start: 0, end: 0 }
+}
+
+pub fn attach(inout q.{caller, class, issues, pool}: Q, sink checked: CallerCheck) {
+    if checked.path.is_empty() {
+        return;
+    }
+    if !checked.code.is_empty() {
+        let path_start = q.pool.len();
+        q.pool.extend(in checked.path.as_slice());
+        record_break(
+            inout q,
+            path_start,
+            in CALLER_RULE,
+            in checked.message.as_slice(),
+            in checked.code.as_slice(),
+        );
+    }
+    q.caller = Option::Some(sink checked);
+}
+
+pub struct Evidence {
+    pub caller: CallerCheck,
+    pub old_abi: ChunkSeq[u8],
+    pub new_abi: ChunkSeq[u8],
+}
+
+pub fn evidence(in request: Sources) -> Evidence {
+    Evidence {
+        caller: checked(in request),
+        old_abi: ChunkSeq::new[u8](),
+        new_abi: ChunkSeq::new[u8](),
+    }
+}
+
+// Generator lowering keys synthesized expressions by a real declaration
+// start and a unique end beyond the source (ast::generators::generator_at).
+// Only project such a span when its start names a generator in this client.
+// Never expose the synthetic end as a byte offset into the caller file.
+fn source_end(in caller: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    if start >= end || start >= caller.len() {
+        return Option::None;
+    }
+    if end <= caller.len() {
+        return Option::Some(end);
+    }
+    let mut after = start;
+    if (take(in caller, inout after, in GENERATOR)
+        || take(in caller, inout after, in AFFINE_GENERATOR)
+        || take(in caller, inout after, in LINEAR_GENERATOR))
+        && after < caller.len()
+    {
+        return Option::Some(after -% 1);
+    }
+    Option::None
+}
+
+// Distinguish an actual semantic error at the caller from an invalid
+// library, a resolver failure, an unavailable compiler or a crashed child.
+fn diagnostic(
+    in output: Output,
+    package: bool,
+    offset: u64,
+    in caller: Slice[u8],
+    inout report.{code, end, message, start}: CallerCheck,
+) -> bool {
+    if !output.status.exited || output.status.code != SEMANTIC_FAILURE {
+        return false;
+    }
+    let doc = parse(in output.stdout.as_slice());
+    let list = root(in doc);
+    if failed(in doc) || kind(in doc, list) != ARRAY {
+        return false;
+    }
+    for k in 0..items(in doc, list) {
+        let row = item(in doc, list, k);
+        let code = unique_field(in doc, row, in CODE);
+        let message = unique_field(in doc, row, in MESSAGE);
+        let file = unique_field(in doc, row, in FILE);
+        let span = unique_field(in doc, row, in SPAN);
+        if kind(in doc, code) != STRING || kind(in doc, message) != STRING {
+            continue;
+        }
+        if package {
+            if kind(in doc, file) != STRING {
+                continue;
+            }
+            let mut name = ChunkSeq::new[u8]();
+            put_str_of(inout name, in doc, file);
+            if !ends_with(in name.as_slice(), in MAIN_FILE)
+                && !ends_with(in name.as_slice(), in WINDOWS_MAIN_FILE)
+            {
+                continue;
+            }
+        } else if file != Option::None {
+            continue;
+        }
+        let Option::Some(start) = u64_value(in doc, unique_field(in doc, span, in START)) else {
+            continue;
+        };
+        let Option::Some(end) = u64_value(in doc, unique_field(in doc, span, in END)) else {
+            continue;
+        };
+        if start < offset || start >= end {
+            continue;
+        }
+        let Option::Some(limit) = source_end(in caller, start -% offset, end -% offset) else {
+            continue;
+        };
+        let mut id = ChunkSeq::new[u8]();
+        put_str_of(inout id, in doc, code);
+        if id.try_get(0) != Option::Some(DIAGNOSTIC_PREFIX) {
+            continue;
+        }
+        report.code = id;
+        put_str_of(inout report.message, in doc, message);
+        report.start = start -% offset;
+        report.end = limit;
+        return true;
+    }
+    false
+}
+
+fn project(
+    in dir: Str,
+    in dependency: Str,
+    in caller: Slice[u8],
+    baseline: bool,
+    inout pins: ChunkSeq[Pin],
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let mut data = ChunkSeq::new[u8]();
+    data.extend(in PACKAGE_PREFIX.as_bytes());
+    if !dependencies(inout data, inout pins, in dependency, in caller, baseline) {
+        return false;
+    }
+    create_new(in child(in dir, in MANIFEST).as_str(), in data.as_slice());
+    create_dir(in child(in dir, in SOURCE_DIR).as_str());
+    create_new(in child(in dir, in MAIN_FILE).as_str(), in caller);
+    true
+}
+
+// Equal nodes in the same encoder compare by identity. This accepts
+// whitespace differences without admitting evidence from another release.
+fn matches_export(in supplied: Slice[u8], in emitted: Slice[u8]) -> bool {
+    let mut e = new_enc();
+    let mut why = ChunkSeq::new[u8]();
+    if !read_interface(in supplied, inout e, inout why) {
+        return false;
+    }
+    let old = e.result;
+    read_interface(in emitted, inout e, inout why) && old == e.result
+}
+
+fn revision(
+    in compiler: Compiler,
+    in source: Slice[u8],
+    in expected: Slice[u8],
+    in request: Sources,
+    in caller: Slice[u8],
+    baseline: bool,
+    inout pins: ChunkSeq[Pin],
+    inout report.{
+        caller.code,
+        caller.end,
+        caller.message,
+        caller.start,
+        new_abi,
+        old_abi
+    }: Evidence,
+    inout message: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = child(in compiler.root.as_str(), if baseline { BASELINE } else { CANDIDATE });
+    create_dir(in dir.as_str());
+    let package = is_dir_path(in source);
+    let mut bytes = ChunkSeq::new[u8]();
+    let library = if package {
+        let path = canonicalize_path(in source);
+        let Option::Some(text) = String::from_utf8(in path.as_slice()) else {
+            message.extend(in "the package path must be UTF-8".as_bytes());
+            return Option::None;
+        };
+        text
+    } else {
+        bytes = read_path(in source);
+        let path = child(in dir.as_str(), in LIBRARY);
+        create_new(in path.as_str(), in bytes.as_slice());
+        path
+    };
+    let mut emit = invocation(in compiler);
+    arg(inout emit, in EMIT);
+    arg(inout emit, in library.as_str());
+    arg(inout emit, in EMIT_OPTION);
+    arg(inout emit, in INTERFACE);
+    select_target(inout emit, in request.native.target.as_slice());
+    let namespace = request.package.as_slice();
+    if !namespace.is_empty() || !package {
+        arg(inout emit, in PACKAGE_OPTION);
+        if namespace.is_empty() {
+            arg(inout emit, in DEFAULT_PACKAGE);
+        } else {
+            arg_bytes(inout emit, in namespace);
+        }
+    }
+    let exported = ask(sink emit);
+    if !success(exported.status) {
+        message.extend(in "cannot export the checked library ".as_bytes());
+        message.extend(in source);
+        message.push(NEWLINE);
+        message.extend(in exported.stderr.as_slice());
+        return Option::None;
+    }
+    let pin_object = request.native.enabled && object_path(in expected, true);
+    if !pin_object && !expected.is_empty() {
+        let supplied = read_path(in expected);
+        if !matches_export(in supplied.as_slice(), in exported.stdout.as_slice()) {
+            message.extend(in "source does not match the supplied interface ".as_bytes());
+            message.extend(in expected);
+            return Option::None;
+        }
+    }
+    if request.native.enabled {
+        let pinned = if pin_object {
+            expected[0..expected.len()]
+        } else if baseline {
+            request.native.baseline.as_slice()
+        } else {
+            request.native.candidate.as_slice()
+        };
+        let abi = build_native(
+            in compiler,
+            in dir.as_str(),
+            in library.as_str(),
+            in request.native,
+            in namespace,
+            in pinned,
+            inout message,
+        )?;
+        if baseline {
+            report.old_abi = abi;
+        } else {
+            report.new_abi = abi;
+        }
+    }
+    if !request.caller.is_empty() {
+        let mut offset = 0u64;
+        let client = if package {
+            if !project(in dir.as_str(), in library.as_str(), in caller, baseline, inout pins) {
+                message.extend(in "cannot read the package manifest for the caller".as_bytes());
+                return Option::None;
+            }
+            dir
+        } else {
+            bytes.push(NEWLINE);
+            offset = bytes.len();
+            bytes.extend(in caller);
+            let path = child(in dir.as_str(), in WITH_CALLER);
+            create_new(in path.as_str(), in bytes.as_slice());
+            path
+        };
+        let mut check = invocation(in compiler);
+        arg(inout check, in CHECK);
+        arg(inout check, in client.as_str());
+        arg(inout check, in JSON);
+        select_target(inout check, in request.native.target.as_slice());
+        let result = ask(sink check);
+        if !success(result.status)
+            && (baseline || !diagnostic(in result, package, offset, in caller, inout report.caller))
+        {
+            if baseline {
+                message.extend(in "the caller does not check against the baseline".as_bytes());
+            } else {
+                message.extend(
+                    in "no candidate rejection could be verified at the caller".as_bytes()
+                );
+            }
+            message.push(NEWLINE);
+            message.extend(in result.stdout.as_slice());
+            message.extend(in result.stderr.as_slice());
+            return Option::None;
+        }
+    }
+    Option::Some(exported.stdout)
+}
+
+fn compare_sources(
+    in compiler: Compiler,
+    in request: Sources,
+    in old: Slice[u8],
+    in new: Slice[u8],
+    inout e: Enc,
+    inout report.{
+        caller.code,
+        caller.end,
+        caller.message,
+        caller.start,
+        new_abi,
+        old_abi
+    }: Evidence,
+    inout message: ChunkSeq[u8],
+) -> Option[(u64, u64)] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let caller = if request.caller.is_empty() {
+        ChunkSeq::new[u8]()
+    } else {
+        let content = read_path(in request.caller.as_slice());
+        if content.is_empty() {
+            message.extend(in "the caller must be a nonempty source file".as_bytes());
+            return Option::None;
+        }
+        content
+    };
+    let pinned = !request.baseline.is_empty();
+    let before = if pinned {
+        request.baseline.as_slice()
+    } else {
+        old[0..old.len()]
+    };
+    let after = if pinned {
+        request.candidate.as_slice()
+    } else {
+        new[0..new.len()]
+    };
+    if is_dir_path(in before) != is_dir_path(in after) {
+        message.extend(in "use two source files or two package directories".as_bytes());
+        return Option::None;
+    }
+    let mut pins = ChunkSeq::new[Pin]();
+    let first = revision(
+        in compiler,
+        in before,
+        in (
+            if pinned {
+                old[0..old.len()]
+            } else {
+                "".as_bytes()
+            }
+        ),
+        in request,
+        in caller.as_slice(),
+        true,
+        inout pins,
+        inout report,
+        inout message,
+    )?;
+    if !read_interface(in first.as_slice(), inout e, inout message) {
+        return Option::None;
+    }
+    let left = e.result;
+    let second = revision(
+        in compiler,
+        in after,
+        in (
+            if pinned {
+                new[0..new.len()]
+            } else {
+                "".as_bytes()
+            }
+        ),
+        in request,
+        in caller.as_slice(),
+        false,
+        inout pins,
+        inout report,
+        inout message,
+    )?;
+    if !read_interface(in second.as_slice(), inout e, inout message) {
+        return Option::None;
+    }
+    Option::Some((left, e.result))
+}
+
+pub fn load_sources(
+    in request: Sources,
+    in old: Slice[u8],
+    in new: Slice[u8],
+    inout e: Enc,
+    inout report.{
+        caller.code,
+        caller.end,
+        caller.message,
+        caller.start,
+        new_abi,
+        old_abi
+    }: Evidence,
+    inout message: ChunkSeq[u8],
+) -> Option[(u64, u64)] eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let compiler = workspace(inout message)?;
+    let result: Result[Option[(u64, u64)], IoError] = handle Fail[IoError] in {
+        compare_sources(
+            in compiler,
+            in request,
+            in old,
+            in new,
+            inout e,
+            inout report,
+            inout message,
+        )
+    } with {
+        return v => Result::Ok[Option[(u64, u64)], IoError](v),
+        raise(err, _) => Result::Err[Option[(u64, u64)], IoError](err),
+    };
+    if !cleanup(in compiler, inout message) {
+        return Option::None;
+    }
+    match result {
+        Result::Ok(pair) => pair,
+        Result::Err(err) => {
+            message.extend(in error_text(err).as_slice());
+            Option::None
+        },
+    }
+}
+
+test {
+    fn test_lowered_span_requires_a_real_generator_anchor() -> bool {
+        let client = "fn use_it() {}\nlinear gen fn items() -> u64 { yield 1; }";
+        let start = "fn use_it() {}\n".len();
+        let synthetic = client.len() +% 1;
+        source_end(in client.as_bytes(), start, synthetic)
+            == Option::Some(start +% "linear gen fn".len())
+            && source_end(in client.as_bytes(), 0, synthetic).is_none()
+            && source_end(in client.as_bytes(), start +% 1, synthetic).is_none()
+            && source_end(in client.as_bytes(), client.len(), synthetic).is_none()
+            && source_end(in client.as_bytes(), start, start).is_none()
+            && source_end(in client.as_bytes(), 0, start) == Option::Some(start)
+    }
+}

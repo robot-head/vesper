@@ -47,7 +47,7 @@ fn encode(batch: &[ConnEventDesc], words: &mut [u64; BATCH_WORDS]) {
 // Descriptor indices are below MAX_BATCH.
 fn fault(e: CoreBatchFault) -> BatchError {
     match e {
-        CoreBatchFault::TooLong(len) => BatchError::TooLong { len: len as usize },
+        CoreBatchFault::BatchTooLong(len) => BatchError::TooLong { len: len as usize },
         CoreBatchFault::StaleHandle(i) => BatchError::StaleHandle { index: i as usize },
         CoreBatchFault::PacketNumberRange { index, pn } => BatchError::PacketNumberRange {
             index: index as usize,

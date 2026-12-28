@@ -1,0 +1,106 @@
+// The opening handshake of RFC 6455 section 4.2, over a decoded request.
+
+use @vesper/prism-http1::decoder::{RequestHead, header_find, header_value};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-websocket::ws_accept_value;
+
+const VERSION: Str = "13";
+const COMMA: u8 = 44;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+pub enum Handshake {
+    // With the `Sec-WebSocket-Accept` value.
+    HandshakeAccepted(ChunkSeq[u8]),
+    HandshakeOtherVersion,
+    HandshakeRefused,
+}
+
+fn is_blank(byte: u8) -> bool {
+    byte == SPACE || byte == TAB
+}
+
+// Whether the comma-separated `list` names `token`, without ASCII case.
+fn names(in list: Slice[u8], in token: Str) -> bool {
+    let mut start: u64 = 0;
+    let length = list.len();
+    for i in 0..length +% 1 {
+        if i < length && list.try_get(i) != Option::Some(COMMA) {
+            continue;
+        }
+        let mut from = start;
+        let mut to = i;
+        while from < to && is_blank(list.try_get(from).unwrap_or(0)) {
+            from = from +% 1;
+        }
+        while to > from && is_blank(list.try_get(to -% 1).unwrap_or(0)) {
+            to = to -% 1;
+        }
+        if list[from..to].eq_ignore_ascii_case(in token.as_bytes()) {
+            return true;
+        }
+        start = i +% 1;
+    }
+    false
+}
+
+// Whether any field called `field` lists `token`.
+fn lists(in head: RequestHead, in field: Str, in token: Str) -> bool {
+    let mut from: u64 = 0;
+    loop {
+        let Option::Some(at) = header_find(in head, in field.as_bytes(), from) else {
+            return false;
+        };
+        let value = header_value(in head, at);
+        if names(in value.as_slice(), in token) {
+            return true;
+        }
+        from = at +% 1;
+    }
+}
+
+// The value of the only field called `field`, if there is exactly one.
+fn single(in head: RequestHead, in field: Str) -> Option[ChunkSeq[u8]] {
+    let Option::Some(at) = header_find(in head, in field.as_bytes(), 0) else {
+        return Option::None;
+    };
+    match header_find(in head, in field.as_bytes(), at +% 1) {
+        Option::Some(_) => Option::None,
+        Option::None => Option::Some(header_value(in head, at)),
+    }
+}
+
+pub fn handshake_check(in request: ParsedRequest) -> Handshake {
+    if !request.request.head.method.as_slice().eq(in "GET".as_bytes())
+        || request.request.head.close
+        || !request.request.body.is_empty()
+        || !lists(in request.request.head, in "Upgrade", in "websocket")
+        || !lists(in request.request.head, in "Connection", in "upgrade")
+    {
+        return Handshake::HandshakeRefused;
+    }
+    let Option::Some(version) = single(in request.request.head, in "Sec-WebSocket-Version") else {
+        return Handshake::HandshakeRefused;
+    };
+    if !version.as_slice().eq(in VERSION.as_bytes()) {
+        return Handshake::HandshakeOtherVersion;
+    }
+    let Option::Some(key) = single(in request.request.head, in "Sec-WebSocket-Key") else {
+        return Handshake::HandshakeRefused;
+    };
+    match ws_accept_value(in key.as_slice()) {
+        Option::Some(accept) => Handshake::HandshakeAccepted(accept),
+        Option::None => Handshake::HandshakeRefused,
+    }
+}
+
+// The status line and fields of the `101`, without the blank line.
+pub fn handshake_response(inout r#out: ChunkSeq[u8], in accept: Slice[u8]) {
+    r#out.extend(
+        in "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            .as_bytes(),
+    );
+    r#out.extend(in "Sec-WebSocket-Accept: ".as_bytes());
+    r#out.extend(in accept);
+    r#out.extend(in "\r\n".as_bytes());
+}

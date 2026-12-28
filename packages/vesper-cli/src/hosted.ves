@@ -1,10 +1,13 @@
 //! Hosted single-file object emission with Stage 2's native entry lowering.
 //! Select the lowering before making a request or writing an object. Package
-//! ABIs, target features, freestanding ISAs and CLIF use the module emitter.
+//! ABIs, SIMD profiles, target features, freestanding ISAs and CLIF use
+//! the module emitter.
 use @vesper-std/sugar::guard;
-use @vesper/ast::{Ast, TYPE_FUNCTION, none};
+use @vesper/ast::{Ast, EX_NAME, TYPE_FUNCTION, none};
 use @vesper/ast::lower::{HANDLER_EXPR_KIND, lower_source};
+use @vesper/ast::simd::SUPPORTED;
 use @vesper/check-collect::{declined, name_is};
+use @vesper/check-diagnostics::profiles::has_simd_bound;
 use @vesper/driver::{Options, has, slot_target_features};
 use @vesper/driver-front::{error, write_atomic_output};
 use @vesper/driver-front::host::HostSession;
@@ -20,10 +23,33 @@ const CONST_TIME: Str = "ConstTime";
 const DET_FLOAT: Str = "DetFloat";
 const FAILURE: Str = "Fail";
 
+// A generated dispatch ladder and a handwritten ISA guard both contain
+// Isa::supported. A quoted example interns the name too.
+fn profile_guard(in a: Ast) -> bool {
+    let Option::Some(probe) = a.names.lookup(in SUPPORTED) else {
+        return false;
+    };
+    for i in 0..a.exprs.len() {
+        if let Option::Some(e) = a.exprs.at(i) {
+            if e.kind == EX_NAME && e.a == probe.id() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // The entry lowerer keeps trait elaboration, effect substitutions and
 // lifted handler bodies together. A plain unlabelled Fail can stay on
 // the module ABI unless its enclosing function must be realtime bounded.
 fn needs_entry(in source: Str, in a: Ast) -> bool {
+    // Profile kernels can take function arguments or handle effects.
+    // Specialize them with the module emitter, as for a package. The
+    // entry lowerer assumes a fixed baseline on x86 and does not
+    // implement the runtime dispatch ladder.
+    if has_simd_bound(in a) || profile_guard(in a) {
+        return false;
+    }
     if declined(in source, in a) || a.effect_decls.len() != 0 {
         return true;
     }

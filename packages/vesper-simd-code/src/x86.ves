@@ -3,6 +3,8 @@
 // instructions beside them. It takes no arguments and keeps every register the
 // System V and Windows conventions ask it to, without touching the stack.
 
+use self::lanes::{BYTE_LANE_BYTES, HALF_LANE_BYTES, WORD_LANE_BYTES};
+
 const BYTE_BITS: u32 = 8;
 const TOP_BYTE: u32 = 7;
 
@@ -22,44 +24,297 @@ fn emit(inout code: ChunkSeq[u8], encoding: u64) {
     }
 }
 
+// AVX-512 VNNI is independent of the base profile. The first free
+// bit following the five profile bits records its presence.
+pub const VNNI_BIT: u32 = 5;
+const TEST_VNNI: u64 = 0x0fbae10b; // bt ecx, 11 (CPUID.7.0)
+const SET_VNNI: u64 = 0x4183c920; // or r9d, 1 << VNNI_BIT
+
+const SAVE_RBX: u64 = 0x4989d8; // mov r8, rbx
+// The next spare bit distinguishes an empty answer from an unqueried
+// cache entry on CPUs that lack even the SSE4.2 profile.
+const SET_PROBED: u64 = 0x41b940000000; // mov r9d, 1 << 6
+const SET_BASELINE: u64 = 0x4183c901; // or r9d, 1
+const LEAF_ZERO: u64 = 0x31c0; // xor eax, eax
+const CPUID: u64 = 0x0fa2; // cpuid
+const SAVE_MAX_LEAF: u64 = 0x4189c3; // mov r11d, eax
+const CHECK_LEAF_SEVEN: u64 = 0x4183fb07; // cmp r11d, 7
+const COPY_FEATURES: u64 = 0x89c8; // mov eax, ecx
+const MASK_SSE: u64 = 0x2501021800; // and eax, SSE3 | SSSE3 | SSE4.1 | SSE4.2
+const CHECK_SSE: u64 = 0x3d01021800; // cmp eax, SSE3 | SSSE3 | SSE4.1 | SSE4.2
+const LEAF_ONE: u64 = 0xb801000000; // mov eax, 1
+const MASK_AVX: u64 = 0x81e100100018; // and ecx, FMA | OSXSAVE | AVX
+const CHECK_AVX: u64 = 0x81f900100018; // cmp ecx, FMA | OSXSAVE | AVX
+const ZERO_ECX: u64 = 0x31c9; // xor ecx, ecx
+const XGETBV: u64 = 0x0f01d0; // xgetbv
+const SAVE_XCR0: u64 = 0x4189c2; // mov r10d, eax
+const MASK_YMM: u64 = 0x83e006; // and eax, XMM | YMM state
+const CHECK_YMM: u64 = 0x83f806; // cmp eax, XMM | YMM state
+const LEAF_SEVEN: u64 = 0xb807000000; // mov eax, 7
+const TEST_AVX2: u64 = 0xf7c320000000; // test ebx, AVX2
+const SET_AVX2: u64 = 0x4183c902; // or r9d, 2
+const MASK_ZMM: u64 = 0x4181e2e6000000; // and r10d, XMM | YMM | ZMM state
+const CHECK_ZMM: u64 = 0x4181fae6000000; // cmp r10d, XMM | YMM | ZMM state
+const MASK_AVX512: u64 = 0x81e3000003c0; // and ebx, F | DQ | BW | VL
+const CHECK_AVX512: u64 = 0x81fb000003c0; // cmp ebx, F | DQ | BW | VL
+const SET_AVX512: u64 = 0x4183c904; // or r9d, 4
+const READ_PROFILES: u64 = 0x4489c8; // mov eax, r9d
+const RESTORE_RBX: u64 = 0x4c89c3; // mov rbx, r8
+const RET: u64 = 0xc3; // ret
+
+const JUMP_BELOW: u8 = 0x72;
+const JUMP_NO_CARRY: u8 = 0x73;
+const JUMP_EQUAL: u8 = 0x74;
+const JUMP_NOT_EQUAL: u8 = 0x75;
+const MAX_FORWARD_REL8: u64 = 127;
+
+// All failed feature tests return the profiles accumulated so far.
+// A short jump counts bytes from the instruction following it.
+fn profile_exit(inout code: ChunkSeq[u8], condition: u8) -> u64 {
+    code.push(condition);
+    code.push(0);
+    code.len()
+}
+
 // The answer has bit `p` set for the profile numbered `p` in `Profile::ALL`
-// order: Baseline128 (0) always, Avx2 (1) and Avx512 (2) when CPUID reports
-// their instructions and XCR0 says the operating system saves their registers.
+// order. Baseline128 (0) uses the four features checked by the C ABI
+// scanner. Avx2 (1) and Avx512 (2) also need OS support in XCR0.
 // Avx2 is AVX2 with FMA; Avx512 is AVX-512 F, DQ, BW and VL.
 pub fn x86_profiles_code() -> ChunkSeq[u8] {
     let mut code = ChunkSeq::new[u8]();
-    emit(inout code, 0x4989d8); // mov r8, rbx
-    emit(inout code, 0x41b901000000); // mov r9d, 1
-    emit(inout code, 0x31c0); // xor eax, eax
-    emit(inout code, 0x0fa2); // cpuid
-    emit(inout code, 0x83f807); // cmp eax, 7
-    emit(inout code, 0x725c); // jb done
-    emit(inout code, 0xb801000000); // mov eax, 1
-    emit(inout code, 0x0fa2); // cpuid
-    emit(inout code, 0x81e100100018); // and ecx, FMA | OSXSAVE | AVX
-    emit(inout code, 0x81f900100018); // cmp ecx, FMA | OSXSAVE | AVX
-    emit(inout code, 0x7547); // jne done
-    emit(inout code, 0x31c9); // xor ecx, ecx
-    emit(inout code, 0x0f01d0); // xgetbv
-    emit(inout code, 0x4189c2); // mov r10d, eax
-    emit(inout code, 0x83e006); // and eax, XMM | YMM state
-    emit(inout code, 0x83f806); // cmp eax, XMM | YMM state
-    emit(inout code, 0x7537); // jne done
-    emit(inout code, 0xb807000000); // mov eax, 7
-    emit(inout code, 0x31c9); // xor ecx, ecx
-    emit(inout code, 0x0fa2); // cpuid
-    emit(inout code, 0xf7c320000000); // test ebx, AVX2
-    emit(inout code, 0x7426); // je done
-    emit(inout code, 0x4183c902); // or r9d, 2
-    emit(inout code, 0x4181e2e6000000); // and r10d, XMM | YMM | ZMM state
-    emit(inout code, 0x4181fae6000000); // cmp r10d, XMM | YMM | ZMM state
-    emit(inout code, 0x7512); // jne done
-    emit(inout code, 0x81e3000003c0); // and ebx, F | DQ | BW | VL
-    emit(inout code, 0x81fb000003c0); // cmp ebx, F | DQ | BW | VL
-    emit(inout code, 0x7504); // jne done
-    emit(inout code, 0x4183c904); // or r9d, 4
-    emit(inout code, 0x4489c8); // done: mov eax, r9d
-    emit(inout code, 0x4c89c3); // mov rbx, r8
-    emit(inout code, 0xc3); // ret
+    emit(inout code, SAVE_RBX);
+    emit(inout code, SET_PROBED);
+    emit(inout code, LEAF_ZERO);
+    emit(inout code, CPUID);
+    emit(inout code, SAVE_MAX_LEAF);
+    emit(inout code, LEAF_ONE);
+    emit(inout code, CPUID);
+    emit(inout code, COPY_FEATURES);
+    emit(inout code, MASK_SSE);
+    emit(inout code, CHECK_SSE);
+    let no_baseline = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, SET_BASELINE);
+    emit(inout code, CHECK_LEAF_SEVEN);
+    let no_leaf_seven = profile_exit(inout code, JUMP_BELOW);
+    emit(inout code, MASK_AVX);
+    emit(inout code, CHECK_AVX);
+    let no_avx = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, ZERO_ECX);
+    emit(inout code, XGETBV);
+    emit(inout code, SAVE_XCR0);
+    emit(inout code, MASK_YMM);
+    emit(inout code, CHECK_YMM);
+    let no_ymm = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, LEAF_SEVEN);
+    emit(inout code, ZERO_ECX);
+    emit(inout code, CPUID);
+    emit(inout code, TEST_AVX2);
+    let no_avx2 = profile_exit(inout code, JUMP_EQUAL);
+    emit(inout code, SET_AVX2);
+    emit(inout code, MASK_ZMM);
+    emit(inout code, CHECK_ZMM);
+    let no_zmm = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, MASK_AVX512);
+    emit(inout code, CHECK_AVX512);
+    let no_avx512 = profile_exit(inout code, JUMP_NOT_EQUAL);
+    emit(inout code, SET_AVX512);
+    emit(inout code, TEST_VNNI);
+    let no_vnni = profile_exit(inout code, JUMP_NO_CARRY);
+    emit(inout code, SET_VNNI);
+    for next in [no_baseline, no_leaf_seven, no_avx, no_ymm, no_avx2, no_zmm, no_avx512, no_vnni] {
+        let distance = code.len() -% next;
+        if distance > MAX_FORWARD_REL8 {
+            // An empty definition makes the object writer report an error.
+            return ChunkSeq::new[u8]();
+        }
+        let _ = code.try_set(next -% 1, wrapping_u8(distance));
+    }
+    emit(inout code, READ_PROFILES);
+    emit(inout code, RESTORE_RBX);
+    emit(inout code, RET);
+    code
+}
+
+// EVEX.512.F2/F3.0F with k1 merge masking. The lane size chooses
+// the W and pp fields, the direction chooses the opcode. All accesses
+// use the unaligned VMOVDQU forms, including the local register slot.
+const DQU_BYTE: u64 = 0x62f17f490000;
+const DQU_WORD: u64 = 0x62f1ff490000;
+const DQU_DWORD: u64 = 0x62f17e490000;
+const DQU_QWORD: u64 = 0x62f1fe490000;
+const DQU_LOAD: u64 = 0x6f00;
+const DQU_STORE: u64 = 0x7f00;
+const ADDRESS_RDI: u64 = 7;
+const ADDRESS_RCX: u64 = 1;
+const BROADCAST_ECX: u64 = 0x62f200000000;
+const BROADCAST_R9: u64 = 0x62d200000000;
+const BROADCAST_BYTE: u64 = 0x7d487ac1;
+const BROADCAST_WORD: u64 = 0x7d487bc1;
+const BROADCAST_DWORD: u64 = 0x7d487cc1;
+const BROADCAST_QWORD: u64 = 0xfd487cc1;
+const KMOVQ_RSI: u64 = 0xc4e1fb92ce;
+const KMOVQ_RDX: u64 = 0xc4e1fb92ca;
+const LOAD_RDX: u64 = 0x62f1fe486f02;
+const LOAD_R8: u64 = 0x62d1fe486f00;
+const STORE_RDX: u64 = 0x62f1fe487f02;
+const STORE_R8: u64 = 0x62d1fe487f00;
+const VZEROUPPER: u64 = 0xc5f877;
+const RETURN_ZERO: u64 = 0x31c0c3;
+
+// (a, b, c, result) -> 0. VMOVUPS copies either lane format without
+// requiring aligned slots. VFMADD213 computes a * b + c in one rounding.
+// The W bit selects packed doubles and the last operand is in memory.
+const READ_YMM0_RDI: u64 = 0xc5fc1007;
+const READ_YMM0_RCX: u64 = 0xc5fc1001;
+const READ_YMM1_RSI: u64 = 0xc5fc100e;
+const READ_YMM1_RDX: u64 = 0xc5fc100a;
+const FMA_YMM_RDX: u64 = 0xc4e275a802;
+const FMA_YMM_R8: u64 = 0xc4c275a800;
+const VEX_W: u64 = 0x800000;
+const WRITE_YMM0_RCX: u64 = 0xc5fc1101;
+const WRITE_YMM0_R9: u64 = 0xc4c17c1101;
+const READ_ZMM0_RDI: u64 = 0x62f17c481007;
+const READ_ZMM0_RCX: u64 = 0x62f17c481001;
+const READ_ZMM1_RSI: u64 = 0x62f17c48100e;
+const READ_ZMM1_RDX: u64 = 0x62f17c48100a;
+const FMA_ZMM_RDX: u64 = 0x62f27548a802;
+const FMA_ZMM_R8: u64 = 0x62d27548a800;
+const EVEX_W: u64 = 0x80000000;
+const WRITE_ZMM0_RCX: u64 = 0x62f17c481101;
+const WRITE_ZMM0_R9: u64 = 0x62d17c481101;
+
+pub fn packed_fma_code(double: bool, zmm: bool, windows: bool) -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    if zmm {
+        emit(
+            inout code,
+            if windows {
+                READ_ZMM0_RCX
+            } else {
+                READ_ZMM0_RDI
+            },
+        );
+        emit(
+            inout code,
+            if windows {
+                READ_ZMM1_RDX
+            } else {
+                READ_ZMM1_RSI
+            },
+        );
+        let op = if windows { FMA_ZMM_R8 } else { FMA_ZMM_RDX };
+        emit(inout code, if double { op | EVEX_W } else { op });
+        emit(
+            inout code,
+            if windows {
+                WRITE_ZMM0_R9
+            } else {
+                WRITE_ZMM0_RCX
+            },
+        );
+    } else {
+        emit(
+            inout code,
+            if windows {
+                READ_YMM0_RCX
+            } else {
+                READ_YMM0_RDI
+            },
+        );
+        emit(
+            inout code,
+            if windows {
+                READ_YMM1_RDX
+            } else {
+                READ_YMM1_RSI
+            },
+        );
+        let op = if windows { FMA_YMM_R8 } else { FMA_YMM_RDX };
+        emit(inout code, if double { op | VEX_W } else { op });
+        emit(
+            inout code,
+            if windows {
+                WRITE_YMM0_R9
+            } else {
+                WRITE_YMM0_RCX
+            },
+        );
+    }
+    emit(inout code, VZEROUPPER);
+    emit(inout code, RETURN_ZERO);
+    code
+}
+
+// VPDPBUSD takes unsigned bytes times signed bytes. Recenter the
+// right-hand operand and subtract the dot product with -128, so every
+// product is unsigned on both sides. The dword accumulator wraps.
+const SIGN_BYTE: u64 = 0xb880000000; // mov eax, 128
+const SPLAT_SIGN: u64 = 0x62f27d087ae0; // vpbroadcastb xmm4, eax
+const READ_A_SYSV: u64 = 0xc5fa6f07; // vmovdqu xmm0, [rdi]
+const READ_B_SYSV: u64 = 0xc5fa6f0e; // vmovdqu xmm1, [rsi]
+const READ_C_SYSV: u64 = 0xc5fa6f12; // vmovdqu xmm2, [rdx]
+const WRITE_D_SYSV: u64 = 0xc5fa7f11; // vmovdqu [rcx], xmm2
+const READ_A_WINDOWS: u64 = 0xc5fa6f01; // vmovdqu xmm0, [rcx]
+const READ_B_WINDOWS: u64 = 0xc5fa6f0a; // vmovdqu xmm1, [rdx]
+const READ_C_WINDOWS: u64 = 0xc4c17a6f10; // vmovdqu xmm2, [r8]
+const WRITE_D_WINDOWS: u64 = 0xc4c17a7f11; // vmovdqu [r9], xmm2
+const ZERO_CORRECTION: u64 = 0xc5e1efdb; // vpxor xmm3, xmm3, xmm3
+const CENTER_B: u64 = 0xc5f1efcc; // vpxor xmm1, xmm1, xmm4
+const DOT_CORRECTION: u64 = 0x62f27d0850dc; // vpdpbusd xmm3, xmm0, xmm4
+const DOT_CENTERED: u64 = 0x62f27d0850d1; // vpdpbusd xmm2, xmm0, xmm1
+const UNBIAS: u64 = 0xc5e9fad3; // vpsubd xmm2, xmm2, xmm3
+
+pub fn x86_dot_code(windows: bool) -> ChunkSeq[u8] {
+    let mut code = ChunkSeq::new[u8]();
+    emit(inout code, SIGN_BYTE);
+    emit(inout code, SPLAT_SIGN);
+    emit(inout code, if windows { READ_A_WINDOWS } else { READ_A_SYSV });
+    emit(inout code, if windows { READ_B_WINDOWS } else { READ_B_SYSV });
+    emit(inout code, if windows { READ_C_WINDOWS } else { READ_C_SYSV });
+    emit(inout code, ZERO_CORRECTION);
+    emit(inout code, CENTER_B);
+    emit(inout code, DOT_CORRECTION);
+    emit(inout code, DOT_CENTERED);
+    emit(inout code, UNBIAS);
+    emit(
+        inout code,
+        if windows {
+            WRITE_D_WINDOWS
+        } else {
+            WRITE_D_SYSV
+        },
+    );
+    emit(inout code, VZEROUPPER);
+    emit(inout code, RETURN_ZERO);
+    code
+}
+
+// (view address, clipped mask, vector slot, passthrough bits) -> 0.
+// Only set mask bits can access the view. The load merges over a
+// broadcast of the fill value, preserving NaN payloads and signed zero.
+pub fn avx512_io_code(width: u64, store: bool, windows: bool) -> ChunkSeq[u8] {
+    let (dqu, broadcast) = if width == BYTE_LANE_BYTES {
+        (DQU_BYTE, BROADCAST_BYTE)
+    } else if width == HALF_LANE_BYTES {
+        (DQU_WORD, BROADCAST_WORD)
+    } else if width == WORD_LANE_BYTES {
+        (DQU_DWORD, BROADCAST_DWORD)
+    } else {
+        (DQU_QWORD, BROADCAST_QWORD)
+    };
+    let mut code = ChunkSeq::new[u8]();
+    let view = if windows { ADDRESS_RCX } else { ADDRESS_RDI };
+    emit(inout code, if windows { KMOVQ_RDX } else { KMOVQ_RSI });
+    if store {
+        emit(inout code, if windows { LOAD_R8 } else { LOAD_RDX });
+        emit(inout code, dqu | DQU_STORE | view);
+    } else {
+        let source = if windows { BROADCAST_R9 } else { BROADCAST_ECX };
+        emit(inout code, source | broadcast);
+        emit(inout code, dqu | DQU_LOAD | view);
+        emit(inout code, if windows { STORE_R8 } else { STORE_RDX });
+    }
+    emit(inout code, VZEROUPPER);
+    emit(inout code, RETURN_ZERO);
     code
 }

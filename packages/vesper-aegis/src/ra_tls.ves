@@ -15,10 +15,16 @@ use self::chain::{
 };
 use self::claim_types::{AttestationClaims, GuestRuntimeClaims, TeeArch};
 use self::error::AttestError;
-use self::intel_verify::verify_tdx_quote;
-use self::policy::{AegisVerifyError, RelyingPartyPolicy, verify_attestation_claims};
+use self::intel_verify::{TdxCollateral, verify_tdx_quote_with_collateral};
+use self::policy::{
+    AegisVerifyError,
+    RelyingPartyPolicy,
+    check_tcb_status,
+    verify_attestation_claims,
+};
 use self::snp_verify::verify_snp_report;
 use self::what_cca::WC_EMPTY_IAK_CHAIN;
+use self::what_tee::WT_TDX_COLLATERAL;
 
 // Which hardware produced the evidence.
 pub copy enum EvidenceKind {
@@ -29,29 +35,37 @@ pub copy enum EvidenceKind {
 
 // Hardware evidence as received from the attester: a TDX quote, an SEV-SNP
 // report with its `[VCEK, ASK]` chain, or a CCA token with its IAK chain
-// (leaf first). The chain of a TDX quote travels inside the quote.
+// (leaf first). The chain of a TDX quote travels inside the quote. TDX
+// evidence also needs Intel's collateral, which says who may sign a quote and
+// which TCB levels are current; without it the evidence is refused.
 pub struct Evidence {
     pub kind: EvidenceKind,
     pub bytes: ChunkSeq[u8],
     pub chain: DerList,
+    pub tdx_collateral: Option[TdxCollateral],
 }
 
-pub fn evidence_tdx(in quote: Slice[u8]) -> Evidence {
+pub fn evidence_tdx(in quote: Slice[u8], sink collateral: TdxCollateral) -> Evidence {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in quote);
-    Evidence { kind: EvidenceKind::EvTdx, bytes, chain: der_list_new() }
+    Evidence {
+        kind: EvidenceKind::EvTdx,
+        bytes,
+        chain: der_list_new(),
+        tdx_collateral: Option::Some(collateral),
+    }
 }
 
 pub fn evidence_snp(in report: Slice[u8], sink chain: DerList) -> Evidence {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in report);
-    Evidence { kind: EvidenceKind::EvSnp, bytes, chain }
+    Evidence { kind: EvidenceKind::EvSnp, bytes, chain, tdx_collateral: Option::None }
 }
 
 pub fn evidence_cca(in token: Slice[u8], sink chain: DerList) -> Evidence {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in token);
-    Evidence { kind: EvidenceKind::EvCca, bytes, chain }
+    Evidence { kind: EvidenceKind::EvCca, bytes, chain, tdx_collateral: Option::None }
 }
 
 // Configured roots, one per vendor.
@@ -103,11 +117,41 @@ fn chain_tail(in chain: DerList) -> DerList {
     rest
 }
 
-// What a verifier gave: the claims, or the error that stopped it.
+// What a verifier gave: the claims, and the codes of the TCB statuses that
+// Intel's collateral assigns the platform (none for other evidence).
 struct Verified {
-    ok: bool,
-    err: AttestError,
     claims: AttestationClaims,
+    tcb_statuses: ChunkSeq[u64],
+}
+
+fn verified_without_status(sink claims: AttestationClaims) -> Verified {
+    Verified { claims, tcb_statuses: ChunkSeq::new[u64]() }
+}
+
+fn verify_tdx(
+    in evidence: Evidence,
+    in root: TrustRoot,
+    now_ns: u64,
+    in runtime: GuestRuntimeClaims,
+) -> Verified eff [Fail[AttestError], Ffi[Crypto]] {
+    match evidence.tdx_collateral {
+        Option::Some(collateral) => {
+            let (claims, quote) = verify_tdx_quote_with_collateral(
+                in evidence.bytes.as_slice(),
+                in collateral,
+                in root,
+                now_ns,
+                in runtime,
+            );
+            let mut tcb_statuses = ChunkSeq::new[u64]();
+            tcb_statuses.push(quote.evaluation.status);
+            tcb_statuses.push(quote.current.status);
+            Verified { claims, tcb_statuses }
+        },
+        Option::None => {
+            Fail::raise(AttestError::AeMissingCollateral(WT_TDX_COLLATERAL));
+        },
+    }
 }
 
 fn verify_evidence(
@@ -115,18 +159,17 @@ fn verify_evidence(
     in root: TrustRoot,
     now_ns: u64,
     in runtime: GuestRuntimeClaims,
-) -> AttestationClaims eff [Fail[AttestError], Ffi[Crypto]] {
+) -> Verified eff [Fail[AttestError], Ffi[Crypto]] {
     match evidence.kind {
-        EvidenceKind::EvTdx =>
-            verify_tdx_quote(in evidence.bytes.as_slice(), in root, now_ns, in runtime),
+        EvidenceKind::EvTdx => verify_tdx(in evidence, in root, now_ns, in runtime),
         EvidenceKind::EvSnp => {
-            verify_snp_report(
+            verified_without_status(verify_snp_report(
                 in evidence.bytes.as_slice(),
                 in evidence.chain,
                 in root,
                 now_ns,
                 in runtime,
-            )
+            ))
         },
         EvidenceKind::EvCca => {
             if der_list_len(in evidence.chain) == 0 {
@@ -135,14 +178,14 @@ fn verify_evidence(
             let rest = chain_tail(in evidence.chain);
             let leaf_start = der_list_start(in evidence.chain, 0);
             let leaf_end = der_list_end(in evidence.chain, 0);
-            verify_cca_token(
+            verified_without_status(verify_cca_token(
                 in evidence.bytes.as_slice(),
                 in evidence.chain.blob[leaf_start..leaf_end],
                 in rest,
                 in root,
                 now_ns,
                 in runtime,
-            )
+            ))
         },
     }
 }
@@ -156,7 +199,9 @@ fn evidence_arch(kind: EvidenceKind) -> TeeArch {
 }
 
 // Verifies evidence, normalizes it, and applies `policy` with the channel
-// binding observed on the TLS connection.
+// binding observed on the TLS connection. For TDX evidence `policy` must also
+// accept both TCB statuses: that of the TCB the TD was launched with, and that
+// of the TCB running now.
 pub fn verify_ra_tls(
     in evidence: Evidence,
     in roots: TrustRoots,
@@ -173,7 +218,7 @@ pub fn verify_ra_tls(
         },
     };
     let verified = handle Fail[AttestError] in {
-        Result::Ok[AttestationClaims, AttestError](verify_evidence(
+        Result::Ok[Verified, AttestError](verify_evidence(
             in evidence,
             in root,
             now_ns,
@@ -181,21 +226,24 @@ pub fn verify_ra_tls(
         ))
     } with {
         return v => v,
-        raise(e, _) => Result::Err[AttestationClaims, AttestError](e),
+        raise(e, _) => Result::Err[Verified, AttestError](e),
     };
-    let claims = match verified {
-        Result::Ok(c) => c,
+    let checked = match verified {
+        Result::Ok(v) => v,
         Result::Err(e) => {
             Fail::raise(RaTlsError::RtEvidence(e));
         },
     };
     handle Fail[AegisVerifyError] in {
-        verify_attestation_claims(in claims, in policy, in observed_channel_binding)
+        verify_attestation_claims(in checked.claims, in policy, in observed_channel_binding);
+        for status in checked.tcb_statuses.as_slice() {
+            check_tcb_status(in policy, status);
+        }
     } with {
         return v => v,
         raise(e, _) => {
             Fail::raise(RaTlsError::RtPolicy(e));
         },
     };
-    claims
+    checked.claims
 }

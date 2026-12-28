@@ -1,5 +1,5 @@
-// The parameter types a fuzz target may have (`i64`, `u64`, `u32`, `u8`,
-// `bool`), their draws from a choice source, their text and wire form, and
+// The parameter types a fuzz target may have (the integer types up to 64 bits
+// and `bool`), their draws from a choice source, their text and wire form, and
 // the module's integer literals as the comparison operands the solver tries
 // first (crates/vesper-tools/src/fuzz.rs `Carrier`, `Value`, `literals`,
 // `report_literals`).
@@ -27,11 +27,16 @@ pub enum Carrier: _ {
     U32,
     U8,
     Bool,
+    I32,
+    I16,
+    I8,
+    U16,
 }
 
-const U32_MAX: u64 = 4294967295;
-const U8_MAX: u64 = 255;
 const U64_MAX: u64 = 18446744073709551615;
+const U32_MAX: u64 = 4294967295;
+const U16_MAX: u64 = 65535;
+const U8_MAX: u64 = 255;
 const SIGN_BIT: u64 = 9223372036854775808;
 const SIGN_SHIFT: u64 = 63;
 const MINUS: u8 = 45;
@@ -40,6 +45,10 @@ const NAME_U64: Str = "u64";
 const NAME_U32: Str = "u32";
 const NAME_U8: Str = "u8";
 const NAME_BOOL: Str = "bool";
+const NAME_I32: Str = "i32";
+const NAME_I16: Str = "i16";
+const NAME_I8: Str = "i8";
+const NAME_U16: Str = "u16";
 const TRUE_TEXT: Str = "true";
 const FALSE_TEXT: Str = "false";
 // The comparison sites of the module's literals: `0x4000_0000 | arg << 16
@@ -81,6 +90,14 @@ pub fn carrier_of(in name: Slice[u8]) -> Option[u64] {
         Option::Some(Carrier::U8)
     } else if same(in name, in NAME_BOOL) {
         Option::Some(Carrier::Bool)
+    } else if same(in name, in NAME_I32) {
+        Option::Some(Carrier::I32)
+    } else if same(in name, in NAME_I16) {
+        Option::Some(Carrier::I16)
+    } else if same(in name, in NAME_I8) {
+        Option::Some(Carrier::I8)
+    } else if same(in name, in NAME_U16) {
+        Option::Some(Carrier::U16)
     } else {
         Option::None
     }
@@ -96,10 +113,59 @@ pub fn carrier_name(c: u64) -> Str {
         NAME_U32
     } else if c == Carrier::U8 {
         NAME_U8
+    } else if c == Carrier::I32 {
+        NAME_I32
+    } else if c == Carrier::I16 {
+        NAME_I16
+    } else if c == Carrier::I8 {
+        NAME_I8
+    } else if c == Carrier::U16 {
+        NAME_U16
     } else {
         NAME_BOOL
     }
 }
+
+fn is_signed(c: u64) -> bool {
+    c == Carrier::I64 || c == Carrier::I32 || c == Carrier::I16 || c == Carrier::I8
+}
+
+// The width of a carrier's type.
+fn bits_of(c: u64) -> u64 {
+    if c == Carrier::U32 || c == Carrier::I32 {
+        U32_BITS
+    } else if c == Carrier::U16 || c == Carrier::I16 {
+        U16_BITS
+    } else if c == Carrier::U8 || c == Carrier::I8 {
+        U8_BITS
+    } else if c == Carrier::Bool {
+        BOOL_BITS
+    } else {
+        U64_BITS
+    }
+}
+
+// The largest word a draw of the carrier's width takes.
+fn word_max(c: u64) -> u64 {
+    let bits = bits_of(c);
+    if bits == U32_BITS {
+        U32_MAX
+    } else if bits == U16_BITS {
+        U16_MAX
+    } else if bits == U8_BITS {
+        U8_MAX
+    } else if bits == BOOL_BITS {
+        1
+    } else {
+        U64_MAX
+    }
+}
+
+const U64_BITS: u64 = 64;
+const U32_BITS: u64 = 32;
+const U16_BITS: u64 = 16;
+const U8_BITS: u64 = 8;
+const BOOL_BITS: u64 = 1;
 
 // The all-zero argument of a carrier.
 pub fn zero(carrier: u64) -> Value {
@@ -111,8 +177,8 @@ pub fn draw_value(
     inout s.{max_draws, maxes, prefix, random, realized, rng, tags}: Source,
     carrier: u64,
 ) -> Option[Value] {
-    if carrier == Carrier::I64 {
-        match draw(inout s, U64_MAX, KIND_VALUE) {
+    if is_signed(carrier) {
+        match draw(inout s, word_max(carrier), KIND_VALUE) {
             Option::Some(z) => {
                 // Zig-zag decoded: 0 is 0, 1 is -1, 2 is 1, ...
                 let sign = 0 -% (z & 1);
@@ -121,28 +187,18 @@ pub fn draw_value(
             Option::None => Option::None,
         }
     } else {
-        let max = if carrier == Carrier::U64 {
-            U64_MAX
-        } else if carrier == Carrier::U32 {
-            U32_MAX
-        } else if carrier == Carrier::U8 {
-            U8_MAX
-        } else {
-            1
-        };
         let tag = if carrier == Carrier::U8 {
             KIND_BYTE
         } else {
             KIND_VALUE
         };
-        match draw(inout s, max, tag) {
+        match draw(inout s, word_max(carrier), tag) {
             Option::Some(v) => Option::Some(Value { carrier, bits: v }),
             Option::None => Option::None,
         }
     }
 }
 
-// One argument per carrier; `None` is an overrun.
 pub fn draw_args(
     inout s.{max_draws, maxes, prefix, random, realized, rng, tags}: Source,
     in carriers: Slice[u64],
@@ -169,7 +225,7 @@ pub fn push_value(inout r#out: ChunkSeq[u8], v: Value) {
         } else {
             r#out.extend(in TRUE_TEXT.as_bytes());
         }
-    } else if v.carrier == Carrier::I64 && v.bits >= SIGN_BIT {
+    } else if is_signed(v.carrier) && v.bits >= SIGN_BIT {
         r#out.push(MINUS);
         push_decimal(inout r#out, 0 -% v.bits);
     } else {
@@ -177,17 +233,14 @@ pub fn push_value(inout r#out: ChunkSeq[u8], v: Value) {
     }
 }
 
-// The bits of an unsigned carrier, as `Value::UInt` carries them.
-const U64_BITS: u64 = 64;
-const U32_BITS: u64 = 32;
-const U8_BITS: u64 = 8;
 // A refutation's detail keeps at most this many bytes of the arguments.
 const DEBUG_ARGS_MAX: u64 = 256;
 // The UTF-8 bytes of `…`, which marks a truncated detail.
 const ELLIPSIS: [u8; 3] = [226, 128, 166];
 
+// A signed argument reads `Int(v)`; an unsigned one `UInt(v, width)`.
 fn push_debug_value(inout r#out: ChunkSeq[u8], v: Value) {
-    if v.carrier == Carrier::I64 {
+    if is_signed(v.carrier) {
         r#out.extend(in "Int(".as_bytes());
     } else if v.carrier == Carrier::Bool {
         r#out.extend(in "Bool(".as_bytes());
@@ -195,15 +248,9 @@ fn push_debug_value(inout r#out: ChunkSeq[u8], v: Value) {
         r#out.extend(in "UInt(".as_bytes());
     }
     push_value(inout r#out, v);
-    if v.carrier == Carrier::U64 {
+    if !is_signed(v.carrier) && v.carrier != Carrier::Bool {
         r#out.extend(in ", ".as_bytes());
-        push_decimal(inout r#out, U64_BITS);
-    } else if v.carrier == Carrier::U32 {
-        r#out.extend(in ", ".as_bytes());
-        push_decimal(inout r#out, U32_BITS);
-    } else if v.carrier == Carrier::U8 {
-        r#out.extend(in ", ".as_bytes());
-        push_decimal(inout r#out, U8_BITS);
+        push_decimal(inout r#out, bits_of(v.carrier));
     }
     r#out.push(41);
 }
@@ -262,7 +309,7 @@ pub fn zigzag(bits: u64) -> u64 {
 
 // The tape value of an integer argument (`None` for a boolean).
 pub fn tape_value(v: Value) -> Option[u64] {
-    if v.carrier == Carrier::I64 {
+    if is_signed(v.carrier) {
         Option::Some(zigzag(v.bits))
     } else if v.carrier == Carrier::Bool {
         Option::None
@@ -271,22 +318,16 @@ pub fn tape_value(v: Value) -> Option[u64] {
     }
 }
 
-// Tape encodings of `literal` for `carrier` (both signs for `i64`), in the
-// order the solver reports them.
+// Tape encodings of `literal` for `carrier` (both signs for a signed one), in
+// the order the solver reports them. A literal outside the type has none.
 fn encodings(carrier: u64, literal: u64) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    if carrier == Carrier::I64 {
-        if literal < SIGN_BIT {
+    if is_signed(carrier) {
+        if literal <= (word_max(carrier) >> 1) {
             r#out.push(zigzag(literal));
             r#out.push(zigzag(0 -% literal));
         }
-    } else if carrier == Carrier::U64 {
-        r#out.push(literal);
-    } else if carrier == Carrier::U32 {
-        if literal <= U32_MAX {
-            r#out.push(literal);
-        }
-    } else if (carrier == Carrier::U8) && (literal <= U8_MAX) {
+    } else if carrier != Carrier::Bool && literal <= word_max(carrier) {
         r#out.push(literal);
     }
     r#out
