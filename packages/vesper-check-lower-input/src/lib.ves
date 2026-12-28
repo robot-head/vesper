@@ -5703,6 +5703,58 @@ fn lowered_has_function(in lowered_mod: Ast, in target_bytes: Slice[u8]) -> bool
     false
 }
 
+// Adds the trait node `id` to `trait_ids` unless it is there.
+fn add_trait(inout trait_ids: ChunkSeq[u32], id: u32) {
+    for j in 0..trait_ids.len() {
+        if trait_ids.try_get(j).unwrap_or(none()) == id {
+            return;
+        }
+    }
+    trait_ids.push(id);
+}
+
+// Adds the trait `name` of `sat` to `trait_ids`, so that an `instance` of a
+// built-in trait such as `Ord` has its `class`. False when `sat` declares no
+// trait of that name.
+fn include_trait(in sat: Ast, name: u32, inout trait_ids: ChunkSeq[u32]) -> bool {
+    for i in 0..sat.m_items.len() {
+        let item_id = sat.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = sat.items.get(idx_from_raw[ItemNode](item_id)) {
+            if item.kind == PACT_ITEM_TRAIT {
+                if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    if tr.name == name {
+                        add_trait(inout trait_ids, item.node);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_effects(in a: Ast, effects: u32) -> bool {
+    let row = effects_at(in a, effects);
+    list_len(in a, row.instances) != 0 || row.tail != none()
+}
+
+// Whether a method of the trait `name` has effects, so that its `class` field
+// returns in a monad and a pure method does not fit it.
+fn trait_has_effects(in sat: Ast, name: u32) -> bool {
+    let node = find_local_trait_node(in sat, name);
+    if node != none() {
+        if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](node)) {
+            for m in 0..list_len(in sat, tr.methods) {
+                let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
+                if has_effects(in sat, mf.effects) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u32], ChunkSeq[u32]) {
     let mut trait_ids = ChunkSeq::new[u32]();
     let mut conf_ids = ChunkSeq::new[u32]();
@@ -5712,7 +5764,7 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
             if item.kind == PACT_ITEM_TRAIT {
                 if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](item.node)) {
                     if widen_u64(tr.start) < source_len {
-                        trait_ids.push(item.node);
+                        add_trait(inout trait_ids, item.node);
                     }
                 }
             } else if item.kind == PACT_ITEM_CONF {
@@ -5721,9 +5773,19 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
                         if let Option::Some(tref) = sat.trait_refs
                             .get(idx_from_raw[TraitRefNode](cf.trait_ref))
                         {
-                            let mut all_present = true;
+                            // A method bounded by a `where` clause is emitted
+                            // only as its instantiations, so an instance has
+                            // no one function to name. A method with effects
+                            // takes their evidence, which an instance does
+                            // not bind, and a pure one does not fit a trait
+                            // method that has them.
+                            let mut all_present = list_len(in sat, cf.wheres) == 0
+                                && !trait_has_effects(in sat, tref.name);
                             for m in 0..list_len(in sat, cf.methods) {
                                 let mf = fn_node_at(in sat, list_at(in sat, cf.methods, m));
+                                if has_effects(in sat, mf.effects) {
+                                    all_present = false;
+                                }
                                 match conformance_function_name(in sat, cf, tref.name, mf.name) {
                                     Option::Some(fname) => {
                                         if !lowered_has_function(
@@ -5738,7 +5800,7 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
                                     },
                                 }
                             }
-                            if all_present {
+                            if all_present && include_trait(in sat, tref.name, inout trait_ids) {
                                 conf_ids.push(item.node);
                             }
                         }
@@ -5805,8 +5867,7 @@ fn append_pact_lean_section(
         let method_total = list_len(in sat, tr.methods);
         for m in 0..method_total {
             let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
-            let effs = effects_at(in sat, mf.effects);
-            if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+            if has_effects(in sat, mf.effects) {
                 any_method_eff = true;
             }
         }
@@ -5824,8 +5885,7 @@ fn append_pact_lean_section(
         for m in 0..method_total {
             let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
             put_pact_sym(in sat, mf.name, inout words);
-            let effs = effects_at(in sat, mf.effects);
-            let meff: u64 = if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+            let meff: u64 = if has_effects(in sat, mf.effects) {
                 1
             } else {
                 0
@@ -5933,10 +5993,28 @@ fn append_pact_lean_section(
     }
 }
 
-// Like `lean_lower_input_words_of`, additionally appending the opt-in
-// `PACT_LEAN_SECTION_MAGIC` trailer so `@vesper/lean-extract` emits Lean 4
-// `class` definitions for `trait`s and `instance` definitions for canonical
-// `impl`s and named `model`s (§7.3).
+// `lean_lower_input_words_of`, then the `PACT_LEAN_SECTION_MAGIC` trailer that
+// makes `@vesper/lean-extract` print each `trait` as a Lean `class` and each
+// `impl` and `model` whose methods the module holds as an `instance` (§7.3).
+pub fn lean_lower_input_words_with_traits_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    let mut words = lean_lower_input_words_of(in source, in a);
+    if word_at(in words.as_slice(), 0) != PRODUCED {
+        return words;
+    }
+    // An `instance` names its method functions, and only the Pact front end's
+    // module holds them under the extracted names.
+    if a.confs.len() != 0 {
+        if let Option::Some(m) = pact_lowering_module(in source, in a) {
+            append_pact_lean_section(in m.original, in m.module, source.len(), inout words);
+            return words;
+        }
+    }
+    append_pact_lean_section(in a, in a, source.len(), inout words);
+    words
+}
+
+// `lean_lower_input_words_with_traits_of`, reading through the Pact front end
+// a module that needs it.
 pub fn lean_lower_input_words_with_pact_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     if let Option::Some(m) = pact_lowering_module(in source, in a) {
         let mut words = lean_lower_input_words_pact(in m);
@@ -5945,11 +6023,7 @@ pub fn lean_lower_input_words_with_pact_of(in source: Str, in a: Ast) -> ChunkSe
         }
         return words;
     }
-    let mut words = lean_lower_input_words_of(in source, in a);
-    if word_at(in words.as_slice(), 0) == PRODUCED {
-        append_pact_lean_section(in a, in a, source.len(), inout words);
-    }
-    words
+    lean_lower_input_words_with_traits_of(in source, in a)
 }
 
 pub fn lean_lower_input_words_with_pact(in source: Str) -> ChunkSeq[u64] {
