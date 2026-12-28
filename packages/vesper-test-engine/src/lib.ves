@@ -629,7 +629,10 @@ fn package_verdict(
             guard let Option::Some(text) = dh_session_text(in session) else {
                 return Negative::NegativeUnanswered;
             };
-            match package_check(in session) {
+            guard let Option::Some(module) = package_module(in session, in text.as_str()) else {
+                return Negative::NegativeUnanswered;
+            };
+            match package_check(in session, in text.as_str(), in module) {
                 ModuleChecks::ModuleAnswered(count, fields) =>
                     expectation_verdict(in text.as_bytes(), in spec, count, in fields.as_slice()),
                 ModuleChecks::ModuleUnanswered => Negative::NegativeUnanswered,
@@ -1920,13 +1923,13 @@ fn run_package(in o: Options, in root: Slice[u8], whole: bool, integration_follo
         reloaded
     };
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
-    if let Option::Some(report) = package_errors(
-        in session,
-        in shown.as_slice(),
-        !negative_sources.is_empty(),
-    ) {
-        files.push(sink report);
-        return finish(in o, in files);
+    match package_errors(in session, in shown.as_slice(), !negative_sources.is_empty()) {
+        PackageCheck::PackageClean => (),
+        PackageCheck::PackageReported(report) => {
+            files.push(sink report);
+            return finish(in o, in files);
+        },
+        PackageCheck::PackageUnanswered => return declined_run(in o, PACKAGE_DECLINED),
     }
     let mut discovered: u64 = 0;
     let mut matched = false;
@@ -2041,25 +2044,33 @@ const EXPECT_ERROR: Str = "expect_error";
 // the package is checked whatever the text mentions.
 const ALWAYS_CHECKED_BYTES: u64 = 8388608;
 
-// The checker's answer of the loaded package. A package with `dyn` objects
-// that the check of its run lowering does not answer is checked over its
-// typed module, as its tests then run as programs of their own. When that does
-// not answer either, each test's own run checks the package.
-fn package_check(in session: HostSession) -> ModuleChecks {
-    guard let Option::Some(text) = dh_session_text(in session) else {
-        return ModuleChecks::ModuleUnanswered;
-    };
-    let lowered = if dh_has_vsys(in session) {
+// What the check of a package's assembled modules found.
+enum PackageCheck {
+    // No diagnostics, or a package this check does not read.
+    PackageClean,
+    PackageReported(FileReport),
+    // The checker does not answer these modules yet.
+    PackageUnanswered,
+}
+
+const PACKAGE_DECLINED: Str = "the checker does not answer the package";
+
+// The assembled modules of the loaded package, as the check reads them.
+fn package_module(in session: HostSession, in text: Str) -> Option[Ast] {
+    if dh_has_vsys(in session) {
         dh_vsys_ast(in session)
     } else {
-        dh_session_ast(in session, in text.as_str())
-    };
-    guard let Option::Some(module) = lowered else {
-        return ModuleChecks::ModuleUnanswered;
-    };
-    let checks = check_fields(in text.as_str(), in module, false);
+        dh_session_ast(in session, in text)
+    }
+}
+
+// The checker's answer of the assembled modules. A package with `dyn` objects
+// that the check of its run lowering does not answer is checked over its typed
+// module, as its tests then run as programs of their own.
+fn package_check(in session: HostSession, in text: Str, in module: Ast) -> ModuleChecks {
+    let checks = check_fields(in text, in module, false);
     if is_unanswered(in checks) && dh_writes_objects(in session) {
-        return check_fields(in text.as_str(), in module, true);
+        return check_fields(in text, in module, true);
     }
     checks
 }
@@ -2071,34 +2082,34 @@ fn is_unanswered(in checks: ModuleChecks) -> bool {
     }
 }
 
-// The report of the first error of the package's code, its test blocks
-// included, or none when it checks. The load assembles the modules, without
-// the package's `expect_error` functions (`blanked` says it found some), and
-// finds only the errors of the package itself. A package that the checker does
-// not answer goes on without a report, and so does a closure larger than
-// `ALWAYS_CHECKED_BYTES` that mentions `expect_error` without declaring any:
-// the compiler's own closure does, and its check does not finish. The file is
+// The check of the package's code, its test blocks included, with the report
+// of the first error. The load assembles the modules, without the package's
+// `expect_error` functions (`blanked` says it found some), and finds only the
+// errors of the package itself. A closure larger than `ALWAYS_CHECKED_BYTES`
+// that mentions `expect_error` without declaring any goes on unchecked: the
+// compiler's own closure does, and its check does not finish. The file is
 // named below `root`, as its tests are.
-fn package_errors(
-    in session: HostSession,
-    in root: Slice[u8],
-    blanked: bool,
-) -> Option[FileReport] {
-    let text = dh_session_text(in session)?;
+fn package_errors(in session: HostSession, in root: Slice[u8], blanked: bool) -> PackageCheck {
+    guard let Option::Some(text) = dh_session_text(in session) else {
+        return PackageCheck::PackageClean;
+    };
     if !blanked
         && text.len() > ALWAYS_CHECKED_BYTES
         && contains(in text.as_bytes(), in EXPECT_ERROR.as_bytes())
     {
-        return Option::None;
+        return PackageCheck::PackageClean;
     }
-    let fields = match package_check(in session) {
+    guard let Option::Some(module) = package_module(in session, in text.as_str()) else {
+        return PackageCheck::PackageClean;
+    };
+    let fields = match package_check(in session, in text.as_str(), in module) {
         ModuleChecks::ModuleAnswered(count, fields) => {
             if count == 0 {
-                return Option::None;
+                return PackageCheck::PackageClean;
             }
             fields
         },
-        ModuleChecks::ModuleUnanswered => return Option::None,
+        ModuleChecks::ModuleUnanswered => return PackageCheck::PackageUnanswered,
     };
     let localized = dh_localize_fields(in session, in fields.as_slice());
     let bytes = localized.as_slice();
@@ -2112,7 +2123,9 @@ fn package_errors(
     first.extend(in bytes[file_end..bytes.len()]);
     let error = first_error(in SEMANTIC, count, in first);
     let below = below_root(in root, in bytes[file_start..file_end]).unwrap_or(0);
-    Option::Some(file_error(in bytes[(file_start +% below)..file_end], sink error))
+    PackageCheck::PackageReported(
+        file_error(in bytes[(file_start +% below)..file_end], sink error),
+    )
 }
 
 // The start of the relative path in `full`, when the file is under `root`.
