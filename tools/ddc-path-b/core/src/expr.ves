@@ -1,0 +1,238 @@
+// Lower children left to right. Each expression emits its own prelude;
+// branches and short-circuit operators decide where that prelude runs.
+use self::catalog::{List, TUPLE};
+use self::atom::atom;
+use self::calls::{call, closure};
+use self::construct::record;
+use self::flow::{block, choose, handler, matching, propagate};
+use self::frame::{Frame, Val, absent, field, indexed, length, never, reject, unit, val, view};
+use self::gen::Gen;
+use self::loops::{each, repeat, transfer};
+use self::ops::{binary, unary};
+use self::tree::{
+    ALL,
+    ARRAY,
+    ATOM,
+    BINARY,
+    BITS,
+    BLOCK,
+    CALL,
+    CAST,
+    CLOSURE,
+    EXIT,
+    FIELD,
+    FOR,
+    FORMAT,
+    HANDLE,
+    IF,
+    INDEX,
+    MATCH,
+    Node,
+    PRODUCT,
+    PROPAGATE,
+    RECORD_VALUE,
+    REPEAT,
+    UNARY,
+    WHILE,
+};
+use self::types::{array, element, prefer};
+
+const EXPRESSION_LIMIT: u64 = 512;
+
+fn product(inout g: Gen, inout f: Frame, parts: List, want: u64) -> Val {
+    if parts.len == 0 {
+        return unit(inout g);
+    }
+    let mut values = ChunkSeq::new[Val]();
+    let mut types = ChunkSeq::new[u64]();
+    for i in 0..parts.len {
+        let id = g.db.get(parts, i);
+        let hint = g.db.arg(want, i);
+        let v = expr(inout g, inout f, id, hint);
+        values.push(v);
+        types.push(v.ty);
+    }
+    let args = g.db.list(in types);
+    let inferred = g.db.tuple(args);
+    let t = prefer(inout g.db, want, inferred);
+    if !g.db.is(t, in TUPLE) {
+        return reject(inout g, in "expected tuple type", t);
+    }
+    let place_value = f.zero(inout g, t);
+    for i in 0..parts.len {
+        let label = g.num(i);
+        let place = field(inout g, place_value, label);
+        let v = values.try_get(i).unwrap_or(absent());
+        f.assign(inout g, place, v);
+    }
+    place_value
+}
+
+fn array_value(inout g: Gen, inout f: Frame, parts: List, want: u64) -> Val {
+    let mut first = absent();
+    let mut ty = want;
+    let count = g.num(parts.len);
+    if !array(in g.db, want) {
+        if parts.len == 0 {
+            return reject(inout g, in "empty untyped array", 0);
+        }
+        let id = g.db.get(parts, 0);
+        first = expr(inout g, inout f, id, 0);
+        let name = g.one(in "array$", count);
+        let ids = g.db.single(first.ty);
+        ty = g.db.apply(name, ids);
+    } else if g.bound(want) != count {
+        return reject(inout g, in "array length mismatch", want);
+    }
+    let t = element(inout g.db, ty);
+    let place_value = f.zero(inout g, ty);
+    for i in 0..parts.len {
+        let id = g.db.get(parts, i);
+        let v = if i == 0 && first.ty != 0 {
+            first
+        } else {
+            expr(inout g, inout f, id, t)
+        };
+        let index = g.num(i);
+        let place = indexed(inout g, place_value, index);
+        f.assign(inout g, place, v);
+    }
+    place_value
+}
+
+fn repeated(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    if !array(in g.db, want) {
+        return reject(inout g, in "untyped repeated array", want);
+    }
+    let n = g.bound(want);
+    if n != x.key {
+        let full = g.db.resolve(f.scope, x.key);
+        let key = match g.db.constants.get(full) {
+            Option::Some(c) => g.db.lex.peek(c.value),
+            Option::None => 0,
+        };
+        if n != key {
+            return reject(inout g, in "array bound mismatch", x.key);
+        }
+    }
+    let t = element(inout g.db, want);
+    let v = expr(inout g, inout f, x.a, t);
+    let place_value = f.zero(inout g, want);
+    let code = f.value(inout g, v, t);
+    f.line(g.three(in "for(v_u64 i=0;i<$;i++)$.data[i]=$;", n, place_value.c, code));
+    place_value
+}
+
+fn subscript(inout g: Gen, inout f: Frame, x: Node) -> Val {
+    let v = expr(inout g, inout f, x.a, 0);
+    let sub = g.t.node(x.b);
+    let word = g.lit(in "u64");
+    if sub.kind == BINARY && g.eq(sub.key, in "..") {
+        let start = expr(inout g, inout f, sub.a, word);
+        let end = g.t.node(sub.b);
+        let stop = if end.kind == ATOM && end.key == 0 {
+            length(inout g, v)
+        } else {
+            expr(inout g, inout f, sub.b, word).c
+        };
+        let t = element(inout g.db, v.ty);
+        let ct = g.ctype(t);
+        let input = view(inout g, v);
+        let slice = g.db.one(in "Slice", t);
+        let code = g.four(in "v_sub($,$,$,sizeof($))", input, start.c, stop, ct);
+        return f.temp(inout g, slice, code);
+    }
+    let index = expr(inout g, inout f, x.b, word);
+    let n = length(inout g, v);
+    f.line(g.two(in "if($>=$)v_panic(\"index outside sequence\");", index.c, n));
+    indexed(inout g, v, index.c)
+}
+
+fn bits(inout g: Gen, inout f: Frame, x: Node) -> Val {
+    let word = g.lit(in "u64");
+    let v = expr(inout g, inout f, x.a, word);
+    let offset = expr(inout g, inout f, x.b, word);
+    let width = expr(inout g, inout f, x.c, word);
+    let ty = g.db.one(in "Option", word);
+    let place_value = f.zero(inout g, ty);
+    let extract = g.four(
+        in "v_extract($,$,$,&$.value.c1.f0)",
+        v.c,
+        offset.c,
+        width.c,
+        place_value.c,
+    );
+    f.line(g.two(in "$.tag=$;", place_value.c, extract));
+    place_value
+}
+
+fn format(inout g: Gen, inout f: Frame, x: Node) -> Val {
+    let byte = g.lit(in "u8");
+    let seq = g.db.one(in "ChunkSeq", byte);
+    let dst = if x.a != 0 {
+        expr(inout g, inout f, x.a, seq)
+    } else {
+        f.zero(inout g, seq)
+    };
+    for i in 0..x.items.len {
+        let item = g.t.node(g.db.get(x.items, i));
+        if item.kind != CALL {
+            return reject(inout g, in "expected a call inside fmt", 0);
+        }
+        call(inout g, inout f, item, 0, dst);
+    }
+    if x.a != 0 { unit(inout g) } else { dst }
+}
+
+fn lower(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    match x.kind {
+        ATOM => atom(inout g, inout f, x.key, want),
+        BLOCK => block(inout g, inout f, x, want),
+        PRODUCT => product(inout g, inout f, x.items, want),
+        ARRAY => array_value(inout g, inout f, x.items, want),
+        REPEAT => repeated(inout g, inout f, x, want),
+        RECORD_VALUE => record(inout g, inout f, x, want),
+        FIELD => {
+            let v = expr(inout g, inout f, x.a, 0);
+            field(inout g, v, x.key)
+        },
+        INDEX => subscript(inout g, inout f, x),
+        CALL => call(inout g, inout f, x, want, absent()),
+        CLOSURE => closure(inout g, inout f, x, want),
+        IF => choose(inout g, inout f, x, want),
+        MATCH => matching(inout g, inout f, x, want),
+        WHILE => repeat(inout g, inout f, x, want),
+        FOR | ALL => each(inout g, inout f, x),
+        EXIT => transfer(inout g, inout f, x),
+        HANDLE => handler(inout g, inout f, x, want),
+        BINARY => binary(inout g, inout f, x, want),
+        UNARY => unary(inout g, inout f, x, want),
+        CAST => {
+            let dest = f.named(inout g, x.key);
+            let v = expr(inout g, inout f, x.a, 0);
+            let c = f.value(inout g, v, dest);
+            f.temp(inout g, dest, c)
+        },
+        PROPAGATE => propagate(inout g, inout f, x.a),
+        BITS => bits(inout g, inout f, x),
+        FORMAT => format(inout g, inout f, x),
+        _ => reject(inout g, in "unexpected expression", x.key),
+    }
+}
+
+pub fn expr(inout g: Gen, inout f: Frame, id: u64, want: u64) -> Val {
+    if !g.db.lex.good() {
+        return never(inout g);
+    }
+    let x = g.t.node(id);
+    if f.depth >= EXPRESSION_LIMIT {
+        return reject(inout g, in "expression depth exceeded", x.key);
+    }
+    f.depth = f.depth +% 1;
+    let v = lower(inout g, inout f, x, want);
+    f.depth = f.depth -% 1;
+    if !g.db.lex.good() && f.diagnostic == 0 {
+        f.diagnostic = g.db.lex.line(x.pos);
+    }
+    v
+}

@@ -1,0 +1,190 @@
+// Derive the required checkout files independently of the translator.
+// The image supplies neither the package list nor a path to a manifest.
+// Use the standard TOML reader on the checkout, then enumerate both native
+// and WASI modules, embeds and system interfaces for each package.
+use @vesper/ddc-audit::Comparison;
+use @vesper-std/bytes::ascii::SLASH;
+use @vesper-std/bytes::views::{ends_with, starts_with};
+use @vesper-std/fs::{IoError, exists, invalid_input, kind_file, kind_symlink, raise_kind};
+use @vesper-std/fs::walk::{entry_count, entry_kind, entry_path, walk};
+use @vesper-std/intern::{Interner, interner_new, symbol_from_id};
+use @vesper-std/sugar::guard;
+use @vesper-std/toml::{Doc, parse};
+use @vesper/tool-kit::report_error;
+use self::files::{MAX_TEXT, as_text, directory, join, load};
+
+const STAGE: Str = "packages/vesper-stage2";
+const DEPENDENCIES: Str = "dependencies";
+const SYSTEM: Str = "vsys";
+const EMBED: Str = "embed";
+const MANIFEST: Str = "Loom.toml";
+
+pub struct Inventory {
+    files: Interner,
+    pub mounted: u64,
+}
+
+impl Inventory {
+    pub fn count(in self) -> u64 {
+        self.files.len()
+    }
+
+    pub fn name(in self, i: u64) -> String eff [Fail[IoError]] {
+        spelling(in self.files, i)
+    }
+
+    pub fn required(in self, in path: Slice[u8]) -> bool {
+        match self.files.lookup_view(in path) {
+            Option::Some(file) => file.index() < self.mounted,
+            Option::None => false,
+        }
+    }
+}
+
+fn spelling(in names: Interner, i: u64) -> String eff [Fail[IoError]] {
+    let mut path = String::new();
+    if i > widen_u64(u32::MAX) || !names.resolve_into(symbol_from_id(wrapping_u32(i)), inout path) {
+        return raise_kind[String](invalid_input());
+    }
+    path
+}
+
+fn modules(in root: Str, in dir: Str, inout files: Interner) eff [Ffi[StdFs], Fail[IoError]] {
+    let folder = join(in root, in dir);
+    let entries = walk(in folder.as_str());
+    for i in 0..entry_count(in entries) {
+        let kind = entry_kind(in entries, i);
+        if kind == kind_symlink() {
+            return raise_kind[()](invalid_input());
+        }
+        if kind != kind_file() {
+            continue;
+        }
+        guard let Option::Some(name) = entry_path(in entries, i) else {
+            return raise_kind[()](invalid_input());
+        };
+        if ends_with(in name.as_bytes(), in ".ves".as_bytes()) {
+            let file = join(in dir, in name.as_str());
+            files.intern(in file.as_str());
+        }
+    }
+}
+
+fn local(in root: Str, in dir: Str, in doc: Doc, node: u32) -> String
+    eff [Ffi[StdFs], Fail[IoError]] {
+    guard let Option::Some(raw) = doc.string_bytes(node) else {
+        return raise_kind[String](invalid_input());
+    };
+    let relative = as_text(in raw.as_slice());
+    if relative.is_empty() || raw.try_get(0) == Option::Some(SLASH) {
+        return raise_kind[String](invalid_input());
+    }
+    let name = join(in dir, in relative.as_str());
+    let absolute = join(in root, in name.as_str());
+    let actual = directory(in absolute.as_str());
+    if !starts_with(in actual.as_bytes(), in root.as_bytes())
+        || actual.as_bytes().try_get(root.len()) != Option::Some(SLASH)
+    {
+        return raise_kind[String](invalid_input());
+    }
+    as_text(in actual.as_bytes()[(root.len() +% 1)..actual.len()])
+}
+
+fn links(in root: Str, in dir: Str, in doc: Doc, parent: u32, in table: Str, inout paths: Interner)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    guard let Option::Some(id) = doc.field(parent, in table) else {
+        return;
+    };
+    guard let Option::Some(entries) = doc.table_values(id) else {
+        return raise_kind[()](invalid_input());
+    };
+    for value in entries.as_slice() {
+        let path = if table == EMBED {
+            value
+        } else {
+            guard let Option::Some(node) = doc.field(value, in "path") else {
+                return raise_kind[()](invalid_input());
+            };
+            node
+        };
+        let name = local(in root, in dir, in doc, path);
+        paths.intern(in name.as_str());
+    }
+}
+
+// The interner doubles as a queue. Resolving a directory already seen
+// leaves its position unchanged, even for shared dependencies.
+fn collect(in root: Str, inout dirs: Interner, inout files: Interner, first: u64)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut i = first;
+    while i < dirs.len() {
+        let dir = spelling(in dirs, i);
+        let path = join(in dir.as_str(), in MANIFEST);
+        let raw = load(in root, in path.as_str(), MAX_TEXT);
+        let doc = parse(in raw.as_slice());
+        guard let Option::Some(parent) = doc.root_id() else {
+            report_error(in path.as_bytes());
+            return raise_kind[()](invalid_input());
+        };
+        files.intern(in path.as_str());
+        links(in root, in dir.as_str(), in doc, parent, in DEPENDENCIES, inout dirs);
+        links(in root, in dir.as_str(), in doc, parent, in SYSTEM, inout files);
+        links(in root, in dir.as_str(), in doc, parent, in EMBED, inout files);
+        let src = join(in dir.as_str(), in "src");
+        modules(in root, in src.as_str(), inout files);
+        let wasi = join(in dir.as_str(), in "src-wasip2");
+        let target = join(in root, in wasi.as_str());
+        if exists(in target.as_str()) {
+            modules(in root, in wasi.as_str(), inout files);
+        }
+        i = i +% 1;
+    }
+}
+
+pub fn check_members(
+    in inventory: Inventory,
+    in root: Str,
+    in comparison: Comparison,
+    in image: Slice[u8],
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    // The image already has unique, strictly ordered names. Membership
+    // plus equal cardinalities proves equality of the two file sets.
+    if inventory.mounted != comparison.file_count() {
+        report_error(in "Stage 2 source file count differs from the checkout".as_bytes());
+        return false;
+    }
+    for i in 0..comparison.file_count() {
+        guard let Option::Some(file) = comparison.file(i) else {
+            return false;
+        };
+        let name = as_text(in image[file.start..file.end]);
+        if !inventory.required(in name.as_bytes()) {
+            report_error(in name.as_bytes());
+            return false;
+        }
+        let bytes = load(in root, in name.as_str(), file.limit -% file.body);
+        if !bytes.as_slice().eq(in image[file.body..file.limit]) {
+            report_error(in name.as_bytes());
+            return false;
+        }
+    }
+    true
+}
+
+pub fn inventory(in root: Str) -> Inventory eff [Ffi[StdFs], Fail[IoError]] {
+    let mut dirs = interner_new();
+    let mut files = interner_new();
+    dirs.intern(in STAGE);
+    collect(in root, inout dirs, inout files, 0);
+    let mounted = files.len();
+    let first = dirs.len();
+    dirs.intern(in "packages/vesper-cli");
+    dirs.intern(in "examples/wal");
+    dirs.intern(in "tools/ddc-path-b");
+    dirs.intern(in "tools/ddc-path-b/replay");
+    dirs.intern(in "tools/ddc-path-b/evidence");
+    dirs.intern(in "tools/ddc-path-b/tests/reports");
+    dirs.intern(in "tools/ddc-path-b/tests/vectors");
+    collect(in root, inout dirs, inout files, first);
+    Inventory { files, mounted }
+}

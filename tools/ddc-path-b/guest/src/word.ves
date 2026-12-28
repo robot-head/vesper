@@ -1,0 +1,203 @@
+// All operations work on unsigned bit patterns. The high bit determines
+// the sign only for signed types. The signed minimum has a representable
+// unsigned magnitude, even when its positive counterpart is out of range.
+use self::{
+    WORD_BITS,
+    WORD_MASK,
+    V_WRAP,
+    V_SATURATE,
+    V_CHECK,
+    V_OVERFLOW,
+    V_RUNTIME,
+    V_ADD,
+    V_SUB,
+    V_MUL,
+    V_DIV,
+    V_REM,
+    V_SHL,
+    V_SHR,
+    V_AND,
+    V_OR,
+    V_XOR,
+};
+
+const HASH_OFFSET: u64 = 14695981039346656037;
+const HASH_PRIME: u64 = 1099511628211;
+
+pub fn hash_word(x: u64) -> u64 {
+    (HASH_OFFSET +% x) *% HASH_PRIME
+}
+
+pub fn trailing(x: u64) -> u32 {
+    if x == 0 {
+        return wrapping_u32(WORD_BITS);
+    }
+    let mut word = x;
+    let mut n: u32 = 0;
+    loop {
+        if (word & 1) != 0 {
+            break;
+        }
+        word = wrapping_shr_u64(word, 1);
+        n = n +% 1;
+    }
+    n
+}
+
+pub fn leading(x: u64) -> u32 {
+    let mut word = x;
+    let mut n = wrapping_u32(WORD_BITS);
+    loop {
+        if word == 0 {
+            break;
+        }
+        word = wrapping_shr_u64(word, 1);
+        n = n -% 1;
+    }
+    n
+}
+
+pub fn ones(x: u64) -> u32 {
+    let mut word = x;
+    let mut n: u32 = 0;
+    loop {
+        if word == 0 {
+            break;
+        }
+        word = word & (word -% 1);
+        n = n +% 1;
+    }
+    n
+}
+
+fn mask_for(bits: u64) -> u64 {
+    wrapping_shr_u64(WORD_MASK, wrapping_u32(WORD_BITS -% bits))
+}
+
+pub fn extract(x: u64, at: u64, bits: u64, inout value: u64) -> bool {
+    if bits == 0 || at >= WORD_BITS || bits > WORD_BITS -% at {
+        return false;
+    }
+    value = wrapping_shr_u64(x, wrapping_u32(at)) & mask_for(bits);
+    true
+}
+
+pub fn rotate(raw: u64, amount: u64, bits: u64, left: bool) -> u64 {
+    let mask = mask_for(bits);
+    let x = raw & mask;
+    let m = amount & (bits -% 1);
+    if m == 0 {
+        return x;
+    }
+    let n = if left { m } else { bits -% m };
+    (wrapping_shl_u64(x, wrapping_u32(n)) | wrapping_shr_u64(x, wrapping_u32(bits -% n))) & mask
+}
+
+pub fn word(
+    op: u32,
+    mode: u32,
+    bits: u64,
+    sign: bool,
+    lhs: u64,
+    rhs: u64,
+    inout fault: u32,
+) -> u64 {
+    if bits == 0 || bits > WORD_BITS || (bits & (bits -% 1)) != 0 {
+        fault = V_RUNTIME;
+        return 0;
+    }
+    let mask = mask_for(bits);
+    let top = wrapping_shl_u64(1, wrapping_u32(bits -% 1));
+    let a = lhs & mask;
+    let na = sign && (a & top) != 0;
+    if op == V_SHL || op == V_SHR {
+        if mode == V_CHECK && rhs >= bits {
+            fault = V_OVERFLOW;
+            return 0;
+        }
+        let n = wrapping_u32(rhs & (bits -% 1));
+        if op == V_SHL {
+            return wrapping_shl_u64(a, n) & mask;
+        }
+        let fill = if na {
+            mask ^ wrapping_shr_u64(mask, n)
+        } else {
+            0
+        };
+        return wrapping_shr_u64(a, n) | fill;
+    }
+    let b = rhs & mask;
+    let nb = sign && (b & top) != 0;
+    let mut negative = na;
+    let mut overflow = false;
+    let mut result: u64 = 0;
+    if op == V_AND {
+        return a & b;
+    }
+    if op == V_OR {
+        return a | b;
+    }
+    if op == V_XOR {
+        return a ^ b;
+    }
+    if op == V_ADD {
+        result = (a +% b) & mask;
+        overflow = if sign {
+            na == nb && na != ((result & top) != 0)
+        } else {
+            result < a
+        };
+    } else if op == V_SUB {
+        result = (a -% b) & mask;
+        overflow = if sign {
+            na != nb && na != ((result & top) != 0)
+        } else {
+            a < b
+        };
+        negative = na || !sign;
+    } else {
+        let x = if na { (0 -% a) & mask } else { a };
+        let y = if nb { (0 -% b) & mask } else { b };
+        if op == V_MUL {
+            result = (a *% b) & mask;
+            negative = na != nb;
+            let bound = if !sign {
+                mask
+            } else if negative {
+                top
+            } else {
+                top -% 1
+            };
+            if mode != V_WRAP && y != 0 {
+                overflow = x > bound / y;
+            }
+        } else if op == V_DIV || op == V_REM {
+            if y == 0 {
+                fault = V_RUNTIME;
+                return 0;
+            }
+            if op == V_DIV && sign && a == top && b == mask {
+                fault = V_OVERFLOW;
+                return 0;
+            }
+            result = if op == V_DIV { x / y } else { x % y };
+            let negate = if op == V_DIV { na != nb } else { na };
+            if negate {
+                result = (0 -% result) & mask;
+            }
+        } else {
+            fault = V_RUNTIME;
+            return 0;
+        }
+    }
+    if overflow && mode == V_CHECK {
+        fault = V_OVERFLOW;
+    }
+    if overflow && mode == V_SATURATE {
+        if negative {
+            return if sign { top } else { 0 };
+        }
+        return if sign { top -% 1 } else { mask };
+    }
+    result
+}

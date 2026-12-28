@@ -1,4 +1,4 @@
--- Appendix A model from the refreshed §41 design, repaired for Lean 4.35.
+-- Appendix A model from the refreshed §41 design, repaired for Lean 4.37.1.
 -- This is the source's small one-binding calculus, not the production compiler.
 -- tLet forces an empty residual frame. Closed programs terminate with preserved
 -- result types and exhaust each freshly minted identity exactly once.

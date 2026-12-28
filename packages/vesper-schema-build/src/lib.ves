@@ -43,16 +43,14 @@ copy enum ManifestError {
     InvalidManifest,
 }
 
-fn package_manifest(
-    in directories: RunDirectories,
-    limit: u64,
-) -> Result[ChunkSeq[u8], ManifestError] eff [Ffi[StdFs]] {
+fn package_manifest(in package_dir: Str, limit: u64) -> Result[ChunkSeq[u8], ManifestError]
+    eff [Ffi[StdFs]] {
     let read_limit = limit +% 1;
     if read_limit == 0 {
         return Result::Err(ManifestError::InvalidManifest);
     }
     let mut path = String::new();
-    path.push_str(in directories.package_dir.as_str());
+    path.push_str(in package_dir);
     path.push_str(in MANIFEST_SUFFIX);
     handle Fail[IoError] in {
         read_path_limit(in path.as_bytes(), read_limit)
@@ -62,11 +60,9 @@ fn package_manifest(
     }
 }
 
-fn package_plan(
-    in directories: RunDirectories,
-    limits: SchemaBuildLimits,
-) -> Result[Plan, ManifestError] eff [Ffi[StdFs]] {
-    let manifest = match package_manifest(in directories, limits.max_manifest_bytes) {
+fn package_plan(in package_dir: Str, limits: SchemaBuildLimits) -> Result[Plan, ManifestError]
+    eff [Ffi[StdFs]] {
+    let manifest = match package_manifest(in package_dir, limits.max_manifest_bytes) {
         Result::Ok(value) => value,
         Result::Err(error) => return Result::Err(error),
     };
@@ -109,7 +105,7 @@ pub fn lower_locked_protobuf_package(
     in foreign: ChunkSeq[ForeignSource],
     limits: ProtobufBuildLimits,
 ) -> Result[LoweredProtobuf, ProtobufBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let plan = match package_plan(in directories, limits) {
+    let plan = match package_plan(in directories.package_dir.as_str(), limits) {
         Result::Ok(value) => value,
         Result::Err(ManifestError::ManifestReadError(error)) =>
             return Result::Err(ProtobufBuildError::ProtobufManifestRead(error)),
@@ -155,13 +151,45 @@ pub fn lower_locked_schema_package(
     in foreign: ChunkSeq[ForeignSource],
     limits: SchemaBuildLimits,
 ) -> Result[LoweredSchema, SchemaBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let plan = match package_plan(in directories, limits) {
-        Result::Ok(value) => value,
-        Result::Err(ManifestError::ManifestReadError(error)) =>
-            return Result::Err(SchemaBuildError::SchemaManifestRead(error)),
-        Result::Err(ManifestError::InvalidManifest) =>
-            return Result::Err(SchemaBuildError::SchemaManifestPlan),
+    let plan = match read_schema_plan(in directories.package_dir.as_str(), limits) {
+        Result::Ok(plan) => plan,
+        Result::Err(error) => return Result::Err(error),
     };
+    lower_planned_schema_package(
+        in directories,
+        in plan,
+        in lock,
+        in releases,
+        in os,
+        in foreign,
+        limits,
+    )
+}
+
+// Validate the manifest before asking the host for access to build artifacts.
+pub fn read_schema_plan(
+    in package_dir: Str,
+    limits: SchemaBuildLimits,
+) -> Result[Plan, SchemaBuildError] eff [Ffi[StdFs]] {
+    match package_plan(in package_dir, limits) {
+        Result::Ok(plan) => Result::Ok(plan),
+        Result::Err(ManifestError::ManifestReadError(error)) =>
+            Result::Err(SchemaBuildError::SchemaManifestRead(error)),
+        Result::Err(ManifestError::InvalidManifest) =>
+            Result::Err(SchemaBuildError::SchemaManifestPlan),
+    }
+}
+
+// Use the same checked plan for request preparation and the authority bounds.
+pub fn lower_planned_schema_package(
+    in directories: RunDirectories,
+    in plan: Plan,
+    in lock: Slice[u8],
+    in releases: Slice[AdmittedGenerator],
+    in os: Slice[u8],
+    in foreign: ChunkSeq[ForeignSource],
+    limits: SchemaBuildLimits,
+) -> Result[LoweredSchema, SchemaBuildError] eff [Ffi[StdFs], Ffi[StdProcess]] {
     let outputs = match execute_schema_plan(
         in plan,
         in lock,
