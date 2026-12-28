@@ -5,13 +5,14 @@
 // written atomically.
 // Packages and erased streams share Stage 2's
 // package lowering, including its closed set of stream implementations.
-use @vesper/ast::{Ast, StmtNode, list_at, list_len, none, type_at, type_name};
+use @vesper/ast::{Ast, DYN_TYPE_NAME, StmtNode, none, type_at, type_name};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str, write_u64};
 use @vesper-std/fs::{IoError, is_file_path, process_id, remove_staged, replace_compiler_output};
 use @vesper-std/sugar::guard;
 use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::wire_views::calls_wire_view;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
@@ -230,28 +231,15 @@ fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-const BOX_TYPE: Str = "Box";
-const OBJECT_TYPE: Str = "dyn";
-
-// Whether `ast` names a `Box[dyn ...]` type.
-fn boxes_objects(in ast: Ast) -> bool {
-    let boxed = match ast.names.lookup(in BOX_TYPE) {
-        Option::Some(s) => s.id(),
-        Option::None => return false,
-    };
-    let object = match ast.names.lookup(in OBJECT_TYPE) {
+// Whether `ast` names a `dyn` type.
+fn names_objects(in ast: Ast) -> bool {
+    let object = match ast.names.lookup(in DYN_TYPE_NAME) {
         Option::Some(s) => s.id(),
         Option::None => return false,
     };
     for i in 0..ast.types.len() {
-        let t = wrapping_u32(i);
-        if type_name(in ast, t) == boxed {
-            let args = type_at(in ast, t).b;
-            if list_len(in ast, args) == 1
-                && type_name(in ast, list_at(in ast, args, 0)) == object
-            {
-                return true;
-            }
+        if type_name(in ast, wrapping_u32(i)) == object {
+            return true;
         }
     }
     false
@@ -320,12 +308,13 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
             in "wasm32-wasip3 requires a component and cannot use VESPER_WASM_THREADS".as_bytes()
         ));
     }
-    // The standalone encoder below builds no object tables, so a module
-    // that boxes a `dyn` value is built as a package too.
-    let needs_objects = options.threads == 0
-        && boxes_objects(in lowered.ast)
+    // The standalone encoder below builds no object tables, and lays a wire
+    // struct out as a plain one, so a module that names a `dyn` type or views
+    // wire bytes is built as a package too.
+    let needs_package = options.threads == 0
+        && (names_objects(in lowered.ast) || calls_wire_view(in text.as_bytes()))
         && lowered.ast.names.lookup(in entry.as_str()) != Option::None;
-    if check_package || needs_objects {
+    if check_package || needs_package {
         return build_as_package(in o, in source, options.threads);
     }
     let mut evidence = ChunkSeq::new[u8]();
