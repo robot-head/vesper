@@ -80,6 +80,7 @@ use self::specialize::{
     capture_param,
     copy_tree,
     direct_callee,
+    expands_widely,
     expr_known_type,
     has_name,
     has_node,
@@ -802,7 +803,7 @@ fn copyable(inout l: L, g: FnR, effect: u32, inout moved: bool) -> bool {
     }
     moved = holds_handler(in l, g);
     if moved {
-        if times_named(in l, g.name) != 1 || !handlers_apart(inout l, g, g.body, effect) {
+        if !handlers_apart(inout l, g, g.body, effect) {
             return false;
         }
     } else if g.generic_count != 0 {
@@ -1386,6 +1387,40 @@ fn thread_state(inout l.{ast, ctx.names}: L, id: u64, state: Capture) {
     let _ = l.ast.exs.try_set(id, block);
 }
 
+// Whether every expression that names the function `fi` calls it, in the
+// handled body `root` or in a `reached` function.
+fn called_only_from(
+    inout l: L,
+    root: u64,
+    in locals: ChunkSeq[u32],
+    in reached: ChunkSeq[Reached],
+    fi: u64,
+) -> bool {
+    let nodes = nodes_of(in l, root);
+    let mut calls = calls_of(in l, in nodes, in locals, fi);
+    for i in 0..reached.len() {
+        if let Option::Some(row) = reached.try_get(i) {
+            let g = l.ast.function(row.function);
+            let inner = bound_names(in l, g);
+            let body = nodes_of(in l, g.body);
+            calls = add(calls, calls_of(in l, in body, in inner, fi));
+        }
+    }
+    calls == times_named(in l, l.ast.function(fi).name)
+}
+
+// How many calls among `nodes` name the function `fi`.
+fn calls_of(in l: L, in nodes: ChunkSeq[u64], in locals: ChunkSeq[u32], fi: u64) -> u64 {
+    let mut count: u64 = 0;
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_CALL && direct_callee(in l, node, in locals) == fi {
+            count = inc(count);
+        }
+    }
+    count
+}
+
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
 // calls itself and every part of it has a shape the rewrite takes.
 fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
@@ -1454,8 +1489,19 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             calls_itself = recursive(inout l, row.function);
         }
     }
-    if !calls_itself {
+    if !calls_itself && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
+    }
+    // A function that holds a handler is rewritten where it is, so only the
+    // calls rewritten here may name it.
+    for i in 0..reached.len() {
+        if let Option::Some(row) = reached.try_get(i) {
+            if row.moved
+                && !called_only_from(inout l, h.body, in locals, in reached, row.function)
+            {
+                return;
+            }
+        }
     }
     let fail = interned(inout l, FAIL_NAME);
     let mut raised = NONE32;
@@ -1573,9 +1619,11 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
 // Rewrites the handlers of the source functions whose handled bodies reach a
 // recursive function.
 pub fn copy_handled_recursion(inout l: L) {
-    let count = l.ast.fns.len();
-    for fi in 0..count {
+    // A rewrite adds functions, which hold the handlers it moved.
+    let mut fi: u64 = 0;
+    while fi < l.ast.fns.len() {
         let f = l.ast.function(fi);
+        fi = inc(fi);
         if !f.has_body || f.constant || f.body == NONE64 {
             continue;
         }

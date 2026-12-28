@@ -979,6 +979,85 @@ fn push_performers(
     }
 }
 
+// How many expressions expanding the functions that perform a handled effect
+// at each of their calls may copy before the handler is rewritten instead. A
+// native build's passes take time that grows with the square of a function's
+// size.
+const EXPANDED_LIMIT: u64 = 16384;
+// Marks a function whose expanded size is not counted yet.
+const UNCOUNTED: u64 = 18446744073709551615;
+
+// Whether expanding the functions that perform `effect` under `root`, each at
+// every call, copies more than `EXPANDED_LIMIT` expressions.
+pub fn expands_widely(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u32) -> bool {
+    let mut reached = ChunkSeq::new[u64]();
+    let mut next: u64 = 0;
+    let nodes = nodes_of(in l, root);
+    push_performers(in l, in nodes, in locals, effect, inout reached);
+    while next < reached.len() {
+        let f = l.ast.function(u64_at(in reached, next));
+        next = inc(next);
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let inner = bound_names(in l, f);
+        let body = nodes_of(in l, f.body);
+        push_performers(in l, in body, in inner, effect, inout reached);
+    }
+    let mut sizes = ChunkSeq::new[u64]();
+    sizes.resize(reached.len(), UNCOUNTED);
+    calls_size(inout l, in nodes, in locals, in reached, inout sizes) > EXPANDED_LIMIT
+}
+
+// The expressions the calls among `nodes` expand, counted no further than
+// past `EXPANDED_LIMIT`.
+fn calls_size(
+    inout l: L,
+    in nodes: ChunkSeq[u64],
+    in locals: ChunkSeq[u32],
+    in reached: ChunkSeq[u64],
+    inout sizes: ChunkSeq[u64],
+) -> u64 {
+    let mut total: u64 = 0;
+    for n in 0..nodes.len() {
+        if total > EXPANDED_LIMIT {
+            break;
+        }
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_CALL {
+            continue;
+        }
+        let callee = direct_callee(in l, node, in locals);
+        if callee == NONE64 {
+            continue;
+        }
+        for i in 0..reached.len() {
+            if u64_at(in reached, i) != callee {
+                continue;
+            }
+            let mut size = u64_at(in sizes, i);
+            if size == UNCOUNTED {
+                // A call back to a function being counted adds nothing: a
+                // recursion is rewritten whatever its size.
+                let _set = sizes.try_set(i, 0);
+                let g = l.ast.function(callee);
+                if g.has_body && g.body != NONE64 {
+                    let inner = bound_names(in l, g);
+                    let body = nodes_of(in l, g.body);
+                    let called = calls_size(inout l, in body, in inner, in reached, inout sizes);
+                    size = add(body.len(), called);
+                } else {
+                    size = 0;
+                }
+                let _counted = sizes.try_set(i, size);
+            }
+            total = add(total, size);
+            break;
+        }
+    }
+    total
+}
+
 // The effect function `fi` handles around its calls of parameter `k`, when the
 // closure whose body is at `root` reaches a function that calls itself and
 // performs it; else NONE. Such a function cannot expand into the handler, so
@@ -1021,7 +1100,9 @@ fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u
     if effect == NONE32 || uses != calls || times_named(in l, f.name) != 1 {
         return NONE32;
     }
-    if reaches_recursion(inout l, root, in locals, effect) {
+    if reaches_recursion(inout l, root, in locals, effect)
+        || expands_widely(inout l, root, in locals, effect)
+    {
         effect
     } else {
         NONE32
