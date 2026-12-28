@@ -87,13 +87,17 @@ use @vesper/lsp-session::{
     package_action_request,
     package_notification,
     package_references_answer,
+    package_references_follow,
     package_references_module,
     package_references_new,
+    package_references_origin,
     package_references_reexport,
     package_references_request,
     package_rename_answer,
+    package_rename_follow,
     package_rename_module,
     package_rename_new,
+    package_rename_origin,
     package_rename_outside,
     package_rename_providers,
     package_rename_public,
@@ -2482,68 +2486,154 @@ fn module_text(in path: Slice[u8], in uri: Slice[u8], in docs: Slice[u8]) -> Opt
     Option::Some(text)
 }
 
-// Offers every module under `sources` to the search, first for re-exports
-// and then for uses.
-fn search_modules(
-    inout job: PackageReferences,
+// What a module keeps in `Modules.pool`, in order.
+const PATH_PART: u64 = 0;
+const URI_PART: u64 = 1;
+const TEXT_PART: u64 = 2;
+const MODULE_PARTS: u64 = 3;
+
+// The modules of a package as a search reads them, packed one after another.
+struct Modules {
+    pool: ChunkSeq[u8],
+    // Where each part ends.
+    ends: ChunkSeq[u64],
+    // The request's document is one of them.
+    held: bool,
+    // The first module that could not be read, or is one too many.
+    unread: ChunkSeq[u8],
+}
+
+fn module_count(in modules: Modules) -> u64 {
+    modules.ends.len() / MODULE_PARTS
+}
+
+// Where part `part` of module `i` lies in the pool.
+fn module_part(in modules: Modules, i: u64, part: u64) -> (u64, u64) {
+    let k = i *% MODULE_PARTS +% part;
+    let from = if k == 0 {
+        0
+    } else {
+        modules.ends.try_get(k -% 1).unwrap_or(0)
+    };
+    (from, modules.ends.try_get(k).unwrap_or(from))
+}
+
+fn add_part(inout modules.{pool, ends}: Modules, in bytes: Slice[u8]) {
+    modules.pool.extend(in bytes);
+    modules.ends.push(modules.pool.len());
+}
+
+// Every module under `sources`, the request's own document as the request
+// holds it. None when the directory cannot be listed.
+@allow(demote_alloc_to_region)
+fn load_modules(
     in sources: Slice[u8],
     windows: bool,
     in current: Slice[u8],
     in selection: ReferencesSelection,
     in docs: Slice[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> Option[Modules] eff [Ffi[StdFs]] {
     let listed = handle Fail[IoError] in {
         Option::Some(walk_path(in sources))
     } with {
         return v => v,
         raise(_, _) => Option::None,
     };
-    let Option::Some(entries) = listed else {
-        return false;
+    let entries = listed?;
+    let mut modules = Modules {
+        pool: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        held: false,
+        unread: ChunkSeq::new[u8](),
     };
-    let mut held = false;
-    for pass in 0..2 {
-        let mut read: u64 = 0;
-        for i in 0..entry_count(in entries) {
-            let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
-            if entry_kind(in entries, i) != kind_file()
-                || !is_source(in name)
-                || read >= MAX_REFERENCE_MODULES
-            {
-                continue;
-            }
-            read = read +% 1;
-            let path = join(in sources, in name, windows);
-            let mut uri = ChunkSeq::new[u8]();
-            let mut text = ChunkSeq::new[u8]();
-            if path.as_slice().eq(in current) {
-                held = true;
-                uri.extend(in selection.uri.as_slice());
-                text.extend(in selection.text.as_slice());
-            } else {
-                push_local_uri(inout uri, in path.as_slice());
-                let Option::Some(found) = module_text(
-                    in path.as_slice(),
-                    in uri.as_slice(),
-                    in docs,
-                ) else {
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        if entry_kind(in entries, i) != kind_file() || !is_source(in name) {
+            continue;
+        }
+        let path = join(in sources, in name, windows);
+        let current_one = path.as_slice().eq(in current);
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        if current_one {
+            uri.extend(in selection.uri.as_slice());
+            text.extend(in selection.text.as_slice());
+        } else {
+            push_local_uri(inout uri, in path.as_slice());
+            let read_text = module_text(in path.as_slice(), in uri.as_slice(), in docs);
+            match read_text {
+                Option::Some(found) => text.extend(in found.as_slice()),
+                Option::None => {
+                    if modules.unread.is_empty() {
+                        modules.unread.extend(in path.as_slice());
+                    }
                     continue;
-                };
-                text.extend(in found.as_slice());
+                },
             }
-            if pass == 0 {
-                package_references_reexport(inout job, in path.as_slice(), in text.as_slice());
-            } else {
-                package_references_module(
-                    inout job,
-                    in uri.as_slice(),
-                    in path.as_slice(),
-                    in text.as_slice(),
-                );
+        }
+        if module_count(in modules) >= MAX_REFERENCE_MODULES {
+            if modules.unread.is_empty() {
+                modules.unread.extend(in path.as_slice());
+            }
+            break;
+        }
+        modules.held = modules.held || current_one;
+        add_part(inout modules, in path.as_slice());
+        add_part(inout modules, in uri.as_slice());
+        add_part(inout modules, in text.as_slice());
+    }
+    Option::Some(modules)
+}
+
+// Follows an imported item towards the module that declares it.
+fn follow_origin(inout job: PackageReferences, in path: Slice[u8], in text: Slice[u8]) -> bool {
+    match package_references_origin(in job, in path, in text) {
+        Option::Some(module) => {
+            package_references_follow(inout job, sink module);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Offers every module to the search: to find the declaring module, then the
+// re-exports, each until nothing changes, and then for uses.
+fn search_modules(inout job: PackageReferences, in modules: Modules) {
+    let count = module_count(in modules);
+    let pool = modules.pool.as_slice();
+    for pass in 0..2 {
+        for _ in 0..count {
+            let mut changed = false;
+            for i in 0..count {
+                let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+                let (from, to) = module_part(in modules, i, TEXT_PART);
+                let moved = if pass == 0 {
+                    follow_origin(inout job, in pool[path_from..path_to], in pool[from..to])
+                } else {
+                    package_references_reexport(
+                        inout job,
+                        in pool[path_from..path_to],
+                        in pool[from..to],
+                    )
+                };
+                changed = changed || moved;
+            }
+            if !changed {
+                break;
             }
         }
     }
-    held
+    for i in 0..count {
+        let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+        let (uri_from, uri_to) = module_part(in modules, i, URI_PART);
+        let (from, to) = module_part(in modules, i, TEXT_PART);
+        package_references_module(
+            inout job,
+            in pool[uri_from..uri_to],
+            in pool[path_from..path_to],
+            in pool[from..to],
+        );
+    }
 }
 
 // Skipped when a repository is searched for uses of a public item.
@@ -2689,6 +2779,68 @@ fn search_repository(
     }
 }
 
+// Follows an imported item towards the module that declares it, for a rename.
+fn follow_renamed_origin(inout job: PackageRename, in path: Slice[u8], in text: Slice[u8]) -> bool {
+    match package_rename_origin(in job, in path, in text) {
+        Option::Some(module) => {
+            package_rename_follow(inout job, sink module);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Offers every module to the rename in the order a search takes them, and
+// gathers each one's edits.
+fn offer_rename_modules(
+    inout job: PackageRename,
+    inout providers: Providers,
+    inout found: RenameFound,
+    in modules: Modules,
+) {
+    let count = module_count(in modules);
+    let pool = modules.pool.as_slice();
+    for pass in 0..2 {
+        if pass == 1 {
+            providers = package_rename_providers(in job);
+        }
+        for _ in 0..count {
+            let mut changed = false;
+            for i in 0..count {
+                let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+                let (from, to) = module_part(in modules, i, TEXT_PART);
+                let moved = if pass == 0 {
+                    follow_renamed_origin(inout job, in pool[path_from..path_to], in pool[from..to])
+                } else {
+                    package_rename_reexport(
+                        in job,
+                        inout providers,
+                        in pool[path_from..path_to],
+                        in pool[from..to],
+                    )
+                };
+                changed = changed || moved;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    for i in 0..count {
+        let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+        let (uri_from, uri_to) = module_part(in modules, i, URI_PART);
+        let (from, to) = module_part(in modules, i, TEXT_PART);
+        package_rename_module(
+            in job,
+            in providers,
+            inout found,
+            in pool[uri_from..uri_to],
+            in pool[path_from..path_to],
+            in pool[from..to],
+        );
+    }
+}
+
 // An item's rename across the modules under the package's `src`, answered in
 // `r#out`. None leaves the request to the session, which answers from the
 // document alone: a local, or a document that is none of them.
@@ -2701,7 +2853,7 @@ fn package_rename(
     in docs: Slice[u8],
     inout r#out: ChunkSeq[u8],
 ) -> Option[u64] eff [Ffi[StdFs]] {
-    let job = package_rename_new(in selection)?;
+    let mut job = package_rename_new(in selection)?;
     let file = handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -2718,68 +2870,23 @@ fn package_rename(
         return Option::None;
     }
     let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
-    let listed = handle Fail[IoError] in {
-        Option::Some(walk_path(in sources.as_slice()))
-    } with {
-        return v => v,
-        raise(_, _) => Option::None,
-    };
-    let Option::Some(entries) = listed else {
+    let loaded = load_modules(
+        in sources.as_slice(),
+        windows,
+        in file.as_slice(),
+        in selection.at,
+        in docs,
+    );
+    let modules = loaded?;
+    if !modules.held {
         return Option::None;
-    };
-    let mut providers = package_rename_providers(in job);
+    }
     let mut found = rename_found_new();
-    let mut held = false;
-    for pass in 0..2 {
-        let mut read: u64 = 0;
-        for i in 0..entry_count(in entries) {
-            let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
-            if entry_kind(in entries, i) != kind_file() || !is_source(in name) {
-                continue;
-            }
-            let module = join(in sources.as_slice(), in name, windows);
-            let mut uri = ChunkSeq::new[u8]();
-            let mut text = ChunkSeq::new[u8]();
-            if module.as_slice().eq(in file.as_slice()) {
-                held = true;
-                uri.extend(in selection.at.uri.as_slice());
-                text.extend(in selection.at.text.as_slice());
-            } else {
-                push_local_uri(inout uri, in module.as_slice());
-                let read_text = module_text(in module.as_slice(), in uri.as_slice(), in docs);
-                let Option::Some(source) = read_text else {
-                    package_rename_unread(inout found, in module.as_slice());
-                    continue;
-                };
-                text.extend(in source.as_slice());
-            }
-            read = read +% 1;
-            if read > MAX_REFERENCE_MODULES {
-                package_rename_unread(inout found, in module.as_slice());
-                break;
-            }
-            if pass == 0 {
-                package_rename_reexport(
-                    in job,
-                    inout providers,
-                    in module.as_slice(),
-                    in text.as_slice(),
-                );
-            } else {
-                package_rename_module(
-                    in job,
-                    in providers,
-                    inout found,
-                    in uri.as_slice(),
-                    in module.as_slice(),
-                    in text.as_slice(),
-                );
-            }
-        }
+    if !modules.unread.is_empty() {
+        package_rename_unread(inout found, in modules.unread.as_slice());
     }
-    if !held {
-        return Option::None;
-    }
+    let mut providers = package_rename_providers(in job);
+    offer_rename_modules(inout job, inout providers, inout found, in modules);
     if package_rename_public(in found) {
         let top = repository_root(in package.as_slice(), windows);
         let import = import_prefix(in manifest);
@@ -2829,17 +2936,20 @@ fn package_references(
         return false;
     }
     let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
-    let held = search_modules(
-        inout job,
+    let loaded = load_modules(
         in sources.as_slice(),
         windows,
         in file.as_slice(),
         in selection,
         in docs,
     );
-    if !held {
+    let Option::Some(modules) = loaded else {
+        return false;
+    };
+    if !modules.held {
         return false;
     }
+    search_modules(inout job, in modules);
     package_references_answer(in job, inout r#out);
     true
 }

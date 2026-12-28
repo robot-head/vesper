@@ -17,7 +17,8 @@ use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{lex, token_end, token_start};
 use @vesper/span::{Position, Range};
-use self::json::{put, put_range, put_string};
+use self::extract::{UTF8_CONTINUATION, UTF8_CONTINUATION_MASK};
+use self::json::{CLOSE_BRACE, ITEM_SEPARATOR, put, put_range, put_string};
 use self::nav::{
     E_BLOCK,
     E_CLOSURE,
@@ -56,6 +57,8 @@ pub const TK_COLON: u8 = 40;
 pub const TK_COLON_COLON: u8 = 41;
 pub const TK_DOT: u8 = 42;
 pub const TK_AT: u8 = 44;
+pub const TK_L_BRACKET: u8 = 36;
+pub const TK_R_BRACKET: u8 = 37;
 const TK_FAT_ARROW: u8 = 47;
 const TK_EOF: u8 = 70;
 
@@ -73,8 +76,6 @@ pub const ROLE_MEMBER: u8 = 4;
 // The root module of a package: `lib.ves` or `main.ves`, named by `self`.
 pub const ROOT_MODULE: Str = "";
 
-const UTF8_CONTINUATION_MASK: u8 = 192;
-const UTF8_CONTINUATION: u8 = 128;
 // Lead bytes from here on encode a character above the basic plane, which
 // takes two UTF-16 units.
 const UTF8_FOUR_BYTES: u8 = 240;
@@ -196,6 +197,12 @@ pub fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i:
     if a != NO_TOKEN_INDEX && b != NO_TOKEN_INDEX {
         r#out.extend(in src[a..b]);
     }
+}
+
+// Whether token `i` is a qualifier that names the root module.
+fn names_root(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
+    spells(in scan, in src, i, in "self".as_bytes())
+        || spells(in scan, in src, i, in "super".as_bytes())
 }
 
 // The first significant token that starts at `at` or later.
@@ -495,6 +502,94 @@ fn bind_generics(
     }
 }
 
+// Whether token `i` starts a declaration that may take generic parameters and
+// whose names the syntax tree does not scope.
+fn generic_item(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
+    spells(in scan, in src, i, in "trait".as_bytes())
+        || spells(in scan, in src, i, in "interface".as_bytes())
+        || spells(in scan, in src, i, in "effect".as_bytes())
+        || spells(in scan, in src, i, in "type".as_bytes())
+        || spells(in scan, in src, i, in "impl".as_bytes())
+}
+
+fn opening(kind: u8) -> bool {
+    kind == TK_L_BRACE || kind == TK_L_PAREN || kind == TK_L_BRACKET
+}
+
+fn closing(kind: u8) -> bool {
+    kind == TK_R_BRACE || kind == TK_R_PAREN || kind == TK_R_BRACKET
+}
+
+// The byte that ends the declaration going on at token `i`: its body's last,
+// or its `;`.
+fn declaration_end(in scan: Scan, i: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut body = false;
+    for k in i..scan.kind.len() {
+        let kind = kind_of(in scan, k);
+        if depth == 0 && kind == TK_L_BRACE {
+            body = true;
+        }
+        if opening(kind) {
+            depth = depth +% 1;
+        } else if closing(kind) {
+            depth = depth -| 1;
+        }
+        if depth == 0 && (kind == TK_SEMI || (body && kind == TK_R_BRACE)) {
+            return at_u64(in scan.end.as_slice(), k);
+        }
+    }
+    at_u64(in scan.end.as_slice(), scan.kind.len() -| 1)
+}
+
+// Binds the parameters in the `[..]` that opens at token `open`: the first
+// name of each entry, in the rest of the declaration.
+fn bind_bracketed(inout scan: Scan, open: u64) {
+    let to = declaration_end(in scan, open);
+    let mut depth: u64 = 0;
+    let mut entry = false;
+    for k in open..scan.kind.len() {
+        let kind = kind_of(in scan, k);
+        if opening(kind) {
+            depth = depth +% 1;
+            entry = depth == 1;
+        } else if closing(kind) {
+            depth = depth -| 1;
+            if depth == 0 {
+                return;
+            }
+        } else if depth == 1 && kind == TK_COMMA {
+            entry = true;
+        } else if entry && identifier(in scan, k) {
+            bind(inout scan, k, at_u64(in scan.start.as_slice(), k), to);
+            entry = false;
+        }
+    }
+}
+
+// Binds the generic parameters of traits, effects, aliases and `impl`s.
+fn bind_item_generics(inout scan: Scan, in src: Slice[u8]) {
+    let mut braces: u64 = 0;
+    for i in 0..scan.kind.len() {
+        let kind = kind_of(in scan, i);
+        if kind == TK_L_BRACE {
+            braces = braces +% 1;
+        } else if kind == TK_R_BRACE {
+            braces = braces -| 1;
+        } else if braces == 0 && generic_item(in scan, in src, i) {
+            // `impl[T]`, or `trait Name[T]`.
+            let open = if spells(in scan, in src, i, in "impl".as_bytes()) {
+                i +% 1
+            } else {
+                i +% 2
+            };
+            if kind_of(in scan, open) == TK_L_BRACKET {
+                bind_bracketed(inout scan, open);
+            }
+        }
+    }
+}
+
 fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
     let node = expr_at(in ast, id);
     let start = widen_u64(node.start);
@@ -577,6 +672,7 @@ pub fn refs_scan(in text: Str) -> Scan {
     };
     add_tokens(inout scan, in tokens);
     assign_roles(inout scan, in src);
+    bind_item_generics(inout scan, in src);
     let lowered = lower_source_tests(in text, false);
     scan.parses = lowered.p.d.code.is_empty() && lowered.desync == 0;
     for i in 0..lowered.ast.fns.len() {
@@ -787,11 +883,16 @@ pub fn refs_symbol(
     if before(in scan, i) == TK_COLON_COLON {
         // `module::item`; a variant or an associated function has an
         // uppercase qualifier and is not resolved.
-        if i < 2 || kind_of(in scan, i -% 2) != TK_LOWER {
+        if i < 2 {
             return Option::None;
         }
         let mut qualifier = ChunkSeq::new[u8]();
-        put_token(inout qualifier, in scan, in src, i -% 2);
+        if !names_root(in scan, in src, i -% 2) {
+            if kind_of(in scan, i -% 2) != TK_LOWER {
+                return Option::None;
+            }
+            put_token(inout qualifier, in scan, in src, i -% 2);
+        }
         return Option::Some(item_symbol(sink name, sink qualifier, false));
     }
     if refs_declares(in scan, in src, in name.as_slice()) {
@@ -861,6 +962,27 @@ fn provides(in providers: Providers, in module: Slice[u8]) -> bool {
     false
 }
 
+// The module this one takes `name` from, when it only imports it under that
+// name.
+pub fn refs_imported_from(
+    in scan: Scan,
+    in src: Slice[u8],
+    in name: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    if refs_declares(in scan, in src, in name) {
+        return Option::None;
+    }
+    for k in 0..scan.use_name.len() {
+        if !scan.use_external.try_get(k).unwrap_or(false)
+            && spells(in scan, in src, at_u64(in scan.use_name.as_slice(), k), in name)
+            && spells(in scan, in src, at_u64(in scan.use_local.as_slice(), k), in name)
+        {
+            return Option::Some(module_of_use(in scan, in src, k));
+        }
+    }
+    Option::None
+}
+
 // Records `module` as a provider of the item when it re-exports it.
 pub fn refs_reexports(
     in scan: Scan,
@@ -868,15 +990,19 @@ pub fn refs_reexports(
     in symbol: Symbol,
     in module: Slice[u8],
     inout providers: Providers,
-) {
+) -> bool {
+    if provides(in providers, in module) {
+        return false;
+    }
     for k in 0..scan.use_name.len() {
-        if !scan.use_public.try_get(k).unwrap_or(false) || provides(in providers, in module) {
-            continue;
-        }
-        if imports(in scan, in src, k, in symbol, in providers) {
+        if scan.use_public.try_get(k).unwrap_or(false)
+            && imports(in scan, in src, k, in symbol, in providers)
+        {
             provide(inout providers, in module);
+            return true;
         }
     }
+    false
 }
 
 // Whether import `k` brings in the item `symbol`.
@@ -899,11 +1025,16 @@ fn imports(
 
 // Whether token `i` follows `provider::`.
 fn qualified_by(in scan: Scan, in src: Slice[u8], i: u64, in providers: Providers) -> bool {
-    if i < 2 || before(in scan, i) != TK_COLON_COLON || kind_of(in scan, i -% 2) != TK_LOWER {
+    if i < 2 || before(in scan, i) != TK_COLON_COLON {
         return false;
     }
     let mut qualifier = ChunkSeq::new[u8]();
-    put_token(inout qualifier, in scan, in src, i -% 2);
+    if !names_root(in scan, in src, i -% 2) {
+        if kind_of(in scan, i -% 2) != TK_LOWER {
+            return false;
+        }
+        put_token(inout qualifier, in scan, in src, i -% 2);
+    }
     provides(in providers, in qualifier.as_slice())
 }
 
@@ -1075,13 +1206,13 @@ pub fn refs_put_locations(
         let end = at_u64(in spans.end.as_slice(), i);
         let range = range_of(in src, inout cursor, start, end);
         if r#out.len() > 1 {
-            r#out.push(44);
+            r#out.push(ITEM_SEPARATOR);
         }
         put(inout r#out, in "{\"range\":");
         put_range(inout r#out, range);
         put(inout r#out, in ",\"uri\":");
         put_string(inout r#out, in uri);
-        r#out.push(125);
+        r#out.push(CLOSE_BRACE);
     }
 }
 
@@ -1114,5 +1245,15 @@ test {
     fn test_item_uses_skip_fields_and_include_types() -> bool {
         let text = "struct Item {\n    item: u64,\n}\n\nfn item(x: Item) -> u64 {\n    x.item\n}\n\nfn two(x: Item) -> u64 {\n    item(x) +% item(x)\n}\n";
         uses_at(in text, 36) == 3 && uses_at(in text, 7) == 3
+    }
+
+    fn test_qualified_and_item_generic_names() -> bool {
+        let text = "fn f() {}\n\nfn g() {\n    self::f();\n}\n\ntrait Codec[V] {\n    fn put(self, value: V);\n}\n";
+        uses_at(in text, 3) == 2 && uses_at(in text, 30) == 2 && uses_at(in text, 50) == 2
+    }
+
+    fn test_locals_of_test_blocks_are_scoped() -> bool {
+        let text = "fn got() {}\n\ntest {\n    fn test_x() -> bool {\n        let got = true;\n        got\n    }\n}\n";
+        uses_at(in text, 58) == 2 && uses_at(in text, 3) == 1
     }
 }
