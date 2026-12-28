@@ -664,7 +664,7 @@ fn poll_fd_timeout(fd: i32, events: u16, timeout_ms: i64) -> Result[bool, IoErro
 }
 
 fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, SocketAddr), IoError]
-    eff [HostPulse] {
+    eff [HostPulse, Async] {
     if fd < 0 {
         return Result::Err(io_error(invalid_input(), 0));
     }
@@ -681,6 +681,12 @@ fn host_udp_recv_datagram(fd: i32, inout dst: Slice[u8]) -> Result[(u64, bool, S
                 let code = os_err_code(e);
                 if code == EINTR_ERR {
                     continue;
+                }
+                if code == EAGAIN_ERR {
+                    match wait_fd_ready(fd, POLLIN_EV) {
+                        Result::Ok(_) => continue,
+                        Result::Err(we) => return Result::Err(we),
+                    }
                 }
                 return Result::Err(map_linux_errno(code));
             },
@@ -865,7 +871,11 @@ pub fn with_pulse_net[T: mod affine, e: eff](
         udp_recv_datagram(sock, max, table, resume) => {
             let mut buf = read_buffer(max);
             let fd = table.udps.try_get(sock).unwrap_or(CLOSED_FD);
-            let res = host_udp_recv_datagram(fd, inout buf.as_slice_mut());
+            let res = if nothing_waits(in table, sock, fd) {
+                Result::Err(io_error(would_block(), 0))
+            } else {
+                host_udp_recv_datagram(fd, inout buf.as_slice_mut())
+            };
             resume(sink read_filled_datagram(sink buf, res), sink table)
         },
         udp_recv_from(sock, max, table, resume) => {
