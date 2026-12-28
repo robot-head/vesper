@@ -5,7 +5,7 @@ import VerifiedCodegen
 
 `VerifiedCodegen.lean` proves the instruction-selection table correct down to
 the abstract machine `M`. This file covers the next step for the AArch64
-target: the 32-bit words `src/verified_codegen/aarch64.rs` writes for each
+target: the 32-bit words `packages/vesper-verified-codegen/src/aarch64.ves` writes for each
 `M` instruction. It follows `CodegenRv64Encoding.lean`.
 
 * `Inst` is the A64 subset the emitter uses, named as in the Arm
@@ -19,18 +19,17 @@ target: the 32-bit words `src/verified_codegen/aarch64.rs` writes for each
   sign extension of the branch and pair offsets). Bitmask immediates are
   decoded only for `N = 1` (a single 64-bit element), the only form the
   emitter writes; the decoder rejects the others rather than misreading them.
-* `encode` is the encoder, field by field like `aarch64.rs`.
+* `encode` is the encoder, field by field like `aarch64.ves`.
 * `decode_encode` proves that every well-formed instruction (registers below
   32, every immediate in its field's range) encodes to a word below `2^32`
   that the specification decodes back to the same instruction.
   `bytes_encode` gives the four little-endian bytes.
-* `emit` is `aarch64::emit` for one `M` instruction, as a list of items;
+* `emit` is `emit` of `aarch64.ves` for one `M` instruction, as a list of items;
   `emit_decodes` proves every word of its layout decodes back.
 * `listing` prints the encoded words of `emit` for sample `M` instructions;
-  `tests/verified_codegen_lean.rs` checks it line for line against
-  `aarch64::encoding_listing()`, which runs the Rust emitter on the same
-  instructions. The theorems are about the Lean encoder; the listing ties the
-  Rust encoder to it on those samples, not in general.
+  `aspect ci test-verified-encodings` runs `emit` of `aarch64.ves` on the same
+  instructions and compares the bytes. The theorems are about the Lean
+  encoder; the listing ties `aarch64.ves` to it on those samples, not in general.
 
 Branch targets: `emit` resolves every branch against a layout where the abort
 exits (labels below `firstFree`) sit just before the instruction and every
@@ -766,7 +765,7 @@ theorem decode_encode (i : Inst) (h : i.Wf) :
 
 theorem encode_lt (i : Inst) (h : i.Wf) : encode i < 2 ^ 32 := (decode_encode i h).1
 
-/-- The four bytes `aarch64.rs` writes reassemble to the encoded word. -/
+/-- The four bytes `aarch64.ves` writes reassemble to the encoded word. -/
 theorem bytes_encode (i : Inst) (h : i.Wf) :
     match bytes (encode i) with
     | [b0, b1, b2, b3] => b0 < 256 ∧ b1 < 256 ∧ b2 < 256 ∧ b3 < 256 ∧
@@ -775,7 +774,7 @@ theorem bytes_encode (i : Inst) (h : i.Wf) :
   have := encode_lt i h
   simp only [bytes]; omega
 
-/-! ## `aarch64::emit` -/
+/-! ## `emit` of `aarch64.ves` -/
 
 /-- `x0`, `x1`, `x2`; the frame pointer `x29`, the link register `x30`, and
 register 31 (`sp` or `xzr` depending on the instruction). -/
@@ -800,9 +799,9 @@ def LT : Nat := 11
 def GT : Nat := 12
 def LE : Nat := 13
 
-/-- `FIRST_FREE_LABEL`: labels below it are the abort exits of
-`TrapKind::ALL` (`tests/verified_codegen_lean.rs` checks the value against the
-Rust constant); every label from it on is a function or block label. -/
+/-- `FIRST_FREE_LABEL`: labels below it are the abort exits of the trap kinds
+(the `T_*` codes of `machine.ves`); every label from it on is a function or
+block label. -/
 def firstFree : Nat := 4
 
 /-- The program-wide abort exits (`TrapKind::label`). -/
@@ -975,7 +974,7 @@ theorem place_wf (n : Nat) (hn : n < 2 ^ 18) :
           (try refine ⟨this, ?_, ?_⟩) <;> (try refine ⟨?_, ?_⟩) <;> split <;> omega
     · exact ih (k + 1) (by simp at hk; omega) (fun it h => hok it (by simp [h])) i hi
 
-/-- `M` operands the Rust emitter can be given: frames hold at most
+/-- `M` operands the emitter can be given: frames hold at most
 `MAX_FRAME_WORDS` (4000) words, so slot, outgoing and incoming indices fit
 the scaled 12-bit offset, and frame sizes fit `sub sp` (below 2^24 bytes). -/
 def mBounded : M → Prop
@@ -1074,7 +1073,7 @@ theorem emit_decodes (m : M) (hm : mBounded m) :
   exact decode_encode i
     (place_wf _ (by have := emit_length m; omega) (emit m) 0 (by omega) (emit_ok m hm) i hi)
 
-/-! ## The printed listing (compared with `aarch64::encoding_listing()`) -/
+/-! ## The printed listing (compared with `aarch64.ves` by `test-verified-encodings`) -/
 
 def hex8 (w : Nat) : String :=
   let d := Nat.toDigits 16 w
