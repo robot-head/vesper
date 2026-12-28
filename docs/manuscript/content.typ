@@ -3885,7 +3885,19 @@ Publication uses Landlock on Linux to restrict the compiler's file and socket ac
 
 To see a withdrawal, stop the server, run `loom-local yank registry @example/codec 2.0.0` and start the server again. A yank appends a revision and leaves the slot occupied. Fetching and validating the existing pin still succeeds. In a fresh copy of `app` with just the manifest and source, the first fetch omits the yanked release. With no other matching version, resolution fails with `no_candidate`.
 
-The HTTP interface accepts uploads and yanks with an action-specific token bound to a client key and a proof of possession on each request. The server remembers proofs only while running and processes one request at a time. This setup exercises the protocol on one machine. With the test provider it cannot establish a publisher's real identity. `serve --github-keys` takes GitHub Actions identity tokens in its place and keeps each scope to the GitHub owner of the same name. `init --kms` puts the daily signing keys in Cloud KMS, while the root and witness keys stay public test keys.
+The HTTP interface accepts uploads, yanks and changes of a package's owners with an action-specific token bound to a client key and a proof of possession on each request. The server remembers proofs only while running and processes one request at a time. This setup exercises the protocol on one machine. With the test provider it cannot establish a publisher's real identity. `serve --github-keys` takes GitHub Actions identity tokens in its place and keeps each scope to the GitHub owner of the same name. `init --kms` puts the daily signing keys in Cloud KMS, while the root and witness keys stay public test keys.
+
+==== Adding, withdrawing and sharing a package
+
+Four commands work against a registry without the server's directory. With the test registry still serving, delete the codec's entry from a copy of `app/Loom.toml`, along with the lockfile, and run
+
+```text
+vesper add @example/codec --manifest app/Loom.toml
+```
+
+The command reads the registry's table, verifies the served evidence as `vesper fetch` does and writes `"@example/codec" = { version = "^2.0.0", effects = [] }`. A release whose ceiling or requested features ask for a capability that `--effects` does not grant is refused, and the manifest stays as it was. The command selects one release for one dependency. The graph check remains the work of `resolve`.
+
+`vesper login`, `vesper yank @scope/name@VERSION --reason TEXT` and `vesper owner list|add|remove` send requests to the `api_url` of the registry. A registry signs in GitHub Actions workflows, so each command asks the runner for an identity token in a job with `id-token: write`, or takes the token in `VESPER_ID_TOKEN`. No credential is stored. `login` only reports the account that the registry reads from the token. The server checks that account against the package's owners for every yank and owner change.
 
 ==== Requirements for hosted publication
 
