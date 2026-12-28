@@ -18,7 +18,7 @@ with `vesper build <package> --link-search <dir>`.
 |---|---|---|
 | `vesper build --lib` | `@vesper/codegen-export` (`packages/vesper-codegen-export`) | Every `pub fn` becomes the C symbol `vesper_<library>_<fn>`. |
 | Interface file | `--interface out.json` | Describes every symbol and type at the boundary (schema `vesper.native.export-abi/<n>`). |
-| Rust binding | `--rust-binding out.rs` | `extern "C"` declarations plus a safe wrapper per function. A function, parameter or field named like a Rust keyword is a raw identifier, or takes a trailing `_` for `crate`, `self`, `Self` and `super`. |
+| Rust binding | `--rust-binding out.rs` | `extern "C"` declarations plus a safe wrapper per function. A function, parameter or field named like a Rust keyword is a raw identifier, or takes a trailing `_` for `crate`, `self`, `Self` and `super`. A tuple of more than eight fields of different types is written as nested tuples, seven fields and then the rest, which cross as the same words. |
 | `vesper-port-abi` | `crates/vesper-port-abi` | The `Abi` trait the bindings use, `ArithOverflow` and `RuntimeError`. It has no dependencies. |
 | `vesper_package`, `vesper_port_object` | `tools/bazel/vesper_port.bzl` | The same compile step in Bazel, with `//:vesper_shipped_compiler`. |
 
