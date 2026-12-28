@@ -54,6 +54,7 @@ use @vesper/codegen-calls::instances::{
     cmp_names,
     concrete,
     discover_roots,
+    handler_inline_row,
     inline_expanded,
     instance_key,
     ivars_new,
@@ -1133,6 +1134,56 @@ fn instance_nested(in p: Program, in names: Names, fi: u64) -> ChunkSeq[u64] {
     r#out
 }
 
+// Adds to `all` what the closure and handler graphs `nested` of an instance
+// call. A callee that performs is expanded where it is called, so its own
+// calls join `all` too, and its graphs join `nested`.
+fn push_nested_callees(
+    inout all: ChunkSeq[u64],
+    inout nested: ChunkSeq[u64],
+    in c: Ctx,
+    in p: Program,
+    in calls: Calls,
+    k: Syms,
+    in rows_by_name: ChunkSeq[u32],
+) {
+    let mut graphs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for q in 0..nested.len() {
+        graphs.push(u64_of(in nested.as_slice(), q));
+    }
+    let mut next: u64 = 0;
+    loop {
+        if next >= graphs.len() {
+            break;
+        }
+        let found = callees(in p, in c.names, in rows_by_name, u64_of(in graphs.as_slice(), next));
+        next = inc(next);
+        for j in 0..found.len() {
+            let x = u64_of(in found.as_slice(), j);
+            if holds(in all, x) {
+                continue;
+            }
+            all.push(x);
+            let source = calls.function(p.function(x).name);
+            if source == NONE32 {
+                continue;
+            }
+            let row = calls.fn_info(source).row;
+            if !handler_inline_row(in c.types, in c.names, in c.world, k, row) {
+                continue;
+            }
+            graphs.push(x);
+            let own = instance_nested(in p, in c.names, x);
+            for q in 0..own.len() {
+                let graph = u64_of(in own.as_slice(), q);
+                if !holds(in nested, graph) {
+                    nested.push(graph);
+                    graphs.push(graph);
+                }
+            }
+        }
+    }
+}
+
 // The prefix of a handled body's or a clause's graph name (place-ir-lower
 // `nested_name`: the prefix, then the body's span as `<start>_<end>`).
 const HANDLER_GRAPH_PREFIX: Str = "$handler_";
@@ -1499,6 +1550,8 @@ fn instance_input(
             all.push(graph);
         }
     }
+    let mut nested = instance_nested(in p, in c.names, fi);
+    push_nested_callees(inout all, inout nested, in c, in p, in calls, k, in rows_by_name);
     // The callees by name, with the instance at its place among them.
     let mut rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     for j in 0..all.len() {
@@ -1531,7 +1584,6 @@ fn instance_input(
     }
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let nested = instance_nested(in p, in c.names, fi);
     section.push(add(inc(rows.len()), nested.len()));
     for q in 0..rows.len() {
         if q == row {
