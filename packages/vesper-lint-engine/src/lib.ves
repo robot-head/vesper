@@ -744,22 +744,53 @@ fn policy_refusal_code(in config: Str) -> Option[u64] {
     }
 }
 
-// The key of the entry `line`, when the policy reader refuses it with
-// `code` as the only entry under `header`; else empty.
-fn refused_key(in header: ChunkSeq[u8], in line: ChunkSeq[u8], code: u64) -> ChunkSeq[u8] {
-    let mut key = ChunkSeq::new[u8]();
+// The name the policy reader refuses with `code` in `entry`, read alone under
+// `header` between `before` and `after`, the inline tables around it; else
+// empty.
+fn refused_key(
+    in header: ChunkSeq[u8],
+    in before: ChunkSeq[u8],
+    in entry: ChunkSeq[u8],
+    in after: ChunkSeq[u8],
+    code: u64,
+) -> ChunkSeq[u8] {
     let mut probe = ChunkSeq::new[u8]();
     probe.extend(in header.as_slice());
     probe.push(LINE_BREAK);
-    probe.extend(in line.as_slice());
+    probe.extend(in before.as_slice());
+    probe.extend(in entry.as_slice());
+    probe.extend(in after.as_slice());
     let refused = match String::from_utf8(in probe.as_slice()) {
         Option::Some(text) => policy_refusal_code(in text.as_str()),
         Option::None => Option::None,
     };
+    let mut key = ChunkSeq::new[u8]();
     if refused.unwrap_or(0) != code {
         return key;
     }
-    for b in line.as_slice() {
+    // An inline table: the name may be one of its entries.
+    let mut opening = ChunkSeq::new[u8]();
+    opening.extend(in before.as_slice());
+    let mut closing = ChunkSeq::new[u8]();
+    closing.push(TABLE_CLOSE);
+    closing.extend(in after.as_slice());
+    let mut inner = ChunkSeq::new[u8]();
+    let mut inside = false;
+    for b in entry.as_slice() {
+        if !inside {
+            opening.push(b);
+            inside = b == INLINE_OPEN;
+        } else if b == ENTRY_SEPARATOR || b == TABLE_CLOSE {
+            let nested = refused_key(in header, in opening, in inner, in closing, code);
+            if !nested.is_empty() {
+                return nested;
+            }
+            inner.clear();
+        } else {
+            inner.push(b);
+        }
+    }
+    for b in entry.as_slice() {
         if b == EQUALS_BYTE {
             break;
         }
@@ -773,6 +804,7 @@ fn refused_key(in header: ChunkSeq[u8], in line: ChunkSeq[u8], code: u64) -> Chu
 // The first key of `config` that the policy reader refuses as an unknown
 // name, or empty.
 fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
+    let none = ChunkSeq::new[u8]();
     let mut header = ChunkSeq::new[u8]();
     let mut line = ChunkSeq::new[u8]();
     for b in config.as_bytes() {
@@ -786,14 +818,14 @@ fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
             header.clear();
             header.extend(in line.as_slice());
         } else if !line.is_empty() {
-            let key = refused_key(in header, in line, code);
+            let key = refused_key(in header, in none, in line, in none, code);
             if !key.is_empty() {
                 return key;
             }
         }
         line.clear();
     }
-    refused_key(in header, in line, code)
+    refused_key(in header, in none, in line, in none, code)
 }
 
 // A policy refusal's message, naming the unknown rule or group.
@@ -7898,6 +7930,9 @@ const LINE_BREAK: u8 = 10;
 const SPACE_BYTE: u8 = 32;
 const EQUALS_BYTE: u8 = 61;
 const TABLE_OPEN: u8 = 91;
+const TABLE_CLOSE: u8 = 125;
+const INLINE_OPEN: u8 = 123;
+const ENTRY_SEPARATOR: u8 = 44;
 
 test {
     fn test_an_unknown_lint_name_is_named() -> bool {
@@ -7906,6 +7941,11 @@ test {
             in lint_policy_refusal(in config).as_slice(),
             in "unknown Vesper lint name: no_such_rule",
         )
+            && contains(
+                in lint_policy_refusal(in "[lints.vesper]\ngroups = { no_such_group = \"warn\" }\n")
+                    .as_slice(),
+                in "unknown Vesper lint group: no_such_group",
+            )
     }
 
     fn test_standalone_lint_document() -> bool {
@@ -7929,7 +7969,7 @@ test {
             .eq(in "policy Syntax: malformed TOML key".as_bytes())
             && lint_policy_refusal(in "[lints.vesper]\nno_such_rule='deny'")
                 .as_slice()
-                .eq(in "policy UnknownRule: unknown Vesper lint name".as_bytes())
+                .eq(in "policy UnknownRule: unknown Vesper lint name: no_such_rule".as_bytes())
             && lint_policy_refusal(in "[package]\nname=4").len() == 0
     }
 
