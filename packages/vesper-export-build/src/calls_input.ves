@@ -20,7 +20,13 @@ use self::verifier_source::verifier_source;
 use @vesper-std/sugar::guard;
 use @vesper-std/sugar::guard;
 use @vesper/check-data::input::put_world;
-use @vesper/check-data::names::{ALLOC_EFFECT, Names, names_new};
+use @vesper/check-data::names::{
+    ALLOC_EFFECT,
+    FOREIGN_EFFECT_PREFIX,
+    Names,
+    TRACE_EFFECT,
+    names_new,
+};
 use @vesper/check-data::types::{
     EffNode,
     FAIL_NAME,
@@ -1027,8 +1033,16 @@ fn calls_input_from_lowered(
     let libraries = called_libraries(in lw.low.program, in lw.low.ctx.names);
     // Executables and libraries alike compile direct calls. A library's
     // exports are planned from its interface, which keeps the declared rows.
-    let direct_rows = !verified && lw.low.native_scalar_handlers;
-    let effect_types = effect_types(inout lw, direct_rows);
+    // The capability verifiers read their rows too, so a verified build
+    // drops only `Alloc`, which a row may always leave out.
+    let trimmed = if !lw.low.native_scalar_handlers {
+        RowTrim::KeepRows
+    } else if verified {
+        RowTrim::HeapOnly
+    } else {
+        RowTrim::Operationless
+    };
+    let effect_types = effect_types(inout lw, trimmed);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
     put_types(inout o, in lw.low.ctx.types);
@@ -1493,8 +1507,6 @@ fn entry_has_pulse_session(in lw: Lowered, in roots: Slice[u8]) -> bool {
 // intact. For the calls input of a native build only, encode the row without
 // such markers. Never infer this from the absence of calls in a particular
 // body.
-const FOREIGN_EFFECT: Str = "Ffi$";
-const TRACE_EFFECT: Str = "Trace";
 
 // Whether `e` is an effect with no operations and no arguments: the builtin
 // `Alloc`, whose heap the process supplies, or a source marker. A capability
@@ -1513,15 +1525,25 @@ fn operation_free(in lw.{low.ast, low.ctx.names}: Lowered, e: EffNode) -> bool {
         && decl.op_count == 0
         && (heap
             || (!decl.linear && decl.generic_count == 0
-                && !lw.low.ctx.names.has_prefix(e.name, in FOREIGN_EFFECT.as_bytes())
+                && !lw.low.ctx.names.has_prefix(e.name, in FOREIGN_EFFECT_PREFIX.as_bytes())
                 && !lw.low.ctx.names.spells(e.name, in TRACE_EFFECT.as_bytes())))
 }
 
-// A closed row without its operation-free effects, which ask nothing of a
+// Which effects with no operation the rows of a calls input leave out.
+copy enum RowTrim {
+    KeepRows,
+    // The builtin `Alloc` alone.
+    HeapOnly,
+    // Every one ([`operation_free`]).
+    Operationless,
+}
+
+// A closed row without the effects `trim` leaves out, which ask nothing of a
 // caller, whatever else the row holds.
 fn without_operation_free(
     inout lw.{low.ctx.types, low.ast, low.ctx.names}: Lowered,
     id: u32,
+    trim: RowTrim,
 ) -> u32 {
     let row = lw.low.ctx.types.row(id);
     if row.tail != 0 || row.n == 0 {
@@ -1531,7 +1553,12 @@ fn without_operation_free(
     let mut kept = ChunkSeq::new[EffNode]();
     for i in 0..widen_u64(row.n) {
         let e = lw.low.ctx.types.effect_at(add(widen_u64(row.a), i));
-        if operation_free(in lw, e) {
+        let ambient = match trim {
+            RowTrim::KeepRows => false,
+            RowTrim::HeapOnly => lw.low.ctx.names.spells(e.name, in ALLOC_EFFECT.as_bytes()),
+            RowTrim::Operationless => true,
+        };
+        if ambient && operation_free(in lw, e) {
             continue;
         }
         let start = n32(args.len());
@@ -1557,7 +1584,7 @@ fn without_operation_free(
 // function lowered from it.
 fn effect_types(
     inout lw.{low.ast, low.ctx.names, low.ctx.types, low.program}: Lowered,
-    direct_rows: bool,
+    trim: RowTrim,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name = take_vector[u32](inout lw.low.ctx.types.work.ids);
@@ -1566,10 +1593,9 @@ fn effect_types(
             Option::Some(f) => (f.name, f.effects),
             Option::None => (0, 0),
         };
-        let abi = if direct_rows {
-            without_operation_free(inout lw, row)
-        } else {
-            row
+        let abi = match trim {
+            RowTrim::KeepRows => row,
+            _ => without_operation_free(inout lw, row, trim),
         };
         let ty = lw.low.ctx.types.row_type(abi);
         r#out.push(ty);
@@ -1604,7 +1630,7 @@ fn effect_types(
 pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
     let mut lw = checked;
     let views = element_view_sites(in lw);
-    let rows = effect_types(inout lw, false);
+    let rows = effect_types(inout lw, RowTrim::KeepRows);
     guard let Option::Some(facts) = replay_facts(inout lw, in os) else {
         return ChunkSeq::new[u8]();
     };
