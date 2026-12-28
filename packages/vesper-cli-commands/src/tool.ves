@@ -6,7 +6,7 @@
 // both run it.
 use @vesper-std/sugar::guard;
 use @vesper-std/env::{current_exe_bytes, os, os_windows, var_bytes};
-use @vesper-std/fs::{IoError, canonicalize_path, is_executable_path, not_found};
+use @vesper-std/fs::{IoError, canonicalize_path, is_executable_path, is_file_path, not_found};
 use @vesper-std/process::{
     arg_bytes as proc_arg,
     command_path,
@@ -40,6 +40,8 @@ use super::schema_semver::{
 
 // A child killed by a signal exits with SIGNAL_EXIT_BASE plus the signal.
 const SIGNAL_EXIT_BASE: i64 = 128;
+// A package's lockfile, which `build --tee` measures.
+const PACKAGE_LOCK: Str = "/Loom.lock";
 // Names this executable to every tool it runs, so a tool that asks the
 // compiler (`vesper tool-facts`) asks this one.
 const COMPILER_ENV: Str = "VESPER_COMPILER";
@@ -329,18 +331,20 @@ pub fn run_tool(in binary: Slice[u8], in args: Args) -> i64
 }
 
 // `vesper build --tee`'s measurement:
-// `vesper-tee measure <path>` with the CLI's standard streams; 0,
-// or 1 once its error is printed.
-pub fn measure_tee(in path: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+// `vesper-tee measure <path> [<root>/Loom.lock]` with the CLI's standard
+// streams; 0, or 1 once its error is printed. `root` is the directory of the
+// built package, or empty for a build of no package.
+pub fn measure_tee(in path: Slice[u8], in root: Slice[u8]) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     handle Fail[PrintFailed] in {
-        tee_measure(in path)
+        tee_measure(in path, in root)
     } with {
         return v => v,
         raise(failure, _) => print_panic(failure),
     }
 }
 
-fn tee_measure(in path: Slice[u8]) -> i64
+fn tee_measure(in path: Slice[u8], in root: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     let binary = locate(in "tee".as_bytes());
     if binary.is_empty() {
@@ -349,6 +353,14 @@ fn tee_measure(in path: Slice[u8]) -> i64
     let mut command = command_path(in binary.as_slice());
     proc_arg(inout command, in "measure".as_bytes());
     proc_arg(inout command, in path);
+    if !root.is_empty() {
+        let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        lock.extend(in root);
+        lock.extend(in PACKAGE_LOCK.as_bytes());
+        if is_file_path(in lock.as_slice()) {
+            proc_arg(inout command, in lock.as_slice());
+        }
+    }
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => return spawn_failed(in binary.as_slice(), e),
