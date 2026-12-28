@@ -29,16 +29,16 @@ use @vesper/front::lex::{
 };
 use @vesper/front::parse::{
     after_phrase_group,
-    contextual_name,
     ends_bracketed_head,
     for_pattern_start,
     hard_depth,
-    jump_end,
+    jump_delimiter,
+    lower_name_kind,
     parse_surface_tokens,
     parse_tokens,
     phrase_operand,
     token_index,
-    tuple_type_at,
+    tuple_type_within,
     yield_operand_after_binding,
 };
 use @vesper/front::tree::{Event, NodeKind};
@@ -270,9 +270,16 @@ enum SurfaceWord: _ {
     Calc = 141,
 }
 
-const WORD_LEN_7: u64 = 7;
-const WORD_LEN_9: u64 = 9;
-const WORD_LEN_11: u64 = 11;
+const FROM_WORD: Str = "from";
+const LIFO_WORD: Str = "lifo";
+const CALC_WORD: Str = "calc";
+const PINNED_WORD: Str = "pinned";
+const MEASURE_WORD: Str = "measure";
+const PORTABLE_WORD: Str = "portable";
+const QUOTIENT_WORD: Str = "quotient";
+const CONTENDED_WORD: Str = "contended";
+const UNORDERED_WORD: Str = "unordered";
+const UNCONTENDED_WORD: Str = "uncontended";
 
 // CST and raw token streams use the front end's contextual spellings.
 // Only the names with an extra highlighting role need a spelling here.
@@ -290,53 +297,53 @@ fn word_of(in src: Slice[u8], s: u64, e: u64) -> u8 {
         return word;
     }
     let name = src[s..e];
-    if n == 3 {
+    if n == GEN_WORD.len() {
         if name.eq(in GEN_WORD.as_bytes()) {
             return SurfaceWord::Gen;
         }
-    } else if n == 4 {
-        if name.eq(in "from".as_bytes()) {
+    } else if n == FROM_WORD.len() {
+        if name.eq(in FROM_WORD.as_bytes()) {
             return SurfaceWord::From;
         }
-        if name.eq(in "lifo".as_bytes()) {
+        if name.eq(in LIFO_WORD.as_bytes()) {
             return SurfaceWord::Lifo;
         }
-        if name.eq(in "calc".as_bytes()) {
+        if name.eq(in CALC_WORD.as_bytes()) {
             return SurfaceWord::Calc;
         }
-    } else if n == 5 {
+    } else if n == YIELD_WORD.len() {
         if name.eq(in YIELD_WORD.as_bytes()) {
             return SurfaceWord::Yield;
         }
         if name.eq(in PROOF_WORD.as_bytes()) {
             return SurfaceWord::Proof;
         }
-        if name.eq(in "ghost".as_bytes()) {
+        if name.eq(in GHOST_WORD.as_bytes()) {
             return SurfaceWord::Ghost;
         }
-    } else if n == 6 {
-        if name.eq(in "pinned".as_bytes()) {
+    } else if n == PINNED_WORD.len() {
+        if name.eq(in PINNED_WORD.as_bytes()) {
             return SurfaceWord::Pinned;
         }
-    } else if n == WORD_LEN_7 {
-        if name.eq(in "measure".as_bytes()) {
+    } else if n == MEASURE_WORD.len() {
+        if name.eq(in MEASURE_WORD.as_bytes()) {
             return SurfaceWord::Measure;
         }
-    } else if n == 8 {
-        if name.eq(in "portable".as_bytes()) {
+    } else if n == PORTABLE_WORD.len() {
+        if name.eq(in PORTABLE_WORD.as_bytes()) {
             return SurfaceWord::Portable;
         }
-        if name.eq(in "quotient".as_bytes()) {
+        if name.eq(in QUOTIENT_WORD.as_bytes()) {
             return SurfaceWord::Quotient;
         }
-    } else if n == WORD_LEN_9 {
-        if name.eq(in "contended".as_bytes()) {
+    } else if n == CONTENDED_WORD.len() {
+        if name.eq(in CONTENDED_WORD.as_bytes()) {
             return SurfaceWord::Contended;
         }
-        if name.eq(in "unordered".as_bytes()) {
+        if name.eq(in UNORDERED_WORD.as_bytes()) {
             return SurfaceWord::Unordered;
         }
-    } else if n == WORD_LEN_11 && name.eq(in "uncontended".as_bytes()) {
+    } else if n == UNCONTENDED_WORD.len() && name.eq(in UNCONTENDED_WORD.as_bytes()) {
         return SurfaceWord::Uncontended;
     }
     0
@@ -545,8 +552,7 @@ enum RoleSource: _ {
     SyntaxTree = 0,
     TokenStream = 1,
     CompactSyntax = 2,
-    RecoveredSyntax = 3,
-    CoreTree = 4,
+    CoreTree = 3,
 }
 
 enum Header: _ {
@@ -558,12 +564,16 @@ enum Header: _ {
     ValueFields = 5,
     TypeAlias = 6,
     Implementation = 7,
+    Macro = 8,
+    Constant = 9,
 }
 
 fn type_slot(in sk: ChunkSeq[u8], p: u64, header: u8) -> bool {
     let owner = sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0);
-    if owner != K_LOWER && !contextual_name(owner) {
-        return header == Header::Parameters && owner == K_R_BRACE;
+    if !lower_name_kind(owner) {
+        return header == Header::Parameters
+            && (owner == K_R_BRACE || owner == K_R_BRACKET || owner == K_SELF_KW)
+            || header == Header::Constant && owner == K_UPPER;
     }
     let context = sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0);
     header == Header::Parameters
@@ -585,19 +595,25 @@ struct PhraseCursor {
 // The CST supplies these roles directly outside recovery.
 struct SyntaxScan {
     incomplete: bool,
+    attribute_depth: u64,
     sugar: bool,
     declares_phrases: bool,
     sugar_depth: u64,
     pattern_depth: u64,
+    match_pending: bool,
+    first_arm: u64,
     condition_let: bool,
     condition_value: u64,
     header: u8,
     value_depth: u64,
+    nested_fields: u64,
     tuple_depth: u64,
     argument_depth: u64,
     row_depth: u64,
     fn_type: bool,
+    invalid_parameter_type: bool,
     closure_parameters: bool,
+    operand_depth: u64,
     phrase_depth: u64,
     continuation: u64,
 }
@@ -668,8 +684,33 @@ fn advance_syntax(
     } else if k == K_SEMI || k == K_L_BRACE || k == K_R_BRACE || k == K_EQ {
         scan.closure_parameters = false;
     }
+    if k == K_L_PAREN
+        && (scan.attribute_depth != 0
+            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_AT)
+    {
+        scan.attribute_depth = scan.attribute_depth +% 1;
+    } else if k == K_R_PAREN && scan.attribute_depth > 0 {
+        scan.attribute_depth = scan.attribute_depth -% 1;
+    } else if k == K_SEMI {
+        scan.attribute_depth = 0;
+    }
+    // A ghost parameter modifier goes before the name. After a colon a
+    // second type makes the remainder of the signature a recovery group.
+    if k == K_LOWER
+        && before == K_COLON
+        && scan.header == Header::Parameters
+        && (after == K_LOWER
+            || after == K_UPPER
+            || after == K_L_PAREN
+            || after == K_L_BRACKET && sig_kind(in sk.as_slice(), p, THIRD_AHEAD) == K_SEMI)
+        && is(in src, s, e, in GHOST_WORD.as_bytes())
+    {
+        scan.invalid_parameter_type = true;
+    } else if k == K_FN || k == K_L_BRACE || k == K_R_BRACE {
+        scan.invalid_parameter_type = false;
+    }
     if k == K_FN {
-        scan.fn_type = after == K_L_PAREN;
+        scan.fn_type = after == K_L_PAREN || after == K_AT;
     } else if k == K_L_BRACE || k == K_SEMI || k == K_R_PAREN && scan.tuple_depth == 0 {
         scan.fn_type = false;
     }
@@ -680,7 +721,12 @@ fn advance_syntax(
         if before == K_EFF || scan.row_depth > 0 {
             scan.row_depth = scan.row_depth +% 1;
         }
-        if scan.argument_depth != 0 || type_application(in scan, in sk, p, before) {
+        if scan.argument_depth != 0
+            || type_application(in scan, in sk, p, before)
+            || (before == K_COLON || before == K_ARROW)
+                && (after == K_UPPER || after == K_LOWER)
+                && word_at_sig(in src, in t, in sig, p +% SECOND_AHEAD) == w_as()
+        {
             scan.argument_depth = scan.argument_depth +% 1;
         }
     } else if k == K_R_BRACKET {
@@ -700,12 +746,16 @@ fn advance_syntax(
             || before == K_LOWER && scan.header == Header::Implementation
             || before == K_L_BRACKET
                 && (scan.argument_depth > 0
-                    || tuple_type_at(
-                        in t,
-                        w32(in sig.as_slice(), p),
-                        w32(in sig.as_slice(), p) +% TUPLE_LOOKAHEAD,
-                    ))
+                    || tuple_type_within(in t, w32(in sig.as_slice(), p), TUPLE_LOOKAHEAD))
             || before == K_FN
+            || scan.fn_type
+                && before == K_LOWER
+                && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_PLUS
+            || before == K_LOWER
+                && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_ARROW
+                && word_at_sig(in src, in t, in sig, p -% 1) == SurfaceWord::Ghost
+            || before == K_UPPER
+                && sig_is_word(in src, in t, in sig, p -% HEAD_LOOKBEHIND, in DYN_WORD.as_bytes())
             || before == K_UPPER
                 && scan.header == Header::Fields
                 && (sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_L_BRACE
@@ -726,8 +776,27 @@ fn advance_syntax(
     }
     // An anonymous function type can itself be a field. Keep the
     // enclosing declaration active through its parameter list.
-    if k == K_FN && after != K_L_PAREN {
+    if k == K_FN && !scan.fn_type {
         scan.header = Header::Function;
+    } else if k == K_LOWER
+        && after == K_LOWER
+        && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_L_PAREN
+        && is(in src, s, e, in MACRO_WORD.as_bytes())
+    {
+        scan.header = Header::Macro;
+    } else if k == K_LOWER
+        && after == K_UPPER
+        && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_COLON
+        && is(in src, s, e, in CONSTANT_WORD.as_bytes())
+    {
+        scan.header = Header::Constant;
+    } else if k == K_EQ && scan.header == Header::Constant {
+        scan.header = Header::Outside;
+    } else if scan.header == Header::Macro && k == K_L_BRACE {
+        // A surface macro owns its entire template as raw tokens.
+        // A partial quote here cannot start a phrase or a tagged literal.
+        in_header = true;
+        scan.header = Header::Outside;
     } else if k == K_IMPL {
         scan.header = Header::Implementation;
     } else if k == K_STRUCT || k == K_ENUM {
@@ -736,6 +805,19 @@ fn advance_syntax(
         scan.header = Header::Parameters;
     } else if k == K_L_BRACE && scan.header == Header::Record {
         scan.header = Header::Fields;
+    } else if k == K_FAT_ARROW && scan.header == Header::Fields {
+        // A lazy variant's dispatch body is an expression.
+        scan.header = Header::Outside;
+        scan.nested_fields = 0;
+    } else if k == K_L_BRACE
+        && (scan.header == Header::Fields && (before == K_UPPER || before == K_COLON)
+            || scan.header == Header::Parameters && (before == K_COLON || before == K_DOT))
+    {
+        // Nested enum fields, refinements and projection lists don't
+        // close the enclosing declaration.
+        scan.nested_fields = scan.nested_fields +% 1;
+    } else if k == K_R_BRACE && scan.nested_fields > 0 {
+        scan.nested_fields = scan.nested_fields -% 1;
     } else if scan.header == Header::ValueFields && k == K_L_BRACE {
         scan.value_depth = scan.value_depth +% 1;
     } else if scan.header == Header::ValueFields && k == K_R_BRACE && scan.value_depth > 1 {
@@ -744,18 +826,40 @@ fn advance_syntax(
         && before == K_UPPER
         && (sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_EQ
             || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_LET
-            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_RETURN)
+            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_RETURN
+            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_COLON_COLON
+            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_FAT_ARROW)
     {
         scan.header = Header::ValueFields;
         scan.value_depth = 1;
-    } else if k == K_SEMI || k == K_R_BRACE && !projection || k == K_L_BRACE && before != K_DOT {
+    } else if k == K_SEMI && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) != K_L_BRACKET
+        || k == K_R_BRACE && !projection
+        || k == K_L_BRACE && before != K_DOT
+    {
+        scan.nested_fields = 0;
         scan.header = Header::Outside;
+    }
+    if k == K_MATCH {
+        scan.match_pending = true;
+    } else if scan.match_pending && (k == K_L_BRACE || k == K_SEMI || k == K_R_BRACE) {
+        if k == K_L_BRACE {
+            scan.first_arm = p +% 1;
+        }
+        scan.match_pending = false;
     }
     // A brace after the value in an if-let or while-let header
     // opens the body. The value can be a plain name like gen.
     if k == K_LET {
         scan.condition_let = before == K_IF
             || (before == K_LOWER && word_at_sig(in src, in t, in sig, p -% 1) == w_while());
+    } else if k == K_EQ
+        && !scan.condition_let
+        && (sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_IF
+            || p == scan.condition_value +% 1 && scan.condition_value < p)
+    {
+        // Editing an equality into an assignment cannot make the
+        // condition's last name the head of a braced phrase.
+        scan.condition_value = p +% 1;
     } else if scan.condition_let && (k == K_EQ || k == K_SEMI) {
         if k == K_EQ {
             scan.condition_value = p +% 1;
@@ -796,6 +900,28 @@ fn advance_syntax(
         in_header = false;
     } else if k == K_ELSE && p == scan.continuation {
         in_header = true;
+    } else if k == K_WITH
+        && (before == K_L_BRACE || before == K_SEMI || before == K_R_BRACE)
+        && phrase_operand(after)
+    {
+        // At statement start the surface parser collects "with model ..."
+        // as a phrase. In an initializer the scoped block is parsed instead.
+        in_header = true;
+    }
+    // A pass mode consumes a postfix operand. A following block belongs
+    // to the operand, so its statements have ordinary syntax roles.
+    // Resume the header at the matching brace so a second block is
+    // still the raw phrase body.
+    if k == K_L_BRACE
+        && (scan.operand_depth > 0
+            || in_header
+                && (before == K_IN || before == K_INOUT || before == K_SINK || before == K_OUT))
+    {
+        scan.operand_depth = scan.operand_depth +% 1;
+        in_header = false;
+    } else if k == K_R_BRACE && scan.operand_depth != 0 {
+        scan.operand_depth = scan.operand_depth -% 1;
+        in_header = scan.operand_depth == 0;
     }
     if k == K_L_BRACE && (in_header || scan.phrase_depth > 0) {
         in_header = false;
@@ -828,6 +954,16 @@ fn recovered_annotation(
             && (after == K_L_BRACE || after == K_EFF || after == K_LOWER)
 }
 
+// A refinement binder appears in an annotation, return type or alias.
+// A field initializer such as Flags { value: lo | hi } is a value.
+fn refinement_slot(in sk: Slice[u8], p: u64) -> bool {
+    if sig_kind(in sk, p -% DECL_LOOKBEHIND, 0) != K_L_BRACE {
+        return false;
+    }
+    let before = sig_kind(in sk, p -% DECL_LOOKBEHIND -% 1, 0);
+    before == K_COLON || before == K_ARROW || before == K_EQ
+}
+
 // Distinguish type slots from value expressions after the same
 // punctuation. A projection can end in a brace before its annotation.
 fn compact_annotation(
@@ -855,9 +991,19 @@ fn compact_annotation(
         || before == K_EQ && scan.header == Header::TypeAlias
         || scan.header == Header::Implementation
             && (before == K_IMPL
+                || before == K_R_BRACKET
+                    && (after == K_L_BRACKET
+                        || after == K_LOWER && word_at_sig(in src, in t, in sig, p +% 1) == w_for())
                 || before == K_LOWER && word_at_sig(in src, in t, in sig, p -% 1) == w_for())
         || scan.tuple_depth > 0 && scan.row_depth != 1 && parameter_slot(before) && after != K_COLON
-        || before == K_COLON && (scan.closure_parameters || type_slot(in sk, p, scan.header)))
+        || before == K_COLON
+            && (scan.closure_parameters
+                || type_slot(in sk, p, scan.header)
+                || scan.header == Header::Record
+                    && after == K_L_BRACE
+                    && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_ENUM
+                    && !is(in src, s, e, in INFER_WORD.as_bytes())
+                || after == K_PIPE && refinement_slot(in sk.as_slice(), p)))
         && (is_primitive_word(word)
             || after == K_EOF
             || !scan.incomplete
@@ -885,6 +1031,11 @@ fn compact_phrase_role(
     // A field initializer starts an expression. A field
     // declaration at the same punctuation starts a type.
     let expression = suspension_start(before)
+        || after == K_L_BRACE
+            && (before == K_OR
+                && suspension_start(sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0))
+                || before == K_PIPE
+                    && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_COLON)
         || before == K_COLON && scan.header == Header::ValueFields;
     let mut role = token_stream_role(
         in src,
@@ -901,6 +1052,36 @@ fn compact_phrase_role(
         operand || phrase.in_header && after == K_STRING,
         sig_kind(in sk.as_slice(), p, SECOND_AHEAD),
     );
+    // An attribute group holds keys and values, not phrase skeletons.
+    // Before a loop or match body a borrowed place is not a tagged literal.
+    if scan.attribute_depth != 0
+        || !scan.sugar
+            && after == K_L_BRACE
+            && (before == K_IN || before == K_INOUT)
+            && !suspension_start(sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0))
+    {
+        return Role::Plain;
+    }
+    if !scan.sugar
+        && before == K_COMMA
+        && after == K_UPPER
+        && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_L_PAREN
+        && sig_kind(in sk.as_slice(), p, FOURTH_AHEAD) != K_COLON
+        && p >= phrase.scanned_to
+    {
+        // A phrase pattern can wrap a constructor in any match arm.
+        phrase.scanned_to = past_group(
+            in sk.as_slice(),
+            p +% SECOND_AHEAD,
+            ns,
+            K_L_PAREN,
+            K_R_PAREN,
+        );
+        let next = sig_kind(in sk.as_slice(), phrase.scanned_to, 0);
+        if next == K_FAT_ARROW || next == K_IF {
+            return Role::Phrase;
+        }
+    }
     if !scan.sugar
         && !phrase.in_header
         && after == K_L_PAREN
@@ -913,10 +1094,20 @@ fn compact_phrase_role(
         // Skip each group once, even on unmatched input.
         phrase.scanned_to = past_group(in sk.as_slice(), p +% 1, ns, K_L_PAREN, K_R_PAREN);
         let next = sig_kind(in sk.as_slice(), phrase.scanned_to, 0);
-        if next == K_L_BRACE
-            && (scan.continuation == p
-                || w32(in sig.as_slice(), phrase.scanned_to)
-                    > w32(in sig.as_slice(), phrase.scanned_to -% 1) +% 1)
+        if (p == scan.first_arm || before == K_RETURN) && (next == K_FAT_ARROW || next == K_IF)
+            || before == K_L_PAREN
+                && next == K_R_PAREN
+                && sig_kind(in sk.as_slice(), phrase.scanned_to, 1) == K_FAT_ARROW
+        {
+            // A lower-case head with a parenthesized pattern in a
+            // match arm is a phrase. Handler operations remain calls.
+            return Role::Phrase;
+        }
+        if next == K_LOWER && before != K_EQ
+            || next == K_L_BRACE
+                && (scan.continuation == p
+                    || w32(in sig.as_slice(), phrase.scanned_to)
+                        > w32(in sig.as_slice(), phrase.scanned_to -% 1) +% 1)
             || next != K_ELSE
                 && phrase_operand(next)
                 && w32(in sig.as_slice(), phrase.scanned_to)
@@ -948,13 +1139,18 @@ fn compact_phrase_role(
     }
     if role != Role::Call
         && (after == K_LOWER || literal_kind(after))
-        && (before == K_LOWER
-            && word_at_sig(in src, in t, in sig, p -% 1) == w_for()
-            && is_loop_keyword(
-                w_for(),
-                sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0),
-                K_LOWER,
-            )
+        && ((before == K_L_PAREN || before == K_COMMA)
+            && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_COMMA
+            && sig_kind(in sk.as_slice(), p, THIRD_AHEAD) == K_LOWER
+            && sig_kind(in sk.as_slice(), p, FOURTH_AHEAD) == K_R_PAREN
+            && sig_kind(in sk.as_slice(), p, FOURTH_AHEAD +% 1) == K_FAT_ARROW
+            || before == K_LOWER
+                && word_at_sig(in src, in t, in sig, p -% 1) == w_for()
+                && is_loop_keyword(
+                    w_for(),
+                    sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0),
+                    K_LOWER,
+                )
             || before == K_COLON && scan.header == Header::ValueFields
             || (before == K_L_PAREN || before == K_COMMA)
                 && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_R_PAREN
@@ -977,7 +1173,7 @@ fn compact_phrase_role(
     }
     if !scan.sugar
         && before == K_LOWER
-        && after == K_LOWER
+        && (after == K_LOWER || after == K_UPPER)
         && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_LET
         && word_at_sig(in src, in t, in sig, p -% 1) == w_mut()
     {
@@ -1008,11 +1204,16 @@ fn compact_phrase_role(
             phrase.in_header = word != SurfaceWord::Yield
                 && (word != SurfaceWord::Gen || after == K_LOWER)
                 && before != K_LET
-                && !is_contextual_decl(word)
+                && (!is_contextual_decl(word)
+                    || word == w_region()
+                        && !(after == K_LOWER
+                            && (sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_L_BRACE
+                                || sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_L_PAREN)))
                 && !is_loop_keyword(word, before, after)
                 && !(after == K_L_BRACE && is(in src, s, e, in TEST_WORD.as_bytes()));
         } else if role == Role::Call && after == K_L_BRACE {
-            phrase.in_header = true;
+            // A whitespace-free test block still contains parsed items.
+            phrase.in_header = !is(in src, s, e, in TEST_WORD.as_bytes());
         }
         role
     }
@@ -1112,19 +1313,25 @@ fn classify(
     let mut phrase = PhraseCursor { in_header: false, scanned_to: 0 };
     let mut scan = SyntaxScan {
         incomplete: groups != 0 || t.limited,
+        attribute_depth: 0,
         sugar: false,
         declares_phrases: false,
         sugar_depth: 0,
         pattern_depth: 0,
+        match_pending: false,
+        first_arm: ns,
         condition_let: false,
         condition_value: ns,
         header: Header::Outside,
         value_depth: 0,
+        nested_fields: 0,
         tuple_depth: 0,
         argument_depth: 0,
         row_depth: 0,
         fn_type: false,
+        invalid_parameter_type: false,
         closure_parameters: false,
+        operand_depth: 0,
         phrase_depth: 0,
         continuation: ns,
     };
@@ -1169,7 +1376,7 @@ fn classify(
         let after = sig_kind(in sk, p, 1);
         // A name in an explicit projection can itself be a contextual
         // keyword, including the root in `inout state.{...}`.
-        let k = if contextual_name_at(k, before, after) || projection && contextual_name(k) {
+        let k = if contextual_name_at(k, before, after) || projection && lower_name_kind(k) {
             K_LOWER
         } else {
             k
@@ -1202,8 +1409,14 @@ fn classify(
                 || k == K_STRUCT
                 || k == K_ENUM
                 || k == K_LET
+                || k == K_MATCH
+                || k == K_WITH
                 || k == K_ELSE
-                || k == K_LOWER && after == K_LOWER
+                || k == K_LOWER
+                    && (after == K_LOWER
+                        || after == K_UPPER
+                        || before == K_ARROW
+                        || before == K_COLON)
                 || k == K_L_BRACE
                 || k == K_R_BRACE
                 || k == K_L_PAREN
@@ -1255,7 +1468,7 @@ fn classify(
         } else if simple != NO_CLASS {
             simple
         } else if k == K_INOUT {
-            if after == K_LOWER || contextual_name(after) {
+            if lower_name_kind(after) {
                 projection = true;
                 exclusive = true;
                 depth = 0;
@@ -1283,41 +1496,10 @@ fn classify(
             C_PASS_MODE_IN
         } else if k == K_LOWER {
             let word = word_of(in src, s, e);
-            let mode = if input == RoleSource::RecoveredSyntax {
-                // A split field name can look like a type to recovery.
-                // Keep intact type nodes. Recover an isolated argument
-                // such as [u64] even if an earlier edit broke its call.
-                let type_node = is_primitive_word(word)
-                    && roles.try_get(i) == Option::Some(Role::TypeName)
-                    && after != K_COLON;
-                let type_argument = (before == K_L_BRACKET
-                    || before == K_COMMA && second_argument(in sk.as_slice(), p))
-                    && (after == K_R_BRACKET || after == K_EOF);
-                // Even a damaged parameter name can leave the tuple's
-                // opening colon or the separator between its types intact.
-                let tuple_item = scan.tuple_depth > 0
-                    && after != K_COLON
-                    && (before == K_L_PAREN || before == K_COMMA);
-                if type_node
-                    || is_primitive_word(word)
-                        && before != K_COLON
-                        && before != K_ARROW
-                        && before != K_MINUS
-                        && !type_argument
-                        && !tuple_item
-                {
-                    RoleSource::SyntaxTree
-                } else {
-                    RoleSource::CompactSyntax
-                }
-            } else {
-                input
-            };
-            let token_mode = scan_syntax(mode);
-            if token_mode && word == w_type() && after == K_UPPER {
+            if scan_roles && word == w_type() && after == K_UPPER {
                 scan.header = Header::TypeAlias;
             }
-            let role = if token_mode && !scan.sugar && scan.phrase_depth > 0 {
+            let role = if scan_roles && !scan.sugar && scan.phrase_depth > 0 {
                 // Tagged payloads and unexpanded braced phrase groups
                 // contain raw tokens, including nested delimiters.
                 Role::TokenGroup
@@ -1326,7 +1508,7 @@ fn classify(
                 && recovered_annotation(in sk.as_slice(), p, word, scan.header, before, after)
             {
                 Role::TypeName
-            } else if mode == RoleSource::CompactSyntax
+            } else if input == RoleSource::CompactSyntax
                 && (before == K_COLON
                     || before == K_ARROW
                     || scan.tuple_depth > 0
@@ -1347,7 +1529,7 @@ fn classify(
                 )
             {
                 Role::TypeName
-            } else if token_mode && !t.limited {
+            } else if scan_roles && !t.limited {
                 compact_phrase_role(
                     inout phrase,
                     in scan,
@@ -1369,19 +1551,24 @@ fn classify(
             };
             // A brace after a phrase operand opens the phrase body.
             // An explicit generator arrow or effect row disambiguates it.
-            if word == SurfaceWord::Gen && (after == K_ARROW || after == K_EFF) {
+            if word == SurfaceWord::Gen && (after == K_ARROW || after == K_EFF)
+                || phrase.in_header
+                    && before == K_LOWER
+                    && (word == w_while() || word == w_for())
+                    && after == K_LOWER
+            {
                 phrase.in_header = false;
             }
             let operand = suspended == p;
-            let class = if token_mode
+            let class = if scan_roles
                 && operand
                 && word == SurfaceWord::From
-                && !jump_end(after)
+                && !jump_delimiter(after)
                 && word_at_sig(in src, in t, in sig, p -% 1) == SurfaceWord::Yield
             {
                 // Also recognize the inner delegation in `yield yield from it`.
                 C_KEYWORD_CONTROL
-            } else if token_mode
+            } else if scan_roles
                 && phrase.in_header
                 && word == SurfaceWord::Gen
                 && after == K_L_BRACE
@@ -1402,13 +1589,13 @@ fn classify(
                     projection && exclusive,
                     in scan,
                     role,
-                    mode,
+                    input,
                 )
             };
             let start = class == C_KEYWORD_CONTROL
                 && (word == SurfaceWord::Gen && after != K_LOWER
                     || word == w_for() && is_loop_keyword(word, before, after));
-            let class = if token_mode
+            let class = if scan_roles
                 && (word == SurfaceWord::Yield || start)
                 && !scan.sugar
                 && role != Role::TokenGroup
@@ -1423,8 +1610,9 @@ fn classify(
                     word,
                     scan.condition_let || phrase.in_header,
                     operand,
+                    kind_at(in t, i +% 1) == after,
                 )
-            } else if token_mode
+            } else if scan_roles
                 && suspended +% 1 == p
                 && before == K_L_BRACKET
                 && (after == K_R_BRACKET
@@ -1438,7 +1626,12 @@ fn classify(
                 // A suspended array expression can contain an ordinary
                 // value whose name also spells a primitive type.
                 C_PASS_MODE_IN
-            } else if broken_header && class == C_TYPE_NOMINAL {
+            } else if class == C_TYPE_NOMINAL
+                && (broken_header
+                    || input == RoleSource::CompactSyntax
+                        && scan.invalid_parameter_type
+                        && before != K_COLON)
+            {
                 C_PASS_MODE_IN
             } else {
                 class
@@ -1446,6 +1639,9 @@ fn classify(
             if class == C_KEYWORD_CONTROL
                 && (word == SurfaceWord::Yield || word == SurfaceWord::From)
             {
+                if word == SurfaceWord::Yield {
+                    phrase.in_header = false;
+                }
                 suspended = p +% 1;
             }
             class
@@ -1507,7 +1703,7 @@ fn classify(
 // A name follows a declaration, a pass mode or a field separator.
 // Keep mode bounds (T: mod copy), graded arrows and effect rows intact.
 fn contextual_name_at(k: u8, before: u8, after: u8) -> bool {
-    if !contextual_name(k) {
+    if k == K_LOWER || !lower_name_kind(k) {
         return false;
     }
     if name_before(before)
@@ -1673,7 +1869,7 @@ fn expression_end(in sk: Slice[u8], start: u64) -> u64 {
     let mut nested: u64 = 0;
     for i in start..sk.len() {
         let k = sig_kind(in sk, i, 0);
-        if nested == 0 && jump_end(k) {
+        if nested == 0 && jump_delimiter(k) {
             return i;
         }
         if k == K_L_PAREN || k == K_L_BRACE || k == K_L_BRACKET {
@@ -1720,7 +1916,7 @@ fn binding_end(in sk: Slice[u8], start: u64, closure: bool, inout scanned: u64) 
                 siblings = false;
             } else if k == K_COMMA {
                 siblings = true;
-            } else if !siblings || !(k == K_LOWER || k == K_COLON || contextual_name(k)) {
+            } else if !siblings || !(lower_name_kind(k) || k == K_COLON) {
                 break;
             }
         }
@@ -1738,6 +1934,7 @@ fn compact_yield(
     word: u8,
     condition: bool,
     operand: bool,
+    adjacent: bool,
 ) -> u64 {
     for at in scope.cursor..p {
         let kind = sig_kind(in sk, at, 0);
@@ -1813,6 +2010,19 @@ fn compact_yield(
         }
         return C_PASS_MODE_IN;
     }
+    // A new suspension after a bare block expression can be recognized
+    // inside a generator even if its preceding separator is missing.
+    if scope.generator > 0
+        && scope.bound == 0
+        && p >= scope.until
+        && before == K_LOWER
+        && (sig_kind(in sk, p -% HEAD_LOOKBEHIND, 0) == K_L_BRACE
+            || sig_kind(in sk, p -% HEAD_LOOKBEHIND, 0) == K_SEMI
+            || sig_kind(in sk, p -% HEAD_LOOKBEHIND, 0) == K_R_BRACE)
+        && (yield_operand_after_binding(after) || after == K_L_PAREN && !adjacent)
+    {
+        return C_KEYWORD_CONTROL;
+    }
     let closure = (before == K_PIPE || before == K_COMMA) && (after == K_PIPE || after == K_COLON);
     let pattern = before == K_L_BRACE
         || before == K_L_PAREN
@@ -1847,7 +2057,7 @@ fn compact_yield(
         }
         // A bare yield, a qualified path or a closure operand. With
         // a local binding the bars can instead be infix operators.
-        if !bound && (jump_end(after) || after == K_AT || after == K_PIPE || after == K_OR) {
+        if !bound && (jump_delimiter(after) || after == K_AT || after == K_PIPE || after == K_OR) {
             return C_KEYWORD_CONTROL;
         }
         if bound && scope.generator == 0 && after == K_L_PAREN {
@@ -1887,7 +2097,7 @@ fn generator_keyword(
             || before == K_LOWER && p > 0 && word_at_sig(in src, in t, in sig, p -% 1) == w_while()
             || (before == K_IN || before == K_INOUT)
                 && p > 1
-                && !suspension_start(sig_kind(in sk.as_slice(), p -% 2, 0));
+                && !suspension_start(sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0));
         return !header;
     }
     if w == SurfaceWord::Yield {
@@ -2287,6 +2497,8 @@ fn same_line(in src: Slice[u8], end: u64, next: u64) -> bool {
     true
 }
 
+const GHOST_WORD: Str = "ghost";
+const DYN_WORD: Str = "dyn";
 const GEN_WORD: Str = "gen";
 const YIELD_WORD: Str = "yield";
 const FIP_WORD: Str = "fip";
@@ -2297,6 +2509,8 @@ const SUGAR_WORD: Str = "sugar";
 const TEST_WORD: Str = "test";
 const QUOTE_WORD: Str = "quote";
 const FFI_WORD: Str = "Ffi";
+const INFER_WORD: Str = "_";
+const REPR_WORD: Str = "repr";
 const MACRO_WORD: Str = "macro";
 const CONSTANT_WORD: Str = "const";
 const CAPABILITY_WORD: Str = "capability";
@@ -2367,18 +2581,23 @@ fn uncertain_head(
     let mut keep: u64 = 0;
     for _removed in 0..len {
         let kind = keyword(len -% 1, (word & keep) | (suffix & ~keep));
-        if (kind == K_STRUCT
-            || kind == K_ENUM
-            || kind == K_EFFECT
-            || kind == K_IMPL
-            || kind == K_LET)
+        if (kind == K_LET
+            || incomplete
+                && (kind == K_STRUCT || kind == K_ENUM || kind == K_EFFECT || kind == K_IMPL))
             && after == K_UPPER
             && following == K_L_BRACE
             || kind == K_FN
+                && (incomplete || before != K_R_BRACE)
+                && !(following == K_L_PAREN
+                    && sig_kind(in kinds, p, THIRD_AHEAD) == K_R_PAREN
+                    && sig_kind(in kinds, p, FOURTH_AHEAD) == K_EFF)
                 && after == K_LOWER
                 && (following == K_L_PAREN || following == K_L_BRACKET)
-            || (kind == K_IF || kind == K_MATCH) && after == K_LOWER && following != K_L_BRACE
-            || kind == K_ELSE && before == K_R_BRACE && after == K_L_BRACE
+            || incomplete
+                && (kind == K_IF || kind == K_MATCH)
+                && after == K_LOWER
+                && following != K_L_BRACE
+            || incomplete && kind == K_ELSE && before == K_R_BRACE && after == K_L_BRACE
         {
             return true;
         }
@@ -2517,7 +2736,10 @@ fn token_stream_role(
     }
     // A pattern can be an unexpanded phrase. Unlike a phrase head,
     // mut and ghost qualify the following binding.
-    if before == K_LET
+    if (before == K_LET
+        || before == K_STATE && following == K_EQ
+        || (before == K_COMMA || before == K_RETURN || before == K_L_BRACE)
+            && (following == K_FAT_ARROW || following == K_IF && after != K_L_PAREN))
         && (after == K_L_BRACE
             || after == K_L_PAREN
             || after == K_LOWER
@@ -2540,8 +2762,8 @@ fn token_stream_role(
     }
     if (before == K_L_BRACE || before == K_R_BRACE || before == K_SEMI || before == K_EOF)
         && phrase_operand(after)
-        && after != K_ELSE
-        && after != K_EFF
+        && (after != K_ELSE || before == K_R_BRACE)
+        && (after != K_EFF || following == K_EQ)
         && !is(in src, s, e, in CONSTANT_WORD.as_bytes())
     {
         return Role::Phrase;
@@ -2558,6 +2780,7 @@ fn token_stream_role(
         || after == K_IN && following == K_L_BRACE
         || after == K_LOWER
             && (following == K_ELSE
+                || following == K_COLON_COLON && before == K_EQ
                 || following == K_EQ
                 || following == K_LOWER
                 || following == K_IN
@@ -2568,6 +2791,13 @@ fn token_stream_role(
                 || following == K_EFFECT
                 || literal_kind(following)
                 || is(in src, s, e, in "ensure".as_bytes()))
+        || (literal_kind(after) || after == K_LOWER)
+            && (following == K_EQ_EQ
+                || following == K_GT
+                || following == K_LT
+                || following == K_LE
+                || following == K_GE
+                || following == K_NE)
         || literal_kind(after)
             && (following == K_LOWER || following == K_DOT)
             // An explicit terminator disambiguates a short phrase such as `audit 7;`.
@@ -2626,14 +2856,6 @@ const FOURTH_AHEAD: u64 = 4;
 const HEAD_LOOKBEHIND: u64 = 2;
 const DECL_LOOKBEHIND: u64 = 3;
 
-// A nominal, region or clock name can precede a second argument.
-// Check the opening bracket so a comma in a call is still a value slot.
-fn second_argument(in sk: Slice[u8], p: u64) -> bool {
-    let first = sig_kind(in sk, p -% HEAD_LOOKBEHIND, 0);
-    (first == K_LOWER || first == K_UPPER)
-        && sig_kind(in sk, p -% DECL_LOOKBEHIND, 0) == K_L_BRACKET
-}
-
 fn compact_type(
     in src: Slice[u8],
     in t: Tokens,
@@ -2650,6 +2872,97 @@ fn compact_type(
     if scan.row_depth == 1 && (before == K_L_BRACKET || before == K_COMMA || before == K_PIPE) {
         return false;
     }
+    // In [T as Trait]::Item the receiver is itself a type. In
+    // [T; N] a named array length is also part of the type node.
+    // A trait bound names its subject, and the target after 'for' in
+    // an implementation or model is a type even while it is being edited.
+    if before == K_LOWER && (after == K_COLON || after == K_L_BRACE) {
+        let prev = word_at_sig(in src, in t, in sig, p -% 1);
+        if prev == w_where() && after == K_COLON
+            || prev == w_for()
+                && after == K_L_BRACE
+                && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_UPPER
+        {
+            return true;
+        }
+    }
+    if before == K_COMMA
+        && after == K_COLON
+        && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_COLON
+        && word_at_sig(in src, in t, in sig, p -% DECL_LOOKBEHIND -% HEAD_LOOKBEHIND) == w_where()
+    {
+        return true;
+    }
+    if scan.header == Header::Record
+        && before == K_LOWER
+        && after == K_L_BRACE
+        && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_COLON
+        && sig_is_word(in src, in t, in sig, p -% 1, in REPR_WORD.as_bytes())
+    {
+        return true;
+    }
+    if w == w_as()
+        && before == K_LOWER
+        && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_COLON_COLON
+        && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0) == K_L_BRACKET
+    {
+        return true;
+    }
+    if before == K_COLON_COLON
+        && after == K_LOWER
+        && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_L_BRACKET
+        && word_at_sig(in src, in t, in sig, p +% 1) == w_as()
+    {
+        return true;
+    }
+    // The final segment of a qualified trait in a dyn argument.
+    if before == K_COLON_COLON
+        && after == K_R_BRACKET
+        && (sig_is_word(in src, in t, in sig, p -% DECL_LOOKBEHIND, in DYN_WORD.as_bytes())
+            || sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_COLON_COLON
+                && sig_is_word(
+                    in src,
+                    in t,
+                    in sig,
+                    p -% DECL_LOOKBEHIND -% HEAD_LOOKBEHIND,
+                    in DYN_WORD.as_bytes(),
+                )
+            || word_at_sig(in src, in t, in sig, p -% DECL_LOOKBEHIND) == w_as())
+    {
+        return true;
+    }
+    if scan.argument_depth > 0
+        && (before == K_L_BRACKET
+            && after == K_LOWER
+            && word_at_sig(in src, in t, in sig, p +% 1) == w_as()
+            || w == w_as() && before == K_LOWER
+            || before == K_COLON_COLON
+                && after == K_R_BRACKET
+                && sig_kind(in sk.as_slice(), p, SECOND_AHEAD) == K_COLON_COLON)
+    {
+        return true;
+    }
+    if before == K_SEMI
+        && after == K_R_BRACKET
+        && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_L_BRACKET
+    {
+        let left = sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0);
+        if left == K_ARROW
+            || left == K_COLON && type_slot(in sk, p -% DECL_LOOKBEHIND, scan.header)
+        {
+            return true;
+        }
+    }
+    if before == K_L_BRACKET
+        && after == K_SEMI
+        && (scan.header == Header::Fields
+            || scan.header == Header::Parameters
+            || scan.header == Header::TypeAlias
+            || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_COLON
+                && type_slot(in sk, p -% 1, scan.header))
+    {
+        return true;
+    }
     if scan.argument_depth > 0
         && scan.phrase_depth == 0
         && (before == K_L_BRACKET || before == K_COMMA)
@@ -2665,7 +2978,7 @@ fn compact_type(
     }
     if !is_primitive_word(w)
         && !((after == K_UPPER || after == K_LOWER || after == K_SELF_KW)
-            && is(in src, s, e, in "dyn".as_bytes()))
+            && is(in src, s, e, in DYN_WORD.as_bytes()))
     {
         return false;
     }
@@ -2676,12 +2989,21 @@ fn compact_type(
     {
         return false;
     }
+    if before == K_L_PAREN
+        && sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_UPPER
+        && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_COLON_COLON
+    {
+        return false;
+    }
     // A scalar spelling in an argument list can be a value. A ghost
     // tuple uses the same delimiters but still describes types.
     if before == K_COMMA
         && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND, 0) == K_L_PAREN
         && (sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0) == K_LOWER
-            || sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0) == K_R_BRACKET)
+            || sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0) == K_R_BRACKET
+            || sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% 1, 0) == K_UPPER
+                && sig_kind(in sk.as_slice(), p -% DECL_LOOKBEHIND -% HEAD_LOOKBEHIND, 0)
+                    == K_COLON_COLON)
         && word_at_sig(in src, in t, in sig, p -% DECL_LOOKBEHIND -% 1) != SurfaceWord::Ghost
     {
         return false;
@@ -2699,7 +3021,7 @@ fn compact_type(
         let word = word_at_sig(in src, in t, in sig, p -% 1);
         return word == w_for()
             || after == K_L_BRACE
-                && sig_is_word(in src, in t, in sig, p -% 1, in "repr".as_bytes());
+                && sig_is_word(in src, in t, in sig, p -% 1, in REPR_WORD.as_bytes());
     }
     if (before == K_IN || before == K_SINK || before == K_INOUT || before == K_OUT)
         && p >= DECL_LOOKBEHIND
@@ -2731,7 +3053,13 @@ fn classify_lower(
     input: u8,
 ) -> u64 {
     let token_mode = scan_syntax(input);
-    if role == Role::Call || role == Role::SugarHeader && after == K_COLON {
+    let block_head = input != RoleSource::CoreTree
+        && after == K_L_BRACE
+        && (w == w_loop()
+            || (before == K_EOF || before == K_SEMI || before == K_R_BRACE)
+                && is(in src, s, e, in TEST_WORD.as_bytes())
+            || before == K_L_BRACE && is(in src, s, e, in QUOTE_WORD.as_bytes()));
+    if role == Role::Call && !block_head || role == Role::SugarHeader && after == K_COLON {
         return C_FUNCTION_IDENT;
     }
     // In a condition the following brace opens the body, even when
@@ -2753,13 +3081,8 @@ fn classify_lower(
                 || is_primitive_word(w)
                     && p >= DECL_LOOKBEHIND
                     && word_at_sig(in src, in t, in sig, p -% DECL_LOOKBEHIND) == w_type()));
-    let block_head = input != RoleSource::CoreTree
-        && after == K_L_BRACE
-        && ((before == K_EOF || before == K_SEMI || before == K_R_BRACE)
-            && is(in src, s, e, in TEST_WORD.as_bytes())
-            || before == K_L_BRACE && is(in src, s, e, in QUOTE_WORD.as_bytes()));
     let phrase_argument = token_mode
-        && (before == K_IN || before == K_SINK)
+        && (before == K_IN || before == K_SINK || before == K_INOUT || before == K_OUT)
         && after == K_L_BRACE
         && (sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_COMMA
             || sig_kind(in sk.as_slice(), p -% HEAD_LOOKBEHIND, 0) == K_L_PAREN);
@@ -2997,15 +3320,6 @@ fn token_role(parent: u32) -> u8 {
 // Use the existing delimiter index, including trivia on either side.
 fn surface_role(in tree: P, parent: u32, i: u64, event: u64) -> u8 {
     let role = token_role(parent);
-    // Recovery can wrap the tail of a broken signature in a raw group.
-    // Its brackets are not reliable type positions. Keep groups before
-    // the diagnostic and grammatical TypeNodes elsewhere in the file.
-    if parent == NodeKind::SugarGroup
-        && !tree.d.code.is_empty()
-        && w32(in tree.d.start.as_slice(), 0) <= w32(in tree.t.start.as_slice(), i)
-    {
-        return Role::Plain;
-    }
     if role == Role::Phrase {
         let next = token_index(in tree, i, 1);
         let kind = kind_at(in tree.t, next);
@@ -3053,9 +3367,10 @@ pub fn parsed_tokens(in source: Str, surface: bool) -> ChunkSeq[u64] eff [Fail[R
         open: ChunkSeq::with_capacity[u32](n),
         roles: ChunkSeq::with_capacity[u8](n),
     };
-    // @shot is a card directive. Its single-quoted options are outside
-    // the declaration grammar, so a recovered group can swallow the body.
-    if surface && !p.d.code.is_empty() && leading_shot(in src, in p.t, in p.sig) {
+    // Error recovery can wrap an entire item in a raw group. Classify the
+    // lossless token stream directly while the syntax tree is incomplete,
+    // just as for live edits and card directives in the browser.
+    if surface && !p.d.code.is_empty() {
         return classify(in src, in p.t, RoleSource::CompactSyntax, sink context);
     }
     context.roles.resize(n, Role::Plain);
@@ -3080,12 +3395,10 @@ pub fn parsed_tokens(in source: Str, surface: bool) -> ChunkSeq[u64] eff [Fail[R
             context.roles.try_set(widen_u64(ev), role);
         }
     }
-    let mode = if !surface {
-        RoleSource::CoreTree
-    } else if p.d.code.is_empty() {
+    let mode = if surface {
         RoleSource::SyntaxTree
     } else {
-        RoleSource::RecoveredSyntax
+        RoleSource::CoreTree
     };
     classify(in src, in p.t, mode, sink context)
 }
@@ -3107,7 +3420,13 @@ const WIRE_FLAGS_AT: u64 = 10;
 const WIRE_HOVER_AT: u64 = 12;
 const WIRE_HALF_BITS: u64 = 16;
 const WIRE_WORD_BITS: u64 = 32;
-const WIRE_FIELDS: u64 = 5;
+// Slots in the widened, host-order representation returned by wire_decode.
+pub const FIELD_START: u64 = 0;
+pub const FIELD_LENGTH: u64 = 1;
+pub const FIELD_CLASS: u64 = 2;
+pub const FIELD_FLAGS: u64 = 3;
+pub const FIELD_HOVER: u64 = 4;
+pub const FIELD_COUNT: u64 = 5;
 
 fn wire_g8(in s: Slice[u8], i: u64) -> u8 {
     s.try_get(i).unwrap_or(0)
@@ -3151,14 +3470,14 @@ pub fn wire_encode(
 }
 
 pub fn wire_decode(in src: Slice[u8], inout out_u32: Slice[u32]) -> bool {
-    if src.len() != WIRE_RECORD_BYTES || out_u32.len() < WIRE_FIELDS {
+    if src.len() != WIRE_RECORD_BYTES || out_u32.len() < FIELD_COUNT {
         return false;
     }
-    out_u32.try_set(0, src.try_read_u32_le(0).unwrap_or(0));
-    out_u32.try_set(1, src.try_read_u32_le(WIRE_LENGTH_AT).unwrap_or(0));
-    out_u32.try_set(2, widen_u32(src.try_read_u16_le(WIRE_CLASS_AT).unwrap_or(0)));
-    out_u32.try_set(3, widen_u32(src.try_read_u16_le(WIRE_FLAGS_AT).unwrap_or(0)));
-    out_u32.try_set(4, src.try_read_u32_le(WIRE_HOVER_AT).unwrap_or(0));
+    out_u32.try_set(FIELD_START, src.try_read_u32_le(0).unwrap_or(0));
+    out_u32.try_set(FIELD_LENGTH, src.try_read_u32_le(WIRE_LENGTH_AT).unwrap_or(0));
+    out_u32.try_set(FIELD_CLASS, widen_u32(src.try_read_u16_le(WIRE_CLASS_AT).unwrap_or(0)));
+    out_u32.try_set(FIELD_FLAGS, widen_u32(src.try_read_u16_le(WIRE_FLAGS_AT).unwrap_or(0)));
+    out_u32.try_set(FIELD_HOVER, src.try_read_u32_le(WIRE_HOVER_AT).unwrap_or(0));
     true
 }
 
