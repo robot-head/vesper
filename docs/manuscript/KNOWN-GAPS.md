@@ -182,8 +182,11 @@ by a variable of any width, or multiplies, divides or takes a remainder of an
 `i128`. It does not prove a signed checked product such as `x * 2`, for an
 `i64` `x` in `0..=10`, free of overflow. Its proof budget leaves some true bounds undecided, among them some products of
 two variables, and an undecided obligation is rejected. `vesper semver`
-compares constant integer ranges itself, calls no solver and builds no witness
-from a solver model.
+compares constant integer ranges by their endpoints and uses Sundance for
+integer difference constraints and typed word expressions. The word
+reader accepts Boolean and integer columns, literals with one word of
+magnitude and a fixed set of operators. Arbitrary calls, missing types
+and exhausted search budgets give `unknown`.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -478,22 +481,30 @@ Only `loom-local upload` uploads a package, and only to a `loom-local` server.
 For a package directory `vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
-over the archive's source tree. A signature that holds a constant expression is not written,
-so a package that exports one cannot pass the gate after its first release. There is
-no exchange with a WebAuthn provider or any OIDC provider but GitHub Actions, no
-hosted registry service and no `[L-RegPublish]`
-implementation. `vesper add` writes one dependency from the newest release that
-fits and leaves the graph check to `resolve`, and it does not compare a name with
-lookalikes or hold back a new release. `vesper login`, `yank` and `owner` sign in
-only with a token of the registry's identity provider, which a public registry
+over the archive's source tree. A public contract the exporter cannot represent
+blocks the gate after the first release. There is no exchange with a WebAuthn
+provider or any OIDC provider but GitHub Actions, no hosted registry service and no
+`[L-RegPublish]` implementation. `vesper add` writes one dependency from the newest
+release that fits and leaves the graph check to `resolve`, and it does not compare a
+name with lookalikes or hold back a new release. `vesper login`, `yank` and `owner`
+sign in only with a token of the registry's identity provider, which a public registry
 takes from GitHub Actions alone, and a change of owners is not recorded in the
-transparency log. A package's first owner is granted on the server. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+transparency log. A package's first owner is granted on the server. `@vesper/loom-tuf`,
+`@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
-**Compatibility (Chapter 12).** Source compatibility is separate from layout
-and binary compatibility. Complete ABI contracts, model-brand transport and
-full SemVer proof transport are open.
+**Compatibility (Chapter 12).** The checker compares nonnegative affine
+resource grades on independent unsigned inputs and sequence lengths.
+It checks work and span separately. It also decides bounded integer
+differences and fixed-width word predicates. Nonlinear costs and general
+program predicates lie outside these decision procedures. A checked caller
+witnesses one use. The client theorem covers every finite prefix under
+the stated ABI, model, precondition and postcondition assumptions.
+An embedded interface binds a compiler record to object bytes.
+Establishing the provenance of those bytes and proving that their
+instructions implement every recorded contract remain separate obligations.
+An object with no record needs a reproducible source build.
 
 ## Part III: runtime (Chapters 13–17)
 

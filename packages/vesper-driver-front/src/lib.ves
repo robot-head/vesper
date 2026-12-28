@@ -114,12 +114,9 @@ use self::front::{
     parse_front,
     source_needs_package_checker,
 };
-use self::interface::interface_json;
 // `vesper emit --emit ir`.
 use self::ir::{IrStatus, emit_ir_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report, emit_report_colored};
-// The checked world the driver holds.
-use self::world::{world_of, interface_stream};
 
 // Keep host-specific authority in the replaceable I/O module. Callers
 // must not acquire filesystem authority for a driver-host call.
@@ -411,6 +408,11 @@ fn load_with_proofs(
             inout proofs,
         ) {
             Preparation::CheckedExecutable(text) => {
+                // An ordinary file has no erased contracts to recover.
+                // Its sugar expansion can change the spans of later items.
+                if !lean && (interface_emit(in o) || o.embed_abi) {
+                    s.keep_original(in source.as_slice());
+                }
                 source.truncate(0);
                 source.extend(in text.as_bytes());
             },
@@ -771,10 +773,8 @@ pub enum FrontEnd {
     // (`dh_typer_check`).
     FrontTyped(ChunkSeq[u8], bool),
     // The interface export that waits for the Stage 2 typer to accept the
-    // input (`dh_typer_interface`): the source, whether the input is a
-    // package and whether the driver holds its parse, which `emit_interface`
-    // takes.
-    FrontTypedInterface(ChunkSeq[u8], bool, bool),
+    // input (`dh_typer_interface`). The session retains the source and parse.
+    FrontTypedInterface(bool),
 }
 
 // The compile command from loading the input through the check, pass by
@@ -961,7 +961,7 @@ fn drive_front_with_jit(
         };
         let result = step(inout s, checking);
         if interface && result == fail_code() && dh_typer_interface(in s) {
-            return FrontEnd::FrontTypedInterface(source, package, held);
+            return FrontEnd::FrontTypedInterface(package);
         }
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
             return FrontEnd::FrontPackageCheck(result);
@@ -977,13 +977,7 @@ fn drive_front_with_jit(
             return FrontEnd::FrontChecked(source, held);
         }
         if interface {
-            return FrontEnd::FrontDone(emit_interface(
-                inout s,
-                in o,
-                in source.as_slice(),
-                package,
-                held,
-            ));
+            return FrontEnd::FrontDone(emit_interface(inout s, in o, package));
         }
         return FrontEnd::FrontDone(0);
     }
@@ -1006,7 +1000,7 @@ fn drive_front_with_jit(
         return FrontEnd::FrontTyped(source, held);
     }
     if r == fail_code() && !lib && interface && dh_typer_interface(in s) {
-        return FrontEnd::FrontTypedInterface(source, package, held);
+        return FrontEnd::FrontTypedInterface(package);
     }
     if package_jit && r == fail_code() && dh_retry_package_check(in s) {
         // Package JIT reloads and checks the graph before verifying and evaluating it.
@@ -1060,13 +1054,7 @@ fn drive_front_with_jit(
         return FrontEnd::FrontDone(0);
     }
     if interface_emit(in o) {
-        return FrontEnd::FrontDone(emit_interface(
-            inout s,
-            in o,
-            in source.as_slice(),
-            package,
-            held,
-        ));
+        return FrontEnd::FrontDone(emit_interface(inout s, in o, package));
     }
     FrontEnd::FrontChecked(source, held)
 }
@@ -1363,48 +1351,40 @@ pub fn warn_unchecked_package(running: bool, in why: Slice[u8]) eff [Ffi[StdFs]]
     print(stderr_stream(), in line.as_slice());
 }
 
-// `vesper emit --emit interface` of the checked input. An explicit
-// `--package` is validated in Vesper (`@vesper/loom-calculus`); a package
-// directory without `--package` exports under its manifest name.
-pub fn emit_interface(
-    inout s: HostSession,
-    in o: Options,
-    in source: Slice[u8],
-    package: bool,
-    held: bool,
-) -> i64 eff [Ffi[StdFs]] {
-    let name = if has(in o, slot_package()) {
+// Validate an explicit namespace, or use the package manifest. Embedded
+// single-file interfaces may supply the comparator's default namespace.
+pub fn interface_name(in o: Options, package: bool, in fallback: Str) -> (bool, ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
+    if has(in o, slot_package()) {
         let pkg = value(in o, slot_package());
         let err = lock_graph_focus_error(in pkg.as_slice());
-        if err.pool.len() > 0 {
-            return error(in err.pool.as_slice());
+        if !err.pool.is_empty() {
+            return (false, err.pool);
         }
-        pkg
-    } else {
-        let input = value(in o, slot_input());
-        let (named, name) = manifest_package(in input.as_slice(), package);
-        if !named {
-            return error(in name.as_slice());
-        }
-        name
-    };
-    // A package's interface holds its own public items, not its
-    // dependencies'.
-    if dh_packaged(in s) {
-        let r = dh_package_interface(inout s, in name.as_slice());
-        if is_failure(r) {
-            return pass_failed(in s, r);
-        }
-        let json = text(in s);
-        return write_atomic_output(inout s, in o, in json.as_slice());
+        return (true, pkg);
     }
-    let r = world_decls(inout s, in source, held);
+    if !package && !fallback.is_empty() {
+        let mut name = ChunkSeq::with_capacity[u8](fallback.len());
+        name.extend(in fallback.as_bytes());
+        return (true, name);
+    }
+    let input = value(in o, slot_input());
+    manifest_package(in input.as_slice(), package)
+}
+
+// `vesper emit --emit interface` of the checked input.
+pub fn emit_interface(inout s: HostSession, in o: Options, package: bool) -> i64 eff [Ffi[StdFs]] {
+    let (named, name) = interface_name(in o, package, in "");
+    if !named {
+        return error(in name.as_slice());
+    }
+    // Both input forms retain the original contracts. Only a package
+    // restricts the export set to its public declarations.
+    let r = dh_package_interface(inout s, in name.as_slice());
     if is_failure(r) {
         return pass_failed(in s, r);
     }
-    let world = world_of(text(in s));
-    let input = interface_stream(in world, in name.as_slice());
-    let json = interface_json(in input.as_slice());
+    let json = text(in s);
     write_atomic_output(inout s, in o, in json.as_slice())
 }
 

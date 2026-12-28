@@ -1,0 +1,161 @@
+// Optional local data in a relocatable library. The digest covers every
+// byte of the final object with just the digest slot zeroed. It binds the
+// target and ABI record to this object. Provenance is a separate release gate.
+use @vesper-std/bytes::views::find;
+use @vesper-std/hash::blake3::{blake3_new, digest_bytes};
+
+pub const RECORD_SYMBOL: Str = "vesper_abi_record_v1";
+pub const EMBED_ABI: Str = "--embed-abi";
+pub const DEFAULT_PACKAGE: Str = "@semver/library";
+
+pub struct Contracts {
+    pub native: ChunkSeq[u8],
+    pub source: ChunkSeq[u8],
+}
+
+const MAGIC: Str = "vesper.native.contract/1\0";
+const DIGEST_BYTES: u64 = 32;
+const LENGTH_BYTES: u64 = 8;
+// Byte offsets relative to the end of MAGIC.
+const NATIVE_LENGTH: u64 = DIGEST_BYTES;
+const SOURCE_LENGTH: u64 = NATIVE_LENGTH +% LENGTH_BYTES;
+const PAYLOAD: u64 = SOURCE_LENGTH +% LENGTH_BYTES;
+const PREFIX: Str = "{\"target\":\"";
+const SUFFIX: Str = "\",";
+const OPEN: u8 = b'{';
+const SPACE: u8 = b' ';
+
+// The payload contains two independently length-delimited declarations.
+// Keep the target with the ABI. Keep the source interface byte for byte,
+// including grades, refinements and resolved generic identities.
+pub fn prepare(in triple: Slice[u8], in manifest: Slice[u8], in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::new[u8]();
+    if triple.is_empty()
+        || manifest.try_get(0) != Option::Some(OPEN)
+        || source.try_get(0) != Option::Some(OPEN)
+    {
+        return record;
+    }
+    for byte in triple {
+        if byte <= SPACE || byte == b'"' || byte == b'\\' {
+            return record;
+        }
+    }
+    record.extend(in MAGIC.as_bytes());
+    record.resize(MAGIC.len() +% PAYLOAD, 0);
+    record.extend(in PREFIX.as_bytes());
+    record.extend(in triple);
+    record.extend(in SUFFIX.as_bytes());
+    record.extend(in manifest[1..manifest.len()]);
+    let len = record.len() -% MAGIC.len() -% PAYLOAD;
+    let _ = record.try_write_u64_le(MAGIC.len() +% NATIVE_LENGTH, len);
+    let _ = record.try_write_u64_le(MAGIC.len() +% SOURCE_LENGTH, source.len());
+    record.extend(in source);
+    record
+}
+
+fn checksum(in object: Slice[u8], slot: u64) -> ChunkSeq[u8] {
+    let mut hash = blake3_new();
+    hash.update(in object[0..slot]);
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(DIGEST_BYTES, 0);
+    hash.update(in zeros.as_slice());
+    hash.update(in object[slot +% DIGEST_BYTES..object.len()]);
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(hash.finalize(), inout digest);
+    digest
+}
+
+// Locate the complete reserved data, including its unfilled digest.
+// A second matching reservation would make the location ambiguous.
+pub fn stamp(inout object: ChunkSeq[u8], in record: Slice[u8]) -> bool {
+    if record.len() <= MAGIC.len() +% PAYLOAD {
+        return false;
+    }
+    let Option::Some(pos) = find(in object.as_slice(), in record) else {
+        return false;
+    };
+    if find(in object[pos +% 1..object.len()], in record).is_some() {
+        return false;
+    }
+    let slot = pos +% MAGIC.len();
+    let digest = checksum(in object.as_slice(), slot);
+    for i in 0..DIGEST_BYTES {
+        let _ = object.try_set(slot +% i, digest.try_get(i).unwrap_or(0));
+    }
+    true
+}
+
+// The object reader resolves RECORD_SYMBOL to [start, end). COFF and
+// Mach-O may include alignment padding at the end of that interval.
+pub fn recover(in object: Slice[u8], start: u64, end: u64) -> Option[Contracts] {
+    if start > end || end > object.len() || MAGIC.len() +% PAYLOAD > end -% start {
+        return Option::None;
+    }
+    let slot = start +% MAGIC.len();
+    if !object[start..slot].eq(in MAGIC.as_bytes()) {
+        return Option::None;
+    }
+    let pos = slot +% NATIVE_LENGTH;
+    let base = slot +% PAYLOAD;
+    let len = object.try_read_u64_le(pos)?;
+    let api = object.try_read_u64_le(slot +% SOURCE_LENGTH)?;
+    if len == 0 || len > end -% base || api == 0 || api > end -% base -% len {
+        return Option::None;
+    }
+    let digest = checksum(in object, slot);
+    if !object[slot..pos].eq(in digest.as_slice()) {
+        return Option::None;
+    }
+    let mut native = ChunkSeq::with_capacity[u8](len);
+    native.extend(in object[base..base +% len]);
+    let mut source = ChunkSeq::with_capacity[u8](api);
+    source.extend(in object[base +% len..base +% len +% api]);
+    Option::Some(Contracts { native, source })
+}
+
+test {
+    fn recognized(in object: Slice[u8], start: u64, end: u64) -> bool {
+        match recover(in object, start, end) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_record_binds_object_and_target() -> bool {
+        let note = prepare(
+            in "aarch64-apple-darwin".as_bytes(),
+            in "{\"abi\":\"v4\"}".as_bytes(),
+            in "{\"schema\":1}".as_bytes(),
+        );
+        let mut object = ChunkSeq::new[u8]();
+        object.extend(in "text".as_bytes());
+        let start = object.len();
+        object.extend(in note.as_slice());
+        let end = object.len();
+        object.extend(in "padding".as_bytes());
+        if !stamp(inout object, in note.as_slice()) {
+            return false;
+        }
+        let Option::Some(manifest) = recover(in object.as_slice(), start, end) else {
+            return false;
+        };
+        if !manifest.source.as_slice().eq(in "{\"schema\":1}".as_bytes())
+            || !manifest
+                .native
+                .as_slice()
+                .eq(in "{\"target\":\"aarch64-apple-darwin\",\"abi\":\"v4\"}".as_bytes())
+            || recognized(in object.as_slice(), start, end -% 1)
+            || recognized(in object.as_slice(), end, start)
+        {
+            return false;
+        }
+        let _ = object.try_set(0, b'T');
+        if recognized(in object.as_slice(), start, end) {
+            return false;
+        }
+        let _ = object.try_set(0, b't');
+        let _ = object.try_set(end, 0);
+        !recognized(in object.as_slice(), start, end)
+    }
+}
