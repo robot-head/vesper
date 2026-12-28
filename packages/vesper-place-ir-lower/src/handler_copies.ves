@@ -953,8 +953,67 @@ fn clause_body(inout l: L, row: Handled, cell: u64) -> u64 {
     id
 }
 
+// Whether a clause body has an operation that can fail: checked arithmetic or
+// an index.
+fn clauses_fail(in l: L, in handled: ChunkSeq[Handled]) -> bool {
+    for i in 0..handled.len() {
+        let Option::Some(row) = handled.try_get(i) else {
+            continue;
+        };
+        let nodes = nodes_of(in l, l.ast.clause(row.clause).body);
+        for n in 0..nodes.len() {
+            let kind = l.ast.ex(u64_at(in nodes, n)).kind;
+            if kind == X_BINARY || kind == X_UNARY || kind == X_INDEX {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The row `row_id` with the failures of `from`, which a clause that can fail
+// raises in the functions it becomes or is written into.
+fn row_with_failures(inout l.{ctx.types}: L, row_id: u32, from: u32, fail: u32) -> u32 {
+    let row = l.ctx.types.row(row_id);
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    let mut listed = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        if eff.name == fail && eff.label == 0 && eff.n == 1 {
+            listed.push(l.ctx.types.effect_arg(eff, 0));
+        }
+        keep_entry(inout l, eff, inout kept, inout args);
+    }
+    let held = l.ctx.types.row(from);
+    for i in 0..w(held.n) {
+        let eff = l.ctx.types.effect_at(add(w(held.a), i));
+        if eff.name != fail || eff.label != 0 || eff.n != 1 {
+            continue;
+        }
+        let ty = l.ctx.types.effect_arg(eff, 0);
+        let mut known = false;
+        for j in 0..listed.len() {
+            if listed.try_get(j).unwrap_or(NONE32) == ty {
+                known = true;
+            }
+        }
+        if !known {
+            keep_entry(inout l, eff, inout kept, inout args);
+        }
+    }
+    l.ctx.types.mk_row(in kept, in args, row.tail)
+}
+
 // Appends the function the clause of `row` becomes, written in `from`.
-fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Capture], cell: u64) {
+fn clause_function(
+    inout l: L,
+    from: FnR,
+    row: Handled,
+    in captures: Slice[Capture],
+    cell: u64,
+    fails: bool,
+) {
     let clause = l.ast.clause(row.clause);
     let op = l.ast.eop(row.op);
     let body = clause_body(inout l, row, cell);
@@ -998,6 +1057,10 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
         row.aborts
     };
     function.effects = row_with_capabilities(inout l, empty, from.effects);
+    if fails {
+        let fail = interned(inout l, FAIL_NAME);
+        function.effects = row_with_failures(inout l, function.effects, from.effects, fail);
+    }
     function.generic_count = 0;
     function.cap_count = 0;
     function.owner = row.function;
@@ -1016,6 +1079,7 @@ fn function_copy(
     fail: u32,
     handler: Ex,
     held: u32,
+    fails: bool,
 ) {
     let g = l.ast.function(row.function);
     let locals = bound_names(in l, g);
@@ -1077,6 +1141,9 @@ fn function_copy(
         }
     }
     copy.effects = row_with_capabilities(inout l, effects, held);
+    if fails {
+        copy.effects = row_with_failures(inout l, copy.effects, held, fail);
+    }
     copy.cap_start = cap_start;
     copy.cap_count = cap_count;
     if g.owner == g.name {
@@ -1520,10 +1587,11 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             Option::None => {},
         }
     }
+    let fails = clauses_fail(in l, in handled);
     for i in 0..handled.len() {
         match handled.try_get(i) {
             Option::Some(row) => {
-                clause_function(inout l, from, row, in captures.as_slice(), cell);
+                clause_function(inout l, from, row, in captures.as_slice(), cell, fails);
             },
             Option::None => {},
         }
@@ -1541,6 +1609,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
                     fail,
                     at,
                     from.effects,
+                    fails,
                 );
             },
             Option::None => {},
