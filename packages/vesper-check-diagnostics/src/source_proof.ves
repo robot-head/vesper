@@ -2093,7 +2093,16 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
         return unknown();
     }
     let plain = term(result.kind, sink result.bits, truth(in p.ctx));
-    intern(inout p, in plain)
+    let value = intern(inout p, in plain);
+    // An unsigned remainder is below its divisor. The solver rarely finds that
+    // in the division circuit itself, so state it.
+    if op == Op::TermRem && l.kind == KIND_UNSIGNED {
+        let below = apply(inout p, Op::TermLt, value, r, guard, none());
+        if !assume_fact(inout p, guard, below) {
+            return unknown();
+        }
+    }
+    value
 }
 
 // Whether checked arithmetic cannot abort on the paths where `reach` holds. A
@@ -6143,13 +6152,21 @@ fn unrolled_for(
         Option::Some(t) => intern(inout p, in t),
         Option::None => return unknown(),
     };
+    // Iteration `k` binds `lo + k` and runs where every index so far was below
+    // `hi`, so the bound names need no merge of the earlier iterations.
     let mut index = lo;
+    let mut running = truth(in p.ctx);
     for _ in 0..n {
         let below = apply(inout p, Op::TermLt, index, hi, fr.reach, none());
-        let guard = match term_of(in p, below) {
+        let within = match term_of(in p, below) {
             Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
             Option::None => return unknown(),
         };
+        running = match lit_and(inout p.ctx, running, within) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let guard = running;
         let outer = fr.reach;
         let saved = fr.locals.len();
         let before_locals = copy_locals(in fr.locals.as_slice());
@@ -6189,15 +6206,47 @@ fn unrolled_for(
                 let _ = fr.locals.try_set(i, Local { name: ran.name, val: merged });
             }
         }
-        // An exhausted range stays exhausted: the index only moves on the
-        // paths that ran this iteration, so a skipped step cannot wrap it
-        // back below the bound.
-        let next = apply(inout p, Op::TermAdd, index, one, reach_body, none());
-        if next.kind == V_UNKNOWN {
+        // A path that ran this iteration has `index < hi`, so the step cannot
+        // wrap; one that did not stays stopped through `running`.
+        index = apply(inout p, Op::TermAdd, index, one, reach_body, none());
+        if index.kind == V_UNKNOWN {
             return unknown();
         }
-        index = merge_val(inout p, guard, next, index);
-        if index.kind == V_UNKNOWN {
+    }
+    unit()
+}
+
+// `for i in 2..5`: both bounds are bare literals, so nothing here says which
+// integer type the loop variable has. A small range runs one iteration for each
+// value, bound as a literal that takes the type each use gives it. A use that
+// gives none declines, and so does a longer or negative range.
+fn literal_for(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    pat: u32,
+    body: u32,
+    lo: Val,
+    hi: Val,
+    depth: u64,
+) -> Val {
+    if lo.width != 0 || hi.width != 0 {
+        return unknown();
+    }
+    let n = if lo.at < hi.at { hi.at -% lo.at } else { 0u64 };
+    if n > LOOP_UNROLL_MAX || (p.unrolled +% n) > LOOP_UNROLL_TOTAL {
+        return unknown();
+    }
+    p.unrolled = p.unrolled +% n;
+    for k in 0..n {
+        let saved = fr.locals.len();
+        let index = Val { kind: V_LITERAL, width: 0, at: lo.at +% k };
+        disown(inout p, pat);
+        fr.locals.push(Local { name: pat, val: index });
+        let _ = evaluate(in a, inout p, inout fr, in entry, body, unknown_shape(), depth);
+        fr.locals.truncate(saved);
+        if p.declined || p.failure.is_some() {
             return unknown();
         }
     }
@@ -6244,15 +6293,22 @@ fn for_value(
         }
     } else {
         let range = expr_at(in a, e.b);
-        if pat.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
+        if range.kind != EX_RANGE || range.c != 0 {
             return unknown();
         }
-        var = pat.a;
+        if pat.kind == PAT_BIND {
+            var = pat.a;
+        } else if pat.kind != PAT_WILD {
+            return unknown();
+        }
         let literal = shape(V_LITERAL, 0);
         lo = evaluate(in a, inout p, inout fr, in entry, range.a, literal, depth);
         hi = evaluate(in a, inout p, inout fr, in entry, range.b, literal, depth);
         if p.declined {
             return unknown();
+        }
+        if lo.kind == V_LITERAL && hi.kind == V_LITERAL {
+            return literal_for(in a, inout p, inout fr, in entry, var, e.c, lo, hi, depth);
         }
         s = if typed(shape_of(lo)) {
             shape_of(lo)
@@ -6278,7 +6334,7 @@ fn for_value(
                     inout p,
                     inout fr,
                     in entry,
-                    pat.a,
+                    var,
                     e.c,
                     lo,
                     hi,
