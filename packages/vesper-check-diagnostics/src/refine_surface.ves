@@ -20,12 +20,16 @@
 // function or list that points at it changes.
 use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
+    ArgNode,
     Ast,
     BoundNode,
     ENSURES_TYPE_NAME,
     EX_BINARY,
+    EX_CALL,
+    EX_FIELD,
     EX_LITERAL,
     EX_NAME,
+    EX_UNARY,
     ExprNode,
     FnNode,
     LIT_INT,
@@ -122,9 +126,63 @@ fn has_precondition(in w: Ast, f: FnNode) -> bool {
     false
 }
 
+// Whether the predicate expression `id` may read `name`. A shape other than
+// the ones listed counts as a read.
+fn may_read(in w: Ast, id: u32, name: u32) -> bool {
+    let Option::Some(e) = w.exprs.get(idx_from_raw[ExprNode](id)) else {
+        return true;
+    };
+    if e.kind == EX_NAME {
+        e.a == name
+    } else if e.kind == EX_LITERAL {
+        false
+    } else if e.kind == EX_UNARY {
+        may_read(in w, e.b, name)
+    } else if e.kind == EX_BINARY {
+        may_read(in w, e.b, name) || may_read(in w, e.c, name)
+    } else if e.kind == EX_FIELD {
+        may_read(in w, e.a, name)
+    } else if e.kind == EX_CALL {
+        if may_read(in w, e.a, name) {
+            return true;
+        }
+        for i in 0..list_len(in w, e.c) {
+            let Option::Some(argument) = w.args.get(
+                idx_from_raw[ArgNode](list_at(in w, e.c, i))
+            ) else {
+                return true;
+            };
+            if may_read(in w, argument.expr, name) {
+                return true;
+            }
+        }
+        false
+    } else {
+        true
+    }
+}
+
+// Whether `predicate` may read a parameter the body can change. A result
+// refinement reads the values parameters enter with, and `ensures` names the
+// ones they leave with.
+fn reads_changeable_parameter(in w: Ast, f: FnNode, predicate: u32) -> bool {
+    let expression = type_at(in w, predicate).a;
+    for i in 0..list_len(in w, f.params) {
+        if let Option::Some(pm) = w.params.get(
+            idx_from_raw[ParamNode](list_at(in w, f.params, i))
+        ) {
+            if pm.pass != TyPass::In && may_read(in w, expression, pm.name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Turns each `ensures` of a function with a precondition into the result
-// refinement the verifier proves. A result that is already refined, or a
-// parameter named `result`, keeps the clause and the gate's answer.
+// refinement the verifier proves. A result that is already refined, a
+// parameter named `result`, or a predicate reading a parameter the body can
+// change keeps the clause and the gate's answer.
 fn rewrite_ensures(inout w: Ast) -> bool {
     let ensures = spelled(in w, in ENSURES_TYPE_NAME);
     if ensures == none() {
@@ -146,6 +204,7 @@ fn rewrite_ensures(inout w: Ast) -> bool {
         if is_subset(in w, result)
             || type_at(in w, predicate).kind != TYPE_PART_I_EXPR
             || names_parameter(in w, f, list_len(in w, f.params), binder)
+            || reads_changeable_parameter(in w, f, predicate)
         {
             continue;
         }
