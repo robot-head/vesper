@@ -152,6 +152,7 @@ use @vesper/check-diagnostics::{
     names_beacon_types,
     option_try_module,
     option_try_plain_module,
+    plain_move_fields,
     recheck_pact_bodies,
     source_params,
     struct_update_lowering_module,
@@ -1061,7 +1062,7 @@ fn emit_ir_words_of(sink input: LowerInput) -> ChunkSeq[u64] {
 }
 
 // `lower_input_words`' answer, and whether the section met an element view.
-use @vesper/check-data::names::{OUT_INITIALIZE};
+use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, OUT_INITIALIZE};
 const CHECKED_ASSIGN: u8 = 16;
 
 struct LowerInput {
@@ -3014,6 +3015,10 @@ const BYTE_SPACE: u8 = 32;
 const BYTE_DELETE: u8 = 127;
 // `checked_fields`' decline for a clean front end.
 const REASON_CLEAN: Str = "post-checks";
+// A generator frame that would save a local its body has moved.
+const REASON_FRAME_MOVE: Str = "generator frame move";
+// How the IR check's E0410 message starts, before the place it names.
+const IR_MOVED_PLACE: Str = "IR uses moved place '";
 // A module with `use` imports that was appended to (its spans do not index
 // the user's text).
 const REASON_USE_INJECTED: Str = "post-checks use";
@@ -3784,7 +3789,7 @@ fn checked_all_expanded(in source: Str) -> CheckedFields {
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_checks_module(sink m),
+        DeferredFields::CleanModule(m) => post_checks_source(in source, sink m),
     };
     if may_have_untyped_enum(in source) {
         let more = with_member_rows(in lower_source(in source).ast, sink fields);
@@ -3889,6 +3894,57 @@ fn graph_before_markers(
 pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
     let mut retry = false;
     post_module_for_graph(sink module, inout retry)
+}
+
+// The post-checks of `source`'s module. A generator frame's own slot found
+// moved is either a move the generator's plain form reports, or a gap of the
+// generator lowering.
+fn post_checks_source(in source: Str, sink module: InjectedModule) -> CheckedFields {
+    let checked = post_checks_module(sink module);
+    if !reports_frame_move(in checked) {
+        return checked;
+    }
+    match plain_move_fields(in source) {
+        Option::Some(fields) => fields,
+        Option::None => post_declined(REASON_FRAME_MOVE),
+    }
+}
+
+// Whether the IR check found a frame's own slot moved.
+fn reports_frame_move(in checked: CheckedFields) -> bool {
+    match checked {
+        CheckedFields::Fields(_, bytes) => moves_frame_slot(in bytes.as_slice()),
+        CheckedFields::Declined(_) => false,
+    }
+}
+
+// Whether a message in `rows` says a generator frame's slot is used once moved.
+fn moves_frame_slot(in rows: Slice[u8]) -> bool {
+    let message = IR_MOVED_PLACE.as_bytes();
+    let slot = GENERATOR_LOCAL_SLOT_PREFIX.as_bytes();
+    let length = message.len() +% slot.len();
+    if rows.len() < length {
+        return false;
+    }
+    for at in 0..(rows.len() -% length) +% 1 {
+        let mut same = true;
+        for k in 0..message.len() {
+            if rows.try_get(at +% k) != message.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        for k in 0..slot.len() {
+            if !same || rows.try_get(at +% message.len() +% k) != slot.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
 }
 
 fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> CheckedFields {
