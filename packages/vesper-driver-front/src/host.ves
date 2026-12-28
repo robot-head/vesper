@@ -6,6 +6,7 @@
 // stderr. A lowering pass that declines a module answers the same
 // way.
 use @vesper/check-collect::prelude::uses_of;
+use @vesper-std/arena::idx_from_raw;
 use @vesper-std/env::var_bytes;
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
@@ -114,6 +115,9 @@ use @vesper/ast::{
     AdtNode,
     Ast,
     DYN_TYPE_NAME,
+    EX_CALL,
+    EX_FIELD,
+    FnNode,
     OPEN_ENUM_END_WORD,
     OPEN_ENUM_START_WORD,
     OPEN_ENUM_WORDS,
@@ -122,6 +126,8 @@ use @vesper/ast::{
     ast_clone_in_heap,
     expr_at,
     find_local_trait_node,
+    list_at,
+    list_len,
     lower_wire_fields,
     none,
     type_at,
@@ -1595,6 +1601,9 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         lean_lower_input_words_of(in text.as_str(), in parsed)
     };
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        if let Option::Some(message) = direct_trait_call(in parsed) {
+            return lowering_failed(inout s, in message);
+        }
         return declined(inout s, WHY_LEAN_INPUT_NOT_PRODUCED);
     }
     if let Option::Some(original) = String::from_utf8(in s.original.as_slice()) {
@@ -1609,6 +1618,56 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
         return EMIT_LEAN_GENERATOR_RESULT;
     }
     EMIT_LEAN_LOWER_RESULT
+}
+
+const TRAIT_CALL_HEAD: Str = "Lean extraction cannot resolve the direct call of the trait method `";
+const TRAIT_CALL_IN: Str = "` in `";
+const TRAIT_CALL_TAIL: Str = "`: call it through a function bounded by the trait, or declare the method in a plain `impl`";
+
+// Extraction resolves a trait method through a bound, not on a concrete
+// receiver: the first such call, as a message that names it.
+fn direct_trait_call(in a: Ast) -> Option[ChunkSeq[u8]] {
+    for i in 0..a.exprs.len() {
+        let call = a.exprs.at(i)?;
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, call.a);
+        if callee.kind != EX_FIELD || !conformance_method(in a, callee.b) {
+            continue;
+        }
+        for k in 0..a.fns.len() {
+            let fun = a.fns.at(k)?;
+            if fun.generics != 0 || call.start < fun.start || call.end > fun.end {
+                continue;
+            }
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in TRAIT_CALL_HEAD.as_bytes());
+            message.extend(in name_text(in a, callee.b).as_bytes());
+            message.extend(in TRAIT_CALL_IN.as_bytes());
+            message.extend(in name_text(in a, fun.name).as_bytes());
+            message.extend(in TRAIT_CALL_TAIL.as_bytes());
+            return Option::Some(message);
+        }
+    }
+    Option::None
+}
+
+// Whether a trait `impl` declares a method called `name`.
+fn conformance_method(in a: Ast, name: u32) -> bool {
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            for k in 0..list_len(in a, conf.methods) {
+                let id = list_at(in a, conf.methods, k);
+                if let Option::Some(method) = a.fns.get(idx_from_raw[FnNode](id)) {
+                    if method.name == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 // What `pact_lean_words` finds.
