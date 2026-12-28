@@ -1,0 +1,258 @@
+use sys::usage::sbrk;
+
+// Rounds before the heap is measured, so it has reached its working size.
+const WARM_ROUNDS: u64 = 100;
+const ROUNDS: u64 = 2000;
+// Words in each value a case builds: a leak of one a round passes the limit.
+const WORDS: u64 = 1000;
+const GROWTH_LIMIT: u64 = 4194304;
+
+effect Net {
+    fn send(v: u64) -> u64;
+}
+
+struct Holder {
+    words: ChunkSeq[u64],
+    count: u64,
+}
+
+struct Problem {
+    code: u64,
+    note: ChunkSeq[u64],
+}
+
+enum Fault {
+    Empty,
+    Noted(ChunkSeq[u64]),
+}
+
+fn words(n: u64) -> ChunkSeq[u64] {
+    let mut s = ChunkSeq::new[u64]();
+    for i in 0..n {
+        s.push(i);
+    }
+    s
+}
+
+fn text() -> String {
+    let mut s = String::new();
+    for _ in 0..WORDS {
+        s.push_str("abcdefgh");
+    }
+    s
+}
+
+// Takes `s` over and frees it.
+fn take(sink s: ChunkSeq[u64]) -> u64 {
+    let held = s;
+    held.len()
+}
+
+fn discarded() -> u64 {
+    let mut v = ChunkSeq::with_capacity[ChunkSeq[u64]](5);
+    for _ in 0..5 {
+        v.push(words(WORDS));
+    }
+    v.pop();
+    let _ = v.pop();
+    if let Option::Some(_) = v.pop() {}
+    let mut p = Holder { words: words(WORDS), count: 5 };
+    let _ = replace(inout p.words, words(WORDS));
+    p.count +% v.len()
+}
+
+fn string_beside_handler() -> u64 {
+    let s = text();
+    let r = handle Net in {
+        Net::send(1)
+    } with {
+        return r => r,
+        send(v, resume) => resume(v +% 1),
+    };
+    r +% s.len()
+}
+
+fn field_beside_handler(x: u64) -> u64 {
+    let mut h = Holder { words: words(WORDS), count: 1 };
+    let r = handle Fail[u64] in {
+        if x > 2 {
+            Fail::raise(4);
+        }
+        h.words.len()
+    } with {
+        return y => y,
+        raise(e, k) => e,
+    };
+    h.words = words(WORDS);
+    r +% h.words.len()
+}
+
+fn bounded(x: u64) -> Result[u64, u64] {
+    if x > 2 { Err(x) } else { Ok(x) }
+}
+
+fn counted(sink a: ChunkSeq[u64], b: u64) -> u64 {
+    take(sink a) +% b
+}
+
+fn counted_some(sink a: Option[ChunkSeq[u64]], b: u64) -> u64 {
+    match a {
+        Some(x) => x.len() +% b,
+        None => b,
+    }
+}
+
+fn popped_argument(x: u64) -> Result[u64, u64] {
+    let mut s = ChunkSeq::new[ChunkSeq[u64]]();
+    s.push(words(WORDS));
+    Ok(counted_some(s.pop(), bounded(x)?))
+}
+
+fn replaced_argument(x: u64) -> Result[u64, u64] {
+    let mut s = words(WORDS);
+    Ok(counted(replace(inout s, words(WORDS)), bounded(x)?))
+}
+
+fn handled_argument(x: u64) -> Result[u64, u64] {
+    Ok(counted(
+        handle Fail[u8] in {
+            words(WORDS)
+        } with {
+            return r => r,
+            raise(e, k) => words(1),
+        },
+        bounded(x)?,
+    ))
+}
+
+fn value(in r: Result[u64, u64]) -> u64 {
+    match r {
+        Ok(v) => v,
+        Err(_) => 1,
+    }
+}
+
+fn fail_noted(x: u64) -> u64 eff [Fail[Problem]] {
+    if x % 2 == 1 {
+        Fail::raise(Problem { code: x, note: words(WORDS) });
+    }
+    x
+}
+
+fn fail_variant(x: u64) -> u64 eff [Fail[Fault]] {
+    if x % 2 == 1 {
+        Fail::raise(Fault::Noted(words(WORDS)));
+    }
+    x
+}
+
+fn caught_struct(x: u64) -> u64 {
+    handle Fail[Problem] in {
+        fail_noted(x)
+    } with {
+        return r => r,
+        raise(e, k) => e.code +% e.note.len(),
+    }
+}
+
+fn caught_unused(x: u64) -> u64 {
+    handle Fail[Fault] in {
+        fail_variant(x)
+    } with {
+        return r => r,
+        raise(e, k) => 3,
+    }
+}
+
+fn caught_wild(x: u64) -> u64 {
+    handle Fail[Fault] in {
+        fail_variant(x)
+    } with {
+        return r => r,
+        raise(_, k) => 3,
+    }
+}
+
+fn moved_after_raise(c: u64) -> u64 {
+    let s = words(WORDS);
+    handle Fail[u64] in {
+        if c > 3 {
+            Fail::raise(9);
+        }
+        take(sink s)
+    } with {
+        return r => r,
+        raise(e, _k) => e,
+    }
+}
+
+fn moved_on_one_path(c: u64) -> u64 {
+    let s = words(WORDS);
+    handle Net in {
+        let mut k = 0u64;
+        if c > 3 {
+            k = take(sink s);
+        }
+        Net::send(k)
+    } with {
+        return r => r,
+        send(v, resume) => resume(v +% 1),
+    }
+}
+
+fn replaced_then_moved() -> u64 {
+    let mut s = words(WORDS);
+    handle Net in {
+        s = words(WORDS);
+        let k = take(sink s);
+        Net::send(k)
+    } with {
+        return r => r,
+        send(v, resume) => resume(v +% 1),
+    }
+}
+
+// One round of case `case`, and whether its answer is right. Rounds of the
+// same case pick the other path by `i`.
+fn round(case: u64, i: u64) -> bool {
+    let odd = i % 2;
+    match case {
+        1 => discarded() == 7,
+        2 => string_beside_handler() == 2 +% WORDS *% 8,
+        3 => field_beside_handler(1 +% odd *% 4) == if odd == 0 { WORDS *% 2 } else { 4 +% WORDS },
+        4 => value(in popped_argument(1 +% odd *% 4)) == if odd == 0 { WORDS +% 1 } else { 1 },
+        5 => value(in replaced_argument(1 +% odd *% 4)) == if odd == 0 { WORDS +% 1 } else { 1 },
+        6 => value(in handled_argument(1 +% odd *% 4)) == if odd == 0 { WORDS +% 1 } else { 1 },
+        7 => caught_struct(odd) == if odd == 0 { 0 } else { 1 +% WORDS },
+        8 => caught_unused(odd) == odd *% 3,
+        9 => caught_wild(odd) == odd *% 3,
+        10 => moved_after_raise(2 +% odd *% 4) == if odd == 0 { WORDS } else { 9 },
+        11 => moved_on_one_path(2 +% odd *% 4) == if odd == 0 { 1 } else { WORDS +% 1 },
+        _ => replaced_then_moved() == WORDS +% 1,
+    }
+}
+
+const CASES: u64 = 12;
+
+fn gives_back(case: u64) -> bool eff [Ffi[Usage]] {
+    let mut right = true;
+    for i in 0..WARM_ROUNDS {
+        right = round(case, i) && right;
+    }
+    let before = sbrk(0);
+    for i in 0..ROUNDS {
+        right = round(case, i) && right;
+    }
+    let after = sbrk(0);
+    right && after < before +% GROWTH_LIMIT
+}
+
+fn main() -> u64 eff [Ffi[Usage]] {
+    let mut failed = 0u64;
+    for case in 1..CASES +% 1 {
+        if failed == 0 && !gives_back(case) {
+            failed = case;
+        }
+    }
+    failed
+}
