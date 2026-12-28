@@ -859,6 +859,10 @@ pub struct Ck {
     body_ends: ChunkSeq[u32],
     // Built once typing is done (`index_uses`).
     pages: ExprPages,
+    // `params` and `pat_extras` by the source position each row starts at.
+    // Ownership builds them once typing is done (`index_binder_starts`).
+    param_starts: StartIndex,
+    pat_starts: StartIndex,
     kids: ChunkSeq[u32],
     field_names: ChunkSeq[u32],
     stmts: ChunkSeq[Stmt],
@@ -1268,6 +1272,8 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
             ids: copy_seq[u32](in ck.pages.ids),
             links: copy_seq[u32](in ck.pages.links),
         },
+        param_starts: start_index_clone(in ck.param_starts),
+        pat_starts: start_index_clone(in ck.pat_starts),
         kids: copy_seq[u32](in ck.kids),
         field_names: copy_seq[u32](in ck.field_names),
         stmts: stmt_rows_clone(in ck.stmts.as_slice()),
@@ -1757,6 +1763,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_runs: ChunkSeq::new[ExprBounds](),
         body_ends: ChunkSeq::new[u32](),
         pages: expr_pages_new(),
+        param_starts: start_index_new(),
+        pat_starts: start_index_new(),
         kids: ChunkSeq::new[u32](),
         field_names: ChunkSeq::new[u32](),
         stmts: ChunkSeq::new[Stmt](),
@@ -1969,10 +1977,16 @@ fn widen_bounds(inout rows: ChunkSeq[ExprBounds], at: u64, in ex: Ex) {
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
+    // A walk of the expressions contained in `lo..hi` over the whole table,
+    // for use before typing has built the source pages.
+    fn within(in self, lo: u64, hi: u64) -> Inside {
+        Inside { at: 0, limit: self.exs.len(), lo, hi }
+    }
+
     // Where a walk of the expressions contained in `lo..hi` begins and ends.
     pub fn inside(in self, lo: u64, hi: u64) -> Inside {
         if self.pages.heads.is_empty() {
-            return Inside { at: 0, limit: self.exs.len(), lo, hi };
+            return self.within(lo, hi);
         }
         let mut at = self.exs.len();
         let mut limit: u64 = 0;
@@ -2103,13 +2117,27 @@ impl Ck {
                     }
                 }
             }
-            let start = self.ex_start(n32(at));
-            if enclosing && start <= lo && self.ex_end(n32(at)) >= hi
-                || !enclosing && start >= lo && self.ex_end(n32(at)) <= hi
-            {
-                return at;
+            // The rest of the block, compared where it lies: a copy of each
+            // row would dominate the walk.
+            let mut stop = add(at -% (at % EXPR_BLOCK_SIZE), EXPR_BLOCK_SIZE);
+            if stop > limit {
+                stop = limit;
             }
-            at = inc(at);
+            if stop > self.exs.len() {
+                stop = self.exs.len();
+            }
+            if at >= stop {
+                break;
+            }
+            let rows = self.exs.as_slice();
+            for ex in rows[at..stop] {
+                if enclosing && ex.start <= lo && ex.end >= hi
+                    || !enclosing && ex.start >= lo && ex.end <= hi
+                {
+                    return at;
+                }
+                at = inc(at);
+            }
         }
         limit
     }
@@ -2131,17 +2159,27 @@ impl Ck {
     // The span start and end and the operand of expression `i`, scalar
     // answers like `ex_kind` for scans that filter by span or operand.
     pub fn ex_start(in self, i: u32) -> u64 {
-        match self.exs.try_get(w(i)) {
-            Option::Some(x) => x.start,
-            Option::None => 0,
+        let at = w(i);
+        let mut start: u64 = 0;
+        if at < self.exs.len() {
+            let rows = self.exs.as_slice();
+            for ex in rows[at..(at +% 1)] {
+                start = ex.start;
+            }
         }
+        start
     }
 
     pub fn ex_end(in self, i: u32) -> u64 {
-        match self.exs.try_get(w(i)) {
-            Option::Some(x) => x.end,
-            Option::None => 0,
+        let at = w(i);
+        let mut end: u64 = 0;
+        if at < self.exs.len() {
+            let rows = self.exs.as_slice();
+            for ex in rows[at..(at +% 1)] {
+                end = ex.end;
+            }
         }
+        end
     }
 
     pub fn ex_x(in self, i: u32) -> u32 {
@@ -2312,6 +2350,105 @@ pub copy struct Inside {
     hi: u64,
 }
 
+// The rows of a table by the source position each starts at: `heads` holds a
+// bucket's first row plus one and `links` each row's next, in row order. There
+// is a power of two of buckets, at least one for each row.
+pub struct StartIndex {
+    heads: ChunkSeq[u32],
+    links: ChunkSeq[u32],
+}
+
+fn start_index_new() -> StartIndex {
+    StartIndex { heads: ChunkSeq::new[u32](), links: ChunkSeq::new[u32]() }
+}
+
+fn start_index_clone(in index: StartIndex) -> StartIndex {
+    StartIndex { heads: copy_seq[u32](in index.heads), links: copy_seq[u32](in index.links) }
+}
+
+// Indexes the rows that start at `starts`, one per row.
+fn index_starts(in starts: Slice[u64]) -> StartIndex {
+    let mut index = start_index_new();
+    let count = starts.len();
+    let mut buckets: u64 = 1;
+    while buckets < count {
+        buckets = buckets *% 2;
+    }
+    for _ in 0..buckets {
+        index.heads.push(0);
+    }
+    for _ in 0..count {
+        index.links.push(0);
+    }
+    let mut row = count;
+    while row > 0 {
+        row = row -% 1;
+        let bucket = starts.try_get(row).unwrap_or(0) & (buckets -% 1);
+        let _ = index.links.try_set(row, u32_at(in index.heads, bucket));
+        let _ = index.heads.try_set(bucket, inc32w(n32(row)));
+    }
+    index
+}
+
+impl StartIndex {
+    // Whether the index was built from a table of `rows` rows.
+    fn covers(in self, rows: u64) -> bool {
+        rows > 0 && self.links.len() == rows
+    }
+
+    // Where a walk of the rows that start at `site` begins, for a table of
+    // `rows` rows: the first row of its chain plus one, or every row of a
+    // table the index does not cover.
+    pub fn first_at(in self, rows: u64, site: u64) -> u64 {
+        if self.covers(rows) {
+            w(u32_at(in self.heads, site & (self.heads.len() -% 1)))
+        } else {
+            0
+        }
+    }
+
+    // The next row of a walk at `at`, in row order. Rows of other positions
+    // can share a chain, so the caller still compares the row's start.
+    pub fn step(in self, rows: u64, inout at: u64) -> Option[u64] {
+        if self.covers(rows) {
+            if at == 0 {
+                return Option::None;
+            }
+            let row = at -% 1;
+            at = w(u32_at(in self.links, row));
+            return Option::Some(row);
+        }
+        if at >= rows {
+            return Option::None;
+        }
+        let row = at;
+        at = inc(row);
+        Option::Some(row)
+    }
+}
+
+// Builds `param_starts` and `pat_starts`.
+@allow(
+    demote_alloc_to_region,
+    reason = "one word for each parameter and binder, which has no fixed bound"
+)
+pub fn index_binder_starts(inout ck: Ck) {
+    let mut starts = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        starts.push(ck.param(i).start);
+    }
+    ck.param_starts = index_starts(in starts.as_slice());
+    starts.clear();
+    for i in 0..ck.pat_extras.len() {
+        let start = match ck.pat_extras.try_get(i) {
+            Option::Some(x) => x.start,
+            Option::None => 0,
+        };
+        starts.push(start);
+    }
+    ck.pat_starts = index_starts(in starts.as_slice());
+}
+
 // The expressions that reach each source page, first to last: `heads` holds
 // the first link of a page and `lasts` its last expression, and a link has an
 // expression and the next link.
@@ -2388,6 +2525,14 @@ pub fn push_ex(
     ck.ex_sites.push(NONE64);
     ck.shared_view_args.push(false);
     id
+}
+
+// Gives the expression `e` a new span, widening the bounds of its block and
+// run so that walks by span still find it.
+pub fn respan_ex(inout ck.{ex_bounds, ex_runs, exs}: Ck, e: u32, ex: Ex) {
+    widen_bounds(inout ck.ex_bounds, w(e) / EXPR_BLOCK_SIZE, in ex);
+    widen_bounds(inout ck.ex_runs, w(e) / EXPR_RUN_SIZE, in ex);
+    let stored = ck.exs.try_set(w(e), ex);
 }
 
 fn blank(kind: u8, start: u64, end: u64) -> Ex {
@@ -10768,9 +10913,10 @@ fn drop_unchecked_arguments(inout ck: Ck, ex: Ex) {
 // Every expression inside `e` becomes `E_OTHER` (see above).
 pub fn drop_unchecked_expr(inout ck: Ck, e: u32) {
     let inner = ck.ex(e);
-    for j in 0..ck.exs.len() {
+    let mut walk = ck.within(inner.start, inner.end);
+    while let Option::Some(j) = ck.step_inside(inout walk) {
         let node = ck.ex(n32(j));
-        if node.start >= inner.start && node.end <= inner.end && node.kind != E_OTHER {
+        if node.kind != E_OTHER {
             let mut gone = node;
             gone.kind = E_OTHER;
             let dropped = ck.exs.try_set(j, gone);
@@ -12181,12 +12327,28 @@ fn has_row_type(in ck: Ck, ty: u32) -> bool {
     if node.kind == TyKind::Row {
         return true;
     }
-    if node.kind == TyKind::Fn && has_row_type(in ck, node.r) {
+    if node.kind == TyKind::Fn
+        && (has_row_type(in ck, node.r) || args_have_row_type(in ck, node.r2))
+    {
         return true;
     }
     if node.kind == TyKind::Named || node.kind == TyKind::Tuple || node.kind == TyKind::Fn {
         for i in 0..w(node.n) {
             if has_row_type(in ck, item(in ck.ctx.types, add(w(node.a), i))) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// `has_row_type` of the effect arguments of the row `row_id`.
+fn args_have_row_type(in ck: Ck, row_id: u32) -> bool {
+    let row = ck.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let eff = ck.ctx.types.effect_at(add(w(row.a), i));
+        for j in 0..w(eff.n) {
+            if has_row_type(in ck, item(in ck.ctx.types, add(w(eff.a), j))) {
                 return true;
             }
         }

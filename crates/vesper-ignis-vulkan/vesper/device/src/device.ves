@@ -15,6 +15,7 @@ use self::cmem::{
     Block,
     addr,
     block_new,
+    block_or_release,
     c_string,
     flush,
     get32,
@@ -24,6 +25,7 @@ use self::cmem::{
     put64,
     put_bytes,
     release,
+    try_block_new,
 };
 use self::error::{Call, Desc, Kind, Missing, VkError, check, fail_with, raise_error};
 use self::layout::{
@@ -264,7 +266,8 @@ pub fn has_flag(in d: Device, flag: u32) -> bool {
 }
 
 // A NUL-terminated copy of `text` in C memory.
-fn c_text(in text: Str) -> Block eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+fn c_text(in text: Str) -> Block
+    eff [Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let bytes = text.as_bytes();
     let mut b = block_new(bytes.len() + 1);
     put_bytes(inout b, 0, in bytes);
@@ -292,7 +295,8 @@ fn has_name(in b: Block, count: u64, stride: u64, in want: Str) -> bool
 }
 
 // The loader's instance version, or 1.0 when it predates the query.
-fn loader_version() -> u32 eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+fn loader_version() -> u32
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut b = block_new(U32_BYTES);
     let rc = vkEnumerateInstanceVersion(b.base);
     pull(inout b);
@@ -327,7 +331,7 @@ fn layer_listing() -> Listing
     let count = widen_u64(get32(in n, 0));
     release(in n);
     let mut b = block_new(count * LAYER_PROPERTIES_BYTES +% WORD_BYTES);
-    let mut m = block_new(U32_BYTES);
+    let mut m = block_or_release(U32_BYTES, in b);
     put32(inout m, 0, narrow_u32(count));
     flush(in m);
     let rc = vkEnumerateInstanceLayerProperties(m.base, b.base);
@@ -350,7 +354,7 @@ fn instance_extension_listing(layer: u64) -> Listing
     let count = widen_u64(get32(in n, 0));
     release(in n);
     let mut b = block_new(count * EXTENSION_PROPERTIES_BYTES +% WORD_BYTES);
-    let mut m = block_new(U32_BYTES);
+    let mut m = block_or_release(U32_BYTES, in b);
     put32(inout m, 0, narrow_u32(count));
     flush(in m);
     let rc = vkEnumerateInstanceExtensionProperties(layer, m.base, b.base);
@@ -371,7 +375,7 @@ fn device_extension_listing(physical: u64) -> Listing
     let count = widen_u64(get32(in n, 0));
     release(in n);
     let mut b = block_new(count * EXTENSION_PROPERTIES_BYTES +% WORD_BYTES);
-    let mut m = block_new(U32_BYTES);
+    let mut m = block_or_release(U32_BYTES, in b);
     put32(inout m, 0, narrow_u32(count));
     flush(in m);
     let rc = vkEnumerateDeviceExtensionProperties(physical, 0, m.base, b.base);
@@ -543,7 +547,7 @@ fn create_instance(requested: u32, validation: bool, sync: bool, surfaces: u32) 
         );
     }
     flush(in s);
-    let mut handle = block_new(WORD_BYTES);
+    let mut handle = block_or_release(WORD_BYTES, in s);
     let rc = vkCreateInstance(addr(in s, InstanceBlock::CreateInfo), 0, handle.base);
     release(in s);
     pull(inout handle);
@@ -609,7 +613,7 @@ fn contains_ignore_case(in hay: Slice[u8], in needle: Slice[u8]) -> bool
 // VkPhysicalDeviceProperties2 at 0 chained to VkPhysicalDeviceDriverProperties
 // at `PROPERTIES_DRIVER_AT`, filled for `physical`.
 fn properties_of(physical: u64) -> Block
-    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let mut s = block_new(PHYSICAL_PROPERTIES_BYTES);
     put32(inout s, 0, St::Properties2);
     put64(inout s, Header::PNext, addr(in s, PROPERTIES_DRIVER_AT));
@@ -891,7 +895,7 @@ fn pick_physical(instance: u64, in config: DeviceConfig) -> Picked
     let count = widen_u64(get32(in n, 0));
     release(in n);
     let mut list = block_new(count * WORD_BYTES +% WORD_BYTES);
-    let mut m = block_new(U32_BYTES);
+    let mut m = block_or_release(U32_BYTES, in list);
     put32(inout m, 0, narrow_u32(count));
     flush(in m);
     let rc = vkEnumeratePhysicalDevices(instance, m.base, list.base);
@@ -937,7 +941,7 @@ fn family_listing(physical: u64) -> Listing
     };
     put32(inout n, 0, narrow_u32(count));
     flush(in n);
-    let mut b = block_new(count * QueueFamilyProperties::Bytes +% WORD_BYTES);
+    let mut b = block_or_release(count * QueueFamilyProperties::Bytes +% WORD_BYTES, in n);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, n.base, b.base);
     release(in n);
     pull(inout b);
@@ -1244,7 +1248,7 @@ fn create_device(in p: Picked, families: Families) -> u64
         addr(in s, DeviceBlock::ExtensionPointers),
     );
     flush(in s);
-    let mut handle = block_new(WORD_BYTES);
+    let mut handle = block_or_release(WORD_BYTES, in s);
     let rc = vkCreateDevice(p.physical, addr(in s, DeviceBlock::CreateInfo), 0, handle.base);
     release(in s);
     pull(inout handle);
@@ -1388,7 +1392,7 @@ pub fn close(in d: Device) eff [Ffi[IgnisVk], Fail[VkError]] {
 
 // Re-reads the names of the device.
 pub fn info(in d: Device) -> DeviceInfo
-    eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    eff [Ffi[IgnisVk], Ffi[LibC], Fail[VkError], Fail[RuntimeError], Fail[ArithOverflow]] {
     let p = properties_of(d.physical);
     let r = DeviceInfo {
         name: c_string(in p, Properties2::DeviceName, NAME_BYTES),
@@ -1422,7 +1426,7 @@ pub const ANY_MEMORY_TYPE: u32 = 4294967295;
 // every flag of `want`.
 pub fn memory_type(in d: Device, bits: u32, want: u32) -> Option[u32]
     eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let mut s = block_new(MemoryProperties::Bytes);
+    let mut s = try_block_new(MemoryProperties::Bytes)?;
     vkGetPhysicalDeviceMemoryProperties(d.physical, s.base);
     pull(inout s);
     let reported = widen_u64(get32(in s, MemoryProperties::MemoryTypeCount));

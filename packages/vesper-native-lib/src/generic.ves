@@ -1919,10 +1919,24 @@ pub fn main_from_input(
     keep_two(sink r#out, sink why, planned_from)
 }
 
-// `a` and `b` kept below `from` and everything above it freed: copied to
-// the heap's top, then, once the copies are known to fit between `from`
-// and the top, back down to `from`. Copies that do not fit stay where
-// they are; outside Stage 2's heap nothing is freed.
+// Check the payloads in words without overflowing their sum or byte count.
+fn payloads_fit(a: u64, b: u64, bytes: u64) -> bool {
+    let words = bytes / WORD_BYTES;
+    a <= words && b <= words -% a
+}
+
+test {
+    fn test_compaction_budget() -> bool {
+        payloads_fit(0, 0, 0)
+            && payloads_fit(1, 2, 24)
+            && !payloads_fit(1, 2, 23)
+            && !payloads_fit(4, 0, 24)
+            && !payloads_fit(18446744073709551615, 1, 24)
+    }
+}
+
+// Copy the two outputs above the scratch, then down to `from` if the
+// complete allocations (including headers and padding) fit there.
 fn keep_two(
     sink a: ChunkSeq[u64],
     sink b: ChunkSeq[u64],
@@ -1932,11 +1946,16 @@ fn keep_two(
     if from == NO_HEAP_MARK || top < from {
         return (a, b);
     }
+    if !payloads_fit(a.len(), b.len(), top -% from) {
+        return (a, b);
+    }
     let high_a = dup_u64s(in a);
     let high_b = dup_u64s(in b);
     let need = stage2_heap_mark() -% top;
     if need > (top -% from) {
-        return (high_a, high_b);
+        // The originals still live below `top`. Drop only the trial copies.
+        stage2_heap_reset(top);
+        return (a, b);
     }
     stage2_heap_reset(from);
     (dup_u64s(in high_a), dup_u64s(in high_b))

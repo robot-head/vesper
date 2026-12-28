@@ -2763,20 +2763,70 @@ _QUEUE_EDGES = {
     _QUEUE_NEXT: [_QUEUE_TEST],
     _QUEUE_CANCEL: [_QUEUE_INIT],
 }
+_QUEUE_POP = "scheduler_pop_ready"
+_QUEUE_POP_BLOCK = "$block_" + _QUEUE_POP + "_"
+_QUEUE_POP_START = _QUEUE_POP_BLOCK + "0"
+_QUEUE_POP_NONE = _QUEUE_POP_BLOCK + "1"
+_QUEUE_POP_SOME = _QUEUE_POP_BLOCK + "2"
+_QUEUE_POP_ADVANCE = _QUEUE_POP_BLOCK + "3"
+_QUEUE_POP_COMPACT = _QUEUE_POP_BLOCK + "5"
+_QUEUE_POP_KEEP = _QUEUE_POP_BLOCK + "6"
+_QUEUE_POP_RETURN = _QUEUE_POP_BLOCK + "7"
+_QUEUE_POP_TEST = _QUEUE_POP_BLOCK + "8"
+_QUEUE_POP_MOVE = _QUEUE_POP_BLOCK + "9"
+_QUEUE_POP_TRUNCATE = _QUEUE_POP_BLOCK + "10"
+_QUEUE_POP_NEXT = _QUEUE_POP_BLOCK + "11"
+_QUEUE_POP_EDGES = {
+    _QUEUE_POP_START: [_QUEUE_POP_NONE, _QUEUE_POP_SOME],
+    _QUEUE_POP_NONE: [],
+    _QUEUE_POP_SOME: [_QUEUE_POP_ADVANCE],
+    _QUEUE_POP_ADVANCE: [_QUEUE_POP_COMPACT, _QUEUE_POP_KEEP],
+    _QUEUE_POP_COMPACT: [_QUEUE_POP_TEST],
+    _QUEUE_POP_KEEP: [_QUEUE_POP_RETURN],
+    _QUEUE_POP_RETURN: [],
+    _QUEUE_POP_TEST: [_QUEUE_POP_MOVE, _QUEUE_POP_TRUNCATE],
+    _QUEUE_POP_MOVE: [_QUEUE_POP_NEXT],
+    _QUEUE_POP_TRUNCATE: [_QUEUE_POP_RETURN],
+    _QUEUE_POP_NEXT: [_QUEUE_POP_TEST],
+    _QUEUE_POP: [_QUEUE_POP_START],
+}
 _QUEUE_STATE = "«SchedulerState»"
 _QUEUE_OUTPUT = "(" + _TABLE_WORD + " × " + _QUEUE_STATE + ")"
+_QUEUE_ENTRY = "«ReadyEntry»"
+_QUEUE_POP_OUTPUT = "((_root_.«Option» " + _QUEUE_ENTRY + ") × " + _QUEUE_STATE + ")"
+
+def _queue_pop_signature(name):
+    if name in [_QUEUE_POP, _QUEUE_POP_START, _QUEUE_POP_NONE, _QUEUE_POP_SOME, _QUEUE_POP_ADVANCE]:
+        return [_QUEUE_STATE], _QUEUE_POP_OUTPUT
+    if name in [_QUEUE_POP_KEEP, _QUEUE_POP_RETURN]:
+        return [_QUEUE_ENTRY, _QUEUE_STATE], _QUEUE_POP_OUTPUT
+    if name in [_QUEUE_POP_COMPACT, _QUEUE_POP_TRUNCATE]:
+        return [_QUEUE_ENTRY, _TABLE_WORD, _QUEUE_STATE], _QUEUE_POP_OUTPUT
+    return [_TABLE_WORD, _TABLE_WORD, _QUEUE_ENTRY, _TABLE_WORD, _QUEUE_STATE], _QUEUE_POP_OUTPUT
 
 def _queue_signature(name):
+    if name in _QUEUE_POP_EDGES:
+        return _queue_pop_signature(name)
     if name in [_QUEUE_CANCEL, _QUEUE_INIT]:
         return [_QUEUE_STATE], _QUEUE_OUTPUT
     if name == _QUEUE_DONE:
         return [_TABLE_WORD, _QUEUE_STATE], _QUEUE_OUTPUT
     return [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD, _QUEUE_STATE], _QUEUE_OUTPUT
 
+def _queue_successors():
+    edges = dict(_QUEUE_EDGES)
+    edges.update(_QUEUE_POP_EDGES)
+    return edges
+
 def _queue_equations(generated):
     args = ["s"]
-    return _open_blocks(generated, _QUEUE_EDGES, [_QUEUE_INIT, _QUEUE_DONE], [_QUEUE_CANCEL],
-                        _queue_signature, {_QUEUE_CANCEL: (args, args)})
+    simple = [
+        _QUEUE_INIT, _QUEUE_DONE, _QUEUE_POP_START, _QUEUE_POP_NONE, _QUEUE_POP_SOME,
+        _QUEUE_POP_ADVANCE, _QUEUE_POP_COMPACT, _QUEUE_POP_KEEP, _QUEUE_POP_RETURN,
+        _QUEUE_POP_TRUNCATE,
+    ]
+    return _open_blocks(generated, _queue_successors(), simple, [_QUEUE_CANCEL, _QUEUE_POP],
+                        _queue_signature, {_QUEUE_CANCEL: (args, args), _QUEUE_POP: (args, args)})
 
 def _rust_body(source, head, end):
     _require(source.count(head) == 1, "Missing or ambiguous " + head)
@@ -2833,15 +2883,18 @@ def _queue_sources(ctx, root):
     return "\n".join(parts)
 
 def _queue_module(report, generated):
-    proof = _proof_report(report, generated, _QUEUE_EDGES.keys(), [_QUEUE_CANCEL + ": fuel"])
+    proof = _proof_report(report, generated, sorted(_queue_successors().keys()),
+                          [_QUEUE_CANCEL + ": fuel", _QUEUE_POP + ": fuel"])
     for bad in [
         generated.replace("def «" + _QUEUE_WRITE + "»", "def «other»"),
         generated.replace("(«" + _QUEUE_NEXT + "» ", "(«" + _QUEUE_DONE + "» "),
         generated.replace("(«" + _QUEUE_TEST + "» ", "(«" + _QUEUE_INIT + "» "),
         generated.replace(") : " + _QUEUE_OUTPUT + " := ", ") : " + _QUEUE_STATE + " := "),
+        generated.replace("(«" + _QUEUE_POP_NEXT + "» ", "(«" + _QUEUE_POP_TRUNCATE + "» "),
+        generated.replace(") : " + _QUEUE_POP_OUTPUT + " := ", ") : " + _QUEUE_STATE + " := "),
     ]:
         error, _ = catch(_queue_equations, bad)
-        _require(error != None, "Accepted a changed scheduler cancellation loop")
+        _require(error != None, "Accepted a changed scheduler loop")
     return "\n".join([proof, _queue_equations(generated)])
 
 _SLICE_SCAN = "slice_location"
@@ -7589,7 +7642,8 @@ def _resume_wiring(body, handlers, api, builder):
             r
         } else if kind == INST_READ {""" in _emitted_inst(body),
              "Changed planned instruction operands or request dispatch")
-    _require("""let tail = self.resume_is_tail(in h, f, self.site_inst);
+    _require("""let tail = self.resume_is_tail(in h, f, self.site_inst)
+            && !(lends && self.owns_slots(in h));
         if !tail {
             self.saved_conts.push(self.bound_cont);
         }
@@ -7624,6 +7678,11 @@ def _resume_wiring(body, handlers, api, builder):
             return bad;
         }
         let entry = Block { id: at32(in self.cont_entry.as_slice(), at) };
+        // A tail resume leaves the clause, so it frees what the clause
+        // still owns first.
+        if tail {
+            self.drop_from(inout b, inout m, self.drop_base);
+        }
         // The callee is the first operand, the arguments follow.
         self.call_args.clear();
         resume_values(in self.values, in ops, inout self.call_args);
@@ -20248,8 +20307,18 @@ _DEPENDENCIES = {
         _QUEUE + "io": ["Vesper.scheduler_enqueue_io", _QUEUE + "push"],
         _QUEUE + "read": ["Vesper.ready_at"],
         _QUEUE + "narrow": [],
-        _QUEUE + "empty": ["Vesper.scheduler_pop_ready", _QUEUE + "narrow"],
-        _QUEUE + "pop": ["Vesper.scheduler_pop_ready", _QUEUE + "narrow", _QUEUE + "read"],
+        _QUEUE + "shift_round": [_QUEUE + "popRound", _QUEUE + "shift"],
+        _QUEUE + "shift_stop": [_QUEUE + "popRound"],
+        _QUEUE + "shift_fuel": [_QUEUE + "shift", "Vesper." + _QUEUE_POP_TEST + _ARENA_FUEL],
+        _QUEUE + "stop_fuel": ["Vesper." + _QUEUE_POP_TEST + _ARENA_FUEL],
+        _QUEUE + "compact_suffix": [_QUEUE + dep for dep in [
+            "popRounds", "shift_round", "shift_stop", "shift_fuel", "stop_fuel", "read",
+        ]],
+        _QUEUE + "empty": [_QUEUE + "executePop", _QUEUE + "narrow", "Vesper." + _QUEUE_POP + _ARENA_FUEL],
+        _QUEUE + "pop": [
+            _QUEUE + "executePop", _QUEUE + "compact_suffix", _QUEUE + "narrow", _QUEUE + "read",
+            "Vesper." + _QUEUE_POP + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _QUEUE_POP_EDGES],
         _QUEUE + "mark_head": [_QUEUE + "read", _QUEUE + "mark"],
         _QUEUE + "advance": [_QUEUE + "loop", _QUEUE + "mark"],
         _QUEUE + "finish": [_QUEUE + "loop"],
