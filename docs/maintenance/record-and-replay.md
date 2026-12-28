@@ -209,7 +209,7 @@ The rows are the answers of the Rust standard library's `sin` and `cos`,
 recorded once from the Rust crate.
 
 The reference semantics of the other float intrinsics are Vesper programs, run
-by `vesper test --engines all`: `tests/vesper/float_reference` holds the nine
+by `vesper test`: `tests/vesper/float_reference` holds the nine
 math operations on signed zeros, NaN payloads, infinities and subnormals, the
 single rounding of `fma`, narrowing and widening, the checked and saturating
 float to integer conversions at their bounds, and integers converted with ties

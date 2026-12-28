@@ -8572,7 +8572,7 @@ Across Vesper's verification stack, *SimPulse* (#link(<ch-14-6>)[Section 15.6]) 
 
 Declarations inside `test { ... }` blocks in `src/**/*.ves` can inspect private helpers of their enclosing module and are stripped from non-test builds. By contrast, each file `tests/<suite>.ves` compiles as a separate root binary package that sees *only* `pub` exports of its host package (`E0112` on private paths) plus `[dev-dependencies]` under `[test-sandbox]`'s `capability_ceiling`, leaving the library's published `mif:blake3` digest and `Loom.lock` `effective_capabilities` bit-for-bit unchanged.
 
-`vesper anvil --engines all PROJECT` compares eligible tests across optimized and unoptimized evaluator and JIT runs and checks Linux `x86_64` and `AArch64` object generation. `per_test_fresh` keeps each test or named row in its own lease, while tests with foreign imports use the evaluator.
+`vesper anvil --engines all PROJECT` passes `--engines all` to each `vesper test` run, which runs the evaluator alone and says so: comparing optimized and unoptimized evaluator and JIT runs, and checking Linux `x86_64` and `AArch64` object generation, is not implemented (#link("https://github.com/robot-head/vesper/issues/6606")[issue 6606]). `per_test_fresh` keeps each test or named row in its own lease, while tests with foreign imports use the evaluator.
 
 `vesper anvil --mutate PROJECT` runs the compiler gate across a suite-wide scope. `--mutate-dependency FILE` targets a dependency source, and `--mutant-offset` and `--max-mutants` bound the run. Indirect-table hot swapping remains part of the design.
 
