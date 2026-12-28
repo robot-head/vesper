@@ -11,6 +11,23 @@ const WINDOWS: u64 = 4;
 pub const LAST_WINDOW: u64 = 3;
 pub const FIRST_CANDIDATE: u64 = 1;
 pub const SECOND_CANDIDATE: u64 = 2;
+// The arms change places in every second epoch (B/A/A/B), so a cost that
+// belongs to a window's place in the epoch falls on both arms equally.
+const SWAP_PERIOD: u64 = 2;
+
+fn arms_swapped(epoch: u64) -> bool {
+    epoch % SWAP_PERIOD == 1
+}
+
+// The sample of one epoch's four windows, given in the order they ran.
+pub fn fold_windows(epoch: u64, w0: u64, w1: u64, w2: u64, w3: u64, operations: u64) -> Sample
+    eff [Fail[PortError]] {
+    if arms_swapped(epoch) {
+        fold_epoch(w1, w0, w3, w2, operations)
+    } else {
+        fold_epoch(w0, w1, w2, w3, operations)
+    }
+}
 
 pub trait WindowHost {
     fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]];
@@ -105,7 +122,8 @@ pub fn run_abba[H: WindowHost](inout host: H, config: Config) -> Result[Report, 
         let mut times: [u64; 4] = [0, 0, 0, 0];
         for position in 0..WINDOWS {
             check_budget(inout host, start, config.max_elapsed_nanos);
-            let arm = if position == 0 || position == LAST_WINDOW {
+            let outer = position == 0 || position == LAST_WINDOW;
+            let arm = if outer != arms_swapped(epoch) {
                 Arm::Baseline
             } else {
                 Arm::Candidate
@@ -130,7 +148,8 @@ pub fn run_abba[H: WindowHost](inout host: H, config: Config) -> Result[Report, 
             times.set(position, elapsed);
         }
         if epoch >= warmup {
-            let sample = fold_epoch(
+            let sample = fold_windows(
+                epoch,
                 times[0],
                 times[(FIRST_CANDIDATE)],
                 times[(SECOND_CANDIDATE)],
@@ -174,7 +193,7 @@ test {
                 || inv.window != i % 4
                 || inv.warmup != (i < 4)
                 || inv.layout_offset_bytes != layout_offset_bytes(42, inv.epoch)
-                || baseline != (inv.window == 0 || inv.window == 3)
+                || baseline != ((inv.window == 0 || inv.window == 3) != (inv.epoch == 1))
                 || done.successful != 2
                 || done.attempted != 2
                 || done.planned != 2
@@ -236,6 +255,63 @@ test {
             raise(_, k) => false,
         };
         ok && host.clock == 96
+    }
+
+    // Every call costs what its window's place in the epoch costs, whichever
+    // arm runs there.
+    struct PlacedClock {
+        clock: u64,
+        place: u64,
+    }
+
+    impl WindowHost for PlacedClock {
+        fn now(inout self) -> Option[u64] eff [Ffi[StdProcess]] {
+            Option::Some(self.clock)
+        }
+
+        fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64]
+            eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
+            self.place = invocation.window;
+            Option::None
+        }
+
+        fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
+            let ticks = if self.place == FIRST_CANDIDATE { 9 } else { 4 };
+            self.clock = wrapping_add(self.clock, ticks);
+            Option::None
+        }
+
+        fn after_window(inout self, completion: Completion) -> Option[u64]
+            eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
+            Option::None
+        }
+    }
+
+    fn balanced(in report: Report) -> bool {
+        let mut baseline: u64 = 0;
+        let mut candidate: u64 = 0;
+        for i in 0..report.pairs.len() {
+            if let Option::Some(pair) = report.pairs.try_get(i) {
+                baseline = wrapping_add(baseline, pair.baseline);
+                candidate = wrapping_add(candidate, pair.candidate);
+            }
+        }
+        report.pairs.len() == 2 && baseline == candidate
+    }
+
+    @test
+    fn a_cost_of_a_window_place_falls_on_both_arms() -> bool
+        eff [Ffi[StdProcess], Ffi[BenchImage], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+        let mut host = PlacedClock { clock: 0, place: 0 };
+        handle Fail[PortError] in {
+            match run_abba(inout host, sample_config()) {
+                Result::Ok(report) => balanced(in report),
+                Result::Err(_) => false,
+            }
+        } with {
+            return value => value,
+            raise(_, k) => false,
+        }
     }
 
     fn first_invocation() -> Invocation {

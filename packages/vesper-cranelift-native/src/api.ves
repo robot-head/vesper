@@ -13,6 +13,18 @@ use @vesper/check-data::util::{
 };
 pub use @vesper/clif::Func as ClifFunc;
 use @vesper/clif::codes::E_END;
+pub use @vesper/native-backend::dwarf::{
+    EVENT_ENTER,
+    EVENT_ORIGINAL_RULE,
+    EVENT_REGISTER_RULE,
+    EVENT_STACK_RULE,
+    EVENT_UNAVAILABLE_RULE,
+    FrameEvents,
+    cfi_event,
+    frame_events,
+};
+pub use @vesper/native-backend::packed::WideOp;
+use @vesper/native-backend::packed::pair_code;
 use self::bare::BareTarget;
 use self::builder::{
     BATCH_BINARY,
@@ -74,7 +86,22 @@ use self::codes::{
 };
 use self::func::{AbiParam, Func, NONE, n32, w};
 use self::isa::{Config, config, missing_binary_format};
-use self::machine_cfg::{TARGET_PSHUFB, TARGET_X86};
+use self::machine::{PACKED_NAMESPACE, PACKED_PARAMETERS};
+pub use self::machine_ops::{F32_CANONICAL_NAN, F64_CANONICAL_NAN};
+use self::machine_cfg::{
+    TARGET_AVX10,
+    TARGET_AVX512VBMI,
+    TARGET_AVX512VNNI,
+    TARGET_CANONICALIZE_NANS,
+    TARGET_DOTPROD,
+    TARGET_FMA,
+    TARGET_POPCNT,
+    TARGET_PSHUFB,
+    TARGET_SSE3,
+    TARGET_SSE41,
+    TARGET_SSE42,
+    TARGET_X86,
+};
 use self::module::{
     Encoder,
     FORMAT_ELF,
@@ -445,6 +472,10 @@ fn snapshot(in m: Module) -> Module {
             avx: c.avx,
             avx2: c.avx2,
             fma: c.fma,
+            avx512bw: c.avx512bw,
+            avx512dq: c.avx512dq,
+            rvv: c.rvv,
+            sve2: c.sve2,
             avx512f: c.avx512f,
             avx512vl: c.avx512vl,
             split: c.split,
@@ -617,6 +648,10 @@ pub fn module_jit() -> u32 { 1 }
 
 pub fn module_freestanding() -> u32 { 2 }
 
+pub fn isa_windows_fastcall(in m: Module) -> bool {
+    m.config.cc == CallConv::WindowsFastcall
+}
+
 pub fn isa_triple_arch(in m: Module) -> u32 {
     if m.config.bare == BareTarget::Rv64 || m.config.bare == BareTarget::Rv64Linux {
         arch_riscv64()
@@ -635,23 +670,75 @@ pub fn isa_triple_linux(in m: Module) -> bool {
         && (m.config.bare == BareTarget::Hosted || m.config.bare == BareTarget::Rv64Linux)
 }
 
+pub fn canonicalizes_nans(in m: Module) -> bool {
+    (m.config.bits & TARGET_CANONICALIZE_NANS) != 0
+}
+
+pub fn has_x86_popcnt_lowering(in m: Module) -> bool {
+    (m.config.bits & TARGET_POPCNT) != 0
+}
+
+// UDOT is optional in NEON. The x86 kernel uses EVEX.128 VPBROADCASTB
+// and VPDPBUSD, including on AVX10 targets limited to 256 bits.
+pub fn has_byte_dot_lowering(in m: Module) -> bool {
+    (m.config.bits & (TARGET_DOTPROD | TARGET_AVX10)) != 0
+        || ((m.config.bits & TARGET_AVX512VNNI) != 0
+            && m.config.avx512f
+            && m.config.avx512bw
+            && m.config.avx512vl)
+}
+
+// A guarded Avx512 kernel has BW. A full-register byte shuffle
+// additionally needs VBMI or a 512-bit AVX10 target.
+pub fn has_zmm_byte_shuffle(in m: Module) -> bool {
+    (m.config.bits & TARGET_AVX512VBMI) != 0
+        || ((m.config.bits & TARGET_AVX10) != 0 && m.config.avx512f)
+}
+
+pub fn has_x86_fma_lowering(in m: Module) -> bool {
+    (m.config.bits & TARGET_FMA) != 0
+}
+
 pub fn has_x86_pshufb_lowering(in m: Module) -> bool {
     (m.config.bits & TARGET_PSHUFB) != 0
+}
+
+// Whether the module's target has no fused multiply-add instruction, so a
+// scalar `fma` calls the C library.
+pub fn fma_needs_libm(in m: Module) -> bool {
+    (m.config.bits & TARGET_X86) != 0 && (m.config.bits & TARGET_FMA) == 0
 }
 
 enum Profile: _ {
     Baseline128 = 0,
     Avx2 = 1,
     Avx512 = 2,
+    Sve2 = 3,
+    Rvv1 = 4,
 }
 
+// Static guarantees for this codegen unit. On x86 the same profile
+// hierarchy and feature combinations govern the runtime CPUID probe.
+const X86_BASELINE: u64 = TARGET_SSE3 | TARGET_PSHUFB | TARGET_SSE41 | TARGET_SSE42;
+
 pub fn isa_profile_enabled(in m: Module, profile: u32) -> bool {
+    if profile == Profile::Sve2 {
+        return m.config.sve2;
+    }
+    if profile == Profile::Rvv1 {
+        return m.config.rvv;
+    }
+    // The static guarantee includes byte and word masking and kmovq.
+    let wide = m.config.avx512f && m.config.avx512vl && m.config.avx512bw && m.config.avx512dq;
+    let medium = wide || (m.config.avx2 && m.config.fma);
     if profile == Profile::Baseline128 {
-        true
+        (m.config.bits & TARGET_X86) == 0
+            || medium
+            || (m.config.bits & X86_BASELINE) == X86_BASELINE
     } else if profile == Profile::Avx2 {
-        m.config.avx2 && m.config.fma
+        medium
     } else {
-        profile == Profile::Avx512 && m.config.avx512f && m.config.avx512vl
+        profile == Profile::Avx512 && wide
     }
 }
 
@@ -769,6 +856,17 @@ pub fn module_get_function(in m: Module, in name: Slice[u8]) -> Option[FuncId] {
 
 pub fn module_function_name(in m: Module, func: FuncId) -> ChunkSeq[u8] {
     m.raw.symbol_name(func.id, true)
+}
+
+pub fn module_definition(
+    in m: Module,
+    func: FuncId,
+    inout code: ChunkSeq[u8],
+) -> Option[ChunkSeq[u64]] {
+    if !m.raw.definition(func.id, inout code) {
+        return Option::None;
+    }
+    Option::Some(m.raw.function_relocs(func.id))
 }
 
 pub fn module_function_linkage(in m: Module, func: FuncId) -> u32 {
@@ -1732,6 +1830,43 @@ pub fn ins_fvdemote(inout b.{raw}: Builder, x: Value) -> Value {
     ins_unary(inout b, Un::Fvdemote, x)
 }
 
+// Read the sign bits of a packed mask as one i64. Count8 returns the
+// number of set bits directly for targets without scalar POPCNT.
+pub fn ins_packed_mask_bits(
+    inout b.{raw}: Builder,
+    in m: Module,
+    op: u32,
+    zmm: bool,
+    mask: Value,
+) -> Value {
+    let mut word = ChunkSeq::new[AbiParam]();
+    word.push(AbiParam { ty: TY_I64, ext: 0 });
+    let sig = b.raw.import_signature(m.config.cc, in word.as_slice(), in word.as_slice());
+    let target = b.raw.import_named(PACKED_NAMESPACE, pair_code(op, zmm), sig);
+    let args = vals1(mask);
+    ins_call1(inout b, FuncRef { id: target }, in args.as_slice())
+}
+
+// The CLIF passes see a memory effect with no return value, like a
+// store. The x86 encoder emits it directly at the use site.
+pub fn ins_packed_pair(
+    inout b.{raw}: Builder,
+    in m: Module,
+    op: u32,
+    zmm: bool,
+    left: Value,
+    right: Value,
+    result: Value,
+) {
+    let mut params = ChunkSeq::new[AbiParam]();
+    params.resize(PACKED_PARAMETERS, AbiParam { ty: TY_I64, ext: 0 });
+    let returns = ChunkSeq::new[AbiParam]();
+    let sig = b.raw.import_signature(m.config.cc, in params.as_slice(), in returns.as_slice());
+    let target = b.raw.import_named(PACKED_NAMESPACE, pair_code(op, zmm), sig);
+    let args = vals3(left, right, result);
+    let _ = b.raw.call(target, in args.as_slice());
+}
+
 pub fn call_memset(inout b.{raw}: Builder, in m: Module, dst: Value, val: Value, count: Value) {
     b.raw.call_memset(TY_I64, m.config.cc, dst.id, val.id, count.id);
 }
@@ -2302,6 +2437,12 @@ pub fn define_function_unwind(
     m.raw.define_byte_frame(func.id, begin, end, in info)
 }
 
+// Attach verified CFA and register rules to a definition made from bytes.
+// Even an empty program is significant: it describes a frameless leaf.
+pub fn define_function_cfi(inout m.{raw}: Module, func: FuncId, inout rules: FrameEvents) -> bool {
+    m.raw.define_byte_cfi(func.id, inout rules)
+}
+
 fn convert_word(inout b.{raw}: Builder, value: Value, ty: Ty, signed: bool) -> Value {
     let from = value_type(inout b, value);
     if from.code == ty.code {
@@ -2430,8 +2571,166 @@ test {
     const TEST_TARGET: Str = "x86_64-unknown-linux-gnu";
     const TEST_FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed;vesper_definition_readback=false";
 
+    fn profile_matches(in target: Str, in flags: Str, profile: u32, enabled: bool) -> bool {
+        guard let Option::Some(m) = module_new(
+            in target.as_bytes(),
+            in flags.as_bytes(),
+            in "features".as_bytes(),
+        ) else {
+            return false;
+        };
+        let matches = isa_profile_enabled(in m, profile) == enabled;
+        module_free(sink m);
+        matches
+    }
+
+    fn test_static_profiles_cover_every_required_instruction() -> bool {
+        let sse41 = "has_sse3=true;has_ssse3=true;has_sse41=true";
+        let sse42 = "has_sse3=true;has_ssse3=true;has_sse41=true;has_sse42=true";
+        let partial = "has_avx512f=true;has_avx512vl=true";
+        let full = "has_avx512f=true;has_avx512vl=true;has_avx512bw=true;has_avx512dq=true";
+        let narrow = "has_avx10_256=true";
+        let wide = "has_avx10_512=true";
+        profile_matches(in TEST_TARGET, in sse41, Profile::Baseline128, false)
+            && profile_matches(in TEST_TARGET, in sse42, Profile::Baseline128, true)
+            && profile_matches(in TEST_TARGET, in full, Profile::Baseline128, true)
+            && profile_matches(in TEST_TARGET, in "has_avx2=true", Profile::Avx2, false)
+            && profile_matches(in TEST_TARGET, in "has_avx2=true;has_fma=true", Profile::Avx2, true)
+            && profile_matches(in TEST_TARGET, in partial, Profile::Avx512, false)
+            && profile_matches(in TEST_TARGET, in full, Profile::Avx512, true)
+            && profile_matches(in TEST_TARGET, in full, Profile::Avx2, true)
+            && profile_matches(in TEST_TARGET, in narrow, Profile::Avx2, true)
+            && profile_matches(in TEST_TARGET, in narrow, Profile::Avx512, false)
+            && profile_matches(in TEST_TARGET, in wide, Profile::Avx512, true)
+            && profile_matches(
+                in "aarch64-unknown-linux-gnu",
+                in "use_sve2=true",
+                Profile::Sve2,
+                true,
+            )
+            && profile_matches(
+                in "riscv64gc-unknown-linux-gnu",
+                in "has_v=true",
+                Profile::Rvv1,
+                true,
+            )
+    }
+
+    fn shuffle_matches(in flags: Str, enabled: bool) -> bool {
+        guard let Option::Some(m) = module_new(
+            in TEST_TARGET.as_bytes(),
+            in flags.as_bytes(),
+            in "shuffle".as_bytes(),
+        ) else {
+            return false;
+        };
+        let matches = has_zmm_byte_shuffle(in m) == enabled;
+        module_free(sink m);
+        matches
+    }
+
+    fn test_byte_permutation_requirements() -> bool {
+        shuffle_matches(in "has_avx512f=true;has_avx512bw=true", false)
+            && shuffle_matches(in "has_avx512vbmi=true", true)
+            && shuffle_matches(in "has_avx10_256=true", false)
+            && shuffle_matches(in "has_avx10_512=true", true)
+    }
+
+    fn dot_matches(in target: Str, in flags: Str, enabled: bool) -> bool {
+        guard let Option::Some(m) = module_new(
+            in target.as_bytes(),
+            in flags.as_bytes(),
+            in "dot".as_bytes(),
+        ) else {
+            return false;
+        };
+        let matches = has_byte_dot_lowering(in m) == enabled;
+        module_free(sink m);
+        matches
+    }
+
+    fn test_dot_instruction_requirements() -> bool {
+        let arm = "aarch64-apple-darwin";
+        let missing_bw = "has_avx512f=true;has_avx512vl=true;has_avx512vnni=true";
+        let missing_vl = "has_avx512f=true;has_avx512bw=true;has_avx512vnni=true";
+        let vnni = "has_avx512f=true;has_avx512vl=true;has_avx512bw=true;has_avx512vnni=true";
+        dot_matches(in arm, in "", false)
+            && dot_matches(in arm, in "has_dotprod=true", true)
+            && dot_matches(in TEST_TARGET, in "has_avx10_256=true", true)
+            && dot_matches(in TEST_TARGET, in missing_bw, false)
+            && dot_matches(in TEST_TARGET, in missing_vl, false)
+            && dot_matches(in TEST_TARGET, in vnni, true)
+    }
+
     fn sample_module() -> Option[Module] {
         module_new(in TEST_TARGET.as_bytes(), in TEST_FLAGS.as_bytes(), in "demo".as_bytes())
+    }
+
+    const VPADDB_OPCODE: u8 = 0xfc;
+    const WIN64_MODRM: u8 = 0x22;
+    const SYSV_MODRM: u8 = 0x32;
+
+    // A vector operation and a Pulse marker are both represented as calls
+    // during the CLIF passes. The scope pass must leave the store intact,
+    // and the encoder must consume it without a call relocation.
+    fn packed_store(in target: Str, zmm: bool) -> bool {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "packed".as_bytes(),
+        ) {
+            Option::Some(module) => module,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        for _ in 0..PACKED_PARAMETERS {
+            sig_param(inout m, sig, ty_i64());
+        }
+        sig_return(inout m, sig, ty_i64());
+        let function = declare_function(inout m, in "pair".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(builder) => builder,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let left = block_param(inout b, entry, 0);
+        let right = block_param(inout b, entry, 1);
+        let result = block_param(inout b, entry, 2);
+        ins_packed_pair(inout b, in m, WideOp::Vpaddb, zmm, left, right, result);
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        if has_fork_marks(in b) || !fork_scopes(inout b, inout m, false) {
+            return false;
+        }
+        if !define_function(inout m, function, sink b) || !module_last_relocs(in m).is_empty() {
+            return false;
+        }
+        // VPADDB with source [r10], using ymm14/zmm14 on System V
+        // or the volatile ymm4/zmm4 on Win64.
+        let code = module_last_code(in m);
+        let operand: u8 = if isa_windows_fastcall(in m) {
+            WIN64_MODRM
+        } else {
+            SYSV_MODRM
+        };
+        for i in 1..code.len() {
+            if code.try_get(i -% 1) == Option::Some(VPADDB_OPCODE)
+                && code.try_get(i) == Option::Some(operand)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_packed_stores_survive_scope_lowering() -> bool {
+        let windows = "x86_64-pc-windows-msvc";
+        packed_store(in TEST_TARGET, false)
+            && packed_store(in TEST_TARGET, true)
+            && packed_store(in windows, false)
+            && packed_store(in windows, true)
     }
 
     // A real tail jump followed by an address table. The target namespaces

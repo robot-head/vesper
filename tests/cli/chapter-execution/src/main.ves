@@ -1,4 +1,5 @@
-// Chapter 3 erasure, chapter 7 folds and dispatch, and wide integer code generation.
+// Chapter 3 erasure, chapter 7 folds and dispatch, chapter 12 defaults,
+// and wide integer code generation.
 use @vesper-std/bytes::read_u32_le;
 use @vesper-std/bytes::views::{find, starts_with};
 use @vesper-std/env::{os, os_windows, var};
@@ -40,6 +41,7 @@ const CLIF: Str = "clif";
 const CHECK: Str = "check";
 const JSON: Str = "--json";
 const RUN: Str = "run";
+const JIT: Str = "jit";
 const OUTPUT: Str = "-o";
 const TIMEOUT_MS: u64 = 120000;
 const CAPTURE_BYTES: u64 = 1048576;
@@ -69,7 +71,7 @@ const BOTH_WIDENED: u64 = 1;
 const UNAVAILABLE: Str = "vesper: not yet supported by vesper\n";
 const NO_LAYOUT: Str = "vesper: native layout is not defined for Capsule[LocalGraph]\n";
 // A component of the boxed trait object sample is refused by the Wasm backend (#9264).
-const DYN_COMPONENT_REFUSED: Str = "vesper: wasm_backend: WErr { kind=Unsupported(0), construct=ExternalFunction, site=221, fn=consume_boxed, sym=Box::into_inner }\n";
+const DYN_COMPONENT_REFUSED: Str = "vesper: wasm_backend: unsupported ExternalFunction `Box::into_inner` in `consume_boxed` (site 221)\n";
 const ROWS_REFUSED: Str = "vesper: the body hook declined a definition: 0 (main): emit check 12\n1 of 1 definitions refused\n";
 const DIGEST_REFUSED: Str = "vesper: define_function: unsupported signature or control flow (declined at check 5) in definition 1 (digest)\n1 of 5 definitions refused\n";
 const MULTIPLY_REFUSED: Str = "vesper: define_function: unsupported signature or control flow (declined at check 5) in definition 0 (f)\n1 of 2 definitions refused\n";
@@ -88,6 +90,7 @@ copy enum Example {
     Model,
     Existential,
     Static,
+    Defaults,
     Digest,
     Multiply,
     WidenOne,
@@ -98,6 +101,7 @@ copy enum Example {
 copy enum Action {
     Check,
     Run,
+    Jit,
     Clif,
     Build,
     Component,
@@ -123,6 +127,7 @@ fn source(example: Example) -> Str {
         Example::Model => include_str("data/model.golden"),
         Example::Existential => include_str("data/dyn.golden"),
         Example::Static => include_str("data/static.golden"),
+        Example::Defaults => include_str("data/defaults.golden"),
         Example::Digest => include_str("data/digest.golden"),
         Example::Multiply => include_str("data/generic.golden"),
         Example::WidenOne => include_str("data/one.golden"),
@@ -140,13 +145,11 @@ fn stage(in repo: Str, in dir: Str, example: Example) -> bool eff [Ffi[StdFs], F
         return true;
     }
     let src = read(in join(in repo, in DIGEST).as_str());
-    let stop = match find(in src.as_slice(), in TEST_BLOCK.as_bytes()) {
-        Option::Some(i) => i,
-        Option::None => return false,
+    let Option::Some(stop) = find(in src.as_slice(), in TEST_BLOCK.as_bytes()) else {
+        return false;
     };
-    let at = match find(in src[0..stop], in ORIGINAL.as_bytes()) {
-        Option::Some(i) => i,
-        Option::None => return false,
+    let Option::Some(at) = find(in src[0..stop], in ORIGINAL.as_bytes()) else {
+        return false;
     };
     let mut data = ChunkSeq::new[u8]();
     data.extend(in src[0..at]);
@@ -169,6 +172,7 @@ fn arguments(inout spec.{process}: CommandSpec, in input: Str, action: Action) -
                 && argument(inout spec, in input)
                 && argument(inout spec, in JSON),
         Action::Run => argument(inout spec, in RUN) && argument(inout spec, in input),
+        Action::Jit => argument(inout spec, in JIT) && argument(inout spec, in input),
         Action::Clif =>
             argument(inout spec, in EMIT)
                 && argument(inout spec, in input)
@@ -288,7 +292,7 @@ fn declined(example: Example, action: Action, in errors: Slice[u8]) -> bool {
     // the other commands refuse it in the checker (#9264).
     if example == Example::Collections {
         return match action {
-            Action::Run => errors.eq(in UNAVAILABLE.as_bytes()),
+            Action::Run | Action::Jit => errors.eq(in UNAVAILABLE.as_bytes()),
             Action::Component => errors.eq(in MISMATCHED_COMPONENT.as_bytes()),
             _ => errors.eq(in MISMATCHED_CALLABLE.as_bytes()),
         };
@@ -302,7 +306,7 @@ fn declined(example: Example, action: Action, in errors: Slice[u8]) -> bool {
         || example == Example::Existential;
     match action {
         Action::Check => checker && errors.eq(in UNAVAILABLE.as_bytes()),
-        Action::Run =>
+        Action::Run | Action::Jit =>
             (checker || fold || example == Example::Model || example == Example::Static)
                 && errors.eq(in UNAVAILABLE.as_bytes()),
         Action::Component =>
@@ -363,7 +367,7 @@ fn inspect(in compiler: Str, in dir: Str, in input: Str, example: Example, actio
     }
     match action {
         Action::Check => stdout.eq(in CLEAN.as_bytes()),
-        Action::Run => reports(example, in stdout),
+        Action::Run | Action::Jit => reports(example, in stdout),
         Action::Clif => codegen(example, in stdout),
         Action::Build => {
             let expected = if example == Example::Digest {
@@ -390,6 +394,13 @@ fn exercise(in compiler: Str, in dir: Str, in input: Str, example: Example) -> b
     {
         return false;
     }
+    // `jit` of a source file answers as `run` does. The collection driver is a
+    // package, which `jit` lowers with the Stage 2 compiler.
+    if example != Example::Collections
+        && !inspect(in compiler, in dir, in input, example, Action::Jit)
+    {
+        return false;
+    }
     let erased = example == Example::Capsule || example == Example::Ghost;
     if (erased || multiplication(example))
         && !inspect(in compiler, in dir, in input, example, Action::Clif)
@@ -397,6 +408,7 @@ fn exercise(in compiler: Str, in dir: Str, in input: Str, example: Example) -> b
         return false;
     }
     let native = erased
+        || example == Example::Defaults
         || example == Example::Digest
         || example == Example::Counter
         || example == Example::Linear
@@ -440,6 +452,7 @@ fn suite(in compiler: Str, in repo: Str, in dir: Str) -> bool
         && sample(in compiler, in repo, in dir, Example::Model)
         && sample(in compiler, in repo, in dir, Example::Existential)
         && sample(in compiler, in repo, in dir, Example::Static)
+        && sample(in compiler, in repo, in dir, Example::Defaults)
         && sample(in compiler, in repo, in dir, Example::Digest)
         && sample(in compiler, in repo, in dir, Example::Multiply)
         && sample(in compiler, in repo, in dir, Example::WidenOne)

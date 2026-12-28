@@ -42,6 +42,7 @@ use @vesper/ast::{
     list_len,
     none,
 };
+use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-collect::codes::I_FN;
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
@@ -104,7 +105,7 @@ pub const FINDING_VECTOR: u8 = 5;
 pub const FINDING_ISA_ENTRY: u8 = 6;
 
 // `vector::is_vector_spelling` and `vector::type_error` of a type: no
-// vector spelling, a valid shape, a lane type that is none of the six
+// vector spelling, a valid shape, an unsupported lane type
 // (`{n} lanes must be ...`) or a shape that is not 128, 256 or 512 bits.
 pub const VECTOR_NONE: u8 = 0;
 pub const VECTOR_VALID: u8 = 1;
@@ -121,15 +122,6 @@ pub const VECTOR_BITS_256: u64 = 256;
 pub const VECTOR_BITS_512: u64 = 512;
 pub const MAX_LANE_COUNT: u64 = 65535;
 const LANE_DECIMAL: u64 = 10;
-const LANE_U8: Str = "u8";
-const LANE_U32: Str = "u32";
-const LANE_F32: Str = "f32";
-const LANE_U64: Str = "u64";
-const LANE_I64: Str = "i64";
-const LANE_F64: Str = "f64";
-const BITS_8: u64 = 8;
-const BITS_32: u64 = 32;
-const BITS_64: u64 = 64;
 
 pub copy struct TypeFinding {
     kind: u8,
@@ -319,23 +311,6 @@ pub fn invalid_isa_entries(in a: Ast) -> u64 {
     invalid
 }
 
-// The bits of a lane type (`Elem::bits`), or 0 for a name that is none of the
-// six.
-fn lane_bits(in a: Ast, sym: u32) -> u64 {
-    if name_is(in a, sym, LANE_U8) {
-        BITS_8
-    } else if name_is(in a, sym, LANE_U32) || name_is(in a, sym, LANE_F32) {
-        BITS_32
-    } else if name_is(in a, sym, LANE_U64)
-        || name_is(in a, sym, LANE_I64)
-        || name_is(in a, sym, LANE_F64)
-    {
-        BITS_64
-    } else {
-        0
-    }
-}
-
 pub fn profile_spelling(in a: Ast, name: u32) -> bool {
     name_is(in a, name, PROFILE_VECTOR_TYPE) || name_is(in a, name, PROFILE_MASK_TYPE)
 }
@@ -358,13 +333,12 @@ pub fn vector_status(in a: Ast, t: u32) -> u8 {
             && (name_is(in a, p.a, PROFILE_BASELINE128)
                 || name_is(in a, p.a, PROFILE_AVX2)
                 || name_is(in a, p.a, PROFILE_AVX512)
-                || ((name_is(in a, p.a, PROFILE_SVE2) || name_is(in a, p.a, PROFILE_RVV1))
-                    && lane.a != none()
-                    && name_is(in a, lane.a, LANE_U8)))
+                || name_is(in a, p.a, PROFILE_SVE2)
+                || name_is(in a, p.a, PROFILE_RVV1))
             && lane.kind == TYPE_NAMED
             && lane.a != none()
             && list_len(in a, lane.b) == 0
-            && lane_bits(in a, lane.a) != 0
+            && vector_lane_bits(in a, lane.a) != 0
         {
             return VECTOR_VALID;
         }
@@ -402,7 +376,7 @@ pub fn vector_status(in a: Ast, t: u32) -> u8 {
     if lane.kind != TYPE_NAMED || lane.a == none() || list_len(in a, lane.b) != 0 {
         return VECTOR_BAD_LANE;
     }
-    let bits = lane_bits(in a, lane.a);
+    let bits = vector_lane_bits(in a, lane.a);
     if bits == 0 {
         return VECTOR_BAD_LANE;
     }
@@ -1645,8 +1619,34 @@ pub copy struct UnknownEffect {
     end: u64,
 }
 
+// The bytes that mark a name a path stands for: `:` as the source writes it, and
+// `__` as the package loader renames the item it names.
+const PATH_MARK: u8 = b':';
+const RENAMED_MARK: u8 = b'_';
+
+// Whether the effect `name` is written as a path. The package's ceiling check
+// resolves such a capability as an import of the row's module (§11.2), so the
+// walk does not judge it.
+fn written_as_path(in a: Ast, name: u32) -> bool {
+    let text = name_text(in a, name);
+    let bytes = text.as_bytes();
+    let mut previous: u8 = 0;
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if byte == PATH_MARK || (byte == RENAMED_MARK && previous == RENAMED_MARK) {
+            return true;
+        }
+        previous = byte;
+    }
+    false
+}
+
 fn known_effect(in a: Ast, in ck: Ck, name: u32) -> bool {
-    if name == none() || name_is(in a, name, ROW_VAR_EFFECT_NAME) || undeclared_effect(in a, name) {
+    if name == none()
+        || name_is(in a, name, ROW_VAR_EFFECT_NAME)
+        || undeclared_effect(in a, name)
+        || written_as_path(in a, name)
+    {
         return true;
     }
     let known = ck_name(in a, in ck, name);

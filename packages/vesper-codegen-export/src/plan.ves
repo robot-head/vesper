@@ -88,6 +88,12 @@ const E_GENERIC: u8 = 2;
 const E_EFFECT: u8 = 3;
 const E_TYPE: u8 = 4;
 const E_INSTANCE: u8 = 5;
+// The functions a library's own runtime exports, each as
+// `vesper_<library>_<name>`.
+const RUNTIME_SEQ_NEW: Str = "seq_new";
+const RUNTIME_SEQ_FREE: Str = "seq_free";
+const RUNTIME_LIVE: Str = "live_allocations";
+const RUNTIME_BOX_NEW: Str = "box_new";
 const E_COMPILE: u8 = 6;
 
 // A failed step's answer; the refusal is in `Planner::pending`.
@@ -1767,6 +1773,46 @@ fn has_path(in names: Names, s: u32) -> bool {
     false
 }
 
+// Refuses an export whose symbol is the one of the library's own runtime
+// function `what`.
+fn refuse_runtime_symbol(inout p: Planner, in what: Str) {
+    let mut o = ChunkSeq::new[u8]();
+    put(inout o, "vesper_");
+    put_sym(inout o, in p.names, p.library);
+    put(inout o, "_");
+    put(inout o, what);
+    let taken = intern_buf(inout p.names, in o);
+    let mut name: u32 = 0;
+    let mut found = false;
+    for k in 0..p.outs.len() {
+        let f = p.r#out(k);
+        if f.symbol == taken {
+            name = if f.instance_of != 0 {
+                f.instance_of -% 1
+            } else {
+                f.name
+            };
+            found = true;
+        }
+    }
+    for k in 0..p.const_outs.len() {
+        let c = p.const_out(k);
+        if c.symbol == taken {
+            name = c.name;
+            found = true;
+        }
+    }
+    if found {
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, "symbol ");
+        put_sym(inout message, in p.names, taken);
+        put(inout message, " is a function of the library's runtime; rename the export");
+        let reason = intern_buf(inout p.names, in message);
+        let _ = p.refuse3(E_INSTANCE, name, reason, 0);
+        p.push_refusal();
+    }
+}
+
 // `plan_with`: the planner's answer in `p` (`p.refusals` empty when it
 // planned).
 pub fn plan(inout p: Planner) {
@@ -1878,6 +1924,14 @@ pub fn plan(inout p: Planner) {
             p.push_refusal();
         }
     }
+    if p.v2 {
+        refuse_runtime_symbol(inout p, in RUNTIME_SEQ_NEW);
+        refuse_runtime_symbol(inout p, in RUNTIME_SEQ_FREE);
+        refuse_runtime_symbol(inout p, in RUNTIME_LIVE);
+        if p.abi == ABI_V4 {
+            refuse_runtime_symbol(inout p, in RUNTIME_BOX_NEW);
+        }
+    }
     if p.refusals.len() > 0 {
         return;
     }
@@ -1917,29 +1971,6 @@ pub fn plan(inout p: Planner) {
         let ok2 = p.const_outs.try_set(j, x);
     }
     p.mark_owned_sequences();
-    for k in 0..n {
-        let f = p.r#out(k);
-        for i in 0..f.pn {
-            let q = p.pout(f.pa +% i);
-            if q.raw == (TyPass::Sink +% 1) {
-                let a = p.anode(q.ty);
-                if a.kind == K_NAMED {
-                    let d = p.decl_of(a.name);
-                    if d != 0 && p.decl(d -% 1).owns_sequence {
-                        let reason = intern_text(
-                            inout p.names,
-                            "is a handle that owns a sequence, taken by value; native code does not free the sequences inside a dropped handle yet, so take it `inout`",
-                        );
-                        let x = p.refuse3(E_TYPE, f.name, a.name, reason);
-                        p.push_refusal();
-                    }
-                }
-            }
-        }
-    }
-    if p.refusals.len() > 0 {
-        return;
-    }
     let v4 = p.abi == ABI_V4;
     let v3 = p.abi == ABI_V3 || v4;
     let options = v3 && p.option_mirrors;
@@ -2151,12 +2182,12 @@ pub fn write_plan(in p: Planner) -> ChunkSeq[u64] {
     put_flag(inout r#out, v3 && p.option_mirrors);
     put_flag(inout r#out, p.v2);
     if p.v2 {
-        runtime_name(inout r#out, in p, "seq_new");
-        runtime_name(inout r#out, in p, "seq_free");
-        runtime_name(inout r#out, in p, "live_allocations");
+        runtime_name(inout r#out, in p, RUNTIME_SEQ_NEW);
+        runtime_name(inout r#out, in p, RUNTIME_SEQ_FREE);
+        runtime_name(inout r#out, in p, RUNTIME_LIVE);
         if v4 {
             r#out.push(1);
-            runtime_name(inout r#out, in p, "box_new");
+            runtime_name(inout r#out, in p, RUNTIME_BOX_NEW);
         } else {
             r#out.push(0);
         }

@@ -2,12 +2,15 @@
 // [--cpu SECONDS] -- PROGRAM [ARG]...`: runs PROGRAM with no network, the
 // files under the `--read` paths to read and run, the files under the
 // `--write` paths to change as well, and of the environment only the `--env`
-// names that are set. A `--read` path that does not exist is passed over.
-// PROGRAM is a path; it is not looked up on PATH.
+// names that are set. PROGRAM inherits standard input, output and error and no
+// other open file or socket, and can change no file's mode, owner, times or
+// extended attributes, not even under a `--write` path. A `--read` path that
+// does not exist is passed over. PROGRAM is a path; it is not looked up on
+// PATH.
 //
 // The status is PROGRAM's, or `EXIT_UNCONFINED` when it could not be confined or run:
 // nothing runs unconfined.
-use self::landlock::{Ruleset, allow, new_ruleset, restrict};
+use self::landlock::{Ruleset, allow, close_others, new_ruleset, restrict};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{is_dir_path, is_file_path};
 use @vesper/aether-seccomp::{
@@ -43,6 +46,7 @@ const BAD_PATH: Str = "vesper-confine: cannot give access to ";
 const NO_LIMIT: Str = "vesper-confine: cannot set a limit";
 const NO_FILTER: Str = "vesper-confine: cannot install the system call filter";
 const NO_RESTRICTION: Str = "vesper-confine: cannot confine this process";
+const NO_CLOSE: Str = "vesper-confine: cannot close the files this process inherited";
 const NO_PROGRAM: Str = "vesper-confine: cannot run ";
 const NAME_END: u8 = 0;
 const ASSIGN: u8 = 61;
@@ -74,38 +78,118 @@ const X32_CALLS: u64 = 0x40000000;
 // `io_uring_setup`, the same on x86-64 and AArch64: a ring opens sockets
 // without the calls filtered here.
 const IO_URING_SETUP: u64 = 425;
+// More calls with one number on both.
+const FCHMODAT2: u64 = 452;
+const SETXATTRAT: u64 = 463;
+const REMOVEXATTRAT: u64 = 466;
+const FILE_SETATTR: u64 = 469;
+// The calls that change a file's mode, owner, times or extended attributes.
+const X86_64_CHMOD: u64 = 90;
+const X86_64_FCHMOD: u64 = 91;
+const X86_64_FCHMODAT: u64 = 268;
+const X86_64_CHOWN: u64 = 92;
+const X86_64_FCHOWN: u64 = 93;
+const X86_64_LCHOWN: u64 = 94;
+const X86_64_FCHOWNAT: u64 = 260;
+const X86_64_UTIME: u64 = 132;
+const X86_64_UTIMES: u64 = 235;
+const X86_64_FUTIMESAT: u64 = 261;
+const X86_64_UTIMENSAT: u64 = 280;
+const X86_64_SETXATTR: u64 = 188;
+const X86_64_LSETXATTR: u64 = 189;
+const X86_64_FSETXATTR: u64 = 190;
+const X86_64_REMOVEXATTR: u64 = 197;
+const X86_64_LREMOVEXATTR: u64 = 198;
+const X86_64_FREMOVEXATTR: u64 = 199;
+const X86_64_ATTRIBUTES: u64 = 17;
+const X86_64_ATTRIBUTE_CALLS: [u64; 17] = [
+    X86_64_CHMOD, X86_64_FCHMOD, X86_64_FCHMODAT, X86_64_CHOWN, X86_64_FCHOWN, X86_64_LCHOWN,
+    X86_64_FCHOWNAT, X86_64_UTIME, X86_64_UTIMES, X86_64_FUTIMESAT, X86_64_UTIMENSAT,
+    X86_64_SETXATTR, X86_64_LSETXATTR, X86_64_FSETXATTR, X86_64_REMOVEXATTR, X86_64_LREMOVEXATTR,
+    X86_64_FREMOVEXATTR,
+];
+const AARCH64_FCHMOD: u64 = 52;
+const AARCH64_FCHMODAT: u64 = 53;
+const AARCH64_FCHOWNAT: u64 = 54;
+const AARCH64_FCHOWN: u64 = 55;
+const AARCH64_UTIMENSAT: u64 = 88;
+const AARCH64_SETXATTR: u64 = 5;
+const AARCH64_LSETXATTR: u64 = 6;
+const AARCH64_FSETXATTR: u64 = 7;
+const AARCH64_REMOVEXATTR: u64 = 14;
+const AARCH64_LREMOVEXATTR: u64 = 15;
+const AARCH64_FREMOVEXATTR: u64 = 16;
+const AARCH64_ATTRIBUTES: u64 = 11;
+const AARCH64_ATTRIBUTE_CALLS: [u64; 11] = [
+    AARCH64_FCHMOD, AARCH64_FCHMODAT, AARCH64_FCHOWNAT, AARCH64_FCHOWN, AARCH64_UTIMENSAT,
+    AARCH64_SETXATTR, AARCH64_LSETXATTR, AARCH64_FSETXATTR, AARCH64_REMOVEXATTR,
+    AARCH64_LREMOVEXATTR, AARCH64_FREMOVEXATTR,
+];
 
 fn instruction(code: u64, jump: u64, constant: u64) -> u64 {
     code | (jump << JUMP_TRUE_SHIFT) | (constant << CONSTANT_SHIFT)
 }
 
-// `process_vm_readv` and `process_vm_writev`.
+const X86_64_PROCESS_VM_READV: u64 = 310;
+const X86_64_PROCESS_VM_WRITEV: u64 = 311;
+const AARCH64_PROCESS_VM_READV: u64 = 270;
+const AARCH64_PROCESS_VM_WRITEV: u64 = 271;
+
+// The calls that copy another process's memory out and in.
 fn memory_calls(arch: SeccompArch) -> (u64, u64) {
     match arch {
-        SeccompArch::SeccompX86_64 => (310, 311),
-        SeccompArch::SeccompAarch64 => (270, 271),
+        SeccompArch::SeccompX86_64 => (X86_64_PROCESS_VM_READV, X86_64_PROCESS_VM_WRITEV),
+        SeccompArch::SeccompAarch64 => (AARCH64_PROCESS_VM_READV, AARCH64_PROCESS_VM_WRITEV),
     }
 }
 
-// Refuses every socket, so the program reaches no network, and the calls that
-// reach into another process.
-fn filter(arch: SeccompArch) -> ChunkSeq[u64] {
-    let socket = widen_u64(seccomp_call_number(SeccompCall::SysSocket, arch));
-    let audit = widen_u64(seccomp_audit_arch(arch));
-    let trace = widen_u64(seccomp_call_number(SeccompCall::SysPtrace, arch));
+// The calls the filter refuses: every socket, so the program reaches no
+// network, the ones that reach into another process, and the ones that change a
+// file's mode, owner, times or extended attributes, which Landlock has no right
+// for.
+fn refused_calls(arch: SeccompArch) -> ChunkSeq[u64] {
     let (read_memory, write_memory) = memory_calls(arch);
+    let mut calls = ChunkSeq::new[u64]();
+    calls.push(widen_u64(seccomp_call_number(SeccompCall::SysSocket, arch)));
+    calls.push(IO_URING_SETUP);
+    calls.push(widen_u64(seccomp_call_number(SeccompCall::SysPtrace, arch)));
+    calls.push(read_memory);
+    calls.push(write_memory);
+    match arch {
+        SeccompArch::SeccompX86_64 => {
+            for i in 0..X86_64_ATTRIBUTES {
+                calls.push(X86_64_ATTRIBUTE_CALLS[i]);
+            }
+        },
+        SeccompArch::SeccompAarch64 => {
+            for i in 0..AARCH64_ATTRIBUTES {
+                calls.push(AARCH64_ATTRIBUTE_CALLS[i]);
+            }
+        },
+    }
+    calls.push(FCHMODAT2);
+    calls.push(SETXATTRAT);
+    calls.push(REMOVEXATTRAT);
+    calls.push(FILE_SETATTR);
+    calls
+}
+
+fn filter(arch: SeccompArch) -> ChunkSeq[u64] {
+    let audit = widen_u64(seccomp_audit_arch(arch));
+    let refused = refused_calls(arch);
     let mut program = ChunkSeq::new[u64]();
     program.push(instruction(LOAD_WORD, 0, ARCHITECTURE_AT));
     program.push(instruction(JUMP_EQUAL, 1, audit));
     program.push(instruction(RETURN, 0, KILL_PROCESS));
     program.push(instruction(LOAD_WORD, 0, NUMBER_AT));
-    // Each jump counts the instructions to the last one.
-    program.push(instruction(JUMP_AT_LEAST, 6, X32_CALLS));
-    program.push(instruction(JUMP_EQUAL, 5, socket));
-    program.push(instruction(JUMP_EQUAL, 4, IO_URING_SETUP));
-    program.push(instruction(JUMP_EQUAL, 3, trace));
-    program.push(instruction(JUMP_EQUAL, 2, read_memory));
-    program.push(instruction(JUMP_EQUAL, 1, write_memory));
+    // Each jump counts the instructions to the last one, past the later
+    // comparisons and the `ALLOW`.
+    let count = refused.len();
+    program.push(instruction(JUMP_AT_LEAST, count +% 1, X32_CALLS));
+    for i in 0..count {
+        let number = refused.try_get(i).unwrap_or(0);
+        program.push(instruction(JUMP_EQUAL, count -% i, number));
+    }
     program.push(instruction(RETURN, 0, ALLOW));
     program.push(instruction(RETURN, 0, REFUSE_CALL));
     program
@@ -316,6 +400,9 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[confine_sys], Ffi[vmm_sys
     }
     if !restrict(in ruleset) {
         return refuse(in NO_RESTRICTION, in none);
+    }
+    if !close_others() {
+        return refuse(in NO_CLOSE, in none);
     }
     run(in args, in request);
     let path = argument(in args, request.program);

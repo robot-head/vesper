@@ -46,6 +46,7 @@ use self::support::{
     path_of,
     push_le32,
     push_le64,
+    push_number,
     push_text,
     read_file,
     record,
@@ -65,6 +66,7 @@ use @vesper/cas-store::{
     store_contains,
     store_export_pack,
     store_import_pack,
+    store_ingest_dir,
     store_materialize,
     store_publish_derivation,
     store_put_blob_expected,
@@ -85,6 +87,10 @@ use self::objects::{put, put_text, quarantined, reads, staged, verify_all};
 const MEBIBYTE: u64 = 1048576;
 const SPARSE_BYTES: i64 = 536870912;
 const SMALL_PACK_BYTES: u64 = 1024;
+// A directory's files, and work enough to import them that is far less than a
+// buffer for each would take.
+const MANY_FILES: u64 = 200;
+const MANY_FILES_WORK: u64 = 96 *% MEBIBYTE;
 const RESERVATION_CAP: u64 = 100000;
 const MANY_BYTE: u8 = 255;
 const COPY_ONLY: u8 = 1;
@@ -1252,6 +1258,33 @@ fn import_limits(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
     discard(in s);
 }
 
+// Publication buffers are reused from object to object, so a closure of many
+// objects imports under the usual limits.
+fn many_object_import(inout c: Checks) eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3]] {
+    let s = scratch(inout c);
+    let tree = path_of(in s.dir.as_slice(), in "tree");
+    check(inout c, make_dir(in tree.as_slice()), 1200);
+    for i in 0..MANY_FILES {
+        let mut path = path_of(in tree.as_slice(), in "f");
+        push_number(inout path, i);
+        let mut body = bytes_of(in "file ");
+        push_number(inout body, i);
+        check(inout c, write_file(in path.as_slice(), in body.as_slice()), 1201);
+    }
+    let ingested = store_ingest_dir(in s.root.as_slice(), true, SOURCE, in tree.as_slice());
+    let id = reply_id(ingested);
+    let wire = payload(export(in s.root.as_slice(), in id.as_slice(), defaults()));
+    let target = fresh(in s, in "many");
+    let done = import(
+        in target.as_slice(),
+        in id.as_slice(),
+        in wire.as_slice(),
+        limited(WORK_FIELD, MANY_FILES_WORK),
+    );
+    check(inout c, imported(in done, MANY_FILES +% 1, MANY_FILES +% 1), 1202);
+    discard(in s);
+}
+
 fn sweep_cap(k: u64) -> u64 {
     if k == 0 {
         1
@@ -1454,6 +1487,7 @@ pub fn transfer_checks(inout c: Checks)
     occupied(inout c);
     export_limits(inout c);
     import_limits(inout c);
+    many_object_import(inout c);
     shared_depth(inout c);
     repairs(inout c);
     failing_destination(inout c);

@@ -43,7 +43,7 @@ use @vesper/check-data::util::{
     take_vector,
     work_vectors,
 };
-use @vesper/check-data::world::REGION_GENERIC_BOUND;
+use @vesper/check-data::world::{DIM_GENERIC_BOUND, REGION_GENERIC_BOUND, UNSUPPORTED_BOUND_PREFIX};
 use @vesper/front::{P, Tokens};
 use @vesper/front::diag::{diag_push_limit, diags_new, oversize_diag};
 use @vesper/front::kinds::{
@@ -245,6 +245,8 @@ use self::{
     ABSENT_CHILD,
     ALIAS_PLAIN,
     ARRAY_LITERAL,
+    ARRAY_REPEAT,
+    ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
     ArgNode,
@@ -321,6 +323,8 @@ use self::{
     RANGE_EXCLUSIVE,
     RANGE_INCLUSIVE,
     ROW_VAR_EFFECT_NAME,
+    SPLIT_SHARED_HEADER,
+    SPLIT_WRITTEN_PAYLOAD,
     STRONG_UPDATE_TYPE_NAME,
     SUBSET_REFINEMENT_TYPE_NAME,
     StmtNode,
@@ -365,6 +369,7 @@ use self::generators::{
     INFERRED_TYPE,
     PAT_BIND,
     PAT_LITERAL,
+    PAT_TUPLE,
     PAT_WILD,
     STMT_EXPR,
     STMT_LET,
@@ -405,6 +410,16 @@ use self::lazy::{
 use self::merge::{ITEM_ADT, ITEM_IMPL};
 use self::refined_values::packed_alias;
 use self::region_calls::specialize_regions;
+use self::simd::{
+    DISPATCH_SIMD,
+    FORWARDED_CAP,
+    close_view_parameters,
+    erase_isa_cap,
+    forward_isa_cap,
+    lower_dispatch,
+    lower_simd_views,
+    open_view_parameter,
+};
 use self::text::{decode_string, float_literal};
 use self::wire_consts::WIRE_CONST;
 use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
@@ -443,6 +458,15 @@ pub copy struct EffectAlias {
     start: u32,
     end: u32,
     capability: u32,
+}
+
+// Resolve builtin views after collecting all imports and nominal types.
+// A type parameter shadows a builtin only for type nodes in its scope,
+// which can be a single method within a larger declaration.
+pub copy struct ViewScope {
+    name: u32,
+    first: u32,
+    end: u32,
 }
 
 copy struct ConditionalBinding {
@@ -498,6 +522,7 @@ pub struct L {
     statement_head: bool,
     // Type and row parameters in scope at an inline generator expression.
     inline_generics: u32,
+    view_scopes: ChunkSeq[ViewScope],
     conditional_pattern: bool,
     conditional_bindings: ChunkSeq[ConditionalBinding],
     // `bound_values`: a live count per AST symbol and an undo trail.
@@ -1015,7 +1040,7 @@ pub fn begin_inline_captures(inout l: L) {
     l.capture_scope = Option::Some(vals_mark(in l));
 }
 
-fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
+pub fn value_binding_before(in l: L, sym: u32, before: u64) -> Option[(u64, ValueBinding)] {
     let mut i = before;
     while i != 0 {
         i = i -% 1;
@@ -1841,7 +1866,14 @@ fn package_name_buf(inout l: L) {
         if k == k_lower() || k == k_minus() || k == k_slash() || k == k_int() {
             separated = separated || k == k_slash();
             let j = bump(inout l);
-            push_tok(inout l, j);
+            // The package ID uses each identifier's decoded spelling.
+            // Keep the raw prefix only in the source span.
+            if k == k_lower() {
+                let name = tok_name(inout l, token_name(in l.p.t, in l.symmap, j));
+                push_name(inout l, name);
+            } else {
+                push_tok(inout l, j);
+            }
         } else if k == k_colon_colon()
             && !separated
             && start > root
@@ -2152,6 +2184,9 @@ fn generic_params(inout l: L, regions: bool, keep_regions: bool) -> u32 {
         let row = at(in l, k_lower()) && !clock;
         let region = regions && row && nth(in l, 1) == k_colon() && at_region_bound(in l, 2);
         let name = ident(inout l);
+        if !row && !clock {
+            open_view_parameter(inout l, name);
+        }
         let mut bound: u8 = 2;
         let mut default_effs: u32 = none();
         let mut default_ty: u32 = none();
@@ -2179,6 +2214,12 @@ fn generic_params(inout l: L, regions: bool, keep_regions: bool) -> u32 {
                 }
             } else if at_word(in l, 0, w_dim()) {
                 bump(inout l);
+                // Only a struct or enum keeps its region parameters here, and
+                // only it records the kind: a function's dimensions are
+                // inferred from their uses.
+                if keep_regions {
+                    bound = DIM_GENERIC_BOUND;
+                }
             } else {
                 loop {
                     if at(in l, k_upper()) || at_path_root(in l) {
@@ -2556,6 +2597,7 @@ fn skip_test_block(inout l: L) {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in l: L) -> bool {
     at_word(in l, 1, w_trait())
+        || (at_word(in l, 1, w_wire()) && nth(in l, 2) == k_struct())
         || at_quotient(in l, 1)
         || at_ghost_fn(in l, 1)
         || at_ghost_decl(in l, 1)
@@ -2735,7 +2777,9 @@ fn item(inout l: L) {
     }
     l.decl_public = false;
     let generator = at_generator_item(in l, if at_word(in l, 0, w_pub()) { 1 } else { 0 });
+    let views = l.view_scopes.len();
     let it = declaration(inout l);
+    close_view_parameters(inout l, views);
     if it == none() {
         return;
     }
@@ -3100,6 +3144,9 @@ fn declaration(inout l: L) -> u32 {
         let name = upper(inout l);
         record_decl_modes(inout l, name, modes, mode_start, mode_end);
         let gs = generics(inout l);
+        // The type bounds belong to the effect, including when it has
+        // no operations. The first operation has its own binders.
+        own_type_bounds(inout l, name);
         expect(inout l, k_l_brace());
         let m = mark(in l);
         loop {
@@ -3550,6 +3597,7 @@ fn lower_type_alias(inout l: L, start: u64, public: bool, packed: bool) {
                 break;
             }
             let param = upper(inout l);
+            open_view_parameter(inout l, param);
             push(inout l, param);
             if !eat(inout l, k_comma()) {
                 break;
@@ -3642,6 +3690,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     }
     let name = lower(inout l);
     l.regions.clear();
+    let views = l.view_scopes.len();
     let gs = generic_params(inout l, true, false);
     for i in 0..l.pending.len() {
         let b = u32_at(in l.pending, i);
@@ -3745,6 +3794,12 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     };
     l.inline_generics = previous;
     l.labels.truncate(outer_labels);
+    close_view_parameters(inout l, views);
+    let ps = if l.p.surface {
+        ps
+    } else {
+        erase_isa_cap(inout l, ps, effs)
+    };
     vals_restore(inout l, old_values);
     let end = l.last;
     let f = l.ast.fns.alloc(FnNode {
@@ -5816,7 +5871,7 @@ fn value_enum(inout l: L, name: u32, enum_start: u64) -> u32 {
     first
 }
 
-fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
+pub fn has_nominal_or_alias_decl(in ast: Ast, name: u32) -> bool {
     for i in 0..ast.adts.len() {
         if let Option::Some(adt) = ast.adts.at(i) {
             if adt.name == name {
@@ -6447,7 +6502,7 @@ fn lower_array_type(inout l: L, element: u32) -> u32 {
         push(inout l, element);
     }
     let args = list_from(inout l, m);
-    mkt(inout l, TYPE_TUPLE, args, 0, 0, 0)
+    mkt(inout l, TYPE_TUPLE, args, ARRAY_TYPE, 0, 0)
 }
 
 fn has_symbolic_array(in a: Ast, t: u32, marker: u32) -> bool {
@@ -6536,7 +6591,13 @@ fn saturating_mul_u64(a: u64, b: u64) -> u64 {
 }
 
 fn dimension(inout l: L) -> u32 {
-    let mut d = dimension_factor(inout l);
+    let first = dimension_factor(inout l);
+    dimension_product(inout l, first)
+}
+
+// `first` times each further `* factor` (§44.1).
+fn dimension_product(inout l: L, first: u32) -> u32 {
+    let mut d = first;
     loop {
         if !eat(inout l, k_star()) {
             break;
@@ -6645,9 +6706,11 @@ fn type_args(inout l: L) -> u32 {
             let i = bump(inout l);
             let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
             let t = named(inout l, n, 0);
+            let t = dimension_product(inout l, t);
             push(inout l, t);
         } else {
             let t = ty(inout l);
+            let t = dimension_product(inout l, t);
             if eat(inout l, k_pipe()) {
                 let first = lower(inout l);
                 let tn = type_at(in l.ast, t);
@@ -7185,7 +7248,7 @@ fn unsupported_owned(inout l: L, from: u64) {
         let b = u32_at(in l.ast.m_bounds, i);
         let o = bound_at(in l, b).owner;
         l.buf.clear();
-        l.buf.push_str(in "$unsupported::");
+        l.buf.push_str(in UNSUPPORTED_BOUND_PREFIX);
         push_name(inout l, o);
         let s = intern_buf(inout l);
         set_owner(inout l, b, s);
@@ -7321,7 +7384,34 @@ fn block_body_expr(inout l: L) -> u32 {
             if mutable {
                 bump(inout l);
             }
-            let pat = pattern(inout l);
+            let split = at(in l, k_l_paren())
+                && (nth(in l, 1) == k_inout() || nth(in l, 1) == k_in());
+            let pat = if split {
+                let from = cur_start(in l);
+                bump(inout l);
+                let mut modes: u32 = 0;
+                if !eat(inout l, k_inout()) {
+                    expect(inout l, k_in());
+                    modes = SPLIT_SHARED_HEADER;
+                }
+                let header = pattern(inout l);
+                expect(inout l, k_comma());
+                if eat(inout l, k_inout()) {
+                    modes = modes | SPLIT_WRITTEN_PAYLOAD;
+                } else {
+                    expect(inout l, k_in());
+                }
+                let tail = pattern(inout l);
+                expect(inout l, k_r_paren());
+                let until = l.last;
+                let pair = mark(in l);
+                push(inout l, header);
+                push(inout l, tail);
+                let fields = list_from(inout l, pair);
+                mkp(inout l, PAT_TUPLE, from, until, fields, none(), modes)
+            } else {
+                pattern(inout l)
+            };
             let annotated = eat(inout l, k_colon());
             let t = if annotated {
                 ty(inout l)
@@ -8586,6 +8676,16 @@ fn mk_call_or_scoped_region(
     call_args: u32,
 ) -> u32 {
     let target = ex(in l, callee);
+    if target.kind == EX_NAME && !l.p.surface {
+        let expanded = lower_dispatch(inout l, target.a, start, end, types, call_args);
+        if expanded != none() {
+            return expanded;
+        }
+        let args = forward_isa_cap(inout l, types, call_args);
+        if args != call_args {
+            return mk5(inout l, EX_CALL, start, end, callee, types, args, FORWARDED_CAP, none());
+        }
+    }
     if target.kind == EX_NAME
         && (l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE)
             || l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE))
@@ -8975,7 +9075,7 @@ fn binary(inout l: L, min: u8) -> u32 {
         lhs = if step.option_operator {
             option_fallback(inout l, lhs, rhs, operator_start, operator_end, k == k_require_some())
         } else if wrapping {
-            wrapping_update(inout l, lhs, rhs, k)
+            wrapping_update(inout l, lhs, rhs, k, operator_start)
         } else if step.assignment {
             assignment(inout l, lhs, rhs, op, operator_start, operator_end)
         } else {
@@ -9050,8 +9150,10 @@ fn option_fallback(
 }
 
 // `p +%= e` is `p = p +% e`, and likewise `-%=` and `*%=`
-// (`Parser::wrapping_update`). The place reads as a fresh copy of `p`.
-fn wrapping_update(inout l: L, lhs: u32, rhs: u32, k: u8) -> u32 {
+// (`Parser::wrapping_update`). The place reads as a fresh copy of `p`. Types
+// are looked up by span, so the operator node spans from the written operator:
+// sharing the assignment's span would give it the assignment's unit type.
+fn wrapping_update(inout l: L, lhs: u32, rhs: u32, k: u8, op_start: u64) -> u32 {
     let start = espan_start(in l, lhs);
     let end = espan_end(in l, rhs);
     let read = clone_place(inout l, lhs);
@@ -9062,7 +9164,7 @@ fn wrapping_update(inout l: L, lhs: u32, rhs: u32, k: u8) -> u32 {
     } else {
         l.ast.names.intern(in "*%").id()
     };
-    let value = mk(inout l, EX_BINARY, start, end, operator, read, rhs);
+    let value = mk(inout l, EX_BINARY, op_start, end, operator, read, rhs);
     let assign = l.ast.names.intern(in "=").id();
     mk(inout l, EX_ASSIGN, start, end, assign, lhs, value)
 }
@@ -9522,10 +9624,19 @@ fn expr_leaves(in a: Ast, e: u32) -> u64 {
     }
 }
 
+// Whether `e` may be written once for each element of a repeat literal: it
+// has no effect. A literal of such operands, a nested repeat literal among
+// them, is one too, and so takes its element's type from the outer literal's.
 fn pure_operand(in a: Ast, e: u32) -> bool {
     let n = expr_at(in a, e);
     if n.kind == 1 || n.kind == 2 {
         true
+    } else if n.kind == EX_TUPLE {
+        let mut all = true;
+        for i in 0..list_len(in a, n.a) {
+            all = all && pure_operand(in a, list_at(in a, n.a, i));
+        }
+        all
     } else if n.kind == 10 {
         pure_operand(in a, n.b)
     } else if n.kind == 11 {
@@ -9543,7 +9654,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
             push(inout l, value);
         }
         let values = list_from(inout l, m);
-        return mk(inout l, 3, start, end, values, none(), none());
+        return mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
     }
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
@@ -9560,7 +9671,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
         push(inout l, name);
     }
     let values = list_from(inout l, m);
-    let tail = mk(inout l, 3, start, end, values, none(), none());
+    let tail = mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
@@ -10255,6 +10366,7 @@ fn lower_permanent(
         no_struct: false,
         statement_head: false,
         inline_generics: 0,
+        view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -10309,6 +10421,8 @@ pub fn lower_source(in source: Str) -> L {
 }
 
 test {
+    use @vesper/check-data::types::TyMode;
+
     fn operator_occurrences(in source: Str, in spelling: Str, expected: u64) -> bool {
         let lowered = lower_source(in source);
         if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
@@ -10607,6 +10721,23 @@ test {
             && list_len(in lowered.ast, step.params) == 1
     }
 
+    fn test_effect_bounds_stay_with_their_declaration() -> bool {
+        let lowered = lower_source(
+            in "pub linear effect Empty[T: Eq] {} pub linear effect Echo[U: Ord] { fn echo(sink value: U) -> U; }"
+        );
+        if !lowered.p.d.code.is_empty() || lowered.desync != 0 || lowered.ast.m_bounds.len() != 2 {
+            return false;
+        }
+        for i in 0..lowered.ast.m_bounds.len() {
+            let bound = bound_at(in lowered, u32_at(in lowered.ast.m_bounds, i));
+            let owner = if i == 0 { "Empty" } else { "Echo" };
+            if !lowered.ast.names.symbol_eq(symbol_from_id(bound.owner), in owner) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn test_declaration_keeps_each_public_item_identity() -> bool {
         let lowered = lower_source(
             in "pub copy struct Limits {} pub copy struct Position {} pub fn locate() {}"
@@ -10654,7 +10785,7 @@ test {
             Option::None => return false,
         };
         let gid = list_at(in lowered.ast, tr.generics, FIRST_INDEX);
-        let def_eff = @vesper/ast::generic_default_effects(in lowered.ast, gid);
+        let def_eff = self::generic_default_effects(in lowered.ast, gid);
         if def_eff == none() {
             return false;
         }
@@ -10684,14 +10815,9 @@ test {
             Option::Some(v) => v,
             Option::None => return false,
         };
-        let (assoc_name, _rhs) = @vesper/ast::trait_ref_assoc_at(
-            in lowered.ast,
-            tref.args,
-            FIRST_INDEX,
-        );
-        @vesper/ast::trait_ref_pos_count(in lowered.ast, tref.args) == EXPECTED_CH7_2_POS_ARGS
-            && @vesper/ast::trait_ref_assoc_count(in lowered.ast, tref.args)
-                == EXPECTED_CH7_2_ASSOC_ARGS
+        let (assoc_name, _rhs) = self::trait_ref_assoc_at(in lowered.ast, tref.args, FIRST_INDEX);
+        self::trait_ref_pos_count(in lowered.ast, tref.args) == EXPECTED_CH7_2_POS_ARGS
+            && self::trait_ref_assoc_count(in lowered.ast, tref.args) == EXPECTED_CH7_2_ASSOC_ARGS
             && lowered.ast.names.symbol_eq(symbol_from_id(assoc_name), in "Item")
     }
 }
@@ -10791,6 +10917,7 @@ fn lower_core_bytes_limited(
         no_struct: false,
         statement_head: false,
         inline_generics: 0,
+        view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -10917,6 +11044,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         no_struct: false,
         statement_head: false,
         inline_generics: 0,
+        view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -10989,6 +11117,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         no_struct: false,
         statement_head: false,
         inline_generics: 0,
+        view_scopes: ChunkSeq::new[ViewScope](),
         conditional_pattern: false,
         conditional_bindings: ChunkSeq::new[ConditionalBinding](),
         vals: ChunkSeq::new[u32](),
@@ -11036,6 +11165,12 @@ fn run(inout l: L) {
         l.symmap.try_set(inc(k), s +% 1);
     }
     index_events(inout l);
+    // The unqualified dispatcher, like contextual keywords, yields to a
+    // function of that name even when its definition follows the call.
+    let dispatch = match l.ast.names.lookup(in DISPATCH_SIMD) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
     // `contextual_item_names`: `fn break` and friends stay names.
     let mut prev_fn = false;
     let mut depth: u64 = 0;
@@ -11066,9 +11201,13 @@ fn run(inout l: L) {
         let free = depth == 0 || in_test && depth == 1;
         if free && (l.tests || !in_test) && prev_fn && k == k_lower() {
             let wd = tword(in l, i);
-            if wd == w_break() || wd == w_continue() || wd == w_for() || wd == w_loop() {
+            let contextual = wd == w_break()
+                || wd == w_continue()
+                || wd == w_for()
+                || wd == w_loop();
+            if contextual || (dispatch != none() && depth == 0) {
                 let n = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
-                if !bound(in l, n) {
+                if (contextual || n == dispatch) && !bound(in l, n) {
                     val_insert(inout l, n);
                 }
             }
@@ -11108,6 +11247,7 @@ fn run(inout l: L) {
         }
     }
     if !l.p.surface {
+        lower_simd_views(inout l);
         expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):
         // an alias of that name would answer `E::Missing` as an unknown name.
@@ -11442,7 +11582,7 @@ fn expand_constant_array_types(inout l: L) {
             l.ast.pool.push(element);
         }
         let list = l.ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
-        let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: 0, c: 0, d: 0 };
+        let expanded = TypeNode { kind: TYPE_TUPLE, a: list, b: ARRAY_TYPE, c: 0, d: 0 };
         l.ast.types.set(idx_from_raw[TypeNode](n32(id)), expanded);
     }
 }

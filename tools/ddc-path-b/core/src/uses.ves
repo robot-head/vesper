@@ -1,0 +1,109 @@
+// Whether anything gives an unannotated integer binding its type. The
+// language takes it from the binding's uses, and `i64` when no use names
+// one. This translator does not infer, so it looks only for that last
+// case: a name used with nothing but itself and untyped literals, in
+// comparisons and assignments to itself.
+use self::gen::Gen;
+use self::literal::untyped_integer;
+use self::tree::{ATOM, BINARY, CALL, CLOSURE, RECORD_VALUE, UNARY};
+
+fn arithmetic(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "+")
+        || g.eq(op, in "-")
+        || g.eq(op, in "*")
+        || g.eq(op, in "/")
+        || g.eq(op, in "%")
+        || g.eq(op, in "+%")
+        || g.eq(op, in "-%")
+        || g.eq(op, in "*%")
+        || g.eq(op, in "+|")
+        || g.eq(op, in "-|")
+        || g.eq(op, in "*|")
+        || g.eq(op, in "&")
+        || g.eq(op, in "|")
+        || g.eq(op, in "^")
+}
+
+fn comparison(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "==")
+        || g.eq(op, in "!=")
+        || g.eq(op, in "<")
+        || g.eq(op, in ">")
+        || g.eq(op, in "<=")
+        || g.eq(op, in ">=")
+}
+
+fn assignment(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "=")
+        || g.eq(op, in "+=")
+        || g.eq(op, in "-=")
+        || g.eq(op, in "*=")
+        || g.eq(op, in "/=")
+        || g.eq(op, in "&=")
+        || g.eq(op, in "|=")
+        || g.eq(op, in "^=")
+}
+
+// Whether the expression holds only `name` and untyped literals.
+fn closed(inout g: Gen, id: u64, name: u64) -> bool {
+    let x = g.t.node(id);
+    if x.kind == ATOM {
+        if x.key == name {
+            return true;
+        }
+        let text = g.db.lex.n.text(x.key);
+        return untyped_integer(in text.as_str());
+    }
+    if x.kind == UNARY {
+        return closed(inout g, x.a, name);
+    }
+    x.kind == BINARY
+        && arithmetic(in g, x.key)
+        && closed(inout g, x.a, name)
+        && closed(inout g, x.b, name)
+}
+
+// Whether the tree under `id` uses `name` where another type can reach it.
+pub fn typed_by_use(inout g: Gen, id: u64, name: u64) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let x = g.t.node(id);
+    if x.kind == ATOM {
+        return x.key == name;
+    }
+    if x.kind == BINARY {
+        if comparison(in g, x.key) && closed(inout g, x.a, name) && closed(inout g, x.b, name) {
+            return false;
+        }
+        let target = g.t.node(x.a);
+        if assignment(in g, x.key) && target.kind == ATOM && target.key == name {
+            return !closed(inout g, x.b, name);
+        }
+    }
+    // A closure's items are its parameters, and a call's and a record's
+    // are slots. The other lists hold rows of the tree.
+    if x.kind == CALL || x.kind == RECORD_VALUE {
+        for i in 0..x.items.len {
+            let slot = g.db.field(x.items, i);
+            let child = if x.kind == CALL { slot.name } else { slot.ty };
+            if typed_by_use(inout g, child, name) {
+                return true;
+            }
+        }
+    } else if x.kind != CLOSURE {
+        for i in 0..x.items.len {
+            let child = g.db.get(x.items, i);
+            if typed_by_use(inout g, child, name) {
+                return true;
+            }
+        }
+    }
+    // A call's `b` and `c` locate its type arguments. They name no rows.
+    if x.kind == CALL {
+        return typed_by_use(inout g, x.a, name);
+    }
+    typed_by_use(inout g, x.a, name)
+        || typed_by_use(inout g, x.b, name)
+        || typed_by_use(inout g, x.c, name)
+}
