@@ -137,6 +137,7 @@ use @vesper/flux-wire::kafka_api::{
     resp_create_topic,
     resp_delete_records,
     resp_fetch,
+    resp_fetch_throttle,
     resp_header,
     resp_list_offsets,
     resp_offset_fetch,
@@ -2413,20 +2414,36 @@ fn one_group_join(
         in group.as_slice(),
         node,
     );
-    handle Fail[KwErr] in {
-        let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
-        let reply = coordinator_exchange(
-            inout cluster,
-            inout routes,
-            GROUP_COORDINATOR,
-            in group.as_slice(),
-            node,
-            in frame.as_slice(),
-        );
-        group_join_reply(inout member, in reply.as_slice())
+    let joined: Result[bool, ChannelError] = handle Fail[ChannelError] in {
+        handle Fail[KwErr] in {
+            let frame = group_join(inout member, corr, in cluster.client_id.as_slice());
+            let reply = coordinator_exchange(
+                inout cluster,
+                inout routes,
+                GROUP_COORDINATOR,
+                in group.as_slice(),
+                node,
+                in frame.as_slice(),
+            );
+            group_join_reply(inout member, in reply.as_slice())
+        } with {
+            return value => value,
+            raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        }
     } with {
-        return value => value,
-        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+        return value => Result::Ok(value),
+        raise(error, _) => Result::Err(error),
+    };
+    // Only the join may wait for the whole rebalance. A failed exchange has
+    // closed the link, and the next one dials with the request timeout.
+    let at = cluster_link(in cluster, node);
+    let request_timeout = cluster.timeout_ms;
+    if let Option::Some(link) = cluster.links.try_get_mut(at) {
+        channel_set_timeout(inout link.channel, request_timeout);
+    }
+    match joined {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(error),
     }
 }
 
@@ -3617,8 +3634,27 @@ pub fn cluster_fetch(
             raise(error, _) => Result::Err(error),
         };
         match result {
-            Result::Ok(body) =>
-                return fetched(in body.as_slice(), partition, max_decoded, committed),
+            Result::Ok(body) => {
+                // A throttled reply holds nothing: ask again once its time has
+                // passed, within `retry_ms`.
+                let spent = now_ms() -% start;
+                match resp_fetch_throttle(in body.as_slice()) {
+                    Option::Some(wait) if spent < retry_ms => {
+                        let left = retry_ms -% spent;
+                        let slept: Result[(), SocketError] = handle Fail[SocketError] in {
+                            tcp_sleep_ms(if wait < left { wait } else { left })
+                        } with {
+                            return value => Result::Ok(value),
+                            raise(error, _) => Result::Err(error),
+                        };
+                        match slept {
+                            Result::Ok(_) => (),
+                            Result::Err(error) => Fail::raise(lifted(error)),
+                        }
+                    },
+                    _ => return fetched(in body.as_slice(), partition, max_decoded, committed),
+                }
+            },
             Result::Err(failure) => {
                 delay = cluster_backoff(
                     inout cluster,
