@@ -3315,7 +3315,7 @@ Try this variation on #link(<ch-10-1>)[the math example] in a copy of the manife
 
 Granting `effects = ["Net"]` would make `1.1.0` eligible. This edit changes what the application author permits the dependency to do. It deserves separate review from the version change.
 
-The resolver checks declarations. The compiler checks calls against effect rows (#link(<ch-5>)[Chapter 5]) and checks for heap growth in packages whose ceiling omits `Alloc` (#link(<ch-12-1>)[Section 13.1]). It also compares each function's row with the declarations. `vesper check` and the builds report `E0700` when a row names an `Ffi` capability that the package's ceiling does not list, or that a dependency edge onto the package does not grant. A package that declares no ceiling is held to the edges alone. Neither check establishes what a native library does once called (#link(<ch-15>)[Chapter 16]).
+The resolver checks declarations. The compiler checks calls against effect rows (#link(<ch-5>)[Chapter 5]) and checks for heap growth in packages whose ceiling omits `Alloc` (#link(<ch-12-1>)[Section 13.1]). It also compares each function's row with the declarations. `vesper check` and the builds report `E0700` when a row names an `Ffi` capability that the package's ceiling does not list, or that a dependency edge onto the package does not grant. A package that declares no ceiling is held to the edges alone. One that sets `forbid_unsafe_ffi = true` may name no `Ffi` capability, also when its ceiling lists one. An effect-row alias counts as the entries of its row, and a function that sugar writes counts in the module that uses the sugar. Neither check establishes what a native library does once called (#link(<ch-15>)[Chapter 16]).
 
 ==== What the Lean proof establishes
 

@@ -181,9 +181,11 @@ use @vesper/sugar::driver::{
 };
 use @vesper/sugar::reverse::reverse_declaration_checked_candidate_supported;
 use self::ceiling::{
+    Bound,
     Declared,
     ForeignName,
     Imported,
+    Written,
     add_declared,
     beyond,
     bounds,
@@ -6094,9 +6096,36 @@ fn has_tests(in l: Ld, m: u64) -> bool {
     l.tests && package_of(in l, m) == ROOT_PACKAGE
 }
 
+// The parts of module `m`'s expanded text that the templates of `g` wrote.
+fn written_parts(in g: Sg, m: u64) -> ChunkSeq[Written] {
+    let mut parts = ChunkSeq::new[Written]();
+    let r = w(in g.row_of.as_slice(), m);
+    if r == NO_ROW {
+        return parts;
+    }
+    let first = sm_field(in g, r, SM_FIRST_REGION);
+    for k in first..(first +% sm_field(in g, r, SM_REGIONS)) {
+        let hole = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+        let mut holes = ChunkSeq::new[u64]();
+        for j in hole..(hole +% row_field(in g.regions, RG, k, RG_HOLES)) {
+            holes.push(w(in g.holes.as_slice(), j *% HOLE));
+            holes.push(w(in g.holes.as_slice(), inc(j *% HOLE)));
+        }
+        parts.push(
+            sink Written {
+                start: row_field(in g.regions, RG, k, 0),
+                end: row_field(in g.regions, RG, k, RG_END),
+                scope: row_field(in g.regions, RG, k, RG_AUTHOR),
+                holes,
+            },
+        );
+    }
+    parts
+}
+
 // What the names that the graph's modules declare and import stand for, those
-// for foreign capabilities only.
-fn graph_foreign_names(inout l: Ld) -> ChunkSeq[ForeignName] {
+// for foreign capabilities only. `g` has expanded the modules' sugar.
+fn graph_foreign_names(inout l: Ld, in g: Sg) -> ChunkSeq[ForeignName] {
     let mut declared = ChunkSeq::new[Declared]();
     let modules = l.mods.len() / MODULE;
     for m in 0..modules {
@@ -6106,6 +6135,7 @@ fn graph_foreign_names(inout l: Ld) -> ChunkSeq[ForeignName] {
             has_tests(in l, m),
             m,
             package_of(in l, m),
+            in written_parts(in g, m).as_slice(),
             inout declared,
         );
     }
@@ -6178,14 +6208,14 @@ fn dependency_index(in l: Ld, package: u64, in name: Slice[u8]) -> Option[u64] {
     Option::None
 }
 
-// What is wrong with the effect rows of package index `package` when `entries`,
-// which name capabilities of `packages`, bound them; empty when nothing is. `dependency` names the package when
-// another one's manifest sets the bound, and is empty for its own ceiling.
+// What is wrong with the effect rows of package index `package` when
+// the entries of `limit`, which name capabilities of `packages`, bound them;
+// empty when nothing is.
 fn row_past(
     in l: Ld,
+    in g: Sg,
     package: u64,
-    in dependency: Slice[u8],
-    in entries: Slice[ChunkSeq[u8]],
+    in limit: Bound,
     in packages: Slice[u64],
     in names: Slice[ForeignName],
 ) -> ChunkSeq[u8] {
@@ -6199,7 +6229,8 @@ fn row_past(
             in l.t.as_slice()[start..end],
             has_tests(in l, m),
             m,
-            in entries,
+            in written_parts(in g, m).as_slice(),
+            in limit.entries.as_slice(),
             in packages,
             in names,
         );
@@ -6216,13 +6247,15 @@ fn row_past(
         message.extend(in display.as_slice());
         message.extend(in " names `".as_bytes());
         message.extend(in found.as_slice());
-        if dependency.is_empty() {
+        if limit.forbids {
+            message.extend(in "`, which the package's `forbid_unsafe_ffi` refuses".as_bytes());
+        } else if limit.dependency.is_empty() {
             message.extend(
                 in "`, which the package's `capability_ceiling` does not list".as_bytes(),
             );
         } else {
             message.extend(in "`, which the `effects` of dependency ".as_bytes());
-            message.extend(in dependency);
+            message.extend(in limit.dependency.as_slice());
             message.extend(in " do not grant".as_bytes());
         }
         return message;
@@ -6233,7 +6266,7 @@ fn row_past(
 // The manifests and messages, in turn, of the packages with an effect row that
 // names a foreign capability past their own ceiling or past what a package that
 // depends on them grants.
-fn ceiling_errors(in l: Ld, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u8]] {
+fn ceiling_errors(in l: Ld, in g: Sg, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u8]] {
     let mut errors = ChunkSeq::new[ChunkSeq[u8]]();
     for manifest in l.manifests {
         let limits = bounds(in manifest.text.as_slice());
@@ -6251,9 +6284,9 @@ fn ceiling_errors(in l: Ld, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u
             }
             let message = row_past(
                 in l,
+                in g,
                 package,
-                in dependency,
-                in limit.entries.as_slice(),
+                in limit,
                 in packages.as_slice(),
                 in names,
             );
@@ -6266,9 +6299,11 @@ fn ceiling_errors(in l: Ld, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u
     errors
 }
 
-fn check_ceilings(inout l: Ld) {
-    let names = graph_foreign_names(inout l);
-    let errors = ceiling_errors(in l, in names.as_slice());
+// Compares the modules' rows, those that sugar of `g` wrote too, with the bounds
+// of the manifests.
+fn check_ceilings(inout l: Ld, in g: Sg) {
+    let names = graph_foreign_names(inout l, in g);
+    let errors = ceiling_errors(in l, in g, in names.as_slice());
     let mut shown = ChunkSeq::new[u8]();
     let mut second = false;
     for error in errors {
@@ -6286,6 +6321,15 @@ fn check_ceilings(inout l: Ld) {
 fn source_range(in l: Ld, m: u64) -> (u64, u64) {
     let file = w(in l.mods.as_slice(), (m *% MODULE) +% MOD_FILE) *% FILE;
     (w(in l.files.as_slice(), file +% FILE_TEXT), w(in l.files.as_slice(), file +% FILE_TEXT_END))
+}
+
+// The read result for the manifest errors `l` holds.
+fn manifest_failure(in l: Ld) -> GraphRead {
+    let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout json, l.manifest_errors);
+    json.extend(in l.manifest_json.as_slice());
+    let text = copy(in l.manifest_text.as_slice(), 0, l.manifest_text.len());
+    GraphRead::GraphManifestErrors(l.manifest_errors, json, text)
 }
 
 fn read_graph_internal(
@@ -6366,13 +6410,9 @@ fn read_graph_internal(
     } else {
         NO_TESTS_PACKAGE
     };
-    check_ceilings(inout l);
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
-        let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put(inout json, l.manifest_errors);
-        json.extend(in l.manifest_json.as_slice());
-        return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
+        return manifest_failure(in l);
     }
     let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
     let mut graph_bytes = graph;
@@ -6407,6 +6447,10 @@ fn read_graph_internal(
                 return sugar_error(in l, in sugars);
             },
         }
+    }
+    check_ceilings(inout l, in sugars);
+    if l.manifest_errors != 0 {
+        return manifest_failure(in l);
     }
     // A graph whose modules use destination holes is assembled with them
     // declared (manuscript 4.4).

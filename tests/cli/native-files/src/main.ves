@@ -6,9 +6,10 @@
 // `emit --emit object` refuse a package that `check` refuses. An effect row that
 // names a foreign capability past the package's ceiling, or past the `effects`
 // of a dependency on it, is refused too (§11.2). A name for a foreign capability
-// means what the row's module declares or imports, a test block of a dependency
-// is not part of the program, and an optional dependency that is off grants
-// nothing and takes nothing.
+// means what the row's module declares or imports, also through an effect-row
+// alias or in a function that a sugar writes, a test block of a dependency is not
+// part of the program, and an optional dependency that is off grants nothing and
+// takes nothing. `forbid_unsafe_ffi` refuses one that the ceiling lists.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-std/sugar::guard;
@@ -61,6 +62,13 @@ const DEP_ALIAS_CEILING: Str = "capability_ceiling = [\"Ffi[Nat]\"]\n";
 const DEP_WITH_ALIAS: Str = "pub capability Fs = Ffi[Nat];\n\nfn unused() eff [Fs] {}\n\npub fn one() -> i32 {\n    1\n}\n";
 const APP_WITH_ALIAS: Str = "use @probe/dep::one;\n\npub capability Fs = Ffi[Os];\n\nfn unused() eff [Fs] {}\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
 const APP_WITH_IMPORT: Str = "use @probe/dep::{Fs as Disk, one};\n\nfn unused() eff [Disk] {}\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
+const APP_TAIL: Str = "\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
+const ROW_ALIAS: Str = "use @probe/dep::one;\n\neffect alias Hidden = [Fail[u64], Ffi[Nat]];\n\nfn unused() eff [Hidden] {}";
+const ROW_TAIL: Str = "use @probe/dep::one;\n\nfn unused(f: fn() eff [| r]) eff [Ffi[Nat] | r] {\n    f()\n}";
+const DEP_WITH_SUGAR: Str = "pub capability Fs = Ffi[Nat];\n\npub fn one() -> i32 {\n    1\n}\n\npub sugar reach: item {\n    rule (reach $name:ident { $cap:ty }) => {\n        fn $name() eff [$cap] {}\n    }\n}\n\npub sugar inherit: item {\n    rule (inherit $name:ident { }) => {\n        fn $name() eff [Fs] {}\n    }\n}\n";
+const SUGAR_ARGUMENT: Str = "use @probe/dep::{one, reach};\n\nreach unused { Ffi[Nat] }";
+const SUGAR_TEMPLATE: Str = "use @probe/dep::{inherit, one};\n\ninherit unused { }";
+const FORBIDS_ITS_CEILING: Str = "forbid_unsafe_ffi = true\ncapability_ceiling = [\"Ffi[Nat]\"]\n";
 const TEST_HELPER: Str = "pub fn one() -> i32 {\n    1\n}\n\ntest {\n    fn helper() eff [Ffi[nat]] {}\n}\n";
 // The application reaches the dependency through `mid`.
 const APP_WITH_OPTION: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\", effects = [], optional = true }\n\"@probe/mid\" = { version = \"^0.1\", path = \"../mid\" }\n";
@@ -163,6 +171,36 @@ fn application(in dir: Str, in capability: Str, in tables: Str, in source: Str)
     write(in join(in dir, in "app/src/main.ves").as_str(), in source.as_bytes());
 }
 
+// Whether `check` accepts `source` under a ceiling that lists what its row names
+// and refuses it under another.
+fn bounded(in compiler: Str, in dir: Str, in source: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let program = both(in source, in APP_TAIL);
+    application(in dir, in DEP_CAPABILITY, in "", in program.as_str());
+    let granted = exits(in compiler, in dir, in CHECK, true);
+    application(in dir, in APP_CAPABILITY, in "", in program.as_str());
+    exits(in compiler, in dir, in CHECK, false) && granted
+}
+
+// Rows that name their capability indirectly.
+fn indirect_rows(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    dependency(in dir, in "", in LIBRARY, in DEP_WITH_SUGAR);
+    let mut ok = bounded(in compiler, in dir, in ROW_ALIAS);
+    ok = bounded(in compiler, in dir, in ROW_TAIL) && ok;
+    ok = bounded(in compiler, in dir, in SUGAR_ARGUMENT) && ok;
+    // The check declines this template, and a build goes on without it.
+    let program = both(in SUGAR_TEMPLATE, in APP_TAIL);
+    application(in dir, in APP_CAPABILITY, in "", in program.as_str());
+    ok = exits(in compiler, in dir, in BUILD, false) && ok;
+    application(in dir, in DEP_CAPABILITY, in "", in program.as_str());
+    ok = exits(in compiler, in dir, in BUILD, true) && ok;
+    dependency(in dir, in FORBIDS_ITS_CEILING, in LIBRARY, in DEP_WITH_ALIAS);
+    write(in join(in dir, in "app/Loom.toml").as_str(), in APP_MANIFEST.as_bytes());
+    write(in join(in dir, in "app/src/main.ves").as_str(), in APP.as_bytes());
+    exits(in compiler, in dir, in CHECK, false) && ok
+}
+
 // Which declarations a row is compared with.
 fn rows(in compiler: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
@@ -178,6 +216,7 @@ fn rows(in compiler: Str, in dir: Str) -> bool
     ok = exits(in compiler, in dir, in CHECK, true) && ok;
     application(in dir, in APP_CAPABILITY, in "", in APP_WITH_IMPORT);
     ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = indirect_rows(in compiler, in dir) && ok;
 
     write(in join(in dir, in "dep/sys/nat.vsys").as_str(), in MODULE.as_bytes());
     write(in join(in dir, in "app/Loom.toml").as_str(), in APP_MANIFEST.as_bytes());
