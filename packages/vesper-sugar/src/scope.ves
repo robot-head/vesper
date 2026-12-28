@@ -18,13 +18,17 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
     ConfNode,
+    EX_BINARY,
     EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
     EX_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
     ImplNode,
     ItemNode,
+    PAT_CONSTRUCTOR,
     TYPE_FUNCTION,
     TYPE_NAMED,
     UseNameNode,
@@ -32,6 +36,7 @@ use @vesper/ast::{
     list_at,
     list_len,
     none,
+    pat_at,
     type_at,
 };
 use @vesper/ast::lower::{lower_source, lower_surface_source};
@@ -1200,10 +1205,12 @@ fn may_raise(in ast: Ast, ty: u32) -> bool {
         return false;
     }
     let node = type_at(in ast, ty);
-    if node.kind != TYPE_FUNCTION || node.c == none() {
-        return false;
-    }
-    let effects = effects_of(in ast, node.c);
+    node.kind == TYPE_FUNCTION && node.c != none() && row_raises(in ast, node.c)
+}
+
+// Whether the effect row `row` has `Fail` or may stand for it.
+fn row_raises(in ast: Ast, row: u32) -> bool {
+    let effects = effects_of(in ast, row);
     if effects.tail != none() {
         return true;
     }
@@ -1214,6 +1221,205 @@ fn may_raise(in ast: Ast, ty: u32) -> bool {
         }
     }
     false
+}
+
+// Expression, pattern and item kinds of the surface tree that `ast` gives no
+// name.
+const EX_INDEX: u8 = 8;
+const EX_TRY: u8 = 9;
+const EX_ASSIGN: u8 = 12;
+const EX_MATCH: u8 = 14;
+const EX_CLOSURE: u8 = 15;
+const EX_FOR: u8 = 18;
+const PAT_BIND: u8 = 2;
+const PAT_TUPLE: u8 = 4;
+const ITEM_FN: u8 = 2;
+// Above the mode in a closure's `b`: set where its effect row is inferred.
+const CLOSURE_INFER_SHIFT: u32 = 8;
+
+// Whether `op` raises `Fail` on some operands.
+fn partial_operator(in ast: Ast, op: u32) -> bool {
+    name_is(in ast, op, in "/".as_bytes())
+        || name_is(in ast, op, in "%".as_bytes())
+        || name_is(in ast, op, in "<<".as_bytes())
+        || name_is(in ast, op, in ">>".as_bytes())
+        || name_is(in ast, op, in "/=".as_bytes())
+        || name_is(in ast, op, in "%=".as_bytes())
+        || name_is(in ast, op, in "<<=".as_bytes())
+        || name_is(in ast, op, in ">>=".as_bytes())
+}
+
+// Whether running the closure `expr` can raise `Fail`. A written effect row
+// answers. Else it can where it has a `?`, a division or shift, or a call to
+// anything but a function in `quiet`.
+fn closure_raises(
+    in ast: Ast,
+    expr: u32,
+    in quiet: ChunkSeq[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) -> bool {
+    let closure = expr_at(in ast, expr);
+    if (closure.b >> CLOSURE_INFER_SHIFT) == 0 && closure.d != none() {
+        return row_raises(in ast, closure.d);
+    }
+    let order = post_order(in ast, closure.e, inout words);
+    for i in 0..order.len() {
+        let node = expr_at(in ast, order.try_get(i).unwrap_or(none()));
+        if node.kind == EX_TRY {
+            return true;
+        }
+        if node.kind == EX_CALL {
+            let callee = expr_at(in ast, node.a);
+            if !(callee.kind == EX_NAME && sym_in(in quiet.as_slice(), callee.a)) {
+                return true;
+            }
+        }
+        if (node.kind == EX_BINARY || node.kind == EX_ASSIGN) && partial_operator(in ast, node.a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the value of `root` may hold a function that raises: a closure that
+// can, or a name in `held` or `loud` other than as the callee of a call.
+fn holds_raising(
+    in ast: Ast,
+    root: u32,
+    in held: ChunkSeq[u32],
+    in loud: ChunkSeq[u32],
+    in quiet: ChunkSeq[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) -> bool {
+    let order = post_order(in ast, root, inout words);
+    let mut callees = ChunkSeq::new[u32]();
+    for i in 0..order.len() {
+        let node = expr_at(in ast, order.try_get(i).unwrap_or(none()));
+        if node.kind == EX_CALL {
+            callees.push(node.a);
+        }
+    }
+    for i in 0..order.len() {
+        let expr = order.try_get(i).unwrap_or(none());
+        let node = expr_at(in ast, expr);
+        if node.kind == EX_CLOSURE && closure_raises(in ast, expr, in quiet, inout words) {
+            return true;
+        }
+        if node.kind == EX_NAME
+            && !sym_in(in callees.as_slice(), expr)
+            && (sym_in(in held.as_slice(), node.a) || sym_in(in loud.as_slice(), node.a))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_binds(in ast: Ast, pat: u32, inout names: ChunkSeq[u32]) {
+    if pat == none() {
+        return;
+    }
+    let node = pat_at(in ast, pat);
+    if node.kind == PAT_BIND {
+        if !sym_in(in names.as_slice(), node.a) {
+            names.push(node.a);
+        }
+    } else if node.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            add_binds(in ast, list_at(in ast, node.a, i), inout names);
+        }
+    } else if node.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in ast, node.b) >> 1) {
+            add_binds(in ast, list_at(in ast, node.b, inc(i << 1)), inout names);
+        }
+    }
+}
+
+// The name a place is rooted at, or none.
+fn place_root(in ast: Ast, expr: u32) -> u32 {
+    let mut node = expr_at(in ast, expr);
+    while node.kind == EX_FIELD || node.kind == EX_INDEX {
+        node = expr_at(in ast, node.a);
+    }
+    if node.kind == EX_NAME { node.a } else { none() }
+}
+
+// The names that code of `body` before `before` binds or assigns a value that
+// may hold a raising function, added to `held`.
+fn hold_bound(
+    in ast: Ast,
+    body: u32,
+    before: u64,
+    inout held: ChunkSeq[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) {
+    let mut loud = ChunkSeq::new[u32]();
+    let mut quiet = ChunkSeq::new[u32]();
+    for item_index in 0..ast.m_items.len() {
+        let item = item_of(in ast, item_index);
+        if item.kind == ITEM_FN {
+            let func = fn_of(in ast, item.node);
+            if func.effects != none() && row_raises(in ast, func.effects) {
+                loud.push(func.name);
+            } else {
+                quiet.push(func.name);
+            }
+        }
+    }
+    let order = post_order(in ast, body, inout words);
+    loop {
+        let count = held.len();
+        for order_index in 0..order.len() {
+            let node = expr_at(in ast, order.try_get(order_index).unwrap_or(none()));
+            if widen_u64(node.start) >= before {
+                continue;
+            }
+            if node.kind == EX_BLOCK {
+                for i in 0..list_len(in ast, node.a) {
+                    let stmt = stmt_of(in ast, list_at(in ast, node.a, i));
+                    if stmt.pat == none()
+                        || stmt.value == none()
+                        || widen_u64(expr_at(in ast, stmt.value).start) >= before
+                    {
+                        continue;
+                    }
+                    if may_raise(in ast, stmt.ty)
+                        || holds_raising(
+                            in ast,
+                            stmt.value,
+                            in held,
+                            in loud,
+                            in quiet,
+                            inout words,
+                        )
+                    {
+                        add_binds(in ast, stmt.pat, inout held);
+                    }
+                }
+            } else if node.kind == EX_ASSIGN {
+                let root = place_root(in ast, node.b);
+                if root != none()
+                    && !sym_in(in held.as_slice(), root)
+                    && holds_raising(in ast, node.c, in held, in loud, in quiet, inout words)
+                {
+                    held.push(root);
+                }
+            } else if node.kind == EX_MATCH
+                && holds_raising(in ast, node.a, in held, in loud, in quiet, inout words)
+            {
+                for i in 0..(list_len(in ast, node.b) >> 1) {
+                    add_binds(in ast, list_at(in ast, node.b, i << 1), inout held);
+                }
+            } else if node.kind == EX_FOR
+                && holds_raising(in ast, node.b, in held, in loud, in quiet, inout words)
+            {
+                add_binds(in ast, node.a, inout held);
+            }
+        }
+        if held.len() == count {
+            break;
+        }
+    }
 }
 
 // Where a `?` of a captured scope goes: `Fail`, out of the function, or
@@ -1440,7 +1646,7 @@ fn ambient(
         let expr = wrapping_u32(w64(in frames, inc(frame << 1)));
         let expr_node = expr_at(in ast, expr);
         if expr_node.kind == 15 {
-            if (expr_node.b >> 8) != 0 {
+            if (expr_node.b >> CLOSURE_INFER_SHIFT) != 0 {
                 return sc_err(
                     in "exit-aware scope inside a closure requires an explicit effect row"
                         .as_bytes()
@@ -1478,7 +1684,21 @@ fn ambient(
             raising.push(param.name);
         }
     }
-    if !raising.is_empty() {
+    let mut held = ChunkSeq::new[u32]();
+    for i in 0..raising.len() {
+        held.push(raising.try_get(i).unwrap_or(none()));
+    }
+    let mut fails = false;
+    for i in 0..instances.len() {
+        let effect = effect_of(in ast, instances.try_get(i).unwrap_or(none()));
+        if name_is(in ast, effect.name, in "Fail".as_bytes()) {
+            fails = true;
+        }
+    }
+    if fails {
+        hold_bound(in ast, func.body, call_start, inout held, inout amb.scratch.words);
+    }
+    if !held.is_empty() {
         // The scope runs from the call to the end of the block around it.
         let mut scope_end = widen_u64(expr_at(in ast, func.body).end);
         for order_index in 0..order.len() {
@@ -1501,17 +1721,25 @@ fn ambient(
                 Option::None => none(),
             };
             let expr_node = expr_at(in ast, expr);
-            if expr_node.kind == EX_NAME
-                && covers(
+            if expr_node.kind != EX_NAME
+                || !covers(
                     call_start,
                     scope_end,
                     widen_u64(expr_node.start),
                     widen_u64(expr_node.end),
                 )
-                && sym_in(in raising.as_slice(), expr_node.a)
             {
+                continue;
+            }
+            if sym_in(in raising.as_slice(), expr_node.a) {
                 return sc_err(
                     in "exit-aware scope cannot run its cleanup when a function parameter raises; use the parameter outside the scope"
+                        .as_bytes()
+                );
+            }
+            if sym_in(in held.as_slice(), expr_node.a) {
+                return sc_err(
+                    in "exit-aware scope cannot run its cleanup when a function value bound before it may raise; bind it inside the scope"
                         .as_bytes()
                 );
             }
