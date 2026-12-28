@@ -1,0 +1,227 @@
+// Test-only evidence creation and offline replay. Neither mode consumes
+// operator credentials or verifies platform quotes.
+use @vesper-std/sugar::guard;
+use @vesper-std/fs::{IoError, error_text};
+use @vesper/crypto::CryptoError;
+use @vesper/ddc-audit::{Comparison, Platform, Profile, canonical_lock, measure, reason_text};
+use @vesper/ddc-audit::proofs::{BOOTSTRAP_ROOTS, WITNESS_ROOTS};
+use @vesper/ddc-guest::MAX_IMAGE_BYTES;
+use @vesper/loom-admission::trust_json::{MAX_JSON_BYTES, parse_policy};
+use @vesper/tool-kit::{argument, argument_count, arguments, print, report_error};
+use @vesper/tool-kit::json_out::{
+    JsonOut,
+    begin_array,
+    begin_object,
+    boolean,
+    end_array,
+    end_object,
+    json_out,
+    key,
+};
+use self::binding::check_binding;
+use self::files::{
+    EXAMPLE_COUNT,
+    IMAGE,
+    LOCK,
+    MANIFEST,
+    MAX_BINARY,
+    MAX_TEXT,
+    POLICY,
+    STAGE1_B,
+    STAGE2_A,
+    STAGE2_B,
+    STAGE3_A,
+    SUMMARY,
+    as_text,
+    directory,
+    example,
+    load,
+    proofs,
+    record,
+};
+use self::fixture::{CLOCK, policy_bytes, registry};
+use self::inputs::{check_members, inventory};
+use self::recipe::{PROFILE, count_field, digest_field, recipe, text_field};
+
+const USAGE: Str = "usage: evidence (create|replay) DIRECTORY";
+const ARGUMENTS: u64 = 2;
+const CREATE: Str = "create";
+const REPLAY: Str = "replay";
+
+fn refuse(in text: Str) -> u64 eff [Ffi[StdFs]] {
+    report_error(in text.as_bytes());
+    1
+}
+
+fn comparison(in root: Str, in work: Str, create: bool) -> Option[Comparison]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let image = load(in work, in IMAGE, MAX_IMAGE_BYTES);
+    let required = inventory(in root);
+    let inputs = recipe(in root, in work, in image.as_slice(), in required)?;
+    if !record(in work, in MANIFEST, in inputs.as_slice(), create) {
+        return Option::None;
+    }
+    let bootstrap = proofs(in root, in work, in "BootstrapDdc");
+    let witness = proofs(in root, in work, in "RewriteWitness");
+    let first = load(in work, in STAGE1_B, MAX_BINARY);
+    let second = load(in work, in STAGE2_A, MAX_BINARY);
+    let third = load(in work, in STAGE3_A, MAX_BINARY);
+    let other = load(in work, in STAGE2_B, MAX_BINARY);
+    let build = match measure(
+        in image.as_slice(),
+        in bootstrap,
+        in witness,
+        in inputs.as_slice(),
+        in first.as_slice(),
+        in second.as_slice(),
+        in third.as_slice(),
+        in other.as_slice(),
+    ) {
+        Result::Ok(c) => c,
+        Result::Err(e) => {
+            report_error(in reason_text(e).as_bytes());
+            return Option::None;
+        },
+    };
+    if !check_members(in required, in root, in build, in image.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(sink build)
+}
+
+// A read-only measurement for tests of consumers of this bundle.
+pub fn saved_comparison(in work: Str) -> Option[Comparison] eff [Ffi[StdFs], Fail[IoError]] {
+    let root = directory(in ".");
+    comparison(in root.as_str(), in work, false)
+}
+
+fn header(inout w: JsonOut, in c: Comparison) {
+    begin_object(inout w);
+    text_field(inout w, in "profile", in PROFILE);
+    key(inout w, in "test_only");
+    boolean(inout w, true);
+    key(inout w, in "production_attestation");
+    boolean(inout w, false);
+    text_field(inout w, in "test_lock", in LOCK);
+    text_field(inout w, in "test_registry", in POLICY);
+    count_field(inout w, in "test_time", CLOCK);
+    text_field(inout w, in "signed_recipe", in MANIFEST);
+    digest_field(inout w, in "recipe_blake3", c.recipe_hash());
+    count_field(inout w, in "source_files", c.file_count());
+    digest_field(inout w, in "source_merkle", c.source_root());
+    digest_field(inout w, in "stage1_B_blake3", c.native_hash());
+    digest_field(inout w, in "stage2_A_blake3", c.fixed_point());
+    digest_field(inout w, in "stage3_A_blake3", c.fixed_point());
+    digest_field(inout w, in "stage2_B_blake3", c.fixed_point());
+    digest_field(inout w, in "bootstrap_spec_blake3", c.spec_hash());
+    digest_field(inout w, in "proof_inputs_blake3", c.proof_hash());
+    count_field(inout w, in "bootstrap_roots", BOOTSTRAP_ROOTS);
+    count_field(inout w, in "rewrite_roots", WITNESS_ROOTS);
+    text_field(
+        inout w,
+        in "rewrite_scope",
+        in "Four standalone compiler examples. No certificate is asserted for the compiler self-build.",
+    );
+}
+
+fn run(in work: Str, create: bool) -> u64
+    eff [Ffi[StdFs], Ffi[Crypto], Fail[IoError], Fail[CryptoError]] {
+    let root = directory(in ".");
+    print(in "Checking test inputs, proof reports and all three compiler images\n".as_bytes());
+    guard let Option::Some(c) = comparison(in root.as_str(), in work, create) else {
+        return refuse(in "build inputs do not match");
+    };
+    let expected = canonical_lock(in c, Profile::TestEvidence);
+    if !record(in work, in LOCK, in expected.as_bytes(), create) {
+        return refuse(in "invalid test lock");
+    }
+    let lock = load(in work, in LOCK, MAX_TEXT);
+    let test_keys = registry(false);
+    let encoded = policy_bytes(in test_keys);
+    if !record(in work, in POLICY, in encoded.as_slice(), create) {
+        return refuse(in "unrecognized test registry");
+    }
+    let raw = load(in work, in POLICY, MAX_JSON_BYTES);
+    let mut errors = ChunkSeq::new[u8]();
+    let policy = match parse_policy(in raw.as_slice(), inout errors) {
+        Option::Some(p) => p,
+        Option::None => {
+            report_error(in errors.as_slice());
+            return 1;
+        },
+    };
+    print(
+        in "The fixed point and independent build agree. Checking the simulated test bindings\n"
+            .as_bytes()
+    );
+    let mut w = json_out(true);
+    header(inout w, in c);
+    key(inout w, in "bindings");
+    begin_array(inout w);
+    for i in 0..EXAMPLE_COUNT {
+        let name = example(i);
+        if !check_binding(
+            inout w,
+            in work,
+            in c,
+            in lock.as_slice(),
+            in policy,
+            in name,
+            Platform::Tdx,
+            create,
+        )
+            || !check_binding(
+                inout w,
+                in work,
+                in c,
+                in lock.as_slice(),
+                in policy,
+                in name,
+                Platform::SevSnp,
+                create,
+            )
+        {
+            return refuse(in name);
+        }
+    }
+    end_array(inout w);
+    end_object(inout w);
+    if !record(in work, in SUMMARY, in w.bytes.as_slice(), create) {
+        return refuse(in "test summary differs");
+    }
+    print(
+        in "Test quorum accepted for both simulated platforms. Production verification is separate.\n"
+            .as_bytes()
+    );
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Crypto]] {
+    let args = arguments();
+    if argument_count(in args) != ARGUMENTS {
+        return refuse(in USAGE);
+    }
+    let mode = argument(in args, 0);
+    let create = mode.as_slice().eq(in CREATE.as_bytes());
+    if !create && !mode.as_slice().eq(in REPLAY.as_bytes()) {
+        return refuse(in USAGE);
+    }
+    let raw = argument(in args, 1);
+    handle Fail[IoError] in {
+        let dir = as_text(in raw.as_slice());
+        let work = directory(in dir.as_str());
+        handle Fail[CryptoError] in {
+            run(in work.as_str(), create)
+        } with {
+            return rc => rc,
+            raise(_, _) => refuse(in "test signature primitive failed"),
+        }
+    } with {
+        return rc => rc,
+        raise(e, _) => {
+            let msg = error_text(e);
+            report_error(in msg.as_slice());
+            1
+        },
+    }
+}

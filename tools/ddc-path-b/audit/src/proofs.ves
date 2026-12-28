@@ -1,0 +1,200 @@
+// Audit the complete #print axioms interface. Match the model, the requested
+// root, the actual Lean response and the allowlist, in order. This makes
+// truncation, a removed request or an extra diagnostic a hard failure.
+// The caller runs Lean with warnings as errors. The report is an input to
+// the signed build and does not on its own establish kernel acceptance.
+use @vesper-std/bytes::ascii::{APOSTROPHE, NEWLINE};
+use @vesper-std/bytes::views::starts_with;
+use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+
+pub const BOOTSTRAP_ROOTS: u64 = 11;
+pub const WITNESS_ROOTS: u64 = 52;
+const DIRECTIVE: Str = "#print axioms ";
+const NO_AXIOMS: Str = " does not depend on any axioms";
+const PROPEXT: Str = " depends on axioms: [propext]";
+const QUOT: Str = " depends on axioms: [Quot.sound]";
+const BOTH: Str = " depends on axioms: [propext, Quot.sound]";
+const REVERSED: Str = " depends on axioms: [Quot.sound, propext]";
+const MAX_LEAN_BYTES: u64 = 1048576;
+const MAX_REPORT_BYTES: u64 = 65536;
+const MAX_INTERFACE_BYTES: u64 = 33554432;
+
+pub copy enum Model {
+    Bootstrap,
+    Witness,
+}
+
+pub struct ProofFiles {
+    pub source: ChunkSeq[u8],
+    pub interface: ChunkSeq[u8],
+    pub report: ChunkSeq[u8],
+}
+
+fn bootstrap_root(i: u64) -> Str {
+    match i {
+        0 => "Vesper.BootstrapDdc.end_to_end_verified_codegen_simulation",
+        1 => "Vesper.BootstrapDdc.ddc_eliminates_seed_trojan_on_compiler",
+        2 => "Vesper.BootstrapDdc.gate_accepts_only_fixed_point",
+        3 => "Vesper.BootstrapDdc.gate_rejects_stage_divergence",
+        4 => "Vesper.BootstrapDdc.gate_rejects_ddc_mismatch",
+        5 => "Vesper.BootstrapDdc.gate_rejects_missing_signature",
+        6 => "Vesper.BootstrapDdc.gate_accepts_identical_artifacts",
+        7 => "Vesper.BootstrapDdc.gate_eliminates_seed_trojan",
+        8 => "Vesper.BootstrapDdc.attested_obligations",
+        9 => "Vesper.BootstrapDdc.two_build_bytes",
+        10 => "Vesper.BootstrapDdc.two_build_ddc",
+        _ => "",
+    }
+}
+
+fn witness_root(i: u64) -> Str {
+    match i {
+        0 => "Vesper.RewriteWitness.r01_add_zero",
+        1 => "Vesper.RewriteWitness.r02_zero_add",
+        2 => "Vesper.RewriteWitness.r03_sub_zero",
+        3 => "Vesper.RewriteWitness.r04_mul_one",
+        4 => "Vesper.RewriteWitness.r05_one_mul",
+        5 => "Vesper.RewriteWitness.r06_mul_zero",
+        6 => "Vesper.RewriteWitness.r07_zero_mul",
+        7 => "Vesper.RewriteWitness.r08_self_sub",
+        8 => "Vesper.RewriteWitness.r09_wadd_zero",
+        9 => "Vesper.RewriteWitness.r10_wsub_zero",
+        10 => "Vesper.RewriteWitness.r11_wmul_one",
+        11 => "Vesper.RewriteWitness.r12_wadd_comm",
+        12 => "Vesper.RewriteWitness.r13_wmul_comm",
+        13 => "Vesper.RewriteWitness.r14_wadd_assoc",
+        14 => "Vesper.RewriteWitness.r15_wmul_assoc",
+        15 => "Vesper.RewriteWitness.r16_wadd_cancel",
+        16 => "Vesper.RewriteWitness.r17_wmul_zero",
+        17 => "Vesper.RewriteWitness.r18_wself_sub",
+        18 => "Vesper.RewriteWitness.r19_checked_add_constants",
+        19 => "Vesper.RewriteWitness.r20_checked_sub_constants",
+        20 => "Vesper.RewriteWitness.r21_checked_mul_constants",
+        21 => "Vesper.RewriteWitness.r22_wrapping_add_constants",
+        22 => "Vesper.RewriteWitness.r23_wrapping_sub_constants",
+        23 => "Vesper.RewriteWitness.r24_wrapping_mul_constants",
+        24 => "Vesper.RewriteWitness.value_fits",
+        25 => "Vesper.RewriteWitness.literal_exact",
+        26 => "Vesper.RewriteWitness.value_toInt_injective",
+        27 => "Vesper.RewriteWitness.literal_roundtrip",
+        28 => "Vesper.RewriteWitness.total_const",
+        29 => "Vesper.RewriteWitness.total_var",
+        30 => "Vesper.RewriteWitness.total_of_eq",
+        31 => "Vesper.RewriteWitness.congr_checked",
+        32 => "Vesper.RewriteWitness.congr_wrapping",
+        33 => "Vesper.RewriteWitness.guarded_mul_zero_at",
+        34 => "Vesper.RewriteWitness.Dag.replay_sound",
+        35 => "Vesper.RewriteWitness.Dag.conclusion_sound",
+        36 => "Vesper.RewriteWitness.Dag.guarded_example",
+        37 => "Vesper.RewriteWitness.Dag.overflow_cannot_replay",
+        38 => "Vesper.RewriteWitness.Destination.write_once",
+        39 => "Vesper.RewriteWitness.Destination.no_age_escape",
+        40 => "Vesper.RewriteWitness.Destination.returning_block",
+        41 => "Vesper.RewriteWitness.Destination.filled_on_return",
+        42 => "Vesper.RewriteWitness.Region.bump_elision",
+        43 => "Vesper.RewriteWitness.Region.accepted_bumps",
+        44 => "Vesper.RewriteWitness.Destination.closed_on_exit",
+        45 => "Vesper.RewriteWitness.Region.word_gap_exact",
+        46 => "Vesper.RewriteWitness.Region.word_gap_aligned",
+        47 => "Vesper.RewriteWitness.Region.wire_bumps",
+        48 => "Vesper.RewriteWitness.Region.installed_byte_bump",
+        49 => "Vesper.RewriteWitness.Handler.tail_fusion",
+        50 => "Vesper.RewriteWitness.Handler.abort_preserves_live",
+        51 => "Vesper.RewriteWitness.Simd.map_refines_scalar",
+        _ => "",
+    }
+}
+
+fn line_end(in bytes: Slice[u8], start: u64) -> u64 {
+    for i in start..bytes.len() {
+        if bytes.try_get(i) == Option::Some(NEWLINE) {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+fn valid_answer(in line: Slice[u8], in expected: Str) -> bool {
+    let last = 1 +% expected.len();
+    if last >= line.len()
+        || line.try_get(0) != Option::Some(APOSTROPHE)
+        || line.try_get(last) != Option::Some(APOSTROPHE)
+        || !line[1..last].eq(in expected.as_bytes())
+    {
+        return false;
+    }
+    let tail = line[(last +% 1)..line.len()];
+    tail.eq(in NO_AXIOMS.as_bytes())
+        || tail.eq(in PROPEXT.as_bytes())
+        || tail.eq(in QUOT.as_bytes())
+        || tail.eq(in BOTH.as_bytes())
+        || tail.eq(in REVERSED.as_bytes())
+}
+
+pub fn checked_roots(model: Model, in src: Slice[u8], in log: Slice[u8]) -> bool {
+    if src.len() > MAX_LEAN_BYTES || log.len() > MAX_REPORT_BYTES {
+        return false;
+    }
+    let mut at: u64 = 0;
+    let mut answer: u64 = 0;
+    let mut i: u64 = 0;
+    while at < src.len() {
+        let end = line_end(in src, at);
+        if starts_with(in src[at..end], in DIRECTIVE.as_bytes()) {
+            let expected = match model {
+                Model::Bootstrap => bootstrap_root(i),
+                Model::Witness => witness_root(i),
+            };
+            if expected.is_empty()
+                || !src[(at +% DIRECTIVE.len())..end].eq(in expected.as_bytes())
+                || answer >= log.len()
+            {
+                return false;
+            }
+            let stop = line_end(in log, answer);
+            if !valid_answer(in log[answer..stop], in expected) {
+                return false;
+            }
+            answer = if stop < log.len() { stop +% 1 } else { stop };
+            i = i +% 1;
+        }
+        at = end +% 1;
+    }
+    let count = match model {
+        Model::Bootstrap => BOOTSTRAP_ROOTS,
+        Model::Witness => WITNESS_ROOTS
+    };
+    i == count && answer == log.len()
+}
+
+pub fn measure_proofs(
+    model: Model,
+    in p: ProofFiles,
+    inout inputs: ChunkSeq[u8],
+) -> Option[Digest] {
+    if p.interface.is_empty()
+        || p.interface.len() > MAX_INTERFACE_BYTES
+        || !checked_roots(model, in p.source.as_slice(), in p.report.as_slice())
+    {
+        return Option::None;
+    }
+    let spec = blake3(in p.interface.as_slice());
+    digest_bytes(blake3(in p.source.as_slice()), inout inputs);
+    digest_bytes(spec, inout inputs);
+    digest_bytes(blake3(in p.report.as_slice()), inout inputs);
+    Option::Some(spec)
+}
+
+test {
+    fn test_no_unlisted_or_incomplete_axioms() -> bool {
+        valid_answer(in "'abc' does not depend on any axioms".as_bytes(), in "abc")
+            && valid_answer(
+                in "'abc' depends on axioms: [propext, Quot.sound]".as_bytes(),
+                in "abc",
+            )
+            && !valid_answer(in "'abcd' depends on axioms: [propext]".as_bytes(), in "abc")
+            && !valid_answer(in "'abc' depends on axioms: [propext, sorryAx]".as_bytes(), in "abc")
+            && !valid_answer(in "'abc' depends on axioms: [Quot.sound".as_bytes(), in "abc")
+            && !checked_roots(Model::Witness, in "".as_bytes(), in "".as_bytes())
+    }
+}

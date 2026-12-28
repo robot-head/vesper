@@ -1,21 +1,31 @@
-use @vesper-codegen/build::{SchemaBuildError, lower_locked_schema_package};
+use @vesper-codegen/build::{SchemaBuildError, lower_planned_schema_package, read_schema_plan};
 use @vesper-codegen/build::context::{ContextLimits, read_build_context};
 use @vesper-codegen/build::limits::SchemaBuildLimits;
 use @vesper-codegen/locked-request::RequestLimits;
-use @vesper-codegen/scheduler::RunDirectories;
-use @vesper-codegen/stage2::SchemaHandoffError;
+use @vesper-codegen/scheduler::{RunDirectories, ScheduleError};
+use @vesper-codegen/stage2::{LoweredSchema, SchemaHandoffError};
 use @vesper-std/env::var;
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, process_id};
 use @vesper-std/sugar::guard;
-use @vesper-std/toml::parse;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/driver::{Options, has, package_diagnostics_json, slot_input, slot_target};
+use @vesper/driver-front::{check_schema_inputs, error, print, stdout_stream, value};
+use @vesper/driver-front::host::{HostSession, dh_report_checked_package};
+use @vesper/driver-front::load::{package_error_stream, source_os};
 use @vesper/exe-builder::object::{park_front_error, park_lowered_request_optimized};
 use @vesper/export-build::{foreign_sources, target_os};
+use self::single::scratch_directory;
 
 const CONTEXT_ENV: Str = "VESPER_LOOM_BUILD_CONTEXT";
+const WORKSPACE_PREFIX: Str = "/vesper-schema-";
 const MANIFEST_SUFFIX: Str = "/Loom.toml";
-const WORKSPACE_SUFFIX: Str = ".codegen";
-const CODEGEN_KEY: Str = "codegen";
+const SCHEMA_CODE: Str = "E0115";
+const CODE_SEPARATOR: Str = ": ";
+const CODE_PREFIX: Str = "E";
+const SHORT_SEPARATOR: Str = " ";
+const UNSUPPORTED_TARGET: Str = "unsupported target for schema generation";
+const CHECK_FAILED: i64 = 1;
 const NO_HEAP_MARK: u64 = 0;
 
 const MAX_DOCUMENT_BYTES: u64 = 1048576;
@@ -28,49 +38,66 @@ const CONTEXT_MISSING: Str = "schema codegen requires the absolute VESPER_LOOM_B
 const CONTEXT_INVALID: Str = "could not read the trusted Loom build context or verify its components";
 const ROOT_INVALID: Str = "schema codegen requires UTF-8 package and output paths";
 const FOREIGN_INPUT_FAILED: Str = "foreign imports do not read";
-const PLAN_FAILED: Str = "could not read the package schema codegen plan";
+const PLAN_FAILED: Str = "invalid schema plan in Loom.toml, check build-dependencies, inputs, and emits_effects against capability_ceiling";
 const SCHEDULE_FAILED: Str = "could not run the locked schema codegen plan";
+const UNLOCKED_STEP: Str = "invalid schema invocation or unpinned generator at step ";
+const RUNNER_FAILED: Str = "schema runner failed at step ";
 const LOWERING_FAILED: Str = "could not mount the generated schema modules";
 const CLEANUP_FAILED: Str = "could not remove the schema codegen workspace";
 
-// Ordinary package builds do not need a Loom artifact context. A malformed
-// codegen declaration still enters the locked path and is rejected by it.
-pub fn has_schema_steps(in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut path = ChunkSeq::new[u8]();
-    path.extend(in root);
-    path.extend(in MANIFEST_SUFFIX.as_bytes());
-    let bytes = handle Fail[IoError] in {
-        read_path(in path.as_slice())
-    } with {
-        return value => value,
-        raise(_error, _resume) => ChunkSeq::new[u8](),
-    };
-    let doc = parse(in bytes.as_slice());
-    let id = match doc.root_id() {
-        Option::Some(root_id) => doc.field(root_id, in CODEGEN_KEY),
-        Option::None => Option::None,
-    };
-    match id {
-        Option::Some(value) => match doc.array_of_tables_values(value) {
-            Option::Some(rows) => !rows.is_empty(),
-            Option::None => true,
-        },
-        Option::None => false,
+fn problem(in detail: Str) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in SCHEMA_CODE.as_bytes());
+    message.extend(in CODE_SEPARATOR.as_bytes());
+    message.extend(in detail.as_bytes());
+    message
+}
+
+fn step_problem(in detail: Str, index: u64) -> ChunkSeq[u8] {
+    let mut message = problem(in detail);
+    write_u64(inout message, index +% 1);
+    message
+}
+
+fn schedule_error(reason: ScheduleError) -> ChunkSeq[u8] {
+    match reason {
+        ScheduleError::InvalidLockedStep(index) => step_problem(in UNLOCKED_STEP, index),
+        ScheduleError::RunnerStart(index, _)
+        | ScheduleError::RunnerWait(index, _)
+        | ScheduleError::RunnerExit(index, _) => step_problem(in RUNNER_FAILED, index),
+        ScheduleError::ScheduleCleanup(_) => problem(in CLEANUP_FAILED),
+        _ => problem(in SCHEDULE_FAILED),
     }
 }
 
-// The host sets VESPER_LOOM_BUILD_CONTEXT to a TOML file with absolute
-// build_lock, runner and cache paths. Each [[release]] supplies name, version,
-// component (absolute path), and artifact (canonical Artifact Blob ID).
-// The context conveys the host's prior artifact admission decision.
-fn park_generated(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in object: Slice[u8],
-    optimized: bool,
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+// Check and build use one locked execution path. The host supplies the
+// absolute build context and the prior admission decision for each release.
+// The scheduler exclusively creates and owns its private workspace.
+fn lower_generated(in root: Slice[u8], in os: Slice[u8]) -> Result[LoweredSchema, ChunkSeq[u8]]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    guard let Option::Some(root_text) = String::from_utf8(in root) else {
+        return Result::Err(problem(in ROOT_INVALID));
+    };
+    let limits = SchemaBuildLimits {
+        max_manifest_bytes: MAX_DOCUMENT_BYTES,
+        max_steps: MAX_STEP_COUNT,
+        max_plan_items: MAX_PLAN_ITEMS,
+        max_plan_text_bytes: MAX_DOCUMENT_BYTES,
+        request: RequestLimits {
+            lock_bytes: MAX_DOCUMENT_BYTES,
+            component_bytes: MAX_COMPONENT_BYTES,
+            request_bytes: MAX_DOCUMENT_BYTES,
+        },
+    };
+    let plan = match read_schema_plan(in root_text.as_str(), limits) {
+        Result::Ok(plan) => plan,
+        Result::Err(_) => return Result::Err(problem(in PLAN_FAILED)),
+    };
+    if plan.steps.is_empty() {
+        return Result::Err(problem(in PLAN_FAILED));
+    }
     guard let Option::Some(context_path) = var(in CONTEXT_ENV) else {
-        return park_front_error(in object, in CONTEXT_MISSING.as_bytes());
+        return Result::Err(problem(in CONTEXT_MISSING));
     };
     let context_limits = ContextLimits {
         manifest_bytes: MAX_DOCUMENT_BYTES,
@@ -87,19 +114,16 @@ fn park_generated(
     };
     let context = match context {
         Option::Some(value) => value,
-        Option::None => return park_front_error(in object, in CONTEXT_INVALID.as_bytes()),
+        Option::None => return Result::Err(problem(in CONTEXT_INVALID)),
     };
-    guard let Option::Some(root_text) = String::from_utf8(in root) else {
-        return park_front_error(in object, in ROOT_INVALID.as_bytes());
+    let mut path = scratch_directory();
+    path.extend(in WORKSPACE_PREFIX.as_bytes());
+    write_u64(inout path, widen_u64(process_id()));
+    guard let Option::Some(workspace) = String::from_utf8(in path.as_slice()) else {
+        return Result::Err(problem(in ROOT_INVALID));
     };
-    let mut workspace = match String::from_utf8(in object) {
-        Option::Some(value) => value,
-        Option::None => return park_front_error(in object, in ROOT_INVALID.as_bytes()),
-    };
-    workspace.push_str(in WORKSPACE_SUFFIX);
-    let os = target_os(in triple);
-    guard let Option::Some(foreign) = foreign_sources(in root, in os.as_slice()) else {
-        return park_front_error(in object, in FOREIGN_INPUT_FAILED.as_bytes());
+    guard let Option::Some(foreign) = foreign_sources(in root, in os) else {
+        return Result::Err(problem(in FOREIGN_INPUT_FAILED));
     };
     let directories = RunDirectories {
         package_dir: root_text,
@@ -107,40 +131,81 @@ fn park_generated(
         runner: context.runner,
         workspace,
     };
-    let limits = SchemaBuildLimits {
-        max_manifest_bytes: MAX_DOCUMENT_BYTES,
-        max_steps: MAX_STEP_COUNT,
-        max_plan_items: MAX_PLAN_ITEMS,
-        max_plan_text_bytes: MAX_DOCUMENT_BYTES,
-        request: RequestLimits {
-            lock_bytes: MAX_DOCUMENT_BYTES,
-            component_bytes: MAX_COMPONENT_BYTES,
-            request_bytes: MAX_DOCUMENT_BYTES,
-        },
-    };
-    match lower_locked_schema_package(
+    match lower_planned_schema_package(
         in directories,
+        in plan,
         in context.lock.as_slice(),
         in context.releases.as_slice(),
-        in os.as_slice(),
+        in os,
         in foreign,
         limits,
     ) {
-        Result::Ok(lowered) =>
-            park_lowered_request_optimized(sink lowered.program, in triple, in object, optimized),
-        Result::Err(error) => match error {
+        Result::Ok(lowered) => Result::Ok(lowered),
+        Result::Err(error) => Result::Err(match error {
             SchemaBuildError::SchemaManifestRead(_) | SchemaBuildError::SchemaManifestPlan =>
-                park_front_error(in object, in PLAN_FAILED.as_bytes()),
-            SchemaBuildError::SchemaScheduleFailed(_) =>
-                park_front_error(in object, in SCHEDULE_FAILED.as_bytes()),
+                problem(in PLAN_FAILED),
+            SchemaBuildError::SchemaScheduleFailed(reason) => schedule_error(reason),
             SchemaBuildError::SchemaLoweringFailed(
                 SchemaHandoffError::SchemaCompilerDiagnostic(text),
                 _,
-            ) => park_front_error(in object, in text.as_slice()),
-            SchemaBuildError::SchemaLoweringFailed(_, _) =>
-                park_front_error(in object, in LOWERING_FAILED.as_bytes()),
-            SchemaBuildError::SchemaWorkspaceCleanup(_) =>
-                park_front_error(in object, in CLEANUP_FAILED.as_bytes()),
+            ) => text,
+            SchemaBuildError::SchemaLoweringFailed(_, _) => problem(in LOWERING_FAILED),
+            SchemaBuildError::SchemaWorkspaceCleanup(_) => problem(in CLEANUP_FAILED),
+        }),
+    }
+}
+
+// Stage 2's policy diagnostics keep their original codes in JSON.
+// A loader failure without a code belongs to the package manifest.
+fn schema_diagnostic(in path: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8] {
+    let width = SCHEMA_CODE.len();
+    let long = width +% CODE_SEPARATOR.len();
+    let short = width +% SHORT_SEPARATOR.len();
+    let start = if message.len() >= long && message[width..long].eq(in CODE_SEPARATOR.as_bytes()) {
+        long
+    } else if message.len() >= short && message[width..short].eq(in SHORT_SEPARATOR.as_bytes()) {
+        short
+    } else {
+        0
+    };
+    if start > 0 && message[0..CODE_PREFIX.len()].eq(in CODE_PREFIX.as_bytes()) {
+        return package_error_stream(
+            in path,
+            in message[0..width],
+            in message[start..message.len()],
+        );
+    }
+    package_error_stream(in path, in SCHEMA_CODE.as_bytes(), in message)
+}
+
+pub fn check_schema_package(in session: HostSession, in o: Options) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let status = check_schema_inputs(in o);
+    if status != 0 {
+        return status;
+    }
+    let target = value(in o, slot_target());
+    guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
+        return error(in UNSUPPORTED_TARGET.as_bytes());
+    };
+    let root = value(in o, slot_input());
+    match lower_generated(in root.as_slice(), in os.as_slice()) {
+        Result::Ok(_) => if dh_report_checked_package(in session, in root.as_slice()) {
+            0
+        } else {
+            CHECK_FAILED
+        },
+        Result::Err(message) => {
+            if !o.json {
+                return error(in message.as_slice());
+            }
+            let mut path = root;
+            path.extend(in MANIFEST_SUFFIX.as_bytes());
+            let stream = schema_diagnostic(in path.as_slice(), in message.as_slice());
+            let mut report = package_diagnostics_json(in stream.as_slice());
+            report.extend(in "\n".as_bytes());
+            print(stdout_stream(), in report.as_slice());
+            CHECK_FAILED
         },
     }
 }
@@ -152,7 +217,12 @@ pub fn park_schema_request(
     optimized: bool,
 ) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let scratch = stage2_heap_mark();
-    let result = park_generated(in root, in triple, in object, optimized);
+    let os = target_os(in triple);
+    let result = match lower_generated(in root, in os.as_slice()) {
+        Result::Ok(lowered) =>
+            park_lowered_request_optimized(sink lowered.program, in triple, in object, optimized),
+        Result::Err(message) => park_front_error(in object, in message.as_slice()),
+    };
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
     }
