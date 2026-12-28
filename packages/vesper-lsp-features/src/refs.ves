@@ -74,6 +74,12 @@ const ROLE_MEMBER: u8 = 4;
 // The root module of a package: `lib.ves` or `main.ves`, named by `self`.
 pub const ROOT_MODULE: Str = "";
 
+// What a raw identifier starts with. `r#name` and `name` are the same name.
+const RAW_PREFIX: Str = "r#";
+const PATH_SEPARATOR: Str = "::";
+// Starts the path of an item of another package.
+const PACKAGE_SIGIL: Str = "@";
+
 // Lead bytes from here on encode a character above the basic plane, which
 // takes two UTF-16 units.
 const UTF8_FOUR_BYTES: u8 = 240;
@@ -99,6 +105,10 @@ pub struct Scan {
     use_module: ChunkSeq[u64],
     use_external: ChunkSeq[bool],
     use_public: ChunkSeq[bool],
+    // The import was renamed with `as`.
+    use_aliased: ChunkSeq[bool],
+    // The module's own path in its package, which `super` counts from.
+    module: ChunkSeq[u8],
 }
 
 // The name a cursor stands on.
@@ -123,6 +133,8 @@ pub struct Spans {
     end: ChunkSeq[u64],
     // The token is the declaration of the name.
     declares: ChunkSeq[bool],
+    // The token reaches the item through an alias, which a rename keeps.
+    alias: ChunkSeq[bool],
 }
 
 pub fn spans_new() -> Spans {
@@ -130,6 +142,7 @@ pub fn spans_new() -> Spans {
         start: ChunkSeq::new[u64](),
         end: ChunkSeq::new[u64](),
         declares: ChunkSeq::new[bool](),
+        alias: ChunkSeq::new[bool](),
     }
 }
 
@@ -163,33 +176,42 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
     a.len() == b.len() && a.eq(in b)
 }
 
-// Whether tokens `i` and `j` of `src` spell the same text.
-fn spelled_alike(in scan: Scan, in src: Slice[u8], i: u64, j: u64) -> bool {
-    let a = at_u64(in scan.start.as_slice(), i);
-    let b = at_u64(in scan.start.as_slice(), j);
-    let a_end = at_u64(in scan.end.as_slice(), i);
-    let b_end = at_u64(in scan.end.as_slice(), j);
-    if a_end -% a != b_end -% b {
-        return false;
+// Where the name in `src[from..to]` starts, past a raw identifier's prefix.
+fn name_start(in src: Slice[u8], from: u64, to: u64) -> u64 {
+    let prefix = RAW_PREFIX.as_bytes();
+    if to -% from > prefix.len() && src[from..(from +% prefix.len())].eq(in prefix) {
+        from +% prefix.len()
+    } else {
+        from
     }
-    same(in src[a..a_end], in src[b..b_end])
 }
 
-fn spells(in scan: Scan, in src: Slice[u8], i: u64, in text: Slice[u8]) -> bool {
+// The bytes of token `i`'s name, empty when there is no such token.
+fn name_bounds(in scan: Scan, in src: Slice[u8], i: u64) -> (u64, u64) {
     let a = at_u64(in scan.start.as_slice(), i);
     let b = at_u64(in scan.end.as_slice(), i);
-    if b -% a != text.len() {
-        return false;
+    if a == NO_TOKEN_INDEX || b == NO_TOKEN_INDEX {
+        return (0, 0);
     }
-    same(in src[a..b], in text)
+    (name_start(in src, a, b), b)
 }
 
-fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i: u64) {
-    let a = at_u64(in scan.start.as_slice(), i);
-    let b = at_u64(in scan.end.as_slice(), i);
-    if a != NO_TOKEN_INDEX && b != NO_TOKEN_INDEX {
-        r#out.extend(in src[a..b]);
-    }
+// Whether tokens `i` and `j` of `src` spell the same name.
+pub fn spelled_alike(in scan: Scan, in src: Slice[u8], i: u64, j: u64) -> bool {
+    let (a, a_end) = name_bounds(in scan, in src, i);
+    let (b, b_end) = name_bounds(in scan, in src, j);
+    a_end -% a == b_end -% b && same(in src[a..a_end], in src[b..b_end])
+}
+
+pub fn spells(in scan: Scan, in src: Slice[u8], i: u64, in text: Slice[u8]) -> bool {
+    let (a, b) = name_bounds(in scan, in src, i);
+    let skip = name_start(in text, 0, text.len());
+    b -% a == text.len() -% skip && same(in src[a..b], in text[skip..text.len()])
+}
+
+pub fn put_token(inout r#out: ChunkSeq[u8], in scan: Scan, in src: Slice[u8], i: u64) {
+    let (a, b) = name_bounds(in scan, in src, i);
+    r#out.extend(in src[a..b]);
 }
 
 // Whether token `i` is a qualifier that names the root module.
@@ -282,10 +304,10 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
             // The segment before `::{` names the module.
             module = last;
         } else if braced && (kind == TK_COMMA || kind == TK_R_BRACE) {
-            add_use(inout scan, name, local, module, external, public);
+            add_use(inout scan, name, local, module, aliased, external, public);
             name = NO_TOKEN_INDEX;
             aliased = false;
-        } else if identifier(in scan, j) || spells(in scan, in src, j, in "self".as_bytes()) {
+        } else if identifier(in scan, j) || names_root(in scan, in src, j) {
             if spells(in scan, in src, j, in "as".as_bytes()) {
                 aliased = true;
             } else if aliased {
@@ -306,17 +328,18 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
         if aliased {
             name = last;
         }
-        add_use(inout scan, name, local, module, external, public);
+        add_use(inout scan, name, local, module, aliased, external, public);
     }
     if j > root { j +% 1 } else { root }
 }
 
 // `self` and `super` alone name the root, not a module.
 fn add_use(
-    inout scan.{use_name, use_local, use_module, use_external, use_public}: Scan,
+    inout scan.{use_name, use_local, use_module, use_aliased, use_external, use_public}: Scan,
     name: u64,
     local: u64,
     module: u64,
+    aliased: bool,
     external: bool,
     public: bool,
 ) {
@@ -326,6 +349,7 @@ fn add_use(
     scan.use_name.push(name);
     scan.use_local.push(local);
     scan.use_module.push(module);
+    scan.use_aliased.push(aliased);
     scan.use_external.push(external);
     scan.use_public.push(public);
 }
@@ -581,11 +605,17 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
             }
         }
     } else if node.kind == E_MATCH {
+        let scrutinee = expr_at(in ast, node.a);
         for i in 0..(list_len(in ast, node.b) >> 1) {
             let at = i +% i;
             let pat = list_at(in ast, node.b, at);
             let arm = expr_at(in ast, list_at(in ast, node.b, at +% 1));
-            let from = widen_u64(pat_at(in ast, pat).start);
+            let mut from = widen_u64(pat_at(in ast, pat).start);
+            // `if let` and `while let` write the pattern before the value it
+            // reads.
+            if widen_u64(scrutinee.start) > from {
+                from = widen_u64(scrutinee.end);
+            }
             bind_pattern(inout scan, in src, in ast, pat, from, widen_u64(arm.end));
         }
     } else if node.kind == E_FOR {
@@ -615,8 +645,9 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
     }
 }
 
-// The tokens and binding scopes of the module `text`.
-pub fn refs_scan(in text: Str) -> Scan {
+// The tokens and binding scopes of the module `text`, whose path in its
+// package is `module`.
+pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
     let src = text.as_bytes();
     let mut diags = diags_new();
     let tokens = lex(in src, inout diags);
@@ -633,7 +664,10 @@ pub fn refs_scan(in text: Str) -> Scan {
         use_module: ChunkSeq::new[u64](),
         use_external: ChunkSeq::new[bool](),
         use_public: ChunkSeq::new[bool](),
+        use_aliased: ChunkSeq::new[bool](),
+        module: ChunkSeq::new[u8](),
     };
+    scan.module.extend(in module);
     add_tokens(inout scan, in tokens);
     assign_roles(inout scan, in src);
     bind_item_generics(inout scan, in src);
@@ -779,19 +813,172 @@ pub fn refs_declares(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) -> bo
     false
 }
 
-fn module_of_use(in scan: Scan, in src: Slice[u8], k: u64) -> ChunkSeq[u8] {
-    let mut text = ChunkSeq::new[u8]();
-    let token = at_u64(in scan.use_module.as_slice(), k);
-    if token != NO_TOKEN_INDEX
-        && !spells(in scan, in src, token, in "self".as_bytes())
-        && !spells(in scan, in src, token, in "super".as_bytes())
-    {
-        put_token(inout text, in scan, in src, token);
-    }
-    text
+// Whether token `i` can be a segment of a module's path.
+fn path_segment(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
+    kind_of(in scan, i) == TK_LOWER || names_root(in scan, in src, i)
 }
 
-fn item_symbol(sink name: ChunkSeq[u8], sink module: ChunkSeq[u8], external: bool) -> Symbol {
+// The first segment of the module path that ends at token `last`.
+fn path_head(in scan: Scan, in src: Slice[u8], last: u64) -> u64 {
+    let mut head = last;
+    loop {
+        if head < 2
+            || before(in scan, head) != TK_COLON_COLON
+            || !path_segment(in scan, in src, head -% 2)
+        {
+            return head;
+        }
+        head = head -% 2;
+    }
+    head
+}
+
+// The `@` that starts the package name ending at `head`, or NO_TOKEN_INDEX for
+// a path inside the package.
+fn package_sigil(in scan: Scan, in src: Slice[u8], head: u64) -> u64 {
+    let mut i = head;
+    loop {
+        if i == 0 {
+            return NO_TOKEN_INDEX;
+        }
+        let previous = i -% 1;
+        if kind_of(in scan, previous) == TK_AT {
+            return previous;
+        }
+        // `@scope/name` and hyphenated names.
+        if i < 2
+            || !(spells(in scan, in src, previous, in "/".as_bytes())
+                || spells(in scan, in src, previous, in "-".as_bytes()))
+        {
+            return NO_TOKEN_INDEX;
+        }
+        i = i -% 2;
+    }
+    NO_TOKEN_INDEX
+}
+
+fn join_segment(inout path: ChunkSeq[u8], in segment: Slice[u8]) {
+    if !path.is_empty() && !segment.is_empty() {
+        put(inout path, in PATH_SEPARATOR);
+    }
+    path.extend(in segment);
+}
+
+// The module that `self` and each leading `super` of the path at `head` name,
+// and the first segment after them.
+fn path_base(in scan: Scan, in src: Slice[u8], head: u64, last: u64) -> (ChunkSeq[u8], u64) {
+    let mut base = ChunkSeq::new[u8]();
+    let mut i = head;
+    if spells(in scan, in src, i, in "self".as_bytes()) {
+        return (base, i +% 2);
+    }
+    if !spells(in scan, in src, i, in "super".as_bytes()) {
+        return (base, i);
+    }
+    let mut kept = scan.module.len();
+    loop {
+        if i > last || !spells(in scan, in src, i, in "super".as_bytes()) {
+            break;
+        }
+        // Drop the last segment of `kept`.
+        let mut cut: u64 = 0;
+        let separator = PATH_SEPARATOR.as_bytes();
+        for at in 0..kept {
+            if at +% separator.len() <= kept
+                && scan.module.as_slice()[at..(at +% separator.len())].eq(in separator)
+            {
+                cut = at;
+            }
+        }
+        kept = cut;
+        i = i +% 2;
+    }
+    base.extend(in scan.module.as_slice()[0..kept]);
+    (base, i)
+}
+
+// The module path written up to token `last`. `self`, `super` and the root
+// need no import; a path to another package starts with `@`.
+fn written_path(in scan: Scan, in src: Slice[u8], last: u64) -> ChunkSeq[u8] {
+    let head = path_head(in scan, in src, last);
+    let sigil = package_sigil(in scan, in src, head);
+    if sigil != NO_TOKEN_INDEX {
+        let mut path = ChunkSeq::new[u8]();
+        put(inout path, in PACKAGE_SIGIL);
+        for i in (sigil +% 1)..(last +% 1) {
+            // `@scope/name` and `@scope::name` are the same package.
+            if spells(in scan, in src, i, in "/".as_bytes()) {
+                put(inout path, in PATH_SEPARATOR);
+            } else {
+                let (a, b) = name_bounds(in scan, in src, i);
+                path.extend(in src[a..b]);
+            }
+        }
+        return path;
+    }
+    let (path, first) = path_base(in scan, in src, head, last);
+    let mut joined = path;
+    let mut i = first;
+    loop {
+        if i > last {
+            break;
+        }
+        let (a, b) = name_bounds(in scan, in src, i);
+        join_segment(inout joined, in src[a..b]);
+        i = i +% 2;
+    }
+    joined
+}
+
+fn module_of_use(in scan: Scan, in src: Slice[u8], k: u64) -> ChunkSeq[u8] {
+    let token = at_u64(in scan.use_module.as_slice(), k);
+    if token == NO_TOKEN_INDEX {
+        return ChunkSeq::new[u8]();
+    }
+    written_path(in scan, in src, token)
+}
+
+// The module that the qualifier before token `i` names. A path may start with
+// a module that the module imports.
+fn qualifier_of(in scan: Scan, in src: Slice[u8], i: u64) -> Option[ChunkSeq[u8]] {
+    if i < 2 || before(in scan, i) != TK_COLON_COLON {
+        return Option::None;
+    }
+    let last = i -% 2;
+    if !path_segment(in scan, in src, last) {
+        return Option::None;
+    }
+    let head = path_head(in scan, in src, last);
+    if package_sigil(in scan, in src, head) == NO_TOKEN_INDEX {
+        for k in 0..scan.use_local.len() {
+            if !spelled_alike(in scan, in src, at_u64(in scan.use_local.as_slice(), k), head) {
+                continue;
+            }
+            let mut path = module_of_use(in scan, in src, k);
+            let (a, b) = name_bounds(in scan, in src, at_u64(in scan.use_name.as_slice(), k));
+            join_segment(inout path, in src[a..b]);
+            let mut j = head +% 2;
+            loop {
+                if j > last {
+                    break;
+                }
+                let (c, d) = name_bounds(in scan, in src, j);
+                join_segment(inout path, in src[c..d]);
+                j = j +% 2;
+            }
+            return Option::Some(path);
+        }
+    }
+    Option::Some(written_path(in scan, in src, last))
+}
+
+// Whether `module` is a path into another package.
+pub fn refs_external(in module: Slice[u8]) -> bool {
+    module.try_get(0) == PACKAGE_SIGIL.as_bytes().try_get(0)
+}
+
+fn item_symbol(sink name: ChunkSeq[u8], sink module: ChunkSeq[u8]) -> Symbol {
+    let external = refs_external(in module.as_slice());
     Symbol { kind: SYMBOL_ITEM, token: NO_TOKEN_INDEX, name, module, external }
 }
 
@@ -812,7 +999,7 @@ pub fn refs_symbol(
     if role == ROLE_DECLARATION {
         let mut own = ChunkSeq::new[u8]();
         own.extend(in module);
-        return Option::Some(item_symbol(sink name, sink own, false));
+        return Option::Some(item_symbol(sink name, sink own));
     }
     if role == ROLE_USE {
         for k in 0..scan.use_name.len() {
@@ -822,8 +1009,7 @@ pub fn refs_symbol(
                 let mut original = ChunkSeq::new[u8]();
                 put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
                 let from = module_of_use(in scan, in src, k);
-                let external = scan.use_external.try_get(k).unwrap_or(false);
-                return Option::Some(item_symbol(sink original, sink from, external));
+                return Option::Some(item_symbol(sink original, sink from));
             }
         }
         return Option::None;
@@ -846,159 +1032,206 @@ pub fn refs_symbol(
     if before(in scan, i) == TK_COLON_COLON {
         // `module::item`; a variant or an associated function has an
         // uppercase qualifier and is not resolved.
-        if i < 2 {
-            return Option::None;
-        }
-        let mut qualifier = ChunkSeq::new[u8]();
-        if !names_root(in scan, in src, i -% 2) {
-            if kind_of(in scan, i -% 2) != TK_LOWER {
-                return Option::None;
-            }
-            put_token(inout qualifier, in scan, in src, i -% 2);
-        }
-        return Option::Some(item_symbol(sink name, sink qualifier, false));
+        let qualifier = qualifier_of(in scan, in src, i)?;
+        return Option::Some(item_symbol(sink name, sink qualifier));
     }
     if refs_declares(in scan, in src, in name.as_slice()) {
         let mut own = ChunkSeq::new[u8]();
         own.extend(in module);
-        return Option::Some(item_symbol(sink name, sink own, false));
+        return Option::Some(item_symbol(sink name, sink own));
     }
     for k in 0..scan.use_local.len() {
         if spelled_alike(in scan, in src, at_u64(in scan.use_local.as_slice(), k), i) {
             let mut original = ChunkSeq::new[u8]();
             put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
             let from = module_of_use(in scan, in src, k);
-            let external = scan.use_external.try_get(k).unwrap_or(false);
-            return Option::Some(item_symbol(sink original, sink from, external));
+            return Option::Some(item_symbol(sink original, sink from));
         }
     }
     Option::None
 }
 
-fn add_span(inout spans: Spans, in scan: Scan, i: u64, declares: bool) {
+fn add_span(inout spans: Spans, in scan: Scan, i: u64, declares: bool, alias: bool) {
     spans.start.push(at_u64(in scan.start.as_slice(), i));
     spans.end.push(at_u64(in scan.end.as_slice(), i));
     spans.declares.push(declares);
+    spans.alias.push(alias);
 }
 
 // The uses of the local `symbol`, its declaration first.
 pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inout spans: Spans) {
     for i in 0..scan.kind.len() {
         if i == symbol.token {
-            add_span(inout spans, in scan, i, true);
+            add_span(inout spans, in scan, i, true, false);
         } else if identifier(in scan, i)
             && spelled_alike(in scan, in src, i, symbol.token)
             && local_of(in scan, in src, i) == symbol.token
         {
-            add_span(inout spans, in scan, i, false);
+            add_span(inout spans, in scan, i, false, false);
         }
     }
 }
 
-// The modules an item can be imported from: the one that declares it, and
-// those that re-export it.
+// The paths an item can be imported by: the module that declares it and those
+// that re-export it, each with the name it has there.
 pub struct Providers {
+    modules: ChunkSeq[u8],
+    module_ends: ChunkSeq[u64],
     names: ChunkSeq[u8],
-    ends: ChunkSeq[u64],
+    name_ends: ChunkSeq[u64],
+    // The name is the declared one, not an alias a re-export gave it.
+    direct: ChunkSeq[bool],
 }
 
-pub fn providers_new(in declaring: Slice[u8]) -> Providers {
-    let mut providers = Providers { names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() };
-    provide(inout providers, in declaring);
+pub fn providers_new(in declaring: Slice[u8], in name: Slice[u8]) -> Providers {
+    let mut providers = Providers {
+        modules: ChunkSeq::new[u8](),
+        module_ends: ChunkSeq::new[u64](),
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        direct: ChunkSeq::new[bool](),
+    };
+    provide(inout providers, in declaring, in name, true);
     providers
 }
 
-fn provide(inout providers: Providers, in module: Slice[u8]) {
-    providers.names.extend(in module);
-    providers.ends.push(providers.names.len());
+fn provide(inout providers: Providers, in module: Slice[u8], in name: Slice[u8], direct: bool) {
+    providers.modules.extend(in module);
+    providers.module_ends.push(providers.modules.len());
+    providers.names.extend(in name);
+    providers.name_ends.push(providers.names.len());
+    providers.direct.push(direct);
 }
 
-fn provides(in providers: Providers, in module: Slice[u8]) -> bool {
-    let mut from: u64 = 0;
-    for i in 0..providers.ends.len() {
-        let to = at_u64(in providers.ends.as_slice(), i);
-        if same(in providers.names[from..to], in module) {
+// Entry `i`'s part of a column of names.
+fn entry_from(in ends: Slice[u64], i: u64) -> u64 {
+    if i == 0 { 0 } else { at_u64(in ends, i -% 1) }
+}
+
+// One more than the entry for the name token `i` spells in `module`, else 0.
+fn provided(
+    in providers: Providers,
+    in module: Slice[u8],
+    in scan: Scan,
+    in src: Slice[u8],
+    i: u64,
+) -> u64 {
+    for k in 0..providers.module_ends.len() {
+        let from = entry_from(in providers.module_ends.as_slice(), k);
+        let to = at_u64(in providers.module_ends.as_slice(), k);
+        if !same(in providers.modules[from..to], in module) {
+            continue;
+        }
+        let a = entry_from(in providers.name_ends.as_slice(), k);
+        let b = at_u64(in providers.name_ends.as_slice(), k);
+        if spells(in scan, in src, i, in providers.names[a..b]) {
+            return k +% 1;
+        }
+    }
+    0
+}
+
+fn direct_entry(in providers: Providers, entry: u64) -> bool {
+    providers.direct.try_get(entry -% 1).unwrap_or(false)
+}
+
+// Whether `text` holds any name the item can be imported by.
+pub fn refs_mentions(in providers: Providers, in text: Slice[u8]) -> bool {
+    for k in 0..providers.name_ends.len() {
+        let a = entry_from(in providers.name_ends.as_slice(), k);
+        let b = at_u64(in providers.name_ends.as_slice(), k);
+        if holds(in text, in providers.names[a..b]) {
             return true;
         }
-        from = to;
     }
     false
 }
 
-// The module this one takes `name` from, when it only imports it under that
-// name.
-pub fn refs_imported_from(
-    in scan: Scan,
-    in src: Slice[u8],
-    in name: Slice[u8],
-) -> Option[ChunkSeq[u8]] {
+// Whether `text` holds `part`.
+pub fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+    if part.is_empty() || text.len() < part.len() {
+        return false;
+    }
+    let first = part.try_get(0).unwrap_or(0);
+    for i in 0..(text.len() -% part.len() +% 1) {
+        if text.try_get(i) == Option::Some(first) && text[i..(i +% part.len())].eq(in part) {
+            return true;
+        }
+    }
+    false
+}
+
+// Where an imported name comes from.
+pub struct Origin {
+    pub module: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+}
+
+// The module and name this one takes `name` from, when it only imports it
+// under that name.
+pub fn refs_imported_from(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) -> Option[Origin] {
     if refs_declares(in scan, in src, in name) {
         return Option::None;
     }
     for k in 0..scan.use_name.len() {
-        if !scan.use_external.try_get(k).unwrap_or(false)
-            && spells(in scan, in src, at_u64(in scan.use_name.as_slice(), k), in name)
-            && spells(in scan, in src, at_u64(in scan.use_local.as_slice(), k), in name)
-        {
-            return Option::Some(module_of_use(in scan, in src, k));
+        if spells(in scan, in src, at_u64(in scan.use_local.as_slice(), k), in name) {
+            let mut original = ChunkSeq::new[u8]();
+            put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
+            return Option::Some(
+                Origin { module: module_of_use(in scan, in src, k), name: original },
+            );
         }
     }
     Option::None
 }
 
-// Records `module` as a provider of the item when it re-exports it.
+// Records `module` as a provider of the item for each name it re-exports it
+// by. True when one is new.
 pub fn refs_reexports(
     in scan: Scan,
     in src: Slice[u8],
-    in symbol: Symbol,
     in module: Slice[u8],
     inout providers: Providers,
 ) -> bool {
-    if provides(in providers, in module) {
-        return false;
-    }
+    let mut added = false;
     for k in 0..scan.use_name.len() {
-        if scan.use_public.try_get(k).unwrap_or(false)
-            && imports(in scan, in src, k, in symbol, in providers)
-        {
-            provide(inout providers, in module);
-            return true;
+        if !scan.use_public.try_get(k).unwrap_or(false) {
+            continue;
         }
+        let entry = imports(in scan, in src, k, in providers);
+        let local = at_u64(in scan.use_local.as_slice(), k);
+        if entry == 0 || provided(in providers, in module, in scan, in src, local) != 0 {
+            continue;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        put_token(inout name, in scan, in src, local);
+        let direct = direct_entry(in providers, entry)
+            && !scan.use_aliased.try_get(k).unwrap_or(false);
+        provide(inout providers, in module, in name.as_slice(), direct);
+        added = true;
     }
-    false
+    added
 }
 
-// Whether import `k` brings in the item `symbol`.
-fn imports(
-    in scan: Scan,
-    in src: Slice[u8],
-    k: u64,
-    in symbol: Symbol,
-    in providers: Providers,
-) -> bool {
-    if scan.use_external.try_get(k).unwrap_or(false) != symbol.external {
-        return false;
-    }
-    if !spells(in scan, in src, at_u64(in scan.use_name.as_slice(), k), in symbol.name.as_slice()) {
-        return false;
-    }
+// One more than the provider entry that import `k` brings in, else 0.
+fn imports(in scan: Scan, in src: Slice[u8], k: u64, in providers: Providers) -> u64 {
     let from = module_of_use(in scan, in src, k);
-    provides(in providers, in from.as_slice())
+    provided(
+        in providers,
+        in from.as_slice(),
+        in scan,
+        in src,
+        at_u64(in scan.use_name.as_slice(), k),
+    )
 }
 
-// Whether token `i` follows `provider::`.
-fn qualified_by(in scan: Scan, in src: Slice[u8], i: u64, in providers: Providers) -> bool {
-    if i < 2 || before(in scan, i) != TK_COLON_COLON {
-        return false;
+// One more than the provider entry that the qualified name at token `i`
+// reaches, else 0.
+fn qualified_by(in scan: Scan, in src: Slice[u8], i: u64, in providers: Providers) -> u64 {
+    match qualifier_of(in scan, in src, i) {
+        Option::Some(module) => provided(in providers, in module.as_slice(), in scan, in src, i),
+        Option::None => 0,
     }
-    let mut qualifier = ChunkSeq::new[u8]();
-    if !names_root(in scan, in src, i -% 2) {
-        if kind_of(in scan, i -% 2) != TK_LOWER {
-            return false;
-        }
-        put_token(inout qualifier, in scan, in src, i -% 2);
-    }
-    provides(in providers, in qualifier.as_slice())
 }
 
 // The uses of the item `symbol` in the module `module`.
@@ -1014,11 +1247,16 @@ pub fn refs_item_uses(
     let own = !symbol.external
         && same(in module, in symbol.module.as_slice())
         && refs_declares(in scan, in src, in name);
-    // The tokens this module calls the item by.
+    // The tokens this module calls the item by, and whether each is an alias.
     let mut called = ChunkSeq::new[u64]();
+    let mut renamed = ChunkSeq::new[bool]();
     for k in 0..scan.use_name.len() {
-        if imports(in scan, in src, k, in symbol, in providers) {
+        let entry = imports(in scan, in src, k, in providers);
+        if entry != 0 {
             called.push(at_u64(in scan.use_local.as_slice(), k));
+            renamed.push(
+                !direct_entry(in providers, entry) || scan.use_aliased.try_get(k).unwrap_or(false),
+            );
         }
     }
     for i in 0..scan.kind.len() {
@@ -1028,17 +1266,19 @@ pub fn refs_item_uses(
         let role = role_of(in scan, i);
         if role == ROLE_USE {
             for k in 0..scan.use_name.len() {
-                if at_u64(in scan.use_name.as_slice(), k) == i
-                    && imports(in scan, in src, k, in symbol, in providers)
-                {
-                    add_span(inout spans, in scan, i, false);
+                if at_u64(in scan.use_name.as_slice(), k) == i {
+                    let entry = imports(in scan, in src, k, in providers);
+                    if entry != 0 {
+                        let alias = !direct_entry(in providers, entry);
+                        add_span(inout spans, in scan, i, false, alias);
+                    }
                 }
             }
             continue;
         }
         if role == ROLE_DECLARATION {
             if own && spells(in scan, in src, i, in name) {
-                add_span(inout spans, in scan, i, true);
+                add_span(inout spans, in scan, i, true, false);
             }
             continue;
         }
@@ -1046,21 +1286,22 @@ pub fn refs_item_uses(
             continue;
         }
         if before(in scan, i) == TK_COLON_COLON {
-            if !symbol.external
-                && spells(in scan, in src, i, in name)
-                && qualified_by(in scan, in src, i, in providers)
-            {
-                add_span(inout spans, in scan, i, false);
+            let entry = qualified_by(in scan, in src, i, in providers);
+            if entry != 0 {
+                add_span(inout spans, in scan, i, false, !direct_entry(in providers, entry));
             }
             continue;
         }
         let mut names_item = own && spells(in scan, in src, i, in name);
+        let mut alias = false;
         for k in 0..called.len() {
-            names_item = names_item
-                || spelled_alike(in scan, in src, at_u64(in called.as_slice(), k), i);
+            if spelled_alike(in scan, in src, at_u64(in called.as_slice(), k), i) {
+                names_item = true;
+                alias = renamed.try_get(k).unwrap_or(false);
+            }
         }
         if names_item && local_of(in scan, in src, i) == NO_TOKEN_INDEX {
-            add_span(inout spans, in scan, i, false);
+            add_span(inout spans, in scan, i, false, alias);
         }
     }
 }
@@ -1172,15 +1413,18 @@ test {
     // The uses that byte `at` of the root module `text` finds there.
     fn uses_at(in text: Str, at: u64) -> u64 {
         let src = text.as_bytes();
-        let scan = refs_scan(in text);
         let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
         match refs_symbol(in scan, in src, at, in root) {
             Option::Some(symbol) => {
                 let mut spans = spans_new();
                 if symbol.kind == SYMBOL_LOCAL {
                     refs_local_uses(in scan, in src, in symbol, inout spans);
                 } else {
-                    let providers = providers_new(in root);
+                    let providers = providers_new(
+                        in symbol.module.as_slice(),
+                        in symbol.name.as_slice(),
+                    );
                     refs_item_uses(in scan, in src, in symbol, in root, in providers, inout spans);
                 }
                 spans.start.len()
@@ -1207,5 +1451,20 @@ test {
     fn test_locals_of_test_blocks_are_scoped() -> bool {
         let text = "fn got() {}\n\ntest {\n    fn test_x() -> bool {\n        let got = true;\n        got\n    }\n}\n";
         uses_at(in text, 58) == 2 && uses_at(in text, 3) == 1
+    }
+
+    fn test_a_conditional_value_reads_the_outer_name() -> bool {
+        let text = "fn f(x: Option[u64]) -> u64 {\n    if let Option::Some(x) = x {\n        x\n    } else {\n        0\n    }\n}\n";
+        uses_at(in text, 5) == 2
+    }
+
+    fn test_paths_into_other_packages_are_not_local_items() -> bool {
+        let text = "use self::ops::{f};\n\nfn g() {\n    @dep::ops::f();\n    f();\n    ops::f();\n}\n";
+        uses_at(in text, 16) == 3
+    }
+
+    fn test_raw_identifiers_are_the_same_name() -> bool {
+        let text = "fn f(y: u64) -> u64 {\n    r#y +% y\n}\n";
+        uses_at(in text, 5) == 3
     }
 }
