@@ -1,6 +1,7 @@
 """Tests for the single CI gate status (#6189)."""
 
-load("./ci-gate.axl", "STATE_FAILURE", "STATE_PENDING", "STATE_SUCCESS", "buildbuddy_checks", "gate_verdict")
+load("./ci-gate.axl", "FORK_HOLD", "SEED_CONTEXT", "STATE_FAILURE", "STATE_PENDING", "STATE_SUCCESS", "buildbuddy_checks", "gate_verdict", "pull_request_rules")
+load("./lib/stage2_seed.axl", "SEED")
 
 def _equal(actual, expected):
     if actual != expected:
@@ -20,7 +21,7 @@ def _test(ctx: TaskContext) -> int:
 
     # Every BuildBuddy action and checking run passed.
     policy = _run("Repository automation policy", _POLICY, "pull_request")
-    _equal(gate_verdict(_LANES, _GREEN, [policy]), (STATE_SUCCESS, "2 BuildBuddy checks and 1 workflow runs passed"))
+    _equal(gate_verdict(_LANES, _GREEN, [policy]), (STATE_SUCCESS, "2 status checks and 1 workflow runs passed"))
 
     # A commit with no buildbuddy.yaml (every commit since #6781) expects no
     # BuildBuddy checks: the gate sums up its workflow runs alone.
@@ -74,6 +75,29 @@ def _test(ctx: TaskContext) -> int:
     _equal(gate_verdict([], {}, [passed, native], "owner/repo")[0], STATE_SUCCESS)
     _equal(gate_verdict([], {}, [dict(passed, head_repository = "fork/repo")], "owner/repo")[0], STATE_SUCCESS)
     _equal(gate_verdict([], {}, [dict(passed, event = "push")], "owner/repo")[0], STATE_SUCCESS)
+
+    # A fork's pull request that changes CI files waits for a maintainer even
+    # when every run passed; one of this repository does not.
+    repo = "owner/repo"
+    pull = lambda head_repo, files: {"head_repo": head_repo, "files": files}
+    _equal(pull_request_rules(repo, []), ([], []))
+    _equal(pull_request_rules(repo, [pull("fork/repo", ["README.md", "docs/.github/x"])]), ([], []))
+    for path in [_LINUX, ".aspect/ci-gate.axl"]:
+        _equal(pull_request_rules(repo, [pull(repo, [path])]), ([], []))
+        _equal(pull_request_rules(repo, [pull("fork/repo", ["README.md", path])]), ([], [FORK_HOLD]))
+        _equal(pull_request_rules(repo, [pull(None, [path])]), ([], [FORK_HOLD]))
+        # A maintainer who pushed the fork's commits to a branch here read them.
+        _equal(pull_request_rules(repo, [pull("fork/repo", [path]), pull(repo, [path])]), ([], []))
+    _equal(gate_verdict([], {}, [policy], holds = [FORK_HOLD]), (STATE_PENDING, "Waiting for: " + FORK_HOLD))
+
+    # A new Stage 2 seed waits for main's check of it.
+    _equal(pull_request_rules(repo, [pull(repo, [SEED])]), ([SEED_CONTEXT], []))
+    _equal(gate_verdict([SEED_CONTEXT], {}, [policy]), (STATE_PENDING, "Waiting for: Stage 2 seed"))
+    _equal(gate_verdict([SEED_CONTEXT], {SEED_CONTEXT: "failure"}, [policy]), (STATE_FAILURE, "Failed: Stage 2 seed"))
+    _equal(gate_verdict([SEED_CONTEXT], {SEED_CONTEXT: "success"}, [policy])[0], STATE_SUCCESS)
+
+    # GitHub cuts long file lists, so one at its limit counts as both.
+    _equal(pull_request_rules(repo, [pull("fork/repo", ["file %d" % i for i in range(3000)])]), ([SEED_CONTEXT], [FORK_HOLD]))
 
     # Long lists are cut to GitHub's 140-character description limit.
     many = ["BuildBuddy lane number %d" % i for i in range(20)]
