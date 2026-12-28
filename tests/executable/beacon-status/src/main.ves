@@ -1,0 +1,387 @@
+// What `sender_step` and `exporter_step` answer a server that writes its HTTP/2
+// frames by hand. The exit status is zero, or the number of the first check
+// that failed.
+use @vesper/beacon-arrow-grpc::Service;
+use @vesper/beacon-arrow-transport::client::{
+    Exporter,
+    SEND_BROKEN,
+    SEND_OVER_LIMIT,
+    SEND_PENDING,
+    SEND_UNREACHABLE,
+    Sender,
+    exporter_close,
+    exporter_new,
+    exporter_step,
+    sender_close,
+    sender_new,
+    sender_step,
+};
+use @vesper/beacon-arrow-transport::server::{
+    Receiver,
+    receiver_close,
+    receiver_config,
+    receiver_listen,
+    receiver_port,
+    receiver_step,
+};
+use @vesper/tcp::{
+    WaitSet,
+    loopback,
+    socket_accept,
+    socket_close_fd,
+    socket_listen,
+    socket_receive,
+    socket_transmit,
+    wait_add,
+    wait_clear,
+    wait_poll,
+    wait_set,
+};
+
+const OK: u64 = 0;
+const RESOURCE_EXHAUSTED: u64 = 8;
+const UNIMPLEMENTED: u64 = 12;
+// What a check answers when the sockets it needs cannot be had.
+const NO_SOCKET: u64 = 1000;
+const MAX_MESSAGE: u64 = 16777216;
+const SMALL_MESSAGE: u64 = 16;
+const TIMEOUT_MS: u64 = 3000;
+const ROUNDS: u64 = 4000;
+const WAIT_MS: i32 = 1;
+// Several flow-control windows, so the server answers before the request ends.
+const LARGE_REQUEST: u64 = 200000;
+// An `OtapBatch` of one field, and one past `SMALL_MESSAGE`.
+const BATCH: Str = "\x08\x01";
+const BATCH_BYTES: u64 = 64;
+// More than the preface and SETTINGS, so the request's headers are in.
+const REQUEST_STARTED: u64 = 120;
+const READ_BYTES: u64 = 65536;
+// The server's SETTINGS and its acknowledgement of the client's.
+const HELLO: Str = "\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x04\x01\x00\x00\x00\x00";
+// The indexed field `:status 200`, then `content-type` on the frames' headers.
+const STATUS_200: u8 = 0x88;
+const CONTENT_TYPE: Str = "\x0f\x10\x10application/grpc";
+// HEADERS on stream 1: trailers-only (END_STREAM and END_HEADERS), a response's
+// head (END_HEADERS), and trailers. The first byte of the length is filled in.
+const TRAILERS_ONLY: Str = "\x00\x00\x00\x01\x05\x00\x00\x00\x01";
+const RESPONSE_HEAD: Str = "\x00\x00\x00\x01\x04\x00\x00\x00\x01";
+const LENGTH_LOW: u64 = 2;
+const FRAME_HEADER: u64 = 9;
+const STATUS_8: Str = "\x00\x0bgrpc-status\x018";
+const STATUS_12: Str = "\x00\x0bgrpc-status\x0212";
+const STATUS_0: Str = "\x00\x0bgrpc-status\x010";
+// DATA holding one empty gRPC message.
+const EMPTY_MESSAGE: Str = "\x00\x00\x05\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00";
+// RST_STREAM (NO_ERROR) of stream 1.
+const RESET: Str = "\x00\x00\x04\x03\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+// GOAWAY (NO_ERROR) after stream 1.
+const GOAWAY: Str = "\x00\x00\x08\x07\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00";
+
+copy enum Answer {
+    ReplyExhausted,
+    ReplyUnimplemented,
+    // A head, and no end of the response.
+    ReplyUnfinished,
+    ReplyServed,
+}
+
+fn headers(in frame: Str, first: bool, in status: Str, inout wire: ChunkSeq[u8]) {
+    let start = wire.len();
+    wire.extend(in frame.as_bytes());
+    if first {
+        wire.push(STATUS_200);
+        wire.extend(in CONTENT_TYPE.as_bytes());
+    }
+    wire.extend(in status.as_bytes());
+    let _ = wire.try_set(start +% LENGTH_LOW, wrapping_u8(wire.len() -% start -% FRAME_HEADER));
+}
+
+fn frames(answer: Answer, reset: bool, goaway: bool) -> ChunkSeq[u8] {
+    let mut wire = ChunkSeq::new[u8]();
+    match answer {
+        Answer::ReplyExhausted => headers(in TRAILERS_ONLY, true, in STATUS_8, inout wire),
+        Answer::ReplyUnimplemented => headers(in TRAILERS_ONLY, true, in STATUS_12, inout wire),
+        Answer::ReplyUnfinished => headers(in RESPONSE_HEAD, true, in "", inout wire),
+        Answer::ReplyServed => {
+            headers(in RESPONSE_HEAD, true, in "", inout wire);
+            wire.extend(in EMPTY_MESSAGE.as_bytes());
+            headers(in TRAILERS_ONLY, false, in STATUS_0, inout wire);
+        },
+    }
+    if reset {
+        wire.extend(in RESET.as_bytes());
+    }
+    if goaway {
+        wire.extend(in GOAWAY.as_bytes());
+    }
+    wire
+}
+
+// One connection of the hand-written server.
+struct Peer {
+    fd: i32,
+    got: ChunkSeq[u8],
+    answered: bool,
+    set: WaitSet,
+}
+
+fn peer() -> Peer {
+    Peer { fd: -1, got: ChunkSeq::new[u8](), answered: false, set: wait_set() }
+}
+
+// Take a connection if one waits, and answer its first request.
+fn serve(listener: i32, inout p.{fd, got, answered}: Peer, in reply: Slice[u8]) eff [Ffi[TcpNet]] {
+    if p.fd < 0 {
+        match socket_accept(listener) {
+            Result::Ok(v) => {
+                p.fd = v;
+                let mut at: u64 = 0;
+                let _ = socket_transmit(p.fd, in HELLO.as_bytes(), inout at);
+            },
+            Result::Err(_) => return,
+        }
+    }
+    let _ = socket_receive(p.fd, inout p.got, READ_BYTES);
+    if !p.answered && p.got.len() > REQUEST_STARTED {
+        p.answered = true;
+        let mut at: u64 = 0;
+        let _ = socket_transmit(p.fd, in reply, inout at);
+    }
+}
+
+fn pause(inout p.{fd, set.items}: Peer) eff [Ffi[TcpNet]] {
+    wait_clear(inout p.set);
+    let _ = wait_add(inout p.set, p.fd, true, false);
+    let _ = wait_poll(inout p.set, WAIT_MS);
+}
+
+fn export(
+    listener: i32,
+    inout e: Exporter,
+    inout p: Peer,
+    in body: Slice[u8],
+    in reply: Slice[u8],
+) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut code = SEND_PENDING;
+    for _ in 0..ROUNDS {
+        code = exporter_step(inout e, Service::ExportLogs, in body);
+        if code != SEND_PENDING {
+            break;
+        }
+        serve(listener, inout p, in reply);
+        pause(inout p);
+    }
+    code
+}
+
+fn send(
+    listener: i32,
+    inout s: Sender,
+    inout p: Peer,
+    in batch: Slice[u8],
+    in reply: Slice[u8],
+) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut code = SEND_PENDING;
+    for _ in 0..ROUNDS {
+        code = sender_step(inout s, in batch);
+        if code != SEND_PENDING {
+            break;
+        }
+        serve(listener, inout p, in reply);
+        pause(inout p);
+    }
+    code
+}
+
+fn arrow(answer: Answer, reset: bool, max_message: u64, size: u64) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let l = match socket_listen(in loopback(0)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return NO_SOCKET,
+    };
+    let mut s = match sender_new(
+        loopback(l.port),
+        Service::ArrowLogs,
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        max_message,
+        TIMEOUT_MS,
+    ) {
+        Option::Some(v) => v,
+        Option::None => return NO_SOCKET,
+    };
+    let mut batch = ChunkSeq::new[u8]();
+    batch.extend(in BATCH.as_bytes());
+    batch.resize(size, 0);
+    let reply = frames(answer, reset, false);
+    let mut p = peer();
+    let code = send(l.fd, inout s, inout p, in batch.as_slice(), in reply.as_slice());
+    socket_close_fd(p.fd);
+    socket_close_fd(l.fd);
+    sender_close(inout s);
+    code
+}
+
+fn unary(answer: Answer, reset: bool, max_message: u64, size: u64) -> u64
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let l = match socket_listen(in loopback(0)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return NO_SOCKET,
+    };
+    let mut e = exporter_new(
+        loopback(l.port),
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        max_message,
+        TIMEOUT_MS,
+    );
+    let mut body = ChunkSeq::new[u8]();
+    body.resize(size, 0);
+    let reply = frames(answer, reset, false);
+    let mut p = peer();
+    let code = export(l.fd, inout e, inout p, in body.as_slice(), in reply.as_slice());
+    socket_close_fd(p.fd);
+    socket_close_fd(l.fd);
+    exporter_close(inout e);
+    code
+}
+
+// The server says it is going after its first answer, so the second export
+// takes a new connection.
+fn after_goaway() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let l = match socket_listen(in loopback(0)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return NO_SOCKET,
+    };
+    let mut e = exporter_new(
+        loopback(l.port),
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let going = frames(Answer::ReplyServed, false, true);
+    let staying = frames(Answer::ReplyServed, false, false);
+    let mut first = peer();
+    let mut second = peer();
+    let mut code = export(l.fd, inout e, inout first, in "".as_bytes(), in going.as_slice());
+    if code == OK {
+        code = export(l.fd, inout e, inout second, in "".as_bytes(), in staying.as_slice());
+    }
+    socket_close_fd(first.fd);
+    socket_close_fd(second.fd);
+    socket_close_fd(l.fd);
+    exporter_close(inout e);
+    code
+}
+
+fn listen(port: u16) -> Option[Receiver] eff [Ffi[TcpNet]] {
+    match receiver_listen(in loopback(port), sink receiver_config()) {
+        Result::Ok(r) => Option::Some(r),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn through(inout r: Receiver, inout e: Exporter) -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut code = SEND_PENDING;
+    for _ in 0..ROUNDS {
+        code = exporter_step(inout e, Service::ExportLogs, in "".as_bytes());
+        if code != SEND_PENDING {
+            break;
+        }
+        let _ = receiver_step(inout r, WAIT_MS);
+    }
+    code
+}
+
+// The receiver restarts on its port between two exports.
+fn after_restart() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut r = match listen(0) {
+        Option::Some(v) => v,
+        Option::None => return NO_SOCKET,
+    };
+    let port = receiver_port(in r);
+    let mut e = exporter_new(
+        loopback(port),
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let mut code = through(inout r, inout e);
+    if code == OK {
+        receiver_close(inout r);
+        r = match listen(port) {
+            Option::Some(v) => v,
+            Option::None => return NO_SOCKET,
+        };
+        code = through(inout r, inout e);
+    }
+    receiver_close(inout r);
+    exporter_close(inout e);
+    code
+}
+
+// The server closes the connection before the request can leave.
+fn never_sent() -> u64 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let l = match socket_listen(in loopback(0)) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return NO_SOCKET,
+    };
+    let mut e = exporter_new(
+        loopback(l.port),
+        in "localhost".as_bytes(),
+        in "".as_bytes(),
+        MAX_MESSAGE,
+        TIMEOUT_MS,
+    );
+    let mut code = SEND_PENDING;
+    for _ in 0..ROUNDS {
+        code = exporter_step(inout e, Service::ExportLogs, in "".as_bytes());
+        if code != SEND_PENDING {
+            break;
+        }
+        match socket_accept(l.fd) {
+            Result::Ok(fd) => socket_close_fd(fd),
+            Result::Err(_) => {},
+        }
+    }
+    socket_close_fd(l.fd);
+    exporter_close(inout e);
+    code
+}
+
+fn main() -> i32 eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let bytes = BATCH.as_bytes().len();
+    if arrow(Answer::ReplyUnimplemented, false, MAX_MESSAGE, bytes) != UNIMPLEMENTED {
+        return 1;
+    }
+    if arrow(Answer::ReplyUnimplemented, true, MAX_MESSAGE, bytes) != UNIMPLEMENTED {
+        return 2;
+    }
+    if arrow(Answer::ReplyUnfinished, true, MAX_MESSAGE, bytes) != SEND_BROKEN {
+        return 3;
+    }
+    if unary(Answer::ReplyExhausted, false, MAX_MESSAGE, LARGE_REQUEST) != RESOURCE_EXHAUSTED {
+        return 4;
+    }
+    if unary(Answer::ReplyExhausted, true, MAX_MESSAGE, LARGE_REQUEST) != RESOURCE_EXHAUSTED {
+        return 5;
+    }
+    if after_restart() != OK {
+        return 6;
+    }
+    if after_goaway() != OK {
+        return 7;
+    }
+    if never_sent() != SEND_UNREACHABLE {
+        return 8;
+    }
+    if arrow(Answer::ReplyServed, false, SMALL_MESSAGE, BATCH_BYTES) != SEND_OVER_LIMIT {
+        return 9;
+    }
+    if unary(Answer::ReplyServed, false, SMALL_MESSAGE, BATCH_BYTES) != SEND_OVER_LIMIT {
+        return 10;
+    }
+    0
+}
