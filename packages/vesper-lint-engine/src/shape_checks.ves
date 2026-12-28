@@ -29,9 +29,11 @@ use @vesper/front::kinds::{
 };
 use @vesper/lint::checks::{CheckedRule, FlowCheck, RestrictionCheck, check_id};
 
+use self::call_support::{redundant_flow, report_at, spelled};
 use self::check_syntax::{constant_of, integer_place, names_item, written_operator};
 use self::idioms::{IdiomFinding, add_finding, token_at, token_kind};
 use self::pattern_checks::guarded;
+use self::pedantic_flow::has_else;
 use self::punctuation_checks::{after, before};
 
 // A match holds a pattern and a body per arm.
@@ -64,7 +66,7 @@ pub fn shape_checks(
         }
     } else if e.kind == EX_MATCH {
         if written(in tokens, e, k_match()) && single_arm_and_else(in ast, in tokens, e) {
-            report(inout r#out, flow(FlowCheck::SingleMatchElse), fi, e);
+            report_at(inout r#out, redundant_flow(FlowCheck::SingleMatchElse), fi, e);
         }
     } else if e.kind == EX_FOR {
         continue_at_end(in ast, in bytes, e.c, fi, inout r#out);
@@ -78,7 +80,7 @@ pub fn shape_checks(
     }
 }
 
-fn written(in tokens: Tokens, e: ExprNode, keyword: u8) -> bool {
+pub fn written(in tokens: Tokens, e: ExprNode, keyword: u8) -> bool {
     token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == keyword
 }
 
@@ -95,11 +97,13 @@ fn starts_with(in bytes: Slice[u8], at: u32, in word: Str) -> bool {
     true
 }
 
-fn spelled(in ast: Ast, symbol: u32, in text: Str) -> bool {
-    lint_name_bytes(in ast, symbol).as_slice().eq(in text.as_bytes())
-}
-
-fn operator(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode, in op: Str) -> bool {
+pub fn operator(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    in op: Str,
+) -> bool {
     spelled(in ast, e.a, in op)
         && written_operator(in tokens, in bytes, expr_at(in ast, e.b), expr_at(in ast, e.c), in op)
 }
@@ -155,20 +159,20 @@ fn operator_checks(
 ) {
     if bit_operator(in ast, in tokens, in bytes, e) {
         if large_decimal(in ast, in bytes, e.b) || large_decimal(in ast, in bytes, e.c) {
-            report(inout r#out, flow(FlowCheck::DecimalBitwiseOperands), fi, e);
+            report_at(inout r#out, redundant_flow(FlowCheck::DecimalBitwiseOperands), fi, e);
         }
         if bare_shift(in ast, in tokens, e.b) || bare_shift(in ast, in tokens, e.c) {
-            report(inout r#out, restricted(RestrictionCheck::PrecedenceBits), fi, e);
+            report_at(inout r#out, restricted(RestrictionCheck::PrecedenceBits), fi, e);
         }
     }
     if operator(in ast, in tokens, in bytes, e, in "^")
         && decimal(in ast, in bytes, e.b)
         && decimal(in ast, in bytes, e.c)
     {
-        report(inout r#out, restricted(RestrictionCheck::SuspiciousXorUsedAsPow), fi, e);
+        report_at(inout r#out, restricted(RestrictionCheck::SuspiciousXorUsedAsPow), fi, e);
     }
     if operator(in ast, in tokens, in bytes, e, in "/") && integer_place(in ast, in world, e.b) {
-        report(inout r#out, restricted(RestrictionCheck::IntegerDivision), fi, e);
+        report_at(inout r#out, restricted(RestrictionCheck::IntegerDivision), fi, e);
     }
 }
 
@@ -218,7 +222,7 @@ fn continue_at_end(
     }
     let e = expr_at(in ast, last);
     if e.kind == EX_CONTINUE && starts_with(in bytes, e.start, in "continue") {
-        report(inout r#out, flow(FlowCheck::NeedlessContinue), fi, e);
+        report_at(inout r#out, redundant_flow(FlowCheck::NeedlessContinue), fi, e);
     }
 }
 
@@ -244,9 +248,9 @@ fn range_checks(
     }
     let inclusive = range.c == RANGE_INCLUSIVE;
     if !inclusive && operator(in ast, in tokens, in bytes, bound, in "+") {
-        report(inout r#out, flow(FlowCheck::RangePlusOne), fi, range);
+        report_at(inout r#out, redundant_flow(FlowCheck::RangePlusOne), fi, range);
     } else if inclusive && operator(in ast, in tokens, in bytes, bound, in "-") {
-        report(inout r#out, flow(FlowCheck::RangeMinusOne), fi, range);
+        report_at(inout r#out, redundant_flow(FlowCheck::RangeMinusOne), fi, range);
     }
 }
 
@@ -259,7 +263,7 @@ fn parenthesized_bounds(
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
     if wrapped_literal(in ast, in tokens, range.a) || wrapped_literal(in ast, in tokens, range.b) {
-        report(inout r#out, flow(FlowCheck::NeedlessParensOnRangeLiterals), fi, range);
+        report_at(inout r#out, redundant_flow(FlowCheck::NeedlessParensOnRangeLiterals), fi, range);
     }
 }
 
@@ -296,7 +300,7 @@ fn call_checks(
         return;
     }
     if names_item(in ast, callee.a, in "exit") && imports_process(in bytes) {
-        report(inout r#out, restricted(RestrictionCheck::Exit), fi, e);
+        report_at(inout r#out, restricted(RestrictionCheck::Exit), fi, e);
     }
 }
 
@@ -328,23 +332,15 @@ fn branch_checks(
         && written(in tokens, condition, k_l_brace())
         && list_len(in ast, condition.a) != 0
     {
-        report(inout r#out, flow(FlowCheck::BlocksInConditions), fi, condition);
+        report_at(inout r#out, redundant_flow(FlowCheck::BlocksInConditions), fi, condition);
     }
     if e.c == none() {
         return;
     }
     let other = expr_at(in ast, e.c);
     if other.kind == EX_IF && written(in tokens, other, k_if()) && !has_else(in ast, other) {
-        report(inout r#out, restricted(RestrictionCheck::ElseIfWithoutElse), fi, other);
+        report_at(inout r#out, restricted(RestrictionCheck::ElseIfWithoutElse), fi, other);
     }
-}
-
-fn has_else(in ast: Ast, e: ExprNode) -> bool {
-    if e.c == none() {
-        return false;
-    }
-    let other = expr_at(in ast, e.c);
-    other.start < other.end
 }
 
 // A written `match` of two arms whose `_` arm has a block of its own.
@@ -384,7 +380,7 @@ fn loop_checks(
     }
     continue_at_end(in ast, in bytes, e.a, fi, inout r#out);
     if breaks_first(in ast, in tokens, body) {
-        report(inout r#out, flow(FlowCheck::WhileLetLoop), fi, e);
+        report_at(inout r#out, redundant_flow(FlowCheck::WhileLetLoop), fi, e);
     }
 }
 
@@ -447,16 +443,16 @@ fn statement_checks(
         }
         if stmt.kind == STMT_LET {
             if unwraps_or_leaves(in ast, in tokens, value) {
-                report(inout r#out, flow(FlowCheck::ManualLetElse), fi, value);
+                report_at(inout r#out, redundant_flow(FlowCheck::ManualLetElse), fi, value);
             }
         } else if stmt.kind == STMT_EXPR {
             if value.kind == EX_BINARY
                 && (spelled(in ast, value.a, in "&&") || spelled(in ast, value.a, in "||"))
             {
-                report(inout r#out, flow(FlowCheck::ShortCircuitStatement), fi, value);
+                report_at(inout r#out, redundant_flow(FlowCheck::ShortCircuitStatement), fi, value);
             }
             if stray_semicolon(in ast, in tokens, in bytes, value) {
-                report(inout r#out, flow(FlowCheck::UnnecessarySemicolon), fi, value);
+                report_at(inout r#out, redundant_flow(FlowCheck::UnnecessarySemicolon), fi, value);
             }
         }
     }
@@ -479,14 +475,6 @@ fn stray_semicolon(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprN
     token_kind(in tokens, next) == k_semi()
 }
 
-fn flow(slot: u64) -> u64 {
-    check_id(CheckedRule::RedundantFlow, slot)
-}
-
 fn restricted(slot: u64) -> u64 {
     check_id(CheckedRule::Restriction, slot)
-}
-
-fn report(inout r#out: ChunkSeq[IdiomFinding], code: u64, fi: u64, e: ExprNode) {
-    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
 }
