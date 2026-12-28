@@ -234,6 +234,11 @@ const K_NOT_PORTED: u8 = 5;
 const WRITABLE_MATCH_SITE: u64 = 37;
 // A value `copy_fn` and `rewalk_fn` have no record layout for.
 const RECORD_LAYOUT_SITE: u64 = 120;
+// The two passes of `$rewalk`, and the bit that marks a field the first one
+// has copied and the second one has yet to move down. No heap value sets it.
+const REWALK_COPY: i64 = 0;
+const REWALK_SETTLE: i64 = 1;
+const UNSETTLED: u64 = 9223372036854775808;
 const E_CPS_LOOP_REENTRY: u64 = 54;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
@@ -1000,6 +1005,36 @@ pub struct L {
     det_float: bool,
     // The module constants kept in globals once evaluated (const_memo.ves).
     const_memos: ChunkSeq[u32],
+}
+
+// Within `$rewalk`: whether the field at `offset` of the record in local 0 is
+// untagged, left on the stack.
+fn untagged(inout code: Code, offset: u64) {
+    let value: u32 = 0;
+    code.get(value);
+    code.addr();
+    code.load(offset);
+    code.u64_const(UNSETTLED);
+    code.op(OP_I64_AND);
+    code.op(OP_I64_EQZ);
+}
+
+// Within `$rewalk`: the same pass over the record the field at `offset` holds.
+fn walk_record(inout code: Code, offset: u64, walk: u32, pass: i64, tail: bool) {
+    let value: u32 = 0;
+    let mark: u32 = 1;
+    let delta: u32 = 2;
+    code.get(value);
+    code.addr();
+    code.load(offset);
+    code.get(mark);
+    code.get(delta);
+    code.i64_const(pass);
+    if tail {
+        code.return_call(walk);
+    } else {
+        code.call(walk);
+    }
 }
 
 pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
@@ -2215,9 +2250,11 @@ impl L {
         func
     }
 
-    // `$rewalk<ty>(v, mark, delta)`: for a record below the mark, which stays
-    // where it is but may have been written since it was made. The fields it
-    // holds above the mark are copied and written back.
+    // `$rewalk<ty>(v, mark, delta, pass)`: for a record below the mark, which
+    // stays where it is but may have been written since it was made. The
+    // fields it holds above the mark are copied and written back. A record can
+    // be reached twice, so a first pass tags each field it copies and a second,
+    // once every copy is made, gives the field the address the copy moves to.
     fn rewalk_fn(inout self, raw_ty: u32) -> u32 eff [Fail[WErr]] {
         let ty = self.ctx.default_ty(raw_ty);
         let key = self.type_key(ty);
@@ -2228,7 +2265,7 @@ impl L {
         if self.needs_binding() {
             return 0;
         }
-        let func = self.builder.declare(in i64s(3), in i64s(0));
+        let func = self.builder.declare(in i64s(4), in i64s(0));
         set32(inout self.recopy_fns, key, inc32(func));
         let value: u32 = 0;
         let mut code = code_for(self.heap_wide());
@@ -2311,6 +2348,7 @@ impl L {
         let value: u32 = 0;
         let mark: u32 = 1;
         let delta: u32 = 2;
+        let pass: u32 = 3;
         let shape = self.ctx.shape(field_ty);
         let node = self.ctx.types.node(field_ty);
         if shape.kind == SH_SCALAR
@@ -2322,14 +2360,17 @@ impl L {
         let record = self.is_record(field_ty);
         let walk = if record { self.rewalk_fn(field_ty) } else { 0 };
         let copy = self.copy_fn(field_ty);
-        if record {
-            code.get(value);
-            code.addr();
-            code.load(offset);
-            code.get(mark);
-            code.op(OP_I64_GE_U);
-            code.open(OP_IF);
-        }
+        code.get(pass);
+        code.op(OP_I64_EQZ);
+        code.open(OP_IF);
+        code.get(value);
+        code.addr();
+        code.load(offset);
+        code.get(mark);
+        code.op(OP_I64_GE_U);
+        code.open(OP_IF);
+        untagged(inout code, offset);
+        code.open(OP_IF);
         code.get(value);
         code.addr();
         code.get(value);
@@ -2338,21 +2379,39 @@ impl L {
         code.get(mark);
         code.get(delta);
         code.call(copy);
+        code.u64_const(UNSETTLED);
+        code.op(OP_I64_OR);
         code.store(offset);
+        code.op(OP_END);
         if record {
             code.op(OP_ELSE);
+            walk_record(inout code, offset, walk, REWALK_COPY, tail);
+        }
+        code.op(OP_END);
+        code.op(OP_ELSE);
+        untagged(inout code, offset);
+        code.open(OP_IF);
+        if record {
             code.get(value);
             code.addr();
             code.load(offset);
             code.get(mark);
-            code.get(delta);
-            if tail {
-                code.return_call(walk);
-            } else {
-                code.call(walk);
-            }
+            code.op(OP_I64_LT_U);
+            code.open(OP_IF);
+            walk_record(inout code, offset, walk, REWALK_SETTLE, tail);
             code.op(OP_END);
         }
+        code.op(OP_ELSE);
+        code.get(value);
+        code.addr();
+        code.get(value);
+        code.addr();
+        code.load(offset);
+        code.u64_const(UNSETTLED);
+        code.op(OP_I64_XOR);
+        code.store(offset);
+        code.op(OP_END);
+        code.op(OP_END);
     }
 
     // The `fields` closure of `copy_fn`.
@@ -4606,6 +4665,25 @@ impl L {
                 self.cur_fn.code.get(val);
                 self.cur_fn.code.get(mark);
                 self.cur_fn.code.get(delta);
+                self.cur_fn.code.i64_const(REWALK_COPY);
+                self.cur_fn.code.call(walk);
+                self.cur_fn.code.op(OP_END);
+            }
+        }
+        // Every copy is made: give the tagged fields their final addresses. A
+        // root still below the mark is one that was walked.
+        for k in 0..copy_vals.len() {
+            let val = u32_at(in copy_vals, k);
+            let walk = u32_at(in walk_fns, k);
+            if walk != NONE32 {
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.op(OP_I64_LT_U);
+                self.cur_fn.code.open(OP_IF);
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.get(delta);
+                self.cur_fn.code.i64_const(REWALK_SETTLE);
                 self.cur_fn.code.call(walk);
                 self.cur_fn.code.op(OP_END);
             }
