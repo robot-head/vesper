@@ -4032,7 +4032,7 @@ The generator and its output run at different times. The generator reads the sch
 
 ==== Declaring a step and checking its authority <sec:loom-codegen-confinement>
 
-There are two manifest readers to distinguish. The schema planner understands `[build-dependencies]` and `[[codegen]]`. The ordinary package loader rejects `[build-dependencies]` as an unknown field (`E0115`). Both `vesper check` and the preliminary package check in `vesper build` stop there, even with a build context. To run the generators, use #link(<sec:loom-codegen-showcase>)[the direct commands below].
+The schema planner reads `[build-dependencies]` and `[[codegen]]` to select the generators, and the ordinary package loader accepts both tables. `vesper check` of a package directory and a native `vesper build` of one run the root package's `[[codegen]]` steps before they resolve imports of the generated modules, with the build context described under *Admission* below. To run one generator by hand, use #link(<sec:loom-codegen-showcase>)[the direct commands below].
 
 #block(breakable: false)[
 For a package with `Alloc` in its ceiling and a file `schemas/ledger.proto`, `read_plan` in `@vesper-codegen/planning` accepts the following tables in `Loom.toml`.
