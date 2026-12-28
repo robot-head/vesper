@@ -1188,6 +1188,17 @@ fn handle_cost(in a: Ast, inout p: Proof, frame: Scope, e: ExprNode, next: u64) 
     add(inout p, body, clauses)
 }
 
+// Whether an arm's body is the `if guard { body }` that lowering makes of
+// `pattern if guard`: its fallback is a unit with an empty span.
+fn guarded_arm(in a: Ast, body: u32) -> bool {
+    let e = expr_at(in a, body);
+    if e.kind != EX_IF || e.c == none() {
+        return false;
+    }
+    let fallback = expr_at(in a, e.c);
+    fallback.kind == EX_TUPLE && fallback.start == fallback.end
+}
+
 fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[Cost] {
     if id == none() {
         return Option::Some(constant(0));
@@ -1273,6 +1284,9 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     }
     if e.kind == EX_MATCH || e.kind == EX_STRUCT {
         let mut amount = constant(0);
+        // What the guards of the earlier arms spend: each may run and fail
+        // before a later arm is taken.
+        let mut failed = constant(0);
         for i in 0..(list_len(in a, e.b) / PAIR_WORDS) {
             let value = list_at(in a, e.b, inc(i *% PAIR_WORDS));
             let arm_edges = p.edges;
@@ -1283,7 +1297,16 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
                 p.bindings.truncate(mark);
                 return Option::None;
             }
-            let part = match cost(in a, inout p, scope, value, next) {
+            // A guarded arm spends its guard, then its body.
+            let arm = expr_at(in a, value);
+            let guarded = e.kind == EX_MATCH && guarded_arm(in a, value);
+            let test = if guarded {
+                cost(in a, inout p, scope, arm.a, next)
+            } else {
+                Option::Some(constant(0))
+            };
+            let body = if guarded { arm.b } else { value };
+            let part = match cost(in a, inout p, scope, body, next) {
                 Option::Some(v) => v,
                 Option::None => {
                     p.bindings.truncate(mark);
@@ -1292,6 +1315,8 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
             };
             p.bindings.truncate(mark);
             if e.kind == EX_MATCH {
+                failed = seq(inout p, g, failed, test?)?;
+                let part = seq(inout p, g, failed, part)?;
                 if conditional_edge(g, arm_edges, p.edges) {
                     return Option::None;
                 }
