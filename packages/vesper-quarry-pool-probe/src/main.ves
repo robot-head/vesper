@@ -8,6 +8,11 @@
 //   pinsert IDX SEED LEN | pupdate IDX SLOT SEED LEN | pread IDX SLOT
 //   pdecode IDX OFFSET            decode a copy of the page with one byte
 //                                 changed (OFFSET past the page: unchanged)
+//   pfill IDX SEED LEN            pinsert that prints no records
+//   prestore IDX SLOT SEED LEN VACANT
+//                                 the update of a rollback, which may drop
+//                                 trailing one-byte records of value VACANT;
+//                                 prints no records
 //   install POOL IDX | evict POOL PAGEID IDX | info POOL PAGEID | count POOL
 //   fixs POOL PAGEID | fixx POOL PAGEID   push a shared or exclusive pin
 //   unpins POOL | unpina POOL | unpind POOL LSN   release the last pin
@@ -50,6 +55,7 @@ use @vesper/quarry-pool::{
     pool_error_name,
     read_record,
     resident_count,
+    restore_record,
     slot_count,
     unpin_aborted,
     unpin_clean,
@@ -73,6 +79,7 @@ const FIRST_ARG: u64 = 1;
 const SECOND_ARG: u64 = 2;
 const THIRD_ARG: u64 = 3;
 const FOURTH_ARG: u64 = 4;
+const FIFTH_ARG: u64 = 5;
 const CMD_COUNT: Str = "count";
 const CMD_EVICT: Str = "evict";
 const CMD_FIXS: Str = "fixs";
@@ -81,10 +88,12 @@ const CMD_INFO: Str = "info";
 const CMD_INSTALL: Str = "install";
 const CMD_PAGE: Str = "page";
 const CMD_PDECODE: Str = "pdecode";
+const CMD_PFILL: Str = "pfill";
 const CMD_PININSERT: Str = "pininsert";
 const CMD_PINSERT: Str = "pinsert";
 const CMD_POOL: Str = "pool";
 const CMD_PREAD: Str = "pread";
+const CMD_PRESTORE: Str = "prestore";
 const CMD_PUPDATE: Str = "pupdate";
 const CMD_UNPINA: Str = "unpina";
 const CMD_UNPIND: Str = "unpind";
@@ -102,6 +111,8 @@ const NIBBLE_MASK: u64 = 15;
 const BYTE_MASK: u64 = 255;
 const PATTERN_STRIDE: u64 = 31;
 const PAGE_SLOTS: u64 = 4;
+// The length of the record that marks a slot vacant.
+const VACANT_LENGTH: u64 = 1;
 const FIRST_PAGE_ID: u64 = 10;
 const POOL_COUNT: u64 = 2;
 const CHANGED_BYTE_MASK: u8 = 85;
@@ -221,6 +232,12 @@ fn push_pool_error(inout text: ChunkSeq[u8], error: PoolFailure) {
 
 // The header, the sizes and every record of a page.
 fn push_page(inout text: ChunkSeq[u8], in page: SlottedPage) {
+    push_summary(inout text, in page);
+    push_records(inout text, in page);
+}
+
+// The header and the sizes of a page. The checksum covers every record.
+fn push_summary(inout text: ChunkSeq[u8], in page: SlottedPage) {
     let h = page_header(in page);
     push_field(inout text, in "lsn", h.page_lsn);
     push_field(inout text, in "id", h.page_id);
@@ -235,6 +252,9 @@ fn push_page(inout text: ChunkSeq[u8], in page: SlottedPage) {
     push_field(inout text, in "free", free_bytes(in page));
     push_field(inout text, in "count", slot_count(in page));
     text.push(LINE_FEED);
+}
+
+fn push_records(inout text: ChunkSeq[u8], in page: SlottedPage) {
     for i in 0..slot_count(in page) {
         text.extend(in "rec ".as_bytes());
         push_number(inout text, i);
@@ -304,6 +324,8 @@ fn command(inout st: Probe, inout text: ChunkSeq[u8], in words: Slice[ChunkSeq[u
         || word_is(in words, VERB_AT, in CMD_PUPDATE)
         || word_is(in words, VERB_AT, in CMD_PREAD)
         || word_is(in words, VERB_AT, in CMD_PDECODE)
+        || word_is(in words, VERB_AT, in CMD_PFILL)
+        || word_is(in words, VERB_AT, in CMD_PRESTORE)
     {
         page_command(inout st, inout text, in words);
         return;
@@ -339,6 +361,32 @@ fn page_command(
                 put_page(inout st.pages.as_slice_mut(), inout st.dirty, idx, in page);
                 text.extend(in " ok ".as_bytes());
                 push_page(inout text, in page);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_PFILL) {
+        text.extend(in CMD_PFILL.as_bytes());
+        let record = pattern(num(in words, THIRD_ARG), num(in words, SECOND_ARG));
+        match insert_record(inout page, in record.as_slice()) {
+            Result::Ok(slot) => {
+                put_page(inout st.pages.as_slice_mut(), inout st.dirty, idx, in page);
+                text.extend(in " ok ".as_bytes());
+                push_number(inout text, slot);
+                text.push(SPACE);
+                push_summary(inout text, in page);
+            },
+            Result::Err(e) => push_page_error(inout text, e),
+        }
+    } else if word_is(in words, VERB_AT, in CMD_PRESTORE) {
+        text.extend(in CMD_PRESTORE.as_bytes());
+        let record = pattern(num(in words, FOURTH_ARG), num(in words, THIRD_ARG));
+        let vacant = pattern(VACANT_LENGTH, num(in words, FIFTH_ARG));
+        let slot = num(in words, SECOND_ARG);
+        match restore_record(inout page, slot, in record.as_slice(), in vacant.as_slice()) {
+            Result::Ok(_) => {
+                put_page(inout st.pages.as_slice_mut(), inout st.dirty, idx, in page);
+                text.extend(in " ok ".as_bytes());
+                push_summary(inout text, in page);
             },
             Result::Err(e) => push_page_error(inout text, e),
         }
