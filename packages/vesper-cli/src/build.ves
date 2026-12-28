@@ -49,13 +49,16 @@ use @vesper-std/fmt::parse_u64;
 use @vesper-std/fs::{
     IoError,
     arch_name,
+    canonicalize_path,
     create_new,
     error_text,
     is_dir_path,
     is_file_path,
     metadata_path,
+    read_nofollow_limit,
     read_path,
     remove_file,
+    rename_path,
     stderr_accepts_ansi,
     write_path,
     write_stderr,
@@ -120,7 +123,9 @@ use @vesper/driver::{
     Options,
     WindowsSubsystem,
     cmd_build,
+    cmd_emit,
     eq,
+    file_name,
     format_windows_linker_failed,
     has,
     item_count,
@@ -484,6 +489,10 @@ pub fn build_file_size(inout ui: BuildUi, event: Event, in path: Slice[u8], in u
 // extension beside it.
 const DEFAULT_OUTPUT: Str = "a.out";
 const SCRATCH_SUFFIX: Str = ".vesper.o";
+const PARTIAL_PREFIX: Str = ".partial-";
+const SOURCE_SUFFIX: Str = ".ves";
+const MANIFEST_NAME: Str = "Loom.toml";
+const OUTPUT_IS_SOURCE: Str = ": refusing to write output over a source file or manifest";
 // The entry `vesper build` requires.
 const ENTRY: Str = "main";
 // A package is a directory with this manifest.
@@ -2362,6 +2371,79 @@ fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
     build_executable(in o, in input.as_slice(), schema, true, in "".as_bytes(), inout ui)
 }
 
+// `vesper build` and `vesper emit` refuse to write over a source: the exit
+// status when an output option of `args` names one, or `None`.
+pub fn refused_output(in args: Args) -> Option[u64] eff [Ffi[StdFs], Fail[IoError]] {
+    let parsed = parse(in args);
+    if parsed.status != parsed_ok() {
+        return Option::None;
+    }
+    let o = parsed.options;
+    if o.command != cmd_build() && o.command != cmd_emit() {
+        return Option::None;
+    }
+    let input = value(in o, slot_input());
+    let slots: [u64; 3] = [slot_output(), slot_interface(), slot_rust_binding()];
+    for slot in slots {
+        if !has(in o, slot) {
+            continue;
+        }
+        let path = value(in o, slot);
+        if holds_source(in path.as_slice(), in input.as_slice()) {
+            let mut m = ChunkSeq::new[u8]();
+            m.extend(in path.as_slice());
+            m.extend(in OUTPUT_IS_SOURCE.as_bytes());
+            return Option::Some(error(in m.as_slice()));
+        }
+    }
+    Option::None
+}
+
+// The path `path` names once links are followed, or `None` when it names
+// nothing.
+fn existing_path(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+// The device and file numbers of the file at `path`, without reading it.
+fn file_numbers(in path: Slice[u8]) -> Option[(u64, u64)] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, 0);
+        Option::Some((opened.id.dev, opened.id.ino))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Whether writing `path` would replace a source: an existing Vesper source file
+// or manifest, or the input file by any name.
+fn holds_source(in path: Slice[u8], in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let target = match existing_path(in path) {
+        Option::Some(found) => found,
+        Option::None => return false,
+    };
+    let name = file_name(in target.as_slice(), eq(in os_name(), in OS_WINDOWS));
+    if ends_with(in target.as_slice(), in SOURCE_SUFFIX)
+        || target.as_slice()[name.start..name.end].eq(in MANIFEST_NAME.as_bytes())
+    {
+        return true;
+    }
+    let source = match existing_path(in input) {
+        Option::Some(found) => found,
+        Option::None => return false,
+    };
+    match (file_numbers(in target.as_slice()), file_numbers(in source.as_slice())) {
+        (Option::Some(a), Option::Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 // A verified package needs the checked session's merged module just as
 // a single-file build needs its checked source.
 pub fn is_front_build(in args: Args) -> bool eff [Ffi[StdFs]] {
@@ -2921,20 +3003,57 @@ fn retain_interface(sink bytes: ChunkSeq[u8], mark: u64) -> ChunkSeq[u8] {
     copy_interface(in high.as_slice())
 }
 
-// Remove what a failed `build --lib` wrote: the object's path and, when
-// asked for, the interface and the binding (none of them is kept when
-// the library does not compile).
-fn remove_lib_outputs(in o: Options) eff [Ffi[StdFs]] {
-    let object = value(in o, slot_output());
-    remove_quietly(in object.as_slice());
-    if has(in o, slot_interface()) {
-        let interface = value(in o, slot_interface());
-        remove_quietly(in interface.as_slice());
+// The files `build --lib` writes before it moves them to the paths asked for,
+// so that a failed build leaves the outputs of an earlier one. An output which
+// was not asked for is empty.
+struct LibPartials {
+    object: ChunkSeq[u8],
+    interface: ChunkSeq[u8],
+    binding: ChunkSeq[u8],
+}
+
+// The partial file of the output at `path`: beside it, so the rename stays on
+// one file system, and with its extension.
+fn partial_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut partial = ChunkSeq::new[u8]();
+    if path.is_empty() {
+        return partial;
     }
-    if has(in o, slot_rust_binding()) {
-        let binding = value(in o, slot_rust_binding());
-        remove_quietly(in binding.as_slice());
+    let name = file_name(in path, eq(in os_name(), in OS_WINDOWS));
+    let start = if name.found { name.start } else { path.len() };
+    partial.extend(in path[0..start]);
+    partial.extend(in PARTIAL_PREFIX.as_bytes());
+    partial.extend(in path[start..path.len()]);
+    partial
+}
+
+// Remove what a failed `build --lib` wrote.
+fn remove_lib_outputs(in partials: LibPartials) eff [Ffi[StdFs]] {
+    remove_quietly(in partials.object.as_slice());
+    remove_quietly(in partials.interface.as_slice());
+    remove_quietly(in partials.binding.as_slice());
+}
+
+// Move one finished partial to its output. The exit status.
+fn publish_output(in partial: Slice[u8], in path: Slice[u8]) -> u64
+    eff [Ffi[StdFs], Fail[IoError]] {
+    if path.is_empty() {
+        return EXIT_OK;
     }
+    let status = handle Fail[IoError] in {
+        rename_path(in partial, in path);
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(_, _) => EXIT_FAILED,
+    };
+    if status != EXIT_OK {
+        let mut m = ChunkSeq::new[u8]();
+        m.extend(in path);
+        m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+        return error(in m.as_slice());
+    }
+    EXIT_OK
 }
 
 // What `build --lib` refuses before it builds: the library flags that do
@@ -3226,9 +3345,14 @@ fn build_lib_at(
     } else {
         lib_default_name(in named, false)
     };
-    let object = value(in o, slot_output());
-    let interface = value(in o, slot_interface());
-    let binding = value(in o, slot_rust_binding());
+    let output = value(in o, slot_output());
+    let interface_output = value(in o, slot_interface());
+    let binding_output = value(in o, slot_rust_binding());
+    let partials = LibPartials {
+        object: partial_path(in output.as_slice()),
+        interface: partial_path(in interface_output.as_slice()),
+        binding: partial_path(in binding_output.as_slice()),
+    };
     let types = value(in o, slot_rust_types());
     // The `abi` directive of another file of the package, or the refusal
     // of any other directive outside the root module.
@@ -3253,33 +3377,33 @@ fn build_lib_at(
         in triple.as_slice(),
         has(in o, slot_rust_types()),
         in types.as_slice(),
-        in object.as_slice(),
+        in partials.object.as_slice(),
         has(in o, slot_interface()),
-        in interface.as_slice(),
+        in partials.interface.as_slice(),
         has(in o, slot_rust_binding()),
-        in binding.as_slice(),
+        in partials.binding.as_slice(),
         in discovery,
         inout reuse,
     );
     let retained = reuse.retained;
     reset_heap(reuse.scratch);
     if exported == EXPORT_IO {
-        remove_lib_outputs(in o);
+        remove_lib_outputs(in partials);
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        m.extend(in object.as_slice());
+        m.extend(in output.as_slice());
         m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
         return error(in m.as_slice());
     }
     // The planner's refusals carry their own message (`ExportError`).
     if exported == widen_u64(DECLINE_REFUSED) {
-        let refusal = parked_refusal(in object.as_slice());
-        remove_lib_outputs(in o);
+        let refusal = parked_refusal(in partials.object.as_slice());
+        remove_lib_outputs(in partials);
         if !refusal.is_empty() {
             return error(in refusal.as_slice());
         }
     }
     if exported != widen_u64(DECLINE_NONE) {
-        remove_lib_outputs(in o);
+        remove_lib_outputs(in partials);
         let mut m = str_bytes(in LIB_DECLINED);
         push_dec(inout m, exported);
         m.extend(in LIB_DECLINED_END.as_bytes());
@@ -3287,13 +3411,13 @@ fn build_lib_at(
     }
     // The summary's words, read from the parked interface before the
     // request step overwrites it.
-    let (functions, abi, unshared) = match parked_interface(in object.as_slice()) {
+    let (functions, abi, unshared) = match parked_interface(in partials.object.as_slice()) {
         Option::Some(parked) => {
             let i = read_iface(in parked.as_slice());
             (i.fns.len(), abi_version(in i), parked)
         },
         Option::None => {
-            remove_lib_outputs(in o);
+            remove_lib_outputs(in partials);
             return lib_error(in LIB_NO_INTERFACE.as_bytes());
         },
     };
@@ -3304,7 +3428,7 @@ fn build_lib_at(
             Option::Some(front) => request_step_shared_interface(
                 sink front,
                 in triple.as_slice(),
-                in object.as_slice(),
+                in partials.object.as_slice(),
                 optimized,
                 o.embed_abi,
             ),
@@ -3314,9 +3438,9 @@ fn build_lib_at(
         let status = request_step_tensor(
             in input,
             in triple.as_slice(),
-            in object.as_slice(),
+            in partials.object.as_slice(),
             false,
-            in object.as_slice(),
+            in partials.object.as_slice(),
             in tensor_source,
             sink discovery,
             optimized,
@@ -3333,7 +3457,7 @@ fn build_lib_at(
             in contract,
         );
         if bytes.is_empty() {
-            remove_lib_outputs(in o);
+            remove_lib_outputs(in partials);
             return lib_error(in LIB_NO_INTERFACE.as_bytes());
         }
         bytes
@@ -3343,23 +3467,23 @@ fn build_lib_at(
     };
     if requested != OBJECT_BUILT {
         // The object's path holds why no calls input was made.
-        let text = parked_text(in object.as_slice());
-        remove_lib_outputs(in o);
+        let text = parked_text(in partials.object.as_slice());
+        remove_lib_outputs(in partials);
         if requested == EXPORT_IO {
             let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            m.extend(in object.as_slice());
+            m.extend(in output.as_slice());
             m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
             return error(in m.as_slice());
         }
         return lib_error(in text.as_slice());
     }
-    if !apply_target_features(in o, in triple.as_slice(), in object.as_slice()) {
-        remove_lib_outputs(in o);
+    if !apply_target_features(in o, in triple.as_slice(), in partials.object.as_slice()) {
+        remove_lib_outputs(in partials);
         return not_yet_str(in NOT_YET_FEATURES);
     }
     // The request's last word: after every rewrite of its flags.
-    if o.alloc_stats && !park_alloc_stats(in object.as_slice()) {
-        remove_lib_outputs(in o);
+    if o.alloc_stats && !park_alloc_stats(in partials.object.as_slice()) {
+        remove_lib_outputs(in partials);
         return not_yet_str(in NOT_YET_ALLOC_STATS);
     }
     // Step 3: the object, over the request.
@@ -3368,11 +3492,11 @@ fn build_lib_at(
     stats.abi_record = record;
     let progress = begin_codegen_progress(inout ui);
     stats.reporting = progress;
-    let (built, origin) = object_step_with_origin(in object.as_slice(), inout stats);
+    let (built, origin) = object_step_with_origin(in partials.object.as_slice(), inout stats);
     end_codegen_progress(inout ui, progress);
     if built != OBJECT_BUILT {
-        let text = parked_text(in object.as_slice());
-        remove_lib_outputs(in o);
+        let text = parked_text(in partials.object.as_slice());
+        remove_lib_outputs(in partials);
         if build_function_diagnostic(
             inout ui,
             in named,
@@ -3385,10 +3509,29 @@ fn build_lib_at(
         return lib_error(in text.as_slice());
     }
     build_codegen_metrics(inout ui, in stats);
-    build_file_size(inout ui, Event::BuildVizCodegen, in object.as_slice(), in "object bytes");
+    build_file_size(
+        inout ui,
+        Event::BuildVizCodegen,
+        in partials.object.as_slice(),
+        in "object bytes",
+    );
+    // The object last: the interface and binding describe it.
+    let interface_moved = publish_output(
+        in partials.interface.as_slice(),
+        in interface_output.as_slice(),
+    );
+    let binding_moved = publish_output(
+        in partials.binding.as_slice(),
+        in binding_output.as_slice(),
+    );
+    let object_moved = publish_output(in partials.object.as_slice(), in output.as_slice());
+    if interface_moved != EXIT_OK || binding_moved != EXIT_OK || object_moved != EXIT_OK {
+        remove_lib_outputs(in partials);
+        return EXIT_FAILED;
+    }
     if !o.json {
         let mut line = str_bytes(in BUILT);
-        line.extend(in object.as_slice());
+        line.extend(in output.as_slice());
         line.extend(in LIB_SUMMARY_COUNT.as_bytes());
         push_dec(inout line, functions);
         line.extend(in LIB_SUMMARY_FUNCTIONS.as_bytes());
