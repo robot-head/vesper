@@ -51,7 +51,7 @@ use self::{
     call_finish,
     call_reply,
 };
-use self::encoding::read_encoding;
+use self::encoding::{CODING_READ, CODING_UNKNOWN, read_encoding};
 use self::protocol::{
     BASE,
     CLEAR_SCHEME,
@@ -215,6 +215,9 @@ const SCHEME_LOWER: Str = "bearer ";
 const SCHEME_UPPER: Str = "BEARER ";
 const TOKEN_SEPARATOR: u8 = 0x2c;
 const UNAUTHENTICATED: u64 = 16;
+const RESOURCE_EXHAUSTED: u64 = 8;
+const UNIMPLEMENTED: u64 = 12;
+const INTERNAL: u64 = 13;
 
 // RFC 6750 token bytes exclude commas. Compare every configured token,
 // including those following a match, without retaining the allowlist.
@@ -422,9 +425,10 @@ fn validate_messages(
             c.max_message,
             inout len,
         );
-        if len > c.max_message
-            || (kind != OK && (kind != FRAME_COMPRESSED || c.inbound == IDENTITY))
-        {
+        if len > c.max_message {
+            return OVER_LIMIT;
+        }
+        if kind != OK && (kind != FRAME_COMPRESSED || c.inbound == IDENTITY) {
             return BAD_MESSAGE;
         }
         let end = at +% FRAME_HEADER_BYTES +% len;
@@ -438,6 +442,45 @@ fn validate_messages(
         return BAD_MESSAGE;
     }
     OK
+}
+
+// A server answers what is wrong with one request on its own stream, so the
+// other calls of the connection go on. The rest of the request is dropped.
+fn refuse_stream(
+    inout c.{
+        body,
+        can_index,
+        checked,
+        control,
+        cursor,
+        error,
+        half_closed,
+        indexed,
+        max_payload,
+        offset,
+        outbound,
+        reader.stream_id,
+        reply_started,
+        reset_table,
+        response,
+        server,
+        status,
+        unsent
+    }: Call,
+    refusal: u64,
+) -> u64 {
+    c.body.clear();
+    c.cursor = 0;
+    c.checked = 0;
+    // A request whose headers were refused is answered all the same.
+    c.response = true;
+    if !c.reply_started {
+        let replied = call_reply(inout c);
+        if replied != OK {
+            return replied;
+        }
+    }
+    call_finish(inout c, refusal)
 }
 
 fn stream_frame(
@@ -499,7 +542,8 @@ fn stream_frame(
         }
         c.consumed = c.consumed +% charged;
         c.stream_consumed = c.stream_consumed +% charged;
-        if c.server && c.status == UNAUTHENTICATED {
+        // The stream is answered already.
+        if c.server && c.status != UNSET {
             return OK;
         }
         let limit = c.max_message +% FRAME_HEADER_BYTES +% MAX_READ;
@@ -511,10 +555,23 @@ fn stream_frame(
             c.cursor = 0;
         }
         if c.body.len() +% n > limit {
-            return OVER_LIMIT;
+            return if c.server {
+                refuse_stream(inout c, RESOURCE_EXHAUSTED)
+            } else {
+                OVER_LIMIT
+            };
         }
         c.body.extend(in bytes[start..end]);
-        return validate_messages(inout c, frame.end_stream);
+        let checked = validate_messages(inout c, frame.end_stream);
+        if checked == OK || !c.server {
+            return checked;
+        }
+        let refusal = if checked == OVER_LIMIT {
+            RESOURCE_EXHAUSTED
+        } else {
+            INTERNAL
+        };
+        return refuse_stream(inout c, refusal);
     }
     if n > MAX_HEADERS -% c.block.len() {
         return OVER_LIMIT;
@@ -536,8 +593,13 @@ fn stream_frame(
             Result::Err(_) => return BAD_HEADERS,
         };
         c.block.clear();
+        // Decoded all the same, to keep the header table in step.
+        if c.server && c.status != UNSET {
+            return OK;
+        }
         let trailers = c.response;
-        if !read_encoding(inout c, in h, trailers) {
+        let coding = read_encoding(inout c, in h, trailers);
+        if !c.server && coding != CODING_READ {
             return BAD_HEADERS;
         }
         let result = if c.server {
@@ -546,7 +608,11 @@ fn stream_frame(
             headers(inout c, in h, frame.end_stream)
         };
         if result != OK {
-            return result;
+            return if c.server {
+                refuse_stream(inout c, INTERNAL)
+            } else {
+                result
+            };
         }
         if c.server && !authorized(in h, in tokens) {
             let reply = call_reply(inout c);
@@ -554,6 +620,14 @@ fn stream_frame(
                 return reply;
             }
             return call_finish(inout c, UNAUTHENTICATED);
+        }
+        if c.server && coding != CODING_READ {
+            let refusal = if coding == CODING_UNKNOWN {
+                UNIMPLEMENTED
+            } else {
+                INTERNAL
+            };
+            return refuse_stream(inout c, refusal);
         }
         if frame.end_stream {
             return validate_messages(inout c, true);
