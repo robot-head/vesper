@@ -7,7 +7,7 @@ test {
     use self::roots::AmdProduct;
     use self::cbor::decode_whole_at;
     use self::cca_verify::parse_token;
-    use self::chain::{crl_this_update, parse_spki_ec, pem_certificates};
+    use self::chain::{crl_this_update, ec_public_key_from_pem, parse_spki_ec, pem_certificates};
     use self::corim_read::corim_from_bytes;
     use self::der_cert::{parse_crl_this_update, parse_raw_cert, parse_spki_key_bits};
     use self::error::AttestError;
@@ -50,6 +50,11 @@ test {
 
     fn sgx_tcb_info() -> Str {
         "{\"id\":\"SGX\",\"version\":3,\"issueDate\":\"2025-06-19T10:56:11Z\",\"nextUpdate\":\"2025-07-19T10:56:11Z\",\"fmspc\":\"00A067110000\",\"pceId\":\"0000\",\"tcbType\":0,\"tcbEvaluationDataNumber\":17,\"tcbLevels\":[{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":11},{\"svn\":11},{\"svn\":2},{\"svn\":2},{\"svn\":255},{\"svn\":1},{\"svn\":12},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":13},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"SWHardeningNeeded\",\"advisoryIDs\":[\"INTEL-SA-00615\"]},{\"tcb\":{\"sgxtcbcomponents\":[{\"svn\":11},{\"svn\":11},{\"svn\":2},{\"svn\":2},{\"svn\":255},{\"svn\":1},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0},{\"svn\":0}],\"pcesvn\":13},\"tcbDate\":\"2024-03-13T00:00:00Z\",\"tcbStatus\":\"ConfigurationAndSWHardeningNeeded\",\"advisoryIDs\":[\"INTEL-SA-00289\",\"INTEL-SA-00615\"]}]}"
+    }
+
+    // The public key of the Intel SGX root certificate, as a PEM block.
+    fn public_key_pem() -> Str {
+        "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEC6nEwMDIYZOj/iPWsCzaEKi71OiO\nSLRFhWGjbnBVJfVnkY4u3IjkDYYL0MxO4mqsyYjlBalTVYxFP2sJBK5zlA==\n-----END PUBLIC KEY-----\n"
     }
 
     // The offset words of `parse_raw_cert`: a (start, end) pair per part.
@@ -179,6 +184,11 @@ test {
     const DRAWN_WORDS: u64 = 4;
     const LOW_BYTE: u64 = 255;
     const EDIT_KINDS: u64 = 5;
+    // What a drawn edit does; the remaining kind is a splice.
+    const EDIT_WRITE: u64 = 0;
+    const EDIT_WORD: u64 = 1;
+    const EDIT_CUT: u64 = 2;
+    const EDIT_EXTEND: u64 = 3;
     // Where an edit's fields start in its word, above the kind.
     const AT_SHIFT: u32 = 8;
     const VALUE_SHIFT: u32 = 24;
@@ -186,6 +196,13 @@ test {
     const INSERT_SHIFT: u32 = 48;
     // A word holds two CBOR items, each a kind byte and a two-byte argument.
     const ITEM_KINDS: u64 = 7;
+    // What a drawn CBOR item is; the remaining kind is any byte.
+    const ITEM_HEAD: u64 = 0;
+    const ITEM_BYTES: u64 = 1;
+    const ITEM_TEXT: u64 = 2;
+    const ITEM_ARRAY: u64 = 3;
+    const ITEM_MAP: u64 = 4;
+    const ITEM_TAG: u64 = 5;
     const ITEMS_PER_WORD: u64 = 2;
     const ITEM_SHIFT: u32 = 32;
     const ITEM_ARGUMENT_SHIFT: u32 = 8;
@@ -219,13 +236,13 @@ test {
         let kind = modulo(word & LOW_BYTE, EDIT_KINDS);
         let at = wrapping_u16(wrapping_shr_u64(word, AT_SHIFT));
         let value = wrapping_shr_u64(word, VALUE_SHIFT);
-        if kind == 0 {
+        if kind == EDIT_WRITE {
             Damage::Write(at, wrapping_u8(value))
-        } else if kind == 1 {
+        } else if kind == EDIT_WORD {
             Damage::Word(at, wrapping_u32(value))
-        } else if kind == 2 {
+        } else if kind == EDIT_CUT {
             Damage::Cut(at)
-        } else if kind == 3 {
+        } else if kind == EDIT_EXTEND {
             Damage::Extend(wrapping_u8(value))
         } else {
             let to = wrapping_u16(value);
@@ -595,7 +612,6 @@ test {
             inout der.as_slice_mut(),
             inout spans.as_slice_mut(),
         );
-        let _ = decode_pem_public_key(in pem.as_slice(), inout der.as_slice_mut());
         handle Fail[AttestError] in {
             let _ = pem_certificates(in pem.as_slice());
             true
@@ -603,6 +619,35 @@ test {
             return value => value,
             raise(_error, _) => true,
         }
+    }
+
+    // Whether the key block was accepted; `refused` is what a refusal reports.
+    fn key_pem_parses(in pem: Slice[u8], refused: bool) -> bool {
+        handle Fail[AttestError] in {
+            let _ = ec_public_key_from_pem(in pem);
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => refused,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_damaged_public_key_pems_are_decoded_or_refused(
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+    ) -> bool {
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut pem = text_bytes(in public_key_pem());
+        let whole = key_pem_parses(in pem.as_slice(), false);
+        damage(inout pem, in edits);
+        let mut der = ChunkSeq::new[u8]();
+        der.resize(DER_ROOM, 0);
+        let _ = decode_pem_public_key(in pem.as_slice(), inout der.as_slice_mut());
+        whole && key_pem_parses(in pem.as_slice(), true)
     }
 
     // An accepted report holds nothing that writing it out again loses.
@@ -865,17 +910,17 @@ test {
         let kind = modulo(bits & LOW_BYTE, ITEM_KINDS);
         let argument = wrapping_shr_u64(bits, ITEM_ARGUMENT_SHIFT);
         let low = wrapping_u8(argument);
-        if kind == 0 {
+        if kind == ITEM_HEAD {
             Item::Head(wrapping_u8(wrapping_shr_u64(argument, ITEM_ARGUMENT_SHIFT)), low)
-        } else if kind == 1 {
+        } else if kind == ITEM_BYTES {
             Item::Bytes(low)
-        } else if kind == 2 {
+        } else if kind == ITEM_TEXT {
             Item::Text(low)
-        } else if kind == 3 {
+        } else if kind == ITEM_ARRAY {
             Item::Array(low)
-        } else if kind == 4 {
+        } else if kind == ITEM_MAP {
             Item::Map(low)
-        } else if kind == 5 {
+        } else if kind == ITEM_TAG {
             Item::Tag(wrapping_u16(argument))
         } else {
             Item::Any(low)
