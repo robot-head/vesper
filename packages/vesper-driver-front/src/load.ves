@@ -163,6 +163,7 @@ use @vesper/loom-sources::manifest::{
     c_sources,
     ceiling_lists,
     declares_codegen,
+    has_native_code,
     native_code,
 };
 use @vesper/loom-verify::locked_source;
@@ -192,6 +193,7 @@ use self::ceiling::{
     bounds,
     foreign_names,
     import_items,
+    lists_foreign,
 };
 use self::lint_sugar::{
     LintSugarGraph,
@@ -539,6 +541,7 @@ const OPTION_LIKE: Str = "expected a path whose names do not start with `-` or `
 const C_SOURCES_FIELD: Str = "c_sources";
 const CEILING_EXCEEDED: Str = "E0700";
 const NATIVE_UNLISTED: Str = "a package with `vasm`, `objects` or `c_sources` needs an `Ffi[...]` entry in its `capability_ceiling`";
+const NATIVE_UNGRANTED: Str = "the `vasm`, `objects` or `c_sources` of ";
 const NATIVE_FORBIDDEN: Str = "a package with `forbid_unsafe_ffi = true` cannot have `vasm`, `objects` or `c_sources`";
 const NAMED_TWICE: Str = "named twice";
 const NO_FILE: Str = "no such file";
@@ -6218,6 +6221,30 @@ fn package_and_dependencies(in l: Ld, package: u64) -> ChunkSeq[u64] {
     packages
 }
 
+// `package` and all that it depends on, itself or through a dependency.
+fn package_closure(in l: Ld, package: u64) -> ChunkSeq[u64] {
+    let mut packages = ChunkSeq::new[u64]();
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(l.dep_rows.len(), false);
+    let _ = seen.try_set(package, true);
+    packages.push(package);
+    let mut at: u64 = 0;
+    while at < packages.len() {
+        let next = w(in packages.as_slice(), at);
+        at = at +% 1;
+        if let Option::Some(edges) = l.dep_rows.try_get(next) {
+            for row in edges.as_slice() {
+                let found = w(in l.deps.as_slice(), row +% DEP_INDEX);
+                if seen.try_get(found) == Option::Some(false) {
+                    let _ = seen.try_set(found, true);
+                    packages.push(found);
+                }
+            }
+        }
+    }
+    packages
+}
+
 // The package that `package`'s manifest depends on as `name`. An optional
 // dependency that is off is none, also when another package loads it.
 fn dependency_index(in l: Ld, package: u64, in name: Slice[u8]) -> Option[u64] {
@@ -6291,33 +6318,79 @@ fn row_past(
     message
 }
 
-// The manifests and messages, in turn, of the packages with an effect row that
-// names a foreign capability past their own ceiling or past what a package that
-// depends on them grants.
+// What is wrong with the native code that package index `package` names when
+// `limit` is what a dependency edge above it grants; empty when nothing is.
+fn native_past(
+    in l: Ld,
+    package: u64,
+    in limit: Bound,
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if limit.dependency.is_empty()
+        || lists_foreign(in limit.entries.as_slice(), in packages, in names)
+    {
+        return message;
+    }
+    for manifest in l.manifests {
+        if manifest.package == package && has_native_code(in manifest.text.as_slice()) {
+            message.extend(in NATIVE_UNGRANTED.as_bytes());
+            message.extend(in manifest.shown.as_slice());
+            message.extend(
+                in " need an `Ffi[...]` entry in the `effects` of dependency ".as_bytes()
+            );
+            message.extend(in limit.dependency.as_slice());
+            return message;
+        }
+    }
+    message
+}
+
+// What the packages that `limit` of `manifest` bounds take past it; empty when
+// they take nothing. A ceiling bounds the manifest's own package. What a
+// dependency is granted bounds all that comes in with it.
+fn limit_past(
+    in l: Ld,
+    in g: Sg,
+    in manifest: PackageManifest,
+    in limit: Bound,
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let packages = package_and_dependencies(in l, manifest.package);
+    if limit.dependency.is_empty() {
+        return row_past(in l, in g, manifest.package, in limit, in packages.as_slice(), in names);
+    }
+    let Option::Some(first) = dependency_index(
+        in l,
+        manifest.package,
+        in limit.dependency.as_slice(),
+    ) else {
+        return ChunkSeq::new[u8]();
+    };
+    let bounded = package_closure(in l, first);
+    for package in bounded.as_slice() {
+        let native = native_past(in l, package, in limit, in packages.as_slice(), in names);
+        if !native.is_empty() {
+            return native;
+        }
+        let row = row_past(in l, in g, package, in limit, in packages.as_slice(), in names);
+        if !row.is_empty() {
+            return row;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The manifests and messages, in turn, of the packages whose effect rows take a
+// foreign capability past their own ceiling, and of those with a dependency that
+// brings in more than they grant it, in its rows or its native code.
 fn ceiling_errors(in l: Ld, in g: Sg, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u8]] {
     let mut errors = ChunkSeq::new[ChunkSeq[u8]]();
     for manifest in l.manifests {
         let limits = bounds(in manifest.text.as_slice());
-        let packages = package_and_dependencies(in l, manifest.package);
         for limit in limits {
-            let dependency = limit.dependency.as_slice();
-            let mut package = manifest.package;
-            if !dependency.is_empty() {
-                match dependency_index(in l, manifest.package, in dependency) {
-                    Option::Some(found) => {
-                        package = found;
-                    },
-                    Option::None => continue,
-                }
-            }
-            let message = row_past(
-                in l,
-                in g,
-                package,
-                in limit,
-                in packages.as_slice(),
-                in names,
-            );
+            let message = limit_past(in l, in g, in manifest, in limit, in names);
             if !message.is_empty() {
                 errors.push(copy(in manifest.shown.as_slice(), 0, manifest.shown.len()));
                 errors.push(sink message);
