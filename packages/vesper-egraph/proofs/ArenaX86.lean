@@ -21,10 +21,10 @@ inductive Op where
   | clear (dst : Reg)
   | test (r : Reg)
   | cmp (left right : Reg)
-  | setEq (dst : Reg) | setBE (dst : Reg)
+  | setEq (dst : Reg)
   | add (dst src : Reg)
   | sub (dst src : Reg)
-  | divRCX | cmoveR8RDX | cmpRCXOne | setEBXOne | storeSome
+  | div (src : Reg) | cmove (dst src : Reg) | cmpOne (r : Reg) | setEBXOne | storeSome
 
 def wordBytes := 8
 def frameBytes := 0xa8
@@ -59,7 +59,8 @@ def modRM (mode : Nat) (reg base : Reg) : UInt8 :=
 
 def mem (opcode : UInt8) (reg base : Reg) (off : Nat) : List UInt8 :=
   let mode := if off == 0 then 0 else if off ≤ maxDisp8 then disp8 else disp32
-  let sib := if base == .sp then [rspSib] else []
+  -- A base whose low bits match RSP's (RSP and R12) takes a SIB byte.
+  let sib := if base.ctorIdx % regBank == Reg.sp.ctorIdx then [rspSib] else []
   let disp := if mode == 0 then [] else if mode == disp8 then [off.toUInt8] else little32 off.toUInt32
   [rex true reg base, opcode, modRM mode reg base] ++ sib ++ disp
 
@@ -84,20 +85,17 @@ def group1Imm32 : UInt8 := 0x81
 def group1Imm8 : UInt8 := 0x83
 def testRM : UInt8 := 0x85
 def setEqual : UInt8 := 0x94
-def setBelowEqual : UInt8 := 0x96
 def subRspModRM : UInt8 := 0xec
 def addRspModRM : UInt8 := 0xc4
 def movFromRM : UInt8 := 0x8b
 def lea : UInt8 := 0x8d
 def addRM : UInt8 := 0x01
 def group3 : UInt8 := 0xf7
-def divRcxModRM : UInt8 := 0xf1
-def rexWideR : UInt8 := 0x4c
-def cmoveR8RdxModRM : UInt8 := 0xc2
-def cmpRcxModRM : UInt8 := 0xf9
+-- The ModRM register field extends the opcode: /6 is DIV and /7 is CMP.
+def divExtension : Reg := .si
+def cmpExtension : Reg := .di
 def movEbxImm32 : UInt8 := 0xbb
 def movImmToRM : UInt8 := 0xc7
-def jumpEqual : UInt8 := 0x84
 def jumpNotEqual : UInt8 := 0x85
 def jumpAbove : UInt8 := 0x87
 def jumpNear : UInt8 := 0xe9
@@ -117,12 +115,11 @@ def op : Op → List UInt8
   | .test r => binary testRM r r
   | .cmp l r => binary cmpRM l r
   | .setEq d => setcc setEqual d
-  | .setBE d => setcc setBelowEqual d
   | .add d s => binary addRM d s
   | .sub d s => binary subRM d s
-  | .divRCX => [rexWide, group3, divRcxModRM]
-  | .cmoveR8RDX => [rexWideR, escape, cmove, cmoveR8RdxModRM]
-  | .cmpRCXOne => [rexWide, group1Imm8, cmpRcxModRM, someTag.toUInt8]
+  | .div s => binary group3 s divExtension
+  | .cmove d s => [rex true d s, escape, cmove, modRM direct d s]
+  | .cmpOne r => binary group1Imm8 r cmpExtension ++ [someTag.toUInt8]
   | .setEBXOne => [movEbxImm32] ++ little32 someTag.toUInt32
   | .storeSome => mem movImmToRM .ax .sp someSlot ++ little32 someTag.toUInt32
 
@@ -130,24 +127,20 @@ end Encoding
 
 inductive Label where
   | entry | noDiv | divide | alignTest | invalid | allocate | checkSize
-  | resume | gotSome | sizeTest | checkLimit | badAddress | accept | tagTest
-  | gotNone | limitTest | good | overflow | epilogue | reject | trap | pack | fail
+  | checkLimit | pack | fail | resume | gotSome | tagTest | reject | epilogue | trap
 
 def Label.pc : Label → Nat
-  | .entry => 0 | .noDiv => 0x53 | .divide => 0x5d | .alignTest => 0x6b
-  | .invalid => 0x77 | .allocate => 0x8f | .checkSize => 0xd3 | .resume => 0xd8
-  | .gotSome => 0xfb | .sizeTest => 0x100 | .checkLimit => 0x10f | .badAddress => 0x114
-  | .accept => 0x119 | .tagTest => 0x135 | .gotNone => 0x141 | .limitTest => 0x146
-  | .good => 0x157 | .overflow => 0x15c | .epilogue => 0x161 | .reject => 0x1b0
-  | .trap => 0x1c5 | .pack => 0x1c7 | .fail => 0x1eb
+  | .entry => 0 | .noDiv => 0x4a | .divide => 0x52 | .alignTest => 0x5d
+  | .invalid => 0x66 | .allocate => 0x7b | .checkSize => 0xad | .checkLimit => 0xb6
+  | .pack => 0xc4 | .fail => 0xe2 | .resume => 0xf4 | .gotSome => 0x107
+  | .tagTest => 0x11d | .reject => 0x126 | .epilogue => 0x131 | .trap => 0x174
 
 def layout : List Label :=
-  [.entry, .noDiv, .divide, .alignTest, .invalid, .allocate, .checkSize,
-   .resume, .gotSome, .sizeTest, .checkLimit, .badAddress, .accept, .tagTest,
-   .gotNone, .limitTest, .good, .overflow, .epilogue, .reject, .trap, .pack, .fail]
+  [.entry, .noDiv, .divide, .alignTest, .invalid, .allocate, .checkSize, .checkLimit,
+   .pack, .fail, .resume, .gotSome, .tagTest, .reject, .epilogue, .trap]
 
 inductive Exit where
-  | je (yes no : Label) | jne (yes no : Label) | ja (yes no : Label)
+  | jne (yes no : Label) | ja (yes no : Label)
   | jmp (target : Label) | fall (target : Label) | ret | ud2
 
 def saveBX := 0x78
@@ -164,51 +157,39 @@ def block : Label → List Op × Exit
   | .entry =>
     ([.subRsp, .store .sp saveBX .bx, .store .sp saveR12 .r12,
       .store .sp saveR13 .r13, .store .sp saveR14 .r14, .store .sp saveR15 .r15,
-      .test .r8, .setEq .ax, .store .sp outSlot .di, .mov .bx .si,
-      .store .sp amountSlot .dx, .store .sp limitSlot .cx, .mov .r13 .r8,
-      .test .ax], .je .divide .noDiv)
-  | .noDiv => ([.clear .ax, .mov .r14 .ax], .jmp .alignTest)
-  | .divide => ([.mov .ax .bx, .mov .cx .r13, .clear .dx, .divRCX, .mov .r14 .dx], .fall .alignTest)
-  | .alignTest => ([.mov .ax .r13, .test .ax], .jne .allocate .invalid)
+      .test .r8, .store .sp outSlot .di, .mov .bx .si,
+      .store .sp amountSlot .dx, .store .sp limitSlot .cx, .mov .r13 .r8],
+      .jne .divide .noDiv)
+  | .noDiv => ([.clear .r14], .jmp .alignTest)
+  | .divide => ([.mov .ax .bx, .clear .dx, .div .r13, .mov .r14 .dx], .fall .alignTest)
+  | .alignTest => ([.test .r13], .jne .allocate .invalid)
   | .invalid =>
-    ([.mov .ax .bx, .lea .cx 0, .clear .dx, .store .sp 0 .dx,
-      .mov .r12 .cx, .mov .r13 .ax], .jmp .resume)
+    ([.lea .ax 0, .clear .cx, .store .sp 0 .cx, .mov .r12 .ax, .mov .r13 .bx], .jmp .resume)
   | .allocate =>
-    ([.mov .ax .bx, .load .cx .sp amountSlot, .mov .dx .r13, .mov .si .r14,
-      .test .si, .setEq .di, .clear .r8, .sub .dx .si, .test .di, .cmoveR8RDX,
-      .add .r8 .ax, .add .cx .r8, .cmp .ax .r8, .setBE .ax, .mov .r15 .r8,
-      .mov .r12 .cx, .test .ax], .je .badAddress .checkSize)
-  | .checkSize => ([], .jmp .sizeTest)
-  | .resume =>
-    ([.mov .ax .r12, .load .cx .ax 0, .load .ax .ax wordBytes, .cmpRCXOne,
-      .setEq .dx, .mov .r15 .cx, .mov .r14 .ax, .test .dx], .je .tagTest .gotSome)
-  | .gotSome => ([], .jmp .accept)
-  | .sizeTest => ([.mov .ax .r15, .mov .cx .r12, .cmp .ax .cx], .ja .overflow .checkLimit)
-  | .checkLimit => ([], .jmp .limitTest)
-  | .badAddress => ([], .jmp .overflow)
-  | .accept =>
-    ([.mov .ax .bx, .mov .cx .r13, .mov .dx .r14, .sub .cx .ax,
-      .setEBXOne, .mov .r12 .dx, .mov .r14 .cx], .jmp .epilogue)
-  | .tagTest => ([.mov .ax .r15, .test .ax], .jne .trap .gotNone)
-  | .gotNone => ([], .jmp .reject)
-  | .limitTest => ([.load .ax .sp limitSlot, .mov .cx .r12, .cmp .cx .ax], .ja .fail .good)
-  | .good => ([], .jmp .pack)
-  | .overflow => ([], .jmp .fail)
-  | .epilogue =>
-    ([.load .ax .sp outSlot, .mov .cx .bx, .mov .dx .r12, .mov .si .r13, .mov .di .r14,
-      .store .ax 0 .cx, .store .ax wordBytes .dx, .store .ax (2 * wordBytes) .si,
-      .store .ax (3 * wordBytes) .di, .clear .ax, .load .bx .sp saveBX, .load .r12 .sp saveR12,
-      .load .r13 .sp saveR13, .load .r14 .sp saveR14, .load .r15 .sp saveR15, .addRsp], .ret)
-  | .reject =>
-    ([.clear .ax, .clear .cx, .mov .bx .cx, .mov .r12 .ax,
-      .mov .r13 .ax, .mov .r14 .ax], .jmp .epilogue)
-  | .trap => ([], .ud2)
+    ([.load .ax .sp amountSlot, .test .r14, .setEq .cx, .clear .dx, .mov .si .r13,
+      .sub .si .r14, .test .cx, .cmove .dx .si, .mov .r15 .bx, .add .r15 .dx,
+      .mov .r12 .r15, .add .r12 .ax, .cmp .bx .r15], .ja .fail .checkSize)
+  | .checkSize => ([.cmp .r15 .r12], .ja .fail .checkLimit)
+  | .checkLimit => ([.load .ax .sp limitSlot, .cmp .r12 .ax], .ja .fail .pack)
   | .pack =>
-    ([.mov .ax .r15, .mov .cx .r12, .lea .dx someSlot, .storeSome,
-      .store .sp (someSlot + wordBytes) .ax, .mov .r12 .dx, .mov .r13 .cx], .jmp .resume)
+    ([.mov .r13 .r12, .lea .ax someSlot, .storeSome,
+      .store .sp (someSlot + wordBytes) .r15, .mov .r12 .ax], .jmp .resume)
   | .fail =>
-    ([.mov .ax .bx, .lea .cx failedSlot, .clear .dx, .store .sp failedSlot .dx,
-      .mov .r12 .cx, .mov .r13 .ax], .jmp .resume)
+    ([.lea .ax failedSlot, .clear .cx, .store .sp failedSlot .cx,
+      .mov .r12 .ax, .mov .r13 .bx], .fall .resume)
+  | .resume =>
+    ([.load .r15 .r12 0, .load .r14 .r12 wordBytes, .cmpOne .r15], .jne .tagTest .gotSome)
+  | .gotSome =>
+    ([.mov .ax .r13, .sub .ax .bx, .setEBXOne, .mov .r12 .r14, .mov .r14 .ax], .jmp .epilogue)
+  | .tagTest => ([.test .r15], .jne .trap .reject)
+  | .reject =>
+    ([.clear .r12, .clear .bx, .mov .r13 .r12, .mov .r14 .r12], .fall .epilogue)
+  | .epilogue =>
+    ([.load .ax .sp outSlot, .store .ax 0 .bx, .store .ax wordBytes .r12,
+      .store .ax (2 * wordBytes) .r13, .store .ax (3 * wordBytes) .r14, .clear .ax,
+      .load .bx .sp saveBX, .load .r12 .sp saveR12, .load .r13 .sp saveR13,
+      .load .r14 .sp saveR14, .load .r15 .sp saveR15, .addRsp], .ret)
+  | .trap => ([], .ud2)
 
 def rel32Bytes := 4
 
@@ -218,7 +199,6 @@ def endBytes (pc : Nat) (e : Exit) : List UInt8 × Bool :=
     (code ++ Encoding.little32 (target.pc.toUInt32 - after.toUInt32),
      fall.all fun l => l.pc == after)
   match e with
-  | .je y n => jump [Encoding.escape, Encoding.jumpEqual] y (some n)
   | .jne y n => jump [Encoding.escape, Encoding.jumpNotEqual] y (some n)
   | .ja y n => jump [Encoding.escape, Encoding.jumpAbove] y (some n)
   | .jmp y => jump [Encoding.jumpNear] y none
@@ -359,8 +339,8 @@ def arith (m : Machine) (d s : Reg) (f : UInt64 → UInt64 → UInt64) : Machine
 
 -- With RDX cleared, the unsigned 128-bit dividend is exactly RAX and
 -- the quotient necessarily fits. Reject any use outside this domain.
-def divide (m : Machine) : Machine :=
-  match m.regs .dx, m.regs .ax, m.regs .cx with
+def divide (m : Machine) (src : Reg) : Machine :=
+  match m.regs .dx, m.regs .ax, m.regs src with
   | .word hi, .word lo, .word divisor =>
     { (m.write .ax (.word (lo / divisor))).write .dx (.word (lo % divisor)) with
       flags := none, valid := m.valid && hi == 0 && divisor != 0 }
@@ -380,15 +360,14 @@ def step (m : Machine) : Op → Machine
   | .test r => m.compare (m.regs r) (.word 0)
   | .cmp l r => m.compare (m.regs l) (m.regs r)
   | .setEq d => m.setcc d Flags.zero
-  | .setBE d => m.setcc d Flags.belowEq
   | .add d s => m.arith d s (· + ·)
   | .sub d s => m.arith d s (· - ·)
-  | .divRCX => m.divide
-  | .cmoveR8RDX =>
-    match m.flags, m.regs .dx, m.regs .r8 with
-    | some f, .word x, .word y => m.write .r8 (.word (if f.zero then x else y))
+  | .div s => m.divide s
+  | .cmove d s =>
+    match m.flags, m.regs s, m.regs d with
+    | some f, .word x, .word y => m.write d (.word (if f.zero then x else y))
     | _, _, _ => m.fault
-  | .cmpRCXOne => m.compare (m.regs .cx) (.word someTag)
+  | .cmpOne r => m.compare (m.regs r) (.word someTag)
   | .setEBXOne => m.write .bx (.word someTag)
   | .storeSome => m.store .sp someSlot (.word someTag)
 
@@ -429,7 +408,6 @@ def execute (c : Caller) (program : Label → List Op × Exit) :
       | some f => if test f then go yes else go no
       | none => none
     match edge with
-    | .je y n => branch Flags.zero y n
     | .jne y n => branch Flags.zero n y
     | .ja y n => branch Flags.belowEq n y
     | .jmp y | .fall y => go y
@@ -454,22 +432,23 @@ def isZeroBit (b : Bool) : Bool := ((if b then 1 else 0 : UInt64) == 0)
 
 def reduced (c : Caller) (a n l k r : UInt64) (ok : Bool) : Option Observation :=
   let padding := if isZeroBit (r == 0) then k - r else 0
-  let addr := padding + a
-  let next := n + addr
+  let addr := a + padding
+  let next := addr + n
   let fail := if ok then some (expected c none) else none
   if k == 0 then fail
-  else if isZeroBit (decide (a ≤ addr)) then fail
-  else if decide (addr ≤ next) then
-    if decide (next ≤ l) then
-      if ok then some (expected c (some (addr, next, next - a))) else none
+  else if decide (a ≤ addr) then
+    if decide (addr ≤ next) then
+      if decide (next ≤ l) then
+        if ok then some (expected c (some (addr, next, next - a))) else none
+      else fail
     else fail
   else fail
 
 x86_execution_budget
 theorem execute_blocks (c : Caller) (a n l k : UInt64) :
     execute c block layout.length .entry (initial c a n l k) =
-      if isZeroBit (k == 0) then reduced c a n l k (a % k) (k != 0)
-      else reduced c a n l k 0 true := by rfl
+      if k == 0 then reduced c a n l k 0 true
+      else reduced c a n l k (a % k) (k != 0) := by rfl
 
 theorem isZeroBit_eq (b : Bool) : isZeroBit b = !b := by cases b <;> rfl
 
@@ -483,7 +462,5 @@ theorem emitted_result (c : Caller) (start amount limit alignment : UInt64) :
   by_cases hz : start % alignment = 0 <;>
     simp [ha, hz, reduced, isZeroBit_eq, Vesper.dispatch_arena, Id.run, pure, bind,
       UInt64.add_comm] <;> (repeat' split) <;> simp_all
-  rename_i hlt h
-  exact False.elim ((UInt64.not_lt.mpr h.1.1) hlt)
 
 end VesperProofs.ArenaX86

@@ -134,6 +134,7 @@ private theorem priorityCount_succ (word : BitVec 64) (i : Nat) :
 
 theorem priorityCount_matches_clz (word : BitVec 64) :
     priorityCount word 64 = word.clz.setWidth 32 := by
+  rw [BitVec.clz_eq_clzAuxRec]
   exact priorityCount_succ word (64 - 1)
 
 end Vesper.SortDepthCount

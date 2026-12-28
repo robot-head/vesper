@@ -1,0 +1,204 @@
+// Encode the VLDI inputs in byte order. Host paths, output paths and step
+// authority are deliberately absent. A hit goes through the same source,
+// map and effect checks as a fresh execution.
+use @vesper-codegen/planning::build_request::REQUEST_VERSION;
+use @vesper-codegen/planning::derivation::{
+    ARTIFACT_DOMAIN,
+    Input,
+    Setting,
+    Span,
+    encode,
+    strictly_before,
+};
+use @vesper-codegen/planning::invocation::encode as encode_invocation;
+use @vesper-codegen/planning::plan::Span as ArgSpan;
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/hash-sys::hash;
+use @vesper-std/hash::blake3::{digest_bytes, digest_hex};
+use @vesper-std/sugar::guard;
+use @vesper/loom-host::{Determinism, ResourceLimits};
+use @vesper/loom-host::identity::{mapped_objects, names_mapped_objects, target_name};
+use @vesper/loom-transport::flat::{Invocation, PROTOCOL_VERSION};
+use self::cache::{BuildFailure, failure};
+
+const MAX_KEY_BYTES: u64 = 2097152;
+const INVALID_KEY: Str = "schema derivation inputs are invalid or exceed the size limit";
+const INVALID_INVOCATION: Str = "cannot encode schema invocation";
+
+pub struct Derivation {
+    builder: Span,
+    version: Span,
+    labels: ChunkSeq[u8],
+    options: ChunkSeq[Setting],
+    names: ChunkSeq[Input],
+    ids: ChunkSeq[u8],
+}
+
+fn label(inout labels: ChunkSeq[u8], in value: Slice[u8]) -> Span {
+    let start = labels.len();
+    labels.extend(in value);
+    Span { start, end: labels.len() }
+}
+
+pub fn new_derivation(in builder: Str, in version: Str) -> Derivation {
+    let mut labels = ChunkSeq::new[u8]();
+    let name = label(inout labels, in builder.as_bytes());
+    let release = label(inout labels, in version.as_bytes());
+    Derivation {
+        builder: name,
+        version: release,
+        labels,
+        options: ChunkSeq::new[Setting](),
+        names: ChunkSeq::new[Input](),
+        ids: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn add_option(inout d.{labels, options}: Derivation, in name: Slice[u8], in bytes: Slice[u8]) {
+    let key = label(inout d.labels, in name);
+    let value = label(inout d.labels, in bytes);
+    insert_option(inout d, Setting { key, value });
+}
+
+fn insert_option(inout d.{labels, options}: Derivation, setting: Setting) {
+    let mut at = d.options.len();
+    d.options.push(setting);
+    while at > 0 {
+        let prior = d.options.try_get(at -% 1).unwrap_or(setting);
+        if !strictly_before(in d.labels.as_slice(), setting.key, prior.key) {
+            break;
+        }
+        d.options.try_set(at, prior);
+        at = at -% 1;
+    }
+    d.options.try_set(at, setting);
+}
+
+pub fn add_input_object(
+    inout d.{labels, names, ids}: Derivation,
+    in name: Slice[u8],
+    in id: Slice[u8],
+) {
+    let key = label(inout d.labels, in name);
+    let input = Input { name: key, object_offset: d.ids.len() };
+    d.ids.extend(in id);
+    let mut at = d.names.len();
+    d.names.push(input);
+    while at > 0 {
+        let prior = d.names.try_get(at -% 1).unwrap_or(input);
+        if !strictly_before(in d.labels.as_slice(), key, prior.name) {
+            break;
+        }
+        d.names.try_set(at, prior);
+        at = at -% 1;
+    }
+    d.names.try_set(at, input);
+}
+
+fn number(inout d.{labels, options}: Derivation, in name: Str, value: u64) {
+    let key = label(inout d.labels, in name.as_bytes());
+    let start = d.labels.len();
+    write_u64(inout d.labels, value);
+    let span = Span { start, end: d.labels.len() };
+    insert_option(inout d, Setting { key, value: span });
+}
+
+// The executable maps include this runner (including the CAS and sandbox
+// implementation) and the Wasmtime library. Include their bytes, in stable
+// path order. If the host cannot measure them the step can still execute,
+// but it must neither read nor publish derivation records.
+pub fn add_host_identity(inout d.{labels, options}: Derivation) -> bool
+    eff [Ffi[StdFs], Ffi[Blake3]] {
+    if !names_mapped_objects() {
+        return false;
+    }
+    guard let Option::Some(paths) = mapped_objects() else {
+        return false;
+    };
+    let mut listing = ChunkSeq::new[u8]();
+    for path in paths.as_slice() {
+        let bytes = handle Fail[IoError] in {
+            read_path(in path.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => ChunkSeq::new[u8](),
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        digest_bytes(hash(in bytes.as_slice()), inout listing);
+    }
+    let mut identity = String::new();
+    digest_hex(hash(in listing.as_slice()), inout identity);
+    add_option(inout d, in "engine.dependencies".as_bytes(), in identity.as_bytes());
+    add_option(inout d, in "engine.host-target".as_bytes(), in target_name().as_bytes());
+    true
+}
+
+pub fn add_sandbox_options(
+    inout d.{labels, options}: Derivation,
+    det: Determinism,
+    limits: ResourceLimits,
+) {
+    number(inout d, in "vlb.request-version", REQUEST_VERSION);
+    number(inout d, in "sandbox.protocol", widen_u64(PROTOCOL_VERSION));
+    number(inout d, in "determinism.wall-clock-ns", det.wall_clock_ns);
+    number(inout d, in "determinism.monotonic-ns", det.monotonic_ns);
+    number(inout d, in "determinism.random-seed", det.random_seed);
+    number(inout d, in "limits.fuel", limits.fuel);
+    number(inout d, in "limits.max-memory-bytes", limits.max_memory_bytes);
+    number(inout d, in "limits.max-table-elements", limits.max_table_elements);
+    number(inout d, in "limits.max-instances", limits.max_instances);
+    number(inout d, in "limits.max-memories", limits.max_memories);
+    number(inout d, in "limits.max-tables", limits.max_tables);
+    number(inout d, in "limits.max-stdio-bytes", limits.max_stdio_bytes);
+    number(inout d, in "limits.max-output-bytes", limits.max_output_bytes);
+    number(inout d, in "limits.max-output-entries", limits.max_output_entries);
+    number(inout d, in "limits.wall-clock-backstop-ns", limits.wall_clock_ns);
+    let transport = limits.transport;
+    number(inout d, in "limits.transport.max-tokens", transport.max_tokens);
+    number(inout d, in "limits.transport.max-text-bytes", transport.max_text_bytes);
+    number(inout d, in "limits.transport.max-scopes-per-token", transport.max_scopes_per_token);
+    number(inout d, in "limits.transport.max-total-scopes", transport.max_total_scopes);
+    number(inout d, in "limits.transport.max-diagnostics", transport.max_diagnostics);
+}
+
+pub fn encode_derivation(in d: Derivation) -> ChunkSeq[u8] eff [Fail[BuildFailure]] {
+    match encode(
+        ARTIFACT_DOMAIN,
+        d.builder,
+        d.version,
+        Option::None,
+        in d.labels.as_slice(),
+        in d.options.as_slice(),
+        in d.names.as_slice(),
+        in d.ids.as_slice(),
+        MAX_KEY_BYTES,
+    ) {
+        Option::Some(bytes) => bytes,
+        Option::None => Fail::raise(failure(in INVALID_KEY.as_bytes())),
+    }
+}
+
+pub fn canonical_invocation(in inv: Invocation) -> ChunkSeq[u8] eff [Fail[BuildFailure]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in inv.entry.as_slice());
+    let entry = ArgSpan { start: 0, end: bytes.len() };
+    let mut args = ChunkSeq::new[ArgSpan]();
+    for arg in inv.args.as_slice() {
+        let start = bytes.len();
+        bytes.extend(in arg.as_slice());
+        args.push(ArgSpan { start, end: bytes.len() });
+    }
+    match encode_invocation(
+        in bytes.as_slice(),
+        entry,
+        in args.as_slice(),
+        args.len(),
+        MAX_KEY_BYTES,
+    ) {
+        Option::Some(encoded) => encoded,
+        Option::None => Fail::raise(failure(in INVALID_INVOCATION.as_bytes())),
+    }
+}

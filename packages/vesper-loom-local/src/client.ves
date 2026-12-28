@@ -1,5 +1,6 @@
-// The publisher's side of the registry's write endpoints. It speaks to this
-// machine only: the registry it is for is a test one.
+// The publisher's side of the registry's write endpoints: over `https`, the
+// server verified against the system's roots, or over plain HTTP to a test
+// registry on this machine.
 use self::api::{PUBLISH_ACTION, YANK_ACTION, after, object_of, url_of};
 use @vesper-std/env::var_bytes;
 use @vesper/crypto::{CryptoError, random};
@@ -15,13 +16,14 @@ use @vesper/loom-auth::{
     parsed_object,
     text_claim,
 };
-use @vesper/loom-fetch::{UrlFault, parse_url};
+use @vesper/loom-fetch::{Limits, Roots, Url, UrlFault, no_roots, parse_url, submit, system_roots};
 use @vesper/loom-publish::{PublishError, Upload, read_upload};
 use @vesper/loom-vpkg::{VpkgError, pack_dir};
 use @vesper/tool-kit::{print, push_decimal, same};
-use self::http::{HttpRequest, LOOPBACK, Reply, STATUS_CREATED, STATUS_OK, call};
+use self::http::{HttpRequest, Reply, STATUS_CREATED, STATUS_OK, request_bytes};
 use self::keys::{AUDIENCE, IDENTITY_ISSUER, identity_seed};
 use self::release::{now, say};
+use self::site::server_url;
 
 // The variable a publisher's identity token is read from, as a CI job's is.
 const TOKEN_VARIABLE: Str = "VESPER_ID_TOKEN";
@@ -29,6 +31,10 @@ const SEED_BYTES: u64 = 32;
 const ID_BYTES: u64 = 16;
 // The longest wait for an answer: a commit compiles the upload first.
 const ANSWER_MS: u64 = 1800000;
+// The longest wait for a connection, and the most of an answer that is read: a
+// refused build's report.
+const CONNECT_MS: u64 = 10000;
+const ANSWER_BYTES: u64 = 4194304;
 const EXCHANGE_PATH: Str = "/v1/auth/oidc/exchange";
 const BEGIN_PATH: Str = "/v1/publish/begin";
 const UPLOAD_PATH: Str = "/v1/publish/upload/";
@@ -73,10 +79,10 @@ fn fill_random(inout r#out: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
     }
 }
 
-// One publisher's exchange with a registry: the key it made for it, and the
-// capability token once there is one.
+// One publisher's exchange with a registry: where it is, the key it made for
+// it, and the capability token once there is one.
 struct Session {
-    port: u64,
+    base: ChunkSeq[u8],
     seed: ChunkSeq[u8],
     token: ChunkSeq[u8],
 }
@@ -102,7 +108,7 @@ fn sends(
     let id = base64url(in nonce.as_slice());
     let proven = Request {
         method: copy_of(in method.as_bytes()),
-        url: url_of(session.port, in path),
+        url: url_of(in session.base.as_slice(), in path),
         token: copy_of(in session.token.as_slice()),
     };
     let proof = mint_proof(in proven, in id.as_slice(), time, in session.seed.as_slice());
@@ -118,8 +124,7 @@ fn sends(
         proof,
         body,
     };
-    if !call(session.port, in request, ANSWER_MS, inout reply) {
-        say(inout message, in "the registry did not answer");
+    if !exchanged(in session.base.as_slice(), in request, inout reply, inout message) {
         return false;
     }
     if reply.status == wanted {
@@ -140,27 +145,57 @@ fn sends(
     false
 }
 
-// The port of the registry at `url`, which must be on this machine; 0
-// otherwise.
-fn local_port(in url: Slice[u8], inout message: ChunkSeq[u8]) -> u64 {
-    let parsed: Result[u64, UrlFault] = match parse_url(in url) {
-        Result::Ok(found) => {
-            if !found.secure && same(in found.host.as_slice(), in LOOPBACK.as_bytes()) {
-                Result::Ok(found.port)
-            } else {
-                Result::Ok(0)
-            }
+// Sends `request` to the server at `base` and reads its answer into `reply`.
+fn exchanged(
+    in base: Slice[u8],
+    in request: HttpRequest,
+    inout reply: Reply,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[FetchSys]] {
+    let parsed: Result[Url, UrlFault] = parse_url(in base);
+    let Result::Ok(url) = parsed else {
+        say(inout message, in "the registry did not answer");
+        return false;
+    };
+    let roots: Roots = if url.secure {
+        match system_roots() {
+            Result::Ok(found) => found,
+            Result::Err(_) => {
+                say(
+                    inout message,
+                    in "this system has no root certificates to check the server with",
+                );
+                return false;
+            },
+        }
+    } else {
+        no_roots()
+    };
+    let bytes = request_bytes(in request, in url.host.as_slice());
+    let limits = Limits { max_bytes: ANSWER_BYTES, connect_ms: CONNECT_MS, io_ms: ANSWER_MS };
+    match submit(in url, in roots, in bytes.as_slice(), limits) {
+        Result::Ok(response) => {
+            reply.status = response.status;
+            reply.body.clear();
+            reply.body.extend(in response.body.as_slice());
+            true
         },
-        Result::Err(fault) => Result::Err(fault),
-    };
-    let port = match parsed {
-        Result::Ok(port) => port,
-        Result::Err(_) => 0,
-    };
-    if port == 0 {
-        say(inout message, in "the registry must be at http://127.0.0.1:PORT");
+        Result::Err(error) => {
+            say(inout message, in "the registry did not answer: ");
+            message.extend(in error.message.as_slice());
+            false
+        },
     }
-    port
+}
+
+// The URL of the registry `url` names; empty, with why in `message`, when it is
+// not one to speak to.
+fn registry_at(in url: Slice[u8], inout message: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let base = server_url(in url);
+    if base.is_empty() {
+        say(inout message, in "the registry must be at https://HOST, or http://127.0.0.1:PORT");
+    }
+    base
 }
 
 // Trades the identity token for a capability token for `action` on `name`.
@@ -226,8 +261,8 @@ fn manifest_of(in archive: Slice[u8], inout found: ChunkSeq[Upload]) {
 // Publishes the package in `package` to the registry at `url`.
 pub fn uploads(in url: Slice[u8], in package: Slice[u8], inout message: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
-    let port = local_port(in url, inout message);
-    if port == 0 {
+    let base = registry_at(in url, inout message);
+    if base.is_empty() {
         return false;
     }
     let mut archive = ChunkSeq::new[u8]();
@@ -243,7 +278,7 @@ pub fn uploads(in url: Slice[u8], in package: Slice[u8], inout message: ChunkSeq
         say(inout message, in "cannot pack the package directory");
         return false;
     };
-    let mut session = Session { port, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
+    let mut session = Session { base, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
     if !signs_in(inout session, in PUBLISH_ACTION, in upload.name.as_slice(), inout message) {
         return false;
     }
@@ -308,11 +343,11 @@ pub fn yanks_at(
     in reason: Slice[u8],
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
-    let port = local_port(in url, inout message);
-    if port == 0 {
+    let base = registry_at(in url, inout message);
+    if base.is_empty() {
         return false;
     }
-    let mut session = Session { port, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
+    let mut session = Session { base, seed: ChunkSeq::new[u8](), token: ChunkSeq::new[u8]() };
     if !signs_in(inout session, in YANK_ACTION, in name, inout message) {
         return false;
     }

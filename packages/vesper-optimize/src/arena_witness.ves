@@ -1,0 +1,105 @@
+// Observe the closed tail-arena pass without changing selection, extraction
+// or installation. Retain the request before its source operands disappear,
+// then read both installed words back from the typed AST.
+use @vesper/ast::Ast;
+use @vesper/egraph::arena::ArenaRequest;
+use @vesper/egraph::arena_cert::{RegionCharge, installed_charge};
+use self::arena_match::interner_request;
+use self::arena_storage::{node_at, stored_word, tail_at};
+use self::input::{TypeRow, checked_type_rows};
+use self::tail_arena::{arena_syntax, arena_tags, match_kinds, specialize_tail_arenas};
+use self::vrwc_v2::{SiteChain, commit_arena};
+
+const WORDS_PER_BUMP: u64 = 2;
+
+fn requests(in a: Ast, in codes: ChunkSeq[u64]) -> ChunkSeq[ArenaRequest] {
+    let mut snapshot = ChunkSeq::new[ArenaRequest]();
+    if a.effect_decls.len() == 0 {
+        return snapshot;
+    }
+    let tags = match arena_tags(in a) {
+        None => return snapshot,
+        Some(found) => found,
+    };
+    let (valid, rows) = checked_type_rows(in codes);
+    if !valid {
+        return snapshot;
+    }
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    for i in 0..a.exprs.len() {
+        let id = wrapping_u32(i);
+        if node_at(in a.exprs.items, id).kind != tags.handle {
+            continue;
+        }
+        if let Some(request) = interner_request(in a, in kinds, in rows, in syntax, in tags, id) {
+            snapshot.push(request);
+        }
+    }
+    snapshot
+}
+
+fn word(in a: Ast, in rows: ChunkSeq[TypeRow], id: u32) -> Option[u64] {
+    let syntax = arena_syntax();
+    let kinds = match_kinds(in syntax);
+    stored_word(
+        in a.exprs.items,
+        in a.lits.items,
+        in rows,
+        in syntax,
+        in a.names.starts,
+        in a.names.text.as_bytes(),
+        a.names.len(),
+        id,
+        kinds.unary,
+        kinds.integer,
+    )
+}
+
+fn read_back(
+    in a: Ast,
+    in rows: ChunkSeq[TypeRow],
+    in request: ArenaRequest,
+) -> Option[RegionCharge] {
+    let id = wrapping_u32(request.handler);
+    let handler = node_at(in a.exprs.items, id);
+    let syntax = arena_syntax();
+    let result = tail_at(in a.exprs.items, in a.lists.items, in syntax, handler.d)?;
+    let address = word(in a, in rows, result)?;
+    let state = word(in a, in rows, handler.c)?;
+    installed_charge(in request, id, handler.b, address, state)
+}
+
+pub fn witnessed_arenas(
+    inout a: Ast,
+    in codes: ChunkSeq[u64],
+    inout chain: SiteChain,
+) -> (bool, ChunkSeq[TypeRow], bool) {
+    let original = requests(in a, in codes);
+    let nodes = a.exprs.len();
+    let literals = a.lits.len();
+    let (changed, rows) = specialize_tail_arenas(inout a, in codes);
+    if !changed {
+        return (false, rows, true);
+    }
+    let mut covered: u64 = 0;
+    for request in original {
+        let id = wrapping_u32(request.handler);
+        let handler = node_at(in a.exprs.items, id);
+        if widen_u64(handler.c) < nodes {
+            continue;
+        }
+        let charge = match read_back(in a, in rows, in request) {
+            Some(found) => found,
+            None => return (true, rows, false),
+        };
+        if !commit_arena(inout chain, in charge) {
+            return (true, rows, false);
+        }
+        covered = covered +% WORDS_PER_BUMP;
+    }
+    // Each committed bump appends exactly two literals. A mismatch must
+    // withhold the entire sidecar, including any later arithmetic steps.
+    let complete = covered != 0 && literals +% covered == a.lits.len();
+    (true, rows, complete)
+}

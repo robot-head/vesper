@@ -1,0 +1,134 @@
+// These fixtures run through the reference front end alone. The bootstrap
+// test also parses every body of the complete Stage 2 source graph.
+use @vesper-std/sugar::guard;
+use self::catalog::{Catalog, catalog};
+use self::items::read_module;
+use self::manifest::{DEPENDENCY, EMBED, Link, SYSTEM, manifest, module_key};
+use self::parse::{block, parse_all};
+use self::tree::{ATOM, BINARY, BLOCK, syntax};
+
+test {
+    fn unit(in source: Str) -> Catalog {
+        let mut db = catalog();
+        let root = db.lex.n.sym(in "@test/ref");
+        let file = db.lex.n.sym(in "lib.ves");
+        read_module(inout db, root, file, in source);
+        db
+    }
+
+    fn refused(in source: Str) -> bool {
+        let mut db = unit(in source);
+        parse_all(inout db);
+        !db.lex.good()
+    }
+
+    fn test_precedence_and_left_associativity() -> bool {
+        let mut db = unit(in "fn f(x: u64) -> u64 { x -% 2 *% 3 -% 4 }");
+        let name = db.lex.n.sym(in "@test/ref::f");
+        guard let Option::Some(f) = db.funcs.get(name) else {
+            return false;
+        };
+        let mut syntax_tree = syntax();
+        let id = block(inout db, inout syntax_tree, f.body);
+        let body = syntax_tree.node(id);
+        let last = syntax_tree.node(body.a);
+        let left = syntax_tree.node(last.a);
+        let product = syntax_tree.node(left.b);
+        db.lex.good()
+            && body.kind == BLOCK
+            && body.items.len == 0
+            && last.kind == BINARY
+            && left.kind == BINARY
+            && product.kind == BINARY
+            && db.lex.n.eq(last.key, in "-%")
+            && db.lex.n.eq(left.key, in "-%")
+            && db.lex.n.eq(product.key, in "*%")
+            && syntax_tree.kind(last.b) == ATOM
+            && db.lex.n.eq(syntax_tree.node(last.b).key, in "4")
+            && db.lex.n.eq(syntax_tree.node(left.a).key, in "x")
+            && db.lex.n.eq(syntax_tree.node(product.a).key, in "2")
+            && db.lex.n.eq(syntax_tree.node(product.b).key, in "3")
+    }
+
+    fn test_groups_comments_and_strings() -> bool {
+        let mut db = unit(
+            in "/* } /* ] */ */ fn f() -> Str { // [\n \"{\\\"\" } fn g() -> u64 { 7 }"
+        );
+        parse_all(inout db);
+        db.lex.good()
+            && db.funcs.len() == 2
+            && refused(in "fn f() { (] }")
+            && refused(in "fn f() { /* /* */ }")
+            && refused(in "fn f() { \" }")
+    }
+
+    fn test_whole_module_body_validation() -> bool {
+        refused(in "fn f() { let t = 5 t }")
+            && refused(in "fn f() {} fn f() {}")
+            && refused(in "fn f() {} fn unreachable() { let y = ; }")
+            && refused(in "unsupported Item;")
+            && refused(in "const X: u64 = 0; const X: u64 = 1;")
+            && refused(in "struct X { x: u64 } struct X { y: u64 }")
+    }
+
+    fn test_module_names_stay_in_their_package() -> bool {
+        let mut db = catalog();
+        let base = db.lex.n.sym(in "@test/app");
+        let first = module_key(inout db.lex.n, base, in "dir/mod.ves");
+        let second = module_key(inout db.lex.n, base, in "dir/value.ves");
+        let root = module_key(inout db.lex.n, base, in "main.ves");
+        let excluded = module_key(inout db.lex.n, base, in "lib.ves.txt");
+        db.lex.n.eq(first, in "@test/app::dir")
+            && db.lex.n.eq(second, in "@test/app::dir::value")
+            && root == base
+            && excluded == 0
+    }
+
+    fn bad_package(in body: Str) -> bool {
+        let mut db = catalog();
+        let file = db.lex.n.sym(in "Loom.toml");
+        let mut src = String::new();
+        src.push_str(in "[package]\nname = \"@test/app\"\n[dependencies]\n");
+        src.push_str(in body);
+        let mut links = ChunkSeq::new[Link]();
+        manifest(inout db, file, in src.as_str(), inout links);
+        !db.lex.good()
+    }
+
+    fn test_local_links_are_unambiguous() -> bool {
+        bad_package(in "lib = { path = \"../one\", path = \"../two\" }")
+            && bad_package(in "lib = { path = \"../one\" }\nlib = { path = \"../one\" }")
+            && bad_package(in "lib = { path = \"/usr/lib\" }")
+            && bad_package(in "lib = { path = \"../lib\" ")
+            && bad_package(in "lib = { path = \"../lib\" } trailing")
+            && !bad_package(in "lib = { path = \"../#lib\", version = \">=0.1,<1\" } # source")
+    }
+
+    fn test_source_links_have_distinct_kinds() -> bool {
+        let mut db = catalog();
+        let file = db.lex.n.sym(in "Loom.toml");
+        let mut links = ChunkSeq::new[Link]();
+        let name = manifest(
+            inout db,
+            file,
+            in "[package]\nname = \"@test/app\"\n[dependencies]\n\"@test/lib\" = { version = \"^0.1\", path = \"../lib\" }\n[embed]\ntext = \"src/data.ves\"\n[vsys.host]\npath = \"host.vsys\"\n",
+            inout links,
+        );
+        guard let Option::Some(dep) = links.try_get(0) else {
+            return false;
+        };
+        let embed = links.try_get(1).unwrap_or(dep);
+        let sys = links.try_get(2).unwrap_or(dep);
+        db.lex.good()
+            && db.lex.n.eq(name, in "@test/app")
+            && links.len() == 3
+            && dep.kind == DEPENDENCY
+            && db.lex.n.eq(dep.key, in "@test/lib")
+            && db.lex.n.eq(dep.path, in "../lib")
+            && embed.kind == EMBED
+            && db.lex.n.eq(embed.key, in "text")
+            && db.lex.n.eq(embed.path, in "src/data.ves")
+            && sys.kind == SYSTEM
+            && db.lex.n.eq(sys.path, in "host.vsys")
+    }
+}
