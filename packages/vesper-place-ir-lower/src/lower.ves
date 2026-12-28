@@ -1417,19 +1417,12 @@ fn place_fields(inout l: L, id: u64, inout fields: ChunkSeq[u32], allow_index: b
             fields.push(n32(ex.b));
             cur_id = ex.a;
         } else if allow_index && ex.kind == X_INDEX {
-            let base = l.ast.ex(ex.a);
-            let ty = span_type(in l, base.s0, base.s1);
-            let index = l.ast.ex(ex.b);
-            if l.ctx.types.kind(ty) != TyKind::Tuple
-                || index.kind != X_LITERAL
-                || index.a != Lit::Int
-                || index.c != 0
-                || index.b >= l.ctx.types.arity(ty)
-            {
+            if !is_literal_element(in l, ex) {
                 return NONE32;
             }
             // A fixed-array element has the same layout as the numbered
             // field of its homogeneous tuple representation.
+            let index = l.ast.ex(ex.b);
             let mut digits = ChunkSeq::new[u8]();
             push_decimal(inout digits, index.b);
             fields.push(intern_bytes(inout l, in digits));
@@ -1496,34 +1489,44 @@ fn is_tuple_typed(in l: L, base: Ex) -> bool {
     ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Tuple
 }
 
-// Whether the place `id` reaches through an element of a fixed array at an
-// index known only when the program runs. It has no place of its own, so
-// lowering it as a value copies it, and a write through the copy is lost.
-fn copies_array_element(inout l: L, id: u64) -> bool {
+// Whether the `Index` `ex` names one element of a tuple or fixed array: an
+// integer literal within its arity.
+fn is_literal_element(in l: L, ex: Ex) -> bool {
+    let base = l.ast.ex(ex.a);
+    let ty = span_type(in l, base.s0, base.s1);
+    let index = l.ast.ex(ex.b);
+    l.ctx.types.kind(ty) == TyKind::Tuple
+        && index.kind == X_LITERAL
+        && index.a == Lit::Int
+        && index.c == 0
+        && index.b < l.ctx.types.arity(ty)
+}
+
+// Whether the place `id` reaches through an element of a fixed array which has
+// no place of its own: one at an index known only when the program runs, or
+// one of a temporary. Lowering it as a value copies it, and a write through the
+// copy is lost.
+fn copies_array_element(in l: L, id: u64) -> bool {
     let mut cur = id;
     let mut indexed = false;
+    let mut computed = false;
     loop {
         let ex = l.ast.ex(cur);
         if ex.kind == X_INDEX && is_range_index(in l, ex) {
             // A slice of a slice reaches the same storage.
         } else if ex.kind == X_INDEX && is_tuple_typed(in l, l.ast.ex(ex.a)) {
             indexed = true;
+            computed = computed || !is_literal_element(in l, ex);
         } else if ex.kind != X_FIELD {
             break;
         }
         cur = ex.a;
     }
-    if !indexed {
-        return false;
-    }
-    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
-    let placed = place(inout l, id, inout path, true) != NONE32;
-    return_vector[u32](inout l.ctx.types.work.ids, sink path);
-    !placed
+    indexed && (computed || l.ast.ex(cur).kind != X_NAME)
 }
 
 fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
-    if base_pass == TyPass::Inout && copies_array_element(inout l, ex.a) {
+    if base_pass == TyPass::Inout && copies_array_element(in l, ex.a) {
         l.skip = true;
     }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
