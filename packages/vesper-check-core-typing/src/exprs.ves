@@ -690,6 +690,9 @@ pub copy struct PatX {
 
 const FN_SIG_EFFECTFUL: u64 = 1;
 const FN_SIG_CONSTANT: u64 = 2;
+const FN_SIG_PRIVATE: u64 = 4;
+// The `__` separators in the `scope__package__` prefix of a package's names.
+const PACKAGE_SEPARATORS: u64 = 2;
 
 pub copy struct FnSig {
     name: u32,
@@ -709,6 +712,8 @@ pub copy struct FnSig {
     effect: u32,
     // The row's tail symbol + 1, or 0 (closed).
     row_tail: u32,
+    // A method declared without `pub`, private to its package.
+    private: bool,
 }
 
 // A handler clause: the operation name (the return clause's is ignored),
@@ -1570,6 +1575,7 @@ fn fn_sig_rows_clone(in rows: Slice[FnSig]) -> ChunkSeq[FnSig] {
                     inst_count: r.inst_count,
                     effect: r.effect,
                     row_tail: r.row_tail,
+                    private: r.private,
                 }),
             Option::None => {},
         }
@@ -2246,7 +2252,7 @@ impl Ck {
         }
     }
 
-    fn patx(in self, pat_id: u32) -> PatX {
+    pub fn patx(in self, pat_id: u32) -> PatX {
         match self.pat_extras.try_get(w(pat_id)) {
             Option::Some(x) => x,
             Option::None => PatX {
@@ -2277,7 +2283,7 @@ impl Ck {
         }
     }
 
-    fn arm(in self, i: u64) -> Arm {
+    pub fn arm(in self, i: u64) -> Arm {
         match self.arms.try_get(i) {
             Option::Some(x) => x,
             Option::None => Arm { pat: 0, body: NONE32 },
@@ -2301,6 +2307,7 @@ impl Ck {
                 inst_count: 0,
                 effect: NONE32,
                 row_tail: 0,
+                private: false,
             },
         }
     }
@@ -2326,7 +2333,7 @@ impl Ck {
         }
     }
 
-    fn kid(in self, i: u64) -> u32 {
+    pub fn kid(in self, i: u64) -> u32 {
         u32_at(in self.kids, i)
     }
 }
@@ -2941,6 +2948,7 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             inst_count: 0,
             effect: NONE32,
             row_tail: 0,
+            private: false,
         };
         read_row(inout reader, in bytes, inout ck, inout sig);
         ex.a = n32(ck.fns.len());
@@ -3081,6 +3089,7 @@ fn read_sig(
         inst_count: 0,
         effect: NONE32,
         row_tail: 0,
+        private: false,
     }
 }
 
@@ -3148,6 +3157,7 @@ pub fn read_fns(
         let sig_flags = reader.word(in bytes);
         sig.effectful = (sig_flags & FN_SIG_EFFECTFUL) != 0;
         sig.constant = (sig_flags & FN_SIG_CONSTANT) != 0;
+        sig.private = (sig_flags & FN_SIG_PRIVATE) != 0;
         read_row(inout reader, in bytes, inout ck, inout sig);
         sig.inferred = tyw(in ck.ctx, reader.word(in bytes));
         let id = n32(ck.fns.len());
@@ -10962,7 +10972,8 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         inst_start: 0,
         inst_count: 0,
         effect: NONE32,
-        row_tail: 0
+        row_tail: 0,
+        private: false,
     };
     ck.value_callee = true;
     let result = apply(inout ck, sig, ex, NONE32, expected);
@@ -12613,6 +12624,48 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
 }
 
+// Whether the function `name` belongs to a package other than that of the
+// function being checked. The package loader's names start `scope__package__`;
+// the root module's and the preludes' have no such prefix.
+fn of_another_package(in ck: Ck, name: u32) -> bool {
+    let mut owned = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout owned);
+    let prefix = package_prefix(in owned);
+    if prefix == 0 {
+        return false;
+    }
+    let mut caller = ChunkSeq::new[u8]();
+    ck.ctx.names.write(ck.fsig(ck.current).name, inout caller);
+    if caller.len() < prefix {
+        return true;
+    }
+    for i in 0..prefix {
+        if u8_at(in caller, i) != u8_at(in owned, i) {
+            return true;
+        }
+    }
+    false
+}
+
+// The length of the `scope__package__` prefix of `name`, or 0. Only the type
+// before the first `::` carries one: generated method names hold `__` too.
+fn package_prefix(in name: ChunkSeq[u8]) -> u64 {
+    let mut separators: u64 = 0;
+    let mut i: u64 = 0;
+    while i +% 1 < name.len() && u8_at(in name, i) != COLON {
+        if u8_at(in name, i) == UNDERSCORE && u8_at(in name, i +% 1) == UNDERSCORE {
+            separators = separators +% 1;
+            i = i +% 2;
+            if separators == PACKAGE_SEPARATORS {
+                return i;
+            }
+        } else {
+            i = i +% 1;
+        }
+    }
+    0
+}
+
 fn apply_specialized(
     inout ck: Ck,
     sig: FnSig,
@@ -12623,6 +12676,17 @@ fn apply_specialized(
 ) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
+    if sig.private && of_another_package(in ck, sig.name) {
+        fail(
+            inout ck,
+            "E0112 '$n' is private to its package",
+            w(sig.name),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
     let bound_specialized = is_bound_specialized_stub(in ck.ctx.names, sig.name);
