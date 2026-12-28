@@ -75,7 +75,8 @@ build uses the platform thread library.
 
 `parallel_for(in data, count, body)` joins every iteration before the
 borrow ends. Pass a named function that takes `in data` and the index.
-It can share integer and Boolean `Atomic` cells in the input. For example,
+Its effects must run without a caller's handler (E0823). It can share
+integer and Boolean `Atomic` cells in the input. For example,
 the [sum of squares](../tests/vesper/scoped_workers/scalar_data.ves)
 updates a sum and a call count.
 
@@ -93,8 +94,11 @@ runs the checked body with private stacks. Operations on a shared atomic
 cell take effect across all participants before the loop returns.
 
 Nested loops run on their current worker. Boxes, regions and tiled
-sequences require the calling thread. The Unix JIT binds direct library
-imports before starting workers. Each participant owns its argument
+sequences require the calling thread. The JIT also keeps a loop on that
+thread if its checked callback needs a live lexical handler.
+
+The Unix JIT binds direct library imports before starting workers.
+Each participant owns its argument
 buffers and resumes on the thread that made the call. A failed worker
 reports the error after the join. Its calls are never replayed.
 

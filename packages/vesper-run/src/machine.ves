@@ -48,7 +48,7 @@ use @vesper/check-data::names::{
     PULSE_SPAWN,
     PULSE_SPAWN_LOCAL,
 };
-use @vesper/check-data::types::{TyKind, TyPass, Types, substitute};
+use @vesper/check-data::types::{EffNode, TyKind, TyPass, Types, substitute};
 use @vesper/check-data::util::{
     add,
     inc,
@@ -5954,6 +5954,28 @@ fn invoke(inout machine: M, func_index: u64) {
     invoke_with(inout machine, func_index, 0, 0, false);
 }
 
+// A serial outer loop is still a worker context, even for one iteration.
+// A fresh worker also lacks the caller's handlers. Evidence can alias a
+// handler, but find_handler always resolves it to a live FR_HANDLER frame.
+pub fn needs_serial_worker_loop(in machine: M, entry: u64) -> bool {
+    for i in 0..machine.stack.len() {
+        let frame = stack_at(in machine, i);
+        if frame.kind == FR_IR
+            && frame.func_index < machine.fns.len()
+            && machine.ctx.world.is_worker_function(func(in machine, frame.func_index).name)
+        {
+            return true;
+        }
+        if frame.kind == FR_HANDLER {
+            let effect = n32(site_word(in machine, add(frame.func_index, HS_EFFECT)));
+            if in_lexical_scope(in machine, entry, effect) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn serial_worker_loop(inout machine: M) {
     let scheduled = machine.work_request;
     machine.work_request = 0;
@@ -9828,4 +9850,33 @@ fn call_closure(inout machine: M, callee: Val) {
     let body = site_fn(in machine, site_word(in machine, add(tail, CT_BODY)));
     push_held_evidence(inout machine, closure.ev_start, closure.ev_count);
     invoke_with(inout machine, body, closure.cap_start, closure.cap_count, true);
+}
+
+test {
+    fn test_worker_preserves_lexical_handler() -> bool {
+        let ctx = @vesper/check-data::input::ctx_new();
+        let program = @vesper/place-ir::program_new();
+        let mut machine = machine_new(sink ctx, sink program, 1);
+        let tick = machine.ctx.names.intern(in "Tick".as_bytes());
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { name: tick, label: 0, a: 0, n: 0 });
+        let args = ChunkSeq::new[u32]();
+        let row = machine.ctx.types.mk_row(in effects, in args, 0);
+        let mut callback = func(in machine, 0);
+        callback.effects = machine.ctx.types.row_type(row);
+        machine.fns.push(callback);
+        if needs_serial_worker_loop(in machine, 0) {
+            return false;
+        }
+        let unrelated = machine.ctx.names.intern(in "Other".as_bytes());
+        machine.sites.resize(inc(HS_EFFECT), w(unrelated));
+        let mut handler = fr_zero();
+        handler.kind = FR_HANDLER;
+        machine.stack.push(handler);
+        if needs_serial_worker_loop(in machine, 0) {
+            return false;
+        }
+        let _ = machine.sites.try_set(HS_EFFECT, w(tick));
+        needs_serial_worker_loop(in machine, 0)
+    }
 }
