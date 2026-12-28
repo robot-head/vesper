@@ -8274,6 +8274,7 @@ fn desugar_range_loops(
 // and return are refused in the consumer's body, and return in the generator's.
 
 const GENERATOR_PUSH_LOCAL_PREFIX: Str = "$generator_push_";
+const GENERATOR_PUSH_ARGUMENT_PREFIX: Str = "$generator_push_arg_";
 const GENERATOR_PUSH_STOP_PREFIX: Str = "$generator_push_stop_";
 const GENERATOR_BOOL_TYPE: Str = "bool";
 // The mode a push-style shell records in place of a written mode.
@@ -8292,6 +8293,8 @@ struct CloneEnv {
     shells: ChunkSeq[GeneratorShell],
     depth: u64,
     yield_symbol: u32,
+    // The type a yielded value is bound at, or `none()` to infer it.
+    item: u32,
     delegate: u32,
     borrowed: u32,
     // The consumer's pattern and body, when this env clones the generator's.
@@ -8310,6 +8313,15 @@ struct CloneEnv {
     breaks: bool,
 }
 
+// The type a borrowed generator declares for its items, or `none()` when it
+// declares none or names a generic parameter.
+fn generator_item_annotation(in l: L, f: FnNode) -> u32 {
+    if f.generics != 0 || type_at(in l.ast, f.result).kind == INFERRED_TYPE {
+        return none();
+    }
+    f.result
+}
+
 fn clone_env(callee: bool) -> CloneEnv {
     CloneEnv {
         from: ChunkSeq::new[u32](),
@@ -8319,6 +8331,7 @@ fn clone_env(callee: bool) -> CloneEnv {
         shells: ChunkSeq::new[GeneratorShell](),
         depth: 0,
         yield_symbol: none(),
+        item: none(),
         delegate: none(),
         borrowed: none(),
         pattern: none(),
@@ -8618,6 +8631,7 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
     }
     let mut nested = clone_env(true);
     nested.yield_symbol = env.yield_symbol;
+    nested.item = generator_item_annotation(in l, f);
     nested.delegate = env.delegate;
     nested.borrowed = env.borrowed;
     nested.pattern = env.pattern;
@@ -8684,7 +8698,7 @@ fn clone_bind_arguments(
     args: u32,
     generics: u32,
     inout from: CloneEnv,
-    inout into.{counter, exprs, from, loan_places, to}: CloneEnv,
+    inout into.{exprs, from, loan_places, to}: CloneEnv,
     inout lets: ChunkSeq[u32],
 ) -> bool {
     for i in 0..list_len(in l.ast, params) {
@@ -8709,8 +8723,9 @@ fn clone_bind_arguments(
         }
         let value = clone_expression(inout l, arg.expr, inout from);
         if param.pass != TyPass::Inout && generator_copy_capture(in l.ast, generics, param.ty) {
-            into.counter = inc(into.counter);
-            let fresh = named_marker(inout l, GENERATOR_PUSH_LOCAL_PREFIX, into.counter);
+            // Each of these names comes with a new pattern, so the count of
+            // patterns numbers them apart.
+            let fresh = named_marker(inout l, GENERATOR_PUSH_ARGUMENT_PREFIX, l.ast.pats.len());
             let start = w(ex(in l, arg.expr).start);
             let pattern = generator_bind_pattern(inout l, start, fresh);
             let ty = if generics == 0 { param.ty } else { infer(inout l) };
@@ -8774,8 +8789,8 @@ fn clone_yield(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
         let once_block = mk(inout l, EX_BLOCK, at, generator_at(in l), once_list, none(), none());
         item_body = mk(inout l, EX_LOOP, at, generator_at(in l), once_block, none(), none());
     }
-    let unannotated = infer(inout l);
-    let bind = let_stmt(inout l, pattern, unannotated, item, false);
+    let ty = if env.item == none() { infer(inout l) } else { env.item };
+    let bind = let_stmt(inout l, pattern, ty, item, false);
     let first = mark(in l);
     push(inout l, bind);
     if consumer.breaks {
@@ -9525,6 +9540,7 @@ fn inline_push_shell(
         }
         let mut env = clone_env(true);
         env.yield_symbol = yield_symbol;
+        env.item = generator_item_annotation(in l, f);
         env.delegate = delegate;
         env.borrowed = borrowed;
         env.pattern = x.a;
