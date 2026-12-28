@@ -142,6 +142,9 @@ pub const VSOCK_ACT_PARTIAL: u64 = 2;
 pub const VSOCK_ACT_MESSAGE: u64 = 3;
 pub const VSOCK_ACT_MESSAGE_EOR: u64 = 4;
 pub const VSOCK_ACT_REMOVED: u64 = 5;
+// The guest closed the connection with bytes the host has not taken: it stays
+// until `vsock_forwarded` returns the last of them, or `vsock_release`.
+pub const VSOCK_ACT_CLOSING: u64 = 6;
 // Set in the answer when the outbox is at its limit.
 pub const VSOCK_ACT_FULL: u64 = 9223372036854775808;
 
@@ -396,6 +399,40 @@ pub fn vsock_event_taken(inout st.{events}: VsockState) {
     }
 }
 
+// Whether the guest shut both directions down. Only a connection with bytes
+// the host has not taken stays after that.
+fn vsock_guest_closed(c: VsockConn) -> bool {
+    c.peer_shutdown == VSOCK_SHUTDOWN_BOTH
+}
+
+// Whether the guest sent something the host has not taken. A message the guest
+// did not finish is never delivered.
+fn vsock_unread(c: VsockConn) -> bool {
+    if c.kind == VSOCK_TYPE_SEQPACKET {
+        c.messages != 0
+    } else {
+        c.rx_cnt != c.fwd_cnt
+    }
+}
+
+// Resets connection `key` and drops it, with whatever the host has not taken.
+fn vsock_reset_connection(inout st: VsockState, key: u64, slot: u64) {
+    vsock_push(inout st, key, slot, VSOCK_OP_RST, 0, 0);
+    vsock_close(inout st, key);
+}
+
+// Drops a connection the guest closed, when the host takes nothing more from
+// it.
+pub fn vsock_release(inout st: VsockState, guest_port: u32, host_port: u32) {
+    let key = vsock_key(guest_port, host_port);
+    let Option::Some(slot) = vsock_find(in st, key) else {
+        return;
+    };
+    if vsock_guest_closed(vsock_conn(in st, slot)) {
+        vsock_reset_connection(inout st, key, slot);
+    }
+}
+
 // `vsock_connection_state`'s answers.
 pub const VSOCK_CONN_NONE: u8 = 0;
 pub const VSOCK_CONN_CONNECTING: u8 = 1;
@@ -577,6 +614,12 @@ pub fn vsock_forwarded(
         c.messages = c.messages -% 1;
     }
     vsock_put(inout st, slot, c);
+    if vsock_guest_closed(c) {
+        if !vsock_unread(c) {
+            vsock_reset_connection(inout st, vsock_key(guest_port, host_port), slot);
+        }
+        return;
+    }
     if n > 0 && vsock_outbox_len(in st) < VSOCK_OUTBOX_LIMIT {
         vsock_push(inout st, vsock_key(guest_port, host_port), slot, VSOCK_OP_CREDIT_UPDATE, 0, 0);
     }
@@ -686,6 +729,10 @@ pub fn vsock_shutdown(inout st: VsockState, guest_port: u32, host_port: u32) -> 
     let Option::Some(slot) = vsock_find(in st, key) else {
         return VSOCK_E_NO_SUCH_CONNECTION;
     };
+    if vsock_guest_closed(vsock_conn(in st, slot)) {
+        vsock_reset_connection(inout st, key, slot);
+        return 0;
+    }
     vsock_push(inout st, key, slot, VSOCK_OP_SHUTDOWN, VSOCK_SHUTDOWN_BOTH, 0);
     0
 }
@@ -733,6 +780,14 @@ fn vsock_guest_packet_inner(inout st: VsockState, in bytes: Slice[u8]) -> u64 {
         return VSOCK_ACT_NONE;
     };
     let mut c = vsock_conn(in st, slot);
+    if vsock_guest_closed(c) {
+        // The guest is done with it. Its ports are taken until the host has
+        // read the rest, so a new request on them is refused.
+        if h.op == VSOCK_OP_REQUEST {
+            vsock_rst_reply(inout st, h);
+        }
+        return VSOCK_ACT_NONE;
+    }
     if c.kind != h.kind {
         vsock_close(inout st, key);
         vsock_rst_reply(inout st, h);
@@ -789,7 +844,11 @@ fn vsock_guest_packet_inner(inout st: VsockState, in bytes: Slice[u8]) -> u64 {
     }
     if h.op == VSOCK_OP_SHUTDOWN {
         c.peer_shutdown = c.peer_shutdown | (h.flags & VSOCK_SHUTDOWN_BOTH);
-        if c.peer_shutdown == VSOCK_SHUTDOWN_BOTH {
+        if vsock_guest_closed(c) {
+            if vsock_unread(c) {
+                vsock_put(inout st, slot, c);
+                return vsock_act(VSOCK_ACT_CLOSING, slot);
+            }
             vsock_close(inout st, key);
             vsock_rst_reply(inout st, h);
             return vsock_act(VSOCK_ACT_REMOVED, slot);

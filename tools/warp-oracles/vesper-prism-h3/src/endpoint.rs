@@ -370,8 +370,8 @@ impl<S> VesperTransport<S> {
         binding::endpoint_current(&self.state)
     }
 
-    pub fn destination_sequence(&self) -> u64 {
-        binding::endpoint_destination_sequence(&self.state)
+    pub fn destination_sequence(&self) -> Option<u64> {
+        binding::endpoint_destination_sequence(&self.state).get()
     }
 
     /// Register this CID with the listener before draining the next send.

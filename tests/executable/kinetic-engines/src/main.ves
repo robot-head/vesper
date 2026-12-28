@@ -12,6 +12,7 @@ use @vesper/kinetic::{
     RigidWorld,
     RollbackError,
     RollbackTicket,
+    rollback_ticket_abandon,
     SnapshotRing,
     SoftFailure,
     SoftWorld,
@@ -30,6 +31,7 @@ use @vesper/kinetic::{
     rigid_world_apply_velocity_change,
     rigid_world_hash_into,
     rigid_world_new,
+    rigid_world_read_body,
     rigid_world_set_ccd,
     rigid_world_set_ccd_resweep,
     rigid_world_set_joint_drive,
@@ -292,7 +294,25 @@ fn try_capture(in w: World, inout ring: SnapshotRing) -> Result[RollbackTicket, 
 }
 
 fn take_ticket(inout held: Option[RollbackTicket]) -> Option[RollbackTicket] {
-    replace(inout held, Option::None)
+    let mut taken: Option[RollbackTicket] = Option::None;
+    swap(inout held, inout taken);
+    taken
+}
+
+// Makes `ticket` the one a rewind uses. An older one is abandoned, so its ring
+// slot stays taken.
+fn hold(inout held: Option[RollbackTicket], sink ticket: RollbackTicket) {
+    let mut other = Option::Some(ticket);
+    swap(inout held, inout other);
+    release(sink other);
+}
+
+// Abandons `held`: its ring slot stays taken.
+fn release(sink held: Option[RollbackTicket]) {
+    match held {
+        Option::Some(ticket) => rollback_ticket_abandon(sink ticket),
+        Option::None => (),
+    }
 }
 
 fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call) {
@@ -328,6 +348,7 @@ fn run_world(inout got: ChunkSeq[u8], in text: Slice[u8], in ix: Index, c: Call)
                     let mut ring = r;
                     let mut held: Option[RollbackTicket] = Option::None;
                     play_world(inout got, inout world, inout ring, inout held, in ops.as_slice());
+                    release(sink held);
                 },
             }
         },
@@ -381,7 +402,7 @@ fn play_world(
                 },
                 Result::Ok(t) => {
                     push_u64_le(inout got, rollback_ticket_saved_tick(in t));
-                    held = Option::Some(t);
+                    hold(inout held, sink t);
                 },
             }
         } else {
@@ -396,7 +417,7 @@ fn play_world(
                         },
                         RewindOutcome::Refused(t2, _) => {
                             got.push(OUT_REFUSED);
-                            held = Option::Some(t2);
+                            hold(inout held, sink t2);
                         },
                     }
                 },
@@ -1060,8 +1081,121 @@ fn replay(in function: Str, least: u64) -> bool {
     all_match && seen >= least
 }
 
-// The exit status of a replay that found a mismatch.
+// ---------------------------------------------------------------------------
+// A 10 cm cube joined to the world 1 m away, released level. It spins as fast as
+// the arm turns, at most sqrt(2 g / L) = 4.43 rad/s, and the arm keeps its length.
+
+const SWING_TICKS: u64 = 600;
+const BODY_WORDS: u64 = 23;
+const POSITION_Y: u64 = 1;
+const SPIN_Z: u64 = 12;
+const FASTEST_SPIN: f32 = 4.5;
+const LONGEST_ARM_SQUARED: f32 = 1.002;
+const NO_BODY: u32 = 4294967295;
+// The inverse inertia of a 1 kg cube with 10 cm sides.
+const CUBE_INVERSE_INERTIA: f32 = 600.0;
+const CUBE_HALF_SIDE: f32 = 0.05;
+
+fn swing_holds() -> bool {
+    let one = to_bits_f32(1.0);
+    let inertia = to_bits_f32(CUBE_INVERSE_INERTIA);
+    let half = to_bits_f32(CUBE_HALF_SIDE);
+    // Tick length, substeps, gravity, no ground, then the material and sleeping.
+    let mut config = ChunkSeq::new[u32]();
+    for word in [
+        to_bits_f32(0.016666668),
+        8,
+        0,
+        to_bits_f32(-9.81),
+        0,
+        0,
+        0,
+        to_bits_f32(0.6),
+        to_bits_f32(0.5),
+        0,
+        0,
+        to_bits_f32(0.02),
+        0,
+    ] {
+        config.push(word);
+    }
+    let mut cube = ChunkSeq::new[u32]();
+    for word in [1, half, half, half, 0, 0, 0, 0] {
+        cube.push(word);
+    }
+    let mut level = ChunkSeq::new[u32]();
+    for word in [
+        one, 0, 0, 0, 0, 0, one, 0, 0, 0, 0, 0, 0, one, inertia, inertia, inertia, 0, NO_BODY, 0,
+        0, 0, one,
+    ] {
+        level.push(word);
+    }
+    // A ball joint from the body's left to the world's origin.
+    let mut ball = ChunkSeq::new[u32]();
+    for word in [
+        0,
+        NO_BODY,
+        0,
+        to_bits_f32(-1.0),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        one,
+        0,
+        0,
+        one,
+        0,
+        0,
+        0,
+    ] {
+        ball.push(word);
+    }
+    let pool = ChunkSeq::new[u32]();
+    let made = try_rigid(
+        in config.as_slice(),
+        1,
+        in cube.as_slice(),
+        in pool.as_slice(),
+        in level.as_slice(),
+    );
+    match made {
+        Result::Err(_) => false,
+        Result::Ok(w) => {
+            let mut world = w;
+            if rigid_joint_failed(inout world, in ball.as_slice()) {
+                return false;
+            }
+            let mut state = ChunkSeq::new[u32]();
+            state.resize(BODY_WORDS, 0);
+            let mut holds = true;
+            for _tick in 0..SWING_TICKS {
+                if rigid_step_failed(inout world) {
+                    return false;
+                }
+                let _ = rigid_world_read_body(in world, 0, inout state.as_slice_mut());
+                let x = from_bits_f32(state.try_get(0).unwrap_or(0));
+                let y = from_bits_f32(state.try_get(POSITION_Y).unwrap_or(0));
+                let spin = from_bits_f32(state.try_get(SPIN_Z).unwrap_or(0));
+                holds = holds
+                    && x * x + y * y < LONGEST_ARM_SQUARED
+                    && spin * spin < FASTEST_SPIN * FASTEST_SPIN;
+            }
+            holds
+        }
+    }
+}
+
+// The exit status of a replay that found a mismatch, and of a swing that did not
+// hold.
 const EXIT_MISMATCH: u64 = 1;
+const EXIT_SWING: u64 = 2;
 
 pub fn main() -> u64 {
     let worlds = replay(in SCENE_WORLD, LEAST_WORLD);
@@ -1069,9 +1203,11 @@ pub fn main() -> u64 {
     let rigids = replay(in SCENE_RIGID, LEAST_RIGID);
     let couples = replay(in SCENE_COUPLED, LEAST_COUPLED);
     let articulations = replay(in SCENE_ARTICULATION, LEAST_ARTICULATION);
-    if worlds && softs && rigids && couples && articulations {
-        0
-    } else {
+    if !(worlds && softs && rigids && couples && articulations) {
         EXIT_MISMATCH
+    } else if !swing_holds() {
+        EXIT_SWING
+    } else {
+        0
     }
 }

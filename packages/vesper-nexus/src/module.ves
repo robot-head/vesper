@@ -38,6 +38,7 @@ use self::binary::{
     require,
     scalar,
     span,
+    within,
 };
 use self::casts::{derives, inherits};
 use self::float::MASK64;
@@ -169,8 +170,11 @@ const MAX_PAGES: u64 = 65536;
 const MAX_WIDE_PAGES: u64 = 0x1_0000_0000_0000;
 const HAS_MAXIMUM: u8 = 1;
 const WIDE_INDEX: u8 = 4;
-const RING_MODULE: Str = "nexus";
-const RING_MEMORY: Str = "ring";
+pub const RING_MODULE: Str = "nexus";
+pub const RING_MEMORY: Str = "ring";
+pub const PRIVATE_MEMORY: Str = "private";
+pub const PRIVATE_PAGES: u64 = 1;
+pub const BATCH_MEMORY: u64 = 1;
 
 // A core instantiation argument exposes only the exports of the
 // instance passed under that name. Each range indexes the flat link list.
@@ -306,99 +310,161 @@ pub fn unpacked(kind: u8) -> u8 {
     }
 }
 
-struct AllocationOperands {
-    args: ChunkSeq[u64],
+// The operand stack of a reference's constant expression: each value and its type.
+struct Operands {
+    values: ChunkSeq[u64],
     kinds: ChunkSeq[u8],
 }
 
-fn read_allocation(
+fn push_operand(inout operands: Operands, kind: u8, value: u64) eff [Fail[u64]] {
+    require(operands.values.len() < MAX_LOCALS);
+    operands.kinds.push(kind);
+    operands.values.push(value);
+}
+
+// The top operand, which must have a type that fits `expected`.
+fn pop_operand(inout operands: Operands, in types: Slice[Signature], expected: u8) -> u64
+    eff [Fail[u64]] {
+    require(inherits(in types, operands.kinds.pop().unwrap_or(EMPTY), expected));
+    operands.values.pop().unwrap_or(0)
+}
+
+// The type that converting a `kind` to `into` gives: it can be null when the
+// operand can.
+fn converted(kind: u8, into: u8) -> u8 {
+    if non_null(kind) == kind {
+        non_null(into)
+    } else {
+        into
+    }
+}
+
+// A `struct.new` or `array.new` instruction, which allocates in the module's
+// seed heap.
+fn allocate_constant(
     in bytes: Slice[u8],
     inout c: Cursor,
-    first: u8,
-    kind: u8,
+    sub: u64,
     in types: Slice[Signature],
     in values: Slice[u8],
+    inout operands: Operands,
     inout seed: Heap,
-) -> u64 eff [Fail[u64]] {
-    let mut operands = AllocationOperands {
-        args: ChunkSeq::new[u64](),
-        kinds: ChunkSeq::new[u8](),
-    };
-    let mut op = first;
-    let mut sub: u64 = 0;
-    loop {
-        while op >= CONST32 && op <= F64_CONST {
-            require(operands.args.len() < MAX_LOCALS);
-            operands.kinds.push(constant_type(op));
-            operands.args.push(constant(in bytes, inout c, op));
-            op = read(in bytes, inout c);
-        }
-        require(op == GC_PREFIX);
-        sub = index(in bytes, inout c);
-        if sub != REF_I31 {
-            break;
-        }
-        require(operands.kinds.pop().unwrap_or(EMPTY) == I32);
-        let value = operands.args.pop().unwrap_or(0);
-        if bytes.try_get(c.pos).unwrap_or(END) == END {
-            let count = operands.args.len();
-            require(count == 0 && subtype(non_null(I31REF), kind));
-            return i31_ref(value);
-        }
-        operands.args.push(i31_ref(value));
-        operands.kinds.push(non_null(I31REF));
-        op = read(in bytes, inout c);
-    }
+) eff [Fail[u64]] {
+    let sig = type_at(in types, index(in bytes, inout c));
     if sub == ARRAY_NEW || sub == ARRAY_NEW_DEFAULT || sub == ARRAY_NEW_FIXED {
-        let sig = type_at(in types, index(in bytes, inout c));
-        require(sig.result == ARRAY_TYPE && inherits(in types, non_null(indexed_heap(sig)), kind));
+        require(sig.result == ARRAY_TYPE);
         let element = field_type(sig, 0, in values, false);
         require(element != V128);
         let count = if sub == ARRAY_NEW_FIXED {
             index(in bytes, inout c)
         } else {
-            require(operands.kinds.pop().unwrap_or(EMPTY) == I32);
-            operands.args.pop().unwrap_or(0)
+            pop_operand(inout operands, in types, I32)
         };
-        let initial = if sub == ARRAY_NEW_FIXED {
-            count
-        } else if sub == ARRAY_NEW {
-            1
-        } else {
-            0
-        };
-        require(operands.args.len() == initial && count <= MAX_ARRAY_LENGTH);
+        require(count <= MAX_ARRAY_LENGTH);
         if sub == ARRAY_NEW_DEFAULT {
             require(!ref_kind(element) || non_null(element) != element);
         }
-        for i in 0..initial {
-            require(subtype(operands.kinds.try_get(i).unwrap_or(EMPTY), unpacked(element)));
-        }
         let item = allocate(inout seed, ARRAY_TYPE, indexed_heap(sig), count);
-        if sub != ARRAY_NEW_DEFAULT {
+        if sub == ARRAY_NEW {
+            let initial = pop_operand(inout operands, in types, unpacked(element));
             for i in 0..count {
-                let slot = if sub == ARRAY_NEW { 0 } else { i };
-                seed.cells.try_set(item.base +% i, operands.args.try_get(slot).unwrap_or(0));
+                seed.cells.try_set(item.base +% i, initial);
+            }
+        } else if sub == ARRAY_NEW_FIXED {
+            for i in 0..count {
+                let value = pop_operand(inout operands, in types, unpacked(element));
+                seed.cells.try_set(item.base +% count -% 1 -% i, value);
             }
         }
-        return item.token;
+        push_operand(inout operands, non_null(indexed_heap(sig)), item.token);
+    } else {
+        require((sub == STRUCT_NEW || sub == STRUCT_NEW_DEFAULT) && sig.result == STRUCT_TYPE);
+        let count = sig.arity / FIELD_PARTS;
+        let item = allocate(inout seed, STRUCT_TYPE, indexed_heap(sig), count);
+        for i in 0..count {
+            let field = count -% 1 -% i;
+            let t = field_type(sig, field, in values, false);
+            if sub == STRUCT_NEW {
+                let value = pop_operand(inout operands, in types, unpacked(t));
+                seed.cells.try_set(item.base +% field, value);
+            } else {
+                require(!ref_kind(t) || non_null(t) != t);
+            }
+        }
+        push_operand(inout operands, non_null(indexed_heap(sig)), item.token);
     }
-    require(sub == STRUCT_NEW || sub == STRUCT_NEW_DEFAULT);
-    let sig = type_at(in types, index(in bytes, inout c));
-    require(sig.result == STRUCT_TYPE && inherits(in types, non_null(indexed_heap(sig)), kind));
-    let count = sig.arity / FIELD_PARTS;
-    require(operands.args.len() == (if sub == STRUCT_NEW { count } else { 0 }));
-    let item = allocate(inout seed, STRUCT_TYPE, indexed_heap(sig), count);
-    for i in 0..count {
-        let t = field_type(sig, i, in values, false);
-        if sub == STRUCT_NEW {
-            require(operands.kinds.try_get(i).unwrap_or(EMPTY) == unpacked(t));
-            seed.cells.try_set(item.base +% i, operands.args.try_get(i).unwrap_or(0));
+}
+
+// A constant expression that gives a reference of type `kind`, up to and with
+// its `end`.
+fn reference_expression(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    kind: u8,
+    in types: Slice[Signature],
+    in declarations: Slice[Signature],
+    in globals: Slice[Global],
+    imports: u64,
+    inout declared: ChunkSeq[bool],
+    in values: Slice[u8],
+    inout seed: Heap,
+) -> u64 eff [Fail[u64]] {
+    let mut operands = Operands { values: ChunkSeq::new[u64](), kinds: ChunkSeq::new[u8]() };
+    let mut reading = true;
+    while reading {
+        let op = read(in bytes, inout c);
+        if op == END {
+            reading = false;
+        } else if op >= CONST32 && op <= F64_CONST {
+            push_operand(inout operands, constant_type(op), constant(in bytes, inout c, op));
+        } else if (op >= ADD32 && op <= MUL32) || (op >= ADD64 && op <= MUL64) {
+            let t = binary_type(op);
+            let right = pop_operand(inout operands, in types, t);
+            let left = pop_operand(inout operands, in types, t);
+            push_operand(inout operands, t, binary(op, left, right));
+        } else if op == GLOBAL_GET {
+            let entry = match globals.try_get(index(in bytes, inout c)) {
+                Option::Some(g) => g,
+                Option::None => return Fail::raise(INVALID),
+            };
+            require(!entry.mutable);
+            push_operand(inout operands, entry.kind, entry.value);
+        } else if op == REF_NULL {
+            push_operand(inout operands, function_heap_type(in bytes, inout c, in types), 0);
+        } else if op == REF_FUNC {
+            let slot = index(in bytes, inout c);
+            require(slot >= imports && slot -% imports < declared.len());
+            let target = type_at(in declarations, slot -% imports);
+            declared.try_set(slot -% imports, true);
+            push_operand(inout operands, function_ref(target), slot +% 1);
         } else {
-            require(!ref_kind(t) || non_null(t) != t);
+            require(op == GC_PREFIX);
+            let sub = index(in bytes, inout c);
+            if sub == REF_I31 {
+                let value = pop_operand(inout operands, in types, I32);
+                push_operand(inout operands, non_null(I31REF), i31_ref(value));
+            } else if sub == ANY_CONVERT_EXTERN || sub == EXTERN_CONVERT_ANY {
+                // The two conversions keep the value.
+                let outward = sub == EXTERN_CONVERT_ANY;
+                let from = operands.kinds.pop().unwrap_or(EMPTY);
+                require(inherits(in types, from, if outward { ANYREF } else { EXTERNREF }));
+                operands.kinds.push(converted(from, if outward { EXTERNREF } else { ANYREF }));
+            } else {
+                allocate_constant(
+                    in bytes,
+                    inout c,
+                    sub,
+                    in types,
+                    in values,
+                    inout operands,
+                    inout seed,
+                );
+            }
         }
     }
-    item.token
+    let value = pop_operand(inout operands, in types, kind);
+    require(operands.values.is_empty());
+    value
 }
 
 fn read_reference(
@@ -414,50 +480,27 @@ fn read_reference(
     in values: Slice[u8],
     inout seed: Heap,
 ) -> u64 eff [Fail[u64]] {
-    let op = if expressions {
-        read(in bytes, inout c)
-    } else {
-        REF_FUNC
-    };
-    let value = if op == GLOBAL_GET {
-        let slot = index(in bytes, inout c);
-        if bytes.try_get(c.pos).unwrap_or(END) == GC_PREFIX {
-            let _ = read(in bytes, inout c);
-            require(index(in bytes, inout c) == REF_I31 && subtype(non_null(I31REF), kind));
-            i31_ref(immutable(in globals, slot, I32))
-        } else {
-            immutable(in globals, slot, kind)
-        }
-    } else if op == REF_NULL {
-        let mut ty = function_heap_type(in bytes, inout c, in types);
-        if bytes.try_get(c.pos).unwrap_or(END) == GC_PREFIX {
-            let _ = read(in bytes, inout c);
-            let convert = index(in bytes, inout c);
-            ty = if convert == ANY_CONVERT_EXTERN {
-                require(subtype(ty, EXTERNREF));
-                ANYREF
-            } else {
-                require(convert == EXTERN_CONVERT_ANY && subtype(ty, ANYREF));
-                EXTERNREF
-            };
-        }
-        require(inherits(in types, ty, kind));
-        0
-    } else if op == GC_PREFIX || (op >= CONST32 && op <= F64_CONST) {
-        read_allocation(in bytes, inout c, op, kind, in types, in values, inout seed)
-    } else {
-        require(op == REF_FUNC);
-        let slot = index(in bytes, inout c);
-        require(slot >= imports && slot -% imports < declared.len());
-        let target = type_at(in declarations, slot -% imports);
-        require(inherits(in types, function_ref(target), kind));
-        declared.try_set(slot -% imports, true);
-        slot +% 1
-    };
     if expressions {
-        require(read(in bytes, inout c) == END);
+        return reference_expression(
+            in bytes,
+            inout c,
+            kind,
+            in types,
+            in declarations,
+            in globals,
+            imports,
+            inout declared,
+            in values,
+            inout seed,
+        );
     }
-    value
+    // A bare function index.
+    let slot = index(in bytes, inout c);
+    require(slot >= imports && slot -% imports < declared.len());
+    let target = type_at(in declarations, slot -% imports);
+    require(inherits(in types, function_ref(target), kind));
+    declared.try_set(slot -% imports, true);
+    slot +% 1
 }
 
 pub fn table_at(in tables: Slice[Table], id: u64) -> Table eff [Fail[u64]] {
@@ -1693,6 +1736,7 @@ pub fn read_linked(
     let mut imported_table = false;
     let mut element_trap = false;
     let mut imported_memory = false;
+    let mut needs_batch = false;
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
     let mut counted = false;
@@ -1734,7 +1778,7 @@ pub fn read_linked(
                 read_group(in bytes, inout section, type_base, inout types, inout type_values);
             }
         } else if id == IMPORTS {
-            require(count <= MAX_IMPORTS);
+            within(count <= MAX_IMPORTS);
             let mapped = type_map(
                 in provider_types,
                 in provider_values,
@@ -1942,6 +1986,18 @@ pub fn read_linked(
                 } else if kind == MEMORY_IMPORT {
                     shared_memory = same(in bytes, module, namespace);
                     let guest_memory = storage.attaching || storage.memories.len() > 0;
+                    // A filter can request private scratch at memory 0 and
+                    // the host's fixed batch image at memory 1. Only this
+                    // ordered pair admits a second unlinked memory import.
+                    let broker = !checking
+                        && !guest_memory
+                        && provider.is_empty()
+                        && scopes.is_empty()
+                        && namespace.pos == namespace.end
+                        && named(in bytes, module, in RING_MODULE);
+                    let scratch = broker && !memory && named(in bytes, field, in PRIVATE_MEMORY);
+                    let batch = broker && named(in bytes, field, in RING_MEMORY);
+                    let secondary = needs_batch && batch;
                     let mut slot: u64 = 0;
                     let linked = if checking {
                         true
@@ -1965,12 +2021,11 @@ pub fn read_linked(
                     } else if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
                     } else {
-                        namespace.pos == namespace.end
-                            && named(in bytes, module, in RING_MODULE)
-                            && named(in bytes, field, in RING_MEMORY)
+                        scratch || batch
                     };
                     require(
-                        images.len() < MAX_MEMORIES && (!memory || checking || storage.attaching)
+                        images.len() < MAX_MEMORIES
+                            && (!memory || checking || storage.attaching || secondary)
                     );
                     if !linked {
                         return Fail::raise(LINK_ERROR);
@@ -1978,7 +2033,11 @@ pub fn read_linked(
                     let requested = memory_type(
                         in bytes,
                         inout section,
-                        memory_size,
+                        if scratch {
+                            PRIVATE_PAGES *% PAGE_BYTES
+                        } else {
+                            memory_size
+                        },
                         true,
                         checking || guest_memory,
                     );
@@ -1987,7 +2046,19 @@ pub fn read_linked(
                     }
                     let mut actual = requested;
                     let mut base: Option[u64] = Option::None;
-                    if guest_memory {
+                    if scratch {
+                        // Install this image in the instance's private bank.
+                        // Neither imported memory may grow beyond its backing.
+                        base = Option::Some(0);
+                        actual.limit = actual.initial;
+                        actual.bounded = true;
+                        needs_batch = true;
+                    } else if secondary {
+                        slot = BATCH_MEMORY;
+                        actual.limit = actual.initial;
+                        actual.bounded = true;
+                        needs_batch = false;
+                    } else if guest_memory {
                         // A consumer's minimum may be smaller and its maximum
                         // larger. Execution uses the supplied memory's limits.
                         actual = Limits {
@@ -2014,7 +2085,8 @@ pub fn read_linked(
                             return Fail::raise(LINK_ERROR);
                         }
                     }
-                    if !memory {
+                    // Storage.visible describes the caller-owned slice.
+                    if !memory || secondary {
                         limits = actual;
                     }
                     images.push(Image { slot, base, limits: actual });
@@ -2028,7 +2100,7 @@ pub fn read_linked(
             // and the consumer's own functions in the linked program.
             shift_callbacks(inout globals, aliases.len());
         } else if id == FUNCTIONS {
-            require(count <= MAX_FUNCTIONS);
+            within(count <= MAX_FUNCTIONS);
             shift_callbacks(inout globals, count);
             for i in 0..count {
                 let sig = type_at(in types.as_slice(), index(in bytes, inout section));
@@ -2161,7 +2233,7 @@ pub fn read_linked(
                 tags.push(Tag { signature: Option::Some(signature), identity });
             }
         } else if id == EXPORTS {
-            require(count <= MAX_EXPORTS);
+            within(count <= MAX_EXPORTS);
             let mut names = ChunkSeq::new[Cursor]();
             for i in 0..count {
                 let name = read_name(in bytes, inout section);
@@ -2345,6 +2417,9 @@ pub fn read_linked(
         }
         require(section.pos == section.end);
     }
+    if needs_batch {
+        return Fail::raise(LINK_ERROR);
+    }
     require(functions.len() == declarations.len());
     require(!counted || data_count == segments.len());
     // Mutable imports share the provider's storage even across aliases.
@@ -2437,4 +2512,81 @@ pub fn memory_provider(in bytes: Slice[u8], section: Cursor) -> Cursor eff [Fail
     }
     require(exported);
     name
+}
+
+test {
+    use self::{wasm_validate_core};
+
+    const HEX: u8 = 16;
+    const ZERO: u8 = 48;
+    const NINE: u8 = 57;
+    // `a` stands for ten.
+    const LETTER_BASE: u8 = 87;
+
+    // Modules in hex. In order, a global's `struct.new` or `array.new_fixed`
+    // takes: a `ref.i31` as anyref and as i31ref, a `ref.null`, a nested
+    // `struct.new`, a `global.get`, a `ref.func` and an `i32.add`; then a
+    // global of a subtype starts one of its supertype and an i31 becomes an
+    // externref.
+    fn accepted(n: u64) -> Str {
+        match n {
+            0 => "0061736d010000000105015f016e00060c016400004101fb1cfb00000b",
+            1 => "0061736d010000000105015f016c00060c016400004101fb1cfb00000b",
+            2 => "0061736d010000000105015f016e00060a01640000d06efb00000b",
+            3 => "0061736d01000000010a025f017f005f01640000060d016401004101fb0000fb00010b",
+            4 => "0061736d010000000105015f017f00060f027f0041030b6400002300fb00000b",
+            5 =>
+                "0061736d010000000109026000005f0164000003020100060a01640100d200fb00010b090501030001000a040102000b",
+            6 => "0061736d010000000104015e7f00060e01640000410141026afb0800010b",
+            7 => "0061736d01000000010c0250005f005001005f017f00060d02630100d0010b63000023000b",
+            8 => "0061736d01000000060a016f004101fb1cfb1b0b",
+            _ => "",
+        }
+    }
+
+    // A field of the wrong type, too few elements, an operand left over, a
+    // mutable global, a null that must not be one, a `v128` struct field and an array of `v128`.
+    fn refused(n: u64) -> Str {
+        match n {
+            0 => "0061736d010000000105015f017f00060a016400004201fb00000b",
+            1 => "0061736d010000000104015e7f00060b016400004101fb0800020b",
+            2 => "0061736d010000000105015f017f00060c0164000041014102fb00000b",
+            3 => "0061736d010000000105015f017f00060f027f0141030b6400002300fb00000b",
+            4 => "0061736d01000000060901646f00d06efb1b0b",
+            5 => "0061736d010000000105015f017b00",
+            6 => "0061736d010000000104015e7b00060a016400004101fb07000b",
+            _ => "",
+        }
+    }
+
+    // The value of the lower-case hex digit at `at`.
+    fn digit(in digits: Slice[u8], at: u64) -> u8 {
+        let c = digits.try_get(at).unwrap_or(0);
+        if c <= NINE {
+            c -% ZERO
+        } else {
+            c -% LETTER_BASE
+        }
+    }
+
+    fn status(text: Str) -> u64 {
+        let digits = text.as_bytes();
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..digits.len() / 2 {
+            bytes.push(digit(in digits, 2 *% i) *% HEX +% digit(in digits, 2 *% i +% 1));
+        }
+        wasm_validate_core(in bytes.as_slice())
+    }
+
+    @test
+    fn test_reference_initializers_are_typed() -> bool {
+        let mut right = true;
+        for i in 0..9 {
+            right = right && status(accepted(i)) == 0;
+        }
+        for i in 0..7 {
+            right = right && status(refused(i)) == INVALID;
+        }
+        right
+    }
 }

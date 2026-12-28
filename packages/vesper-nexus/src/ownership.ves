@@ -9,7 +9,7 @@ use self::{
     TableCounts,
     TableToken,
     TABLE_STATUS_FULL,
-    wit_table_insert,
+    wit_table_resource,
     wit_table_lookup,
     wit_table_begin,
     wit_table_end,
@@ -28,9 +28,22 @@ use self::{
 
 use self::blob::{INITIAL_GENERATION, raw_id};
 
+// A Fresh generation has never crossed the ABI. Once the guest has
+// returned it, a second lowering needs a fresh generation, even if the
+// tenant and payload are unchanged.
+pub copy enum Custody {
+    Fresh,
+    GuestHeld,
+    Returned,
+}
+
 // Typed host values live in a parallel sequence at the allocated index.
-pub fn insert_slot(inout t: WitTable, tenant: u64, value: Option[u64]) -> TableToken
-    eff [Fail[u32]] {
+pub fn insert_slot(
+    inout t: WitTable,
+    tenant: u64,
+    value: Option[u64],
+    custody: Custody,
+) -> TableToken eff [Fail[u32]] {
     let index = t.free.pop().unwrap_or(t.slots.len());
     let mut s = BlobSlot {
         tenant,
@@ -43,11 +56,13 @@ pub fn insert_slot(inout t: WitTable, tenant: u64, value: Option[u64]) -> TableT
     if index < t.slots.len() {
         s.generation = wit_table_slot(in t, index).generation;
         t.slots.try_set(index, s);
+        t.custody.try_set(index, custody);
     } else {
         if index >= t.capacity {
             return Fail::raise(TABLE_STATUS_FULL);
         }
         t.slots.push(s);
+        t.custody.push(custody);
     }
     TableToken { issuer: t.issuer, raw: raw_id(index, s.generation) }
 }
@@ -77,22 +92,60 @@ pub fn raw[Kind](in item: Obligation[Kind]) -> u64 {
 
 pub fn insert(inout table: WitTable, tenant: u64, value: u64) -> Result[Obligation[Own], u32] {
     handle Fail[u32] in {
-        wit_table_insert(inout table, tenant, value)
+        insert_slot(inout table, tenant, Option::Some(value), Custody::Fresh)
     } with {
         return token => Result::Ok(Obligation { tenant, token }),
         raise(status, _) => Result::Err(status),
     }
 }
 
-pub fn lower(sink owner: Obligation[Own]) -> u64 {
-    let Obligation { tenant: _, token } = owner;
-    token.raw
+fn send(inout table: WitTable, tenant: u64, token: TableToken) -> u64 eff [Fail[u32]] {
+    let slot = wit_table_resource(in table, tenant, token);
+    if slot.borrows != 0 {
+        return Fail::raise(TABLE_STATUS_ACTIVE_BORROWS);
+    }
+    let index = token.raw & U32_MAX_U64;
+    let next = match table.custody.try_get(index) {
+        Option::Some(Custody::Fresh) => token,
+        Option::Some(Custody::Returned) => wit_table_transfer(inout table, tenant, token, tenant),
+        _ => return Fail::raise(TABLE_STATUS_INVALID_HANDLE),
+    };
+    table.custody.try_set(index, Custody::GuestHeld);
+    next.raw
 }
 
-pub fn lift(in table: WitTable, tenant: u64, raw: u64) -> Result[Obligation[Own], u32] {
+pub fn lower(inout table: WitTable, sink owner: Obligation[Own]) -> Result[u64, Refusal[Own]] {
+    let result: Result[u64, u32] = handle Fail[u32] in {
+        send(inout table, owner.tenant, owner.token)
+    } with {
+        return bits => Result::Ok(bits),
+        raise(code, _) => Result::Err(code),
+    };
+    match result {
+        Result::Ok(bits) => {
+            discharge(sink owner);
+            Result::Ok(bits)
+        },
+        Result::Err(status) => Result::Err(Refusal { status, obligation: owner }),
+    }
+}
+
+fn guest_slot(in table: WitTable, tenant: u64, token: TableToken) -> BlobSlot eff [Fail[u32]] {
+    let slot = wit_table_resource(in table, tenant, token);
+    match table.custody.try_get(token.raw & U32_MAX_U64) {
+        Option::Some(Custody::GuestHeld) => slot,
+        _ => Fail::raise(TABLE_STATUS_INVALID_HANDLE),
+    }
+}
+
+pub fn lift(inout table: WitTable, tenant: u64, raw: u64) -> Result[Obligation[Own], u32] {
     let token = TableToken { issuer: table.issuer, raw };
     handle Fail[u32] in {
-        wit_table_lookup(in table, tenant, token)
+        let slot = guest_slot(in table, tenant, token);
+        if slot.borrows != 0 {
+            Fail::raise(TABLE_STATUS_ACTIVE_BORROWS);
+        }
+        table.custody.try_set(raw & U32_MAX_U64, Custody::Returned)
     } with {
         return _ => Result::Ok(Obligation { tenant, token }),
         raise(status, _) => Result::Err(status),
@@ -181,6 +234,7 @@ pub fn transfer(
     };
     match result {
         Result::Ok(token) => {
+            table.custody.try_set(token.raw & U32_MAX_U64, Custody::Fresh);
             discharge(sink owner);
             Result::Ok(Obligation { tenant, token })
         },
@@ -238,6 +292,10 @@ pub trait ResourceReader[T] {
     fn read_resource(inout self, in payload: T) -> Result[(), u32];
 }
 
+pub trait ResourceWriter[T] {
+    fn write_resource(inout self, inout payload: T) -> Result[(), u32];
+}
+
 fn read_cell[T: mod affine, R: ResourceReader[T]](
     in cells: ChunkSeq[Option[T]],
     checked: Result[u64, u32],
@@ -257,7 +315,7 @@ fn read_cell[T: mod affine, R: ResourceReader[T]](
 
 fn reserve(inout metadata: WitTable, tenant: u64) -> Result[TableToken, u32] {
     handle Fail[u32] in {
-        insert_slot(inout metadata, tenant, Option::None)
+        insert_slot(inout metadata, tenant, Option::None, Custody::Fresh)
     } with {
         return token => Result::Ok(token),
         raise(status, _) => Result::Err(status),
@@ -268,7 +326,8 @@ fn put_cell[T: mod affine](inout cells: ChunkSeq[Option[T]], index: u64, sink va
     if index == cells.len() {
         cells.push(sink Option::Some(value));
     } else if let Option::Some(cell) = cells.try_get_mut(index) {
-        let _ = replace(inout cell, sink Option::Some(value));
+        let filled: Option[T] = Option::Some(value);
+        let _ = replace(inout cell, sink filled);
     }
 }
 
@@ -309,8 +368,19 @@ impl [T: mod affine] ResourceTable[T] {
         }
     }
 
-    pub fn lift_from_guest(in self, tenant: u64, bits: u64) -> Result[Obligation[Own], u32] {
-        lift(in self.metadata, tenant, bits)
+    pub fn lower_to_guest(
+        inout self.{metadata},
+        sink owner: Obligation[Own],
+    ) -> Result[u64, Refusal[Own]] {
+        lower(inout self.metadata, sink owner)
+    }
+
+    pub fn lift_from_guest(
+        inout self.{metadata},
+        tenant: u64,
+        bits: u64,
+    ) -> Result[Obligation[Own], u32] {
+        lift(inout self.metadata, tenant, bits)
     }
 
     pub fn begin_borrow(
@@ -336,6 +406,34 @@ impl [T: mod affine] ResourceTable[T] {
         read_cell(in self.cells, checked, inout reader)
     }
 
+    // Exclusive access is scoped to the callback. A running guest loan
+    // or any outstanding host lend prevents the callback from starting.
+    pub fn with_value_mut[R: ResourceWriter[T]](
+        inout self,
+        inout owner: Obligation[Own],
+        inout writer: R,
+    ) -> Result[(), u32] {
+        let checked: Result[BlobSlot, u32] = handle Fail[u32] in {
+            wit_table_resource(in self.metadata, owner.tenant, owner.token)
+        } with {
+            return slot => Result::Ok(slot),
+            raise(status, _) => Result::Err(status),
+        };
+        let slot = match checked {
+            Result::Err(status) => return Result::Err(status),
+            Result::Ok(slot) => slot,
+        };
+        if slot.borrows != 0 {
+            return Result::Err(TABLE_STATUS_ACTIVE_BORROWS);
+        }
+        if let Option::Some(cell) = self.cells.try_get_mut(slot.value) {
+            if let Option::Some(payload) = cell {
+                return writer.write_resource(inout payload);
+            }
+        }
+        Result::Err(TABLE_STATUS_INVALID_HANDLE)
+    }
+
     pub fn with_guest_value[R: ResourceReader[T]](
         in self,
         tenant: u64,
@@ -343,7 +441,12 @@ impl [T: mod affine] ResourceTable[T] {
         inout reader: R,
     ) -> Result[(), u32] {
         let token = TableToken { issuer: self.metadata.issuer, raw: bits };
-        let checked = lookup(in self.metadata, tenant, token);
+        let checked: Result[u64, u32] = handle Fail[u32] in {
+            guest_slot(in self.metadata, tenant, token)
+        } with {
+            return slot => Result::Ok(slot.value),
+            raise(status, _) => Result::Err(status),
+        };
         read_cell(in self.cells, checked, inout reader)
     }
 
@@ -415,6 +518,14 @@ test {
         }
     }
 
+    impl ResourceWriter[ChunkSeq[u8]] for ByteReader {
+        fn write_resource(inout self, inout value: ChunkSeq[u8]) -> Result[(), u32] {
+            self.calls = self.calls +% 1;
+            value.try_set(0, self.tag);
+            Result::Ok(())
+        }
+    }
+
     fn bytes(tag: u8) -> ChunkSeq[u8] {
         let mut value = ChunkSeq::new[u8]();
         value.push(tag);
@@ -430,7 +541,7 @@ test {
 
     fn bytes_owned() -> bool eff [Fail[u32]] {
         let mut t = resource_table[ChunkSeq[u8]](4, 1, 2);
-        let owner = match t.insert_own(7, sink bytes(11)) {
+        let mut owner = match t.insert_own(7, sink bytes(11)) {
             Result::Ok(owner) => owner,
             Result::Err(_) => return false,
         };
@@ -449,7 +560,20 @@ test {
                 return false;
             },
         };
-        let rejected = match t.drop_own(sink owner) {
+        let mut writer = ByteReader { tag: 75, calls: 0, reject: false };
+        let exclusive = match t.with_value_mut(inout owner, inout writer) {
+            Result::Ok(_) => false,
+            Result::Err(status) => status == TABLE_STATUS_ACTIVE_BORROWS && writer.calls == 0,
+        };
+        let loan = match t.lower_to_guest(sink owner) {
+            Result::Ok(_) => {
+                discharge(sink lend);
+                return false;
+            },
+            Result::Err(error) => error,
+        };
+        let Refusal { status: lower_status, obligation: held } = loan;
+        let rejected = match t.drop_own(sink held) {
             Result::Ok(_) => {
                 discharge(sink lend);
                 return false;
@@ -481,6 +605,8 @@ test {
             Result::Err(error) => failed(sink error),
         };
         full
+            && exclusive
+            && lower_status == TABLE_STATUS_ACTIVE_BORROWS
             && status == TABLE_STATUS_ACTIVE_BORROWS
             && readable
             && ended
@@ -501,7 +627,7 @@ test {
 
     fn send_bytes(inout t: ResourceTable[ChunkSeq[u8]], tenant: u64, tag: u8) -> u64 {
         match t.insert_own(tenant, sink bytes(tag)) {
-            Result::Ok(owner) => lower(sink owner),
+            Result::Ok(owner) => unwrap_lower(t.lower_to_guest(sink owner)),
             Result::Err(_) => 0,
         }
     }
@@ -606,8 +732,8 @@ test {
             Result::Ok(_) => true,
             Result::Err(_) => false,
         };
-        let restored = lower(sink obligation);
-        if status != TABLE_STATUS_FOREIGN_OWNER || !read || restored != bits {
+        let restored = unwrap_lower(a.lower_to_guest(sink obligation));
+        if status != TABLE_STATUS_FOREIGN_OWNER || !read || restored == 0 || restored == bits {
             return false;
         }
         // Both guests still own their values. Exiting with an error must
@@ -670,13 +796,24 @@ test {
         }
     }
 
+    fn unwrap_lower(sink outcome: Result[u64, Refusal[Own]]) -> u64 {
+        match outcome {
+            Result::Ok(bits) => bits,
+            Result::Err(error) => {
+                let _ = failed(sink error);
+                0
+            },
+        }
+    }
+
     fn exercise() -> bool eff [Fail[u32]] {
         let mut t = wit_table(1, 2, 10);
         let first = match insert(inout t, 1, 42) {
             Result::Ok(item) => item,
             Result::Err(_) => return false,
         };
-        let owner = match lift(in t, 1, lower(sink first)) {
+        let guest = unwrap_lower(lower(inout t, sink first));
+        let owner = match lift(inout t, 1, guest) {
             Result::Ok(item) => item,
             Result::Err(_) => return false,
         };
@@ -802,8 +939,8 @@ test {
         }
     }
 
-    fn rejected_lift(in t: WitTable, tenant: u64, guest: u64, expected: u32) -> bool {
-        match lift(in t, tenant, guest) {
+    fn rejected_lift(inout t: WitTable, tenant: u64, guest: u64, expected: u32) -> bool {
+        match lift(inout t, tenant, guest) {
             Result::Ok(item) => {
                 discharge(sink item);
                 false
@@ -815,13 +952,13 @@ test {
     fn retirement() -> bool eff [Fail[u32]] {
         let mut t = wit_table(4, 1, 1);
         let guest = match insert(inout t, 1, 42) {
-            Result::Ok(item) => lower(sink item),
+            Result::Ok(item) => unwrap_lower(lower(inout t, sink item)),
             Result::Err(_) => return false,
         };
-        if !rejected_lift(in t, 2, guest, TABLE_STATUS_UNAUTHORIZED) {
+        if !rejected_lift(inout t, 2, guest, TABLE_STATUS_UNAUTHORIZED) {
             return false;
         }
-        let a = match lift(in t, 1, guest) {
+        let a = match lift(inout t, 1, guest) {
             Result::Ok(item) => item,
             Result::Err(_) => return false,
         };
@@ -837,7 +974,7 @@ test {
         ok
             && status == TABLE_STATUS_GENERATION_EXHAUSTED
             && wit_table_counts(in t).retired == 1
-            && rejected_lift(in t, 1, guest, TABLE_STATUS_INVALID_HANDLE)
+            && rejected_lift(inout t, 1, guest, TABLE_STATUS_INVALID_HANDLE)
     }
 
     fn test_generation_exhaustion_returns_the_owner_for_retirement() -> bool {

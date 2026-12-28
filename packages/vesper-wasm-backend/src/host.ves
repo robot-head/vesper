@@ -13,8 +13,8 @@
 // - Paths resolve against the preopened directories
 //   (`wasi:filesystem/preopens`): an absolute path against the preopen
 //   with the longest name that is a whole-component prefix of it, a
-//   relative path against the preopen named `.` (else the first). With no
-//   such preopen a call fails with NotFound (ENOENT); a NUL byte is
+//   relative path likewise among the preopens with relative names, else
+//   against the preopen named `.` (else the first). With no such preopen a call fails with NotFound (ENOENT); a NUL byte is
 //   InvalidInput.
 // - Files and directory listings are slots of a static table (32 of them),
 //   because the heap is reset under tail loops and a handle is a plain
@@ -42,6 +42,8 @@ use self::preview3::{AsyncIo, async_imports, async_io};
 use self::trace_host::{TraceImports, no_trace, trace_dispatch, trace_imports};
 use self::wasm_imports::ImportCall;
 
+// `/`, between the parts of a guest path.
+const PATH_SEPARATOR: i64 = 47;
 const VT_I32: u8 = 127;
 const VT_I64: u8 = 126;
 const OP_BLOCK: u8 = 2;
@@ -2450,7 +2452,7 @@ fn emit_resolve(inout asm.{code, next_local}: A, in host: Host, preopens_fn: u32
     asm.set(eq);
     asm.op(OP_ELSE);
     asm.ld8(path_addr, 0);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_EQ);
     asm.op(OP_I64_EXTEND_I32_U);
     asm.set(eq);
@@ -2459,7 +2461,7 @@ fn emit_resolve(inout asm.{code, next_local}: A, in host: Host, preopens_fn: u32
     asm.op(OP_I64_EQZ);
     asm.op(OP_I32_EQZ);
     asm.open(OP_IF);
-    absolute(
+    longest_prefix(
         inout asm,
         in host,
         path_addr,
@@ -2472,14 +2474,39 @@ fn emit_resolve(inout asm.{code, next_local}: A, in host: Host, preopens_fn: u32
         name_addr,
         name_len,
         eq,
+        false,
     );
     asm.op(OP_ELSE);
+    skip_leading(inout asm, path_addr, path_len);
+    longest_prefix(
+        inout asm,
+        in host,
+        path_addr,
+        path_len,
+        i,
+        count,
+        best,
+        best_len,
+        ptr,
+        name_addr,
+        name_len,
+        eq,
+        true,
+    );
+    asm.get(best);
+    asm.k(0);
+    asm.op(OP_I64_LT_S);
+    asm.open(OP_IF);
     relative(inout asm, in host, i, count, best, ptr, name_addr);
+    asm.end();
     asm.end();
     strip(inout asm, in host, path_addr, path_len, best);
 }
 
-fn absolute(
+// Picks the preopen with the longest name that is a whole-component prefix
+// of the path, and drops that name from the path. For a relative path
+// (`relative_names`) only relative names count, without their leading `./`.
+fn longest_prefix(
     inout asm.{code, next_local}: A,
     in host: Host,
     path_addr: u32,
@@ -2492,6 +2519,7 @@ fn absolute(
     name_addr: u32,
     name_len: u32,
     eq: u32,
+    relative_names: bool,
 ) {
     asm.setk(i, 0);
     asm.open(OP_BLOCK);
@@ -2510,6 +2538,25 @@ fn absolute(
     asm.set(name_addr);
     asm.ld(ptr, 16);
     asm.set(name_len);
+    if relative_names {
+        asm.get(name_len);
+        asm.op(OP_I64_EQZ);
+        asm.op(OP_I32_EQZ);
+        asm.open(OP_IF);
+        asm.ld8(name_addr, 0);
+        asm.k(PATH_SEPARATOR);
+        asm.op(OP_I64_EQ);
+        asm.open(OP_IF);
+        // An absolute name is no candidate: longer than the path.
+        asm.get(path_len);
+        asm.k(1);
+        asm.op(OP_I64_ADD);
+        asm.set(name_len);
+        asm.op(OP_ELSE);
+        skip_leading(inout asm, name_addr, name_len);
+        asm.end();
+        asm.end();
+    }
     // candidate: name_len <= path_len, a prefix, on a boundary, longer than best
     asm.get(name_len);
     asm.get(path_len);
@@ -2534,7 +2581,7 @@ fn absolute(
     asm.op(OP_I64_LT_U);
     asm.open_i32();
     asm.ld8(eq, 0);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_EQ);
     asm.op(OP_ELSE);
     asm.code.i32_const(0);
@@ -2552,7 +2599,7 @@ fn absolute(
     asm.code.i32_const(0);
     asm.op(OP_ELSE);
     asm.ld8(eq, 0);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_EQ);
     asm.end();
     asm.op(OP_I32_OR);
@@ -2596,7 +2643,7 @@ fn relative(
     slot: u32,
     name_addr: u32,
 ) {
-    // relative: the preopen named ".", else the first
+    // no relative name matched: the preopen named ".", else the first
     asm.setk(i, 0);
     asm.open(OP_BLOCK);
     asm.open(OP_LOOP);
@@ -2642,15 +2689,16 @@ fn relative(
     asm.end();
 }
 
-fn strip(inout asm.{code}: A, in host: Host, path_addr: u32, path_len: u32, best: u32) {
-    // strip leading "/" and "./"; "." alone is empty
+// Drops leading "/" and "./" from the bytes at `path_addr`; "." alone becomes
+// empty.
+fn skip_leading(inout asm.{code}: A, path_addr: u32, path_len: u32) {
     asm.open(OP_BLOCK);
     asm.open(OP_LOOP);
     asm.get(path_len);
     asm.op(OP_I64_EQZ);
     asm.br_if(1);
     asm.ld8(path_addr, 0);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_EQ);
     asm.open(OP_IF);
     asm.addk(path_addr, 1);
@@ -2669,7 +2717,7 @@ fn strip(inout asm.{code}: A, in host: Host, path_addr: u32, path_len: u32, best
     asm.br(2);
     asm.end();
     asm.ld8(path_addr, 1);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_NE);
     asm.br_if(1);
     asm.addk(path_addr, 2);
@@ -2677,6 +2725,10 @@ fn strip(inout asm.{code}: A, in host: Host, path_addr: u32, path_len: u32, best
     asm.br(0);
     asm.end();
     asm.end();
+}
+
+fn strip(inout asm.{code}: A, in host: Host, path_addr: u32, path_len: u32, best: u32) {
+    skip_leading(inout asm, path_addr, path_len);
     asm.get(path_len);
     asm.op(OP_I64_EQZ);
     asm.open(OP_IF);
@@ -3191,7 +3243,7 @@ fn emit_fs(
         asm.op(OP_I64_SUB);
         asm.set(byte_ptr);
         asm.ld8(byte_ptr, 0);
-        asm.k(47);
+        asm.k(PATH_SEPARATOR);
         asm.op(OP_I64_EQ);
         asm.open(OP_IF);
         asm.ret(i);
@@ -3882,7 +3934,7 @@ fn create_dir_all(inout builder: Builder, inout host: Host, inout asm.{code, nex
     asm.op(OP_ELSE);
     asm.w32(byte_ptr);
     asm.code.cabi_mem(OP_I64_LOAD8_U, 0, 0);
-    asm.k(47);
+    asm.k(PATH_SEPARATOR);
     asm.op(OP_I64_EQ);
     asm.end();
     asm.open(OP_IF);

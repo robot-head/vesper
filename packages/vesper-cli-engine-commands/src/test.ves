@@ -7,6 +7,7 @@ use @vesper/cli-commands::{
     DECLINE_WHY_VARIABLE,
     PrintFailed,
     TEST_DECLINE_WHY_OPTION,
+    TEST_FAIL_NOT_RUN_OPTION,
     arg,
     byte_at,
     fail,
@@ -14,6 +15,7 @@ use @vesper/cli-commands::{
     json_string,
     lossy,
     print,
+    stderr_stream,
     stdout_stream,
 };
 use @vesper/cli-commands::verification_store::test_verdict_dir;
@@ -23,16 +25,22 @@ use @vesper/driver::{Args, args_count, eq};
 // verdict cache (absent under `--no-cache` or without a home directory).
 const CACHE_DIR_OPTION: Str = "--cache-dir";
 
+// What `--engines all` says, as no engine but the evaluator runs a test (#6606).
+const ENGINES_NOTE: Str = "vesper test: --engines all runs the evaluator only; the JIT runs and object checks are not implemented (#6606)\n";
+
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
 const LINE_FEED: u8 = 10;
 
+// The forms of the command that run, shared by `--help` and the usage error.
+const SYNOPSIS: Str = "vesper test --doc [FILE|DIR] [--json]\n       vesper test <FILE|DIR> [--filter <PAT>] [--fuel <N>] [--engines all|unit] [--no-cache] [--fail-not-run] [--json]\n       vesper test FILE --mutate [--filter <PAT>] [--mutant-offset <N>] [--max-mutants <N>] [--fuel <N>] [--json]\n       vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay IDS]";
+
+const HELP_BODY: Str = "\n\nSimulation tests\n  Explore checked source fibers with DPOR. A failure prints a replay command.\n  See `vesper test --sim --help` for bounds and replay options.\n\nUnit tests (`vesper test <FILE|DIR>`):\n  Run `test_*` functions, `@test` functions, and named `@case(label(args))` rows on the evaluator.\n  For a package directory or a file under its `src/`, resolve imports using `Loom.toml`. A file runs\n  its own tests; a package directory runs tests in every source module. Dependencies provide ordinary\n  declarations. A run that passes may hold tests reported `NOT RUN`; `--fail-not-run` makes it fail.\n\nMutation tests (`vesper test FILE --mutate`):\n  Replay the tests of one file against mutations of it. The file is outside a package and has no\n  `@case` rows.\n\nDoctests (`vesper test --doc [FILE|DIR]`):\n  Check each doc-comment example against its original module, including linear obligations.\n  Runnable entries share one checked package program and execute twice on the in-memory evaluator.\n  With no path or a directory, discover the nearest Loom.toml or walk the selected directory.\n  Discovery skips hidden, target/, bazel-* and nested package directories and ignores symlinks.\n  Files without examples are listed. A package with no examples fails.\n  compile_fail(E...) requires the exact code on every diagnostic in the example.\n  Use `vesper,sim(seed=N,clock,net,disk)` to select virtual devices. An example can also use\n  `SimPulse::run_seeded(seed, start_ns, || { ... })` with literal numbers and declared devices.\n  The second run replays the first journal. Examples receive no host filesystem, network or foreign bindings.\n  Source, checking and execution budgets apply.\n";
+
 fn print_test_help() eff [Ffi[StdFs], Fail[PrintFailed]] {
-    print(
-        stdout_stream(),
-        in "Usage: vesper test --doc [FILE|DIR] [--json]\n       vesper test <FILE|DIR> [--mutate] [--mutate-dependency <FILE>] [--filter <PAT>] [--mutant-offset <N>] [--max-mutants <N>] [--no-opt] [--fuel <N>] [--link-search <DIR>] [--json]\n       vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay IDS]\n\nSimulation tests\n  Explore checked source fibers with DPOR. A failure prints a replay command.\n  See `vesper test --sim --help` for bounds and replay options.\n\nUnit & Mutation Tests (`vesper test <FILE|DIR>`):\n  Run `test_*` functions, `@test` functions, and named `@case(label(args))` rows. For a package directory\n  or a file under its `src/`, resolve imports using `Loom.toml`. A file runs its own tests; a\n  package directory runs tests in every source module. Dependencies provide ordinary declarations.\n  Tests use JIT where supported and fall back to the evaluator. With `--mutate`, mutations\n  in the selected source scope are replayed against the suite. `--link-search` adds a directory\n  the `.vsys` library loader looks in first.\n\nDoctests (`vesper test --doc [FILE|DIR]`):\nCheck each doc-comment example against its original module, including linear obligations.\nRunnable entries share one checked package program and execute twice on the in-memory evaluator.\nWith no path or a directory, discover the nearest Loom.toml or walk the selected directory.\nDiscovery skips hidden, target/, bazel-* and nested package directories and ignores symlinks.\nFiles without examples are listed. A package with no examples fails.\ncompile_fail(E...) requires the exact code on every diagnostic in the example.\nUse `vesper,sim(seed=N,clock,net,disk)` to select virtual devices. An example can also use\n`SimPulse::run_seeded(seed, start_ns, || { ... })` with literal numbers and declared devices.\nThe second run replays the first journal. Examples receive no host filesystem, network or foreign bindings.\nSource, checking and execution budgets apply.\n"
-            .as_bytes(),
-    );
+    print(stdout_stream(), in "Usage: ".as_bytes());
+    print(stdout_stream(), in SYNOPSIS.as_bytes());
+    print(stdout_stream(), in HELP_BODY.as_bytes());
 }
 
 fn any_flag(in args: Args, n: u64, in flag: Str) -> bool {
@@ -86,11 +94,10 @@ fn fail_test(has_json: bool, in message: Slice[u8]) -> i64 eff [Ffi[StdFs], Fail
 }
 
 fn fail_usage(has_json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
-    fail_test(
-        has_json,
-        in "usage: vesper test --doc [FILE|DIR] [--json]\n       vesper test <FILE|DIR> [--mutate] [--mutate-dependency <FILE>] [--filter <PAT>] [--mutant-offset <N>] [--max-mutants <N>] [--no-opt] [--fuel <N>] [--engines all|unit] [--no-cache] [--json]"
-            .as_bytes(),
-    )
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    message.extend(in "usage: ".as_bytes());
+    message.extend(in SYNOPSIS.as_bytes());
+    fail_test(has_json, in message.as_slice())
 }
 
 fn pack_args(in args: Args, n: u64) -> ChunkSeq[u8] {
@@ -227,6 +234,7 @@ pub fn run_test(in args: Args) -> i64
     let mut has_max_mutants = false;
     let mut has_mutant_offset = false;
     let mut no_cache = false;
+    let mut fail_not_run = false;
     let mut json = false;
     let mut has_engines = false;
     let mut engines_all = false;
@@ -254,6 +262,8 @@ pub fn run_test(in args: Args) -> i64
             if i >= n {
                 return fail_test(has_json, in "--link-search requires a directory".as_bytes());
             }
+        } else if eq(in arg_text, in TEST_FAIL_NOT_RUN_OPTION) && !fail_not_run {
+            fail_not_run = true;
         } else if eq(in arg_text, in "--json") && !json {
             json = true;
         } else if eq(in arg_text, in "--engines") && !has_engines {
@@ -375,6 +385,9 @@ pub fn run_test(in args: Args) -> i64
             packed.extend(in TEST_DECLINE_WHY_OPTION.as_bytes());
             packed.push(0);
         }
+    }
+    if engines_all {
+        print(stderr_stream(), in ENGINES_NOTE.as_bytes());
     }
     let err = test_run(in packed.as_slice());
     if err.is_empty() {

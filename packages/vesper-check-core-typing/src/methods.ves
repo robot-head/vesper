@@ -87,6 +87,9 @@ pub const AS_SLICE: Str = "as_slice";
 pub const AS_SLICE_MUT: Str = "as_slice_mut";
 pub const TRY_GET_MUT: Str = "try_get_mut";
 const PUSH_STR: Str = "push_str";
+const PUSH_CHAR: Str = "push_char";
+const CLEAR: Str = "clear";
+const RESERVE: Str = "reserve";
 pub const AS_BYTES: Str = "as_bytes";
 pub const AS_STR: Str = "as_str";
 // Pattern kinds (keep equal to patterns.ves).
@@ -589,11 +592,11 @@ fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
         OP_AS_BYTES
     } else if is_method(in ck, method, PUSH_STR) {
         OP_PUSH_STR
-    } else if is_method(in ck, method, "push_char") {
+    } else if is_method(in ck, method, PUSH_CHAR) {
         OP_PUSH_CHAR
-    } else if is_method(in ck, method, "clear") {
+    } else if is_method(in ck, method, CLEAR) {
         OP_CLEAR
-    } else if is_method(in ck, method, "reserve") {
+    } else if is_method(in ck, method, RESERVE) {
         OP_RESERVE
     } else {
         OP_NONE
@@ -610,6 +613,14 @@ fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
 
 fn mutates(op: u8) -> bool {
     op == OP_PUSH_STR || op == OP_PUSH_CHAR || op == OP_CLEAR || op == OP_RESERVE
+}
+
+// Whether `method` names a `String` update, which a `Str` receiver lacks.
+pub fn updates_string(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, PUSH_STR)
+        || is_method(in ck, method, PUSH_CHAR)
+        || is_method(in ck, method, CLEAR)
+        || is_method(in ck, method, RESERVE)
 }
 
 // The source of a whole byte view resolved on a `Str` receiver.
@@ -1019,6 +1030,7 @@ fn is_checked_index_mut(in ck: Ck, method: u32) -> bool {
 }
 
 const ELEMENT_VIEW_ARMS: Str = "E1522 the arms of an element view match are 'Some(name)', 'Some(_)', 'None' or '_'";
+const WRITTEN_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: a temporary view cannot be written through";
 const UNVIEWED_GET_MUT: Str = "E1522 'try_get_mut' lends an element only as the scrutinee of a match on a place";
 const COPIED_ELEMENT: Str = "E1522 '$n' copies elements, and '$t' is not copy";
 const DROPPED_ELEMENT: Str = "E1523 '$n' would drop an element of the linear type '$t'";
@@ -1561,6 +1573,23 @@ fn simple_view_arm(in ck: Ck, pat_id: u32) -> bool {
     kind == P_BIND || kind == P_WILD
 }
 
+// Whether `e` reads a field, however deep, of a call's result that owes no
+// consumption: dropping the rest of a linear one is not typed here.
+fn field_of_temporary(inout ck: Ck, e: u32) -> bool {
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        if ck.ex(at).kind != E_FIELD {
+            break;
+        }
+        at = ck.ex(at).x;
+    }
+    if at == e || ck.ex(at).kind != E_CALL {
+        return false;
+    }
+    let whole = peek_type(inout ck, at);
+    whole != NONE32 && mode(in ck, whole) != TyMode::Linear
+}
+
 // The name of the bound byte view that the interval `e` (`bytes[a..b]`) reads, or
 // NONE32.
 fn bound_bytes_view_of(in ck: Ck, e: u32) -> u32 {
@@ -1666,6 +1695,16 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             base_ty = declared;
             call_base = true;
         }
+    }
+    // So is a field read out of one (`make().words.len()`): reading it is typed,
+    // and a write through it skips like a write through the call's own result.
+    if !call_base
+        && view == NONE32
+        && !place
+        && is_seq_or_slice(in ck, base_ty)
+        && field_of_temporary(inout ck, base)
+    {
+        call_base = true;
     }
     if !is_seq_or_slice(in ck, base_ty) {
         if array_element(in ck, base_ty) != NONE32
@@ -1867,8 +1906,15 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         fail(inout ck, key, w(callee.y), w(elem_ty), 0, ex.start, ex.end);
         return refused_call(inout ck, ex);
     }
-    if (view != NONE32 && updates) || (call_base && (updates || element_view != NO_ELEMENT_VIEW)) {
-        // Writes through views.
+    // A temporary view is only read: its source is written by the place's
+    // own name.
+    if view != NONE32 && (updates || get_mut) {
+        let written = ck.ex(base);
+        error(inout ck, WRITTEN_SLICE_VIEW, written.start, written.end);
+        return refused_call(inout ck, ex);
+    }
+    if call_base && (updates || element_view != NO_ELEMENT_VIEW) {
+        // Writes through a temporary value.
         ck.skip = true;
         return typed_as(hole);
     }
@@ -1980,6 +2026,22 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let ty = expr_expected(inout ck, arg.expr, elem_ty);
             if !arg.explicit && (c == SEQ_PUSH || c == SEQ_SET || c == SEQ_TRY_SET) {
                 note_place_marker(inout ck, arg.expr, ex, ty);
+            }
+            // The stored value moves or is copied in: there is no place to lend.
+            if (c == SEQ_PUSH || c == SEQ_SET || c == SEQ_TRY_SET)
+                && arg.explicit
+                && arg.pass == P_INOUT
+            {
+                let arg_ex = ck.ex(arg.expr);
+                fail(
+                    inout ck,
+                    "E0308 '$n' takes this argument by value",
+                    w(callee.y),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             if !ck.skip {
                 let arg_ex = ck.ex(arg.expr);

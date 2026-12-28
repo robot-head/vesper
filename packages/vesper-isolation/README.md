@@ -1,7 +1,9 @@
 # @vesper/isolation
 
 Hardware isolation domains (design §13.4), in Vesper: Intel MPK/PKU protection keys on Linux
-x86_64 and the Arm Permission Overlay Extension (`POR_EL0`) on Linux AArch64.
+x86_64 and the Arm Permission Overlay Extension (`POR_EL0`) on Linux AArch64. Linux RISC-V has
+no protection keys: the package builds there, and `probe` and `domain_new` report the target
+unsupported.
 
 - `types`: mechanisms, the reasons a host is unavailable, domain errors and how a child ended.
 - `hw`: the rights register, keys, tagged mappings and the clock. The register and its fence are

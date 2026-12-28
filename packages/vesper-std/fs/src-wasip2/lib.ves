@@ -11,15 +11,15 @@
 // - `walk`: sorted directory listings and recursive walks (`Entries`).
 
 use self::sys::os as os;
+pub use self::host::{with_host_fs, with_host_stdio};
+
+pub capability HostFs = Ffi[StdFs];
 use self::sys::os::{FsDir, FsFile, FsMeta};
 
 // Why an operation failed. `kind` is one of the codes below
 // (`not_found()` and friends); `os` is the raw OS error (`errno`, or
 // `GetLastError` on Windows), 0 when there is none.
-pub copy struct IoError {
-    pub kind: u32,
-    pub os: u32,
-}
+pub use @vesper-std/io::IoError;
 
 pub fn not_found() -> u32 { 1 }
 
@@ -77,6 +77,8 @@ fn mode_create_new() -> u32 { 2 }
 fn mode_append() -> u32 { 3 }
 
 const MODE_READ_NOFOLLOW: u32 = 4;
+// The errno of reading a directory, as on Linux.
+const EISDIR: u32 = 21;
 
 // What `metadata` reports. `kind` is `kind_file()`, `kind_dir()`,
 // `kind_symlink()` or `kind_other()`; the modification time is
@@ -152,10 +154,20 @@ fn read_opened_limit(sink f: FsFile, len: u64, limit: u64) -> ChunkSeq[u8]
         // The file shrank while it was read.
         buf.truncate(got);
     }
-    os::vstd_fs_close(sink f);
     if err != 0 {
+        // WASI reports reading a directory as a bad descriptor; native
+        // hosts report a directory.
+        let mut m = empty_meta();
+        let mut stat_err: u64 = 0;
+        let directory = os::vstd_fs_file_metadata(in f, inout m, inout stat_err) == 0
+            && m.kind == kind_dir();
+        os::vstd_fs_close(sink f);
+        if directory {
+            return Fail::raise(IoError { kind: is_a_directory(), os: EISDIR });
+        }
         return raise_io(err);
     }
+    os::vstd_fs_close(sink f);
     buf
 }
 
@@ -186,6 +198,12 @@ pub fn read_chunk(inout reader.{at, data}: Reader, inout buf: ChunkSeq[u8], max:
 // Release the reader.
 pub fn close_reader(sink reader: Reader) {
     let Reader { data: _, at: _ } = reader;
+}
+
+// Clear buffered file bytes so a closed slot can be retained or reused without holding data.
+pub fn clear_reader(inout reader.{at, data}: Reader) {
+    reader.data.clear();
+    reader.at = 0;
 }
 
 // The whole file at `path` as text: an `invalid_input()` error when it is

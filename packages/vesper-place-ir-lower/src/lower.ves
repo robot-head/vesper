@@ -30,6 +30,7 @@ use @vesper/check-data::names::{
     SCOPE_FORK_END,
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
+    WIRE_ACCESS,
 };
 use @vesper/check-data::types::{
     EffNode,
@@ -135,6 +136,7 @@ use self::handler_heads::distribute_handler_clauses;
 use self::lower_parts::{LoopNames, empty_loops};
 use self::ops::{
     OwnedStream,
+    SEQ_EXTEND_LABEL,
     SEQ_FINISH_LABEL,
     SeqRes,
     TiledRes,
@@ -515,6 +517,9 @@ pub struct L {
     verification_matches: bool,
     verification_regions: bool,
     native_scalar_handlers: bool,
+    // The target keeps a fixed array in a block that its copies share, as the
+    // Wasm backend does, so the views one call takes must share one copy.
+    pub array_blocks_shared: bool,
     native_scalar_regions: bool,
     // The default native backend compiles `region` blocks (`lower_word_region`).
     native_word_regions: bool,
@@ -654,6 +659,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        array_blocks_shared: false,
         native_scalar_regions: false,
         native_word_regions: false,
         word_regions: ChunkSeq::new[WordRegion](),
@@ -1257,14 +1263,17 @@ fn emit_pool_args(
     let ops_start = l.operands.len();
     put(inout l, pool_id, Tag::Pool);
     put_args(inout l, in args.as_slice());
+    let finish = l.ctx.names.spells(label, in SEQ_FINISH_LABEL.as_bytes());
     if op == Op::Seq
         && kind == PoolKind::MakeSeq
-        && l.ctx.names.spells(label, in SEQ_FINISH_LABEL.as_bytes())
+        && (finish || l.ctx.names.spells(label, in SEQ_EXTEND_LABEL.as_bytes()))
     {
-        // Finish consumes the sequence and returns unit. Its source
-        // span can inherit the enclosing expression's result type.
+        // Finish and extend return unit, whatever the source span says:
+        // it can inherit the enclosing expression's result type, and has
+        // no type at all for the `extend_from_slice` spelling.
         let unit = l.ctx.types.unit;
-        return push_inst(inout l, op, ops_start, s0, s1, unit, true);
+        // Only finish can fail.
+        return push_inst(inout l, op, ops_start, s0, s1, unit, finish);
     }
     emit(inout l, op, ops_start, s0, s1)
 }
@@ -1483,9 +1492,115 @@ fn argument_with(
     Arg { pass, value, root: 0, path: 0 }
 }
 
+// Whether the index expression `ex` takes a range, as `a[i..j]` does.
+fn is_range_index(in l: L, ex: Ex) -> bool {
+    let index = l.ast.ex(ex.b);
+    index.kind == X_BINARY && n32(index.a) == l.dotdot_sym
+}
+
+// Whether `base` has a tuple type: a tuple, or a fixed array, whose elements
+// need not share one type word here (an unsuffixed literal keeps its own).
+fn is_tuple_typed(in l: L, base: Ex) -> bool {
+    let ty = span_type(in l, base.s0, base.s1);
+    ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Tuple
+}
+
+// Whether the place `id` reaches through an element of a fixed array at an
+// index known only when the program runs. It has no place of its own, so
+// lowering it as a value copies it, and a write through the copy is lost.
+fn copies_array_element(inout l: L, id: u64) -> bool {
+    let mut cur = id;
+    let mut indexed = false;
+    loop {
+        let ex = l.ast.ex(cur);
+        if ex.kind == X_INDEX && is_range_index(in l, ex) {
+            // A slice of a slice reaches the same storage.
+        } else if ex.kind == X_INDEX && is_tuple_typed(in l, l.ast.ex(ex.a)) {
+            indexed = true;
+        } else if ex.kind != X_FIELD {
+            break;
+        }
+        cur = ex.a;
+    }
+    if !indexed {
+        return false;
+    }
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
+    let placed = place(inout l, id, inout path, true) != NONE32;
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    !placed
+}
+
+// Where the receiver's words of a `SubSlice` instruction are: after the pool
+// entry and the argument count.
+const SLICE_PASS_WORD: u64 = 2;
+const SLICE_ROOT_WORD: u64 = 4;
+const SLICE_PATH_WORD: u64 = 5;
+
+fn same_path(in l: L, a: u64, b: u64) -> bool {
+    let left = l.program.path(a);
+    let right = l.program.path(b);
+    if left.n != right.n {
+        return false;
+    }
+    for k in 0..left.n {
+        if l.program.path_name(a, k) != l.program.path_name(b, k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn value_used_after(in l: L, at: u64, value: u32) -> bool {
+    for i in (at +% 1)..l.insts.len() {
+        if let Option::Some(inst) = l.insts.try_get(i) {
+            for k in inst.a..(inst.a +% inst.n) {
+                if l.operand_tags.try_get(k) == Option::Some(Tag::Value)
+                    && sop(in l, k) == widen_u64(value)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether an `inout` slice of the place `whole` names is still to be passed on,
+// as when a call takes several slices of one array.
+fn holds_inout_slice(in l: L, label: u32, whole: Arg) -> bool {
+    for i in 0..l.insts.len() {
+        if let Option::Some(inst) = l.insts.try_get(i) {
+            if inst.op == Op::Seq
+                && l.program.pool_row(sop(in l, inst.a)).label == label
+                && sop(in l, inst.a +% SLICE_PASS_WORD) == widen_u64(TyPass::Inout)
+                && sop(in l, inst.a +% SLICE_ROOT_WORD) == widen_u64(whole.root)
+                && same_path(in l, sop(in l, inst.a +% SLICE_PATH_WORD), whole.path)
+                && !value_used_after(in l, i, inst.dest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
+    if base_pass == TyPass::Inout && copies_array_element(inout l, ex.a) {
+        l.skip = true;
+    }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
-    args.push(argument(inout l, ex.a, base_pass, 0, 0));
+    let mut whole = argument(inout l, ex.a, base_pass, 0, 0);
+    // Wasm shares an array's block between its copies, so an `inout` slice
+    // copies the array first. The slices one call takes must share that copy.
+    if l.array_blocks_shared
+        && base_pass == TyPass::Inout
+        && whole.root != 0
+        && holds_inout_slice(in l, l.seq_subslice_sym, whole)
+    {
+        whole.pass = TyPass::In;
+    }
+    args.push(whole);
     args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
     args.push(argument(inout l, index_ex.c, TyPass::Sink, 0, 0));
     emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, l.seq_subslice_sym, in args, ex.s0, ex.s1)
@@ -2060,6 +2175,21 @@ fn element_receiver_pass(inout l: L, ex: Ex, callee: Ex) -> u8 {
     TyPass::In
 }
 
+// The element `Index` the method call `ex` borrows its receiver through, or
+// NONE64, and how. As for an argument, native code lends a whole element to a
+// method that takes it `inout`.
+fn receiver_site(inout l: L, ex: Ex, callee: Ex) -> (u64, u8) {
+    let site = element_bottom(inout l, callee.a);
+    if site != NONE64 {
+        return (site, element_receiver_pass(inout l, ex, callee));
+    }
+    if l.ast.ex(callee.a).kind != X_INDEX {
+        return (NONE64, TyPass::In);
+    }
+    let pass = element_receiver_pass(inout l, ex, callee);
+    (argument_bottom(inout l, callee.a, pass), pass)
+}
+
 // The element `Index` that the assignment or call `ex` borrows through, or
 // NONE64, and how it borrows it: a view is made where the form changes the
 // element (`inout`), or the element is not copy.
@@ -2069,12 +2199,9 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
     }
     let callee = l.ast.ex(ex.a);
     if callee.kind == X_FIELD {
-        let site = element_bottom(inout l, callee.a);
-        if site != NONE64 {
-            let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(in l, site) {
-                return (site, pass);
-            }
+        let (site, pass) = receiver_site(inout l, ex, callee);
+        if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
+            return (site, pass);
         }
     }
     for i in 0..ex.n {
@@ -2109,12 +2236,9 @@ fn element_sites(inout l: L, ex: Ex, anchor: u64) -> ChunkSeq[u64] {
     }
     let callee = l.ast.ex(ex.a);
     if callee.kind == X_FIELD {
-        let site = element_bottom(inout l, callee.a);
-        if site != NONE64 {
-            let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(in l, site) {
-                sites.push(site);
-            }
+        let (site, pass) = receiver_site(inout l, ex, callee);
+        if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
+            sites.push(site);
         }
     }
     for i in 0..ex.n {
@@ -3690,6 +3814,24 @@ fn binary_call(inout l: L, ex: Ex, op: u32) -> u32 {
     emit(inout l, Op::Binary, ops_start, ex.s0, ex.s1)
 }
 
+// A call of an intrinsic of more than two operands, each passed by value as
+// a binary operator takes its own: the native planner plans no builtin whose
+// argument is lent from a local.
+fn value_call(inout l: L, ex: Ex, name: u32) -> u32 {
+    let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    for j in 0..ex.n {
+        let value = expr(inout l, l.ast.x(add(ex.b, inc(j *% CALL_ARG_WORDS))));
+        args.push(Arg { pass: TyPass::In, value, root: 0, path: 0 });
+    }
+    let ops_start = l.operands.len();
+    put(inout l, w(name), Tag::Name);
+    put_args(inout l, in args.as_slice());
+    // The planner reads the builtin's type from its operands.
+    put(inout l, 0, Tag::Raw);
+    put(inout l, 0, Tag::OptName);
+    emit(inout l, Op::Call, ops_start, ex.s0, ex.s1)
+}
+
 fn unary_call(inout l: L, ex: Ex, op: u32, operand: u64) -> u32 {
     let arg_value = expr(inout l, operand);
     let ops_start = l.operands.len();
@@ -3808,7 +3950,23 @@ fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
         let ty = bool_type(inout l);
         return binary_at(inout l, eq, len, zero, ex.s0, ty);
     }
-    emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, seq_res.label, in args, ex.s0, ex.s1)
+    let mut label = seq_res.label;
+    if callee.kind == X_FIELD
+        && callee.x == w(WIRE_ACCESS)
+        && seq_res.has_receiver
+        && (l.ctx.names.has_prefix(label, in "Wide(Wide { ".as_bytes())
+            || l.ctx.names.spells(label, in "TryGet".as_bytes())
+            || l.ctx.names.spells(label, in "TrySet".as_bytes()))
+    {
+        // Share the optimizer's proved-in-bounds operation. The success
+        // edge of the view check dominates this constant-offset access.
+        let mut proved = ChunkSeq::new[u8]();
+        proved.extend(in "Hoisted(".as_bytes());
+        l.ctx.names.write(label, inout proved);
+        proved.extend(in ")".as_bytes());
+        label = l.ctx.names.intern(in proved.as_slice());
+    }
+    emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, label, in args, ex.s0, ex.s1)
 }
 
 // The world row of the tiled struct whose operation `tiled_res` a native build
@@ -4655,6 +4813,9 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
             if ex.n == 2 {
                 return binary_call(inout l, ex, name);
             }
+            if ex.n == FUSED_ARGUMENT_COUNT {
+                return value_call(inout l, ex, name);
+            }
         }
     }
     if receiver == NONE64
@@ -4952,6 +5113,13 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
     let result = fresh(inout l);
     set_val(inout l, result, unit_ty);
     set_param(inout l, exit, result);
+    // Wasm copies the array for the view, so one view serves every step.
+    let shared_view = if array && l.array_blocks_shared {
+        let len = l.ctx.types.arity(each.source_ty);
+        Option::Some(array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty))
+    } else {
+        Option::None
+    };
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = header;
     let loop_start = l.operands.len();
@@ -4959,7 +5127,10 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
     let at = read_slot(inout l, index, pos, u64_ty);
     let receiver = if array {
         let len = l.ctx.types.arity(each.source_ty);
-        let view = array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty);
+        let view = match shared_view {
+            Option::Some(view) => view,
+            Option::None => array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty),
+        };
         Arg { pass: TyPass::In, value: view, root: 0, path: 0 }
     } else {
         argument(inout l, each.source, TyPass::In, 0, 0)
@@ -6534,6 +6705,51 @@ fn nest_clause(
     }
 }
 
+// Whether the value of the handled body `body` is that of the function around
+// it: its handler is that function's tail, or the tail of a handled body that
+// is, and each passes the value on.
+fn gives_function_value(in l: L, body: u64) -> bool {
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if !f.has_body
+            || f.body == NONE64
+            || l.ctx.names.has_prefix(f.name, in HANDLER_GRAPHS.as_bytes())
+        {
+            continue;
+        }
+        let mut id = f.body;
+        loop {
+            let node = l.ast.ex(id);
+            if node.kind == X_BLOCK && node.b != NONE64 {
+                id = node.b;
+                continue;
+            }
+            if node.kind != X_HANDLE {
+                break;
+            }
+            let handler_row = l.ast.handler(node.a);
+            if !returns_body_value(in l, handler_row) {
+                break;
+            }
+            if handler_row.body == body {
+                return true;
+            }
+            id = handler_row.body;
+        }
+    }
+    false
+}
+
+// Makes a `return` in the handled body just added leave the body's own graph.
+// The value goes the same way, and native code needs no exit out of a function
+// it expands in another.
+fn own_returns(inout l: L) {
+    let at = l.ast.fns.len() -% 1;
+    let mut graph = l.ast.function(at);
+    graph.owner = graph.name;
+    let _set = l.ast.fns.try_set(at, graph);
+}
+
 // Whether the handler's `return` clause is `name => name`.
 fn returns_body_value(in l: L, handler_row: Hd) -> bool {
     let clause = l.ast.clause(handler_row.return_clause);
@@ -6639,6 +6855,12 @@ fn prepare_handler(inout l: L, ex: Ex) {
             l.cap_labels.push(label);
         }
         add_nested(inout l, NK_BODY, handler_row.body, in body_params, body_type, outgoing);
+        if !l.verification_matches
+            && !l.verification_regions
+            && gives_function_value(in l, handler_row.body)
+        {
+            own_returns(inout l);
+        }
         if label != NONE32 {
             set_by_symbol(inout l.cap_effects, label, saved_cap);
         }
@@ -6898,6 +7120,8 @@ struct HandlerGraph {
 // Cap specialization work for recursive helpers and branching call graphs.
 const MAX_HANDLER_TERM_VISITS: u64 = 1024;
 const BINARY_ARGUMENT_COUNT: u64 = 2;
+// `fma`'s operands.
+const FUSED_ARGUMENT_COUNT: u64 = 3;
 
 fn handler_arithmetic(in l: L, ex: Ex) -> bool {
     if ex.kind != X_CALL || ex.n != BINARY_ARGUMENT_COUNT || ex.m != 0 || (ex.x & I_WRAPPING) == 0 {
@@ -9964,6 +10188,7 @@ fn dummy_low() -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        array_blocks_shared: false,
         native_scalar_regions: false,
         native_word_regions: false,
         word_regions: ChunkSeq::new[WordRegion](),
@@ -10057,6 +10282,7 @@ fn rebuild_low(
         verification_matches,
         verification_regions,
         native_scalar_handlers,
+        array_blocks_shared,
         native_scalar_regions,
         native_word_regions,
         word_regions: _word_regions,
@@ -10147,6 +10373,7 @@ fn rebuild_low(
         verification_matches,
         verification_regions,
         native_scalar_handlers,
+        array_blocks_shared,
         native_scalar_regions,
         native_word_regions,
         word_regions: ChunkSeq::new[WordRegion](),

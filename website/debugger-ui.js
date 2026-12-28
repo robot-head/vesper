@@ -1,6 +1,6 @@
 // Interactive Vesper Step-Debugger, Hygienic Macro-Expansion Stepper,
 // Scoped Arena / Memory Inspector & Multi-Target Compiler/SIMD UI.
-import { traceProgram } from './vesper-trace.js';
+import { sameResult, traceProgram } from './vesper-trace.js';
 import { renderInlineCompilerPane, hasSimdConstructs } from './compiler-explorer.js';
 import { renderArenaByteSlab, renderInlineLayoutsPane } from './layout-explorer.js';
 
@@ -98,6 +98,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
   let selectedEntry = null;
   let playTimer = null;
   let compilerDiag = '';
+  let compilerValue = null;
   let lastTracedSource = '';
   let showExpandedView = false;
   let hoveredCompilerLine = null;
@@ -169,6 +170,7 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
     const code = source();
     lastTracedSource = code;
     compilerDiag = '';
+    compilerValue = null;
     stage2ExpandedCache = null;
     hoveredCompilerLine = null;
     trace = traceProgram(code, entryOverride ? { entry: entryOverride } : {});
@@ -192,6 +194,10 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
         if (!res || lastTracedSource !== checkedSource) return;
         if (!res.ok && res.output) {
           compilerDiag = res.output;
+          if (isOpen) render();
+        } else if (res.ok && trace.entry === 'main' && trace.comparable !== null
+          && !sameResult(trace.comparable, res.output)) {
+          compilerValue = res.output;
           if (isOpen) render();
         }
       }).catch(() => {});
@@ -533,6 +539,15 @@ export function attachDebugger({ block, pre, controls, runButton, copyButton, so
       const diagBox = el('div', 'dbg-banner is-error');
       diagBox.append(pill('vesper check', 'linear'), el('code', 'dbg-diag-text', compilerDiag));
       body.append(diagBox);
+    }
+
+    if (compilerValue !== null) {
+      const differs = el('div', 'dbg-banner is-error');
+      differs.append(
+        pill('differs', 'linear'),
+        el('span', 'dbg-summary', `The compiler returns ${compilerValue}, but these steps end with ${trace.output}. The debugger is a separate interpreter: trust the compiler.`),
+      );
+      body.append(differs);
     }
 
     const step = trace.steps[stepIdx];

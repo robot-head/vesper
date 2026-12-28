@@ -14,16 +14,16 @@ The model:
   hardening. This is a partial order: `ConfigurationNeeded` and `OutOfDate`
   are incomparable.
 * QE identity and TDX module identity levels carry only `UpToDate`,
-  `OutOfDate` or `Revoked` (the Rust parser rejects anything else).
+  `OutOfDate` or `Revoked` (the parser rejects anything else).
 * Each level list is searched first-match, as Intel publishes levels
   newest first. A platform level matches when its SGX components and PCESVN
   are component-wise at most the PCK certificate's and its TDX components
   at most the TD report's `TEE_TCB_SVN`; an ISV level matches when its
   ISVSVN is at most the evidence's.
-* Evaluation order (as in the Rust): TDX module identity level, then the
+* Evaluation order: TDX module identity level, then the
   platform level, then the QE identity level; the first missing level is
   the error. The result converges platform with QE, then with the module
-  (`TcbStatus::converge`).
+  (`intel_tcb_converge`).
 
 Proved about this model:
 
@@ -45,9 +45,8 @@ The SGX quote v3 evaluation (`evaluate_sgx_tcb`) is this model with no
 TDX components and no module identity: the platform level, then the QE
 identity level, converged.
 
-These are theorems about this model, not about the Rust code. The Rust
-test `tests/lean_model.rs` compares the printed `converge` table with
-`TcbStatus::converge` on all 21 inputs.
+These are theorems about this model, not about the package. The model follows
+`packages/vesper-aegis/src/intel_policy.ves`; no check compares the two.
 -/
 
 namespace AegisCollateral
@@ -121,7 +120,7 @@ theorem isle_sle : ∀ a b, isle a b = true → sle a.toStatus b.toStatus = true
   intro a b; cases a <;> cases b <;> decide
 
 /-- Intel QVL convergence of a platform status with a QE or TDX module
-status (`TcbStatus::converge`). -/
+status (`intel_tcb_converge`). -/
 def converge (p : Status) (o : IsvStatus) : Status :=
   match p, o with
   | .revoked, _ => .revoked
@@ -215,7 +214,7 @@ structure IsvLevel where
   status : IsvStatus
 
 /-- The evidence: PCK SGX components and PCESVN, the TD report's TDX
-components (already sliced as the Rust slices them), QE ISVSVN, and the
+components (already sliced), QE ISVSVN, and the
 TDX module SVN (`TEE_TCB_SVN[0]`). -/
 structure Evidence where
   sgx : List Nat
@@ -240,7 +239,7 @@ inductive EvalError where
   | qeLevelNotFound
   deriving DecidableEq, Repr
 
-/-- Evaluation in the Rust order: module identity, platform, QE. -/
+/-- Evaluation in the order: module identity, platform, QE. -/
 def evaluate (c : Collateral) (e : Evidence) : Except EvalError Status :=
   match c.module.find? (isvMatches e.moduleSvn) with
   | none => .error .moduleLevelNotFound

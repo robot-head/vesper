@@ -27,6 +27,8 @@ use self::util::{
 };
 
 const NONE32: u32 = 4294967295;
+// A pending row's tail is this plus its key, above every `symbol + 1`.
+const PENDING_ROW_TAIL: u32 = 2147483648;
 const HASH_OFFSET_BASIS: u64 = 14695981039346656037;
 const PAIR_ARITY: u32 = 2;
 // Parameter passes, as `Types::param_pass` gives them; 0 is `in`.
@@ -44,6 +46,9 @@ const DEFAULT_TYPE_SLOTS: u64 = 4096;
 const DEFAULT_ROW_SLOTS: u64 = 1024;
 
 // Prelude types used by propagation and its effect dispatch.
+// `replace` as the compiler's own code calls it. No source can write the name,
+// so a function of the program called `replace` is never the one reached.
+pub const GENERATED_REPLACE_NAME: Str = "$replace";
 pub const FAIL_NAME: Str = "Fail";
 pub const RESULT_NAME: Str = "Result";
 pub const RESULT_OK_CTOR: Str = "Result::Ok";
@@ -903,6 +908,38 @@ impl Types {
         self.mk(TyKind::Row, 0, 0, in no_args, 0, row, 0)
     }
 
+    // The row of a closure whose effects are not yet inferred, told apart
+    // by `key`: `close_row` gives it its effects.
+    pub fn mk_pending_row(inout self, key: u32) -> u32 {
+        let no_effs = ChunkSeq::new[EffNode]();
+        let no_args = ChunkSeq::new[u32]();
+        self.mk_row(in no_effs, in no_args, PENDING_ROW_TAIL +% key)
+    }
+
+    pub fn is_pending_row(in self, row_id: u32) -> bool {
+        self.row(row_id).tail >= PENDING_ROW_TAIL
+    }
+
+    // Closes the pending row `row_id` with the effects `effs`, whose
+    // arguments are `args`. Every type holding the row sees them.
+    pub fn close_row(inout self, row_id: u32, in effs: ChunkSeq[EffNode], in args: ChunkSeq[u32]) {
+        let start = n32(self.effs.len());
+        for i in 0..effs.len() {
+            let eff = match effs.try_get(i) {
+                Option::Some(eff) => eff,
+                Option::None => EffNode { label: 0, name: 0, a: 0, n: 0 },
+            };
+            let arg_start = n32(self.items.len());
+            for j in 0..w(eff.n) {
+                self.items.push(u32_at(in args, add(w(eff.a), j)));
+                self.passes.push(0);
+            }
+            self.effs.push(EffNode { label: eff.label, name: eff.name, a: arg_start, n: eff.n });
+        }
+        let closed = RowNode { a: start, n: n32(effs.len()), tail: 0 };
+        let _ = self.rows.try_set(w(row_id), closed);
+    }
+
     // A row of effects `effs` whose arguments are `args` (each effect's
     // `a` indexes `args`), with tail symbol + 1 (0 = closed).
     pub fn mk_row(
@@ -1014,6 +1051,45 @@ impl Types {
 
 // ----- Display and Debug -----------------------------------------------------
 
+// The stand-in for an associated type that a call has not fixed is named
+// `$assoc$T$Trait$Item`; it prints as the source writes it. A trait stub's
+// own stand-in, `$assoc$Item`, has no parts to write out.
+pub const ASSOC_STAND_IN: Str = "$assoc$";
+const ASSOC_PART_SEPARATOR: u8 = 36;
+// The separators between `T`, `Trait` and `Item`.
+const ASSOC_PART_SEPARATORS: u64 = 2;
+
+fn names_projection(in names: Names, name: u32) -> bool {
+    if !names.has_prefix(name, in ASSOC_STAND_IN.as_bytes()) {
+        return false;
+    }
+    let mut separators: u64 = 0;
+    for i in ASSOC_STAND_IN.len()..names.size(name) {
+        if names.byte(name, i) == ASSOC_PART_SEPARATOR {
+            separators = separators +% 1;
+        }
+    }
+    separators == ASSOC_PART_SEPARATORS
+}
+
+fn write_head(in names: Names, name: u32, inout r#out: ChunkSeq[u8]) {
+    if !names_projection(in names, name) {
+        names.write(name, inout r#out);
+        return;
+    }
+    r#out.push(91);
+    let mut part: u64 = 0;
+    for i in ASSOC_STAND_IN.len()..names.size(name) {
+        let byte = names.byte(name, i);
+        if byte != ASSOC_PART_SEPARATOR {
+            r#out.push(byte);
+            continue;
+        }
+        push_text(inout r#out, if part == 0 { " as " } else { "]::" });
+        part = part +% 1;
+    }
+}
+
 fn push_text(inout r#out: ChunkSeq[u8], in s: Str) {
     r#out.extend(in s.as_bytes());
 }
@@ -1060,7 +1136,7 @@ fn render(in types: Types, in names: Names, ty: u32, exact: bool, inout r#out: C
                 push_text(inout r#out, "dyn ");
                 render(in types, in names, types.arg(ty, 0), exact, inout r#out);
             } else {
-                names.write(node.name, inout r#out);
+                write_head(in names, node.name, inout r#out);
                 if node.n > 0 {
                     r#out.push(91);
                     display_list(in types, in names, ty, exact, inout r#out);

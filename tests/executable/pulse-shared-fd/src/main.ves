@@ -1,0 +1,144 @@
+// A driver takes a second request on a descriptor that has one waiting: two
+// reads of a pipe complete in the order they were submitted, and cancelling one
+// leaves the other waiting. The exit status is 0, or the number of the first
+// check that does not hold, plus `EPOLL_CHECKS` for the epoll driver.
+use @vesper/pulse::{DriverKind, IoCompletion, Operation, Preference, RequestId};
+use @vesper/pulse::select::{
+    AnyDriver,
+    DriverSelection,
+    any_driver_cancel,
+    any_driver_close,
+    any_driver_poll,
+    any_driver_submit,
+    select_open,
+};
+use self::sys::pipe_os::{Pipe, close, pipe, write};
+
+const ENTRIES: u32 = 8;
+const FIRST: u64 = 1;
+const SECOND: u64 = 2;
+const EPOLL_CHECKS: u64 = 10;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_SUBMIT: u64 = 2;
+const CHECK_ORDER: u64 = 3;
+const CHECK_CANCEL: u64 = 4;
+// Polls that may return nothing before a request counts as lost.
+const POLLS: u64 = 8;
+// A completion is the digit `token * BYTE_VALUES + byte` in base
+// `COMPLETION_BASE`.
+const BYTE_VALUES: u64 = 256;
+const COMPLETION_BASE: u64 = 65536;
+
+fn completion_digit(token: u64, byte: u8) -> u64 {
+    token *% BYTE_VALUES +% widen_u8(byte)
+}
+
+// The byte the request of `token` read, or None for anything but one read byte.
+fn byte_of(in completion: IoCompletion, in data: Slice[u8], token: u64) -> Option[u8] {
+    if completion.token == token && completion.ok && completion.bytes == 1 {
+        data.try_get(completion.start)
+    } else {
+        Option::None
+    }
+}
+
+fn submit(inout d: AnyDriver, fd: i32, token: u64) -> Option[RequestId] eff [Ffi[PulseSys]] {
+    let mut room = ChunkSeq::new[u8]();
+    room.push(0);
+    match any_driver_submit(inout d, fd, Operation::Read, in room.as_slice(), 0, token) {
+        Result::Ok(id) => Option::Some(id),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The next `wanted` completions, as digits of one number; 0 when they do not
+// come.
+fn collect(inout d: AnyDriver, wanted: u64) -> u64 eff [Ffi[PulseSys]] {
+    let mut seen: u64 = 0;
+    let mut got: u64 = 0;
+    for _ in 0..POLLS {
+        if got >= wanted {
+            break;
+        }
+        let polled = any_driver_poll(inout d, true);
+        for i in 0..polled.completions.len() {
+            if let Option::Some(c) = polled.completions.try_get(i) {
+                let byte = byte_of(in c, in polled.data.as_slice(), c.token).unwrap_or(0);
+                seen = seen *% COMPLETION_BASE +% completion_digit(c.token, byte);
+                got = got +% 1;
+            }
+        }
+    }
+    if got == wanted { seen } else { 0 }
+}
+
+fn put(fd: i32, in text: Str) eff [Ffi[PipeOs]] {
+    let _ = write(fd, in text.as_bytes());
+}
+
+fn checks(inout d: AnyDriver, in ends: Pipe) -> u64 eff [Ffi[PulseSys], Ffi[PipeOs]] {
+    match (submit(inout d, ends.reader, FIRST), submit(inout d, ends.reader, SECOND)) {
+        (Option::Some(first), Option::Some(_)) => {
+            put(ends.writer, in "ab");
+            // 'a' then 'b', for the first request then the second.
+            let both = completion_digit(FIRST, 97) *% COMPLETION_BASE
+                +% completion_digit(SECOND, 98);
+            if collect(inout d, 2) != both {
+                return CHECK_ORDER;
+            }
+        },
+        _ => return CHECK_SUBMIT,
+    }
+    match (submit(inout d, ends.reader, FIRST), submit(inout d, ends.reader, SECOND)) {
+        (Option::Some(first), Option::Some(_)) => {
+            match any_driver_cancel(inout d, first) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return CHECK_CANCEL,
+            }
+            // The cancelled request reads nothing.
+            if collect(inout d, 1) != completion_digit(FIRST, 0) {
+                return CHECK_CANCEL;
+            }
+            put(ends.writer, in "c");
+            if collect(inout d, 1) != completion_digit(SECOND, 99) {
+                return CHECK_CANCEL;
+            }
+            0
+        },
+        _ => CHECK_SUBMIT,
+    }
+}
+
+// `missing` is the answer when the kernel has no such driver.
+fn drive(kind: DriverKind, missing: u64) -> u64 eff [Ffi[PulseSys], Ffi[PipeOs]] {
+    let mut ends = Pipe { reader: -1, writer: -1 };
+    if pipe(inout ends) != 0 {
+        return CHECK_SET_UP;
+    }
+    let verdict = match select_open(ENTRIES, Preference::Only(kind)) {
+        Result::Ok(selection) => {
+            let DriverSelection { driver, kind: _kind, skipped: _skipped } = selection;
+            let mut d = driver;
+            let found = checks(inout d, in ends);
+            let _ = any_driver_close(sink d);
+            found
+        },
+        Result::Err(_) => missing,
+    };
+    let _ = close(ends.reader);
+    let _ = close(ends.writer);
+    verdict
+}
+
+pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[PipeOs]] {
+    let ring = drive(DriverKind::IoUring, 0);
+    if ring != 0 {
+        return ring;
+    }
+    let polled = drive(DriverKind::Epoll, CHECK_SET_UP);
+    if polled != 0 {
+        polled +% EPOLL_CHECKS
+    } else {
+        0
+    }
+}

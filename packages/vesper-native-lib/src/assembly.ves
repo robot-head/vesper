@@ -9,12 +9,20 @@ use @vesper/asm::{
     FIXUP_X86_PCREL,
 };
 use @vesper/cranelift-native::api::{
+    EVENT_ENTER,
+    EVENT_ORIGINAL_RULE,
+    EVENT_REGISTER_RULE,
+    EVENT_STACK_RULE,
+    EVENT_UNAVAILABLE_RULE,
     FuncId,
     Module,
     call_conv_default,
+    cfi_event,
     declare_function,
     define_function_bytes,
+    define_function_cfi,
     define_function_unwind,
+    frame_events,
     func_word,
     linkage_export,
     linkage_local,
@@ -26,7 +34,15 @@ use @vesper/cranelift-native::api::{
 };
 use @vesper/cranelift-native::codes::RelocKind;
 use @vesper/cranelift-native::reloc::REL32_ADDEND;
-use @vesper/vasm::{Assembly, assemble_file, import_named, name_of, symbol_named, triple_target};
+use @vesper/vasm::{
+    Assembly,
+    FrameRule,
+    assemble_file,
+    import_named,
+    name_of,
+    symbol_named,
+    triple_target,
+};
 use super::{Reader, at64};
 use super::declare::Declared;
 
@@ -173,6 +189,29 @@ pub fn define_routines(
             in relocs.as_slice(),
         ) {
             return false;
+        }
+        if symbol.has_cfi {
+            let mut rules = frame_events(true);
+            for k in symbol.cfi_start..symbol.cfi_end {
+                if let Option::Some(row) = assembly.changes.try_get(k) {
+                    let kind = match row.rule {
+                        FrameRule::CfaDepth => EVENT_ENTER,
+                        FrameRule::SavedOnStack => EVENT_STACK_RULE,
+                        FrameRule::SavedInRegister => EVENT_REGISTER_RULE,
+                        FrameRule::OriginalRegister => EVENT_ORIGINAL_RULE,
+                        FrameRule::UnavailableRegister => EVENT_UNAVAILABLE_RULE,
+                    };
+                    let first = if row.rule == FrameRule::CfaDepth {
+                        row.value
+                    } else {
+                        row.register
+                    };
+                    cfi_event(inout rules, kind, row.offset, first, row.value);
+                }
+            }
+            if !define_function_cfi(inout m, id, inout rules) {
+                return false;
+            }
         }
         for k in 0..assembly.unwinds.len() {
             if let Option::Some(unwind) = assembly.unwinds.try_get(k) {

@@ -27,7 +27,7 @@ use self::blob::{DROP as RESOURCE_DROP, invoke, result_type};
 use self::casts::{derives, host_kind, host_word, matches_cast, needs_wrapper, wrap};
 use self::component::RUN_PARAMS;
 use self::float::{MASK64, conversion, convert};
-use self::heap::{Heap, Marks, allocate, compact, empty_heap, full, marks, object, roots};
+use self::heap::{Heap, Marks, allocate, clear, compact, empty_heap, full, marks, object, roots};
 use self::host::{
     CURSOR_DROP,
     CURSOR_NEW,
@@ -153,6 +153,7 @@ use self::ops::{
     i31_value,
     is_memory,
     is_unary,
+    load_input,
     memory,
     unary,
     unpack_field,
@@ -170,11 +171,13 @@ use self::vectors::{
     extract_lane,
     insert_lane,
     lane_memory,
+    load_vector,
     permute,
     replace_lane,
     splat,
     splat_word,
     transfer,
+    vector_alignment,
     vector_memory,
     vector_store,
 };
@@ -561,7 +564,13 @@ pub fn empty_tables() -> Tables {
     Tables { slots: ChunkSeq::new[Table](), elements: ChunkSeq::new[u64](), live: 0 }
 }
 
+// area() reserves zero for the host's mutable image. Private memory 0
+// maps to area 1. A split filter borrows its input in that area instead
+// of allocating a scratch page. The slice never enters persistent state.
+const INPUT_AREA: u64 = 1;
+
 pub struct Storage {
+    borrowed_input: bool,
     ready: bool,
     idle: Machine,
     heap: Heap,
@@ -576,6 +585,7 @@ pub struct Storage {
 
 pub fn empty_storage() -> Storage {
     Storage {
+        borrowed_input: false,
         ready: false,
         idle: machine(),
         heap: empty_heap(),
@@ -648,6 +658,8 @@ fn dispatch_exception(
     current: Activation,
     inout vm: Machine,
     inout callers: ChunkSeq[Activation],
+    inout handlers: ChunkSeq[Handler],
+    inout retained: u64,
 ) -> Activation eff [Fail[u64]] {
     let item = object(in heap, token);
     if item.kind != EXNREF {
@@ -690,14 +702,31 @@ fn dispatch_exception(
         // surrounding try_table cannot catch a callee's exception.
         unwind(inout vm.stack, active.height, 0);
         unwind(inout vm.locals, active.base, 0);
-        active = match callers.pop() {
-            Option::Some(caller) => caller,
-            Option::None => return Fail::raise(UNHANDLED_TAG),
-        };
-        head = match program.code.try_get(active.pc -% 1) {
-            Option::Some(call) => call.end,
-            Option::None => return Fail::raise(INVALID),
-        };
+        match callers.pop() {
+            Option::Some(caller) => {
+                active = caller;
+                head = match program.code.try_get(active.pc -% 1) {
+                    Option::Some(call) => call.end,
+                    Option::None => return Fail::raise(INVALID),
+                };
+            },
+            Option::None => {
+                // The exception leaves the continuation, which is over, and
+                // goes on from the `resume` that entered it.
+                let handler = match handlers.pop() {
+                    Option::Some(h) => h,
+                    Option::None => return Fail::raise(UNHANDLED_TAG),
+                };
+                retained = retained -% weight(in handler.fiber);
+                vm = handler.fiber.vm;
+                active = handler.fiber.active;
+                callers = handler.fiber.callers;
+                head = match program.code.try_get(active.pc -% 1) {
+                    Option::Some(resume) => resume.height,
+                    Option::None => return Fail::raise(INVALID),
+                };
+            },
+        }
     }
 }
 
@@ -705,8 +734,9 @@ fn dispatch_exception(
 // length operations. Failed bounds checks must not write a partial range.
 fn bulk_memory(
     in module: Module,
-    inout storage.{bank, dropped, visible}: Storage,
+    inout storage.{bank, borrowed_input, dropped, visible}: Storage,
     inout mem: Slice[u8],
+    in input: Slice[u8],
     inst: Instruction,
     dst: u64,
     src: u64,
@@ -718,6 +748,10 @@ fn bulk_memory(
 ) eff [Fail[u64]] {
     let target = inst.memory;
     let source = inst.end;
+    if storage.borrowed_input && target == INPUT_AREA {
+        return Fail::raise(BOUNDS);
+    }
+    let from_input = storage.borrowed_input && source == INPUT_AREA;
     let _ = effective_address(
         dst,
         0,
@@ -729,7 +763,11 @@ fn bulk_memory(
             src,
             0,
             count,
-            visible_size(in storage.bank, source, storage.visible),
+            if from_input {
+                input.len()
+            } else {
+                visible_size(in storage.bank, source, storage.visible)
+            },
         );
     }
     let mut payload: u64 = 0;
@@ -771,6 +809,8 @@ fn bulk_memory(
             wrapping_u8(src)
         } else if inst.arg == MEM_INIT {
             module.passive_bytes.try_get(payload +% at).unwrap_or(0)
+        } else if from_input {
+            input.try_get(start +% at).unwrap_or(0)
         } else if source == 0 {
             mem.try_get(start +% at).unwrap_or(0)
         } else {
@@ -1009,6 +1049,7 @@ pub fn launch_core(
         let mut slots = ChunkSeq::new[BlobSlot]();
         let mut tickets = ChunkSeq::new[BlobSlot]();
         resume_metered(
+            in bytes[0..0],
             in module,
             in program,
             in args,
@@ -1111,7 +1152,7 @@ pub fn prepare_storage(
         element_sizes,
         globals,
         heap.cells,
-        heap.generation,
+        heap.generations,
         heap.objects,
         ready,
         tables.elements,
@@ -1124,7 +1165,7 @@ pub fn prepare_storage(
     if !storage.ready {
         storage.heap.objects.extend(in module.seed.objects.as_slice());
         storage.heap.cells.extend(in module.seed.cells.as_slice());
-        storage.heap.generation = module.seed.generation;
+        storage.heap.generations.extend(in module.seed.generations.as_slice());
         storage.visible = module.storage_exports.initial;
         storage.tables.slots.extend(in module.tables.as_slice());
         storage.tables.elements.extend(in module.elements.as_slice());
@@ -1190,6 +1231,7 @@ pub fn resume_guest(
 ) -> u64 eff [Fail[u64]] {
     let mut debits = ChunkSeq::new[Debit]();
     resume_metered(
+        in "".as_bytes(),
         in module,
         in program,
         in args,
@@ -1205,7 +1247,59 @@ pub fn resume_guest(
     )
 }
 
+// Keep capacities and the two fixed image descriptors, but reinitialize
+// all guest-visible state, including tables and globals, on the next run.
+pub fn reset_transform(inout pool: Arena) {
+    let mut fresh = arena();
+    swap(inout fresh.storage, inout pool.storage);
+    fresh.storage.ready = false;
+    fresh.storage.idle.locals.clear();
+    fresh.storage.idle.stack.clear();
+    clear(inout fresh.storage.heap);
+    fresh.storage.tables.slots.clear();
+    fresh.storage.tables.elements.clear();
+    fresh.storage.element_sizes.clear();
+    fresh.storage.globals.clear();
+    fresh.storage.upper.clear();
+    fresh.storage.dropped.clear();
+    pool = fresh;
+}
+
+// A transform has no component imports or borrowed handles. It can
+// suspend inside a WasmFX handler, but the DMA views end with the call.
+pub fn transform(
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    in input: Slice[u8],
+    inout output: Slice[u8],
+    budget: u64,
+    inout consumed: u64,
+    inout pool: Arena,
+) -> u64 eff [Fail[u64]] {
+    let mut debits = ChunkSeq::new[Debit]();
+    let mut slots = ChunkSeq::new[BlobSlot]();
+    let mut tickets = ChunkSeq::new[BlobSlot]();
+    pool.storage.borrowed_input = true;
+    resume_metered(
+        in input,
+        in module,
+        in program,
+        in args,
+        inout output,
+        budget,
+        inout consumed,
+        FuelMode::EveryInstruction,
+        inout debits.as_slice_mut(),
+        0,
+        inout slots.as_slice_mut(),
+        inout tickets.as_slice_mut(),
+        inout pool,
+    )
+}
+
 fn resume_metered(
+    in input: Slice[u8],
     in module: Module,
     in program: Program,
     in args: Slice[u64],
@@ -1247,6 +1341,7 @@ fn resume_metered(
 ) -> u64 eff [Fail[u64]] {
     prepare_storage(in module, inout pool.storage);
     run(
+        in input,
         in module,
         in program,
         in args,
@@ -1323,6 +1418,7 @@ fn charge_entry(inout charged: u64, budget: u64, component_host: bool, inout con
 }
 
 fn run(
+    in input: Slice[u8],
     in module: Module,
     in program: Program,
     in args: Slice[u64],
@@ -1601,6 +1697,8 @@ fn run(
                 active,
                 inout vm,
                 inout callers,
+                inout handlers,
+                inout retained,
             );
         } else if op == BR
             || op == BR_IF
@@ -1974,6 +2072,20 @@ fn run(
         } else if op == SIMD {
             if inst.memory == 0 {
                 vector(inst, inout vm.stack, inout mem, storage.visible);
+            } else if storage.borrowed_input && inst.memory == INPUT_AREA {
+                if vector_store(inst.height) {
+                    return Fail::raise(BOUNDS);
+                }
+                let prior = if lane_memory(inst.height) {
+                    pop_vector(inout vm.stack)
+                } else {
+                    Words { low: 0, high: 0 }
+                };
+                let width = wrapping_shl_u64(1, wrapping_u32(vector_alignment(inst.height)));
+                let at = effective_address(pop(inout vm.stack), inst.arg, width, input.len());
+                let loaded = load_vector(in input, at, width, inst.height, inst.carry, prior);
+                vm.stack.push(loaded.low);
+                vm.stack.push(loaded.high);
             } else {
                 let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
                 if inst.arg > image.limits.initial {
@@ -2034,6 +2146,7 @@ fn run(
                     in module,
                     inout storage,
                     inout mem,
+                    in input,
                     inst,
                     dst,
                     src,
@@ -2080,6 +2193,8 @@ fn run(
             let address = pop(inout vm.stack);
             let loaded = if inst.memory == 0 {
                 memory(inout mem, storage.visible, op, address, inst.arg, value)
+            } else if storage.borrowed_input && inst.memory == INPUT_AREA {
+                load_input(in input, op, address, inst.arg)
             } else {
                 let image = image_at(in storage.bank.images.as_slice(), inst.memory -% 1);
                 if inst.arg > image.limits.initial {

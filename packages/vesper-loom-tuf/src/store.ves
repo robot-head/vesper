@@ -16,14 +16,17 @@ use @vesper/loom-os::{
     file_owner,
     is_path_separator,
     lock_exclusive,
+    lock_exclusive_waiting,
     path_owner,
     path_root_len,
     process_number,
     unlock,
 };
-use @vesper-std/fs::{error_text, kind_dir, kind_symlink};
+use @vesper-std/fs::{error_text, kind_dir, kind_symlink, not_found};
 use @vesper-std/fs::sys::{
+    FileDescriptor,
     LIST_TOO_MANY,
+    invalid_fd,
     os as os,
     os_close,
     os_create_dir_mode,
@@ -35,6 +38,7 @@ use @vesper-std/fs::sys::{
     os_sync,
     os_sync_dir,
     os_word_error as io_error_of,
+    os_word_kind,
 };
 use self::{tuf_publish_checkpoint, tuf_read_checkpoint, tuf_staging_name};
 use self::ck::ck_normalize;
@@ -63,7 +67,7 @@ const ERROR_INVALID_PATH: u64 = 7;
 
 pub struct Store {
     pub directory: ChunkSeq[u8],
-    pub lock_fd: i32,
+    pub lock_fd: FileDescriptor,
     pub fresh: bool,
     pub usable: bool,
     pub counter: u64,
@@ -89,7 +93,7 @@ fn private_state_error() -> TufError {
 
 // Open `path` as a private regular file: created exclusively when `create`,
 // never through a link, owned by this user, with no group or world bits.
-fn open_private(in path: Slice[u8], create: bool) -> Result[i32, TufError]
+fn open_private(in path: Slice[u8], create: bool) -> Result[FileDescriptor, TufError]
     eff [Ffi[StdFs], Ffi[TufSys]] {
     let mut err: u64 = 0;
     let fd = if create {
@@ -97,7 +101,7 @@ fn open_private(in path: Slice[u8], create: bool) -> Result[i32, TufError]
     } else {
         os_open_nofollow(in path, inout err)
     };
-    if fd < 0 {
+    if err != 0 {
         return Result::Err(io_failure(err));
     }
     let id = os_file_id(fd, inout err);
@@ -118,7 +122,7 @@ fn open_private(in path: Slice[u8], create: bool) -> Result[i32, TufError]
         os_close(fd);
         return Result::Err(private_state_error());
     }
-    Result::Ok(fd)
+    Result::Ok(FileDescriptor { raw: fd })
 }
 
 fn sync_directory(in directory: Slice[u8]) -> Result[bool, TufError] eff [Ffi[StdFs]] {
@@ -154,9 +158,9 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
     let lock_path = join(in directory, in LOCK_NAME.as_bytes());
     let fd = open_private(in lock_path.as_slice(), create)?;
     let mut lock_word: u64 = 0;
-    let locked = lock_exclusive(fd, inout lock_word);
+    let locked = lock_exclusive(fd.raw, inout lock_word);
     if locked != LOCK_TAKEN {
-        os_close(fd);
+        os_close(fd.raw);
         if locked == LOCK_HELD {
             return Result::Err(store_text(
                 in "cannot acquire exclusive lock: try_lock failed because the operation would block",
@@ -194,7 +198,7 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
                 // directory through the cleanup path.
                 let path = join(in directory, in name);
                 match open_private(in path.as_slice(), false) {
-                    Result::Ok(probe) => os_close(probe),
+                    Result::Ok(probe) => os_close(probe.raw),
                     Result::Err(failure) => {
                         release(fd);
                         return Result::Err(failure);
@@ -225,16 +229,16 @@ fn acquire(in directory: Slice[u8], create: bool) -> Result[Store, TufError]
 // Unlock and close the lock descriptor. A process that spawns children
 // can briefly leak the open description to them, so the lock is ended
 // explicitly rather than by the last descriptor closing.
-fn release(fd: i32) eff [Ffi[StdFs], Ffi[TufSys]] {
-    unlock(fd);
-    os_close(fd);
+fn release(fd: FileDescriptor) eff [Ffi[StdFs], Ffi[TufSys]] {
+    unlock(fd.raw);
+    os_close(fd.raw);
 }
 
 // End the transaction: the exclusive lock is released.
 pub fn store_close(inout store.{lock_fd, usable}: Store) eff [Ffi[StdFs], Ffi[TufSys]] {
-    if store.lock_fd >= 0 {
+    if store.lock_fd.raw != invalid_fd() {
         release(store.lock_fd);
-        store.lock_fd = -1;
+        store.lock_fd = FileDescriptor { raw: invalid_fd() };
         store.usable = false;
     }
 }
@@ -254,6 +258,60 @@ fn parent_directory(in path: Slice[u8]) -> ChunkSeq[u8] {
     parent
 }
 
+// A turn at the store in a directory, for processes that wait for each other.
+// Its lock is a file beside the store, so a turn also covers making the store.
+pub copy struct Turn {
+    fd: i32,
+}
+
+const TURN_SUFFIX: Str = ".turn";
+
+// The lock file of turns, made when it is not there yet.
+fn turn_file(in path: Slice[u8]) -> Result[i32, TufError] eff [Ffi[StdFs], Ffi[TufSys]] {
+    match open_private(in path, false) {
+        Result::Ok(fd) => Result::Ok(fd.raw),
+        Result::Err(_) => match open_private(in path, true) {
+            Result::Ok(fd) => Result::Ok(fd.raw),
+            // Another process made it in between.
+            Result::Err(_) => match open_private(in path, false) {
+                Result::Ok(fd) => Result::Ok(fd.raw),
+                Result::Err(error) => Result::Err(error),
+            },
+        },
+    }
+}
+
+// Takes the turn at the store in `directory`. While another holds it, waits
+// when `wait` is set, and otherwise answers `None`.
+pub fn store_turn(in directory: Slice[u8], wait: bool) -> Result[Option[Turn], TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let mut path = match absolute_path(in directory) {
+        Result::Ok(p) => p,
+        Result::Err(failure) => return Result::Err(store_error(in failure.message.as_slice())),
+    };
+    path.extend(in TURN_SUFFIX.as_bytes());
+    let fd = turn_file(in path.as_slice())?;
+    let mut word: u64 = 0;
+    let locked = if wait {
+        lock_exclusive_waiting(fd, inout word)
+    } else {
+        lock_exclusive(fd, inout word)
+    };
+    if locked == LOCK_TAKEN {
+        return Result::Ok(Option::Some(Turn { fd }));
+    }
+    os_close(fd);
+    if locked == LOCK_HELD {
+        Result::Ok(Option::None)
+    } else {
+        Result::Err(io_failure(word))
+    }
+}
+
+pub fn store_turn_end(turn: Turn) eff [Ffi[StdFs], Ffi[TufSys]] {
+    release(FileDescriptor { raw: turn.fd });
+}
+
 // Explicit initialization; fails if the directory already exists, even if
 // empty. An interrupted initialization never silently becomes fresh state
 // through `store_open`.
@@ -268,7 +326,7 @@ pub fn store_create(in directory: Slice[u8]) -> Result[Store, TufError]
         return Result::Err(io_failure(err));
     }
     let mut store = acquire(in path.as_slice(), true)?;
-    if os_sync(store.lock_fd, inout err) != 0 {
+    if os_sync(store.lock_fd.raw, inout err) != 0 {
         store_close(inout store);
         return Result::Err(io_failure(err));
     }
@@ -300,12 +358,33 @@ pub fn store_open(in directory: Slice[u8]) -> Result[Store, TufError]
     let mut store = acquire(in path.as_slice(), false)?;
     let state = join(in path.as_slice(), in STATE_NAME.as_bytes());
     match open_private(in state.as_slice(), false) {
-        Result::Ok(probe) => os_close(probe),
+        Result::Ok(probe) => os_close(probe.raw),
         Result::Err(failure) => {
             store_close(inout store);
             return Result::Err(failure);
         },
     }
+    Result::Ok(store)
+}
+
+// Open a store that was never committed to: a first use that was stopped
+// leaves its directory with no state file. `store_open` refuses it, so the
+// caller decides that starting afresh is right.
+pub fn store_resume(in directory: Slice[u8]) -> Result[Store, TufError]
+    eff [Ffi[StdFs], Ffi[TufSys]] {
+    let path = match absolute_path(in directory) {
+        Result::Ok(p) => p,
+        Result::Err(failure) => return Result::Err(store_error(in failure.message.as_slice())),
+    };
+    let mut store = acquire(in path.as_slice(), false)?;
+    let state = join(in path.as_slice(), in STATE_NAME.as_bytes());
+    let mut err: u64 = 0;
+    let _ = os_metadata(in state.as_slice(), false, inout err);
+    if os_word_kind(err) != not_found() {
+        store_close(inout store);
+        return Result::Err(store_text(in "the store holds state already"));
+    }
+    store.fresh = true;
     Result::Ok(store)
 }
 
@@ -324,7 +403,7 @@ pub fn store_load(in store: Store, checkpoint_bytes: u64) -> Result[Option[Chunk
     let mut bytes = ChunkSeq::new[u8]();
     let mut exceeded = false;
     let word = tuf_read_checkpoint(fd, checkpoint_bytes, inout bytes, inout exceeded);
-    os_close(fd);
+    os_close(fd.raw);
     if word != 0 {
         return Result::Err(io_failure(word));
     }
@@ -361,9 +440,9 @@ pub fn store_commit(
     store.usable = false;
     let pid = process_number();
     let mut staging = ChunkSeq::new[u8]();
-    let mut fd: i32 = -1;
+    let mut fd = FileDescriptor { raw: invalid_fd() };
     let mut attempt: u64 = 0;
-    while attempt < MAX_TEMPORARY_ATTEMPTS && fd < 0 {
+    while attempt < MAX_TEMPORARY_ATTEMPTS && fd.raw == invalid_fd() {
         let name = temporary_name(pid, store.counter);
         store.counter = store.counter +% 1;
         let candidate = join(in store.directory.as_slice(), in name.as_slice());
@@ -383,7 +462,7 @@ pub fn store_commit(
         }
         attempt = attempt +% 1;
     }
-    if fd < 0 {
+    if fd.raw == invalid_fd() {
         return Result::Err(store_text(in "temporary file collision limit exceeded"));
     }
     let destination = join(in store.directory.as_slice(), in STATE_NAME.as_bytes());
@@ -394,7 +473,7 @@ pub fn store_commit(
         in destination.as_slice(),
         in store.directory.as_slice(),
     );
-    os_close(fd);
+    os_close(fd.raw);
     let mut err: u64 = 0;
     // A temporary that was not renamed is removed; a renamed one is gone.
     let _ = os_remove_file(in staging.as_slice(), inout err);
