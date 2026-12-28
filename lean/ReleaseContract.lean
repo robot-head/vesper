@@ -528,4 +528,128 @@ theorem emitted_abi_chain_tables {a b c : EmittedABI}
     rfl
   exact table_transport hbc required hknownB client hmid
 
+-- Higher-order release clients. The choice may be written by the caller
+-- or obtained by omitting a generic argument. Names include the defining
+-- package. Equal layouts alone do not identify a model.
+structure Brand where
+  model : String
+  wire : String
+  dynamic : String
+  deriving DecidableEq
+
+inductive Choice where
+  | explicit (name : Brand)
+  | omitted (parameter : Nat)
+
+abbrev Defaults := Nat → Option Brand
+
+def resolve (env : Defaults) : Choice → Option Brand
+  | .explicit name => some name
+  | .omitted i => env i
+
+def PreservesDefaults (old new : Defaults) : Prop :=
+  ∀ i brand, old i = some brand → new i = some brand
+
+theorem resolved_brand {old new : Defaults} (ok : PreservesDefaults old new)
+    {choice : Choice} {b : Brand} (hit : resolve old choice = some b) :
+    resolve new choice = some b := by
+  cases choice with
+  | explicit _ => exact hit
+  | omitted i => exact ok i b hit
+
+-- A branded container may have an arbitrary representation and a proof
+-- indexed by its model, wire codec or dynamic identity. The cast leaves the
+-- payload unchanged. There is no conversion between different orderings.
+theorem brand_transport {old new : Defaults} (ok : PreservesDefaults old new)
+    {choice : Choice} {a b : Brand}
+    (before : resolve old choice = some a) (after : resolve new choice = some b)
+    (Payload : Brand → Type) (invariant : ∀ brand, Payload brand → Prop)
+    (value : Payload a) (valid : invariant a value) :
+    ∃ same : a = b, invariant b (same ▸ value) := by
+  have same := Option.some.inj ((resolved_brand ok before).symm.trans after)
+  cases same
+  exact ⟨rfl, valid⟩
+
+-- Inputs include arguments, permissions and the initial contents of
+-- updated places. Answers include the final contents and any effect a
+-- client observes. The postcondition can refer to the original input.
+structure Method (Input Answer : Type) (Payload : Brand → Type) where
+  abi : AuthenticatedExport
+  defaults : Defaults
+  accepts : (brand : Brand) → Payload brand → Input → Prop
+  ensures : (brand : Brand) → Payload brand → Input → Answer → Payload brand → Prop
+
+variable {Input Answer State : Type} {Payload : Brand → Type}
+
+structure Refines (limit : Nat) (old new : Method Input Answer Payload) : Prop where
+  abi : AuthenticatedCompatible limit old.abi new.abi
+  defaults : PreservesDefaults old.defaults new.defaults
+  pre : ∀ b v x, old.accepts b v x → new.accepts b v x
+  post : ∀ b v x y w, old.accepts b v x → new.ensures b v x y w → old.ensures b v x y w
+
+abbrev Interface (I O : Type) (P : Brand → Type) := Nat → Option (Method I O P)
+
+def Upgrade (limit : Nat) (old new : Interface Input Answer Payload) : Prop :=
+  ∀ key a, old key = some a → ∃ b, new key = some b ∧ Refines limit a b
+
+-- A state can contain the whole history. The continuation can choose
+-- another symbol and arguments from the observed answer and charge.
+inductive Action (I O S : Type) (P : Brand → Type) where
+  | done (assertion : Prop)
+  | call (key : Nat) (choice : Choice) (brand : Brand) (value : P brand) (input : I)
+      (next : Identity → String → Nat → O → P brand → S)
+
+def Safe (api : Interface Input Answer Payload)
+    (step : State → Action Input Answer State Payload) : Nat → State → Prop
+  | 0, _ => True
+  | n + 1, state =>
+    match step state with
+    | .done assertion => assertion
+    | .call key choice brand value x next =>
+      ∃ m, api key = some m ∧ resolve m.defaults choice = some brand ∧
+        m.accepts brand value x ∧
+        ∀ cost y w, Permitted m.abi.exp cost → m.ensures brand value x y w →
+          Safe api step n (next m.abi.exp.key m.abi.target cost y w)
+
+-- All finite prefixes, including prefixes of a looping client. The proof
+-- uses neither determinism nor a bound on the number of subsequent calls.
+theorem all_client_upgrades {limit : Nat} {old new : Interface Input Answer Payload}
+    (ok : Upgrade limit old new) (step : State → Action Input Answer State Payload)
+    (state : State) (valid : ∀ n, Safe old step n state) :
+    ∀ n, Safe new step n state := by
+  suffices keep : ∀ n s, Safe old step n s → Safe new step n s from
+    fun n => keep n state (valid n)
+  intro n
+  induction n with
+  | zero => exact fun _ _ => True.intro
+  | succ n ih =>
+    intro s
+    simp only [Safe]
+    cases step s with
+    | done _ => exact id
+    | call key choice brand value x next =>
+      rintro ⟨a, hit, chosen, accepted, safe⟩
+      obtain ⟨b, found, refines⟩ := ok key a hit
+      refine ⟨b, found, resolved_brand refines.defaults chosen,
+        refines.pre _ _ _ accepted, ?_⟩
+      intro cost y w spent result
+      apply ih
+      obtain ⟨_, _, target, _, _, _, _, _, contract⟩ := refines.abi
+      have allowed := client_transport contract (fun _ c => Permitted a.abi.exp c)
+        (fun _ h => h) cost spent
+      rw [← contract.1, ← target]
+      exact safe cost y w allowed (refines.post _ _ _ _ _ accepted result)
+
+theorem upgrade_transitive {limit : Nat} {a b c : Interface Input Answer Payload}
+    (ab : Upgrade limit a b) (bc : Upgrade limit b c) : Upgrade limit a c := by
+  intro key first hit
+  obtain ⟨middle, found, h⟩ := ab key first hit
+  obtain ⟨last, seen, k⟩ := bc key middle found
+  refine ⟨last, seen, authenticated_upgrade_chain h.abi k.abi,
+    fun i brand source => k.defaults i brand (h.defaults i brand source),
+    fun name v x accepted => k.pre _ _ _ (h.pre name v x accepted), ?_⟩
+  intro name v x y w accepted result
+  exact h.post name v x y w accepted
+    (k.post name v x y w (h.pre name v x accepted) result)
+
 end Vesper.ReleaseContract

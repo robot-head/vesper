@@ -1,0 +1,85 @@
+// Adds the quick fixes of a document's published diagnostics
+// (`@vesper/lsp-features::fixes`) to the session's answer to
+// `textDocument/codeAction`. The session answers from its one-file analysis,
+// which refuses a document with errors; the fixes come from what the server
+// published, which also holds the errors a package check reports.
+use @vesper/lsp-features::fixes::{published_uri, quick_fixes, requested_uri};
+use @vesper/lsp-proof-run::source_documents::{Documents, doc_at, doc_count, doc_version_at};
+use self::mirrors::{book_next, mirror_set};
+
+// How the session's error object starts when it refuses to analyze.
+const UNANALYZED: Str = "{\"code\":-32003,";
+const OPEN_ARRAY: u8 = 91;
+const CLOSE_ARRAY: u8 = 93;
+const COMMA: u8 = 44;
+const EMPTY_ARRAY_BYTES: u64 = 2;
+
+// Keeps the params just published for their document.
+pub fn record_published(inout published: ChunkSeq[u8], in params: Slice[u8]) {
+    let mut uri = ChunkSeq::new[u8]();
+    published_uri(in params, inout uri);
+    if !uri.is_empty() {
+        mirror_set(inout published, in uri.as_slice(), in params);
+    }
+}
+
+fn unanalyzed(in error: Slice[u8]) -> bool {
+    let head = UNANALYZED.as_bytes();
+    error.len() >= head.len() && error[0..head.len()].eq(in head)
+}
+
+// The answer with the quick fixes added, in `answer`. The session's answer is
+// `result`, an array of actions when `answered`, or else an error object or
+// nothing. False when there is no fix to add, or the session's error stands.
+pub fn with_quick_fixes(
+    in request: Slice[u8],
+    in published: Slice[u8],
+    in docs: Documents,
+    answered: bool,
+    in result: Slice[u8],
+    inout answer: ChunkSeq[u8],
+) -> bool {
+    if !answered && !result.is_empty() && !unanalyzed(in result) {
+        return false;
+    }
+    let mut target = ChunkSeq::new[u8]();
+    requested_uri(in request, inout target);
+    let mut params = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut held = ChunkSeq::new[u8]();
+    while book_next(in published, inout at, inout uri, inout held) {
+        if uri.as_slice().eq(in target.as_slice()) {
+            params = held;
+            break;
+        }
+    }
+    let mut fixes = ChunkSeq::new[u8]();
+    for i in 0..doc_count(in docs) {
+        let mut named = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        doc_at(in docs, i, inout named, inout text);
+        if named.as_slice().eq(in target.as_slice()) {
+            quick_fixes(
+                in request,
+                in params.as_slice(),
+                in text.as_slice(),
+                in target.as_slice(),
+                doc_version_at(in docs, i),
+                inout fixes,
+            );
+            break;
+        }
+    }
+    if fixes.is_empty() {
+        return false;
+    }
+    answer.push(OPEN_ARRAY);
+    answer.extend(in fixes.as_slice());
+    if answered && result.len() > EMPTY_ARRAY_BYTES {
+        answer.push(COMMA);
+        answer.extend(in result[1..(result.len() -% 1)]);
+    }
+    answer.push(CLOSE_ARRAY);
+    true
+}

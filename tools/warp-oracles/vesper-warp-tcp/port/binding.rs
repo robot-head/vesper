@@ -67,7 +67,7 @@ impl Abi for crate::ported::types::CloseReason {
             crate::ported::types::CloseReason::Refused => {
                 out[0] = 1;
             }
-            crate::ported::types::CloseReason::TimedOut => {
+            crate::ported::types::CloseReason::RetransmitTimeout => {
                 out[0] = 2;
             }
             crate::ported::types::CloseReason::Aborted => {
@@ -79,7 +79,7 @@ impl Abi for crate::ported::types::CloseReason {
         match words[0] {
             0 => crate::ported::types::CloseReason::Reset,
             1 => crate::ported::types::CloseReason::Refused,
-            2 => crate::ported::types::CloseReason::TimedOut,
+            2 => crate::ported::types::CloseReason::RetransmitTimeout,
             3 => crate::ported::types::CloseReason::Aborted,
             tag => panic!("invalid CloseReason tag {tag} from Vesper"),
         }
@@ -152,7 +152,7 @@ impl Abi for crate::ported::types::Event {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::ported::types::Event::Connected => {
+            crate::ported::types::Event::ConnectionOpened => {
                 out[0] = 0;
             }
             crate::ported::types::Event::PeerFinished => {
@@ -166,7 +166,7 @@ impl Abi for crate::ported::types::Event {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::ported::types::Event::Connected,
+            0 => crate::ported::types::Event::ConnectionOpened,
             1 => crate::ported::types::Event::PeerFinished,
             2 => crate::ported::types::Event::Closed(Abi::get(&words[1..])),
             tag => panic!("invalid Event tag {tag} from Vesper"),
@@ -411,7 +411,7 @@ impl Abi for crate::ported::types::State {
             crate::ported::types::State::CloseWait => {
                 out[0] = 7;
             }
-            crate::ported::types::State::Closing => {
+            crate::ported::types::State::SimultaneousClose => {
                 out[0] = 8;
             }
             crate::ported::types::State::LastAck => {
@@ -432,7 +432,7 @@ impl Abi for crate::ported::types::State {
             5 => crate::ported::types::State::FinWait1,
             6 => crate::ported::types::State::FinWait2,
             7 => crate::ported::types::State::CloseWait,
-            8 => crate::ported::types::State::Closing,
+            8 => crate::ported::types::State::SimultaneousClose,
             9 => crate::ported::types::State::LastAck,
             10 => crate::ported::types::State::TimeWait,
             tag => panic!("invalid State tag {tag} from Vesper"),
@@ -486,10 +486,10 @@ impl Abi for crate::ported::types::TcpFail {
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::ported::types::TcpFail::BufferTooSmall => {
+            crate::ported::types::TcpFail::OutputTooSmall => {
                 out[0] = 6;
             }
-            crate::ported::types::TcpFail::InvalidConfig(f0) => {
+            crate::ported::types::TcpFail::InvalidTcpConfig(f0) => {
                 out[0] = 7;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -509,8 +509,8 @@ impl Abi for crate::ported::types::TcpFail {
             3 => crate::ported::types::TcpFail::InvalidState(Abi::get(&words[1..])),
             4 => crate::ported::types::TcpFail::ConnectionClosing,
             5 => crate::ported::types::TcpFail::SendViewMissing { start: Abi::get(&words[1..]), end: Abi::get(&words[2..]) },
-            6 => crate::ported::types::TcpFail::BufferTooSmall,
-            7 => crate::ported::types::TcpFail::InvalidConfig(Abi::get(&words[1..])),
+            6 => crate::ported::types::TcpFail::OutputTooSmall,
+            7 => crate::ported::types::TcpFail::InvalidTcpConfig(Abi::get(&words[1..])),
             8 => crate::ported::types::TcpFail::ReleaseExceedsUnread,
             9 => crate::ported::types::TcpFail::Overflow,
             tag => panic!("invalid TcpFail tag {tag} from Vesper"),
@@ -548,7 +548,7 @@ impl Abi for crate::ported::types::WireError {
     const WORDS: usize = 2;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::ported::types::WireError::Truncated => {
+            crate::ported::types::WireError::SegmentTruncated => {
                 out[0] = 0;
             }
             crate::ported::types::WireError::BadDataOffset => {
@@ -561,7 +561,7 @@ impl Abi for crate::ported::types::WireError {
             crate::ported::types::WireError::OptionsTooLong => {
                 out[0] = 3;
             }
-            crate::ported::types::WireError::BufferTooSmall => {
+            crate::ported::types::WireError::HeaderBufferTooSmall => {
                 out[0] = 4;
             }
             crate::ported::types::WireError::TooLong => {
@@ -574,11 +574,11 @@ impl Abi for crate::ported::types::WireError {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::ported::types::WireError::Truncated,
+            0 => crate::ported::types::WireError::SegmentTruncated,
             1 => crate::ported::types::WireError::BadDataOffset,
             2 => crate::ported::types::WireError::MalformedOption { kind: Abi::get(&words[1..]) },
             3 => crate::ported::types::WireError::OptionsTooLong,
-            4 => crate::ported::types::WireError::BufferTooSmall,
+            4 => crate::ported::types::WireError::HeaderBufferTooSmall,
             5 => crate::ported::types::WireError::TooLong,
             6 => crate::ported::types::WireError::BadChecksum,
             tag => panic!("invalid WireError tag {tag} from Vesper"),
@@ -959,12 +959,15 @@ unsafe extern "C" {
     fn vesper_tcp_seq_free(seq: i64) -> i64;
     fn vesper_tcp_live_allocations() -> i64;
     fn vesper_tcp_Tcb_drop(value: *mut u64) -> i64;
+    fn vesper_tcp_ack_bit() -> i64;
     fn vesper_tcp_compute_checksum(result: *mut u64, ips: *mut u64, segment: *mut u64) -> i64;
     fn vesper_tcp_config_validate(result: *mut u64, cfg: *mut u64) -> i64;
     fn vesper_tcp_fill_checksum(result: *mut u64, ips: *mut u64, segment: *mut u64) -> i64;
+    fn vesper_tcp_fin_bit() -> i64;
     fn vesper_tcp_flags_contains(f: i64, other: i64) -> i64;
     fn vesper_tcp_flags_with(f: i64, other: i64) -> i64;
     fn vesper_tcp_fold(acc: i64) -> i64;
+    fn vesper_tcp_has(flags: i64, bit: i64) -> i64;
     fn vesper_tcp_ips_default_mss(ips: *mut u64) -> i64;
     fn vesper_tcp_ips_reversed(result: *mut u64, ips: *mut u64) -> i64;
     fn vesper_tcp_newreno_new(result: *mut u64, mss: i64, initial_segments: i64) -> i64;
@@ -977,8 +980,11 @@ unsafe extern "C" {
     fn vesper_tcp_opts_default(result: *mut u64) -> i64;
     fn vesper_tcp_opts_encoded_len(o: *mut u64) -> i64;
     fn vesper_tcp_opts_parse(result: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_tcp_opts_set_blk(o: *mut u64, k: i64, b: *mut u64) -> i64;
     fn vesper_tcp_opts_write(result: *mut u64, o: *mut u64, out: *mut u64) -> i64;
     fn vesper_tcp_pseudo_header_sum(result: *mut u64, ips: *mut u64, tcp_len: i64) -> i64;
+    fn vesper_tcp_psh_bit() -> i64;
+    fn vesper_tcp_rst_bit() -> i64;
     fn vesper_tcp_rtt_backoff(e: *mut u64) -> i64;
     fn vesper_tcp_rtt_new(result: *mut u64, cfg: *mut u64) -> i64;
     fn vesper_tcp_rtt_reset_backoff(e: *mut u64) -> i64;
@@ -997,6 +1003,7 @@ unsafe extern "C" {
     fn vesper_tcp_sn_lt(a: i64, b: i64) -> i64;
     fn vesper_tcp_state_is_synchronized(s: *mut u64) -> i64;
     fn vesper_tcp_sum_bytes(acc: i64, bytes: *mut u64) -> i64;
+    fn vesper_tcp_syn_bit() -> i64;
     fn vesper_tcp_tcb_abort(t: *mut u64) -> i64;
     fn vesper_tcp_tcb_acked_offset(t: *mut u64) -> i64;
     fn vesper_tcp_tcb_bytes_in_flight(t: *mut u64) -> i64;
@@ -1019,6 +1026,7 @@ unsafe extern "C" {
     fn vesper_tcp_tcb_unread(t: *mut u64) -> i64;
     fn vesper_tcp_tcb_write(result: *mut u64, t: *mut u64, n: i64) -> i64;
     fn vesper_tcp_tcb_written(t: *mut u64) -> i64;
+    fn vesper_tcp_urg_bit() -> i64;
     fn vesper_tcp_verify_checksum(result: *mut u64, ips: *mut u64, segment: *mut u64) -> i64;
     fn vesper_tcp_write_header(result: *mut u64, out: *mut u64, h: *mut u64, o: *mut u64) -> i64;
 }
@@ -1033,6 +1041,15 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_tcp_live_allocations() }
+}
+
+/// Calls `ack_bit` of the Vesper library `tcp` (`vesper_tcp_ack_bit`).
+pub fn ack_bit() -> u8 {
+    // SAFETY: `vesper_tcp_ack_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_ack_bit() };
+    raw as u8
 }
 
 /// Calls `compute_checksum` of the Vesper library `tcp` (`vesper_tcp_compute_checksum`).
@@ -1071,6 +1088,15 @@ pub fn fill_checksum(ips: crate::ported::types::Ips, segment: &mut [u8]) -> Resu
     <Result<(), crate::ported::types::WireError> as Abi>::get(&result[0..])
 }
 
+/// Calls `fin_bit` of the Vesper library `tcp` (`vesper_tcp_fin_bit`).
+pub fn fin_bit() -> u8 {
+    // SAFETY: `vesper_tcp_fin_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_fin_bit() };
+    raw as u8
+}
+
 /// Calls `flags_contains` of the Vesper library `tcp` (`vesper_tcp_flags_contains`).
 pub fn flags_contains(f: u8, other: u8) -> bool {
     // SAFETY: `vesper_tcp_flags_contains` has exactly this signature in the export ABI; every
@@ -1096,6 +1122,15 @@ pub fn fold(acc: u64) -> u16 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_tcp_fold(acc as i64) };
     raw as u16
+}
+
+/// Calls `has` of the Vesper library `tcp` (`vesper_tcp_has`).
+pub fn has(flags: u8, bit: u8) -> bool {
+    // SAFETY: `vesper_tcp_has` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_has(flags as i64, bit as i64) };
+    raw != 0
 }
 
 /// Calls `ips_default_mss` of the Vesper library `tcp` (`vesper_tcp_ips_default_mss`).
@@ -1236,6 +1271,20 @@ pub fn opts_parse(bytes: &[u8]) -> Result<crate::ported::types::Opts, crate::por
     <Result<crate::ported::types::Opts, crate::ported::types::WireError> as Abi>::get(&result[0..])
 }
 
+/// Calls `opts_set_blk` of the Vesper library `tcp` (`vesper_tcp_opts_set_blk`).
+pub fn opts_set_blk(o: &mut crate::ported::types::Opts, k: u64, b: crate::ported::types::Blk) -> () {
+    let mut arg_o = [0u64; <crate::ported::types::Opts as Abi>::WORDS];
+    Abi::put(&*o, &mut arg_o);
+    let mut arg_b = [0u64; <crate::ported::types::Blk as Abi>::WORDS];
+    Abi::put(&b, &mut arg_b);
+    // SAFETY: `vesper_tcp_opts_set_blk` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_opts_set_blk(arg_o.as_mut_ptr(), k as i64, arg_b.as_mut_ptr()) };
+    *o = <crate::ported::types::Opts as Abi>::get(&arg_o);
+    { let _ = raw; }
+}
+
 /// Calls `opts_write` of the Vesper library `tcp` (`vesper_tcp_opts_write`).
 pub fn opts_write(o: crate::ported::types::Opts, out: &mut [u8]) -> Result<u64, crate::ported::types::WireError> {
     let mut result = [0u64; 3];
@@ -1258,6 +1307,24 @@ pub fn pseudo_header_sum(ips: crate::ported::types::Ips, tcp_len: u64) -> Result
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_tcp_pseudo_header_sum(result.as_mut_ptr(), arg_ips.as_mut_ptr(), tcp_len as i64) };
     <Result<u64, crate::ported::types::WireError> as Abi>::get(&result[0..])
+}
+
+/// Calls `psh_bit` of the Vesper library `tcp` (`vesper_tcp_psh_bit`).
+pub fn psh_bit() -> u8 {
+    // SAFETY: `vesper_tcp_psh_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_psh_bit() };
+    raw as u8
+}
+
+/// Calls `rst_bit` of the Vesper library `tcp` (`vesper_tcp_rst_bit`).
+pub fn rst_bit() -> u8 {
+    // SAFETY: `vesper_tcp_rst_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_rst_bit() };
+    raw as u8
 }
 
 /// Calls `rtt_backoff` of the Vesper library `tcp` (`vesper_tcp_rtt_backoff`).
@@ -1438,6 +1505,15 @@ pub fn sum_bytes(acc: u64, bytes: &[u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| unsafe { vesper_tcp_sum_bytes(acc as i64, view_bytes) });
     raw as u64
+}
+
+/// Calls `syn_bit` of the Vesper library `tcp` (`vesper_tcp_syn_bit`).
+pub fn syn_bit() -> u8 {
+    // SAFETY: `vesper_tcp_syn_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_syn_bit() };
+    raw as u8
 }
 
 /// Calls `tcb_abort` of the Vesper library `tcp` (`vesper_tcp_tcb_abort`).
@@ -1664,6 +1740,15 @@ pub fn tcb_written(t: &Tcb) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_tcp_tcb_written(arg_t.as_mut_ptr()) };
     raw as u64
+}
+
+/// Calls `urg_bit` of the Vesper library `tcp` (`vesper_tcp_urg_bit`).
+pub fn urg_bit() -> u8 {
+    // SAFETY: `vesper_tcp_urg_bit` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_tcp_urg_bit() };
+    raw as u8
 }
 
 /// Calls `verify_checksum` of the Vesper library `tcp` (`vesper_tcp_verify_checksum`).

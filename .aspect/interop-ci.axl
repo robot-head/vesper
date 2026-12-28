@@ -1,11 +1,57 @@
 """Route existing heavyweight interoperability tests after the merge gate."""
 
+load("./lib/loom-manifest.axl", "read_loom_manifest")
 load("./lib/process.axl", "capture", "command")
 
+_MANIFEST = "Loom.toml"
+# More packages than any lane reaches.
+_MAX_CLOSURE = 4096
+_ANVIL_RUNNERS = [
+    "packages/vesper-anvil/runner",
+    "packages/vesper-anvil/runner/netns",
+    "packages/vesper-anvil/runner/pod",
+]
+_VULKAN = "crates/vesper-ignis-vulkan/vesper/"
+_GTK = "packages/vesper-aura-gtk/"
+
+# `packages` holds the packages a lane builds or tests; a change to one of
+# them, or to a path dependency it reaches through Loom.toml, selects the lane.
+# `directories` holds its other inputs.
 _LANES = {
-    "kafka_kraft": struct(workflow = "flux-kafka", crates = [], hardware_setup = True, directories = ["packages/vesper-flux/", "crates/vesper-crypto-sys/"]),
-    "lavapipe_vulkan": struct(workflow = "ignis-vulkan", crates = [], hardware_setup = True, directories = ["crates/vesper-ignis-shader/", "crates/vesper-ignis-vulkan/", "crates/vesper-ignis/", "packages/vesper-wasmtime/", "packages/vesper-pulse/", "packages/vesper-gpu-compute/"]),
-    "gtk4_headless": struct(workflow = "aura-gtk", crates = [], hardware_setup = False, directories = ["packages/vesper-aura-gtk/", "packages/vesper-aura/"]),
+    "kafka_kraft": struct(
+        workflow = "flux-kafka",
+        hardware_setup = True,
+        packages = _ANVIL_RUNNERS + [
+            "packages/vesper-anvil/containers/tcp-probe",
+            "packages/vesper-flux/tests/kafka-anvil",
+            "packages/vesper-flux/tests/kafka-anvil/broker",
+            "packages/vesper-flux/tests/kafka-anvil/consumer",
+            "packages/vesper-flux/tests/kafka-live",
+        ],
+        directories = ["packages/vesper-flux/", "crates/vesper-crypto-sys/"],
+    ),
+    "lavapipe_vulkan": struct(
+        workflow = "ignis-vulkan",
+        hardware_setup = True,
+        packages = _ANVIL_RUNNERS + [_VULKAN + name for name in [
+            "anvil",
+            "anvil/consumer",
+            "core",
+            "scene",
+            "device-probe",
+            "display-probe",
+            "presentation-probe",
+            "render-probe",
+            "stream-probe",
+        ]],
+        directories = ["crates/vesper-ignis-shader/", "crates/vesper-ignis-vulkan/", "crates/vesper-ignis/", "packages/vesper-wasmtime/", "packages/vesper-pulse/", "packages/vesper-gpu-compute/"],
+    ),
+    "gtk4_headless": struct(
+        workflow = "aura-gtk",
+        hardware_setup = False,
+        packages = _ANVIL_RUNNERS + [_GTK + "anvil", _GTK + "anvil/consumer", _GTK + "probe"],
+        directories = ["packages/vesper-aura-gtk/", "packages/vesper-aura/"],
+    ),
 }
 _SHARED_FILES = [
     "Cargo.toml",
@@ -13,6 +59,7 @@ _SHARED_FILES = [
     "rust-toolchain.toml",
     ".aspect/interop-ci.axl",
     ".aspect/lib/process.axl",
+    ".aspect/lib/loom-manifest.axl",
     ".aspect/merge-gate.axl",
 ]
 _SHARED_DIRECTORIES = [".cargo/", ".github/actions/aspect/", ".github/actions/merge-gate/"]
@@ -44,67 +91,44 @@ def _shared_change(lane, paths):
             return path
     return ""
 
-def _metadata(ctx, root):
-    cargo = ctx.std.process.which("cargo")
-    if cargo == None:
-        return None
-    result = command(ctx, cargo, [
-        "metadata", "--no-deps", "--locked", "--offline", "--format-version", "1",
-    ], root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    if result.status.success:
-        return json.try_decode(result.stdout)
-    return None
+def _resolve(base, relative):
+    parts = base.split("/")
+    for part in relative.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ["", "."]:
+            parts.append(part)
+    return "/".join(parts)
 
-def _dependency_change(metadata, crate_names, paths):
-    # None means there was insufficient evidence to skip this lane.
-    # The empty string means every reachable package was checked.
-    if type(metadata) != "dict" or metadata.get("version") != 1:
-        return None
-    root = metadata.get("workspace_root")
-    entries = metadata.get("packages")
-    if type(root) != "string" or not root or type(entries) != "list":
-        return None
-    root = root.rstrip("/")
-    packages = {}
-    by_name = {}
-    for package in entries:
-        manifest = package.get("manifest_path", "")
-        name = package.get("name")
-        if not manifest.endswith("/Cargo.toml") or not name or name in by_name:
-            return None
-        directory = manifest.rpartition("/")[0]
-        packages[directory] = package
-        by_name[name] = directory
-    if any([name not in by_name for name in crate_names]):
-        return None
-    roots = {by_name[name]: True for name in crate_names}
-    pending = list(roots)
-    seen = dict(roots)
-    for index in range(len(packages)):
-        if index == len(pending):
+def _closure(read, packages):
+    """The packages and every path dependency their Loom.toml files reach.
+
+    `read` answers the text of a manifest, or None for one that is missing.
+    """
+    seen = {}
+    pending = list(packages)
+    for _ in range(_MAX_CLOSURE):
+        if not pending:
             break
-        directory = pending[index]
-        if directory == root:
-            return paths[0]
-        if not directory.startswith(root + "/"):
-            return None
-        relative = directory.removeprefix(root + "/")
-        for path in paths:
-            if path == relative or path.startswith(relative + "/"):
-                return path
-        for edge in packages[directory].get("dependencies", []):
-            # Cargo builds dev-dependencies for the suites' roots. A library
-            # pulled into one of those roots does not bring its own tests.
-            if edge.get("kind") == "dev" and directory not in roots:
-                continue
-            dependency = edge.get("path")
-            if dependency == None:
-                continue
-            if dependency not in packages:
-                return None
-            if dependency not in seen:
-                seen[dependency] = True
-                pending.append(dependency)
+        package = pending.pop()
+        if package in seen:
+            continue
+        seen[package] = True
+        manifest = package + "/" + _MANIFEST
+        text = read(manifest)
+        if text == None:
+            fail("no manifest for a package of an interoperability lane: " + manifest)
+        for relative in read_loom_manifest(text, manifest).deps.values():
+            if relative != None:
+                pending.append(_resolve(package, relative))
+    if pending:
+        fail("the packages of an interoperability lane reach more than %d" % _MAX_CLOSURE)
+    return sorted(seen.keys())
+
+def _dependency_change(closure, paths):
+    for path in paths:
+        if any([path.startswith(package + "/") for package in closure]):
+            return path
     return ""
 
 def _changed(ctx, root, base, head):
@@ -134,7 +158,7 @@ def _capture_changes(ctx):
 interop_changes = task(
     kind = "interop-changes",
     group = ["ci"],
-    summary = "Capture interoperability change paths from the merge-gate checkout",
+    summary = "Capture interoperability change paths from the full checkout",
     implementation = _capture_changes,
 )
 
@@ -156,12 +180,13 @@ def _run(ctx):
     lane = _LANES[argv[0]]
     reason = _shared_change(lane, paths)
     if paths and not reason:
-        reason = _dependency_change(_metadata(ctx, root), lane.crates, paths)
+        def read(manifest):
+            return ctx.std.fs.read_to_string(root + "/" + manifest) if ctx.std.fs.exists(root + "/" + manifest) else None
+
+        reason = _dependency_change(_closure(read, lane.packages), paths)
     selected = reason != ""
     value = "true" if selected else "false"
-    if reason == None:
-        ctx.std.io.stdout.write(argv[0] + ": local Cargo graph unavailable, keeping lane eligible\n")
-    elif selected:
+    if selected:
         ctx.std.io.stdout.write(argv[0] + ": selected by " + json.encode(reason) + "\n")
     else:
         ctx.std.io.stdout.write(argv[0] + ": no affected local inputs\n")
@@ -173,48 +198,41 @@ def _run(ctx):
 interop_affected = task(
     kind = "interop-affected",
     group = ["ci"],
-    summary = "Select a heavyweight interoperability lane using local Cargo paths",
+    summary = "Select a heavyweight interoperability lane from its packages and their dependencies",
     implementation = _run,
     args = {"tool_args": args.trailing_var_args(description = _USAGE)},
 )
-
-def _metadata_fixture(path, name, dependencies):
-    return {"name": name, "manifest_path": "/workspace/" + path + "/Cargo.toml", "dependencies": dependencies}
 
 def _assert(expected, actual):
     if actual != expected:
         fail("Expected %s, got %s" % (json.encode(expected), json.encode(actual)))
 
 def _test(ctx):
-    metadata = {
-        "version": 1,
-        "workspace_root": "/workspace",
-        "packages": [
-            _metadata_fixture("crates/app", "app", [
-                {"name": "broker", "path": "/workspace/crates/broker"},
-                {"name": "runner", "path": "/workspace/crates/runner", "kind": "dev"},
-                {"name": "registry"},
-            ]),
-            _metadata_fixture("crates/broker", "broker", [
-                {"name": "codec", "path": "/workspace/crates/codec", "target": "cfg(target_os = \"linux\")", "kind": "build"},
-                {"name": "unused", "path": "/workspace/crates/unused", "kind": "dev"},
-            ]),
-            _metadata_fixture("crates/codec", "codec", []),
-            _metadata_fixture("crates/runner", "runner", []),
-        ],
+    manifests = {
+        "packages/app/Loom.toml": "[package]\nname = \"@vesper/app\"\n[dependencies]\nbroker = { path = \"../broker\" }\n",
+        "packages/broker/Loom.toml": "[package]\nname = \"@vesper/broker\"\n[dependencies]\ncodec = { path = \"../codec\" }\n",
+        "packages/codec/Loom.toml": "[package]\nname = \"@vesper/codec\"\n",
     }
-    kafka = _LANES["kafka_kraft"]
-    roots = ["app"]
+    closure = _closure(manifests.get, ["packages/app"])
+    _assert(["packages/app", "packages/broker", "packages/codec"], closure)
+    _assert("packages/codec/src/lib.ves", _dependency_change(closure, ["docs/guide.md", "packages/codec/src/lib.ves"]))
+    _assert("", _dependency_change(closure, ["packages/codec-other/src/lib.ves"]))
     _assert([], _relevant_paths(["Cargo.lock", ""]))
     _assert(["crates/codec/src/lib.rs"], _relevant_paths(["crates/codec/src/lib.rs", "Cargo.lock"]))
-    _assert("crates/codec/src/lib.rs", _dependency_change(metadata, roots, ["crates/codec/src/lib.rs"]))
-    _assert("crates/runner/src/lib.rs", _dependency_change(metadata, roots, ["crates/runner/src/lib.rs"]))
-    _assert("", _dependency_change(metadata, roots, ["crates/unused/src/lib.rs", "crates/codec-other/src/lib.rs"]))
-    _assert(None, _dependency_change(None, roots, ["docs/guide.md"]))
-    _assert("", _dependency_change(metadata, _LANES["gtk4_headless"].crates, ["docs/guide.md"]))
-    metadata["packages"].pop()
-    _assert(None, _dependency_change(metadata, roots, ["docs/guide.md"]))
 
+    # Every lane package is in the checkout, and the lanes follow the
+    # libraries their programs are built from.
+    root = ctx.std.env.aspect_root_dir()
+
+    def read(manifest):
+        return ctx.std.fs.read_to_string(root + "/" + manifest) if ctx.std.fs.exists(root + "/" + manifest) else None
+
+    closures = {name: _closure(read, lane.packages) for name, lane in _LANES.items()}
+    _assert("packages/vesper-warp-tls/src/lib.ves", _dependency_change(closures["kafka_kraft"], ["packages/vesper-warp-tls/src/lib.ves"]))
+    for closure in closures.values():
+        _assert("packages/vesper-ffi/src/lib.ves", _dependency_change(closure, ["packages/vesper-ffi/src/lib.ves"]))
+
+    kafka = _LANES["kafka_kraft"]
     for lane in _LANES.values():
         workflow = ".github/workflows/" + lane.workflow + ".yml"
         _assert(workflow, _shared_change(lane, [workflow]))

@@ -1,6 +1,6 @@
 // @vesper/aegis::pcs_json: zero-allocation JSON envelope scanner for Intel
-// PCS/PCCS signed collateral responses (`SignedCollateral::from_pcs_response`
-// in `src/intel.rs`).
+// PCS/PCCS signed collateral responses (`signed_from_pcs_response` in
+// `intel_verify`).
 
 const CH_TAB: u64 = 0x09;
 const CH_LF: u64 = 0x0a;
@@ -428,11 +428,7 @@ pub fn parse_pcs_envelope(
     }
     let n = b.len();
     let mut i = skip_ws(in b, 0, n);
-    if i >= n || byte_at(in b, i) != CH_LBRACE {
-        return ERR_JSON;
-    }
-    i = skip_ws(in b, i +% 1, n);
-
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
     let mut has_tcb = false;
     let mut tcb_s: u64 = 0;
     let mut tcb_e: u64 = 0;
@@ -443,57 +439,35 @@ pub fn parse_pcs_envelope(
     let mut sig_s: u64 = 0;
     let mut sig_e: u64 = 0;
 
-    if i < n && byte_at(in b, i) == CH_RBRACE {
-        i = i +% 1;
-    } else {
-        loop {
-            let key_start = i;
-            let (ok_k, key_end) = scan_string(in b, i, n);
-            if !ok_k {
-                return ERR_JSON;
-            }
-            let ks = key_start +% 1;
-            let ke = key_end -% 1;
-            i = skip_ws(in b, key_end, n);
-            if i >= n || byte_at(in b, i) != CH_COLON {
-                return ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
-            let val_start = i;
-            let (ok_v, val_end) = skip_value(in b, i, n, 0);
-            if !ok_v {
-                return ERR_JSON;
-            }
-            if is_key_tcb_info(in b, ks, ke) {
-                has_tcb = true;
-                tcb_s = val_start;
-                tcb_e = val_end;
-            } else if is_key_enclave_identity(in b, ks, ke) {
-                has_enclave = true;
-                enc_s = val_start;
-                enc_e = val_end;
-            } else if is_key_signature(in b, ks, ke) {
-                if byte_at(in b, val_start) != CH_QUOTE {
-                    return ERR_JSON;
-                }
-                has_sig = true;
-                sig_s = val_start +% 1;
-                sig_e = val_end -% 1;
-            }
-            i = skip_ws(in b, val_end, n);
-            if i >= n {
-                return ERR_JSON;
-            }
-            let sep = byte_at(in b, i);
-            if sep == CH_RBRACE {
-                i = i +% 1;
-                break;
-            }
-            if sep != CH_COMMA {
-                return ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
+    while members == Step::Item {
+        let (ok_k, ks, ke) = member_name(in b, inout i, n);
+        if !ok_k {
+            return ERR_JSON;
         }
+        let val_start = i;
+        if !skip_member(in b, inout i, n) {
+            return ERR_JSON;
+        }
+        if is_key_tcb_info(in b, ks, ke) {
+            has_tcb = true;
+            tcb_s = val_start;
+            tcb_e = i;
+        } else if is_key_enclave_identity(in b, ks, ke) {
+            has_enclave = true;
+            enc_s = val_start;
+            enc_e = i;
+        } else if is_key_signature(in b, ks, ke) {
+            if byte_at(in b, val_start) != CH_QUOTE {
+                return ERR_JSON;
+            }
+            has_sig = true;
+            sig_s = val_start +% 1;
+            sig_e = i -% 1;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
+    }
+    if members == Step::Bad {
+        return ERR_JSON;
     }
 
     i = skip_ws(in b, i, n);
@@ -896,6 +870,233 @@ fn eq_key_advisory_ids(in b: Slice[u8], s: u64, e: u64) -> bool {
         && byte_at(in b, s +% IDX_10) == CH_S_LOWER
 }
 
+// What follows the opening byte or a value of an object or array.
+copy enum Step {
+    Item,
+    ListClosed,
+    Bad,
+}
+
+// At `open`: goes past it to the first item, or past `close` when there is none.
+fn open_list(in b: Slice[u8], inout i: u64, n: u64, open: u64, close: u64) -> Step {
+    if i >= n || byte_at(in b, i) != open {
+        return Step::Bad;
+    }
+    i = skip_ws(in b, i +% 1, n);
+    if i < n && byte_at(in b, i) == close {
+        i = i +% 1;
+        return Step::ListClosed;
+    }
+    Step::Item
+}
+
+// After a value: goes past the `,` to the next item, or past `close`.
+fn next_item(in b: Slice[u8], inout i: u64, n: u64, close: u64) -> Step {
+    i = skip_ws(in b, i, n);
+    if i >= n {
+        return Step::Bad;
+    }
+    let sep = byte_at(in b, i);
+    if sep == close {
+        i = i +% 1;
+        return Step::ListClosed;
+    }
+    if sep != CH_COMMA {
+        return Step::Bad;
+    }
+    i = skip_ws(in b, i +% 1, n);
+    Step::Item
+}
+
+// A member's name and colon, leaving `i` at its value: the name's bytes.
+fn member_name(in b: Slice[u8], inout i: u64, n: u64) -> (bool, u64, u64) {
+    let (ok, end) = scan_string(in b, i, n);
+    if !ok {
+        return (false, 0, 0);
+    }
+    let s = i +% 1;
+    i = skip_ws(in b, end, n);
+    if i >= n || byte_at(in b, i) != CH_COLON {
+        return (false, 0, 0);
+    }
+    i = skip_ws(in b, i +% 1, n);
+    (true, s, end -% 1)
+}
+
+// A string value: `s..e` are the bytes between its quotes.
+fn string_value(in b: Slice[u8], inout i: u64, n: u64, inout s: u64, inout e: u64) -> bool {
+    let (ok, end) = scan_string(in b, i, n);
+    if !ok {
+        return false;
+    }
+    s = i +% 1;
+    e = end -% 1;
+    i = end;
+    true
+}
+
+fn uint_value(in b: Slice[u8], inout i: u64, n: u64, max_val: u64, inout value: u64) -> bool {
+    let (ok, parsed, end) = parse_uint(in b, i, n, max_val);
+    if !ok {
+        return false;
+    }
+    value = parsed;
+    i = end;
+    true
+}
+
+// A string of `2 * len` hex digits, decoded to `dst` from `off`.
+fn hex_member(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    inout dst: Slice[u8],
+    off: u64,
+    len: u64,
+) -> u64 {
+    let (ok, end) = scan_string(in b, i, n);
+    if !ok {
+        return QE_ERR_JSON;
+    }
+    if !decode_hex_into(in b, i +% 1, end -% 1, inout dst, off, len) {
+        return QE_ERR_HEX;
+    }
+    i = end;
+    QE_ERR_OK
+}
+
+fn skip_member(in b: Slice[u8], inout i: u64, n: u64) -> bool {
+    let (ok, end) = skip_value(in b, i, n, 0);
+    if !ok {
+        return false;
+    }
+    i = end;
+    true
+}
+
+// An `advisoryIDs` array: each string's span goes to `adv_out`.
+fn parse_advisory_ids(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    inout adv_out: Slice[u64],
+    inout adv_total: u64,
+) -> u64 {
+    let mut ids = open_list(in b, inout i, n, CH_LBRACKET, CH_RBRACKET);
+    while ids == Step::Item {
+        let (ok, end) = scan_string(in b, i, n);
+        if !ok {
+            return QE_ERR_JSON;
+        }
+        let aoff = adv_total +% adv_total;
+        if (aoff +% IDX_2) > adv_out.len() {
+            return QE_ERR_CAPACITY;
+        }
+        adv_out.try_set(aoff, i +% 1);
+        adv_out.try_set(aoff +% 1, end -% 1);
+        adv_total = adv_total +% 1;
+        i = end;
+        ids = next_item(in b, inout i, n, CH_RBRACKET);
+    }
+    if ids == Step::Bad {
+        return QE_ERR_JSON;
+    }
+    QE_ERR_OK
+}
+
+// The members every TCB level has, whosever it is.
+struct LevelFields {
+    req: u64,
+    date_s: u64,
+    date_e: u64,
+    status_s: u64,
+    status_e: u64,
+    adv_start: u64,
+}
+
+fn level_new(adv_start: u64) -> LevelFields {
+    LevelFields { req: 0, date_s: 0, date_e: 0, status_s: 0, status_e: 0, adv_start }
+}
+
+// Reads the value of `tcbDate`, `tcbStatus` or `advisoryIDs`; false, then no
+// error, for any other name.
+fn level_member(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    ks: u64,
+    ke: u64,
+    inout level.{date_e, date_s, req, status_e, status_s}: LevelFields,
+    inout adv_out: Slice[u64],
+    inout adv_total: u64,
+) -> (bool, u64) {
+    if eq_key_advisory_ids(in b, ks, ke) {
+        return (true, parse_advisory_ids(in b, inout i, n, inout adv_out, inout adv_total));
+    }
+    if eq_key_tcb_date(in b, ks, ke) {
+        if !string_value(in b, inout i, n, inout level.date_s, inout level.date_e) {
+            return (true, QE_ERR_JSON);
+        }
+        level.req = level.req | LVL_REQ_DATE;
+    } else if eq_key_tcb_status(in b, ks, ke) {
+        if !string_value(in b, inout i, n, inout level.status_s, inout level.status_e) {
+            return (true, QE_ERR_JSON);
+        }
+        level.req = level.req | LVL_REQ_STATUS;
+    } else {
+        return (false, QE_ERR_OK);
+    }
+    (true, QE_ERR_OK)
+}
+
+// Writes a complete level to row `lvl_count` of `levels_out`.
+fn write_level(
+    in level: LevelFields,
+    svn: u64,
+    adv_total: u64,
+    inout levels_out: Slice[u64],
+    inout lvl_count: u64,
+) -> u64 {
+    if level.req != LVL_REQ_ALL {
+        return QE_ERR_JSON;
+    }
+    let loff = lvl_count *% QE_LVL_STRIDE;
+    if (loff +% QE_LVL_STRIDE) > levels_out.len() {
+        return QE_ERR_CAPACITY;
+    }
+    levels_out.try_set(loff +% QE_LVL_ISVSVN, svn);
+    levels_out.try_set(loff +% QE_LVL_DATE_START, level.date_s);
+    levels_out.try_set(loff +% QE_LVL_DATE_END, level.date_e);
+    levels_out.try_set(loff +% QE_LVL_STATUS_START, level.status_s);
+    levels_out.try_set(loff +% QE_LVL_STATUS_END, level.status_e);
+    levels_out.try_set(loff +% QE_LVL_ADV_START, level.adv_start);
+    levels_out.try_set(loff +% QE_LVL_ADV_COUNT, adv_total -% level.adv_start);
+    lvl_count = lvl_count +% 1;
+    QE_ERR_OK
+}
+
+// A QE level's `tcb` object: its `isvsvn`, which it must have.
+fn parse_qe_tcb(in b: Slice[u8], inout i: u64, n: u64, inout isvsvn: u64) -> bool {
+    let mut got_svn = false;
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return false;
+        }
+        if eq_key_isvsvn(in b, ks, ke) {
+            if !uint_value(in b, inout i, n, MAX_U16, inout isvsvn) {
+                return false;
+            }
+            got_svn = true;
+        } else if !skip_member(in b, inout i, n) {
+            return false;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
+    }
+    members == Step::ListClosed && got_svn
+}
+
 /// Parses a `tcbLevels` array of QE-identity levels (`tcb.isvsvn`,
 /// `tcbDate`, `tcbStatus`, `advisoryIDs`) starting at `i`, the first byte
 /// of the array, and leaves `i` just past it. Each level is written to
@@ -911,207 +1112,52 @@ fn parse_qe_tcb_levels(
     inout adv_out: Slice[u64],
     inout adv_total: u64,
 ) -> u64 {
-    if i >= n || byte_at(in b, i) != CH_LBRACKET {
-        return QE_ERR_JSON;
-    }
-    i = skip_ws(in b, i +% 1, n);
-    if i < n && byte_at(in b, i) == CH_RBRACKET {
-        i = i +% 1;
-    } else {
-        loop {
-            if i >= n || byte_at(in b, i) != CH_LBRACE {
+    let mut levels = open_list(in b, inout i, n, CH_LBRACKET, CH_RBRACKET);
+    while levels == Step::Item {
+        let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+        let mut level = level_new(adv_total);
+        let mut isvsvn: u64 = 0;
+        while members == Step::Item {
+            let (ok, ks, ke) = member_name(in b, inout i, n);
+            if !ok {
                 return QE_ERR_JSON;
             }
-            i = skip_ws(in b, i +% 1, n);
-            let mut lreq: u64 = 0;
-            let mut isvsvn: u64 = 0;
-            let mut ld_s: u64 = 0;
-            let mut ld_e: u64 = 0;
-            let mut ls_s: u64 = 0;
-            let mut ls_e: u64 = 0;
-            let lvl_adv_start = adv_total;
-            let mut lvl_adv_cnt: u64 = 0;
-
-            if i < n && byte_at(in b, i) == CH_RBRACE {
-                i = i +% 1;
+            if eq_key_tcb(in b, ks, ke) {
+                if !parse_qe_tcb(in b, inout i, n, inout isvsvn) {
+                    return QE_ERR_JSON;
+                }
+                level.req = level.req | LVL_REQ_TCB;
             } else {
-                loop {
-                    let lk_s0 = i;
-                    let (ok_lk, lk_e0) = scan_string(in b, i, n);
-                    if !ok_lk {
-                        return QE_ERR_JSON;
-                    }
-                    let lks = lk_s0 +% 1;
-                    let lke = lk_e0 -% 1;
-                    i = skip_ws(in b, lk_e0, n);
-                    if i >= n || byte_at(in b, i) != CH_COLON {
-                        return QE_ERR_JSON;
-                    }
-                    i = skip_ws(in b, i +% 1, n);
-
-                    if eq_key_tcb(in b, lks, lke) {
-                        if i >= n || byte_at(in b, i) != CH_LBRACE {
-                            return QE_ERR_JSON;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                        let mut got_svn = false;
-                        if i < n && byte_at(in b, i) == CH_RBRACE {
-                            i = i +% 1;
-                        } else {
-                            loop {
-                                let tk_s0 = i;
-                                let (ok_tk, tk_e0) = scan_string(in b, i, n);
-                                if !ok_tk {
-                                    return QE_ERR_JSON;
-                                }
-                                let tks = tk_s0 +% 1;
-                                let tke = tk_e0 -% 1;
-                                i = skip_ws(in b, tk_e0, n);
-                                if i >= n || byte_at(in b, i) != CH_COLON {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                                if eq_key_isvsvn(in b, tks, tke) {
-                                    let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U16);
-                                    if !ok_u {
-                                        return QE_ERR_JSON;
-                                    }
-                                    isvsvn = val;
-                                    got_svn = true;
-                                    i = ue;
-                                } else {
-                                    let (ok_v, ve) = skip_value(in b, i, n, 0);
-                                    if !ok_v {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = ve;
-                                }
-                                i = skip_ws(in b, i, n);
-                                if i >= n {
-                                    return QE_ERR_JSON;
-                                }
-                                let tsep = byte_at(in b, i);
-                                if tsep == CH_RBRACE {
-                                    i = i +% 1;
-                                    break;
-                                }
-                                if tsep != CH_COMMA {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                            }
-                        }
-                        if !got_svn {
-                            return QE_ERR_JSON;
-                        }
-                        lreq = lreq | LVL_REQ_TCB;
-                    } else if eq_key_tcb_date(in b, lks, lke) {
-                        let (ok_s, se) = scan_string(in b, i, n);
-                        if !ok_s {
-                            return QE_ERR_JSON;
-                        }
-                        ld_s = i +% 1;
-                        ld_e = se -% 1;
-                        lreq = lreq | LVL_REQ_DATE;
-                        i = se;
-                    } else if eq_key_tcb_status(in b, lks, lke) {
-                        let (ok_s, se) = scan_string(in b, i, n);
-                        if !ok_s {
-                            return QE_ERR_JSON;
-                        }
-                        ls_s = i +% 1;
-                        ls_e = se -% 1;
-                        lreq = lreq | LVL_REQ_STATUS;
-                        i = se;
-                    } else if eq_key_advisory_ids(in b, lks, lke) {
-                        if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                            return QE_ERR_JSON;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                        if i < n && byte_at(in b, i) == CH_RBRACKET {
-                            i = i +% 1;
-                        } else {
-                            loop {
-                                let (ok_s, se) = scan_string(in b, i, n);
-                                if !ok_s {
-                                    return QE_ERR_JSON;
-                                }
-                                let aoff = adv_total +% adv_total;
-                                if (aoff +% IDX_2) > adv_out.len() {
-                                    return QE_ERR_CAPACITY;
-                                }
-                                adv_out.try_set(aoff, i +% 1);
-                                adv_out.try_set(aoff +% 1, se -% 1);
-                                adv_total = adv_total +% 1;
-                                lvl_adv_cnt = lvl_adv_cnt +% 1;
-                                i = skip_ws(in b, se, n);
-                                if i >= n {
-                                    return QE_ERR_JSON;
-                                }
-                                let asep = byte_at(in b, i);
-                                if asep == CH_RBRACKET {
-                                    i = i +% 1;
-                                    break;
-                                }
-                                if asep != CH_COMMA {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                            }
-                        }
-                    } else {
-                        let (ok_v, ve) = skip_value(in b, i, n, 0);
-                        if !ok_v {
-                            return QE_ERR_JSON;
-                        }
-                        i = ve;
-                    }
-                    i = skip_ws(in b, i, n);
-                    if i >= n {
-                        return QE_ERR_JSON;
-                    }
-                    let lsep = byte_at(in b, i);
-                    if lsep == CH_RBRACE {
-                        i = i +% 1;
-                        break;
-                    }
-                    if lsep != CH_COMMA {
-                        return QE_ERR_JSON;
-                    }
-                    i = skip_ws(in b, i +% 1, n);
+                let (read, err) = level_member(
+                    in b,
+                    inout i,
+                    n,
+                    ks,
+                    ke,
+                    inout level,
+                    inout adv_out,
+                    inout adv_total,
+                );
+                if err != QE_ERR_OK {
+                    return err;
+                }
+                if !read && !skip_member(in b, inout i, n) {
+                    return QE_ERR_JSON;
                 }
             }
-
-            if lreq != LVL_REQ_ALL {
-                return QE_ERR_JSON;
-            }
-            let loff = lvl_count *% QE_LVL_STRIDE;
-            if (loff +% QE_LVL_STRIDE) > levels_out.len() {
-                return QE_ERR_CAPACITY;
-            }
-            levels_out.try_set(loff +% QE_LVL_ISVSVN, isvsvn);
-            levels_out.try_set(loff +% QE_LVL_DATE_START, ld_s);
-            levels_out.try_set(loff +% QE_LVL_DATE_END, ld_e);
-            levels_out.try_set(loff +% QE_LVL_STATUS_START, ls_s);
-            levels_out.try_set(loff +% QE_LVL_STATUS_END, ls_e);
-            levels_out.try_set(loff +% QE_LVL_ADV_START, lvl_adv_start);
-            levels_out.try_set(loff +% QE_LVL_ADV_COUNT, lvl_adv_cnt);
-            lvl_count = lvl_count +% 1;
-
-            i = skip_ws(in b, i, n);
-            if i >= n {
-                return QE_ERR_JSON;
-            }
-            let asep = byte_at(in b, i);
-            if asep == CH_RBRACKET {
-                i = i +% 1;
-                break;
-            }
-            if asep != CH_COMMA {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
+            members = next_item(in b, inout i, n, CH_RBRACE);
         }
+        if members == Step::Bad {
+            return QE_ERR_JSON;
+        }
+        let err = write_level(in level, isvsvn, adv_total, inout levels_out, inout lvl_count);
+        if err != QE_ERR_OK {
+            return err;
+        }
+        levels = next_item(in b, inout i, n, CH_RBRACKET);
+    }
+    if levels == Step::Bad {
+        return QE_ERR_JSON;
     }
     QE_ERR_OK
 }
@@ -1128,11 +1174,7 @@ pub fn parse_qe_identity(
     }
     let n = b.len();
     let mut i = skip_ws(in b, 0, n);
-    if i >= n || byte_at(in b, i) != CH_LBRACE {
-        return QE_ERR_JSON;
-    }
-    i = skip_ws(in b, i +% 1, n);
-
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
     let mut req: u64 = 0;
     let mut id_s: u64 = 0;
     let mut id_e: u64 = 0;
@@ -1146,195 +1188,127 @@ pub fn parse_qe_identity(
     let mut lvl_count: u64 = 0;
     let mut adv_total: u64 = 0;
 
-    if i < n && byte_at(in b, i) == CH_RBRACE {
-        i = i +% 1;
-    } else {
-        loop {
-            let key_start = i;
-            let (ok_k, key_end) = scan_string(in b, i, n);
-            if !ok_k {
-                return QE_ERR_JSON;
-            }
-            let ks = key_start +% 1;
-            let ke = key_end -% 1;
-            i = skip_ws(in b, key_end, n);
-            if i >= n || byte_at(in b, i) != CH_COLON {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
-
-            if eq_key_id(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                id_s = i +% 1;
-                id_e = se -% 1;
-                req = req | QE_REQ_ID;
-                i = se;
-            } else if eq_key_version(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                version = val;
-                req = req | QE_REQ_VERSION;
-                i = ue;
-            } else if eq_key_issue_date(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                issue_s = i +% 1;
-                issue_e = se -% 1;
-                req = req | QE_REQ_ISSUE_DATE;
-                i = se;
-            } else if eq_key_next_update(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                next_s = i +% 1;
-                next_e = se -% 1;
-                req = req | QE_REQ_NEXT_UPDATE;
-                i = se;
-            } else if eq_key_tcb_eval_num(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                tcb_eval = val;
-                req = req | QE_REQ_TCB_EVAL;
-                i = ue;
-            } else if eq_key_miscselect(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    QE_BYTES_MISC_OFF,
-                    QE_BYTES_MISC_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | QE_REQ_MISC;
-                i = se;
-            } else if eq_key_miscselect_mask(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    QE_BYTES_MISC_MASK_OFF,
-                    QE_BYTES_MISC_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | QE_REQ_MISC_MASK;
-                i = se;
-            } else if eq_key_attributes(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    QE_BYTES_ATTR_OFF,
-                    QE_BYTES_ATTR_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | QE_REQ_ATTR;
-                i = se;
-            } else if eq_key_attributes_mask(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    QE_BYTES_ATTR_MASK_OFF,
-                    QE_BYTES_ATTR_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | QE_REQ_ATTR_MASK;
-                i = se;
-            } else if eq_key_mrsigner(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    QE_BYTES_MRSIGNER_OFF,
-                    QE_BYTES_MRSIGNER_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | QE_REQ_MRSIGNER;
-                i = se;
-            } else if eq_key_isvprodid(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U16);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                isv_prod_id = val;
-                req = req | QE_REQ_ISVPRODID;
-                i = ue;
-            } else if eq_key_tcb_levels(in b, ks, ke) {
-                let err = parse_qe_tcb_levels(
-                    in b,
-                    inout i,
-                    n,
-                    inout levels_out,
-                    inout lvl_count,
-                    inout adv_out,
-                    inout adv_total,
-                );
-                if err != QE_ERR_OK {
-                    return err;
-                }
-                req = req | QE_REQ_LEVELS;
-            } else {
-                let (ok_v, ve) = skip_value(in b, i, n, 0);
-                if !ok_v {
-                    return QE_ERR_JSON;
-                }
-                i = ve;
-            }
-
-            i = skip_ws(in b, i, n);
-            if i >= n {
-                return QE_ERR_JSON;
-            }
-            let sep = byte_at(in b, i);
-            if sep == CH_RBRACE {
-                i = i +% 1;
-                break;
-            }
-            if sep != CH_COMMA {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return QE_ERR_JSON;
         }
+        if eq_key_id(in b, ks, ke) {
+            if !string_value(in b, inout i, n, inout id_s, inout id_e) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_ID;
+        } else if eq_key_version(in b, ks, ke) {
+            if !uint_value(in b, inout i, n, MAX_U32, inout version) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_VERSION;
+        } else if eq_key_issue_date(in b, ks, ke) {
+            if !string_value(in b, inout i, n, inout issue_s, inout issue_e) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_ISSUE_DATE;
+        } else if eq_key_next_update(in b, ks, ke) {
+            if !string_value(in b, inout i, n, inout next_s, inout next_e) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_NEXT_UPDATE;
+        } else if eq_key_tcb_eval_num(in b, ks, ke) {
+            if !uint_value(in b, inout i, n, MAX_U32, inout tcb_eval) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_TCB_EVAL;
+        } else if eq_key_miscselect(in b, ks, ke) {
+            let err = hex_member(
+                in b,
+                inout i,
+                n,
+                inout bytes_out,
+                QE_BYTES_MISC_OFF,
+                QE_BYTES_MISC_LEN,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_MISC;
+        } else if eq_key_miscselect_mask(in b, ks, ke) {
+            let err = hex_member(
+                in b,
+                inout i,
+                n,
+                inout bytes_out,
+                QE_BYTES_MISC_MASK_OFF,
+                QE_BYTES_MISC_LEN,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_MISC_MASK;
+        } else if eq_key_attributes(in b, ks, ke) {
+            let err = hex_member(
+                in b,
+                inout i,
+                n,
+                inout bytes_out,
+                QE_BYTES_ATTR_OFF,
+                QE_BYTES_ATTR_LEN,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_ATTR;
+        } else if eq_key_attributes_mask(in b, ks, ke) {
+            let err = hex_member(
+                in b,
+                inout i,
+                n,
+                inout bytes_out,
+                QE_BYTES_ATTR_MASK_OFF,
+                QE_BYTES_ATTR_LEN,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_ATTR_MASK;
+        } else if eq_key_mrsigner(in b, ks, ke) {
+            let err = hex_member(
+                in b,
+                inout i,
+                n,
+                inout bytes_out,
+                QE_BYTES_MRSIGNER_OFF,
+                QE_BYTES_MRSIGNER_LEN,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_MRSIGNER;
+        } else if eq_key_isvprodid(in b, ks, ke) {
+            if !uint_value(in b, inout i, n, MAX_U16, inout isv_prod_id) {
+                return QE_ERR_JSON;
+            }
+            req = req | QE_REQ_ISVPRODID;
+        } else if eq_key_tcb_levels(in b, ks, ke) {
+            let err = parse_qe_tcb_levels(
+                in b,
+                inout i,
+                n,
+                inout levels_out,
+                inout lvl_count,
+                inout adv_out,
+                inout adv_total,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            req = req | QE_REQ_LEVELS;
+        } else if !skip_member(in b, inout i, n) {
+            return QE_ERR_JSON;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
+    }
+    if members == Step::Bad {
+        return QE_ERR_JSON;
     }
 
     i = skip_ws(in b, i, n);
@@ -1462,6 +1436,244 @@ fn eq_key_sgxtcbcomponents(in b: Slice[u8], s: u64, e: u64) -> bool {
         && byte_at(in b, e -% 1) == CH_S_LOWER
 }
 
+// The members an SGX and a TDX TCB Info share.
+struct TcbHeader {
+    req: u64,
+    id_s: u64,
+    id_e: u64,
+    version: u64,
+    issue_s: u64,
+    issue_e: u64,
+    next_s: u64,
+    next_e: u64,
+    tcb_type: u64,
+    tcb_eval: u64,
+}
+
+fn header_new() -> TcbHeader {
+    TcbHeader {
+        req: 0,
+        id_s: 0,
+        id_e: 0,
+        version: 0,
+        issue_s: 0,
+        issue_e: 0,
+        next_s: 0,
+        next_e: 0,
+        tcb_type: 0,
+        tcb_eval: 0,
+    }
+}
+
+// The requirement bit of a shared member's name; 0 for any other name.
+fn header_bit(in b: Slice[u8], ks: u64, ke: u64) -> u64 {
+    if eq_key_id(in b, ks, ke) {
+        SGX_REQ_ID
+    } else if eq_key_version(in b, ks, ke) {
+        SGX_REQ_VERSION
+    } else if eq_key_issue_date(in b, ks, ke) {
+        SGX_REQ_ISSUE_DATE
+    } else if eq_key_next_update(in b, ks, ke) {
+        SGX_REQ_NEXT_UPDATE
+    } else if eq_key_fmspc(in b, ks, ke) {
+        SGX_REQ_FMSPC
+    } else if eq_key_pce_id(in b, ks, ke) {
+        SGX_REQ_PCEID
+    } else if eq_key_tcb_type(in b, ks, ke) {
+        SGX_REQ_TCB_TYPE
+    } else if eq_key_tcb_eval_num(in b, ks, ke) {
+        SGX_REQ_TCB_EVAL
+    } else {
+        0
+    }
+}
+
+// Reads the value of the shared member `bit`. TDX refuses a repeated one.
+fn header_member(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    bit: u64,
+    refuse_repeat: bool,
+    inout header: TcbHeader,
+    inout bytes_out: Slice[u8],
+) -> u64 {
+    if refuse_repeat && (header.req & bit) != 0 {
+        return QE_ERR_JSON;
+    }
+    let mut read = true;
+    if bit == SGX_REQ_ID {
+        read = string_value(in b, inout i, n, inout header.id_s, inout header.id_e);
+    } else if bit == SGX_REQ_VERSION {
+        read = uint_value(in b, inout i, n, MAX_U32, inout header.version);
+    } else if bit == SGX_REQ_ISSUE_DATE {
+        read = string_value(in b, inout i, n, inout header.issue_s, inout header.issue_e);
+    } else if bit == SGX_REQ_NEXT_UPDATE {
+        read = string_value(in b, inout i, n, inout header.next_s, inout header.next_e);
+    } else if bit == SGX_REQ_FMSPC || bit == SGX_REQ_PCEID {
+        let fmspc = bit == SGX_REQ_FMSPC;
+        let err = hex_member(
+            in b,
+            inout i,
+            n,
+            inout bytes_out,
+            if fmspc {
+                SGX_BYTES_FMSPC_OFF
+            } else {
+                SGX_BYTES_PCEID_OFF
+            },
+            if fmspc {
+                SGX_BYTES_FMSPC_LEN
+            } else {
+                SGX_BYTES_PCEID_LEN
+            },
+        );
+        if err != QE_ERR_OK {
+            return err;
+        }
+    } else if bit == SGX_REQ_TCB_TYPE {
+        read = uint_value(in b, inout i, n, MAX_U32, inout header.tcb_type);
+    } else {
+        read = uint_value(in b, inout i, n, MAX_U32, inout header.tcb_eval);
+    }
+    if !read {
+        return QE_ERR_JSON;
+    }
+    header.req = header.req | bit;
+    QE_ERR_OK
+}
+
+fn write_header(in header: TcbHeader, lvl_count: u64, inout r#out: Slice[u64]) {
+    r#out.try_set(SGX_OUT_ID_START, header.id_s);
+    r#out.try_set(SGX_OUT_ID_END, header.id_e);
+    r#out.try_set(SGX_OUT_VERSION, header.version);
+    r#out.try_set(SGX_OUT_ISSUE_DATE_START, header.issue_s);
+    r#out.try_set(SGX_OUT_ISSUE_DATE_END, header.issue_e);
+    r#out.try_set(SGX_OUT_NEXT_UPDATE_START, header.next_s);
+    r#out.try_set(SGX_OUT_NEXT_UPDATE_END, header.next_e);
+    r#out.try_set(SGX_OUT_TCB_TYPE, header.tcb_type);
+    r#out.try_set(SGX_OUT_TCB_EVAL_NUM, header.tcb_eval);
+    r#out.try_set(SGX_OUT_LEVEL_COUNT, lvl_count);
+}
+
+// An SGX or TDX level's `tcb` object: `pcesvn` and the component SVNs, which
+// go to `comps_out` from `coff`. SGX refuses other members
+// (`deny_unknown_fields`), TDX skips them.
+fn parse_platform_tcb(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    tdx: bool,
+    inout pcesvn: u64,
+    inout comps_out: Slice[u8],
+    coff: u64,
+) -> bool {
+    let mut treq: u64 = 0;
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return false;
+        }
+        if eq_key_pcesvn(in b, ks, ke) {
+            if !uint_value(in b, inout i, n, MAX_U16, inout pcesvn) {
+                return false;
+            }
+            treq = treq | SGX_TCB_REQ_PCESVN;
+        } else if eq_key_sgxtcbcomponents(in b, ks, ke) {
+            if !parse_svn16_array(in b, inout i, n, inout comps_out, coff) {
+                return false;
+            }
+            treq = treq | SGX_TCB_REQ_COMPS;
+        } else if tdx && eq_key_tdxtcbcomponents(in b, ks, ke) {
+            if !parse_svn16_array(in b, inout i, n, inout comps_out, coff +% TDX_COMPS_TDX_OFF) {
+                return false;
+            }
+            treq = treq | TDX_TCB_REQ_TDX_COMPS;
+        } else if !tdx || !skip_member(in b, inout i, n) {
+            return false;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
+    }
+    members == Step::ListClosed && treq == if tdx {
+        TDX_TCB_REQ_ALL
+    } else {
+        SGX_TCB_REQ_ALL
+    }
+}
+
+// The `tcbLevels` of an SGX or TDX TCB Info. Level `k`'s row is row `k` of
+// `levels_out` and its component SVNs are at `k` strides of `comps_out`.
+fn parse_platform_levels(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    tdx: bool,
+    inout levels_out: Slice[u64],
+    inout lvl_count: u64,
+    inout comps_out: Slice[u8],
+    inout adv_out: Slice[u64],
+    inout adv_total: u64,
+) -> u64 {
+    let stride = if tdx { TDX_COMPS_STRIDE } else { SGX_COMPS_LEN };
+    let mut levels = open_list(in b, inout i, n, CH_LBRACKET, CH_RBRACKET);
+    while levels == Step::Item {
+        let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+        if members == Step::Bad {
+            return QE_ERR_JSON;
+        }
+        let coff = lvl_count *% stride;
+        if (coff +% stride) > comps_out.len() {
+            return QE_ERR_CAPACITY;
+        }
+        let mut level = level_new(adv_total);
+        let mut pcesvn: u64 = 0;
+        while members == Step::Item {
+            let (ok, ks, ke) = member_name(in b, inout i, n);
+            if !ok {
+                return QE_ERR_JSON;
+            }
+            if eq_key_tcb(in b, ks, ke) {
+                if !parse_platform_tcb(in b, inout i, n, tdx, inout pcesvn, inout comps_out, coff) {
+                    return QE_ERR_JSON;
+                }
+                level.req = level.req | LVL_REQ_TCB;
+            } else {
+                let (read, err) = level_member(
+                    in b,
+                    inout i,
+                    n,
+                    ks,
+                    ke,
+                    inout level,
+                    inout adv_out,
+                    inout adv_total,
+                );
+                if err != QE_ERR_OK {
+                    return err;
+                }
+                // SGX's structs are `deny_unknown_fields`.
+                if !read && (!tdx || !skip_member(in b, inout i, n)) {
+                    return QE_ERR_JSON;
+                }
+            }
+            members = next_item(in b, inout i, n, CH_RBRACE);
+        }
+        if members == Step::Bad {
+            return QE_ERR_JSON;
+        }
+        let err = write_level(in level, pcesvn, adv_total, inout levels_out, inout lvl_count);
+        if err != QE_ERR_OK {
+            return err;
+        }
+        levels = next_item(in b, inout i, n, CH_RBRACKET);
+    }
+    if levels == Step::Bad {
+        return QE_ERR_JSON;
+    }
+    QE_ERR_OK
+}
+
 pub fn parse_sgx_tcb_info(
     in b: Slice[u8],
     inout r#out: Slice[u64],
@@ -1475,382 +1687,54 @@ pub fn parse_sgx_tcb_info(
     }
     let n = b.len();
     let mut i = skip_ws(in b, 0, n);
-    if i >= n || byte_at(in b, i) != CH_LBRACE {
-        return QE_ERR_JSON;
-    }
-    i = skip_ws(in b, i +% 1, n);
-
-    let mut req: u64 = 0;
-    let mut id_s: u64 = 0;
-    let mut id_e: u64 = 0;
-    let mut version: u64 = 0;
-    let mut issue_s: u64 = 0;
-    let mut issue_e: u64 = 0;
-    let mut next_s: u64 = 0;
-    let mut next_e: u64 = 0;
-    let mut tcb_type: u64 = 0;
-    let mut tcb_eval: u64 = 0;
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+    let mut header = header_new();
     let mut lvl_count: u64 = 0;
     let mut adv_total: u64 = 0;
 
-    if i < n && byte_at(in b, i) == CH_RBRACE {
-        i = i +% 1;
-    } else {
-        loop {
-            let key_start = i;
-            let (ok_k, key_end) = scan_string(in b, i, n);
-            if !ok_k {
-                return QE_ERR_JSON;
-            }
-            let ks = key_start +% 1;
-            let ke = key_end -% 1;
-            i = skip_ws(in b, key_end, n);
-            if i >= n || byte_at(in b, i) != CH_COLON {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
-
-            if eq_key_id(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                id_s = i +% 1;
-                id_e = se -% 1;
-                req = req | SGX_REQ_ID;
-                i = se;
-            } else if eq_key_version(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                version = val;
-                req = req | SGX_REQ_VERSION;
-                i = ue;
-            } else if eq_key_issue_date(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                issue_s = i +% 1;
-                issue_e = se -% 1;
-                req = req | SGX_REQ_ISSUE_DATE;
-                i = se;
-            } else if eq_key_next_update(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                next_s = i +% 1;
-                next_e = se -% 1;
-                req = req | SGX_REQ_NEXT_UPDATE;
-                i = se;
-            } else if eq_key_fmspc(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    SGX_BYTES_FMSPC_OFF,
-                    SGX_BYTES_FMSPC_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | SGX_REQ_FMSPC;
-                i = se;
-            } else if eq_key_pce_id(in b, ks, ke) {
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    SGX_BYTES_PCEID_OFF,
-                    SGX_BYTES_PCEID_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | SGX_REQ_PCEID;
-                i = se;
-            } else if eq_key_tcb_type(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                tcb_type = val;
-                req = req | SGX_REQ_TCB_TYPE;
-                i = ue;
-            } else if eq_key_tcb_eval_num(in b, ks, ke) {
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                tcb_eval = val;
-                req = req | SGX_REQ_TCB_EVAL;
-                i = ue;
-            } else if eq_key_tcb_levels(in b, ks, ke) {
-                if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                    return QE_ERR_JSON;
-                }
-                i = skip_ws(in b, i +% 1, n);
-                if i < n && byte_at(in b, i) == CH_RBRACKET {
-                    i = i +% 1;
-                } else {
-                    loop {
-                        if i >= n || byte_at(in b, i) != CH_LBRACE {
-                            return QE_ERR_JSON;
-                        }
-                        let coff = lvl_count *% SGX_COMPS_LEN;
-                        if (coff +% SGX_COMPS_LEN) > comps_out.len() {
-                            return QE_ERR_CAPACITY;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                        let mut lreq: u64 = 0;
-                        let mut pcesvn: u64 = 0;
-                        let mut ld_s: u64 = 0;
-                        let mut ld_e: u64 = 0;
-                        let mut ls_s: u64 = 0;
-                        let mut ls_e: u64 = 0;
-                        let lvl_adv_start = adv_total;
-                        let mut lvl_adv_cnt: u64 = 0;
-
-                        if i < n && byte_at(in b, i) == CH_RBRACE {
-                            i = i +% 1;
-                        } else {
-                            loop {
-                                let lk_s0 = i;
-                                let (ok_lk, lk_e0) = scan_string(in b, i, n);
-                                if !ok_lk {
-                                    return QE_ERR_JSON;
-                                }
-                                let lks = lk_s0 +% 1;
-                                let lke = lk_e0 -% 1;
-                                i = skip_ws(in b, lk_e0, n);
-                                if i >= n || byte_at(in b, i) != CH_COLON {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-
-                                if eq_key_tcb(in b, lks, lke) {
-                                    if i >= n || byte_at(in b, i) != CH_LBRACE {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = skip_ws(in b, i +% 1, n);
-                                    let mut treq: u64 = 0;
-                                    if i < n && byte_at(in b, i) == CH_RBRACE {
-                                        i = i +% 1;
-                                    } else {
-                                        loop {
-                                            let tk_s0 = i;
-                                            let (ok_tk, tk_e0) = scan_string(in b, i, n);
-                                            if !ok_tk {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let tks = tk_s0 +% 1;
-                                            let tke = tk_e0 -% 1;
-                                            i = skip_ws(in b, tk_e0, n);
-                                            if i >= n || byte_at(in b, i) != CH_COLON {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                            if eq_key_pcesvn(in b, tks, tke) {
-                                                let (ok_u, val, ue) = parse_uint(
-                                                    in b,
-                                                    i,
-                                                    n,
-                                                    MAX_U16,
-                                                );
-                                                if !ok_u {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                pcesvn = val;
-                                                treq = treq | SGX_TCB_REQ_PCESVN;
-                                                i = ue;
-                                            } else if eq_key_sgxtcbcomponents(in b, tks, tke) {
-                                                let (ok_c, ce) = parse_svn16_array(
-                                                    in b,
-                                                    i,
-                                                    n,
-                                                    inout comps_out,
-                                                    coff,
-                                                );
-                                                if !ok_c {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                treq = treq | SGX_TCB_REQ_COMPS;
-                                                i = ce;
-                                            } else {
-                                                // deny_unknown_fields on SgxTcbJson
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i, n);
-                                            if i >= n {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let tsep = byte_at(in b, i);
-                                            if tsep == CH_RBRACE {
-                                                i = i +% 1;
-                                                break;
-                                            }
-                                            if tsep != CH_COMMA {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                        }
-                                    }
-                                    if treq != SGX_TCB_REQ_ALL {
-                                        return QE_ERR_JSON;
-                                    }
-                                    lreq = lreq | LVL_REQ_TCB;
-                                } else if eq_key_tcb_date(in b, lks, lke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    ld_s = i +% 1;
-                                    ld_e = se -% 1;
-                                    lreq = lreq | LVL_REQ_DATE;
-                                    i = se;
-                                } else if eq_key_tcb_status(in b, lks, lke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    ls_s = i +% 1;
-                                    ls_e = se -% 1;
-                                    lreq = lreq | LVL_REQ_STATUS;
-                                    i = se;
-                                } else if eq_key_advisory_ids(in b, lks, lke) {
-                                    if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = skip_ws(in b, i +% 1, n);
-                                    if i < n && byte_at(in b, i) == CH_RBRACKET {
-                                        i = i +% 1;
-                                    } else {
-                                        loop {
-                                            let (ok_s, se) = scan_string(in b, i, n);
-                                            if !ok_s {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let aoff = adv_total +% adv_total;
-                                            if (aoff +% IDX_2) > adv_out.len() {
-                                                return QE_ERR_CAPACITY;
-                                            }
-                                            adv_out.try_set(aoff, i +% 1);
-                                            adv_out.try_set((aoff +% 1), (se -% 1));
-                                            adv_total = adv_total +% 1;
-                                            lvl_adv_cnt = lvl_adv_cnt +% 1;
-                                            i = skip_ws(in b, se, n);
-                                            if i >= n {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let asep = byte_at(in b, i);
-                                            if asep == CH_RBRACKET {
-                                                i = i +% 1;
-                                                break;
-                                            }
-                                            if asep != CH_COMMA {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                        }
-                                    }
-                                } else {
-                                    // deny_unknown_fields on SgxTcbLevelJson
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i, n);
-                                if i >= n {
-                                    return QE_ERR_JSON;
-                                }
-                                let lsep = byte_at(in b, i);
-                                if lsep == CH_RBRACE {
-                                    i = i +% 1;
-                                    break;
-                                }
-                                if lsep != CH_COMMA {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                            }
-                        }
-
-                        if lreq != LVL_REQ_ALL {
-                            return QE_ERR_JSON;
-                        }
-                        let loff = lvl_count *% QE_LVL_STRIDE;
-                        if (loff +% QE_LVL_STRIDE) > levels_out.len() {
-                            return QE_ERR_CAPACITY;
-                        }
-                        levels_out.try_set(loff +% QE_LVL_ISVSVN, pcesvn);
-                        levels_out.try_set(loff +% QE_LVL_DATE_START, ld_s);
-                        levels_out.try_set(loff +% QE_LVL_DATE_END, ld_e);
-                        levels_out.try_set(loff +% QE_LVL_STATUS_START, ls_s);
-                        levels_out.try_set(loff +% QE_LVL_STATUS_END, ls_e);
-                        levels_out.try_set(loff +% QE_LVL_ADV_START, lvl_adv_start);
-                        levels_out.try_set(loff +% QE_LVL_ADV_COUNT, lvl_adv_cnt);
-                        lvl_count = lvl_count +% 1;
-
-                        i = skip_ws(in b, i, n);
-                        if i >= n {
-                            return QE_ERR_JSON;
-                        }
-                        let asep = byte_at(in b, i);
-                        if asep == CH_RBRACKET {
-                            i = i +% 1;
-                            break;
-                        }
-                        if asep != CH_COMMA {
-                            return QE_ERR_JSON;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                    }
-                }
-                req = req | SGX_REQ_LEVELS;
-            } else {
-                // deny_unknown_fields on SgxTcbInfoJson
-                return QE_ERR_JSON;
-            }
-
-            i = skip_ws(in b, i, n);
-            if i >= n {
-                return QE_ERR_JSON;
-            }
-            let sep = byte_at(in b, i);
-            if sep == CH_RBRACE {
-                i = i +% 1;
-                break;
-            }
-            if sep != CH_COMMA {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return QE_ERR_JSON;
         }
+        let bit = header_bit(in b, ks, ke);
+        if bit != 0 {
+            let err = header_member(in b, inout i, n, bit, false, inout header, inout bytes_out);
+            if err != QE_ERR_OK {
+                return err;
+            }
+        } else if eq_key_tcb_levels(in b, ks, ke) {
+            let err = parse_platform_levels(
+                in b,
+                inout i,
+                n,
+                false,
+                inout levels_out,
+                inout lvl_count,
+                inout comps_out,
+                inout adv_out,
+                inout adv_total,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            header.req = header.req | SGX_REQ_LEVELS;
+        } else {
+            // deny_unknown_fields on SgxTcbInfoJson
+            return QE_ERR_JSON;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
     }
-
-    i = skip_ws(in b, i, n);
-    if i != n || req != SGX_REQ_ALL {
+    if members == Step::Bad {
         return QE_ERR_JSON;
     }
 
-    r#out.try_set(SGX_OUT_ID_START, id_s);
-    r#out.try_set(SGX_OUT_ID_END, id_e);
-    r#out.try_set(SGX_OUT_VERSION, version);
-    r#out.try_set(SGX_OUT_ISSUE_DATE_START, issue_s);
-    r#out.try_set(SGX_OUT_ISSUE_DATE_END, issue_e);
-    r#out.try_set(SGX_OUT_NEXT_UPDATE_START, next_s);
-    r#out.try_set(SGX_OUT_NEXT_UPDATE_END, next_e);
-    r#out.try_set(SGX_OUT_TCB_TYPE, tcb_type);
-    r#out.try_set(SGX_OUT_TCB_EVAL_NUM, tcb_eval);
-    r#out.try_set(SGX_OUT_LEVEL_COUNT, lvl_count);
+    i = skip_ws(in b, i, n);
+    if i != n || header.req != SGX_REQ_ALL {
+        return QE_ERR_JSON;
+    }
+
+    write_header(in header, lvl_count, inout r#out);
     QE_ERR_OK
 }
 
@@ -1862,9 +1746,7 @@ const TDX_OUT_HAS_MOD: u64 = 10;
 const TDX_OUT_MOD_ID_COUNT: u64 = 11;
 const TDX_OUT_LEN: u64 = 12;
 
-const TDX_BYTES_MOD_MRSIGNER_OFF: u64 = 8;
-const TDX_BYTES_MOD_ATTR_OFF: u64 = 56;
-const TDX_BYTES_MOD_ATTR_MASK_OFF: u64 = 64;
+const TDX_BYTES_MOD_OFF: u64 = 8;
 const TDX_BYTES_TOTAL: u64 = 72;
 
 const TDX_MOD_MRSIGNER_LEN: u64 = 48;
@@ -1933,95 +1815,200 @@ fn eq_key_tdxtcbcomponents(in b: Slice[u8], s: u64, e: u64) -> bool {
 
 fn parse_svn16_array(
     in b: Slice[u8],
-    start: u64,
+    inout i: u64,
     n: u64,
     inout dst: Slice[u8],
     dst_off: u64,
-) -> (bool, u64) {
-    if start >= n || byte_at(in b, start) != CH_LBRACKET {
-        return (false, 0);
-    }
-    let mut i = skip_ws(in b, start +% 1, n);
+) -> bool {
+    let mut components = open_list(in b, inout i, n, CH_LBRACKET, CH_RBRACKET);
     let mut ci: u64 = 0;
-    if i < n && byte_at(in b, i) == CH_RBRACKET {
-        return (false, 0);
-    }
-    loop {
-        if i >= n || byte_at(in b, i) != CH_LBRACE || ci >= SGX_COMPS_LEN {
-            return (false, 0);
+    while components == Step::Item {
+        if ci >= SGX_COMPS_LEN {
+            return false;
         }
-        i = skip_ws(in b, i +% 1, n);
+        let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
         let mut got_svn = false;
         let mut svn_val: u64 = 0;
-        if i < n && byte_at(in b, i) == CH_RBRACE {
-            i = i +% 1;
-        } else {
-            loop {
-                let ck_s0 = i;
-                let (ok_ck, ck_e0) = scan_string(in b, i, n);
-                if !ok_ck {
-                    return (false, 0);
-                }
-                let cks = ck_s0 +% 1;
-                let cke = ck_e0 -% 1;
-                i = skip_ws(in b, ck_e0, n);
-                if i >= n || byte_at(in b, i) != CH_COLON {
-                    return (false, 0);
-                }
-                i = skip_ws(in b, i +% 1, n);
-                if eq_key_svn(in b, cks, cke) {
-                    let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U8);
-                    if !ok_u {
-                        return (false, 0);
-                    }
-                    svn_val = val;
-                    got_svn = true;
-                    i = ue;
-                } else {
-                    let (ok_v, ve) = skip_value(in b, i, n, 0);
-                    if !ok_v {
-                        return (false, 0);
-                    }
-                    i = ve;
-                }
-                i = skip_ws(in b, i, n);
-                if i >= n {
-                    return (false, 0);
-                }
-                let csep = byte_at(in b, i);
-                if csep == CH_RBRACE {
-                    i = i +% 1;
-                    break;
-                }
-                if csep != CH_COMMA {
-                    return (false, 0);
-                }
-                i = skip_ws(in b, i +% 1, n);
+        while members == Step::Item {
+            let (ok, ks, ke) = member_name(in b, inout i, n);
+            if !ok {
+                return false;
             }
+            if eq_key_svn(in b, ks, ke) {
+                if !uint_value(in b, inout i, n, MAX_U8, inout svn_val) {
+                    return false;
+                }
+                got_svn = true;
+            } else if !skip_member(in b, inout i, n) {
+                return false;
+            }
+            members = next_item(in b, inout i, n, CH_RBRACE);
         }
-        if !got_svn {
-            return (false, 0);
+        if members == Step::Bad || !got_svn {
+            return false;
         }
         dst.try_set(dst_off +% ci, wrapping_u8(svn_val));
         ci = ci +% 1;
-        i = skip_ws(in b, i, n);
-        if i >= n {
-            return (false, 0);
-        }
-        let bsep = byte_at(in b, i);
-        if bsep == CH_RBRACKET {
-            i = i +% 1;
-            break;
-        }
-        if bsep != CH_COMMA {
-            return (false, 0);
-        }
-        i = skip_ws(in b, i +% 1, n);
+        components = next_item(in b, inout i, n, CH_RBRACKET);
     }
-    if ci != SGX_COMPS_LEN {
-        return (false, 0);
+    components == Step::ListClosed && ci == SGX_COMPS_LEN
+}
+
+// Reads `mrsigner`, `attributes` or `attributesMask` of a TDX module into its
+// bytes at `base` of `dst` and marks it in `req`; false, then no error, for
+// any other name.
+fn module_member(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    ks: u64,
+    ke: u64,
+    inout dst: Slice[u8],
+    base: u64,
+    inout req: u64,
+) -> (bool, u64) {
+    let (off, len, bit) = if eq_key_mrsigner(in b, ks, ke) {
+        (base, TDX_MOD_MRSIGNER_LEN, MOD_REQ_MRSIGNER)
+    } else if eq_key_attributes(in b, ks, ke) {
+        (base +% TDX_MOD_BYTES_ATTR_OFF, TDX_MOD_ATTR_LEN, MOD_REQ_ATTR)
+    } else if eq_key_attributes_mask(in b, ks, ke) {
+        (base +% TDX_MOD_BYTES_MASK_OFF, TDX_MOD_ATTR_LEN, MOD_REQ_ATTR_MASK)
+    } else {
+        return (false, QE_ERR_OK);
+    };
+    let err = hex_member(in b, inout i, n, inout dst, off, len);
+    if err == QE_ERR_OK {
+        req = req | bit;
     }
-    (true, i)
+    (true, err)
+}
+
+// The `tdxModule` object, its bytes in `bytes_out`.
+fn parse_tdx_module(in b: Slice[u8], inout i: u64, n: u64, inout bytes_out: Slice[u8]) -> u64 {
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+    let mut mreq: u64 = 0;
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return QE_ERR_JSON;
+        }
+        let (read, err) = module_member(
+            in b,
+            inout i,
+            n,
+            ks,
+            ke,
+            inout bytes_out,
+            TDX_BYTES_MOD_OFF,
+            inout mreq,
+        );
+        if err != QE_ERR_OK {
+            return err;
+        }
+        if !read && !skip_member(in b, inout i, n) {
+            return QE_ERR_JSON;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
+    }
+    if members == Step::Bad || mreq != MOD_REQ_BASE_ALL {
+        return QE_ERR_JSON;
+    }
+    QE_ERR_OK
+}
+
+// The `tdxModuleIdentities` array: module `k`'s row is row `k` of `mods_out`
+// and its bytes are at `k` strides of `mod_bytes_out`; its levels go to
+// `mod_lvls_out`.
+fn parse_tdx_identities(
+    in b: Slice[u8],
+    inout i: u64,
+    n: u64,
+    inout mods_out: Slice[u64],
+    inout mod_count: u64,
+    inout mod_bytes_out: Slice[u8],
+    inout mod_lvls_out: Slice[u64],
+    inout mod_lvl_total: u64,
+    inout adv_out: Slice[u64],
+    inout adv_total: u64,
+) -> u64 {
+    let mut modules = open_list(in b, inout i, n, CH_LBRACKET, CH_RBRACKET);
+    while modules == Step::Item {
+        let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+        if members == Step::Bad {
+            return QE_ERR_JSON;
+        }
+        let mboff = mod_count *% TDX_MOD_BYTES_STRIDE;
+        let moff = mod_count *% TDX_MOD_STRIDE;
+        if (mboff +% TDX_MOD_BYTES_STRIDE) > mod_bytes_out.len()
+            || (moff +% TDX_MOD_STRIDE) > mods_out.len()
+        {
+            return QE_ERR_CAPACITY;
+        }
+        let mut mreq: u64 = 0;
+        let mut mid_s: u64 = 0;
+        let mut mid_e: u64 = 0;
+        let mlvl_start = mod_lvl_total;
+        let mut mlvl_cnt: u64 = 0;
+        while members == Step::Item {
+            let (ok, ks, ke) = member_name(in b, inout i, n);
+            if !ok {
+                return QE_ERR_JSON;
+            }
+            if eq_key_id(in b, ks, ke) {
+                if !string_value(in b, inout i, n, inout mid_s, inout mid_e) {
+                    return QE_ERR_JSON;
+                }
+                mreq = mreq | MOD_REQ_ID;
+            } else if eq_key_tcb_levels(in b, ks, ke) {
+                let before = mod_lvl_total;
+                let err = parse_qe_tcb_levels(
+                    in b,
+                    inout i,
+                    n,
+                    inout mod_lvls_out,
+                    inout mod_lvl_total,
+                    inout adv_out,
+                    inout adv_total,
+                );
+                if err != QE_ERR_OK {
+                    return err;
+                }
+                mlvl_cnt = mlvl_cnt +% (mod_lvl_total -% before);
+                mreq = mreq | MOD_REQ_LEVELS;
+            } else {
+                let (read, err) = module_member(
+                    in b,
+                    inout i,
+                    n,
+                    ks,
+                    ke,
+                    inout mod_bytes_out,
+                    mboff,
+                    inout mreq,
+                );
+                if err != QE_ERR_OK {
+                    return err;
+                }
+                if !read && !skip_member(in b, inout i, n) {
+                    return QE_ERR_JSON;
+                }
+            }
+            members = next_item(in b, inout i, n, CH_RBRACE);
+        }
+        if members == Step::Bad || mreq != MOD_REQ_IDENT_ALL {
+            return QE_ERR_JSON;
+        }
+        mods_out.try_set(moff +% TDX_MOD_ID_START, mid_s);
+        mods_out.try_set(moff +% TDX_MOD_ID_END, mid_e);
+        mods_out.try_set(moff +% TDX_MOD_LVL_START, mlvl_start);
+        mods_out.try_set(moff +% TDX_MOD_LVL_COUNT, mlvl_cnt);
+        mod_count = mod_count +% 1;
+        modules = next_item(in b, inout i, n, CH_RBRACKET);
+    }
+    if modules == Step::Bad {
+        return QE_ERR_JSON;
+    }
+    QE_ERR_OK
 }
 
 pub fn parse_tdx_tcb_info(
@@ -2040,699 +2027,85 @@ pub fn parse_tdx_tcb_info(
     }
     let n = b.len();
     let mut i = skip_ws(in b, 0, n);
-    if i >= n || byte_at(in b, i) != CH_LBRACE {
-        return QE_ERR_JSON;
-    }
-    i = skip_ws(in b, i +% 1, n);
-
-    let mut req: u64 = 0;
-    let mut id_s: u64 = 0;
-    let mut id_e: u64 = 0;
-    let mut version: u64 = 0;
-    let mut issue_s: u64 = 0;
-    let mut issue_e: u64 = 0;
-    let mut next_s: u64 = 0;
-    let mut next_e: u64 = 0;
-    let mut tcb_type: u64 = 0;
-    let mut tcb_eval: u64 = 0;
+    let mut members = open_list(in b, inout i, n, CH_LBRACE, CH_RBRACE);
+    let mut header = header_new();
     let mut has_mod: u64 = 0;
     let mut mod_count: u64 = 0;
     let mut mod_lvl_total: u64 = 0;
     let mut lvl_count: u64 = 0;
     let mut adv_total: u64 = 0;
 
-    if i < n && byte_at(in b, i) == CH_RBRACE {
-        i = i +% 1;
-    } else {
-        loop {
-            let key_start = i;
-            let (ok_k, key_end) = scan_string(in b, i, n);
-            if !ok_k {
-                return QE_ERR_JSON;
-            }
-            let ks = key_start +% 1;
-            let ke = key_end -% 1;
-            i = skip_ws(in b, key_end, n);
-            if i >= n || byte_at(in b, i) != CH_COLON {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
-
-            if eq_key_id(in b, ks, ke) {
-                if (req & SGX_REQ_ID) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                id_s = i +% 1;
-                id_e = se -% 1;
-                req = req | SGX_REQ_ID;
-                i = se;
-            } else if eq_key_version(in b, ks, ke) {
-                if (req & SGX_REQ_VERSION) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                version = val;
-                req = req | SGX_REQ_VERSION;
-                i = ue;
-            } else if eq_key_issue_date(in b, ks, ke) {
-                if (req & SGX_REQ_ISSUE_DATE) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                issue_s = i +% 1;
-                issue_e = se -% 1;
-                req = req | SGX_REQ_ISSUE_DATE;
-                i = se;
-            } else if eq_key_next_update(in b, ks, ke) {
-                if (req & SGX_REQ_NEXT_UPDATE) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                next_s = i +% 1;
-                next_e = se -% 1;
-                req = req | SGX_REQ_NEXT_UPDATE;
-                i = se;
-            } else if eq_key_fmspc(in b, ks, ke) {
-                if (req & SGX_REQ_FMSPC) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    SGX_BYTES_FMSPC_OFF,
-                    SGX_BYTES_FMSPC_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | SGX_REQ_FMSPC;
-                i = se;
-            } else if eq_key_pce_id(in b, ks, ke) {
-                if (req & SGX_REQ_PCEID) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_s, se) = scan_string(in b, i, n);
-                if !ok_s {
-                    return QE_ERR_JSON;
-                }
-                if !decode_hex_into(
-                    in b,
-                    i +% 1,
-                    se -% 1,
-                    inout bytes_out,
-                    SGX_BYTES_PCEID_OFF,
-                    SGX_BYTES_PCEID_LEN,
-                ) {
-                    return QE_ERR_HEX;
-                }
-                req = req | SGX_REQ_PCEID;
-                i = se;
-            } else if eq_key_tcb_type(in b, ks, ke) {
-                if (req & SGX_REQ_TCB_TYPE) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                tcb_type = val;
-                req = req | SGX_REQ_TCB_TYPE;
-                i = ue;
-            } else if eq_key_tcb_eval_num(in b, ks, ke) {
-                if (req & SGX_REQ_TCB_EVAL) != 0 {
-                    return QE_ERR_JSON;
-                }
-                let (ok_u, val, ue) = parse_uint(in b, i, n, MAX_U32);
-                if !ok_u {
-                    return QE_ERR_JSON;
-                }
-                tcb_eval = val;
-                req = req | SGX_REQ_TCB_EVAL;
-                i = ue;
-            } else if eq_key_tdx_module(in b, ks, ke) {
-                if i < n && byte_at(in b, i) == CH_N_LOWER {
-                    let (ok_v, ve) = skip_value(in b, i, n, 0);
-                    if !ok_v {
-                        return QE_ERR_JSON;
-                    }
-                    has_mod = 0;
-                    i = ve;
-                } else {
-                    if i >= n || byte_at(in b, i) != CH_LBRACE {
-                        return QE_ERR_JSON;
-                    }
-                    i = skip_ws(in b, i +% 1, n);
-                    let mut mreq: u64 = 0;
-                    if i < n && byte_at(in b, i) == CH_RBRACE {
-                        i = i +% 1;
-                    } else {
-                        loop {
-                            let mk_s0 = i;
-                            let (ok_mk, mk_e0) = scan_string(in b, i, n);
-                            if !ok_mk {
-                                return QE_ERR_JSON;
-                            }
-                            let mks = mk_s0 +% 1;
-                            let mke = mk_e0 -% 1;
-                            i = skip_ws(in b, mk_e0, n);
-                            if i >= n || byte_at(in b, i) != CH_COLON {
-                                return QE_ERR_JSON;
-                            }
-                            i = skip_ws(in b, i +% 1, n);
-                            if eq_key_mrsigner(in b, mks, mke) {
-                                let (ok_s, se) = scan_string(in b, i, n);
-                                if !ok_s {
-                                    return QE_ERR_JSON;
-                                }
-                                if !decode_hex_into(
-                                    in b,
-                                    i +% 1,
-                                    se -% 1,
-                                    inout bytes_out,
-                                    TDX_BYTES_MOD_MRSIGNER_OFF,
-                                    TDX_MOD_MRSIGNER_LEN,
-                                ) {
-                                    return QE_ERR_HEX;
-                                }
-                                mreq = mreq | MOD_REQ_MRSIGNER;
-                                i = se;
-                            } else if eq_key_attributes(in b, mks, mke) {
-                                let (ok_s, se) = scan_string(in b, i, n);
-                                if !ok_s {
-                                    return QE_ERR_JSON;
-                                }
-                                if !decode_hex_into(
-                                    in b,
-                                    i +% 1,
-                                    se -% 1,
-                                    inout bytes_out,
-                                    TDX_BYTES_MOD_ATTR_OFF,
-                                    TDX_MOD_ATTR_LEN,
-                                ) {
-                                    return QE_ERR_HEX;
-                                }
-                                mreq = mreq | MOD_REQ_ATTR;
-                                i = se;
-                            } else if eq_key_attributes_mask(in b, mks, mke) {
-                                let (ok_s, se) = scan_string(in b, i, n);
-                                if !ok_s {
-                                    return QE_ERR_JSON;
-                                }
-                                if !decode_hex_into(
-                                    in b,
-                                    i +% 1,
-                                    se -% 1,
-                                    inout bytes_out,
-                                    TDX_BYTES_MOD_ATTR_MASK_OFF,
-                                    TDX_MOD_ATTR_LEN,
-                                ) {
-                                    return QE_ERR_HEX;
-                                }
-                                mreq = mreq | MOD_REQ_ATTR_MASK;
-                                i = se;
-                            } else {
-                                let (ok_v, ve) = skip_value(in b, i, n, 0);
-                                if !ok_v {
-                                    return QE_ERR_JSON;
-                                }
-                                i = ve;
-                            }
-                            i = skip_ws(in b, i, n);
-                            if i >= n {
-                                return QE_ERR_JSON;
-                            }
-                            let msep = byte_at(in b, i);
-                            if msep == CH_RBRACE {
-                                i = i +% 1;
-                                break;
-                            }
-                            if msep != CH_COMMA {
-                                return QE_ERR_JSON;
-                            }
-                            i = skip_ws(in b, i +% 1, n);
-                        }
-                    }
-                    if mreq != MOD_REQ_BASE_ALL {
-                        return QE_ERR_JSON;
-                    }
-                    has_mod = 1;
-                }
-            } else if eq_key_tdx_module_identities(in b, ks, ke) {
-                if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                    return QE_ERR_JSON;
-                }
-                i = skip_ws(in b, i +% 1, n);
-                if i < n && byte_at(in b, i) == CH_RBRACKET {
-                    i = i +% 1;
-                } else {
-                    loop {
-                        if i >= n || byte_at(in b, i) != CH_LBRACE {
-                            return QE_ERR_JSON;
-                        }
-                        let mboff = mod_count *% TDX_MOD_BYTES_STRIDE;
-                        let moff = mod_count *% TDX_MOD_STRIDE;
-                        if (mboff +% TDX_MOD_BYTES_STRIDE) > mod_bytes_out.len()
-                            || (moff +% TDX_MOD_STRIDE) > mods_out.len()
-                        {
-                            return QE_ERR_CAPACITY;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                        let mut mreq: u64 = 0;
-                        let mut mid_s: u64 = 0;
-                        let mut mid_e: u64 = 0;
-                        let mlvl_start = mod_lvl_total;
-                        let mut mlvl_cnt: u64 = 0;
-                        if i < n && byte_at(in b, i) == CH_RBRACE {
-                            i = i +% 1;
-                        } else {
-                            loop {
-                                let mk_s0 = i;
-                                let (ok_mk, mk_e0) = scan_string(in b, i, n);
-                                if !ok_mk {
-                                    return QE_ERR_JSON;
-                                }
-                                let mks = mk_s0 +% 1;
-                                let mke = mk_e0 -% 1;
-                                i = skip_ws(in b, mk_e0, n);
-                                if i >= n || byte_at(in b, i) != CH_COLON {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                                if eq_key_id(in b, mks, mke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    mid_s = i +% 1;
-                                    mid_e = se -% 1;
-                                    mreq = mreq | MOD_REQ_ID;
-                                    i = se;
-                                } else if eq_key_mrsigner(in b, mks, mke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    if !decode_hex_into(
-                                        in b,
-                                        (i +% 1),
-                                        (se -% 1),
-                                        inout mod_bytes_out,
-                                        mboff,
-                                        TDX_MOD_MRSIGNER_LEN,
-                                    ) {
-                                        return QE_ERR_HEX;
-                                    }
-                                    mreq = mreq | MOD_REQ_MRSIGNER;
-                                    i = se;
-                                } else if eq_key_attributes(in b, mks, mke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    if !decode_hex_into(
-                                        in b,
-                                        (i +% 1),
-                                        (se -% 1),
-                                        inout mod_bytes_out,
-                                        (mboff +% TDX_MOD_BYTES_ATTR_OFF),
-                                        TDX_MOD_ATTR_LEN,
-                                    ) {
-                                        return QE_ERR_HEX;
-                                    }
-                                    mreq = mreq | MOD_REQ_ATTR;
-                                    i = se;
-                                } else if eq_key_attributes_mask(in b, mks, mke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    if !decode_hex_into(
-                                        in b,
-                                        (i +% 1),
-                                        (se -% 1),
-                                        inout mod_bytes_out,
-                                        (mboff +% TDX_MOD_BYTES_MASK_OFF),
-                                        TDX_MOD_ATTR_LEN,
-                                    ) {
-                                        return QE_ERR_HEX;
-                                    }
-                                    mreq = mreq | MOD_REQ_ATTR_MASK;
-                                    i = se;
-                                } else if eq_key_tcb_levels(in b, mks, mke) {
-                                    let before = mod_lvl_total;
-                                    let err = parse_qe_tcb_levels(
-                                        in b,
-                                        inout i,
-                                        n,
-                                        inout mod_lvls_out,
-                                        inout mod_lvl_total,
-                                        inout adv_out,
-                                        inout adv_total,
-                                    );
-                                    if err != QE_ERR_OK {
-                                        return err;
-                                    }
-                                    mlvl_cnt = mlvl_cnt +% (mod_lvl_total -% before);
-                                    mreq = mreq | MOD_REQ_LEVELS;
-                                } else {
-                                    let (ok_v, ve) = skip_value(in b, i, n, 0);
-                                    if !ok_v {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = ve;
-                                }
-                                i = skip_ws(in b, i, n);
-                                if i >= n {
-                                    return QE_ERR_JSON;
-                                }
-                                let msep = byte_at(in b, i);
-                                if msep == CH_RBRACE {
-                                    i = i +% 1;
-                                    break;
-                                }
-                                if msep != CH_COMMA {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                            }
-                        }
-                        if mreq != MOD_REQ_IDENT_ALL {
-                            return QE_ERR_JSON;
-                        }
-                        mods_out.try_set(moff +% TDX_MOD_ID_START, mid_s);
-                        mods_out.try_set(moff +% TDX_MOD_ID_END, mid_e);
-                        mods_out.try_set(moff +% TDX_MOD_LVL_START, mlvl_start);
-                        mods_out.try_set(moff +% TDX_MOD_LVL_COUNT, mlvl_cnt);
-                        mod_count = mod_count +% 1;
-
-                        i = skip_ws(in b, i, n);
-                        if i >= n {
-                            return QE_ERR_JSON;
-                        }
-                        let asep = byte_at(in b, i);
-                        if asep == CH_RBRACKET {
-                            i = i +% 1;
-                            break;
-                        }
-                        if asep != CH_COMMA {
-                            return QE_ERR_JSON;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                    }
-                }
-            } else if eq_key_tcb_levels(in b, ks, ke) {
-                if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                    return QE_ERR_JSON;
-                }
-                i = skip_ws(in b, i +% 1, n);
-                if i < n && byte_at(in b, i) == CH_RBRACKET {
-                    i = i +% 1;
-                } else {
-                    loop {
-                        if i >= n || byte_at(in b, i) != CH_LBRACE {
-                            return QE_ERR_JSON;
-                        }
-                        let coff = lvl_count *% TDX_COMPS_STRIDE;
-                        if (coff +% TDX_COMPS_STRIDE) > comps_out.len() {
-                            return QE_ERR_CAPACITY;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                        let mut lreq: u64 = 0;
-                        let mut pcesvn: u64 = 0;
-                        let mut ld_s: u64 = 0;
-                        let mut ld_e: u64 = 0;
-                        let mut ls_s: u64 = 0;
-                        let mut ls_e: u64 = 0;
-                        let lvl_adv_start = adv_total;
-                        let mut lvl_adv_cnt: u64 = 0;
-                        if i < n && byte_at(in b, i) == CH_RBRACE {
-                            i = i +% 1;
-                        } else {
-                            loop {
-                                let lk_s0 = i;
-                                let (ok_lk, lk_e0) = scan_string(in b, i, n);
-                                if !ok_lk {
-                                    return QE_ERR_JSON;
-                                }
-                                let lks = lk_s0 +% 1;
-                                let lke = lk_e0 -% 1;
-                                i = skip_ws(in b, lk_e0, n);
-                                if i >= n || byte_at(in b, i) != CH_COLON {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                                if eq_key_tcb(in b, lks, lke) {
-                                    if i >= n || byte_at(in b, i) != CH_LBRACE {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = skip_ws(in b, i +% 1, n);
-                                    let mut treq: u64 = 0;
-                                    if i < n && byte_at(in b, i) == CH_RBRACE {
-                                        i = i +% 1;
-                                    } else {
-                                        loop {
-                                            let tk_s0 = i;
-                                            let (ok_tk, tk_e0) = scan_string(in b, i, n);
-                                            if !ok_tk {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let tks = tk_s0 +% 1;
-                                            let tke = tk_e0 -% 1;
-                                            i = skip_ws(in b, tk_e0, n);
-                                            if i >= n || byte_at(in b, i) != CH_COLON {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                            if eq_key_pcesvn(in b, tks, tke) {
-                                                let (ok_u, val, ue) = parse_uint(
-                                                    in b,
-                                                    i,
-                                                    n,
-                                                    MAX_U16,
-                                                );
-                                                if !ok_u {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                pcesvn = val;
-                                                treq = treq | SGX_TCB_REQ_PCESVN;
-                                                i = ue;
-                                            } else if eq_key_sgxtcbcomponents(in b, tks, tke) {
-                                                let (ok_c, ce) = parse_svn16_array(
-                                                    in b,
-                                                    i,
-                                                    n,
-                                                    inout comps_out,
-                                                    coff,
-                                                );
-                                                if !ok_c {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                treq = treq | SGX_TCB_REQ_COMPS;
-                                                i = ce;
-                                            } else if eq_key_tdxtcbcomponents(in b, tks, tke) {
-                                                let (ok_c, ce) = parse_svn16_array(
-                                                    in b,
-                                                    i,
-                                                    n,
-                                                    inout comps_out,
-                                                    (coff +% TDX_COMPS_TDX_OFF),
-                                                );
-                                                if !ok_c {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                treq = treq | TDX_TCB_REQ_TDX_COMPS;
-                                                i = ce;
-                                            } else {
-                                                let (ok_v, ve) = skip_value(in b, i, n, 0);
-                                                if !ok_v {
-                                                    return QE_ERR_JSON;
-                                                }
-                                                i = ve;
-                                            }
-                                            i = skip_ws(in b, i, n);
-                                            if i >= n {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let tsep = byte_at(in b, i);
-                                            if tsep == CH_RBRACE {
-                                                i = i +% 1;
-                                                break;
-                                            }
-                                            if tsep != CH_COMMA {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                        }
-                                    }
-                                    if treq != TDX_TCB_REQ_ALL {
-                                        return QE_ERR_JSON;
-                                    }
-                                    lreq = lreq | LVL_REQ_TCB;
-                                } else if eq_key_tcb_date(in b, lks, lke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    ld_s = i +% 1;
-                                    ld_e = se -% 1;
-                                    lreq = lreq | LVL_REQ_DATE;
-                                    i = se;
-                                } else if eq_key_tcb_status(in b, lks, lke) {
-                                    let (ok_s, se) = scan_string(in b, i, n);
-                                    if !ok_s {
-                                        return QE_ERR_JSON;
-                                    }
-                                    ls_s = i +% 1;
-                                    ls_e = se -% 1;
-                                    lreq = lreq | LVL_REQ_STATUS;
-                                    i = se;
-                                } else if eq_key_advisory_ids(in b, lks, lke) {
-                                    if i >= n || byte_at(in b, i) != CH_LBRACKET {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = skip_ws(in b, i +% 1, n);
-                                    if i < n && byte_at(in b, i) == CH_RBRACKET {
-                                        i = i +% 1;
-                                    } else {
-                                        loop {
-                                            let (ok_s, se) = scan_string(in b, i, n);
-                                            if !ok_s {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let aoff = adv_total +% adv_total;
-                                            if (aoff +% IDX_2) > adv_out.len() {
-                                                return QE_ERR_CAPACITY;
-                                            }
-                                            adv_out.try_set(aoff, i +% 1);
-                                            adv_out.try_set((aoff +% 1), (se -% 1));
-                                            adv_total = adv_total +% 1;
-                                            lvl_adv_cnt = lvl_adv_cnt +% 1;
-                                            i = skip_ws(in b, se, n);
-                                            if i >= n {
-                                                return QE_ERR_JSON;
-                                            }
-                                            let asep = byte_at(in b, i);
-                                            if asep == CH_RBRACKET {
-                                                i = i +% 1;
-                                                break;
-                                            }
-                                            if asep != CH_COMMA {
-                                                return QE_ERR_JSON;
-                                            }
-                                            i = skip_ws(in b, i +% 1, n);
-                                        }
-                                    }
-                                } else {
-                                    let (ok_v, ve) = skip_value(in b, i, n, 0);
-                                    if !ok_v {
-                                        return QE_ERR_JSON;
-                                    }
-                                    i = ve;
-                                }
-                                i = skip_ws(in b, i, n);
-                                if i >= n {
-                                    return QE_ERR_JSON;
-                                }
-                                let lsep = byte_at(in b, i);
-                                if lsep == CH_RBRACE {
-                                    i = i +% 1;
-                                    break;
-                                }
-                                if lsep != CH_COMMA {
-                                    return QE_ERR_JSON;
-                                }
-                                i = skip_ws(in b, i +% 1, n);
-                            }
-                        }
-                        if lreq != LVL_REQ_ALL {
-                            return QE_ERR_JSON;
-                        }
-                        let loff = lvl_count *% QE_LVL_STRIDE;
-                        if (loff +% QE_LVL_STRIDE) > levels_out.len() {
-                            return QE_ERR_CAPACITY;
-                        }
-                        levels_out.try_set(loff +% QE_LVL_ISVSVN, pcesvn);
-                        levels_out.try_set(loff +% QE_LVL_DATE_START, ld_s);
-                        levels_out.try_set(loff +% QE_LVL_DATE_END, ld_e);
-                        levels_out.try_set(loff +% QE_LVL_STATUS_START, ls_s);
-                        levels_out.try_set(loff +% QE_LVL_STATUS_END, ls_e);
-                        levels_out.try_set(loff +% QE_LVL_ADV_START, lvl_adv_start);
-                        levels_out.try_set(loff +% QE_LVL_ADV_COUNT, lvl_adv_cnt);
-                        lvl_count = lvl_count +% 1;
-
-                        i = skip_ws(in b, i, n);
-                        if i >= n {
-                            return QE_ERR_JSON;
-                        }
-                        let asep = byte_at(in b, i);
-                        if asep == CH_RBRACKET {
-                            i = i +% 1;
-                            break;
-                        }
-                        if asep != CH_COMMA {
-                            return QE_ERR_JSON;
-                        }
-                        i = skip_ws(in b, i +% 1, n);
-                    }
-                }
-                req = req | SGX_REQ_LEVELS;
-            } else {
-                let (ok_v, ve) = skip_value(in b, i, n, 0);
-                if !ok_v {
-                    return QE_ERR_JSON;
-                }
-                i = ve;
-            }
-
-            i = skip_ws(in b, i, n);
-            if i >= n {
-                return QE_ERR_JSON;
-            }
-            let sep = byte_at(in b, i);
-            if sep == CH_RBRACE {
-                i = i +% 1;
-                break;
-            }
-            if sep != CH_COMMA {
-                return QE_ERR_JSON;
-            }
-            i = skip_ws(in b, i +% 1, n);
+    while members == Step::Item {
+        let (ok, ks, ke) = member_name(in b, inout i, n);
+        if !ok {
+            return QE_ERR_JSON;
         }
+        let bit = header_bit(in b, ks, ke);
+        if bit != 0 {
+            let err = header_member(in b, inout i, n, bit, true, inout header, inout bytes_out);
+            if err != QE_ERR_OK {
+                return err;
+            }
+        } else if eq_key_tdx_module(in b, ks, ke) {
+            if i < n && byte_at(in b, i) == CH_N_LOWER {
+                if !skip_member(in b, inout i, n) {
+                    return QE_ERR_JSON;
+                }
+                has_mod = 0;
+            } else {
+                let err = parse_tdx_module(in b, inout i, n, inout bytes_out);
+                if err != QE_ERR_OK {
+                    return err;
+                }
+                has_mod = 1;
+            }
+        } else if eq_key_tdx_module_identities(in b, ks, ke) {
+            let err = parse_tdx_identities(
+                in b,
+                inout i,
+                n,
+                inout mods_out,
+                inout mod_count,
+                inout mod_bytes_out,
+                inout mod_lvls_out,
+                inout mod_lvl_total,
+                inout adv_out,
+                inout adv_total,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+        } else if eq_key_tcb_levels(in b, ks, ke) {
+            let err = parse_platform_levels(
+                in b,
+                inout i,
+                n,
+                true,
+                inout levels_out,
+                inout lvl_count,
+                inout comps_out,
+                inout adv_out,
+                inout adv_total,
+            );
+            if err != QE_ERR_OK {
+                return err;
+            }
+            header.req = header.req | SGX_REQ_LEVELS;
+        } else if !skip_member(in b, inout i, n) {
+            return QE_ERR_JSON;
+        }
+        members = next_item(in b, inout i, n, CH_RBRACE);
     }
-
-    i = skip_ws(in b, i, n);
-    if i != n || req != SGX_REQ_ALL {
+    if members == Step::Bad {
         return QE_ERR_JSON;
     }
 
-    r#out.try_set(SGX_OUT_ID_START, id_s);
-    r#out.try_set(SGX_OUT_ID_END, id_e);
-    r#out.try_set(SGX_OUT_VERSION, version);
-    r#out.try_set(SGX_OUT_ISSUE_DATE_START, issue_s);
-    r#out.try_set(SGX_OUT_ISSUE_DATE_END, issue_e);
-    r#out.try_set(SGX_OUT_NEXT_UPDATE_START, next_s);
-    r#out.try_set(SGX_OUT_NEXT_UPDATE_END, next_e);
-    r#out.try_set(SGX_OUT_TCB_TYPE, tcb_type);
-    r#out.try_set(SGX_OUT_TCB_EVAL_NUM, tcb_eval);
-    r#out.try_set(SGX_OUT_LEVEL_COUNT, lvl_count);
+    i = skip_ws(in b, i, n);
+    if i != n || header.req != SGX_REQ_ALL {
+        return QE_ERR_JSON;
+    }
+
+    write_header(in header, lvl_count, inout r#out);
     r#out.try_set(TDX_OUT_HAS_MOD, has_mod);
     r#out.try_set(TDX_OUT_MOD_ID_COUNT, mod_count);
     QE_ERR_OK

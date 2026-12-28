@@ -11,6 +11,14 @@
 // calls the other copies. The effect leaves the copy's row, so the copies are
 // ordinary functions.
 //
+// The state of a stateful handler, whose clauses all end in `k(value, next)`,
+// is a local of the function that holds the handler. The clause functions and
+// the copies take it `inout`, a clause function assigning it `next`, and the
+// handler becomes a block that binds it around the handled body and the
+// `return` clause:
+//
+//     { let mut state = init; let done = body; let p = done; let q = state; .. }
+//
 // A clause that never resumes leaves every frame between the perform and the
 // handler. Its value is raised as `Fail[T]`, `T` the handler's type, and a
 // `Fail[T]` handler around the original one catches it:
@@ -33,16 +41,24 @@ use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/place-ir::codes::Pat;
 use self::ast::{
     Ast,
+    BLOCK_STATEMENT_WORDS,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
     Cl,
+    EXPR_STATEMENT,
     Eop,
     Ex,
     FnR,
     Hd,
+    LET_STATEMENT,
+    PT_MUTABLE,
     Pm,
     Pt,
+    X_ASSIGN,
     X_BLOCK,
     X_CALL,
     X_CLOSURE,
+    X_FIELD,
     X_HANDLE,
     X_IF,
     X_MATCH,
@@ -61,14 +77,17 @@ use self::specialize::{
     binding_type,
     bound_names,
     call_with_captures,
+    capture_param,
     copy_tree,
     direct_callee,
     expr_known_type,
     has_name,
     has_node,
     name_ex,
+    needs_handler,
     nodes_of,
     recursive,
+    times_named,
 };
 
 const NONE32: u32 = 4294967295;
@@ -85,6 +104,22 @@ const FAIL_PREFIX: Str = "Fail::";
 const FAIL_RAISE: Str = "Fail::raise";
 const RAISE_CLAUSE: Str = "raise";
 const RETURN_CLAUSE: Str = "return";
+const STATE_PREFIX: Str = "$state";
+const RESUMED_PREFIX: Str = "$resumed";
+const HANDLED_PREFIX: Str = "$done";
+// The capability names `handler_rows` gives a handler (followed by its span)
+// and a function's declared effects.
+const CAPABILITY_PREFIX: Str = "$cap";
+const FUNCTION_CAPABILITY_PREFIX: Str = "$fncap:";
+const ASSIGN_NAME: Str = "=";
+// A `k(value)` of a stateful handler takes the value and the next state.
+const STATE_RESUME_ARITY: u64 = 2;
+// The state is the first capture the copies and clause functions take.
+const STATE_CAPTURE: u64 = 1;
+// The span widths of the nodes a stateful clause function is built of, which
+// the checker gave no type, so that each has its value's.
+const UPDATE_SPAN_WIDTH: u64 = 2;
+const CLAUSE_SPAN_WIDTH: u64 = 3;
 const CAUGHT_NAME: Str = "$caught";
 // A synthesized handler's two clauses have no source. Their spans start where
 // the handler does, inside its keyword, where no expression's span does.
@@ -117,10 +152,12 @@ copy struct Handled {
     aborts: u32,
 }
 
-// A performing function the handled body reaches, and its copy's symbol.
+// A performing function the handled body reaches and its copy's symbol.
+// `moved` says the copy takes the function's body instead of a copy of it.
 copy struct Reached {
     function: u64,
     name: u32,
+    moved: bool,
 }
 
 fn spelled(inout l.{ctx.names}: L, in bytes: ChunkSeq[u8]) -> u32 {
@@ -137,6 +174,14 @@ pub fn qualified(inout l: L, effect: u32, op: u32) -> u32 {
     let mut bytes = symbol_bytes(in l, effect);
     bytes.extend(in QUALIFIER.as_bytes());
     bytes.extend(in symbol_bytes(in l, op).as_slice());
+    spelled(inout l, in bytes)
+}
+
+// `prefix` and the span start of `at`.
+fn suffixed(inout l.{ctx.names}: L, prefix: Str, at: Ex) -> u32 {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in prefix.as_bytes());
+    push_decimal(inout bytes, at.s0);
     spelled(inout l, in bytes)
 }
 
@@ -177,11 +222,47 @@ fn row_without(inout l.{ctx.types}: L, row_id: u32, effect: u32) -> u32 {
         if eff.name == effect && eff.label == 0 {
             continue;
         }
-        let first = n32(args.len());
-        for j in 0..w(eff.n) {
-            args.push(l.ctx.types.effect_arg(eff, j));
+        keep_entry(inout l, eff, inout kept, inout args);
+    }
+    l.ctx.types.mk_row(in kept, in args, 0)
+}
+
+// Appends the row entry `eff` and its arguments.
+fn keep_entry(
+    inout l.{ctx.types}: L,
+    eff: EffNode,
+    inout kept: ChunkSeq[EffNode],
+    inout args: ChunkSeq[u32],
+) {
+    let first = n32(args.len());
+    for j in 0..w(eff.n) {
+        args.push(l.ctx.types.effect_arg(eff, j));
+    }
+    kept.push(EffNode { label: eff.label, name: eff.name, a: first, n: eff.n });
+}
+
+// The row of a handler inside the code of the handler at `handler`, without
+// `effect` as the handler sees it: unlabelled, or under the capability of the
+// handler at `handler` or of the function the code is in. The capability of
+// another handler of the effect stays.
+fn row_past(inout l.{ctx}: L, row_id: u32, effect: u32, handler: Ex) -> u32 {
+    let row = l.ctx.types.row(row_id);
+    if row.tail != 0 {
+        return NONE32;
+    }
+    let own = suffixed(inout l, CAPABILITY_PREFIX, handler);
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        if eff.name == effect
+            && (eff.label == 0
+                || eff.label == own +% 1
+                || l.ctx.names.has_prefix(eff.label -% 1, in FUNCTION_CAPABILITY_PREFIX.as_bytes()))
+        {
+            continue;
         }
-        kept.push(EffNode { label: eff.label, name: eff.name, a: first, n: eff.n });
+        keep_entry(inout l, eff, inout kept, inout args);
     }
     l.ctx.types.mk_row(in kept, in args, 0)
 }
@@ -237,27 +318,27 @@ fn starts_with(in text: Slice[u8], prefix: Str) -> bool {
     true
 }
 
-// The number of `k(value)` calls that end the paths of `id`, or NONE when a
-// path ends another way.
-fn resumes(in l: L, id: u64, k: u32) -> u64 {
+// The number of calls of `k` with `arity` arguments that end the paths of
+// `id`, or NONE when a path ends another way.
+fn resumes(in l: L, id: u64, k: u32, arity: u64) -> u64 {
     if id == NONE64 {
         return NONE64;
     }
     let ex = l.ast.ex(id);
     if ex.kind == X_CALL {
         let callee = l.ast.ex(ex.a);
-        return if callee.kind == X_NAME && n32(callee.a) == k && ex.n == 1 {
+        return if callee.kind == X_NAME && n32(callee.a) == k && ex.n == arity {
             1
         } else {
             NONE64
         };
     }
     if ex.kind == X_BLOCK {
-        return resumes(in l, ex.b, k);
+        return resumes(in l, ex.b, k, arity);
     }
     if ex.kind == X_IF {
-        let then = resumes(in l, ex.b, k);
-        let otherwise = resumes(in l, ex.c, k);
+        let then = resumes(in l, ex.b, k, arity);
+        let otherwise = resumes(in l, ex.c, k, arity);
         return if then == NONE64 || otherwise == NONE64 {
             NONE64
         } else {
@@ -270,7 +351,7 @@ fn resumes(in l: L, id: u64, k: u32) -> u64 {
             if !l.ast.first_match_row(ex, arm) {
                 continue;
             }
-            let count = resumes(in l, l.ast.match_body(ex, arm), k);
+            let count = resumes(in l, l.ast.match_body(ex, arm), k, arity);
             if count == NONE64 {
                 return NONE64;
             }
@@ -281,34 +362,182 @@ fn resumes(in l: L, id: u64, k: u32) -> u64 {
     NONE64
 }
 
-// Replaces each `k(value)` that ends a path of `id` with `value`.
-fn return_values(inout l: L, id: u64, k: u32) {
+// A node like `like` that the checker gave no type: its span is `width` wide.
+fn untyped(like: Ex, width: u64) -> Ex {
+    let mut ex = like;
+    ex.s1 = add(like.s0, width);
+    ex.b = 0;
+    ex.c = 0;
+    ex.n = 0;
+    ex.m = 0;
+    ex.x = 0;
+    ex
+}
+
+fn binding(inout a.{pts}: Ast, name: u32, at: Ex, flags: u64) -> u64 {
+    let pattern = a.pts.len();
+    a.pts.push(Pt { kind: Pat::Bind, s0: at.s0, s1: at.s1, a: w(name), b: flags, c: 0, n: 0 });
+    pattern
+}
+
+// The block of the statements `items`, (let flag, pattern, expression)
+// triples, with the value `tail`, in the place of a node like `like`.
+fn block_of(inout a.{xs}: Ast, like: Ex, in items: ChunkSeq[u64], tail: u64) -> Ex {
+    let start = a.xs.len();
+    for i in 0..items.len() {
+        a.xs.push(u64_at(in items, i));
+    }
+    let mut block = like;
+    block.kind = X_BLOCK;
+    block.a = start;
+    block.b = tail;
+    block.c = 0;
+    block.n = items.len() / BLOCK_STATEMENT_WORDS;
+    block.m = 0;
+    block.x = 0;
+    block
+}
+
+// Makes the `k(value, next)` call at `id` the block
+// `{ let resumed = value; cell = next; resumed }`.
+fn update_state(inout l.{ast, ctx.names}: L, id: u64, cell: u64) {
+    let call = l.ast.ex(id);
+    let value_id = l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET));
+    let next_id = l.ast.x(add(call.b, add(CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)));
+    let value = l.ast.ex(value_id);
+    let resumed = suffixed(inout l, RESUMED_PREFIX, value);
+    let pattern = binding(inout l.ast, resumed, value, 0);
+    let assign_sym = interned(inout l, ASSIGN_NAME);
+    let mut assign = untyped(call, UPDATE_SPAN_WIDTH);
+    assign.kind = X_ASSIGN;
+    assign.a = w(assign_sym);
+    assign.b = cell;
+    assign.c = next_id;
+    let assign_id = l.ast.exs.len();
+    l.ast.exs.push(assign);
+    let tail = name_ex(inout l.ast, resumed, value_id);
+    let mut items = ChunkSeq::new[u64]();
+    items.push(LET_STATEMENT);
+    items.push(pattern);
+    items.push(value_id);
+    items.push(EXPR_STATEMENT);
+    items.push(0);
+    items.push(assign_id);
+    let block = block_of(inout l.ast, untyped(call, CLAUSE_SPAN_WIDTH), in items, tail);
+    let _ = l.ast.exs.try_set(id, block);
+}
+
+// Replaces each `k(value)` that ends a path of `id` with `value`, and each
+// `k(value, next)` with one that also assigns `next` to the state at `cell`.
+fn return_values(inout l: L, id: u64, k: u32, cell: u64) {
     let ex = l.ast.ex(id);
     if ex.kind == X_CALL {
         let callee = l.ast.ex(ex.a);
         if callee.kind == X_NAME && n32(callee.a) == k {
-            let value = l.ast.ex(l.ast.x(add(ex.b, 1)));
-            let _ = l.ast.exs.try_set(id, value);
+            if cell == NONE64 {
+                let value = l.ast.ex(l.ast.x(add(ex.b, CALL_ARG_VALUE_OFFSET)));
+                let _ = l.ast.exs.try_set(id, value);
+            } else {
+                update_state(inout l, id, cell);
+            }
         }
     } else if ex.kind == X_BLOCK {
-        return_values(inout l, ex.b, k);
+        return_values(inout l, ex.b, k, cell);
     } else if ex.kind == X_IF {
-        return_values(inout l, ex.b, k);
-        return_values(inout l, ex.c, k);
+        return_values(inout l, ex.b, k, cell);
+        return_values(inout l, ex.c, k, cell);
     } else if ex.kind == X_MATCH {
         for arm in 0..ex.n {
             if l.ast.first_match_row(ex, arm) {
-                return_values(inout l, l.ast.match_body(ex, arm), k);
+                return_values(inout l, l.ast.match_body(ex, arm), k, cell);
             }
         }
     }
 }
 
-// How the clause `clause` of the operation `op` leaves. It is taken when it
-// performs nothing and either ends every path in one resumption, using its
-// continuation nowhere else, or does not use it.
-fn leaves(inout l: L, clause: Cl, op: Eop) -> Leaves {
-    if clause.pattern_count != inc(op.param_count) {
+// Whether the row `row_id` has an effect that needs a handler.
+fn handled_effects(in l: L, row_id: u32) -> bool {
+    let row = l.ctx.types.row(row_id);
+    if row.tail != 0 {
+        return true;
+    }
+    for i in 0..w(row.n) {
+        if needs_handler(in l, l.ctx.types.effect_at(add(w(row.a), i)).name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The row `row_id` with the capabilities of `from`, which the clauses of a
+// handler written in a function of that row may use. The functions a rewrite
+// makes of them, and their callers, list them too.
+fn row_with_capabilities(inout l: L, row_id: u32, from: u32) -> u32 {
+    let row = l.ctx.types.row(row_id);
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        keep_entry(inout l, eff, inout kept, inout args);
+    }
+    let held = l.ctx.types.row(from);
+    for i in 0..w(held.n) {
+        let eff = l.ctx.types.effect_at(add(w(held.a), i));
+        if needs_handler(in l, eff.name) {
+            continue;
+        }
+        let mut listed = false;
+        for j in 0..kept.len() {
+            if let Option::Some(one) = kept.try_get(j) {
+                if one.name == eff.name && one.label == eff.label {
+                    listed = true;
+                }
+            }
+        }
+        if !listed {
+            keep_entry(inout l, eff, inout kept, inout args);
+        }
+    }
+    l.ctx.types.mk_row(in kept, in args, row.tail)
+}
+
+// Whether a function that a method call of `method` could name performs an
+// effect that needs a handler.
+fn method_needs_handler(inout l: L, method: u32) -> bool {
+    let mut suffix = ChunkSeq::new[u8]();
+    suffix.extend(in QUALIFIER.as_bytes());
+    suffix.extend(in symbol_bytes(in l, method).as_slice());
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if !handled_effects(in l, f.effects) {
+            continue;
+        }
+        let name = symbol_bytes(in l, f.name);
+        if name.len() < suffix.len() {
+            continue;
+        }
+        let start = name.len() -% suffix.len();
+        let mut same = true;
+        for j in 0..suffix.len() {
+            if name.try_get(add(start, j)) != suffix.try_get(j) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// How the clause `clause` of the operation `op` leaves, of a handler that has
+// state when `stateful`. It is taken when it performs no effect that needs a
+// handler and either ends every path in one resumption, using its continuation
+// nowhere else, or does not use it.
+fn leaves(inout l: L, clause: Cl, op: Eop, stateful: bool) -> Leaves {
+    let extra = if stateful { STATE_RESUME_ARITY } else { 1 };
+    if clause.pattern_count != add(op.param_count, extra) {
         return Leaves::Otherwise;
     }
     for i in 0..clause.pattern_count {
@@ -317,7 +546,8 @@ fn leaves(inout l: L, clause: Cl, op: Eop) -> Leaves {
             return Leaves::Otherwise;
         }
     }
-    let resume = l.ast.pt(l.ast.x(add(clause.pattern_start, op.param_count)));
+    let last = add(clause.pattern_start, clause.pattern_count -% 1);
+    let resume = l.ast.pt(l.ast.x(last));
     let k = if resume.kind == Pat::Bind {
         n32(resume.a)
     } else {
@@ -341,6 +571,12 @@ fn leaves(inout l: L, clause: Cl, op: Eop) -> Leaves {
             continue;
         }
         let callee = l.ast.ex(node.a);
+        if callee.kind == X_FIELD {
+            if method_needs_handler(inout l, n32(callee.b)) {
+                return Leaves::Otherwise;
+            }
+            continue;
+        }
         if callee.kind != X_NAME {
             return Leaves::Otherwise;
         }
@@ -349,7 +585,7 @@ fn leaves(inout l: L, clause: Cl, op: Eop) -> Leaves {
             continue;
         }
         let function = l.ast.fn_index(name);
-        if function != NONE64 && l.ctx.types.row(l.ast.function(function).effects).n != 0 {
+        if function != NONE64 && handled_effects(in l, l.ast.function(function).effects) {
             return Leaves::Otherwise;
         }
         if operation_name(inout l, name) {
@@ -359,7 +595,8 @@ fn leaves(inout l: L, clause: Cl, op: Eop) -> Leaves {
     if uses == 0 {
         return Leaves::NeverResumes;
     }
-    if resumes(in l, clause.body, k) == uses {
+    let arity = if stateful { STATE_RESUME_ARITY } else { 1 };
+    if resumes(in l, clause.body, k, arity) == uses {
         Leaves::ResumesLast
     } else {
         Leaves::Otherwise
@@ -478,14 +715,80 @@ fn reach(
         bytes.extend(in COPY_INFIX.as_bytes());
         push_decimal(inout bytes, at.s0);
         let name = spelled(inout l, in bytes);
-        reached.push(Reached { function: callee, name });
+        reached.push(Reached { function: callee, name, moved: false });
     }
 }
 
-// Whether a copy of `g` can be made: it has a body of its own, no type
-// parameters, no closure or handler, and a row that can drop `effect`.
-fn copyable(inout l: L, g: FnR, effect: u32) -> bool {
-    if !g.has_body || g.constant || g.generic_count != 0 || g.body == NONE64 || g.ext_count != 0 {
+// Whether `g` holds a handler, which an expression copy cannot: its copy then
+// takes the body itself, so `g` has to be named by one call only.
+fn holds_handler(in l: L, g: FnR) -> bool {
+    let nodes = nodes_of(in l, g.body);
+    for n in 0..nodes.len() {
+        if l.ast.ex(u64_at(in nodes, n)).kind == X_HANDLE {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the handlers under `root`, in the function `g`, are of other effects
+// than `effect` and none of their clauses performs it.
+fn handlers_apart(inout l: L, g: FnR, root: u64, effect: u32) -> bool {
+    let nodes = nodes_of(in l, root);
+    let locals = bound_names(in l, g);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_HANDLE {
+            continue;
+        }
+        let h = l.ast.handler(node.a);
+        if h.eff_name == effect {
+            return false;
+        }
+        // The `return` clause, then one clause for each operation.
+        for j in 0..inc(h.op_count) {
+            let inside = nodes_of(in l, l.ast.clause(add(h.return_clause, j)).body);
+            for c in 0..inside.len() {
+                let call = l.ast.ex(u64_at(in inside, c));
+                if call.kind != X_CALL {
+                    continue;
+                }
+                let function = direct_callee(in l, call, in locals);
+                if function != NONE64 {
+                    if performs(in l, l.ast.function(function).effects, effect) {
+                        return false;
+                    }
+                } else if operation_of(inout l, call, effect) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+// Whether the call `node` performs an operation of the effect `effect`.
+fn operation_of(inout l: L, node: Ex, effect: u32) -> bool {
+    let callee = l.ast.ex(node.a);
+    let index = l.ast.effect_index(effect);
+    if callee.kind != X_NAME || index == NONE64 {
+        return false;
+    }
+    let decl = l.ast.effect_decl(index);
+    for i in 0..decl.op_count {
+        let op = l.ast.eop(add(decl.op_start, i));
+        if qualified(inout l, effect, op.name) == n32(callee.a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `g` can be rewritten to take `effect` from its callers: it has a
+// body of its own, no closure and a row that can drop `effect`. It is copied
+// when it has no type parameters and no handler; `moved` then stays false.
+fn copyable(inout l: L, g: FnR, effect: u32, inout moved: bool) -> bool {
+    if !g.has_body || g.constant || g.body == NONE64 || g.ext_count != 0 {
         return false;
     }
     let nodes = nodes_of(in l, g.body);
@@ -493,12 +796,41 @@ fn copyable(inout l: L, g: FnR, effect: u32) -> bool {
         return false;
     }
     for n in 0..nodes.len() {
-        let kind = l.ast.ex(u64_at(in nodes, n)).kind;
-        if kind == X_CLOSURE || kind == X_HANDLE {
+        if l.ast.ex(u64_at(in nodes, n)).kind == X_CLOSURE {
             return false;
         }
     }
+    moved = holds_handler(in l, g);
+    if moved {
+        if times_named(in l, g.name) != 1 || !handlers_apart(inout l, g, g.body, effect) {
+            return false;
+        }
+    } else if g.generic_count != 0 {
+        return false;
+    }
     row_without(inout l, g.effects, effect) != NONE32
+}
+
+// Drops `effect` from the rows of the handlers under `root`, whose graphs
+// would otherwise name an effect nothing around them handles.
+fn let_through_without(inout l: L, root: u64, effect: u32, handler: Ex) {
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_HANDLE {
+            continue;
+        }
+        let mut h = l.ast.handler(node.a);
+        let outgoing = l.ctx.types.node(h.outgoing);
+        if outgoing.kind != TyKind::Row {
+            continue;
+        }
+        let row = row_past(inout l, outgoing.r2, effect, handler);
+        if row != NONE32 {
+            h.outgoing = l.ctx.types.row_type(row);
+            let _set = l.ast.hds.try_set(node.a, h);
+        }
+    }
 }
 
 // Makes the call at `id` the argument of a `Fail[ty]::raise` in its place.
@@ -578,19 +910,6 @@ fn retarget(
     }
 }
 
-fn capture_param(in l: L, capture: Capture, name: u32) -> Pm {
-    let use_ex = l.ast.ex(capture.use_id);
-    Pm {
-        name,
-        pass: capture.pass,
-        proj_start: 0,
-        proj_count: 0,
-        ty: capture.ty,
-        s0: use_ex.s0,
-        s1: use_ex.s1,
-    }
-}
-
 fn add_params(inout a.{pms}: Ast, in params: Slice[Pm]) -> u64 {
     let start = a.pms.len();
     for i in 0..params.len() {
@@ -604,15 +923,41 @@ fn add_params(inout a.{pms}: Ast, in params: Slice[Pm]) -> u64 {
     start
 }
 
+// The body of the clause of `row`, with each resumption returning its value.
+// The clause of a stateful handler first binds its state pattern to the state
+// at `cell`, which each resumption assigns.
+fn clause_body(inout l: L, row: Handled, cell: u64) -> u64 {
+    let clause = l.ast.clause(row.clause);
+    let body = copy_tree(inout l.ast, clause.body, 0);
+    let last = add(clause.pattern_start, clause.pattern_count -% 1);
+    let resume = l.ast.pt(l.ast.x(last));
+    if row.aborts == NONE32 {
+        return_values(inout l, body, n32(resume.a), cell);
+    }
+    if cell == NONE64 {
+        return body;
+    }
+    let op = l.ast.eop(row.op);
+    let pattern = l.ast.x(add(clause.pattern_start, op.param_count));
+    if l.ast.pt(pattern).kind != Pat::Bind {
+        return body;
+    }
+    let mut items = ChunkSeq::new[u64]();
+    items.push(LET_STATEMENT);
+    items.push(pattern);
+    items.push(cell);
+    let like = untyped(l.ast.ex(clause.body), CLAUSE_SPAN_WIDTH);
+    let block = block_of(inout l.ast, like, in items, body);
+    let id = l.ast.exs.len();
+    l.ast.exs.push(block);
+    id
+}
+
 // Appends the function the clause of `row` becomes, written in `from`.
-fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Capture]) {
+fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Capture], cell: u64) {
     let clause = l.ast.clause(row.clause);
     let op = l.ast.eop(row.op);
-    let body = copy_tree(inout l.ast, clause.body, 0);
-    let resume = l.ast.pt(l.ast.x(add(clause.pattern_start, op.param_count)));
-    if row.aborts == NONE32 {
-        return_values(inout l, body, n32(resume.a));
-    }
+    let body = clause_body(inout l, row, cell);
     let mut params = ChunkSeq::new[Pm]();
     for c in 0..captures.len() {
         match captures.try_get(c) {
@@ -637,6 +982,7 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
     }
     let none = ChunkSeq::new[EffNode]();
     let no_args = ChunkSeq::new[u32]();
+    let empty = l.ctx.types.mk_row(in none, in no_args, 0);
     let mut function = from;
     function.key = row.function;
     function.name = row.function;
@@ -651,7 +997,7 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
     } else {
         row.aborts
     };
-    function.effects = l.ctx.types.mk_row(in none, in no_args, 0);
+    function.effects = row_with_capabilities(inout l, empty, from.effects);
     function.generic_count = 0;
     function.cap_count = 0;
     function.owner = row.function;
@@ -668,10 +1014,16 @@ fn function_copy(
     in reached: ChunkSeq[Reached],
     in captures: ChunkSeq[Capture],
     fail: u32,
+    handler: Ex,
+    held: u32,
 ) {
     let g = l.ast.function(row.function);
     let locals = bound_names(in l, g);
-    let body = copy_tree(inout l.ast, g.body, 0);
+    let body = if row.moved {
+        g.body
+    } else {
+        copy_tree(inout l.ast, g.body, 0)
+    };
     retarget(
         inout l,
         body,
@@ -681,6 +1033,7 @@ fn function_copy(
         in captures.as_slice(),
         true,
     );
+    let_through_without(inout l, body, effect, handler);
     let mut params = ChunkSeq::new[Pm]();
     for c in 0..captures.len() {
         match captures.try_get(c) {
@@ -723,13 +1076,18 @@ fn function_copy(
             Option::None => {},
         }
     }
-    copy.effects = effects;
+    copy.effects = row_with_capabilities(inout l, effects, held);
     copy.cap_start = cap_start;
     copy.cap_count = cap_count;
     if g.owner == g.name {
         copy.owner = row.name;
     }
     l.ast.register_function(copy);
+    if row.moved {
+        let mut emptied = g;
+        emptied.has_body = false;
+        let _set = l.ast.fns.try_set(row.function, emptied);
+    }
 }
 
 // Makes the handler at `id` the value of a block that first binds each capture
@@ -972,12 +1330,68 @@ fn catch_raised(inout l.{ast, ctx.names, ctx.types}: L, id: u64, fail: u32, ty: 
     let _ = l.ast.exs.try_set(id, outer);
 }
 
+// Whether the `return` clause of the stateful handler `h` can become two
+// `let`s of the block that replaces it: its pattern is `(value, state)` and it
+// reads no local of the function, which the handled body may have written.
+fn separable_return(inout l: L, from: FnR, h: Hd) -> bool {
+    let clause = l.ast.clause(h.return_clause);
+    if clause.pattern_count != 1 {
+        return false;
+    }
+    let pattern = l.ast.pt(l.ast.x(clause.pattern_start));
+    if pattern.kind != Pat::Tuple || pattern.n != STATE_RESUME_ARITY {
+        return false;
+    }
+    let mut names = ChunkSeq::new[u32]();
+    if !clause_free_names(inout l, h.return_clause, inout names) {
+        return false;
+    }
+    let locals = bound_names(in l, from);
+    for i in 0..names.len() {
+        if has_name(in locals, u32_at(in names, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Makes the stateful handler at `id` the block that binds its state to `state`
+// around the handled body and the `return` clause.
+fn thread_state(inout l.{ast, ctx.names}: L, id: u64, state: Capture) {
+    let handler = l.ast.ex(id);
+    let h = l.ast.handler(handler.a);
+    let clause = l.ast.clause(h.return_clause);
+    let pattern = l.ast.pt(l.ast.x(clause.pattern_start));
+    let body = l.ast.ex(h.body);
+    let initial = l.ast.ex(h.state_expr);
+    let done = suffixed(inout l, HANDLED_PREFIX, handler);
+    let state_binding = binding(inout l.ast, state.name, initial, PT_MUTABLE);
+    let done_binding = binding(inout l.ast, done, body, 0);
+    let done_value = name_ex(inout l.ast, done, h.body);
+    let state_value = name_ex(inout l.ast, state.name, h.state_expr);
+    let mut items = ChunkSeq::new[u64]();
+    items.push(LET_STATEMENT);
+    items.push(state_binding);
+    items.push(h.state_expr);
+    items.push(LET_STATEMENT);
+    items.push(done_binding);
+    items.push(h.body);
+    items.push(LET_STATEMENT);
+    items.push(l.ast.px(pattern.b));
+    items.push(done_value);
+    items.push(LET_STATEMENT);
+    items.push(l.ast.px(inc(pattern.b)));
+    items.push(state_value);
+    let block = block_of(inout l.ast, handler, in items, clause.body);
+    let _ = l.ast.exs.try_set(id, block);
+}
+
 // Rewrites the handler at `id`, in function `from`, when a function it reaches
 // calls itself and every part of it has a shape the rewrite takes.
 fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     let at = l.ast.ex(id);
     let h = l.ast.handler(at.a);
-    if h.label != 0 || h.has_state || h.arg_ty_count != 0 || h.move_count != 0 {
+    if h.label != 0 || h.arg_ty_count != 0 || h.move_count != 0 {
         return;
     }
     let index = l.ast.effect_index(h.eff_name);
@@ -1008,10 +1422,12 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     }
     let body = nodes_of(in l, h.body);
     for n in 0..body.len() {
-        let kind = l.ast.ex(u64_at(in body, n)).kind;
-        if kind == X_CLOSURE || kind == X_HANDLE {
+        if l.ast.ex(u64_at(in body, n)).kind == X_CLOSURE {
             return;
         }
+    }
+    if !handlers_apart(inout l, from, h.body, h.eff_name) {
+        return;
     }
     let locals = bound_names(in l, from);
     let mut reached = ChunkSeq::new[Reached]();
@@ -1024,9 +1440,14 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         };
         next = inc(next);
         let g = l.ast.function(row.function);
-        if !copyable(inout l, g, effect.name) {
+        let mut moved = false;
+        if !copyable(inout l, g, effect.name, inout moved) {
             return;
         }
+        let _set = reached.try_set(
+            next -% 1,
+            Reached { function: row.function, name: row.name, moved },
+        );
         let inner = bound_names(in l, g);
         reach(inout l, at, g.body, in inner, effect.name, inout reached);
         if !calls_itself {
@@ -1053,9 +1474,12 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             return;
         }
         let mut aborts = NONE32;
-        match leaves(inout l, l.ast.clause(found), op) {
+        match leaves(inout l, l.ast.clause(found), op, h.has_state) {
             Leaves::ResumesLast => {},
             Leaves::NeverResumes => {
+                if h.has_state {
+                    return;
+                }
                 aborts = raised_type(inout l, at, h);
                 if aborts == NONE32 || catches_other(in l, h, in reached.as_slice(), fail, aborts) {
                     return;
@@ -1068,30 +1492,82 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         let function = handler_symbol(inout l, CLAUSE_PREFIX, at, i);
         handled.push(Handled { perform, clause: found, op: op_index, function, aborts });
     }
-    let mut captures = ChunkSeq::new[Capture]();
-    if !clause_captures(inout l, from, h, inout captures) {
+    let mut values = ChunkSeq::new[Capture]();
+    if !clause_captures(inout l, from, h, inout values) {
         return;
+    }
+    // What the calls pass: the state, `inout`, then the values captured.
+    let mut captures = ChunkSeq::new[Capture]();
+    let mut cell = NONE64;
+    if h.has_state {
+        if !separable_return(inout l, from, h) {
+            return;
+        }
+        let initial = l.ast.ex(h.state_expr);
+        let ty = l.ctx.world.expr_type(initial.s0, initial.s1);
+        if ty == NONE32 || ty == l.ctx.types.infer {
+            return;
+        }
+        let name = suffixed(inout l, STATE_PREFIX, at);
+        cell = name_ex(inout l.ast, name, h.state_expr);
+        captures.push(Capture { name, passed: name, use_id: cell, ty, pass: TyPass::Inout });
+    }
+    for i in 0..values.len() {
+        match values.try_get(i) {
+            Option::Some(capture) => {
+                captures.push(capture);
+            },
+            Option::None => {},
+        }
     }
     for i in 0..handled.len() {
         match handled.try_get(i) {
-            Option::Some(row) => clause_function(inout l, from, row, in captures.as_slice()),
+            Option::Some(row) => {
+                clause_function(inout l, from, row, in captures.as_slice(), cell);
+            },
             Option::None => {},
         }
     }
     for i in 0..reached.len() {
         match reached.try_get(i) {
             Option::Some(row) => {
-                function_copy(inout l, row, effect.name, in handled, in reached, in captures, fail);
+                function_copy(
+                    inout l,
+                    row,
+                    effect.name,
+                    in handled,
+                    in reached,
+                    in captures,
+                    fail,
+                    at,
+                    from.effects,
+                );
             },
             Option::None => {},
         }
     }
-    retarget(inout l, h.body, in locals, in handled, in reached, in captures.as_slice(), false);
+    // A stateful handler is removed, so its body's performs call the clause
+    // functions too.
+    let_through_without(inout l, h.body, effect.name, at);
+    retarget(
+        inout l,
+        h.body,
+        in locals,
+        in handled,
+        in reached,
+        in captures.as_slice(),
+        h.has_state,
+    );
+    if h.has_state {
+        if let Option::Some(state) = captures.try_get(STATE_CAPTURE -% 1) {
+            thread_state(inout l, id, state);
+        }
+    }
     if raised != NONE32 {
         type_raises_under(inout l, h, in reached.as_slice());
         catch_raised(inout l, id, fail, raised);
     }
-    snapshot(inout l.ast, id, in captures.as_slice());
+    snapshot(inout l.ast, id, in values.as_slice());
 }
 
 // Rewrites the handlers of the source functions whose handled bodies reach a
@@ -1100,7 +1576,7 @@ pub fn copy_handled_recursion(inout l: L) {
     let count = l.ast.fns.len();
     for fi in 0..count {
         let f = l.ast.function(fi);
-        if !f.has_body || f.constant || f.generic_count != 0 || f.body == NONE64 {
+        if !f.has_body || f.constant || f.body == NONE64 {
             continue;
         }
         let nodes = nodes_of(in l, f.body);

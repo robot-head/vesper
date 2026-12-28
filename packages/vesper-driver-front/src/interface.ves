@@ -1,13 +1,23 @@
-// `vesper emit --emit interface` (hd_step group 2, #1893): the source
-// contract export of src/interface.rs over the checked world's
-// declarations, as serde_json's pretty text of `vesper_semver::Interface`.
-// It reads the interface's package name, then the world the driver holds
-// (world.ves): LEB128 numbers, and texts as their length and bytes.
-//
-// Builtins export under `std/core`; traits, conformances, named enum
-// payloads, effectful arrows and the like export as `unsupported`, as the
-// Rust exporter does.
+// `vesper emit --emit interface` joins the checked world's declarations
+// with contracts from the source headers. The input starts with the
+// package name, then the world (world.ves), encoded as LEB128 numbers
+// and length-prefixed texts. Builtins export under `std/core`.
+// Forms outside the structural schema use their written signature.
 use @vesper-std/fmt::{write_u64};
+use @vesper-std/verify::decimal_bytes;
+use @vesper/ast::generators::INLINE_GENERATOR_PREFIX;
+use @vesper/ast::resource_grades::{MODULE_PULSE, PublishedGrade};
+use @vesper/semver::contract::{
+    CONTENDED,
+    LIFO,
+    PINNED,
+    RESULT,
+    WORD_TEST,
+    input_column,
+    join,
+    output_column,
+};
+use self::interface_contract::{Header, Place, VerifiedMeter, binder_axes, empty_header, in_range};
 // The marks of `unrepresented_exports`' records.
 use @vesper/check-collect::{
     BLANKET_SUBJECT,
@@ -16,9 +26,12 @@ use @vesper/check-collect::{
     EXPORT_FALLBACK_SIGNATURE,
     EXPORT_HEAP_FREE,
     EXPORT_REPLACED_SIGNATURE,
+    InterfaceOrigins,
+    TypeOrigin,
+    empty_interface_origins,
 };
 // The world's declaration stream and its readers (world.ves, #2024).
-use @vesper/check-data::names::ALLOC_EFFECT;
+use @vesper/check-data::names::{ALLOC_EFFECT, GENERATOR_STATE_FIELD};
 use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM};
 use self::world::{
     byte_at,
@@ -59,11 +72,11 @@ const FFI_CLOSE: u8 = b']';
 // The length of the `::` between a package and an export's kind.
 const PATH_LENGTH: u64 = 2;
 
-const E_ADT: u64 = 0;
-const E_EFFECT: u64 = 1;
+pub const E_ADT: u64 = 0;
+pub const E_EFFECT: u64 = 1;
 const E_TRAIT: u64 = 2;
 const E_CONFORMANCE: u64 = 3;
-const E_FUNCTION: u64 = 4;
+pub const E_FUNCTION: u64 = 4;
 // An export the schema cannot describe, added from the caller's records.
 const E_UNREPRESENTED: u64 = 5;
 // An export compared by its written signature, from the caller's records.
@@ -81,6 +94,8 @@ fn word(in s: Slice[u64], i: u64) -> u64 {
 // ---------------------------------------------------------- the world
 
 struct X {
+    headers: ChunkSeq[Header],
+    origins: InterfaceOrigins,
     pkg_start: u64,
     pkg_len: u64,
     adt_start: ChunkSeq[u64],
@@ -148,50 +163,70 @@ fn generic(in b: Slice[u8], gp: u64, s: u64, l: u64, rows: bool) -> (u64, bool, 
     (NONE, false, 0)
 }
 
-// `primitive` of src/interface.rs: 1 + the `Primitive`, or 0.
-fn primitive(in b: Slice[u8], s: u64, l: u64) -> u64 {
-    if is_name(in b, s, l, "Unit") {
-        1
-    } else if is_name(in b, s, l, "Never") {
-        2
-    } else if is_name(in b, s, l, "bool") {
-        3
-    } else if is_name(in b, s, l, "u8") {
-        4
-    } else if is_name(in b, s, l, "u32") {
-        5
-    } else if is_name(in b, s, l, "u64") {
-        6
-    } else if is_name(in b, s, l, "i64") {
-        7
-    } else if is_name(in b, s, l, "f64") {
-        8
-    } else if is_name(in b, s, l, "String") {
-        9
+// These affine, unary constructors are intrinsic. No ADT declaration
+// accompanies them in the world, even when they occur in prelude fields.
+// The intrinsic constructors occupy the three slots after the ADTs.
+const REF_CHUNK: u64 = 0;
+const REF_SLICE: u64 = 1;
+const REF_TILED: u64 = 2;
+const SEQUENCE: Str = "std/core::type::ChunkSeq";
+const SLICE: Str = "std/core::type::Slice";
+const TILED: Str = "std/core::type::TiledSeq";
+
+fn sequence_name(in b: Slice[u8], s: u64, l: u64) -> Str {
+    if is_name(in b, s, l, "ChunkSeq") {
+        SEQUENCE
+    } else if is_name(in b, s, l, "Slice") {
+        SLICE
+    } else if is_name(in b, s, l, "TiledSeq") {
+        TILED
     } else {
-        0
+        ""
     }
 }
 
-fn primitive_name(k: u64) -> Str {
-    if k == 1 {
+// The interface spelling of a primitive type. An empty name is nominal.
+fn primitive(in b: Slice[u8], s: u64, l: u64) -> Str {
+    if is_name(in b, s, l, "Unit") {
         "unit"
-    } else if k == 2 {
+    } else if is_name(in b, s, l, "Never") {
         "never"
-    } else if k == 3 {
+    } else if is_name(in b, s, l, "bool") {
         "bool"
-    } else if k == 4 {
+    } else if is_name(in b, s, l, "u8") {
         "u8"
-    } else if k == 5 {
+    } else if is_name(in b, s, l, "u32") {
         "u32"
-    } else if k == 6 {
+    } else if is_name(in b, s, l, "u64") {
         "u64"
-    } else if k == 7 {
+    } else if is_name(in b, s, l, "i64") {
         "i64"
-    } else if k == 8 {
+    } else if is_name(in b, s, l, "f64") {
         "f64"
-    } else {
+    } else if is_name(in b, s, l, "String") {
         "string"
+    } else if is_name(in b, s, l, "Str") {
+        "str"
+    } else if is_name(in b, s, l, "i8") {
+        "i8"
+    } else if is_name(in b, s, l, "i16") {
+        "i16"
+    } else if is_name(in b, s, l, "i32") {
+        "i32"
+    } else if is_name(in b, s, l, "i128") {
+        "i128"
+    } else if is_name(in b, s, l, "u16") {
+        "u16"
+    } else if is_name(in b, s, l, "u128") {
+        "u128"
+    } else if is_name(in b, s, l, "f32") {
+        "f32"
+    } else if is_name(in b, s, l, "usize") {
+        "usize"
+    } else if is_name(in b, s, l, "isize") {
+        "isize"
+    } else {
+        ""
     }
 }
 
@@ -205,16 +240,176 @@ fn mode_name(m: u64) -> Str {
     }
 }
 
-// The stream's pass numbers (`TyPass`): 0 in, 1 inout, 2 sink, 4 escrow.
+fn mode_member(inout j.{depth, open, r#out, pretty}: J, in field: Str, mode: u64) {
+    if mode < PINNED {
+        member(inout j, in field, in mode_name(mode));
+        return;
+    }
+    key(inout j, in field);
+    begin_object(inout j);
+    member(inout j, "usage", mode_name(mode % PINNED));
+    member(
+        inout j,
+        "portability",
+        if (mode & PINNED) == 0 {
+            "portable"
+        } else {
+            "pinned"
+        },
+    );
+    member(
+        inout j,
+        "contention",
+        if (mode & CONTENDED) == 0 {
+            "uncontended"
+        } else {
+            "contended"
+        },
+    );
+    member(
+        inout j,
+        "order",
+        if (mode & LIFO) == 0 {
+            "unordered"
+        } else {
+            "lifo"
+        },
+    );
+    end_object(inout j);
+}
+
+fn header_index(in x: X, in name: Slice[u8], kind: u64) -> u64 {
+    for i in 0..x.headers.len() {
+        if let Option::Some(h) = x.headers.try_get(i) {
+            if h.kind == kind && h.name.as_bytes().eq(in name) {
+                return i;
+            }
+        }
+    }
+    x.headers.len()
+}
+
+fn contract_range(inout j.{depth, open, r#out, pretty}: J, in h: Header, column: u64) -> bool {
+    for interval in h.ranges {
+        if interval.column == column {
+            begin_object(inout j);
+            member(
+                inout j,
+                "kind",
+                if interval.signed {
+                    "i64_range"
+                } else {
+                    "u64_range"
+                },
+            );
+            key(inout j, "min");
+            j.r#out.extend(in decimal_bytes(in interval.low).as_slice());
+            key(inout j, "max");
+            j.r#out.extend(in decimal_bytes(in interval.high).as_slice());
+            end_object(inout j);
+            return true;
+        }
+    }
+    false
+}
+
+fn predicates(inout j.{depth, open, r#out, pretty}: J, in h: Header, post: bool, folded: bool) {
+    let mut opened = false;
+    for group in h.predicates {
+        if group.post != post || (folded && in_range(in h, in group)) {
+            continue;
+        }
+        if !opened {
+            key(inout j, if post { "ensures" } else { "requires" });
+            begin_array(inout j);
+            opened = true;
+        }
+        elem(inout j);
+        if !group.word.is_empty() {
+            begin_object(inout j);
+            key(inout j, in WORD_TEST);
+            bytes_value(inout j, in group.word.as_slice(), 0, group.word.len());
+            end_object(inout j);
+            continue;
+        }
+        let many = group.alternatives.len() != 1;
+        if many {
+            begin_object(inout j);
+            key(inout j, "any");
+            begin_array(inout j);
+        }
+        for edge in group.alternatives {
+            if many {
+                elem(inout j);
+            }
+            begin_object(inout j);
+            key(inout j, "lhs");
+            write_u64(inout j.r#out, edge.lhs);
+            key(inout j, "rhs");
+            write_u64(inout j.r#out, edge.rhs);
+            key(inout j, "bound");
+            let bound = decimal_bytes(in edge.bound);
+            bytes_value(inout j, in bound.as_slice(), 0, bound.len());
+            end_object(inout j);
+        }
+        if many {
+            end_array(inout j);
+            end_object(inout j);
+        }
+    }
+    if opened {
+        end_array(inout j);
+    }
+}
+
+fn meter_key(verified: VerifiedMeter) -> Str {
+    if verified.region {
+        REGION_KEY
+    } else {
+        STACK_KEY
+    }
+}
+
+fn verified_entry(inout j.{depth, open, r#out, pretty}: J, verified: VerifiedMeter) {
+    elem(inout j);
+    begin_object(inout j);
+    member(inout j, "identity", meter_key(verified));
+    member(
+        inout j,
+        "effect",
+        if verified.region {
+            REGION_PATH
+        } else {
+            STACK_PATH
+        },
+    );
+    key(inout j, "arguments");
+    begin_array(inout j);
+    end_array(inout j);
+    member(inout j, "resumption", resumption_name(true));
+    key(inout j, "ceiling");
+    write_u64(inout j.r#out, verified.limit);
+    member(inout j, "grade_relation", GRADE_UPPER_BOUND);
+    end_object(inout j);
+}
+
+// The stream's pass numbers (`TyPass`): 0 in, 1 inout, 2 sink, 3 out, 4 escrow.
 const PASS_IN: u64 = 0;
 const PASS_INOUT: u64 = 1;
+const PASS_OUT: u64 = 3;
 const PASS_ESCROW: u64 = 4;
+const REGION_PATH: Str = "std/core::effect::Region";
+const REGION_KEY: Str = "std/core::effect::Region:[]";
+const STACK_PATH: Str = "std/core::effect::Stack";
+const STACK_KEY: Str = "std/core::effect::Stack:[]";
 
 fn pass_name(p: u64) -> Str {
     if p == PASS_IN {
         "in"
     } else if p == PASS_INOUT {
         "inout"
+    } else if p == PASS_OUT {
+        "out"
     } else if p == PASS_ESCROW {
         "escrow"
     } else {
@@ -230,8 +425,7 @@ const GRADE_UPPER_BOUND: Str = "upper_bound";
 const GRADE_EXACT: Str = "exact";
 // The builtin effect that takes a type argument before its grade (`Emit[T] @ n`).
 const EMIT_EFFECT: Str = "Emit";
-// The builtin effects whose grade may stay symbolic (a const generic region
-// size or time budget): they export no ceiling.
+// Builtin resource meters.
 const REGION_EFFECT: Str = "Region";
 const CONST_TIME_EFFECT: Str = "ConstTime";
 const FUEL_EFFECT: Str = "Fuel";
@@ -247,8 +441,6 @@ const REALTIME_EFFECT: Str = "Realtime";
 copy struct Meter {
     graded: bool,
     exact: bool,
-    // `@ exact`: inferred, so no bound to publish.
-    inferred: bool,
     has_ceiling: bool,
     ceiling: u64,
     // The effect's own arguments, before its grade.
@@ -259,14 +451,7 @@ copy struct Meter {
 fn meter(in b: Slice[u8], p: u64) -> Meter {
     let mut q = p;
     let total = num(in b, inout q);
-    let mut m = Meter {
-        graded: false,
-        exact: false,
-        inferred: false,
-        has_ceiling: false,
-        ceiling: 0,
-        args: total,
-    };
+    let mut m = Meter { graded: false, exact: false, has_ceiling: false, ceiling: 0, args: total };
     if total == 0 {
         return m;
     }
@@ -285,7 +470,6 @@ fn meter(in b: Slice[u8], p: u64) -> Meter {
     }
     m.graded = true;
     m.exact = !bounded;
-    m.inferred = inferred;
     m.args = own;
     if num(in b, inout q) != 1 || num(in b, inout q) != T_NAMED {
         return m;
@@ -357,9 +541,11 @@ fn put_id(inout r#out: ChunkSeq[u8], in b: Slice[u8], in x: X, in kind: Str, s: 
         && (is_name(in b, s, l, "Option")
             || is_name(in b, s, l, "Result")
             || is_name(in b, s, l, "RuntimeError")
-            || is_name(in b, s, l, "ArithOverflow")))
+            || is_name(in b, s, l, "ArithOverflow")
+            || x.origins.type_origin(adt_find(in b, in x, s, l)) == TypeOrigin::TypeFromPrelude))
         || (effect
             && (is_name(in b, s, l, "Fail")
+                || x.origins.prelude_effects.try_get(eff_find(in b, in x, s, l)).unwrap_or(false)
                 || (eff_find(in b, in x, s, l) == NONE && builtin_effect(in b, s, l))));
     if builtin {
         r#out.extend(in BUILTIN_PACKAGE.as_bytes());
@@ -384,10 +570,19 @@ struct J {
     // Whether the schema failed to describe something written since this was
     // last cleared.
     partial: bool,
+    // Only names in committed structured types need external declarations.
+    references: ChunkSeq[u64],
 }
 
 fn writer(pretty: bool) -> J {
-    J { r#out: ChunkSeq::new[u8](), pretty, depth: 0, open: ChunkSeq::new[u8](), partial: false }
+    J {
+        r#out: ChunkSeq::new[u8](),
+        pretty,
+        depth: 0,
+        open: ChunkSeq::new[u8](),
+        partial: false,
+        references: ChunkSeq::new[u64](),
+    }
 }
 
 fn newline(inout j.{r#out, depth}: J) {
@@ -422,7 +617,7 @@ fn begin_object(inout j.{depth, open, r#out}: J) {
     begin(inout j, 123);
 }
 
-fn end_object(inout j: J) {
+fn end_object(inout j.{depth, open, r#out, pretty}: J) {
     end(inout j, 125);
 }
 
@@ -430,7 +625,7 @@ fn begin_array(inout j.{depth, open, r#out}: J) {
     begin(inout j, 91);
 }
 
-fn end_array(inout j: J) {
+fn end_array(inout j.{depth, open, r#out, pretty}: J) {
     end(inout j, 93);
 }
 
@@ -488,7 +683,7 @@ fn put_str(inout r#out: ChunkSeq[u8], in t: Slice[u8], s: u64, l: u64) {
     r#out.push(34);
 }
 
-fn key_bytes(inout j: J, in t: Slice[u8], s: u64, l: u64) {
+fn key_bytes(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8], s: u64, l: u64) {
     elem(inout j);
     put_str(inout j.r#out, in t, s, l);
     j.r#out.push(58);
@@ -497,7 +692,7 @@ fn key_bytes(inout j: J, in t: Slice[u8], s: u64, l: u64) {
     }
 }
 
-fn key(inout j: J, in k: Str) {
+fn key(inout j.{depth, open, r#out, pretty}: J, in k: Str) {
     let t = k.as_bytes();
     key_bytes(inout j, in t, 0, t.len());
 }
@@ -512,7 +707,7 @@ fn bytes_value(inout j.{r#out}: J, in t: Slice[u8], s: u64, l: u64) {
 }
 
 // `"k": "v"`.
-fn member(inout j: J, in k: Str, in v: Str) {
+fn member(inout j.{depth, open, r#out, pretty}: J, in k: Str, in v: Str) {
     key(inout j, in k);
     str_value(inout j, in v);
 }
@@ -638,7 +833,7 @@ fn cmp_path(in b: Slice[u8], p: u64, q: u64) -> i64 {
 
 // ---------------------------------------------------------- types
 
-fn unsupported_type(inout j: J, in description: Str) {
+fn unsupported_type(inout j.{depth, open, partial, pretty, r#out}: J, in description: Str) {
     j.partial = true;
     begin_object(inout j);
     member(inout j, "kind", "unsupported");
@@ -646,7 +841,7 @@ fn unsupported_type(inout j: J, in description: Str) {
     end_object(inout j);
 }
 
-fn primitive_type(inout j: J, in name: Str) {
+fn primitive_type(inout j.{depth, open, r#out, pretty}: J, in name: Str) {
     begin_object(inout j);
     member(inout j, "kind", "primitive");
     member(inout j, "name", in name);
@@ -715,16 +910,19 @@ fn refers(in b: Slice[u8], inout p: u64, gp: u64) -> bool {
 }
 
 // `Exporter::ty_mode` of the type at `p`.
-fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
+fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64, in h: Header) -> u64 {
     let tag = num(in b, inout p);
     if tag == T_NAMED {
         let (s, l) = text(in b, inout p);
         let (index, _, bound) = generic(in b, gp, s, l, false);
         let mut m = if index != NONE {
-            bound
-        } else if is_name(in b, s, l, "String") {
+            bound | binder_axes(in h, index)
+        } else if is_name(in b, s, l, "String")
+            || is_name(in b, s, l, "Str")
+            || !sequence_name(in b, s, l).is_empty()
+        {
             MODE_AFFINE
-        } else if primitive(in b, s, l) != 0 {
+        } else if !primitive(in b, s, l).is_empty() {
             MODE_COPY
         } else {
             let a = adt_find(in b, in x, s, l);
@@ -736,20 +934,16 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
         };
         let n = num(in b, inout p);
         for _ in 0..n {
-            let am = ty_mode(in b, in x, inout p, gp);
-            if am > m {
-                m = am;
-            }
+            let am = ty_mode(in b, in x, inout p, gp, in h);
+            m = join(m, am);
         }
         m
     } else if tag == T_TUPLE {
         let mut m = MODE_COPY;
         let n = num(in b, inout p);
         for _ in 0..n {
-            let am = ty_mode(in b, in x, inout p, gp);
-            if am > m {
-                m = am;
-            }
+            let am = ty_mode(in b, in x, inout p, gp, in h);
+            m = join(m, am);
         }
         m
     } else if tag == T_FUNCTION {
@@ -766,9 +960,9 @@ fn ty_mode(in b: Slice[u8], in x: X, inout p: u64, gp: u64) -> u64 {
     }
 }
 
-fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: u64) -> u64 {
+fn ty_mode_at(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> u64 {
     let mut q = p;
-    ty_mode(in b, in x, inout q, gp)
+    ty_mode(in b, in x, inout q, gp, in h)
 }
 
 // `Exporter::ty` of the type at `p`.
@@ -791,20 +985,35 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             } else {
                 unsupported_type(inout j, "row or applied generic in value type");
             }
-        } else if prim != 0 {
+        } else if !prim.is_empty() {
             if n == 0 {
-                primitive_type(inout j, primitive_name(prim));
+                primitive_type(inout j, in prim);
             } else {
                 unsupported_type(inout j, "applied primitive type");
             }
         } else {
-            if a != NONE && word(in x.adt_generics.as_slice(), a) == n {
+            let sequence = sequence_name(in b, s, l);
+            if (a != NONE && word(in x.adt_generics.as_slice(), a) == n)
+                || (a == NONE && n == 1 && sequence.len() > 0)
+            {
                 begin_object(inout j);
                 member(inout j, "kind", "named");
                 key(inout j, "name");
-                let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                put_id(inout id, in b, in x, "type", s, l);
-                bytes_value(inout j, in id.as_slice(), 0, id.len());
+                if a == NONE {
+                    let slot = if sequence.as_bytes().eq(in SEQUENCE.as_bytes()) {
+                        REF_CHUNK
+                    } else if sequence.as_bytes().eq(in SLICE.as_bytes()) {
+                        REF_SLICE
+                    } else {
+                        REF_TILED
+                    };
+                    j.references.push(x.adt_start.len() +% slot);
+                    str_value(inout j, in sequence);
+                } else {
+                    j.references.push(a);
+                    let id = type_id(in b, in x, a);
+                    bytes_value(inout j, in id.as_slice(), 0, id.len());
+                }
                 key(inout j, "arguments");
                 begin_array(inout j);
                 for _ in 0..n {
@@ -892,7 +1101,11 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             let result = p;
             key(inout j, "result");
             ty(inout j, in b, in x, inout p, NONE);
-            member(inout j, "result_mode", mode_name(ty_mode_at(in b, in x, result, NONE)));
+            mode_member(
+                inout j,
+                "result_mode",
+                ty_mode_at(in b, in x, result, NONE, in empty_header()),
+            );
             key(inout j, "effects");
             begin_object(inout j);
             key(inout j, "capabilities");
@@ -913,7 +1126,7 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
     }
 }
 
-fn all_projection(inout j: J) {
+fn all_projection(inout j.{depth, open, r#out, pretty}: J) {
     begin_object(inout j);
     member(inout j, "selection", "all");
     end_object(inout j);
@@ -921,11 +1134,11 @@ fn all_projection(inout j: J) {
 
 // ---------------------------------------------------------- functions
 
-fn generics(inout j: J, in b: Slice[u8], gp: u64) {
+fn generics(inout j.{depth, open, r#out, pretty}: J, in b: Slice[u8], gp: u64, in h: Header) {
     begin_array(inout j);
     let mut p = gp;
     let n = num(in b, inout p);
-    for _ in 0..n {
+    for index in 0..n {
         text(in b, inout p);
         let row = num(in b, inout p) == 1;
         let bound = num(in b, inout p);
@@ -937,7 +1150,13 @@ fn generics(inout j: J, in b: Slice[u8], gp: u64) {
             member(inout j, "minimum_resumption", "affine");
         } else {
             member(inout j, "kind", "type");
-            member(inout j, "bound", mode_name(bound));
+            mode_member(inout j, "bound", bound | binder_axes(in h, index));
+        }
+        if let Option::Some(identity) = h.defaults.try_get(index) {
+            if !identity.is_empty() {
+                key(inout j, "default");
+                bytes_value(inout j, in identity.as_slice(), 0, identity.len());
+            }
         }
         end_object(inout j);
     }
@@ -945,10 +1164,10 @@ fn generics(inout j: J, in b: Slice[u8], gp: u64) {
 }
 
 // Why `Exporter::effects` rejects the effects at `p`, or "".
-fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
+fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64, in h: Header) -> Str {
     let mut q = p;
     let n = num(in b, inout q);
-    for _ in 0..n {
+    for index in 0..n {
         let labeled = num(in b, inout q) == 1;
         if labeled {
             return "named capabilities require lexical binder scopes";
@@ -959,15 +1178,19 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
         if e == NONE && !m.graded && !builtin_effect(in b, s, l) {
             return "unresolved effect declaration";
         }
-        if m.inferred {
-            return "inferred exact effect grade requires an explicit interface bound";
-        }
-        // A resource grade that is not a literal (`Fuel @ <= 1 + 1`, a const
-        // generic) has no ceiling to publish, and a missing ceiling reads as
-        // unbounded, so the change would go unseen (#8194).
-        let symbolic = is_name(in b, s, l, REGION_EFFECT) || is_name(in b, s, l, CONST_TIME_EFFECT);
-        if e == NONE && m.graded && !m.has_ceiling && !symbolic {
-            return "resource grades require a constant value";
+        if m.graded && !m.has_ceiling {
+            let mut known = false;
+            for fact in h.grades {
+                if fact.position == index
+                    && fact.value.exact == m.exact
+                    && fact.name.as_str().as_bytes().eq(in b[s..s +% l])
+                {
+                    known = true;
+                }
+            }
+            if !known {
+                return "the resource bound is not representable in this interface";
+            }
         }
         let expected = if e == NONE {
             builtin_arity(in b, s, l)
@@ -993,8 +1216,43 @@ fn effects_error(in b: Slice[u8], in x: X, p: u64, gp: u64) -> Str {
     ""
 }
 
+fn coefficients(inout j.{depth, open, pretty, r#out}: J, in values: Slice[u64]) {
+    begin_array(inout j);
+    for value in values {
+        elem(inout j);
+        write_u64(inout j.r#out, value);
+    }
+    end_array(inout j);
+}
+
+// Keep the numeric spelling for constants. An affine vector starts
+// with its constant term. A pair gives work and span in that order.
+fn write_grade(inout j.{depth, open, pretty, r#out}: J, in grade: PublishedGrade) {
+    if !grade.span.is_empty() {
+        begin_array(inout j);
+        elem(inout j);
+        coefficients(inout j, in grade.work.as_slice());
+        elem(inout j);
+        coefficients(inout j, in grade.span.as_slice());
+        end_array(inout j);
+    } else if grade.work.len() == 1 {
+        write_u64(inout j.r#out, grade.work.try_get(0).unwrap_or(0));
+    } else {
+        coefficients(inout j, in grade.work.as_slice());
+    }
+}
+
 // `Exporter::effects` of the effects at `p` (`effects_error` passed).
-fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_free: bool) {
+fn effects(
+    inout j: J,
+    in b: Slice[u8],
+    in x: X,
+    inout p: u64,
+    gp: u64,
+    heap_free: bool,
+    in h: Header,
+) {
+    let mut pending = h.meter;
     let (pool, starts, lens, ids, args_at, linear) = effect_keys(in b, in x, inout p, gp);
     let tail = num(in b, inout p) == 1;
     let (ts, tl) = text(in b, inout p);
@@ -1005,6 +1263,23 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_fre
     for k in 0..order.len() {
         let i = word(in order.as_slice(), k);
         let start = word(in starts.as_slice(), i);
+        if let Option::Some(limit) = pending {
+            let identity = meter_key(limit);
+            let order = cmp_bytes(
+                in identity.as_bytes(),
+                0,
+                identity.len(),
+                in pool.as_slice(),
+                start,
+                word(in lens.as_slice(), i),
+            );
+            if order <= 0 {
+                if order < 0 {
+                    verified_entry(inout j, limit);
+                }
+                pending = Option::None;
+            }
+        }
         elem(inout j);
         begin_object(inout j);
         key(inout j, "identity");
@@ -1029,7 +1304,18 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_fre
             if m.has_ceiling {
                 write_u64(inout j.r#out, m.ceiling);
             } else {
-                j.r#out.extend(in "null".as_bytes());
+                let mut emitted = false;
+                for fact in h.grades {
+                    if fact.position == i {
+                        write_grade(inout j, in fact.value);
+                        emitted = true;
+                        break;
+                    }
+                }
+                if !emitted {
+                    j.partial = true;
+                    j.r#out.extend(in "null".as_bytes());
+                }
             }
             member(
                 inout j,
@@ -1042,6 +1328,9 @@ fn effects(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_fre
             );
         }
         end_object(inout j);
+    }
+    if let Option::Some(limit) = pending {
+        verified_entry(inout j, limit);
     }
     end_array(inout j);
     key(inout j, "row_variables");
@@ -1091,7 +1380,12 @@ fn effect_keys(
         // The identity: the effect and the compact JSON of its own arguments.
         let start = pool.len();
         ids.push(start);
-        if e == NONE {
+        // An imported Pulse also names the receiver of Pulse::scope.
+        // Keep its package prefix so written_names restores the same
+        // module path in the capability identity and in the effect.
+        let imported = l >= MODULE_PULSE.len()
+            && b[s +% l -% MODULE_PULSE.len()..s +% l].eq(in MODULE_PULSE.as_bytes());
+        if e == NONE && !imported {
             pool.extend(in BUILTIN_PACKAGE.as_bytes());
             pool.extend(in EFFECT_PATH.as_bytes());
             pool.extend(in b[s..s +% l]);
@@ -1117,7 +1411,7 @@ fn effect_keys(
     (pool, starts, lens, ids, args_at, linear)
 }
 
-fn projection(inout j: J, in b: Slice[u8], p: u64) {
+fn projection(inout j.{depth, open, r#out, pretty}: J, in b: Slice[u8], p: u64) {
     let mut q = p;
     let n = num(in b, inout q);
     if n == 0 {
@@ -1173,23 +1467,66 @@ fn projection(inout j: J, in b: Slice[u8], p: u64) {
 
 // `Exporter::function` of the function at `p` (its effects passed
 // `effects_error`) under the generics at `gp`.
-fn function(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_free: bool) {
+fn function(
+    inout j: J,
+    in b: Slice[u8],
+    in x: X,
+    inout p: u64,
+    gp: u64,
+    heap_free: bool,
+    in h: Header,
+) {
     begin_object(inout j);
     key(inout j, "generics");
-    generics(inout j, in b, gp);
+    generics(inout j, in b, gp, in h);
     member(inout j, "mode", "copy");
     key(inout j, "parameters");
     begin_array(inout j);
     let n = num(in b, inout p);
-    for _ in 0..n {
+    for index in 0..n {
         let pass = num(in b, inout p);
         let projections = p;
         skip_projections(in b, inout p);
+        let place = h.places.try_get(index)
+            .unwrap_or(Place {
+                destination: pass == PASS_OUT,
+                mutable: pass == PASS_INOUT,
+                axes: 0,
+            });
+        let before = p;
         elem(inout j);
         begin_object(inout j);
-        member(inout j, "pass", pass_name(pass));
+        member(inout j, "pass", pass_name(if place.destination { PASS_OUT } else { pass }));
+        if place.axes != 0 {
+            mode_member(inout j, in "mode", place.axes);
+        }
         key(inout j, "ty");
-        ty(inout j, in b, in x, inout p, gp);
+        let column = if place.destination {
+            output_column(index)
+        } else {
+            input_column(index)
+        };
+        let ranged = contract_range(inout j, in h, column);
+        if ranged {
+            skip_ty(in b, inout p);
+        } else {
+            ty(inout j, in b, in x, inout p, gp);
+        }
+        if place.mutable {
+            let mut updated = ranged;
+            for interval in h.ranges {
+                if interval.column == output_column(index) {
+                    updated = true;
+                }
+            }
+            if updated {
+                key(inout j, "output_ty");
+                if !contract_range(inout j, in h, output_column(index)) {
+                    let mut q = before;
+                    ty(inout j, in b, in x, inout q, gp);
+                }
+            }
+        }
         key(inout j, "projection");
         projection(inout j, in b, projections);
         end_object(inout j);
@@ -1197,16 +1534,30 @@ fn function(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64, heap_fr
     end_array(inout j);
     let result = p;
     key(inout j, "result");
-    ty(inout j, in b, in x, inout p, gp);
-    member(inout j, "result_mode", mode_name(ty_mode_at(in b, in x, result, gp)));
+    if contract_range(inout j, in h, RESULT) {
+        skip_ty(in b, inout p);
+    } else {
+        ty(inout j, in b, in x, inout p, gp);
+    }
+    mode_member(inout j, in "result_mode", ty_mode_at(in b, in x, result, gp, in h) | h.axes);
     key(inout j, "effects");
-    effects(inout j, in b, in x, inout p, gp, heap_free);
+    effects(inout j, in b, in x, inout p, gp, heap_free, in h);
+    clauses(inout j, in h, true);
     end_object(inout j);
+}
+
+fn clauses(inout j.{depth, open, r#out, pretty}: J, in h: Header, folded: bool) {
+    predicates(inout j, in h, false, folded);
+    predicates(inout j, in h, true, folded);
+    if h.proof_only_post {
+        key(inout j, in @vesper/semver::contract::PROOF_ONLY_KEY);
+        j.r#out.extend(in "true".as_bytes());
+    }
 }
 
 // ---------------------------------------------------------- declarations
 
-fn signature_bytes(inout j: J, in t: Slice[u8]) {
+fn signature_bytes(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8]) {
     begin_object(inout j);
     member(inout j, "declaration", "signature");
     key(inout j, "signature");
@@ -1214,7 +1565,98 @@ fn signature_bytes(inout j: J, in t: Slice[u8]) {
     end_object(inout j);
 }
 
-fn unsupported_bytes(inout j: J, in t: Slice[u8]) {
+// Runtime lowering can erase predicates, meter ceilings and mode
+// restrictions even when a bound or a higher-order type requires an
+// exact signature comparison. Append those facts in the same canonical
+// format as the structured declaration. No interval is folded into a
+// type here, so every predicate belongs in the signature.
+fn written_function(inout j.{depth, open, r#out, pretty}: J, in t: Slice[u8], in h: Header) {
+    if !h.explicit_modes && h.predicates.is_empty() && h.meter.is_none() {
+        signature_bytes(inout j, in t);
+        return;
+    }
+    let mut extra = writer(false);
+    extra.r#out.extend(in t);
+    extra.r#out.extend(in " contract ".as_bytes());
+    begin_object(inout extra);
+    if h.explicit_modes {
+        key(inout extra, in "result_axes");
+        write_u64(inout extra.r#out, h.axes);
+        key(inout extra, in "bound_axes");
+        begin_array(inout extra);
+        for b in h.bounds {
+            elem(inout extra);
+            write_u64(inout extra.r#out, b);
+        }
+        end_array(inout extra);
+        key(inout extra, in "parameter_axes");
+        begin_array(inout extra);
+        for p in h.places {
+            elem(inout extra);
+            write_u64(inout extra.r#out, p.axes);
+        }
+        end_array(inout extra);
+    }
+    if let Option::Some(meter) = h.meter {
+        key(inout extra, in meter_key(meter));
+        write_u64(inout extra.r#out, meter.limit);
+    }
+    clauses(inout extra, in h, false);
+    end_object(inout extra);
+    signature_bytes(inout j, in extra.r#out.as_slice());
+}
+
+const UNSUPPORTED_CONTRACT: Str = "source contract is outside the supported predicate or resource fragment";
+
+// A written type still binds a name in structured signatures. Keep the
+// metadata needed to check each use when a bound needs a written form.
+fn written_declaration(
+    inout j.{depth, open, partial, r#out, pretty}: J,
+    in b: Slice[u8],
+    in x: X,
+    kind: u64,
+    q: u64,
+    aux: u64,
+    in t: Slice[u8],
+) {
+    if kind != E_ADT && kind != E_FUNCTION {
+        signature_bytes(inout j, in t);
+        return;
+    }
+    let mut at = q;
+    let (s, l) = text(in b, inout at);
+    let index = header_index(in x, in b[s..s +% l], kind);
+    if let Option::Some(h) = x.headers.try_get(index) {
+        if !h.valid {
+            unsupported(inout j, in UNSUPPORTED_CONTRACT);
+            return;
+        }
+        if kind == E_FUNCTION {
+            written_function(inout j, in t, in h);
+            return;
+        }
+    }
+    if kind == E_FUNCTION {
+        signature_bytes(inout j, in t);
+        return;
+    }
+    begin_object(inout j);
+    member(inout j, "declaration", "signature");
+    key(inout j, "signature");
+    bytes_value(inout j, in t, 0, t.len());
+    key(inout j, "generics");
+    match x.headers.try_get(index) {
+        Option::Some(h) => generics(inout j, in b, at, in h),
+        Option::None => {
+            let h = empty_header();
+            generics(inout j, in b, at, in h);
+        },
+    }
+    mode_member(inout j, "mode", word(in x.adt_mode.as_slice(), aux));
+    end_object(inout j);
+}
+
+fn unsupported_bytes(inout j.{depth, open, partial, pretty, r#out}: J, in t: Slice[u8]) {
     j.partial = true;
     begin_object(inout j);
     member(inout j, "declaration", "unsupported");
@@ -1223,12 +1665,12 @@ fn unsupported_bytes(inout j: J, in t: Slice[u8]) {
     end_object(inout j);
 }
 
-fn unsupported(inout j: J, in description: Str) {
+fn unsupported(inout j.{depth, open, partial, pretty, r#out}: J, in description: Str) {
     unsupported_bytes(inout j, in description.as_bytes());
 }
 
 // `Exporter::adt` of the ADT at `p` (its index `a`).
-fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
+fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64, in h: Header) {
     let mut q = p;
     text(in b, inout q);
     let gp = q;
@@ -1236,11 +1678,6 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
     let declaration = num(in b, inout q);
     let is_enum = declaration == DECL_ENUM || declaration == DECL_OPEN_ENUM;
     let n = num(in b, inout q);
-    let (vs, vl, vat, fs, fl, fat, named) = variant_fields(in b, inout q, n);
-    if is_enum && named {
-        unsupported(inout j, "named enum payloads require field-name contracts");
-        return;
-    }
     begin_object(inout j);
     if is_enum {
         member(inout j, "declaration", "enum");
@@ -1248,8 +1685,8 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
         member(inout j, "declaration", "struct");
     }
     key(inout j, "generics");
-    generics(inout j, in b, gp);
-    member(inout j, "mode", mode_name(word(in x.adt_mode.as_slice(), a)));
+    generics(inout j, in b, gp, in h);
+    mode_member(inout j, "mode", word(in x.adt_mode.as_slice(), a));
     if is_enum {
         key(inout j, "open");
         let open = if declaration == DECL_OPEN_ENUM {
@@ -1259,14 +1696,59 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
         };
         j.r#out.extend(in open.as_bytes());
         key(inout j, "variants");
+        variants(inout j, in b, in x, q, gp, n);
+    } else {
+        key(inout j, "fields");
         begin_object(inout j);
-        let order = map_order(in b, in vs, in vl);
-        for k in 0..order.len() {
-            let v = word(in order.as_slice(), k);
-            key_bytes(inout j, in b, word(in vs.as_slice(), v), word(in vl.as_slice(), v));
+        member(inout j, "visibility", "public");
+        key(inout j, "fields");
+        // A struct has a single field list, stored as a variant in the world.
+        if n == 1 {
+            text(in b, inout q);
+            num(in b, inout q);
+            let fields = num(in b, inout q);
+            named_fields(inout j, in b, in x, q, gp, fields);
+        } else {
+            unsupported(inout j, "invalid struct field list");
+        }
+        end_object(inout j);
+    }
+    end_object(inout j);
+}
+
+// Positional variants carry an array. A named payload carries a field map,
+// including the empty map, so a field rename changes the public contract.
+fn variants(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
+    let mut vs = ChunkSeq::new[u64]();
+    let mut vl = ChunkSeq::new[u64]();
+    let mut vat = ChunkSeq::new[u64]();
+    vs.resize(count, 0);
+    vl.resize(count, 0);
+    vat.resize(count, 0);
+    for i in 0..count {
+        let (s, l) = text(in b, inout q);
+        let _ = vs.try_set(i, s);
+        let _ = vl.try_set(i, l);
+        let _ = vat.try_set(i, q);
+        num(in b, inout q);
+        let fields = num(in b, inout q);
+        for _ in 0..fields {
+            text(in b, inout q);
+            skip_ty(in b, inout q);
+        }
+    }
+    begin_object(inout j);
+    let order = map_order(in b, in vs, in vl);
+    for k in 0..order.len() {
+        let v = word(in order.as_slice(), k);
+        key_bytes(inout j, in b, word(in vs.as_slice(), v), word(in vl.as_slice(), v));
+        let mut r = word(in vat.as_slice(), v);
+        let named = num(in b, inout r) != 0;
+        let fields = num(in b, inout r);
+        if named {
+            named_fields(inout j, in b, in x, r, gp, fields);
+        } else {
             begin_array(inout j);
-            let mut r = word(in vat.as_slice(), v);
-            let fields = num(in b, inout r);
             for _ in 0..fields {
                 text(in b, inout r);
                 elem(inout j);
@@ -1274,69 +1756,37 @@ fn adt(inout j: J, in b: Slice[u8], in x: X, p: u64, a: u64) {
             }
             end_array(inout j);
         }
-        end_object(inout j);
-    } else {
-        key(inout j, "fields");
-        begin_object(inout j);
-        member(inout j, "visibility", "public");
-        key(inout j, "fields");
-        begin_object(inout j);
-        let order = map_order(in b, in fs, in fl);
-        for k in 0..order.len() {
-            let f = word(in order.as_slice(), k);
-            key_bytes(inout j, in b, word(in fs.as_slice(), f), word(in fl.as_slice(), f));
-            let mut r = word(in fat.as_slice(), f);
-            ty(inout j, in b, in x, inout r, gp);
-        }
-        end_object(inout j);
-        end_object(inout j);
     }
     end_object(inout j);
 }
 
-fn variant_fields(
-    in b: Slice[u8],
-    inout q: u64,
-    n: u64,
-) -> (
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    ChunkSeq[u64],
-    bool,
-) {
-    // Names, `named` flags and field lists of the variants; the fields.
-    let mut vs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut vat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fl: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut fat: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut named = false;
-    for _ in 0..n {
+fn named_fields(inout j: J, in b: Slice[u8], in x: X, q: u64, gp: u64, count: u64) {
+    let mut fs = ChunkSeq::new[u64]();
+    let mut fl = ChunkSeq::new[u64]();
+    let mut fat = ChunkSeq::new[u64]();
+    fs.resize(count, 0);
+    fl.resize(count, 0);
+    fat.resize(count, 0);
+    for i in 0..count {
         let (s, l) = text(in b, inout q);
-        vs.push(s);
-        vl.push(l);
-        if num(in b, inout q) == 1 {
-            named = true;
-        }
-        vat.push(q);
-        let fields = num(in b, inout q);
-        for _ in 0..fields {
-            let (s, l) = text(in b, inout q);
-            fs.push(s);
-            fl.push(l);
-            fat.push(q);
-            skip_ty(in b, inout q);
-        }
+        let _ = fs.try_set(i, s);
+        let _ = fl.try_set(i, l);
+        let _ = fat.try_set(i, q);
+        skip_ty(in b, inout q);
     }
-    (vs, vl, vat, fs, fl, fat, named)
+    begin_object(inout j);
+    let order = map_order(in b, in fs, in fl);
+    for k in 0..order.len() {
+        let f = word(in order.as_slice(), k);
+        key_bytes(inout j, in b, word(in fs.as_slice(), f), word(in fl.as_slice(), f));
+        let mut r = word(in fat.as_slice(), f);
+        ty(inout j, in b, in x, inout r, gp);
+    }
+    end_object(inout j);
 }
 
 // `Exporter::effect` of the effect declaration at `p`.
-fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
+fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64, in h: Header) {
     let mut q = p;
     text(in b, inout q);
     let linear = num(in b, inout q) == 1;
@@ -1366,7 +1816,7 @@ fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
     begin_object(inout j);
     member(inout j, "declaration", "effect");
     key(inout j, "generics");
-    generics(inout j, in b, gp);
+    generics(inout j, in b, gp, in h);
     key(inout j, "sealed");
     j.r#out.extend(in "false".as_bytes());
     member(inout j, "resumption", resumption_name(linear));
@@ -1377,13 +1827,13 @@ fn effect(inout j: J, in b: Slice[u8], in x: X, p: u64) {
         let o = word(in order.as_slice(), k);
         key_bytes(inout j, in b, word(in os.as_slice(), o), word(in ol.as_slice(), o));
         let mut r = word(in oat.as_slice(), o);
-        function(inout j, in b, in x, inout r, gp, false);
+        function(inout j, in b, in x, inout r, gp, false, in h);
     }
     end_object(inout j);
     end_object(inout j);
 }
 
-fn trait_decl(inout j: J, in b: Slice[u8], p: u64) {
+fn trait_decl(inout j.{depth, open, partial, pretty, r#out}: J, in b: Slice[u8], p: u64) {
     let mut q = p;
     let (s, l) = text(in b, inout q);
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1393,7 +1843,7 @@ fn trait_decl(inout j: J, in b: Slice[u8], p: u64) {
     unsupported_bytes(inout j, in m.as_slice());
 }
 
-fn conformance(inout j: J, in b: Slice[u8], p: u64) {
+fn conformance(inout j.{depth, open, partial, pretty, r#out}: J, in b: Slice[u8], p: u64) {
     let mut q = p;
     let has_model = num(in b, inout q) == 1;
     text(in b, inout q);
@@ -1415,14 +1865,14 @@ fn conformance(inout j: J, in b: Slice[u8], p: u64) {
     unsupported_bytes(inout j, in m.as_slice());
 }
 
-fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64, heap_free: bool) {
+fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64, heap_free: bool, in h: Header) {
     let mut q = p;
     text(in b, inout q);
     // Not generated.
     num(in b, inout q);
     let gp = q;
     skip_generics(in b, inout q);
-    let error = effects_error(in b, in x, effects_at(in b, q), gp);
+    let error = effects_error(in b, in x, effects_at(in b, q), gp, in h);
     if !error.as_bytes().is_empty() {
         unsupported(inout j, in error);
         return;
@@ -1430,7 +1880,7 @@ fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64, heap_free: bool) 
     begin_object(inout j);
     member(inout j, "declaration", "function");
     key(inout j, "signature");
-    function(inout j, in b, in x, inout q, gp, heap_free);
+    function(inout j, in b, in x, inout q, gp, heap_free, in h);
     end_object(inout j);
 }
 
@@ -1439,13 +1889,29 @@ fn function_decl(inout j: J, in b: Slice[u8], in x: X, p: u64, heap_free: bool) 
 // `serde_json::to_vec_pretty(&interface::export(world, package))` of the
 // session's world encoding.
 pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
-    interface_render(in b, in "".as_bytes(), in "".as_bytes(), in "".as_bytes(), false)
+    interface_render(
+        in b,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        in "".as_bytes(),
+        false,
+        ChunkSeq::new[Header](),
+        empty_interface_origins(),
+    )
 }
 
 // Keep the same versioned interface and type environment as emit, filtering
 // its declarations to the names the package resolver exports and their methods.
 pub fn public_interface(in b: Slice[u8], in publics: Slice[u8]) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in "".as_bytes(), in "".as_bytes(), true)
+    interface_render(
+        in b,
+        in publics,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        true,
+        ChunkSeq::new[Header](),
+        empty_interface_origins(),
+    )
 }
 
 // `public_interface` with the exports the schema cannot describe
@@ -1455,7 +1921,33 @@ pub fn marked_interface(
     in publics: Slice[u8],
     in marks: Slice[u8],
 ) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in "".as_bytes(), in marks, true)
+    source_interface(
+        in b,
+        in publics,
+        in marks,
+        true,
+        ChunkSeq::new[Header](),
+        empty_interface_origins(),
+    )
+}
+
+pub fn source_interface(
+    in b: Slice[u8],
+    in publics: Slice[u8],
+    in marks: Slice[u8],
+    public_only: bool,
+    sink headers: ChunkSeq[Header],
+    sink origins: InterfaceOrigins,
+) -> ChunkSeq[u8] {
+    interface_render(
+        in b,
+        in publics,
+        in "".as_bytes(),
+        in marks,
+        public_only,
+        sink headers,
+        sink origins,
+    )
 }
 
 // The script lock's interface projections (`world_interface_inputs`): per
@@ -1469,7 +1961,15 @@ pub fn interface_projections(
     in publics: Slice[u8],
     in deps: Slice[u8],
 ) -> ChunkSeq[u8] {
-    interface_render(in b, in publics, in deps, in "".as_bytes(), false)
+    interface_render(
+        in b,
+        in publics,
+        in deps,
+        in "".as_bytes(),
+        false,
+        ChunkSeq::new[Header](),
+        empty_interface_origins(),
+    )
 }
 
 // The end of the NUL-terminated record of `t` that starts at `from`.
@@ -1556,16 +2056,41 @@ fn put_declaration(
     aux: u64,
     heap_free: bool,
 ) {
-    if kind == E_ADT {
-        adt(inout j, in b, in x, q, aux);
-    } else if kind == E_EFFECT {
-        effect(inout j, in b, in x, q);
+    if kind == E_ADT || kind == E_FUNCTION || kind == E_EFFECT {
+        let mut at = q;
+        let (s, l) = text(in b, inout at);
+        let index = header_index(in x, in b[s..s +% l], kind);
+        match x.headers.try_get(index) {
+            Option::Some(h) => {
+                if !h.valid {
+                    unsupported(inout j, in UNSUPPORTED_CONTRACT);
+                    // Falling back to a runtime signature would forget the contract.
+                    j.partial = false;
+                } else if !h.wire.is_empty() {
+                    written_declaration(inout j, in b, in x, kind, q, aux, in h.wire.as_slice());
+                } else if kind == E_EFFECT {
+                    effect(inout j, in b, in x, q, in h);
+                } else if kind == E_ADT {
+                    adt(inout j, in b, in x, q, aux, in h);
+                } else {
+                    function_decl(inout j, in b, in x, q, heap_free, in h);
+                }
+            },
+            Option::None => {
+                let h = empty_header();
+                if kind == E_EFFECT {
+                    effect(inout j, in b, in x, q, in h);
+                } else if kind == E_ADT {
+                    adt(inout j, in b, in x, q, aux, in h);
+                } else {
+                    function_decl(inout j, in b, in x, q, heap_free, in h);
+                }
+            },
+        }
     } else if kind == E_TRAIT {
         trait_decl(inout j, in b, q);
     } else if kind == E_CONFORMANCE {
         conformance(inout j, in b, q);
-    } else {
-        function_decl(inout j, in b, in x, q, heap_free);
     }
 }
 
@@ -1575,10 +2100,14 @@ fn interface_render(
     in deps: Slice[u8],
     in marks: Slice[u8],
     public_only: bool,
+    sink headers: ChunkSeq[Header],
+    sink origins: InterfaceOrigins,
 ) -> ChunkSeq[u8] {
     let mut p: u64 = 0;
     let (pkg_start, pkg_len) = text(in b, inout p);
     let mut x = X {
+        headers,
+        origins,
         pkg_start,
         pkg_len,
         adt_start: ChunkSeq::new[u64](),
@@ -1596,7 +2125,18 @@ fn interface_render(
         x.adt_start.push(s);
         x.adt_len.push(l);
         x.adt_generics.push(num(in b, inout p));
-        x.adt_mode.push(num(in b, inout p));
+        let index = header_index(in x, in b[s..s +% l], E_ADT);
+        let mode = num(in b, inout p);
+        // An endian-qualified scalar can be opaque to the ordinary
+        // collector. Only a checked copy type has a wire layout.
+        x.adt_mode.push(match x.headers.try_get(index) {
+            Option::Some(h) => if !h.wire.is_empty() {
+                h.axes
+            } else {
+                mode | h.axes
+            },
+            Option::None => mode,
+        });
     }
     let effs = num(in b, inout p);
     for _ in 0..effs {
@@ -1677,6 +2217,7 @@ fn interface_render(
     let mut at = at;
     let mut aux = aux;
     add_marked(
+        public_only,
         in b,
         in x,
         in publics,
@@ -1726,26 +2267,38 @@ fn interface_render(
             );
             continue;
         }
+        let kind = word(in kinds.as_slice(), e);
+        let pos = word(in at.as_slice(), e);
+        let index = word(in aux.as_slice(), e);
         let start = word(in starts.as_slice(), e);
         let item = start +% x.pkg_len +% PATH_LENGTH;
         let end = start +% word(in lens.as_slice(), e);
         if let Option::Some(mark) = mark_of(in marks, in pool.as_slice(), item, end -% item) {
             if mark.signature {
-                signature_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+                written_declaration(
+                    inout j,
+                    in b,
+                    in x,
+                    kind,
+                    pos,
+                    index,
+                    in marks[mark.reason..mark.reason_end],
+                );
             } else {
                 unsupported_bytes(inout j, in marks[mark.reason..mark.reason_end]);
             }
             continue;
         }
         let written = j.r#out.len();
+        let references = j.references.len();
         j.partial = false;
         put_declaration(
             inout j,
             in b,
             in x,
-            word(in kinds.as_slice(), e),
-            word(in at.as_slice(), e),
-            word(in aux.as_slice(), e),
+            kind,
+            pos,
+            index,
             promises_heap_free(in marks, in pool.as_slice(), item, end -% item),
         );
         // A declaration the schema cannot describe is compared as written.
@@ -1757,16 +2310,27 @@ fn interface_render(
                 end -% item,
             ) {
                 j.r#out.truncate(written);
-                signature_bytes(inout j, in marks[mark.reason..mark.reason_end]);
+                j.references.truncate(references);
+                written_declaration(
+                    inout j,
+                    in b,
+                    in x,
+                    kind,
+                    pos,
+                    index,
+                    in marks[mark.reason..mark.reason_end],
+                );
             }
         }
     }
     end_object(inout j);
     key(inout j, "external_types");
     begin_object(inout j);
-    if public_only {
-        external_types(inout j, in b, in x, in publics);
-    }
+    external_types(inout j, in b, in x, in publics, public_only);
+    let base = x.adt_start.len();
+    intrinsic_type(inout j, base +% REF_CHUNK, in SEQUENCE);
+    intrinsic_type(inout j, base +% REF_SLICE, in SLICE);
+    intrinsic_type(inout j, base +% REF_TILED, in TILED);
     end_object(inout j);
     end_object(inout j);
     j.r#out
@@ -1779,39 +2343,72 @@ fn put_decimal(inout r#out: ChunkSeq[u8], n: u64) {
     r#out.push(wrapping_u8(DIGIT_ZERO +% n % DECIMAL_RADIX));
 }
 
-// Whether `part` is in `text`.
-fn occurs(in text: Slice[u8], in part: Slice[u8]) -> bool {
-    let mut at: u64 = 0;
-    while at +% part.len() <= text.len() {
-        if cmp_bytes(in text, at, part.len(), in part, 0, part.len()) == 0 {
+fn type_id(in b: Slice[u8], in x: X, a: u64) -> ChunkSeq[u8] {
+    let mut id = ChunkSeq::new[u8]();
+    put_id(
+        inout id,
+        in b,
+        in x,
+        "type",
+        word(in x.adt_start.as_slice(), a),
+        word(in x.adt_len.as_slice(), a),
+    );
+    id
+}
+
+fn referenced(in references: Slice[u64], index: u64) -> bool {
+    for a in references {
+        if a == index {
             return true;
         }
-        at = at +% 1;
     }
     false
 }
 
-// The types the exports written to `j` name and the package does not export (a
-// dependency's, say), each with the arity and mode a release is held to.
-fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
+fn intrinsic_type(inout j.{depth, open, r#out, pretty, references}: J, index: u64, in name: Str) {
+    if referenced(in j.references.as_slice(), index) {
+        key(inout j, in name);
+        begin_object(inout j);
+        key(inout j, "arity");
+        write_u64(inout j.r#out, 1);
+        mode_member(inout j, "mode", MODE_AFFINE);
+        end_object(inout j);
+    }
+}
+
+struct ExternalNames {
+    pool: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    lens: ChunkSeq[u64],
+    adts: ChunkSeq[u64],
+}
+
+// Filter by actual type references. Spelling the same text in a field
+// name, diagnostic or quoted signature cannot add a dependency.
+fn external_names(
+    in b: Slice[u8],
+    in x: X,
+    in publics: Slice[u8],
+    in refs: Slice[u64],
+    public_only: bool,
+) -> ExternalNames {
     let package = b[x.pkg_start..(x.pkg_start +% x.pkg_len)];
-    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut lens: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut adts: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut names = ExternalNames {
+        pool: ChunkSeq::new[u8](),
+        starts: ChunkSeq::new[u64](),
+        lens: ChunkSeq::new[u64](),
+        adts: ChunkSeq::new[u64](),
+    };
     for a in 0..x.adt_start.len() {
-        let mut id: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_id(
-            inout id,
-            in b,
-            in x,
-            "type",
-            word(in x.adt_start.as_slice(), a),
-            word(in x.adt_len.as_slice(), a),
-        );
-        // A builtin type is known to every reader.
-        if !occurs(in id.as_slice(), in package)
-            || dependency_declares(
+        // A synthetic brand keeps its defining package. A prelude type
+        // belongs to std/core. Both enter the interface only at a use.
+        let supplied = x.origins.type_origin(a) != TypeOrigin::TypeFromDeclaration;
+        if (!public_only && !supplied) || !referenced(in refs, a) {
+            continue;
+        }
+        let id = type_id(in b, in x, a);
+        if !supplied
+            && dependency_declares(
                 in publics,
                 in "".as_bytes(),
                 in package,
@@ -1822,29 +2419,36 @@ fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
         {
             continue;
         }
-        let mut quoted: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_str(inout quoted, in id.as_slice(), 0, id.len());
-        if occurs(in j.r#out.as_slice(), in quoted.as_slice()) {
-            starts.push(pool.len());
-            lens.push(id.len());
-            adts.push(a);
-            pool.extend(in id.as_slice());
-        }
+        names.starts.push(names.pool.len());
+        names.lens.push(id.len());
+        names.adts.push(a);
+        names.pool.extend(in id.as_slice());
     }
-    let order = map_order(in pool.as_slice(), in starts, in lens);
+    names
+}
+
+fn external_types(
+    inout j.{depth, open, r#out, pretty, references}: J,
+    in b: Slice[u8],
+    in x: X,
+    in publics: Slice[u8],
+    public_only: bool,
+) {
+    let names = external_names(in b, in x, in publics, in j.references.as_slice(), public_only);
+    let order = map_order(in names.pool.as_slice(), in names.starts, in names.lens);
     for k in 0..order.len() {
         let e = word(in order.as_slice(), k);
-        let a = word(in adts.as_slice(), e);
+        let a = word(in names.adts.as_slice(), e);
         key_bytes(
             inout j,
-            in pool.as_slice(),
-            word(in starts.as_slice(), e),
-            word(in lens.as_slice(), e),
+            in names.pool.as_slice(),
+            word(in names.starts.as_slice(), e),
+            word(in names.lens.as_slice(), e),
         );
         begin_object(inout j);
         key(inout j, "arity");
         put_decimal(inout j.r#out, word(in x.adt_generics.as_slice(), a));
-        member(inout j, "mode", mode_name(word(in x.adt_mode.as_slice(), a)));
+        mode_member(inout j, "mode", word(in x.adt_mode.as_slice(), a));
         end_object(inout j);
     }
 }
@@ -1940,9 +2544,10 @@ fn mark_of(in marks: Slice[u8], in t: Slice[u8], s: u64, l: u64) -> Option[Mark]
 }
 
 // Appends the added records of `marks` whose item the package exports: a
-// trait or model it declares publicly, or a conformance of a public type or
-// trait. Each is written as its mark gives it.
+// public constant, alias, trait or model, or a conformance of a public
+// type or trait. Each is written as its mark gives it.
 fn add_marked(
+    public_only: bool,
     in b: Slice[u8],
     in x: X,
     in publics: Slice[u8],
@@ -1977,7 +2582,12 @@ fn add_marked(
                 BLANKET_SUBJECT.len(),
             )
                 == 0;
-        let public = blanket
+        // Value enum members appear under their full name Group::Member.
+        // A conformance can instead be reached through either of its names.
+        let public = !public_only
+            || blanket
+            || (second < name_end
+                && is_export(in publics, in "".as_bytes(), in marks, first, name_end -% first))
             || is_export(in publics, in "".as_bytes(), in marks, first, second -% first)
             || (second < name_end
                 && is_export(
@@ -2008,6 +2618,29 @@ fn add_marked(
     }
 }
 
+// A generator exports its declared parameters, item and row. Its state
+// machine is private. The reserved state field identifies its owner even
+// when an ordinary user type has a similar name. Inline constructors
+// additionally carry a source offset, which changes with whitespace.
+fn generator_detail(in b: Slice[u8], in frames: Slice[u64], s: u64, l: u64) -> bool {
+    let prefix = INLINE_GENERATOR_PREFIX.len();
+    if l >= prefix && b[s..s +% prefix].eq(in INLINE_GENERATOR_PREFIX.as_bytes()) {
+        return true;
+    }
+    for pos in frames {
+        let mut cursor = pos;
+        let (owner, size) = text(in b, inout cursor);
+        let end = s +% size;
+        if size +% PATH_LENGTH < l
+            && b[s..end].eq(in b[owner..owner +% size])
+            && b[end..end +% PATH_LENGTH].eq(in "::".as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn export_keys(
     in b: Slice[u8],
     in x: X,
@@ -2022,35 +2655,77 @@ fn export_keys(
     let mut kinds: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut aux: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut frames = ChunkSeq::new[u64]();
+    frames.resize(adts, 0);
+    let mut hidden = 0u64;
+    // A linear frame's state is a private continuation enum. Its name
+    // can precede the frame, so collect all state types before exporting.
+    let mut internal = ChunkSeq::new[bool]();
+    internal.resize(adts, false);
     for a in 0..adts {
-        at.push(p);
-        let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "type", s, l);
-        kinds.push(E_ADT);
-        aux.push(a);
+        let q = p;
+        at.push(q);
+        text(in b, inout p);
         skip_generics(in b, inout p);
         num(in b, inout p);
         let n = num(in b, inout p);
+        let mut frame = false;
         for _ in 0..n {
             text(in b, inout p);
             num(in b, inout p);
             let fields = num(in b, inout p);
             for _ in 0..fields {
-                text(in b, inout p);
+                let (field, size) = text(in b, inout p);
+                if b[field..field +% size].eq(in GENERATOR_STATE_FIELD.as_bytes()) {
+                    frame = true;
+                    let mut cursor = p;
+                    if num(in b, inout cursor) == T_NAMED {
+                        let (s, l) = text(in b, inout cursor);
+                        let state = adt_find(in b, in x, s, l);
+                        if state != NONE {
+                            let _ = internal.try_set(state, true);
+                        }
+                    }
+                }
                 skip_ty(in b, inout p);
             }
         }
+        if frame {
+            let _ = frames.try_set(hidden, q);
+            hidden = hidden +% 1;
+            let _ = internal.try_set(a, true);
+        }
+    }
+    // Compact the positions in place. The next public slot is at
+    // or before the declaration we just read.
+    for a in 0..adts {
+        if internal.try_get(a).unwrap_or(false)
+            || x.origins.type_origin(a) != TypeOrigin::TypeFromDeclaration
+        {
+            continue;
+        }
+        let q = word(in at.as_slice(), a);
+        let mut cursor = q;
+        let (s, l) = text(in b, inout cursor);
+        let _ = at.try_set(kinds.len(), q);
+        starts.push(pool.len());
+        put_id(inout pool, in b, in x, "type", s, l);
+        kinds.push(E_ADT);
+        aux.push(a);
         lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
     }
-    for _ in 0..effs {
-        at.push(p);
+    at.truncate(kinds.len());
+    for e in 0..effs {
+        let q = p;
         let (s, l) = text(in b, inout p);
-        starts.push(pool.len());
-        put_id(inout pool, in b, in x, "effect", s, l);
-        lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
-        kinds.push(E_EFFECT);
-        aux.push(0);
+        if !x.origins.prelude_effects.try_get(e).unwrap_or(false) {
+            at.push(q);
+            starts.push(pool.len());
+            put_id(inout pool, in b, in x, "effect", s, l);
+            lens.push(pool.len() -% word(in starts.as_slice(), starts.len() -% 1));
+            kinds.push(E_EFFECT);
+            aux.push(0);
+        }
         num(in b, inout p);
         skip_generics(in b, inout p);
         let n = num(in b, inout p);
@@ -2099,7 +2774,7 @@ fn export_keys(
         let q = p;
         let (s, l) = text(in b, inout p);
         let generated = num(in b, inout p) == 1;
-        if !generated {
+        if !generated && !generator_detail(in b, in frames[0..hidden], s, l) {
             at.push(q);
             starts.push(pool.len());
             put_id(inout pool, in b, in x, "fn", s, l);

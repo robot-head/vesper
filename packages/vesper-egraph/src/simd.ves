@@ -1,0 +1,194 @@
+// Equality saturation over a pure, single-use window of vector SSA.
+// The caller checks shape, ownership and rounding before building a term.
+// Every leaf is an already evaluated value. The accumulator is an SSA
+// number in the node's data, so a fused ternary operation fits the same
+// two-child e-nodes as the integer rules.
+use self::extract::extractor;
+use self::graph::egraph_new;
+use self::rules::{G_NONE, Rules, rules_new};
+use self::run::run_rounds;
+
+enum Node: _ {
+    Input = 0,
+    Product = 1,
+    Accumulate = 2,
+    MulAdd = 3,
+    Swizzle = 4,
+    Widen16 = 5,
+    SumFour32 = 6,
+    DotAdd = 7,
+}
+
+const LEFT: u32 = 0;
+const RIGHT: u32 = 1;
+const ACCUMULATOR: u32 = 0;
+const SATURATION_ROUNDS: u64 = 2;
+const INNER: i64 = 0;
+const OUTER: i64 = 1;
+const COMPOSED: i64 = 2;
+
+fn arities() -> ChunkSeq[u8] {
+    let mut arity = ChunkSeq::new[u8]();
+    arity.push(0); // Input
+    arity.push(2); // Product
+    arity.push(1); // Accumulate
+    arity.push(2); // MulAdd
+    arity.push(1); // Swizzle
+    arity.push(1); // Widen16
+    arity.push(1); // SumFour32
+    arity.push(2); // DotAdd
+    arity
+}
+
+// A byte dot product first zero-extends both bytes. The product fits
+// in u16 and the sum of four products fits in u32. Only the final add
+// can wrap. A signed byte operand would be a different rule.
+fn product_rule(inout rules: Rules, dot: bool) {
+    rules.begin();
+    let x = rules.var(LEFT);
+    let y = rules.var(RIGHT);
+    let x = if dot {
+        rules.node(Node::Widen16, 0, x, 0)
+    } else {
+        x
+    };
+    let y = if dot {
+        rules.node(Node::Widen16, 0, y, 0)
+    } else {
+        y
+    };
+    let p = rules.node(Node::Product, 0, x, y);
+    let p = if dot {
+        rules.node(Node::SumFour32, 0, p, 0)
+    } else {
+        p
+    };
+    rules.dnode(Node::Accumulate, ACCUMULATOR, p, 0);
+    let lhs = rules.end();
+    rules.begin();
+    let x = rules.var(LEFT);
+    let y = rules.var(RIGHT);
+    rules.dnode(if dot { Node::DotAdd } else { Node::MulAdd }, ACCUMULATOR, x, y);
+    let rhs = rules.end();
+    rules.rule(lhs, rhs, G_NONE, 0, 0);
+}
+
+pub fn product_sum(x: u32, y: u32, z: u32, dot: bool) -> Option[(u32, u32, u32)] {
+    let arity = arities();
+    let mut rules = rules_new(in arity);
+    product_rule(inout rules, dot);
+    let mut graph = egraph_new(in arity);
+    let a = graph.add(Node::Input, widen_i64(x), 0, 0);
+    let b = graph.add(Node::Input, widen_i64(y), 0, 0);
+    let a = if dot {
+        graph.add(Node::Widen16, 0, a, 0)
+    } else {
+        a
+    };
+    let b = if dot {
+        graph.add(Node::Widen16, 0, b, 0)
+    } else {
+        b
+    };
+    let p = graph.add(Node::Product, 0, a, b);
+    let p = if dot {
+        graph.add(Node::SumFour32, 0, p, 0)
+    } else {
+        p
+    };
+    let root = graph.add(Node::Accumulate, widen_i64(z), p, 0);
+    let _ = run_rounds(inout graph, in rules, SATURATION_ROUNDS);
+    let mut best = extractor(in graph);
+    if !best.find_best(in graph, root) {
+        return Option::None;
+    }
+    let last = best.len() -% 1;
+    let wanted = if dot { Node::DotAdd } else { Node::MulAdd };
+    if best.op_at(last) != wanted {
+        return Option::None;
+    }
+    let left = best.data_at(widen_u64(best.child_at(last, 0)));
+    let right = best.data_at(widen_u64(best.child_at(last, 1)));
+    Option::Some((wrapping_u32(left), wrapping_u32(right), wrapping_u32(best.data_at(last))))
+}
+
+// Compose two constant index maps. Duplicated indices are allowed. A
+// scalable register has a zero tail. For every possible hardware width,
+// reading a missing intermediate lane must still give zero after fusion.
+// VL is a multiple of the minimum lane count on both SVE and RVV.
+pub fn compose(in inner: Slice[u64], in outer: Slice[u64], minimum: u64) -> Option[ChunkSeq[u64]] {
+    if minimum == 0
+        || (minimum & (minimum -% 1)) != 0
+        || inner.len() != outer.len()
+        || inner.len() < minimum
+    {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::with_capacity[u64](inner.len());
+    for i in 0..outer.len() {
+        let j = outer.try_get(i)?;
+        let k = inner.try_get(j)?;
+        let first = j -% (j & (minimum -% 1));
+        if k >= inner.len() || (first > i && first > k) {
+            return Option::None;
+        }
+        result.push(k);
+    }
+    // A computed right-hand side depends on the literal indices, so the
+    // merge is performed directly. Extract the cheaper equivalent term.
+    let arity = arities();
+    let mut graph = egraph_new(in arity);
+    let value = graph.add(Node::Input, 0, 0, 0);
+    let first = graph.add(Node::Swizzle, INNER, value, 0);
+    let root = graph.add(Node::Swizzle, OUTER, first, 0);
+    let single = graph.add(Node::Swizzle, COMPOSED, value, 0);
+    let _ = graph.union(root, single);
+    let _ = graph.rebuild();
+    let mut best = extractor(in graph);
+    if best.find_best(in graph, root) && best.data_at(best.len() -% 1) == COMPOSED {
+        Option::Some(result)
+    } else {
+        Option::None
+    }
+}
+
+test {
+    @test
+    fn vector_products_preserve_operands() -> bool {
+        for dot in [false, true] {
+            for right in [7, 11] {
+                let Option::Some((a, b, c)) = product_sum(7, right, 3, dot) else {
+                    return false;
+                };
+                if a != 7 || b != right || c != 3 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    @test
+    fn swizzle_respects_missing_lanes() -> bool {
+        let mut inner = ChunkSeq::new[u64]();
+        let mut outer = ChunkSeq::new[u64]();
+        for i in [2, 0, 3, 1] {
+            inner.push(i);
+        }
+        for i in [1, 3, 0, 2] {
+            outer.push(i);
+        }
+        let Option::Some(map) = compose(in inner.as_slice(), in outer.as_slice(), 4) else {
+            return false;
+        };
+        for i in 0..4 {
+            if map.try_get(i).unwrap_or(4) != i {
+                return false;
+            }
+        }
+        match compose(in inner.as_slice(), in outer.as_slice(), 2) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}

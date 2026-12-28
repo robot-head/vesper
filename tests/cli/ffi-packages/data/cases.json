@@ -236,7 +236,7 @@
   {
     "label": "packed source slices",
     "files": {
-      "app/Loom.toml": "[package]\nname = \"@t/ffi-handles\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Ffi[Aead]\", \"Fail\"]\n\n[vsys.w]\npath = \"sys/w.vsys\"\nworkspace_archive = true\n",
+      "app/Loom.toml": "[package]\nname = \"@t/ffi-handles\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Ffi[W]\", \"Fail\"]\n\n[vsys.w]\npath = \"sys/w.vsys\"\nworkspace_archive = true\n",
       "app/src/lib.ves": "use self::sys::w::{w_len};\n\nfn f(in s: Slice[u8]) -> u64 eff [Ffi[W]] { w_len(in s) }",
       "app/sys/w.vsys": "sys module w capability W;\n\nlink static \"w\";\n\nfn w_sum(@len_elems(n) in s: *const [u16], n: usize) -> u64;\nfn w_len(@len_bytes(n) in s: *const [u8], n: usize) -> u64;\n"
     },
@@ -504,6 +504,122 @@
         "stdout": "",
         "stderr": "[E0111] Error: library StdFs has no function 'vstd_fs_nope'\n   ╭─[ app/src/main.ves:2:5 ]\n   │\n 2 │     StdFs::vstd_fs_nope()\n   │     ─────────┬─────────  \n   │              ╰─────────── library StdFs has no function 'vstd_fs_nope'\n───╯\nvesper: 1 package error(s)\n",
         "exit": 1
+      }
+    ]
+  },
+  {
+    "label": "jit answers a heap effect and a trait method",
+    "files": {
+      "app/Loom.toml": "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+      "app/src/main.ves": "pub fn main() -> u64 eff [Alloc] {\n    7\n}\n",
+      "trait.ves": "trait Area { fn area(in self) -> u64; }\ncopy struct Sq { s: u64 }\nimpl Area for Sq { fn area(in self) -> u64 { self.s } }\nfn main() -> u64 { Sq { s: 3 }.area() }\n"
+    },
+    "steps": [
+      {
+        "program": "vesper",
+        "args": [
+          "jit",
+          "app"
+        ],
+        "stdout": "7\n",
+        "stderr": "",
+        "exit": 0
+      },
+      {
+        "program": "vesper",
+        "args": [
+          "jit",
+          "trait.ves"
+        ],
+        "stdout": "3\n",
+        "stderr": "",
+        "exit": 0
+      }
+    ]
+  },
+  {
+    "label": "a generic function without parameters runs at every call",
+    "files": {
+      "app/Loom.toml": "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\"]\n",
+      "app/src/dice.ves": "pub effect Rng {\n    fn draw(bound: u64) -> u64;\n}\n\npub trait Sample {\n    fn sample() -> u64 eff [Rng];\n}\n\npub struct Die {\n    faces: u64,\n}\n\nimpl Sample for Die {\n    fn sample() -> u64 eff [Rng] {\n        Rng::draw(6)\n    }\n}\n",
+      "app/src/main.ves": "use self::dice::{Die, Rng, Sample};\n\nfn roll[T: Sample]() -> u64 eff [Rng] {\n    T::sample()\n}\n\npub fn main() -> u64 {\n    handle Rng state n = 1u64 in {\n        let a = roll[Die]();\n        let b = roll[Die]();\n        let c = roll[Die]();\n        wrapping_add(wrapping_add(wrapping_mul(a, 100), wrapping_mul(b, 10)), c)\n    } with {\n        return(v, s) => v,\n        draw(bound, s, k) => k(s, wrapping_add(s, 1)),\n    }\n}\n"
+    },
+    "steps": [
+      {
+        "program": "vesper",
+        "args": [
+          "run",
+          "app"
+        ],
+        "stdout": "123\n",
+        "stderr": "",
+        "exit": 0
+      },
+      {
+        "program": "vesper",
+        "args": [
+          "build",
+          "app",
+          "-o",
+          "app.bin"
+        ]
+      },
+      {
+        "program": "app.bin",
+        "args": [],
+        "exit": 123
+      }
+    ]
+  },
+  {
+    "label": "a write through a slice of a computed array row is refused",
+    "files": {
+      "app/Loom.toml": "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\"]\n",
+      "app/src/main.ves": "fn bump(inout s: Slice[u64]) {\n    let _ = s.try_set(0, 100);\n}\n\nfn go(i: u64) -> u64 eff [Fail[RuntimeError]] {\n    let mut m = [[1u64, 2, 3], [5, 6, 7]];\n    bump(inout m[i][0..2]);\n    m[1][0]\n}\n\npub fn main() -> u64 {\n    handle Fail[RuntimeError] in {\n        go(1)\n    } with {\n        return v => v,\n        raise(e, _) => 255,\n    }\n}\n"
+    },
+    "steps": [
+      {
+        "program": "vesper",
+        "args": [
+          "build",
+          "app",
+          "-o",
+          "app.bin"
+        ],
+        "error": "the program has no graph for it"
+      }
+    ]
+  },
+  {
+    "label": "a bound closure reads its own captures",
+    "files": {
+      "app/Loom.toml": "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\"]\n",
+      "app/src/main.ves": "struct Pair {\n    x: u64,\n    y: u64,\n}\n\nfn apply(in f: fn(u64) -> u64, x: u64) -> u64 {\n    f(x)\n}\n\nfn shadowed() -> u64 {\n    let n = 1u64;\n    let f = |x: u64| wrapping_add(x, n);\n    let n = 100u64;\n    wrapping_add(apply(in f, 3), n)\n}\n\nfn reassigned() -> u64 {\n    let mut n = 1u64;\n    let f = |x: u64| wrapping_add(x, n);\n    n = 20;\n    let g = |x: u64| wrapping_add(x, n);\n    n = 50;\n    wrapping_add(wrapping_add(wrapping_mul(apply(in f, 0), 2), apply(in g, 0)), n)\n}\n\nfn reassigned_field() -> u64 {\n    let mut p = Pair { x: 1, y: 0 };\n    let f = |v: u64| wrapping_add(v, p.x);\n    p.x = 20;\n    let g = |v: u64| wrapping_add(v, p.x);\n    p.x = 50;\n    wrapping_add(wrapping_add(wrapping_mul(apply(in f, 0), 2), apply(in g, 0)), p.x)\n}\n\nfn main() -> u64 {\n    wrapping_add(shadowed(), wrapping_add(reassigned(), reassigned_field()))\n}\n"
+    },
+    "steps": [
+      {
+        "program": "vesper",
+        "args": [
+          "run",
+          "app"
+        ],
+        "stdout": "248\n",
+        "stderr": "",
+        "exit": 0
+      },
+      {
+        "program": "vesper",
+        "args": [
+          "build",
+          "app",
+          "-o",
+          "app.bin"
+        ]
+      },
+      {
+        "program": "app.bin",
+        "args": [],
+        "exit": 248
       }
     ]
   }
