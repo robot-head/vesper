@@ -29,6 +29,7 @@ use self::recording::{
     do_recorder_check_widget,
     do_recorder_clone,
     do_recorder_dispatch,
+    do_recorder_edited,
     do_recorder_new,
     do_recorder_reject_next_at,
     do_recorder_set_user_state,
@@ -41,6 +42,7 @@ use self::session::{
     do_reconciler_close_check,
     do_reconciler_close_state,
     do_reconciler_commit_check,
+    do_reconciler_edited,
     do_reconciler_force_counters,
     do_reconciler_mark_closed,
     do_reconciler_new,
@@ -398,6 +400,13 @@ pub fn reconciler_adopt(inout r.{m, revision}: Reconciler, in p: Prepared) {
     do_reconciler_adopt(inout r, in p)
 }
 
+// A host that delivers the change event of `subscription` to the app calls this:
+// the next plan then writes that field's Value, even if the view's is unchanged,
+// so an app can clear a field or refuse an edit. Call `recorder_edited` too.
+pub fn reconciler_edited(inout r.{m}: Reconciler, subscription: u64) {
+    do_reconciler_edited(inout r, subscription)
+}
+
 pub fn reconciler_widget(in r: Reconciler, key: u64) -> Option[u64] {
     do_reconciler_widget(in r, key)
 }
@@ -492,6 +501,13 @@ pub fn recorder_check_slot(in rec: Recorder, session: u64, serial: u64) -> Optio
 }
 
 // RecordingBackend::dispatch: the handler of a live registration.
+// The change event of `subscription` reaches the app: a backend that records its
+// patches calls this with `reconciler_edited`, so the write that follows is not
+// refused as redundant.
+pub fn recorder_edited(inout rec.{st}: Recorder, subscription: u64) {
+    do_recorder_edited(inout rec, subscription)
+}
+
 pub fn recorder_dispatch(in rec: Recorder, session: u64, serial: u64) -> Result[u64, BackendFault] {
     do_recorder_dispatch(in rec, session, serial)
 }
@@ -574,4 +590,80 @@ pub fn query_items(in q: Query) -> ChunkSeq[u64] {
 
 pub fn query_values(in q: Query) -> ChunkSeq[u64] {
     do_query_values(in q)
+}
+
+test {
+    use self::codes::{Event, OpTag, Prop, ValueTag, WidgetKind};
+    use self::winui::{winui_publish, winui_stage_prepared};
+
+    const SESSION: u64 = 7;
+    const BUDGET: u64 = 16;
+    const BUDGETS: u64 = 8;
+    const KEY: u64 = 41;
+    const HANDLER: u64 = 2;
+
+    // One input holding "" with a Changed handler.
+    fn empty_input(in reconciler: Reconciler) -> Prepared {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(KEY);
+        words.push(1);
+        words.push(KEY);
+        words.push(WidgetKind::Input);
+        words.push(1);
+        words.push(1);
+        words.push(0);
+        words.push(Prop::Value);
+        words.push(ValueTag::Text);
+        words.push(0);
+        words.push(0);
+        words.push(0);
+        words.push(Event::Changed);
+        words.push(HANDLER);
+        let text = ChunkSeq::new[u8]();
+        reconciler_prepare(in reconciler, true, in words.as_slice(), in text.as_slice())
+    }
+
+    @test
+    fn an_edited_value_is_written_again() -> bool {
+        let mut limits = ChunkSeq::new[u64]();
+        for i in 0..BUDGETS {
+            limits.push(BUDGET);
+        }
+        let mut reconciler = reconciler_new(SESSION, in limits.as_slice());
+        let mut live = recorder_new(in limits.as_slice());
+        let first = empty_input(in reconciler);
+        let Result::Ok(mounted) = winui_stage_prepared(in live, in first) else {
+            return false;
+        };
+        if winui_publish(inout live, in mounted) != Option::None {
+            return false;
+        }
+        reconciler_reserve(inout reconciler, in first);
+        reconciler_adopt(inout reconciler, in first);
+        if prepared_ops(in empty_input(in reconciler)).len() != 0 {
+            return false;
+        }
+        let Option::Some(subscription) = reconciler_subscription(
+            in reconciler,
+            KEY,
+            Event::Changed,
+        ) else {
+            return false;
+        };
+        reconciler_edited(inout reconciler, subscription);
+        recorder_edited(inout live, subscription);
+        let again = empty_input(in reconciler);
+        let ops = prepared_ops(in again);
+        let Option::Some(write) = ops.try_get(0) else {
+            return false;
+        };
+        // The backend takes the write although the view's value is unchanged.
+        ops.len() == 1
+            && write.tag == OpTag::SetSlot
+            && match winui_stage_prepared(in live, in again)
+        {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
 }

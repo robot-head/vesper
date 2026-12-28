@@ -834,16 +834,21 @@ private theorem home_toNat (v : UInt32) : («Vesper».«home» v).toNat = v.toNa
   have eight : (8 : UInt64).toNat = 8 := rfl
   rw [code, UInt64.toNat_mul, wide, eight, Nat.mod_eq_of_lt (by omega)]
 
-/-- The homes the encoder gives SSA values, at `outgoing + home v`, satisfy the
-lowering model's scope invariant in any linked frame that holds them: they are
-word aligned, inside the spill area and pairwise disjoint. -/
+/-- The homes the encoder gives the SSA values live at one point, at
+`outgoing + home (slot n)` for a value `n` in home number `slot n`, satisfy the
+lowering model's scope invariant in any linked frame that holds `count` homes,
+provided no two of those values share a number: they are word aligned, inside
+the spill area and pairwise disjoint. -/
 theorem value_homes_satisfy_scope_invariant (f : LinkedFrame) (outgoing : UInt64) (count : UInt32)
     (words : outgoing.toNat % 8 = 0)
     (holds : outgoing.toNat + count.toNat * 8 ≤ f.spillBytes)
     (fits : f.spillBytes < 2 ^ 64)
+    (slot : Nat → UInt32)
     (homes : List (Nat × LiveHome))
     (assigned : ∀ n off, (n, LiveHome.spill off) ∈ homes →
-      ∃ v : UInt32, v < count ∧ n = v.toNat ∧ off = (outgoing + «Vesper».«home» v).toNat) :
+      slot n < count ∧ off = (outgoing + «Vesper».«home» (slot n)).toNat)
+    (apart : ∀ n₁ o₁ n₂ o₂, (n₁, LiveHome.spill o₁) ∈ homes → (n₂, LiveHome.spill o₂) ∈ homes →
+      n₁ ≠ n₂ → slot n₁ ≠ slot n₂) :
     ScopeInvariant f homes := by
   have place : ∀ v : UInt32, v < count →
       (outgoing + «Vesper».«home» v).toNat = outgoing.toNat + v.toNat * 8 := by
@@ -852,15 +857,17 @@ theorem value_homes_satisfy_scope_invariant (f : LinkedFrame) (outgoing : UInt64
     rw [UInt64.toNat_add, home_toNat, Nat.mod_eq_of_lt (by omega)]
   constructor
   · intro n off member
-    obtain ⟨v, below, _, at_⟩ := assigned n off member
+    obtain ⟨below, at_⟩ := assigned n off member
     have := UInt32.lt_iff_toNat_lt.mp below
-    rw [at_, place v below]
+    rw [at_, place _ below]
     unfold Vesper.ArenaLoweringModel.wordAlignmentBytes
     omega
   · intro n₁ n₂ o₁ o₂ first second differ
-    obtain ⟨v₁, below₁, name₁, at₁⟩ := assigned n₁ o₁ first
-    obtain ⟨v₂, below₂, name₂, at₂⟩ := assigned n₂ o₂ second
-    rw [at₁, at₂, place v₁ below₁, place v₂ below₂]
+    obtain ⟨below₁, at₁⟩ := assigned n₁ o₁ first
+    obtain ⟨below₂, at₂⟩ := assigned n₂ o₂ second
+    have numbers : (slot n₁).toNat ≠ (slot n₂).toNat := fun same =>
+      apart n₁ o₁ n₂ o₂ first second differ (UInt32.toNat_inj.mp same)
+    rw [at₁, at₂, place _ below₁, place _ below₂]
     unfold Vesper.ArenaLoweringModel.wordAlignmentBytes
     omega
 

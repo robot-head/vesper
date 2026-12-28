@@ -44,6 +44,9 @@ use self::wire::{
 pub affine struct Replica {
     id: u64,
     core: ReplogCore,
+    // The term this node was last elected for, or 0: it leads while this is
+    // its current term.
+    led_term: u64,
     last_term: u64,
     last_flag: bool,
     last_index: u64,
@@ -84,6 +87,7 @@ pub fn replica_recover(
     Result::Ok(Replica {
         id,
         core,
+        led_term: 0,
         last_term: 0,
         last_flag: false,
         last_index: 0,
@@ -249,12 +253,13 @@ pub fn replica_vote_on(inout r: Replica, in frame: Slice[u8]) -> bool {
 }
 
 // The caller counts the distinct grants for the campaign, itself included.
-pub fn replica_elect(inout r.{core, id}: Replica, votes: u64, now: u64) -> bool {
+pub fn replica_elect(inout r.{core, id, led_term}: Replica, votes: u64, now: u64) -> bool {
     let id = r.id;
     let term = sw(in r.core.nd_term, id);
     let elected = replog_finish_elect(inout r.core, now, id, term, votes);
     if elected {
         replog_begin_lead(inout r.core, id);
+        r.led_term = term;
     }
     elected
 }
@@ -348,7 +353,8 @@ fn ack_word(in frame: Slice[u8], word: u64) -> u64 {
 
 // Processes the reply to the current term's batch to `peer`, whose last
 // index is `last`. On success `replica_last_flag` says whether this round
-// of leadership goes on.
+// of leadership goes on. A node that does not lead the current term ignores
+// the reply, though a newer term in it is still taken.
 pub fn replica_acknowledge(
     inout r: Replica,
     peer: u64,
@@ -370,7 +376,11 @@ pub fn replica_acknowledge(
     match decoded {
         Option::Some(ack) => {
             let term = sw(in r.core.nd_term, id);
-            if widen_u64(ack.follower_id) != peer || ack.term < term {
+            // A former leader must not count the matches it saw before.
+            if widen_u64(ack.follower_id) != peer
+                || ack.term < term
+                || (ack.term == term && r.led_term != term)
+            {
                 return true;
             }
             let d = replog_on_append_resp(

@@ -1,0 +1,113 @@
+// The optimizer composes shuffles in element units. Turn the resulting
+// byte indices into one constant table for the widest available shuffle.
+// Each selector is relative to the whole vector until code selection.
+use @vesper/cranelift-native::api::WideOp;
+
+const WORD_SHIFT: u32 = 1;
+const DWORD_SHIFT: u32 = 2;
+const CHUNK_SHIFT: u32 = 4;
+const SELECTOR_HIGH_BIT: u8 = 0x80;
+
+// A permutation of whole groups also covers repeated groups and
+// shuffles that operate on wider elements, e.g. two dwords per f64.
+// Leave the input intact if a single group needs finer selection.
+fn group_indices(inout table: ChunkSeq[u8], shift: u32) -> bool {
+    let width = wrapping_shl_u64(1, shift);
+    let low = width -% 1;
+    let mut start: u64 = 0;
+    while start < table.len() {
+        let source = widen_u64(table.try_get(start).unwrap_or(0));
+        if (source & low) != 0 {
+            return false;
+        }
+        for j in 1..width {
+            if widen_u64(table.try_get(start +% j).unwrap_or(0)) != source +% j {
+                return false;
+            }
+        }
+        start = start +% width;
+    }
+    for i in 0..table.len() {
+        let index = if (i & low) == 0 {
+            let byte = table.try_get(i).unwrap_or(0);
+            wrapping_u8(wrapping_shr_u64(widen_u64(byte), shift))
+        } else {
+            0
+        };
+        let _ = table.try_set(i, index);
+    }
+    true
+}
+
+fn local_byte(at: u64, source: u8) -> bool {
+    (at >> CHUNK_SHIFT) == (widen_u64(source) >> CHUNK_SHIFT)
+}
+
+fn local_shuffle(in table: Slice[u8]) -> bool {
+    for i in 0..table.len() {
+        if !local_byte(i, table.try_get(i).unwrap_or(0)) {
+            return false;
+        }
+    }
+    true
+}
+
+// VPSHUFB ignores bits 4 to 6. Set its zero bit in exactly one of
+// the two selectors, according to which half holds the source byte.
+fn half_tables(inout table: ChunkSeq[u8]) {
+    let bytes = table.len();
+    for i in 0..bytes {
+        let byte = table.try_get(i).unwrap_or(0);
+        if local_byte(i, byte) {
+            table.push(SELECTOR_HIGH_BIT);
+        } else {
+            let _ = table.try_set(i, SELECTOR_HIGH_BIT);
+            table.push(byte);
+        }
+    }
+}
+
+// AVX-512BW has a full-width word permute. Index the source word
+// and use the sign bit of that index to select its high byte.
+fn high_byte(source: u8) -> u8 {
+    if (source & 1) != 0 {
+        SELECTOR_HIGH_BIT
+    } else {
+        0
+    }
+}
+
+fn word_tables(inout table: ChunkSeq[u8]) {
+    let bytes = table.len();
+    let mut i: u64 = 0;
+    while i < bytes {
+        let even = table.try_get(i).unwrap_or(0);
+        let odd = table.try_get(i +% 1).unwrap_or(0);
+        let _ = table.try_set(i, even >> WORD_SHIFT);
+        let _ = table.try_set(i +% 1, high_byte(even));
+        table.push(odd >> WORD_SHIFT);
+        table.push(high_byte(odd));
+        i = i +% (1 << WORD_SHIFT);
+    }
+}
+
+pub fn packed_swizzle(inout table: ChunkSeq[u8], zmm: bool, vbmi: bool) -> u32 {
+    if group_indices(inout table, DWORD_SHIFT) {
+        return WideOp::Vpermd;
+    }
+    if zmm && group_indices(inout table, WORD_SHIFT) {
+        return WideOp::Vpermw;
+    }
+    if local_shuffle(in table.as_slice()) {
+        return WideOp::Vpshufb;
+    }
+    if zmm && vbmi {
+        return WideOp::Vpermb;
+    }
+    if zmm {
+        word_tables(inout table);
+    } else {
+        half_tables(inout table);
+    }
+    WideOp::ShuffleBytes
+}

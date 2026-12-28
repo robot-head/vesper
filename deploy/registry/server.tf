@@ -9,6 +9,8 @@ locals {
   user_data = templatefile("${path.module}/cloud-init.yaml", {
     apparmor  = jsonencode(file("${path.module}/runsc.apparmor"))
     caddyfile = jsonencode(templatefile("${path.module}/Caddyfile.tftpl", { domain = var.domain }))
+    limits    = jsonencode(file("${path.module}/caddy-limits.conf"))
+    firewall  = jsonencode(file("${path.module}/web-limits.nft"))
     service   = jsonencode(file("${path.module}/loom-local.service"))
   })
 }
