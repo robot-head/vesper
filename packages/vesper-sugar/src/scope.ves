@@ -18,11 +18,15 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     Ast,
     ConfNode,
+    EX_BLOCK,
+    EX_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
     ImplNode,
     ItemNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
     UseNameNode,
     expr_at,
     list_at,
@@ -42,7 +46,7 @@ use @vesper/front::lex::{
     token_end,
     trivia_kind,
 };
-use self::flow::{Rd, arg_of, clause_of, fn_of, name_byte, name_is, name_len, stmt_of};
+use self::flow::{Rd, arg_of, clause_of, fn_of, name_byte, name_is, name_len, param_of, stmt_of};
 use self::template::{Caps, add, b8, cap_at, cap_count, inc, sort_in, sub, value_at, w32, w64};
 
 const NONE: u64 = 18446744073709551615;
@@ -422,14 +426,27 @@ fn post_order(in ast: Ast, root: u32, inout words: ChunkSeq[ChunkSeq[u64]]) -> C
 // ---------------------------------------------------------------- jumps
 
 // `Control`: jumps as rows (exit, start, end, value start or NONE, value
-// end), `?` as rows (whole start, end, operand start, end).
+// end), `?` and `!?` as rows (whole start, end, operand start, end, whether
+// inside a loop or handled block), and the bodies that handle `Fail` with their
+// NUL-terminated error types.
 struct Ctl {
     scratch: WorkVectors,
     jumps: ChunkSeq[u64],
     questions: ChunkSeq[u64],
     crosses_loop: bool,
     question_in_handler: bool,
+    question_forbidden: bool,
+    fail_spans: ChunkSeq[u64],
+    fail_types: ChunkSeq[u8],
 }
+
+// A `ctl.questions` row: a `?` record's words over the whole operator, then
+// whether it is inside a loop or a handled block.
+const QUESTION_INSIDE: u64 = TRY_WORDS;
+const QUESTION_WORDS: u64 = TRY_WORDS + 1;
+const QUESTION_MARK: u8 = 63;
+// The length of the `!?` operator.
+const REQUIRE_SOME_LEN: u64 = 2;
 
 fn j_n(in ctl: Ctl) -> u64 {
     ctl.jumps.len() / JUMP_WORDS
@@ -536,8 +553,19 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
                 let handler_body = clause_of(in ast, list_at(in ast, expr_node.e, i)).body;
                 sp_push(inout forbidden, rel_s(in ast, handler_body), rel_e(in ast, handler_body));
             }
-            if name_is(in ast, effect_of(in ast, expr_node.a).name, in "Region".as_bytes()) {
+            let handled = effect_of(in ast, expr_node.a);
+            if name_is(in ast, handled.name, in "Region".as_bytes()) {
                 sp_push(inout forbidden, rel_s(in ast, expr), rel_e(in ast, expr));
+            } else if name_is(in ast, handled.name, in "Fail".as_bytes())
+                && list_len(in ast, handled.args) == 1
+            {
+                sp_push(
+                    inout ctl.fail_spans,
+                    rel_s(in ast, expr_node.d),
+                    rel_e(in ast, expr_node.d),
+                );
+                type_text(inout ctl.fail_types, in ast, list_at(in ast, handled.args, 0));
+                ctl.fail_types.push(0);
             }
         } else if kind == 9 {
             tries.push(rel_s(in ast, expr));
@@ -611,7 +639,6 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
             );
         }
     }
-    return_vector[u64](inout ctl.scratch.words, sink forbidden);
     let mut try_row: u64 = 0;
     loop {
         if try_row >= tries.len() {
@@ -627,16 +654,32 @@ fn jumps(in body: ChunkSeq[u8], inout ctl: Ctl) -> Sc {
                 w64(in tries, add(try_row, TRY_OPERAND)),
                 sub(end, 1),
             );
+            let mut whole_end = end;
+            if b8(in body, sub(end, 1)) != QUESTION_MARK {
+                let (_, whole) = grouped(in body, in toks, operand_end, end);
+                whole_end = whole;
+            }
             ctl.questions.push(start);
-            ctl.questions.push(end);
+            ctl.questions.push(whole_end);
             ctl.questions.push(operand);
             ctl.questions.push(operand_end);
+            ctl.questions.push(
+                if enclosed(in loops, start, end) || enclosed(in handlers, start, end) {
+                    1
+                } else {
+                    0
+                }
+            );
             if enclosed(in handlers, start, end) {
                 ctl.question_in_handler = true;
+            }
+            if enclosed(in forbidden, start, end) {
+                ctl.question_forbidden = true;
             }
         }
         try_row = add(try_row, TRY_WORDS);
     }
+    return_vector[u64](inout ctl.scratch.words, sink forbidden);
     return_vector[u64](inout ctl.scratch.words, sink closures);
     return_vector[u64](inout ctl.scratch.words, sink tries);
     return_vector[u64](inout ctl.scratch.words, sink toks);
@@ -703,6 +746,9 @@ pub fn recover_scope_jumps(
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
+        question_forbidden: false,
+        fail_spans: ChunkSeq::new[u64](),
+        fail_types: ChunkSeq::new[u8](),
     };
     if jumps(in body, inout control).failed
         || j_n(in control) == 0
@@ -1019,6 +1065,8 @@ struct Amb {
     result: ChunkSeq[u8],
     result_is_source: bool,
     result_is_option: bool,
+    result_is_result: bool,
+    result_error: ChunkSeq[u8],
 }
 
 fn push_u64_dec(inout r#out: ChunkSeq[u8], n: u64) {
@@ -1130,6 +1178,82 @@ pub fn has_row(in rows: ChunkSeq[u8], in row: ChunkSeq[u8]) -> bool {
     }
 }
 
+const RESULT_TYPE_ARGS: u64 = 2;
+
+fn sym_in(in syms: Slice[u32], sym: u32) -> bool {
+    for i in 0..syms.len() {
+        match syms.try_get(i) {
+            Option::Some(found) => {
+                if found == sym {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// Whether `ty` is a function type that can raise `Fail`.
+fn may_raise(in ast: Ast, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let node = type_at(in ast, ty);
+    if node.kind != TYPE_FUNCTION || node.c == none() {
+        return false;
+    }
+    let effects = effects_of(in ast, node.c);
+    if effects.tail != none() {
+        return true;
+    }
+    for i in 0..list_len(in ast, effects.instances) {
+        let effect = effect_of(in ast, list_at(in ast, effects.instances, i));
+        if name_is(in ast, effect.name, in "Fail".as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Where a `?` of a captured scope goes: `Fail`, out of the function, or
+// either, which the source does not say.
+copy enum QuestionExit {
+    QuestionRaises,
+    QuestionReturns,
+    QuestionUnclear,
+}
+
+// The exit of the `?` at `start..end` in a function whose result is not an
+// `Option`: it raises when a matching `Fail` is in scope, and else returns the
+// `Err` of a `Result`.
+fn question_exit(in amb: Amb, in ctl: Ctl, start: u64, end: u64) -> QuestionExit {
+    let mut fails = amb.row_count != 0;
+    let mut matching = amb.result_is_result && has_row(in amb.rows, in amb.result_error);
+    let mut at: u64 = 0;
+    for handler in 0..sp_n(in ctl.fail_spans.as_slice()) {
+        let mut error = ChunkSeq::new[u8]();
+        while at < ctl.fail_types.len() && b8(in ctl.fail_types, at) != 0 {
+            error.push(b8(in ctl.fail_types, at));
+            at = inc(at);
+        }
+        at = inc(at);
+        if covers(sp_s(in ctl.fail_spans, handler), sp_e(in ctl.fail_spans, handler), start, end) {
+            fails = true;
+            if amb.result_is_result && has_row(in amb.result_error, in error) {
+                matching = true;
+            }
+        }
+    }
+    if matching || fails && !amb.result_is_result {
+        QuestionExit::QuestionRaises
+    } else if !fails && amb.result_is_result {
+        QuestionExit::QuestionReturns
+    } else {
+        QuestionExit::QuestionUnclear
+    }
+}
+
 fn ambient(
     in source: ChunkSeq[u8],
     in foreign_linear: ChunkSeq[u8],
@@ -1139,6 +1263,8 @@ fn ambient(
         result,
         result_is_option,
         result_is_source,
+        result_is_result,
+        result_error,
         row_count,
         rows,
         scratch.bytes,
@@ -1336,7 +1462,62 @@ fn ambient(
         }
     }
     return_vector[u64](inout amb.scratch.words, sink frames);
-    let _ = tail;
+    if tail != none() {
+        return sc_err(
+            in "exit-aware scope cannot run its cleanup in a function with an open effect row"
+                .as_bytes()
+        );
+    }
+    // A function value keeps the handlers of the place that wrote it, so its
+    // `Fail` passes the handler a scope adds.
+    let mut raising = take_vector[u32](inout amb.scratch.ids);
+    let outer = fn_of(in ast, found);
+    for i in 0..list_len(in ast, outer.params) {
+        let param = param_of(in ast, list_at(in ast, outer.params, i));
+        if may_raise(in ast, param.ty) {
+            raising.push(param.name);
+        }
+    }
+    if !raising.is_empty() {
+        // The scope runs from the call to the end of the block around it.
+        let mut scope_end = widen_u64(expr_at(in ast, func.body).end);
+        for order_index in 0..order.len() {
+            let expr = match order.try_get(order_index) {
+                Option::Some(expr) => expr,
+                Option::None => none(),
+            };
+            let expr_node = expr_at(in ast, expr);
+            let end = widen_u64(expr_node.end);
+            if expr_node.kind == EX_BLOCK
+                && end < scope_end
+                && covers(widen_u64(expr_node.start), end, call_start, call_end)
+            {
+                scope_end = end;
+            }
+        }
+        for order_index in 0..order.len() {
+            let expr = match order.try_get(order_index) {
+                Option::Some(expr) => expr,
+                Option::None => none(),
+            };
+            let expr_node = expr_at(in ast, expr);
+            if expr_node.kind == EX_NAME
+                && covers(
+                    call_start,
+                    scope_end,
+                    widen_u64(expr_node.start),
+                    widen_u64(expr_node.end),
+                )
+                && sym_in(in raising.as_slice(), expr_node.a)
+            {
+                return sc_err(
+                    in "exit-aware scope cannot run its cleanup when a function parameter raises; use the parameter outside the scope"
+                        .as_bytes()
+                );
+            }
+        }
+    }
+    return_vector[u32](inout amb.scratch.ids, sink raising);
     for i in 0..instances.len() {
         let effect_index = match instances.try_get(i) {
             Option::Some(raw_effect) => raw_effect,
@@ -1523,6 +1704,14 @@ fn ambient(
     amb.result_is_option = result != none()
         && type_at(in ast, result).kind == 1
         && name_is(in ast, type_at(in ast, result).a, in "Option".as_bytes());
+    amb.result_is_result = result != none()
+        && type_at(in ast, result).kind == TYPE_NAMED
+        && name_is(in ast, type_at(in ast, result).a, in "Result".as_bytes())
+        && list_len(in ast, type_at(in ast, result).b) == RESULT_TYPE_ARGS;
+    if amb.result_is_result {
+        let error = list_at(in ast, type_at(in ast, result).b, 1);
+        type_text(inout amb.result_error, in ast, error);
+    }
     sc_ok()
 }
 
@@ -1866,6 +2055,9 @@ pub fn lower(
         questions: ChunkSeq::new[u64](),
         crosses_loop: false,
         question_in_handler: false,
+        question_forbidden: false,
+        fail_spans: ChunkSeq::new[u64](),
+        fail_types: ChunkSeq::new[u8](),
     };
     let jumped = jumps(in body, inout ctl);
     if jumped.failed {
@@ -1887,6 +2079,8 @@ pub fn lower(
         result: ChunkSeq::new[u8](),
         result_is_source: false,
         result_is_option: false,
+        result_is_result: false,
+        result_error: ChunkSeq::new[u8](),
     };
     let ambient_sc = ambient(in source, in foreign_linear, call_start, call_end, inout amb);
     if ambient_sc.failed {
@@ -1899,7 +2093,45 @@ pub fn lower(
                 .as_bytes()
         );
     }
-    let relay_return = ctl.crosses_loop || option_try;
+    // The rows of `ctl.questions` whose `?` returns from the function.
+    let mut returning = ChunkSeq::new[u64]();
+    let mut question: u64 = 0;
+    loop {
+        if question >= ctl.questions.len() {
+            break;
+        }
+        let exit = if option_try {
+            QuestionExit::QuestionReturns
+        } else {
+            question_exit(
+                in amb,
+                in ctl,
+                w64(in ctl.questions, add(question, TRY_START)),
+                w64(in ctl.questions, add(question, TRY_END)),
+            )
+        };
+        match exit {
+            QuestionExit::QuestionRaises => {},
+            QuestionExit::QuestionReturns => returning.push(question),
+            QuestionExit::QuestionUnclear => {
+                return sc_err(
+                    in "use an explicit match for `?` in a scope: its function neither returns the error nor declares `Fail` for it"
+                        .as_bytes()
+                );
+            },
+        }
+        question = add(question, QUESTION_WORDS);
+    }
+    if !returning.is_empty() && ctl.question_forbidden {
+        return sc_err(in "invalid control transfer across a handler or region boundary".as_bytes());
+    }
+    // Only a `return` or `?` inside a loop or handled block goes through an
+    // effect; elsewhere it leaves by `break` like any other exit.
+    let mut relay_return = ctl.crosses_loop;
+    for row in 0..returning.len() {
+        relay_return = relay_return
+            || w64(in ctl.questions, add(w64(in returning, row), QUESTION_INSIDE)) != 0;
+    }
     let mut effect = ChunkSeq::new[u8]();
     cat(inout effect, in "VesperScope");
     cat_seq(inout effect, in mark);
@@ -1914,6 +2146,9 @@ pub fn lower(
             kinds.push(exit);
         }
     }
+    if !relay_return && !returning.is_empty() && exit_known(in kinds, X_RETURN) == NONE {
+        kinds.push(X_RETURN);
+    }
     let kind_count = kinds.len();
     let mut value = ChunkSeq::new[u8]();
     cat_seq(inout value, in mark);
@@ -1923,12 +2158,10 @@ pub fn lower(
     cat(inout err, in "error");
     let mut head = take_vector[u8](inout rendered.scratch.bytes);
     let mut foot = ChunkSeq::new[u8]();
+    if (relay_return || !returning.is_empty()) && !amb.result_is_source {
+        return sc_err(in "scope exit requires an explicit named or tuple payload type".as_bytes());
+    }
     if relay_return {
-        if !amb.result_is_source {
-            return sc_err(
-                in "scope exit requires an explicit named or tuple payload type".as_bytes()
-            );
-        }
         cat(inout head, in "handle ");
         cat_seq(inout head, in label);
         cat(inout head, in ": ");
@@ -2138,29 +2371,88 @@ pub fn lower(
         return_vector[u8](inout rendered.scratch.bytes, sink right);
     }
     return_vector[u8](inout rendered.scratch.bytes, sink hash);
-    if option_try {
-        let mut question: u64 = 0;
-        loop {
-            if question >= ctl.questions.len() {
-                break;
-            }
-            let whole_end = w64(in ctl.questions, add(question, TRY_END));
-            let operand_start = w64(in ctl.questions, add(question, TRY_OPERAND));
-            let start = add(body_start, operand_start);
-            let mut open = ChunkSeq::new[u8]();
-            cat(inout open, in "(match (");
-            push_change(inout edits, inout pool, start, start, in open, false);
-            let question_mark = sub(add(body_start, whole_end), 1);
-            let mut close = ChunkSeq::new[u8]();
-            cat(inout close, in ") { Option::Some(");
-            cat_seq(inout close, in value);
-            cat(inout close, in ") => ");
-            cat_seq(inout close, in value);
+    // How a `?` leaves: the text before and after the value it returns with.
+    let mut leave = ChunkSeq::new[u8]();
+    let mut left_off = ChunkSeq::new[u8]();
+    if relay_return {
+        cat_seq(inout leave, in label);
+        cat(inout leave, in ".leave(");
+        cat(inout left_off, in ")");
+    } else if !returning.is_empty() {
+        let mut exit_name = ChunkSeq::new[u8]();
+        cat_seq(inout exit_name, in mark);
+        cat(inout exit_name, in "exit");
+        cat(inout leave, in "{ let ");
+        cat_seq(inout leave, in exit_name);
+        cat(inout leave, in ": ");
+        cat_seq(inout leave, in amb.result);
+        cat(inout leave, in " = ");
+        cat(inout left_off, in "; break ");
+        let encoded = encode(exit_known(in kinds, X_RETURN), kind_count, in exit_name);
+        cat_seq(inout left_off, in encoded);
+        cat(inout left_off, in " }");
+    }
+    for row in 0..returning.len() {
+        let question = w64(in returning, row);
+        let whole_end = add(body_start, w64(in ctl.questions, add(question, TRY_END)));
+        let operand_start = w64(in ctl.questions, add(question, TRY_OPERAND));
+        let operand_end = w64(in ctl.questions, add(question, TRY_OPERAND_END));
+        let start = add(body_start, operand_start);
+        let mut open = ChunkSeq::new[u8]();
+        cat(inout open, in "(match (");
+        push_change(inout edits, inout pool, start, start, in open, false);
+        // `v?` ends with its `?`; `v !? e` is an operand that ends with `!?`
+        // and the error it returns.
+        let required = b8(in body, sub(w64(in ctl.questions, add(question, TRY_END)), 1))
+            != QUESTION_MARK;
+        let mut close = ChunkSeq::new[u8]();
+        cat(inout close, in ") { ");
+        if option_try || required {
+            cat(inout close, in "Option::Some(");
+        } else {
+            cat(inout close, in "Result::Ok(");
+        }
+        cat_seq(inout close, in value);
+        cat(inout close, in ") => ");
+        cat_seq(inout close, in value);
+        if option_try {
             cat(inout close, in ", Option::None => ");
-            cat_seq(inout close, in label);
-            cat(inout close, in ".leave(Option::None), })");
-            push_change(inout edits, inout pool, question_mark, inc(question_mark), in close, true);
-            question = add(question, TRY_WORDS);
+            cat_seq(inout close, in leave);
+            cat(inout close, in "Option::None");
+            cat_seq(inout close, in left_off);
+            cat(inout close, in ", })");
+        } else if required {
+            cat(inout close, in ", Option::None => ");
+            cat_seq(inout close, in leave);
+            cat(inout close, in "Result::Err(");
+        } else {
+            cat(inout close, in ", Result::Err(");
+            cat_seq(inout close, in err);
+            cat(inout close, in ") => ");
+            cat_seq(inout close, in leave);
+            cat(inout close, in "Result::Err(");
+            cat_seq(inout close, in err);
+            cat(inout close, in ")");
+            cat_seq(inout close, in left_off);
+            cat(inout close, in ", })");
+        }
+        if required && !option_try {
+            let operator_end = add(body_start, operand_end);
+            push_change(
+                inout edits,
+                inout pool,
+                sub(operator_end, REQUIRE_SOME_LEN),
+                operator_end,
+                in close,
+                true,
+            );
+            let mut tail = ChunkSeq::new[u8]();
+            cat(inout tail, in ")");
+            cat_seq(inout tail, in left_off);
+            cat(inout tail, in ", })");
+            push_change(inout edits, inout pool, whole_end, whole_end, in tail, false);
+        } else {
+            push_change(inout edits, inout pool, sub(whole_end, 1), whole_end, in close, true);
         }
     }
     push_change(inout edits, inout pool, body_end, body_end, in foot, false);
