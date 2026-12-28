@@ -16,6 +16,8 @@ use self::{
     UnavailableEvidence,
     UnavailableReason,
 };
+use @vesper/bench-abi::{LAYOUT_COUNT, LINE_BYTES};
+use self::arithmetic::{COUNTER_48, MODULUS_48, delta48};
 use self::stats::{Limit, Verdict, cadd, do_paired_sample_new};
 use self::util::{
     BP_SCALE,
@@ -52,8 +54,7 @@ use self::wide::{
 // The widest counter, in bits.
 const MAX_COUNTER_WIDTH: u64 = 64;
 // layout_offset_bytes: one of 64 cache lines in [0, 4096).
-const OFFSET_LINE_MASK: u64 = 63;
-const CACHE_LINE_BYTES: u64 = 64;
+const OFFSET_LINE_MASK: u64 = LAYOUT_COUNT - 1;
 // Layout: heap offsets are 256 steps of HEAP_OFFSET_STEP bytes, stack
 // padding 64 frames of STACK_FRAME_BYTES, env padding below MAX_ENV_PADDING.
 const HEAP_OFFSET_STEPS: u64 = 256;
@@ -104,11 +105,19 @@ pub fn do_modular_counter_delta(start: u64, end: u64, width_bits: u8) -> u64 eff
     if width == MAX_COUNTER_WIDTH {
         return (end -% start);
     }
-    let modulus = pow2(width);
+    let modulus = if width_bits == COUNTER_48 {
+        MODULUS_48
+    } else {
+        pow2(width)
+    };
     if start >= modulus || end >= modulus {
         Fail::raise(PortError::CounterValueOutOfRange);
     }
-    rem(sub(add(end, modulus), start), modulus)
+    if width_bits == COUNTER_48 {
+        delta48(start, end)
+    } else {
+        rem(sub(add(end, modulus), start), modulus)
+    }
 }
 
 // SplitMix64 increment and finalizer multipliers.
@@ -127,7 +136,7 @@ fn mix(x: u64) -> u64 {
 
 pub fn do_layout_offset_bytes(seed: u64, epoch: u64) -> u32 {
     let z = mix(seed +% (epoch *% SplitMix::Gamma));
-    wrapping_u32(mul(z & OFFSET_LINE_MASK, CACHE_LINE_BYTES))
+    wrapping_u32(mul(z & OFFSET_LINE_MASK, LINE_BYTES))
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +146,50 @@ pub fn do_layout_offset_bytes(seed: u64, epoch: u64) -> u32 {
 fn splitmix64(st: u64) -> (u64, u64) {
     let s = st +% SplitMix::Gamma;
     (s, mix(s))
+}
+
+// A partial Fisher-Yates shuffle draws distinct lines before any
+// repeats. Generate once, outside every measured interval.
+pub fn code_offsets(seed: u64, count: u64) -> ChunkSeq[u32] {
+    let mut chosen = ChunkSeq::with_capacity[u32](LAYOUT_COUNT);
+    for line in 0..LAYOUT_COUNT {
+        chosen.push(wrapping_u32(line *% LINE_BYTES));
+    }
+    let mut state = seed;
+    let n = min_u64(count, LAYOUT_COUNT);
+    for i in 0..n {
+        let (next, random) = splitmix64(state);
+        state = next;
+        let index = i +% rem(random, LAYOUT_COUNT -% i);
+        let offset = chosen.try_get(index).unwrap_or(0);
+        let first = chosen.try_get(i).unwrap_or(0);
+        let _ = chosen.try_set(index, first);
+        let _ = chosen.try_set(i, offset);
+    }
+    while chosen.len() > n {
+        let _ = chosen.pop();
+    }
+    chosen
+}
+
+test {
+    fn test_all_code_offsets() -> bool {
+        let a = code_offsets(123, LAYOUT_COUNT);
+        let b = code_offsets(123, LAYOUT_COUNT);
+        let mut seen: u64 = 0;
+        for i in 0..LAYOUT_COUNT {
+            let x = a.try_get(i).unwrap_or(1);
+            if x != b.try_get(i).unwrap_or(1) || widen_u64(x) % LINE_BYTES != 0 {
+                return false;
+            }
+            let line = widen_u64(x) / LINE_BYTES;
+            if line >= LAYOUT_COUNT {
+                return false;
+            }
+            seen = seen | wrapping_shl_u64(1, wrapping_u32(line));
+        }
+        seen == 18446744073709551615
+    }
 }
 
 pub fn do_layout_plan(seed: u64, run: u32) -> LayoutPlan {

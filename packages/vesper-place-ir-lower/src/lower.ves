@@ -17,6 +17,7 @@
 use @vesper/check-core-typing::relations::unresolved;
 use @vesper/check-data::input::{Ctx, ctx_new};
 use @vesper/check-data::names::{
+    BLACK_BOX,
     LAZY_DRIVE_PREFIX,
     LAZY_FORCE_PREFIX,
     Names,
@@ -230,7 +231,7 @@ const TRY_GET_MUT_METHOD: Str = "try_get_mut";
 // `$`, which ends a closed foreign operation's open name.
 const DOLLAR: u8 = 36;
 // The callee of a region-backed `TiledSeq` constructor.
-const WITH_REGION_CALL: Str = "TiledSeq::with_region";
+pub const WITH_REGION_CALL: Str = "TiledSeq::with_region";
 const X_FOREIGN: u8 = 0;
 const X_LITERAL: u8 = 1;
 pub const X_NAME: u8 = 2;
@@ -1070,6 +1071,11 @@ fn scalar_constant(in l: L, func: FnR) -> Option[Ex] {
 // ----- emitting -------------------------------------------------------------------
 
 fn state_action(in l: L, op: u8, ops_start: u64, fallible: bool) -> bool {
+    // Even an unused black_box has to observe its operand. Thread the state
+    // token through it so equality saturation cannot fold or drop that use.
+    if op == Op::Unary {
+        return fallible || l.ctx.names.spells(n32(sop(in l, ops_start)), in BLACK_BOX.as_bytes());
+    }
     if op == Op::Bind
         || op == Op::Write
         || op == Op::Call
@@ -9590,23 +9596,20 @@ fn region_record(in l: L, region_cap: u32) -> u32 {
     NONE32
 }
 
-// A native build has no value for a region, so a function that only carries
-// regions, naming none of their capabilities in its body, is compiled without
-// its `Region` effects. A function that does name one keeps them, and the
-// code generator refuses its calls. Runs after the effect rows are
-// normalized.
+// A region carried by a TiledSeq needs no extra argument in the native
+// ABI. Erase just those capabilities after row normalization. Keep the
+// other effects, including the ISA required by a vectorized helper and
+// the error type of a fallible parser. A function naming the capability
+// itself still needs its handler and keeps its whole row.
 pub fn erase_carried_regions(inout l: L) {
     if !l.native_word_regions {
         return;
     }
-    let effects = ChunkSeq::new[EffNode]();
-    let arguments = ChunkSeq::new[u32]();
-    let empty = l.ctx.types.mk_row(in effects, in arguments, 0);
     for fi in 0..l.ast.fns.len() {
         match l.ast.fns.try_get(fi) {
             Option::Some(f) => if carries_regions_only(in l, f) {
                 let mut carried = f;
-                carried.effects = empty;
+                carried.effects = without_regions(inout l, f.effects);
                 carried.cap_count = 0;
                 let _set = l.ast.fns.try_set(fi, carried);
             },
@@ -9615,21 +9618,47 @@ pub fn erase_carried_regions(inout l: L) {
     }
 }
 
-// Whether `f` declares only `Region` effects, each with a capability that its
-// body does not name.
+fn without_regions(inout l.{ctx.names, ctx.types}: L, effects: u32) -> u32 {
+    let row = l.ctx.types.row(effects);
+    let mut kept = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let effect = l.ctx.types.effect_at(add(w(row.a), i));
+        if l.ctx.names.spells(effect.name, in REGION_EFFECT.as_bytes()) {
+            continue;
+        }
+        let first = n32(args.len());
+        for j in 0..w(effect.n) {
+            args.push(l.ctx.types.effect_arg(effect, j));
+        }
+        kept.push(EffNode { label: effect.label, name: effect.name, a: first, n: effect.n });
+    }
+    l.ctx.types.mk_row(in kept, in args, 0)
+}
+
+// Every labelled capability must name a region that the body only carries.
 fn carries_regions_only(in l: L, f: FnR) -> bool {
     if f.cap_count == 0 || !f.has_body {
         return false;
     }
     let row = l.ctx.types.row(f.effects);
-    if row.tail != 0 || w(row.n) != f.cap_count {
+    if row.tail != 0 {
         return false;
     }
+    let mut regions: u64 = 0;
     for i in 0..w(row.n) {
         let effect = l.ctx.types.effect_at(add(w(row.a), i));
-        if !l.ctx.names.spells(effect.name, in REGION_EFFECT.as_bytes()) {
+        if l.ctx.names.spells(effect.name, in REGION_EFFECT.as_bytes()) {
+            if effect.label == 0 || effect.n != 0 {
+                return false;
+            }
+            regions = regions +% 1;
+        } else if effect.label != 0 {
             return false;
         }
+    }
+    if regions != f.cap_count {
+        return false;
     }
     let body = l.ast.ex(f.body);
     for i in 0..l.ast.exs.len() {

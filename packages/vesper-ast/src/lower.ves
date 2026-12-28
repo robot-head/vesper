@@ -24,10 +24,12 @@ use @vesper-std/intern::{Interner, symbol_from_id};
 use @vesper/check-data::names::{
     ARRAY_EXPANSION_LIMIT,
     ARRAY_LENGTH_MARKER,
+    BLACK_BOX,
     CHECKED_INDEX,
     CHECKED_INDEX_MUT,
     HANDLER_HEAD,
     HANDLER_SELECTION,
+    METRONOME_BLACK_BOX,
     OR_PATTERN,
     PATTERN_REST,
     RECEIVER_MARKER_PREFIX,
@@ -45,6 +47,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::REGION_GENERIC_BOUND;
 use @vesper/front::{P, Tokens};
+use @vesper/front::bench::BENCH_ATTRIBUTE;
 use @vesper/front::diag::{diag_push_limit, diags_new, oversize_diag};
 use @vesper/front::kinds::{
     k_affine,
@@ -351,6 +354,7 @@ use self::{
     type_at,
     type_name,
 };
+use self::benchmark::{BENCH_MARK, lower_aligned_input, region_loans};
 use self::effect_aliases::expand_effect_aliases;
 use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
@@ -2476,14 +2480,18 @@ fn lint_attr(inout l: L) -> bool {
     true
 }
 
-// `Parser::test_attr`.
-fn consume_test_attr(inout l: L) -> bool {
+// Test and benchmark attributes stay in the declaration's source span.
+fn consume_run_attr(inout l: L) -> bool {
     if at(in l, k_at())
         && (at_word(in l, 1, w_test())
+            || at_text(in l, 1, in BENCH_ATTRIBUTE)
             || at_word(in l, 1, w_test_case())
             || at_word(in l, 1, w_case())
             || at_word(in l, 1, w_fuzz_prop()))
     {
+        if at_text(in l, 1, in BENCH_ATTRIBUTE) {
+            let _ = l.ast.names.intern(in BENCH_MARK);
+        }
         bump(inout l);
         bump(inout l);
         if at(in l, k_l_paren()) {
@@ -2568,6 +2576,7 @@ fn pub_item_follows(in l: L) -> bool {
         || at_lint_attr(in l, 1)
         || at_inspect(in l, 1)
         || at_realtime(in l, 1)
+        || (nth(in l, 1) == k_at() && at_text(in l, 2, in BENCH_ATTRIBUTE))
         || at_sentinel_packed(in l, 1)
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
@@ -2796,7 +2805,8 @@ fn declaration(inout l: L) -> u32 {
         bump(inout l);
     }
     let mut fip = false;
-    let mut has_test_attr = false;
+    let mut has_run_attr = false;
+    let mut benchmark = false;
     let mut realtime = false;
     let mut exported = false;
     let mut inspect = false;
@@ -2831,8 +2841,11 @@ fn declaration(inout l: L) -> u32 {
             packed = true;
             continue;
         }
-        if consume_test_attr(inout l) {
-            has_test_attr = true;
+        if at(in l, k_at()) && at_text(in l, 1, in BENCH_ATTRIBUTE) {
+            benchmark = true;
+        }
+        if consume_run_attr(inout l) {
+            has_run_attr = true;
             continue;
         }
         if at(in l, k_at()) && at_word(in l, 1, w_export()) && nth(in l, 2) != k_l_paren() {
@@ -3119,10 +3132,14 @@ fn declaration(inout l: L) -> u32 {
         });
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
+        let first = l.ast.exprs.len();
         let f = function(inout l, false, fip);
+        if benchmark {
+            lower_aligned_input(inout l, f, first);
+        }
         if realtime {
             realtime_callback(inout l, f, start);
-        } else if public || fip || has_test_attr || inspect {
+        } else if public || fip || has_run_attr || inspect {
             set_fn_start(inout l, f, start);
         }
         item_node(inout l, 2, f)
@@ -8475,6 +8492,8 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 // the same handler as a call.
 const SCOPED_CALLEE: Str = "Region::scoped";
 const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
+const REGION_KIB: Str = "kib";
+const BYTES_PER_KIB: u64 = 1024;
 const MAX_REGION_CAPACITY: u64 = 1073741824;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
@@ -8537,20 +8556,46 @@ fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
 
 fn expr_arg_capacity(in l: L, arg_id: u32) -> u64 {
     if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
-        let e = ex(in l, arg.expr);
+        let mut e = ex(in l, arg.expr);
+        let mut scale: u64 = 1;
+        // The region bound is literal. Never erase a receiver, an argument
+        // with effects or a call such as user_size().kib().
+        if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
+            let method = ex(in l, e.a);
+            if method.kind == EX_FIELD
+                && l.ast.names.symbol_eq(symbol_from_id(method.b), in REGION_KIB)
+            {
+                e = ex(in l, method.a);
+                scale = BYTES_PER_KIB;
+            }
+        }
         if e.kind == EX_LITERAL {
             let v = lit_at(in l.ast, e.a);
             if v.kind == LIT_INT
                 && !v.neg
                 && v.hi == 0
                 && v.bits > 0
-                && v.bits <= MAX_REGION_CAPACITY
+                && v.bits <= MAX_REGION_CAPACITY / scale
             {
-                return v.bits;
+                return v.bits *% scale;
             }
         }
     }
     0
+}
+
+// Preserve an explicit intrinsic type argument as a checked ascription.
+// The generated binding is hygienic and evaluates a linear operand once.
+fn typed_barrier(inout l: L, start: u64, end: u64, op: u32, ty: u32, value: u32) -> u32 {
+    let binder = generated_binder(inout l, in "$metronome_arg_", start);
+    let pat = mkp(inout l, PAT_BIND, start, start, binder, none(), none());
+    let let_arg = l.ast.stmts.alloc(StmtNode { kind: STMT_LET, pat, ty, value, mutable: false });
+    let m = mark(in l);
+    push(inout l, let_arg.raw());
+    let statements = list_from(inout l, m);
+    let local = mk(inout l, EX_NAME, end -% 1, end, binder, none(), none());
+    let barrier = mk(inout l, EX_UNARY, start, end, op, local, none());
+    mk(inout l, EX_BLOCK, start, end, statements, barrier, none())
 }
 
 fn mk_call_or_scoped_region(
@@ -8562,6 +8607,27 @@ fn mk_call_or_scoped_region(
     call_args: u32,
 ) -> u32 {
     let target = ex(in l, callee);
+    // A unary node keeps the barrier out of the function inliner. Only a
+    // by-value argument can cross it. Other call shapes get ordinary errors.
+    if target.kind == EX_NAME
+        && list_len(in l.ast, types) <= 1
+        && list_len(in l.ast, call_args) == 1
+        && (l.ast.names.symbol_eq(symbol_from_id(target.a), in BLACK_BOX)
+            || l.ast.names.symbol_eq(symbol_from_id(target.a), in METRONOME_BLACK_BOX))
+    {
+        if let Option::Some(arg) = l.ast.args
+            .get(idx_from_raw[ArgNode](list_at(in l.ast, call_args, 0)))
+        {
+            if (!arg.explicit || arg.pass == TyPass::Sink) && arg.projections == 0 {
+                let op = l.ast.names.intern(in BLACK_BOX).id();
+                if list_len(in l.ast, types) == 1 {
+                    let ty = list_at(in l.ast, types, 0);
+                    return typed_barrier(inout l, start, end, op, ty, arg.expr);
+                }
+                return mk(inout l, EX_UNARY, start, end, op, arg.expr, none());
+            }
+        }
+    }
     if target.kind == EX_NAME
         && (l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_CALLEE)
             || l.ast.names.symbol_eq(symbol_from_id(target.a), in SCOPED_EXACT_CALLEE))
@@ -10791,6 +10857,7 @@ fn lower_core_bytes_limited(
     }
     run(inout l);
     if l.desync == 0 && l.p.d.code.is_empty() {
+        region_loans(inout l.ast, in b);
         let _ = specialize_regions(inout l.ast);
     }
     l

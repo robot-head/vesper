@@ -4,11 +4,13 @@
 // (`finish_steps`, `render_steps`); this module takes the readings from the
 // compiler's answers and the kernel libraries.
 use @vesper/bench::PortError;
-use @vesper/bench-compile::{Compiled, evaluator_steps, native_result};
+use @vesper/bench-compile::{Compiled, evaluator_steps, native_result, static_heap_free};
+use @vesper/bench-run::outcome_new;
 use @vesper/bench-run::asm::asm_extras;
+use @vesper/bench-run::contract::{attach_contract, incomplete, write_contract};
 use @vesper/bench-run::timed::{Extras, extras_new};
 use @vesper/tool-bench-kit::deterministic::mismatch;
-use @vesper/tool-bench-kit::options::Options;
+use @vesper/tool-bench-kit::options::{Options, input_document};
 use @vesper/tool-bench-kit::step_report::{
     NO_PAIR,
     SourceLabel,
@@ -17,6 +19,7 @@ use @vesper/tool-bench-kit::step_report::{
     step_pair,
 };
 use @vesper/tool-kit::{EXIT_FAILED, same};
+use @vesper/tool-kit::json_out::json_out;
 
 // The error of `paired_sample_new` (no positive step count to compare).
 const NON_POSITIVE_EVIDENCE: Str = "NonPositiveEvidence";
@@ -47,15 +50,30 @@ fn listings(
     in o: Options,
     in baseline: Compiled,
     in candidate: Compiled,
-    inout extras: StepExtras,
+    inout extras.{asm, contract_member, listing, status, vector_failure, vectorization}: StepExtras,
     inout error: ChunkSeq[u8],
 ) -> bool {
-    if !o.asm && !o.expect_vectorized {
-        return true;
-    }
     let mut listed: Extras = extras_new();
-    if !asm_extras(in o, in baseline, in candidate, inout listed, inout error) {
+    if (o.asm || o.expect_vectorized)
+        && !asm_extras(in o, in baseline, in candidate, inout listed, inout error)
+    {
         return false;
+    }
+    // Vector evidence comes from the optimized native arm even in cost
+    // mode. No native windows contribute to a simulated run. Contract
+    // selection rejects requirements that would need such measurements.
+    if o.has_contract {
+        listed.heap_free = static_heap_free(in candidate);
+        let audit = incomplete(in o, in listed);
+        let mut w = json_out(false);
+        write_contract(inout w, in o, audit);
+        extras.contract_member.extend(in w.bytes.as_slice());
+        let mut result = outcome_new();
+        attach_contract(inout result, audit);
+        extras.listing.extend(in result.text.as_slice());
+        if result.has_failure && listed.vector_failure.is_empty() {
+            extras.vector_failure.extend(in result.failure.as_slice());
+        }
     }
     extras.status.extend(in listed.vectorization_status.as_slice());
     extras.vectorization.extend(in listed.vectorization.as_slice());
@@ -73,7 +91,7 @@ fn verified(
     inout steps: u64,
     inout value: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[BenchImage]] {
+) -> bool eff [Ffi[BenchImage], Ffi[host_memory]] {
     match evaluator_steps(in c, inout value, inout error) {
         Option::Some(count) => steps = count,
         Option::None => return false,
@@ -105,7 +123,7 @@ pub fn deterministic(
     json: bool,
     inout stdout: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> u64 eff [Ffi[BenchImage]] {
+) -> u64 eff [Ffi[BenchImage], Ffi[host_memory]] {
     let base_label = label(
         in o.baseline.as_slice(),
         in o.baseline_entry.as_slice(),
@@ -145,6 +163,7 @@ pub fn deterministic(
         return EXIT_FAILED;
     }
     let mut extras: StepExtras = step_extras_new();
+    extras.input = input_document(in o);
     if !listings(in o, in baseline, in candidate, inout extras, inout error) {
         return EXIT_FAILED;
     }

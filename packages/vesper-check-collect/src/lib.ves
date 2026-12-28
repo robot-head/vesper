@@ -31,6 +31,7 @@ use @vesper/ast::{
     ConstantDecl,
     EQUALITY_EFFECT_GRADE_NAME,
     EXACT_EFFECT_GRADE_NAME,
+    EXPLICIT_PASS_BASE,
     EX_BINARY,
     EX_BLOCK,
     EX_FIELD,
@@ -75,6 +76,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
+    BLACK_BOX,
     CORE_TRAIT_PREFIX,
     GENERATOR_STREAM_PACKAGE,
     NODE_ID_NAME,
@@ -82,6 +84,7 @@ use @vesper/check-data::names::{
     region_handle_name,
     region_storage_name,
 };
+use @vesper/check-data::types::TyPass;
 use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM};
 use @vesper/preludes::{
     append_buffer_source,
@@ -467,6 +470,48 @@ fn is_wrapping_intrinsic(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, "wrapping_mul")
 }
 
+// A Loom export can name the intrinsic, including through a renamed
+// import. Accept only its effect-free, generic forwarding declaration.
+// Another body would be skipped by the intrinsic lowering of direct calls.
+fn barrier_forwarder(in a: Ast, f: FnNode) -> bool {
+    if f.body == none() || list_len(in a, f.params) != 1 || list_len(in a, f.generics) != 1 {
+        return false;
+    }
+    let g = generic_node(in a, list_at(in a, f.generics, 0));
+    let p = param_node(in a, list_at(in a, f.params, 0));
+    let effects = effects_node(in a, f.effects);
+    if g.row
+        || g.bound != MODE_LINEAR
+        || p.pass % EXPLICIT_PASS_BASE != TyPass::Sink
+        || p.projections != 0
+        || effects.tail != none()
+        || list_len(in a, effects.instances) != 0
+    {
+        return false;
+    }
+    let input = type_at(in a, p.ty);
+    let output = type_at(in a, f.result);
+    if input.kind != T_NAMED
+        || output.kind != T_NAMED
+        || input.a != g.name
+        || output.a != g.name
+        || list_len(in a, input.b) != 0
+        || list_len(in a, output.b) != 0
+    {
+        return false;
+    }
+    let body = expr_at(in a, f.body);
+    if body.kind != EX_BLOCK || list_len(in a, body.a) != 0 || body.b == none() {
+        return false;
+    }
+    let value = expr_at(in a, body.b);
+    if value.kind != EX_UNARY || !name_is(in a, value.a, in BLACK_BOX) {
+        return false;
+    }
+    let operand = expr_at(in a, value.b);
+    operand.kind == EX_NAME && operand.a == p.name
+}
+
 // One item of `World::collect`'s loop.
 // `shift` moves a prelude's spans to where the checker parses it; with
 // `skip`, an `impl` method the module defines itself (`defined`) is left
@@ -534,6 +579,9 @@ fn collect_item(
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
         {
             let m = quoted(in a, n.name, " is a reserved arithmetic intrinsic");
+            diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
+        } else if name_is(in a, n.name, BLACK_BOX) && !barrier_forwarder(in a, n) {
+            let m = quoted(in a, n.name, " is a reserved benchmark intrinsic");
             diag(inout c, "E0100", in m, n.start +% shift, n.end +% shift, "-");
         }
 
@@ -5339,6 +5387,20 @@ pub fn facts_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
 }
 
 test {
+    fn test_only_the_transparent_barrier_declaration_can_name_the_intrinsic() -> bool {
+        checked_collects_clean(
+            in "pub fn black_box[T: mod linear](sink x: T) -> T eff [] { Metronome::black_box(sink x) }"
+        )
+            && !checked_collects_clean(in "fn black_box(x: u64) -> u64 { x +% 1 }")
+            && !checked_collects_clean(in "fn black_box[T: mod linear](sink x: T) -> T { x }")
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T { let _ = 1; Metronome::black_box(sink x) }"
+            )
+            && !checked_collects_clean(
+                in "fn black_box[T: mod linear](sink x: T) -> T eff [Alloc] { Metronome::black_box(sink x) }"
+            )
+    }
+
     fn const_value_of(in source: Str, in target: Str) -> Option[u64] {
         let a = lower_source(in source).ast;
         for i in 0..a.constants.len() {

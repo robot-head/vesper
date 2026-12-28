@@ -13,15 +13,20 @@ use @vesper/bench-kernel::{
     Width,
     WordKind,
     invoke,
-    load_linked,
+    load_sized,
+    stage_window,
     unload,
 };
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{IoError, remove_file};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper/serde::dragon::{Shortest, put_shortest, shortest, shortest_f32, shortest_len};
+pub use @vesper/bench-abi::input::{MAX_INPUT_BYTES, frame_input};
+use @vesper/bench-abi::{LAYOUT_FLAG, LINEAR_RESULT, PROGRESS_FIELD, SCRATCH_FIELD};
+use @vesper/bench-abi::input::INPUT_FRAME;
 use @vesper/tool-answer::{
     Span,
+    as_bool,
     as_string,
     as_u64,
     element_count,
@@ -63,6 +68,7 @@ const IMAGE_SUFFIX_WINDOWS: Str = ".kernel.dll";
 
 // The members of the answer.
 const BATCH_FIELD: Str = "batch";
+const HEAP_FREE_FIELD: Str = "heap_free";
 const ENTRIES_FIELD: Str = "entries";
 const NAME_FIELD: Str = "name";
 const RESULT_FIELD: Str = "result";
@@ -228,6 +234,14 @@ fn accepted(in answer: Slice[u8], in path: Slice[u8], inout message: ChunkSeq[u8
     true
 }
 
+pub fn content_id(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut hex = String::new();
+    digest_hex(blake3(in bytes), inout hex);
+    let mut id = ChunkSeq::new[u8]();
+    put(inout id, in hex.as_str());
+    id
+}
+
 // Ask the compiler for the kernel of `source` and, when asked, its evaluator
 // steps (`steps` repetitions) and listings. An error comes back as `None`
 // with the Rust tool's message. `number` tells this compilation's temporary
@@ -238,6 +252,8 @@ pub fn compile(
     steps: Option[u64],
     asm: bool,
     alloc_stats: bool,
+    layouts: bool,
+    in frame: Slice[u8],
     number: u64,
     inout message: ChunkSeq[u8],
 ) -> Option[Compiled] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
@@ -261,6 +277,17 @@ pub fn compile(
         options.bytes.extend(in ASM_OPTION.as_bytes());
         options.ends.push(options.bytes.len());
     }
+    let mut payload = ChunkSeq::new[u8]();
+    if !frame.is_empty() {
+        options.bytes.extend(in INPUT_FRAME.as_bytes());
+        options.ends.push(options.bytes.len());
+        payload.extend(in frame);
+    }
+    payload.extend(in source);
+    if layouts || !frame.is_empty() {
+        options.bytes.extend(in LAYOUT_FLAG.as_bytes());
+        options.ends.push(options.bytes.len());
+    }
     if alloc_stats {
         options.bytes.extend(in ALLOC_STATS_OPTION.as_bytes());
         options.ends.push(options.bytes.len());
@@ -269,7 +296,7 @@ pub fn compile(
     let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !run_facts_about(
         in BENCH_FACTS,
-        in source,
+        in payload.as_slice(),
         in options,
         number,
         inout bytes,
@@ -281,13 +308,26 @@ pub fn compile(
     if !accepted(in bytes.as_slice(), in path.as_slice(), inout message) {
         return Option::None;
     }
-    let mut hex = String::new();
-    digest_hex(blake3(in source), inout hex);
-    let mut source_id: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout source_id, in hex.as_str());
+    let source_id = content_id(in source);
     let mut named: ChunkSeq[u8] = ChunkSeq::new[u8]();
     named.extend(in entry);
     Option::Some(Compiled { answer: bytes, entry: named, source_id })
+}
+
+pub fn progress_point(in c: Compiled) -> Option[ChunkSeq[u8]] {
+    let t = c.answer.as_slice();
+    let batch = top(in t, in BATCH_FIELD)?;
+    let field = inside(in t, batch, in PROGRESS_FIELD)?;
+    as_string(in t, field)
+}
+
+// Only the compiler's reachable-operation audit can certify this property.
+// A compiler without that fact cannot satisfy a static allocation gate.
+pub fn static_heap_free(in c: Compiled) -> Option[bool] {
+    let t = c.answer.as_slice();
+    let batch = top(in t, in BATCH_FIELD)?;
+    let field = inside(in t, batch, in HEAP_FREE_FIELD)?;
+    as_bool(in t, field)
 }
 
 // The compiler's evaluator steps for one call and its result as the
@@ -401,6 +441,9 @@ fn result_kind(in t: Slice[u8], result: Span) -> Option[ReturnKind] {
         }
         return Option::None;
     }
+    if is_string(in t, result, in LINEAR_RESULT) {
+        return Option::Some(ReturnKind::LinearBatch);
+    }
     if is_string(in t, result, in RESULT_F64) {
         return Option::Some(ReturnKind::Double);
     }
@@ -433,6 +476,7 @@ fn stat(in t: Slice[u8], stats: Span, name: Str, inout message: ChunkSeq[u8]) ->
 // The kernel library's path and symbol and the entry's return kind, checked
 // as `NativeKernel::load_image` checks them before it opens anything.
 pub struct Image {
+    pub scratch: bool,
     pub path: ChunkSeq[u8],
     pub symbol: ChunkSeq[u8],
     pub kind: ReturnKind,
@@ -534,7 +578,17 @@ pub fn image_of(in c: Compiled, inout message: ChunkSeq[u8]) -> Option[Image] {
     {
         return Option::None;
     }
-    Option::Some(Image { path, symbol, kind })
+    let scratch = match inside(in t, batch, in SCRATCH_FIELD) {
+        Option::None => false,
+        Option::Some(field) => match as_bool(in t, field) {
+            Option::Some(v) => v,
+            Option::None => {
+                malformed(in SCRATCH_FIELD, inout message);
+                return Option::None;
+            },
+        },
+    };
+    Option::Some(Image { path, symbol, kind, scratch })
 }
 
 // Remove the kernel library the compiler left beside its answer: it is for
@@ -633,6 +687,7 @@ fn kernel_failure(error: KernelError, inout message: ChunkSeq[u8]) {
         KernelError::ImageUnavailable => put(inout message, in NOT_LOADED),
         KernelError::UnknownEntry => put(inout message, in UNKNOWN_ENTRY),
         KernelError::CloseFailed => put(inout message, in NOT_LOADED),
+        KernelError::InvalidBatch => put(inout message, in "invalid linear benchmark batch"),
         KernelError::RunLimit => put(inout message, in RUN_LIMIT),
         KernelError::NoncanonicalSigned => put(inout message, in NONCANONICAL_SIGNED),
         KernelError::NoncanonicalUnsigned => put(inout message, in NONCANONICAL_UNSIGNED),
@@ -647,16 +702,17 @@ pub fn native_result(
     in c: Compiled,
     inout value: ChunkSeq[u8],
     inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[BenchImage]] {
+) -> bool eff [Ffi[BenchImage], Ffi[host_memory]] {
     let image = match image_of(in c, inout message) {
         Option::Some(i) => i,
         Option::None => return false,
     };
-    let mut kernel = match load_linked(
+    let mut kernel = match load_sized(
         in image.path.as_slice(),
         in image.symbol.as_slice(),
         image.kind,
         false,
+        1,
     ) {
         Result::Ok(k) => k,
         Result::Err(e) => {
@@ -671,7 +727,11 @@ pub fn native_result(
             return false;
         },
     };
-    let called = invoke(inout kernel);
+    let called = if stage_window(inout kernel, 1) {
+        invoke(inout kernel)
+    } else {
+        Result::Err(KernelError::InvalidBatch)
+    };
     let _closed = unload(sink kernel);
     match called {
         Result::Ok(scalar) => {

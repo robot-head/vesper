@@ -20,9 +20,11 @@ use self::{
     WalshEstimateError,
     WalshOut,
 };
+use self::arithmetic::paired_difference;
 use self::util::{
     I64_MAX,
     I64_MIN_MAGNITUDE,
+    MAX_EPOCHS,
     MAX_PAIRS,
     add,
     add_rank,
@@ -52,6 +54,7 @@ use self::wide::{
     w_is_neg,
     w_is_zero,
     w_mul_u64,
+    w_neg,
     w_slt,
     w_sub,
     w_to_i128,
@@ -208,12 +211,8 @@ pub fn do_signed_rank_exact_paired_samples(in samples: Slice[Sample]) -> SignedR
     for i in 0..len {
         let s = gs(in samples, i);
         if s.baseline != s.candidate {
-            let mag = if s.candidate > s.baseline {
-                sub(s.candidate, s.baseline)
-            } else {
-                sub(s.baseline, s.candidate)
-            };
-            obs.push(Obs { mag, den: s.operations, positive: s.candidate > s.baseline });
+            let (positive, mag) = paired_difference(s.baseline, s.candidate);
+            obs.push(Obs { mag, den: s.operations, positive });
         }
     }
     rank_observations(inout obs, len)
@@ -485,14 +484,13 @@ pub fn do_paired_samples_confidence_set(in samples: Slice[Sample]) -> ChunkSeq[S
         if s.operations != operations {
             Fail::raise(PairedConfError::OperationsMismatch { index: widen_usize(i) });
         }
-        if s.candidate >= s.baseline {
-            let d = sub(s.candidate, s.baseline);
+        let (up, d) = paired_difference(s.baseline, s.candidate);
+        if up {
             if d > I64_MAX {
                 Fail::raise(PairedConfError::DifferenceOutOfRange { index: widen_usize(i) });
             }
             differences.try_set(i, wrapping_i64(d));
         } else {
-            let d = sub(s.baseline, s.candidate);
             if d > I64_MIN_MAGNITUDE {
                 Fail::raise(PairedConfError::DifferenceOutOfRange { index: widen_usize(i) });
             }
@@ -573,14 +571,22 @@ pub fn do_classify_samples(
 // ---------------------------------------------------------------------------
 // Walsh pseudomedian
 
-// The n(n+1)/2 pairwise sums d[i] + d[j], i <= j, sorted.
 fn walsh_sums(in differences: Slice[i64]) -> ChunkSeq[W] {
+    let mut wide = ChunkSeq::with_capacity[W](differences.len());
+    for i in 0..differences.len() {
+        wide.push(w_i64(gi(in differences, i)));
+    }
+    wide_walsh_sums(in wide)
+}
+
+// The n(n+1)/2 pairwise sums d[i] + d[j], i <= j, sorted.
+fn wide_walsh_sums(in differences: ChunkSeq[W]) -> ChunkSeq[W] {
     let n = differences.len();
     let mut sums: ChunkSeq[W] = ChunkSeq::with_capacity[W](div(mul(n, inc(n)), 2));
     for i in 0..n {
-        let a = w_i64(gi(in differences, i));
+        let a = cw(in differences, i);
         for j in i..n {
-            sums.push(w_add(a, w_i64(gi(in differences, j))));
+            sums.push(w_add(a, cw(in differences, j)));
         }
     }
     let count = sums.len();
@@ -595,6 +601,88 @@ fn median_times_four(in sums: ChunkSeq[W]) -> W {
         w_add(cw(in sums, dec(half)), cw(in sums, half))
     } else {
         w_twice(cw(in sums, half))
+    }
+}
+
+// B-A is a difference of two u64 totals. Four times a Walsh average
+// still fits in a signed W. Divide by the common operation count only
+// after taking the median so fractional per-call differences and ties
+// retain their full weight.
+pub copy struct PairedShift {
+    pub numerator: W,
+    pub denominator: W,
+    pub walsh_averages: u64,
+}
+
+pub fn paired_shift(in samples: Slice[Sample]) -> Option[PairedShift] {
+    let n = samples.len();
+    if n == 0 || n > MAX_EPOCHS {
+        return Option::None;
+    }
+    let operations = gs(in samples, 0).operations;
+    if operations == 0 {
+        return Option::None;
+    }
+    let mut differences = ChunkSeq::with_capacity[W](n);
+    for i in 0..n {
+        let pair = gs(in samples, i);
+        if pair.operations != operations {
+            return Option::None;
+        }
+        let (up, difference) = paired_difference(pair.baseline, pair.candidate);
+        let magnitude = w_u64(difference);
+        differences.push(if up { magnitude } else { w_neg(magnitude) });
+    }
+    let sums = wide_walsh_sums(in differences);
+    Option::Some(PairedShift {
+        numerator: median_times_four(in sums),
+        denominator: w_twice(w_twice(w_u64(operations))),
+        walsh_averages: sums.len(),
+    })
+}
+
+test {
+    fn test_paired_shift_signed_per_operation() -> bool {
+        let mut pairs = ChunkSeq::new[Sample]();
+        // Sorted pairwise sums are -10, -7, -6, -4, -3, -2.
+        pairs.push(Sample { baseline: 6, candidate: 5, operations: 3 });
+        pairs.push(Sample { baseline: 203, candidate: 201, operations: 3 });
+        pairs.push(Sample { baseline: 12, candidate: 7, operations: 3 });
+        match paired_shift(in pairs.as_slice()) {
+            Option::None => false,
+            Option::Some(r) =>
+                w_eq(r.numerator, w_i64(-10))
+                    && w_eq(r.denominator, w_u64(12))
+                    && r.walsh_averages == 6,
+        }
+    }
+
+    fn test_paired_shift_ties_at_full_width() -> bool {
+        let mut pairs = ChunkSeq::new[Sample]();
+        let max: u64 = 18446744073709551615;
+        pairs.resize(MAX_EPOCHS, Sample { baseline: 0, candidate: max, operations: max });
+        let exact = match paired_shift(in pairs.as_slice()) {
+            Option::None => false,
+            Option::Some(r) =>
+                w_eq(r.numerator, w(3, 18446744073709551612))
+                    && w_eq(r.denominator, r.numerator)
+                    && r.walsh_averages == 2080,
+        };
+        pairs.push(Sample { baseline: 0, candidate: max, operations: max });
+        exact && match paired_shift(in pairs.as_slice()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_paired_shift_rejects_mixed_units() -> bool {
+        let mut pairs = ChunkSeq::new[Sample]();
+        pairs.push(Sample { baseline: 0, candidate: 4, operations: 2 });
+        pairs.push(Sample { baseline: 3, candidate: 3, operations: 1 });
+        match paired_shift(in pairs.as_slice()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
     }
 }
 
@@ -719,12 +807,7 @@ pub fn do_gate_paired_difference(in differences: Slice[i64], max_difference: i64
 // The exact per-operation difference of one sample with its Exactness
 // (the difference is 0 unless Integral).
 fn per_op_difference(s: Sample) -> (u64, i64) {
-    let up = s.candidate >= s.baseline;
-    let mag = if up {
-        sub(s.candidate, s.baseline)
-    } else {
-        sub(s.baseline, s.candidate)
-    };
+    let (up, mag) = paired_difference(s.baseline, s.candidate);
     if rem(mag, s.operations) != 0 {
         return (Exactness::Fractional, 0);
     }

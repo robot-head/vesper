@@ -1,0 +1,205 @@
+// A checked Metronome image is private to one worker. Its lexical Region
+// and the columns of its region-backed TiledSeq share a zero-initialized
+// reservation. No pointer escapes the scope. The ordinary sequence and
+// Box runtimes still use the heap and keep their allocation counters.
+use @vesper-std/sugar::guard;
+use @vesper/cranelift-native::api::{
+    Builder,
+    DataId,
+    FuncId,
+    Module,
+    Value,
+    block_param,
+    builder_new,
+    cc_eq,
+    cc_ugt,
+    create_block,
+    import_data,
+    ins_band_imm,
+    ins_bor,
+    ins_brif0,
+    ins_iadd,
+    ins_iadd_imm,
+    ins_icmp_imm,
+    ins_load,
+    ins_return,
+    ins_return1,
+    ins_store,
+    ins_symbol_value,
+    ins_umin,
+    module_get_data,
+    module_get_function,
+    switch_to_block,
+    ty_i64,
+    vals1,
+    vals3,
+};
+use self::alloc_stats::alloc_stats_of;
+use self::rt::{no_vals, rt_call, rt_call1, rt_entry, rt_finish, rt_import, rt_k, rt_local, rt_sig};
+
+// A local BSS symbol. An ordinary image never declares it.
+pub const POOL: Str = "__vesper_metronome_region";
+const ALLOC: Str = "vesper_metronome_region_alloc";
+const REALLOC: Str = "vesper_metronome_region_realloc";
+const FREE: Str = "vesper_metronome_region_free";
+const WORD: i64 = 8;
+const ALIGN_MASK: i64 = WORD -% 1;
+const HEADER: i64 = WORD;
+pub const TOTAL_SLOT: u64 = 0;
+const CURSOR: i32 = 8;
+const PAYLOAD: i64 = 16;
+// The virtual reservation includes the region book, its backing, its slot
+// and checkpoint tables and old tile columns retained until the scope ends.
+const CAPACITY: i64 = 16777216;
+pub fn pool_bytes() -> u64 {
+    wrapping_u64(CAPACITY +% PAYLOAD)
+}
+
+const MAX_REQUEST: i64 = CAPACITY -% HEADER;
+const MEMORY_FLAGS: u32 = 0;
+const ONE_ARG: u32 = 1;
+const TWO_ARGS: u32 = 2;
+const MOVE_ARGS: u32 = 3;
+
+pub copy struct Storage {
+    pub stats: Option[DataId],
+    pub allocate: FuncId,
+    pub resize: FuncId,
+    pub release: FuncId,
+}
+
+fn pointer(inout b.{raw}: Builder, in m: Module, data: DataId) -> Value {
+    let reference = import_data(inout b, in m, data);
+    ins_symbol_value(inout b, ty_i64(), reference)
+}
+
+// Reserve an aligned block with a preceding size word. Keep the cumulative
+// count across resets so the observer takes one difference per window.
+fn bump(inout m: Module, data: DataId, id: FuncId) -> bool {
+    let sig = rt_sig(inout m, ONE_ARG, true);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(body) => body,
+        Option::None => return false,
+    };
+    let entry = rt_entry(inout b, true);
+    let count = block_param(inout b, entry, 0);
+    let base = pointer(inout b, in m, data);
+    let used = ins_load(inout b, ty_i64(), MEMORY_FLAGS, base, CURSOR);
+    let too_big = ins_icmp_imm(inout b, cc_ugt(), count, MAX_REQUEST);
+    let padded = ins_iadd_imm(inout b, count, HEADER +% ALIGN_MASK);
+    let size = ins_band_imm(inout b, padded, -WORD);
+    let next = ins_iadd(inout b, used, size);
+    let exceeds = ins_icmp_imm(inout b, cc_ugt(), next, CAPACITY);
+    let bad = ins_bor(inout b, too_big, exceeds);
+    let exhausted = create_block(inout b);
+    let ready = create_block(inout b);
+    ins_brif0(inout b, bad, exhausted, ready);
+    switch_to_block(inout b, exhausted);
+    let null = rt_k(inout b, 0);
+    ins_return1(inout b, null);
+    switch_to_block(inout b, ready);
+    let slot = ins_iadd(inout b, base, used);
+    let header = ins_iadd_imm(inout b, slot, PAYLOAD);
+    ins_store(inout b, MEMORY_FLAGS, count, header, 0);
+    ins_store(inout b, MEMORY_FLAGS, next, base, CURSOR);
+    let total = ins_load(
+        inout b,
+        ty_i64(),
+        MEMORY_FLAGS,
+        base,
+        wrapping_i32(TOTAL_SLOT *% wrapping_u64(WORD)),
+    );
+    let advanced = ins_iadd(inout b, total, size);
+    ins_store(
+        inout b,
+        MEMORY_FLAGS,
+        advanced,
+        base,
+        wrapping_i32(TOTAL_SLOT *% wrapping_u64(WORD)),
+    );
+    let result = ins_iadd_imm(inout b, header, HEADER);
+    ins_return1(inout b, result);
+    rt_finish(inout m, id, sink b)
+}
+
+// A resize copies the intersection, including the prefix of a shrinking
+// allocation. A null prior pointer is the normal first table reservation.
+fn grow(inout m: Module, storage: Storage) -> bool {
+    let move_bytes = rt_import(inout m, in "memmove".as_bytes(), MOVE_ARGS, true);
+    let sig = rt_sig(inout m, TWO_ARGS, true);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(body) => body,
+        Option::None => return false,
+    };
+    let entry = rt_entry(inout b, true);
+    let old = block_param(inout b, entry, 0);
+    let count = block_param(inout b, entry, 1);
+    let args = vals1(count);
+    let fresh = rt_call1(inout b, in m, storage.allocate, in args.as_slice());
+    let first = ins_icmp_imm(inout b, cc_eq(), old, 0);
+    let missing = ins_icmp_imm(inout b, cc_eq(), fresh, 0);
+    let skip = ins_bor(inout b, first, missing);
+    let done = create_block(inout b);
+    let copy_block = create_block(inout b);
+    ins_brif0(inout b, skip, done, copy_block);
+    switch_to_block(inout b, copy_block);
+    let old_count = ins_load(inout b, ty_i64(), MEMORY_FLAGS, old, wrapping_i32(-HEADER));
+    let copied = ins_umin(inout b, count, old_count);
+    let copy_args = vals3(fresh, old, copied);
+    rt_call(inout b, in m, move_bytes, in copy_args.as_slice());
+    ins_return1(inout b, fresh);
+    switch_to_block(inout b, done);
+    ins_return1(inout b, fresh);
+    rt_finish(inout m, storage.resize, sink b)
+}
+
+// Individual frees leave their blocks in the arena until region close.
+fn retain(inout m: Module, id: FuncId) -> bool {
+    let sig = rt_sig(inout m, ONE_ARG, false);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(body) => body,
+        Option::None => return false,
+    };
+    let _ = rt_entry(inout b, true);
+    let nothing = no_vals();
+    ins_return(inout b, in nothing.as_slice());
+    rt_finish(inout m, id, sink b)
+}
+
+pub fn storage(inout m: Module) -> Option[Storage] {
+    guard let Option::Some(data) = module_get_data(in m, in POOL.as_bytes()) else {
+        return Option::Some(
+            Storage {
+                stats: alloc_stats_of(in m),
+                allocate: rt_import(inout m, in "malloc".as_bytes(), ONE_ARG, true),
+                resize: rt_import(inout m, in "realloc".as_bytes(), TWO_ARGS, true),
+                release: rt_import(inout m, in "free".as_bytes(), ONE_ARG, false),
+            }
+        );
+    };
+    let existing = module_get_function(in m, in ALLOC.as_bytes()).is_some();
+    let pool = Storage {
+        stats: Option::None,
+        allocate: rt_local(inout m, in ALLOC.as_bytes(), ONE_ARG, true),
+        resize: rt_local(inout m, in REALLOC.as_bytes(), TWO_ARGS, true),
+        release: rt_local(inout m, in FREE.as_bytes(), ONE_ARG, false),
+    };
+    if !existing
+        && (!bump(inout m, data, pool.allocate)
+            || !grow(inout m, pool)
+            || !retain(inout m, pool.release))
+    {
+        return Option::None;
+    }
+    Option::Some(pool)
+}
+
+// The checker admits one non-nested Region. The runtime checked that
+// every linear payload was discharged before reaching this edge.
+pub fn reset_scratch(inout b.{raw}: Builder, in m: Module) {
+    if let Option::Some(data) = module_get_data(in m, in POOL.as_bytes()) {
+        let base = pointer(inout b, in m, data);
+        let zero = rt_k(inout b, 0);
+        ins_store(inout b, MEMORY_FLAGS, zero, base, CURSOR);
+    }
+}

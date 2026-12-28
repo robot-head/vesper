@@ -1,0 +1,224 @@
+// A byte-input measurement has the same no-argument export ABI as a
+// scalar kernel. Its immutable input and the monomorphized call are part
+// of the library, and the evaluator probes exactly that same source.
+use @vesper/ast::{
+    Ast,
+    FnNode,
+    TYPE_NAMED,
+    effect_node_at,
+    effects_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    push_symbol,
+    symbol_eq,
+    type_at,
+};
+use @vesper/ast::benchmark::ProgressPoint;
+use @vesper/check-data::world::ISA_PROFILE_BOUND;
+use @vesper/json-doc::json::put;
+
+pub const INPUT_DISPATCH: Str = "metronome_input_dispatch";
+
+// An input kernel may propagate one statically known error type. The
+// runner checks the fallible call on the actual bytes before it links the
+// closed export. No handler is installed during this probe.
+pub const INPUT_TRY: Str = "metronome_input_try";
+pub const FAIL_EFFECT: Str = "Fail";
+
+fn error_type(in ast: Ast, f: FnNode) -> Option[u32] {
+    if f.effects == none() {
+        return Option::Some(none());
+    }
+    let row = effects_at(in ast, f.effects);
+    let mut error = none();
+    for i in 0..list_len(in ast, row.instances) {
+        let eff = effect_node_at(in ast, list_at(in ast, row.instances, i));
+        if !symbol_eq(in ast, eff.name, in FAIL_EFFECT) {
+            continue;
+        }
+        if error != none() || eff.label != none() || list_len(in ast, eff.args) != 1 {
+            return Option::None;
+        }
+        let ty = type_at(in ast, list_at(in ast, eff.args, 0));
+        if ty.kind != TYPE_NAMED || list_len(in ast, ty.b) != 0 {
+            return Option::None;
+        }
+        error = ty.a;
+    }
+    Option::Some(error)
+}
+
+fn fail_effect(in ast: Ast, error: u32, inout dst: ChunkSeq[u8]) {
+    put(inout dst, in "Fail[");
+    push_symbol(in ast, error, inout dst);
+    put(inout dst, in "]");
+}
+
+fn neutral(in ast: Ast, f: FnNode, inout dst: ChunkSeq[u8]) {
+    let ty = type_at(in ast, f.result);
+    if ty.kind != TYPE_NAMED || symbol_eq(in ast, ty.a, in "Unit") {
+        put(inout dst, in "()");
+    } else if symbol_eq(in ast, ty.a, in "bool") {
+        put(inout dst, in "false");
+    } else if symbol_eq(in ast, ty.a, in "f64") || symbol_eq(in ast, ty.a, in "f32") {
+        put(inout dst, in "0.0");
+    } else {
+        put(inout dst, in "0");
+    }
+}
+
+fn effects(in ast: Ast, isa: u32, error: u32, inout dst: ChunkSeq[u8]) {
+    if isa == none() && error == none() {
+        return;
+    }
+    put(inout dst, in " eff [");
+    if isa != none() {
+        put(inout dst, in "Isa[");
+        push_symbol(in ast, isa, inout dst);
+        put(inout dst, in "]");
+        if error != none() {
+            put(inout dst, in ", ");
+        }
+    }
+    if error != none() {
+        fail_effect(in ast, error, inout dst);
+    }
+    put(inout dst, in "]");
+}
+
+fn profile(in ast: Ast, f: FnNode) -> Option[u32] {
+    if list_len(in ast, f.generics) == 0 {
+        return Option::Some(none());
+    }
+    if list_len(in ast, f.generics) != 1 {
+        return Option::None;
+    }
+    let g = ast.generics.at(widen_u64(list_at(in ast, f.generics, 0)))?;
+    for id in ast.m_bounds.as_slice() {
+        let b = ast.bounds.at(widen_u64(id))?;
+        if b.owner == f.name && !g.row && b.param == g.name {
+            let t = ast.trait_refs.at(widen_u64(b.trait_ref))?;
+            if t.package == none()
+                && symbol_eq(in ast, t.name, in ISA_PROFILE_BOUND)
+                && list_len(in ast, t.args) == 0
+            {
+                return Option::Some(g.name);
+            }
+        }
+    }
+    Option::None
+}
+
+fn result(in ast: Ast, f: FnNode, inout dst: ChunkSeq[u8]) {
+    let ty = type_at(in ast, f.result);
+    if ty.kind == TYPE_NAMED {
+        put(inout dst, in " -> ");
+        push_symbol(in ast, ty.a, inout dst);
+    }
+}
+
+// The runner supplies BenchHarness at the function boundary. Keep the
+// checked body intact except for its optional terminal progress call.
+// Report that name to the scheduler on return. The generated function is
+// checked again without the capability, so no residual operation can run.
+pub fn specialize_entry(
+    in ast: Ast,
+    f: FnNode,
+    in source: Slice[u8],
+    in sample: Slice[u8],
+    point: ProgressPoint,
+    inout progress: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] {
+    let begin = widen_u64(f.start);
+    let body = widen_u64(expr_at(in ast, f.body).start);
+    let isa = profile(in ast, f)?;
+    let error = error_type(in ast, f)?;
+    if begin >= body || body >= source.len() {
+        return Option::None;
+    }
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in source[0..begin]);
+    put(inout dst, in "\n@bench\nfn ");
+    push_symbol(in ast, f.name, inout dst);
+    if isa != none() {
+        put(inout dst, in "[");
+        push_symbol(in ast, isa, inout dst);
+        put(inout dst, in ": IsaProfile]");
+    }
+    if sample.is_empty() {
+        put(inout dst, in "()");
+    } else {
+        let parameter = param_at(in ast, list_at(in ast, f.params, 0));
+        put(inout dst, in "(in ");
+        push_symbol(in ast, parameter.name, inout dst);
+        put(inout dst, in ": AlignedSlice[u8, 64])");
+    }
+    result(in ast, f, inout dst);
+    effects(in ast, isa, error, inout dst);
+    put(inout dst, in " ");
+    match point {
+        ProgressPoint::OnReturn => dst.extend(in source[body..source.len()]),
+        ProgressPoint::AtMarker(marker) => {
+            let lo = widen_u64(marker.start);
+            let hi = widen_u64(marker.end);
+            if body >= lo || lo >= hi || hi > source.len() {
+                return Option::None;
+            }
+            push_symbol(in ast, marker.name, inout progress);
+            dst.extend(in source[body..lo]);
+            put(inout dst, in "()");
+            dst.extend(in source[hi..source.len()]);
+        },
+    }
+    if sample.is_empty() {
+        return Option::Some(dst);
+    }
+    if ast.names.lookup(in INPUT_DISPATCH).is_some() || ast.names.lookup(in INPUT_TRY).is_some() {
+        return Option::None;
+    }
+    put(inout dst, in "\nfn ");
+    if error == none() {
+        put(inout dst, in INPUT_DISPATCH);
+    } else {
+        put(inout dst, in INPUT_TRY);
+    }
+    put(inout dst, in "()");
+    result(in ast, f, inout dst);
+    effects(in ast, none(), error, inout dst);
+    put(inout dst, in " { let bytes = ");
+    dst.extend(in sample);
+    put(inout dst, in ";\n");
+    if isa != none() {
+        put(inout dst, in "if Isa::supported[Baseline128]() { ");
+    }
+    push_symbol(in ast, f.name, inout dst);
+    if isa != none() {
+        put(inout dst, in "[Baseline128]");
+    }
+    put(inout dst, in "(in bytes)");
+    if isa != none() {
+        put(inout dst, in " } else { ");
+        neutral(in ast, f, inout dst);
+        put(inout dst, in " }");
+    }
+    put(inout dst, in " }\n");
+    if error != none() {
+        // The export's ABI carries only a word. The same immutable input,
+        // static dispatch and closed call graph just passed the probe.
+        put(inout dst, in "fn ");
+        put(inout dst, in INPUT_DISPATCH);
+        put(inout dst, in "()");
+        result(in ast, f, inout dst);
+        put(inout dst, in " { handle ");
+        fail_effect(in ast, error, inout dst);
+        put(inout dst, in " in { ");
+        put(inout dst, in INPUT_TRY);
+        put(inout dst, in "() } with { return value => value, raise(_) => ");
+        neutral(in ast, f, inout dst);
+        put(inout dst, in ", } }\n");
+    }
+    Option::Some(dst)
+}

@@ -7,12 +7,13 @@ use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/native-backend::scalar::{
     CALL_FLOAT32_PAIR,
     CALL_FLOAT_PAIR,
+    KEEP_ALIVE,
     VECTOR_CONVERSION_SIGNED,
     VECTOR_WIDEN,
     VECTOR_WIDEN_HIGH,
     X86_VECTOR_WIDEN_SSE41,
 };
-use self::clif_codes::{UN_SCALAR_TO_VECTOR, UN_SWIDEN_HIGH, UN_SWIDEN_LOW};
+use self::clif_codes::{UN_BLACK_BOX, UN_SCALAR_TO_VECTOR, UN_SWIDEN_HIGH, UN_SWIDEN_LOW};
 use self::func::{AbiParam, Cat, Func, InstData, LibCall, NONE, NameKind, ValKind, n32, w};
 use self::machine::{
     AARCH64_CALL_FLOAT_BITS,
@@ -3949,6 +3950,27 @@ fn integer_binary_imm(
 // One non-terminator instruction of `emit_block`; false declines.
 fn emit_instruction(inout m: Machine, in f: Func, inst: u32, inout values: Values) -> bool {
     let row = f.inst(inst);
+    // The optimizer sees a fresh, opaque value with an observable use. Only
+    // after the last CLIF pass can the two values share a machine register.
+    if is_un(row, UN_BLACK_BOX) {
+        let src = f.arg(inst, 0);
+        let dst = f.result(inst, 0);
+        let lo = input(in f, in values, src);
+        if lo == ABSENT || vty(in f, src) != vty(in f, dst) {
+            return false;
+        }
+        if vty(in f, src) == TY_I128 {
+            let hi = input_high(in f, in values, src);
+            if hi == ABSENT {
+                return false;
+            }
+            m.append(KEEP_ALIVE, hi, 0, 0);
+            values.set_hi(dst, hi);
+        }
+        m.append(KEEP_ALIVE, lo, 0, 0);
+        values.set_lo(dst, lo);
+        return true;
+    }
     if row.cat == Cat::Trapz || row.cat == Cat::Trapnz {
         if !m.t.hardware_faults && !m.t.aarch64 {
             return false;

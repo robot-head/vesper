@@ -14,6 +14,7 @@ use @vesper/ast::{
     ast_new,
     fn_node_at,
 };
+use @vesper/ast::benchmark::BENCH_MARK;
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
     has_contracts,
@@ -121,7 +122,14 @@ use @vesper/place-ir-lower::ast::{
 };
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
 use @vesper/place-ir-lower::handler_copies::copy_handled_recursion;
-use @vesper/place-ir-lower::lower::{L, erase_carried_regions, l_new, lower_all};
+use @vesper/place-ir-lower::lower::{
+    L,
+    NONE32,
+    WITH_REGION_CALL,
+    erase_carried_regions,
+    l_new,
+    lower_all,
+};
 use @vesper/place-ir-lower::specialize::specialize_closures;
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/wasm-backend::{EXE_BUILDER_PAGES, compile_with_facts, compile_with_facts_diag};
@@ -2383,6 +2391,18 @@ fn lower_assembled_with_modules(
         },
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
+    // A byte-input library can contain a closed lexical Region even if
+    // the body only borrows its sample. The word lowering elides an empty
+    // scope and opens backing storage only when the body uses a TiledSeq.
+    let mut native_regions = word_regions;
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if m.ast.names.lookup(in BENCH_MARK).is_some() {
+                native_regions = true;
+                break;
+            }
+        }
+    }
     let mut mods = mods;
     if !check_contracts(inout mods, inout err) {
         return (Option::None, err);
@@ -2541,7 +2561,7 @@ fn lower_assembled_with_modules(
         check_only,
         scalar_handlers,
         rust_shape,
-        word_regions,
+        native_regions,
         constant_access,
     )
 }
@@ -2637,7 +2657,10 @@ fn lower_checked_library(
     // handler.
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
-    low.native_word_regions = word_regions && !rust_shape;
+    // Region-backed tiled storage needs the same lexical open and close
+    // around a library kernel as around an executable entry point.
+    let tiled_region = low.ctx.names.lookup(in WITH_REGION_CALL.as_bytes()) != NONE32;
+    low.native_word_regions = (word_regions || tiled_region) && !rust_shape;
     low.scope_marks = !rust_shape;
     low.native_tiled = !rust_shape;
     low.scope_ends = releases_handles(in foreign) || low.ctx.world.counts_shared();

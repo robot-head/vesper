@@ -1,30 +1,43 @@
-// The guards `vesper tool-facts bench` runs before the checker
-// (src/tool_facts_bench.rs): the source's size and lexical budget
-// (`source_guard`), then the scalar profile of the parsed module
-// (`scalar_source`). Each answers None when the source passes, else the
-// refusal Rust words.
-use @vesper/ast::{Ast, expr_at, lit_at, list_at, list_len, none, pat_at, symbol_eq, type_at};
+// Bound parsing and checking before traversing the closed call graph.
+// Only pure arithmetic, checked vector intrinsics and direct calls enter
+// the native timing loop. Cyclic control flow needs a separate work probe.
+use @vesper/ast::{
+    Ast,
+    expr_at,
+    lit_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    push_symbol,
+    symbol_eq,
+    type_at,
+};
+use @vesper/ast::benchmark::{ISA_SUPPORTED, benchmark_signature, scalar_type, vector_type};
+use @vesper/check-core-typing::vectors::is_vector_operation;
 use @vesper/editor-guard::nodes::{
     EXPR_ASSIGN,
     EXPR_BINARY,
     EXPR_BLOCK,
+    EXPR_BREAK,
     EXPR_CALL,
+    EXPR_CONTINUE,
+    EXPR_FOR,
     EXPR_IF,
     EXPR_LITERAL,
+    EXPR_LOOP,
     EXPR_NAME,
+    EXPR_RANGE,
+    EXPR_RETURN,
     EXPR_TUPLE,
     EXPR_UNARY,
     ITEM_FUNCTION,
     PAT_BIND,
     STMT_LET,
     TYPE_INFER,
-    TYPE_NAMED,
-    TYPE_TUPLE,
     arg_at,
-    effects_at,
     fn_at,
     item_at,
-    param_at,
     stmt_at,
 };
 use @vesper/front::Diags;
@@ -190,17 +203,6 @@ pub fn source_refusal(in text: Str) -> Option[u64] {
 
 // ------------------------------------------------------ the scalar profile
 
-// The primitive scalar names a bench signature may use.
-fn primitive_name(in ast: Ast, sym: u32) -> bool {
-    symbol_eq(in ast, sym, in "i64")
-        || symbol_eq(in ast, sym, in "u8")
-        || symbol_eq(in ast, sym, in "u32")
-        || symbol_eq(in ast, sym, in "u64")
-        || symbol_eq(in ast, sym, in "f64")
-        || symbol_eq(in ast, sym, in "bool")
-        || symbol_eq(in ast, sym, in "Unit")
-}
-
 // The wrapping intrinsics a bench kernel may call (`WRAPPING_INTRINSICS`).
 fn wrapping_intrinsic(in ast: Ast, sym: u32) -> bool {
     symbol_eq(in ast, sym, in "wrapping_add")
@@ -215,18 +217,11 @@ struct Walk {
     depths: ChunkSeq[u64],
 }
 
-// `primitive`: Unit (the empty tuple) or a primitive scalar name.
-fn primitive(in ast: Ast, ty: u32) -> bool {
-    let node = type_at(in ast, ty);
-    if node.kind == TYPE_TUPLE {
-        return list_len(in ast, node.a) == 0;
-    }
-    node.kind == TYPE_NAMED && list_len(in ast, node.b) == 0 && primitive_name(in ast, node.a)
-}
-
-// Whether a `let` annotation is absent, inferred or primitive.
 fn annotation_ok(in ast: Ast, ty: u32) -> bool {
-    ty == none() || type_at(in ast, ty).kind == TYPE_INFER || primitive(in ast, ty)
+    ty == none()
+        || type_at(in ast, ty).kind == TYPE_INFER
+        || scalar_type(in ast, ty)
+        || vector_type(in ast, ty)
 }
 
 fn marked(in table: Slice[u8], sym: u32) -> bool {
@@ -244,7 +239,7 @@ fn mark(inout table: ChunkSeq[u8], sym: u32) {
     let _ = table.try_set(slot, 1);
 }
 
-// Every item a function with a nongeneric, pure, primitive signature.
+// Only closed signatures. ISA helpers can be reached by checked dispatch.
 fn signature_refusal(in ast: Ast, inout todo: Walk) -> Option[u64] {
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(none()));
@@ -252,18 +247,7 @@ fn signature_refusal(in ast: Ast, inout todo: Walk) -> Option[u64] {
             return Option::Some(FUNCTIONS_ONLY);
         }
         let f = fn_at(in ast, item.node);
-        let effects = effects_at(in ast, f.effects);
-        let mut pure = f.effects == none()
-            || (list_len(in ast, effects.instances) == 0 && effects.tail == none());
-        for p in 0..list_len(in ast, f.params) {
-            let param = param_at(in ast, list_at(in ast, f.params, p));
-            pure = pure && primitive(in ast, param.ty);
-        }
-        if list_len(in ast, f.generics) != 0
-            || f.body == none()
-            || !pure
-            || !primitive(in ast, f.result)
-        {
+        if !benchmark_signature(in ast, f) {
             return Option::Some(SIGNATURE_UNSUPPORTED);
         }
         mark(inout todo.functions, f.name);
@@ -318,7 +302,7 @@ pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
             } else {
                 Option::None
             }
-        } else if e.kind == EXPR_NAME {
+        } else if e.kind == EXPR_NAME || e.kind == EXPR_CONTINUE {
             Option::None
         } else if e.kind == EXPR_TUPLE && list_len(in ast, e.a) == 0 {
             Option::None
@@ -332,10 +316,24 @@ pub fn scalar_refusal(in ast: Ast) -> Option[u64] {
         } else if e.kind == EXPR_CALL {
             let known = marked(in todo.functions.as_slice(), expr_at(in ast, e.a).a);
             call_refusal(in ast, inout todo, known, visited, e.a, e.b, e.c, child)
+        } else if e.kind == EXPR_LOOP || e.kind == EXPR_BREAK || e.kind == EXPR_RETURN {
+            if e.a == none() {
+                Option::None
+            } else {
+                add(inout todo, visited, e.a, child)
+            }
+        } else if e.kind == EXPR_FOR {
+            let kind = pat_at(in ast, e.a).kind;
+            let range = expr_at(in ast, e.b);
+            if (kind != PAT_BIND && kind != PAT_WILD) || range.kind != EXPR_RANGE {
+                Option::Some(COMPOSITE_EXPRESSION)
+            } else {
+                branches(in ast, inout todo, visited, range.a, range.b, e.c, child)
+            }
         } else if e.kind == EXPR_BLOCK {
             block_refusal(in ast, inout todo, visited, e.a, e.b, child)
         } else if e.kind == EXPR_IF {
-            if_refusal(in ast, inout todo, visited, e.a, e.b, e.c, child)
+            branches(in ast, inout todo, visited, e.a, e.b, e.c, child)
         } else {
             Option::Some(COMPOSITE_EXPRESSION)
         };
@@ -361,7 +359,11 @@ fn call_refusal(
     if c.kind != EXPR_NAME {
         return Option::Some(INDIRECT_CALL);
     }
-    if list_len(in ast, types) != 0 || (!known && !wrapping_intrinsic(in ast, c.a)) {
+    let mut spelling = ChunkSeq::new[u8]();
+    push_symbol(in ast, c.a, inout spelling);
+    let vector = !known
+        && (symbol_eq(in ast, c.a, in ISA_SUPPORTED) || is_vector_operation(in spelling));
+    if !vector && (list_len(in ast, types) != 0 || (!known && !wrapping_intrinsic(in ast, c.a))) {
         return Option::Some(UNKNOWN_CALL);
     }
     match add(inout todo, visited, callee, child) {
@@ -405,7 +407,7 @@ fn block_refusal(
     Option::None
 }
 
-fn if_refusal(
+fn branches(
     in ast: Ast,
     inout todo.{depths, exprs}: Walk,
     visited: u64,

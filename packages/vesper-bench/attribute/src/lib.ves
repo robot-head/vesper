@@ -1,0 +1,389 @@
+// Chapter 24. The language front end and the benchmark runner use the same
+// bounded attribute grammar. Decimal limits keep every significant digit.
+pub copy enum ErrorKind {
+    AttributeTooLong,
+    AttributeSyntax,
+    UnknownField,
+    DuplicateField,
+    NumberOverflow,
+}
+
+pub copy struct ParseError {
+    kind: ErrorKind,
+    offset: usize,
+}
+
+// BenchContract with each Option as a flag (the booleans: 0 unset, 1
+// false, 2 true).
+pub copy struct ContractOut {
+    zero_alloc: u64,
+    expect_vectorized: u64,
+    has_instructions_per_byte: bool,
+    instructions_coefficient: u64,
+    instructions_scale: u32,
+    has_stabilizer_pages: bool,
+    stabilizer_pages: u64,
+    has_l1d_misses_per_op: bool,
+    l1d_misses_per_op: u64,
+    has_max_cycles: bool,
+    max_cycles: u64,
+}
+
+pub const BENCH_ATTRIBUTE: Str = "bench";
+const NO_BYTE: u64 = 256;
+
+fn gb(in s: Slice[u8], i: u64) -> u64 {
+    match s.try_get(i) {
+        Option::Some(x) => widen_u64(x),
+        Option::None => NO_BYTE,
+    }
+}
+
+// The bytes the attribute grammar names.
+enum Ascii: _ {
+    Tab = 9,
+    Lf = 10,
+    FormFeed = 12,
+    Cr = 13,
+    Space = 32,
+    LParen = 40,
+    RParen = 41,
+    Comma = 44,
+    Dot = 46,
+    Zero = 48,
+    Nine = 57,
+    Equals = 61,
+    At = 64,
+    Underscore = 95,
+    LowerA = 97,
+    LowerZ = 122,
+}
+
+// The longest attribute parsed (Error AttributeTooLong past it).
+pub const MAX_ATTRIBUTE_BYTES: u64 = 4096;
+// The most fractional digits a decimal keeps (u64 holds 10^19).
+pub const MAX_DECIMAL_SCALE: u64 = 18;
+pub const DECIMAL_BASE: u64 = 10;
+// The largest value that still takes another digit: u64::MAX / 10.
+const MAX_BEFORE_DIGIT: u64 = 1844674407370955161;
+
+// The `@bench` fields, in the order of the parser's checks.
+enum Field: _ {
+    ZeroAlloc,
+    ExpectVectorized,
+    InstructionsPerByte,
+    StabilizerPages,
+    L1dMissesPerOp,
+    MaxCycles,
+}
+
+// `zero_alloc` and `expect_vectorized` (ContractOut).
+pub enum Flag: _ {
+    Unset,
+    False,
+    True,
+}
+
+fn perr(kind: ErrorKind, offset: u64) eff [Fail[ParseError]] {
+    Fail::raise(ParseError { kind, offset: widen_usize(offset) });
+}
+
+// `u8::is_ascii_whitespace`: space, tab, line feed, form feed, return.
+fn is_space(b: u64) -> bool {
+    b == Ascii::Space || b == Ascii::Tab || b == Ascii::Lf || b == Ascii::FormFeed || b == Ascii::Cr
+}
+
+fn is_name_byte(b: u64) -> bool {
+    (b >= Ascii::LowerA && b <= Ascii::LowerZ) || is_digit(b) || b == Ascii::Underscore
+}
+
+fn is_digit(b: u64) -> bool {
+    b >= Ascii::Zero && b <= Ascii::Nine
+}
+
+fn space(in input: Slice[u8], pos: u64) -> u64 {
+    let mut p = pos;
+    loop {
+        if !is_space(gb(in input, p)) {
+            break;
+        }
+        p = p +% 1;
+    }
+    p
+}
+
+// Skips space and one expected byte; AttributeSyntax at the first other byte.
+fn expect(in input: Slice[u8], pos: u64, byte: u64) -> u64 eff [Fail[ParseError]] {
+    let p = space(in input, pos);
+    if gb(in input, p) != byte {
+        perr(ErrorKind::AttributeSyntax, p);
+    }
+    p +% 1
+}
+
+// The end of the name that starts at `start` (after space).
+fn name_end(in input: Slice[u8], start: u64) -> u64 {
+    let mut p = start;
+    loop {
+        if !is_name_byte(gb(in input, p)) {
+            break;
+        }
+        p = p +% 1;
+    }
+    p
+}
+
+fn name_is(in input: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
+    if end -% start != word.len() {
+        return false;
+    }
+    for i in 0..word.len() {
+        let want = match word.try_byte_at(i) {
+            Option::Some(b) => widen_u64(b),
+            Option::None => NO_BYTE,
+        };
+        if gb(in input, start +% i) != want {
+            return false;
+        }
+    }
+    true
+}
+
+// A boolean literal; returns the position after it and the value.
+fn boolean(in input: Slice[u8], pos: u64) -> (u64, bool) eff [Fail[ParseError]] {
+    let start = space(in input, pos);
+    let end = name_end(in input, start);
+    if name_is(in input, start, end, "true") {
+        return (end, true);
+    }
+    if name_is(in input, start, end, "false") {
+        return (end, false);
+    }
+    perr(ErrorKind::AttributeSyntax, end);
+    (end, false)
+}
+
+// value * 10 + digit, or None where it does not fit 64 bits.
+fn push_digit(value: u64, digit: u64) -> Option[u64] {
+    if value > MAX_BEFORE_DIGIT {
+        return Option::None;
+    }
+    let ten = value *% DECIMAL_BASE;
+    let next = ten +% digit;
+    if next < ten {
+        Option::None
+    } else {
+        Option::Some(next)
+    }
+}
+
+// A decimal; returns (position, coefficient, scale).
+fn number(in input: Slice[u8], pos: u64, fractional: bool) -> (u64, u64, u64)
+    eff [Fail[ParseError]] {
+    let start = space(in input, pos);
+    let mut p = start;
+    let mut value: u64 = 0;
+    loop {
+        let b = gb(in input, p);
+        if !is_digit(b) {
+            break;
+        }
+        match push_digit(value, b -% Ascii::Zero) {
+            Option::Some(v) => value = v,
+            Option::None => perr(ErrorKind::NumberOverflow, p),
+        }
+        p = p +% 1;
+    }
+    if p == start {
+        perr(ErrorKind::AttributeSyntax, p);
+    }
+    let mut scale: u64 = 0;
+    if fractional && gb(in input, p) == Ascii::Dot {
+        p = p +% 1;
+        let fraction_start = p;
+        loop {
+            let b = gb(in input, p);
+            if !is_digit(b) {
+                break;
+            }
+            scale = scale +% 1;
+            if scale > MAX_DECIMAL_SCALE {
+                perr(ErrorKind::NumberOverflow, p);
+            }
+            match push_digit(value, b -% Ascii::Zero) {
+                Option::Some(v) => value = v,
+                Option::None => perr(ErrorKind::NumberOverflow, p),
+            }
+            p = p +% 1;
+        }
+        if p == fraction_start {
+            perr(ErrorKind::AttributeSyntax, p);
+        }
+    }
+    (p, value, scale)
+}
+
+pub fn empty_contract() -> ContractOut {
+    ContractOut {
+        zero_alloc: 0,
+        expect_vectorized: 0,
+        has_instructions_per_byte: false,
+        instructions_coefficient: 0,
+        instructions_scale: 0,
+        has_stabilizer_pages: false,
+        stabilizer_pages: 0,
+        has_l1d_misses_per_op: false,
+        l1d_misses_per_op: 0,
+        has_max_cycles: false,
+        max_cycles: 0,
+    }
+}
+
+fn duplicate(start: u64) eff [Fail[ParseError]] {
+    perr(ErrorKind::DuplicateField, start);
+}
+
+// `zero_alloc` and `expect_vectorized` are Flag codes.
+pub fn parse_attribute(in input: Slice[u8]) -> ContractOut eff [Fail[ParseError]] {
+    let len = input.len();
+    if len > MAX_ATTRIBUTE_BYTES {
+        perr(ErrorKind::AttributeTooLong, MAX_ATTRIBUTE_BYTES);
+    }
+    let mut p = expect(in input, 0, Ascii::At);
+    let name_start = space(in input, p);
+    p = name_end(in input, name_start);
+    if !name_is(in input, name_start, p, BENCH_ATTRIBUTE) {
+        perr(ErrorKind::AttributeSyntax, p);
+    }
+    p = space(in input, p);
+    let mut r = empty_contract();
+    if p == len {
+        return r;
+    }
+    p = expect(in input, p, Ascii::LParen);
+    loop {
+        p = space(in input, p);
+        if gb(in input, p) == Ascii::RParen {
+            p = p +% 1;
+            break;
+        }
+        let start = p;
+        p = name_end(in input, start);
+        let id: u64 = if name_is(in input, start, p, "zero_alloc") {
+            Field::ZeroAlloc
+        } else if name_is(in input, start, p, "expect_vectorized") {
+            Field::ExpectVectorized
+        } else if name_is(in input, start, p, "max_instructions_per_byte") {
+            Field::InstructionsPerByte
+        } else if name_is(in input, start, p, "stabilizer_pages") {
+            Field::StabilizerPages
+        } else if name_is(in input, start, p, "max_l1d_misses_per_op") {
+            Field::L1dMissesPerOp
+        } else if name_is(in input, start, p, "max_cycles") {
+            Field::MaxCycles
+        } else if p == start {
+            perr(ErrorKind::AttributeSyntax, p);
+            Field::ZeroAlloc
+        } else {
+            perr(ErrorKind::UnknownField, start);
+            Field::ZeroAlloc
+        };
+        p = expect(in input, p, Ascii::Equals);
+        if id == Field::ZeroAlloc {
+            if r.zero_alloc != Flag::Unset {
+                duplicate(start);
+            }
+            let (q, v) = boolean(in input, p);
+            p = q;
+            r.zero_alloc = if v { Flag::True } else { Flag::False };
+        } else if id == Field::ExpectVectorized {
+            if r.expect_vectorized != Flag::Unset {
+                duplicate(start);
+            }
+            let (q, v) = boolean(in input, p);
+            p = q;
+            r.expect_vectorized = if v { Flag::True } else { Flag::False };
+        } else if id == Field::InstructionsPerByte {
+            if r.has_instructions_per_byte {
+                duplicate(start);
+            }
+            let (q, c, s) = number(in input, p, true);
+            p = q;
+            r.has_instructions_per_byte = true;
+            r.instructions_coefficient = c;
+            r.instructions_scale = wrapping_u32(s);
+        } else if id == Field::StabilizerPages {
+            if r.has_stabilizer_pages {
+                duplicate(start);
+            }
+            let (q, c, _) = number(in input, p, false);
+            p = q;
+            r.has_stabilizer_pages = true;
+            r.stabilizer_pages = c;
+        } else if id == Field::MaxCycles {
+            if r.has_max_cycles {
+                duplicate(start);
+            }
+            let (q, c, _) = number(in input, p, false);
+            p = q;
+            r.has_max_cycles = true;
+            r.max_cycles = c;
+        } else {
+            if r.has_l1d_misses_per_op {
+                duplicate(start);
+            }
+            let (q, c, _) = number(in input, p, false);
+            p = q;
+            r.has_l1d_misses_per_op = true;
+            r.l1d_misses_per_op = c;
+        }
+        p = space(in input, p);
+        let b = gb(in input, p);
+        if b == Ascii::Comma {
+            p = p +% 1;
+        } else {
+            if b == Ascii::RParen {
+                p = p +% 1;
+                break;
+            }
+            perr(ErrorKind::AttributeSyntax, p);
+        }
+    }
+    p = space(in input, p);
+    if p != len {
+        perr(ErrorKind::AttributeSyntax, p);
+    }
+    r
+}
+
+test {
+    fn test_precision_boundary() -> bool {
+        let source = "@bench(max_instructions_per_byte=0.000000000000000001,max_cycles=18446744073709551615)";
+        handle Fail[ParseError] in {
+            let c = parse_attribute(in source.as_bytes());
+            c.has_instructions_per_byte
+                && c.instructions_coefficient == 1
+                && widen_u64(c.instructions_scale) == MAX_DECIMAL_SCALE
+                && c.has_max_cycles
+                && c.max_cycles == 18446744073709551615
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    // @case decimal_overflow(in "@bench(max_instructions_per_byte=0.0000000000000000001)")
+    // @case cycle_overflow(in "@bench(max_cycles=18446744073709551616)")
+    // @case duplicate_zero(in "@bench(max_cycles=0,max_cycles=1)")
+    // @case fractional_cycles(in "@bench(max_cycles=3.5)")
+    // @case duplicate_false(in "@bench(zero_alloc=false,zero_alloc=true)")
+    fn test_invalid_limit(in source: Str) -> bool {
+        handle Fail[ParseError] in {
+            let _ = parse_attribute(in source.as_bytes());
+            false
+        } with {
+            return ok => ok,
+            raise(e, _) => widen_u64(e.offset) > 0,
+        }
+    }
+}

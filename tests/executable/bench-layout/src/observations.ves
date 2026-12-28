@@ -1,0 +1,151 @@
+// Known readings exercise the complete counter path on hosts where Linux
+// perf is restricted. They exist only in this test. The live tests separately
+// require either real data or the provider's stated reason for refusal.
+use @vesper/bench::{GateOverall, GateStatus, LINE_BYTES};
+use @vesper/bench-pmu::{EV_NOT_SCHEDULED, EV_OK};
+use @vesper/bench-run::contract::{audit, verified_pages};
+use @vesper/bench-run::events::{
+    EVENT_BRANCH_MISPREDICTS,
+    EVENT_COUNT,
+    EVENT_L1D_READ_MISSES,
+    EVENT_LLC_READ_MISSES,
+    EVENT_REF_CYCLES,
+    EVENT_SIMD_OPERATIONS,
+    EVENT_TMA_BACKEND_BOUND,
+    plan_new,
+};
+use @vesper/bench-run::events_report::write_events;
+use @vesper/bench-run::timed::extras_new;
+use @vesper/bench-time::{ALLOC_BYTES, ALLOC_WORDS, observed_new};
+use @vesper/bench-time::window::{FIRST_CANDIDATE, SECOND_CANDIDATE};
+use @vesper/json-doc::json::{field, is_true, item, items, parse, root, str_is, u64_value};
+use @vesper/tool-bench-kit::contract::select_contract;
+use @vesper/tool-bench-kit::options::{WINDOWS_PER_EPOCH, options_new};
+use @vesper/tool-kit::json_out::json_out;
+
+const SPEC: Str = "@bench(zero_alloc=true, expect_vectorized=true, max_instructions_per_byte=2.2, max_cycles=20, max_l1d_misses_per_op=4, stabilizer_pages=2) fn read() {}";
+// The two B windows in each epoch see 220 instructions for 100 bytes,
+// 40 cycles, 8 misses, 25/100 backend slots and one KiB of arena use.
+const WIRE: Str = "0001000000000000dc0000000000000008000000000000000500000000000000040000000000000003000000000000000004000000000000c409000040000000";
+const ALL_FIELDS: u64 = 511;
+const MISSING_L1D: u64 = 507;
+
+fn count(index: u64, measured: bool) -> u64 {
+    if index == EVENT_REF_CYCLES {
+        256
+    } else if index == EVENT_L1D_READ_MISSES {
+        if measured { 8 } else { 999 }
+    } else if index == EVENT_LLC_READ_MISSES {
+        5
+    } else if index == EVENT_BRANCH_MISPREDICTS {
+        4
+    } else if index == EVENT_SIMD_OPERATIONS {
+        3
+    } else if index == EVENT_TMA_BACKEND_BOUND {
+        25
+    } else {
+        100
+    }
+}
+
+pub fn observations() -> bool eff [Ffi[StdFs]] {
+    let mut o = options_new();
+    o.iterations = 2;
+    o.input_bytes = 50;
+    o.epochs = 2;
+    o.warmup = 1;
+    let mut error = ChunkSeq::new[u8]();
+    if !select_contract(in SPEC.as_bytes(), inout o, inout error) || !o.pmu {
+        return false;
+    }
+    let mut extras = extras_new();
+    extras.heap_free = Option::Some(true);
+    extras.vectorized = Option::Some(true);
+    let mut plan = plan_new();
+    for i in 0..EVENT_COUNT {
+        plan.requested.push(i);
+        plan.slots.push(EVENT_COUNT -% 1 -% i);
+    }
+    let mut data = observed_new();
+    let windows = (o.warmup +% o.epochs) *% WINDOWS_PER_EPOCH;
+    for i in 0..windows {
+        let slot = i % WINDOWS_PER_EPOCH;
+        let epoch = i / WINDOWS_PER_EPOCH;
+        let measured = epoch >= o.warmup && (slot == FIRST_CANDIDATE || slot == SECOND_CANDIDATE);
+        data.entry_offsets.push(wrapping_u32(epoch *% LINE_BYTES));
+        data.cycles.push(if measured { 40 } else { 999 });
+        data.instructions.push(if measured { 220 } else { 999 });
+        data.arena_bytes.push(Option::Some(1024));
+        for word in 0..ALLOC_WORDS {
+            data.alloc_values.push(
+                if !measured && word == ALLOC_BYTES {
+                    999
+                } else {
+                    0
+                }
+            );
+        }
+        for index in plan.slots.as_slice() {
+            data.event_values.push(count(index, measured));
+            data.event_status.push(EV_OK);
+            data.event_errno.push(0);
+        }
+    }
+    let at_limit = audit(in o, in plan, in data, in extras);
+    if at_limit.gates.overall != GateOverall::Pass
+        || at_limit.windows != 4
+        || at_limit.maximum.instructions != Option::Some(220)
+        || at_limit.maximum.l1d_misses != Option::Some(8)
+        || at_limit.maximum.allocated_bytes != Option::Some(0)
+    {
+        return false;
+    }
+    let first = WINDOWS_PER_EPOCH +% FIRST_CANDIDATE;
+    let second = WINDOWS_PER_EPOCH +% SECOND_CANDIDATE;
+    let l1d = EVENT_COUNT -% 1 -% EVENT_L1D_READ_MISSES;
+    data.event_status.try_set(second *% EVENT_COUNT +% l1d, EV_NOT_SCHEDULED);
+    let missing = audit(in o, in plan, in data, in extras);
+    let mut json = json_out(false);
+    write_events(inout json, in plan, in data, in o);
+    let doc = parse(in json.bytes.as_slice());
+    let wire = field(in doc, root(in doc), in "pmu_sample_wire");
+    let samples = field(in doc, wire, in "samples");
+    let full = item(in doc, samples, first);
+    let partial = item(in doc, samples, second);
+    for i in 0..windows {
+        let reading = item(in doc, samples, i);
+        let offset = field(in doc, reading, in "icache_rand_offset_bytes");
+        if u64_value(in doc, offset) != Option::Some((i / WINDOWS_PER_EPOCH) *% LINE_BYTES) {
+            return false;
+        }
+    }
+    if missing.gates.overall != GateOverall::Inconclusive
+        || missing.gates.l1d_misses_per_op != GateStatus::MissingL1dMisses
+        || items(in doc, samples) != windows
+        || !is_true(
+            in doc,
+            field(in doc, item(in doc, samples, WINDOWS_PER_EPOCH -% 1), in "warmup"),
+        )
+        || is_true(in doc, field(in doc, full, in "warmup"))
+        || u64_value(in doc, field(in doc, full, in "available_mask")) != Option::Some(ALL_FIELDS)
+        || !str_is(in doc, field(in doc, full, in "wire_hex"), in WIRE.as_bytes())
+        || u64_value(in doc, field(in doc, partial, in "available_mask"))
+            != Option::Some(MISSING_L1D)
+    {
+        return false;
+    }
+    // Each overrun is isolated. A missing reading and the other three
+    // passing B windows must never mask one failing B.
+    data.event_values.try_set(first *% EVENT_COUNT +% l1d, 9);
+    data.instructions.try_set(second, 221);
+    data.cycles.try_set(first +% WINDOWS_PER_EPOCH, 41);
+    data.alloc_values.try_set((second +% WINDOWS_PER_EPOCH) *% ALLOC_WORDS +% ALLOC_BYTES, 1);
+    let failed = audit(in o, in plan, in data, in extras);
+    data.entry_offsets.try_set(first, 0);
+    failed.gates.overall == GateOverall::Fail
+        && failed.gates.zero_alloc == GateStatus::Fail
+        && failed.gates.instructions_per_byte == GateStatus::Fail
+        && failed.gates.l1d_misses_per_op == GateStatus::Fail
+        && failed.gates.cycles_per_op == GateStatus::Fail
+        && verified_pages(in o, in data).is_none()
+}

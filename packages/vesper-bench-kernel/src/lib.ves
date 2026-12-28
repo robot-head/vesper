@@ -1,9 +1,46 @@
-// The native bench entry ABI from the compiler's scalar closure preflight.
+// Native scalar, byte-input and linear batch entries approved by the compiler.
 // Only accept trusted, host-linked compiler artifacts. The compiler must
 // vouch for the symbol and return kind together: dynamic loaders have no
 // way to inspect the signature. Never use client-supplied library paths.
-use @vesper/bench-image::{close_image, double_entry, open_image, single_entry, word_entry};
-use @vesper/bench-image::sys::bench_image::{DoubleEntry, KernelImageHandle, SingleEntry, WordEntry};
+use @vesper/bench-abi::{
+    BATCH_BEGIN_SYMBOL,
+    BATCH_END_SYMBOL,
+    BATCH_WORDS_SYMBOL,
+    LAYOUT_COUNT,
+    LINE_BYTES,
+    PAGE_BYTES,
+    variant_symbol,
+    MAX_BATCH_SLOTS,
+    SCRATCH_GETTER,
+};
+use @vesper/bench-image::{
+    batch_entry,
+    begin_batch,
+    close_image,
+    double_entry,
+    open_image,
+    resolved_address,
+    single_entry,
+    word_entry,
+};
+use @vesper/bench-image::sys::bench_image::{
+    BatchEntry,
+    BeginBatch,
+    DoubleEntry,
+    KernelImageHandle,
+    SingleEntry,
+    WordEntry,
+};
+use self::arena::{
+    BatchArena,
+    address,
+    empty_batch,
+    ready,
+    release_batch,
+    reserve_batch,
+    used_bytes,
+    valid,
+};
 
 pub const MAX_RUNS: u64 = 1000000;
 const WORD_BITS: u32 = 64;
@@ -33,6 +70,7 @@ pub copy enum WordKind {
 }
 
 pub copy enum ReturnKind {
+    LinearBatch,
     Word(WordKind),
     Single,
     Double,
@@ -51,6 +89,7 @@ pub copy enum KernelError {
     ImageUnavailable,
     UnknownEntry,
     CloseFailed,
+    InvalidBatch,
     RunLimit,
     NoncanonicalSigned,
     NoncanonicalUnsigned,
@@ -59,6 +98,7 @@ pub copy enum KernelError {
 }
 
 copy enum Target {
+    BatchCall(BeginBatch, BatchEntry, BatchEntry, u64),
     WordCall(WordEntry, WordKind),
     SingleCall(SingleEntry),
     DoubleCall(DoubleEntry),
@@ -82,7 +122,12 @@ pub copy struct AllocRead {
 pub linear struct Kernel {
     image: KernelImageHandle,
     target: Target,
+    variants: ChunkSeq[Target],
+    layouts: u64,
     runs: u64,
+    batch: u64,
+    arena: BatchArena,
+    scratch: Option[WordEntry],
     counted: bool,
     allocations: Option[WordEntry],
     reallocations: Option[WordEntry],
@@ -93,6 +138,14 @@ pub linear struct Kernel {
 fn resolve(in image: KernelImageHandle, in symbol: Slice[u8], kind: ReturnKind) -> Option[Target]
     eff [Ffi[BenchImage]] {
     match kind {
+        ReturnKind::LinearBatch => {
+            let stage = begin_batch(in image, in BATCH_BEGIN_SYMBOL.as_bytes())?;
+            let body = batch_entry(in image, in symbol)?;
+            let teardown = batch_entry(in image, in BATCH_END_SYMBOL.as_bytes())?;
+            let size = word_entry(in image, in BATCH_WORDS_SYMBOL.as_bytes())?;
+            let words = wrapping_u64(size.call());
+            Option::Some(Target::BatchCall(stage, body, teardown, words))
+        },
         ReturnKind::Word(tag) => match word_entry(in image, in symbol) {
             Option::Some(f) => Option::Some(Target::WordCall(f, tag)),
             Option::None => Option::None,
@@ -122,13 +175,34 @@ pub fn load_linked(
     in symbol: Slice[u8],
     kind: ReturnKind,
     counters: bool,
-) -> Result[Kernel, KernelError] eff [Ffi[BenchImage]] {
+) -> Result[Kernel, KernelError] eff [Ffi[BenchImage], Ffi[host_memory]] {
+    load_sized(in path, in symbol, kind, counters, MAX_BATCH_SLOTS)
+}
+
+// Reserve exactly the largest requested batch once, before warmup.
+pub fn load_sized(
+    in path: Slice[u8],
+    in symbol: Slice[u8],
+    kind: ReturnKind,
+    counters: bool,
+    slots: u64,
+) -> Result[Kernel, KernelError] eff [Ffi[BenchImage], Ffi[host_memory]] {
     let image = match open_image(in path) {
         Option::Some(handle) => handle,
         Option::None => return Result::Err(KernelError::ImageUnavailable),
     };
     match resolve(in image, in symbol, kind) {
         Option::Some(target) => {
+            let arena = match target {
+                Target::BatchCall(_, _, _, words) => match reserve_batch(slots, words) {
+                    Option::Some(a) => a,
+                    Option::None => {
+                        let _ = close_image(sink image);
+                        return Result::Err(KernelError::InvalidBatch);
+                    },
+                },
+                _ => empty_batch(),
+            };
             let none: Option[WordEntry] = Option::None;
             let mut allocations = none;
             let mut reallocations = none;
@@ -148,7 +222,12 @@ pub fn load_linked(
             Result::Ok(Kernel {
                 image,
                 target,
+                variants: ChunkSeq::new[Target](),
+                layouts: 0,
                 runs: 0,
+                batch: 0,
+                arena,
+                scratch: Option::None,
                 counted,
                 allocations,
                 reallocations,
@@ -163,19 +242,145 @@ pub fn load_linked(
     }
 }
 
-pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError] eff [Ffi[BenchImage]] {
+// Preflight every typed alias against its *loaded* address. A linker
+// that merges equal bodies or drops alignment cannot supply evidence.
+// Commit the pool only after all lookups succeed.
+pub fn load_layouts(
+    inout kernel.{image, layouts, variants}: Kernel,
+    in symbol: Slice[u8],
+    kind: ReturnKind,
+    count: u64,
+) -> bool eff [Ffi[BenchImage]] {
+    if count == 0 || count > LAYOUT_COUNT {
+        return false;
+    }
+    let mut entries = ChunkSeq::with_capacity[Target](LAYOUT_COUNT);
+    for line in 0..LAYOUT_COUNT {
+        let name = variant_symbol(in symbol, line);
+        let address = resolved_address(in kernel.image, in name.as_slice());
+        if address == 0 || address % PAGE_BYTES != (line *% LINE_BYTES) {
+            return false;
+        }
+        match resolve(in kernel.image, in name.as_slice(), kind) {
+            Option::Some(target) => entries.push(target),
+            Option::None => return false,
+        }
+    }
+    kernel.variants = entries;
+    kernel.layouts = count;
+    true
+}
+
+pub fn layout_pages(in kernel: Kernel) -> u64 {
+    kernel.layouts
+}
+
+pub fn select_offset(inout kernel.{batch, layouts, target, variants}: Kernel, offset: u32) -> bool {
+    if kernel.batch != 0 {
+        return false;
+    }
+    if kernel.layouts == 0 {
+        return true;
+    }
+    let bytes = widen_u64(offset);
+    if bytes % LINE_BYTES != 0 {
+        return false;
+    }
+    match kernel.variants.try_get(bytes / LINE_BYTES) {
+        Option::Some(target) => {
+            kernel.target = target;
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// The export-ABI cell belongs to the linear Kernel. A zero word means it
+// has no outstanding obligations. The image and its private mapped region
+// remain live until every obligation has been discharged.
+pub fn stage_window(inout kernel.{arena, batch, runs, target}: Kernel, count: u64) -> bool
+    eff [Ffi[BenchImage]] {
+    match kernel.target {
+        Target::BatchCall(stage, _, _, _) => {
+            if kernel.batch != 0
+                || count > MAX_RUNS -% kernel.runs
+                || !ready(in kernel.arena, count)
+            {
+                return false;
+            }
+            kernel.batch = address(in kernel.arena);
+            stage.call(inout kernel.batch, count);
+            valid(in kernel.arena, kernel.batch, count)
+        },
+        _ => true,
+    }
+}
+
+pub fn staged_bytes(in kernel: Kernel) -> Option[u64] {
+    match kernel.target {
+        Target::BatchCall(_, _, _, words) => used_bytes(in kernel.arena, kernel.batch, words),
+        _ => Option::None,
+    }
+}
+
+// Only resolve this signature when the compiler declared a region image.
+pub fn bind_scratch(inout kernel.{image, scratch}: Kernel) -> bool eff [Ffi[BenchImage]] {
+    kernel.scratch = word_entry(in kernel.image, in SCRATCH_GETTER.as_bytes());
+    present(kernel.scratch)
+}
+
+pub fn scratch_read(in kernel: Kernel) -> Option[u64] eff [Ffi[BenchImage]] {
+    match kernel.scratch {
+        Option::Some(get) => Option::Some(wrapping_u64(get.call())),
+        Option::None => Option::None,
+    }
+}
+
+fn drain(target: Target, inout header: u64) -> u64 eff [Ffi[BenchImage]] {
+    if header == 0 {
+        return 0;
+    }
+    match target {
+        Target::BatchCall(_, _, teardown, _) => {
+            let residual = teardown.call(inout header);
+            header = 0;
+            residual
+        },
+        _ => 0,
+    }
+}
+
+pub fn finish_window(inout kernel.{batch, target}: Kernel) -> u64 eff [Ffi[BenchImage]] {
+    drain(kernel.target, inout kernel.batch)
+}
+
+pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError]
+    eff [Ffi[BenchImage], Ffi[host_memory]] {
     let Kernel {
         image,
         target,
-        runs,
+        variants: _,
+        layouts: _,
+        runs: _,
+        batch,
+        arena,
+        scratch: _,
         counted: _,
         allocations: _,
         reallocations: _,
         frees: _,
         bytes: _,
     } = kernel;
+    // Also handles a failed opening edge and early exits before a
+    // WindowHost receives its completion callback.
+    let mut header = batch;
+    let _ = drain(target, inout header);
+    let empty = release_batch(sink arena);
     if !close_image(sink image) {
         return Result::Err(KernelError::CloseFailed);
+    }
+    if !empty {
+        return Result::Err(KernelError::InvalidBatch);
     }
     Result::Ok(())
 }
@@ -226,7 +431,7 @@ pub fn run_count(in kernel: Kernel) -> u64 {
     kernel.runs
 }
 
-pub fn invoke(inout kernel.{runs, target}: Kernel) -> Result[Scalar, KernelError]
+pub fn invoke(inout kernel.{batch, runs, target}: Kernel) -> Result[Scalar, KernelError]
     eff [Ffi[BenchImage]] {
     if kernel.runs >= MAX_RUNS {
         return Result::Err(KernelError::RunLimit);
@@ -234,6 +439,12 @@ pub fn invoke(inout kernel.{runs, target}: Kernel) -> Result[Scalar, KernelError
     // Count the call even when the returned word is noncanonical.
     kernel.runs = kernel.runs +% 1;
     match kernel.target {
+        Target::BatchCall(_, body, _, _) => {
+            if kernel.batch == 0 || body.call(inout kernel.batch) != 1 {
+                return Result::Err(KernelError::InvalidBatch);
+            }
+            Result::Ok(Scalar::Empty)
+        },
         Target::WordCall(f, tag) => canonical(tag, f.call()),
         Target::SingleCall(f) => Result::Ok(Scalar::Float32(f.call())),
         Target::DoubleCall(f) => Result::Ok(Scalar::Float(f.call())),

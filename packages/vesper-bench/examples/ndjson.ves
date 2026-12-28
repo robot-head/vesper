@@ -1,0 +1,93 @@
+// A deliberately small telemetry schema. Each line has exactly one field
+// {"value":N} and LF or CRLF. N has one to nine decimal digits.
+// We find the line breaks with a masked load and parse complete records.
+// The eight bytes of {"value" in little-endian order.
+const PREFIX: u64 = 0x2265756c6176227b;
+const PREFIX_BYTES: u64 = 8;
+const COLON: u8 = 58;
+const CR: u8 = 13;
+const LF: u8 = 10;
+const CLOSE: u8 = 125;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const MAX_DIGITS: u64 = 9;
+const DECIMAL: u64 = 10;
+const INITIAL_ROWS: u64 = 1024;
+
+tiled(8) copy struct TelemetryPoint { hot value: u32 }
+copy enum JsonError {
+    InvalidRow,
+    IncompleteInput,
+}
+
+fn byte_at(in bytes: Slice[u8], at: u64) -> u8 eff [Fail[JsonError]] {
+    match bytes.try_get(at) {
+        Option::Some(byte) => byte,
+        Option::None => Fail::raise(JsonError::IncompleteInput),
+    }
+}
+
+@bench(zero_alloc = true, expect_vectorized = true, stabilizer_pages = 16)
+fn bench_simd_json_ndjson_ingest[P: IsaProfile](
+    in sample: AlignedSlice[u8, 64],
+) -> u32 eff [BenchHarness, Isa[P], Fail[JsonError]] {
+    let parsed = Region::scoped(256 .kib(), |cap scratch| {
+        let mut tiles = TiledSeq::with_region[TelemetryPoint](in scratch, INITIAL_ROWS);
+        let input = black_box(sample.as_bytes());
+        let mut at: u64 = 0;
+        let mut cursor: u64 = 0;
+        let mut total: u64 = 0;
+        while at < input.len() {
+            let mask: VMask[P, u8] = P::active_mask[u8](at, input.len());
+            let chunk = VVec::load_masked(in input, at, mask, 0);
+            let ends = chunk.simd_eq(VVec::splat[P, u8](LF)).and(mask);
+            let hits = ends.count_ones();
+            for _ in 0..hits {
+                let key = match input.try_read_u64_le(cursor) {
+                    Option::Some(word) => word,
+                    Option::None => Fail::raise(JsonError::IncompleteInput),
+                };
+                if key != PREFIX {
+                    Fail::raise(JsonError::InvalidRow);
+                }
+                cursor = cursor +% PREFIX_BYTES;
+                if byte_at(in input, cursor) != COLON {
+                    Fail::raise(JsonError::InvalidRow);
+                }
+                cursor = cursor +% 1;
+                let first = cursor;
+                let mut value: u64 = 0;
+                let mut digit = byte_at(in input, cursor);
+                while digit >= ZERO && digit <= NINE {
+                    if cursor -% first >= MAX_DIGITS || (cursor != first && value == 0) {
+                        Fail::raise(JsonError::InvalidRow);
+                    }
+                    value = value *% DECIMAL +% widen_u64(digit -% ZERO);
+                    cursor = cursor +% 1;
+                    digit = byte_at(in input, cursor);
+                }
+                if first == cursor || digit != CLOSE {
+                    Fail::raise(JsonError::InvalidRow);
+                }
+                cursor = cursor +% 1;
+                if byte_at(in input, cursor) == CR {
+                    cursor = cursor +% 1;
+                }
+                if byte_at(in input, cursor) != LF {
+                    Fail::raise(JsonError::InvalidRow);
+                }
+                cursor = cursor +% 1;
+                tiles.push(TelemetryPoint { value: wrapping_u32(value) });
+            }
+            total = total +% hits;
+            at = at +% P::lanes[u8](mask);
+        }
+        if total == 0 || cursor != input.len() {
+            Fail::raise(JsonError::IncompleteInput)
+        } else {
+            black_box(wrapping_u32(total))
+        }
+    });
+    BenchHarness::causal_progress_point(in "parsed");
+    parsed
+}

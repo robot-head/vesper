@@ -18,8 +18,8 @@
 // `--steps <n>` adds the run evaluator's deterministic step count
 // (@vesper/bench-facts steps.ves). On Windows the object links into a DLL
 // that exports the wrapper, with the MSVC-style linker `vesper build` uses.
-// `--asm` adds the CLIF that this process's own `emit --emit clif --no-opt`
-// prints for the entry, the kernel object's machine code disassembled, and
+// `--asm` keeps the CLIF of the measured entry and its callees during
+// the library build, and adds the kernel object's machine listing and
 // the object's size and BLAKE3 (@vesper/bench-facts asm.ves). A kernel
 // the build cannot build is declined.
 use @vesper-std/sugar::guard;
@@ -37,18 +37,30 @@ use @vesper-std/process::{
     stdio,
     stdout_stream,
 };
-use @vesper-std/sugar::guard;
+use @vesper/bench-abi::{
+    BATCH_BEGIN_SYMBOL,
+    BATCH_END_SYMBOL,
+    BATCH_WORDS_SYMBOL,
+    LAYOUT_COUNT,
+    LAYOUT_FLAG,
+    LISTING_FLAG,
+    SCRATCH_FLAG,
+    SCRATCH_GETTER,
+    variant_symbol,
+};
 use @vesper/bench-facts::{
     Bench,
     LIBRARY_NAME,
     REPETITIONS_OUT_OF_RANGE,
     asm_listing,
-    bench_kernel,
+    bench_kernel_with_input,
     bench_steps,
     error_document,
     kernel_document,
+    linear_steps,
     repetitions_in_range,
 };
+use @vesper/bench-facts::input::INPUT_DISPATCH;
 use @vesper/cli-engine-commands::emit_host_triple;
 use @vesper/cli-platform::native_effect;
 use @vesper/codegen-numeric::alloc_stats::{
@@ -68,15 +80,7 @@ const SOURCE_SUFFIX: Str = ".kernel.ves";
 const OBJECT_SUFFIX: Str = ".kernel.o";
 const IMAGE_SUFFIX: Str = ".kernel.so";
 const IMAGE_SUFFIX_WINDOWS: Str = ".kernel.dll";
-// `--asm`'s copy of the bench source and the CLIF printed for it.
-const ASM_SOURCE_SUFFIX: Str = ".asm.ves";
 const ASM_CLIF_SUFFIX: Str = ".asm.clif";
-
-// `vesper emit --emit clif --no-opt --entry <entry> -o <clif> <source>`.
-const EMIT_COMMAND: Str = "emit";
-const EMIT_FLAG: Str = "--emit";
-const EMIT_CLIF: Str = "clif";
-const NO_OPT_FLAG: Str = "--no-opt";
 const ENTRY_FLAG: Str = "--entry";
 const ASM_NOT_LISTED: Str = "the compiler could not print the kernel's CLIF";
 
@@ -118,11 +122,13 @@ const RUNTIME_KERNEL32: Str = "kernel32.lib";
 // counters when asked for; None when this build does not answer it.
 pub fn bench_facts(
     in source: Slice[u8],
+    in sample: Slice[u8],
     in entry: Slice[u8],
     in answer: Slice[u8],
     steps: Option[u64],
     asm: bool,
     alloc_stats: bool,
+    layouts: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut syntax = ChunkSeq::new[u8]();
     match String::from_utf8(in source) {
@@ -134,7 +140,12 @@ pub fn bench_facts(
         },
         Option::None => return Option::None,
     }
-    let kernel = match bench_kernel(in source, in syntax.as_slice(), in entry) {
+    let kernel = match bench_kernel_with_input(
+        in source,
+        in syntax.as_slice(),
+        in entry,
+        in sample,
+    ) {
         Bench::BenchError(message) => return Option::Some(error_document(in message.as_slice())),
         Bench::BenchDeclined => return Option::None,
         Bench::BenchKernel(k) => k,
@@ -145,7 +156,17 @@ pub fn bench_facts(
             if !repetitions_in_range(repetitions) {
                 return Option::Some(error_document(in REPETITIONS_OUT_OF_RANGE.as_bytes()));
             }
-            counted = bench_steps(in source, in entry, repetitions)?;
+            counted = if kernel.batched {
+                linear_steps(in kernel.library.as_slice(), repetitions)?
+            } else if kernel.sampled {
+                bench_steps(
+                    in kernel.library.as_slice(),
+                    in INPUT_DISPATCH.as_bytes(),
+                    repetitions,
+                )?
+            } else {
+                bench_steps(in kernel.library.as_slice(), in entry, repetitions)?
+            };
         },
         Option::None => {},
     }
@@ -157,19 +178,32 @@ pub fn bench_facts(
     } else {
         beside(in answer, in IMAGE_SUFFIX)
     };
+    let listing = if asm {
+        beside(in answer, in ASM_CLIF_SUFFIX)
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let built = build_image(
         in kernel.library.as_slice(),
+        in listing.as_slice(),
         in library.as_slice(),
         in object.as_slice(),
         in image.as_slice(),
         in kernel.symbol.as_slice(),
+        kernel.batched,
+        kernel.scratch,
         windows,
         alloc_stats,
+        layouts,
     );
     remove_quietly(in library.as_slice());
-    let mut listed = ChunkSeq::new[u8]();
-    if built && asm {
-        listed = asm_answer(in source, in entry, in answer, in object.as_slice());
+    let listed = if built && asm {
+        asm_answer(in listing.as_slice(), in object.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    if asm {
+        remove_quietly(in listing.as_slice());
     }
     remove_quietly(in object.as_slice());
     if !built {
@@ -184,43 +218,18 @@ pub fn bench_facts(
     ))
 }
 
-// The `asm` object: the CLIF this process prints for `entry` of `source`,
-// and the kernel `object` with its BLAKE3, which @vesper/bench-facts
-// disassembles.
-fn asm_answer(
-    in source: Slice[u8],
-    in entry: Slice[u8],
-    in answer: Slice[u8],
-    in object: Slice[u8],
-) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], NativeProcess] {
-    let copy = beside(in answer, in ASM_SOURCE_SUFFIX);
-    let clif_path = beside(in answer, in ASM_CLIF_SUFFIX);
+// Both files come from the same library build. In particular the
+// vectorization decision sees exactly the optimized measured closure.
+fn asm_answer(in listing: Slice[u8], in object: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
     let read = handle Fail[IoError] in {
-        write_path(in copy.as_slice(), in source);
-        let me = current_exe_bytes();
-        let mut emit = command_path(in me.as_slice());
-        arg_bytes(inout emit, in EMIT_COMMAND.as_bytes());
-        arg_bytes(inout emit, in EMIT_FLAG.as_bytes());
-        arg_bytes(inout emit, in EMIT_CLIF.as_bytes());
-        arg_bytes(inout emit, in NO_OPT_FLAG.as_bytes());
-        arg_bytes(inout emit, in ENTRY_FLAG.as_bytes());
-        arg_bytes(inout emit, in entry);
-        arg_bytes(inout emit, in OUTPUT_FLAG.as_bytes());
-        arg_bytes(inout emit, in clif_path.as_slice());
-        arg_bytes(inout emit, in copy.as_slice());
-        if succeeded(sink emit) {
-            let clif = read_path(in clif_path.as_slice());
-            let bytes = read_path(in object);
-            Option::Some((clif, bytes))
-        } else {
-            Option::None
-        }
+        let clif = read_path(in listing);
+        let bytes = read_path(in object);
+        Option::Some((clif, bytes))
     } with {
         return v => v,
         raise(_e, _k) => Option::None,
     };
-    remove_quietly(in copy.as_slice());
-    remove_quietly(in clif_path.as_slice());
     let (clif, bytes) = match read {
         Option::Some(pair) => pair,
         Option::None => {
@@ -248,12 +257,16 @@ fn beside(in path: Slice[u8], in suffix: Str) -> ChunkSeq[u8] {
 // `object` and linked to `image` (a DLL exporting `symbol` on `windows`).
 fn build_image(
     in text: Slice[u8],
+    in listing: Slice[u8],
     in library: Slice[u8],
     in object: Slice[u8],
     in image: Slice[u8],
     in symbol: Slice[u8],
+    batched: bool,
+    scratch: bool,
     windows: bool,
     alloc_stats: bool,
+    layouts: bool,
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let exe = handle Fail[IoError] in {
         write_path(in library, in text);
@@ -272,6 +285,20 @@ fn build_image(
     arg_bytes(inout build, in LIB_NAME_FLAG.as_bytes());
     arg_bytes(inout build, in LIBRARY_NAME.as_bytes());
     arg_bytes(inout build, in QUIET_FLAG.as_bytes());
+    if scratch {
+        arg_bytes(inout build, in SCRATCH_FLAG.as_bytes());
+    }
+    if layouts {
+        arg_bytes(inout build, in LAYOUT_FLAG.as_bytes());
+    }
+    if !listing.is_empty() {
+        arg_bytes(inout build, in LISTING_FLAG.as_bytes());
+        arg_bytes(inout build, in listing);
+    }
+    if layouts || !listing.is_empty() {
+        arg_bytes(inout build, in ENTRY_FLAG.as_bytes());
+        arg_bytes(inout build, in symbol);
+    }
     if alloc_stats {
         arg_bytes(inout build, in ALLOC_STATS_FLAG.as_bytes());
     }
@@ -282,7 +309,7 @@ fn build_image(
         return false;
     }
     if windows {
-        return link_dll(in object, in image, in symbol, alloc_stats);
+        return link_dll(in object, in image, in symbol, batched, scratch, alloc_stats, layouts);
     }
     let mut link = command_path(in C_DRIVER.as_bytes());
     if os() == os_macos() {
@@ -297,12 +324,22 @@ fn build_image(
     succeeded(sink link)
 }
 
+fn export_function(inout link.{args, nul}: ProcCommand, in name: Slice[u8]) {
+    let mut option = ChunkSeq::new[u8]();
+    option.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
+    option.extend(in name);
+    arg_bytes(inout link, in option.as_slice());
+}
+
 // Whether `object` linked into the DLL `image` that exports `symbol`.
 fn link_dll(
     in object: Slice[u8],
     in image: Slice[u8],
     in symbol: Slice[u8],
+    batched: bool,
+    scratch: bool,
     alloc_stats: bool,
+    layouts: bool,
 ) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut program = find_lld_link(true);
     // Outside a developer shell `LIB` is unset: borrow the installed Visual
@@ -325,10 +362,21 @@ fn link_dll(
     out_arg.extend(in WINDOWS_OUT_FLAG.as_bytes());
     out_arg.extend(in image);
     arg_bytes(inout link, in out_arg.as_slice());
-    let mut export_arg = ChunkSeq::new[u8]();
-    export_arg.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
-    export_arg.extend(in symbol);
-    arg_bytes(inout link, in export_arg.as_slice());
+    export_function(inout link, in symbol);
+    if scratch {
+        export_function(inout link, in SCRATCH_GETTER.as_bytes());
+    }
+    if batched {
+        export_function(inout link, in BATCH_BEGIN_SYMBOL.as_bytes());
+        export_function(inout link, in BATCH_END_SYMBOL.as_bytes());
+        export_function(inout link, in BATCH_WORDS_SYMBOL.as_bytes());
+    }
+    if layouts {
+        for line in 0..LAYOUT_COUNT {
+            let name = variant_symbol(in symbol, line);
+            export_function(inout link, in name.as_slice());
+        }
+    }
     if alloc_stats {
         // A data export needs its kind spelled on Windows.
         let mut stats_arg = ChunkSeq::new[u8]();
@@ -339,10 +387,7 @@ fn link_dll(
         // The getters are functions: the plain export spelling.
         for slot in 0..ALLOC_STATS_WORDS {
             let getter = alloc_stats_getter_name(slot);
-            let mut getter_arg = ChunkSeq::new[u8]();
-            getter_arg.extend(in WINDOWS_EXPORT_FLAG.as_bytes());
-            getter_arg.extend(in getter.as_bytes());
-            arg_bytes(inout link, in getter_arg.as_slice());
+            export_function(inout link, in getter.as_bytes());
         }
     }
     arg_bytes(inout link, in object);

@@ -31,9 +31,12 @@ use @vesper/check-data::world::{
     RVV_SLOT,
     SCALABLE_SLOT_BITS,
     SVE_SLOT,
+    VECTOR_TYPE_ARGS,
     World,
     bounds_new,
     mode_of,
+    profile_bits,
+    profile_vector,
     vector_lanes,
 };
 use @vesper/place-ir::codes::Lit;
@@ -1067,6 +1070,18 @@ fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
     }
     let node = ctx.types.node(ty);
     let known = ctx.world.k;
+    if node.kind == TyKind::Named
+        && node.n == VECTOR_TYPE_ARGS
+        && profile_vector(in ctx.names, node.name)
+    {
+        let profile = ctx.types.node(ctx.types.arg(ty, 0));
+        let elem = elem_from_type(in ctx, ctx.types.arg(ty, 1));
+        if profile.kind != TyKind::Named || profile.n != 0 || elem == E_NONE {
+            return NONE64;
+        }
+        let bits = widen_u64(profile_bits(in ctx.names, profile.name));
+        return pack_shape(elem, vector_lanes(bits, elem_bits(elem)));
+    }
     if node.kind != TyKind::Named
         || (node.name != known.vec && node.name != known.mask)
         || node.n != 2
@@ -1643,7 +1658,14 @@ pub fn resolve_seq_call_with_receiver(
         if ast.fn_index(name) != NONE64 {
             return no_seq();
         }
-        let slice_io = resolve_slice_io(inout ctx, in ast, ex, name);
+        let io = if eq(in ctx, name, "VVec::load_masked") {
+            sym_str(inout ctx, "Vec::load_masked")
+        } else if eq(in ctx, name, "VVec::store_masked") {
+            sym_str(inout ctx, "Vec::store_masked")
+        } else {
+            name
+        };
+        let slice_io = resolve_slice_io(inout ctx, in ast, ex, io);
         if slice_io.matched {
             return slice_io;
         }
@@ -2552,7 +2574,56 @@ pub fn vector_method(in names: Names, mask: bool, method: u32) -> Str {
     ""
 }
 
-pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {
+// The checked world retains the spelling of a profile operation. Its
+// operand and result types already carry the fixed profile, so reuse
+// the lane operation table the native front end uses.
+fn profile_operation(inout ctx: Ctx, name: u32) -> u32 {
+    let sep = split_colons(in ctx.names, name);
+    if sep == NONE64 {
+        return name;
+    }
+    let mask = ctx.names.has_prefix(name, in "VMask::".as_bytes());
+    let vector = ctx.names.has_prefix(name, in "VVec::".as_bytes());
+    if !mask && !vector {
+        let op = sep +% 2;
+        let active = slice_suffix(in ctx.names, name, op, "active_mask");
+        if !active && !slice_suffix(in ctx.names, name, op, "lanes") {
+            return name;
+        }
+        let mut space = ChunkSeq::new[u8]();
+        for i in 0..sep {
+            space.push(ctx.names.byte(name, i));
+        }
+        let p = ctx.names.lookup(in space.as_slice());
+        if p == NONE32 || profile_bits(in ctx.names, p) == 0 {
+            return name;
+        }
+        return if active {
+            sym_str(inout ctx, "Mask::active")
+        } else {
+            sym_str(inout ctx, "Mask::count")
+        };
+    }
+    let mut spelling = ChunkSeq::new[u8]();
+    ctx.names.write(name, inout spelling);
+    let start = sep +% 2;
+    let end = spelling.len();
+    if start >= end {
+        return name;
+    }
+    let method = ctx.names.intern(in spelling[start..end]);
+    let path = vector_method(in ctx.names, mask, method);
+    if !path.as_bytes().is_empty() {
+        return sym_str(inout ctx, path);
+    }
+    if eq(in ctx, name, "VVec::lanes") {
+        return sym_str(inout ctx, "Mask::count");
+    }
+    ctx.names.intern(in spelling[1..end])
+}
+
+pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, original: u32) -> VecRes {
+    let name = profile_operation(inout ctx, original);
     if eq(in ctx, name, "Isa::supported") {
         if ex.m != 1 {
             return no_vec();
