@@ -105,6 +105,7 @@ use @vesper/lint::policy::{
     policy_failure_code,
     policy_usage_offset,
     read_hierarchical_policy,
+    refused_policy_name,
     severity_name,
 };
 use @vesper/lint::restriction::GroupRestriction;
@@ -744,93 +745,12 @@ fn policy_refusal_code(in config: Str) -> Option[u64] {
     }
 }
 
-// The name the policy reader refuses with `code` in `entry`, read after the
-// document's `preceding` lines between `before` and `after`, the inline tables
-// around it; else empty.
-fn refused_key(
-    in preceding: ChunkSeq[u8],
-    in before: ChunkSeq[u8],
-    in entry: ChunkSeq[u8],
-    in after: ChunkSeq[u8],
-    code: u64,
-) -> ChunkSeq[u8] {
-    let mut probe = ChunkSeq::new[u8]();
-    probe.extend(in preceding.as_slice());
-    probe.extend(in before.as_slice());
-    probe.extend(in entry.as_slice());
-    probe.extend(in after.as_slice());
-    let refused = match String::from_utf8(in probe.as_slice()) {
-        Option::Some(text) => policy_refusal_code(in text.as_str()),
-        Option::None => Option::None,
-    };
-    let mut key = ChunkSeq::new[u8]();
-    if refused.unwrap_or(0) != code {
-        return key;
-    }
-    // An inline table: the name may be one of its entries.
-    let mut opening = ChunkSeq::new[u8]();
-    opening.extend(in before.as_slice());
-    let mut closing = ChunkSeq::new[u8]();
-    closing.push(TABLE_CLOSE);
-    closing.extend(in after.as_slice());
-    let mut inner = ChunkSeq::new[u8]();
-    let mut inside = false;
-    for b in entry.as_slice() {
-        if !inside {
-            opening.push(b);
-            inside = b == INLINE_OPEN;
-        } else if b == ENTRY_SEPARATOR || b == TABLE_CLOSE {
-            let nested = refused_key(in preceding, in opening, in inner, in closing, code);
-            if !nested.is_empty() {
-                return nested;
-            }
-            inner.clear();
-        } else {
-            inner.push(b);
-        }
-    }
-    for b in entry.as_slice() {
-        if b == EQUALS_BYTE {
-            break;
-        }
-        if b > SPACE_BYTE {
-            key.push(b);
-        }
-    }
-    key
-}
-
-// The first key of `config` that the policy reader refuses as an unknown
-// name, or empty. Each line is read after the lines before it, so the text of a
-// string that spans lines is never read as policy.
-fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
-    let none = ChunkSeq::new[u8]();
-    let mut preceding = ChunkSeq::new[u8]();
-    let mut line = ChunkSeq::new[u8]();
-    for b in config.as_bytes() {
-        if b != LINE_BREAK {
-            if !line.is_empty() || b > SPACE_BYTE {
-                line.push(b);
-            }
-            continue;
-        }
-        let key = refused_key(in preceding, in none, in line, in none, code);
-        if !key.is_empty() {
-            return key;
-        }
-        preceding.extend(in line.as_slice());
-        preceding.push(LINE_BREAK);
-        line.clear();
-    }
-    refused_key(in preceding, in none, in line, in none, code)
-}
-
 // A policy refusal's message, naming the unknown rule or group.
 fn policy_message(in config: Str, code: u64) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
     message.extend(in policy_error_message(code).as_bytes());
     if policy_error_kind(code).as_bytes().eq(in UNKNOWN_KIND.as_bytes()) {
-        let name = unknown_policy_name(in config, code);
+        let name = refused_policy_name(in config);
         if !name.is_empty() {
             message.extend(in ": ".as_bytes());
             message.extend(in name.as_slice());
@@ -7923,13 +7843,6 @@ fn prepare_lint_pass(
     }
 }
 
-const LINE_BREAK: u8 = 10;
-const SPACE_BYTE: u8 = 32;
-const EQUALS_BYTE: u8 = 61;
-const TABLE_CLOSE: u8 = 125;
-const INLINE_OPEN: u8 = 123;
-const ENTRY_SEPARATOR: u8 = 44;
-
 test {
     fn test_an_unknown_lint_name_is_named() -> bool {
         let config = "[lints.vesper]\nunused_effect_capability = \"warn\"\nno_such_rule = \"deny\"\n";
@@ -7942,7 +7855,12 @@ test {
                     .as_slice(),
                 in "unknown Vesper lint group: no_such_group",
             )
-            // A string that spans lines is not policy.
+            // A severity written across lines does not stand in for the name.
+        && contains(
+            in lint_policy_refusal(in "[lints.vesper]\nno_such_rule = '''\nwarn'''\n").as_slice(),
+            in "unknown Vesper lint name: no_such_rule",
+        )
+        // A string that spans lines is not policy.
         && contains(
             in lint_policy_refusal(
                 in "[package]\ndescription = '''\n[lints.vesper]\nfake_rule = \"deny\"\n'''\n[lints.vesper]\nactual_typo = \"deny\"\n"
