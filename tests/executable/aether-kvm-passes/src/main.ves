@@ -1,15 +1,17 @@
 // Virtio queue passes of @vesper/aether-kvm. A pass holds at most
 // `MAX_TRANSFER` bytes. The exit status is 0 when every check holds, else:
 // 1 when two 600 KiB reads posted together are not both served, 2 when the
-// disk's advertised request limits do not fit one pass, and 3 when a single
-// request larger than a pass is served.
+// disk's advertised request limits do not fit one pass, 3 when a single
+// request larger than a pass is served, and 4 when a received frame whose
+// buffers cross a pass boundary stays queued.
 use self::sys::ram::{load, mmap, store};
 use @vesper/aether-kvm::MAX_TRANSFER;
 use @vesper/aether-kvm::disk::disk_new;
-use @vesper/aether-kvm::nic::{default_network, nic_new};
+use @vesper/aether-kvm::nic::{default_network, loopback, nic_activate, nic_new, pending};
 use @vesper/aether-kvm::socket::{default_socket, socket_new};
 use @vesper/aether-kvm::tx::{Backends, QueueKind, initial_cursor, transmit};
 use @vesper/aether-mmio::MmioQueue;
+use @vesper/aether-net::{NET_F_MRG_RXBUF, NET_HDR_BYTES};
 
 const RAM_BYTES: u64 = 16777216;
 const PROT_READ_WRITE: i32 = 3;
@@ -64,6 +66,16 @@ const OVERSIZED_READ: u64 = 1049088;
 const TOGETHER_FAILED: u64 = 1;
 const LIMITS_UNSAFE: u64 = 2;
 const OVERSIZED_SERVED: u64 = 3;
+const FRAME_LEFT: u64 = 4;
+
+// Receive buffers of 8 KiB, of which a pass holds 128, and frames for one
+// buffer and for two.
+const RX_BUFFER_BYTES: u64 = 8192;
+const RX_BUFFERS: u64 = 140;
+const JUMBO_MTU: u16 = 9000;
+const SHORT_FRAME: u64 = 64;
+const JUMBO_FRAME: u64 = 9014;
+const JUMBO_FRAMES: u64 = 64;
 
 fn put(at: u64, value: u64, bytes: u64) eff [Ffi[Ram]] {
     let v = value;
@@ -150,6 +162,60 @@ fn notified_once(count: u64, size: u64) -> bool eff [Ffi[KvmHost], Ffi[Ram]] {
     }
 }
 
+// Receives a short frame and then jumbo frames that each merge two buffers,
+// and answers whether one notification delivers them all. The last one's
+// second buffer is past the first pass.
+fn merged_across_passes() -> bool eff [Ffi[KvmHost], Ffi[Ram]] {
+    let base = mmap(0, RAM_BYTES, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+    let q = MmioQueue {
+        max: QUEUE_SIZE,
+        num: QUEUE_SIZE,
+        ready: true,
+        desc: DESC,
+        driver: AVAIL,
+        device: USED,
+    };
+    let mut options = default_network();
+    options.mtu = JUMBO_MTU;
+    let mut nic = nic_new(options);
+    nic_activate(inout nic, NET_F_MRG_RXBUF);
+    let mut packet = ChunkSeq::new[u8]();
+    packet.resize(NET_HDR_BYTES +% SHORT_FRAME, 0);
+    loopback(inout nic, 0, in packet.as_slice());
+    packet.resize(NET_HDR_BYTES +% JUMBO_FRAME, 0);
+    for _k in 0..JUMBO_FRAMES {
+        loopback(inout nic, 0, in packet.as_slice());
+    }
+    for k in 0..RX_BUFFERS {
+        let gpa = DATA +% k *% RX_BUFFER_BYTES;
+        descriptor(base, k, gpa, RX_BUFFER_BYTES, DESCRIPTOR_WRITE, 0);
+        put(base +% AVAIL +% RING_HEADER +% k *% HALF_BYTES, k, HALF_BYTES);
+    }
+    put(base +% AVAIL +% INDEX_OFFSET, RX_BUFFERS, HALF_BYTES);
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(DISK_BYTES, DISK_FILL);
+    let mut backends = Backends {
+        disk: disk_new(sink image, false, 1, in "x".as_bytes()),
+        nic,
+        socket: socket_new(default_socket()),
+    };
+    let mut output = ChunkSeq::new[u8]();
+    match transmit(
+        base,
+        RAM_BYTES,
+        q,
+        0,
+        initial_cursor(),
+        FEATURES_VERSION_1,
+        inout output,
+        inout backends,
+        QueueKind::NetRx,
+    ) {
+        Option::Some(_) => pending(in backends.nic, 0) == 0,
+        Option::None => false,
+    }
+}
+
 // Whether the largest request the disk advertises fits one pass.
 fn limits_fit() -> bool {
     let mut image = ChunkSeq::new[u8]();
@@ -171,6 +237,9 @@ fn main() -> u64 eff [Ffi[KvmHost], Ffi[Ram]] {
     }
     if notified_once(1, OVERSIZED_READ) {
         return OVERSIZED_SERVED;
+    }
+    if !merged_across_passes() {
+        return FRAME_LEFT;
     }
     0
 }
