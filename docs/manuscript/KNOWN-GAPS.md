@@ -182,8 +182,11 @@ by a variable of any width, or multiplies, divides or takes a remainder of an
 `i128`. It does not prove a signed checked product such as `x * 2`, for an
 `i64` `x` in `0..=10`, free of overflow. Its proof budget leaves some true bounds undecided, among them some products of
 two variables, and an undecided obligation is rejected. `vesper semver`
-compares constant integer ranges itself, calls no solver and builds no witness
-from a solver model.
+compares constant integer ranges by their endpoints and uses Sundance for
+integer difference constraints and typed word expressions. The word
+reader accepts Boolean and integer columns, literals with one word of
+magnitude and a fixed set of operators. Arbitrary calls, missing types
+and exhausted search budgets give `unknown`.
 
 **Strong updates.** `UpdateCorrespondence` assumes path accuracy,
 authorization and value representation. Deriving those obligations from
@@ -440,7 +443,8 @@ dependency. The following limitations apply.
   `daily_public` and `daily_signature`, which use keys in a Cloud KMS key
   ring, through `gcloud`, when the seeds name one: an ECDSA P-256 key for the
   targets, snapshot and timestamp, and Ed25519 keys for the rest. The root
-  cannot be rotated, and every document expires on the one date the caller gives.
+  cannot be rotated, and the targets, delegated roles and snapshot expire on the
+  one date the caller gives, the timestamp on another.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
   exports the interface `--as-published`, against the newest published release
   that meets each dependency, without backtracking. The caller may have the
@@ -454,7 +458,9 @@ dependency. The following limitations apply.
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address. A test registry has fixed public seeds. A
-  public one signs with a Cloud KMS key ring and a witness key of its own, under
+  public one signs with a Cloud KMS key ring and a witness key of its own, signs
+  its metadata again each hour as it serves, one Cloud KMS call a document with
+  no request answered meanwhile, so that it expires within a week, under
   a root that `vesper-loom-root` signs on another machine from a key in a file,
   and is reached by an `https` URL through a web server that ends TLS, as
   `deploy/registry` sets up. It runs on Linux and macOS, takes one request at a
@@ -469,8 +475,9 @@ dependency. The following limitations apply.
   provider and no WebAuthn, has no way to move or release a scope, compares a new
   scope only with the scopes it has recorded and with `std`, and limits no
   account's requests. Its accounts and grants are lines in a file, and it
-  remembers the proofs it has taken only while it runs. A yank's reason is kept
-  beside the journal and is not in the log or the index. The server is the only
+  remembers the proofs it has taken only while it runs. A yank's reason, and who
+  published or yanked, are kept beside the journal and are not in the log or the
+  index. The server is the only
   witness of its log. The directory commands `publish` and `yank` ask for no
   token.
 
@@ -478,22 +485,30 @@ Only `loom-local upload` uploads a package, and only to a `loom-local` server.
 For a package directory `vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
-over the archive's source tree. A signature that holds a constant expression is not written,
-so a package that exports one cannot pass the gate after its first release. There is
-no exchange with a WebAuthn provider or any OIDC provider but GitHub Actions, no
-hosted registry service and no `[L-RegPublish]`
-implementation. `vesper add` writes one dependency from the newest release that
-fits and leaves the graph check to `resolve`, and it does not compare a name with
-lookalikes or hold back a new release. `vesper login`, `yank` and `owner` sign in
-only with a token of the registry's identity provider, which a public registry
+over the archive's source tree. A public contract the exporter cannot represent
+blocks the gate after the first release. There is no exchange with a WebAuthn
+provider or any OIDC provider but GitHub Actions, no hosted registry service and no
+`[L-RegPublish]` implementation. `vesper add` writes one dependency from the newest
+release that fits and leaves the graph check to `resolve`, and it does not compare a
+name with lookalikes or hold back a new release. `vesper login`, `yank` and `owner`
+sign in only with a token of the registry's identity provider, which a public registry
 takes from GitHub Actions alone, and a change of owners is not recorded in the
-transparency log. A package's first owner is granted on the server. `@vesper/loom-tuf`, `@vesper/loom-quorum`,
+transparency log. A package's first owner is granted on the server. `@vesper/loom-tuf`,
+`@vesper/loom-quorum`,
 `@vesper/loom-admission` and `@vesper/tool-publish` have no Lean refinement
 proofs.
 
-**Compatibility (Chapter 12).** Source compatibility is separate from layout
-and binary compatibility. Complete ABI contracts, model-brand transport and
-full SemVer proof transport are open.
+**Compatibility (Chapter 12).** The checker compares nonnegative affine
+resource grades on independent unsigned inputs and sequence lengths.
+It checks work and span separately. It also decides bounded integer
+differences and fixed-width word predicates. Nonlinear costs and general
+program predicates lie outside these decision procedures. A checked caller
+witnesses one use. The client theorem covers every finite prefix under
+the stated ABI, model, precondition and postcondition assumptions.
+An embedded interface binds a compiler record to object bytes.
+Establishing the provenance of those bytes and proving that their
+instructions implement every recorded contract remain separate obligations.
+An object with no record needs a reproducible source build.
 
 ## Part III: runtime (Chapters 13–17)
 

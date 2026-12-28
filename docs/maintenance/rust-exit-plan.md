@@ -76,7 +76,7 @@ request.
    `--portable` turns this off.
 3. **Differential.** The differential command must exit 0. A harness that
    counts its cases prints `flip-gate differential differences=<D> cases=<C>`;
-   D must be 0.
+   D must be 0 and C must not be 0.
 4. **Run** `VESPER_PORT_COMPILER=<vesper> aspect ci flip-gate -- <crate>`.
    Exit 0 is PASS, 1 is FAIL (a failing test, a difference, or a benchmark that
    could not run), 2 is INCONCLUSIVE (a skipped check, a dry run, or too few

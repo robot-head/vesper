@@ -54,6 +54,21 @@ is linear: `Vault::shred` is its one exit. A shred does this, in order:
 
 The stack scrub needs 8 KiB of free stack under the caller.
 
+## Slabs
+
+A `SecretSlab` holds many keys of one size in one locked mapping, so that a
+table of connection keys costs one mapping rather than one per key.
+`slab_insert` moves a key in and gives a linear `SlabKey`. `Vault::shred_slot`
+zeroes the key's place, reads it back, frees the place for the next key and
+scrubs the stack and registers. `Vault::shred_slab` zeroes and unmaps the whole
+slab.
+
+A `SlabKey` is good only for the slab that gave it: `slab_read` and
+`slab_load_sec_u64le` refuse it elsewhere, and `shred_slot` on another slab
+uses it up, zeroes nothing and says so in the receipt. The key it named stays
+until its slab is shredded. `sealer_new_from_slab` makes a sealer from a slab's
+key; the sealer keeps its own locked copy, which retiring it shreds.
+
 ## Nonce tickets
 
 `sealer_new` takes a key slot and returns an `AeadSealer`. `mint_nonce` gives
@@ -93,14 +108,14 @@ wipes it. `opener_open_frame` does the same in a buffer the caller owns.
   the library's heap. It is zeroed when the sealer retires.
 - **`VerifiedPlaintext` is not proof of verification.** Fields are not private,
   so another package can build one.
-- **`SecVec` and a secret slab do not exist.** A slot holds bytes, and the
-  algorithm is chosen at run time (`AeadKind`).
+- **`SecVec` does not exist.** A slot and a slab hold bytes, and the algorithm
+  is chosen at run time (`AeadKind`).
 
 ## Tests
 
 - `tests/executable/vault-wipe` searches the process's writable memory for a
   key, before and after it is wiped, in an optimized build on Linux.
 - `tests/executable/vault-ct` checks the secret operations, the tag
-  comparison, the scope, the slot and the tickets.
+  comparison, the scope, the slot, the slab and the tickets.
 - `tests/fixtures/vault_secrets` holds packages the compiler refuses, such as a
   branch or an index on a secret.
