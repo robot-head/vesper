@@ -89,6 +89,118 @@ fn same(in text: Slice[u8], a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
         && text[a..a_end].eq(in text[b..b_end])
 }
 
+fn reads(in text: Slice[u8], in words: Words, i: u64, in word: Str) -> bool {
+    let from = start_at(in words, i);
+    let to = end_at(in words, i);
+    to <= text.len() && from < to && text[from..to].eq(in word.as_bytes())
+}
+
+// Whether token `i` is a word that a type parameter list follows after a name.
+fn takes_parameters(in text: Slice[u8], in words: Words, i: u64) -> bool {
+    reads(in text, in words, i, in "fn")
+        || reads(in text, in words, i, in "struct")
+        || reads(in text, in words, i, in "enum")
+        || reads(in text, in words, i, in "trait")
+        || reads(in text, in words, i, in "interface")
+        || reads(in text, in words, i, in "effect")
+        || reads(in text, in words, i, in "type")
+}
+
+fn opening_kind(kind: u8) -> bool {
+    kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket()
+}
+
+fn closing_kind(kind: u8) -> bool {
+    kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket()
+}
+
+// The token that closes the bracket opened at `open`, or NONE.
+fn closer(in words: Words, open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    for i in open..words.kinds.len() {
+        let kind = kind_at(in words, i);
+        if opening_kind(kind) {
+            depth = depth +% 1;
+        } else if closing_kind(kind) {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// Whether token `at` is inside the declaration whose type parameter list ends
+// at `end`: before the end of its body, or its `;`.
+fn declares_around(in text: Slice[u8], in words: Words, end: u64, at: u64) -> bool {
+    let mut i = end +% 1;
+    while i < words.kinds.len() {
+        if reads(in text, in words, i, in ";") {
+            return at < i;
+        }
+        let kind = kind_at(in words, i);
+        if opening_kind(kind) {
+            let close = closer(in words, i);
+            if close == NONE {
+                return true;
+            }
+            if kind == k_l_brace() {
+                return at <= close;
+            }
+            i = close;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+// The token that declares the type parameter the name at token `at` refers to,
+// or NONE: a name of the list `[T, ..]` after `impl` or after the name of a
+// declaration around `at`.
+fn type_parameter(in text: Slice[u8], in words: Words, at: u64) -> u64 {
+    let from = start_at(in words, at);
+    let to = end_at(in words, at);
+    let mut found = NONE;
+    for i in 0..at {
+        let list = if reads(in text, in words, i, in "impl") {
+            i +% 1
+        } else if takes_parameters(in text, in words, i) {
+            i +% 2
+        } else {
+            NONE
+        };
+        if list == NONE || kind_at(in words, list) != k_l_bracket() {
+            continue;
+        }
+        let end = closer(in words, list);
+        if end == NONE {
+            continue;
+        }
+        let mut j = list +% 1;
+        while j < end {
+            let before = kind_at(in words, j -% 1);
+            if (before == k_l_bracket() || before == k_comma())
+                && same(in text, from, to, start_at(in words, j), end_at(in words, j))
+                && declares_around(in text, in words, end, at)
+            {
+                // A later list is the nearer one.
+                found = j;
+            }
+            // A bound's own arguments declare nothing.
+            if opening_kind(kind_at(in words, j)) {
+                let inner = closer(in words, j);
+                if inner == NONE {
+                    break;
+                }
+                j = inner;
+            }
+            j = j +% 1;
+        }
+    }
+    found
+}
+
 // The declaration of kind `first` or `second` that the token `i` spells, as its
 // index, or NONE.
 fn item_named(
@@ -296,6 +408,10 @@ pub fn declared_at(in index: Ix, at: u64) -> u64 {
     }
     if kind_at(in words, i) != k_upper() {
         return 0;
+    }
+    let parameter = type_parameter(in text, in words, i);
+    if parameter != NONE {
+        return spanned(start_at(in words, parameter), end_at(in words, parameter));
     }
     let found = item_named(in index, in text, in words, i, KIND_STRUCT, KIND_ENUM);
     let found = if found == NONE {

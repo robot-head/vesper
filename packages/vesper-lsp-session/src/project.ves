@@ -5,6 +5,7 @@
 // again.
 use @vesper/lsp::{decoded, new_doc};
 use @vesper/lsp-features::json::{put, put_string};
+use @vesper/lsp-features::refs::RAW_PREFIX;
 use @vesper/lsp::commands::method_is;
 use @vesper/span::Position;
 use @vesper/vsys::module_ir::SysSpan;
@@ -241,8 +242,16 @@ fn is(in module: Module, i: u64, in word: Str) -> bool {
     token_is(in module.text.as_slice(), in module.tokens.as_slice(), i, in word)
 }
 
+// The name token `i` spells: `r#x` names `x`.
 fn name_at(in module: Module, i: u64) -> ChunkSeq[u8] {
-    token_bytes(in module.text.as_slice(), in module.tokens.as_slice(), i)
+    let written = token_bytes(in module.text.as_slice(), in module.tokens.as_slice(), i);
+    let prefix = RAW_PREFIX.as_bytes();
+    if written.len() <= prefix.len() || !written.as_slice()[0..prefix.len()].eq(in prefix) {
+        return written;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in written.as_slice()[prefix.len()..written.len()]);
+    name
 }
 
 // Whether token `i` is a name: an identifier or a keyword.
@@ -662,11 +671,14 @@ fn written_type(inout project: Project, in module: Module, at: u64, depth: u64) 
     type_named(inout project, module.id, in name.as_slice(), depth)
 }
 
+// In `gen fn name`, how many tokens before the name `gen` is written.
+const GEN_BEFORE_NAME: u64 = 2;
+
 // The token after `->` in the declaration of the function at `decl` of
 // `module`, or NONE. A generator writes what it yields there, not what a call
 // of it returns.
 fn result_at(in module: Module, decl: u64) -> u64 {
-    if decl >= 2 && is(in module, decl -% 2, in "gen") {
+    if decl >= GEN_BEFORE_NAME && is(in module, decl -% GEN_BEFORE_NAME, in "gen") {
         return NONE;
     }
     let mut at = decl +% 1;
@@ -712,30 +724,14 @@ fn wrapped_return_type(inout project: Project, in decl: Decl, depth: u64) -> Dec
     written_type(inout project, in module, at +% 2, depth)
 }
 
-// Whether the `use` of `module` that binds `written` imports the item `owner`.
-fn imports_as(in module: Module, in written: Slice[u8], in owner: Slice[u8]) -> bool {
-    let Option::Some(path) = bound_path(
-        in module.text.as_slice(),
-        in module.tokens.as_slice(),
-        in written,
-    ) else {
-        return false;
-    };
-    let count = path.segments.len();
-    if count == 0 {
-        return false;
-    }
-    let original = name_at(in module, path.segments.try_get(count -% 1).unwrap_or(NONE));
-    original.as_slice().eq(in owner)
-}
-
 // The method `name` in an `impl` block of the module `id` for the type `owner`
-// names. With `foreign`, the type is declared elsewhere, and the block must be
-// for a name that `id` imports it as.
+// names `owner_name`. With `foreign`, the type `owner` is declared elsewhere, and
+// the block's target must resolve to that declaration in `id`.
 fn method_in(
-    in project: Project,
+    inout project: Project,
     id: u64,
-    in owner: Slice[u8],
+    in owner: Decl,
+    in owner_name: Slice[u8],
     foreign: bool,
     in name: Slice[u8],
 ) -> Decl {
@@ -751,9 +747,10 @@ fn method_in(
         }
         let written = name_at(in module, target);
         let matches = if foreign {
-            imports_as(in module, in written.as_slice(), in owner)
+            let meant = type_named(inout project, id, in written.as_slice(), 0);
+            meant.module == owner.module && meant.token == owner.token
         } else {
-            written.as_slice().eq(in owner)
+            written.as_slice().eq(in owner_name)
         };
         if !matches {
             continue;
@@ -819,19 +816,33 @@ fn called(in module: Module, at: u64) -> bool {
 
 // The member `name` of the type declared at `owner`: a method first when it
 // is `called`, searched in the type's module and then in the document.
-fn member(in project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
+fn member(inout project: Project, in owner: Decl, in name: Slice[u8], is_called: bool) -> Decl {
     if !found(in owner) {
         return no_decl();
     }
     let module = open_module(in project, owner.module);
     let type_name = name_at(in module, owner.token);
     if is_called {
-        let own = method_in(in project, owner.module, in type_name.as_slice(), false, in name);
+        let own = method_in(
+            inout project,
+            owner.module,
+            in owner,
+            in type_name.as_slice(),
+            false,
+            in name,
+        );
         if found(in own) {
             return own;
         }
         let foreign = owner.module != 0;
-        let local = method_in(in project, 0, in type_name.as_slice(), foreign, in name);
+        let local = method_in(
+            inout project,
+            0,
+            in owner,
+            in type_name.as_slice(),
+            foreign,
+            in name,
+        );
         if found(in local) {
             return local;
         }
@@ -1109,12 +1120,12 @@ fn called_function(inout project: Project, in document: Module, last: u64, depth
     let name = name_at(in document, callee);
     if callee >= 2 && is(in document, callee -% 1, in ".") {
         let owner = expression_type(inout project, in document, callee -% 2, depth +% 1);
-        return member(in project, in owner, in name.as_slice(), true);
+        return member(inout project, in owner, in name.as_slice(), true);
     }
     if callee >= 2 && is(in document, callee -% 1, in COLON_COLON) {
         let type_name = name_at(in document, callee -% 2);
         let owner = type_named(inout project, 0, in type_name.as_slice(), depth);
-        return member(in project, in owner, in name.as_slice(), true);
+        return member(inout project, in owner, in name.as_slice(), true);
     }
     // A parameter or local of that name is what is called, and what it returns
     // is not followed.
@@ -1168,7 +1179,7 @@ fn expression_type(inout project: Project, in document: Module, last: u64, depth
             return no_decl();
         }
         let owner = expression_type(inout project, in document, before -% 1, depth +% 1);
-        let field = member(in project, in owner, in name.as_slice(), false);
+        let field = member(inout project, in owner, in name.as_slice(), false);
         if !found(in field) {
             return no_decl();
         }
@@ -1232,7 +1243,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
     }
     if before != NONE && before > 0 && is(in document, before, in ".") {
         let owner = expression_type(inout project, in document, before -% 1, 0);
-        return member(in project, in owner, in name.as_slice(), called(in document, at));
+        return member(inout project, in owner, in name.as_slice(), called(in document, at));
     }
     if before != NONE && before > 0 && is(in document, before, in COLON_COLON) {
         let qualifier = name_at(in document, before -% 1);
@@ -1241,7 +1252,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
                 return no_decl();
             }
             let owner = type_named(inout project, 0, in qualifier.as_slice(), 0);
-            return member(in project, in owner, in name.as_slice(), true);
+            return member(inout project, in owner, in name.as_slice(), true);
         }
         // A module brought in by a `use`.
         let Option::Some(path) = bound_path(
@@ -1265,7 +1276,7 @@ fn resolve(inout project: Project, in document: Module, at: u64) -> Decl {
             let type_name = name_at(in document, open -% 1);
             let owner = type_named(inout project, 0, in type_name.as_slice(), 0);
             if found(in owner) {
-                return member(in project, in owner, in name.as_slice(), false);
+                return member(inout project, in owner, in name.as_slice(), false);
             }
         }
     }
@@ -1507,6 +1518,6 @@ pub fn typed_member_definition(
     }
     let owner = type_named(inout project, 0, in type_name, 0);
     let name = name_at(in document, cursor);
-    let decl = member(in project, in owner, in name.as_slice(), called(in document, cursor));
+    let decl = member(inout project, in owner, in name.as_slice(), called(in document, cursor));
     put_declaration(in project, in decl, inout result)
 }
