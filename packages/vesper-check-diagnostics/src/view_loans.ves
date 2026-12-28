@@ -35,7 +35,7 @@ use @vesper/check-core-typing::opfacts::{arg_at, arm_at, stmt_at};
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
 use self::linear::{ex_type, iterated_place, pattern_binds_at, place_root};
-use self::ownership::{binder_span, element_view_call, root_site};
+use self::ownership::{binder_span, element_view_call, in_loop_between, loop_body_of, root_site};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -163,15 +163,17 @@ fn arm_sources(in ck: Ck, ex: Ex, inout sources: ChunkSeq[u32]) {
     }
 }
 
-// `view_sources` of the `break` values inside the `loop` `ex`.
+// `view_sources` of the values that a `break` out of the `loop` `ex` gives. A
+// `break` in a loop inside it leaves that loop.
 fn break_sources(in ck: Ck, ex: Ex, inout sources: ChunkSeq[u32]) {
+    let body = ck.ex(ex.x);
     let mut inside = ck.inside(ex.start, ex.end);
     while let Option::Some(i) = ck.step_inside(inout inside) {
         if ck.ex_kind(wrapping_u32(i)) != E_BREAK {
             continue;
         }
         let exit = ck.ex(wrapping_u32(i));
-        if exit.y != 0 {
+        if exit.y != 0 && !in_loop_between(in ck, wrapping_u32(i), body.start, body.end) {
             view_sources(in ck, exit.x, inout sources);
         }
     }
@@ -329,8 +331,9 @@ fn has_row(in bound: Slice[ViewLoan], count: u64, site: u64) -> bool {
 }
 
 // The first position from which a write may come after the assignment `ex` to
-// the binding at `site`: its end, or the start of the outermost loop around it
-// that the binding outlives, which runs its body again.
+// the binding at `site`: its end, or the start of what the outermost loop
+// around it that the binding outlives runs again. A `for` loop evaluates its
+// iterable once.
 fn assigned_from(in ck: Ck, ex: Ex, site: u64) -> u64 {
     let mut from = ex.end;
     let mut link = ck.first_around(ex.start);
@@ -340,11 +343,12 @@ fn assigned_from(in ck: Ck, ex: Ex, site: u64) -> u64 {
             return from;
         }
         let around = ck.ex(k);
-        if (around.kind == E_LOOP || around.kind == E_FOR)
-            && around.start > site
-            && around.start < from
-        {
-            from = around.start;
+        if (around.kind != E_LOOP && around.kind != E_FOR) || around.start <= site {
+            continue;
+        }
+        let again = ck.ex_start(loop_body_of(around));
+        if again <= ex.start && again < from {
+            from = again;
         }
     }
     from
