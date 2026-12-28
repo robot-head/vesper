@@ -25,6 +25,7 @@ use @vesper/check-collect::floats::{
     float_uses_mask,
 };
 use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
+use @vesper/check-collect::widths::public_byte_order_source;
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
 use @vesper/check-data::util::{
     WorkVectors,
@@ -2972,8 +2973,11 @@ fn kind_min_str(kind_idx: u64) -> Str {
     }
 }
 
+// The integer kinds a builtin's suffix names (`kind_name_of`).
+const INTEGER_KINDS: u64 = 12;
+
 fn parse_kind_suffix(in s: Slice[u8], start: u64) -> u64 {
-    for i in 0..12 {
+    for i in 0..INTEGER_KINDS {
         if eq_bytes(in s[start..s.len()], in kind_name_of(i).as_bytes()) {
             return i;
         }
@@ -3017,6 +3021,51 @@ fn match_intrinsic_token(in tok: Slice[u8]) -> u64 {
         return 999;
     }
     ((fam *% 12) +% ki)
+}
+
+// The byte-order builtins' families, in `PreludeMasks.byte_orders` order. A
+// name's bit is its family times `INTEGER_KINDS`, plus its kind.
+const BYTE_ORDER_FAMILIES: u64 = 4;
+
+fn byte_order_prefix(family: u64) -> Str {
+    if family == 0 {
+        "to_le_bytes_"
+    } else if family == 1 {
+        "to_be_bytes_"
+    } else if family == 2 {
+        "from_le_bytes_"
+    } else {
+        "from_be_bytes_"
+    }
+}
+
+// The bit of byte-order builtin `tok`, or none.
+fn byte_order_bit(in tok: Slice[u8]) -> u64 {
+    for fam in 0..BYTE_ORDER_FAMILIES {
+        let prefix = byte_order_prefix(fam).as_bytes();
+        if tok.len() > prefix.len() && eq_bytes(in tok[0..prefix.len()], in prefix) {
+            let ki = parse_kind_suffix(in tok, prefix.len());
+            if ki < INTEGER_KINDS {
+                return wrapping_shl_u64(1, wrapping_u32(fam *% INTEGER_KINDS +% ki));
+            }
+        }
+    }
+    0
+}
+
+// Each byte-order builtin in `mask`, as `public_byte_order_source` writes it.
+fn append_byte_orders(mask: u64, inout r#out: ChunkSeq[u8]) {
+    for fam in 0..BYTE_ORDER_FAMILIES {
+        for ki in 0..INTEGER_KINDS {
+            if (mask & wrapping_shl_u64(1, wrapping_u32(fam *% INTEGER_KINDS +% ki))) != 0 {
+                let mut name = String::new();
+                name.push_str(in byte_order_prefix(fam));
+                name.push_str(in kind_name_of(ki));
+                let text = public_byte_order_source(name.as_str());
+                r#out.extend(in text.as_str().as_bytes());
+            }
+        }
+    }
 }
 
 fn next_code_byte(in src: Slice[u8], pos0: u64) -> (u64, u64) {
@@ -3339,9 +3388,11 @@ fn add_intrinsic(inout mask: Intrinsics, slot: u64) {
 // Intrinsics, stream and Beacon names share a walk. Their historical
 // scanner skips line comments and strings. Option and atomic names also
 // skip nested block comments, so they share a separate walk below.
-fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
+fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64, u64) {
     let mut used = Intrinsics { lo: 0, hi: 0 };
     let mut defined = Intrinsics { lo: 0, hi: 0 };
+    let mut used_byte_orders: u64 = 0;
+    let mut defined_byte_orders: u64 = 0;
     let mut flags: u64 = 0;
     // The Beacon names this module declares, which it means by its own item.
     let mut beacon_declared: u64 = 0;
@@ -3395,6 +3446,13 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
                 }
             }
         }
+        if b == b't' || b == b'f' {
+            if prev_was_fn {
+                defined_byte_orders = defined_byte_orders | byte_order_bit(in tok);
+            } else {
+                used_byte_orders = used_byte_orders | byte_order_bit(in tok);
+            }
+        }
         if b == b'S' || b == b'E' || b == b'T' || b == b'I' {
             let name = streaming_name(in tok);
             if after_decl || after_type {
@@ -3427,6 +3485,7 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
         stream_defs,
         generators,
         flags & ~beacon_declared,
+        used_byte_orders & ~defined_byte_orders,
     )
 }
 
@@ -3435,6 +3494,7 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
 copy struct PreludeMasks {
     intrinsic_lo: u64,
     intrinsic_hi: u64,
+    byte_orders: u64,
     floats: u64,
     float_defs: u64,
     options: u64,
@@ -3448,6 +3508,7 @@ fn empty_prelude_masks() -> PreludeMasks {
     PreludeMasks {
         intrinsic_lo: 0,
         intrinsic_hi: 0,
+        byte_orders: 0,
         floats: 0,
         float_defs: 0,
         options: 0,
@@ -3461,6 +3522,7 @@ fn empty_prelude_masks() -> PreludeMasks {
 fn merge_preludes(inout all: PreludeMasks, part: PreludeMasks) {
     all.intrinsic_lo = all.intrinsic_lo | part.intrinsic_lo;
     all.intrinsic_hi = all.intrinsic_hi | part.intrinsic_hi;
+    all.byte_orders = all.byte_orders | part.byte_orders;
     all.floats = all.floats | part.floats;
     all.float_defs = all.float_defs | part.float_defs;
     all.options = all.options | part.options;
@@ -3528,9 +3590,9 @@ fn scan_lexical_preludes(
     schedule: u64,
 ) -> PreludeMasks {
     let mark = stage2_heap_mark();
-    let (intrinsic_lo, intrinsic_hi, streams, stream_defs, generators, flags) = scan_item_names(
-        in src
-    );
+    let (
+        intrinsic_lo, intrinsic_hi, streams, stream_defs, generators, flags, byte_orders,
+    ) = scan_item_names(in src);
     let mut options: u64 = 0;
     let mut option_defs: u64 = 0;
     let atomic = scan_methods_and_atomics(in src, inout options, inout option_defs);
@@ -3540,6 +3602,7 @@ fn scan_lexical_preludes(
     PreludeMasks {
         intrinsic_lo,
         intrinsic_hi,
+        byte_orders,
         floats,
         float_defs,
         options,
@@ -3652,6 +3715,7 @@ fn append_extra_intrinsics(
         }
     }
     return_vector[bool](inout scratch.flags, sink need);
+    append_byte_orders(masks.byte_orders, inout r#out);
 }
 
 // Which of the option prelude's methods `tok` names: 0 `is_some`, 1
