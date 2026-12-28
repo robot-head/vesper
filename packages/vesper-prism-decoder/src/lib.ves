@@ -7,6 +7,7 @@
 
 use self::ascii::Ascii;
 use self::syntax::{
+    absolute_authority,
     all_token,
     byte,
     connection_options,
@@ -24,6 +25,9 @@ use self::syntax::{
     valid_target,
     value_ok,
 };
+
+// The bytes of an empty line.
+const EMPTY_LINE_LEN: u64 = 2;
 
 pub copy struct Limits {
     max_head_bytes: u64,
@@ -143,19 +147,47 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
     if m_hi == 0 || !all_token(in h, 0, m_hi) || t_hi == t_lo || v_hi < line_hi {
         return bad(Error::InvalidRequestLine);
     }
+    // HTTP/1.0 is refused, with 505.
     if !eq_lit(in h, v_lo, v_hi, "HTTP/1.1", false) {
         return bad(Error::UnsupportedHttpVersion);
     }
     if named(in h, 0, m_hi, "CONNECT") {
         return bad(Error::UnsupportedMethod);
     }
-    if !valid_target(eq_lit(in h, 0, m_hi, "OPTIONS", false), in h, t_lo, t_hi) {
+    let options = eq_lit(in h, 0, m_hi, "OPTIONS", false);
+    // An absolute-form target gives the path and query as the target, and its
+    // authority in place of the `Host` field (RFC 9112 section 3.2.2).
+    let authority = absolute_authority(in h, t_lo, t_hi);
+    let mut target = ChunkSeq::with_capacity[u8](t_hi -% t_lo);
+    match authority {
+        Option::None => push_range(inout target, in h, t_lo, t_hi),
+        Option::Some(a) => {
+            if !valid_host(in h, a.lo, a.hi) {
+                return bad(Error::InvalidTarget);
+            }
+            if a.hi == t_hi {
+                target.push(
+                    if options {
+                        Ascii::Asterisk
+                    } else {
+                        Ascii::Slash
+                    }
+                );
+            } else {
+                if byte(in h, a.hi) != Ascii::Slash {
+                    target.push(Ascii::Slash);
+                }
+                push_range(inout target, in h, a.hi, t_hi);
+            }
+        },
+    }
+    if !valid_target(options, in target.as_slice(), 0, target.len()) {
         return bad(Error::InvalidTarget);
     }
     // Sized once from the head, so no field grows while it is filled.
     let mut head = Head {
         method: ChunkSeq::with_capacity[u8](m_hi),
-        target: ChunkSeq::with_capacity[u8](t_hi -% t_lo),
+        target,
         names: ChunkSeq::with_capacity[u8](n),
         name_ends: ChunkSeq::with_capacity[u64](16),
         values: ChunkSeq::with_capacity[u8](n),
@@ -165,7 +197,6 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
         close: false,
     };
     push_range(inout head.method, in h, 0, m_hi);
-    push_range(inout head.target, in h, t_lo, t_hi);
     head.is_head = eq_lit(in h, 0, m_hi, "HEAD", false);
     let mut host = false;
     let mut has_length = false;
@@ -197,6 +228,7 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
             return bad(Error::InvalidHeader);
         }
         let v = trim_ows(in h, inc(colon), hi);
+        let mut stored = v;
         // Each name is compared only with the literals of its length, so most
         // fields make no comparison call at all.
         let name_len = colon -% at;
@@ -208,6 +240,9 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
                 return bad(Error::InvalidHost);
             }
             host = true;
+            if let Option::Some(a) = authority {
+                stored = a;
+            }
         } else if name_len == 14 && named(in h, at, colon, "content-length") {
             if has_length {
                 return bad(Error::DuplicateContentLength);
@@ -236,7 +271,7 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
             head.close = head.close || (flags & 2) != 0;
         }
         head.name_ends.push(head.names.len());
-        push_range(inout head.values, in h, v.lo, v.hi);
+        push_range(inout head.values, in h, stored.lo, stored.hi);
         head.value_ends.push(head.values.len());
         count = inc(count);
         at = inc(end);
@@ -253,6 +288,7 @@ fn parse_head(in h: Slice[u8], limits: Limits, allow_upgrade: bool) -> Result[He
     if upgrade && !allow_upgrade {
         return bad(Error::UnsupportedUpgrade);
     }
+    // `Expect: 100-continue` is refused with 417, so no body is waited for.
     if expectation {
         return bad(Error::UnsupportedExpectation);
     }
@@ -381,10 +417,9 @@ fn scan_head(
                     return Scan::Fail(Error::InvalidLineEnding);
                 }
                 d.after_cr = false;
-                if dec(index) == d.line_start {
-                    if d.line_start == 0 {
-                        return Scan::Fail(Error::InvalidRequestLine);
-                    }
+                // One empty line before the request line is ignored (RFC 9112
+                // section 2.2); a second ends a head with no request line.
+                if dec(index) == d.line_start && d.line_start != 0 {
                     return Scan::Found(d.scan);
                 }
                 d.line_start = d.scan;
@@ -399,6 +434,15 @@ fn scan_head(
         return Scan::Fail(Error::HeadLimit);
     }
     Scan::More
+}
+
+// The bytes of the empty line the queued input begins with, if it does.
+fn leading_empty_line(in front: Slice[u8], in back: Slice[u8]) -> u64 {
+    if queued(in front, in back, 0) == Ascii::Cr && queued(in front, in back, 1) == Ascii::Lf {
+        EMPTY_LINE_LEN
+    } else {
+        0
+    }
 }
 
 pub fn decoder_core_next(
@@ -426,13 +470,14 @@ pub fn decoder_core_next(
             Scan::Found(head_bytes) => {
                 // A head inside the front slice is parsed in place; one that
                 // wraps into the back slice is copied out once.
+                let skip = leading_empty_line(in front, in back);
                 let parsed = if head_bytes <= front.len() {
-                    parse_head(in front[0..head_bytes], d.limits, d.allow_upgrade)
+                    parse_head(in front[skip..head_bytes], d.limits, d.allow_upgrade)
                 } else {
                     let mut h: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](head_bytes);
                     h.extend(in front);
                     h.extend(in back[0..(head_bytes -% front.len())]);
-                    parse_head(in h.as_slice(), d.limits, d.allow_upgrade)
+                    parse_head(in h.as_slice()[skip..head_bytes], d.limits, d.allow_upgrade)
                 };
                 match parsed {
                     Result::Ok(head) => {
@@ -447,7 +492,9 @@ pub fn decoder_core_next(
                 }
             },
             Scan::More => {
-                return incomplete(inout d, total);
+                // An empty line alone is not an unfinished request.
+                let alone = total == EMPTY_LINE_LEN && d.line_start == EMPTY_LINE_LEN;
+                return incomplete(inout d, if alone { 0 } else { total });
             },
             Scan::Fail(e) => {
                 d.poisoned = true;
