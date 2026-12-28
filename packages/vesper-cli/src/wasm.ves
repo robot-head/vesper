@@ -8,7 +8,7 @@
 use @vesper/ast::{Ast, StmtNode, list_at, list_len, none, type_at, type_name};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str, write_u64};
-use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
+use @vesper-std/fs::{IoError, is_file_path, process_id, remove_file, replace_compiler_output};
 use @vesper-std/sugar::guard;
 use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
@@ -54,6 +54,7 @@ const DEFAULT_OUTPUT: Str = "a.wasm";
 // A requested sidecar must cover installed rewrites in this compilation.
 const REWRITE_VARIABLE: Str = "VESPER_WASM_REWRITE_CERT";
 const REWRITE_SUFFIX: Str = ".vrwc";
+const UNREMOVABLE_SIDECAR: Str = "cannot remove the rewrite chain an earlier build left beside the output";
 const MISSING_REWRITES: Str = "VESPER_WASM_REWRITE_CERT needs a single source with a nonempty checked rewrite chain";
 
 fn want_rewrites() -> bool eff [Ffi[StdEnv]] {
@@ -647,6 +648,26 @@ fn store_output(in path: ChunkSeq[u8], in component: ChunkSeq[u8]) -> i64 eff [F
     0
 }
 
+// Removes the sidecar an earlier build left at this output. Nothing in one
+// names its component, so it would pass for evidence about the new one.
+fn drop_sidecar(in o: Options) -> i64 eff [Ffi[StdFs]] {
+    let mut sidecar = component_path(in o);
+    sidecar.extend(in REWRITE_SUFFIX.as_bytes());
+    if !is_file_path(in sidecar.as_slice()) {
+        return 0;
+    }
+    let Option::Some(name) = String::from_utf8(in sidecar.as_slice()) else {
+        return error(in UNREMOVABLE_SIDECAR.as_bytes());
+    };
+    handle Fail[IoError] in {
+        remove_file(in name.as_str());
+        0
+    } with {
+        return v => v,
+        raise(_e, _) => error(in UNREMOVABLE_SIDECAR.as_bytes()),
+    }
+}
+
 fn write_component(
     in o: Options,
     in component: ChunkSeq[u8],
@@ -656,6 +677,12 @@ fn write_component(
     p3: bool,
 ) -> i64 eff [Ffi[StdFs]] {
     let path = component_path(in o);
+    // Old evidence goes first, so a failure below never leaves it beside
+    // the new component.
+    let dropped = drop_sidecar(in o);
+    if dropped != 0 {
+        return dropped;
+    }
     let status = store_output(in path, in component);
     if status != 0 {
         return status;

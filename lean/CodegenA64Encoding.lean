@@ -133,11 +133,113 @@ def rd (w : Nat) : Nat := fld w 0 5
 def rn (w : Nat) : Nat := fld w 5 5
 def rm (w : Nat) : Nat := fld w 16 5
 
+/-! ## Fields and fixed bits
+
+The names `decode`, `encode` and the proofs share for each field's position
+and each value of the fixed bits. -/
+
+/-- Bits 31:26, which `decode` reads first. -/
+abbrev dispatch (w : Nat) : Nat := fld w 26 6
+/-- Bits 25:24. -/
+abbrev op24 (w : Nat) : Nat := fld w 24 2
+/-- Bits 25:23. -/
+abbrev op23 (w : Nat) : Nat := fld w 23 3
+/-- Bits 25:22. -/
+abbrev op22 (w : Nat) : Nat := fld w 22 4
+/-- Bits 25:21. -/
+abbrev op21 (w : Nat) : Nat := fld w 21 5
+/-- Bits 25:16, of a general `FMOV`. -/
+abbrev op16 (w : Nat) : Nat := fld w 16 10
+/-- Bit 21. -/
+abbrev bit21 (w : Nat) : Nat := fld w 21 1
+/-- Bit 22: the `sh` of an arithmetic immediate. -/
+abbrev bit22 (w : Nat) : Nat := fld w 22 1
+/-- Bit 15: `o0` of a three-source instruction. -/
+abbrev bit15 (w : Nat) : Nat := fld w 15 1
+/-- Bit 4: `o0` of a conditional branch. -/
+abbrev bit4 (w : Nat) : Nat := fld w 4 1
+/-- The condition of a conditional branch. -/
+abbrev low4 (w : Nat) : Nat := fld w 0 4
+/-- Bits 11:10. -/
+abbrev low2 (w : Nat) : Nat := fld w 10 2
+/-- `hw`, the half a move-wide writes. -/
+abbrev hwField (w : Nat) : Nat := fld w 21 2
+abbrev imm16 (w : Nat) : Nat := fld w 5 16
+abbrev imm12 (w : Nat) : Nat := fld w 10 12
+/-- Bits 15:10: a shift amount, `imms` or an opcode. -/
+abbrev imm6 (w : Nat) : Nat := fld w 10 6
+abbrev immrField (w : Nat) : Nat := fld w 16 6
+/-- `Ra`, and `Rt2` of a register pair. -/
+abbrev raField (w : Nat) : Nat := fld w 10 5
+/-- Bits 15:12: a condition or a floating-point opcode. -/
+abbrev mid4 (w : Nat) : Nat := fld w 12 4
+abbrev imm7 (w : Nat) : Nat := fld w 15 7
+abbrev imm19 (w : Nat) : Nat := fld w 5 19
+abbrev imm26 (w : Nat) : Nat := fld w 0 26
+/-- Bits 25:10 of a `RET`. -/
+abbrev retOp (w : Nat) : Nat := fld w 10 16
+
+/-! Values of bits 31:26, by the instructions that have them. -/
+@[match_pattern] abbrev clsLoadStore : Nat := 0x3e
+@[match_pattern] abbrev clsMovzEorSub : Nat := 0x34
+@[match_pattern] abbrev clsMovk : Nat := 0x3c
+@[match_pattern] abbrev clsBcond : Nat := 0x15
+@[match_pattern] abbrev clsB : Nat := 0x05
+@[match_pattern] abbrev clsBl : Nat := 0x25
+@[match_pattern] abbrev clsCompareBranch : Nat := 0x2d
+@[match_pattern] abbrev clsAddAnd : Nat := 0x22
+@[match_pattern] abbrev clsAddImm : Nat := 0x24
+@[match_pattern] abbrev clsAddsOrrPair : Nat := 0x2a
+@[match_pattern] abbrev clsAddsImm : Nat := 0x2c
+@[match_pattern] abbrev clsSubEor : Nat := 0x32
+@[match_pattern] abbrev clsSubs : Nat := 0x3a
+@[match_pattern] abbrev clsDataProc : Nat := 0x26
+@[match_pattern] abbrev clsFmov : Nat := 0x27
+@[match_pattern] abbrev clsFp : Nat := 0x07
+@[match_pattern] abbrev clsRet : Nat := 0x35
+
+/-! Values of the fixed bits below them. -/
+@[match_pattern] abbrev formFmovToD : Nat := 0x267
+@[match_pattern] abbrev formFmovFromD : Nat := 0x266
+@[match_pattern] abbrev formRet : Nat := 0x97c0
+@[match_pattern] abbrev formEorImm : Nat := 4
+@[match_pattern] abbrev formFneg : Nat := 16
+@[match_pattern] abbrev formFnegOpcode2 : Nat := 1
+@[match_pattern] abbrev formFcmp : Nat := 8
+@[match_pattern] abbrev formMoveWide : Nat := 5
+@[match_pattern] abbrev formStpPre : Nat := 6
+@[match_pattern] abbrev formLdpPost : Nat := 3
+@[match_pattern] abbrev formTwoSource : Nat := 22
+@[match_pattern] abbrev formScalarFp : Nat := 19
+@[match_pattern] abbrev formCondSelect : Nat := 20
+@[match_pattern] abbrev formFpTwoSource : Nat := 2
+
+/-! The opcode `encode` puts above an instruction's operand fields. -/
+abbrev opLdr : Nat := 0x3e5
+abbrev opStr : Nat := 0x3e4
+abbrev opMovz : Nat := 0x1a5
+abbrev opMovk : Nat := 0x1e5
+abbrev opBcond : Nat := 0x54
+abbrev opB : Nat := 0x05
+abbrev opBl : Nat := 0x25
+abbrev opCbz : Nat := 0xb4
+abbrev opCbnz : Nat := 0xb5
+abbrev opDp3 : Nat := 0x9b
+abbrev opDp2 : Nat := 0x4d6
+abbrev opEorImm : Nat := 0x1a4
+abbrev opCsinc : Nat := 0x4d4
+abbrev opFmovDX : Nat := 0x9e67
+abbrev opFmovXD : Nat := 0x9e66
+abbrev opFp : Nat := 0x0f3
+abbrev opStpPre : Nat := 0x2a6
+abbrev opLdpPost : Nat := 0x2a3
+abbrev opRet : Nat := 0x3597c0
+
 /-- A shifted-register instruction once `sf op S` and the shift are known:
 bit 21 (`0` for add/subtract, `N = 0` for `AND`) must be clear. -/
 def sregD (op : SOp) (sh : Shift) (w : Nat) : Option Inst :=
-  match fld w 21 1 with
-  | 0 => some (.sreg op sh (rd w) (rn w) (rm w) (fld w 10 6))
+  match bit21 w with
+  | 0 => some (.sreg op sh (rd w) (rn w) (rm w) (imm6 w))
   | _ => none
 
 /-- The specification decoder for the subset, on a 32-bit word; `none` for
@@ -145,118 +247,118 @@ anything else. It dispatches on bits 31:26 and then on the fixed bits that
 distinguish the encodings sharing them; bits 25:22 of the shifted-register
 forms are `01 shift` with `shift` `00` (`LSL`) or `10` (`ASR`). -/
 def decode (w : Nat) : Option Inst :=
-  match fld w 26 6 with
+  match dispatch w with
   -- Load/store register (unsigned immediate), size = 11, V = 0, opc 01/00.
-  | 0x3e => match fld w 22 4 with
-    | 5 => some (.ldr (rd w) (rn w) (fld w 10 12))
-    | 4 => some (.str (rd w) (rn w) (fld w 10 12))
+  | clsLoadStore => match op22 w with
+    | 5 => some (.ldr (rd w) (rn w) (imm12 w))
+    | 4 => some (.str (rd w) (rn w) (imm12 w))
     | _ => none
   -- sf = 1, op = 1, S = 0: MOVZ (100101), EOR immediate (100100, opc = 10),
   -- SUB immediate (100010).
-  | 0x34 => match fld w 23 3 with
-    | 5 => some (.movz (rd w) (fld w 21 2) (fld w 5 16))
-    | 4 => match fld w 22 1 with
-      | 1 => if fld w 10 6 < 63 then some (.eori (rd w) (rn w) 1 (fld w 16 6) (fld w 10 6))
+  | clsMovzEorSub => match op23 w with
+    | formMoveWide => some (.movz (rd w) (hwField w) (imm16 w))
+    | formEorImm => match bit22 w with
+      | 1 => if imm6 w < 63 then some (.eori (rd w) (rn w) 1 (immrField w) (imm6 w))
         else none
       | _ => none
-    | 2 => some (.aimm .sub (rd w) (rn w) (fld w 10 12) (fld w 22 1))
+    | 2 => some (.aimm .sub (rd w) (rn w) (imm12 w) (bit22 w))
     | _ => none
   -- MOVK.
-  | 0x3c => match fld w 23 3 with
-    | 5 => some (.movk (rd w) (fld w 21 2) (fld w 5 16))
+  | clsMovk => match op23 w with
+    | formMoveWide => some (.movk (rd w) (hwField w) (imm16 w))
     | _ => none
   -- Conditional branch (immediate): bits 31:24 = 01010100, o0 = 0.
-  | 0x15 => match fld w 24 2, fld w 4 1 with
-    | 0, 0 => some (.bcond (fld w 0 4) (sext 18 (fld w 5 19)))
+  | clsBcond => match op24 w, bit4 w with
+    | 0, 0 => some (.bcond (low4 w) (sext 18 (imm19 w)))
     | _, _ => none
   -- Unconditional branch (immediate): B (op = 0), BL (op = 1).
-  | 0x05 => some (.b (sext 25 (fld w 0 26)))
-  | 0x25 => some (.bl (sext 25 (fld w 0 26)))
+  | clsB => some (.b (sext 25 (imm26 w)))
+  | clsBl => some (.bl (sext 25 (imm26 w)))
   -- Compare and branch (immediate), sf = 1: CBZ (op = 0), CBNZ (op = 1).
-  | 0x2d => match fld w 24 2 with
-    | 0 => some (.cbz (rd w) (sext 18 (fld w 5 19)))
-    | 1 => some (.cbnz (rd w) (sext 18 (fld w 5 19)))
+  | clsCompareBranch => match op24 w with
+    | 0 => some (.cbz (rd w) (sext 18 (imm19 w)))
+    | 1 => some (.cbnz (rd w) (sext 18 (imm19 w)))
     | _ => none
   -- ADD and AND (shifted register); ADD (immediate).
-  | 0x22 => match fld w 22 4 with
+  | clsAddAnd => match op22 w with
     | 12 => sregD .add .lsl w
     | 14 => sregD .add .asr w
     | 8 => sregD .and .lsl w
     | 10 => sregD .and .asr w
     | _ => none
-  | 0x24 => match fld w 23 3 with
-    | 2 => some (.aimm .add (rd w) (rn w) (fld w 10 12) (fld w 22 1))
+  | clsAddImm => match op23 w with
+    | 2 => some (.aimm .add (rd w) (rn w) (imm12 w) (bit22 w))
     | _ => none
   -- ADDS and ORR (shifted register); STP (pre-index) and LDP (post-index),
   -- opc = 10.
-  | 0x2a => match fld w 22 4 with
+  | clsAddsOrrPair => match op22 w with
     | 12 => sregD .adds .lsl w
     | 14 => sregD .adds .asr w
     | 8 => sregD .orr .lsl w
     | 10 => sregD .orr .asr w
-    | 6 => some (.stpPre (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7)))
-    | 3 => some (.ldpPost (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7)))
+    | formStpPre => some (.stpPre (rd w) (raField w) (rn w) (sext 6 (imm7 w)))
+    | formLdpPost => some (.ldpPost (rd w) (raField w) (rn w) (sext 6 (imm7 w)))
     | _ => none
   -- ADDS (immediate).
-  | 0x2c => match fld w 23 3 with
-    | 2 => some (.aimm .adds (rd w) (rn w) (fld w 10 12) (fld w 22 1))
+  | clsAddsImm => match op23 w with
+    | 2 => some (.aimm .adds (rd w) (rn w) (imm12 w) (bit22 w))
     | _ => none
   -- SUB, EOR and SUBS (shifted register).
-  | 0x32 => match fld w 22 4 with
+  | clsSubEor => match op22 w with
     | 12 => sregD .sub .lsl w
     | 14 => sregD .sub .asr w
     | 8 => sregD .eor .lsl w
     | 10 => sregD .eor .asr w
     | _ => none
-  | 0x3a => match fld w 22 4 with
+  | clsSubs => match op22 w with
     | 12 => sregD .subs .lsl w
     | 14 => sregD .subs .asr w
     | _ => none
   -- sf = 1, op = 0, 11010: data-processing (3 source) 11 op31, (2 source)
   -- 10110, conditional select 10100.
-  | 0x26 => match fld w 21 5 with
-    | 24 => match fld w 15 1 with
-      | 0 => some (.dp3 .madd (rd w) (rn w) (rm w) (fld w 10 5))
-      | _ => some (.dp3 .msub (rd w) (rn w) (rm w) (fld w 10 5))
-    | 26 => match fld w 15 1, fld w 10 5 with
+  | clsDataProc => match op21 w with
+    | 24 => match bit15 w with
+      | 0 => some (.dp3 .madd (rd w) (rn w) (rm w) (raField w))
+      | _ => some (.dp3 .msub (rd w) (rn w) (rm w) (raField w))
+    | 26 => match bit15 w, raField w with
       | 0, 31 => some (.dp3 .smulh (rd w) (rn w) (rm w) 31)
       | _, _ => none
-    | 30 => match fld w 15 1, fld w 10 5 with
+    | 30 => match bit15 w, raField w with
       | 0, 31 => some (.dp3 .umulh (rd w) (rn w) (rm w) 31)
       | _, _ => none
-    | 22 => match fld w 10 6 with
+    | formTwoSource => match imm6 w with
       | 2 => some (.dp2 .udiv (rd w) (rn w) (rm w))
       | 3 => some (.dp2 .sdiv (rd w) (rn w) (rm w))
       | _ => none
-    | 20 => match fld w 10 2 with
-      | 1 => some (.csinc (rd w) (rn w) (rm w) (fld w 12 4))
+    | formCondSelect => match low2 w with
+      | 1 => some (.csinc (rd w) (rn w) (rm w) (mid4 w))
       | _ => none
     | _ => none
   -- Conversion between floating-point and integer, sf = 1, ftype = 01,
   -- rmode = 00: FMOV Dd, Xn (opcode 111) and FMOV Xd, Dn (opcode 110).
-  | 0x27 => match fld w 16 10, fld w 10 6 with
-    | 0x267, 0 => some (.fmovDX (rd w) (rn w))
-    | 0x266, 0 => some (.fmovXD (rd w) (rn w))
+  | clsFmov => match op16 w, imm6 w with
+    | formFmovToD, 0 => some (.fmovDX (rd w) (rn w))
+    | formFmovFromD, 0 => some (.fmovXD (rd w) (rn w))
     | _, _ => none
   -- Floating-point data processing, M = 0, S = 0, ftype = 01: 2 source
   -- (bits 11:10 = 10), FNEG (1 source, opcode 000010), FCMP (opcode2 0).
-  | 0x07 => match fld w 21 5 with
-    | 19 => match fld w 10 2 with
-      | 2 => match fld w 12 4 with
+  | clsFp => match op21 w with
+    | formScalarFp => match low2 w with
+      | formFpTwoSource => match mid4 w with
         | 0 => some (.fp .fmul (rd w) (rn w) (rm w))
         | 1 => some (.fp .fdiv (rd w) (rn w) (rm w))
         | 2 => some (.fp .fadd (rd w) (rn w) (rm w))
         | 3 => some (.fp .fsub (rd w) (rn w) (rm w))
         | _ => none
-      | 0 => match fld w 10 6, fld w 16 5, fld w 0 5 with
-        | 16, 1, _ => some (.fneg (rd w) (rn w))
-        | 8, _, 0 => some (.fcmp (rn w) (rm w))
+      | 0 => match imm6 w, rm w, rd w with
+        | formFneg, formFnegOpcode2, _ => some (.fneg (rd w) (rn w))
+        | formFcmp, _, 0 => some (.fcmp (rn w) (rm w))
         | _, _, _ => none
       | _ => none
     | _ => none
   -- Unconditional branch (register): RET (opc = 0010, op2 = 11111).
-  | 0x35 => match fld w 10 16, fld w 0 5 with
-    | 0x97c0, 0 => some (.ret (rn w))
+  | clsRet => match retOp w, rd w with
+    | formRet, 0 => some (.ret (rn w))
     | _, _ => none
   | _ => none
 
@@ -277,36 +379,36 @@ private abbrev s10 : Nat := 1024
 private abbrev s5 : Nat := 32
 
 def encode : Inst → Nat
-  | .ldr rt rn imm => (0x3e5 * s22 + imm * s10 + rn * s5 + rt : Nat)
-  | .str rt rn imm => (0x3e4 * s22 + imm * s10 + rn * s5 + rt : Nat)
-  | .movz rd hw imm => (0x1a5 * s23 + hw * s21 + imm * s5 + rd : Nat)
-  | .movk rd hw imm => (0x1e5 * s23 + hw * s21 + imm * s5 + rd : Nat)
-  | .bcond cond off => (0x54 * s24 + bits 19 off * s5 + cond : Nat)
-  | .b off => (0x05 * s26 + bits 26 off : Nat)
-  | .bl off => (0x25 * s26 + bits 26 off : Nat)
-  | .cbz rt off => (0xb4 * s24 + bits 19 off * s5 + rt : Nat)
-  | .cbnz rt off => (0xb5 * s24 + bits 19 off * s5 + rt : Nat)
+  | .ldr rt rn imm => (opLdr * s22 + imm * s10 + rn * s5 + rt : Nat)
+  | .str rt rn imm => (opStr * s22 + imm * s10 + rn * s5 + rt : Nat)
+  | .movz rd hw imm => (opMovz * s23 + hw * s21 + imm * s5 + rd : Nat)
+  | .movk rd hw imm => (opMovk * s23 + hw * s21 + imm * s5 + rd : Nat)
+  | .bcond cond off => (opBcond * s24 + bits 19 off * s5 + cond : Nat)
+  | .b off => (opB * s26 + bits 26 off : Nat)
+  | .bl off => (opBl * s26 + bits 26 off : Nat)
+  | .cbz rt off => (opCbz * s24 + bits 19 off * s5 + rt : Nat)
+  | .cbnz rt off => (opCbnz * s24 + bits 19 off * s5 + rt : Nat)
   | .sreg op sh rd rn rm amt =>
     (op.code * s24 + sh.code * s22 + rm * s16 + amt * s10 + rn * s5 + rd : Nat)
   | .dp3 op rd rn rm ra =>
-    (0x9b * s24 + op.code.1 * s21 + rm * s16 + op.code.2 * s15 + ra * s10 +
+    (opDp3 * s24 + op.code.1 * s21 + rm * s16 + op.code.2 * s15 + ra * s10 +
       rn * s5 + rd : Nat)
-  | .dp2 op rd rn rm => (0x4d6 * s21 + rm * s16 + op.code * s10 + rn * s5 + rd : Nat)
+  | .dp2 op rd rn rm => (opDp2 * s21 + rm * s16 + op.code * s10 + rn * s5 + rd : Nat)
   | .aimm op rd rn imm sh => (op.code * s23 + sh * s22 + imm * s10 + rn * s5 + rd : Nat)
   | .eori rd rn n immr imms =>
-    (0x1a4 * s23 + n * s22 + immr * s16 + imms * s10 + rn * s5 + rd : Nat)
+    (opEorImm * s23 + n * s22 + immr * s16 + imms * s10 + rn * s5 + rd : Nat)
   | .csinc rd rn rm cond =>
-    (0x4d4 * s21 + rm * s16 + cond * s12 + 1 * s10 + rn * s5 + rd : Nat)
-  | .fmovDX rd rn => (0x9e67 * s16 + rn * s5 + rd : Nat)
-  | .fmovXD rd rn => (0x9e66 * s16 + rn * s5 + rd : Nat)
-  | .fp op rd rn rm => (0x0f3 * s21 + rm * s16 + op.code * s12 + 2 * s10 +
+    (opCsinc * s21 + rm * s16 + cond * s12 + 1 * s10 + rn * s5 + rd : Nat)
+  | .fmovDX rd rn => (opFmovDX * s16 + rn * s5 + rd : Nat)
+  | .fmovXD rd rn => (opFmovXD * s16 + rn * s5 + rd : Nat)
+  | .fp op rd rn rm => (opFp * s21 + rm * s16 + op.code * s12 + 2 * s10 +
       rn * s5 + rd : Nat)
-  | .fneg rd rn => (0x0f3 * s21 + 0x50 * s10 + rn * s5 + rd : Nat)
-  | .fcmp rn rm => (0x0f3 * s21 + rm * s16 + 8 * s10 + rn * s5 : Nat)
-  | .stpPre rt rt2 rn imm => (0x2a6 * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
+  | .fneg rd rn => (opFp * s21 + 0x50 * s10 + rn * s5 + rd : Nat)
+  | .fcmp rn rm => (opFp * s21 + rm * s16 + 8 * s10 + rn * s5 : Nat)
+  | .stpPre rt rt2 rn imm => (opStpPre * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
   | .ldpPost rt rt2 rn imm =>
-    (0x2a3 * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
-  | .ret rn => (0x3597c0 * s10 + rn * s5 : Nat)
+    (opLdpPost * s22 + bits 7 imm * s15 + rt2 * s10 + rn * s5 + rt : Nat)
+  | .ret rn => (opRet * s10 + rn * s5 : Nat)
 
 /-- Little-endian bytes of a 32-bit word. -/
 def bytes (w : Nat) : List Nat := [w % 256, w / 2 ^ 8 % 256, w / 2 ^ 16 % 256, w / 2 ^ 24]
@@ -368,97 +470,106 @@ private theorem FOp.code_lt (op : FOp) : op.code < 16 := by cases op <;> decide
 
 private theorem fields_ldst {opc imm n t : Nat} (ho : opc < 1024) (hi : imm < 4096) (hn : n < 32) (ht : t < 32) :
     let w := opc * s22 + imm * s10 + n * s5 + t
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 16 ∧ fld w 22 4 = opc % 16 ∧
-      rd w = t ∧ rn w = n ∧ fld w 10 12 = imm := by
-  simp only [fld, rd, rn, s22, s10, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 16 ∧ op22 w = opc % 16 ∧
+      rd w = t ∧ rn w = n ∧ imm12 w = imm := by
+  simp only [fld, dispatch, op22, imm12, rd, rn, s22, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_mov {opc hw imm d : Nat} (ho : opc < 512) (hh : hw < 4) (hi : imm < 65536) (hd : d < 32) :
     let w := opc * s23 + hw * s21 + imm * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 8 ∧ fld w 23 3 = opc % 8 ∧
-      rd w = d ∧ fld w 21 2 = hw ∧ fld w 5 16 = imm := by
-  simp only [fld, rd, s23, s21, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 8 ∧ op23 w = opc % 8 ∧
+      rd w = d ∧ hwField w = hw ∧ imm16 w = imm := by
+  simp only [fld, dispatch, op23, hwField, imm16, rd, s23, s21, s5, Nat.reducePow]; omega
 
 private theorem fields_b26 {opc b : Nat} (ho : opc < 64) (hb : b < 67108864) :
     let w := opc * s26 + b
-    w < 2 ^ 32 ∧ fld w 26 6 = opc ∧ fld w 0 26 = b := by
-  simp only [fld, s26, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc ∧ imm26 w = b := by
+  simp only [fld, dispatch, imm26, s26, Nat.reducePow]; omega
 
 private theorem fields_cb {opc b t : Nat} (ho : opc < 256) (hb : b < 524288) (ht : t < 32) :
     let w := opc * s24 + b * s5 + t
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 4 ∧ fld w 24 2 = opc % 4 ∧
-      rd w = t ∧ fld w 5 19 = b := by
-  simp only [fld, rd, s24, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 4 ∧ op24 w = opc % 4 ∧
+      rd w = t ∧ imm19 w = b := by
+  simp only [fld, dispatch, op24, imm19, rd, s24, s5, Nat.reducePow]; omega
 
 private theorem fields_sreg {opc shc d n m amt : Nat}
     (ho : opc < 256) (hs : shc < 4) (hd : d < 32) (hn : n < 32) (hm : m < 32) (ha : amt < 64) :
     let w := opc * s24 + shc * s22 + m * s16 + amt * s10 + n * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 4 ∧ fld w 22 4 = opc % 4 * 4 + shc ∧ fld w 21 1 = 0 ∧
-      rd w = d ∧ rn w = n ∧ rm w = m ∧ fld w 10 6 = amt := by
-  simp only [fld, rd, rn, rm, s24, s22, s16, s10, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 4 ∧ op22 w = opc % 4 * 4 + shc ∧ bit21 w = 0 ∧
+      rd w = d ∧ rn w = n ∧ rm w = m ∧ imm6 w = amt := by
+  simp only [fld, dispatch, op22, bit21, imm6, rd, rn, rm, s24, s22, s16, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_dp3 {op31 o0 d n m a : Nat}
     (h31 : op31 < 8) (h0 : o0 < 2) (hd : d < 32) (hn : n < 32) (hm : m < 32) (ha : a < 32) :
-    let w := 0x9b * s24 + op31 * s21 + m * s16 + o0 * s15 + a * s10 + n * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = 0x26 ∧ fld w 21 5 = 24 + op31 ∧ fld w 15 1 = o0 ∧
-      rd w = d ∧ rn w = n ∧ rm w = m ∧ fld w 10 5 = a := by
-  simp only [fld, rd, rn, rm, s24, s21, s16, s15, s10, s5, Nat.reducePow]; omega
+    let w := opDp3 * s24 + op31 * s21 + m * s16 + o0 * s15 + a * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ dispatch w = clsDataProc ∧ op21 w = 24 + op31 ∧ bit15 w = o0 ∧
+      rd w = d ∧ rn w = n ∧ rm w = m ∧ raField w = a := by
+  simp only [fld, dispatch, op21, bit15, raField, clsDataProc, opDp3, rd, rn, rm, s24, s21, s16, s15, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_dp2 {opc d n m : Nat}
     (ho : opc < 64) (hd : d < 32) (hn : n < 32) (hm : m < 32) :
-    let w := 0x4d6 * s21 + m * s16 + opc * s10 + n * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = 0x26 ∧ fld w 21 5 = 22 ∧ fld w 10 6 = opc ∧
+    let w := opDp2 * s21 + m * s16 + opc * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ dispatch w = clsDataProc ∧ op21 w = formTwoSource ∧ imm6 w = opc ∧
       rd w = d ∧ rn w = n ∧ rm w = m := by
-  simp only [fld, rd, rn, rm, s21, s16, s10, s5, Nat.reducePow]; omega
+  simp only [fld, dispatch, op21, imm6, clsDataProc, formTwoSource, opDp2, rd, rn, rm, s21, s16, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_aimm {opc d n imm sh : Nat}
     (ho : opc < 512) (hd : d < 32) (hn : n < 32) (hi : imm < 4096) (hs : sh < 2) :
     let w := opc * s23 + sh * s22 + imm * s10 + n * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 8 ∧ fld w 23 3 = opc % 8 ∧
-      rd w = d ∧ rn w = n ∧ fld w 10 12 = imm ∧ fld w 22 1 = sh := by
-  simp only [fld, rd, rn, s23, s22, s10, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 8 ∧ op23 w = opc % 8 ∧
+      rd w = d ∧ rn w = n ∧ imm12 w = imm ∧ bit22 w = sh := by
+  simp only [fld, dispatch, op23, bit22, imm12, rd, rn, s23, s22, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_fp {opc d n m : Nat}
     (ho : opc < 16) (hd : d < 32) (hn : n < 32) (hm : m < 32) :
-    let w := 0x0f3 * s21 + m * s16 + opc * s12 + 2 * s10 + n * s5 + d
-    w < 2 ^ 32 ∧ fld w 26 6 = 0x07 ∧ fld w 21 5 = 19 ∧ fld w 10 2 = 2 ∧
-      fld w 12 4 = opc ∧ rd w = d ∧ rn w = n ∧ rm w = m := by
-  simp only [fld, rd, rn, rm, s21, s16, s12, s10, s5, Nat.reducePow]; omega
+    let w := opFp * s21 + m * s16 + opc * s12 + 2 * s10 + n * s5 + d
+    w < 2 ^ 32 ∧ dispatch w = clsFp ∧ op21 w = formScalarFp ∧ low2 w = formFpTwoSource ∧
+      mid4 w = opc ∧ rd w = d ∧ rn w = n ∧ rm w = m := by
+  simp only [fld, dispatch, op21, low2, mid4, clsFp, formScalarFp, formFpTwoSource, opFp, rd, rn, rm, s21, s16, s12, s10, s5, Nat.reducePow]; omega
 
 private theorem fields_pair {opc b t t2 n : Nat}
     (ho : opc < 1024) (hb : b < 128) (ht : t < 32) (ht2 : t2 < 32) (hn : n < 32) :
     let w := opc * s22 + b * s15 + t2 * s10 + n * s5 + t
-    w < 2 ^ 32 ∧ fld w 26 6 = opc / 16 ∧ fld w 22 4 = opc % 16 ∧
-      rd w = t ∧ fld w 10 5 = t2 ∧ rn w = n ∧ fld w 15 7 = b := by
-  simp only [fld, rd, rn, s22, s15, s10, s5, Nat.reducePow]; omega
+    w < 2 ^ 32 ∧ dispatch w = opc / 16 ∧ op22 w = opc % 16 ∧
+      rd w = t ∧ raField w = t2 ∧ rn w = n ∧ imm7 w = b := by
+  simp only [fld, dispatch, op22, raField, imm7, rd, rn, s22, s15, s10, s5, Nat.reducePow]; omega
 
 /-- Unfold an encoding's fields to arithmetic for `omega`. -/
 macro "fields" : tactic => `(tactic| (
-  simp only [encode, fld, rd, rn, rm, SOp.code, Shift.code, D3.code, D2.code, IOp.code,
-    FOp.code, s26, s24, s23, s22, s21, s16, s15, s12, s10, s5, Nat.reducePow]
+  simp only [
+    encode, fld, rd, rn, rm, SOp.code, Shift.code, D3.code, D2.code, IOp.code, FOp.code, s26,
+    s24, s23, s22, s21, s16, s15, s12, s10, s5, dispatch, op24, op23, op22, op21, op16, bit21,
+    bit22, bit15, bit4, low4, low2, hwField, imm16, imm12, imm6, immrField, raField, mid4, imm7,
+    imm19, imm26, retOp, clsLoadStore, clsMovzEorSub, clsMovk, clsBcond, clsB, clsBl,
+    clsCompareBranch, clsAddAnd, clsAddImm, clsAddsOrrPair, clsAddsImm, clsSubEor, clsSubs,
+    clsDataProc, clsFmov, clsFp, clsRet, formFmovToD, formFmovFromD, formRet, formMoveWide,
+    formStpPre, formLdpPost, formTwoSource, formScalarFp, formCondSelect, formFpTwoSource, formEorImm,
+    formFneg, formFnegOpcode2, formFcmp, opLdr,
+    opStr, opMovz, opMovk, opBcond, opB, opBl, opCbz, opCbnz, opDp3, opDp2, opEorImm, opCsinc,
+    opFmovDX, opFmovXD, opFp, opStpPre, opLdpPost, opRet, Nat.reducePow]
   omega))
 
 private theorem decode_encode_ldr (h : (Inst.ldr t n imm).Wf) :
     encode (Inst.ldr t n imm) < 2 ^ 32 ∧ decode (encode (Inst.ldr t n imm)) = some (Inst.ldr t n imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : 0x3e5 < 1024) h3 h2 h1
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : opLdr < 1024) h3 h2 h1
   refine ⟨lt, ?_⟩
-  change decode (0x3e5 * s22 + imm * s10 + n * s5 + t) = _
+  change decode (opLdr * s22 + imm * s10 + n * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_str (h : (Inst.str t n imm).Wf) :
     encode (Inst.str t n imm) < 2 ^ 32 ∧ decode (encode (Inst.str t n imm)) = some (Inst.str t n imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : 0x3e4 < 1024) h3 h2 h1
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_ldst (by decide : opStr < 1024) h3 h2 h1
   refine ⟨lt, ?_⟩
-  change decode (0x3e4 * s22 + imm * s10 + n * s5 + t) = _
+  change decode (opStr * s22 + imm * s10 + n * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 -- Prove the decoder cases on an arbitrary word. Rewriting the entire
 -- packed expression under every branch exceeds the replay depth limit.
 private theorem decode_movz_fields (w d hw imm : Nat)
-    (opcode : fld w 26 6 = 0x34) (format : fld w 23 3 = 5)
-    (destination : rd w = d) (halfword : fld w 21 2 = hw)
-    (immediate : fld w 5 16 = imm) : decode w = some (.movz d hw imm) := by
+    (opcode : dispatch w = clsMovzEorSub) (format : op23 w = formMoveWide)
+    (destination : rd w = d) (halfword : hwField w = hw)
+    (immediate : imm16 w = imm) : decode w = some (.movz d hw imm) := by
   unfold decode
   rw [opcode, format, destination, halfword, immediate]
   rfl
@@ -466,13 +577,13 @@ private theorem decode_movz_fields (w d hw imm : Nat)
 private theorem decode_encode_movz (h : (Inst.movz d hw imm).Wf) :
     encode (Inst.movz d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movz d hw imm)) = some (Inst.movz d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1a5 < 512) h2 (by simpa using h3) h1
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : opMovz < 512) h2 (by simpa using h3) h1
   exact ⟨lt, decode_movz_fields _ d hw imm e0 e1 e2 e3 e4⟩
 
 private theorem decode_movk_fields (w d hw imm : Nat)
-    (opcode : fld w 26 6 = 0x3c) (format : fld w 23 3 = 5)
-    (destination : rd w = d) (halfword : fld w 21 2 = hw)
-    (immediate : fld w 5 16 = imm) : decode w = some (.movk d hw imm) := by
+    (opcode : dispatch w = clsMovk) (format : op23 w = formMoveWide)
+    (destination : rd w = d) (halfword : hwField w = hw)
+    (immediate : imm16 w = imm) : decode w = some (.movk d hw imm) := by
   unfold decode
   rw [opcode, format, destination, halfword, immediate]
   rfl
@@ -480,7 +591,7 @@ private theorem decode_movk_fields (w d hw imm : Nat)
 private theorem decode_encode_movk (h : (Inst.movk d hw imm).Wf) :
     encode (Inst.movk d hw imm) < 2 ^ 32 ∧ decode (encode (Inst.movk d hw imm)) = some (Inst.movk d hw imm) := by
   obtain ⟨h1, h2, h3⟩ := h
-  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : 0x1e5 < 512) h2 (by simpa using h3) h1
+  obtain ⟨lt, e0, e1, e2, e3, e4⟩ := fields_mov (by decide : opMovk < 512) h2 (by simpa using h3) h1
   exact ⟨lt, decode_movk_fields _ d hw imm e0 e1 e2 e3 e4⟩
 
 private theorem decode_encode_bcond (h : (Inst.bcond c off).Wf) :
@@ -488,49 +599,49 @@ private theorem decode_encode_bcond (h : (Inst.bcond c off).Wf) :
   obtain ⟨h1, hoff⟩ := h
   have hb := bits19 off
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.bcond c off)) 26 6 = 0x15 := by fields
-  have e1 : fld (encode (.bcond c off)) 24 2 = 0 := by fields
-  have e2 : fld (encode (.bcond c off)) 4 1 = 0 := by fields
-  have e3 : fld (encode (.bcond c off)) 0 4 = c := by fields
-  have e4 : sext 18 (fld (encode (.bcond c off)) 5 19) = off := sext18 (by fields) (by fields) hoff
+  have e0 : dispatch (encode (.bcond c off)) = clsBcond := by fields
+  have e1 : op24 (encode (.bcond c off)) = 0 := by fields
+  have e2 : bit4 (encode (.bcond c off)) = 0 := by fields
+  have e3 : low4 (encode (.bcond c off)) = c := by fields
+  have e4 : sext 18 (imm19 (encode (.bcond c off))) = off := sext18 (by fields) (by fields) hoff
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
 
 private theorem decode_encode_b (h : (Inst.b off).Wf) :
     encode (Inst.b off) < 2 ^ 32 ∧ decode (encode (Inst.b off)) = some (Inst.b off) := by
   have hb := bits26 off
-  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : 0x05 < 64) (by simpa using hb.1)
+  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : opB < 64) (by simpa using hb.1)
   refine ⟨lt, ?_⟩
-  change decode (0x05 * s26 + bits 26 off) = _
+  change decode (opB * s26 + bits 26 off) = _
   unfold decode; rw [e0, e1, sext25 hb.1 hb.2 h]; rfl
 
 private theorem decode_encode_bl (h : (Inst.bl off).Wf) :
     encode (Inst.bl off) < 2 ^ 32 ∧ decode (encode (Inst.bl off)) = some (Inst.bl off) := by
   have hb := bits26 off
-  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : 0x25 < 64) (by simpa using hb.1)
+  obtain ⟨lt, e0, e1⟩ := fields_b26 (by decide : opBl < 64) (by simpa using hb.1)
   refine ⟨lt, ?_⟩
-  change decode (0x25 * s26 + bits 26 off) = _
+  change decode (opBl * s26 + bits 26 off) = _
   unfold decode; rw [e0, e1, sext25 hb.1 hb.2 h]; rfl
 
 private theorem decode_encode_cbz (h : (Inst.cbz t off).Wf) :
     encode (Inst.cbz t off) < 2 ^ 32 ∧ decode (encode (Inst.cbz t off)) = some (Inst.cbz t off) := by
   obtain ⟨h1, hoff⟩ := h
   have hb := bits19 off
-  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : 0xb4 < 256) (by simpa using hb.1) h1
+  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : opCbz < 256) (by simpa using hb.1) h1
   refine ⟨lt, ?_⟩
-  change decode (0xb4 * s24 + bits 19 off * s5 + t) = _
+  change decode (opCbz * s24 + bits 19 off * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, sext18 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_encode_cbnz (h : (Inst.cbnz t off).Wf) :
     encode (Inst.cbnz t off) < 2 ^ 32 ∧ decode (encode (Inst.cbnz t off)) = some (Inst.cbnz t off) := by
   obtain ⟨h1, hoff⟩ := h
   have hb := bits19 off
-  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : 0xb5 < 256) (by simpa using hb.1) h1
+  obtain ⟨lt, e0, e1, e2, e3⟩ := fields_cb (by decide : opCbnz < 256) (by simpa using hb.1) h1
   refine ⟨lt, ?_⟩
-  change decode (0xb5 * s24 + bits 19 off * s5 + t) = _
+  change decode (opCbnz * s24 + bits 19 off * s5 + t) = _
   unfold decode; rw [e0, e1, e2, e3, sext18 hb.1 hb.2 hoff]; rfl
 
 private theorem decode_sreg_opcode (w : Nat) (op : SOp) (sh : Shift)
-    (opcode : fld w 26 6 = op.code / 4) (format : fld w 22 4 = op.code % 4 * 4 + sh.code) :
+    (opcode : dispatch w = op.code / 4) (format : op22 w = op.code % 4 * 4 + sh.code) :
     decode w = sregD op sh w := by
   unfold decode
   rw [opcode, format]
@@ -549,8 +660,8 @@ private theorem decode_encode_sreg (h : (Inst.sreg op sh d n m amt).Wf) :
   rfl
 
 private theorem decode_dp3_fields (w : Nat) (op : D3) (a : Nat)
-    (opcode : fld w 26 6 = 0x26) (format : fld w 21 5 = 24 + op.code.1)
-    (mode : fld w 15 1 = op.code.2) (acc : fld w 10 5 = a)
+    (opcode : dispatch w = clsDataProc) (format : op21 w = 24 + op.code.1)
+    (mode : bit15 w = op.code.2) (acc : raField w = a)
     (high : op = .smulh ∨ op = .umulh → a = 31) :
     decode w = some (.dp3 op (rd w) (rn w) (rm w) a) := by
   unfold decode
@@ -566,12 +677,12 @@ private theorem decode_encode_dp3 (h : (Inst.dp3 op d n m a).Wf) :
   obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ :=
     fields_dp3 op.code_lt.1 op.code_lt.2 h1 h2 h3 h4
   refine ⟨lt, ?_⟩
-  change decode (0x9b * s24 + op.code.1 * s21 + m * s16 + op.code.2 * s15 + a * s10 + n * s5 + d) = _
+  change decode (opDp3 * s24 + op.code.1 * s21 + m * s16 + op.code.2 * s15 + a * s10 + n * s5 + d) = _
   rw [decode_dp3_fields _ op a e0 e1 e2 e6 h5, e3, e4, e5]
 
 private theorem decode_dp2_fields (w : Nat) (op : D2)
-    (opcode : fld w 26 6 = 0x26) (format : fld w 21 5 = 22)
-    (mode : fld w 10 6 = op.code) :
+    (opcode : dispatch w = clsDataProc) (format : op21 w = formTwoSource)
+    (mode : imm6 w = op.code) :
     decode w = some (.dp2 op (rd w) (rn w) (rm w)) := by
   unfold decode
   rw [opcode, format, mode]
@@ -582,13 +693,13 @@ private theorem decode_encode_dp2 (h : (Inst.dp2 op d n m).Wf) :
   obtain ⟨h1, h2, h3⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_dp2 op.code_lt h1 h2 h3
   refine ⟨lt, ?_⟩
-  change decode (0x4d6 * s21 + m * s16 + op.code * s10 + n * s5 + d) = _
+  change decode (opDp2 * s21 + m * s16 + op.code * s10 + n * s5 + d) = _
   rw [decode_dp2_fields _ op e0 e1 e2, e3, e4, e5]
 
 private theorem decode_aimm_fields (w : Nat) (op : IOp) (d n imm sh : Nat)
-    (opcode : fld w 26 6 = op.code / 8) (format : fld w 23 3 = op.code % 8)
+    (opcode : dispatch w = op.code / 8) (format : op23 w = op.code % 8)
     (destination : rd w = d) (source : rn w = n)
-    (immediate : fld w 10 12 = imm) (shift : fld w 22 1 = sh) :
+    (immediate : imm12 w = imm) (shift : bit22 w = sh) :
     decode w = some (.aimm op d n imm sh) := by
   cases op <;> unfold decode <;>
     rw [opcode, format, destination, source, immediate, shift] <;> rfl
@@ -600,8 +711,8 @@ private theorem decode_encode_aimm (h : (Inst.aimm op d n imm sh).Wf) :
   exact ⟨lt, decode_aimm_fields _ op d n imm sh e0 e1 e2 e3 e4 e5⟩
 
 private theorem decode_fp_fields (w : Nat) (op : FOp)
-    (opcode : fld w 26 6 = 0x07) (format : fld w 21 5 = 19)
-    (arity : fld w 10 2 = 2) (mode : fld w 12 4 = op.code) :
+    (opcode : dispatch w = clsFp) (format : op21 w = formScalarFp)
+    (arity : low2 w = formFpTwoSource) (mode : mid4 w = op.code) :
     decode w = some (.fp op (rd w) (rn w) (rm w)) := by
   unfold decode
   rw [opcode, format, arity, mode]
@@ -612,42 +723,42 @@ private theorem decode_encode_fp (h : (Inst.fp op d n m).Wf) :
   obtain ⟨h1, h2, h3⟩ := h
   obtain ⟨lt, e0, e1, e2, e3, e4, e5, e6⟩ := fields_fp op.code_lt h1 h2 h3
   refine ⟨lt, ?_⟩
-  change decode (0x0f3 * s21 + m * s16 + op.code * s12 + 2 * s10 + n * s5 + d) = _
+  change decode (opFp * s21 + m * s16 + op.code * s12 + 2 * s10 + n * s5 + d) = _
   rw [decode_fp_fields _ op e0 e1 e2 e3, e4, e5, e6]
 
 private theorem decode_encode_eori (h : (Inst.eori d n k immr imms).Wf) :
     encode (Inst.eori d n k immr imms) < 2 ^ 32 ∧ decode (encode (Inst.eori d n k immr imms)) = some (Inst.eori d n k immr imms) := by
   obtain ⟨h1, h2, rfl, h4, h5⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.eori d n 1 immr imms)) 26 6 = 0x34 := by fields
-  have e1 : fld (encode (.eori d n 1 immr imms)) 23 3 = 4 := by fields
-  have e2 : fld (encode (.eori d n 1 immr imms)) 22 1 = 1 := by fields
+  have e0 : dispatch (encode (.eori d n 1 immr imms)) = clsMovzEorSub := by fields
+  have e1 : op23 (encode (.eori d n 1 immr imms)) = formEorImm := by fields
+  have e2 : bit22 (encode (.eori d n 1 immr imms)) = 1 := by fields
   have e3 : rd (encode (.eori d n 1 immr imms)) = d := by fields
   have e4 : rn (encode (.eori d n 1 immr imms)) = n := by fields
-  have e5 : fld (encode (.eori d n 1 immr imms)) 16 6 = immr := by fields
-  have e6 : fld (encode (.eori d n 1 immr imms)) 10 6 = imms := by fields
+  have e5 : immrField (encode (.eori d n 1 immr imms)) = immr := by fields
+  have e6 : imm6 (encode (.eori d n 1 immr imms)) = imms := by fields
   unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rw [ite_eq_left_of_eq_true _ _ (eq_true h5)]; rfl
 
 private theorem decode_encode_csinc (h : (Inst.csinc d n m c).Wf) :
     encode (Inst.csinc d n m c) < 2 ^ 32 ∧ decode (encode (Inst.csinc d n m c)) = some (Inst.csinc d n m c) := by
   obtain ⟨h1, h2, h3, h4⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.csinc d n m c)) 26 6 = 0x26 := by fields
-  have e1 : fld (encode (.csinc d n m c)) 21 5 = 20 := by fields
-  have e2 : fld (encode (.csinc d n m c)) 10 2 = 1 := by fields
+  have e0 : dispatch (encode (.csinc d n m c)) = clsDataProc := by fields
+  have e1 : op21 (encode (.csinc d n m c)) = formCondSelect := by fields
+  have e2 : low2 (encode (.csinc d n m c)) = 1 := by fields
   have e3 : rd (encode (.csinc d n m c)) = d := by fields
   have e4 : rn (encode (.csinc d n m c)) = n := by fields
   have e5 : rm (encode (.csinc d n m c)) = m := by fields
-  have e6 : fld (encode (.csinc d n m c)) 12 4 = c := by fields
+  have e6 : mid4 (encode (.csinc d n m c)) = c := by fields
   unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
 
 private theorem decode_encode_fmovDX (h : (Inst.fmovDX d n).Wf) :
     encode (Inst.fmovDX d n) < 2 ^ 32 ∧ decode (encode (Inst.fmovDX d n)) = some (Inst.fmovDX d n) := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.fmovDX d n)) 26 6 = 0x27 := by fields
-  have e1 : fld (encode (.fmovDX d n)) 16 10 = 0x267 := by fields
-  have e2 : fld (encode (.fmovDX d n)) 10 6 = 0 := by fields
+  have e0 : dispatch (encode (.fmovDX d n)) = clsFmov := by fields
+  have e1 : op16 (encode (.fmovDX d n)) = formFmovToD := by fields
+  have e2 : imm6 (encode (.fmovDX d n)) = 0 := by fields
   have e3 : rd (encode (.fmovDX d n)) = d := by fields
   have e4 : rn (encode (.fmovDX d n)) = n := by fields
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
@@ -656,9 +767,9 @@ private theorem decode_encode_fmovXD (h : (Inst.fmovXD d n).Wf) :
     encode (Inst.fmovXD d n) < 2 ^ 32 ∧ decode (encode (Inst.fmovXD d n)) = some (Inst.fmovXD d n) := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.fmovXD d n)) 26 6 = 0x27 := by fields
-  have e1 : fld (encode (.fmovXD d n)) 16 10 = 0x266 := by fields
-  have e2 : fld (encode (.fmovXD d n)) 10 6 = 0 := by fields
+  have e0 : dispatch (encode (.fmovXD d n)) = clsFmov := by fields
+  have e1 : op16 (encode (.fmovXD d n)) = formFmovFromD := by fields
+  have e2 : imm6 (encode (.fmovXD d n)) = 0 := by fields
   have e3 : rd (encode (.fmovXD d n)) = d := by fields
   have e4 : rn (encode (.fmovXD d n)) = n := by fields
   unfold decode; rw [e0, e1, e2, e3, e4]; rfl
@@ -667,33 +778,31 @@ private theorem decode_encode_fneg (h : (Inst.fneg d n).Wf) :
     encode (Inst.fneg d n) < 2 ^ 32 ∧ decode (encode (Inst.fneg d n)) = some (Inst.fneg d n) := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.fneg d n)) 26 6 = 0x07 := by fields
-  have e1 : fld (encode (.fneg d n)) 21 5 = 19 := by fields
-  have e2 : fld (encode (.fneg d n)) 10 2 = 0 := by fields
-  have e3 : fld (encode (.fneg d n)) 10 6 = 16 := by fields
-  have e4 : fld (encode (.fneg d n)) 16 5 = 1 := by fields
-  have e5 : fld (encode (.fneg d n)) 0 5 = d := by fields
-  have e6 : rd (encode (.fneg d n)) = d := by fields
+  have e0 : dispatch (encode (.fneg d n)) = clsFp := by fields
+  have e1 : op21 (encode (.fneg d n)) = formScalarFp := by fields
+  have e2 : low2 (encode (.fneg d n)) = 0 := by fields
+  have e3 : imm6 (encode (.fneg d n)) = formFneg := by fields
+  have e4 : rm (encode (.fneg d n)) = formFnegOpcode2 := by fields
+  have e5 : rd (encode (.fneg d n)) = d := by fields
   have e7 : rn (encode (.fneg d n)) = n := by fields
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6, e7]; rfl
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, e7]; rfl
 
 private theorem decode_encode_fcmp (h : (Inst.fcmp n m).Wf) :
     encode (Inst.fcmp n m) < 2 ^ 32 ∧ decode (encode (Inst.fcmp n m)) = some (Inst.fcmp n m) := by
   obtain ⟨h1, h2⟩ := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.fcmp n m)) 26 6 = 0x07 := by fields
-  have e1 : fld (encode (.fcmp n m)) 21 5 = 19 := by fields
-  have e2 : fld (encode (.fcmp n m)) 10 2 = 0 := by fields
-  have e3 : fld (encode (.fcmp n m)) 10 6 = 8 := by fields
-  have e4 : fld (encode (.fcmp n m)) 16 5 = m := by fields
-  have e5 : fld (encode (.fcmp n m)) 0 5 = 0 := by fields
+  have e0 : dispatch (encode (.fcmp n m)) = clsFp := by fields
+  have e1 : op21 (encode (.fcmp n m)) = formScalarFp := by fields
+  have e2 : low2 (encode (.fcmp n m)) = 0 := by fields
+  have e3 : imm6 (encode (.fcmp n m)) = formFcmp := by fields
+  have e4 : rm (encode (.fcmp n m)) = m := by fields
+  have e5 : rd (encode (.fcmp n m)) = 0 := by fields
   have e6 : rn (encode (.fcmp n m)) = n := by fields
-  have e7 : rm (encode (.fcmp n m)) = m := by fields
-  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6, e7]; rfl
+  unfold decode; rw [e0, e1, e2, e3, e4, e5, e6]; rfl
 
 private theorem decode_stpPre_fields (w : Nat)
-    (opcode : fld w 26 6 = 0x2a) (format : fld w 22 4 = 6) :
-    decode w = some (.stpPre (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7))) := by
+    (opcode : dispatch w = clsAddsOrrPair) (format : op22 w = formStpPre) :
+    decode w = some (.stpPre (rd w) (raField w) (rn w) (sext 6 (imm7 w))) := by
   unfold decode
   rw [opcode, format]
   rfl
@@ -702,14 +811,14 @@ private theorem decode_encode_stpPre (h : (Inst.stpPre t t2 n imm).Wf) :
     encode (Inst.stpPre t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.stpPre t t2 n imm)) = some (Inst.stpPre t t2 n imm) := by
   obtain ⟨h1, h2, h3, hoff⟩ := h
   have hb := bits7 imm
-  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a6 < 1024) (by simpa using hb.1) h1 h2 h3
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : opStpPre < 1024) (by simpa using hb.1) h1 h2 h3
   refine ⟨lt, ?_⟩
-  change decode (0x2a6 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
+  change decode (opStpPre * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
   rw [decode_stpPre_fields _ e0 e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]
 
 private theorem decode_ldpPost_fields (w : Nat)
-    (opcode : fld w 26 6 = 0x2a) (format : fld w 22 4 = 3) :
-    decode w = some (.ldpPost (rd w) (fld w 10 5) (rn w) (sext 6 (fld w 15 7))) := by
+    (opcode : dispatch w = clsAddsOrrPair) (format : op22 w = formLdpPost) :
+    decode w = some (.ldpPost (rd w) (raField w) (rn w) (sext 6 (imm7 w))) := by
   unfold decode
   rw [opcode, format]
   rfl
@@ -718,18 +827,18 @@ private theorem decode_encode_ldpPost (h : (Inst.ldpPost t t2 n imm).Wf) :
     encode (Inst.ldpPost t t2 n imm) < 2 ^ 32 ∧ decode (encode (Inst.ldpPost t t2 n imm)) = some (Inst.ldpPost t t2 n imm) := by
   obtain ⟨h1, h2, h3, hoff⟩ := h
   have hb := bits7 imm
-  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : 0x2a3 < 1024) (by simpa using hb.1) h1 h2 h3
+  obtain ⟨lt, e0, e1, e2, e3, e4, e5⟩ := fields_pair (by decide : opLdpPost < 1024) (by simpa using hb.1) h1 h2 h3
   refine ⟨lt, ?_⟩
-  change decode (0x2a3 * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
+  change decode (opLdpPost * s22 + bits 7 imm * s15 + t2 * s10 + n * s5 + t) = _
   rw [decode_ldpPost_fields _ e0 e1, e2, e3, e4, e5, sext6 hb.1 hb.2 hoff]
 
 private theorem decode_encode_ret (h : (Inst.ret n).Wf) :
     encode (Inst.ret n) < 2 ^ 32 ∧ decode (encode (Inst.ret n)) = some (Inst.ret n) := by
   have h1 : n < 32 := h
   refine ⟨by fields, ?_⟩
-  have e0 : fld (encode (.ret n)) 26 6 = 0x35 := by fields
-  have e1 : fld (encode (.ret n)) 10 16 = 0x97c0 := by fields
-  have e2 : fld (encode (.ret n)) 0 5 = 0 := by fields
+  have e0 : dispatch (encode (.ret n)) = clsRet := by fields
+  have e1 : retOp (encode (.ret n)) = formRet := by fields
+  have e2 : rd (encode (.ret n)) = 0 := by fields
   have e3 : rn (encode (.ret n)) = n := by fields
   unfold decode; rw [e0, e1, e2, e3]; rfl
 
