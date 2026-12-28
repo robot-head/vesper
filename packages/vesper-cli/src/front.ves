@@ -97,7 +97,7 @@ use @vesper/driver-front::world::{
     param_count,
     world_of,
 };
-use @vesper/driver::triple::is_wasi_target;
+use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/exe-builder::object::{
     LINK_SUFFIX,
     OBJECT_BUILT,
@@ -131,7 +131,7 @@ use super::build::{
     park_build_frame,
 };
 use super::schema_build::check_schema_package;
-use super::single::{package_new, package_remove, scratch_directory};
+use super::single::{in_source_file, package_new, package_remove, scratch_directory};
 use super::verified::build_verified;
 use super::wasm::build_wasm;
 
@@ -177,7 +177,9 @@ const DIGIT_ZERO: u64 = 48;
 // Verify that `source` defines the requested entry point before building or
 // emitting an object; for `build` (`building`) also that the entry is `main`
 // and that it takes no arguments and returns an integer or Unit, which
-// `emit` does not require. Returns 0 on success or an error exit code.
+// `emit` does not require. A freestanding image judges the signature itself
+// (freestanding.ves): it prints a `bool` too. Returns 0 on success or an
+// error exit code.
 fn check_main(
     inout s: HostSession,
     in o: Options,
@@ -208,6 +210,7 @@ fn check_main(
         return error(in MAIN_MISSING.as_bytes());
     }
     if building
+        && !freestanding_target(in o)
         && (param_count(in world, main) != 0
             || (!main_result(in world, main) && !has_pulse_session(in world, main)))
     {
@@ -251,6 +254,19 @@ fn clif_request_path(in scratch: Slice[u8]) -> ChunkSeq[u8] eff [NativeFs] {
     path
 }
 
+// A back end's `message` about the package at `root`: when the input is a
+// source file, the package is its one module and locations name the file.
+fn in_input(in o: Options, in root: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    if is_dir_path(in input.as_slice()) {
+        let mut same = ChunkSeq::new[u8]();
+        same.extend(in message);
+        return same;
+    }
+    in_source_file(in message, in root, in input.as_slice())
+}
+
 fn emit_native_from_root(
     inout s: HostSession,
     in o: Options,
@@ -277,15 +293,16 @@ fn emit_native_from_root(
         let built = clif_from_request(in request_path);
         remove_file_quietly(in request_path);
         if built.reason != OBJECT_BUILT {
+            let located = in_input(in o, in root, in built.error.as_slice());
             if built.reason == OBJECT_FINDINGS {
-                print(stderr_stream(), in built.error.as_slice());
+                print(stderr_stream(), in located.as_slice());
                 return VERIFICATION_FAILED;
             }
             if built.reason == STEP_IO {
                 return object_write_error(in request_path);
             }
-            if !built.error.is_empty() {
-                return error(in built.error.as_slice());
+            if !located.is_empty() {
+                return error(in located.as_slice());
             }
             return error(in CLIF_FAILED.as_bytes());
         }
@@ -299,14 +316,15 @@ fn emit_native_from_root(
     let built = object_from_request(in request_path);
     if built.reason != OBJECT_BUILT {
         remove_file_quietly(in request_path);
+        let located = in_input(in o, in root, in built.error.as_slice());
         if built.reason == OBJECT_FINDINGS {
-            print(stderr_stream(), in built.error.as_slice());
+            print(stderr_stream(), in located.as_slice());
             return VERIFICATION_FAILED;
         }
         if built.reason == STEP_IO {
             return object_write_error(in request_path);
         }
-        return error(in built.error.as_slice());
+        return error(in located.as_slice());
     }
     0
 }
@@ -342,7 +360,8 @@ fn emit_verified_module(
                         remove_file_quietly(in plan_path.as_slice());
                     }
                 } else if built.reason == OBJECT_FINDINGS {
-                    print(stderr_stream(), in built.error.as_slice());
+                    let located = in_input(in o, in root.as_slice(), in built.error.as_slice());
+                    print(stderr_stream(), in located.as_slice());
                     status = Option::Some(VERIFICATION_FAILED);
                 }
             }
@@ -450,6 +469,11 @@ fn emit_native_checked(
     status
 }
 
+fn freestanding_target(in o: Options) -> bool {
+    let target = value(in o, slot_target());
+    is_freestanding(in target.as_slice())
+}
+
 fn wasm_target(in o: Options) -> bool {
     let target = value(in o, slot_target());
     is_wasi_target(has(in o, slot_target()), in target.as_slice())
@@ -467,7 +491,7 @@ fn build_checked(
     held: bool,
     inout ui: BuildUi,
 ) -> i64 eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[StdProcess], Ffi[CodegenProgress]] {
-    if has(in o, slot_codegen()) {
+    if has(in o, slot_codegen()) && !freestanding_target(in o) {
         // `--codegen verified` builds before `main` is looked up: the
         // generator reports a missing entry itself.
         build_progress(inout ui, Event::BuildVizCodegen);
@@ -778,10 +802,10 @@ fn stage2_front(
     if !why.is_empty() {
         return Stage2Front::Stage2Errors(why);
     }
-    if lowered.is_none() {
-        return Stage2Front::Stage2Declined;
+    match lowered {
+        Option::Some(_) => Stage2Front::Stage2Clean,
+        Option::None => Stage2Front::Stage2Declined,
     }
-    Stage2Front::Stage2Clean
 }
 
 fn retry_loaded_package(in s: HostSession, in o: Options, code: i64) -> i64
@@ -813,7 +837,7 @@ fn builds_natively(in o: Options) -> bool {
 
 // The source file the command reads, written as the one module of a scratch
 // package; None when it cannot be. The caller removes it (`package_remove`).
-fn scratch_package_of_input(in o: Options) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn scratch_package_of_input(in o: Options) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
     handle Fail[IoError] in {
@@ -827,7 +851,8 @@ fn scratch_package_of_input(in o: Options) -> Option[ChunkSeq[u8]] eff [Ffi[StdF
 
 // The Stage 2 typer's answer for the source file the checker declined with
 // `code`: 0 when it accepts it.
-fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64 eff [Ffi[StdFs]] {
+fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
     guard let Option::Some(root) = scratch_package_of_input(in o) else {
         return pass_failed(in s, code);
     };
@@ -838,7 +863,7 @@ fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64 eff 
 
 // The typer's answer for the input of an interface export: a package as a
 // whole, or a source file as the one module of a scratch package.
-fn typed_input(in s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
+fn typed_input(in s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     if dh_packaged(in s) {
         let input = value(in o, slot_input());
         typer_accepts(in s, in o, in input.as_slice(), fail_code())
@@ -850,7 +875,7 @@ fn typed_input(in s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
 // `run` and `jit` of a source file the typer has to accept: as `jit` of its
 // package, whose evaluator takes the program the Stage 2 compiler lowers.
 fn jit_typed_source(in s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let triple = emit_host_triple();
     if triple.is_empty() {
         return error(in "unsupported host target for Stage 2 JIT".as_bytes());
@@ -869,8 +894,9 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
         in o,
         inout unlowered,
     );
+    let located = in_input(in o, in root.as_slice(), in text.as_slice());
     package_remove(in root.as_slice());
-    evaluation_result(ok, sink text)
+    evaluation_result(ok, sink located)
 }
 
 // The session's `step_run`, then `run_objects` for a program with `dyn`
@@ -924,7 +950,8 @@ fn run_objects(in s: HostSession, in o: Options) -> i64
     if unlowered {
         return pass_failed(in s, fail_code());
     }
-    evaluation_result(ok, sink text)
+    let located = in_input(in o, in root.as_slice(), in text.as_slice());
+    evaluation_result(ok, sink located)
 }
 
 // 0 when the Stage 2 typer accepts the package at `path`; else the exit code
