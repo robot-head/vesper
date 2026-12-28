@@ -10596,7 +10596,11 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-h3-server` (`packages/vesper-prism-h3-server`) answers HTTP/3 with the same kind of handler, on Linux. `h3_listen` takes a UDP port, a DER ECDSA P-256 certificate and its private key, and `h3_step` takes one turn for all the connections that share the port; a program that also serves TCP calls `server_step` and `h3_step` in one loop. The handler receives each whole request and answers it with a whole response. A streamed body or a WebSocket upgrade is answered 501, `res.abort_on_peer_reset()` resets the request's stream with `H3_REQUEST_CANCELLED`, and `res.peer_stream_reset()` is always false. A response that closes the connection sends `GOAWAY`, and a packet that does not authenticate is dropped without ending its connection. `max_connections`, `idle_ms`, `deadline_ms` and the request body limit of `ServerConfig` apply, and `handshake_ms` bounds a handshake. A program that uses the package links the `vesper_warp_keys` and `vesper_crypto_sys` libraries.
 
-`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams. The `Cancel` effect and per-request `Region` arenas are not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
+`@vesper/prism-router` matches routes and captures path segments, and `@vesper/prism-h3` (`packages/vesper-prism-h3`) layers RFC 9114 HTTP/3 framing and QPACK header tables over `@vesper/warp` QUIC streams.
+
+`@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux. A handler with a foreign capability (`Ffi[..]`) of its own does not build natively through `answer_in_region` (#link("https://github.com/robot-head/vesper/issues/11473")[issue 11473]); such a program opens the region in that function itself.
+
+The `Cancel` effect is not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
