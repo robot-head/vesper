@@ -73,7 +73,7 @@ termination proof.
 Layouts follow the native layout implementation: eight-byte
 alignment, eight-byte scalar slots, and an eight-byte enum tag. They are not
 padding-free wire/tiled layouts. Generic or excessive layout expansion is
-reported unavailable. Private generated Pact functions are excluded using
+reported unavailable, as is a struct with a field whose size is not known. Private generated Pact functions are excluded using
 `World.elaboration.generated`; source trait/model metadata remains visible with
 its search limitation.
 
