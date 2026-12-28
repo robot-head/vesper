@@ -35,6 +35,7 @@ use @vesper/crucible::{
     shrinker_record,
     shrinker_stats,
 };
+use @vesper/isolation::{open_reply, seal_reply};
 use @vesper/tool-kit::{byte_at, push_decimal};
 use self::carrier::{Value, draw_args, push_call_args, push_debug_args, report_literals};
 use self::compiler::{Compiler, is_lost};
@@ -110,12 +111,14 @@ pub struct Plan {
     pub mode: u64,
     // The target draws from a `ChoiceTape` and takes no carriers.
     pub tape: bool,
+    pub symbolic_contract: bool,
     pub name: ChunkSeq[u8],
     pub carriers: ChunkSeq[u64],
     // `--native`: also run each input through the JIT.
     pub native: bool,
     pub tail: ChunkSeq[u8],
     pub has_shadow: bool,
+    pub mpk: bool,
     pub shadow: ChunkSeq[u8],
     // `--native-coverage`: the compiled target (and shadow) by id.
     pub has_coverage: bool,
@@ -325,6 +328,8 @@ fn edge_of(in call: Call) -> u64 {
 
 // How a `--native-coverage` execution ended: `code` 0 ran (and agreed with
 // the evaluator), 1 failed (the fate says how), 2 invalid.
+pub const ISOLATION_ERROR: Str = "hardware isolation unavailable: cannot protect the target coverage buffer";
+
 pub struct NativeRun {
     pub code: u64,
     pub trapped: bool,
@@ -369,14 +374,12 @@ fn native_failed(in fate: Fate) -> NativeRun {
 // invalid run, like evaluator fuel.
 fn native_coverage_run(
     inout c: Compiler,
-    id: u64,
+    sink run: CoverageRun,
     in name: Slice[u8],
     in args: Slice[Value],
     inout src.{probe}: Source,
-    shadow: bool,
     inout fate: Fate,
 ) -> NativeRun eff [Ffi[StdFs], Ffi[StdProcess]] {
-    let run = coverage_run(inout c, id, in args, shadow);
     if run.status == 2 {
         set_panic(inout fate, in run.raised.as_slice());
         return native_failed(in fate);
@@ -484,7 +487,7 @@ fn same_native(in a: NativeRun, in b: NativeRun) -> bool {
 // shadow, and the JIT), and fail on an error, a divergence or a native
 // divergence.
 fn fuzz_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate: Fate)
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let drawn = draw_args(inout src, in plan.carriers.as_slice());
     let args = match drawn {
         Option::Some(a) => a,
@@ -494,13 +497,35 @@ fn fuzz_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate
         },
     };
     if plan.has_coverage {
+        let mut primary = coverage_run(inout c, plan.coverage, in args.as_slice(), false);
+        let mut protected_shadow: Option[CoverageRun] = Option::None;
+        if plan.mpk && primary.status == 0 && primary.outcome != Outcome::Exhausted {
+            // Only the keyed mapping carries the target's response across
+            // the shadow process. Restore it before consuming any feedback.
+            let sealed = match seal_reply(in primary.line.as_slice()) {
+                Option::Some(guarded) => guarded,
+                Option::None => {
+                    set_panic(inout fate, in ISOLATION_ERROR.as_bytes());
+                    return;
+                },
+            };
+            primary.line = ChunkSeq::new[u8]();
+            let shadow = coverage_run(inout c, plan.shadow_coverage, in args.as_slice(), true);
+            primary.line = match open_reply(sink sealed) {
+                Option::Some(bytes) => bytes,
+                Option::None => {
+                    set_panic(inout fate, in ISOLATION_ERROR.as_bytes());
+                    return;
+                },
+            };
+            protected_shadow = Option::Some(shadow);
+        }
         let ours = native_coverage_run(
             inout c,
-            plan.coverage,
+            sink primary,
             in plan.name.as_slice(),
             in args.as_slice(),
             inout src,
-            false,
             inout fate,
         );
         if ours.code != 0 {
@@ -518,13 +543,16 @@ fn fuzz_property(inout c: Compiler, in plan: Plan, inout src: Source, inout fate
             }
             return;
         }
+        let other = match protected_shadow {
+            Option::Some(run) => run,
+            Option::None => coverage_run(inout c, plan.shadow_coverage, in args.as_slice(), true),
+        };
         let theirs = native_coverage_run(
             inout c,
-            plan.shadow_coverage,
+            sink other,
             in plan.shadow.as_slice(),
             in args.as_slice(),
             inout src,
-            true,
             inout fate,
         );
         if theirs.code != 0 {
@@ -826,7 +854,7 @@ pub fn execute(
     in plan: Plan,
     sink src: Source,
     inout args_out: ChunkSeq[Value],
-) -> Run eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Run eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut src = src;
     let mut fate = fate_new();
     if plan.tape {
@@ -911,10 +939,18 @@ fn suggest_solved(
     inout f.{suggested, suggested_off}: Fuzzer,
     in src: Source,
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
+    // A scalar refutation stores only arguments. The symbolic wrapper
+    // expects the schedule seed first, just like a drawn property. Recheck
+    // every proposed solution through the original scalar precondition.
+    let mut words = ChunkSeq::new[u64]();
+    if plan.symbolic_contract {
+        words.push(0);
+    }
+    words.extend(in src.realized.as_slice());
     let answer = tape_case(
         inout c,
         in plan.name.as_slice(),
-        in src.realized.as_slice(),
+        in words.as_slice(),
         source_seed(in src),
         false,
         false,
@@ -924,7 +960,11 @@ fn suggest_solved(
     for i in 0..answer.solved_ends.len() {
         let end = answer.solved_ends.try_get(i).unwrap_or(start);
         if start <= end && end <= answer.solved.len() {
-            fuzzer_suggest(inout f, in answer.solved.as_slice()[start..end]);
+            if !plan.symbolic_contract {
+                fuzzer_suggest(inout f, in answer.solved.as_slice()[start..end]);
+            } else if (end -% start) == plan.carriers.len() +% 1 {
+                fuzzer_suggest(inout f, in answer.solved.as_slice()[(start +% 1)..end]);
+            }
         }
         start = end;
     }
@@ -932,7 +972,7 @@ fn suggest_solved(
 
 // Run the campaign: `Fuzzer` picks every run, this loop runs the property.
 pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value]) -> Report
-    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut machine = fuzzer_new(
         plan.seed,
         plan.execs,
@@ -951,7 +991,7 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
         detail: ChunkSeq::new[u8](),
         found_at: 0,
     };
-    let solving = plan.tape && !plan.random;
+    let solving = (plan.tape || plan.symbolic_contract) && !plan.random;
     let mut solves: u64 = 0;
     let mut discarded_solves: u64 = 0;
     loop {
@@ -975,7 +1015,8 @@ pub fn campaign(inout c: Compiler, in plan: Plan, inout args_out: ChunkSeq[Value
         let observed = fuzzer_observe(inout machine, run.fate.verdict, in features.as_slice());
         // A run that reached new code, and a few an `assume_guard` discarded,
         // are solved for the branches they did not take.
-        let discarded = run.fate.verdict == Verdict::Invalid
+        let discarded = plan.tape
+            && run.fate.verdict == Verdict::Invalid
             && discarded_solves < MAX_DISCARDED_SOLVES;
         if solving && solves < MAX_SOLVES && (observed == Observed::NewCoverage || discarded) {
             solves = solves +% 1;
@@ -1012,7 +1053,7 @@ pub fn replay(
     in plan: Plan,
     in tape: Slice[u64],
     inout args_out: ChunkSeq[Value],
-) -> Fate eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Fate eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut values: ChunkSeq[u64] = ChunkSeq::new[u64]();
     values.extend(in tape);
     let src = source_strict(sink values, MAX_TAPE_LEN);
@@ -1099,7 +1140,7 @@ pub fn shrink(
     in plan: Plan,
     in tape: Slice[u64],
     inout args_out: ChunkSeq[Value],
-) -> Shrunk eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Shrunk eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut first_tape: ChunkSeq[u64] = ChunkSeq::new[u64]();
     first_tape.extend(in tape);
     let first = execute(

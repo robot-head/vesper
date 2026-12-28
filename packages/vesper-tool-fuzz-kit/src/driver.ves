@@ -6,6 +6,7 @@ use @vesper-std/fs::is_dir_path;
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_start};
 use @vesper-std/hash::blake3::{blake3, digest_byte};
 use @vesper/crucible::{Verdict, tape_parse, tape_to_text};
+use @vesper/isolation::{open_reply, seal_reply};
 use @vesper/tool-kit::{
     Arguments,
     EXIT_FAILED,
@@ -19,6 +20,7 @@ use @vesper/tool-kit::{
     same,
 };
 use self::campaign::{
+    ISOLATION_ERROR,
     Mode,
     Plan,
     Report,
@@ -32,7 +34,16 @@ use self::campaign::{
     tapes_count,
     tapes_get,
 };
-use self::carrier::{Value, carrier_of, draw_args, literals, push_call_args, zero};
+use self::carrier::{
+    Carrier,
+    Value,
+    carrier_of,
+    draw_args,
+    literals,
+    push_call_args,
+    push_value,
+    zero,
+};
 use self::compiler::{Compiler, finish, is_lost, locate, lost_text, not_found_text, start};
 use self::files::{io_message, join_path, list_dir, make_dir, read_file, write_file};
 use self::options::{FUZZ_HELP, Options, Parse, REFUTE_HELP, decimal, options_new, parse};
@@ -43,7 +54,6 @@ use self::service::{
     Failure,
     Target,
     coverage_compile,
-    coverage_compile_protected,
     native,
     returns_bool,
     same_signature,
@@ -202,7 +212,7 @@ fn load(
     refute: bool,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[isolation_sys]] {
     match begin(in o.input.as_slice(), o.fuel) {
         Result::Ok(started) => {
             let mut c = started;
@@ -281,7 +291,7 @@ fn settle(
     in kind: Slice[u8],
     in detail: Slice[u8],
     inout args_out: ChunkSeq[Value],
-) -> Settled eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> Settled eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let shrunk = shrink(inout c, in plan, in tape, inout args_out);
     if shrunk.ok {
         Settled { tape: shrunk.tape, kind: shrunk.kind, detail: shrunk.detail, runs: shrunk.runs }
@@ -420,7 +430,7 @@ fn replay_tape(
     inout found: Found,
     inout args_out: ChunkSeq[Value],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match read_file(in path, inout data) {
         Option::Some(e) => {
@@ -495,7 +505,7 @@ fn replay_corpus(
     inout replayed: u64,
     inout args_out: ChunkSeq[Value],
     inout error: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     if !is_dir_path(in dir) {
         return true;
     }
@@ -628,6 +638,7 @@ fn fuzz_regression(
         inout c,
         in source,
         in o.regressions.as_slice(),
+        false,
         in stem[0..at],
         in stem[at..stem.len()],
         in body.as_slice(),
@@ -643,7 +654,7 @@ fn regression_body(
     in args: Slice[Value],
 ) -> ChunkSeq[u8] {
     let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put(inout body, in "fn {name}() ");
+    put(inout body, in "@test\nfn {name}() ");
     put_bytes(inout body, in tail);
     put(inout body, in " {\n    ");
     put_bytes(inout body, in target);
@@ -659,7 +670,7 @@ fn fuzz_session(
     in source: Slice[u8],
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let t = match target(inout c, in o.target.as_slice(), in "fuzz target") {
         Result::Ok(t) => t,
         Result::Err(f) => {
@@ -744,11 +755,26 @@ fn fuzz_session(
     let mut has_shadow_coverage = false;
     let mut shadow_coverage_id: u64 = 0;
     if o.native_coverage {
-        let primary = if o.mpk {
-            coverage_compile_protected(inout c, in o.target.as_slice())
-        } else {
-            coverage_compile(inout c, in o.target.as_slice())
-        };
+        if o.mpk {
+            // Refuse before compiling either side when the host cannot
+            // revoke writes. The live loop repeats this check on every draw.
+            let probe = o.target.as_slice();
+            let guard = match seal_reply(in probe) {
+                Option::Some(g) => g,
+                Option::None => {
+                    put(inout error, in ISOLATION_ERROR);
+                    return EXIT_FAILED;
+                },
+            };
+            match open_reply(sink guard) {
+                Option::Some(bytes) if same(in bytes.as_slice(), in probe) => {},
+                _ => {
+                    put(inout error, in ISOLATION_ERROR);
+                    return EXIT_FAILED;
+                },
+            }
+        }
+        let primary = coverage_compile(inout c, in o.target.as_slice());
         match primary {
             Result::Ok(cov) => {
                 coverage_id = cov.id;
@@ -788,7 +814,9 @@ fn fuzz_session(
     };
     let plan = Plan {
         mode: Mode::Fuzz,
+        mpk: o.mpk,
         tape: t.tape,
+        symbolic_contract: false,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in t.carriers.as_slice()),
         native: o.native,
@@ -884,13 +912,20 @@ fn fuzz_session(
     if o.has_differential {
         put(inout r#out, in "differential against ");
         put_bytes(inout r#out, in o.differential.as_slice());
-        put(inout r#out, in ": isolation unavailable (both sides ran in ");
-        if o.native_coverage {
-            put(inout r#out, in SHADOW_NATIVE);
+        if o.mpk {
+            put(
+                inout r#out,
+                in ": target coverage buffer write-protected during each native shadow draw; ",
+            );
         } else {
-            put(inout r#out, in SHADOW_EVALUATOR);
+            put(inout r#out, in ": isolation unavailable (both sides ran in ");
+            if o.native_coverage {
+                put(inout r#out, in SHADOW_NATIVE);
+            } else {
+                put(inout r#out, in SHADOW_EVALUATOR);
+            }
+            put(inout r#out, in "); ");
         }
-        put(inout r#out, in "); ");
         put(inout r#out, in SHADOW_LIMITATION);
         r#out.push(NEWLINE);
     }
@@ -992,6 +1027,7 @@ fn refute_regression(
         inout c,
         in source,
         in o.regressions.as_slice(),
+        !o.has_regressions || same(in o.input.as_slice(), in o.regressions.as_slice()),
         in stem[0..at],
         in stem[at..stem.len()],
         in body.as_slice(),
@@ -1039,13 +1075,42 @@ fn unreproducible(
     EXIT_FAILED
 }
 
+// Lean can elaborate these literals at the original widths, even when
+// several arguments have different signedness. No theorem is asserted.
+fn push_lean_witness(inout output: ChunkSeq[u8], in args: Slice[Value]) {
+    put(inout output, in "#check (");
+    for i in 0..args.len() {
+        if i != 0 {
+            put(inout output, in ", ");
+        }
+        let v = args.try_get(i).unwrap_or(zero(Carrier::U64));
+        put(inout output, in "(");
+        push_value(inout output, v);
+        let ty = if v.carrier == Carrier::Bool {
+            "Bool"
+        } else if v.carrier == Carrier::I64 {
+            "Int64"
+        } else if v.carrier == Carrier::U8 {
+            "UInt8"
+        } else if v.carrier == Carrier::U32 {
+            "UInt32"
+        } else {
+            "UInt64"
+        };
+        put(inout output, in " : ");
+        put(inout output, in ty);
+        put(inout output, in ")");
+    }
+    put(inout output, in ")\n");
+}
+
 fn refute_session(
     inout c: Compiler,
     in o: Options,
     in source: Slice[u8],
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[isolation_sys]] {
     let contract = match target(inout c, in o.target.as_slice(), in "contract") {
         Result::Ok(t) => t,
         Result::Err(f) => {
@@ -1100,7 +1165,9 @@ fn refute_session(
     }
     let plan = Plan {
         mode: Mode::Refute,
+        mpk: false,
         tape: false,
+        symbolic_contract: contract.symbolic_contract,
         name: copy_bytes(in o.target.as_slice()),
         carriers: copy_words(in contract.carriers.as_slice()),
         native: false,
@@ -1124,6 +1191,33 @@ fn refute_session(
         return service_lost(in c, true, inout error);
     }
     if !report.found {
+        if report.invalid == report.execs {
+            put(
+                inout error,
+                in "verify --refute: no input satisfied the precondition within budget",
+            );
+            return EXIT_FAILED;
+        }
+        // Only passing executions that added coverage enter the corpus.
+        // Decode their realized words, including the sign of zigzag draws.
+        for i in 0..tapes_count(in report.corpus) {
+            let tape = tapes_get(in report.corpus, i);
+            let Option::Some(args) = args_of(
+                in contract.carriers.as_slice(),
+                in tape.as_slice(),
+            ) else {
+                put(inout error, in "verify --refute: could not decode a boundary witness");
+                return EXIT_FAILED;
+            };
+            put(inout r#out, in "-- witness ");
+            put_bytes(inout r#out, in o.target.as_slice());
+            put(inout r#out, in "(");
+            push_call_args(inout r#out, in args.as_slice());
+            put(inout r#out, in ") tape ");
+            push_tape_inline(inout r#out, in tape.as_slice());
+            r#out.push(NEWLINE);
+            push_lean_witness(inout r#out, in args.as_slice());
+        }
         put(inout r#out, in "refute ");
         put_bytes(inout r#out, in o.target.as_slice());
         put(inout r#out, in ": no counterexample found within budget (");
@@ -1184,7 +1278,7 @@ fn refute_session(
     push_tape_inline(inout r#out, in settled.tape.as_slice());
     r#out.push(NEWLINE);
     push_cut_short(in c, inout r#out);
-    if (o.has_regressions)
+    if !is_lost(in c)
         && (!refute_regression(
             inout c,
             in o,
@@ -1211,7 +1305,7 @@ fn run(
     refute: bool,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8],
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[isolation_sys]] {
     let mut o = options_new();
     let parsed = parse(in args, refute, inout o, inout error);
     if parsed == Parse::Help {
@@ -1249,6 +1343,9 @@ fn run(
         }
         return EXIT_FAILED;
     }
+    if refute && !o.has_regressions {
+        o.regressions = copy_bytes(in o.input.as_slice());
+    }
     // The replacement is trusted and runs in the parent: never let the legacy
     // entry take that role too.
     if o.mpk && same(in o.differential.as_slice(), in o.target.as_slice()) {
@@ -1264,7 +1361,8 @@ fn run(
 
 // What `main` of either tool does: run, print what the tool printed and the
 // error as `vesper: <error>`.
-pub fn tool_main(refute: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn tool_main(refute: bool) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[isolation_sys]] {
     let args = arguments();
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1279,4 +1377,16 @@ pub fn tool_main(refute: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProce
         report_error(in error.as_slice());
     }
     status
+}
+
+test {
+    fn test_witness_keeps_sign_width_and_boolean() -> bool {
+        let mut args = ChunkSeq::new[Value]();
+        args.push(Value { carrier: Carrier::I64, bits: 0 -% 1 });
+        args.push(Value { carrier: Carrier::U8, bits: 255 });
+        args.push(Value { carrier: Carrier::Bool, bits: 1 });
+        let mut output = ChunkSeq::new[u8]();
+        push_lean_witness(inout output, in args.as_slice());
+        output.as_slice().eq(in "#check ((-1 : Int64), (255 : UInt8), (true : Bool))\n".as_bytes())
+    }
 }

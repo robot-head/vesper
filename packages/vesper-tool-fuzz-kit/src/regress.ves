@@ -3,11 +3,12 @@
 // file is the input module (or the existing file) followed by the case, so it
 // checks on its own, and it is canonically formatted.
 use @vesper-std/bytes::ascii::{CARRIAGE_RETURN, NEWLINE, SPACE, TAB};
+use @vesper-std/fs::{IoError, replace_path};
 use @vesper/fmt::{FmtFail, format};
 use @vesper/tool-kit::{push_decimal, same};
 use self::compiler::Compiler;
 use self::driver::valid_text;
-use self::files::{io_message, path_exists, read_file, write_file};
+use self::files::{io_message, path_exists, read_file};
 use self::service::{Names, check};
 
 // `vesper_fmt::Limits::default()`.
@@ -194,12 +195,55 @@ fn with_name(in body: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// Keep a generated declaration stable whether it is appended to the
+// original module or written to a separately formatted regression file.
+fn case_text(in body: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let filled = with_name(in body, in name);
+    let mut formatted = ChunkSeq::new[u8]();
+    if format_owned(in filled.as_slice(), inout formatted).is_none() {
+        return formatted;
+    }
+    filled
+}
+
+// Match the complete generated case. A retained comment with an edited
+// assertion does not establish that the counterexample still has a test.
+fn already_present(
+    in text: Slice[u8],
+    in names: Names,
+    in stem: Slice[u8],
+    in body: Slice[u8],
+) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..names.ends.len() {
+        let end = names.ends.try_get(i).unwrap_or(start);
+        let name = names.bytes[start..end];
+        start = end;
+        if name.len() <= stem.len() || !same(in name[0..stem.len()], in stem) {
+            continue;
+        }
+        let filled = case_text(in body, in name);
+        if filled.len() > text.len() {
+            continue;
+        }
+        for j in 0..((text.len() -% filled.len()) +% 1) {
+            if text.try_get(j).unwrap_or(0) == filled.try_get(0).unwrap_or(0)
+                && same(in text[j..(j +% filled.len())], in filled.as_slice())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Append one case to `target` (or to the module, when `target` does not
 // exist yet) and say so on `out`; false, with the error text, when it cannot.
 pub fn write_regression(
     inout c: Compiler,
     in module: Slice[u8],
     in target: Slice[u8],
+    in_place: bool,
     in stem: Slice[u8],
     in comment: Slice[u8],
     in body: Slice[u8],
@@ -249,22 +293,40 @@ pub fn write_regression(
             return false;
         },
         Result::Ok(names) => {
+            if already_present(in text.as_slice(), in names, in stem, in body) {
+                r#out.extend(in "regression already present in ".as_bytes());
+                r#out.extend(in target);
+                r#out.push(NEWLINE);
+                return true;
+            }
             let name = fresh_name(in names, in stem);
+            if in_place {
+                // Preserve the module byte for byte, including its comments.
+                text.clear();
+                text.extend(in module);
+                if module.is_empty() || module.try_get(module.len() -% 1).unwrap_or(0) != NEWLINE {
+                    text.push(NEWLINE);
+                }
+            }
             text.extend(in "\n// @test regression: ".as_bytes());
             text.extend(in comment);
             text.push(NEWLINE);
-            let filled = with_name(in body, in name.as_slice());
+            let filled = case_text(in body, in name.as_slice());
             text.extend(in filled.as_slice());
         },
     }
     let mut formatted: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    match format_owned(in text.as_slice(), inout formatted) {
-        Option::Some(e) => {
-            error.extend(in FORMATTING.as_bytes());
-            push_fmt_error(inout error, e);
-            return false;
-        },
-        Option::None => (),
+    if in_place {
+        formatted = text;
+    } else {
+        match format_owned(in text.as_slice(), inout formatted) {
+            Option::Some(e) => {
+                error.extend(in FORMATTING.as_bytes());
+                push_fmt_error(inout error, e);
+                return false;
+            },
+            Option::None => (),
+        }
     }
     match check(inout c, in formatted.as_slice()) {
         Result::Err(f) => {
@@ -274,7 +336,28 @@ pub fn write_regression(
         },
         Result::Ok(_) => (),
     }
-    match write_file(in target, in formatted.as_slice()) {
+    // The campaign can outlive edits to the source. Never replace a module
+    // that differs from the one against which the counterexample was found.
+    if in_place {
+        let mut current = ChunkSeq::new[u8]();
+        if let Option::Some(e) = read_file(in target, inout current) {
+            io_message(in target, e, inout error);
+            return false;
+        }
+        if !same(in current.as_slice(), in module) {
+            error.extend(in "source changed during refutation; regression not written".as_bytes());
+            return false;
+        }
+    }
+    let written = handle Fail[IoError] in {
+        replace_path(in target, in formatted.as_slice());
+        let ok: Option[IoError] = Option::None;
+        ok
+    } with {
+        return value => value,
+        raise(e, _) => Option::Some(e),
+    };
+    match written {
         Option::Some(e) => {
             io_message(in target, e, inout error);
             return false;

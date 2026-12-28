@@ -1173,6 +1173,21 @@ fn trim_start_ws(in s: Slice[u8], start: u64, end: u64) -> u64 {
     p
 }
 
+test {
+    fn test_projection_review_ignores_comments_literals_and_negation() -> bool {
+        let body = "/* expand!(s) */ let text = \"p.add(2)\"; if !(s.a != s.b) { s.a = 1; }";
+        migrate_body_review(in body.as_bytes(), true) == BodyReview::Clear
+    }
+
+    fn test_projection_review_detects_hidden_access_and_offset() -> bool {
+        migrate_body_review(in "s.a = 1; update! { s }".as_bytes(), false)
+            == BodyReview::OpaqueMacro
+            && migrate_body_review(in "p.wrapping_offset(n)".as_bytes(), true)
+                == BodyReview::PointerArithmetic
+            && migrate_body_review(in "n.wrapping_add(1)".as_bytes(), false) == BodyReview::Clear
+    }
+}
+
 fn trim_end_ws(in s: Slice[u8], start: u64, end: u64) -> u64 {
     let mut p = end;
     loop {
@@ -4057,6 +4072,8 @@ pub copy struct DeclarationNode {
     pub returns_nonnull: bool,
     pub c_abi: bool,
     pub no_mangle: bool,
+    // A must-use declaration or the owner of an explicit destructor.
+    pub must_use: bool,
     pub variadic: bool,
     pub private_symbol: bool,
     pub no_prototype: bool,
@@ -4101,6 +4118,7 @@ fn blank_decl(kind: u64) -> DeclarationNode {
         returns_nonnull: false,
         c_abi: false,
         no_mangle: false,
+        must_use: false,
         variadic: false,
         private_symbol: false,
         no_prototype: false,
@@ -5168,7 +5186,10 @@ fn c_declaration(
             && item.kind == DeclKind::Function
             && decl_take(in src, inout p, BYTE_LBRACE)
         {
+            item.body = p.pos;
             decl_group(in src, inout p, BYTE_RBRACE);
+            item.end_body = p.pos;
+            p.nodes.try_set(offset, item);
             return count;
         }
         if !decl_take(in src, inout p, BYTE_COMMA) {
@@ -5220,7 +5241,17 @@ fn rust_doc(in src: Slice[u8], inout p: Declarations) {
 fn rust_attributes(
     in src: Slice[u8],
     inout p: Declarations,
-    inout d.{c_abi, conditional, end_name, end_ty, name, no_mangle, shape, ty}: DeclarationNode,
+    inout d.{
+        c_abi,
+        conditional,
+        end_name,
+        end_ty,
+        name,
+        no_mangle,
+        must_use,
+        shape,
+        ty
+    }: DeclarationNode,
 ) {
     loop {
         if !decl_take(in src, inout p, BYTE_HASH) {
@@ -5260,6 +5291,10 @@ fn rust_attributes(
             d.conditional = true;
             decl_expect(in src, inout p, BYTE_LPAREN);
             decl_group(in src, inout p, BYTE_RPAREN);
+        } else if !wrapped && decl_word(in src, inout p, in "must_use") {
+            d.must_use = true;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            continue;
         } else if !wrapped && decl_word(in src, inout p, in "doc") {
             rust_doc(in src, inout p);
             continue;
@@ -5269,7 +5304,6 @@ fn rust_attributes(
                 || decl_word(in src, inout p, in "warn")
                 || decl_word(in src, inout p, in "deny")
                 || decl_word(in src, inout p, in "forbid")
-                || decl_word(in src, inout p, in "must_use")
                 || decl_word(in src, inout p, in "deprecated")
                 || decl_word(in src, inout p, in "cold")
                 || decl_word(in src, inout p, in "test"))
@@ -5315,6 +5349,7 @@ fn rust_declaration(
         size,
         ty,
         variadic,
+        must_use,
         conditional
     }: DeclarationNode,
     params: u64,
@@ -5332,6 +5367,11 @@ fn rust_declaration(
             d.kind = DeclKind::Import;
             let mut owner = blank_decl(DeclKind::Member);
             rust_type(in src, inout p, inout owner);
+            if slice_eq_str(in src, d.name, d.end_name -% d.name, in "Drop") {
+                d.must_use = true;
+                d.ty = owner.ty;
+                d.end_ty = owner.end_ty;
+            }
             decl_expect(in src, inout p, BYTE_LBRACE);
             decl_group(in src, inout p, BYTE_RBRACE);
             return;
@@ -5514,6 +5554,75 @@ pub fn migrate_declarations(
 }
 
 const DECL_BANG: u8 = 33;
+
+// A projection from a syntactic scan is unsound when a macro can expand
+// to other accesses, or a pointer can be displaced before dereferencing.
+pub enum BodyReview: u64 {
+    Clear,
+    OpaqueMacro,
+    PointerArithmetic,
+    Incomplete,
+}
+
+pub fn migrate_body_review(in src: Slice[u8], raw_pointer: bool) -> u64 {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: 0,
+        error: DeclError::None,
+    };
+    let mut after_ident = false;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return BodyReview::Incomplete;
+        }
+        if p.pos >= src.len() {
+            return BodyReview::Clear;
+        }
+        let b = decl_byte(in src, p.pos);
+        p.pos = p.pos +% 1;
+        if after_ident && b == DECL_BANG {
+            decl_skip(in src, inout p);
+            let next = decl_byte(in src, p.pos);
+            if next == BYTE_LPAREN || next == BYTE_LBRACKET || next == BYTE_LBRACE {
+                return BodyReview::OpaqueMacro;
+            }
+        }
+        after_ident = false;
+        if b == RAW_STRING_PREFIX && decl_raw_string(in src, inout p) {
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = p.pos -% 1;
+            while is_ident_cont(decl_byte(in src, p.pos)) {
+                p.pos = p.pos +% 1;
+            }
+            let len = p.pos -% start;
+            after_ident = !slice_eq_str(in src, start, len, in "if")
+                && !slice_eq_str(in src, start, len, in "while")
+                && !slice_eq_str(in src, start, len, in "return")
+                && !slice_eq_str(in src, start, len, in "match")
+                && !slice_eq_str(in src, start, len, in "break");
+        } else if b == BYTE_QUOTE || b == BYTE_APOS {
+            decl_quoted(in src, inout p, b);
+        } else if raw_pointer && (b == BYTE_DOT || b == BYTE_COLON) {
+            if (decl_word(in src, inout p, in "offset")
+                || decl_word(in src, inout p, in "add")
+                || decl_word(in src, inout p, in "sub")
+                || decl_word(in src, inout p, in "byte_offset")
+                || decl_word(in src, inout p, in "byte_add")
+                || decl_word(in src, inout p, in "byte_sub")
+                || decl_word(in src, inout p, in "wrapping_offset")
+                || decl_word(in src, inout p, in "wrapping_add")
+                || decl_word(in src, inout p, in "wrapping_sub"))
+                && decl_take(in src, inout p, BYTE_LPAREN)
+            {
+                return BodyReview::PointerArithmetic;
+            }
+        }
+    }
+}
 
 // Scan each identifier, including those inside index expressions. On an
 // escape, macro, or ambiguous projection use the whole argument. A field

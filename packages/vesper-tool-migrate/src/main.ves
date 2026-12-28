@@ -28,6 +28,7 @@ use @vesper/tool-kit::{
 use self::analyze::analyze_header;
 use self::model::{St, all_refusals, default_limits, error_kind_name, fns_row, intern, new_st};
 use self::rust::{analyze_rust_dir, analyze_rust_source};
+use self::shadow::replacements;
 use self::synth::{
     SpecOptions,
     report,
@@ -38,7 +39,9 @@ use self::synth::{
 };
 use self::text::{BYTE_BACKSLASH, BYTE_DOT, Sp, is_alnum, put, put_u64, sp, sp_len};
 
-const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a `.vsys` module.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       Capability of the .vsys module (default: <Stem>Abi)\n  --target <triple>      Target the source is lifted for (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys records in a comment\n  --pkg-config <req>     pkg-config requirement of the library\n";
+const C_HEADER: Str = ".h";
+const C_SOURCE: Str = ".c";
+const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h) or translation unit (.c), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a `.vsys` module.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       Capability of the .vsys module (default: <Stem>Abi)\n  --target <triple>      Target the source is lifted for (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys records in a comment\n  --pkg-config <req>     pkg-config requirement of the library\n";
 
 const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
 const DEFAULT_TRIPLE: Str = "x86_64-unknown-linux-gnu";
@@ -356,11 +359,11 @@ fn migrate_source(in o: Options, inout st: St, inout error: ChunkSeq[u8]) -> boo
         let dot = dot_of(in file);
         stem.extend(in file[0..dot]);
         let ext = file[dot..file.len()];
-        if same(in ext, in ".h".as_bytes()) {
+        if same(in ext, in C_HEADER.as_bytes()) || same(in ext, in C_SOURCE.as_bytes()) {
             let limits = default_limits();
             analyze_header(inout st, in file, in text.as_slice(), limits);
             header.extend(in file);
-            has_header = true;
+            has_header = same(in ext, in C_HEADER.as_bytes());
         } else if same(in ext, in ".rs".as_bytes()) {
             st = new_st(in text.as_slice(), true);
             let limits = default_limits();
@@ -369,7 +372,7 @@ fn migrate_source(in o: Options, inout st: St, inout error: ChunkSeq[u8]) -> boo
             error.extend(in source);
             put(
                 inout error,
-                in ": expected a C header (.h), a Rust file (.rs) or a crate directory",
+                in ": expected a C header (.h), translation unit (.c), a Rust file (.rs) or a crate directory",
             );
             return false;
         }
@@ -492,6 +495,24 @@ fn write_migration(
     let vsys_path = join(in o.outb.as_slice(), in vsys_name.as_slice());
     if !write_file(in vsys_path.as_slice(), in spec_text.as_slice(), inout error) {
         return false;
+    }
+    let shadow = replacements(in st, in library.as_slice());
+    if !shadow.is_empty() {
+        let mut file = ChunkSeq::new[u8]();
+        file.extend(in stem);
+        put(inout file, in "_shadow.ves");
+        let shadow_path = join(in o.outb.as_slice(), in file.as_slice());
+        if !write_file(in shadow_path.as_slice(), in shadow.as_slice(), inout error) {
+            return false;
+        }
+        let mut note = ChunkSeq::new[u8]();
+        put(inout note, in "wrote ");
+        note.extend(in shadow_path.as_slice());
+        put(
+            inout note,
+            in " (mount the pinned static archive with isolation = \"mpk_required\" before running shadows)",
+        );
+        line(in note.as_slice());
     }
     let mut v: ChunkSeq[u8] = take_vector[u8](inout st.bytes_work);
     put(inout v, in "wrote ");
@@ -626,6 +647,55 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
 }
 
 test {
+    fn test_translation_unit_lifts_external_definition() -> bool {
+        let unit = "uint32_t count(uint32_t n) { return n; }";
+        let mut st = new_st(in unit.as_bytes(), false);
+        handle Fail[u8] in {
+            analyze_header(
+                inout st,
+                in "counts.c".as_bytes(),
+                in unit.as_bytes(),
+                default_limits(),
+            );
+            let generated = replacements(in st, in "CountsAbi".as_bytes());
+            let body = generated.as_slice();
+            st.fns.len() == 1
+                && fns_row(in st, 0).sys_ok
+                && self::text::find_seq(
+                    in body,
+                    in "fn vesper_count(arg0: u32) -> u32".as_bytes(),
+                    0,
+                )
+                    < body.len()
+                && self::text::find_seq(
+                    in body,
+                    in "count(arg0) == vesper_count(arg0)".as_bytes(),
+                    0,
+                )
+                    < body.len()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_handle_modes_and_plain_records() -> bool {
+        let input = "#[must_use] pub struct Ticket { pub id: u64 } pub struct Guard { pub slot: u32 } impl Drop for Guard { fn drop(&mut self) {} } pub struct Data { pub n: u8 }";
+        let mut st = new_st(in input.as_bytes(), true);
+        handle Fail[u8] in {
+            analyze_rust_source(inout st, in "example".as_bytes(), default_limits());
+            let decls = vesper_declarations(inout st);
+            let text = decls.as_slice();
+            self::text::find_seq(in text, in "linear struct Ticket ".as_bytes(), 0) < text.len()
+                && self::text::find_seq(in text, in "linear struct Guard ".as_bytes(), 0)
+                    < text.len()
+                && self::text::find_seq(in text, in "\nstruct Data ".as_bytes(), 0) < text.len()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
     fn test_proto_lens_default_types_and_emission() -> bool {
         let old = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n}\n";
         let compat = "syntax = \"proto3\";\nmessage Entry {\n  uint64 id = 1;\n  optional uint64 memo = 2;\n}\n";

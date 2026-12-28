@@ -1,0 +1,164 @@
+// Lift a complete single-expression integer definition. Only reconstruct
+// operands bound by the signature. A call, cast, mixed width, local variable
+// or additional statement needs review and retains its declaration only.
+use @vesper/tool-kit::byte_at;
+use self::model::{
+    LFn,
+    SP_VALUE,
+    SV_SCALAR,
+    S_U32,
+    S_U64,
+    St,
+    fns_row,
+    lparams_row,
+    put_sp,
+    scalar_name,
+    sp_is,
+    sp_same,
+    sysps_row,
+};
+use self::synth::module_of;
+use self::text::{BYTE_RBRACE, Sp, is_ident_byte, is_space, put, put_u64, sp, sp_len, trim_range};
+
+const RETURN: Str = "return";
+const SEMICOLON: u8 = 59;
+
+fn operand(in st: St, f: LFn, word: Sp) -> Option[u64] {
+    for i in 0..f.pn {
+        if sp_same(in st, word, lparams_row(in st, f.p0 +% i).name) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn expression(in st: St, f: LFn) -> Option[ChunkSeq[u8]] {
+    if !f.sys_ok
+        || f.res.kind != SV_SCALAR
+        || f.pn == 0
+        || f.sn != f.pn
+        || f.body.b <= f.body.a
+        || f.body.b > st.text_len
+    {
+        return Option::None;
+    }
+    if f.res.scalar != S_U32 && f.res.scalar != S_U64 {
+        return Option::None;
+    }
+    for i in 0..f.pn {
+        let param = lparams_row(in st, f.p0 +% i);
+        if !sp_is(in st, param.ty, in scalar_name(f.res.scalar))
+            || sysps_row(in st, f.s0 +% i).kind != SP_VALUE
+        {
+            return Option::None;
+        }
+    }
+    let src = st.arena.as_slice();
+    if byte_at(in src, f.body.b -% 1) != BYTE_RBRACE {
+        return Option::None;
+    }
+    let mut expr = trim_range(in src, f.body.a, f.body.b -% 1);
+    let after = expr.a +% RETURN.len();
+    if after < expr.b
+        && sp_is(in st, sp(expr.a, after), in RETURN)
+        && is_space(byte_at(in src, after))
+    {
+        if byte_at(in src, expr.b -% 1) != SEMICOLON {
+            return Option::None;
+        }
+        expr = trim_range(in src, after, expr.b -% 1);
+    } else if !st.rust {
+        return Option::None;
+    }
+    let mut end = expr.a;
+    while end < expr.b && is_ident_byte(byte_at(in src, end)) {
+        end = end +% 1;
+    }
+    let left = operand(in st, f, sp(expr.a, end))?;
+    let mut code = ChunkSeq::new[u8]();
+    put(inout code, in "arg");
+    put_u64(inout code, left);
+    if end == expr.b {
+        return Option::Some(code);
+    }
+    let rest = trim_range(in src, end, expr.b);
+    if sp_len(rest) <= 1 {
+        return Option::None;
+    }
+    let op = sp(rest.a, rest.a +% 1);
+    // Unsigned C arithmetic at these widths wraps. Do not assume the
+    // overflow policy of a crate when translating an arithmetic operator.
+    if !st.rust && sp_is(in st, op, in "+") {
+        put(inout code, in " +% ");
+    } else if !st.rust && sp_is(in st, op, in "-") {
+        put(inout code, in " -% ");
+    } else if !st.rust && sp_is(in st, op, in "*") {
+        put(inout code, in " *% ");
+    } else if sp_is(in st, op, in "&") || sp_is(in st, op, in "|") || sp_is(in st, op, in "^") {
+        put(inout code, in " ");
+        put_sp(inout code, in st, op);
+        put(inout code, in " ");
+    } else {
+        return Option::None;
+    }
+    let right = operand(in st, f, trim_range(in src, op.b, expr.b))?;
+    put(inout code, in "arg");
+    put_u64(inout code, right);
+    Option::Some(code)
+}
+
+fn arguments(inout dst: ChunkSeq[u8], f: LFn, typed: bool) {
+    put(inout dst, in "(");
+    for i in 0..f.pn {
+        if i != 0 {
+            put(inout dst, in ", ");
+        }
+        put(inout dst, in "arg");
+        put_u64(inout dst, i);
+        if typed {
+            put(inout dst, in ": ");
+            put(inout dst, in scalar_name(f.res.scalar));
+        }
+    }
+    put(inout dst, in ")");
+}
+
+// Keep the body and its shadow in a separate module from the signatures.
+pub fn replacements(in st: St, in library: Slice[u8]) -> ChunkSeq[u8] {
+    let mut imports = ChunkSeq::new[u8]();
+    let mut code = ChunkSeq::new[u8]();
+    let module = module_of(in library);
+    for i in 0..st.fns.len() {
+        let f = fns_row(in st, i);
+        let body = match expression(in st, f) {
+            Option::Some(b) => b,
+            Option::None => continue,
+        };
+        put(inout imports, in "use self::sys::");
+        imports.extend(in module.as_slice());
+        put(inout imports, in "::");
+        put_sp(inout imports, in st, f.name);
+        put(inout imports, in ";\n");
+        put(inout code, in "\nfn vesper_");
+        put_sp(inout code, in st, f.name);
+        arguments(inout code, f, true);
+        put(inout code, in " -> ");
+        put(inout code, in scalar_name(f.res.scalar));
+        put(inout code, in " {\n    ");
+        code.extend(in body.as_slice());
+        put(inout code, in "\n}\n\n@differential_shadow\nfn shadow_");
+        put_sp(inout code, in st, f.name);
+        arguments(inout code, f, true);
+        put(inout code, in " -> bool eff [Ffi[");
+        code.extend(in library);
+        put(inout code, in "]] {\n    ");
+        put_sp(inout code, in st, f.name);
+        arguments(inout code, f, false);
+        put(inout code, in " == vesper_");
+        put_sp(inout code, in st, f.name);
+        arguments(inout code, f, false);
+        put(inout code, in "\n}\n");
+    }
+    imports.extend(in code.as_slice());
+    imports
+}
