@@ -23,9 +23,10 @@ use @vesper/check-core-typing::exprs::{
     fn_index,
     op_index,
     place_of,
+    type_holds_function,
 };
 use @vesper/check-core-typing::methods::is_seq_or_slice;
-use @vesper/check-core-typing::opfacts::{arg_at, arm_at, function_body};
+use @vesper/check-core-typing::opfacts::{arg_at, arm_at, function_body, stmt_at};
 use @vesper/check-core-typing::vectors::is_vector_store;
 use @vesper/check-data::id_slots::id_at;
 use @vesper/check-data::types::{TyKind, TyMode};
@@ -56,19 +57,24 @@ use self::ownership::{
     root_site,
     written_place,
 };
+use self::projections::{Projections, declared_path, path_count, projected_at};
 use self::view_loans::{ViewSources, holds_view, no_sources, root_name, view_loans, view_sources};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
+const PAT_BIND: u8 = 1;
 const E_NAME: u8 = 5;
+const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
 const E_MATCH: u8 = 14;
 const E_ASSIGN: u8 = 16;
 const E_FOR: u8 = 17;
+const E_LOOP: u8 = 19;
 const E_HANDLE: u8 = 22;
+const E_CLOSURE: u8 = 24;
 const E_INDEX: u8 = 40;
 
 // The passes of an `inout` and of an owned argument.
@@ -429,8 +435,8 @@ fn replaced_params(inout ck: Ck) -> Replaced {
 
 // Whether the clause's use `used` of a binding reads storage that replacing the
 // part of the binding at `replaced` frees: another field and a copy field stay as
-// they were.
-fn reads_replaced(in ck: Ck, in replaced: ChunkSeq[u32], used: u32) -> bool {
+// they were, and a callee reads the parts its parameter is projected onto.
+fn reads_replaced(in ck: Ck, in proj: Projections, in replaced: ChunkSeq[u32], used: u32) -> bool {
     let read = mention_place(in ck, used);
     let ty = ex_type(in ck, read);
     if ty != NONE32
@@ -441,12 +447,73 @@ fn reads_replaced(in ck: Ck, in replaced: ChunkSeq[u32], used: u32) -> bool {
     }
     let mut path = no_params();
     place_of(in ck, read, inout path);
-    paths_overlap(in replaced, in path)
+    if !paths_overlap(in replaced, in path) {
+        return false;
+    }
+    let lent = lent_projection(in ck, in proj, read);
+    if lent == NONE64 {
+        return true;
+    }
+    for k in 0..path_count(in proj, lent) {
+        let mut part = no_params();
+        part.extend(in path.as_slice());
+        part.extend(in declared_path(in proj, lent, k).as_slice());
+        if paths_overlap(in replaced, in part) {
+            return true;
+        }
+    }
+    false
+}
+
+// The projected parameter that a call lends the place `read` to, or NONE64 when
+// `read` is no argument, or one for a whole parameter.
+fn lent_projection(in ck: Ck, in proj: Projections, read: u32) -> u64 {
+    let start = ck.ex_start(read);
+    let end = ck.ex_end(read);
+    let mut link = ck.first_around(start);
+    loop {
+        let k = ck.next_around(inout link, start, end);
+        if k == NONE32 {
+            return NONE64;
+        }
+        let call = ck.ex(k);
+        if call.kind != E_CALL {
+            continue;
+        }
+        let callee = ck.ex(call.x);
+        let method = callee.kind == E_FIELD;
+        let mut at = if method && callee.x == read {
+            0
+        } else {
+            NONE64
+        };
+        let first: u64 = if method { 1 } else { 0 };
+        for i in 0..widen_u64(call.n) {
+            if arg_at(in ck, call, i).expr == read {
+                at = first +% i;
+            }
+        }
+        if at == NONE64 {
+            continue;
+        }
+        let param = parameter(in ck, called(in ck, call, callee), at);
+        if param == UNKNOWN_PARAM {
+            return NONE64;
+        }
+        let row = ck.param(widen_u64(param));
+        return projected_at(in proj, row.start, row.end);
+    }
 }
 
 // The first use in a clause of `around` of what replacing the part of the binding
 // of `one` at `replaced` frees, or NONE32.
-fn clause_use(in ck: Ck, around: Ex, one: Replacement, in replaced: ChunkSeq[u32]) -> u32 {
+fn clause_use(
+    in ck: Ck,
+    in proj: Projections,
+    around: Ex,
+    one: Replacement,
+    in replaced: ChunkSeq[u32],
+) -> u32 {
     let mut first = NONE32;
     let mut next = id_at(in ck.name_heads, widen_u64(one.root));
     while let Option::Some(used) = next {
@@ -455,7 +522,7 @@ fn clause_use(in ck: Ck, around: Ex, one: Replacement, in replaced: ChunkSeq[u32
         if ex_site(in ck, used) == one.site
             && clause_holding(in ck, around, name) != NONE64
             && (first == NONE32 || name.start < ck.ex_start(first))
-            && reads_replaced(in ck, in replaced, used)
+            && reads_replaced(in ck, in proj, in replaced, used)
         {
             first = used;
         }
@@ -467,17 +534,18 @@ fn clause_use(in ck: Ck, around: Ex, one: Replacement, in replaced: ChunkSeq[u32
 // replace, and the changes (`writes`) of what is borrowed meanwhile.
 pub fn handler_loan_findings(
     inout ck: Ck,
+    in proj: Projections,
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
 ) {
-    body_replacements(inout ck, inout found);
+    body_replacements(inout ck, in proj, inout found);
     clause_replacements(inout ck, inout found);
     borrowed_changes(inout ck, in writes, inout found);
 }
 
 // Every place in a handled body that replaces a binding which a clause of the
 // same handler names.
-fn body_replacements(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
+fn body_replacements(inout ck: Ck, in proj: Projections, inout found: ChunkSeq[FailUnwind]) {
     let mut table = empty_table();
     let mut known = false;
     let mut made = ChunkSeq::new[Replacement]();
@@ -501,7 +569,7 @@ fn body_replacements(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
                     continue;
                 }
                 let _ = place_path(in ck, one, inout path);
-                let mut used = clause_use(in ck, around, one, in path);
+                let mut used = clause_use(in ck, in proj, around, one, in path);
                 if used == NONE32 {
                     continue;
                 }
@@ -516,7 +584,7 @@ fn body_replacements(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
                     while entry != 0 && used == NONE32 {
                         let part = part_at(in table, entry);
                         part_path(in ck, in table, one, part, inout path);
-                        used = clause_use(in ck, around, one, in path);
+                        used = clause_use(in ck, in proj, around, one, in path);
                         entry = part.next;
                     }
                     if used == NONE32 {
@@ -731,17 +799,160 @@ fn meanwhile(in ck: Ck, around: Ex, wr: Write, borrow: Borrow) -> bool {
         return false;
     };
     let name = ck.patx(resume);
-    let mut next = id_at(in ck.name_heads, widen_u64(name.name));
-    while let Option::Some(used) = next {
-        next = id_at(in ck.name_previous, widen_u64(used));
-        if ex_site(in ck, used) == name.start
-            && ((ck.ex_start(used) >= borrow.from && ck.ex_end(used) <= borrow.to)
-                || (borrow.call != NONE32 && ck.ex(borrow.call).x == used))
+    resumed_within(in ck, name.name, name.start, borrow)
+        && (writer != NONE64 || follows_operation(in ck, around, at))
+}
+
+// Whether the continuation bound as `name` at `site`, or a value made of it, is
+// used while `borrow` lasts.
+fn resumed_within(in ck: Ck, name: u32, site: u64, borrow: Borrow) -> bool {
+    let mut names = no_params();
+    let mut sites = ChunkSeq::new[u64]();
+    names.push(name);
+    sites.push(site);
+    let mut at: u64 = 0;
+    while at < names.len() {
+        let own = u32_at(in names, at);
+        let bound = sites.try_get(at).unwrap_or(NONE64);
+        at = at +% 1;
+        let mut next = id_at(in ck.name_heads, widen_u64(own));
+        while let Option::Some(used) = next {
+            next = id_at(in ck.name_previous, widen_u64(used));
+            if ex_site(in ck, used) != bound {
+                continue;
+            }
+            if (ck.ex_start(used) >= borrow.from && ck.ex_end(used) <= borrow.to)
+                || (borrow.call != NONE32 && ck.ex(borrow.call).x == used)
+                || !follow_function(in ck, used, inout names, inout sites)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds the binding that takes the function `used`, or a function made of it, to
+// `names` and `sites`. Returns whether every value that may hold it is known.
+fn follow_function(
+    in ck: Ck,
+    used: u32,
+    inout names: ChunkSeq[u32],
+    inout sites: ChunkSeq[u64],
+) -> bool {
+    let start = ck.ex_start(used);
+    let end = ck.ex_end(used);
+    let mut link = ck.first_around(start);
+    loop {
+        let k = ck.next_around(inout link, start, end);
+        if k == NONE32 {
+            return true;
+        }
+        let around = ck.ex(k);
+        if around.kind == E_ASSIGN || around.kind == E_MATCH {
+            let value = if around.kind == E_ASSIGN {
+                around.y
+            } else {
+                around.x
+            };
+            if holds_use(in ck, value, start, end) {
+                return false;
+            }
+        }
+        if around.kind != E_BLOCK {
+            continue;
+        }
+        for i in 0..widen_u64(around.n) {
+            let stmt = stmt_at(in ck, widen_u64(around.a) +% i);
+            if !stmt.is_let || !holds_use(in ck, stmt.value, start, end) {
+                continue;
+            }
+            if ck.pats.pat(stmt.pat).kind != PAT_BIND {
+                return false;
+            }
+            let bound = ck.patx(stmt.pat);
+            let mut known = false;
+            for j in 0..names.len() {
+                known = known || sites.try_get(j) == Option::Some(bound.start);
+            }
+            if !known {
+                names.push(bound.name);
+                sites.push(bound.start);
+            }
+        }
+    }
+}
+
+// Whether `value` holds a function and the use at `start..end` is in it.
+fn holds_use(in ck: Ck, value: u32, start: u64, end: u64) -> bool {
+    value != NONE32
+        && ck.ex_start(value) <= start
+        && end <= ck.ex_end(value)
+        && type_holds_function(in ck, ex_type(in ck, value))
+}
+
+// Whether the change `at` in the handled body of `around` may run after the body
+// performed an operation. It runs before every operation in a later statement
+// of a block it is in, unless a loop, a closure or another handler runs it again
+// or later.
+fn follows_operation(in ck: Ck, around: Ex, at: Ex) -> bool {
+    let body_start = ck.ex_start(around.x);
+    let body_end = ck.ex_end(around.x);
+    let mut link = ck.first_around(at.start);
+    loop {
+        let k = ck.next_around(inout link, at.start, at.end);
+        if k == NONE32 {
+            break;
+        }
+        let outer = ck.ex(k);
+        if outer.start >= body_start
+            && outer.end <= body_end
+            && (outer.kind == E_LOOP
+                || outer.kind == E_FOR
+                || outer.kind == E_CLOSURE
+                || outer.kind == E_HANDLE)
+        {
+            return true;
+        }
+    }
+    let mut inside = ck.inside(body_start, body_end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
+        let call = ck.ex(wrapping_u32(k));
+        if call.kind == E_CALL
+            && call.start >= body_start
+            && call.end <= body_end
+            && performs(in ck, call, around.y)
+            && !in_later_statement(in ck, at, call)
         {
             return true;
         }
     }
     false
+}
+
+// Whether a block has `later` after the statement that `at` is in.
+fn in_later_statement(in ck: Ck, at: Ex, later: Ex) -> bool {
+    let mut link = ck.first_around(at.start);
+    loop {
+        let k = ck.next_around(inout link, at.start, at.end);
+        if k == NONE32 {
+            return false;
+        }
+        let block = ck.ex(k);
+        if block.kind != E_BLOCK || later.start < block.start || later.end > block.end {
+            continue;
+        }
+        for i in 0..widen_u64(block.n) {
+            let value = stmt_at(in ck, widen_u64(block.a) +% i).value;
+            if value != NONE32
+                && ck.ex_start(value) <= at.start
+                && at.end <= ck.ex_end(value)
+                && ck.ex_end(value) <= later.start
+            {
+                return true;
+            }
+        }
+    }
 }
 
 // The effect whose operation `call` performs, or NONE32.

@@ -2855,10 +2855,17 @@ fn writes_bound(in ck: Ck, call: Ex, bound: u32) -> bool {
             continue;
         }
         let root = place_root(in ck, write.x);
+        let site = root_site(in ck, write.x);
         let mut names = ck.inside(read.start, read.end);
         while let Option::Some(j) = ck.step_inside(inout names) {
             let name = ck.ex(wrapping_u32(j));
-            if root != NONE32 && name.kind == E_NAME && name.end <= read.end && name.x == root {
+            // Another binding may have the name.
+            if root != NONE32
+                && name.kind == E_NAME
+                && name.end <= read.end
+                && name.x == root
+                && ex_site(in ck, wrapping_u32(j)) == site
+            {
                 return true;
             }
         }
@@ -3684,6 +3691,56 @@ fn lends_shared_scrutinee(in ck: Ck, e: u32) -> bool {
         }
     }
     false
+}
+
+// Whether the write `wr` in an arm of the match `m` gives the matched place a
+// new value once nothing the arm bound is used any more: no name bound in the
+// match follows the assignment, and no loop, closure or handler between them
+// repeats or delays it. The old value then has no reader left.
+fn replaces_matched(in ck: Ck, m: Ex, scrutinee: u32, wr: Write) -> bool {
+    if wr.moved || wr.projection != NONE64 {
+        return false;
+    }
+    let mut assign = NONE32;
+    let mut next = ck.next_enclosing(0, wr.start, wr.end);
+    while next < ck.exs.len() {
+        let here = wrapping_u32(next);
+        let x = ck.ex(here);
+        next = ck.next_enclosing(next +% 1, wr.start, wr.end);
+        if x.start < m.start || x.end > m.end {
+            continue;
+        }
+        if x.kind == E_LOOP || x.kind == E_FOR || x.kind == E_CLOSURE || x.kind == E_HANDLE {
+            return false;
+        }
+        if x.kind == E_ASSIGN {
+            let target = ck.ex(x.x);
+            if target.start == wr.start
+                && target.end == wr.end
+                && same_place(in ck, x.x, scrutinee)
+            {
+                assign = here;
+            }
+        }
+    }
+    if assign == NONE32 {
+        return false;
+    }
+    let write = ck.ex(assign);
+    let mut i = ck.next_inside(0, write.end, m.end);
+    while i < ck.exs.len() {
+        let id = wrapping_u32(i);
+        i = ck.next_inside(i +% 1, write.end, m.end);
+        let used = ck.ex(id);
+        if used.kind != E_NAME || exclusive(in ck, write, used) {
+            continue;
+        }
+        let site = ex_site(in ck, id);
+        if site == NONE64 || (site >= m.start && site < m.end) {
+            return false;
+        }
+    }
+    true
 }
 
 fn match_borrows_write_with_buffers(
@@ -6369,7 +6426,7 @@ fn move_conflicts(
     } else {
         reinit_assign(in ck, e)
     };
-    let branched = reinit == NONE32 && !terminal && reinit_by_branches(in ck, e, root, site);
+    let branched = reinit == NONE32 && !terminal && reinit_by_branches(in ck, e, root, site, end);
     if reinit != NONE32 {
         let assign = ck.ex(reinit);
         let value = ck.ex(assign.z);
@@ -6479,7 +6536,8 @@ fn same_place(in ck: Ck, a: u32, b: u32) -> bool {
 }
 
 // The innermost block around the move `e` and the index of its statement that
-// holds the move, or NONE32 when a closure or `handle` is around the move.
+// holds the move (the number of statements for the block's tail), or NONE32
+// when a closure or `handle` is around the move.
 fn move_statement(in ck: Ck, e: u32) -> (u32, u64) {
     let moved = ck.ex(e);
     let mut block = NONE32;
@@ -6520,18 +6578,24 @@ fn move_statement(in ck: Ck, e: u32) -> (u32, u64) {
             at = j;
         }
     }
+    if at == NONE64 && blk.x != NONE32 {
+        let tail = ck.ex(blk.x);
+        if tail.start <= moved.start && moved.end <= tail.end {
+            at = count;
+        }
+    }
     if at == NONE64 {
         return (NONE32, 0);
     }
     (block, at)
 }
 
-// Whether a `break` or `continue` lies between `from` and `to`.
-fn jumps_between(in ck: Ck, from: u64, to: u64) -> bool {
+// Whether a `continue`, or with `breaks` a `break`, lies between `from` and `to`.
+fn jumps_between(in ck: Ck, from: u64, to: u64, breaks: bool) -> bool {
     let mut i = ck.next_inside(0, from, to);
     while i < ck.exs.len() {
         let kind = ck.ex_kind(wrapping_u32(i));
-        if kind == E_BREAK || kind == E_CONTINUE {
+        if kind == E_CONTINUE || (breaks && kind == E_BREAK) {
             return true;
         }
         i = ck.next_inside(i +% 1, from, to);
@@ -6556,7 +6620,7 @@ fn reinit_assign(in ck: Ck, e: u32) -> u32 {
         };
         let v = ck.ex(stmt.value);
         if v.kind == E_ASSIGN && v.start >= moved.end && same_place(in ck, v.x, e) {
-            if jumps_between(in ck, moved.end, v.start) {
+            if jumps_between(in ck, moved.end, v.start, true) {
                 return NONE32;
             }
             return stmt.value;
@@ -6576,59 +6640,117 @@ fn block_item(in ck: Ck, blk: Ex, j: u64) -> u32 {
     }
 }
 
-// Whether every path through `at`, an `if` or a block, assigns the place moved
-// by `e` before anything on the path uses it.
-fn assigns_on_every_path(in ck: Ck, at: u32, e: u32, root: u32, site: u64) -> bool {
+// Whether every path through `at` assigns the place moved by `e` before
+// anything on the path uses it. A path that returns needs no assignment, and
+// with `leaves` neither does one that ends in a `break`.
+fn assigns_on_every_path(in ck: Ck, at: u32, e: u32, root: u32, site: u64, leaves: bool) -> bool {
     let x = ck.ex(at);
     let moved = ck.ex(e);
+    if x.kind == E_ASSIGN {
+        let value = ck.ex(x.z);
+        return same_place(in ck, x.x, e)
+            && !names_binding_overlapping(in ck, root, site, value.start, value.end, moved, e);
+    }
+    if x.kind == E_RETURN || (leaves && x.kind == E_BREAK) {
+        return !names_binding_overlapping(in ck, root, site, x.start, x.end, moved, e);
+    }
     if x.kind == E_IF && x.z != NONE32 {
         let cond = ck.ex(x.x);
         return !names_binding_overlapping(in ck, root, site, cond.start, cond.end, moved, e)
-            && assigns_on_every_path(in ck, x.y, e, root, site)
-            && assigns_on_every_path(in ck, x.z, e, root, site);
+            && assigns_on_every_path(in ck, x.y, e, root, site, leaves)
+            && assigns_on_every_path(in ck, x.z, e, root, site, leaves);
+    }
+    if x.kind == E_MATCH {
+        // The move may be in the matched value: only what follows it there
+        // can use the moved place.
+        let value = ck.ex(x.x);
+        let start = if value.start < moved.end {
+            moved.end
+        } else {
+            value.start
+        };
+        if names_binding_overlapping(in ck, root, site, start, value.end, moved, e) {
+            return false;
+        }
+        for k in 0..widen_u64(x.n) {
+            let arm = match ck.arms.try_get(widen_u64(x.a) +% k) {
+                Option::Some(arm) => arm,
+                Option::None => return false,
+            };
+            if !assigns_on_every_path(in ck, arm.body, e, root, site, leaves) {
+                return false;
+            }
+        }
+        return true;
     }
     if x.kind != E_BLOCK {
         return false;
     }
     for j in 0..(widen_u64(x.n) +% 1) {
         let item = block_item(in ck, x, j);
-        if item == NONE32 {
-            continue;
-        }
-        let v = ck.ex(item);
-        if v.kind == E_ASSIGN && same_place(in ck, v.x, e) {
-            let value = ck.ex(v.z);
-            return !names_binding_overlapping(in ck, root, site, x.start, v.start, moved, e)
-                && !names_binding_overlapping(in ck, root, site, value.start, value.end, moved, e);
-        }
-        if v.kind == E_IF && assigns_on_every_path(in ck, item, e, root, site) {
-            return !names_binding_overlapping(in ck, root, site, x.start, v.start, moved, e);
+        if item != NONE32 && assigns_on_every_path(in ck, item, e, root, site, leaves) {
+            let before = ck.ex_start(item);
+            return !names_binding_overlapping(in ck, root, site, x.start, before, moved, e);
         }
     }
     false
 }
 
-// Whether a later `if` of the move's own block gives the moved place a new
-// value in every branch, with no use of it, `break` or `continue` before that.
-fn reinit_by_branches(in ck: Ck, e: u32, root: u32, site: u64) -> bool {
+// Whether a `break` after the move `e` leaves the only loop that repeats the
+// move, with no use of the binding after that loop, up to the function's `end`.
+fn unused_after_loop(in ck: Ck, e: u32, root: u32, site: u64, end: u64) -> bool {
+    let loops = moving_loops(in ck, e, root);
+    if loops.len() != 1 {
+        return false;
+    }
+    let repeats = loops.try_get(0).unwrap_or(NONE32);
+    let around = ck.ex(repeats);
     let moved = ck.ex(e);
+    // From a loop inside it, a `break` would go on to the next iteration.
+    innermost_exit(in ck, moved.start, moved.end, e) == repeats
+        && !names_binding_overlapping(in ck, root, site, around.end, end, moved, e)
+}
+
+// Whether `item`, a `match` that holds the move `e` or an expression after it,
+// gives the moved place a new value on every path that goes on, with no use of
+// it before that.
+fn reinitialized_by(in ck: Ck, item: u32, e: u32, root: u32, site: u64, end: u64) -> bool {
+    let moved = ck.ex(e);
+    let v = ck.ex(item);
+    let holds = v.kind == E_MATCH && moved.end <= ck.ex(v.x).end;
+    let later = (v.kind == E_IF || v.kind == E_MATCH || v.kind == E_ASSIGN) && v.start >= moved.end;
+    if !holds && !later {
+        return false;
+    }
+    // The `break` of a `while` stands before the move, at the loop's keyword.
+    let leaves = unused_after_loop(in ck, e, root, site, end);
+    assigns_on_every_path(in ck, item, e, root, site, leaves)
+        && !jumps_between(in ck, moved.end, v.end, !leaves)
+        && !names_binding_overlapping(in ck, root, site, moved.end, v.start, moved, e)
+}
+
+// Whether a statement of the move's own block, or the `match` that a
+// `while let` repeats, gives the moved place a new value on every path that
+// goes on.
+fn reinit_by_branches(in ck: Ck, e: u32, root: u32, site: u64, end: u64) -> bool {
+    let moved = ck.ex(e);
+    let around = innermost_exit(in ck, moved.start, moved.end, e);
+    if around != NONE32 && ck.ex_kind(around) == E_LOOP {
+        let body = ck.ex_x(around);
+        let repeated = ck.ex(body);
+        if repeated.kind == E_MATCH && repeated.x == e {
+            return reinitialized_by(in ck, body, e, root, site, end);
+        }
+    }
     let (block, at) = move_statement(in ck, e);
     if block == NONE32 {
         return false;
     }
     let blk = ck.ex(block);
-    for j in (at +% 1)..(widen_u64(blk.n) +% 1) {
+    for j in at..(widen_u64(blk.n) +% 1) {
         let item = block_item(in ck, blk, j);
-        if item == NONE32 {
-            continue;
-        }
-        let v = ck.ex(item);
-        if v.kind == E_IF
-            && v.start >= moved.end
-            && assigns_on_every_path(in ck, item, e, root, site)
-        {
-            return !jumps_between(in ck, moved.end, v.end)
-                && !names_binding_overlapping(in ck, root, site, moved.end, v.start, moved, e);
+        if item != NONE32 && reinitialized_by(in ck, item, e, root, site, end) {
+            return true;
         }
     }
     false
@@ -9521,6 +9643,22 @@ pub fn maybe_ownership_error(
                 scrutinee = ck.ex(s.x).x;
                 element = true;
             }
+            if !element
+                && m.y != MATCH_WRITABLE_FLAG
+                && !borrowed_param_site(
+                    in ck,
+                    in user,
+                    in spans,
+                    wr.start,
+                    wr.root,
+                    wr.site,
+                    true,
+                    false,
+                )
+                && replaces_matched(in ck, m, scrutinee, wr)
+            {
+                continue;
+            }
             if match_borrows_write(inout ck, in proj, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
                 // A record lent to a parameter projected onto other fields
                 // keeps the lent sequence to the arms.
@@ -9541,7 +9679,7 @@ pub fn maybe_ownership_error(
     }
     lent_read_findings(inout ck, in proj, in writes.as_slice(), inout found);
     element_argument_findings(inout ck, in proj, in writes.as_slice(), inout found);
-    handler_loan_findings(inout ck, in writes.as_slice(), inout found);
+    handler_loan_findings(inout ck, in proj, in writes.as_slice(), inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
