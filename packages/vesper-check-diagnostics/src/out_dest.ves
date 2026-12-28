@@ -43,10 +43,12 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/ast::try_option::child_exprs;
 use @vesper/check-collect::name_text;
 use @vesper/check-data::names::{OUTPUT_PROBE, OUT_INITIALIZE, OUT_STORAGE, PULSE_ARMS, PULSE_SCOPE};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
+use self::fission::FAIL_EFFECT;
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::projections::overlaps;
 
@@ -1509,15 +1511,16 @@ fn mentions(in a: Ast, id: u32, root: u32) -> bool {
 fn walk_loop(
     in a: Ast,
     in tree: Layout,
-    e: ExprNode,
+    id: u32,
     state: Flow,
     inout writes: Writes,
     depth: u64,
 ) -> Option[Flow] {
+    let e = expr_at(in a, id);
     let body = if e.kind == LOOP { e.a } else { e.c };
     let root = tree.names.try_get(0).unwrap_or(none());
     if !mentions(in a, body, root) && (e.kind == LOOP || !mentions(in a, e.b, root)) {
-        return Option::Some(state);
+        return walk_unwritten(in a, in tree, id, state, inout writes);
     }
     let width = writes.initialized.len();
     let mark = writes.breaks.len();
@@ -1611,6 +1614,128 @@ fn walk_loop(
     Option::Some(result)
 }
 
+// Records the state at the `break` `e` as a candidate state after its loop.
+fn record_break(
+    e: ExprNode,
+    state: Flow,
+    inout writes.{break_bits, breaks}: Writes,
+    in initialized: ChunkSeq[u8],
+) -> Option[u32] {
+    if e.a != none() {
+        return Option::None;
+    }
+    writes.breaks.push(state);
+    writes.break_bits.extend(in initialized.as_slice());
+    Option::Some(e.start)
+}
+
+// Whether the failing path of the `?` `id` leaves the function with nothing to
+// report about the destination.
+fn try_leaves_whole(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> bool {
+    if raises_fail(in a, expr_at(in a, id)) {
+        // `?` may unwind past the destination: a linear part already
+        // written would be abandoned. Other parts are dropped with the
+        // frame.
+        if owns_linear(in tree, in writes) {
+            writes.unwind = id;
+            return false;
+        }
+    } else if state.written != tree.leaves {
+        // Without a `Fail` row the failing path is an ordinary return.
+        writes.incomplete = id;
+        return false;
+    }
+    true
+}
+
+// An expression that `walk_unwritten` has yet to look at: whether a loop of its
+// own takes a `break` in it, and whether a handler of its own takes a failure.
+copy struct Unwritten {
+    id: u32,
+    looped: bool,
+    handled: bool,
+}
+
+// The exits in expression `id`, which writes no part of the destination: a write
+// in it is one that `unexpected` finds. Every way out of it leaves the
+// destination as `state` has it. A closure's exits are its own.
+fn walk_unwritten(
+    in a: Ast,
+    in tree: Layout,
+    id: u32,
+    state: Flow,
+    inout writes: Writes,
+) -> Option[Flow] {
+    let mut pending = ChunkSeq::new[Unwritten]();
+    pending.push(Unwritten { id, looped: false, handled: false });
+    let mut kids = ChunkSeq::new[u32]();
+    while let Option::Some(at) = pending.pop() {
+        if at.id == none() {
+            continue;
+        }
+        writes.steps = writes.steps +% 1;
+        if writes.steps > STEP_LIMIT {
+            return Option::None;
+        }
+        let e = expr_at(in a, at.id);
+        let mut inner = at;
+        if e.kind == CLOSURE {
+            continue;
+        } else if e.kind == LOOP || e.kind == FOR_LOOP {
+            inner.looped = true;
+        } else if e.kind == BREAK {
+            if !at.looped {
+                record_break(e, state, inout writes, in writes.initialized)?;
+            }
+        } else if e.kind == CONTINUE {
+            if !at.looped {
+                return Option::None;
+            }
+        } else if e.kind == TRY {
+            if !at.handled && !try_leaves_whole(in a, in tree, at.id, state, inout writes) {
+                return Option::None;
+            }
+        } else if e.kind == RETURN {
+            if state.written != tree.leaves {
+                writes.incomplete = at.id;
+                return Option::None;
+            }
+            writes.approved.push(at.id);
+        } else if e.kind == EX_CALL {
+            let exit = call_exit(in a, expr_at(in a, e.a));
+            if exit.abortable && !at.handled && owns_linear(in tree, in writes) {
+                writes.unwind = at.id;
+                return Option::None;
+            }
+        }
+        kids.clear();
+        child_exprs(in a, e, inout kids);
+        for i in 0..kids.len() {
+            let child = kids.try_get(i).unwrap_or(none());
+            let mut next = inner;
+            next.id = child;
+            next.handled = at.handled
+                || (e.kind == HANDLE && child == e.d && handles_fail(in a, e));
+            pending.push(next);
+        }
+    }
+    Option::Some(state)
+}
+
+// Whether the `handle` `e` handles `Fail`, which a `?` in its body then raises.
+fn handles_fail(in a: Ast, e: ExprNode) -> bool {
+    match a.effect_nodes.get(idx_from_raw[EffectNode](e.a)) {
+        Option::Some(effect) => named(in a, effect.name, FAIL_EFFECT),
+        Option::None => false,
+    }
+}
+
 fn walk(
     in a: Ast,
     in tree: Layout,
@@ -1630,17 +1755,10 @@ fn walk(
     let next = depth +% 1;
     let mut result = state;
     if e.kind == LOOP || e.kind == FOR_LOOP {
-        return walk_loop(in a, in tree, e, state, inout writes, next);
+        return walk_loop(in a, in tree, id, state, inout writes, next);
     }
     if e.kind == BREAK {
-        // The state at a `break` is a candidate state after its loop.
-        if e.a != none() {
-            return Option::None;
-        }
-        let mut snapshot = ChunkSeq::new[u8]();
-        snapshot.extend(in writes.initialized.as_slice());
-        writes.breaks.push(state);
-        writes.break_bits.extend(in snapshot.as_slice());
+        record_break(e, state, inout writes, in writes.initialized)?;
         result.live = false;
         return Option::Some(result);
     }
@@ -1716,20 +1834,7 @@ fn walk(
     }
     if e.kind == TRY {
         result = walk(in a, in tree, e.a, result, inout writes, next)?;
-        if !result.live {
-            return Option::Some(result);
-        }
-        if raises_fail(in a, e) {
-            // `?` may unwind past the destination: a linear part already
-            // written would be abandoned. Other parts are dropped with the
-            // frame.
-            if owns_linear(in tree, in writes) {
-                writes.unwind = id;
-                return Option::None;
-            }
-        } else if result.written != tree.leaves {
-            // Without a `Fail` row the failing path is an ordinary return.
-            writes.incomplete = id;
+        if result.live && !try_leaves_whole(in a, in tree, id, result, inout writes) {
             return Option::None;
         }
         return Option::Some(result);
@@ -1747,6 +1852,7 @@ fn walk(
         if !result.live {
             return Option::Some(result);
         }
+        result = walk_unwritten(in a, in tree, e.b, result, inout writes)?;
         let op = name_text(in a, e.a);
         let bytes = op.as_bytes();
         if !bytes.eq(in "=".as_bytes()) {
@@ -1757,8 +1863,11 @@ fn walk(
             return Option::None;
         }
         result.written = result.written +% n;
-    } else if e.kind == EX_CALL {
+    } else if e.kind != EX_CALL {
+        return walk_unwritten(in a, in tree, id, state, inout writes);
+    } else {
         let callee = expr_at(in a, e.a);
+        result = walk_unwritten(in a, in tree, e.a, result, inout writes)?;
         // Check ordinary arguments before recording any write by the
         // callee. A return or an abort can bypass that write entirely.
         for i in 0..list_len(in a, e.c) {

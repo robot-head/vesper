@@ -34,6 +34,7 @@ use @vesper/check-core-typing::exprs::{
     ex_site,
     field_path,
     first_span,
+    fn_generics,
     fn_index,
     index_binder_starts,
     index_spans,
@@ -95,7 +96,7 @@ use self::projections::{
 };
 use self::scopes::ident_byte;
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
-use self::view_loans::{ViewLoan, gives_apart, view_loans};
+use self::view_loans::{ViewEscape, ViewLoan, gives_apart, view_loans};
 use self::linear::{
     SPAN_WIDTH,
     drain_checkpoint,
@@ -121,6 +122,7 @@ use self::linear::{
     FINDING_PROJECTION_OUTSIDE,
     FINDING_SHARED_WRITE,
     FINDING_SLICE_OVERLAP,
+    FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     clause_resumes,
     FailUnwind,
@@ -339,7 +341,7 @@ const OWNERSHIP_LENT: Str = "ownership-lent-view";
 const ROW_FUNCTION: u8 = 70;
 
 // An `inout` write of the place rooted at `root`, at `start..end`.
-copy struct Write {
+pub copy struct Write {
     root: u32,
     // A receiver borrow retains its call so that a confirmed builtin
     // mutation can point at the receiver's original place.
@@ -2257,7 +2259,7 @@ fn interval_of(in ck: Ck, e: u32) -> bool {
     false
 }
 
-// The writes, `inout` loans and moves of a place a bound view
+// The writes, `inout` loans and moves (`accesses`) of a place a bound view
 // (`let v = s.as_slice();`) was taken of, inside the view's scope: one E1531
 // row each, at the place the access names. A write of an interval or of a
 // place the view's source does not own as a `sink`/`inout` binding declines
@@ -2269,14 +2271,17 @@ fn view_source_findings(
     in writes: Slice[Write],
     inout found: ChunkSeq[FailUnwind],
 ) -> bool {
-    let loans = view_loans(inout ck);
+    let views = view_loans(inout ck);
+    for escape in views.escapes.as_slice() {
+        found.push(view_escape_finding(in ck, escape));
+    }
     let mut viewed = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     let checked = view_source_findings_with_buffers(
         in ck,
         in user,
         in spans,
-        in loans.as_slice(),
+        in views.loans.as_slice(),
         in writes,
         inout found,
         inout viewed,
@@ -2285,6 +2290,31 @@ fn view_source_findings(
     return_vector[u32](inout ck.work.ids, sink viewed);
     return_vector[u32](inout ck.work.ids, sink path);
     checked
+}
+
+// The E1531 row of a view that outlives what it reads: at the view, with the
+// binding of its owner when that is a local of the `handle` answering the view.
+fn view_escape_finding(in ck: Ck, escape: ViewEscape) -> FailUnwind {
+    let view = ck.ex(escape.view);
+    let mut row = FailUnwind {
+        kind: FINDING_VIEW_ESCAPE,
+        effect: NONE32,
+        start: view.start,
+        end: view.end,
+        name: NONE32,
+        binding_start: NONE64,
+        binding_end: NONE64,
+        use_start: 0,
+        use_end: 0,
+    };
+    if escape.owner != NONE32 {
+        let site = root_site(in ck, escape.owner);
+        row.name = place_root(in ck, escape.owner);
+        let (start, end) = binder_span(in ck, row.name, site);
+        row.binding_start = start;
+        row.binding_end = end;
+    }
+    row
 }
 
 fn view_source_findings_with_buffers(
@@ -2844,6 +2874,11 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     if base_a.x != base_b.x || ex_site(in ck, a.x) != ex_site(in ck, b.x) {
         return false;
     }
+    for bound in [a.z, a.b, b.z, b.b] {
+        if writes_bound(in ck, call, bound) {
+            return false;
+        }
+    }
     let a_lo = ck.ex(a.z);
     let a_hi = ck.ex(a.b);
     let b_lo = ck.ex(b.z);
@@ -2866,6 +2901,31 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     // `[T-CallSliceProj]`: prove `a_hi <= b_lo` or `b_hi <= a_lo` from the
     // guards and definitions the bounds depend on (slice_proof.ves).
     disjoint_intervals(in ck, call, a.z, a.b, b.z, b.b)
+}
+
+// Whether an argument of `call` assigns a name that the view bound `bound`
+// reads: the two views may then be taken with different values of it.
+fn writes_bound(in ck: Ck, call: Ex, bound: u32) -> bool {
+    if widen_u64(bound) >= ck.exs.len() {
+        return false;
+    }
+    let read = ck.ex(bound);
+    let mut inside = ck.inside(call.start, call.end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
+        let write = ck.ex(wrapping_u32(k));
+        if write.kind != E_ASSIGN && write.kind != E_ARRAY_WRITE {
+            continue;
+        }
+        let root = place_root(in ck, write.x);
+        let mut names = ck.inside(read.start, read.end);
+        while let Option::Some(j) = ck.step_inside(inout names) {
+            let name = ck.ex(wrapping_u32(j));
+            if root != NONE32 && name.kind == E_NAME && name.end <= read.end && name.x == root {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether a call sits inside the arguments of `call`, which may change a
@@ -5371,27 +5431,35 @@ fn slice_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
 
 // Two interval views of one sequence place lent in one call, at least one
 // `inout`, that `disjoint_views` cannot separate (`[T-CallSliceProj]` is not
-// discharged, so the lent places may overlap): one E0301 row at the later view
-// of the first such pair. Answers whether there is one.
+// discharged, so the lent places may overlap): one E0301 row at the later view of
+// the first such pair. Answers whether the call has one.
 fn slice_overlap(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
-    for i in 0..widen_u64(ex.n) {
-        for j in i +% 1..widen_u64(ex.n) {
-            if overlapping_views(inout ck, ex, i, j, inout found) {
-                return true;
+    for j in 1..widen_u64(ex.n) {
+        for i in 0..j {
+            if !views_overlap(inout ck, ex, i, j) {
+                continue;
             }
+            let a = ck.ex(arg_at(in ck, widen_u64(ex.a) +% i).expr);
+            let b = ck.ex(arg_at(in ck, widen_u64(ex.a) +% j).expr);
+            found.push(FailUnwind {
+                kind: FINDING_SLICE_OVERLAP,
+                effect: NONE32,
+                start: b.start,
+                end: b.end,
+                name: a.x,
+                binding_start: NONE64,
+                binding_end: NONE64,
+                use_start: a.start,
+                use_end: a.end,
+            });
+            return true;
         }
     }
     false
 }
 
-// `slice_overlap` for the arguments `i` and `j` of the call `ex`.
-fn overlapping_views(
-    inout ck: Ck,
-    ex: Ex,
-    i: u64,
-    j: u64,
-    inout found: ChunkSeq[FailUnwind],
-) -> bool {
+// Whether the arguments `i` and `j` of the call `ex` are such a pair.
+fn views_overlap(inout ck: Ck, ex: Ex, i: u64, j: u64) -> bool {
     let first = arg_at(in ck, widen_u64(ex.a) +% i);
     let second = arg_at(in ck, widen_u64(ex.a) +% j);
     if widen_u64(first.expr) >= ck.exs.len() || widen_u64(second.expr) >= ck.exs.len() {
@@ -5420,21 +5488,7 @@ fn overlapping_views(
     if same_bound(in ck, ck.ex(a.z), ck.ex(b.z)) && same_bound(in ck, ck.ex(a.b), ck.ex(b.b)) {
         return false;
     }
-    if disjoint_views(inout ck, ex, i, j) {
-        return false;
-    }
-    found.push(FailUnwind {
-        kind: FINDING_SLICE_OVERLAP,
-        effect: NONE32,
-        start: b.start,
-        end: b.end,
-        name: a.x,
-        binding_start: NONE64,
-        binding_end: NONE64,
-        use_start: a.start,
-        use_end: a.end,
-    });
-    true
+    !disjoint_views(inout ck, ex, i, j)
 }
 
 // Whether `ty` is a `ChunkSeq`.
@@ -8454,7 +8508,7 @@ fn places_apart_with_buffers(
 }
 
 // The place the write `wr` changes, or NONE32 when it is a bare name.
-fn written_place(in ck: Ck, wr: Write) -> u32 {
+pub fn written_place(in ck: Ck, wr: Write) -> u32 {
     if wr.receiver_call != NONE32 {
         return ck.ex(ck.ex(wr.receiver_call).x).x;
     }
@@ -9382,8 +9436,26 @@ pub fn maybe_ownership_error(
         }
     }
     // A bound view of a place keeps it from being written or moved while the
-    // view is in scope (E1531).
-    if !view_source_findings(inout ck, in user, in spans, in writes.as_slice(), inout found) {
+    // view is in scope (E1531). A `match` whose arms take parts of the place
+    // moves it like any other use, unless the place is lent: arms take nothing
+    // out of an `inout` parameter.
+    let mut accesses = ChunkSeq::with_capacity[Write](taken.len() +% writes.len());
+    for wr in taken.as_slice() {
+        if !borrowed_param_site(
+            in ck,
+            in user,
+            in spans,
+            wr.start,
+            wr.root,
+            wr.site,
+            true,
+            false,
+        ) {
+            accesses.push(wr);
+        }
+    }
+    accesses.extend(in writes.as_slice());
+    if !view_source_findings(inout ck, in user, in spans, in accesses.as_slice(), inout found) {
         return OWNERSHIP_VIEW_SOURCE;
     }
     if has_view_move(in found.as_slice()) && has_moved_use(in found.as_slice()) {
@@ -9538,7 +9610,7 @@ pub fn maybe_ownership_error(
     }
     lent_read_findings(inout ck, in proj, in writes.as_slice(), inout found);
     element_argument_findings(inout ck, in proj, in writes.as_slice(), inout found);
-    handler_loan_findings(inout ck, inout found);
+    handler_loan_findings(inout ck, in writes.as_slice(), inout found);
     taken.extend(in writes.as_slice());
     if !guard_findings(in ck, in taken, inout found) {
         return OWNERSHIP_MATCH;
@@ -9658,6 +9730,113 @@ fn finding_site(row: FailUnwind) -> u64 {
     } else {
         row.start
     }
+}
+
+// The rows of `found` whose function holds none of the positions `starts`.
+pub fn outside_functions_of(
+    in ck: Ck,
+    in found: ChunkSeq[FailUnwind],
+    in starts: ChunkSeq[u64],
+) -> ChunkSeq[FailUnwind] {
+    let spans = function_spans(in ck);
+    let mut held = ChunkSeq::with_capacity[u64](starts.len());
+    for i in 0..starts.len() {
+        let (from, _) = function_at(in spans, u64_at(in starts, i));
+        held.push(from);
+    }
+    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for row in found.as_slice() {
+        let (from, _) = function_at(in spans, row.start);
+        let mut apart = true;
+        for i in 0..held.len() {
+            if u64_at(in held, i) == from {
+                apart = false;
+                break;
+            }
+        }
+        if apart {
+            r#out.push(row);
+        }
+    }
+    r#out
+}
+
+// How deep `names_open_type` looks into a type's arguments.
+const OPEN_TYPE_DEPTH_LIMIT: u64 = 16;
+
+fn contains_id(in ids: ChunkSeq[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if u32_at(in ids, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `name` is a type parameter of some function.
+fn type_parameter(in ck: Ck, name: u32) -> bool {
+    for i in 0..ck.generics.len() {
+        let generic = ck.gen(i);
+        if generic.name == name && !generic.row {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` names a type parameter other than those of its own function,
+// `own`.
+fn names_open_type(in ck: Ck, ty: u32, in own: ChunkSeq[u32], depth: u64) -> bool {
+    if ty == NONE32 || depth >= OPEN_TYPE_DEPTH_LIMIT {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named
+        && ck.ctx.world.lookup(node.name) == NONE32
+        && !contains_id(in own, node.name)
+        && type_parameter(in ck, node.name)
+    {
+        return true;
+    }
+    for i in 0..widen_u64(node.n) {
+        if names_open_type(in ck, ck.ctx.types.arg(ty, i), in own, depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a function around one of the positions `starts` holds a value whose
+// type names a type parameter of the function that it calls: a call leaves the
+// item type of a trait open when no argument fixes it. A finding about such a
+// value says nothing about the program.
+pub fn open_call_types(in ck: Ck, in starts: ChunkSeq[u64]) -> bool {
+    for i in 0..starts.len() {
+        let at = u64_at(in starts, i);
+        for k in 0..ck.checked_functions.len() {
+            let function = match ck.checked_functions.try_get(k) {
+                Option::Some(found) => found,
+                Option::None => continue,
+            };
+            if function.signature == NONE32 || at < function.start || at >= function.end {
+                continue;
+            }
+            let own = fn_generics(in ck, ck.fsig(function.signature));
+            for e in 0..ck.ex_types.len() {
+                let ex = ck.ex(wrapping_u32(e));
+                if function.start <= ex.start
+                    && ex.end <= function.end
+                    && names_open_type(in ck, u32_at(in ck.ex_types, e), in own, 0)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // Evaluation order within the straight-line runs affine_findings accepts.

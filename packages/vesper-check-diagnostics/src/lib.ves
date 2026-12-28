@@ -356,6 +356,8 @@ use self::linear::{
     FINDING_BRANCH,
     FINDING_CLAUSE_MOVE,
     FINDING_CLAUSE_REPLACED,
+    FINDING_CLAUSE_WRITE,
+    FINDING_HANDLED_WRITE,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -379,6 +381,7 @@ use self::linear::{
     FINDING_UNCONSUMED,
     FINDING_PROJECTION_MISMATCH,
     FINDING_PROJECTION_OUTSIDE,
+    FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     FINDING_LIVE_REGION,
     FINDING_STATE_ABORT,
@@ -427,6 +430,8 @@ use self::ownership::{
     maybe_ownership_error,
     method_range,
     one_function,
+    open_call_types,
+    outside_functions_of,
     receiver_match,
     receiver_written,
     shared_builtin_read,
@@ -615,6 +620,13 @@ const CLAUSE_REPLACED_START: Str = "cannot replace '";
 const CLAUSE_REPLACED_END: Str = "' while a clause of its handler uses it";
 const CLAUSE_REPLACED_USE: Str = "the clause uses the value from before the `handle` here";
 const CLAUSE_REPLACED_HELP: Str = "Build the new value in a binding of the handled body and return it, or assign it after the `handle`.";
+const CLAUSE_WRITE_END: Str = "' in a clause of a handler that it was made outside of";
+const CLAUSE_WRITE_USE: Str = "the clause has a copy of the binding, which this leaves as it was";
+const CLAUSE_WRITE_HELP: Str = "Change the contents in place, or keep the value in the handler's `state`.";
+const HANDLED_WRITE_START: Str = "cannot change '";
+const HANDLED_WRITE_END: Str = "' while another part of its `handle` borrows it";
+const HANDLED_WRITE_USE: Str = "borrowed here until after the operation or the resumption that leads to the change";
+const HANDLED_WRITE_HELP: Str = "End the borrow before the operation or the call of the continuation, for example by copying out what is needed later.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -649,7 +661,12 @@ const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
 const VIEW_SOURCE_HELP: Str = "A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.";
-const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
+const VIEW_ESCAPE_START: Str = "a `handle` cannot answer a view of '";
+const VIEW_ESCAPE_END: Str = "', which it drops when it ends";
+const VIEW_ESCAPE_OWNER: Str = "bound here, inside the `handle`";
+const VIEW_ESCAPE_HELP: Str = "Return the owned value and view it after the `handle`, or bind the value before the `handle`.";
+const VIEW_TEMPORARY: Str = "a view cannot outlive the value it reads, which no binding holds";
+const VIEW_TEMPORARY_HELP: Str = "Bind the value with `let` first and view the binding, or write the view directly as an `in` call argument.";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
 const E_NAME: u8 = 5;
@@ -740,6 +757,9 @@ const REASON_TYPE_ALIAS: Str = "type-alias";
 // `Option[NonZeroU64]` layout is sound for.
 const REASON_RESERVED_TYPE: Str = "reserved-type";
 const REASON_FROZEN: Str = "frozen-binding";
+// A function with a typing row holds a value whose type names a parameter of
+// the function that it calls.
+const REASON_OPEN_TYPE: Str = "open-type-parameter";
 const PLACE_REPLACE: Str = "replace";
 const PLACE_SWAP: Str = "swap";
 const REASON_ATOMICS: Str = "atomics";
@@ -887,6 +907,9 @@ struct Diags {
     skip_generator_moves: bool,
     // The ownership proof declined at a move in a generator frame.
     generator_move: bool,
+    // The ownership walk or the check of immutable bindings found an error, so
+    // no other checker may answer for this module.
+    ownership_found: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -921,6 +944,7 @@ fn diags_new() -> Diags {
         native_ownership: false,
         skip_generator_moves: false,
         generator_move: false,
+        ownership_found: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -3725,10 +3749,33 @@ fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
 
 // A replacement of a binding that a clause of the handler around it uses.
 fn report_clause_replaced(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    report_handler_loan(
+        inout d,
+        in ck,
+        unwind,
+        CLAUSE_REPLACED_START,
+        CLAUSE_REPLACED_END,
+        CLAUSE_REPLACED_USE,
+        CLAUSE_REPLACED_HELP,
+    );
+}
+
+// A write between the handled body and the clauses of a handler (E0301): the
+// message is `start`, the binding's name and `end`, and `label` is for the
+// conflicting use.
+fn report_handler_loan(
+    inout d.{rels, rows, text}: Diags,
+    in ck: Ck,
+    unwind: FailUnwind,
+    in start: Str,
+    in end: Str,
+    in label: Str,
+    in help: Str,
+) {
     let mut message = ChunkSeq::new[u8]();
-    message.extend(in CLAUSE_REPLACED_START.as_bytes());
+    message.extend(in start.as_bytes());
     ck.ctx.names.write(unwind.name, inout message);
-    message.extend(in CLAUSE_REPLACED_END.as_bytes());
+    message.extend(in end.as_bytes());
     let mut row = new_diag(
         inout d,
         in LOAN_CODE.as_bytes(),
@@ -3738,10 +3785,10 @@ fn report_clause_replaced(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: 
     );
     let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
     d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
-    let (use_a, use_b) = add_text(inout d, in CLAUSE_REPLACED_USE.as_bytes());
+    let (use_a, use_b) = add_text(inout d, in label.as_bytes());
     d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
     row.rel_n = 2;
-    let (help_a, help_b) = add_text(inout d, in CLAUSE_REPLACED_HELP.as_bytes());
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -3932,6 +3979,41 @@ fn report_view_source(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
     });
     row.rel_n = 1;
     let (help_a, help_b) = add_text(inout d, in VIEW_SOURCE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
+// The row for a view that outlives what it reads.
+fn report_view_escape(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    let owned = unwind.name != NONE32;
+    if owned {
+        message.extend(in VIEW_ESCAPE_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in VIEW_ESCAPE_END.as_bytes());
+    } else {
+        message.extend(in VIEW_TEMPORARY.as_bytes());
+    }
+    let mut row = new_diag(
+        inout d,
+        in VIEW_SOURCE_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    if owned {
+        let (a, b) = add_text(inout d, in VIEW_ESCAPE_OWNER.as_bytes());
+        d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+        row.rel_n = 1;
+    }
+    let help = if owned {
+        VIEW_ESCAPE_HELP
+    } else {
+        VIEW_TEMPORARY_HELP
+    };
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -4502,6 +4584,34 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     }
     if unwind.kind == FINDING_CLAUSE_REPLACED {
         report_clause_replaced(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_WRITE {
+        report_handler_loan(
+            inout d,
+            in ck,
+            unwind,
+            CLAUSE_REPLACED_START,
+            CLAUSE_WRITE_END,
+            CLAUSE_WRITE_USE,
+            CLAUSE_WRITE_HELP,
+        );
+        return;
+    }
+    if unwind.kind == FINDING_HANDLED_WRITE {
+        report_handler_loan(
+            inout d,
+            in ck,
+            unwind,
+            HANDLED_WRITE_START,
+            HANDLED_WRITE_END,
+            HANDLED_WRITE_USE,
+            HANDLED_WRITE_HELP,
+        );
+        return;
+    }
+    if unwind.kind == FINDING_VIEW_ESCAPE {
+        report_view_escape(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
@@ -8209,10 +8319,9 @@ fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
     borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
 }
 
-// The module the reference checker checks in place of `a` where its first typing run answers no
-// row but goes through elements (`element_path_module`), with the first span
-// past it; none otherwise. `refused` rewrites a module whose scout run has
-// rows too (`skips_element_path`). The run's heap is freed again, as
+// The module the reference checker checks in place of `a` where its first typing run goes
+// through elements (`element_path_module`), with the first span past it; none
+// otherwise. The run's heap is freed again, as
 // `struct_update_scout` does.
 fn element_path_scout(
     in source: Str,
@@ -8220,17 +8329,9 @@ fn element_path_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
-    refused: bool,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_element_paths(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        refused,
-    );
+    let (found, after) = scout_element_paths(in source, in a, plain, in original, resolving);
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8256,7 +8357,6 @@ fn scout_element_paths(
     plain: bool,
     in original: Ast,
     resolving: bool,
-    refused: bool,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
     match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
@@ -8272,9 +8372,8 @@ fn scout_element_paths(
             if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
                 return (Option::None, 0);
             }
-            if !refused && !scratch.rows.is_empty() {
-                return (Option::None, 0);
-            }
+            // A row of this run stands in the rewritten module too, whose own
+            // typing reports it.
             let after = option_try_after(in a, in ck);
             (element_path_module(in a, inout ck, after), after)
         },
@@ -8657,14 +8756,7 @@ fn rewritten_module(
     // typed in every run); a module with one it rewrites is checked again
     // until none is left, the rewritten module's rows being the answer.
     if has_element_chain(in a) && !skips_again(in a, skipped) {
-        let (found, after) = element_path_scout(
-            in source,
-            in a,
-            plain,
-            in original,
-            resolving,
-            false,
-        );
+        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -8755,7 +8847,7 @@ fn first_step(
     if from != NO_HEAP_MARK {
         stage2_heap_reset(from);
     }
-    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving, true);
+    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
     match found {
         Option::Some(rewritten) => {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
@@ -9384,10 +9476,13 @@ fn typed_checks(
         }
         return why;
     }
+    d.ownership_found = !unwinds.is_empty();
     let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
     let mut frozen_at = NONE32;
-    if borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at) {
+    let undecided = borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at);
+    d.ownership_found = d.ownership_found || !frozen_found.is_empty();
+    if undecided {
         let mut why = reason_text(in REASON_FROZEN);
         if d.defer_world && frozen_at != NONE32 {
             let ex = ck.ex(frozen_at);
@@ -9405,18 +9500,19 @@ fn typed_checks(
     }
     if !frozen_found.is_empty() {
         unwinds = without_frozen_writes(in frozen_found.as_slice(), in unwinds.as_slice());
-        // The linear proof's findings come per function; one order for
-        // both kinds is not modelled. A bound view's source finding closes
-        // with its block, after the frozen rows inside it.
-        if !unwinds.is_empty()
-            && (!view_sources_only(in unwinds) || !one_function(in ck, in frozen_found, in unwinds))
-        {
-            return reason_text(in REASON_FROZEN);
+        // A bound view's source finding closes with its block, after the
+        // frozen rows inside it. Any other findings are told in source order.
+        let closes_later = !unwinds.is_empty()
+            && view_sources_only(in unwinds)
+            && one_function(in ck, in frozen_found, in unwinds);
+        if closes_later {
+            let mut ordered = sorted_by_start(in frozen_found);
+            ordered.extend(in unwinds.as_slice());
+            unwinds = ordered;
+        } else {
+            frozen_found.extend(in unwinds.as_slice());
+            unwinds = sorted_by_start(in frozen_found);
         }
-        // The frozen rows come first: a bound view's finding closes later.
-        let mut ordered = sorted_by_start(in frozen_found);
-        ordered.extend(in unwinds.as_slice());
-        unwinds = ordered;
     }
     let mut found = ChunkSeq::new[DeclRow]();
     let check_declarations = type_rows || maybe_declaration_error(in a);
@@ -9469,28 +9565,36 @@ fn typed_checks(
         && !store_pass_precedes(in d, in unwinds.as_slice())
         && !witness_precedes(in d, in unwinds.as_slice())
     {
-        // The ownership walk runs separately from core typing. Mixed diagnostics
-        // need their original evaluation order before the driver can print them.
         // The value of an unknown call has no type, so the walk's findings
         // beside that error say nothing: the typing rows answer alone.
-        if !unknown_callee_row(in d) {
-            return reason_text(in REASON_UNWIND_ORDER);
-        }
-        unwinds = ChunkSeq::new[FailUnwind]();
+        unwinds = if unknown_callee_row(in d) {
+            ChunkSeq::new[FailUnwind]()
+        } else {
+            if open_call_types(in ck, in row_starts(in d)) {
+                return reason_text(in REASON_OPEN_TYPE);
+            }
+            findings_apart(in ck, in d, in unwinds)
+        };
     }
     if !found.is_empty() || place_moved_uses || place_scope_exits {
-        let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
-        if !assemble_rows(inout d, in a, in ck, in found.as_slice(), in proof, collect_end) {
-            return reason_text(
-                in if !found.is_empty() {
-                    REASON_DECLARATION
-                } else {
-                    REASON_UNWIND_ORDER
-                }
-            );
+        placed_unwinds = assemble_rows(
+            inout d,
+            in a,
+            in ck,
+            in found.as_slice(),
+            in proof,
+            collect_end,
+        );
+        if !placed_unwinds {
+            if !found.is_empty() {
+                return reason_text(in REASON_DECLARATION);
+            }
+            if open_call_types(in ck, in row_starts(in d)) {
+                return reason_text(in REASON_OPEN_TYPE);
+            }
+            unwinds = findings_apart(in ck, in d, in unwinds);
         }
-        placed_unwinds = true;
     }
     if clean {
         // The trace rules run only under the built-in Beacon prelude; a
@@ -9585,6 +9689,26 @@ fn typed_checks(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// The ownership findings of the functions that hold no typing row. A type error
+// may change what the walk makes of its own function, so that function's
+// findings wait until the error is gone.
+fn findings_apart(
+    in ck: Ck,
+    in d: Diags,
+    in unwinds: ChunkSeq[FailUnwind],
+) -> ChunkSeq[FailUnwind] {
+    outside_functions_of(in ck, in unwinds, in row_starts(in d))
+}
+
+// Where each typing row of `d` begins.
+fn row_starts(in d.{rows}: Diags) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::with_capacity[u64](d.rows.len());
+    for i in 0..d.rows.len() {
+        starts.push(diag_at(in d.rows.as_slice(), i).start);
+    }
+    starts
 }
 
 // Whether the ownership walk found an error that stands whatever the unvetted
@@ -10062,7 +10186,11 @@ pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields
 // before moving the diagnostic rows, so lint cannot mistake it for a clean
 // front-end refusal and retry the graph on another checker.
 fn graph_retry_allowed(in d: Diags) -> bool {
-    d.rows.is_empty() && d.world_pending.is_empty() && !d.unported && !d.unhandled
+    d.rows.is_empty()
+        && d.world_pending.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && !d.ownership_found
 }
 
 pub fn checked_markers_for_graph(
@@ -10163,6 +10291,11 @@ test {
         }
         d.unhandled = false;
         d.unported = true;
+        if graph_retry_allowed(in d) {
+            return false;
+        }
+        d.unported = false;
+        d.ownership_found = true;
         !graph_retry_allowed(in d)
     }
 }
