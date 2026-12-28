@@ -740,10 +740,26 @@ fn find_callee_function(in a: Ast, name: u32) -> Option[FnNode] {
     Option::None
 }
 
-fn find_unique_receiver_method(in a: Ast, method: u32, call_arity: u64) -> Option[FnNode] {
+// The method a `receiver.method(..)` call runs, when the source settles it. A
+// parameter's declared type picks the plain `impl` block. Any other receiver
+// takes the one plain method of that name, unless a trait has the name too.
+fn find_receiver_method(
+    in a: Ast,
+    params: u32,
+    receiver: u32,
+    method: u32,
+    call_arity: u64,
+) -> Option[FnNode] {
+    let owner = receiver_owner(in a, params, receiver);
+    if owner == none() && is_trait_method(in a, method) {
+        return Option::None;
+    }
     let mut found: Option[FnNode] = Option::None;
     for i in 0..a.impls.len() {
         let imp = a.impls.at(i)?;
+        if owner != none() && type_name(in a, imp.ty) != owner {
+            continue;
+        }
         for j in 0..list_len(in a, imp.methods) {
             let f = a.fns.at(w(list_at(in a, imp.methods, j)))?;
             if f.name != method || list_len(in a, f.params) != inc(call_arity) {
@@ -760,6 +776,96 @@ fn find_unique_receiver_method(in a: Ast, method: u32, call_arity: u64) -> Optio
         }
     }
     found
+}
+
+const SELF_TYPE: Str = "Self";
+
+// The type name a parameter used as a receiver is declared with, or none. A
+// type alias names no `impl` block of its own.
+fn receiver_owner(in a: Ast, params: u32, receiver: u32) -> u32 {
+    let e = expr_at(in a, receiver);
+    if e.kind != EX_NAME {
+        return none();
+    }
+    let Option::Some(index) = parameter(in a, params, e.a) else {
+        return none();
+    };
+    let Option::Some(param) = a.params.at(w(list_at(in a, params, index))) else {
+        return none();
+    };
+    let owner = type_name(in a, param.ty);
+    if spells(in a, e.a, in RECEIVER) && (owner == none() || spells(in a, owner, in SELF_TYPE)) {
+        return enclosing_type(in a, params);
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if alias.name == owner {
+                return none();
+            }
+        }
+    }
+    owner
+}
+
+// The type whose `impl` or conformance holds the method with parameter list
+// `params`: what its `self` is.
+fn enclosing_type(in a: Ast, params: u32) -> u32 {
+    for i in 0..a.impls.len() {
+        if let Option::Some(imp) = a.impls.at(i) {
+            if has_parameters(in a, imp.methods, params) {
+                return type_name(in a, imp.ty);
+            }
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            if has_parameters(in a, conf.methods, params) {
+                return type_name(in a, conf.self_ty);
+            }
+        }
+    }
+    none()
+}
+
+fn has_parameters(in a: Ast, methods: u32, params: u32) -> bool {
+    for i in 0..list_len(in a, methods) {
+        if let Option::Some(f) = a.fns.at(w(list_at(in a, methods, i))) {
+            if f.params == params {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a trait or a conformance declares a method named `method`.
+fn is_trait_method(in a: Ast, method: u32) -> bool {
+    for i in 0..a.traits.len() {
+        if let Option::Some(decl) = a.traits.at(i) {
+            if lists_method(in a, decl.methods, method) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            if lists_method(in a, conf.methods, method) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn lists_method(in a: Ast, methods: u32, method: u32) -> bool {
+    for i in 0..list_len(in a, methods) {
+        if let Option::Some(f) = a.fns.at(w(list_at(in a, methods, i))) {
+            if f.name == method {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_variant_constructor(in a: Ast, name: u32) -> bool {
@@ -1327,7 +1433,13 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
                 cap_cost
             } else {
                 let recv_cost = cost(in a, inout p, scope, callee.a, next)?;
-                let declared = find_unique_receiver_method(in a, callee.b, list_len(in a, e.c));
+                let declared = find_receiver_method(
+                    in a,
+                    scope.params,
+                    callee.a,
+                    callee.b,
+                    list_len(in a, e.c),
+                );
                 if let Option::Some(method) = declared {
                     let call_cost = instantiate_summary(
                         in a,
