@@ -23,6 +23,7 @@ use @vesper/ast::{
     ConfNode,
     EX_FIELD,
     EX_NAME,
+    EffectNode,
     ExprNode,
     FnNode,
     ImplNode,
@@ -91,6 +92,9 @@ const E_ALWAYS: u64 = 0;
 const E_BRANCH: u64 = 1;
 const E_CONDITIONAL: u64 = 2;
 const E_REPEATED: u64 = 3;
+// A closure body or an operation clause: it runs any number of times, each on
+// its own copy of the variables around it.
+const E_DEFERRED: u64 = 4;
 
 // Fresh-name purposes.
 const F_LOCAL: u64 = 0;
@@ -811,6 +815,49 @@ fn set_earlier(inout flow.{nodes}: Fx, child: u64, earlier: bool) {
 }
 
 // `self.walk(e, parent, edge, env)`.
+// Renames the label a template writes on a handler, so that it cannot capture
+// the caller's uses of the same name.
+fn rename_label(
+    inout flow: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    inout env: ChunkSeq[u64],
+) {
+    let effect = ast.effect_nodes.get_or(
+        idx_from_raw[EffectNode](handler.a),
+        EffectNode { label: none(), name: none(), args: 0 },
+    );
+    if effect.label == none() || starts_with_mark(in flow, in ast, effect.label) {
+        return;
+    }
+    let start = widen_u64(handler.start);
+    let end = widen_u64(expr_at(in ast, handler.d).start);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let fragment_toks = lex_rows(in fragment);
+    for tok in 0..(fragment_toks.len() / 3) {
+        let row = tok *% 3;
+        let kind = wrapping_u8(w64(in fragment_toks, row));
+        let tok_start = w64(in fragment_toks, inc(row));
+        let tok_end = w64(in fragment_toks, add(row, 2));
+        if parameter_name_token(kind)
+            && source_spells_name(in fragment, tok_start, tok_end, in ast, effect.label)
+        {
+            let num = fresh(inout flow);
+            let mut text = take_vector[u8](inout flow.scratch.bytes);
+            push_fresh(inout text, in flow.mark, F_PARAM, num);
+            rename(inout flow, in skeleton, add(start, tok_start), add(start, tok_end), in text);
+            return_vector[u8](inout flow.scratch.bytes, sink text);
+            env_push(inout env, effect.label, F_PARAM, num);
+            return;
+        }
+    }
+}
+
 fn walk(
     inout flow: Fx,
     in skeleton: Sk,
@@ -1227,8 +1274,9 @@ fn walk(
                 env_push(inout env, param.name, F_PARAM, num);
             }
         }
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_REPEATED, inout env);
+        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_DEFERRED, inout env);
     } else if kind == 16 {
+        rename_label(inout flow, in skeleton, in ast, expr_node, inout env);
         if expr_node.b != none() {
             walk(
                 inout flow,
@@ -1261,7 +1309,7 @@ fn walk(
                     inout env,
                 );
             }
-            let inner_edge = if i == 0 { E_CONDITIONAL } else { E_REPEATED };
+            let inner_edge = if i == 0 { E_CONDITIONAL } else { E_DEFERRED };
             walk(
                 inout flow,
                 in skeleton,
@@ -1443,6 +1491,10 @@ fn path_len(in rows: ChunkSeq[u64], usage: u64) -> u64 {
     w64(in rows, add(usage *% 3, 2))
 }
 
+fn repeats(edge: u64) -> bool {
+    edge == E_REPEATED || edge == E_DEFERRED
+}
+
 // `self.plan(id, uses[from..from + count], depth)`.
 fn plan(
     inout flow: Fx,
@@ -1459,10 +1511,15 @@ fn plan(
         return;
     }
     let mut repeatable = false;
+    let mut deferred = false;
     for usage in from..add(from, count) {
         for i in 0..path_len(in rows, usage) {
-            if nd(in flow, path_at(in rows, in paths, usage, i), 1) == E_REPEATED {
+            let edge = nd(in flow, path_at(in rows, in paths, usage, i), 1);
+            if edge == E_REPEATED {
                 repeatable = true;
+            } else if edge == E_DEFERRED {
+                repeatable = true;
+                deferred = true;
             }
         }
     }
@@ -1561,14 +1618,16 @@ fn plan(
     if repeatable {
         for i in 0..inc(common) {
             let node = path_at(in rows, in paths, from, i);
-            if node != NONE && nd(in flow, node, 1) == E_REPEATED {
+            if node != NONE && repeats(nd(in flow, node, 1)) {
                 common = if i == 0 { 0 } else { sub(i, 1) };
                 break;
             }
         }
     }
-    let mut lazy = repeatable;
-    if !lazy {
+    // A value stored inside a closure or clause would be lost with its copy,
+    // so it is evaluated ahead of one.
+    let mut lazy = repeatable && !deferred;
+    if !repeatable {
         let len = path_len(in rows, from);
         for i in inc(common)..len {
             let node = path_at(in rows, in paths, from, i);
