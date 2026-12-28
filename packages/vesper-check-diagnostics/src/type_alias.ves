@@ -28,6 +28,8 @@ use @vesper/ast::{
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
     LIT_INT,
+    PAT_CONSTRUCTOR,
+    PatNode,
     SUBSET_ARITY,
     SUBSET_BASE_INDEX,
     SUBSET_BINDER_INDEX,
@@ -41,6 +43,7 @@ use @vesper/ast::{
     TYPE_TUPLE,
     TypeAliasNode,
     TypeNode,
+    adt_at,
     ast_clone_in_heap,
     expr_at,
     field_at,
@@ -51,11 +54,13 @@ use @vesper/ast::{
     lit_at,
     none,
     param_at,
+    pat_at,
     variant_at,
 };
 use @vesper/check-collect::name_text;
 use @vesper/check-data::util::{n32, packed_niche_name, push_decimal, u32_at};
 use self::alias_sites::{SITE_EFFECTS, SITE_TYPE, collect_sites};
+use self::ghost::EX_STRUCT;
 
 // Rust's `MAX_DEPTH` and `MAX_EXPANDED_NODES`: the deepest type the pass
 // follows and the most nodes it visits or copies.
@@ -1345,31 +1350,66 @@ fn names_constant(in a: Ast, name: u32) -> bool {
     false
 }
 
+// Whether `name` is a struct, the one kind of type a bare name constructs.
+fn declares_struct(in a: Ast, name: u32) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, n32(i));
+        if adt.name == name {
+            return !adt.is_enum;
+        }
+    }
+    false
+}
+
+// `name` with the alias that heads it replaced by its type: the item `item` in
+// `Alias::item`, or, where `constructs`, an alias of a struct written alone.
+fn through_alias(inout a: Ast, name: u32, constructs: bool) -> Option[u32] {
+    let text = name_text(in a, name);
+    let head = path_head(in text.as_bytes());
+    if head == 0 && !constructs {
+        return Option::None;
+    }
+    let end = if head == 0 { text.len() } else { head };
+    let target = match alias_target(in a, in text.as_bytes()[0..end]) {
+        Option::Some(target) => target,
+        Option::None => return Option::None,
+    };
+    if head == 0 && !declares_struct(in a, target) {
+        return Option::None;
+    }
+    let mut spelled = name_text(in a, target);
+    spelled.push_str(in text.as_str()[end..text.len()]);
+    Option::Some(a.names.intern(in spelled.as_str()).id())
+}
+
 // An expression path through an alias, `Alias::item`, names the item of the
 // type the alias stands for, unless a constant has the path as its own name.
+// Constructor patterns and struct literals name types in the same way.
 fn resolve_alias_paths(inout a: Ast) {
     for i in 0..a.exprs.len() {
         let node = expr_at(in a, n32(i));
-        if node.kind != EX_NAME {
+        if node.kind != EX_NAME && node.kind != EX_STRUCT {
             continue;
         }
-        let text = name_text(in a, node.a);
-        let head = path_head(in text.as_bytes());
-        if head == 0 {
-            continue;
-        }
-        let target = match alias_target(in a, in text.as_bytes()[0..head]) {
-            Option::Some(target) => target,
-            Option::None => continue,
-        };
         if names_constant(in a, node.a) {
             continue;
         }
-        let mut spelled = name_text(in a, target);
-        spelled.push_str(in text.as_str()[head..text.len()]);
-        let mut renamed = node;
-        renamed.a = a.names.intern(in spelled.as_str()).id();
-        a.exprs.set(idx_from_raw[ExprNode](n32(i)), renamed);
+        if let Option::Some(name) = through_alias(inout a, node.a, node.kind == EX_STRUCT) {
+            let mut renamed = node;
+            renamed.a = name;
+            a.exprs.set(idx_from_raw[ExprNode](n32(i)), renamed);
+        }
+    }
+    for i in 0..a.pats.len() {
+        let node = pat_at(in a, n32(i));
+        if node.kind != PAT_CONSTRUCTOR || names_constant(in a, node.a) {
+            continue;
+        }
+        if let Option::Some(name) = through_alias(inout a, node.a, true) {
+            let mut renamed = node;
+            renamed.a = name;
+            a.pats.set(idx_from_raw[PatNode](n32(i)), renamed);
+        }
     }
 }
 
