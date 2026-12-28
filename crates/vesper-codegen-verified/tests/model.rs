@@ -305,12 +305,10 @@ fn path_b_reference_compiled_by_gcc_matches_expected_statuses() {
     expected().require_agreement(&got).expect("Path B agrees");
 }
 
-/// The full two-build reproducibility run: it builds the Stage 0 seed twice
-/// from clean target directories, so it takes tens of minutes and needs Lean
-/// and gcc; CI runs the fast checks above instead. Run with
-/// `cargo test -p vesper-codegen-verified --test model -- --ignored`.
+/// The two clean Stage 0 builds require the Rust compiler source, Lean and
+/// gcc. Set VESPER_RUST_SEED_ROOT to the checkout in bootstrap/README.md.
 #[test]
-#[ignore = "builds the Stage 0 compiler twice from clean target directories (tens of minutes); run aspect bootstrap run"]
+#[ignore = "requires VESPER_RUST_SEED_ROOT at rust-compiler-final (see bootstrap/README.md)"]
 fn two_seed_builds_compile_the_corpus_bit_identically() {
     let dir = temp_dir("run");
     let _cleanup = Cleanup(dir.clone());

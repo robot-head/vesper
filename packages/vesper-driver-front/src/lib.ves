@@ -12,7 +12,15 @@ use @vesper/ast::lower::lower_source;
 use @vesper/verify-source::boolean_contract::{prepare, prepare_compilation_output, Preparation};
 use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
 use @vesper-std/fmt::{fmt, write_bytes, write_str};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, replace_path, write_path};
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    is_dir_path,
+    is_file_path,
+    read_path,
+    replace_path,
+    write_path,
+};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver::{
     Args,
@@ -344,12 +352,24 @@ fn load_with_proofs(
         }
         r
     } else {
-        let failed = handle Fail[IoError] in {
-            source = read_path(in input.as_slice());
-            0
-        } with {
-            return v => v,
-            raise(e, _) => error_word(e),
+        let buffers = dh_overlays(in s);
+        let buffer = if buffers.is_empty() {
+            Option::None
+        } else {
+            file_overlay(in buffers.as_slice(), in input.as_slice())
+        };
+        let failed = match buffer {
+            Option::Some(text) => {
+                source = text;
+                0
+            },
+            Option::None => handle Fail[IoError] in {
+                source = read_path(in input.as_slice());
+                0
+            } with {
+                return v => v,
+                raise(e, _) => error_word(e),
+            },
         };
         if failed != 0 {
             let mut message = input;
@@ -470,6 +490,27 @@ fn overlay_part(in records: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
         at = records.len();
     }
     part
+}
+
+// The buffer of the overlay records that stands in for the single file `path`,
+// which a record names as given or by its canonical path.
+fn file_overlay(in records: Slice[u8], in path: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let identity = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let mut at: u64 = 0;
+    while at < records.len() {
+        let named = overlay_part(in records, inout at);
+        let text = overlay_part(in records, inout at);
+        if path.eq(in named.as_slice()) || identity.as_slice().eq(in named.as_slice()) {
+            return Option::Some(text);
+        }
+    }
+    Option::None
 }
 
 // The loader's overlays from the records `dh_set_overlays` takes.
@@ -1069,7 +1110,7 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
         return BuildCheck::BuildProceeds;
     }
     let target = value(in o, slot_target());
-    if is_freestanding(in target.as_slice()) || is(in o, slot_target(), in TARGET_BPF) {
+    if is(in o, slot_target(), in TARGET_BPF) {
         return BuildCheck::BuildProceeds;
     }
     let component = is_wasi_target(has(in o, slot_target()), in target.as_slice());
@@ -1208,7 +1249,7 @@ fn schema_graph(in o: Options, in target: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi
 // What a build's refusal of a changed registry source begins with.
 const CHANGED_SOURCE: Str = "E0115: dependency ";
 
-// A library, freestanding, BPF or other-entry build reads a package's registry
+// A library, BPF or other-entry build reads a package's registry
 // sources without the load below, so every build refuses a changed one first.
 fn changed_sources(in o: Options) -> Option[i64] eff [Ffi[StdFs]] {
     let input = value(in o, slot_input());

@@ -408,7 +408,7 @@ impl SeedLock {
     pub fn to_toml(&self) -> String {
         let mut out = String::from(
             "# bootstrap/stage0_seed.lock — Stage 0 seed reproducibility and Path B results.\n\
-             # Written by bootstrap/run.sh; checked by crates/vesper-codegen-verified.\n",
+             # Checked by crates/vesper-codegen-verified.\n",
         );
         out.push_str(&toml::to_string(self).expect("seed lock serializes"));
         out
