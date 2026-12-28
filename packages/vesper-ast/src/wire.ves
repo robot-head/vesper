@@ -20,6 +20,8 @@ use self::{
     variant_at,
 };
 use self::generators::EX_STRUCT;
+use self::wire_consts::{WIRE_CONST_CARRIER, wire_const_type};
+use self::wire_views::{WIRE_SPLIT_METHOD, WIRE_VIEW_METHOD};
 
 pub const SINGLE: u64 = 1;
 pub const HALF: u64 = 2;
@@ -121,6 +123,11 @@ pub fn field_integer(in a: Ast, name: u32) -> Option[Integer] {
     }
     let (from, to) = a.names.span(symbol_from_id(name));
     integer(in a.names.text.as_bytes()[from..to])
+}
+
+// Whether `a` names a wire view method, and so reads or splits a buffer.
+pub fn names_views(in a: Ast) -> bool {
+    a.names.lookup(in WIRE_VIEW_METHOD).is_some() || a.names.lookup(in WIRE_SPLIT_METHOD).is_some()
 }
 
 pub fn has_wire(in a: Ast) -> bool {
@@ -231,6 +238,16 @@ fn pad_constructors(inout a: Ast, record: u32, fields: u32) {
 // projection arrays are slices of the original buffer. Padding carries no
 // value, so ordinary comparisons cannot observe foreign padding bytes.
 pub fn lower_fields(inout a: Ast) {
+    // A module that projects views reads each const field as its carrier, so
+    // that its type names only types the module can see. Elsewhere the
+    // checker reads the declared type.
+    let projects = names_views(in a);
+    lower_fields_with(inout a, projects);
+}
+
+// `lower_fields`, reading each const field as its carrier when
+// `erase_consts`.
+pub fn lower_fields_with(inout a: Ast, erase_consts: bool) {
     for i in 0..a.adts.len() {
         let adt = match a.adts.at(i) {
             Option::Some(v) => v,
@@ -244,10 +261,22 @@ pub fn lower_fields(inout a: Ast) {
         for k in 0..list_len(in a, variant.fields) {
             let field = field_at(in a, list_at(in a, variant.fields, k));
             let mut ty = type_at(in a, field.ty);
+            // A const field has the type of its carrier; its bytes, like
+            // padding, have no value.
+            let constant = if erase_consts {
+                wire_const_type(in a, field.ty)
+            } else {
+                Option::None
+            };
+            if let Option::Some(wrapped) = constant {
+                ty = type_at(in a, list_at(in a, wrapped.b, WIRE_CONST_CARRIER));
+            }
             if ty.kind != TYPE_NAMED {
                 continue;
             }
-            if symbol_eq(in a, ty.a, in PAD) {
+            if symbol_eq(in a, ty.a, in PAD)
+                || (constant.is_some() && symbol_eq(in a, ty.a, in BYTES))
+            {
                 ty.kind = TYPE_TUPLE;
                 ty.a = 0;
                 ty.b = 0;
@@ -270,14 +299,21 @@ pub fn lower_fields(inout a: Ast) {
                 ty.a = a.finish_list(mark);
                 ty.b = 0;
             } else if let Option::Some(t) = field_integer(in a, ty.a) {
-                if t.order == Order::Native {
+                if t.order != Order::Native {
+                    ty.a = a.names.intern(in carrier(t)).id();
+                } else if constant.is_none() {
                     continue;
                 }
-                ty.a = a.names.intern(in carrier(t)).id();
-            } else {
+            } else if constant.is_none() {
                 continue;
             }
             a.types.set(idx_from_raw[TypeNode](field.ty), ty);
+            // The checker reads every type node, referenced or not, so the
+            // carrier's holds the value type too.
+            if let Option::Some(wrapped) = constant {
+                let at = list_at(in a, wrapped.b, WIRE_CONST_CARRIER);
+                a.types.set(idx_from_raw[TypeNode](at), ty);
+            }
         }
         let mut plain = adt;
         plain.wire = false;

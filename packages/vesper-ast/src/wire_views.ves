@@ -28,15 +28,24 @@ use self::{
     none,
     symbol_eq,
     type_at,
-    wire_integer_carrier,
 };
 use self::lower::push_decimal;
+use self::wire::{Order, carrier, integer};
 use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
 
 // The methods a projection calls, and the one that gives the bytes it reads.
 pub const WIRE_VIEW_METHOD: Str = "view_wire";
 pub const WIRE_VIEW_CHECKED_METHOD: Str = "view_wire_checked";
+// The mutable projection, which Bridge lowers and no decoder answers.
+pub const WIRE_SPLIT_METHOD: Str = "split_wire_mut";
 const SIZE_METHOD: Str = "view_wire_size";
+// The method that marks a synthesized `view_wire`, which Bridge may replace
+// with a borrowed view where it leaves a hand-written one alone.
+const SYNTHESIZED_METHOD: Str = "view_wire_synthesized";
+// The longest `ByteArray` field a value view copies, and the deepest nesting
+// of structs a decoder follows.
+const MAX_DECODED_BYTES: u64 = 4096;
+const MAX_DECODED_DEPTH: u64 = 128;
 // The method that finds the first `const` field whose bytes differ.
 const MISMATCH_METHOD: Str = "view_wire_mismatch";
 const READ_METHOD: Str = "view_wire_read";
@@ -102,30 +111,6 @@ pub fn calls_wire_view(in source: Slice[u8]) -> bool {
                 return true;
             }
         } else if b == COLON && source.try_get(at +% 1) == Option::Some(COLON) {
-            let after = at +% PATH_SEPARATOR_LENGTH;
-            if calls_at(in source, after, in WIRE_VIEW_METHOD.as_bytes(), OPEN_PAREN)
-                || calls_at(in source, after, in WIRE_VIEW_CHECKED_METHOD.as_bytes(), OPEN_PAREN)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// Borrowed `.view_wire[T]()` calls are lowered by Bridge. A checked view or
-// an explicit `T::view_wire` call needs the value decoder instead.
-fn needs_value_decoder(in source: Slice[u8]) -> bool {
-    for at in 0..source.len() {
-        let Option::Some(b) = source.try_get(at) else {
-            break;
-        };
-        if b == DOT
-            && calls_at(in source, at +% 1, in WIRE_VIEW_CHECKED_METHOD.as_bytes(), OPEN_BRACKET)
-        {
-            return true;
-        }
-        if b == COLON && source.try_get(at +% 1) == Option::Some(COLON) {
             let after = at +% PATH_SEPARATOR_LENGTH;
             if calls_at(in source, after, in WIRE_VIEW_METHOD.as_bytes(), OPEN_PAREN)
                 || calls_at(in source, after, in WIRE_VIEW_CHECKED_METHOD.as_bytes(), OPEN_PAREN)
@@ -278,7 +263,7 @@ pub fn wire_view_items(in source: Slice[u8], in a: Ast, in mark: Str) -> String 
         return items;
     }
     items.push_str(in WIRE_VIEW_ERROR_DECL);
-    if needs_value_decoder(in source) {
+    if calls_wire_view(in source) {
         items.push_str(in wire_view_decoders(in a, in mark).as_str());
     }
     items
@@ -334,13 +319,29 @@ fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
     false
 }
 
-// A hand-written decoder, or one synthesized for checked value views.
-// Bridge leaves these calls to the declared method.
+// A hand-written `view_wire`. Bridge leaves calls of it to the method.
 pub fn has_decoder(in a: Ast, in name: Slice[u8]) -> bool {
     for k in 0..a.adts.len() {
         if let Option::Some(adt) = a.adts.at(k) {
             if a.names.spells(widen_u64(adt.name), in name) {
-                return has_method(in a, adt, in WIRE_VIEW_METHOD);
+                return has_method(in a, adt, in WIRE_VIEW_METHOD)
+                    && !has_method(in a, adt, in SYNTHESIZED_METHOD);
+            }
+        }
+    }
+    false
+}
+
+// Whether an `impl` of the type `owner` writes the method `method`.
+pub fn declares_method(in a: Ast, owner: u32, method: u32) -> bool {
+    let mut name = String::new();
+    if !a.names.resolve_into(symbol_from_id(method), inout name) {
+        return false;
+    }
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if adt.name == owner {
+                return has_method(in a, adt, in name.as_str());
             }
         }
     }
@@ -399,6 +400,73 @@ struct Decoder {
     checks: String,
 }
 
+// Whether a value of the wire struct `name` can be read: every field, through
+// nested structs, has a value a decoder builds. A struct that writes its own
+// read, or that `a` only imports, is taken to.
+fn decodable(in a: Ast, name: u32, depth: u64) -> bool {
+    if depth > MAX_DECODED_DEPTH {
+        return false;
+    }
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if adt.name != name {
+            continue;
+        }
+        if !adt.wire {
+            return false;
+        }
+        if has_method(in a, adt, in READ_METHOD) {
+            return true;
+        }
+        for v in 0..list_len(in a, adt.variants) {
+            let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+            let Option::Some(variant) = a.variants.get(row) else {
+                return false;
+            };
+            for f in 0..list_len(in a, variant.fields) {
+                let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+                let Option::Some(field) = a.fields.get(id) else {
+                    return false;
+                };
+                if !decodable_field(in a, field.ty, depth) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    !symbol_eq(in a, name, in "bool")
+}
+
+fn decodable_field(in a: Ast, ty: u32, depth: u64) -> bool {
+    let constant = wire_const_type(in a, ty);
+    let node = match constant {
+        Option::Some(wrapped) => type_at(in a, list_at(in a, wrapped.b, WIRE_CONST_CARRIER)),
+        Option::None => type_at(in a, ty),
+    };
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    if symbol_eq(in a, node.a, in WIRE_ZERO_PAD) {
+        return true;
+    }
+    if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY) {
+        // A const array is only compared, so any length reads.
+        let Option::Some(length) = byte_length(in a, node.b) else {
+            return false;
+        };
+        return constant.is_some() || length <= MAX_DECODED_BYTES;
+    }
+    let mut spelled = String::new();
+    push_name(inout spelled, in a, node.a);
+    if let Option::Some(t) = integer(in spelled.as_str().as_bytes()) {
+        return t.bytes <= EIGHT_BYTES;
+    }
+    list_len(in a, node.b) == 0 && decodable(in a, node.a, depth +% 1)
+}
+
 // Appends `impl` of the decoder methods the struct does not write itself, or
 // nothing when a field has no decoder: the layout check reports that
 // declaration. A struct with its own projection still gets the size, the read
@@ -406,6 +474,9 @@ struct Decoder {
 // decoder reads at an offset and every access of it is total, so a projection
 // checks the length once and raises no failure.
 fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
+    if !decodable(in a, adt.name, 0) {
+        return;
+    }
     let mut at = Offset { fixed: 0, nested: String::new() };
     let mut body = Decoder { fields: String::new(), consts: String::new(), checks: String::new() };
     for v in 0..list_len(in a, adt.variants) {
@@ -485,6 +556,9 @@ fn push_methods(
     if !has_method(in a, adt, WIRE_VIEW_METHOD) {
         text.push_str(in "\n");
         push_projection(inout text, in name, in constructed, false);
+        text.push_str(in "\n    pub fn ");
+        text.push_str(in SYNTHESIZED_METHOD);
+        text.push_str(in "() {}");
         if !has_method(in a, adt, WIRE_VIEW_CHECKED_METHOD) {
             push_projection(inout text, in name, in constructed, true);
         }
@@ -568,7 +642,12 @@ fn push_value_field(
     body.fields.push_str(in ": ");
     let start = offset_text(in at);
     let nested = at.nested.len();
-    if !push_field(inout body.fields, in a, field.ty, inout at) {
+    let node = type_at(in a, field.ty);
+    if node.kind == TYPE_NAMED && symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY) {
+        if !push_bytes(inout body.fields, in a, node, inout at) {
+            return false;
+        }
+    } else if !push_field(inout body.fields, in a, field.ty, inout at) {
         return false;
     }
     body.fields.push_str(in ", ");
@@ -582,6 +661,26 @@ fn push_value_field(
             in ") {\n            Option::Some(offset) => return Option::Some(offset),\n            Option::None => {},\n        }\n",
         );
     }
+    true
+}
+
+// The tuple of the bytes of a `ByteArray[N]` value field.
+fn push_bytes(inout text: String, in a: Ast, node: TypeNode, inout at: Offset) -> bool {
+    let Option::Some(length) = byte_length(in a, node.b) else {
+        return false;
+    };
+    text.push_str(in "(");
+    for i in 0..length {
+        if i != 0 {
+            text.push_str(in ", ");
+        }
+        push_byte(inout text, in at, i);
+    }
+    if length == ONE_BYTE {
+        text.push_str(in ",");
+    }
+    text.push_str(in ")");
+    at.fixed = at.fixed +% length;
     true
 }
 
@@ -717,24 +816,18 @@ fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool 
     push_name(inout name, in a, node.a);
     let spelled = name.as_str();
     // The integer a value of the field is when the type names its byte order.
-    let carrier = wire_integer_carrier(in a, node.a);
-    let explicit = !carrier.is_empty();
-    let width = if explicit {
-        integer_width(in carrier)
-    } else {
-        integer_width(in spelled)
-    };
-    if width != 0 {
-        if explicit {
-            let big = ends_with(in spelled.as_bytes(), in BIG_ENDIAN_END.as_bytes());
-            push_integer(inout text, in carrier, width, big, in at);
-        } else {
-            push_integer(inout text, in spelled, width, false, in at);
+    if let Option::Some(t) = integer(in spelled.as_bytes()) {
+        if t.bytes <= EIGHT_BYTES {
+            if t.order == Order::Native {
+                push_integer(inout text, in spelled, t.bytes, false, in at);
+            } else {
+                push_integer(inout text, in carrier(t), t.bytes, t.order == Order::Big, in at);
+            }
+            at.fixed = at.fixed +% t.bytes;
+            return true;
         }
-        at.fixed = at.fixed +% width;
-        return true;
     }
-    if !is_nested(in a, node.a) {
+    if !decodable(in a, node.a, 0) {
         return false;
     }
     text.push_str(in spelled);
@@ -745,34 +838,6 @@ fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool 
     at.nested.push_str(in spelled);
     at.nested.push_str(in "::view_wire_size()");
     true
-}
-
-// Whether a field type `sym` can be a nested wire struct: one `a` declares as
-// such, or a name `a` does not declare, which an import brings.
-fn is_nested(in a: Ast, sym: u32) -> bool {
-    for k in 0..a.adts.len() {
-        if let Option::Some(adt) = a.adts.at(k) {
-            if adt.name == sym {
-                return adt.wire;
-            }
-        }
-    }
-    !symbol_eq(in a, sym, in "bool")
-}
-
-// The bytes of the integer type `value`, or 0 when it is not one.
-fn integer_width(in value: Str) -> u64 {
-    if value == "u8" || value == "i8" {
-        ONE_BYTE
-    } else if value == "u16" || value == "i16" {
-        TWO_BYTES
-    } else if value == "u32" || value == "i32" {
-        FOUR_BYTES
-    } else if value == "u64" || value == "i64" || value == "usize" || value == "isize" {
-        EIGHT_BYTES
-    } else {
-        0
-    }
 }
 
 // The value of the integer type `value`, read from its `width` bytes.

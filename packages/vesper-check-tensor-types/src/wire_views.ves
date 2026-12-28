@@ -3,6 +3,7 @@
 // The length check retains the source's in/inout pass and ordinary Result
 // semantics. Projection expressions reuse only the validated place.
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
     Ast,
     ExprNode,
@@ -26,7 +27,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{append_shifted_items, reachable_module};
 use @vesper/ast::try_option::child_exprs;
 use @vesper/ast::wire::{Order, lower_fields};
-use @vesper/ast::wire_views::has_decoder;
+use @vesper/ast::wire_views::{declares_method, has_decoder};
 use @vesper/check-data::util::{u32_at, u64_at};
 use self::codes::{
     C_WIRE,
@@ -36,13 +37,17 @@ use self::codes::{
     EX_CLOSURE,
     EX_FIELD,
     EX_FOR,
+    EX_INDEX,
     EX_MATCH,
     EX_NAME,
     EX_TRY,
+    EX_UNARY,
     ITEM_CONFORMANCE,
     ITEM_FN,
     ITEM_IMPL,
     ITEM_TRAIT,
+    PASS_IN,
+    PASS_INOUT,
     PAT_BIND,
     PAT_CONSTRUCTOR,
     PAT_TUPLE,
@@ -58,18 +63,21 @@ use self::wire_ops::{
     Builder,
     CHECK_SPLIT,
     CHECK_VIEW,
+    binary,
     builder,
     bytes,
     check,
     install,
     load,
     store,
+    take_span,
     wildcard,
 };
 
 pub const VIEW: Str = "view_wire";
 pub const SPLIT: Str = "split_wire_mut";
 const NATIVE: Str = "to_native";
+const AS_SLICE: Str = "as_slice";
 const BIG: Str = "to_be";
 const LITTLE: Str = "to_le";
 const ERROR: Str = "WireLayoutError";
@@ -77,6 +85,14 @@ const ERROR_SOURCE: Str = "copy enum WireLayoutError { ShortBuffer { needed: u64
 const READ_SOURCE: Str = "fn check_view(in raw: Slice[u8], needed: u64) -> Result[Unit, WireLayoutError] { let actual = raw.len(); if actual < needed { return Result::Err(WireLayoutError::ShortBuffer { needed, actual }); } Result::Ok(()) }";
 const WRITE_SOURCE: Str = "fn check_split(inout raw: Slice[u8], needed: u64) -> Result[Unit, WireLayoutError] { let actual = raw.len(); if actual < needed { return Result::Err(WireLayoutError::ShortBuffer { needed, actual }); } Result::Ok(()) }";
 const C_BORROW: u32 = 301;
+const PLAIN_ASSIGN: Str = "=";
+// The receiver marker of an `inout` receiver or `for p in inout s` loop.
+const INOUT_RECEIVER: Str = "$receiver_inout";
+// The argument pass of a written `inout`, beside the unwritten one.
+const WRITTEN_INOUT: u8 = 5;
+// The methods that read a byte slice. Any other method may write it.
+const READERS: Str = " len is_empty get try_get try_read_u16_be try_read_u16_le try_read_u32_be try_read_u32_le try_read_u64_be try_read_u64_le sum_be16 find_byte find_either find_not_in contains starts_with ends_with eq cmp eq_ignore_ascii_case first last iter as_slice view_wire view_wire_checked ";
+const SPACE: u8 = 32;
 const TYPE_ARGUMENTS: u64 = 1;
 const PAIR: u64 = 2;
 const HEADER: u64 = 0;
@@ -400,6 +416,374 @@ fn read_field(inout p.{b, error, message}: Pass, id: u32, origin: ExprNode, fiel
     install(inout p.b, id, value);
 }
 
+// The operator a compound assignment applies to the field's old value.
+fn compound_operator(in a: Ast, op: u32) -> Option[Str] {
+    if symbol_eq(in a, op, in PLAIN_ASSIGN) {
+        return Option::None;
+    }
+    let operator = if symbol_eq(in a, op, in "+=") {
+        "+"
+    } else if symbol_eq(in a, op, in "-=") {
+        "-"
+    } else if symbol_eq(in a, op, in "*=") {
+        "*"
+    } else if symbol_eq(in a, op, in "/=") {
+        "/"
+    } else if symbol_eq(in a, op, in "%=") {
+        "%"
+    } else if symbol_eq(in a, op, in "|=") {
+        "|"
+    } else if symbol_eq(in a, op, in "&=") {
+        "&"
+    } else if symbol_eq(in a, op, in "^=") {
+        "^"
+    } else if symbol_eq(in a, op, in "<<=") {
+        "<<"
+    } else {
+        ">>"
+    };
+    Option::Some(operator)
+}
+
+fn reader_method(in a: Ast, method: u32) -> bool {
+    let mut name = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(method), inout name);
+    let text = name.as_str().as_bytes();
+    let list = READERS.as_bytes();
+    for at in 0..list.len() {
+        if list.try_get(at) != Option::Some(SPACE) {
+            continue;
+        }
+        let start = at +% 1;
+        let end = start +% text.len();
+        if list.try_get(end) == Option::Some(SPACE) && list[start..end].eq(in text) {
+            return true;
+        }
+    }
+    false
+}
+
+// A payload and the byte arrays of a shared view are shared borrows. Their
+// replacements are subslices of the buffer, which may be `inout`, so the pass
+// checks cannot tell and this pass refuses the uses that would write them.
+fn shared_bytes(in s: St, in l: Layouts, in a: Ast, inout p: Pass, id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let n = expr_at(in a, id);
+    if n.kind == EX_NAME {
+        for i in 0..p.loans.len() {
+            if let Option::Some(loan) = p.loans.try_get(i) {
+                if n.a == loan.payload {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if n.kind == EX_INDEX {
+        return shared_bytes(in s, in l, in a, inout p, n.a);
+    }
+    if n.kind == EX_FIELD {
+        if let Option::Some(field) = place(in s, in l, in a, inout p, id) {
+            if let Storage::WireBytes = field.part.storage {
+                return !field.loan.write;
+            }
+        }
+        return shared_bytes(in s, in l, in a, inout p, n.a);
+    }
+    let viewed = operand(in a, n, in AS_SLICE);
+    shared_bytes(in s, in l, in a, inout p, viewed)
+}
+
+// Refuses the node `n` when it writes bytes held by a shared borrow.
+fn check_shared_write(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
+    if p.loans.is_empty() {
+        return;
+    }
+    let mut written = false;
+    if n.kind == EX_ASSIGN {
+        written = shared_bytes(in s, in l, in a, inout p, n.b);
+    } else if n.kind == EX_UNARY && symbol_eq(in a, n.a, in INOUT_RECEIVER) {
+        written = shared_bytes(in s, in l, in a, inout p, n.b);
+    } else if n.kind == EX_CALL {
+        let callee = expr_at(in a, n.a);
+        if callee.kind == EX_FIELD && !reader_method(in a, callee.b) {
+            written = shared_bytes(in s, in l, in a, inout p, callee.a);
+        }
+        for i in 0..list_len(in a, n.c) {
+            let arg = arg_at(in a, list_at(in a, n.c, i));
+            if arg.pass == PASS_INOUT || arg.pass == WRITTEN_INOUT {
+                written = written || shared_bytes(in s, in l, in a, inout p, arg.expr);
+            }
+        }
+    }
+    if written {
+        fail(inout p, C_BORROW, n, in READ_ONLY);
+    }
+}
+
+// A `view_wire` is borrowed in place when its scope only reads fields through
+// the header and leaves the buffer alone. Every other use keeps the value the
+// projection returns, a copy of the fields.
+copy struct Scan {
+    header: u32,
+    root: u32,
+    record: u64,
+    captured: bool,
+}
+
+// The source and record of the call `id`, when it is a well-formed shared view.
+fn shared_view(in s: St, in l: Layouts, in a: Ast, id: u32) -> Option[(u32, u64)] {
+    let call = expr_at(in a, id);
+    if call.kind != EX_CALL {
+        return Option::None;
+    }
+    let method = expr_at(in a, call.a);
+    if method.kind == EX_FIELD {
+        if !symbol_eq(in a, method.b, in VIEW)
+            || list_len(in a, call.b) != TYPE_ARGUMENTS
+            || list_len(in a, call.c) != 0
+        {
+            return Option::None;
+        }
+        let ty = type_at(in a, list_at(in a, call.b, 0));
+        if ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0 {
+            return Option::None;
+        }
+        let record = declaration(in l, nm(in s, ty.a))?;
+        return Option::Some((method.a, record));
+    }
+    let (record, source) = rewritten_view(in s, in l, in a, call, method)?;
+    Option::Some((source, record))
+}
+
+// Whether the buffer `root` can be lent in place: it is a place, and no live
+// view binds the name.
+fn lendable(in p: Pass, root: u32) -> bool {
+    if root == none() {
+        return false;
+    }
+    for i in 0..p.loans.len() {
+        if let Option::Some(loan) = p.loans.try_get(i) {
+            if root == loan.header || root == loan.payload {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn rebinds(in a: Ast, scan: Scan, pattern: u32, inout scratch: ChunkSeq[u32]) -> bool {
+    let start = scratch.len();
+    collect_pattern_bindings(in a, pattern, inout scratch);
+    let mut found = false;
+    for i in start..scratch.len() {
+        let name = pat_at(in a, u32_at(in scratch, i)).a;
+        found = found || name == scan.header || name == scan.root;
+    }
+    scratch.truncate(start);
+    found
+}
+
+// Whether the field path `id` through the header only reads a field's value.
+// None when `id` is not a path from the header.
+fn header_path(
+    in s: St,
+    in l: Layouts,
+    in a: Ast,
+    scan: Scan,
+    id: u32,
+    inout scratch: ChunkSeq[u32],
+) -> Option[bool] {
+    let start = scratch.len();
+    let mut at = expr_at(in a, id);
+    while at.kind == EX_FIELD {
+        scratch.push(at.b);
+        at = expr_at(in a, at.a);
+    }
+    if at.kind != EX_NAME || at.a != scan.header {
+        scratch.truncate(start);
+        return Option::None;
+    }
+    let mut storage = Storage::WireNested(scan.record);
+    let mut unknown_method = false;
+    let mut left = scratch.len();
+    while left > start {
+        left = left -% 1;
+        let Storage::WireNested(record) = storage else {
+            break;
+        };
+        let name = u32_at(in scratch, left);
+        match projection(in s, in l, record, nm(in s, name)) {
+            Option::Some(field) => storage = field.storage,
+            Option::None => {
+                let owner = u32_at(in l.names, record);
+                for k in 0..a.adts.len() {
+                    if let Option::Some(adt) = a.adts.at(k) {
+                        if nm(in s, adt.name) == owner {
+                            unknown_method = declares_method(in a, adt.name, name);
+                        }
+                    }
+                }
+                // A method of the struct takes the value; an unknown field
+                // is reported by the projection.
+                scratch.truncate(start);
+                return Option::Some(!unknown_method && !scan.captured);
+            },
+        }
+    }
+    scratch.truncate(start);
+    let reads = match storage {
+        Storage::WireScalar(_) => true,
+        Storage::WireBytes => true,
+        _ => false,
+    };
+    Option::Some(reads && !scan.captured)
+}
+
+fn stays_in_place(
+    in s: St,
+    in l: Layouts,
+    in a: Ast,
+    scan: Scan,
+    id: u32,
+    inout scratch: ChunkSeq[u32],
+) -> bool {
+    if id == none() {
+        return true;
+    }
+    let n = expr_at(in a, id);
+    if n.kind == EX_NAME {
+        return n.a != scan.header && n.a != scan.root;
+    }
+    if n.kind == EX_FIELD {
+        if let Option::Some(reads) = header_path(in s, in l, in a, scan, id, inout scratch) {
+            return reads;
+        }
+    }
+    let mut inner = scan;
+    if n.kind == EX_BLOCK {
+        for i in 0..list_len(in a, n.a) {
+            let stmt = stmt_at(in a, list_at(in a, n.a, i));
+            if stmt.kind == STMT_LET && rebinds(in a, scan, stmt.pat, inout scratch) {
+                return false;
+            }
+        }
+    } else if n.kind == EX_MATCH {
+        for i in 0..(list_len(in a, n.b) / PAIR) {
+            if rebinds(in a, scan, list_at(in a, n.b, i *% PAIR), inout scratch) {
+                return false;
+            }
+        }
+    } else if n.kind == EX_FOR {
+        if rebinds(in a, scan, n.a, inout scratch) {
+            return false;
+        }
+    } else if n.kind == EX_CLOSURE {
+        inner.captured = true;
+        for i in 0..list_len(in a, n.a) {
+            let name = param_at(in a, list_at(in a, n.a, i)).name;
+            if name == scan.header || name == scan.root {
+                return false;
+            }
+        }
+    }
+    let start = scratch.len();
+    child_exprs(in a, n, inout scratch);
+    let end = scratch.len();
+    let mut reads = true;
+    for i in start..end {
+        let child = u32_at(in scratch, i);
+        if !stays_in_place(in s, in l, in a, inner, child, inout scratch) {
+            reads = false;
+            break;
+        }
+    }
+    scratch.truncate(start);
+    reads
+}
+
+// Whether `let pattern = call?` keeps the value of a shared view: statement
+// `at` of the block `n`.
+fn let_takes_value(
+    in s: St,
+    in l: Layouts,
+    in a: Ast,
+    inout p: Pass,
+    call: u32,
+    n: ExprNode,
+    at: u64,
+) -> bool {
+    let Option::Some((source, record)) = shared_view(in s, in l, in a, call) else {
+        return false;
+    };
+    let stmt = stmt_at(in a, list_at(in a, n.a, at));
+    let pat = pat_at(in a, stmt.pat);
+    let root = root_name(in a, source);
+    if stmt.mutable
+        || type_at(in a, stmt.ty).kind != TYPE_INFER
+        || (pat.kind != PAT_BIND && pat.kind != PAT_WILD)
+        || !lendable(in p, root)
+    {
+        return true;
+    }
+    if pat.kind == PAT_WILD {
+        return false;
+    }
+    let scan = Scan { header: pat.a, root, record, captured: false };
+    for i in (at +% 1)..list_len(in a, n.a) {
+        let next = stmt_at(in a, list_at(in a, n.a, i));
+        if next.kind == STMT_LET && rebinds(in a, scan, next.pat, inout p.scratch) {
+            return true;
+        }
+        if !stays_in_place(in s, in l, in a, scan, next.value, inout p.scratch) {
+            return true;
+        }
+    }
+    !stays_in_place(in s, in l, in a, scan, n.b, inout p.scratch)
+}
+
+// The same question for the scrutinee of the match `n`.
+fn match_takes_value(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) -> bool {
+    let Option::Some((source, record)) = shared_view(in s, in l, in a, n.a) else {
+        return false;
+    };
+    let root = root_name(in a, source);
+    if !lendable(in p, root) {
+        return true;
+    }
+    for i in 0..(list_len(in a, n.b) / PAIR) {
+        let pat = pat_at(in a, list_at(in a, n.b, i *% PAIR));
+        if pat.kind == PAT_WILD {
+            continue;
+        }
+        // An arm that binds the whole result needs the value.
+        if pat.kind != PAT_CONSTRUCTOR {
+            return true;
+        }
+        if !symbol_eq(in a, pat.a, in "Ok") && !symbol_eq(in a, pat.a, in "Result::Ok") {
+            continue;
+        }
+        if list_len(in a, pat.b) != PAIR {
+            return true;
+        }
+        let payload = pat_at(in a, list_at(in a, pat.b, PAYLOAD));
+        if payload.kind == PAT_WILD {
+            continue;
+        }
+        if payload.kind != PAT_BIND {
+            return true;
+        }
+        let scan = Scan { header: payload.a, root, record, captured: false };
+        let body = list_at(in a, n.b, i *% PAIR +% 1);
+        if !stays_in_place(in s, in l, in a, scan, body, inout p.scratch) {
+            return true;
+        }
+    }
+    false
+}
+
 fn write_field(
     in s: St,
     in l: Layouts,
@@ -436,7 +820,16 @@ fn write_field(
     };
     visit(in s, in l, in a, inout p, value);
     p.b.origin = n;
-    let op = store(inout p.b, field.loan.source, field.part.offset, t, value);
+    let stored = match compound_operator(in a, n.a) {
+        Option::Some(operator) => {
+            let current = load(inout p.b, field.loan.source, field.part.offset, t);
+            let combined = binary(inout p.b, in operator, current, value);
+            take_span(inout p.b, combined, expr_at(in a, n.b));
+            combined
+        },
+        Option::None => value,
+    };
+    let op = store(inout p.b, field.loan.source, field.part.offset, t, stored);
     install(inout p.b, id, op);
 }
 
@@ -474,7 +867,7 @@ fn block(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
         let value = expr_at(in a, stmt.value);
         if stmt.kind == STMT_LET {
             check_pattern(in a, inout p, stmt.pat, value);
-            if value.kind == EX_TRY {
+            if value.kind == EX_TRY && !let_takes_value(in s, in l, in a, inout p, value.a, n, i) {
                 if let Option::Some(loan) = begin(in s, in l, in a, inout p, value.a) {
                     if stmt.mutable || type_at(in a, stmt.ty).kind != TYPE_INFER {
                         let message = if loan.write { BAD_SPLIT } else { BAD_VIEW };
@@ -489,6 +882,13 @@ fn block(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
                 }
             }
         }
+        if stmt.kind == STMT_LET
+            && stmt.mutable
+            && !p.loans.is_empty()
+            && shared_bytes(in s, in l, in a, inout p, stmt.value)
+        {
+            fail(inout p, C_BORROW, value, in READ_ONLY);
+        }
         visit(in s, in l, in a, inout p, stmt.value);
         if p.error.is_some() {
             break;
@@ -502,7 +902,11 @@ fn block(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
 // error arm is user code. Only the successful arm has the loan.
 fn arms(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
     let depth = p.loans.len();
-    let binding = begin(in s, in l, in a, inout p, n.a);
+    let binding = if match_takes_value(in s, in l, in a, inout p, n) {
+        Option::None
+    } else {
+        begin(in s, in l, in a, inout p, n.a)
+    };
     if binding.is_none() {
         visit(in s, in l, in a, inout p, n.a);
     }
@@ -544,6 +948,10 @@ fn visit(in s: St, in l: Layouts, in a: Ast, inout p: Pass, id: u32) {
     }
     if n.kind == EX_NAME {
         read_name(inout p, id, n);
+        return;
+    }
+    check_shared_write(in s, in l, in a, inout p, n);
+    if p.error.is_some() {
         return;
     }
     if n.kind == EX_ASSIGN {

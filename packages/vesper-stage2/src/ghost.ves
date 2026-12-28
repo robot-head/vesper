@@ -1,5 +1,6 @@
 use @vesper/ast::{ast_new, lower_wire_fields};
-use @vesper/ast::merge::{merge_modal_module, merger_new};
+use @vesper/ast::merge::{merge_modal_module, merge_wire_declarations, merger_new};
+use @vesper/ast::wire::{has_wire, names_views};
 use @vesper/ast::wire_consts::{collect_wire_consts, stamp_wire_consts_from, wire_consts_new};
 use @vesper/check-data::util::{
     stage2_heap_mark,
@@ -19,6 +20,7 @@ use @vesper/check-lower-input::package_modes::{
     needs_capsule,
     project_in_package,
 };
+use @vesper/check-lower-input::wire::{lower_package_wires, package_wires, wire_support};
 use @vesper/check-names-packages::{
     AssembledModule,
     Assembly,
@@ -167,24 +169,64 @@ pub fn check_package_ghosts(
     true
 }
 
-// Gives each struct literal of the modules the `const` fields of its `wire
-// struct`, whichever module declares it, then makes each `wire struct` the plain
-// struct of its values. Whether any struct has a `const` field: a module read on
-// its own does not know those of another.
-pub fn lower_module_wires(inout mods: ChunkSeq[AssembledModule]) -> bool {
+// Gives each struct literal of the modules the `const` and `ZeroPad` fields of
+// its `wire struct`, whichever module declares it, projects the modules' wire
+// views, then makes each `wire struct` the plain struct of its values. Whether
+// that needs the whole package, as a module read on its own does not know the
+// wire structs of another. A refused view leaves its diagnostic in `err`.
+pub fn lower_module_wires(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
     let mut consts = wire_consts_new();
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(i) {
             collect_wire_consts(in m.ast, inout consts);
         }
     }
+    let mut views = false;
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get_mut(i) {
             stamp_wire_consts_from(inout m.ast, in consts);
+            views = views || names_views(in m.ast);
+        }
+    }
+    if views {
+        project_module_views(inout mods, inout err);
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get_mut(i) {
             lower_wire_fields(inout m.ast);
         }
     }
-    !consts.is_empty()
+    views || !consts.is_empty()
+}
+
+// Projects the wire views of the modules against the wire structs they all
+// declare, and gives the root module the checks the projections call.
+fn project_module_views(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) {
+    let mut declarations = merger_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if has_wire(in m.ast) {
+                merge_wire_declarations(inout declarations, in m.ast);
+            }
+        }
+    }
+    if declarations.ast.m_items.is_empty() {
+        return;
+    }
+    let mut pkg = match package_wires(in declarations.ast, inout err) {
+        Option::Some(pkg) => pkg,
+        Option::None => return,
+    };
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            if !lower_package_wires(inout pkg, inout m.ast, inout err) {
+                return;
+            }
+        }
+    }
+    if let Option::Some(root) = mods.try_get_mut(0) {
+        wire_support(in pkg, inout root.ast);
+    }
 }
 
 // The next module of the assembly, each `wire struct` field having the type of
