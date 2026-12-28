@@ -196,6 +196,7 @@ const RO_COMMIT: u64 = 7;
 const RO_USED: u64 = 8;
 const RO_REF: u64 = 9;
 const RO_SLICE: u64 = 10;
+const SLICE_HEADER_WORDS: u64 = 2;
 const RO_SLOTS: u64 = 11;
 const RO_AT: u64 = 12;
 const RO_LEN: u64 = 13;
@@ -732,6 +733,13 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
     let records = if product { 1 } else { count };
     let payload = site_word(in machine, add(at, EC_PAYLOAD));
     let base = machine.rboxes.len();
+    // A generic function's site has no layout. The type it was called at
+    // gives one; a value alone does not say what `Option::None` holds.
+    let declared = if payload == 0 && !product {
+        declared_layout_size(inout machine, element)
+    } else {
+        NONE64
+    };
     for i in 0..records {
         let value = if product {
             let start = machine.kids.len();
@@ -743,10 +751,12 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         } else {
             val_at(in machine.arg_vals, i)
         };
-        let size = if payload == 0 {
-            value_layout_size(inout machine, value)
-        } else {
+        let size = if payload != 0 {
             payload -% 1
+        } else if declared != NONE64 {
+            declared
+        } else {
+            value_layout_size(inout machine, value)
         };
         if size == NONE64 {
             return unit();
@@ -766,7 +776,14 @@ fn allocate_storage(inout machine: M, inout book: Book, id: u64, at: u64, ty: u3
         }
     }
     let raw = if collection {
-        let bytes = inc(records) *% SLOT_ALIGN;
+        // A slice's header is two words more than its elements, as the native
+        // build lays it out.
+        let words = if sym == machine.ctx.world.k.region_slice {
+            records +% SLICE_HEADER_WORDS
+        } else {
+            inc(records)
+        };
+        let bytes = words *% SLOT_ALIGN;
         allocate_record(inout machine, inout book, id, unit(), bytes, false, base, count)
     } else {
         base
@@ -963,6 +980,23 @@ fn sequence_element(inout machine: M, declared: u32) -> u32 {
         }
     }
     element
+}
+
+// The layout size of `declared` at the types of the calls on the stack, or
+// NONE64 when they do not give it a layout.
+fn declared_layout_size(inout machine: M, declared: u32) -> u64 {
+    let element = sequence_element(inout machine, declared);
+    let l = layout_of(
+        inout machine.layouts,
+        inout machine.ctx.types,
+        inout machine.ctx.names,
+        in machine.ctx.world,
+        element,
+    );
+    match machine.layouts.nodes.try_get(w(l)) {
+        Option::Some(node) => w(node.size),
+        Option::None => NONE64,
+    }
 }
 
 fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty: u32) -> Val {
