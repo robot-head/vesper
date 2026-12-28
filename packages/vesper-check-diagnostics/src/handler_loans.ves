@@ -4,9 +4,9 @@
 // assignment that replaces it frees what the clause still reads (E0301).
 //
 // Growing or changing a sequence keeps its handle, so `s.push(1)` and a call
-// that only appends to `inout s` are no replacement. A call replaces its
-// `inout` argument when the callee, or one it passes the parameter on to,
-// assigns the parameter or a non-copy field of it.
+// that only appends to `inout s` are no replacement. A call replaces the part of
+// its `inout` argument that the callee, or one it passes the parameter on to,
+// assigns: the parameter or a non-copy field of it.
 
 use @vesper/check-core-typing::exprs::{Ck, Ex, answered_function, ex_site, fn_index, place_of};
 use @vesper/check-core-typing::methods::is_seq_or_slice;
@@ -25,7 +25,6 @@ use self::linear::{
     mode_at,
     paths_overlap,
     pattern_binds_at,
-    place_root,
 };
 use self::ownership::{arg_pass, binder_span, clause_holding, receiver_pass, root_site};
 
@@ -58,13 +57,28 @@ copy struct Replacement {
     callee: u32,
 }
 
-// Which parameters a function replaces, by index into `Ck::params`, and the
-// parameters by name (`heads` by symbol, then `next`; each an index + 1).
+// A part of a parameter that a function replaces: the fields
+// `start..end` of `Replaced::fields` lead to it from the parameter. `next` is the
+// parameter's next part, as an index + 1.
+copy struct Part {
+    start: u64,
+    end: u64,
+    next: u64,
+}
+
+// The parts that each function replaces, by index into `Ck::params` (`first`, an
+// index + 1), and the parameters by name (`heads` by symbol, then `next`; each an
+// index + 1).
 struct Replaced {
-    params: ChunkSeq[bool],
+    first: ChunkSeq[u64],
+    parts: ChunkSeq[Part],
+    fields: ChunkSeq[u32],
     heads: ChunkSeq[u32],
     next: ChunkSeq[u32],
 }
+
+// A longer path to a replaced part stops here, at what holds the part.
+const MAX_FIELDS: u64 = 16;
 
 // The name expression that the place `e` starts from when the place is stored
 // in the binding itself, or NONE32: an element of a sequence and the payload
@@ -236,7 +250,9 @@ fn parameter_at(in ck: Ck, in names: Replaced, root: u32, site: u64) -> u32 {
 
 fn empty_table() -> Replaced {
     Replaced {
-        params: ChunkSeq::new[bool](),
+        first: ChunkSeq::new[u64](),
+        parts: ChunkSeq::new[Part](),
+        fields: ChunkSeq::new[u32](),
         heads: ChunkSeq::new[u32](),
         next: ChunkSeq::new[u32](),
     }
@@ -246,11 +262,82 @@ fn no_params() -> ChunkSeq[u32] {
     ChunkSeq::new[u32]()
 }
 
-// The parameters that each function replaces, itself or through a call.
+// Sets `path` to the fields that lead from the binding of `one` to its place, and
+// returns whether they do. A `match` arm's name for a part of the binding and an
+// element have no path from it, so the place counts as the whole binding.
+fn place_path(in ck: Ck, one: Replacement, inout path: ChunkSeq[u32]) -> bool {
+    path.clear();
+    if place_of(in ck, one.place, inout path) == one.root
+        && root_site(in ck, one.place) == one.site
+    {
+        return true;
+    }
+    path.clear();
+    false
+}
+
+// Sets `path` to the fields that lead from the binding of `one` to the part `part`
+// of the callee's parameter.
+fn part_path(
+    in ck: Ck,
+    in table: Replaced,
+    one: Replacement,
+    part: Part,
+    inout path: ChunkSeq[u32],
+) {
+    if !place_path(in ck, one, inout path) {
+        return;
+    }
+    for i in part.start..part.end {
+        path.push(u32_at(in table.fields, i));
+    }
+}
+
+// The first part of the parameter `param` and those after it.
+fn first_part(in table: Replaced, param: u32) -> u64 {
+    table.first.try_get(widen_u64(param)).unwrap_or(0)
+}
+
+fn part_at(in table: Replaced, entry: u64) -> Part {
+    table.parts.try_get(entry -% 1).unwrap_or(Part { start: 0, end: 0, next: 0 })
+}
+
+// Records that a function replaces the part of its parameter `param` that `path`
+// leads to. Returns whether that is news.
+fn add_part(inout table: Replaced, param: u32, in path: ChunkSeq[u32]) -> bool {
+    let count = if path.len() < MAX_FIELDS {
+        path.len()
+    } else {
+        MAX_FIELDS
+    };
+    let mut entry = first_part(in table, param);
+    while entry != 0 {
+        let part = part_at(in table, entry);
+        let length = part.end -% part.start;
+        let mut holds = length <= count;
+        for i in 0..length {
+            holds = holds && u32_at(in table.fields, part.start +% i) == u32_at(in path, i);
+        }
+        if holds {
+            return false;
+        }
+        entry = part.next;
+    }
+    let start = table.fields.len();
+    for i in 0..count {
+        table.fields.push(u32_at(in path, i));
+    }
+    let next = first_part(in table, param);
+    table.parts.push(Part { start, end: start +% count, next });
+    table.first.try_set(widen_u64(param), table.parts.len())
+}
+
+// The parts of its parameters that each function replaces, itself or through a
+// call.
 fn replaced_params(inout ck: Ck) -> Replaced {
     let mut table = empty_table();
     let count = ck.params.len();
-    table.params.resize(count, false);
+    table.first.resize(count, 0);
     table.next.resize(count, 0);
     for i in 0..count {
         let name = widen_u64(ck.param(i).name);
@@ -260,9 +347,10 @@ fn replaced_params(inout ck: Ck) -> Replaced {
         let _ = table.next.try_set(i, table.heads.try_get(name).unwrap_or(0));
         let _ = table.heads.try_set(name, wrapping_u32(i) +% 1);
     }
-    // Pairs of a parameter and the callee's parameter it is passed on to.
+    // Parameters, and what each is replaced by that a callee does.
     let mut lent = no_params();
-    let mut to = no_params();
+    let mut by = ChunkSeq::new[Replacement]();
+    let mut path = no_params();
     let mut found = ChunkSeq::new[Replacement]();
     for i in 0..ck.exs.len() {
         let e = wrapping_u32(i);
@@ -278,21 +366,26 @@ fn replaced_params(inout ck: Ck) -> Replaced {
                 continue;
             }
             if one.callee == NONE32 || one.callee == UNKNOWN_PARAM {
-                let _ = table.params.try_set(widen_u64(index), true);
+                let _ = place_path(in ck, one, inout path);
+                let _ = add_part(inout table, index, in path);
             } else {
                 lent.push(index);
-                to.push(one.callee);
+                by.push(one);
             }
         }
     }
     loop {
         let mut changed = false;
         for i in 0..lent.len() {
-            let from = widen_u64(u32_at(in lent, i));
-            if !table.params.try_get(from).unwrap_or(false)
-                && table.params.try_get(widen_u64(u32_at(in to, i))).unwrap_or(false)
-            {
-                changed = table.params.try_set(from, true);
+            let Option::Some(one) = by.try_get(i) else {
+                break;
+            };
+            let mut entry = first_part(in table, one.callee);
+            while entry != 0 {
+                let part = part_at(in table, entry);
+                part_path(in ck, in table, one, part, inout path);
+                changed = add_part(inout table, u32_at(in lent, i), in path) || changed;
+                entry = part.next;
             }
         }
         if !changed {
@@ -302,9 +395,10 @@ fn replaced_params(inout ck: Ck) -> Replaced {
     table
 }
 
-// Whether the clause's use `used` of a binding reads storage that the replacement
-// `one` of the binding frees: another field and a copy field stay as they were.
-fn reads_replaced(in ck: Ck, one: Replacement, used: u32) -> bool {
+// Whether the clause's use `used` of a binding reads storage that replacing the
+// part of the binding at `replaced` frees: another field and a copy field stay as
+// they were.
+fn reads_replaced(in ck: Ck, in replaced: ChunkSeq[u32], used: u32) -> bool {
     let read = mention_place(in ck, used);
     let ty = ex_type(in ck, read);
     if ty != NONE32
@@ -313,20 +407,14 @@ fn reads_replaced(in ck: Ck, one: Replacement, used: u32) -> bool {
     {
         return false;
     }
-    // A `match` arm's name for a part of the binding has no path from it.
-    if place_root(in ck, one.place) != one.root || root_site(in ck, one.place) != one.site {
-        return true;
-    }
-    let mut replaced = no_params();
     let mut path = no_params();
-    place_of(in ck, one.place, inout replaced);
     place_of(in ck, read, inout path);
     paths_overlap(in replaced, in path)
 }
 
-// The first use in a clause of `around` of what the replacement `one` frees, or
-// NONE32.
-fn clause_use(in ck: Ck, around: Ex, one: Replacement) -> u32 {
+// The first use in a clause of `around` of what replacing the part of the binding
+// of `one` at `replaced` frees, or NONE32.
+fn clause_use(in ck: Ck, around: Ex, one: Replacement, in replaced: ChunkSeq[u32]) -> u32 {
     let mut first = NONE32;
     let mut next = id_at(in ck.name_heads, widen_u64(one.root));
     while let Option::Some(used) = next {
@@ -335,7 +423,7 @@ fn clause_use(in ck: Ck, around: Ex, one: Replacement) -> u32 {
         if ex_site(in ck, used) == one.site
             && clause_holding(in ck, around, name) != NONE64
             && (first == NONE32 || name.start < ck.ex_start(first))
-            && reads_replaced(in ck, one, used)
+            && reads_replaced(in ck, in replaced, used)
         {
             first = used;
         }
@@ -349,6 +437,7 @@ pub fn handler_loan_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
     let mut table = empty_table();
     let mut known = false;
     let mut made = ChunkSeq::new[Replacement]();
+    let mut path = no_params();
     for i in 0..ck.exs.len() {
         if ck.ex_kind(wrapping_u32(i)) != E_HANDLE {
             continue;
@@ -367,17 +456,26 @@ pub fn handler_loan_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
                 if one.site >= around.start && one.site < around.end {
                     continue;
                 }
-                let used = clause_use(in ck, around, one);
+                let _ = place_path(in ck, one, inout path);
+                let mut used = clause_use(in ck, around, one, in path);
                 if used == NONE32 {
                     continue;
                 }
-                if one.callee != NONE32 && one.callee != UNKNOWN_PARAM {
-                    if !known {
-                        table = replaced_params(inout ck);
-                        known = true;
+                if one.callee != NONE32 && one.callee != UNKNOWN_PARAM && !known {
+                    table = replaced_params(inout ck);
+                    known = true;
+                }
+                // The callee may replace less than the whole argument.
+                if widen_u64(one.callee) < table.first.len() {
+                    used = NONE32;
+                    let mut entry = first_part(in table, one.callee);
+                    while entry != 0 && used == NONE32 {
+                        let part = part_at(in table, entry);
+                        part_path(in ck, in table, one, part, inout path);
+                        used = clause_use(in ck, around, one, in path);
+                        entry = part.next;
                     }
-                    let replaces = table.params.try_get(widen_u64(one.callee)).unwrap_or(true);
-                    if !replaces {
+                    if used == NONE32 {
                         continue;
                     }
                 }
