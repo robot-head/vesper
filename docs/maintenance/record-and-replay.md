@@ -571,6 +571,13 @@ mark them:
   row there to differ, and names a row that starts to match
   (`cli declined row 7 now matches the recording: move it to cli.calls`).
 
+A row of either form also ends with a result token `a<16 hex digits>`, the
+digest of the status, standard output and standard error that the compiler
+gives today. The row fails when the answer changes while still differing from
+the recording, and when the token is missing. The failure prints
+`cli row's answer token: a...`: check the new answer, then put that token in the
+row.
+
 A row that cannot run at all (no scratch directory, fixture files not written,
 compiler not started) is not a decline: it fails the replay.
 
