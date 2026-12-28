@@ -1,12 +1,7 @@
-// One thread serves many connections, each over HTTP/1.1 or, for a client that
-// opens with its preface, HTTP/2 without TLS (RFC 9113 section 3.3). Each turn waits for a socket to be
+// One thread serves many connections. Each turn waits for a socket to be
 // ready, reads what arrived, calls the handler for every whole request and
 // writes what the peer will take. The handler runs on that thread, so a slow
 // one delays the other connections.
-//
-// Over HTTP/2 the handler is called once for each stream's request, and the
-// server's own refusals end the stream, not the connection. A response that
-// closes the connection sends GOAWAY, and the streams already open finish.
 //
 // A connection that upgrades to a WebSocket leaves HTTP: its bytes go to a
 // frame reader, and `serve_websocket` calls the program for its messages.
@@ -36,7 +31,6 @@ use @vesper/prism-http1::connection::{
     connection_retained_bytes,
     connection_state,
     connection_submit,
-    request_id,
 };
 use @vesper/prism-http1::defaults::{default_connection_limits, default_target_limits};
 use @vesper/prism-http1::response::{
@@ -47,22 +41,6 @@ use @vesper/prism-http1::response::{
     response_new,
 };
 use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
-use @vesper/prism-http2::HTTP2_CLIENT_PREFACE;
-use @vesper/prism-http2::connection::{
-    Http2Connection,
-    Http2Request,
-    http2_compact,
-    http2_connection,
-    http2_finished,
-    http2_flush,
-    http2_next_request,
-    http2_open_streams,
-    http2_preface_prefix,
-    http2_receive,
-    http2_receiving,
-    http2_retained_bytes,
-    http2_shutdown,
-};
 use @vesper/prism-response::{ResponseContext, ResponseLimits};
 use @vesper/prism-target::{TargetError, TargetLimits};
 use @vesper/prism-websocket::{
@@ -95,13 +73,11 @@ use @vesper/tcp::{
     wait_readable,
     wait_set,
 };
-use self::http2::{h2_limits, h2_refuse, h2_reply, h2_request};
 use self::responder::{HeadersPending, Responder, ResponseSent, responder_new, response_sent_take};
 use self::websocket::{WsEvent, WsReply, WsSession, ws_reply_take, ws_session_new};
 
 const READ_BYTES: u64 = 65536;
 const MAX_CONNECTIONS: u64 = 1024;
-const MAX_STREAMS: u64 = 100;
 const REQUEST_MS: u64 = 30000;
 const IDLE_MS: u64 = 60000;
 // How long a closed connection is read and discarded, so that the peer gets
@@ -127,8 +103,6 @@ pub copy struct ServerConfig {
     pub connection: ConnectionLimits,
     pub target: TargetLimits,
     pub max_connections: u64,
-    // The most requests an HTTP/2 connection has open at once.
-    pub max_streams: u64,
     // A request has this long, from its first byte, to arrive whole. 0 is
     // forever.
     pub request_ms: u64,
@@ -144,7 +118,6 @@ pub fn server_config() -> ServerConfig {
         connection: default_connection_limits(),
         target: default_target_limits(),
         max_connections: MAX_CONNECTIONS,
-        max_streams: MAX_STREAMS,
         request_ms: REQUEST_MS,
         idle_ms: IDLE_MS,
         max_message_bytes: MAX_MESSAGE_BYTES,
@@ -192,10 +165,6 @@ struct Client {
     // When the request that is now arriving started, or 0.
     partial_ms: u64,
     peer_ended: bool,
-    // Whether the first bytes have shown which protocol the client speaks.
-    sniffed: bool,
-    // The connection of a client that speaks HTTP/2, else none.
-    h2: ChunkSeq[Http2Connection],
     // Everything is sent and sending is shut: waiting for the peer to close.
     lingering: bool,
     dead: bool,
@@ -440,8 +409,7 @@ fn server_turn[S, e: eff](
             Option::Some(client) => {
                 let reading = client_wants_input(in client, server.config);
                 let writing = connection_pending_len(in client.http) > 0
-                    || unsent(in client.socket) > 0
-                    || h2_unsent(in client) > 0;
+                    || unsent(in client.socket) > 0;
                 let _ = wait_add(inout server.set, client.fd, reading, writing);
             },
             Option::None => {},
@@ -487,20 +455,9 @@ fn server_turn[S, e: eff](
     Result::Ok(())
 }
 
-// The bytes of an HTTP/2 connection that the socket has not taken.
-fn h2_unsent(in client: Client) -> u64 {
-    match client.h2.try_get(0) {
-        Option::Some(h2) => h2.output.len() -% h2.sent,
-        Option::None => 0,
-    }
-}
-
 fn client_wants_input(in client: Client, config: ServerConfig) -> bool {
-    if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
+    if client.peer_ended || !client.input.is_empty() {
         return false;
-    }
-    if !client.h2.is_empty() {
-        return client.lingering || h2_unsent(in client) < config.connection.max_outbound_bytes;
     }
     if !client.socket.upgraded || client.lingering {
         return true;
@@ -674,8 +631,6 @@ fn server_accept(
                         active_ms: now,
                         partial_ms: 0,
                         peer_ended: false,
-                        sniffed: false,
-                        h2: ChunkSeq::new[Http2Connection](),
                         lingering: false,
                         dead: false,
                     },
@@ -703,20 +658,6 @@ fn client_serve[S, e: eff](
     if readable {
         client_read(inout client, now);
     }
-    client_sniff(inout client, config);
-    if !client.sniffed {
-        client_settle(inout client, config, now);
-        return;
-    }
-    match client.h2.pop() {
-        Option::Some(connection) => {
-            let mut h2 = connection;
-            h2_serve(inout client, inout h2, inout state, handler, config, now);
-            client.h2.push(sink h2);
-            return;
-        },
-        Option::None => {},
-    }
     if client.socket.upgraded {
         socket_take(inout client, now);
         client_write(inout client, now);
@@ -732,210 +673,6 @@ fn client_serve[S, e: eff](
         client.partial_ms = 0;
     }
     client_settle(inout client, config, now);
-}
-
-// HTTP/2 with prior knowledge starts with a preface that no HTTP/1.1 request
-// does. Until there is enough to tell, the input is held.
-fn client_sniff(inout client.{h2, input, peer_ended, sniffed}: Client, config: ServerConfig) {
-    if client.sniffed {
-        return;
-    }
-    if !client.input.is_empty() && http2_preface_prefix(in client.input.as_slice()) {
-        if client.input.len() >= HTTP2_CLIENT_PREFACE.as_bytes().len() {
-            client.h2.push(http2_connection(h2_limits(config.connection, config.max_streams)));
-        } else if !client.peer_ended {
-            return;
-        }
-        client.sniffed = true;
-    } else {
-        client.sniffed = !client.input.is_empty() || client.peer_ended;
-    }
-}
-
-// `client_serve` for a client that speaks HTTP/2.
-fn h2_serve[S, e: eff](
-    inout client.{active_ms, dead, fd, id, input, lingering, partial_ms, peer_ended, taken}: Client,
-    inout h2: Http2Connection,
-    inout state: S,
-    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
-        e
-    ],
-    config: ServerConfig,
-    now: u64,
-) eff [Ffi[TcpNet], e] {
-    if !client.input.is_empty() {
-        http2_receive(inout h2, in client.input.as_slice());
-        client.input.clear();
-    }
-    // A full queue stops the requests behind it; once the socket has taken
-    // some, they go on.
-    loop {
-        h2_write(inout client, inout h2, now);
-        let answered = h2_answer(inout h2, inout state, handler, config, client.id);
-        h2_write(inout client, inout h2, now);
-        if answered == 0 {
-            break;
-        }
-        client.partial_ms = 0;
-    }
-    h2_settle(inout client, inout h2, config, now);
-}
-
-fn h2_has_room(in h2: Http2Connection, config: ServerConfig) -> bool {
-    http2_retained_bytes(in h2) +% config.connection.response.max_total_bytes
-        <= config.connection.max_outbound_bytes
-}
-
-// Call the handler for the requests that are whole, and answer how many.
-fn h2_answer[S, e: eff](
-    inout h2: Http2Connection,
-    inout state: S,
-    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
-        e
-    ],
-    config: ServerConfig,
-    client: u64,
-) -> u64 eff [e] {
-    let mut answered: u64 = 0;
-    while h2_has_room(in h2, config) {
-        match http2_next_request(inout h2) {
-            Option::Some(request) => {
-                h2_stream(inout h2, inout state, handler, sink request, config, client);
-                answered = answered +% 1;
-            },
-            Option::None => break,
-        }
-    }
-    answered
-}
-
-fn h2_stream[S, e: eff](
-    inout h2.{
-        buffered,
-        credit,
-        failed,
-        highest,
-        output,
-        peer_frame,
-        sent,
-        shut,
-        shut_at,
-        streams,
-        table_dropped
-    }: Http2Connection,
-    inout state: S,
-    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
-        e
-    ],
-    sink request: Http2Request,
-    config: ServerConfig,
-    client: u64,
-) eff [e] {
-    let stream = request.stream;
-    match parsed_request(sink h2_request(sink request), config.target) {
-        Parsing::ParsedWell(parsed) => {
-            let head = parsed.request.head.is_head;
-            let id = request_id(client, widen_u64(stream));
-            let sent = handler(inout state, in parsed, sink responder_new(id));
-            let (_, response, upgrade) = response_sent_take(sink sent);
-            if !upgrade.is_empty() {
-                h2_refuse(inout h2, stream, NOT_IMPLEMENTED);
-            } else if !h2_reply(inout h2, stream, in response, head, config.connection.response) {
-                h2_refuse(inout h2, stream, INTERNAL_ERROR);
-            } else if response.close {
-                http2_shutdown(inout h2);
-            }
-        },
-        Parsing::ParsedBadly(_, error) => h2_refuse(inout h2, stream, target_status(error)),
-    }
-}
-
-// Send what the socket will take, framing more of the bodies as it does.
-fn h2_write(
-    inout client.{active_ms, dead, fd}: Client,
-    inout h2.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
-    now: u64,
-) eff [Ffi[TcpNet]] {
-    while !client.dead {
-        http2_flush(inout h2);
-        let before = h2.sent;
-        if before == h2.output.len() {
-            break;
-        }
-        match socket_transmit(client.fd, in h2.output.as_slice(), inout h2.sent) {
-            Result::Ok(_) => {},
-            Result::Err(_) => {
-                client.dead = true;
-            },
-        }
-        let moved = h2.sent != before;
-        let full = h2.sent < h2.output.len();
-        http2_compact(inout h2);
-        if moved {
-            client.active_ms = now;
-        }
-        if full {
-            break;
-        }
-    }
-}
-
-// Close what is finished or too slow.
-fn h2_settle(
-    inout client.{active_ms, dead, fd, input, lingering, partial_ms, peer_ended, taken}: Client,
-    inout h2: Http2Connection,
-    config: ServerConfig,
-    now: u64,
-) eff [Ffi[TcpNet]] {
-    if client.dead {
-        return;
-    }
-    let idle = now -% client.active_ms;
-    if client.lingering {
-        client.dead = client.peer_ended || idle >= LINGER_MS;
-        return;
-    }
-    let drained = h2.sent == h2.output.len();
-    if drained && client.peer_ended {
-        // No window can open for what is still to be sent.
-        client.dead = true;
-        return;
-    }
-    if drained && http2_finished(in h2) {
-        client_linger(inout client, now);
-        return;
-    }
-    let quiet = config.idle_ms != 0 && idle >= config.idle_ms;
-    if quiet {
-        // A peer with nothing open is told that no request of its was lost.
-        if drained && http2_open_streams(in h2) == 0 {
-            http2_shutdown(inout h2);
-            h2_write(inout client, inout h2, now);
-            client_linger(inout client, now);
-        } else {
-            client.dead = true;
-        }
-        return;
-    }
-    // Input the server is not ready for is not the peer's delay.
-    let arriving = http2_receiving(in h2) && h2_has_room(in h2, config);
-    client_time_request(inout client, arriving, config, now);
-}
-
-// Close a connection whose request has been arriving for too long.
-fn client_time_request(
-    inout client.{dead, partial_ms}: Client,
-    arriving: bool,
-    config: ServerConfig,
-    now: u64,
-) {
-    if !arriving {
-        client.partial_ms = 0;
-    } else if client.partial_ms == 0 {
-        client.partial_ms = now;
-    } else if config.request_ms != 0 && now -% client.partial_ms >= config.request_ms {
-        client.dead = true;
-    }
 }
 
 // Give the bytes of an upgraded connection to its frame reader.
@@ -964,12 +701,11 @@ fn client_read(
         http.decoder.core.ended,
         input,
         lingering,
-        peer_ended,
-        sniffed
+        peer_ended
     }: Client,
     now: u64,
 ) eff [Ffi[TcpNet]] {
-    if client.peer_ended || (client.sniffed && !client.input.is_empty()) {
+    if client.peer_ended || !client.input.is_empty() {
         return;
     }
     match socket_receive(client.fd, inout client.input, READ_BYTES) {
@@ -1097,15 +833,13 @@ fn request_answer[S, e: eff](
                 client_fail(inout client, id, INTERNAL_ERROR);
             }
         },
-        Parsing::ParsedBadly(_, error) => client_fail(inout client, id, target_status(error)),
-    }
-}
-
-// The status that answers a target that does not decode.
-fn target_status(error: TargetError) -> u64 {
-    match error {
-        TargetError::TargetTooLong => URI_TOO_LONG,
-        _ => BAD_REQUEST,
+        Parsing::ParsedBadly(_, error) => {
+            let status = match error {
+                TargetError::TargetTooLong => URI_TOO_LONG,
+                _ => BAD_REQUEST,
+            };
+            client_fail(inout client, id, status);
+        },
     }
 }
 
@@ -1266,7 +1000,7 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
         socket_settle(inout client, config, now);
         return;
     }
-    if connection_state(in client.http) == ConnectionState::ConnectionClosed
+    if connection_state(in client.http) == ConnectionState::Closed
         && connection_pending_len(in client.http) == 0
     {
         if client.peer_ended {
@@ -1283,7 +1017,13 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
     // Input the server is not ready for is not the peer's delay.
     let arriving = connection_buffered_input(in client.http) > 0
         && client_has_room(in client, config.connection);
-    client_time_request(inout client, arriving, config, now);
+    if !arriving {
+        client.partial_ms = 0;
+    } else if client.partial_ms == 0 {
+        client.partial_ms = now;
+    } else if config.request_ms != 0 && now -% client.partial_ms >= config.request_ms {
+        client.dead = true;
+    }
 }
 
 fn socket_settle(

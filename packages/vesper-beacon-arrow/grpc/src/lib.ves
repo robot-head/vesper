@@ -1,7 +1,48 @@
 // Sequential bidirectional gRPC calls on one HTTP/2 connection. The I/O
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
-use @vesper/prism-hpack::encoder::{hpack_write_string, hpack_write_string_length};
+use self::protocol::{
+    PREFACE,
+    ZERO_TABLE_DISABLE_PUSH,
+    ZERO_TABLE_ONE_STREAM,
+    STATUS_OK_INDEX,
+    STATUS_NAME,
+    FIRST_STREAM,
+    STREAM_STEP,
+    MAX_FRAME,
+    WINDOW,
+    MAX_MESSAGE,
+    HPACK_ENTRY_OVERHEAD,
+    SETTINGS,
+    SETTING_BYTES,
+    SETTING_ID_BYTES,
+    MAX_CONCURRENT,
+    MAX_STREAMS,
+    push_number,
+    PATH_START,
+    ZERO_TABLE,
+    POST,
+    HTTPS,
+    AUTHORITY_NAME,
+    PATH_NAME,
+    TE_TRAILERS,
+    IDENTITY,
+    ZERO,
+    BASE,
+    STATUS_DIGITS,
+    MAX_STATUS,
+    UNSET,
+    smaller,
+    octet,
+    valid,
+    literal,
+    literal_size,
+    begin_headers,
+    write_mime,
+    replenish,
+    same,
+    LITERAL_NAME,
+};
 use @vesper/beacon-arrow::{
     otap_frame_header_parse,
     otap_pb_scan_batch,
@@ -20,57 +61,17 @@ use @vesper/prism-hpack::{
     hpack_zero_decoder,
 };
 use @vesper/prism-http2::{
-    HTTP2_CLIENT_PREFACE,
     HTTP2_CONTINUATION_FRAME,
     HTTP2_DATA_FRAME,
     HTTP2_END_HEADERS,
     HTTP2_END_STREAM,
     HTTP2_HEADERS_FRAME,
-    HTTP2_INITIAL_WINDOW,
-    HTTP2_MAX_CONCURRENT_STREAMS,
-    HTTP2_SETTINGS_FRAME,
-    HTTP2_SETTING_BYTES,
-    HTTP2_SETTING_ID_BYTES,
     HTTP2_STREAM_ID_MASK,
     Http2StreamReader,
     append_http2_frame_header,
-    append_http2_number,
-    append_http2_window_update,
     finish_http2_frame,
 };
 use self::encoding::{codec, encoding_headers, envelope, expand};
-use self::protocol::{
-    AUTHORITY_NAME,
-    BASE,
-    FIRST_STREAM,
-    HPACK_ENTRY_OVERHEAD,
-    HTTPS,
-    IDENTITY,
-    LITERAL_NAME,
-    MAX_FRAME,
-    MAX_MESSAGE,
-    MAX_STATUS,
-    MAX_STREAMS,
-    PATH_NAME,
-    PATH_START,
-    POST,
-    STATUS_DIGITS,
-    STATUS_NAME,
-    STATUS_OK_INDEX,
-    STREAM_STEP,
-    TE_TRAILERS,
-    UNSET,
-    ZERO,
-    ZERO_TABLE,
-    ZERO_TABLE_DISABLE_PUSH,
-    ZERO_TABLE_ONE_STREAM,
-    begin_headers,
-    octet,
-    same,
-    smaller,
-    valid,
-    write_mime,
-};
 use self::reason::{GRPC_MESSAGE, encode_reason_literal, reason_limit};
 use self::receive::receive;
 use self::streams::Stream;
@@ -460,8 +461,8 @@ pub fn call_dynamic(max_message: u64, server: bool) -> Call {
 
 fn initial_settings(inout control: ChunkSeq[u8], in payload: Slice[u8], dynamic: bool) {
     // Omit SETTINGS_HEADER_TABLE_SIZE to retain the initial capacity.
-    let start: u64 = if dynamic { HTTP2_SETTING_BYTES } else { 0 };
-    append_http2_frame_header(inout control, 0, payload.len() -% start, HTTP2_SETTINGS_FRAME, 0);
+    let start: u64 = if dynamic { SETTING_BYTES } else { 0 };
+    append_http2_frame_header(inout control, 0, payload.len() -% start, SETTINGS, 0);
     control.extend(in payload[start..payload.len()]);
 }
 
@@ -470,7 +471,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
     if server {
         initial_settings(inout control, in ZERO_TABLE_ONE_STREAM.as_bytes(), dynamic);
     } else {
-        control.extend(in HTTP2_CLIENT_PREFACE.as_bytes());
+        control.extend(in PREFACE.as_bytes());
         initial_settings(inout control, in ZERO_TABLE_DISABLE_PUSH.as_bytes(), dynamic);
     }
     Call {
@@ -509,9 +510,9 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         consumed: 0,
         unsent: ChunkSeq::new[u8](),
         offset: 0,
-        connection: HTTP2_INITIAL_WINDOW,
-        initial: HTTP2_INITIAL_WINDOW,
-        credit: wrapping_i64(HTTP2_INITIAL_WINDOW),
+        connection: WINDOW,
+        initial: WINDOW,
+        credit: wrapping_i64(WINDOW),
         max_payload: MAX_FRAME,
         max_message: smaller(max_message, MAX_MESSAGE),
         settings: false,
@@ -536,9 +537,9 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
 pub fn call_serve(max_message: u64) -> Call {
     let mut c = connection(max_message, true, true);
     let mut control = ChunkSeq::new[u8]();
-    append_http2_frame_header(inout control, 0, HTTP2_SETTING_BYTES, HTTP2_SETTINGS_FRAME, 0);
-    append_http2_number(inout control, HTTP2_MAX_CONCURRENT_STREAMS, HTTP2_SETTING_ID_BYTES);
-    append_http2_number(inout control, MAX_STREAMS, HTTP2_SETTING_BYTES -% HTTP2_SETTING_ID_BYTES);
+    append_http2_frame_header(inout control, 0, SETTING_BYTES, SETTINGS, 0);
+    push_number(inout control, MAX_CONCURRENT, SETTING_ID_BYTES);
+    push_number(inout control, MAX_STREAMS, SETTING_BYTES -% SETTING_ID_BYTES);
     c.control = control;
     c.multiplex = true;
     c
@@ -683,17 +684,17 @@ fn start_request(
     c.control.push(POST);
     c.control.push(scheme);
     c.control.push(AUTHORITY_NAME);
-    hpack_write_string(inout c.control, in authority);
+    literal(inout c.control, in authority);
     c.control.push(PATH_NAME);
-    hpack_write_string(inout c.control, in path);
+    literal(inout c.control, in path);
     write_mime(inout c.control, c.can_index, inout indexed);
     c.control.extend(in TE_TRAILERS.as_bytes());
     encoding_headers(inout c.control, c.outbound);
     if token.try_get(0) != Option::None {
         c.control.push(NEVER_INDEXED_LITERAL);
-        hpack_write_string(inout c.control, in AUTHORIZATION.as_bytes());
+        literal(inout c.control, in AUTHORIZATION.as_bytes());
         let prefix = BEARER_PREFIX.as_bytes();
-        hpack_write_string_length(inout c.control, prefix.len() +% token.len());
+        literal_size(inout c.control, prefix.len() +% token.len());
         c.control.extend(in prefix);
         c.control.extend(in token);
     }
@@ -761,7 +762,7 @@ pub fn call_reopen(
         return RECONNECT;
     }
     if c.consumed > 0 {
-        append_http2_window_update(inout c.control, 0, c.consumed);
+        replenish(inout c.control, 0, c.consumed);
         c.consumed = 0;
     }
     c.stream_consumed = 0;
@@ -1118,11 +1119,11 @@ pub fn call_drain(
     wire.extend(in c.control.as_slice());
     c.control.clear();
     if c.consumed > 0 {
-        append_http2_window_update(inout wire, 0, c.consumed);
+        replenish(inout wire, 0, c.consumed);
         c.consumed = 0;
     }
     if c.stream_consumed > 0 {
-        append_http2_window_update(inout wire, c.reader.stream_id, c.stream_consumed);
+        replenish(inout wire, c.reader.stream_id, c.stream_consumed);
         c.stream_consumed = 0;
     }
     if c.offset < c.unsent.len() && c.connection > 0 && c.credit > 0 && c.status == UNSET {
@@ -1938,7 +1939,7 @@ fn finish(
             return BAD_MESSAGE;
         }
         block.push(LITERAL_NAME);
-        hpack_write_string(inout block, in GRPC_MESSAGE.as_bytes());
+        literal(inout block, in GRPC_MESSAGE.as_bytes());
         if !encode_reason_literal(inout block, in reason, limit) {
             return OVER_LIMIT;
         }

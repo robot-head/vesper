@@ -3,41 +3,13 @@
 // the shared HPACK decoder, and connection-wide CONTINUATION exclusivity.
 use @vesper-std/sugar::guard;
 pub const HTTP2_FRAME_HEADER_BYTES: u64 = 9;
-// What a client sends first on a connection (RFC 9113 section 3.4).
-pub const HTTP2_CLIENT_PREFACE: Str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub const HTTP2_STREAM_ID_MASK: u32 = 2147483647;
 pub const HTTP2_DATA_FRAME: u8 = 0;
 pub const HTTP2_HEADERS_FRAME: u8 = 1;
-pub const HTTP2_PRIORITY_FRAME: u8 = 2;
 pub const HTTP2_RESET_FRAME: u8 = 3;
-pub const HTTP2_SETTINGS_FRAME: u8 = 4;
-pub const HTTP2_PUSH_PROMISE_FRAME: u8 = 5;
-pub const HTTP2_PING_FRAME: u8 = 6;
-pub const HTTP2_GOAWAY_FRAME: u8 = 7;
-pub const HTTP2_WINDOW_UPDATE_FRAME: u8 = 8;
 pub const HTTP2_CONTINUATION_FRAME: u8 = 9;
 pub const HTTP2_END_STREAM: u8 = 1;
 pub const HTTP2_END_HEADERS: u8 = 4;
-// On SETTINGS and PING.
-pub const HTTP2_ACK: u8 = 1;
-
-pub const HTTP2_HEADER_TABLE_SIZE: u64 = 1;
-pub const HTTP2_ENABLE_PUSH: u64 = 2;
-pub const HTTP2_MAX_CONCURRENT_STREAMS: u64 = 3;
-pub const HTTP2_INITIAL_WINDOW_SIZE: u64 = 4;
-pub const HTTP2_MAX_FRAME_SIZE: u64 = 5;
-pub const HTTP2_MAX_HEADER_LIST_SIZE: u64 = 6;
-// A SETTINGS entry: an identifier and a value.
-pub const HTTP2_SETTING_BYTES: u64 = 6;
-pub const HTTP2_SETTING_ID_BYTES: u64 = 2;
-
-pub const HTTP2_PING_BYTES: u64 = 8;
-pub const HTTP2_GOAWAY_BYTES: u64 = 8;
-pub const HTTP2_STREAM_ID_BYTES: u64 = 4;
-pub const HTTP2_ERROR_CODE_BYTES: u64 = 4;
-pub const HTTP2_INCREMENT_BYTES: u64 = 4;
-pub const HTTP2_INITIAL_WINDOW: u64 = 65535;
-pub const HTTP2_MAX_WINDOW: u64 = 2147483647;
 
 const LENGTH_FIELD_BYTES: u64 = 3;
 const STREAM_FIELD_BYTES: u64 = 4;
@@ -99,34 +71,12 @@ pub fn valid_http2_frame_size(max_frame_payload: u64) -> bool {
     max_frame_payload >= MIN_FRAME_PAYLOAD && max_frame_payload <= MAX_FRAME_PAYLOAD
 }
 
-// Append the low `width` bytes of `value`, the highest first.
-pub fn append_http2_number(inout output: ChunkSeq[u8], value: u64, width: u64) {
+fn push_be(inout output: ChunkSeq[u8], value: u64, width: u64) {
     for index in 0..width {
         let remaining = width -% (index +% 1);
         let shift = wrapping_u32(remaining) *% BITS_PER_BYTE;
         output.push(wrapping_u8(wrapping_shr_u64(value, shift)));
     }
-}
-
-// The big-endian number in `bytes`.
-pub fn http2_number(in bytes: Slice[u8]) -> u64 {
-    let mut value: u64 = 0;
-    for byte in bytes {
-        value = wrapping_shl_u64(value, BITS_PER_BYTE) | widen_u64(byte);
-    }
-    value
-}
-
-// Credit `increment` bytes to a stream, or to the connection with stream 0.
-pub fn append_http2_window_update(inout output: ChunkSeq[u8], stream_id: u32, increment: u64) {
-    append_http2_frame_header(
-        inout output,
-        stream_id,
-        HTTP2_INCREMENT_BYTES,
-        HTTP2_WINDOW_UPDATE_FRAME,
-        0,
-    );
-    append_http2_number(inout output, increment, HTTP2_INCREMENT_BYTES);
 }
 
 // Append a frame header for a caller-validated payload length and stream ID.
@@ -137,10 +87,10 @@ pub fn append_http2_frame_header(
     kind: u8,
     flags: u8,
 ) {
-    append_http2_number(inout output, length, LENGTH_FIELD_BYTES);
+    push_be(inout output, length, LENGTH_FIELD_BYTES);
     output.push(kind);
     output.push(flags);
-    append_http2_number(inout output, widen_u64(stream_id), STREAM_FIELD_BYTES);
+    push_be(inout output, widen_u64(stream_id), STREAM_FIELD_BYTES);
 }
 
 // Complete a header reserved before appending a payload of unknown length.
@@ -232,9 +182,7 @@ pub fn http2_stream_ended(in reader: Http2StreamReader) -> bool {
     reader.ended
 }
 
-// The payload of a HEADERS, CONTINUATION or DATA frame at the start of
-// `bytes`, past its padding and priority fields.
-pub fn http2_frame_payload(
+fn stream_frame_payload(
     frame: Http2Frame,
     in bytes: Slice[u8],
 ) -> Result[(u64, u64), Http2FrameError] {
@@ -307,7 +255,7 @@ pub fn read_http2_stream_frame(
         },
         _ => return Result::Err(Http2FrameError::Http2UnsupportedStreamFrame),
     };
-    let (payload_start, payload_end) = http2_frame_payload(frame, in bytes)?;
+    let (payload_start, payload_end) = stream_frame_payload(frame, in bytes)?;
     let headers = kind != Http2StreamFrameKind::Http2Data;
     let end_headers = headers && (frame.flags & HTTP2_END_HEADERS) != 0;
     let frame_ends_stream = (frame.flags & HTTP2_END_STREAM) != 0;
