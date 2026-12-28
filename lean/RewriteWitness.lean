@@ -34,15 +34,22 @@ abbrev Sem (k : Kind) := Env k → Option (Value k)
 -- a catch-all arm that stands for other constructors, `omega`, `xs[i]?` and
 -- `&&&` on `Nat` each bring in `Classical.choice`. So matches here name every
 -- constructor, and lookups, masks and arithmetic bounds are spelled out.
+-- Bounds of the 64-bit kinds.
+private abbrev wordBits : Nat := 64
+private abbrev wordModulus : Nat := 2 ^ wordBits
+private abbrev signBit : Nat := 2 ^ (wordBits - 1)
+private abbrev i64Min : Int := -(signBit : Int)
+private abbrev i64Max : Int := (signBit : Int) - 1
+
 private def lower : Kind → Int
-  | .i64 => -9223372036854775808
+  | .i64 => i64Min
   | .u8 | .u32 | .u64 => 0
 
 private def upper : Kind → Int
   | .u8 => 255
   | .u32 => 4294967295
   | .u64 => 18446744073709551615
-  | .i64 => 9223372036854775807
+  | .i64 => i64Max
 
 def Fits (k : Kind) (n : Int) : Prop := lower k ≤ n ∧ n ≤ upper k
 
@@ -58,51 +65,51 @@ def literalValue (k : Kind) (n : Int) (h : Fits k n) : Value k :=
   let _ := h
   ⟨BitVec.ofInt k.width n⟩
 
-private theorem signedNatBounds (n : Nat) (h : n < 18446744073709551616) :
-    -9223372036854775808 ≤
-      (if 2 * n < 18446744073709551616 then (n : Int) else (n : Int) - 18446744073709551616) ∧
-    (if 2 * n < 18446744073709551616 then (n : Int) else (n : Int) - 18446744073709551616)
-      ≤ 9223372036854775807 := by
-  by_cases hc : 2 * n < 18446744073709551616
+private theorem signedNatBounds (n : Nat) (h : n < wordModulus) :
+    i64Min ≤
+      (if 2 * n < wordModulus then (n : Int) else (n : Int) - wordModulus) ∧
+    (if 2 * n < wordModulus then (n : Int) else (n : Int) - wordModulus)
+      ≤ i64Max := by
+  by_cases hc : 2 * n < wordModulus
   · simp only [ite_eq_left hc]
-    have top : n ≤ 9223372036854775807 :=
+    have top : n ≤ signBit - 1 :=
       Nat.le_of_lt_succ (Nat.lt_of_not_le fun big =>
         Nat.not_lt_of_le (Nat.mul_le_mul_left 2 big) hc)
-    exact ⟨Int.le_trans (by decide : (-9223372036854775808 : Int) ≤ 0) (Int.natCast_nonneg n),
+    exact ⟨Int.le_trans (by decide : i64Min ≤ 0) (Int.natCast_nonneg n),
       Int.ofNat_le.mpr top⟩
   · simp only [ite_eq_right hc]
-    have bottom : 9223372036854775808 ≤ n :=
+    have bottom : signBit ≤ n :=
       Nat.le_of_not_lt fun small => hc
         (Nat.lt_of_le_of_lt (Nat.mul_le_mul_left 2 (Nat.le_of_lt_succ small)) (by decide))
-    exact ⟨Int.sub_le_sub_right (Int.ofNat_le.mpr bottom) 18446744073709551616,
-      Int.le_trans (Int.sub_le_sub_right (Int.ofNat_le.mpr (Nat.le_of_lt h)) 18446744073709551616)
+    exact ⟨Int.sub_le_sub_right (Int.ofNat_le.mpr bottom) wordModulus,
+      Int.le_trans (Int.sub_le_sub_right (Int.ofNat_le.mpr (Nat.le_of_lt h)) wordModulus)
         (by decide)⟩
 
-private theorem signedRoundtrip (n : Int) (lo : -9223372036854775808 ≤ n)
-    (hi : n ≤ 9223372036854775807) : (BitVec.ofInt 64 n).toInt = n := by
+private theorem signedRoundtrip (n : Int) (lo : i64Min ≤ n)
+    (hi : n ≤ i64Max) : (BitVec.ofInt wordBits n).toInt = n := by
   rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_ofInt]
   by_cases sign : 0 ≤ n
-  · have residue : n % ((2 ^ 64 : Nat) : Int) = n :=
+  · have residue : n % (wordModulus : Int) = n :=
       Int.emod_eq_of_lt sign (Int.lt_of_le_of_lt hi (by decide))
     rw [residue]
-    have small : 2 * n.toNat < 2 ^ 64 :=
+    have small : 2 * n.toNat < wordModulus :=
       Nat.lt_of_le_of_lt
         (Nat.mul_le_mul_left 2
           (Int.ofNat_le.mp (Int.le_trans (Int.le_of_eq (Int.toNat_of_nonneg sign)) hi)))
-        (by decide : 2 * 9223372036854775807 < 2 ^ 64)
+        (by decide : 2 * (signBit - 1) < wordModulus)
     rw [ite_eq_left small]
     exact Int.toNat_of_nonneg sign
-  · have low : (9223372036854775808 : Int) ≤ n + ((2 ^ 64 : Nat) : Int) :=
-      Int.add_le_add_right lo ((2 ^ 64 : Nat) : Int)
-    have nonneg : 0 ≤ n + ((2 ^ 64 : Nat) : Int) := Int.le_trans (by decide) low
-    have below : n + ((2 ^ 64 : Nat) : Int) < ((2 ^ 64 : Nat) : Int) :=
+  · have low : (signBit : Int) ≤ n + (wordModulus : Int) :=
+      Int.add_le_add_right lo (wordModulus : Int)
+    have nonneg : 0 ≤ n + (wordModulus : Int) := Int.le_trans (by decide) low
+    have below : n + (wordModulus : Int) < (wordModulus : Int) :=
       Int.lt_of_lt_of_le
-        (Int.add_lt_add_right (Int.not_le.mp sign) ((2 ^ 64 : Nat) : Int))
+        (Int.add_lt_add_right (Int.not_le.mp sign) (wordModulus : Int))
         (Int.le_of_eq (Int.zero_add _))
-    have residue : n % ((2 ^ 64 : Nat) : Int) = n + ((2 ^ 64 : Nat) : Int) :=
+    have residue : n % (wordModulus : Int) = n + (wordModulus : Int) :=
       (Int.add_emod_right n _).symm.trans (Int.emod_eq_of_lt nonneg below)
     rw [residue]
-    have big : ¬ 2 * (n + ((2 ^ 64 : Nat) : Int)).toNat < 2 ^ 64 :=
+    have big : ¬ 2 * (n + (wordModulus : Int)).toNat < wordModulus :=
       Nat.not_lt_of_le (Nat.mul_le_mul_left 2
         (Int.ofNat_le.mp (Int.le_trans low (Int.le_of_eq (Int.toNat_of_nonneg nonneg).symm))))
     rw [ite_eq_right big, Int.toNat_of_nonneg nonneg]
@@ -123,7 +130,7 @@ theorem value_fits {k : Kind} (v : Value k) : Fits k (toInt v) := by
     change 0 ≤ (v.bits.toNat : Int) ∧ (v.bits.toNat : Int) ≤ 18446744073709551615
     exact ⟨Int.natCast_nonneg _, Int.ofNat_le.mpr (Nat.le_of_lt_succ h)⟩
   | i64 =>
-    change -9223372036854775808 ≤ v.bits.toInt ∧ v.bits.toInt ≤ 9223372036854775807
+    change i64Min ≤ v.bits.toInt ∧ v.bits.toInt ≤ i64Max
     rw [BitVec.toInt_eq_toNat_cond]
     exact signedNatBounds v.bits.toNat v.bits.isLt
 
@@ -149,10 +156,10 @@ theorem literal_exact (k : Kind) (n : Int) (h : Fits k n) :
     change (BitVec.ofInt 64 n).toInt = n
     exact signedRoundtrip n h.1 h.2
 
-private theorem signedInjective (a b : BitVec 64) (h : a.toInt = b.toInt) : a = b := by
+private theorem signedInjective (a b : BitVec wordBits) (h : a.toInt = b.toInt) : a = b := by
   rw [BitVec.toInt_eq_toNat_cond, BitVec.toInt_eq_toNat_cond] at h
   apply BitVec.toNat_inj.mp
-  have negative : ∀ x : BitVec 64, (x.toNat : Int) - ((2 ^ 64 : Nat) : Int) < 0 :=
+  have negative : ∀ x : BitVec wordBits, (x.toNat : Int) - (wordModulus : Int) < 0 :=
     fun x => Int.sub_neg_of_lt (Int.ofNat_lt.mpr x.isLt)
   split at h <;> split at h
   · exact Int.ofNat.inj h
@@ -984,12 +991,12 @@ private theorem andBits_mask (width n a : Nat) (h : n ≤ width) :
 bits of a wrapping word negation. The result is the exact gap to the
 next aligned address, including zero for an aligned address. -/
 def wordGap (address align : Nat) : Nat :=
-  andBits 64 ((2^64 - address) % 2^64) (align - 1)
+  andBits wordBits ((wordModulus - address) % wordModulus) (align - 1)
 
 theorem word_gap_exact (a n : Nat) (word : a < 2^64) (power : n < 64) :
     wordGap a (2^n) = (2^n - a % 2^n) % 2^n := by
-  have divides : (2:Nat)^n ∣ 2^64 := Nat.pow_dvd_pow 2 (Nat.le_of_lt power)
-  rw [wordGap, andBits_mask 64 n _ (Nat.le_of_lt power), Nat.mod_mod_of_dvd _ divides]
+  have divides : (2:Nat)^n ∣ wordModulus := Nat.pow_dvd_pow 2 (Nat.le_of_lt power)
+  rw [wordGap, andBits_mask wordBits n _ (Nat.le_of_lt power), Nat.mod_mod_of_dvd _ divides]
   obtain ⟨q, hq⟩ := divides
   apply Nat.mod_eq_mod_iff.mpr
   refine ⟨a / 2^n + 1, q, ?_⟩
@@ -997,7 +1004,8 @@ theorem word_gap_exact (a n : Nat) (word : a < 2^64) (power : n < 64) :
   have split := Nat.mod_add_div a (2^n)
   have remainder := Nat.mod_lt a (Nat.two_pow_pos n)
   generalize a % 2^n = low, 2^n * (a / 2^n) = high at split remainder ⊢
-  generalize (2:Nat)^64 = size at word ⊢
+  change a < wordModulus at word
+  generalize wordModulus = size at word ⊢
   generalize (2:Nat)^n = step at remainder ⊢
   subst split
   obtain ⟨above, rfl⟩ : ∃ above, size = above + (low + high) :=
