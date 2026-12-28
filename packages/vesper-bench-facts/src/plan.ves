@@ -50,9 +50,8 @@ pub const UNRESOLVED_CALL: u64 = 10;
 pub const UNSUPPORTED_OPERATION: u64 = 11;
 pub const PROJECTED_READ: u64 = 12;
 pub const AGGREGATE_TUPLE: u64 = 13;
-pub const CYCLIC_CFG: u64 = 14;
-pub const WORK_LIMIT: u64 = 15;
-pub const RECURSION: u64 = 16;
+pub const WORK_LIMIT: u64 = 14;
+pub const RECURSION: u64 = 15;
 
 // ------------------------------------------------------- the result kind
 
@@ -146,9 +145,22 @@ pub fn result_kind(in types: Types, in names: Names, ty: u32) -> ResultKind {
     }
 }
 
-// `scalar_value`: an integer literal's type or a batch result.
+// The type of a value or local a kernel may hold: an integer literal's, a
+// batch result, a SIMD register (§14.3), or `Never`, which `break`,
+// `continue` and `return` have.
 fn scalar_value(in types: Types, in names: Names, ty: u32) -> bool {
-    types.kind(ty) == TyKind::Lit || result_kind(in types, in names, ty).class != RESULT_UNSUPPORTED
+    if types.kind(ty) == TyKind::Lit
+        || result_kind(in types, in names, ty).class != RESULT_UNSUPPORTED
+    {
+        return true;
+    }
+    if types.kind(ty) != TyKind::Named {
+        return false;
+    }
+    let name = types.name(ty);
+    names.spells(name, in "Vec".as_bytes())
+        || names.spells(name, in "Mask".as_bytes())
+        || names.spells(name, in "Never".as_bytes())
 }
 
 // ---------------------------------------------------------------- the plan
@@ -163,7 +175,11 @@ pub struct Plan {
     pub refusal_name: u32,
     pub refusal_type: u32,
     pub defined_functions: u64,
+    // Every block counted once with each call expanded. A looping kernel's
+    // real work is the evaluator's count, which `bench_kernel` puts here.
     pub max_entry_work: u64,
+    // Whether a reached function has a loop.
+    pub loops: bool,
     pub result: ResultKind,
 }
 
@@ -174,6 +190,7 @@ fn refused(code: u64, name: u32, ty: u32) -> Plan {
         refusal_type: ty,
         defined_functions: 0,
         max_entry_work: 0,
+        loops: false,
         result: kind_of(RESULT_UNSUPPORTED, 0),
     }
 }
@@ -366,7 +383,6 @@ fn instruction_refusal(
         || op == Op::Project
         || op == Op::Index
         || op == Op::Try
-        || op == Op::Vector
         || op == Op::Tiled
         || op == Op::Seq
         || op == Op::Fip
@@ -392,7 +408,8 @@ fn instruction_refusal(
     refused(PLANNED, 0, 0)
 }
 
-// `acyclic`: Kahn's walk over the blocks' successor edges.
+// `acyclic`: Kahn's walk over the blocks' successor edges; false when the
+// function has a loop.
 fn acyclic(
     in p: Program,
     row: FnRow,
@@ -463,6 +480,7 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
     walk.pending.push(entry_sym);
     let mut instructions: u64 = 0;
     let mut blocks: u64 = 0;
+    let mut loops = false;
     loop {
         let name = match walk.pending.pop() {
             Option::Some(n) => n,
@@ -515,18 +533,19 @@ pub fn batch_plan(in l: L, in entry: Slice[u8]) -> Plan {
                 if r.refusal != PLANNED {
                     return r;
                 }
+                loops = loops || inst.op == Op::Loop;
             }
         }
-        if !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks) {
-            return refused(CYCLIC_CFG, 0, 0);
-        }
+        loops = loops || !acyclic(in l.program, row, inout walk.degrees, inout walk.blocks);
         walk.function.push(index);
         set_slot(inout walk.slots, name, walk.function.len());
         walk.own.push(cost);
         walk.calls_at.push(calls_at);
         walk.calls_len.push(walk.calls.len() -% calls_at);
     }
-    expanded(sink walk, entry_sym, in l)
+    let mut plan = expanded(sink walk, entry_sym, in l);
+    plan.loops = loops;
+    plan
 }
 
 // The fixpoint over the call graph: each function's cost with its callees'
@@ -589,6 +608,7 @@ fn expanded(sink graph: Walk, entry_sym: u32, in l: L) -> Plan {
         refusal_type: 0,
         defined_functions: n,
         max_entry_work: walk.own.try_get(entry).unwrap_or(0),
+        loops: false,
         result: entry_result(in l, row),
     }
 }
@@ -637,8 +657,6 @@ pub fn plan_refusal_text(in l: L, in plan: Plan, in entry: Slice[u8], inout r#ou
         r#out.extend(in "native batch projected/function read unsupported".as_bytes());
     } else if code == AGGREGATE_TUPLE {
         r#out.extend(in "native batch aggregate tuple unsupported".as_bytes());
-    } else if code == CYCLIC_CFG {
-        r#out.extend(in "native batch cyclic CFG unsupported".as_bytes());
     } else if code == WORK_LIMIT {
         r#out.extend(in "native batch expanded-work/call-depth limit".as_bytes());
     } else if code == RECURSION {
