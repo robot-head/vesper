@@ -43,14 +43,18 @@ use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vec
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_colon,
+    k_colon_colon,
     k_comma,
     k_eof,
     k_fat_arrow,
     k_in,
     k_inout,
     k_l_brace,
+    k_l_bracket,
     k_l_paren,
     k_let,
+    k_r_brace,
+    k_r_bracket,
     k_r_paren,
     k_semi,
     k_sink,
@@ -867,7 +871,87 @@ fn rename_label(
             rename(inout flow, in skeleton, add(start, tok_start), add(start, tok_end), in text);
             return_vector[u8](inout flow.scratch.bytes, sink text);
             env_push(inout env, effect.label, F_PARAM, num);
+            rename_selectors(inout flow, in skeleton, in ast, handler, effect.label, num);
             return;
+        }
+    }
+}
+
+// The expression kind of a handler in the surface tree.
+const EX_HANDLE: u8 = 16;
+// The bracket depth of a handler's clauses, inside the braces after `with`.
+const CLAUSE_DEPTH: u64 = 1;
+// The tokens of a clause selector from its label to its `(`: `a`, `::`, `op`.
+const SELECTOR_PAREN: u64 = 3;
+
+// Renames the clause selectors `label::op` of the handler whose label
+// `handler` writes. A handler with several heads nests them, and its clauses
+// follow the body of the innermost one.
+fn rename_selectors(
+    inout flow: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    label: u32,
+    num: u64,
+) {
+    let mut body = expr_at(in ast, handler.d);
+    while body.kind == EX_HANDLE && body.end == handler.end {
+        body = expr_at(in ast, body.d);
+    }
+    let start = widen_u64(body.end);
+    let end = widen_u64(handler.end);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let rows = lex_rows(in fragment);
+    // The rows of the tokens that are not trivia.
+    let mut toks = ChunkSeq::new[u64]();
+    for tok in 0..(rows.len() / LEXED_WORDS) {
+        let row = tok *% LEXED_WORDS;
+        if !trivia_kind(wrapping_u8(w64(in rows, row))) {
+            toks.push(row);
+        }
+    }
+    let mut depth: u64 = 0;
+    let mut at_clause = false;
+    for i in 0..toks.len() {
+        let row = w64(in toks, i);
+        let kind = wrapping_u8(w64(in rows, row));
+        if at_clause
+            && add(i, SELECTOR_PAREN) < toks.len()
+            && wrapping_u8(w64(in rows, w64(in toks, inc(i)))) == k_colon_colon()
+            && wrapping_u8(w64(in rows, w64(in toks, add(i, SELECTOR_PAREN)))) == k_l_paren()
+        {
+            let tok_start = w64(in rows, add(row, LEXED_START));
+            let tok_end = w64(in rows, add(row, LEXED_END));
+            if source_spells_name(in fragment, tok_start, tok_end, in ast, label) {
+                let mut text = take_vector[u8](inout flow.scratch.bytes);
+                push_fresh(inout text, in flow.mark, F_PARAM, num);
+                rename(
+                    inout flow,
+                    in skeleton,
+                    add(start, tok_start),
+                    add(start, tok_end),
+                    in text,
+                );
+                return_vector[u8](inout flow.scratch.bytes, sink text);
+            }
+        }
+        // A clause begins after the opening brace, after a comma between
+        // clauses, and after the brace that closes a clause's block.
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = inc(depth);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_l_brace();
+        } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+            && depth != 0
+        {
+            depth = sub(depth, 1);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_r_brace();
+        } else {
+            at_clause = depth == CLAUSE_DEPTH && kind == k_comma();
         }
     }
 }
