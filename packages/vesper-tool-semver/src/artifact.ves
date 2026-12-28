@@ -1,0 +1,158 @@
+// Reproduce the native interface and object with a single build. When
+// objects are supplied the compared bytes must be exactly those produced
+// by that build. Neither input library is executed or dynamically loaded.
+use @vesper/disasm::object::{OBJECT_PREFIX_BYTES, ObjectFormat, object_format};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, read_path_limit};
+use @vesper-std/process::{ProcCommand, arg, arg_bytes, success};
+use self::compiler::{Compiler, ask, child, invocation};
+
+pub const ABI: Str = "--abi";
+pub const ABI_BASELINE: Str = "--abi-baseline";
+pub const ABI_CANDIDATE: Str = "--abi-candidate";
+pub const LIB_NAME: Str = "--lib-name";
+pub const TARGET: Str = "--target";
+const BUILD: Str = "build";
+const SIMPLE: Str = "--simple";
+const LIB: Str = "--lib";
+pub const PACKAGE_OPTION: Str = "--package";
+const INTERFACE: Str = "--interface";
+const OUTPUT: Str = "-o";
+const DEFAULT_NAME: Str = "semver";
+const OBJECT: Str = "library.o";
+const MANIFEST: Str = "native.json";
+const OBJECT_EXT: Str = ".o";
+const WINDOWS_EXT: Str = ".obj";
+const LIBRARY_EXT: Str = ".a";
+const WINDOWS_LIBRARY_EXT: Str = ".lib";
+const SOURCE_EXT: Str = ".ves";
+
+pub struct NativeRequest {
+    pub enabled: bool,
+    pub target: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub baseline: ChunkSeq[u8],
+    pub candidate: ChunkSeq[u8],
+}
+
+pub fn native_request() -> NativeRequest {
+    NativeRequest {
+        enabled: false,
+        target: ChunkSeq::new[u8](),
+        name: ChunkSeq::new[u8](),
+        baseline: ChunkSeq::new[u8](),
+        candidate: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn ends_with(in value: Slice[u8], in suffix: Str) -> bool {
+    value.len() >= suffix.len()
+        && value[value.len() -% suffix.len()..value.len()].eq(in suffix.as_bytes())
+}
+
+fn object_name(in path: Slice[u8]) -> bool {
+    ends_with(in path, in OBJECT_EXT)
+        || ends_with(in path, in WINDOWS_EXT)
+        || ends_with(in path, in LIBRARY_EXT)
+        || ends_with(in path, in WINDOWS_LIBRARY_EXT)
+}
+
+// A library build writes one relocatable object, even when the caller
+// chooses a static library name or no suffix. Keep explicit object names
+// on the object path even when their headers are unreadable.
+pub fn object_path(in path: Slice[u8], inspect: bool) -> bool eff [Ffi[StdFs]] {
+    if path.is_empty() {
+        return false;
+    }
+    if object_name(in path) {
+        return !is_dir_path(in path);
+    }
+    if !inspect || !is_file_path(in path) {
+        return false;
+    }
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path, OBJECT_PREFIX_BYTES);
+        object_format(in bytes.as_slice()) != ObjectFormat::Unrecognized
+    } with {
+        return known => known,
+        raise(_, _) => false,
+    }
+}
+
+pub fn source_path(in path: Slice[u8]) -> bool {
+    ends_with(in path, in SOURCE_EXT)
+}
+
+// Source selection, downstream type checking and native lowering must
+// agree on the target, including the package's src-<os> directory.
+pub fn select_target(inout cmd.{args, nul}: ProcCommand, in target: Slice[u8]) {
+    if !target.is_empty() {
+        arg(inout cmd, in TARGET);
+        arg_bytes(inout cmd, in target);
+    }
+}
+
+pub fn build_native(
+    in compiler: Compiler,
+    in dir: Str,
+    in source: Str,
+    in request: NativeRequest,
+    in namespace: Slice[u8],
+    in expected: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let object = child(in dir, in OBJECT);
+    let manifest = child(in dir, in MANIFEST);
+    let supplied = if expected.is_empty() {
+        ChunkSeq::new[u8]()
+    } else {
+        read_path(in expected)
+    };
+    let mut cmd = invocation(in compiler);
+    arg(inout cmd, in BUILD);
+    arg(inout cmd, in SIMPLE);
+    arg(inout cmd, in LIB);
+    let check_object = object_name(in expected)
+        || object_format(in supplied.as_slice()) != ObjectFormat::Unrecognized;
+    if check_object {
+        if let Option::Some(_) = self::object::embedded(in supplied.as_slice()) {
+            arg(inout cmd, in @vesper/codegen-export::record::EMBED_ABI);
+            if !namespace.is_empty() {
+                arg(inout cmd, in PACKAGE_OPTION);
+                arg_bytes(inout cmd, in namespace);
+            }
+        }
+    }
+    select_target(inout cmd, in request.target.as_slice());
+    arg(inout cmd, in LIB_NAME);
+    if request.name.is_empty() {
+        arg(inout cmd, in DEFAULT_NAME);
+    } else {
+        arg_bytes(inout cmd, in request.name.as_slice());
+    }
+    arg(inout cmd, in source);
+    arg(inout cmd, in OUTPUT);
+    arg(inout cmd, in object.as_str());
+    arg(inout cmd, in INTERFACE);
+    arg(inout cmd, in manifest.as_str());
+    let result = ask(sink cmd);
+    if !success(result.status) {
+        message.extend(in "E0720 cannot derive the native export contract\n".as_bytes());
+        message.extend(in result.stderr.as_slice());
+        return Option::None;
+    }
+    let contract = read_path(in manifest.as_bytes());
+    if !expected.is_empty() {
+        let agrees = if check_object {
+            let produced = read_path(in object.as_bytes());
+            !produced.is_empty() && supplied.as_slice().eq(in produced.as_slice())
+        } else {
+            supplied.as_slice().eq(in contract.as_slice())
+        };
+        if !agrees {
+            message.extend(in "E0720 native build does not reproduce ".as_bytes());
+            message.extend(in expected);
+            return Option::None;
+        }
+    }
+    Option::Some(sink contract)
+}

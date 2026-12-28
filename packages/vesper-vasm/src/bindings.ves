@@ -1,0 +1,191 @@
+// An extern is private to its assembly module. Two modules may spell the
+// same alias differently, and two aliases may point to one native body.
+use self::symbols::{Assembly, name_of};
+
+const PATH_SEPARATOR: Str = "::";
+const NAME_SEPARATOR: Str = "__";
+const ESCAPED_UNDERSCORE: Str = "_1";
+const ESCAPED_HYPHEN: Str = "_2";
+const BYTE_AT_SIGN: u8 = 64;
+const BYTE_SLASH: u8 = 47;
+const BYTE_UNDERSCORE: u8 = 95;
+const BYTE_HYPHEN: u8 = 45;
+const BYTE_COLON: u8 = 58;
+
+// Append `text` as the program writes it in a function's name.
+fn put_escaped(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
+    for i in 0..text.len() {
+        let c = text.try_get(i).unwrap_or(0);
+        if c == BYTE_UNDERSCORE {
+            r#out.extend(in ESCAPED_UNDERSCORE.as_bytes());
+        } else if c == BYTE_HYPHEN {
+            r#out.extend(in ESCAPED_HYPHEN.as_bytes());
+        } else {
+            r#out.push(c);
+        }
+    }
+}
+
+// The program's name of `self::<path>` in the package `package`: the item
+// itself in the root module of the root package, and otherwise the package's
+// scope and name, the modules and the item (@vesper/check-names-packages
+// `module_prefix`).
+pub fn function_name(in package: Slice[u8], root: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    let mut nested = false;
+    for i in 0..path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
+            nested = true;
+        }
+    }
+    if root && !nested {
+        name.extend(in path);
+        return name;
+    }
+    let mut start: u64 = 0;
+    while start < package.len() && package.try_get(start).unwrap_or(0) == BYTE_AT_SIGN {
+        start = start +% 1;
+    }
+    let mut slash = package.len();
+    for i in start..package.len() {
+        if slash == package.len() && package.try_get(i).unwrap_or(0) == BYTE_SLASH {
+            slash = i;
+        }
+    }
+    if slash == package.len() {
+        name.extend(in NAME_SEPARATOR.as_bytes());
+        put_escaped(inout name, in package);
+    } else {
+        put_escaped(inout name, in package[start..slash]);
+        name.extend(in NAME_SEPARATOR.as_bytes());
+        put_escaped(inout name, in package[(slash +% 1)..package.len()]);
+    }
+    name.extend(in NAME_SEPARATOR.as_bytes());
+    let mut from: u64 = 0;
+    let mut i: u64 = 0;
+    while i < path.len() {
+        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
+            put_escaped(inout name, in path[from..i]);
+            name.extend(in NAME_SEPARATOR.as_bytes());
+            i = i +% PATH_SEPARATOR.as_bytes().len();
+            from = i;
+        } else {
+            i = i +% 1;
+        }
+    }
+    put_escaped(inout name, in path[from..path.len()]);
+    name
+}
+
+pub struct NativeText {
+    pub bytes: ChunkSeq[u8],
+    // One offset per distinct Vesper entry, in declaration order.
+    pub offsets: ChunkSeq[u64],
+}
+
+pub fn empty_text() -> NativeText {
+    NativeText { bytes: ChunkSeq::new[u8](), offsets: ChunkSeq::new[u64]() }
+}
+
+struct Alias {
+    library: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+    entry: u64,
+}
+
+pub struct Imports {
+    pub functions: ChunkSeq[ChunkSeq[u8]],
+    aliases: ChunkSeq[Alias],
+    pub native: NativeText,
+}
+
+pub fn no_imports() -> Imports {
+    Imports {
+        functions: ChunkSeq::new[ChunkSeq[u8]](),
+        aliases: ChunkSeq::new[Alias](),
+        native: empty_text(),
+    }
+}
+
+impl Imports {
+    fn intern(inout self.{functions}, sink function: ChunkSeq[u8]) -> u64 {
+        for i in 0..self.functions.len() {
+            if let Option::Some(previous) = self.functions.try_get(i) {
+                if previous.as_slice().eq(in function.as_slice()) {
+                    return i;
+                }
+            }
+        }
+        let i = self.functions.len();
+        self.functions.push(sink function);
+        i
+    }
+
+    pub fn collect(
+        inout self.{aliases, functions},
+        in assembly: Assembly,
+        in module_name: Slice[u8],
+        in package: Slice[u8],
+        root: bool,
+    ) {
+        for i in 0..assembly.imports.len() {
+            if let Option::Some(import) = assembly.imports.try_get(i) {
+                let name = name_of(in assembly, import.name_start, import.name_end);
+                let path = name_of(in assembly, import.path_start, import.path_end);
+                let entry = self.intern(function_name(in package, root, in path.as_slice()));
+                let mut library = ChunkSeq::new[u8]();
+                library.extend(in module_name);
+                self.aliases.push(Alias { library, name, entry });
+            }
+        }
+    }
+
+    // A test file can have its own lowering and native code. Reuse only
+    // the loader's declarations when preparing its entry points.
+    pub fn declarations(in self) -> Imports {
+        let mut bindings = no_imports();
+        for i in 0..self.functions.len() {
+            if let Option::Some(key) = self.functions.try_get(i) {
+                let mut function = ChunkSeq::new[u8]();
+                function.extend(in key.as_slice());
+                bindings.functions.push(sink function);
+            }
+        }
+        for j in 0..self.aliases.len() {
+            if let Option::Some(a) = self.aliases.try_get(j) {
+                let mut library = ChunkSeq::new[u8]();
+                library.extend(in a.library.as_slice());
+                let mut name = ChunkSeq::new[u8]();
+                name.extend(in a.name.as_slice());
+                bindings.aliases.push(Alias { library, name, entry: a.entry });
+            }
+        }
+        bindings
+    }
+
+    // The call-graph selector takes one qualified name per line.
+    pub fn roots(in self, in entry: Slice[u8]) -> ChunkSeq[u8] {
+        let mut names = ChunkSeq::new[u8]();
+        names.extend(in entry);
+        for i in 0..self.functions.len() {
+            if let Option::Some(function) = self.functions.try_get(i) {
+                if !names.is_empty() {
+                    names.push(b'\n');
+                }
+                names.extend(in function.as_slice());
+            }
+        }
+        names
+    }
+
+    pub fn resolve(in self, in library: Slice[u8], in name: Slice[u8]) -> Option[u64] {
+        for i in 0..self.aliases.len() {
+            if let Option::Some(a) = self.aliases.try_get(i) {
+                if a.library.as_slice().eq(in library) && a.name.as_slice().eq(in name) {
+                    return self.native.offsets.try_get(a.entry);
+                }
+            }
+        }
+        Option::None
+    }
+}

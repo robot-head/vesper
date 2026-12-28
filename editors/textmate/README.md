@@ -5,7 +5,7 @@ Vesper source in any editor or tool that reads TextMate grammars: VS Code,
 Sublime Text, Zed and Helix through their TextMate importers, Shiki, and
 GitHub Linguist.
 
-The rules follow the lexer in `crates/vesper-syntax/src/lexer.rs` and the
+The rules follow the keywords in `packages/vesper-front/src/words.ves` and the
 Tier 0 classes of `packages/vesper-highlight/src/lib.ves`:
 
 - hard keywords, and the contextual words (`for`, `loop`, `break`,

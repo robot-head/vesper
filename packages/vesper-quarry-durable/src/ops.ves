@@ -24,9 +24,9 @@ use self::core::{
     log_and_apply,
     new_slot,
     poison_on_io,
-    slack_add,
     slack_drop,
     slack_get,
+    slack_replace,
     slot_of,
     tombstone_image,
     undo_len,
@@ -87,15 +87,8 @@ use self::types::{
 
 const U64_MAX: u64 = 18446744073709551615;
 // The largest value of a signed word.
-const SIGNED_MAX: u64 = 9223372036854775807;
-
 fn page_failure(page: PageError) -> PoolFailure {
     PoolFailure { kind: PoolError::PoolPage, page }
-}
-
-// Whether the signed word `value` is at most `limit` (a small constant).
-fn signed_at_most(value: u64, limit: u64) -> bool {
-    value > SIGNED_MAX || value <= limit
 }
 
 // ---- begin ----------------------------------------------------------------
@@ -174,13 +167,10 @@ fn insert_inner(inout db: Db, txn: u64, in value: Slice[u8]) -> Result[RecordId,
                 Result::Ok(p) => p,
                 Result::Err(f) => return Result::Err(pool_error(f)),
             };
-            // Rolled back, the page would use `used - slack` bytes; this
-            // insert would add a slot and a one-byte tombstone to that.
-            let after_rollback = ((used_bytes(in current) -% slack) +% SLOT_SIZE)
-                +% VALUE_TAG_BYTES;
-            if free_bytes(in current) >= (image.len() +% SLOT_SIZE)
-                && signed_at_most(after_rollback, PAGE_SIZE)
-            {
+            // Rolled back, the page holds this insert as a slot and a
+            // tombstone on top of the fullest point so far.
+            let rollback_peak = ((used_bytes(in current) +% slack) +% SLOT_SIZE) +% VALUE_TAG_BYTES;
+            if free_bytes(in current) >= (image.len() +% SLOT_SIZE) && rollback_peak <= PAGE_SIZE {
                 target = page;
                 has_target = true;
             }
@@ -227,8 +217,7 @@ fn insert_inner(inout db: Db, txn: u64, in value: Slice[u8]) -> Result[RecordId,
     db.t_reserved.try_set(slot, held +% clr);
     db.t_has_insert.try_set(slot, 1);
     db.t_insert_page.try_set(slot, page);
-    // Now: payload + slot. After rollback: tombstone + slot.
-    slack_add(inout db, txn, page, image.len() -% VALUE_TAG_BYTES);
+    slack_replace(inout db, txn, page, VALUE_TAG_BYTES, image.len());
     undo_push(
         inout db.t_undo,
         inout db.t_undo_bytes,
@@ -316,7 +305,7 @@ fn set_inner(inout db: Db, txn: u64, id: RecordId, in image: Slice[u8]) -> Resul
     let held = db.t_reserved.try_get(slot).unwrap_or(0);
     db.t_reserved.try_set(slot, held +% clr);
     let before_len = applied.before.len();
-    slack_add(inout db, txn, id.page, image.len() -% before_len);
+    slack_replace(inout db, txn, id.page, before_len, image.len());
     undo_push(
         inout db.t_undo,
         inout db.t_undo_bytes,

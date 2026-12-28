@@ -2,9 +2,14 @@
 
 The task runs packages that read `data/*.calls` or `data/*.golden` answers
 and command-line drivers under `tests/cli` that check live behavior, including those with `data/*.live` markers. It
-builds executable replays and uses `vesper test` for unit replays. For
+builds executable replays and uses `vesper test` for unit replays. It also
+runs `vesper test` on every package under `packages/` that declares a
+`@fuzz_prop` property, so those properties and that package's unit tests run.
+For
 each entry in `mutants.json` it edits one source, checks that the named
-tests fail and restores the original. An entry with an `arch` edits a source that only that
+tests fail and restores the original. Replays and edits run in scratch copies of
+the working tree, one for each worker, so they run side by side and the
+repository itself is never edited. An entry with an `arch` edits a source that only that
 architecture builds, and is skipped elsewhere.
 
 A build, replay or mutant run that does not finish in half an hour is killed and
@@ -23,7 +28,7 @@ Without `BASE_SHA` (the scheduled run, a local run) every replay runs.
 
 load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/loom-manifest.axl", "read_loom_manifest")
-load("./lib/process.axl", "capture", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "memory_capped_workers", "root_path", "run_job_pool", "run_pool_spooled", "scratch_dir")
 load("./lib/warp-keys.axl", "WARP_KEYS_DIRECTORY", "build_warp_keys")
 load("./lib/loom-step.axl", "LOOM_STEP_PACKAGE", "build_loom_step")
 load("./lib/wasmtime-c-api.axl", "c_api_golden_host")
@@ -38,6 +43,13 @@ _MUTANT_ARCH = "arch"
 _TEST_FUEL = "400000000"
 # Replays that need more than `_TEST_FUEL`.
 _PACKAGE_FUEL = {"tests/goldens/aura": "2000000000", "tests/goldens/warp-streams": "2000000000"}
+# The packages that declare a property run their own tests here. A generated
+# case costs far more than a recorded call, and a property whose cases all run
+# out of fuel fails without checking anything.
+_PROPERTY_ROOT = "packages/"
+_PROPERTY_PATTERN = "^[[:space:]]*@fuzz_prop"
+_PROPERTY_SOURCES = ":(glob)" + _PROPERTY_ROOT + "**/*.ves"
+_PROPERTY_FUEL = "2000000000"
 # The compiler under test, when it is not the one Bazel ships.
 _BINARY_VARIABLE = "VESPER_GOLDEN_BINARY"
 # The tools `vesper <tool>` starts, which the command-line replays call: `_VESPER_TOOLS` of
@@ -86,8 +98,8 @@ _WARP_KEYS_VARIABLE = "VESPER_WARP_KEYS_DIR"
 _NATIVE_LINKING_REPLAYS = ["tests/cli/loom-local"]
 # Replay executables whose own build links the crypto library (`vesper build --link-search`): the
 # aegis verifier, the Vault replays and the Loom fetch, registry, sync, TUF and upload replays call
-# `@vesper/crypto`, and the Beacon TLS, transport and collector replays, the Warp transport replay and the Kafka SASL
-# replay depend on packages that do.
+# `@vesper/crypto`, and the Beacon TLS, transport and collector replays, the Warp transport replay,
+# the HTTP/3 priority replay and the Kafka SASL replay depend on packages that do.
 _CRYPTO_LINKED_PREFIXES = (
     "tests/cli/loom-replay",
     "tests/executable/aegis-",
@@ -96,11 +108,13 @@ _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/beacon-framed",
     "tests/executable/beacon-otlp-codec",
     "tests/executable/beacon-redaction",
+    "tests/executable/beacon-status",
     "tests/executable/beacon-telemetry",
     "tests/executable/beacon-tls",
     "tests/executable/beacon-transport",
     "tests/executable/chorus-warp",
     "tests/executable/flux-sasl",
+    "tests/executable/grpc-",
     "tests/executable/loom-auth",
     "tests/executable/loom-fetch",
     "tests/executable/loom-registry",
@@ -108,6 +122,10 @@ _CRYPTO_LINKED_PREFIXES = (
     "tests/executable/loom-sync",
     "tests/executable/loom-tlog",
     "tests/executable/loom-tuf",
+    "tests/executable/prism-h3-server",
+    "tests/executable/prism-h3-warp-priority",
+    "tests/executable/quic-",
+    "tests/executable/quic-raw-echo",
     "tests/executable/vault-",
     "tests/executable/vsys-artifact",
 )
@@ -117,6 +135,7 @@ _WARP_KEYS_LINKED_PREFIXES = (
     "tests/cli/loom-replay",
     "tests/executable/beacon-collector",
     "tests/executable/beacon-framed",
+    "tests/executable/beacon-status",
     "tests/executable/beacon-tls",
     "tests/executable/beacon-transport",
     "tests/executable/chorus-warp",
@@ -124,12 +143,19 @@ _WARP_KEYS_LINKED_PREFIXES = (
     "tests/executable/loom-roots",
     "tests/executable/loom-sync",
     "tests/executable/loom-tuf",
+    "tests/executable/prism-h3-server",
+    "tests/executable/prism-h3-warp-priority",
+    "tests/executable/quic-",
+    "tests/executable/quic-raw-echo",
 )
 _LINK_SEARCH_FLAG = "--link-search"
 # The replay of sessions through the C entry points links the session runtime's library,
-# as a compiled program does.
+# as a compiled program does. The build of a program whose entry is a session finds the
+# library through a variable.
 _PULSE_RT_LIBRARY = "//:vesper_pulse_rt"
-_PULSE_RT_LINKED = ["tests/executable/pulse-session"]
+_PULSE_SESSION_ENTRIES = ["tests/executable/pulse-session-entry"]
+_PULSE_RT_LINKED = ["tests/executable/pulse-session"] + _PULSE_SESSION_ENTRIES
+_PULSE_RT_VARIABLE = "VESPER_PULSE_RT"
 # The sources compiled into that library. A change to them runs that replay too: it has no
 # Loom dependency on them.
 _PULSE_RT_SOURCES = [
@@ -219,6 +245,10 @@ _DEVICE_PREFIX = "tests/gpu/"
 # paths. That task runs them, so this sweep does not.
 _WASM_PROBE_PREFIX = "tests/wasm-probes/"
 _STAGING_PREFIX = ".goldens-"
+# The scratch directory holding each worker's copy of the working tree.
+_TREE_PREFIX = "vesper-goldens-tree-"
+# How many of the slowest runs the task names when it ends.
+_SLOWEST_REPORTED = 20
 # A unit replay whose dependencies declare a static foreign library the replay never calls (the
 # warp keys of `@vesper/warp`) ships a C stub of it. The unit-test engine loads a library by name
 # before the first test, so the task builds the stub into a shared object and puts its directory
@@ -228,12 +258,6 @@ _NATIVE_LIBRARY = "libvesper_warp_keys.so"
 _NATIVE_COMPILER = "cc"
 _LOADER_PATH_VARIABLE = "LD_LIBRARY_PATH"
 _EXECUTABLE = "/replay"
-# A replay of a library that is a set of fragments joined as one text (Warp) lists the fragments,
-# one repository path a line, in `join.txt`. The task writes the fragments and `glue/main.ves`,
-# in that order, to `src/main.ves` (a file Git ignores) before each run of the package.
-_JOIN_LIST = "/join.txt"
-_JOIN_GLUE = "/glue/main.ves"
-_JOIN_OUTPUT = "/src/main.ves"
 # The variable naming the commit a pull request branched from.
 _BASE_VARIABLE = "BASE_SHA"
 _MANIFEST = "Loom.toml"
@@ -267,23 +291,23 @@ def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
             packages[package] = True
     return sorted([package for package in packages if package not in _NOT_REPLAYED])
 
-def _joined_fragments(ctx: TaskContext, root: str, package: str) -> list[str]:
-    path = root + "/" + package + _JOIN_LIST
-    if not ctx.std.fs.exists(path):
-        return []
-    return [line for line in ctx.std.fs.read_to_string(path).split("\n") if line]
+# The packages with a `@fuzz_prop` declaration: the nearest directory with a
+# manifest above each source that has one.
+def _property_packages(ctx: TaskContext, root: str) -> list[str]:
+    listed = capture(ctx, "git", ["grep", "-z", "-l", "-E", _PROPERTY_PATTERN, "--", _PROPERTY_SOURCES], root)
+    packages = {}
+    for source in listed.split("\x00"):
+        directory = source.rpartition("/")[0]
+        for _ in range(source.count("/")):
+            if ctx.std.fs.exists(_join(_join(root, directory), _MANIFEST)):
+                packages[directory] = True
+                break
+            directory = directory.rpartition("/")[0]
+    return sorted(packages.keys())
 
-def _stage_joined(ctx: TaskContext, root: str, package: str):
-    """Write the joined library and the glue of a fragment replay to its `src/main.ves`."""
-    fragments = _joined_fragments(ctx, root, package)
-    if not fragments:
-        return
-    text = ""
-    for path in fragments + [package + _JOIN_GLUE]:
-        part = ctx.std.fs.read_to_string(root + "/" + path)
-        text += part if part.endswith("\n") else part + "\n"
-    ctx.std.fs.create_dir_all(root + "/" + package + "/src")
-    ctx.std.fs.write(root + "/" + package + _JOIN_OUTPUT, text)
+def _fuel(package: str) -> str:
+    default = _PROPERTY_FUEL if package.startswith(_PROPERTY_ROOT) else _TEST_FUEL
+    return _PACKAGE_FUEL.get(package, default)
 
 def _join(base: str, relative: str) -> str:
     parts = base.split("/")
@@ -306,8 +330,6 @@ def _closure(ctx: TaskContext, root: str, package: str) -> list[str]:
         if directory in seen:
             continue
         seen[directory] = True
-        for fragment in _joined_fragments(ctx, root, directory):
-            seen[fragment.rpartition("/")[0]] = True
         manifest = directory + "/" + _MANIFEST
         if not ctx.std.fs.exists(root + "/" + manifest):
             continue
@@ -340,7 +362,7 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
     return selected
 
 def _test_command(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, native_dir: str, only: str = ""):
-    argv = ["test", package, "--fuel", _PACKAGE_FUEL.get(package, _TEST_FUEL)] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
+    argv = ["test", package, "--fuel", _fuel(package)] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
     environment = {_COMPILER_VARIABLE: vesper}
     if native_dir:
         environment[_LOADER_PATH_VARIABLE] = native_dir
@@ -431,29 +453,30 @@ def _exe_environment(vesper: str, root: str, package: str, crypto_dir: str, warp
 def _run_limited(ctx: TaskContext, items: list, workers: int, command_fn) -> list:
     return run_pool_spooled(ctx, items, workers, command_fn, time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
 
+# A copy of the working tree for one worker. Replays and planted bugs run there,
+# so no run edits the repository and no two bugs see each other's edit.
+def _copy_tree(ctx: TaskContext, root: str, destination: str):
+    check(ctx, "git", ["checkout-index", "--all", "--force", "--prefix=" + destination + "/"], root)
+    changed = capture(ctx, "git", ["ls-files", "-z", "--modified", "--others", "--exclude-standard"], root)
+    for path in [path for path in changed.split("\x00") if path and not path.startswith(_STAGING_PREFIX)]:
+        source = root + "/" + path
+        target = destination + "/" + path
+        if not ctx.std.fs.exists(source):
+            if ctx.std.fs.exists(target):
+                ctx.std.fs.remove_file(target)
+            continue
+        ctx.std.fs.create_dir_all(target.rpartition("/")[0])
+        ctx.std.fs.copy(source, target)
+
+def _copy_trees(ctx: TaskContext, root: str, count: int) -> list[str]:
+    parent = scratch_dir(ctx, _TREE_PREFIX)
+    trees = [parent + "/" + str(slot) for slot in range(count)]
+    for tree in trees:
+        _copy_tree(ctx, root, tree)
+    return trees
+
 def _timeout_error(package: str, mutant: dict, step: str) -> str:
     return "%s: mutant %s: the %s did not finish in %d seconds" % (package, mutant["name"], step, _RUN_TIME_LIMIT_SECONDS)
-
-def _run_executables(ctx: TaskContext, root: str, jobs: list, workers: int, vesper: str, crypto_dir: str, warp_keys_dir: str, sandbox: dict, proof: str) -> dict:
-    # Preserve each build's index across failed builds and scheduling groups.
-    ordinary = []
-    exclusive = []
-    for job in jobs:
-        if job[1] in _EXCLUSIVE_REPLAYS:
-            exclusive.append(job)
-        else:
-            ordinary.append(job)
-    results = {}
-    for group, slots in [(ordinary, workers), (exclusive, 1)]:
-        outputs = _run_limited(
-            ctx,
-            group,
-            slots,
-            lambda _idx, item: command(ctx, item[2], [], root, _exe_environment(vesper, root, item[1], crypto_dir, warp_keys_dir, sandbox, proof)),
-        )
-        for job, output in zip(group, outputs):
-            results[job[0]] = output
-    return results
 
 def _failed_tests(report: str) -> dict:
     failed = {}
@@ -482,134 +505,156 @@ def _load_mutants(ctx: TaskContext, root: str, package: str) -> list:
             ctx.std.io.stdout.write("%s: mutant %s skipped, it edits a source of %s\n" % (package, mutant["name"], mutant[_MUTANT_ARCH]))
     return mutants
 
-def _mutant_conflicts(file_a: str, closure_a: list[str], file_b: str, closure_b: list[str]) -> bool:
-    return file_a == file_b or _path_in_dirs(file_a, closure_b) or _path_in_dirs(file_b, closure_a)
+# One build and run of an executable replay. `judge(results)` reports it and
+# returns the jobs to add.
+def _executable_job(run: struct, package: str, prepare, judge) -> struct:
+    stage = []
 
-def _mutant_waves(items: list) -> list[list]:
-    """Partition `(package, mutant, closure)` items into conflict-free parallel waves."""
-    waves = []
-    for item in items:
-        placed = False
-        for wave in waves:
-            if not any([_mutant_conflicts(item[1]["file"], item[2], other[1]["file"], other[2]) for other in wave]):
-                wave.append(item)
-                placed = True
-                break
-        if not placed:
-            waves.append([item])
-    return waves
+    def next(slot, results):
+        tree = run.trees[slot]
+        if not results:
+            if not prepare(tree):
+                return None
+            stage.append(run.ctx.std.fs.mkdtemp(parent = tree, prefix = _STAGING_PREFIX))
+            return command(run.ctx, run.vesper, _build_argv(package, stage[0] + _EXECUTABLE, run.crypto_dir, run.pulse_rt_dir, run.warp_keys_dir), tree, {_PULSE_RT_VARIABLE: run.pulse_rt} if package in _PULSE_SESSION_ENTRIES else {})
+        if len(results) == 1 and results[0].status.success:
+            return command(run.ctx, stage[0] + _EXECUTABLE, [], tree, _exe_environment(run.vesper, tree, package, run.crypto_dir, run.warp_keys_dir, run.sandbox, run.proof))
+        return None
 
-def _run_mutant_wave(ctx: TaskContext, vesper: str, root: str, wave: list, workers: int, crypto_dir: str, pulse_rt_dir: str, native_dir: str, sandbox: dict, warp_keys_dir: str, proof: str) -> list[str]:
-    """Apply a conflict-free wave of mutants, execute all checks in parallel, and restore originals."""
-    errors = []
-    originals = {}
-    applied = []
-    for package, mutant, _ in wave:
-        source = root + "/" + mutant["file"]
-        original = ctx.std.fs.read_to_string(source)
+    def done(results):
+        for directory in stage:
+            run.ctx.std.fs.remove_dir_all(directory)
+        return judge(results)
+
+    return struct(next = next, done = done, exclusive = package in _EXCLUSIVE_REPLAYS)
+
+# One `vesper test` of a unit replay for each name in `only`.
+def _unit_job(run: struct, package: str, json_report: bool, only: list[str], prepare, judge) -> struct:
+    def next(slot, results):
+        if not results and not prepare(run.trees[slot]):
+            return None
+        if len(results) < len(only):
+            return _test_command(run.ctx, run.vesper, run.trees[slot], package, json_report, run.native_dir, only[len(results)])
+        return None
+
+    return struct(next = next, done = judge, exclusive = package in _EXCLUSIVE_REPLAYS)
+
+# Plants one bug in the worker's copy of the tree, checks that the package's
+# replay catches it, and takes it out again.
+def _mutant_job(run: struct, package: str, mutant: dict) -> struct:
+    planted = []
+
+    def plant(tree):
+        source = tree + "/" + mutant["file"]
+        original = run.ctx.std.fs.read_to_string(source)
         if original.count(mutant["from"]) != 1:
-            errors.append("%s: mutant %s: `from` must occur exactly once in %s" % (package, mutant["name"], mutant["file"]))
-            continue
-        originals[source] = original
-        ctx.std.fs.write(source, original.replace(mutant["from"], mutant["to"]))
-        applied.append((package, mutant))
+            run.errors.append("%s: mutant %s: `from` must occur exactly once in %s" % (package, mutant["name"], mutant["file"]))
+            return False
+        run.ctx.std.fs.write(source, original.replace(mutant["from"], mutant["to"]))
+        planted.append((tree, source, original))
+        return True
 
-    # Build executables and run unit-test mutant checks in parallel across the wave.
-    exe_stages = []
-    exe_jobs = []
-    unit_jobs = []
-    for package, mutant in applied:
-        if _is_executable(package):
-            exe_jobs.append((package, mutant))
+    def restore():
+        for tree, source, original in planted:
+            run.ctx.std.fs.write(source, original)
+
+    def judge_executable(results):
+        restore()
+        if not results:
+            return []
+        _record_time(run, results, "%s: mutant %s" % (package, mutant["name"]))
+        if results[0].timed_out:
+            run.errors.append(_timeout_error(package, mutant, "build"))
+        elif not results[0].status.success:
+            run.errors.append("%s: mutant %s did not build, so no replay ran" % (package, mutant["name"]))
+        elif results[1].timed_out:
+            run.errors.append(_timeout_error(package, mutant, "replay"))
+        elif results[1].status.success:
+            run.errors.append("%s: mutant %s was not caught" % (package, mutant["name"]))
         else:
-            for name in mutant["fails"]:
-                unit_jobs.append((package, mutant, name))
+            run.ctx.std.io.stdout.write("%s: mutant %s caught\n" % (package, mutant["name"]))
+        return []
 
-    for package, _ in applied:
-        _stage_joined(ctx, root, package)
-    built_outputs = []
-    if exe_jobs:
-        for package, _ in exe_jobs:
-            stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
-            exe_stages.append((stage, stage + _EXECUTABLE))
-        built_outputs = _run_limited(
-            ctx,
-            list(zip(exe_jobs, exe_stages)),
-            workers,
-            lambda _idx, pair: command(ctx, vesper, _build_argv(pair[0][0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}),
-        )
-    run_exes = []
-    for idx, ((package, mutant), (stage, exe_path)) in enumerate(zip(exe_jobs, exe_stages)):
-        if built_outputs[idx].status.success:
-            run_exes.append((idx, package, exe_path))
-    exe_run_by_idx = _run_executables(ctx, root, run_exes, workers, vesper, crypto_dir, warp_keys_dir, sandbox, proof)
-    unit_outputs = _run_limited(
-        ctx,
-        unit_jobs,
-        workers,
-        lambda _idx, job: _test_command(ctx, vesper, root, job[0], True, native_dir, job[2]),
-    )
-
-    for source, original in originals.items():
-        ctx.std.fs.write(source, original)
-    for package, _ in applied:
-        _stage_joined(ctx, root, package)
-    for stage, _ in exe_stages:
-        if ctx.std.fs.exists(stage):
-            ctx.std.fs.remove_dir_all(stage)
-
-    for idx, (package, mutant) in enumerate(exe_jobs):
-        if built_outputs[idx].timed_out:
-            errors.append(_timeout_error(package, mutant, "build"))
-        elif not built_outputs[idx].status.success:
-            errors.append("%s: mutant %s did not build, so no replay ran" % (package, mutant["name"]))
-        elif exe_run_by_idx[idx].timed_out:
-            errors.append(_timeout_error(package, mutant, "replay"))
-        elif exe_run_by_idx[idx].status.success:
-            errors.append("%s: mutant %s was not caught" % (package, mutant["name"]))
-        else:
-            ctx.std.io.stdout.write("%s: mutant %s caught\n" % (package, mutant["name"]))
-
-    failed_by_key = {}
-    hung = {}
-    for (package, mutant, _name), out in zip(unit_jobs, unit_outputs):
-        key = (package, mutant["name"])
-        if out.timed_out:
-            hung[key] = True
-        bucket = failed_by_key.setdefault(key, {})
-        if out.stdout:
-            bucket.update(_failed_tests(out.stdout))
-    for package, mutant in applied:
-        if _is_executable(package):
-            continue
-        if (package, mutant["name"]) in hung:
-            errors.append(_timeout_error(package, mutant, "test"))
-            continue
-        failed = failed_by_key.get((package, mutant["name"]), {})
+    def judge_unit(results):
+        restore()
+        if not results:
+            return []
+        _record_time(run, results, "%s: mutant %s" % (package, mutant["name"]))
+        if any([result.timed_out for result in results]):
+            run.errors.append(_timeout_error(package, mutant, "test"))
+            return []
+        failed = {}
+        for result in results:
+            if result.stdout:
+                failed.update(_failed_tests(result.stdout))
         missing = [name for name in mutant["fails"] if name not in failed]
         if missing:
-            errors.append("%s: mutant %s was not caught by %s" % (package, mutant["name"], ", ".join(missing)))
+            run.errors.append("%s: mutant %s was not caught by %s" % (package, mutant["name"], ", ".join(missing)))
         else:
-            ctx.std.io.stdout.write("%s: mutant %s caught by %s\n" % (package, mutant["name"], ", ".join(mutant["fails"])))
-    return errors
+            run.ctx.std.io.stdout.write("%s: mutant %s caught by %s\n" % (package, mutant["name"], ", ".join(mutant["fails"])))
+        return []
+
+    if _is_executable(package):
+        return _executable_job(run, package, plant, judge_executable)
+    return _unit_job(run, package, True, mutant["fails"], plant, judge_unit)
+
+# The replay of one package. A package that passes goes on to its planted bugs.
+def _replay_job(run: struct, package: str) -> struct:
+    def prepare(_tree):
+        return True
+
+    def passed():
+        return [_mutant_job(run, package, mutant) for mutant in _load_mutants(run.ctx, run.root, package)]
+
+    def judge_executable(results):
+        _record_time(run, results, package)
+        if not results[0].status.success:
+            run.ctx.std.io.stderr.write(results[0].stderr)
+            run.errors.append("%s: replay did not build" % package)
+            return []
+        run.ctx.std.io.stdout.write(results[1].stdout)
+        if not results[1].status.success:
+            run.ctx.std.io.stderr.write(results[1].stderr)
+            run.errors.append("%s: replay failed" % package)
+            return []
+        return passed()
+
+    def judge_unit(results):
+        _record_time(run, results, package)
+        run.ctx.std.io.stdout.write(results[0].stdout)
+        if not results[0].status.success:
+            run.ctx.std.io.stderr.write(results[0].stderr)
+            run.errors.append("%s: replay failed" % package)
+            return []
+        return passed()
+
+    if _is_executable(package):
+        return _executable_job(run, package, prepare, judge_executable)
+    return _unit_job(run, package, False, [""], prepare, judge_unit)
+
+def _record_time(run: struct, results: list, name: str):
+    seconds = 0
+    for result in results:
+        seconds += result.seconds
+    run.times.append((int(seconds), name))
 
 # Runs the planted bugs of device packages, and returns one message for each
 # bug a package did not catch. One build and run at a time: they share a device.
 def catch_device_mutants(ctx: TaskContext, vesper: str, root: str, packages: list[str]) -> list[str]:
-    items = []
-    for package in packages:
-        closure = _closure(ctx, root, package)
-        items += [(package, mutant, closure) for mutant in _load_mutants(ctx, root, package)]
-    errors = []
-    for wave in _mutant_waves(items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, 1, "", "", "", {}, "", ""))
-    return errors
+    planted = [(package, mutant) for package in packages for mutant in _load_mutants(ctx, root, package)]
+    if not planted:
+        return []
+    run = struct(ctx = ctx, root = root, vesper = vesper, trees = _copy_trees(ctx, root, 1), crypto_dir = "", pulse_rt_dir = "", pulse_rt = "", warp_keys_dir = "", native_dir = "", sandbox = {}, proof = "", errors = [], times = [])
+    jobs = [_mutant_job(run, package, mutant) for package, mutant in planted]
+    run_job_pool(ctx, jobs, 1, time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
+    return run.errors
 
 def _test_goldens(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     packages = _replay_packages(ctx, root)
     if not packages:
         ctx.std.process.exit(1, "no golden replay package is tracked")
+    packages = sorted(packages + [p for p in _property_packages(ctx, root) if p not in packages])
     base = ctx.std.env.var(_BASE_VARIABLE)
     tracked = len(packages)
     selected = ctx.args.tool_args
@@ -656,71 +701,13 @@ def _test_goldens(ctx: TaskContext) -> int:
         errors.extend(["%s: replay did not run, %s did not build" % (p, LOOM_STEP_PACKAGE) for p in sandbox_replays])
         exe_packages = [p for p in exe_packages if p not in _SANDBOX_REPLAYS]
         sandbox = {}
-    passed = {}
+    run = struct(ctx = ctx, root = root, vesper = vesper, trees = _copy_trees(ctx, root, min(workers, len(exe_packages) + len(unit_packages))), crypto_dir = crypto_dir, pulse_rt_dir = pulse_rt_dir, pulse_rt = pulse_rt, warp_keys_dir = warp_keys_dir, native_dir = native_dir, sandbox = sandbox, proof = proof, errors = errors, times = [])
+    run_job_pool(ctx, [_replay_job(run, package) for package in exe_packages + unit_packages], len(run.trees), time_limit_seconds = _RUN_TIME_LIMIT_SECONDS)
 
-    exe_stages = []
-    for package in exe_packages:
-        _stage_joined(ctx, root, package)
-        stage = ctx.std.fs.mkdtemp(parent = root, prefix = _STAGING_PREFIX)
-        exe_stages.append((stage, stage + _EXECUTABLE))
-    built_exe = _run_limited(
-        ctx,
-        list(zip(exe_packages, exe_stages)),
-        workers,
-        lambda _idx, pair: command(ctx, vesper, _build_argv(pair[0], pair[1][1], crypto_dir, pulse_rt_dir, warp_keys_dir), root, {}),
-    )
-    runnable_exe = []
-    for idx, (package, (_, exe_path)) in enumerate(zip(exe_packages, exe_stages)):
-        if built_exe[idx].status.success:
-            runnable_exe.append((idx, package, exe_path))
-    exe_result_by_idx = _run_executables(ctx, root, runnable_exe, workers, vesper, crypto_dir, warp_keys_dir, sandbox, proof)
-    for idx, package in enumerate(exe_packages):
-        stage, _ = exe_stages[idx]
-        if not built_exe[idx].status.success:
-            ctx.std.io.stderr.write(built_exe[idx].stderr)
-            errors.append("%s: replay did not build" % package)
-        else:
-            res = exe_result_by_idx[idx]
-            ctx.std.io.stdout.write(res.stdout)
-            if not res.status.success:
-                ctx.std.io.stderr.write(res.stderr)
-                errors.append("%s: replay failed" % package)
-            else:
-                passed[package] = True
-        if ctx.std.fs.exists(stage):
-            ctx.std.fs.remove_dir_all(stage)
-
-    for package in unit_packages:
-        _stage_joined(ctx, root, package)
-    unit_results = _run_limited(
-        ctx,
-        unit_packages,
-        workers,
-        lambda _idx, package: _test_command(ctx, vesper, root, package, False, native_dir),
-    )
-    for package, res in zip(unit_packages, unit_results):
-        ctx.std.io.stdout.write(res.stdout)
-        if not res.status.success:
-            ctx.std.io.stderr.write(res.stderr)
-            errors.append("%s: replay failed" % package)
-        else:
-            passed[package] = True
-
-    # Partition passing packages' mutants into conflict-free parallel waves.
-    mutant_items = []
-    for package in packages:
-        if package not in passed:
-            continue
-        mutants = _load_mutants(ctx, root, package)
-        if mutants:
-            closure = _closure(ctx, root, package)
-            for mutant in mutants:
-                mutant_items.append((package, mutant, closure))
-    for wave in _mutant_waves(mutant_items):
-        errors.extend(_run_mutant_wave(ctx, vesper, root, wave, workers, crypto_dir, pulse_rt_dir, native_dir, sandbox, warp_keys_dir, proof))
-
+    slowest = sorted(run.times, reverse = True)[:_SLOWEST_REPORTED]
+    ctx.std.io.stdout.write("golden replay: the slowest runs, in seconds:\n%s" % "".join(["  %d %s\n" % entry for entry in slowest]))
     ctx.std.io.stdout.write("golden replay: %d package(s), %d error(s) (%d workers)\n" % (len(packages), len(errors), workers))
-    for error in errors:
+    for error in sorted(errors):
         ctx.std.io.stderr.write(error + "\n")
     return 1 if errors else 0
 

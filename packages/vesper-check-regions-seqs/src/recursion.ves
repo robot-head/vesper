@@ -1,0 +1,249 @@
+// E0118: a struct or an enum that holds itself by value has no finite size.
+// A field is held by value unless an owning indirection, a view, a trait
+// object or a function value stands between it and the type.
+
+use @vesper/check-data::diag::Diags;
+use @vesper/check-data::names::Names;
+use @vesper/check-data::types::{TyKind, Types};
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use @vesper/check-data::world::{Adt, World};
+use self::seqs::Sigs;
+
+const INFINITE_TYPE: Str = "E0118";
+const INFINITE_TYPE_HELP: Str = "break the cycle with an owning indirection, such as Box[T] or ChunkSeq[T]";
+// The parameters of a type that one mask records; a later one counts as not
+// held by value.
+const MASK_PARAMS: u64 = 64;
+
+// The position of the parameter `name` of `owner`, or `owner`'s parameter
+// count.
+fn param_of(in world: World, owner: Adt, name: u32) -> u64 {
+    for p in 0..w(owner.gn) {
+        if world.generic(add(w(owner.ga), p)).name == name {
+            return p;
+        }
+    }
+    w(owner.gn)
+}
+
+// Adds the structs and enums that a field of `owner` of type `ty` holds by
+// value to `held`, and answers the mask of `owner`'s parameters it holds by
+// value. `masks` has that mask for each struct and enum.
+fn held_by_value(
+    in types: Types,
+    in world: World,
+    in masks: ChunkSeq[u64],
+    owner: Adt,
+    ty: u32,
+    inout held: ChunkSeq[u32],
+) -> u64 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Tuple {
+        let mut mask = 0;
+        for i in 0..w(node.n) {
+            let item = u32_at(in types.items, add(w(node.a), i));
+            mask = mask | held_by_value(in types, in world, in masks, owner, item, inout held);
+        }
+        return mask;
+    }
+    if node.kind != TyKind::Named {
+        return 0;
+    }
+    if node.n == 0 {
+        let p = param_of(in world, owner, node.name);
+        if p < w(owner.gn) {
+            return if p < MASK_PARAMS { 1u64 << p } else { 0 };
+        }
+    }
+    let known = world.k;
+    let indirect = known.is_scalar(node.name)
+        || node.name == known.chunk_seq
+        || node.name == known.tiled_seq
+        || node.name == known.slice
+        || node.name == known.dyn_
+        || node.name == known.string
+        || node.name == known.str_
+        || world.is_box_name(node.name);
+    let found = world.lookup(node.name);
+    if indirect || w(found) >= world.adts.len() {
+        return 0;
+    }
+    held.push(found);
+    let target = world.adt(found);
+    let inside = masks.try_get(w(found)).unwrap_or(0);
+    let mut mask = 0;
+    for p in 0..w(target.gn) {
+        if p < MASK_PARAMS && p < w(node.n) && inside & (1u64 << p) != 0 {
+            let argument = u32_at(in types.items, add(w(node.a), p));
+            mask = mask | held_by_value(in types, in world, in masks, owner, argument, inout held);
+        }
+    }
+    mask
+}
+
+// `held_by_value` over every field of the struct or enum `i`.
+fn held_by_fields(
+    in types: Types,
+    in world: World,
+    in masks: ChunkSeq[u64],
+    i: u64,
+    inout held: ChunkSeq[u32],
+) -> u64 {
+    let owner = world.adt(n32(i));
+    let mut mask = 0;
+    for v in 0..w(owner.vn) {
+        let variant = world.variant(add(w(owner.va), v));
+        for f in 0..w(variant.fc) {
+            let field = world.field(add(w(variant.fa), f));
+            mask = mask | held_by_value(in types, in world, in masks, owner, field.ty, inout held);
+        }
+    }
+    mask
+}
+
+// The masks of `held_by_value`: a parameter that one type holds by value can
+// make another hold its own, so they are read until none changes.
+fn param_masks(in types: Types, in world: World) -> ChunkSeq[u64] {
+    let mut masks = ChunkSeq::new[u64]();
+    for i in 0..world.adts.len() {
+        masks.push(0);
+    }
+    let mut held = ChunkSeq::new[u32]();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..world.adts.len() {
+            held.clear();
+            let mask = held_by_fields(in types, in world, in masks, i, inout held);
+            if mask != masks.try_get(i).unwrap_or(0) {
+                let _ = masks.try_set(i, mask);
+                changed = true;
+            }
+        }
+    }
+    masks
+}
+
+// What each struct and enum holds by value: those of type `i` are
+// `targets[starts[i]..starts[i + 1]]`.
+struct Held {
+    starts: ChunkSeq[u64],
+    targets: ChunkSeq[u32],
+}
+
+fn held_types(in types: Types, in world: World) -> Held {
+    let masks = param_masks(in types, in world);
+    let mut starts = ChunkSeq::new[u64]();
+    let mut targets = ChunkSeq::new[u32]();
+    starts.push(0);
+    for i in 0..world.adts.len() {
+        let _ = held_by_fields(in types, in world, in masks, i, inout targets);
+        starts.push(targets.len());
+    }
+    Held { starts, targets }
+}
+
+// The types from `start` back to itself, each holding the next by value, the
+// shortest such list; empty when `start` does not hold itself.
+fn cycle_from(in held: Held, start: u64, inout seen: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    // `seen[i]` holds `start + 1` once this search reached `i`.
+    let mark = start +% 1;
+    let mut queue = ChunkSeq::new[u64]();
+    // The queue position each type was reached from.
+    let mut from = ChunkSeq::new[u64]();
+    queue.push(start);
+    from.push(0);
+    let mut next = 0;
+    while next < queue.len() {
+        let at = queue.try_get(next).unwrap_or(0);
+        let first = held.starts.try_get(at).unwrap_or(0);
+        let last = held.starts.try_get(at +% 1).unwrap_or(0);
+        for e in first..last {
+            let target = w(held.targets.try_get(e).unwrap_or(0));
+            if target == start {
+                let mut path = ChunkSeq::new[u64]();
+                let mut back = next;
+                while back != 0 {
+                    path.push(queue.try_get(back).unwrap_or(0));
+                    back = from.try_get(back).unwrap_or(0);
+                }
+                path.push(start);
+                return path;
+            }
+            if seen.try_get(target).unwrap_or(mark) != mark {
+                let _ = seen.try_set(target, mark);
+                queue.push(target);
+                from.push(next);
+            }
+        }
+        next = next +% 1;
+    }
+    ChunkSeq::new[u64]()
+}
+
+// Whether a type of `path` is declared before the type `i`.
+fn declared_before(in sigs: Sigs, in path: Slice[u64], i: u64) -> bool {
+    let start = sigs.adt_span_start(i);
+    for p in 0..path.len() {
+        if sigs.adt_span_start(path.try_get(p).unwrap_or(i)) < start {
+            return true;
+        }
+    }
+    false
+}
+
+// One E0118 for each cycle of types that hold each other by value, at the
+// cycle's first declaration.
+pub fn check_recursive_types(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    in sigs: Sigs,
+    inout diags: Diags,
+) {
+    let held = held_types(in types, in world);
+    if held.targets.is_empty() {
+        return;
+    }
+    let mut seen = ChunkSeq::new[u64]();
+    let mut reported = ChunkSeq::new[u64]();
+    for i in 0..world.adts.len() {
+        seen.push(0);
+        reported.push(0);
+    }
+    for i in 0..world.adts.len() {
+        if reported.try_get(i).unwrap_or(0) != 0 {
+            continue;
+        }
+        let path = cycle_from(in held, i, inout seen);
+        // The search from the cycle's first declaration reports it.
+        if path.is_empty() || declared_before(in sigs, in path.as_slice(), i) {
+            continue;
+        }
+        for p in 0..path.len() {
+            let _ = reported.try_set(path.try_get(p).unwrap_or(0), 1);
+        }
+        let code_start = diags.open(INFINITE_TYPE);
+        let msg_start = diags.text.len();
+        diags.text.extend(in "type '".as_bytes());
+        names.write(world.adt(n32(i)).name, inout diags.text);
+        diags.text.extend(in "' holds itself by value".as_bytes());
+        // `path` lists the cycle from its end back to the reported type.
+        let mut p = path.len();
+        while p > 1 {
+            p = p -% 1;
+            let through = world.adt(n32(path.try_get(p -% 1).unwrap_or(0))).name;
+            diags.text.extend(in " through '".as_bytes());
+            names.write(through, inout diags.text);
+            diags.text.push(b'\'');
+        }
+        diags.text.extend(in ", so it has no finite size".as_bytes());
+        diags.close(
+            code_start,
+            msg_start,
+            INFINITE_TYPE_HELP,
+            sigs.adt_span_start(i),
+            sigs.adt_span_stop(i),
+        );
+    }
+}

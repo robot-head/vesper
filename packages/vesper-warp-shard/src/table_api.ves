@@ -1,7 +1,22 @@
 // ---------------------------------------------------------------------------
-// The exported table. The Rust `ConnTable<S>` hashes CIDs with its
-// `BuildHasher` and passes the low 32 bits in as `hash`; a handle is
+// The exported table. The caller hashes CIDs and passes the low 32 bits in as `hash`; a handle is
 // `(index, generation)`.
+
+use self::kernels::gt_mask_u64_splat;
+use self::table::{TableCore, build_table, table_config_fault};
+use self::types::{CidKey, CoreFault, CoreState};
+use self::util::{
+    EMPTY_SLOT,
+    LANES,
+    MAX_BATCH,
+    PER_SLOT_BYTES,
+    PN_LIMIT,
+    bit,
+    get32,
+    get64,
+    low_bit,
+    max64,
+};
 
 fn pn_fault(s: CoreState) -> Option[CoreFault] {
     // rx_p1 = pn + 1, so pn >= 2^62 is rx_p1 > 2^62.
@@ -78,7 +93,7 @@ pub fn table_core_insert(
         return Result::Err(CoreFault::DuplicateCid);
     }
     if c.free_len == 0 {
-        return Result::Err(CoreFault::Full);
+        return Result::Err(CoreFault::TableFull);
     }
     c.free_len = c.free_len -% 1;
     let index = get32(in c.free.as_slice(), c.free_len);
@@ -105,7 +120,7 @@ pub fn table_core_local_cid(in c: TableCore, index: u64, generation: u64) -> Opt
     }
 }
 
-// The local CID of any slot (for the wrapper's hashing during compaction).
+// The local CID of any slot, which the caller hashes during compaction.
 pub fn table_core_key_at(in c: TableCore, index: u64) -> CidKey {
     c.key_of(index)
 }
@@ -117,7 +132,7 @@ pub fn table_core_set(
     s: CoreState,
 ) -> Option[CoreFault] {
     if !c.live(index, generation) {
-        return Option::Some(CoreFault::Stale);
+        return Option::Some(CoreFault::StaleSlot);
     }
     match pn_fault(s) {
         Option::Some(e) => Option::Some(e),
@@ -128,8 +143,8 @@ pub fn table_core_set(
     }
 }
 
-// Rekey a live slot (the wrapper checked the handle, the length and that
-// the key changes): `DuplicateCid` if `key` already routes.
+// Rekey a live slot, `DuplicateCid` if `key` already routes. The caller has checked the handle, the
+// length and that the key changes.
 pub fn table_core_rekey(
     inout c: TableCore,
     index: u64,

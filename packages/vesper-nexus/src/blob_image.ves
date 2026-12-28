@@ -2,7 +2,23 @@
 // them outside Vesper values, such as one behind C callbacks. All zero words
 // are a table with every slot vacant.
 use self::{BlobSlot, PluginRejection, U32_MAX_U64};
-use self::blob::{Audit, CONSUME, CTOR, DROP, LEND, RAW, TAG, attempt, audit, handles, reclaim};
+use self::blob::{
+    Audit,
+    CONSUME,
+    CTOR,
+    DROP,
+    Free,
+    LEND,
+    RAW,
+    Row,
+    TAG,
+    apply,
+    audit,
+    handles,
+    reclaim,
+    resource_slot,
+    ticket_slot,
+};
 
 // A slot is its tenant, its value, its generation below its borrow count, and
 // its flags.
@@ -28,22 +44,50 @@ fn slot_word(in words: Slice[u64], slot: u64, field: u64) -> u64 {
     words.try_get(slot *% BLOB_SLOT_WORDS +% field).unwrap_or(0)
 }
 
+// The slot whose four words `words` holds.
+pub fn blob_image_slot(in words: Slice[u64]) -> BlobSlot {
+    decode(in words, 0)
+}
+
+fn decode(in words: Slice[u64], at: u64) -> BlobSlot {
+    let counts = slot_word(in words, at, COUNT_WORD);
+    let flags = slot_word(in words, at, FLAG_WORD);
+    BlobSlot {
+        tenant: slot_word(in words, at, TENANT_WORD),
+        value: slot_word(in words, at, VALUE_WORD),
+        generation: wrapping_u32(counts & U32_MAX_U64),
+        borrows: wrapping_u32(wrapping_shr_u64(counts, BORROW_SHIFT)),
+        live: (flags & LIVE_FLAG) != 0,
+        retired: (flags & RETIRED_FLAG) != 0,
+    }
+}
+
+// Writes the four words of `slot` over `words`.
+pub fn blob_image_put(slot: BlobSlot, inout words: Slice[u64]) {
+    encode(slot, inout words, 0);
+}
+
+fn encode(slot: BlobSlot, inout words: Slice[u64], at: u64) {
+    let borrows = wrapping_shl_u64(widen_u64(slot.borrows), BORROW_SHIFT);
+    let mut flags: u64 = 0;
+    if slot.live {
+        flags = flags | LIVE_FLAG;
+    }
+    if slot.retired {
+        flags = flags | RETIRED_FLAG;
+    }
+    let base = at *% BLOB_SLOT_WORDS;
+    words.try_set(base +% TENANT_WORD, slot.tenant);
+    words.try_set(base +% VALUE_WORD, slot.value);
+    words.try_set(base +% COUNT_WORD, borrows | widen_u64(slot.generation));
+    words.try_set(base +% FLAG_WORD, flags);
+}
+
 fn load(in words: Slice[u64]) -> ChunkSeq[BlobSlot] {
     let count = words.len() / BLOB_SLOT_WORDS;
     let mut slots = ChunkSeq::with_capacity[BlobSlot](count);
     for i in 0..count {
-        let counts = slot_word(in words, i, COUNT_WORD);
-        let flags = slot_word(in words, i, FLAG_WORD);
-        slots.push(
-            BlobSlot {
-                tenant: slot_word(in words, i, TENANT_WORD),
-                value: slot_word(in words, i, VALUE_WORD),
-                generation: wrapping_u32(counts & U32_MAX_U64),
-                borrows: wrapping_u32(wrapping_shr_u64(counts, BORROW_SHIFT)),
-                live: (flags & LIVE_FLAG) != 0,
-                retired: (flags & RETIRED_FLAG) != 0,
-            },
-        );
+        slots.push(decode(in words, i));
     }
     slots
 }
@@ -51,19 +95,7 @@ fn load(in words: Slice[u64]) -> ChunkSeq[BlobSlot] {
 fn store(in slots: Slice[BlobSlot], inout words: Slice[u64]) {
     for i in 0..slots.len() {
         if let Option::Some(slot) = slots.try_get(i) {
-            let base = i *% BLOB_SLOT_WORDS;
-            let borrows = wrapping_shl_u64(widen_u64(slot.borrows), BORROW_SHIFT);
-            let mut flags: u64 = 0;
-            if slot.live {
-                flags = flags | LIVE_FLAG;
-            }
-            if slot.retired {
-                flags = flags | RETIRED_FLAG;
-            }
-            words.try_set(base +% TENANT_WORD, slot.tenant);
-            words.try_set(base +% VALUE_WORD, slot.value);
-            words.try_set(base +% COUNT_WORD, borrows | widen_u64(slot.generation));
-            words.try_set(base +% FLAG_WORD, flags);
+            encode(slot, inout words, i);
         }
     }
 }
@@ -73,33 +105,48 @@ fn on_slot(kind: u64) -> bool {
     kind == TAG || kind == LEND || kind == RAW || kind == CONSUME || kind == DROP
 }
 
-// One operation of the plugin world for `tenant`. A resource argument, and the
-// constructor's answer, is the slot index that a component host carries as the
-// resource's representation. `tickets` holds the lends.
+// The argument as the table rules take it. A table of private handles numbers
+// slot `i` as handle `i + 1`.
+fn argument(kind: u64, arg: u64) -> u64 {
+    if on_slot(kind) { arg +% 1 } else { arg }
+}
+
+// The lend slot the call touches, `next` being the one an insert takes. An
+// index past the table names none.
+pub fn blob_image_ticket(kind: u64, arg: u64, next: u64) -> u64 {
+    ticket_slot(kind, argument(kind, arg), next)
+}
+
+// The resource slot the call touches, `ticket` being the lend that
+// `blob_image_ticket` names.
+pub fn blob_image_resource(kind: u64, arg: u64, next: u64, ticket: BlobSlot) -> u64 {
+    let local = handles(false);
+    let lent = Row { index: 0, present: false, slot: ticket, free: Free { index: 0, order: 0 } };
+    resource_slot(kind, argument(kind, arg), in local, next, lent)
+}
+
+// One operation of the plugin world for `tenant`, over the slots that
+// `blob_image_resource` and `blob_image_ticket` name. A resource argument, and
+// the constructor's answer, is the slot index that a component host carries as
+// the resource's representation.
 pub fn blob_image_call(
     kind: u64,
     arg: u64,
     tenant: u64,
-    inout slots: Slice[u64],
-    inout tickets: Slice[u64],
+    inout resource: Row,
+    inout ticket: Row,
 ) -> BlobCall {
-    let mut table = load(in slots);
-    let mut lends = load(in tickets);
-    // A table of private handles numbers slot `i` as handle `i + 1`.
     let mut local = handles(false);
     let mut log: Audit = audit(true);
-    let argument = if on_slot(kind) { arg +% 1 } else { arg };
-    let outcome = attempt(
+    let outcome = apply(
         kind,
-        argument,
+        argument(kind, arg),
         tenant,
         inout local,
         inout log,
-        inout table.as_slice_mut(),
-        inout lends.as_slice_mut(),
+        inout resource,
+        inout ticket,
     );
-    store(in table.as_slice(), inout slots);
-    store(in lends.as_slice(), inout tickets);
     let value = if kind == CTOR && outcome.status == 0 {
         outcome.value -% 1
     } else {

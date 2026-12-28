@@ -88,6 +88,9 @@ const SESS_CLOSED: u64 = 2;
 
 const WT_FLAG_RECV_DONE: u64 = 1;
 const WT_FLAG_SEND_DONE: u64 = 2;
+// The peer finished the stream and the application has not read the end yet.
+const WT_FLAG_PEER_FIN: u64 = 4;
+const WT_FLAGS_RECV_OVER: u64 = WT_FLAG_RECV_DONE | WT_FLAG_PEER_FIN;
 
 const HELD_FLAG_BIDI: u64 = 1;
 const HELD_FLAG_FIN: u64 = 2;
@@ -230,7 +233,7 @@ fn adopt_stream(
     fin: bool,
 ) {
     st.stats.streams_accepted = inc(st.stats.streams_accepted);
-    let flags = (if fin { WT_FLAG_RECV_DONE } else { 0 })
+    let flags = (if fin { WT_FLAG_PEER_FIN } else { 0 })
         | (if !bidi { WT_FLAG_SEND_DONE } else { 0 });
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {
@@ -532,7 +535,7 @@ pub fn end_session(
             if (wflags & WT_FLAG_SEND_DONE) == 0 {
                 push_cmd(inout cmd, CMD_RESET, wid, CODE_WT_SESSION_GONE);
             }
-            if (wflags & WT_FLAG_RECV_DONE) == 0 {
+            if (wflags & WT_FLAGS_RECV_OVER) == 0 {
                 push_cmd(inout cmd, CMD_STOP_SENDING, wid, CODE_WT_SESSION_GONE);
             }
             out_discard(inout r#out, inout pool, wid);
@@ -1083,6 +1086,17 @@ pub fn wt_finish_prepare(
     Result::Ok(need_flush)
 }
 
+// The application has read the end of the stream.
+fn end_read(
+    inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
+    in pool: BytePool,
+    idx: u64,
+) {
+    let flags = word(in st.w_flags.as_slice(), idx);
+    let _s = st.w_flags.try_set(idx, flags | WT_FLAG_RECV_DONE);
+    retire_wt(inout st, in pool, idx);
+}
+
 pub fn wt_read_pre(
     inout st.{w_flags, w_held_q, w_id, w_session}: SessionTable,
     inout pool: BytePool,
@@ -1095,19 +1109,20 @@ pub fn wt_read_pre(
         return Result::Err(SessionError::UnknownStream);
     }
     let flags = word(in st.w_flags.as_slice(), f.idx);
-    let recv_done = (flags & WT_FLAG_RECV_DONE) != 0;
+    let recv_over = (flags & WT_FLAGS_RECV_OVER) != 0;
     let hq = word(in st.w_held_q.as_slice(), f.idx);
     let hlen = q_len(in pool, hq);
-    if recv_done && hlen == 0 {
+    if recv_over && hlen == 0 {
+        end_read(inout st, in pool, f.idx);
         return Result::Ok(WtReadPre::Done { len: 0, fin: true });
     }
     if hlen > 0 {
         scratch.clear();
         let d = q_drain_to(inout pool, hq, max_n, inout scratch);
         let _s = st.w_held_q.try_set(f.idx, d.q);
-        let fin = recv_done && d.q == 0;
+        let fin = recv_over && d.q == 0;
         if fin {
-            retire_wt(inout st, in pool, f.idx);
+            end_read(inout st, in pool, f.idx);
         }
         return Result::Ok(WtReadPre::Done { len: d.len, fin });
     }
@@ -1168,22 +1183,19 @@ pub fn wt_stop_sending(
         let hq = word(in st.w_held_q.as_slice(), f.idx);
         let _c = q_clear(inout pool, hq);
         let _h = st.w_held_q.try_set(f.idx, 0);
-        push_cmd(inout cmd, CMD_STOP_SENDING, id, wt_code(code));
+        if (flags & WT_FLAG_PEER_FIN) == 0 {
+            push_cmd(inout cmd, CMD_STOP_SENDING, id, wt_code(code));
+        }
     }
     retire_wt(inout st, in pool, f.idx);
     Result::Ok(())
 }
 
-pub fn wt_peer_fin(
-    inout st.{h_flags, w_flags, w_held_q, w_id, w_session, h_id}: SessionTable,
-    in pool: BytePool,
-    id: u64,
-) {
+pub fn wt_peer_fin(inout st.{h_flags, w_flags, w_id, h_id}: SessionTable, id: u64) {
     let f = bsearch_u64(in st.w_id.as_slice(), id);
     if f.found {
         let flags = word(in st.w_flags.as_slice(), f.idx);
-        let _s = st.w_flags.try_set(f.idx, flags | WT_FLAG_RECV_DONE);
-        retire_wt(inout st, in pool, f.idx);
+        let _s = st.w_flags.try_set(f.idx, flags | WT_FLAG_PEER_FIN);
         return;
     }
     for i in 0..st.h_id.len() {

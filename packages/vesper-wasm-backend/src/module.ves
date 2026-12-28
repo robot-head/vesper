@@ -1074,3 +1074,98 @@ impl Builder {
 fn aligned_data_len(len: u64) -> u64 {
     (len +% (DATA_ALIGN -% 1)) & (0 -% DATA_ALIGN)
 }
+
+// The bytes before the first section of a module or component, and where its
+// version tells the two apart.
+const PREAMBLE_BYTES: u64 = 8;
+const LAYER_AT: u64 = 6;
+const COMPONENT_LAYER: u8 = 1;
+const COMPONENT_CORE_MODULE: u8 = 1;
+const LEB_MORE: u8 = 128;
+const LEB_PAYLOAD: u8 = 127;
+const LEB_PAYLOAD_BITS: u32 = 7;
+const LONGEST_LEB: u64 = 10;
+// A reference type written as a prefix and a heap type.
+const TYPE_REF_NULL: u8 = 99;
+const TYPE_REF: u8 = 100;
+
+// The unsigned LEB128 number at `at`, which moves past it.
+fn read_leb(in bytes: Slice[u8], inout at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..LONGEST_LEB {
+        let byte = bytes.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        let shift = wrapping_u32(i) *% LEB_PAYLOAD_BITS;
+        value = value | wrapping_shl_u64(widen_u64(byte & LEB_PAYLOAD), shift);
+        if (byte & LEB_MORE) == 0 {
+            break;
+        }
+    }
+    value
+}
+
+fn skip_value_types(in bytes: Slice[u8], inout at: u64) {
+    let count = read_leb(in bytes, inout at);
+    for i in 0..count {
+        let lead = bytes.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        if lead == TYPE_REF || lead == TYPE_REF_NULL {
+            let _ = read_leb(in bytes, inout at);
+        }
+    }
+}
+
+// Whether the type section of a core module written here declares a
+// continuation type.
+fn module_declares_continuations(in bytes: Slice[u8]) -> bool {
+    let mut at = PREAMBLE_BYTES;
+    while at < bytes.len() {
+        let id = bytes.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        let size = read_leb(in bytes, inout at);
+        let end = at +% size;
+        if id == S_TYPE {
+            let count = read_leb(in bytes, inout at);
+            for i in 0..count {
+                if at >= bytes.len() {
+                    return false;
+                }
+                let form = bytes.try_get(at).unwrap_or(0);
+                if form == TYPE_CONT {
+                    return true;
+                }
+                if form != TYPE_FUNC {
+                    return false;
+                }
+                at = at +% 1;
+                skip_value_types(in bytes, inout at);
+                skip_value_types(in bytes, inout at);
+            }
+            return false;
+        }
+        at = end;
+    }
+    false
+}
+
+// Whether the module or component in `bytes` switches stacks, which an engine
+// has to be told to allow.
+pub fn declares_continuations(in bytes: Slice[u8]) -> bool {
+    if bytes.try_get(LAYER_AT) != Option::Some(COMPONENT_LAYER) {
+        return module_declares_continuations(in bytes);
+    }
+    let mut at = PREAMBLE_BYTES;
+    while at < bytes.len() {
+        let id = bytes.try_get(at).unwrap_or(0);
+        at = at +% 1;
+        let size = read_leb(in bytes, inout at);
+        if size > bytes.len() -% at {
+            return false;
+        }
+        if id == COMPONENT_CORE_MODULE && module_declares_continuations(in bytes[at..at +% size]) {
+            return true;
+        }
+        at = at +% size;
+    }
+    false
+}

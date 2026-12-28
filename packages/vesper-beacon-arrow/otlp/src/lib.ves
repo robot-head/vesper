@@ -30,6 +30,9 @@ pub copy struct Node {
     first: u64,
     last: u64,
     next: u64,
+    // Siblings of the same order are a run. The first names the last here, and
+    // each of the others names the first; `NONE` is a run of one.
+    run: u64,
     value: u64,
     start: u64,
     len: u64,
@@ -57,6 +60,7 @@ fn blank(tag: u64, kind: u64, rule: u64, order: u64, depth: u64) -> Node {
         first: NONE,
         last: NONE,
         next: NONE,
+        run: NONE,
         value: 0,
         start: 0,
         len: 0,
@@ -153,7 +157,9 @@ fn lookup(in m: Otlp, parent: u64, tag: u64) -> Spec eff [Fail[Error]] {
 }
 
 // A singular scalar is overwritten. Repeated fields append in encounter
-// order. Reuse a child when another fragment of the same message arrives.
+// order. Reuse a child when another fragment of the same message arrives. The
+// walk steps over the repeats of a field, so it takes at most one step for each
+// field of the message.
 pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Error]] {
     let mut p = node(in m, parent);
     let depth = p.depth +% 1;
@@ -162,10 +168,14 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
     }
     let append = s.rule == Rule::Repeated || s.rule == Rule::Packed;
     let mut before = NONE;
+    let mut run = NONE;
     let mut at = p.first;
     if p.last != NONE {
         let tail = node(in m, p.last);
         if tail.order < s.order || (append && tail.order == s.order) {
+            if tail.order == s.order {
+                run = if tail.run == NONE { p.last } else { tail.run };
+            }
             before = p.last;
             at = NONE;
         }
@@ -184,8 +194,11 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
             let _ = m.nodes.try_set(at, replacement);
             return at;
         }
-        before = at;
-        at = entry.next;
+        before = if entry.run == NONE { at } else { entry.run };
+        if entry.order == s.order {
+            run = at;
+        }
+        at = node(in m, before).next;
     }
     let id = m.nodes.len();
     if id > m.node_limit {
@@ -193,6 +206,7 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
     }
     let mut value = blank(tag, s.kind, s.rule, s.order, depth);
     value.next = at;
+    value.run = run;
     m.nodes.push(value);
     if before == NONE {
         p.first = id;
@@ -200,6 +214,11 @@ pub fn insert(inout m: Otlp, parent: u64, tag: u64, s: Spec) -> u64 eff [Fail[Er
         let mut prev = node(in m, before);
         prev.next = id;
         let _ = m.nodes.try_set(before, prev);
+    }
+    if run != NONE {
+        let mut first = node(in m, run);
+        first.run = id;
+        let _ = m.nodes.try_set(run, first);
     }
     if at == NONE {
         p.last = id;

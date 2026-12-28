@@ -67,7 +67,6 @@ struct NormalizedSchema {
     source: ChunkSeq[u8],
     overrides: ChunkSeq[PackedOverride],
     file_feature: Option[bool],
-    message_feature: Option[bool],
     has_presence: bool,
 }
 
@@ -101,7 +100,6 @@ fn normalize_packed(in source: Slice[u8], allow_presence: bool) -> Option[Normal
     let mut overrides = ChunkSeq::new[PackedOverride]();
     let mut has_presence = false;
     let mut file_feature: Option[bool] = Option::None;
-    let mut message_feature: Option[bool] = Option::None;
     let mut depth: u64 = 0;
     let mut start: u64 = 0;
     let mut index: u64 = 0;
@@ -191,17 +189,12 @@ fn normalize_packed(in source: Slice[u8], allow_presence: bool) -> Option[Normal
             } else {
                 return Option::None;
             };
-            if depth == 0 {
-                if file_feature != Option::None {
-                    return Option::None;
-                }
-                file_feature = Option::Some(setting);
-            } else {
-                if message_feature != Option::None {
-                    return Option::None;
-                }
-                message_feature = Option::Some(setting);
+            // `descriptor.proto` allows the feature on a file or a field, not
+            // on a message, and `protoc` refuses it there.
+            if depth != 0 || file_feature != Option::None {
+                return Option::None;
             }
+            file_feature = Option::Some(setting);
             result.extend(in source[start..token.start]);
             for _ in token.start..end.end {
                 result.push(SPACE);
@@ -310,13 +303,7 @@ fn normalize_packed(in source: Slice[u8], allow_presence: bool) -> Option[Normal
         }
     }
     result.extend(in source[start..source.len()]);
-    Option::Some(NormalizedSchema {
-        source: result,
-        overrides,
-        file_feature,
-        message_feature,
-        has_presence,
-    })
+    Option::Some(NormalizedSchema { source: result, overrides, file_feature, has_presence })
 }
 
 fn is_uint64(in source: Slice[u8], start: u64, end: u64) -> bool {
@@ -395,7 +382,6 @@ pub fn compile_repeated_layout(
     guard let Option::Some(default_packed) = default_packing(
         message.syntax,
         options.file_feature,
-        options.message_feature,
     ) else {
         return Option::None;
     };
@@ -432,19 +418,14 @@ pub fn compile_repeated_layout(
     Option::Some(PackingLayout { normalized, fields, packed: flags, presences })
 }
 
-fn default_packing(syntax: Syntax, file: Option[bool], message: Option[bool]) -> Option[bool] {
+fn default_packing(syntax: Syntax, file: Option[bool]) -> Option[bool] {
     let editions = syntax == Syntax::Editions || syntax == Syntax::Editions2024;
-    if syntax == Syntax::Fragment
-        || (!editions && (file != Option::None || message != Option::None))
-    {
+    if syntax == Syntax::Fragment || (!editions && file != Option::None) {
         return Option::None;
     }
-    match message {
+    match file {
         Option::Some(value) => Option::Some(value),
-        Option::None => match file {
-            Option::Some(value) => Option::Some(value),
-            Option::None => Option::Some(syntax != Syntax::Proto2),
-        },
+        Option::None => Option::Some(syntax != Syntax::Proto2),
     }
 }
 
@@ -471,11 +452,7 @@ pub fn compile_schema(in source: Slice[u8], max_source_bytes: u64) -> Option[Rep
         return Option::None;
     }
     let editions = message.syntax == Syntax::Editions || message.syntax == Syntax::Editions2024;
-    let mut packed = match default_packing(
-        message.syntax,
-        options.file_feature,
-        options.message_feature,
-    ) {
+    let mut packed = match default_packing(message.syntax, options.file_feature) {
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
@@ -769,15 +746,15 @@ pub fn encode_u64(
         return Option::None;
     }
     // Re-scan the complete output to enforce the scanner's total wire limit.
-    if scan(in output.as_slice(), in descriptor[0..1], max_bytes, max_fields, 1) == Option::None {
-        return Option::None;
+    match scan(in output.as_slice(), in descriptor[0..1], max_bytes, max_fields, 1) {
+        Option::Some(_) => Option::Some(output),
+        Option::None => Option::None,
     }
-    Option::Some(output)
 }
 
 test {
     fn test_resolves_mixed_layout_in_tag_order() -> bool {
-        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { option features.repeated_field_encoding = EXPANDED; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; } option features.repeated_field_encoding = PACKED;";
+        let schema = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; } option features.repeated_field_encoding = EXPANDED;";
         guard let Option::Some(layout) = compile_repeated_layout(
             in schema.as_bytes(),
             512,
@@ -868,7 +845,7 @@ test {
     }
 
     fn test_schema_field_name_offsets_survive_feature_options() -> bool {
-        let input = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 readings = 8 [features.repeated_field_encoding = EXPANDED]; }";
+        let input = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 readings = 8 [features.repeated_field_encoding = EXPANDED]; }";
         guard let Option::Some(schema) = compile_schema(in input.as_bytes(), 256) else {
             return false;
         };
@@ -879,21 +856,18 @@ test {
 
     fn test_editions_feature_scopes_and_precedence() -> bool {
         let inherited = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
-        let message = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1; }";
-        let field = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1 [features.repeated_field_encoding = EXPANDED]; }";
+        let message = "edition = \"2024\"; message M { option features.repeated_field_encoding = PACKED; repeated uint64 x = 1; }";
+        let field = "edition = \"2024\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1 [features.repeated_field_encoding = PACKED]; }";
         let wrong = "syntax = \"proto3\"; option features.repeated_field_encoding = EXPANDED; message M { repeated uint64 x = 1; }";
         guard let Option::Some(a) = compile_schema(in inherited.as_bytes(), 256) else {
-            return false;
-        };
-        guard let Option::Some(b) = compile_schema(in message.as_bytes(), 256) else {
             return false;
         };
         guard let Option::Some(c) = compile_schema(in field.as_bytes(), 256) else {
             return false;
         };
         a.encoding == RepeatedEncoding::UnpackedValues
-            && b.encoding == RepeatedEncoding::PackedValues
-            && c.encoding == RepeatedEncoding::UnpackedValues
+            && compile_schema(in message.as_bytes(), 256) == Option::None
+            && c.encoding == RepeatedEncoding::PackedValues
             && compile_schema(in wrong.as_bytes(), 256) == Option::None
     }
 

@@ -135,9 +135,19 @@ impl [T: mod copy] RadixSeq[T] {
         id
     }
 
+    // Whether no snapshot can reach `leaf`.
+    fn owns_leaf(in self.{epoch, leaf_epoch}, leaf: u64) -> bool {
+        at(in self.leaf_epoch.as_slice(), leaf, 0) == self.epoch
+    }
+
+    // Whether no snapshot can reach `node`.
+    fn owns_node(in self.{epoch, node_epoch}, node: u64) -> bool {
+        at(in self.node_epoch.as_slice(), node, 0) == self.epoch
+    }
+
     // `leaf` if this epoch owns it, else a fresh copy of it.
     fn own_leaf(inout self.{elems, leaf_epoch, epoch}, leaf: u64, fill: T) -> u64 {
-        if at(in self.leaf_epoch.as_slice(), leaf, 0) == self.epoch {
+        if self.owns_leaf(leaf) {
             return leaf;
         }
         let id = self.leaf_epoch.len();
@@ -157,7 +167,7 @@ impl [T: mod copy] RadixSeq[T] {
 
     // `node` if this epoch owns it, else a fresh copy of it.
     fn own_node(inout self.{kids, node_epoch, epoch}, node: u64) -> u64 {
-        if at(in self.node_epoch.as_slice(), node, 0) == self.epoch {
+        if self.owns_node(node) {
             return node;
         }
         let id = self.node_epoch.len();
@@ -230,13 +240,15 @@ impl [T: mod copy] RadixSeq[T] {
             let at_start = fresh && below == 0;
             let index = (node *% 32) +% slot;
             let old = at(in self.kids.as_slice(), index, none_id());
+            // Past the end, a node this epoch owns is one that `pop` left
+            // behind: it is written over. A shared one is left as it is.
             let child = if level == 1 {
-                if at_start || old == none_id() {
+                if old == none_id() || (at_start && !self.owns_leaf(old)) {
                     self.new_leaf(v)
                 } else {
                     self.own_leaf(old, v)
                 }
-            } else if at_start || old == none_id() {
+            } else if old == none_id() || (at_start && !self.owns_node(old)) {
                 self.new_node()
             } else {
                 self.own_node(old)
@@ -318,6 +330,27 @@ test {
             && seq.node_epoch.len() == wrapping_add(node_count, expected_nodes)
             && seq.elems.len() == wrapping_mul(seq.leaf_epoch.len(), 32)
             && seq.kids.len() == wrapping_mul(seq.node_epoch.len(), 32)
+    }
+
+    // @case leaf_boundary(32)
+    // @case branch_boundary(1024)
+    fn test_pop_then_push_takes_no_new_nodes(boundary: u64) -> bool {
+        let mut seq = radix_seq_new[u64]();
+        for i in 0..boundary {
+            seq.push(i);
+        }
+        seq.push(boundary);
+        let leaf_count = seq.leaf_epoch.len();
+        let node_count = seq.node_epoch.len();
+        for round in 0..100 {
+            if seq.pop() == Option::None {
+                return false;
+            }
+            seq.push(round);
+        }
+        seq.get(boundary) == Option::Some(99)
+            && seq.leaf_epoch.len() == leaf_count
+            && seq.node_epoch.len() == node_count
     }
 
     fn test_set_preserves_other_leaves_in_same_branch() -> bool {
