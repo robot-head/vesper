@@ -91,6 +91,10 @@ const ACK_CLOSE_FAILED: i32 = 21;
 const STREAMS_FAILED: i32 = 30;
 const WHOLE_FAILED: i32 = 31;
 const RESET_FAILED: i32 = 32;
+const UNREAD_FAILED: i32 = 33;
+const SILENT_FAILED: i32 = 34;
+const SHED_FAILED: i32 = 35;
+const QUEUE_BYTES_FAILED: i32 = 36;
 // What the recording of several streams delivers.
 const STREAM_BATCHES: u64 = 4;
 const STREAM_EXPORTS: u64 = 2;
@@ -103,6 +107,14 @@ const RECORDED_TIME: u64 = 5;
 const SETTLE_ROUNDS: u64 = 10;
 const TIMEOUT_POLL_MS: i32 = 1000;
 const READ_BYTES: u64 = 65536;
+// A connection's opening, then a PING frame.
+const CLIENT_OPENING: Str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00";
+const PING_FRAME: Str = "\x00\x00\x08\x06\x00\x00\x00\x00\x00beaconic";
+const PINGS_AT_ONCE: u64 = 4096;
+// More than the sockets of a connection and the receiver together buffer.
+const FLOOD_BYTES: u64 = 67108864;
+const FLOOD_STALLS: u64 = 50;
+const SETUP_MS: u64 = 100;
 const NEWLINE: u8 = 10;
 // The golden's line kinds: `C` and `S`.
 const OPEN: u8 = 67;
@@ -230,7 +242,7 @@ fn export(
 
 // The queued arrival is the batch of `rows` log records that was sent, the
 // first at `first`.
-fn took_logs(inout r.{arrived, ready}: Receiver, rows: u64, first: u64) -> bool {
+fn took_logs(inout r.{arrived, queued_bytes, ready}: Receiver, rows: u64, first: u64) -> bool {
     match receiver_take(inout r) {
         Option::Some(arrival) => {
             if arrival.service != Service::ArrowLogs || arrival.batch.logs.len() != rows {
@@ -247,7 +259,7 @@ fn took_logs(inout r.{arrived, ready}: Receiver, rows: u64, first: u64) -> bool 
 
 // The queued arrival is the request that was exported.
 fn took_request(
-    inout r.{arrived, ready}: Receiver,
+    inout r.{arrived, queued_bytes, ready}: Receiver,
     service: Service,
     in request: Slice[u8],
 ) -> bool {
@@ -591,7 +603,7 @@ fn play(inout r: Receiver, port: u16, in text: Slice[u8], whole: bool) -> bool
 }
 
 // What arrived is the batches and the exports of the several streams.
-fn took_streams(inout r.{arrived, ready}: Receiver) -> bool {
+fn took_streams(inout r.{arrived, queued_bytes, ready}: Receiver) -> bool {
     let mut batches: u64 = 0;
     let mut exports: u64 = 0;
     loop {
@@ -654,6 +666,128 @@ fn recorded() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
     let good = replay(inout r, port);
     receiver_close(inout r);
     good
+}
+
+// A receiver that must not take the PINGs of a client that never reads: the
+// socket fills instead of its memory.
+fn unread_answers_stop_reading() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut r = match receiver_listen(in address(NO_PORT), receiver_config()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let fd = match socket_connect(in address(receiver_port(in r)), TIMEOUT_POLL_MS) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let mut flood = ChunkSeq::new[u8]();
+    flood.extend(in CLIENT_OPENING.as_bytes());
+    for _ in 0..PINGS_AT_ONCE {
+        flood.extend(in PING_FRAME.as_bytes());
+    }
+    let mut total: u64 = 0;
+    let mut stalls: u64 = 0;
+    let mut sent: u64 = 0;
+    let mut good = true;
+    while good && total < FLOOD_BYTES && stalls < FLOOD_STALLS {
+        let before = sent;
+        if let Result::Err(_) = socket_transmit(fd, in flood.as_slice(), inout sent) {
+            good = false;
+        }
+        total = total +% (sent -% before);
+        stalls = if sent == before { stalls +% 1 } else { 0 };
+        if sent == flood.len() {
+            sent = CLIENT_OPENING.as_bytes().len();
+        }
+        if let Result::Err(_) = receiver_step(inout r, 0) {
+            good = false;
+        }
+    }
+    socket_close_fd(fd);
+    receiver_close(inout r);
+    good && stalls == FLOOD_STALLS
+}
+
+// Clients that open every connection the receiver takes and say nothing lose
+// them after `setup_ms`, and the next client is served.
+fn silent_clients_make_room() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut config = receiver_config();
+    config.max_connections = 1;
+    config.setup_ms = SETUP_MS;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let port = receiver_port(in r);
+    let silent = match socket_connect(in address(port), TIMEOUT_POLL_MS) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    // The step that takes the silent client, then one that outlasts it.
+    let mut good = true;
+    for _ in 0..2 {
+        if let Result::Err(_) = receiver_step(inout r, PATIENT_STEP_MS) {
+            good = false;
+        }
+    }
+    good = replay(inout r, port) && good;
+    socket_close_fd(silent);
+    receiver_close(inout r);
+    good
+}
+
+// The recorded client loses its connection when the bytes of its incomplete
+// messages pass the receiver's limit.
+fn unread_messages_are_shed() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut config = receiver_config();
+    config.max_unread_bytes = 0;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let fd = match socket_connect(in address(receiver_port(in r)), TIMEOUT_POLL_MS) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    // The opening, then all but the last byte of a PING.
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in CLIENT_OPENING.as_bytes());
+    bytes.extend(in PING_FRAME.as_bytes()[0..PING_FRAME.as_bytes().len() -% 1]);
+    let answered = put(inout r, fd, in bytes.as_slice());
+    let mut reply = ChunkSeq::new[u8]();
+    let closed = match socket_receive(fd, inout reply, READ_BYTES) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    };
+    socket_close_fd(fd);
+    receiver_close(inout r);
+    answered && closed
+}
+
+// With room for less than one request, the queue holds one at a time however
+// many places it has.
+fn queue_counts_bytes() -> bool eff [Ffi[BeaconNet], Ffi[Crypto]] {
+    let mut text = ChunkSeq::new[u8]();
+    if !streams_recording(false, inout text) {
+        return false;
+    }
+    let mut config = receiver_config();
+    config.max_queued_bytes = 1;
+    config.admission_ms = 0;
+    let mut r = match receiver_listen(in address(NO_PORT), sink config) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    let port = receiver_port(in r);
+    let played = play(inout r, port, in text.as_slice(), true);
+    let mut arrivals: u64 = 0;
+    loop {
+        match receiver_take(inout r) {
+            Option::Some(_) => arrivals = arrivals +% 1,
+            Option::None => break,
+        }
+    }
+    receiver_close(inout r);
+    played && arrivals == 1
 }
 
 // A receiver that serves TLS and takes only a client with a certificate and
@@ -873,6 +1007,18 @@ pub fn main() -> i32 eff [Ffi[BeaconNet], Ffi[Crypto]] {
     }
     if !several(false, true) {
         return RESET_FAILED;
+    }
+    if !unread_answers_stop_reading() {
+        return UNREAD_FAILED;
+    }
+    if !silent_clients_make_room() {
+        return SILENT_FAILED;
+    }
+    if !unread_messages_are_shed() {
+        return SHED_FAILED;
+    }
+    if !queue_counts_bytes() {
+        return QUEUE_BYTES_FAILED;
     }
     let secured = secure();
     if secured != 0 {
