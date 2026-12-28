@@ -8363,7 +8363,7 @@ Pure computation between effect boundaries runs at native compiled speed with ze
 
 Debuggers that inspect raw struct memory at a breakpoint or crash site cannot trace how a leaked or deadlocked resource arrived there. Chrono assigns every `Mode::Linear` obligation (`WriteTxn`, `NonceTicket`, `PagePin`, `Session[P]`, `KvPageLease`) a monotonic 64-bit `ObligationId` tracked from its minting site across `sink` parameter moves and cross-fiber `LinearTx` handoffs to its terminal `[T-Match]` unpacking. Vesper Lens (#link(<ch-17>)[Chapter 18]) can then answer provenance and last-mutator queries in `O(log N)` time.
 
-Production flight-recorder rings exclude `Vesper Vault` `SecretSlab` pages (`MADV_DONTDUMP`, #link(<ch-27-1>)[Section 30.1]) and scrub `@pii` attributes (#link(<ch-31-4>)[Section 34.4]) before `.vchrono` bundle serialization. Meanwhile, `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]) checks that replaying a recorded `ChronoTape` reproduces identical program states and obligation histories in the extracted model.
+Production flight-recorder rings exclude `Vesper Vault` `SecretSlab` pages (`MADV_DONTDUMP`, #link(<ch-27-1>)[Section 30.1]) and scrub `Secret[T]` attributes (#link(<ch-31-4>)[Section 34.4]) before `.vchrono` bundle serialization. Meanwhile, `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]) checks that replaying a recorded `ChronoTape` reproduces identical program states and obligation histories in the extracted model.
 
 === 23.2 Effect-Boundary `wire struct` Flight Log and `Chrono` Capabilities
 <ch-22-2>
@@ -10242,7 +10242,7 @@ theorem verify_quote_enforces_supply_chain_and_tcb (c : Claims) (p : Policy) (e 
 <ch-29>
 #chapter-deck[Region Codecs, SIMD JSON, Integer Compression, and Relative-Pointer Archives]
 
-*Vesper Wire and Json* (`@vesper/serde`, self-hosted in `crates/vesper-serde/vesper` together with its `json`, `compact`, and `archive` modules) cover region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. The `@derive(JsonSliceDecode)` and `Json::parse_simd` paths, alongside build-time OpenAPI and AsyncAPI schema compilers (#link(<ch-10-10>)[Section 11.10]), feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation per codec and workload.
+*Vesper Wire and Json* (`@vesper/serde`, self-hosted in `crates/vesper-serde/vesper` together with its `json`, `compact`, and `archive` modules) cover region-scoped codecs, SIMD JSON parsing, `StreamVByte` compression, and `RelPtr32` archives. Request decoders and the `Json::parse_simd` path, alongside build-time OpenAPI and AsyncAPI schema compilers (#link(<ch-10-10>)[Section 11.10]), feed *Prism* (#link(<ch-33>)[Chapter 36]) through lexical `r: Region` arenas. Avoiding global heap allocation and reaching multi-GB/s throughput are goals that require validation per codec and workload.
 
 === 32.1 Zero-Copy Serialization, SIMD Parsing, and Archive Guarantees
 <ch-29-1>
@@ -10250,9 +10250,9 @@ Borrowing unescaped strings in Rust `serde` propagates `'de` lifetimes across st
 
 Standard `serde_json` parses byte-by-byte, and `simd-json` relies on `unsafe` architecture intrinsics while mutating input buffers or building a full DOM tape. Vesper's Stage 1 structural indexer uses safe predicated `VVec[P, u8]` operations (`eff [Isa[P]]`, #link(<ch-13>)[Chapter 14]) across `NEON`, `AVX2`, `AVX-512`, `SVE2`, and `RVV 1.0`, paired with a Stage 2 schema-driven On-Demand cursor that materializes only requested fields.
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (#link(<ch-6>)[Chapter 7]), `@derive(JsonDecode, JsonEncode)` compiles struct field keys up to 7 ASCII bytes (plus closing quote) into single-cycle SWAR 64-bit mask-and-compare switches and computes `JsonSizeBound` ceilings so fixed-schema structs encode after one buffer capacity check.
+`@vesper/serde` compiles a field key of at most 7 ASCII bytes into a SWAR matcher (`matcher_compile`), which `matcher_window` compares, closing quote included, in one 64-bit mask-and-compare. It adds up `JsonSizeBound` ceilings (`size_bound_string`, `size_bound_field`) so that a fixed-schema record can be encoded after one buffer capacity check. A program calls these for the fields of its own record types, since `@derive` writes no codecs (#link(<ch-6-3>)[Section 7.3]).
 
-If decoding fails midway through a composite type containing `Mode::Linear` protocol handles, `[T-Let]`'s Resumption Frame Condition (#link(<ch-4>)[Chapter 4]) forces the generated decoder state machine to abort or consume already-constructed linear fields before raising `Fail[JsonError]`.
+If decoding fails midway through a composite type containing `Mode::Linear` protocol handles, `[T-Let]`'s Resumption Frame Condition (#link(<ch-4>)[Chapter 4]) forces a decoder to abort or consume already-constructed linear fields before raising `Fail[JsonError]`.
 
 Newline-delimited JSON (`NDJSON`) streams directly into cache-line-aligned `TiledSeq[T]` (`tiled(16) struct`, #link(<ch-12>)[Chapter 13]) tiles without intermediate Array-of-Structs allocation. For binary storage, `@vesper/serde::archive` provides `RelPtr32` relative-pointer archives that memory-map from `io_uring` buffers without `Pin`.
 
@@ -10378,25 +10378,24 @@ pub fn index_json_block_64[P: IsaProfile](
 
 === 32.4 SIMD-Accelerated Encoding, `StreamVByte`, and `RelPtr32` Binary Archives
 <ch-29-4>
-`@derive(JsonEncode)` computes compile-time byte upper bounds (`JsonSizeBound::Bounded`) for fixed-width fields (`u64` max 20 bytes, `bool` max 5 bytes, plus static key literals), folding per-field capacity checks into one `write_window` call. String encoding scans 16 to 64 bytes per cycle via `VVec` and stores unescaped chunks directly into Domain-1 DMA or `Region` buffers, paired with divisionless SIMD BCD integer formatting and Dragonbox shortest-roundtrip float formatting.
+An encoder for a record of fixed-width fields knows its byte ceiling in advance (a `u64` takes at most 20 bytes and a `bool` 5, plus the key literals), so one `write_window` capacity check covers every field. String encoding scans 16 to 64 bytes per cycle via `VVec` and stores unescaped chunks directly into Domain-1 DMA or `Region` buffers, paired with divisionless SIMD BCD integer formatting and Dragonbox shortest-roundtrip float formatting.
 
 `@vesper/serde::compact` uses `StreamVByte` (separating 2-bit length control tags from packed data bytes) so four 32-bit integers decode in one SIMD `swizzle` instruction for RPC and WAL records. For random access without parsing, `@vesper/serde::archive` pairs #link(<ch-15>)[Chapter 16]'s padding-free `wire struct` rules with 32-bit signed relative offsets (`RelPtr32[T]` and `RelSlice32[T]`). Archived lookup tables and ASTs memory-map from disk or `io_uring` buffers in `O(1)` after one SIMD bounds check, with no `Pin` required.
 
 === 32.5 Complete Showcase: Arena Envelope, `AoSoA` `NDJSON` Ingestion, and Lean 4 Proofs
 <ch-29-5>
 ```vesper
-// 1. WASI wasm32-wasip2 derive macro (emits_effects = [], confined by [T-MacroConfinement]):
-@derive(JsonDecode, JsonEncode, VerifiedCodec)
+// 1. A record whose strings and raw JSON borrow from the request's region.
+// Its decoder and encoder are functions, which map the wire key `id` to
+// `event_id`.
 copy struct EventEnvelope[r: Region] {
-    @json(rename = "id")
     event_id: u64,
     topic: JsonStr[r],        // Zero-copy slice when unescaped; Region-allocated if backslash present
     raw_meta: RawJsonView[r], // O(1) lazy slice over nested JSON—unparsed unless queried!
 }
 
 // 2. Direct NDJSON -> 16-wide AoSoA L1 Cache Tile Ingestion (Chapter 13 `tiled(16) struct`):
-tiled(16) @derive(JsonDecode, JsonEncode)
-copy struct TelemetryPoint {
+tiled(16) copy struct TelemetryPoint {
     hot ts_unix_ms: i64,
     hot latency_us: u32,
     hot status_code: u16,
@@ -10412,7 +10411,7 @@ fn ingest_ndjson_to_tiles[P: IsaProfile](
     // Nested 8 KiB per-line Region resets automatically on both Ok and `?` unwind (no live linear Watermark across `?`):
     for line_slice in SimdLines::split[P](in ndjson_dma_buf) {
         let pt: TelemetryPoint = Region::scoped(8192, |cap line_tmp| {
-            Json::decode_slice[P, TelemetryPoint](in line_tmp, in line_slice)
+            decode_telemetry_point[P](in line_tmp, in line_slice)
         })?;
         dest_tiles.push(pt); // Writes directly into segregated hot/cold AoSoA columns!
         count += 1;
@@ -10609,7 +10608,7 @@ Conventional OpenTelemetry SDKs allocate `Vec<KeyValue>` and boxed strings on th
 
 Pairing Vesper Bridge `wire struct` views (#link(<ch-15-2>)[Section 16.2]) with Vesper Vector `eff [Isa[P]]` nibble lookups (#link(<ch-13>)[Chapter 14]), Beacon parses and formats 55-byte W3C `traceparent` headers and Kafka trace headers in \~3 nanoseconds without `unsafe`. Latency metrics aggregate into core-local logarithmic sub-bucket histograms (`ShardHistogram`) mutated through disjoint `inout shard.{telemetry}` projections (`[T-CallProj]`) without atomic CAS contention.
 
-Beacon's colorless `Telemetrable` trait (#link(<ch-6>)[Chapter 7] Vesper Pact) omits implementations for raw `Secret[T]` and `@pii`-annotated types unless wrapped in an explicit `Redacted` model. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) checks that sensitive credentials do not flow into exported telemetry streams.
+Beacon's colorless `Telemetrable` trait (#link(<ch-6>)[Chapter 7] Vesper Pact) omits implementations for raw `Secret[T]` unless wrapped in an explicit `Redacted` model. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) checks that sensitive credentials do not flow into exported telemetry streams.
 
 === 34.2 Lexical `Trace` Capability, Linear `ActiveSpan`, and SIMD W3C `traceparent`
 <ch-31-2>
@@ -10719,7 +10718,7 @@ When a 16-row `SpanTileRow` block fills on a worker shard, a background Vesper P
 
 === 34.4 Compile-Time PII Redaction and Lean 4 Non-Interference Proofs
 <ch-31-4>
-To prevent accidental credential leakage into logs and span attributes (a common failure mode under automatic debug-formatting derives), Beacon separates structural debug formatting from `Telemetrable`. Fields marked with the `@pii` derive attribute or wrapped in `Secret[T]` omit `Telemetrable` by default; when correlation across spans is explicitly needed, a named Pact `model` must compute a keyed HMAC-SHA256 tag under a per-deployment secret key (never an unsalted hash, which allows dictionary reversal on low-entropy emails, phone numbers, or customer IDs):
+To prevent accidental credential leakage into logs and span attributes (a common failure mode under automatic debug-formatting derives), Beacon separates structural debug formatting from `Telemetrable`. A field wrapped in `Secret[T]` has no `Telemetrable` implementation; when correlation across spans is explicitly needed, a named Pact `model` must compute a keyed HMAC-SHA256 tag under a per-deployment secret key (never an unsalted hash, which allows dictionary reversal on low-entropy emails, phone numbers, or customer IDs):
 
 ```vesper
 // Sealed wrapper whose canonical `Debug` or `Telemetrable` implementation is intentionally absent!
