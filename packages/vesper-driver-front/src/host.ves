@@ -9,16 +9,18 @@ use @vesper/check-collect::prelude::uses_of;
 use @vesper-std/env::var_bytes;
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
+use @vesper/ast::generators::generator_shells;
 use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
     checked_declarations,
     decls_bytes_of,
     has_generator,
-    interface_declarations_of,
+    interface_input,
     name_text,
+    projected_exports,
+    source_exports,
     typing_declined,
     typing_declined_with_lowered_generators,
-    unrepresented_exports,
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -38,7 +40,7 @@ use @vesper/check-diagnostics::{
 use @vesper/check-diagnostics::builtin_prelude::CONSTRUCTOR_MARK;
 use @vesper/check-diagnostics::callbacks::callback_source;
 use @vesper/check-diagnostics::dyn_lower::native_fn_module;
-use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells, typed_push_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes, holds_hole_slots};
 use @vesper/check-diagnostics::lent_state::lent_state_source;
@@ -48,13 +50,14 @@ use @vesper/check-diagnostics::match_writes::{
     has_writable_match,
     match_writes_source,
 };
-use @vesper/check-diagnostics::modes_4axis::has_modal;
+use @vesper/check-diagnostics::modes_4axis::{has_modal, has_mode_spec};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
 use @vesper/check-diagnostics::type_alias::{
     AliasExpansion,
     expand_erased_type_aliases,
+    expand_interface_aliases,
     expand_type_aliases,
 };
 use @vesper/check-lower-input::{
@@ -118,15 +121,19 @@ use @vesper/ast::{
     AdtNode,
     Ast,
     DYN_TYPE_NAME,
+    EffectNode,
+    EffectsNode,
     OPEN_ENUM_END_WORD,
     OPEN_ENUM_START_WORD,
     OPEN_ENUM_WORDS,
     StmtNode,
     TYPE_NAMED,
     ast_clone_in_heap,
+    elaborate_model_brands,
     expr_at,
     find_local_trait_node,
     lower_wire_fields,
+    needs_model_brands,
     none,
     type_at,
 };
@@ -176,7 +183,8 @@ use super::{
     value,
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
-use super::interface::{interface_projections, marked_interface};
+use super::interface::{interface_projections, source_interface};
+use super::interface_contract::{destination_slots, headers, restore_destinations};
 use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -863,10 +871,11 @@ fn hir_input(inout s: HostSession) -> i64 {
     // bodies, which is the module the other stages read. A package's are not
     // lowered here.
     let lowered = has_generator(in parsed);
+    if lowered && s.packaged {
+        return declined(inout s, WHY_HIR_GENERATORS);
+    }
     let parsed = if !lowered {
         parsed
-    } else if s.packaged {
-        return declined(inout s, WHY_HIR_GENERATORS);
     } else {
         match lower_shells(in text.as_str(), sink parsed) {
             ShellLowering::Lowered(module) => module,
@@ -983,8 +992,7 @@ pub fn dh_packaged(in s: HostSession) -> bool {
     s.packaged
 }
 
-// The interface of the loaded package's own modules under the name `package`,
-// left as the session's text.
+// The interface of the checked file or package under the name `package`.
 pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 {
     match package_interface(in s, in package) {
         Option::Some(json) => {
@@ -995,7 +1003,7 @@ pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 
     }
 }
 
-fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
+pub fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSeq[u8]] {
     // A package with `.vsys` libraries exports the module they lower to, as
     // the check reads it.
     let (text, parsed) = if s.vsys {
@@ -1008,31 +1016,112 @@ fn package_interface(in s: HostSession, in package: Slice[u8]) -> Option[ChunkSe
             Option::Some(t) => t,
             Option::None => return Option::None,
         };
-        let parsed = match session_ast(in s, in text.as_str()) {
-            Option::Some(a) => a,
-            Option::None => return Option::None,
+        let parsed = if s.packaged {
+            session_ast(in s, in text.as_str())?
+        } else {
+            lower_source(in text.as_str()).ast
         };
         (text, parsed)
     };
-    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
-    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
-    let marks = unrepresented_exports(in parsed, in bounded.as_slice());
-    let d = match interface_declarations_of(in text.as_str(), sink parsed) {
-        Option::Some(d) => d,
-        Option::None => return Option::None,
+    // Project only the executable copy. The verifier and alias resolver
+    // have checked the source whose declarations supply the refinements.
+    let written = if s.packaged {
+        graph_text(in s.graph.as_slice(), GraphText::InterfaceSource)
+    } else {
+        ChunkSeq::new[u8]()
     };
+    let original = if s.packaged {
+        written.as_slice()
+    } else {
+        s.original.as_slice()
+    };
+    let slots = destination_slots(in parsed);
+    let mut marks = ChunkSeq::new[u8]();
+    let parsed = if parsed.type_aliases.len() == 0 {
+        parsed
+    } else {
+        match expand_interface_aliases(in parsed, inout marks) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    };
+    // Compare default arguments by their expanded types, as the checker
+    // does. Read the source predicates before projecting their base types.
+    let contracts = match @vesper/check-diagnostics::refine_surface::refine_surface(in parsed) {
+        Option::Some(surface) => headers(in surface, in parsed, in original, in text.as_bytes()),
+        Option::None => headers(in parsed, in parsed, in original, in text.as_bytes()),
+    };
+    let capped = s.packaged && !graph_text(in s.graph.as_slice(), GraphText::RootCapped).is_empty();
+    if parsed.traits.len() != 0
+        || parsed.effect_decls.len() != 0
+        || parsed.confs.len() != 0
+        || !parsed.constants.is_empty()
+        || has_mode_spec(in parsed)
+    {
+        let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+        // A written type can omit trailing arguments too. Expand them
+        // before recording the signature. Keep the synthetic brand types
+        // out of the projected module's count of source declarations.
+        if needs_model_brands(in parsed) {
+            let mut expanded = ast_clone_in_heap(in parsed);
+            elaborate_model_brands(inout expanded);
+            source_exports(inout marks, in expanded, in bounded.as_slice());
+        } else {
+            source_exports(inout marks, in parsed, in bounded.as_slice());
+        }
+    }
+    let parsed = project_interface(sink parsed, in text.as_str())?;
+    let mut parsed = interface_items(in text.as_str(), sink parsed);
+    restore_destinations(inout parsed, in slots.as_slice());
+    // Elaboration appends type nodes for model identities. Their uses
+    // belong to the contract only where a public declaration names one.
+    let source_adts = parsed.adts.len();
+    elaborate_model_brands(inout parsed);
+    let bounded = heap_bounded(in text.as_str(), in parsed, capped);
+    projected_exports(inout marks, in parsed, in bounded.as_slice());
+    let (d, origins) = interface_input(sink parsed, source_adts)?;
     let w = world_of(sink d);
     let input = interface_stream(in w, in package);
-    let joined = marked_interface(
+    let joined = source_interface(
         in input.as_slice(),
         in s.root_public.as_slice(),
         in marks.as_slice(),
+        s.packaged,
+        sink contracts,
+        sink origins,
     );
     Option::Some(written_names(in joined.as_slice(), in package, in s.pairs.as_slice()))
 }
 
+// A shell can omit its yield type. Type borrowed streams in place.
+// A generator that consumes another may need several rounds of lowering
+// before its item type is known. Keep the original declarations on
+// refusal so that the unresolved signature blocks compatibility.
+fn interface_items(in text: Str, sink parsed: Ast) -> Ast {
+    let shells = generator_shells(in parsed);
+    if shells.is_empty() {
+        return parsed;
+    }
+    let parsed = typed_push_shells(in text, sink parsed);
+    for shell in shells.as_slice() {
+        if let Option::Some(f) = parsed.fns.at(widen_u64(shell.id)) {
+            if type_at(in parsed, f.result).kind == TYPE_INFER {
+                if let ShellLowering::Lowered(typed) = lower_shells(
+                    in text,
+                    sink ast_clone_in_heap(in parsed),
+                ) {
+                    return typed;
+                }
+                break;
+            }
+        }
+    }
+    parsed
+}
+
 const NAME_QUOTE: u8 = b'"';
 const PATH_SEPARATOR: Str = "::";
+const CONSTANT_KIND: Str = "const";
 
 // Whether `text[at..]` starts with `expected`.
 fn holds_at(in text: Slice[u8], at: u64, in expected: Slice[u8]) -> bool {
@@ -1113,6 +1202,17 @@ fn written_names(in json: Slice[u8], in package: Slice[u8], in pairs: Slice[u8])
         if name_end <= name_at {
             continue;
         }
+        // The resolver stores a value enum member as one qualified
+        // name, including Group::Member. A conformance instead names
+        // its subject and trait separately.
+        if json[kind_at..kind_end].eq(in CONSTANT_KIND.as_bytes())
+            && holds_at(in json, name_end, in PATH_SEPARATOR.as_bytes())
+        {
+            name_end = name_end +% PATH_SEPARATOR.len();
+            while name_byte(in json, name_end) {
+                name_end = name_end +% 1;
+            }
+        }
         match shown_of(in pairs, in json[name_at..name_end]) {
             Option::Some((shown, shown_end)) => {
                 let owner_end = separator_at(in pairs[0..shown_end], shown);
@@ -1168,9 +1268,12 @@ fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> O
             Option::None => Option::None,
         };
     }
-    // The optimizer and interpreter must see the same write-only
-    // destination lowering that the checker accepted.
-    let ast = lower_source(in text).ast;
+    projected_ast(lower_source(in text).ast, in text, project_runtime)
+}
+
+// The optimizer, interpreter and interface share the destination and
+// alias lowering that the checker accepted.
+fn projected_ast(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[Ast] {
     // Destinations name their storage by type: aliases are resolved first.
     let ast = if ast.type_aliases.len() != 0 {
         match expand_type_aliases(in ast) {
@@ -1180,6 +1283,39 @@ fn session_ast_mode(in s: HostSession, in text: Str, project_runtime: bool) -> O
     } else {
         ast
     };
+    project_resolved(sink ast, in text, project_runtime)
+}
+
+// The source solver reads rows after the resource checker has validated
+// and erased their grades. Preserve the original rows for the interface.
+// Both passes keep arena indices and only append to the list pool.
+fn project_interface(sink parsed: Ast, in text: Str) -> Option[Ast] {
+    if !has_contracts(in parsed) || !has_source_contracts(in parsed) {
+        return project_resolved(sink parsed, in text, true);
+    }
+    let mut rows = ChunkSeq::new[EffectsNode]();
+    let mut entries = ChunkSeq::new[EffectNode]();
+    rows.extend(in parsed.effects.items.as_slice());
+    entries.extend(in parsed.effect_nodes.items.as_slice());
+    let mut checked = parsed;
+    if @vesper/ast::resource_grades::grades(inout checked).is_some() {
+        return Option::None;
+    }
+    let mut projected = project_resolved(sink checked, in text, true)?;
+    for i in 0..rows.len() {
+        if !projected.effects.items.try_set(i, rows.try_get(i)?) {
+            return Option::None;
+        }
+    }
+    for i in 0..entries.len() {
+        if !projected.effect_nodes.items.try_set(i, entries.try_get(i)?) {
+            return Option::None;
+        }
+    }
+    Option::Some(projected)
+}
+
+fn project_resolved(sink ast: Ast, in text: Str, project_runtime: bool) -> Option[Ast] {
     let erased = match destinations(in ast) {
         Destinations::OutAbsent => contract_erased(sink ast),
         Destinations::OutChecked(lowered) => contract_erased(sink lowered),
@@ -1295,7 +1431,7 @@ fn lowering_parse(
         parsed
     };
     // Lowering reads alias-free types; the checker has already accepted the uses.
-    let parsed = if parsed.type_aliases.len() != 0 {
+    let mut parsed = if parsed.type_aliases.len() != 0 {
         let expansion = if erased {
             expand_erased_type_aliases(in parsed)
         } else {
@@ -1308,6 +1444,11 @@ fn lowering_parse(
     } else {
         parsed
     };
+    // The optimizer and evaluator need the same concrete data types as
+    // the checker, including types nested in a function's own defaults.
+    if !parsed.generic_type_defaults.is_empty() || !parsed.generic_defaults.is_empty() {
+        elaborate_model_brands(inout parsed);
+    }
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
     }
@@ -2228,8 +2369,21 @@ pub fn dh_text(in s: HostSession) -> ChunkSeq[u8] {
 
 // The parse the driver ran itself, over the source it read.
 impl HostSession {
-    // Keeps the single file as written, for the Lean extraction's loop
-    // measures; verification erases them from the text that is lowered.
+    // A single-file object and its interface use the same source snapshot.
+    // The parser retains the exact file, including any unexpanded sugar.
+    // Only erasure requires the additional copy saved before verification.
+    pub fn original_source(in self) -> ChunkSeq[u8] {
+        let bytes = if self.original.is_empty() {
+            self.source.as_slice()
+        } else {
+            self.original.as_slice()
+        };
+        let mut copy = ChunkSeq::with_capacity[u8](bytes.len());
+        copy.extend(in bytes);
+        copy
+    }
+
+    // Preserve clauses and loop measures that verification erases.
     pub fn keep_original(inout self.{original}, in source: Slice[u8]) {
         self.original.clear();
         self.original.extend(in source);
@@ -2458,6 +2612,19 @@ fn assembled_sugar(inout r: WordReader, in bytes: Slice[u8]) -> (u64, ChunkSeq[u
         }
     }
     (regions, sugar)
+}
+
+// The root package's own names, in the NUL-delimited format retained
+// across the assembly heap reset.
+fn assembled_root_exports(inout r: WordReader, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let count = r.word(in bytes);
+    let mut names = ChunkSeq::new[u8]();
+    for _ in 0..count {
+        let (start, end) = read_range(in bytes, inout r.pos);
+        names.extend(in bytes[start..end]);
+        names.push(0);
+    }
+    names
 }
 
 fn assembled_text(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[u8] {
@@ -2799,6 +2966,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
+    // Joined source with verified clauses at their original spans.
+    InterfaceSource,
     ExpandedFiles,
     RootDeclarations,
     RootExpansion,
@@ -3239,7 +3408,23 @@ fn graph_text_for(
         }
         return result;
     }
-    let joined = kind == GraphText::JoinedSource;
+    if kind == GraphText::InterfaceSource && tail < graph.len() {
+        let capped = read_word(in graph, inout tail);
+        for _ in 0..capped {
+            let _ = read_word(in graph, inout tail);
+        }
+        if tail == graph.len() {
+            return result;
+        }
+        while tail < graph.len() {
+            let file = read_word(in graph, inout tail);
+            let (start, end) = read_range(in graph, inout tail);
+            let row = file *% GRAPH_FILE_ROW;
+            let _ = table.try_set(row +% GRAPH_TEXT_START, start);
+            let _ = table.try_set(row +% GRAPH_TEXT_END, end);
+        }
+    }
+    let joined = kind == GraphText::JoinedSource || kind == GraphText::InterfaceSource;
     if !joined {
         put_u64(inout result, files);
     }
@@ -4395,13 +4580,7 @@ impl HostSession {
             let id = merged.names.intern(in name.as_str()).id();
             merged.m_public.push(id);
         }
-        let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let own_count = r.word(in bytes);
-        for _ in 0..own_count {
-            let (start, end) = read_range(in bytes, inout r.pos);
-            own.extend(in bytes[start..end]);
-            own.push(0);
-        }
+        let own = assembled_root_exports(inout r, in bytes);
         // The qualified pairs: each mangled name's text, then its shown text.
         let mut pairs: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();

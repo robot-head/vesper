@@ -20,6 +20,7 @@ use @vesper/check-data::id_slots::{
     empty_ids,
     grow_ids,
     id_at,
+    id_count,
     push_id,
     set_id,
 };
@@ -78,6 +79,7 @@ use @vesper/check-data::world::{
     constructor,
     default_literals_to_result,
     field_step,
+    generic_fallback,
     generic_rows_clone,
     mode_of,
     packed_option_witness,
@@ -882,6 +884,7 @@ pub struct Ck {
     arms: ChunkSeq[Arm],
     fns: ChunkSeq[FnSig],
     generics: ChunkSeq[Generic],
+    generic_defaults: IdSlots,
     params: ChunkSeq[ParamSig],
     // symbol -> function index + 1
     fn_by_name: ChunkSeq[u32],
@@ -1297,6 +1300,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         arms: arm_rows_clone(in ck.arms.as_slice()),
         fns: fn_sig_rows_clone(in ck.fns.as_slice()),
         generics: generic_rows_clone(in ck.generics),
+        generic_defaults: copy_ids(in ck.generic_defaults),
         params: param_sig_rows_clone(in ck.params.as_slice()),
         fn_by_name: copy_seq[u32](in ck.fn_by_name),
         unique_by_name: copy_seq[u32](in ck.unique_by_name),
@@ -1789,6 +1793,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         arms: ChunkSeq::new[Arm](),
         fns: ChunkSeq::new[FnSig](),
         generics: ChunkSeq::new[Generic](),
+        generic_defaults: empty_ids(0),
         params: ChunkSeq::new[ParamSig](),
         fn_by_name: ChunkSeq::new[u32](),
         unique_by_name: ChunkSeq::new[u32](),
@@ -2029,7 +2034,7 @@ impl Ck {
     }
 
     // The next expression of the walk, in expression order.
-    pub fn step_inside(in self, inout walk: Inside) -> Option[u64] {
+    pub fn step_inside(in self, inout walk.{at, hi, limit, lo}: Inside) -> Option[u64] {
         let at = self.next_span(walk.at, walk.limit, walk.lo, walk.hi, false);
         if at >= walk.limit {
             return Option::None;
@@ -3012,15 +3017,22 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
 fn read_sig(
     inout reader: Reader,
     in bytes: Slice[u8],
-    inout ck.{generics, params, ctx}: Ck,
+    inout ck.{generic_defaults, generics, params, ctx}: Ck,
     name: u32,
 ) -> FnSig {
     let generic_start = n32(ck.generics.len());
     let generic_count = reader.word(in bytes);
     for j in 0..generic_count {
+        let symbol = sym(in ck.ctx, reader.word(in bytes));
+        let word = reader.word(in bytes);
+        if let Option::Some(index) = generic_fallback(word) {
+            let slot = ck.generics.len();
+            grow_ids(inout ck.generic_defaults, slot +% 1);
+            set_id(inout ck.generic_defaults, slot, tyw(in ck.ctx, index));
+        }
         let generic = Generic {
-            name: sym(in ck.ctx, reader.word(in bytes)),
-            bound: wrapping_u8(reader.word(in bytes)),
+            name: symbol,
+            bound: wrapping_u8(word),
             row: reader.word(in bytes) != 0,
         };
         ck.generics.push(generic);
@@ -3105,6 +3117,7 @@ pub fn read_fns(
         effect_decls,
         fn_by_name,
         fns,
+        generic_defaults,
         generics,
         inst_args,
         insts,
@@ -12910,8 +12923,8 @@ fn apply_args(
 // A row a call writes for a row generic (`readings[eff [Offset], S](..)`) with
 // each effect bound to the capability in scope for it (`Checker::apply_args`'
 // `resolve_effect` over the written row): the innermost handler's or the
-// function's own, whose label and arguments it takes. An effect with no
-// capability in scope stays as written.
+// function's own. Name lookup may fall back to a capability with different
+// arguments. Keep the written instance in that case so the row check sees it.
 fn bound_written_row(inout ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
     let row = ck.ctx.types.row(node.r2);
@@ -12942,7 +12955,9 @@ fn bound_written_row(inout ck: Ck, ty: u32) -> u32 {
             return ty;
         }
         let arg_start = n32(args.len());
-        if cap == NONE64 {
+        if cap == NONE64
+            || (request.arg_count != 0 && !same_inst_args(in ck, request, cap_at(in ck, cap)))
+        {
             for j in 0..w(eff.n) {
                 args.push(item(in ck.ctx.types, add(w(eff.a), j)));
             }
@@ -12975,6 +12990,34 @@ fn bound_written_row(inout ck: Ck, ty: u32) -> u32 {
     );
     return_vector[u32](inout ck.work.ids, sink args);
     checked_result
+}
+
+// Explicit arguments and inference take priority. Fill only unresolved
+// binders, in declaration order, so later defaults see the earlier
+// choices. Resolve a default row in the same scope as a written row.
+fn apply_defaults(inout ck: Ck, sig: FnSig, inout vars: Vars) {
+    let first = w(sig.generic_start);
+    if first >= id_count(in ck.generic_defaults) {
+        return;
+    }
+    for i in first..first +% w(sig.generic_count) {
+        let Option::Some(fallback) = id_at(in ck.generic_defaults, i) else {
+            continue;
+        };
+        let generic = ck.gen(i);
+        let actual = vars.get(generic.name);
+        if actual != NONE32 && actual != ck.ctx.types.infer {
+            continue;
+        }
+        let value = substitute(inout ck.ctx.types, fallback, in vars);
+        let argument = if generic.row {
+            bound_written_row(inout ck, value)
+        } else {
+            value
+        };
+        note(inout ck, argument);
+        vars.set(generic.name, argument);
+    }
 }
 
 fn apply_args_loaned(
@@ -13328,6 +13371,7 @@ fn apply_args_loaned(
             );
         }
     }
+    apply_defaults(inout ck, sig, inout vars);
     for i in 0..vars.vals.len() {
         let defaulted = default_type(inout ck.ctx.types, u32_at(in vars.vals, i));
         let ok = vars.vals.try_set(i, defaulted);

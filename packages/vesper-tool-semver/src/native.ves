@@ -1,0 +1,476 @@
+// Compare the complete emitted native declarations. Object keys are
+// unordered. Array order is significant except at the two symbol tables,
+// where an existing caller looks up the old link name.
+use @vesper/codegen-export::iface::{ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG};
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    NULL,
+    NUMBER,
+    Node,
+    OBJECT,
+    STRING,
+    entries,
+    entry_key,
+    entry_value,
+    failed,
+    field,
+    i64_value,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    same_string,
+    str_is,
+    u64_value,
+};
+use @vesper/semver::{NativeCheck, NativeEvidence, Q};
+use @vesper/semver::check::record_break;
+use @vesper/semver::contract::ABI_RULE;
+use @vesper/semver::util::Class;
+use self::native_layout::{
+    CONSTANTS,
+    FUNCTIONS,
+    NAME,
+    PARAMS,
+    RUNTIME,
+    SYMBOL,
+    TYPES,
+    find,
+    lookup,
+    nonempty,
+    valid_layouts,
+};
+
+pub const NATIVE_TAG: Str = "abi";
+const EXPORTS: Str = "exports";
+const LIBRARY: Str = "library";
+pub const TARGET: Str = "target";
+const MODELS: Str = "models";
+const IDENTITY: Str = "identity";
+const WIRE: Str = "wire";
+const DYNAMIC: Str = "dynamic";
+const PREFIX: Str = "abi::";
+const SYMBOL_CHANGE: Str = "removed or changed native export";
+const TYPE_CHANGE: Str = "removed or changed native type layout or field identity";
+const BUILD_CHANGE: Str = "changed native library, target, calling convention or ABI contract";
+const BRAND_CHANGE: Str = "removed or changed a model, wire or dynamic identity";
+const WITNESS: Str = "Link a client compiled for the baseline declaration without recompiling it.";
+
+// Reject duplicate object members, including aliases written with escapes.
+// Native manifests contain integral values only.
+fn unambiguous(in d: Doc, n: Node) -> bool {
+    let k = kind(in d, n);
+    if k == NUMBER {
+        return u64_value(in d, n).is_some() || i64_value(in d, n).is_some();
+    }
+    if k == ARRAY {
+        for i in 0..items(in d, n) {
+            if !unambiguous(in d, item(in d, n, i)) {
+                return false;
+            }
+        }
+    } else if k == OBJECT {
+        for i in 0..entries(in d, n) {
+            let key = entry_key(in d, n, i);
+            let value = entry_value(in d, n, i);
+            if !nonempty(in d, key)
+                || lookup(in d, key, in d, n) != value
+                || !unambiguous(in d, value)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn manifest(in fields: Str, in size: Str, in extra: Str) -> String {
+        let mut text = String::new();
+        text.push_str(
+            in "{\"abi\":\"vesper.native.export-abi/4\",\"library\":\"clock\",\"types\":{\"Time\":{\"words\":"
+        );
+        text.push_str(in size);
+        text.push_str(
+            in ",\"enum\":false,\"name\":\"Time\",\"variants\":[{\"name\":\"Time\",\"fields\":["
+        );
+        text.push_str(in fields);
+        text.push_str(in "]}]}},\"functions\":[]");
+        text.push_str(in extra);
+        text.push_str(in "}");
+        text
+    }
+
+    fn decision(in old: String, in new: String) -> Option[u64] {
+        let mut q = @vesper/semver::check::new_q();
+        let mut error = ChunkSeq::new[u8]();
+        if compare_native(
+            inout q,
+            NativeEvidence::Manifests,
+            in old.as_bytes(),
+            in new.as_bytes(),
+            inout error,
+        ) {
+            return Option::Some(q.class);
+        }
+        Option::None
+    }
+
+    fn test_layout_widths_cycles_and_duplicate_members() -> bool {
+        let pair = "{\"name\":\"tick\",\"ty\":{\"kind\":\"scalar\",\"name\":\"u128\"},\"offset\":0}";
+        let wide = manifest(in pair.as_str(), in "2", in "");
+        let short = manifest(in pair.as_str(), in "1", in "");
+        let gap = manifest(
+            in "{\"name\":\"tick\",\"ty\":{\"kind\":\"scalar\",\"name\":\"u64\"},\"offset\":1}",
+            in "2",
+            in "",
+        );
+        let duplicate = manifest(in pair.as_str(), in "2", in ",\"library\":\"clock\"");
+        let recursive = manifest(
+            in "{\"name\":\"self\",\"ty\":{\"kind\":\"named\",\"name\":\"Time\",\"args\":[]},\"offset\":0}",
+            in "1",
+            in "",
+        );
+        let boxed = manifest(
+            in "{\"name\":\"self\",\"ty\":{\"kind\":\"box\",\"inner\":{\"kind\":\"named\",\"name\":\"Time\",\"args\":[]}},\"offset\":0}",
+            in "1",
+            in "",
+        );
+        decision(in wide, in wide) == Option::Some(Class::Patch)
+            && decision(in boxed, in boxed) == Option::Some(Class::Patch)
+            && decision(in short, in wide).is_none()
+            && decision(in wide, in gap).is_none()
+            && decision(in duplicate, in duplicate).is_none()
+            && decision(in recursive, in recursive).is_none()
+    }
+
+    fn callable(in parameter: Str, in function: Str, in library: Str) -> String {
+        let mut text = String::new();
+        text.push_str(
+            in "{\"abi\":\"vesper.native.export-abi/3\",\"library\":\"clock\",\"types\":{},\"functions\":[{\"name\":\"tick\",\"symbol\":\"read_clock\",\"params\":[{\"name\":\"count\",\"ty\":{\"kind\":\"scalar\",\"name\":\"u64\"},\"pointer\":false"
+        );
+        text.push_str(in parameter);
+        text.push_str(
+            in "}],\"result\":{\"kind\":\"scalar\",\"name\":\"u64\"},\"result_words\":1,\"result_pointer\":false,\"errors\":[]"
+        );
+        text.push_str(in function);
+        text.push_str(in "}]");
+        text.push_str(in library);
+        text.push_str(in "}");
+        text
+    }
+
+    fn test_native_parameter_and_placement_contracts() -> bool {
+        let value = callable(in ",\"pass\":\"in\"", in "", in "");
+        let consumed = callable(in ",\"pass\":\"sink\"", in "", in "");
+        let invalid = callable(in ",\"pass\":\"borrow\"", in "", in "");
+        let writable = callable(in ",\"pass\":\"inout\"", in "", in "");
+        let misplaced = callable(in ",\"in_place\":true", in "", in "");
+        let malformed = callable(in "", in ",\"result_in_place\":1", in "");
+        let empty = callable(in "", in "", in ",\"calling_convention\":\"\"");
+        decision(in value, in value) == Option::Some(Class::Patch)
+            && decision(in value, in consumed) == Option::Some(Class::Major)
+            && decision(in value, in invalid).is_none()
+            && decision(in writable, in value).is_none()
+            && decision(in misplaced, in value).is_none()
+            && decision(in value, in malformed).is_none()
+            && decision(in empty, in value).is_none()
+    }
+
+    fn test_link_names_and_imports_must_resolve_uniquely() -> bool {
+        let lib = ",\"foreign\":[{\"name\":\"Clock\",\"handler\":\"direct\",\"symbols\":[\"now\"]}]";
+        let ok = callable(in "", in ",\"foreign\":[\"Clock\"]", in lib.as_str());
+        let absent = callable(in "", in ",\"foreign\":[\"Timer\"]", in lib.as_str());
+        let invalid = callable(
+            in "",
+            in "",
+            in ",\"foreign\":[{\"name\":\"Clock\",\"handler\":\"direct\",\"symbols\":[1]}]",
+        );
+        let duplicate = callable(in "", in "", in ",\"runtime\":{\"seq_new\":\"read_clock\"}");
+        let overlap = manifest(
+            in "",
+            in "1",
+            in ",\"runtime\":{\"seq_new\":\"buffer\",\"seq_free\":\"buffer\"}",
+        );
+        decision(in ok, in ok) == Option::Some(Class::Patch)
+            && decision(in ok, in absent).is_none()
+            && decision(in ok, in invalid).is_none()
+            && decision(in duplicate, in duplicate).is_none()
+            && decision(in overlap, in overlap).is_none()
+    }
+
+    fn test_brand_and_target_changes() -> bool {
+        let a = manifest(
+            in "",
+            in "1",
+            in ",\"models\":{\"T\":{\"identity\":\"M\",\"wire\":\"W\",\"dynamic\":\"D\"}},\"target\":\"linux\"",
+        );
+        let b = manifest(
+            in "",
+            in "1",
+            in ",\"target\":\"linux\",\"models\":{\"T\":{\"wire\":\"W\",\"dynamic\":\"D\",\"identity\":\"M\"}}",
+        );
+        let c = manifest(
+            in "",
+            in "1",
+            in ",\"models\":{\"T\":{\"identity\":\"M\",\"wire\":\"W2\",\"dynamic\":\"D\"}},\"target\":\"linux\"",
+        );
+        let d = manifest(
+            in "",
+            in "1",
+            in ",\"models\":{\"T\":{\"identity\":\"M\",\"wire\":\"W\",\"dynamic\":\"D2\"}},\"target\":\"linux\"",
+        );
+        let e = manifest(
+            in "",
+            in "1",
+            in ",\"models\":{\"T\":{\"identity\":\"M\",\"wire\":\"W\",\"dynamic\":\"D\"}},\"target\":\"windows\"",
+        );
+        let f = manifest(
+            in "",
+            in "1",
+            in ",\"models\":{\"T\":{\"identity\":\"M\",\"wire\":\"W\"}},\"target\":\"linux\"",
+        );
+        decision(in a, in b) == Option::Some(Class::Patch)
+            && decision(in a, in c) == Option::Some(Class::Major)
+            && decision(in a, in d) == Option::Some(Class::Major)
+            && decision(in a, in e) == Option::Some(Class::Major)
+            && decision(in a, in f).is_none()
+    }
+}
+
+fn identical(in a: Doc, x: Node, in b: Doc, y: Node) -> bool {
+    if x == Option::None || y == Option::None {
+        return x == y;
+    }
+    let k = kind(in a, x);
+    if k != kind(in b, y) {
+        return false;
+    }
+    if k == STRING {
+        return same_string(in a, x, in b, y);
+    }
+    if k == BOOL {
+        return is_true(in a, x) == is_true(in b, y);
+    }
+    if k == NUMBER {
+        return u64_value(in a, x) == u64_value(in b, y) && i64_value(in a, x) == i64_value(in b, y);
+    }
+    if k == ARRAY {
+        if items(in a, x) != items(in b, y) {
+            return false;
+        }
+        for i in 0..items(in a, x) {
+            if !identical(in a, item(in a, x, i), in b, item(in b, y, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if k == OBJECT {
+        return same_members(in a, x, in b, y, in "");
+    }
+    k == NULL
+}
+
+// Only the current level skips a member. Both manifests have already
+// passed layout validation, so required keys occur exactly once.
+fn same_members(in a: Doc, x: Node, in b: Doc, y: Node, in skip: Str) -> bool {
+    if y == Option::None || entries(in a, x) != entries(in b, y) {
+        return false;
+    }
+    for i in 0..entries(in a, x) {
+        let key = entry_key(in a, x, i);
+        if !skip.is_empty() && str_is(in a, key, in skip.as_bytes()) {
+            continue;
+        }
+        let other = lookup(in a, key, in b, y);
+        if !identical(in a, entry_value(in a, x, i), in b, other) {
+            return false;
+        }
+    }
+    true
+}
+
+// A compiled call passes arguments by position. Renaming a parameter
+// preserves the ABI. Names inside its type still identify types and fields.
+fn same_function(in a: Doc, x: Node, in b: Doc, y: Node) -> bool {
+    if !same_members(in a, x, in b, y, in PARAMS) {
+        return false;
+    }
+    let old = field(in a, x, in PARAMS);
+    let new = field(in b, y, in PARAMS);
+    if items(in a, old) != items(in b, new) {
+        return false;
+    }
+    for i in 0..items(in a, old) {
+        if !same_members(in a, item(in a, old, i), in b, item(in b, new, i), in NAME) {
+            return false;
+        }
+    }
+    true
+}
+
+// Producer-supplied descriptions use an exports array. A compiler manifest
+// has a versioned ABI tag and separate type and symbol tables.
+pub fn has_export_list(in input: Slice[u8]) -> bool {
+    let d = parse(in input);
+    !failed(in d) && kind(in d, field(in d, root(in d), in EXPORTS)) == ARRAY
+}
+
+fn valid(in d: Doc) -> bool {
+    if failed(in d) {
+        return false;
+    }
+    let top = root(in d);
+    if field(in d, top, in EXPORTS) != Option::None {
+        return false;
+    }
+    let abi = field(in d, top, in NATIVE_TAG);
+    if !str_is(in d, abi, in ABI_V1_TAG.as_bytes())
+        && !str_is(in d, abi, in ABI_V2_TAG.as_bytes())
+        && !str_is(in d, abi, in ABI_V3_TAG.as_bytes())
+        && !str_is(in d, abi, in ABI_V4_TAG.as_bytes())
+    {
+        return false;
+    }
+    let target = field(in d, top, in TARGET);
+    let models = field(in d, top, in MODELS);
+    if !nonempty(in d, field(in d, top, in LIBRARY))
+        || !unambiguous(in d, top)
+        || (target != Option::None && !nonempty(in d, target))
+        || (models != Option::None && kind(in d, models) != OBJECT)
+    {
+        return false;
+    }
+    for i in 0..entries(in d, models) {
+        let model = entry_value(in d, models, i);
+        if !nonempty(in d, field(in d, model, in IDENTITY))
+            || !nonempty(in d, field(in d, model, in WIRE))
+            || !nonempty(in d, field(in d, model, in DYNAMIC))
+        {
+            return false;
+        }
+    }
+    valid_layouts(in d, top)
+}
+
+fn issue(inout q.{class, issues, pool}: Q, in a: Doc, key: Node, in message: Str) {
+    let path_start = q.pool.len();
+    q.pool.extend(in PREFIX.as_bytes());
+    put_str_of(inout q.pool, in a, key);
+    record_break(inout q, path_start, in ABI_RULE, in message.as_bytes(), in WITNESS.as_bytes());
+}
+
+fn added(inout q.{class}: Q) {
+    if q.class == Class::Patch {
+        q.class = Class::Minor;
+    }
+}
+
+fn compare_map(
+    inout q.{class, issues, pool}: Q,
+    in a: Doc,
+    in b: Doc,
+    in section: Str,
+    in message: Str,
+) {
+    let left = field(in a, root(in a), in section);
+    let right = field(in b, root(in b), in section);
+    if entries(in a, left) < entries(in b, right) {
+        added(inout q);
+    }
+    for i in 0..entries(in a, left) {
+        let key = entry_key(in a, left, i);
+        let next = lookup(in a, key, in b, right);
+        if !identical(in a, entry_value(in a, left, i), in b, next) {
+            issue(inout q, in a, key, in message);
+        }
+    }
+}
+
+fn compare_symbols(inout q.{class, issues, pool}: Q, in a: Doc, in b: Doc, in section: Str) {
+    let left = field(in a, root(in a), in section);
+    let right = field(in b, root(in b), in section);
+    if items(in a, left) < items(in b, right) {
+        added(inout q);
+    }
+    for i in 0..items(in a, left) {
+        let decl = item(in a, left, i);
+        let symbol = field(in a, decl, in SYMBOL);
+        let next = find(in a, symbol, in b, right, in SYMBOL);
+        let same = if section.as_bytes().eq(in FUNCTIONS.as_bytes()) {
+            same_function(in a, decl, in b, next)
+        } else {
+            identical(in a, decl, in b, next)
+        };
+        if !same {
+            issue(inout q, in a, symbol, in SYMBOL_CHANGE);
+        }
+    }
+}
+
+fn table(in d: Doc, key: Node) -> bool {
+    str_is(in d, key, in TYPES.as_bytes())
+        || str_is(in d, key, in FUNCTIONS.as_bytes())
+        || str_is(in d, key, in CONSTANTS.as_bytes())
+        || str_is(in d, key, in MODELS.as_bytes())
+}
+
+fn symbol_count(in d: Doc) -> u64 {
+    items(in d, field(in d, root(in d), in FUNCTIONS))
+        +% items(in d, field(in d, root(in d), in CONSTANTS))
+}
+
+pub fn compare_native(
+    inout q.{class, issues, native, pool}: Q,
+    evidence: NativeEvidence,
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    inout error: ChunkSeq[u8],
+) -> bool {
+    let a = parse(in baseline);
+    if !valid(in a) {
+        error.extend(in "E0720 invalid baseline native ABI declaration or layout".as_bytes());
+        return false;
+    }
+    let b = parse(in candidate);
+    if !valid(in b) {
+        error.extend(in "E0720 invalid candidate native ABI declaration or layout".as_bytes());
+        return false;
+    }
+    q.native = Option::Some(NativeCheck {
+        evidence,
+        baseline_symbols: symbol_count(in a),
+        candidate_symbols: symbol_count(in b),
+    });
+    let old = root(in a);
+    let new = root(in b);
+    for i in 0..entries(in a, old) {
+        let key = entry_key(in a, old, i);
+        if !table(in a, key)
+            && !identical(in a, entry_value(in a, old, i), in b, lookup(in a, key, in b, new))
+        {
+            issue(inout q, in a, key, in BUILD_CHANGE);
+        }
+    }
+    for i in 0..entries(in b, new) {
+        let key = entry_key(in b, new, i);
+        if !table(in b, key) && lookup(in b, key, in a, old) == Option::None {
+            if str_is(in b, key, in RUNTIME.as_bytes()) {
+                added(inout q);
+            } else {
+                issue(inout q, in b, key, in BUILD_CHANGE);
+            }
+        }
+    }
+    compare_map(inout q, in a, in b, in TYPES, in TYPE_CHANGE);
+    compare_map(inout q, in a, in b, in MODELS, in BRAND_CHANGE);
+    compare_symbols(inout q, in a, in b, in FUNCTIONS);
+    compare_symbols(inout q, in a, in b, in CONSTANTS);
+    true
+}
