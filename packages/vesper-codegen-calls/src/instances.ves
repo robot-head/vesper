@@ -508,7 +508,9 @@ fn set_fn_cache(inout cache: ChunkSeq[u8], size: u64, ty: u32, val: u8) {
     let _ = cache.try_set(w(ty), val);
 }
 
-// `contains_function` using a caller-owned cache across queries.
+// `contains_function` using a caller-owned cache across queries. Only the
+// answer for the queried type is stored: what the walk finds below it depends
+// on the names already on its stack.
 pub fn contains_function_cached(
     inout types: Types,
     in world: World,
@@ -526,16 +528,10 @@ pub fn contains_function_cached(
         return true;
     }
     let mut seen = take_vector[u32](inout types.work.ids);
-    let mut hit_cycle = false;
-    let yes = contains_fn_cached(
-        inout types,
-        in world,
-        ty,
-        inout seen,
-        inout cache,
-        inout hit_cycle,
-    );
+    let yes = contains_fn_in(inout types, in world, ty, inout seen);
     return_vector(inout types.work.ids, sink seen);
+    let val = if yes { FN_CACHE_TRUE } else { FN_CACHE_FALSE };
+    set_fn_cache(inout cache, types.nodes.len(), ty, val);
     yes
 }
 
@@ -569,49 +565,17 @@ pub fn contains_function(inout types: Types, in world: World, ty: u32) -> bool {
     yes
 }
 
-fn contains_fn_cached(
-    inout types: Types,
-    in world: World,
-    ty: u32,
-    inout seen: ChunkSeq[u32],
-    inout cache: ChunkSeq[u8],
-    inout hit_cycle: bool,
-) -> bool {
-    let cached = match cache.try_get(w(ty)) {
-        Option::Some(v) => v,
-        Option::None => FN_CACHE_UNKNOWN,
-    };
-    if cached == FN_CACHE_FALSE {
-        return false;
-    }
-    if cached == FN_CACHE_TRUE {
-        return true;
-    }
+fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
     let node = types.node(ty);
     if node.kind == TyKind::Fn {
-        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
         return true;
     }
     if node.kind == TyKind::Tuple {
-        let mut sub_cycle = false;
         for i in 0..w(node.n) {
             let arg_ty = types.arg(ty, i);
-            if contains_fn_cached(
-                inout types,
-                in world,
-                arg_ty,
-                inout seen,
-                inout cache,
-                inout sub_cycle,
-            ) {
-                set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
+            if contains_fn_in(inout types, in world, arg_ty, inout seen) {
                 return true;
             }
-        }
-        if !sub_cycle || seen.is_empty() {
-            set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
-        } else {
-            hit_cycle = true;
         }
         return false;
     }
@@ -625,19 +589,16 @@ fn contains_fn_cached(
                     return true;
                 }
             }
-            hit_cycle = true;
             return false;
         }
     }
     let adt_index = world.lookup(node.name);
     if adt_index == NONE32 {
-        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
         return false;
     }
     seen.push(node.name);
     let adt = world.adt(adt_index);
     let mut result = false;
-    let mut sub_cycle = false;
     if adt.gn == 0 {
         for vi in 0..w(adt.vn) {
             let variant = world.variant(add(w(adt.va), vi));
@@ -647,14 +608,7 @@ fn contains_fn_cached(
                 // A struct's field that is a function holds a record's address,
                 // which is data; an enum's payload holds the value itself.
                 if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_cached(
-                        inout types,
-                        in world,
-                        field_ty,
-                        inout seen,
-                        inout cache,
-                        inout sub_cycle,
-                    )
+                    && contains_fn_in(inout types, in world, field_ty, inout seen)
                 {
                     result = true;
                     break;
@@ -674,14 +628,7 @@ fn contains_fn_cached(
                 // A struct's field that is a function holds a record's address,
                 // which is data; an enum's payload holds the value itself.
                 if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
-                    && contains_fn_cached(
-                        inout types,
-                        in world,
-                        field_ty,
-                        inout seen,
-                        inout cache,
-                        inout sub_cycle,
-                    )
+                    && contains_fn_in(inout types, in world, field_ty, inout seen)
                 {
                     result = true;
                     break;
@@ -695,13 +642,6 @@ fn contains_fn_cached(
     // `seen.remove(n)`: the name is the last pushed.
     let last = seen.len() -% 1;
     seen.truncate(last);
-    if result {
-        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_TRUE);
-    } else if !sub_cycle || seen.is_empty() {
-        set_fn_cache(inout cache, types.nodes.len(), ty, FN_CACHE_FALSE);
-    } else {
-        hit_cycle = true;
-    }
     result
 }
 
