@@ -26,7 +26,7 @@ use @vesper/export-build::calls_input::{
     stage2_verified_entry_calls_input,
     stage2_verified_entry_calls_input_lowered,
 };
-use @vesper/export-build::native_request::{append_windows_stack_probes, append_words};
+use @vesper/export-build::native_request::append_windows_stack_probes;
 pub use @vesper/native-lib::{BuildStats, build_stats};
 use @vesper/native-lib::{
     executable_clif_text_or_error,
@@ -41,7 +41,7 @@ use @vesper/native-lib::{
     executable_plans_probe,
     executable_refusals,
     executable_walk,
-    library_walk_hoist,
+    executable_walk_hoist,
     object_bytes_with_origin,
 };
 use @vesper/stage2::{Lowered, profile_heap};
@@ -143,11 +143,9 @@ fn put_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
 }
 
 // @vesper/native-lib's executable request (packages/vesper-native-lib
-// `executable_object`) is this head, the calls wire of `calls`
-// (`put_calls_wire`) and, for a verified program, the verifiers' source. The
-// symbol must match the chosen entry even when verifying a package's non-main
-// JIT entry.
-fn request_head(
+// `executable_object`) over the calls input `calls`. The symbol must match
+// the chosen entry even when verifying a package's non-main JIT entry.
+pub fn request_of(
     in triple: Slice[u8],
     in calls: CallsInput,
     in entry: Slice[u8],
@@ -196,52 +194,11 @@ fn request_head(
             put_bytes(inout q, in symbol.as_slice());
         }
     }
-    q
-}
-
-// The request whole, for a caller that hands it to native-lib in memory.
-pub fn request_of(
-    in triple: Slice[u8],
-    in calls: CallsInput,
-    in entry: Slice[u8],
-    keep_clif: bool,
-    optimize: bool,
-) -> ChunkSeq[u8] {
-    let mut q = request_head(in triple, in calls, in entry, keep_clif, optimize);
     put_calls_wire(inout q, in calls);
     if calls.verified {
         put_bytes(inout q, in calls.verifier_source.as_slice());
     }
     q
-}
-
-// `request_of`'s bytes at `object`, with the calls wire appended from its
-// words: the wire is most of a compiler-sized program's request, and a buffer
-// holding it whole would be a second copy of it on Stage 2's heap.
-fn park_request_file(
-    in object: Slice[u8],
-    in triple: Slice[u8],
-    in calls: CallsInput,
-    in entry: Slice[u8],
-    keep_clif: bool,
-    optimize: bool,
-) -> u64 eff [Ffi[StdFs]] {
-    let mut head = request_head(in triple, in calls, in entry, keep_clif, optimize);
-    put_word(inout head, calls_wire_len(in calls));
-    let mut tail: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if calls.verified {
-        put_bytes(inout tail, in calls.verifier_source.as_slice());
-    }
-    handle Fail[IoError] in {
-        write_path(in object, in head.as_slice());
-        append_words(in object, in calls.head);
-        append_words(in object, in calls.tail);
-        append_path(in object, in tail.as_slice());
-        OBJECT_BUILT
-    } with {
-        return v => v,
-        raise(_e, _k) => STEP_IO,
-    }
 }
 
 // The front end's step: the request (`OBJECT_BUILT`) or the front end's
@@ -320,7 +277,8 @@ pub fn park_calls(
     if parked != OBJECT_BUILT {
         return parked;
     }
-    park_request_file(in object, in triple, in calls, in entry, keep_clif, optimize)
+    let req = request_of(in triple, in calls, in entry, keep_clif, optimize);
+    park(in object, in req.as_slice(), OBJECT_BUILT)
 }
 
 // `text` written at `object`: `reason`, or `STEP_IO`.
@@ -773,11 +731,8 @@ fn answer_span(in answer: ChunkSeq[u8]) -> (bool, u64, u64) {
 fn hoist_phase(in walk_path: Slice[u8]) -> Built eff [Ffi[StdFs]] {
     let pending = beside(in walk_path, in WALK_PENDING_SUFFIX);
     let result = handle Fail[IoError] in {
-        // The hoisting reads the file into its state, and takes the room of
-        // the file for it: the file is not used after.
-        let floor = stage2_heap_mark();
         let walk = read_path(in walk_path);
-        let (built, header, payload) = library_walk_hoist(in walk.as_slice(), floor);
+        let (built, header, payload) = executable_walk_hoist(in walk.as_slice());
         if built {
             write_path(in pending.as_slice(), in header.as_slice());
             append_path(in pending.as_slice(), in payload.as_slice());
