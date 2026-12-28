@@ -8,14 +8,18 @@
 //   atomically the same way.
 // * `log`: a header with the base index followed by one record per entry,
 //   each with its own length, CRC-32C and index. New entries are appended;
-//   a conflicting suffix is removed by truncating the file at the first
-//   removed record; compaction and snapshot installation write a new file
-//   and rename it over the old one.
+//   removing a conflicting suffix, compaction and snapshot installation write
+//   a new file and rename it over the old one. Bytes in place are never
+//   overwritten: a power cut could leave some pages of the new contents among
+//   the old ones.
 //
 // `open` reads the three files, drops a torn tail of the log, keeps the log
 // suffix only if it agrees with the snapshot at the snapshot point and
 // rewrites a clean log if anything was dropped. Anything else that does not
 // parse is a typed `StorageError`.
+//
+// A failed write or sync leaves the files in a state this process does not
+// know, so every later change is refused until the log is opened again.
 use self::disk::{
     Disk,
     append_file,
@@ -26,7 +30,6 @@ use self::disk::{
     rename_file,
     sync_dir,
     sync_file,
-    truncate_file,
 };
 use self::error::{StorageError, corrupt_text, invalid, push_number};
 use self::sim::SimDisk;
@@ -118,8 +121,10 @@ pub affine struct DurableLog {
     pub offsets: ChunkSeq[u64],
     // Length of the `log` file.
     pub log_len: u64,
-    // Appends or truncations not yet synced.
+    // Appends not yet synced.
     pub dirty: bool,
+    // Whether a write or a sync failed since the log was opened.
+    pub failed: bool,
     pub stats: DurableStats,
 }
 
@@ -477,6 +482,7 @@ pub fn sim_reopen(inout log: DurableLog) -> Result[Recovery, StorageError] eff [
     log.offsets = ChunkSeq::new[u64]();
     log.log_len = 0;
     log.dirty = false;
+    log.failed = false;
     log.stats = no_stats();
     load(inout log)
 }
@@ -488,6 +494,7 @@ fn opened(sink disk: Disk) -> Result[Opened, StorageError] eff [Ffi[durable_os]]
         offsets: ChunkSeq::new[u64](),
         log_len: 0,
         dirty: false,
+        failed: false,
         stats: no_stats(),
     };
     let recovery = load(inout log)?;
@@ -496,7 +503,7 @@ fn opened(sink disk: Disk) -> Result[Opened, StorageError] eff [Ffi[durable_os]]
 
 // Reads the files of `log.disk` into `log`, whose state is empty.
 fn load(
-    inout log.{dirty, disk, log_len, offsets, persisted, stats.log_rewrites}: DurableLog
+    inout log.{dirty, disk, failed, log_len, offsets, persisted, stats.log_rewrites}: DurableLog
 ) -> Result[Recovery, StorageError] eff [Ffi[durable_os]] {
     let mut rec = no_recovery();
     // Leftovers of an interrupted atomic replacement.
@@ -610,9 +617,31 @@ pub fn last_index(in log: DurableLog) -> u64 {
     log.persisted.snapshot_index +% log.persisted.log.len()
 }
 
-// Whether appends or truncations await `sync`.
+// Whether appends await `sync`.
 pub fn dirty(in log: DurableLog) -> bool {
     log.dirty
+}
+
+// Refuses a change to a log that has a failed write or sync.
+fn usable(failed: bool) -> Result[bool, StorageError] {
+    if failed {
+        return Result::Err(invalid(in "a write or sync failed; open the log again"));
+    }
+    Result::Ok(true)
+}
+
+// Passes on what a write or sync returned, marking the log after a failure.
+fn noted(
+    inout failed: bool,
+    sink written: Result[bool, StorageError],
+) -> Result[bool, StorageError] {
+    match written {
+        Result::Ok(done) => Result::Ok(done),
+        Result::Err(e) => {
+            failed = true;
+            Result::Err(e)
+        },
+    }
 }
 
 // Atomically replaces the file `name` with `bytes` through `tmp`.
@@ -634,6 +663,7 @@ fn replace(
 fn rewrite_log(
     inout log.{
         dirty,
+        failed,
         log_len,
         offsets,
         stats.log_rewrites,
@@ -650,7 +680,8 @@ fn rewrite_log(
         encode_record(log.persisted.snapshot_index +% k +% 1, e, inout b);
         k = k +% 1;
     }
-    replace(inout log.disk, in LOG, in LOG_TMP, in b.as_slice())?;
+    let written = replace(inout log.disk, in LOG, in LOG_TMP, in b.as_slice());
+    noted(inout log.failed, sink written)?;
     log.offsets = offsets;
     log.log_len = b.len();
     log.dirty = false;
@@ -660,10 +691,11 @@ fn rewrite_log(
 
 // Durably records the current term and vote (synced on return).
 pub fn set_term_vote(
-    inout log.{persisted.term, persisted.voted_for, stats.meta_writes, disk}: DurableLog,
+    inout log.{failed, persisted.term, persisted.voted_for, stats.meta_writes, disk}: DurableLog,
     term: u64,
     voted_for: Option[u32],
 ) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    usable(log.failed)?;
     if term < log.persisted.term {
         return Result::Err(invalid(in "the term never decreases"));
     }
@@ -677,7 +709,8 @@ pub fn set_term_vote(
         return Result::Ok(true);
     }
     let bytes = encode_meta(term, voted_for);
-    replace(inout log.disk, in META, in META_TMP, in bytes.as_slice())?;
+    let written = replace(inout log.disk, in META, in META_TMP, in bytes.as_slice());
+    noted(inout log.failed, sink written)?;
     log.persisted.term = term;
     log.persisted.voted_for = voted_for;
     log.stats.meta_writes = log.stats.meta_writes +% 1;
@@ -687,6 +720,7 @@ pub fn set_term_vote(
 // Appends entries after the last one (durable after `sync`).
 pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, StorageError]
     eff [Ffi[durable_os]] {
+    usable(log.failed)?;
     if entries.is_empty() {
         return Result::Ok(true);
     }
@@ -696,7 +730,8 @@ pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, S
         index = index +% 1;
         encode_record(index, e, inout b);
     }
-    append_file(inout log.disk, in LOG, in b.as_slice())?;
+    let written = append_file(inout log.disk, in LOG, in b.as_slice());
+    noted(inout log.failed, sink written)?;
     for i in 0..entries.len() {
         log.offsets.push(log.log_len +% i *% RECORD_LEN);
     }
@@ -707,10 +742,11 @@ pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, S
     Result::Ok(true)
 }
 
-// Removes every entry after `index` (durable after `sync`). Entries in the
+// Removes every entry after `index` (synced on return). Entries in the
 // snapshot cannot be removed.
 pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, StorageError]
     eff [Ffi[durable_os]] {
+    usable(log.failed)?;
     if index < log.persisted.snapshot_index {
         return Result::Err(invalid(in "cannot truncate inside the snapshot"));
     }
@@ -718,22 +754,19 @@ pub fn truncate_after(inout log: DurableLog, index: u64) -> Result[bool, Storage
         return Result::Ok(true);
     }
     let keep = index -% log.persisted.snapshot_index;
-    let at = log.offsets.try_get(keep).unwrap_or(0);
-    truncate_file(inout log.disk, in LOG, at)?;
     log.stats.truncations = log.stats.truncations +% 1;
     log.stats.truncated_entries = log.stats.truncated_entries +% (log.persisted.log.len() -% keep);
     log.persisted.log.truncate(keep);
-    log.offsets.truncate(keep);
-    log.log_len = at;
-    log.dirty = true;
-    Result::Ok(true)
+    rewrite_log(inout log)
 }
 
-// Makes appends and truncations durable.
-pub fn sync(inout log.{dirty, stats.syncs, disk}: DurableLog) -> Result[bool, StorageError]
+// Makes appends durable.
+pub fn sync(inout log.{dirty, failed, stats.syncs, disk}: DurableLog) -> Result[bool, StorageError]
     eff [Ffi[durable_os]] {
+    usable(log.failed)?;
     if log.dirty {
-        sync_file(inout log.disk, in LOG)?;
+        let written = sync_file(inout log.disk, in LOG);
+        noted(inout log.failed, sink written)?;
         log.dirty = false;
         log.stats.syncs = log.stats.syncs +% 1;
     }
@@ -747,6 +780,7 @@ pub fn install(
     inout log.{
         dirty,
         disk,
+        failed,
         log_len,
         offsets,
         persisted.log,
@@ -762,6 +796,7 @@ pub fn install(
     in image: Slice[Entry],
     in entries: Slice[Entry],
 ) -> Result[bool, StorageError] eff [Ffi[durable_os]] {
+    usable(log.failed)?;
     if index > MAX_SNAPSHOT_ENTRIES {
         // Recovery rejects larger images; never write one it cannot read.
         return Result::Err(invalid(in "snapshot image exceeds MAX_SNAPSHOT_ENTRIES"));
@@ -776,7 +811,8 @@ pub fn install(
         sync(inout log)?;
     }
     let bytes = encode_snapshot(index, term, in image);
-    replace(inout log.disk, in SNAPSHOT, in SNAPSHOT_TMP, in bytes.as_slice())?;
+    let written = replace(inout log.disk, in SNAPSHOT, in SNAPSHOT_TMP, in bytes.as_slice());
+    noted(inout log.failed, sink written)?;
     log.persisted.snapshot_index = index;
     log.persisted.snapshot_term = term;
     let mut copied = ChunkSeq::new[Entry]();
@@ -812,8 +848,8 @@ pub fn persist(inout log: DurableLog, in target: PersistentState) -> Result[bool
     sync(inout log)
 }
 
-// As `persist` without the final log sync: appends and truncations may be
-// lost by a crash (meta and snapshot replacements are synced as they happen).
+// As `persist` without the final log sync: appends may be lost by a crash
+// (truncations and meta and snapshot replacements are synced as they happen).
 pub fn persist_unsynced(
     inout log: DurableLog,
     in target: PersistentState,
