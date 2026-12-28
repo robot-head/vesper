@@ -30,6 +30,9 @@ const FRAME_NAME: Str = "_generator_frame_";
 const METHOD_FRAME_NAME: Str = "_generator_method_frame_";
 const DOLLAR: u8 = 36;
 const APOSTROPHE: u8 = 39;
+const UNDERSCORE: u8 = 95;
+// The bytes of the `__` before the module in a generated type's name.
+const MODULE_SEPARATOR_BYTES: u64 = 2;
 // The words before a lowered parameter's projections (name, pass, count),
 // and in all beside them (those, its type and its two span words).
 const PARAM_HEAD_WORDS: u64 = 3;
@@ -119,6 +122,23 @@ fn push_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
     let hi = names.end(sym);
     for i in lo..hi {
         r#out.push(u8_at(in names.text, i));
+    }
+}
+
+// The name of a `.vsys` type as its declaration writes it, without the suffix
+// of the module that the generated library adds.
+fn push_declared(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
+    let start = names.start(sym);
+    let mut end = names.end(sym);
+    let mut at = start;
+    while at +% MODULE_SEPARATOR_BYTES <= names.end(sym) {
+        if u8_at(in names.text, at) == UNDERSCORE && u8_at(in names.text, at +% 1) == UNDERSCORE {
+            end = at;
+        }
+        at = at +% 1;
+    }
+    for k in start..end {
+        r#out.push(u8_at(in names.text, k));
     }
 }
 
@@ -819,6 +839,8 @@ fn refuse_unplaced(
     fi: u64,
     in handles: ChunkSeq[u32],
     inout err: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
 ) -> bool {
     let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
     let func = program.function(fi);
@@ -846,6 +868,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' discards a handle with a drop import with `_` inside a pattern; bind it to a name so it is released",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -899,6 +923,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' moves a handle with a drop import into a closure; a dropped closure does not release it, so pass the handle to the closure's call instead",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -1212,8 +1238,9 @@ fn apply_plan(
 pub enum Insertion {
     // The calls, for the effect row check.
     Inserted(ChunkSeq[DropSite]),
-    // A release has no place, with why.
-    Unplaced(ChunkSeq[u8]),
+    // A release has no place: why, the function, and the source span of the
+    // instruction at fault, empty when it is the function as a whole.
+    Unplaced(ChunkSeq[u8], u32, u64, u64),
 }
 
 // Whether `ty` is a sequence or view whose elements hold a handle.
@@ -1349,10 +1376,20 @@ fn place_drops(
     inout uses: ChunkSeq[u32],
     inout sites: ChunkSeq[DropSite],
     inout err: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
 ) -> (bool, bool) {
     let before = sites.len();
     release_wildcards(inout ctx, inout program, fi, in handles, inout sites);
-    if !refuse_unplaced(inout ctx, in program, fi, in handles.types, inout err) {
+    if !refuse_unplaced(
+        inout ctx,
+        in program,
+        fi,
+        in handles.types,
+        inout err,
+        inout start,
+        inout end,
+    ) {
         return (false, false);
     }
     let mut plan = ChunkSeq::new[HandleDrop]();
@@ -1422,6 +1459,8 @@ fn place_sequence_drops(
         // refusals are not reported.
         let mut sites = ChunkSeq::new[DropSite]();
         let mut err = ChunkSeq::new[u8]();
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
         let mut placed = drain != NONE64;
         if placed {
             // The emptied sequence a release ends with is native code's to free.
@@ -1436,6 +1475,8 @@ fn place_sequence_drops(
                 inout uses,
                 inout sites,
                 inout err,
+                inout start,
+                inout end,
             );
             placed = ok;
             emitted = emitted || any;
@@ -1452,6 +1493,8 @@ fn place_sequence_drops(
                 inout uses,
                 inout sites,
                 inout err,
+                inout start,
+                inout end,
             );
             placed = ok;
             emitted = emitted || any;
@@ -1520,7 +1563,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
                     inout err,
                     in "' uses that generator; open and release the handle between two `yield`s, or keep it outside the generator",
                 );
-                return Insertion::Unplaced(err);
+                return Insertion::Unplaced(err, func.name, 0, 0);
             }
             holding = holding || holds_one(inout ctx, ty, in handles.types);
         }
@@ -1538,9 +1581,11 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             inout err,
         );
         if !kept {
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, 0, 0);
         }
         let mut uses = ChunkSeq::new[u32]();
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
         let (placed, any) = place_drops(
             inout ctx,
             inout program,
@@ -1552,9 +1597,11 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             inout uses,
             inout sites,
             inout err,
+            inout start,
+            inout end,
         );
         if !placed {
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, start, end);
         }
         emitted = emitted || drained || any;
     }
@@ -1605,7 +1652,7 @@ pub fn row_message(in names: Names, site: DropSite) -> ChunkSeq[u8] {
     r#out.push(APOSTROPHE);
     push_sym(inout r#out, in names, site.graph);
     push_str(inout r#out, in "' may drop a `");
-    push_sym(inout r#out, in names, site.handle);
+    push_declared(inout r#out, in names, site.handle);
     push_str(inout r#out, in "`, which calls its drop import; add Ffi[");
     let start = if sym_starts_with(in names, site.effect, in EFFECT_PREFIX) {
         add(names.start(site.effect), EFFECT_PREFIX.as_bytes().len())

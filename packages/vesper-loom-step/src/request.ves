@@ -2,7 +2,7 @@
 // member exactly once. The only file named by the request is its sibling
 // component, already admitted and copied by the scheduler.
 use @vesper-codegen/planning::build_request::{REQUEST_COMPONENT_FILE, REQUEST_VERSION};
-use @vesper-codegen/planning::derivation::{Span, valid_text};
+use @vesper-codegen/planning::derivation::{Span, strictly_before, valid_text};
 use @vesper-codegen/planning::paths::valid_guest_mount;
 use @vesper/json-doc::json::{
     ARRAY,
@@ -84,14 +84,42 @@ fn options(in doc: Doc, id: Node) -> Option[Derivation] {
     Option::Some(d)
 }
 
+// Whether `a` sorts before `b` byte by byte, a prefix first.
+fn precedes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let mut both = copy_bytes(in a);
+    both.extend(in b);
+    let left = Span { start: 0, end: a.len() };
+    let right = Span { start: a.len(), end: both.len() };
+    strictly_before(in both.as_slice(), left, right)
+}
+
 fn mounts(in doc: Doc, id: Node) -> Option[ChunkSeq[InputMount]] {
     let count = items(in doc, id);
     if count == 0 || count > MAX_INPUTS {
         return Option::None;
     }
+    // The sandbox preopens the mounts in this order. Taking them by guest
+    // path, the order the derivation key hashes them in, makes requests that
+    // differ only in the order of their rows run alike.
+    let mut taken = ChunkSeq::new[bool]();
+    taken.resize(count, false);
     let mut inputs = ChunkSeq::new[InputMount]();
-    for i in 0..count {
-        let row = item(in doc, id, i);
+    for _ in 0..count {
+        let mut next = count;
+        let mut first = ChunkSeq::new[u8]();
+        for i in 0..count {
+            if taken.try_get(i) != Option::Some(false) {
+                continue;
+            }
+            let path = unique_field(in doc, item(in doc, id, i), in "guest_path");
+            let guest = label(in doc, path, true)?;
+            if next == count || precedes(in guest.as_slice(), in first.as_slice()) {
+                next = i;
+                first = guest;
+            }
+        }
+        taken.try_set(next, true);
+        let row = item(in doc, id, next);
         if entries(in doc, row) != MOUNT_FIELDS {
             return Option::None;
         }
