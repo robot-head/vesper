@@ -82,6 +82,7 @@ const KIND_LATE: u64 = 8;
 const KIND_WRITER: u64 = 9;
 const KIND_TIMER: u64 = 10;
 const KIND_JOIN: u64 = 11;
+const KIND_STEALABLE_PARENT: u64 = 12;
 const JOIN_THREADS: u64 = 4;
 const JOIN_PAIRS: u64 = 64;
 const EXIT_JOIN: u64 = 3;
@@ -227,10 +228,15 @@ fn resume(sink turn: PoolResumption) -> PoolStep eff [Ffi[PoolSys], Ffi[PulseSys
     if fiber.w5 == KIND_CHILD {
         return PoolStep::PoolComplete(one(tag));
     }
-    if fiber.w5 == KIND_PARENT {
+    if fiber.w5 == KIND_PARENT || fiber.w5 == KIND_STEALABLE_PARENT {
         // Wait here until the child has run on another worker: only the
         // parent is then still live.
-        let _ = pool_spawn_stealable(spawner, in fiber_of(KIND_CHILD, 1, 0));
+        let child = fiber_of(KIND_CHILD, 1, 0);
+        if fiber.w5 == KIND_STEALABLE_PARENT {
+            let _ = pool_spawn_stealable(spawner, in child);
+        } else {
+            let _ = pool_spawn(spawner, in child);
+        }
         let owner = Pool { base: fiber.w7 };
         for round in 0..CHILD_WAIT_ROUNDS {
             if pool_live(owner) == 1 {
@@ -657,20 +663,32 @@ fn fan_out(inout buf: ChunkSeq[u8], file: u64) eff [Ffi[PoolSys], Ffi[PulseSys],
     let _ = pool_dispose(pool);
 }
 
-fn thief(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
-    // The ordinary hot slot stays enabled even for a blocking parent.
-    let pool = match pool_new(config_of(2, 0, true)) {
+// With the private slot disabled every child is stealable. With it
+// enabled a blocking parent must publish its child explicitly.
+fn stolen_child(lifo: bool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    let mut config = config_of(2, 0, true);
+    config.lifo_slot = lifo;
+    let pool = match pool_new(config) {
         Result::Ok(p) => p,
-        Result::Err(_) => return,
+        Result::Err(_) => return false,
     };
-    let mut parent = fiber_of(KIND_PARENT, 0, 0);
+    let kind = if lifo {
+        KIND_STEALABLE_PARENT
+    } else {
+        KIND_PARENT
+    };
+    let mut parent = fiber_of(kind, 0, 0);
     parent.w7 = pool.base;
     let _ = pool_spawn(pool_spawner(pool), in parent);
     let report = run(pool, 2, WORKER_OS);
-    if report.failures.is_empty() && report.completed.len() == 2 {
+    let _ = pool_dispose(pool);
+    report.failures.is_empty() && report.completed.len() == 2
+}
+
+fn thief(inout buf: ChunkSeq[u8]) eff [Ffi[PoolSys], Ffi[PulseSys], Ffi[ReplayOs]] {
+    if stolen_child(false) && stolen_child(true) {
         words(inout buf, in "thief child ran");
     }
-    let _ = pool_dispose(pool);
 }
 
 /// A spawner kept past its worker's retirement still starts children that run.
