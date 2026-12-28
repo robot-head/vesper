@@ -8,7 +8,7 @@ import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
-import { traceProgram } from '../vesper-trace.js';
+import { sameResult, traceProgram } from '../vesper-trace.js';
 import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
 import { computeStructLayout } from '../layout-explorer.js';
 import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
@@ -706,6 +706,47 @@ test('the caret stays after the same token when formatting adds a comma', () => 
   // And when joining a list drops it.
   const joined = formattedOffset(formatted, typed, formatted.indexOf('1\n') + 1);
   assert.equal(joined, typed.indexOf('1 }') + 1);
+});
+
+test('debugger scopes, types and fails like the compiler', () => {
+  // Each value is what `vesper run` returns for the program.
+  const cases = [
+    ['fn main() -> i64 { let a = 1; { let a = 2; a }; a }', '1'],
+    ['fn main() -> i64 { let x = 5; let y = if x == 0 { 1 } else { let x = 10; x }; x }', '5'],
+    ['fn main() -> u64 { let s: u8 = 255; widen_u64(s +% 43) }', '42'],
+    ['fn main() -> u64 { handle Fail[ArithOverflow] in { let a: u64 = 3; a - 10 } with { return v => v, raise(e, _) => 99 } }', '99'],
+    ['fn main() -> u64 { let mut h: u64 = 1; for k in 0..50 { h = h *% 31; } h }', '15480328025988079041'],
+    ['fn main() -> i64 { handle Fail[RuntimeError] in { handle Fail[ArithOverflow] in { let z = 0; 1 / z } with { return v => v, raise(e, _) => -1 } } with { return v => v, raise(e, _) => -2 } }', '-2'],
+    ['fn f(v: u16, c: u64) -> u16 { handle Fail[ArithOverflow] in { v << c } with { return r => r, raise(_e, _) => 7 } } fn main() -> u64 { widen_u64(f(1, 16)) }', '7'],
+    ['fn f(x: f32) -> bool { x + 1.0 == x } fn main() -> bool { let b: f32 = 16777216.0; f(b) }', 'true'],
+    ['fn half(x: i64) -> Result[i64, i64] { if x == 0 { Err(42) } else { Ok(x) } } fn main() -> i64 { handle Fail[i64] in { half(0)? } with { return v => v, raise(e, _) => e } }', '42'],
+    ['fn main() -> i64 { let x = 1; let f = { let x = 2; || x }; f() }', '2'],
+    ['fn main() -> i64 { let mut x = 1; let f = || x; x = 5; f() }', '1'],
+    ['fn main() -> i64 { let x = 1; let f = || x; let x = 2; f() +% x *% 100 }', '201'],
+    ['fn main() -> i64 { handle Fail[Option[i64]] in { Fail::raise(Option::Some(1)) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['enum Problem { Bad } type Alias = Problem; type Again = Alias; fn main() -> i64 { handle Fail[Again] in { Fail::raise(Problem::Bad) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['fn catch[E: copy](e: E) -> i64 { handle Fail[E] in { Fail::raise(e) } with { return v => v, raise(_e, _) => 42 } } fn main() -> i64 { catch[Option[i64]](Option::Some(1)) }', '42'],
+    ['type R = Result[i64, i64]; fn f() -> R { let x: Result[i64, i64] = Err(42); let y = x?; Ok(y) } fn main() -> i64 { match f() { Ok(v) => v, Err(e) => e +% 1 } }', '43'],
+  ];
+  for (const [program, expected] of cases) {
+    assert.equal(traceProgram(program).output, expected, program);
+  }
+  // Each right side is what `vesper run` prints for the program.
+  const displays = [
+    ['struct P { z: i64, a: i64 } fn main() -> (P, Box[i64]) { (P { z: 1, a: 2 }, Box::new(4)) }', '(P { a: 2, z: 1 }, Box(4))'],
+    ['fn main() -> ChunkSeq[i64] { ChunkSeq::new[i64]() }', '<ChunkSeq len=0>'],
+  ];
+  for (const [program, printed] of displays) {
+    assert(sameResult(traceProgram(program).comparable, printed), program);
+  }
+  // Floats compare as the compiler writes them.
+  const floats = 'fn main() -> (f64, f64, f32, f64, f64) { (1.0, -0.0, 0.1f32, 1000000000000.0 * 1000000000000.0, 0.0000001) }';
+  assert(sameResult(traceProgram(floats).comparable, '(1, -0, 0.1, 1000000000000000000000000, 0.0000001)'));
+  assert(sameResult('Some(1)', 'Option::Some(1)'));
+  assert(!sameResult('"a b"', '"ab"'));
+  assert(!sameResult('"Foo::Bar"', '"Bar"'));
+  assert(sameResult('()', ''));
+  assert(!sameResult('2', '1'));
 });
 
 test('memory inspector tracks linear moves, disjoint projections, @fip reuse, lazy WHNF, regions, and handlers', () => {
