@@ -62,11 +62,13 @@ const PAT_BIND: u8 = 1;
 const PAT_TUPLE: u8 = 5;
 const PAT_CTOR: u8 = 6;
 
-// A binding of a view of the place `place`: the loan lasts over `from..to`.
+// A binding of a view of the place `place`: the loan lasts over `from..to`, and
+// the bound value ends at `value_end`.
 pub copy struct ViewLoan {
     place: u32,
     from: u64,
     to: u64,
+    value_end: u64,
     name: u32,
     pat_start: u64,
     pat_end: u64,
@@ -246,11 +248,14 @@ fn lending_place(in ck: Ck, root: u32, site: u64) -> u32 {
 
 // Appends to `places` each place that owns storage a view of `place` reads:
 // `place` itself, unless its binding is a view, and every place that the
-// binding was taken of. `bound` holds the bindings of views.
+// binding was taken of by the position `by`. `bound` holds the bindings of views.
+// A handler clause works on copies of the locals outside its `handle`, so the
+// handled block sees no assignment in it.
 fn owning_places(
     in ck: Ck,
     in bound: ChunkSeq[ViewLoan],
     place: u32,
+    by: u64,
     inout seen: ChunkSeq[u32],
     inout places: ChunkSeq[u32],
 ) {
@@ -280,14 +285,14 @@ fn owning_places(
     }
     for i in 0..bound.len() {
         if let Option::Some(view) = bound.try_get(i) {
-            if view.pat_start == site && view.name == root {
-                owning_places(in ck, in bound, view.place, inout seen, inout places);
+            if view.pat_start == site && view.name == root && view.from <= by {
+                owning_places(in ck, in bound, view.place, by, inout seen, inout places);
             }
         }
     }
     let lender = lending_place(in ck, root, site);
     if lender != NONE32 {
-        owning_places(in ck, in bound, lender, inout seen, inout places);
+        owning_places(in ck, in bound, lender, by, inout seen, inout places);
     }
 }
 
@@ -308,6 +313,7 @@ fn bind_loans(
                 place: u32_at(in sources, i),
                 from,
                 to,
+                value_end: from,
                 name: binder.name,
                 pat_start: binder.start,
                 pat_end: binder.end,
@@ -401,9 +407,11 @@ fn view_loans_with_buffers(
     let mut bound = ChunkSeq::new[ViewLoan]();
     for r in 0..ck.let_views.len() / LET_VIEW_WIDTH {
         let row = r *% LET_VIEW_WIDTH;
+        let from = ck.let_views.try_get(row +% LET_VIEW_LET_END).unwrap_or(0);
         bound.push(ViewLoan {
             place: wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_PLACE).unwrap_or(0)),
-            from: ck.let_views.try_get(row +% LET_VIEW_LET_END).unwrap_or(0),
+            from,
+            value_end: from,
             to: ck.let_views.try_get(row +% LET_VIEW_BLOCK_END).unwrap_or(0),
             name: wrapping_u32(ck.let_views.try_get(row +% LET_VIEW_NAME).unwrap_or(0)),
             pat_start: ck.let_views.try_get(row +% LET_VIEW_PAT_START).unwrap_or(0),
@@ -456,7 +464,15 @@ fn view_loans_with_buffers(
             let to = scope_end(in ck, site, ex.start);
             for k in 0..sources.len() {
                 let place = u32_at(in sources, k);
-                bound.push(ViewLoan { place, from, to, name, pat_start, pat_end });
+                bound.push(ViewLoan {
+                    place,
+                    from,
+                    to,
+                    value_end: ex.end,
+                    name,
+                    pat_start,
+                    pat_end,
+                });
             }
         }
     }
@@ -471,7 +487,7 @@ fn view_loans_with_buffers(
         }
         sources.clear();
         seen.clear();
-        owning_places(in ck, in bound, view.place, inout seen, inout sources);
+        owning_places(in ck, in bound, view.place, view.value_end, inout seen, inout sources);
         for k in 0..sources.len() {
             let mut loan = view;
             loan.place = u32_at(in sources, k);
