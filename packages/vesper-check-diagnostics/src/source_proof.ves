@@ -9386,6 +9386,46 @@ pub fn prove_module(in a: Ast, builtin_from: u64, user_end: u64) -> Decision {
     prove_with_arithmetic(in a, builtin_from, user_end, inout proofs)
 }
 
+// Whether stepping `f`, function `index`, could prove nothing but its
+// arithmetic: its one contract is a precondition, which its callers prove,
+// and its body calls no contracted function and builds or writes nothing
+// refined.
+fn owes_nothing(
+    in a: Ast,
+    f: FnNode,
+    in contracted: Names,
+    in injected: Slice[bool],
+    index: u64,
+) -> bool {
+    let mut types = named_types_new();
+    if types.owes_predicate(in a, f.result) {
+        return false;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let Option::Some(pm) = a.params.get(
+            idx_from_raw[ParamNode](list_at(in a, f.params, i))
+        ) else {
+            return false;
+        };
+        // What an `inout` parameter holds at exit is owed by the body.
+        if pm.pass != TyPass::In
+            && pm.pass != TyPass::Sink
+            && types.owes_predicate(in a, after(in a, pm.ty))
+        {
+            return false;
+        }
+    }
+    let owners = refined_field_owners(in a);
+    if !injected.try_get(index).unwrap_or(false) {
+        let writing = writing_spans(in a, in owners);
+        if any_within(in writing, f) {
+            return false;
+        }
+    }
+    let owing = owing_spans(in a, in owners, in contracted);
+    !any_within(in owing, f)
+}
+
 fn prove_with_arithmetic(
     in a: Ast,
     builtin_from: u64,
@@ -9417,6 +9457,17 @@ fn prove_with_arithmetic(
         }
         match verify_function(in a, f, builtin_from, user_end, inout proofs) {
             Decision::ContractVerified => {
+                stepped = stepped +% 1;
+            },
+            // A body that owes nothing needs no model: only its arithmetic
+            // proofs are lost.
+            Decision::ContractUnsupported if owes_nothing(
+                in a,
+                f,
+                in contracts.names,
+                in injected.as_slice(),
+                i,
+            ) => {
                 stepped = stepped +% 1;
             },
             other => return other,
