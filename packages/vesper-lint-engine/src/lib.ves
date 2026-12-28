@@ -744,19 +744,18 @@ fn policy_refusal_code(in config: Str) -> Option[u64] {
     }
 }
 
-// The name the policy reader refuses with `code` in `entry`, read alone under
-// `header` between `before` and `after`, the inline tables around it; else
-// empty.
+// The name the policy reader refuses with `code` in `entry`, read after the
+// document's `preceding` lines between `before` and `after`, the inline tables
+// around it; else empty.
 fn refused_key(
-    in header: ChunkSeq[u8],
+    in preceding: ChunkSeq[u8],
     in before: ChunkSeq[u8],
     in entry: ChunkSeq[u8],
     in after: ChunkSeq[u8],
     code: u64,
 ) -> ChunkSeq[u8] {
     let mut probe = ChunkSeq::new[u8]();
-    probe.extend(in header.as_slice());
-    probe.push(LINE_BREAK);
+    probe.extend(in preceding.as_slice());
     probe.extend(in before.as_slice());
     probe.extend(in entry.as_slice());
     probe.extend(in after.as_slice());
@@ -781,7 +780,7 @@ fn refused_key(
             opening.push(b);
             inside = b == INLINE_OPEN;
         } else if b == ENTRY_SEPARATOR || b == TABLE_CLOSE {
-            let nested = refused_key(in header, in opening, in inner, in closing, code);
+            let nested = refused_key(in preceding, in opening, in inner, in closing, code);
             if !nested.is_empty() {
                 return nested;
             }
@@ -802,10 +801,11 @@ fn refused_key(
 }
 
 // The first key of `config` that the policy reader refuses as an unknown
-// name, or empty.
+// name, or empty. Each line is read after the lines before it, so the text of a
+// string that spans lines is never read as policy.
 fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
     let none = ChunkSeq::new[u8]();
-    let mut header = ChunkSeq::new[u8]();
+    let mut preceding = ChunkSeq::new[u8]();
     let mut line = ChunkSeq::new[u8]();
     for b in config.as_bytes() {
         if b != LINE_BREAK {
@@ -814,18 +814,15 @@ fn unknown_policy_name(in config: Str, code: u64) -> ChunkSeq[u8] {
             }
             continue;
         }
-        if line.try_get(0).unwrap_or(0) == TABLE_OPEN {
-            header.clear();
-            header.extend(in line.as_slice());
-        } else if !line.is_empty() {
-            let key = refused_key(in header, in none, in line, in none, code);
-            if !key.is_empty() {
-                return key;
-            }
+        let key = refused_key(in preceding, in none, in line, in none, code);
+        if !key.is_empty() {
+            return key;
         }
+        preceding.extend(in line.as_slice());
+        preceding.push(LINE_BREAK);
         line.clear();
     }
-    refused_key(in header, in none, in line, in none, code)
+    refused_key(in preceding, in none, in line, in none, code)
 }
 
 // A policy refusal's message, naming the unknown rule or group.
@@ -7929,7 +7926,6 @@ fn prepare_lint_pass(
 const LINE_BREAK: u8 = 10;
 const SPACE_BYTE: u8 = 32;
 const EQUALS_BYTE: u8 = 61;
-const TABLE_OPEN: u8 = 91;
 const TABLE_CLOSE: u8 = 125;
 const INLINE_OPEN: u8 = 123;
 const ENTRY_SEPARATOR: u8 = 44;
@@ -7946,6 +7942,14 @@ test {
                     .as_slice(),
                 in "unknown Vesper lint group: no_such_group",
             )
+            // A string that spans lines is not policy.
+        && contains(
+            in lint_policy_refusal(
+                in "[package]\ndescription = '''\n[lints.vesper]\nfake_rule = \"deny\"\n'''\n[lints.vesper]\nactual_typo = \"deny\"\n"
+            )
+                .as_slice(),
+            in "unknown Vesper lint name: actual_typo",
+        )
     }
 
     fn test_standalone_lint_document() -> bool {
