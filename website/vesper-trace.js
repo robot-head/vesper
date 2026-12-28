@@ -2,7 +2,7 @@
 // algebraic effect handler engine, and static layout analyzer.
 import { parseVesper } from './vesper-parse.js';
 import {
-  INT_SPECS, wrapInt, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
+  INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
   EffectSignal, evalIntBinOp, evalFloatBinOp, evalCast,
   someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput,
 } from './vesper-runtime.js';
@@ -167,6 +167,7 @@ export class Tracer {
 
   defineBinding(frame, name, value, opts = {}) {
     if (name === '_') return;
+    value = coerceValue(value, opts.ty);
     const isGhost = Boolean(opts.isGhost || frame.isGhost);
     const ownership = isGhost ? 'ghost' : (opts.ownership || inferOwnershipMode(this, opts.ty || '', value));
     const status = value?.tag === 'uninit' ? 'uninit' : isGhost ? 'erased @0' : 'live';
@@ -211,7 +212,8 @@ export class Tracer {
           path: [],
           mode: explicitMode,
           get: () => binding.value?.tag === 'ghost' ? binding.value.inner : binding.value,
-          set: v => {
+          set: assigned => {
+            const v = coerceValue(assigned, binding.ty);
             binding.value = binding.ownership === 'ghost' ? { tag: 'ghost', inner: v } : v;
             if (binding.status === 'uninit' && v?.tag !== 'uninit') binding.status = 'live';
           },
@@ -494,9 +496,8 @@ export class Tracer {
 
   execBlock(block, parentFrame, label = null) {
     const scopeFrame = parentFrame;
-    const savedKeys = new Set(scopeFrame.bindings.keys());
-    const shadowed = new Map();
-    for (const [k, v] of scopeFrame.bindings) shadowed.set(k, { ...v });
+    // Assignment writes into a binding; only a new `let` replaces one.
+    const outer = new Map(scopeFrame.bindings);
 
     try {
       let val = mkUnit();
@@ -508,10 +509,11 @@ export class Tracer {
       }
       return val;
     } finally {
-      // Drop block-local bindings (preserving mutations to outer bindings!)
+      // Drop block-local bindings and restore the ones they shadowed.
       for (const k of [...scopeFrame.bindings.keys()]) {
-        if (!savedKeys.has(k)) scopeFrame.bindings.delete(k);
+        if (!outer.has(k)) scopeFrame.bindings.delete(k);
       }
+      for (const [k, binding] of outer) scopeFrame.bindings.set(k, binding);
     }
   }
 
@@ -848,8 +850,12 @@ export class Tracer {
           const baseVal = this.evalExpr(expr.base, frame);
           Object.assign(fields, deepCloneValue(baseVal).fields || {});
         }
+        const declared = this.structs.get(expr.path)?.fields;
         for (const f of expr.fields) {
-          fields[f.name] = this.evalArgValue(f.expr, frame, 'sink');
+          fields[f.name] = coerceValue(
+            this.evalArgValue(f.expr, frame, 'sink'),
+            declared?.find(d => d.name === f.name)?.ty,
+          );
         }
         if (expr.segs.length >= 2) {
           const enumName = expr.segs[0];
@@ -931,9 +937,9 @@ export class Tracer {
         if (v?.tag === 'enum') {
           if (v.variant === 'Ok' || v.variant === 'Some') return deepCloneValue(v.fields['0']);
           if (v.variant === 'Err') {
-            // If enclosing fn returns Result, early-return Err; if it has eff [Fail], raise Fail!
+            // A function that returns a Result returns the error; any other raises it.
             const curFn = this.fns.get(frame.name);
-            if (curFn?.eff?.includes('Fail') && !curFn.retType.startsWith('Result')) {
+            if (curFn && !curFn.retType?.startsWith('Result')) {
               return this.performEffect('Fail', 'raise', [deepCloneValue(v.fields['0'])], null, expr.line);
             }
             throw new ReturnSignal(v);
@@ -1342,10 +1348,9 @@ export class Tracer {
     this.record(fnDecl.line, 'call', `Call ${displayName}${badge}${borrowInfo}`);
 
     try {
-      const ret = this.execBlock(fnDecl.body, calleeFrame);
-      return ret;
+      return coerceValue(this.execBlock(fnDecl.body, calleeFrame), fnDecl.retType);
     } catch (sig) {
-      if (sig instanceof ReturnSignal) return sig.value;
+      if (sig instanceof ReturnSignal) return coerceValue(sig.value, fnDecl.retType);
       throw sig;
     } finally {
       for (let i = calleeFrame.defers.length - 1; i >= 0; i--) {
@@ -1368,6 +1373,7 @@ export class Tracer {
       id: ++this.nextHandlerId,
       label: expr.label,
       effects: expr.effects || [expr.effectName],
+      failTypes: expr.failTypes || [],
       hasState,
       stateVar: expr.stateVar,
       state: initState,
@@ -1425,8 +1431,15 @@ export class Tracer {
     }
   }
 
-  matchesHandler(handler, effectName, opName, label) {
+  // `Fail[E]` handles only an `E`, where the raised value names its type.
+  handlesFailure(handler, raised) {
+    if (raised?.tag !== 'enum' || !handler.failTypes.length) return true;
+    return handler.failTypes.includes(raised.enumName);
+  }
+
+  matchesHandler(handler, effectName, opName, label, args = []) {
     if (label && handler.label !== label) return false;
+    if (effectName === 'Fail' && !this.handlesFailure(handler, args[0])) return false;
     if (handler.ops.some(o => o.opName === opName)) {
       if (!effectName || handler.effects.includes(effectName)) return true;
       // Also match effect aliases (e.g. `Metered = [Meter]`)
@@ -1439,7 +1452,7 @@ export class Tracer {
   }
 
   dispatchAbortedEffect(handler, sig, outerFrame) {
-    if (!this.matchesHandler(handler, sig.effect, sig.op, sig.label)) throw sig;
+    if (!this.matchesHandler(handler, sig.effect, sig.op, sig.label, sig.args)) throw sig;
     const clause = handler.ops.find(o => o.opName === sig.op);
     handler.opsHandled++;
     const opFrame = this.createFrame(`handle ${sig.effect}::${sig.op}`, clause.line, { parentFrame: outerFrame });
@@ -1461,7 +1474,7 @@ export class Tracer {
   performEffect(effectName, opName, args, label, callLine) {
     let targetHandler = null;
     for (let i = this.handlers.length - 1; i >= 0; i--) {
-      if (this.matchesHandler(this.handlers[i], effectName, opName, label)) {
+      if (this.matchesHandler(this.handlers[i], effectName, opName, label, args)) {
         targetHandler = this.handlers[i];
         break;
       }
@@ -1581,6 +1594,13 @@ export class Tracer {
       this.frames.pop();
     }
   }
+}
+
+// Whether the debugger's final value is the compiler's. The two print enum
+// variants and the unit value differently.
+export function sameResult(traced, compiled) {
+  const plain = text => String(text).replace(/\b[A-Za-z_]\w*::/g, '').replace(/\s+|^\(\)$/g, '');
+  return plain(traced) === plain(compiled);
 }
 
 export function traceProgram(source, options = {}) {

@@ -48,6 +48,14 @@ export function mkUnit() { return { tag: 'unit' }; }
 export function mkChar(cp) { return { tag: 'char', val: Number(cp) }; }
 export function mkStr(val, heapId = null) { return { tag: 'str', val: String(val), heapId }; }
 
+// A value bound under a declared type takes that type: an unsuffixed literal
+// has none until then.
+export function coerceValue(value, ty) {
+  if (value?.tag === 'int' && !value.ty && Object.hasOwn(INT_SPECS, ty)) return mkInt(value.val, ty);
+  if (value?.tag === 'float' && ty === 'f32' && value.ty !== 'f32') return mkFloat(value.val, ty);
+  return value;
+}
+
 export class EffectSignal {
   constructor(effect, op, args, label = null) {
     this.effect = effect;
@@ -61,6 +69,9 @@ export function inferIntType(a, b) {
   return a?.ty || b?.ty || 'i64';
 }
 
+const failure = (enumName, variant) =>
+  new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
+
 export function evalIntBinOp(op, a, b) {
   const ty = inferIntType(a, b);
   const lv = BigInt(a.val);
@@ -69,7 +80,7 @@ export function evalIntBinOp(op, a, b) {
 
   const check = res => {
     if (res < min || res > max) {
-      throw new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName: 'ArithOverflow', variant: 'Overflow', shape: 'unit', fields: {} }]);
+      throw failure('ArithOverflow', 'Overflow');
     }
     return mkInt(res, ty);
   };
@@ -79,11 +90,11 @@ export function evalIntBinOp(op, a, b) {
     case '-': return check(lv - rv);
     case '*': return check(lv * rv);
     case '/':
-      if (rv === 0n) throw new EffectSignal('Fail', 'raise', [mkInt(0n, ty)]);
+      if (rv === 0n) throw failure('RuntimeError', 'DivisionByZero');
       if (min !== 0n && lv === min && rv === -1n) return check(max + 1n);
       return mkInt(lv / rv, ty);
     case '%':
-      if (rv === 0n) throw new EffectSignal('Fail', 'raise', [mkInt(0n, ty)]);
+      if (rv === 0n) throw failure('RuntimeError', 'DivisionByZero');
       return mkInt(lv % rv, ty);
     case '+%': return mkInt(wrapInt(lv + rv, ty), ty);
     case '-%': return mkInt(wrapInt(lv - rv, ty), ty);
@@ -94,15 +105,12 @@ export function evalIntBinOp(op, a, b) {
     case '&': return mkInt(wrapInt(lv & rv, ty), ty);
     case '|': return mkInt(wrapInt(lv | rv, ty), ty);
     case '^': return mkInt(wrapInt(lv ^ rv, ty), ty);
+    // A count of the type's width or more raises, except for the wrapping shift.
     case '<<':
-    case '<<%': {
-      const sh = rv & (bits - 1n);
-      return mkInt(wrapInt(lv << sh, ty), ty);
-    }
-    case '>>': {
-      const sh = rv & (bits - 1n);
-      return mkInt(wrapInt(lv >> sh, ty), ty);
-    }
+    case '>>':
+      if (rv < 0n || rv >= bits) throw failure('ArithOverflow', 'Overflow');
+      return mkInt(wrapInt(op === '<<' ? lv << rv : lv >> rv, ty), ty);
+    case '<<%': return mkInt(wrapInt(lv << (rv & (bits - 1n)), ty), ty);
     case '==': return mkBool(lv === rv);
     case '!=': return mkBool(lv !== rv);
     case '<': return mkBool(lv < rv);
@@ -114,9 +122,11 @@ export function evalIntBinOp(op, a, b) {
 }
 
 export function evalFloatBinOp(op, a, b) {
-  const lv = Number(a.val);
-  const rv = Number(b.val);
-  const ty = a.ty === 'f32' && b.ty === 'f32' ? 'f32' : 'f64';
+  // There is no implicit conversion, so one `f32` operand types the other,
+  // which may be an unsuffixed literal.
+  const ty = a.ty === 'f32' || b.ty === 'f32' ? 'f32' : 'f64';
+  const lv = ty === 'f32' ? Math.fround(Number(a.val)) : Number(a.val);
+  const rv = ty === 'f32' ? Math.fround(Number(b.val)) : Number(b.val);
   switch (op) {
     case '+': case '+%': return mkFloat(lv + rv, ty);
     case '-': case '-%': return mkFloat(lv - rv, ty);
@@ -143,7 +153,7 @@ export function evalCast(op, val, targetTy) {
     const { min, max } = intBounds(targetTy);
     if (op === 'as?') {
       if (big < min || big > max) {
-        throw new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName: 'ArithOverflow', variant: 'Overflow', shape: 'unit', fields: {} }]);
+        throw failure('ArithOverflow', 'Overflow');
       }
       return mkInt(big, targetTy);
     }

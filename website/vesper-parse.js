@@ -1000,12 +1000,14 @@ class Parser {
       label = this.ident();
       this.expect(':');
     }
-    const effects = [this.ident()];
-    this.skipOptionalGenerics();
-    while (this.eat(',')) {
-      effects.push(this.ident());
-      this.skipOptionalGenerics();
-    }
+    const effects = [];
+    const failTypes = [];
+    do {
+      const effect = this.ident();
+      const argument = this.skipOptionalGenerics();
+      effects.push(effect);
+      if (effect === 'Fail' && argument) failTypes.push(argument);
+    } while (this.eat(','));
     const effectName = effects[0];
     let stateVar = null, stateInit = null;
     if (this.eat('state')) {
@@ -1045,7 +1047,7 @@ class Parser {
       this.eat(',');
     }
     this.expect('}');
-    return { kind: 'handle', label, effectName, effects, stateVar, stateInit, body, returnClause, ops, line };
+    return { kind: 'handle', label, effectName, effects, failTypes, stateVar, stateInit, body, returnClause, ops, line };
   }
 
   parseExpr() {
