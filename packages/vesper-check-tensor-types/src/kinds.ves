@@ -230,6 +230,26 @@ pub struct Cx {
     // parameters: by `Effect::op` name, and by the operation's function.
     op_rows: ChunkSeq[u32],
     op_fn_rows: ChunkSeq[u32],
+    // Signatures of the methods of a module with dimensioned types: the row by
+    // the method's function; by row, the kind (`METHOD_*`), the count of the
+    // block's generics and whether the first parameter is `self`; and the
+    // method names that take hidden dimensions.
+    method_fn_rows: ChunkSeq[u32],
+    row_methods: ChunkSeq[u32],
+    row_outers: ChunkSeq[u32],
+    row_selves: ChunkSeq[u32],
+    // The method rows whose bodies need their dimensions at run time, which
+    // alone take them as hidden parameters, and those methods' names.
+    row_needs: ChunkSeq[u32],
+    hidden_methods: ChunkSeq[u32],
+    // The generics of `impl` blocks and conformances that erasure drops.
+    dropped_generics: ChunkSeq[u32],
+    // The target of the block whose method is being read, or NONE.
+    self_ty: u32,
+    self_param_name: u32,
+    self_type_name: u32,
+    // Whether the module declares a type with dimension parameters.
+    dim_module: bool,
     obs: ChunkSeq[Ob],
     // The scope of a conversion: generic name -> kind (newest first).
     scope_names: ChunkSeq[u32],
@@ -287,6 +307,17 @@ pub fn cx_new(inout state.{names}: St) -> Cx {
         wire_text: ChunkSeq::new[u8](),
         op_rows: ChunkSeq::new[u32](),
         op_fn_rows: ChunkSeq::new[u32](),
+        method_fn_rows: ChunkSeq::new[u32](),
+        row_methods: ChunkSeq::new[u32](),
+        row_outers: ChunkSeq::new[u32](),
+        row_selves: ChunkSeq::new[u32](),
+        row_needs: ChunkSeq::new[u32](),
+        hidden_methods: ChunkSeq::new[u32](),
+        dropped_generics: ChunkSeq::new[u32](),
+        self_ty: NONE,
+        self_param_name: state.names.intern(in "self".as_bytes()),
+        self_type_name: state.names.intern(in "Self".as_bytes()),
+        dim_module: false,
         sig_rows: ChunkSeq::new[u32](),
         sig_names: ChunkSeq::new[u32](),
         sig_generic_starts: ChunkSeq::new[u32](),
@@ -1017,6 +1048,28 @@ pub fn mentions_dim_adt(in state: St, in ctx: Cx, in ast: Ast, ty: u32) -> bool 
     false
 }
 
+// Whether the module declares a struct or enum with a dimension or dtype
+// parameter.
+pub fn declares_shaped_adt(in state: St, in ctx: Cx, in ast: Ast) -> bool {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let row = at32(in ctx.adt_kind_rows, nm(in state, adtn(in ast, item.node).name));
+        if row == NONE {
+            continue;
+        }
+        let first = widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row)));
+        for k in 0..widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+            if u8_at(in ctx.adt_kind_values, first +% k) != KD_TYPE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Whether a parameter or result of one of the functions `list` does.
 pub fn fns_mention_dim_adt(in state: St, in ctx: Cx, in ast: Ast, list: u32) -> bool {
     for i in 0..list_len(in ast, list) {
@@ -1121,6 +1174,11 @@ pub fn uses_clear(inout ctx.{use_masks, use_names}: Cx) {
     ctx.use_masks.clear();
 }
 
+// Whether the generics being collected use `name` as a dimension or a dtype.
+pub fn used_as_shape(in ctx: Cx, name: u32) -> bool {
+    uses_of(in ctx, name) & (KIND_BIT_DIM | KIND_BIT_DTYPE) != 0
+}
+
 // `dim_names` with the `generics.contains` filter of its callers.
 fn dim_names(in state: St, inout ctx: Cx, in ast: Ast, ty: u32) {
     let node = type_at(in ast, ty);
@@ -1156,7 +1214,12 @@ pub fn collect_kinds(in state: St, inout ctx: Cx, in ast: Ast, ty: u32) {
         let name = nm(in state, node.a);
         let args = node.b;
         let arg_count = list_len(in ast, args);
-        if name == state.tensor_name && arg_count == TENSOR_ARGS {
+        if name == ctx.self_type_name && arg_count == 0 && ctx.self_ty != NONE {
+            let target = ctx.self_ty;
+            if target != ty {
+                collect_kinds(in state, inout ctx, in ast, target);
+            }
+        } else if name == state.tensor_name && arg_count == TENSOR_ARGS {
             let generic = bare_generic(in state, in ctx, in ast, list_at(in ast, args, 0));
             if generic != NONE {
                 use_kind(inout ctx, generic, KD_DTYPE);
@@ -1806,6 +1869,12 @@ pub fn scope_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
                 inout state,
                 in "a shape literal is only valid as a tensor's second argument",
             );
+        }
+        if name == ctx.self_type_name && arg_count == 0 && ctx.self_ty != NONE {
+            let target = ctx.self_ty;
+            if target != ty {
+                return scope_ty(inout state, in ctx, in ast, target);
+            }
         }
         if arg_count == 0 {
             let kind = scope_kind(in ctx, name);
