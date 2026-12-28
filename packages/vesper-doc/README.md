@@ -77,13 +77,15 @@ reported unavailable. Private generated Pact functions are excluded using
 `World.elaboration.generated`; source trait/model metadata remains visible with
 its search limitation.
 
-Default source budget is 128 KiB with 16,384 lexer tokens, nesting 48, weighted unfinished expression
-segments 256, 128 function tokens and 64 conditional tokens. The facade prechecks
-nominal dependency expansion before the checker and rejects recursive
-user nominal dependencies conservatively. Metadata defaults are 256 items
-(including fields/variants/operations), 8192 structural type/effect nodes, type depth 48, and 2 MiB
-output; queries have a 32 KiB input limit. Configurable hard ceilings are in
-`Limits::validate`. These are input/metadata/output bounds, not a claim that the
+The source budgets sit past any hand-written package and only stop a runaway
+input: 8 MiB of source per input, 64 MiB per package graph, 4,194,304 lexer tokens
+per file, nesting 256, 65,536 weighted unfinished expression segments and
+conditional tokens, and 16,384 function tokens and items. For a
+file outside a package, the facade also prechecks nominal dependency expansion
+before the checker and rejects recursive user nominal dependencies
+conservatively. Metadata defaults are 1,048,576 structural
+type/effect nodes, type depth 48 and 32 MiB of output; queries have a 32 KiB
+input limit. These are input/metadata/output bounds, not a claim that the
 checker has a general execution-fuel or exact RSS guarantee.
 
 Rendering escapes all source/doc content. Module/item comments come from actual
@@ -94,12 +96,14 @@ proof evidence is accepted, so the output says unverified. This is static host
 documentation and CLI/library search, without WASM, proof certificates, mode
 crossing matrices, intra-doc link resolution, semver diffs or doctest execution.
 
-The supported pre-check profile also conservatively refuses nonempty tuple
-construction, generic function/method values or calls, generic constructors
+A file outside a package also goes through a pre-check profile, which
+conservatively refuses nonempty tuple construction, generic function/method values or calls, generic constructors
 (including Option/Result), generic conformances, and unconstrained inferred
 closures. These can grow inferred types exponentially even in compact shallow
 source. Complete tuple/generic declarations/signatures remain documentable;
 closures directly constrained by complete arrow annotations remain supported.
 This is an explicit unsupported-source boundary, not a change to the language.
+The modules of a package are checked by the compiler's checker, as `vesper check`
+checks them, without this profile.
 Weighted delimiter frames preserve peak completed-statement cost as well as
 unfinished cost, so semicolons cannot hide deep child ASTs before parsing.

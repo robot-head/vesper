@@ -5794,6 +5794,97 @@ pub fn closure_inputs(inout s: HostSession, in input: Slice[u8]) -> Option[Chunk
     Option::Some(o)
 }
 
+// A sugar a module of a package graph declares.
+pub struct SugarDeclaration {
+    // The text of the declaring module, expanded when it uses sugar.
+    pub module_text: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub public: u64,
+}
+
+// What a reader of a package graph's own sources needs about its sugar.
+pub struct SugarExpansions {
+    // Pairs of entries: a sugared module's text as written, then expanded.
+    pub pairs: ChunkSeq[ChunkSeq[u8]],
+    pub declarations: ChunkSeq[SugarDeclaration],
+}
+
+pub fn no_sugar_expansions() -> SugarExpansions {
+    SugarExpansions {
+        pairs: ChunkSeq::new[ChunkSeq[u8]](),
+        declarations: ChunkSeq::new[SugarDeclaration](),
+    }
+}
+
+fn copied(in l: Ld, from: u64, to: u64) -> ChunkSeq[u8] {
+    let text = l.t.as_slice()[from..to];
+    copy(in text, 0, text.len())
+}
+
+// The sugar of the package graph at `root`. Empty when the graph has none or
+// does not load.
+pub fn sugar_expansions(inout s: HostSession, in root: Slice[u8]) -> SugarExpansions
+    eff [Ffi[StdFs]] {
+    let mut result = no_sugar_expansions();
+    let os_bytes = match source_os(false, in "".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return result,
+    };
+    let mut l = new_ld(false, false, sink os_bytes, false);
+    l.host = selected_vsys_target(l.host, os() == OS_WASM, false, in "".as_bytes());
+    s.set_vsys_target(
+        if l.host == no_target() {
+            REFERENCE_VSYS_TARGET
+        } else {
+            l.host
+        }
+    );
+    let shown = unix_zero(in root);
+    let _ = package(inout s, inout l, in root, in shown.as_slice());
+    if l.failed || l.manifest_errors != 0 {
+        return result;
+    }
+    let graph = assembly_input(in l);
+    let assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
+    if assembly_parse_errors(in assembly) == 0 {
+        return result;
+    }
+    let failed = assembly_failed_modules(in assembly);
+    let mut sugars = sugar_graph(l.mods.len() / MODULE);
+    if expand_graph_sugar(inout l, in failed, inout sugars).is_none() {
+        return result;
+    }
+    for r in 0..sugars.sm.len() / SM {
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_TEXT),
+            sm_field(in sugars, r, SM_TEXT_END),
+        ));
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_EXPANDED),
+            sm_field(in sugars, r, SM_EXPANDED_END),
+        ));
+    }
+    for d in 0..sugars.decls.len() / DECL {
+        let f = file_of(in l, decl_field(in sugars, d, 0));
+        result.declarations.push(SugarDeclaration {
+            module_text: copied(
+                in l,
+                file_field(in l, f, FILE_TEXT),
+                file_field(in l, f, FILE_TEXT_END),
+            ),
+            name: copied(
+                in l,
+                decl_field(in sugars, d, DECL_NAME),
+                decl_field(in sugars, d, DECL_NAME_END),
+            ),
+            public: decl_field(in sugars, d, DECL_PUBLIC),
+        });
+    }
+    result
+}
+
 // The driver's read of a package graph.
 pub enum GraphRead {
     // The assembler's input, begun, and its modules' expanded sugar

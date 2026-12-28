@@ -3,6 +3,7 @@
 // prefix such as [billing::Ledger]. Only inventoried pages supply URLs.
 use @vesper/proof-audit::strs::{Strs, byte, contains, count, end, get, push, start, strs_new};
 use @vesper-std/bytes::ascii::{
+    ASTERISK,
     AT_SIGN,
     BACKSLASH,
     BACKTICK,
@@ -14,16 +15,20 @@ use @vesper-std/bytes::ascii::{
     DOT,
     EXCLAMATION,
     HASH,
+    HYPHEN,
     LOWER_A,
+    LOWER_X,
     LOWER_Z,
     NEWLINE,
     OPEN_BRACKET,
     OPEN_PAREN,
+    PLUS,
     SLASH,
     SPACE,
     TILDE,
     UNDERSCORE,
     UPPER_A,
+    UPPER_X,
     UPPER_Z,
 };
 use @vesper/ast::{Ast, list_at, list_len, none};
@@ -40,11 +45,13 @@ use self::emit::{
     put_number,
 };
 
-const MAX_LINKS: u64 = 1024;
-const MAX_TARGETS: u64 = 1024;
+const MAX_LINKS: u64 = 65536;
+const MAX_TARGETS: u64 = 65536;
 const MAX_PATH: u64 = 1024;
-const MAX_WORK: u64 = 16777216;
+const MAX_WORK: u64 = 4294967296;
 const MIN_FENCE: u64 = 3;
+// `[x]`.
+const TASK_BOX_BYTES: u64 = 3;
 const PATH_SEP: Str = "::";
 const UNKNOWN: Str = "unknown";
 const AMBIGUOUS: Str = "ambiguous";
@@ -70,6 +77,9 @@ pub struct Catalog {
     kinds: Strs,
     anchors: Strs,
     owners: ChunkSeq[u64],
+    // Declarations that no page lists, which links therefore leave unlinked:
+    // the constants.
+    unlisted: Strs,
 }
 
 pub fn catalog() -> Catalog {
@@ -85,6 +95,7 @@ pub fn catalog() -> Catalog {
         kinds: strs_new(),
         anchors: strs_new(),
         owners: ChunkSeq::new[u64](),
+        unlisted: strs_new(),
     }
 }
 
@@ -236,6 +247,40 @@ fn bad_link(inout links.{broken, error, limit}: Links, in code: Str, from: u64, 
     put(inout links.error, in " local intra-doc reference");
 }
 
+// Whether `name` names an unlisted declaration: itself, a path that ends in it,
+// or the value enum whose members are listed as `Enum::Member`.
+fn names_unlisted(in unlisted: Strs, in name: Slice[u8]) -> bool {
+    for i in 0..count(in unlisted) {
+        let entry = unlisted.bytes[start(in unlisted, i)..end(in unlisted, i)];
+        if bytes_equal(in name, in entry)
+            || extends_path(in entry, in name)
+            || ends_path(in name, in entry)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `path` is `head`, `::` and more.
+fn extends_path(in path: Slice[u8], in head: Slice[u8]) -> bool {
+    let cut = head.len() +% PATH_SEP.len();
+    path.len() > cut
+        && bytes_equal(in path[0..head.len()], in head)
+        && bytes_equal(in path[head.len()..cut], in PATH_SEP.as_bytes())
+}
+
+// Whether `path` is more, `::` and `tail`.
+fn ends_path(in path: Slice[u8], in tail: Slice[u8]) -> bool {
+    let skip = tail.len() +% PATH_SEP.len();
+    if path.len() <= skip {
+        return false;
+    }
+    let at = path.len() -% skip;
+    bytes_equal(in path[at..(at +% PATH_SEP.len())], in PATH_SEP.as_bytes())
+        && bytes_equal(in path[(at +% PATH_SEP.len())..path.len()], in tail)
+}
+
 fn resolve(
     inout links.{broken, error, limit, work}: Links,
     in c: Catalog,
@@ -250,6 +295,7 @@ fn resolve(
     let mut owner_hint = count(in c.pages);
     let mut resolved = ChunkSeq::new[u8]();
     let mut split = 0u64;
+    let mut outside = false;
     while split < name.len() && byte(in name, split) != COLON {
         split = split +% 1;
     }
@@ -273,10 +319,10 @@ fn resolve(
             resolved.extend(in target);
             resolved.extend(in name[split..name.len()]);
         }
-        if owner_hint >= count(in c.pages) {
-            bad_link(inout links, in UNSUPPORTED, from, to);
-            return n;
-        }
+        // An import whose module has no page of its own: a dependency's
+        // export. Its target is a dependency's symbol of that name, when
+        // there is one.
+        outside = owner_hint >= count(in c.pages);
         break;
     }
     let mut best = n;
@@ -284,7 +330,7 @@ fn resolve(
     let mut ambiguous = false;
     for i in 0..n {
         let owner = c.owners.try_get(i).unwrap_or(0);
-        if c.local_pages != 0 && owner >= c.local_pages && owner != owner_hint {
+        if c.local_pages != 0 && owner >= c.local_pages && owner != owner_hint && !outside {
             continue;
         }
         let symbol = c.names.bytes[start(in c.names, i)..end(in c.names, i)];
@@ -294,7 +340,11 @@ fn resolve(
             return n;
         }
         let mut score = 0u64;
-        if owner_hint < count(in c.pages) {
+        if outside {
+            if owner >= c.local_pages && bytes_equal(in resolved.as_slice(), in symbol) {
+                score = UNIQUE;
+            }
+        } else if owner_hint < count(in c.pages) {
             if owner == owner_hint && bytes_equal(in resolved.as_slice(), in symbol) {
                 score = LOCAL;
             }
@@ -320,6 +370,12 @@ fn resolve(
         } else if score == rank && score != 0 {
             ambiguous = true;
         }
+    }
+    if outside && (ambiguous || best == n) {
+        return n;
+    }
+    if best == n && !ambiguous && names_unlisted(in c.unlisted, in name) {
+        return n;
     }
     if ambiguous || best == n {
         bad_link(inout links, in if ambiguous { AMBIGUOUS } else { UNKNOWN }, from, to);
@@ -420,7 +476,8 @@ fn reference(inout links: Links, in c: Catalog, file: u64, in src: Slice[u8], fr
         return;
     }
     let id = resolve(inout links, in c, file, in name, from, to);
-    if !links.error.is_empty() {
+    // No target and no error: the reference stays as text.
+    if !links.error.is_empty() || id >= count(in c.names) {
         return;
     }
     let owner = c.owners.try_get(id).unwrap_or(0);
@@ -579,6 +636,18 @@ pub fn problems(in text: Str, limit: u64) -> ChunkSeq[BrokenLink] {
     result.broken
 }
 
+// A list item's `[ ]`, `[x]` or `[X]`: the box of a task list.
+fn task_marker(in src: Slice[u8], line: u64, at: u64, finish: u64) -> bool {
+    if finish != at +% TASK_BOX_BYTES || at <= line {
+        return false;
+    }
+    let mark = byte(in src, at +% 1);
+    let bullet = byte(in src, line);
+    (mark == SPACE || mark == LOWER_X || mark == UPPER_X)
+        && (bullet == HYPHEN || bullet == ASTERISK || bullet == PLUS)
+        && run_end(in src, line +% 1, at, SPACE) == at
+}
+
 fn walk_links(in c: Catalog, file: u64, in src: Slice[u8], in scan: DocScan, limit: u64) -> Links {
     let mut links = Links {
         href: ChunkSeq::new[u8](),
@@ -601,6 +670,11 @@ fn walk_links(in c: Catalog, file: u64, in src: Slice[u8], in scan: DocScan, lim
             ticks = 0;
         }
         let mut at = run_end(in src, text_start(in src, from, to), to, SPACE);
+        let opening = at;
+        // A blank line ends an inline code span.
+        if at >= to || byte(in src, at) <= SPACE {
+            ticks = 0;
+        }
         let first = byte(in src, at);
         if first == BACKTICK || first == TILDE {
             let n = run_end(in src, at, to, first) -% at;
@@ -619,7 +693,8 @@ fn walk_links(in c: Catalog, file: u64, in src: Slice[u8], in scan: DocScan, lim
         }
         while at < to {
             let b = byte(in src, at);
-            if b == BACKSLASH {
+            // A backslash escapes nothing inside a code span.
+            if b == BACKSLASH && ticks == 0 {
                 at = at +% 1;
             } else if b == BACKTICK {
                 let next = run_end(in src, at, to, b);
@@ -643,11 +718,13 @@ fn walk_links(in c: Catalog, file: u64, in src: Slice[u8], in scan: DocScan, lim
                     at = balanced(in src, rest, to, next, CLOSE_BRACKET);
                     continue;
                 }
-                if next == COLON {
+                // `[name]: url` defines a reference only at the start of a line.
+                if next == COLON && at == opening {
                     break;
                 }
                 if byte(in src, finish -% 1) == CLOSE_BRACKET
                     && byte(in src, at -% 1) != EXCLAMATION
+                    && !task_marker(in src, opening, at, finish)
                 {
                     reference(inout links, in c, file, in src, at, finish);
                     if !links.error.is_empty() || (limit != 0 && links.broken.len() >= limit) {
