@@ -52,6 +52,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
+use self::ghost::package_name;
 use self::index_typestate::surface_and_typestate;
 use self::modes_4axis::{ERASED, annotation};
 use self::pact_ast::NO_BUILTINS;
@@ -1144,16 +1145,41 @@ fn spells_type(in a: Ast, name: u32) -> bool {
 }
 
 // Whether the parameter is written `ghost`, around its update or the storage it
-// starts from.
-fn ghost_parameter(in original: Ast, slot: Idx[ParamNode]) -> bool {
-    match original.params.get(slot) {
-        Option::Some(p) => {
-            let marks = annotation(in original, p.ty)
-                | annotation(in original, before(in original, p.ty));
-            (marks & ERASED) != 0
-        },
-        Option::None => true,
+// starts from. A projection may move a parameter to another id, so it is found
+// by its name and span. One that is not found counts as ghost.
+fn ghost_parameter(in a: Ast, in original: Ast, p: ParamNode) -> bool {
+    let name = package_name(in a, in original, p.name);
+    let mut found = false;
+    for i in 0..original.params.len() {
+        if let Option::Some(w) = original.params.get(idx_from_raw[ParamNode](n32(i))) {
+            if w.name == name && w.start == p.start && w.end == p.end {
+                let marks = annotation(in original, w.ty)
+                    | annotation(in original, before(in original, w.ty));
+                if (marks & ERASED) != 0 {
+                    return true;
+                }
+                found = true;
+            }
+        }
     }
+    !found
+}
+
+// Likewise whether the function is written with a ghost result.
+fn ghost_function(in a: Ast, in original: Ast, f: FnNode) -> bool {
+    let name = package_name(in a, in original, f.name);
+    let mut found = false;
+    for i in 0..original.fns.len() {
+        if let Option::Some(w) = original.fns.get(idx_from_raw[FnNode](n32(i))) {
+            if w.name == name && w.start == f.start && w.end == f.end {
+                if (annotation(in original, w.result) & ERASED) != 0 {
+                    return true;
+                }
+                found = true;
+            }
+        }
+    }
+    !found
 }
 
 // Erases the contracts that ghost code cannot owe, to the types the checker
@@ -1162,9 +1188,8 @@ fn ghost_parameter(in original: Ast, slot: Idx[ParamNode]) -> bool {
 // function: the contract verifier proves it from the body alone. An alias that
 // no type names holds no value to its predicate. Every other refinement stays.
 //
-// `a` is a projection of `original`: it keeps the function and parameter nodes
-// at their ids and drops the `ghost` wrappers, so `original` says which of them
-// are ghost.
+// `a` is a projection of `original` with the `ghost` wrappers dropped, so
+// `original` says which functions and parameters are ghost.
 pub fn erase_updates(in original: Ast, in a: Ast, inout erased.{params, types}: Ast) {
     for i in 0..a.fns.len() {
         let id = idx_from_raw[FnNode](n32(i));
@@ -1172,13 +1197,6 @@ pub fn erase_updates(in original: Ast, in a: Ast, inout erased.{params, types}: 
             Option::Some(v) => v,
             Option::None => continue,
         };
-        let written = match original.fns.get(id) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        if (annotation(in original, written.result) & ERASED) != 0 {
-            continue;
-        }
         for k in 0..list_len(in a, f.params) {
             let slot = idx_from_raw[ParamNode](list_at(in a, f.params, k));
             let mut p = match a.params.get(slot) {
@@ -1189,7 +1207,6 @@ pub fn erase_updates(in original: Ast, in a: Ast, inout erased.{params, types}: 
             if pre == p.ty
                 || p.pass != TyPass::Inout
                 || list_len(in a, type_at(in a, p.ty).b) != UPDATE_ARGS
-                || ghost_parameter(in original, slot)
                 || refined_type(in a, pre)
             {
                 continue;
@@ -1197,6 +1214,8 @@ pub fn erase_updates(in original: Ast, in a: Ast, inout erased.{params, types}: 
             let post = after(in a, p.ty);
             if base(in a, post) == post
                 || !same_storage(in a, unrefined_type(in a, pre), unrefined_type(in a, post))
+                || ghost_parameter(in a, in original, p)
+                || ghost_function(in a, in original, f)
             {
                 continue;
             }
