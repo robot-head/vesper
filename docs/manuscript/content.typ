@@ -3565,7 +3565,7 @@ Run `vesper vsys digest lib/libtriple.a` inside the fixture. The 64 lower-case h
 
 There are three cases where the build supplies the bytes itself. A package can declare `objects` under `[package]`. A `link bundled` module can compile its `c_sources`. A system module can set `workspace_archive = true` to use an archive built in the workspace. This last exception applies to the root and packages reached by local `path` dependencies. `vesper audit` lists these exceptions under `workspace_archives`.
 
-Native code runs in the program's process whether or not a call reaches it. A C file can have a constructor, and an assembly routine can take the name of a library function. A package that lists `vasm`, `objects` or `c_sources` and declares a `capability_ceiling` therefore needs an `Ffi` entry in it, and `forbid_unsafe_ffi = true` refuses the three lists. A directory or file name in them cannot start with `-` or `@`, which a C compiler reads as options.
+Native code runs in the program's process whether or not a call reaches it. A C file can have a constructor, and an assembly routine can take the name of a library function. A package that lists `vasm`, `objects` or `c_sources` and declares a `capability_ceiling` therefore needs an `Ffi` entry in it, and `forbid_unsafe_ffi = true` refuses the three lists. A dependency edge with an `effects` list needs an `Ffi` entry, or the name of a foreign capability, before the package it selects can have them. A directory or file name in them cannot start with `-` or `@`, which a C compiler reads as options.
 
 For the second question, inspect `tests/fixtures/capability_aliases/os/src/lib.ves`. Its root declares
 
