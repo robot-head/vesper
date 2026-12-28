@@ -1,6 +1,7 @@
 /-
 Capability effects (design §23.2): a model of the ConstTime taint rules of
-`src/capability_effects.rs` and a non-interference theorem about the model.
+`packages/vesper-check-effects/src/walker.ves` and a non-interference theorem
+about the model.
 
 The model is a small first-order expression language with the constructs the
 checker's taint rules distinguish:
@@ -24,8 +25,9 @@ well-labelled, declassify-free expression produces the same trace for any two
 environments that agree on public variables (constant time), and the same
 value when its result is public.
 
-This is a theorem about this model only. It is not a theorem about the Rust
-checker, the evaluator, the native backend or the machine code.
+This is a theorem about this model only. It is not a theorem about the
+checker, the evaluator, the native backend or the machine code, and no check
+compares the model with the checker.
 -/
 namespace CapabilityEffects
 
