@@ -146,7 +146,7 @@ const TIME: Str = "ConstTime";
 const PULSE: Str = "Pulse";
 // A package build spells an imported name with its module's path, so the meter
 // beside `use @vesper-std/core::pulse::Pulse` ends like this.
-const MODULE_PULSE: Str = "__Pulse";
+pub const MODULE_PULSE: Str = "__Pulse";
 const WORK_SPAN_WORDS: u64 = 2;
 const WORK_BOUND: u64 = 0;
 const SPAN_BOUND: u64 = 1;
@@ -1559,7 +1559,17 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
     if pair && (!pulse_meter(in a, entry.name) || exact) {
         return failure(Reason::InvalidGrade, f.start, f.end);
     }
-    let mut g = Grade {
+    let mut g = measure(in a, entry, peak, time, exact);
+    let problem = admit(in a, f, g, t);
+    if problem.is_some() || !pair {
+        return problem;
+    }
+    g.span = true;
+    admit(in a, f, g, t)
+}
+
+fn measure(in a: Ast, entry: EffectNode, peak: bool, time: bool, exact: bool) -> Grade {
+    Grade {
         effect: entry.name,
         label: entry.label,
         peak,
@@ -1573,13 +1583,56 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
             0
         },
         span: false
-    };
-    let problem = admit(in a, f, g, t);
-    if problem.is_some() || !pair {
-        return problem;
     }
-    g.span = true;
-    admit(in a, f, g, t)
+}
+
+// Export the same affine function the resource checker admits. Each
+// vector starts with its value at zero and then has a coefficient per
+// parameter, omitting trailing zeroes. A second vector bounds span.
+pub struct PublishedGrade {
+    pub exact: bool,
+    pub work: ChunkSeq[u64],
+    pub span: ChunkSeq[u64],
+}
+
+fn coordinates(in p: Proof, value: Cost) -> ChunkSeq[u64] {
+    let mut terms = ChunkSeq::new[u64]();
+    terms.push(value.base);
+    let mut used: u64 = 1;
+    for i in 0..value.len {
+        let coefficient = slope(in p, value, i);
+        terms.push(coefficient);
+        if coefficient != 0 {
+            used = terms.len();
+        }
+    }
+    terms.truncate(used);
+    terms
+}
+
+// The inferred exact annotation is a promise about the body. Use the
+// same meter and primitive costs as admission, never the spelling alone.
+pub fn published_grade(in a: Ast, f: FnNode, entry: EffectNode) -> Option[PublishedGrade] {
+    let t = annotation(in a, entry)?;
+    let exact = !spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME);
+    let mut p = proof();
+    let first = if spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
+        if f.body == none() {
+            return Option::None;
+        }
+        let peak = spells(in a, entry.name, in STACK);
+        let time = spells(in a, entry.name, in TIME);
+        cost_function(in a, inout p, f, measure(in a, entry, peak, time, exact), 0)?
+    } else {
+        ceiling(in a, inout p, f.params, t, false)?
+    };
+    let work = coordinates(in p, first);
+    let mut span = ChunkSeq::new[u64]();
+    if work_span_bound(in a, t) {
+        let second = ceiling(in a, inout p, f.params, t, true)?;
+        span = coordinates(in p, second);
+    }
+    Option::Some(PublishedGrade { exact, work, span })
 }
 
 // Infer one measure of `f` under `g` and hold it to the declared bound.

@@ -7,12 +7,19 @@
 // A call needs it when it sits in a function without a contract of its own: the
 // verifier checks the calls of a contracted function itself, or rejects it. A
 // `pub` function needs it for the callers in other modules.
+//
+// An `ensures` clause is written back beside it where a call may rest on the
+// result of an earlier one, as in `f(f(3))`. The refinement check proves it
+// again from the precondition and lets the callers rely on it, so it is written
+// back only where that check follows the body exactly: no loop, and no `inout`
+// or `sink` parameter, whose name it reads at entry.
 use @vesper-std/bytes::views::find;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_amp,
     k_and,
+    k_arrow,
     k_at,
     k_bang,
     k_caret,
@@ -54,9 +61,13 @@ use @vesper/front::kinds::{
     k_sink,
     k_slash,
     k_star,
+    k_suffixed_int,
     k_tilde,
     k_true,
     k_upper,
+    k_wrap_add,
+    k_wrap_mul,
+    k_wrap_sub,
 };
 use @vesper/front::lex::{
     lex_spec_with_limits,
@@ -68,13 +79,17 @@ use @vesper/front::lex::{
     trivia_kind,
 };
 use @vesper/front::util::w32;
-use self::boolean_contract::{ENSURES, REQUIRES, token_spells};
+use self::boolean_contract::{ENSURES, REQUIRES, RESULT, token_spells};
 
 const TRY_ENSURES: Str = "try_ensures";
 const DECREASES: Str = "decreases";
 const WHERE: Str = "where";
 const PUB: Str = "pub";
 const LEN: Str = "len";
+// The words that start a loop.
+const FOR: Str = "for";
+const WHILE: Str = "while";
+const LOOP: Str = "loop";
 // The keyword written over `requires`, padded to its length so every byte
 // offset of the module stays where it was.
 const WHERE_OVER_REQUIRES: Str = "where   ";
@@ -86,7 +101,8 @@ const SPACE: u8 = 32;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
-// One `requires` clause: its keyword and the predicate tokens after it.
+// One `requires` or `ensures` clause: its keyword and the predicate tokens
+// after it.
 copy struct Clause {
     keyword: u64,
     first: u64,
@@ -107,6 +123,9 @@ copy struct Function {
     hosts: bool,
     first_clause: u64,
     clause_count: u64,
+    // The one `ensures` clause the refinement check could prove, when the
+    // signature and the body allow it.
+    promise: Option[Clause],
 }
 
 struct Module {
@@ -210,6 +229,47 @@ fn parameters_host(in m: Module, open: u64, close: u64) -> bool {
     host
 }
 
+// The clause whose keyword is at `keyword`, up to the next clause or the body.
+fn read_clause(in m: Module, in src: Slice[u8], keyword: u64) -> Clause {
+    let mut end = keyword +% 1;
+    while end < m.at.len()
+        && !clause_word(in m, in src, end)
+        && kind(in m, end) != k_l_brace()
+        && kind(in m, end) != k_semi()
+    {
+        end = if opens(kind(in m, end)) {
+            past_group(in m, end)
+        } else {
+            end +% 1
+        };
+    }
+    Clause { keyword, first: keyword +% 1, end }
+}
+
+// Whether the parameters in `open..close` leave a name in an `ensures` meaning
+// what it meant on entry: none is `inout` or `sink`, and none hides `result`.
+fn parameters_promise(in m: Module, in src: Slice[u8], open: u64, close: u64) -> bool {
+    for i in open..close {
+        let k = kind(in m, i);
+        if k == k_inout() || k == k_sink() || spells(in m, in src, i, in RESULT) {
+            return false;
+        }
+    }
+    true
+}
+
+fn loops(in m: Module, in src: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if spells(in m, in src, i, in FOR)
+            || spells(in m, in src, i, in WHILE)
+            || spells(in m, in src, i, in LOOP)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Reads the function whose `fn` is at `i`, adding it and its `requires`
 // clauses when it has a body, and returns the token to go on from.
 fn read_function(inout m: Module, in src: Slice[u8], i: u64, top: bool) -> u64 {
@@ -229,6 +289,8 @@ fn read_function(inout m: Module, in src: Slice[u8], i: u64, top: bool) -> u64 {
     let host = parameters_host(in m, at, after_params -% 1);
     let first_clause = m.clauses.len();
     let mut contracted = false;
+    let mut promise: Option[Clause] = Option::None;
+    let mut promises = 0u64;
     // `match` and `if` in a clause open a brace group that is not the body.
     let mut blocks = 0u64;
     let mut j = after_params;
@@ -260,19 +322,14 @@ fn read_function(inout m: Module, in src: Slice[u8], i: u64, top: bool) -> u64 {
         if clause_word(in m, in src, j) {
             contracted = true;
             if spells(in m, in src, j, in REQUIRES) {
-                let mut end = j +% 1;
-                while end < m.at.len()
-                    && !clause_word(in m, in src, end)
-                    && kind(in m, end) != k_l_brace()
-                    && kind(in m, end) != k_semi()
-                {
-                    end = if opens(kind(in m, end)) {
-                        past_group(in m, end)
-                    } else {
-                        end +% 1
-                    };
+                m.clauses.push(read_clause(in m, in src, j));
+                // The grammar puts every precondition before the `ensures`.
+                if promises > 0 {
+                    promises = promises +% 1;
                 }
-                m.clauses.push(Clause { keyword: j, first: j +% 1, end });
+            } else if spells(in m, in src, j, in ENSURES) {
+                promise = Option::Some(read_clause(in m, in src, j));
+                promises = promises +% 1;
             }
         }
         j = j +% 1;
@@ -283,6 +340,12 @@ fn read_function(inout m: Module, in src: Slice[u8], i: u64, top: bool) -> u64 {
     }
     let body_end = past_group(in m, j);
     let public = i > 0 && spells(in m, in src, i -% 1, in PUB);
+    // A result that is already refined holds no second refinement.
+    let keeps_promise = promises == 1
+        && kind(in m, after_params) == k_arrow()
+        && kind(in m, after_params +% 1) != k_l_brace()
+        && parameters_promise(in m, in src, at, after_params)
+        && !loops(in m, in src, j, body_end);
     m.functions.push(Function {
         name: token_sym(in m.tokens, m.at.try_get(name_at).unwrap_or(0)),
         name_at,
@@ -293,6 +356,7 @@ fn read_function(inout m: Module, in src: Slice[u8], i: u64, top: bool) -> u64 {
         hosts: top && !generic && host,
         first_clause,
         clause_count: m.clauses.len() -% first_clause,
+        promise: if keeps_promise { promise } else { Option::None },
     });
     // Methods of an `impl` are inside its braces, so a body is skipped whole.
     body_end
@@ -400,6 +464,9 @@ fn operator(k: u8) -> bool {
         || k == k_shl()
         || k == k_pipe()
         || k == k_tilde()
+        || k == k_wrap_add()
+        || k == k_wrap_sub()
+        || k == k_wrap_mul()
 }
 
 // Whether the predicate is one a `where` clause can write: names, literals,
@@ -415,7 +482,10 @@ fn where_syntax(in m: Module, in src: Slice[u8], clause: Clause) -> bool {
         {
             return false;
         }
+        // A name before a parenthesis is a call, unless it is the clause's
+        // own keyword.
         if k == k_l_paren()
+            && i > clause.first
             && (kind(in m, i -% 1) == k_lower() || kind(in m, i -% 1) == k_upper())
             && !(spells(in m, in src, i -% 1, in LEN) && kind(in m, i -% 2) == k_dot())
         {
@@ -424,6 +494,7 @@ fn where_syntax(in m: Module, in src: Slice[u8], clause: Clause) -> bool {
         if !(k == k_lower()
             || k == k_upper()
             || k == k_int()
+            || k == k_suffixed_int()
             || k == k_true()
             || k == k_false()
             || k == k_l_paren()
@@ -475,25 +546,33 @@ fn erased_clauses(in m: Module, in src: Slice[u8], in erased: Slice[u8], f: Func
     true
 }
 
-// Whether the signature of `f` in `erased` already has a `where` clause.
-fn writes_where(in m: Module, in erased: Slice[u8], f: Function) -> bool {
-    let start = end_of(in m, f.name_at);
-    let end = start_of(in m, f.body_start);
-    let bytes = WHERE.as_bytes();
-    for at in start..end {
-        let mut matched = true;
-        for i in 0..bytes.len() {
-            matched = matched && erased.try_get(at +% i) == bytes.try_get(i);
+// Whether the signature of `f` already has a `where` clause. The word in a name,
+// a comment or a predicate is not one.
+fn writes_where(in m: Module, in src: Slice[u8], f: Function) -> bool {
+    let mut i = f.name_at +% 1;
+    while i < f.body_start {
+        let k = kind(in m, i);
+        // Parameters and type arguments hold no clause.
+        if opens(k) {
+            i = past_group(in m, i);
+            continue;
         }
-        if matched {
+        let before = kind(in m, i -% 1);
+        if spells(in m, in src, i, in WHERE)
+            && before != k_dot()
+            && before != k_comma()
+            && !operator(before)
+            && !clause_word(in m, in src, i -% 1)
+        {
             return true;
         }
+        i = i +% 1;
     }
     false
 }
 
 fn restore(in m: Module, in src: Slice[u8], inout erased: ChunkSeq[u8], f: Function) {
-    let mut written = writes_where(in m, in erased.as_slice(), f);
+    let mut written = writes_where(in m, in src, f);
     let mut comma = false;
     for i in 0..f.clause_count {
         let Option::Some(c) = m.clauses.try_get(f.first_clause +% i) else {
@@ -512,6 +591,52 @@ fn restore(in m: Module, in src: Slice[u8], inout erased: ChunkSeq[u8], f: Funct
             let _ = erased.try_set(at, src.try_get(at).unwrap_or(SPACE));
         }
         comma = kind(in m, c.end -% 1) == k_comma();
+    }
+}
+
+// Whether a function without a contract calls the function named `name` and
+// makes a second call with a precondition, so one result may reach the other.
+fn composed(in m: Module, stated: Slice[u64], name: u32) -> bool {
+    for caller in m.functions {
+        if caller.contracted {
+            continue;
+        }
+        let mut calls = 0u64;
+        let mut of_name = false;
+        for at in caller.body_start..caller.body_end {
+            if kind(in m, at +% 1) != k_l_paren() {
+                continue;
+            }
+            for i in stated {
+                if let Option::Some(f) = m.functions.try_get(i) {
+                    if names_function(in m, at, f.name) {
+                        calls = calls +% 1;
+                        of_name = of_name || f.name == name;
+                        break;
+                    }
+                }
+            }
+        }
+        if of_name && calls > 1 {
+            return true;
+        }
+    }
+    false
+}
+
+// Copies the `ensures` of `f` back beside its precondition, where the verifier
+// erased it.
+fn restore_promise(in m: Module, in src: Slice[u8], inout erased: ChunkSeq[u8], f: Function) {
+    let Option::Some(c) = f.promise else {
+        return;
+    };
+    let start = start_of(in m, c.keyword);
+    let end = end_of(in m, c.end -% 1);
+    if !where_syntax(in m, in src, c) || !blank(in erased.as_slice(), start, end) {
+        return;
+    }
+    for at in start..end {
+        let _ = erased.try_set(at, src.try_get(at).unwrap_or(SPACE));
     }
 }
 
@@ -552,6 +677,9 @@ pub fn keep(in src: Slice[u8], inout erased: ChunkSeq[u8]) -> bool {
         for i in stated {
             if let Option::Some(f) = m.functions.try_get(i) {
                 restore(in m, in src, inout erased, f);
+                if f.public || composed(in m, stated.as_slice(), f.name) {
+                    restore_promise(in m, in src, inout erased, f);
+                }
             }
         }
     }

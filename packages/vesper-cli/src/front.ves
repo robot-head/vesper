@@ -67,7 +67,6 @@ use @vesper/driver-front::{
     step_with,
     text,
     value,
-    warn_unchecked_package,
     world_decls,
     write_output,
 };
@@ -127,6 +126,7 @@ use @vesper/stage2::loader::PackageGraph;
 use super::bpf::build_bpf;
 use super::build::{
     BuildUi,
+    CONTRACT_FAILED,
     apply_target_features,
     build_diagnostic_palette,
     build_enabled,
@@ -140,6 +140,7 @@ use super::build::{
     lib_no_exports,
     lib_tensor,
     park_build_frame,
+    source_contract,
 };
 use super::schema_build::check_schema_package;
 use super::single::{in_source_file, package_new, package_remove, scratch_directory};
@@ -526,22 +527,36 @@ fn build_checked(
 }
 
 // `vesper build --lib` of the checked source file (build.ves,
-// `build_lib_single`): the file is read again and written as the root
-// module of a one-module package. A file that cannot be read or a scratch
+// `build_lib_single`): the root module of a one-module package. A build
+// embedding its source contract uses the exact file the front end read.
+// Other builds read the file again. A file that cannot be read or a scratch
 // directory that cannot be written ends the process as a failed print
 // does (`BUILD_IO_FAILED`).
 fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
     eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
+    let contract = if o.embed_abi {
+        match source_contract(in s, in o, false) {
+            Option::Some(bytes) => bytes,
+            Option::None => return error(in CONTRACT_FAILED.as_bytes()),
+        }
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let status = handle Fail[IoError] in {
-        let source = read_path(in input.as_slice());
+        let source = if o.embed_abi {
+            s.original_source()
+        } else {
+            read_path(in input.as_slice())
+        };
         // A source that is not UTF-8 goes to the build, which reports it.
         match String::from_utf8(in source.as_slice()) {
             Option::Some(text) => {
                 if source_names_tensor(in text.as_str()) {
                     lib_tensor(
                         in o,
+                        in contract.as_slice(),
                         in text.as_str(),
                         in input.as_slice(),
                         lib_has_instances(in o),
@@ -549,13 +564,24 @@ fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
                         inout ui,
                     )
                 } else if lib_has_instances(in o) || source_has_pub_fn(in text.as_str()) {
-                    build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui)
+                    build_lib_single(
+                        in o,
+                        in contract.as_slice(),
+                        in source.as_slice(),
+                        in scratch.as_slice(),
+                        inout ui,
+                    )
                 } else {
                     lib_no_exports()
                 }
             },
-            Option::None =>
-                build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui),
+            Option::None => build_lib_single(
+                in o,
+                in contract.as_slice(),
+                in source.as_slice(),
+                in scratch.as_slice(),
+                inout ui,
+            ),
         }
     } with {
         return v => v,
@@ -765,7 +791,7 @@ fn retry_package_check(
     code: i64,
     base: u64,
     inout errors: bool,
-) -> i64 eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     // The Stage 2 front reads the package from disk, so it cannot answer for
     // buffers that stand in for its files.
     if !dh_overlays(in s).is_empty() {
@@ -833,13 +859,13 @@ fn stage2_front(
 }
 
 fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout errors: bool) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let path = value(in o, slot_input());
     let typed = typer_accepts(in s, in o, in path.as_slice(), code, inout errors);
     if typed != 0 {
         return typed;
     }
-    // `run` retries only a package with `dyn` objects.
+    // A `run` the typer accepts runs on the package compiler.
     if o.command == cmd_run() {
         return run_objects(in s, in o);
     }
@@ -928,7 +954,7 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
 // The session's `step_run`, then `run_objects` for a program with `dyn`
 // objects, or a source file with a generator, that it declines.
 fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let r = step(inout s, step_run());
     if !is_failure(r) {
         return 0;
@@ -944,7 +970,7 @@ fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
 // since the Stage 2 compiler's lowering has the objects' vtables. A program it
 // cannot lower keeps the session's decline.
 fn run_objects(in s: HostSession, in o: Options) -> i64
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let triple = emit_host_triple();
     if triple.is_empty() {
         return pass_failed(in s, fail_code());
@@ -1010,30 +1036,32 @@ fn typer_accepts(
     }
 }
 
-// The check of a package with `.vsys` libraries that needs the Stage 2 front,
-// before `vesper build`, `run` or `jit` (`BuildCheck::BuildNeedsStage2`): the
-// exit code when it reports errors. A package it declines too goes on with the
-// warning, which gives `why`.
-pub fn check_package_with_stage2(in args: Args, in why: Slice[u8]) -> Option[i64] eff [Ffi[StdFs]] {
+// The typer's answer before `vesper build`, `run` or `jit`
+// (`BuildCheck::BuildNeedsTyper`): the exit code when it does not accept the
+// package, after its diagnostics or the checker's decline `why`.
+pub fn check_package_with_typer(in args: Args, in why: Slice[u8], libraries: bool) -> Option[i64]
+    eff [Ffi[StdFs]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
-        return Option::None;
+        return Option::Some(error(in why));
     }
     let o = p.options;
-    let running = o.command == cmd_run() || o.command == cmd_jit();
     let path = value(in o, slot_input());
     let target = value(in o, slot_target());
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
-        warn_unchecked_package(running, in why);
-        return Option::None;
+        return Option::Some(error(in why));
     };
     let mark = stage2_heap_mark();
-    let mut found: Option[i64] = Option::None;
-    match stage2_front(in path.as_slice(), in os.as_slice(), in target.as_slice(), true) {
-        Stage2Front::Stage2Errors(errors) => found = Option::Some(error(in errors.as_slice())),
-        Stage2Front::Stage2Declined => warn_unchecked_package(running, in why),
-        Stage2Front::Stage2Clean => (),
-    }
+    let found = match stage2_front(
+        in path.as_slice(),
+        in os.as_slice(),
+        in target.as_slice(),
+        libraries,
+    ) {
+        Stage2Front::Stage2Errors(errors) => Option::Some(error(in errors.as_slice())),
+        Stage2Front::Stage2Declined => Option::Some(error(in why)),
+        Stage2Front::Stage2Clean => Option::None,
+    };
     stage2_heap_reset(mark);
     found
 }
@@ -1149,9 +1177,7 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
         FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
             build_progress(inout ui, Event::BuildVizCodegen);
             park_build_frame(inout ui);
-            // Only use the standalone encoder after a successful
-            // check. The package path runs the full Stage 2 checker.
-            match build_wasm(in o, in source.as_slice(), !stats.checked) {
+            match build_wasm(in o, in source.as_slice(), stats.package_compiler) {
                 Option::Some(code) => code,
                 Option::None => error(in BACKEND_NOT_YET.as_bytes()),
             }
@@ -1165,12 +1191,12 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
                 inout ui,
             )
         },
-        FrontEnd::FrontTypedInterface(source, package, held) => {
+        FrontEnd::FrontTypedInterface(package) => {
             let typed = typed_input(in s, in o);
             if typed != 0 {
                 typed
             } else {
-                emit_interface(inout s, in o, in source.as_slice(), package, held)
+                emit_interface(inout s, in o, package)
             }
         },
         FrontEnd::FrontTyped(source, held) => if o.command == cmd_run() || o.command == cmd_jit() {
