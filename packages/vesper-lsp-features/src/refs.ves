@@ -15,6 +15,19 @@ use @vesper/ast::{Ast, GenericNode, expr_at, list_at, list_len, pat_at};
 use @vesper/ast::lower::lower_source_tests;
 use @vesper/front::Tokens;
 use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_affine,
+    k_copy,
+    k_eff,
+    k_effect,
+    k_escrow,
+    k_handle,
+    k_linear,
+    k_reap,
+    k_self_kw,
+    k_state,
+    k_with,
+};
 use @vesper/front::lex::{lex, token_end, token_start};
 use @vesper/span::{Position, Range};
 use self::extract::{UTF8_CONTINUATION, UTF8_CONTINUATION_MASK};
@@ -22,6 +35,7 @@ use self::json::{CLOSE_BRACE, ITEM_SEPARATOR, put, put_range, put_string};
 use self::nav::{
     E_BLOCK,
     E_CLOSURE,
+    E_FIELD,
     E_FOR,
     E_HANDLE,
     E_MATCH,
@@ -40,6 +54,8 @@ use self::nav::{
 pub const NO_TOKEN_INDEX: u64 = 4294967295;
 // An absent child in the syntax tree.
 const NO_NODE: u32 = 4294967295;
+// The clause of a handler that lowering puts first: `return`.
+const RETURN_CLAUSE: u64 = 0;
 
 // Token kinds (@vesper/front kinds.ves) this analysis tells apart.
 const TK_COMMENT: u8 = 1;
@@ -76,6 +92,8 @@ pub const ROLE_MEMBER: u8 = 4;
 // The root module of a package: `lib.ves` or `main.ves`, named by `self`.
 pub const ROOT_MODULE: Str = "";
 
+// The constructor name of the pattern the parser makes of `a | b`.
+const OR_PATTERN: Str = "$or_pattern";
 // What a raw identifier starts with. `r#name` and `name` are the same name.
 const RAW_PREFIX: Str = "r#";
 const PATH_SEPARATOR: Str = "::";
@@ -116,6 +134,10 @@ pub struct Scan {
     use_aliased: ChunkSeq[bool],
     // The module's own path in its package, which `super` counts from.
     module: ChunkSeq[u8],
+    // A name an or-pattern declares again, and the token of the first
+    // alternative that declares it.
+    alias_token: ChunkSeq[u64],
+    alias_of: ChunkSeq[u64],
 }
 
 // The name a cursor stands on.
@@ -271,6 +293,68 @@ fn add_tokens(inout scan.{end, kind, role, start}: Scan, in tokens: Tokens) {
         scan.start.push(token_start(in tokens, i));
         scan.end.push(token_end(in tokens, i));
         scan.role.push(ROLE_PLAIN);
+    }
+}
+
+// Words the parser reads as a name wherever it does not read them as a
+// keyword.
+pub fn contextual(kind: u8) -> bool {
+    kind == k_state()
+        || kind == k_reap()
+        || kind == k_escrow()
+        || kind == k_linear()
+        || kind == k_copy()
+        || kind == k_affine()
+        || kind == k_with()
+        || kind == k_eff()
+        || kind == k_effect()
+        || kind == k_handle()
+}
+
+// Whether the contextual word at token `i` is used as a keyword, told by what
+// follows it: two names never stand side by side.
+fn keyword_at(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
+    let kind = kind_of(in scan, i);
+    let next = kind_of(in scan, i +% 1);
+    let word = (next == TK_UPPER || next == TK_LOWER || contextual(next) || next == k_self_kw())
+        && !spells(in scan, in src, i +% 1, in "as".as_bytes())
+        && !spells(in scan, in src, i +% 1, in "where".as_bytes());
+    if kind == k_handle() {
+        let after = kind_of(in scan, i +% 2);
+        next == TK_UPPER
+            || next == k_self_kw()
+            || next == TK_AT
+            || ((next == TK_LOWER || contextual(next))
+                && (after == TK_COLON || after == TK_COLON_COLON))
+    } else if kind == k_with() {
+        word || (next == TK_L_BRACE && before(in scan, i) == TK_R_BRACE)
+    } else if kind == k_eff() {
+        let previous = before(in scan, i);
+        word
+            || (next == TK_L_BRACKET
+                && (previous == TK_UPPER
+                    || previous == TK_LOWER
+                    || previous == TK_R_PAREN
+                    || previous == TK_R_BRACKET))
+    } else {
+        word
+    }
+}
+
+// Gives the contextual words and `self` that the source uses as names the kind
+// of a name.
+fn name_contextual(inout scan: Scan, in src: Slice[u8]) {
+    for i in 0..scan.kind.len() {
+        let kind = kind_of(in scan, i);
+        let named = if kind == k_self_kw() {
+            // `self::` starts a path.
+            kind_of(in scan, i +% 1) != TK_COLON_COLON
+        } else {
+            contextual(kind) && !keyword_at(in scan, in src, i)
+        };
+        if named {
+            scan.kind.try_set(i, TK_LOWER);
+        }
     }
 }
 
@@ -467,6 +551,11 @@ fn bind_pattern(inout scan: Scan, in src: Slice[u8], in ast: Ast, pat: u32, from
             bind_pattern(inout scan, in src, in ast, list_at(in ast, node.a, i), from, to);
         }
     } else if node.kind == P_CONSTRUCTOR {
+        let constructor = name_text(in ast, node.a);
+        if constructor.as_slice().eq(in OR_PATTERN.as_bytes()) {
+            bind_alternatives(inout scan, in src, in ast, node.b, from, to);
+            return;
+        }
         for i in 0..(list_len(in ast, node.b) >> 1) {
             let at = (i +% i) +% 1;
             let field = list_at(in ast, node.b, i +% i);
@@ -477,6 +566,42 @@ fn bind_pattern(inout scan: Scan, in src: Slice[u8], in ast: Ast, pat: u32, from
             }
             bind_pattern(inout scan, in src, in ast, part, from, to);
         }
+    }
+}
+
+// Binds the alternatives of an or-pattern, the entries of the list `parts`,
+// which declare the same names: the first one's declarations stand for all.
+fn bind_alternatives(
+    inout scan: Scan,
+    in src: Slice[u8],
+    in ast: Ast,
+    parts: u32,
+    from: u64,
+    to: u64,
+) {
+    let start = scan.bound_token.len();
+    let mut first = start;
+    for i in 0..(list_len(in ast, parts) >> 1) {
+        let part = list_at(in ast, parts, (i +% i) +% 1);
+        bind_pattern(inout scan, in src, in ast, part, from, to);
+        if i == 0 {
+            first = scan.bound_token.len();
+            continue;
+        }
+        for k in first..scan.bound_token.len() {
+            let token = at_u64(in scan.bound_token.as_slice(), k);
+            for j in start..first {
+                let declared = at_u64(in scan.bound_token.as_slice(), j);
+                if spelled_alike(in scan, in src, declared, token) {
+                    scan.alias_token.push(token);
+                    scan.alias_of.push(declared);
+                    break;
+                }
+            }
+        }
+        scan.bound_token.truncate(first);
+        scan.bound_from.truncate(first);
+        scan.bound_to.truncate(first);
     }
 }
 
@@ -663,19 +788,45 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
             widen_u64(body.end),
         );
     } else if node.kind == E_HANDLE {
+        // An empty scope still records the state's declaring token.
         if node.b != NO_NODE {
-            let body = expr_at(in ast, node.d);
-            bind_pattern(inout scan, in src, in ast, node.b, widen_u64(body.start), end);
+            bind_pattern(inout scan, in src, in ast, node.b, end, end);
         }
         for i in 0..list_len(in ast, node.e) {
             let clause = clause_at(in ast, list_at(in ast, node.e, i));
             let body = expr_at(in ast, clause.body);
+            // The state is in scope in the operation clauses, behind the
+            // names their patterns declare.
+            if node.b != NO_NODE && i != RETURN_CLAUSE {
+                let mut from = widen_u64(body.start);
+                if list_len(in ast, clause.pats) != 0 {
+                    let first = list_at(in ast, clause.pats, 0);
+                    from = widen_u64(pat_at(in ast, first).start);
+                }
+                bind_pattern(inout scan, in src, in ast, node.b, from, widen_u64(body.end));
+            }
             for k in 0..list_len(in ast, clause.pats) {
                 let pat = list_at(in ast, clause.pats, k);
                 let from = widen_u64(pat_at(in ast, pat).start);
                 bind_pattern(inout scan, in src, in ast, pat, from, widen_u64(body.end));
             }
         }
+    } else if node.kind == E_FIELD {
+        let receiver = expr_at(in ast, node.a);
+        mark_labelled_operation(inout scan, start, widen_u64(receiver.end), end);
+    }
+}
+
+// `x::op` of the capability label `x`, which lowering reads as the field
+// `x.op`: the operation names no item of a module `x`.
+fn mark_labelled_operation(inout scan: Scan, start: u64, receiver_end: u64, end: u64) {
+    let receiver = first_from(in scan, start);
+    let operation = receiver +% 2;
+    if kind_of(in scan, receiver +% 1) == TK_COLON_COLON
+        && at_u64(in scan.end.as_slice(), receiver) == receiver_end
+        && at_u64(in scan.end.as_slice(), operation) == end
+    {
+        scan.role.try_set(operation, ROLE_MEMBER);
     }
 }
 
@@ -702,9 +853,12 @@ pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
         parses: false,
         use_aliased: ChunkSeq::new[bool](),
         module: ChunkSeq::new[u8](),
+        alias_token: ChunkSeq::new[u64](),
+        alias_of: ChunkSeq::new[u64](),
     };
     scan.module.extend(in module);
     add_tokens(inout scan, in tokens);
+    name_contextual(inout scan, in src);
     assign_roles(inout scan, in src);
     bind_item_generics(inout scan, in src);
     let lowered = lower_source_tests(in text, false);
@@ -815,6 +969,11 @@ fn may_name(in scan: Scan, i: u64) -> bool {
 
 // The declaring token of the local binding that token `i` refers to.
 pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
+    for k in 0..scan.alias_token.len() {
+        if at_u64(in scan.alias_token.as_slice(), k) == i {
+            return at_u64(in scan.alias_of.as_slice(), k);
+        }
+    }
     for k in 0..scan.bound_token.len() {
         if at_u64(in scan.bound_token.as_slice(), k) == i {
             return i;
@@ -1095,6 +1254,15 @@ fn add_span(inout spans: Spans, in scan: Scan, i: u64, declares: bool, alias: bo
     spans.alias.push(alias);
 }
 
+fn declares_again(in scan: Scan, i: u64) -> bool {
+    for k in 0..scan.alias_token.len() {
+        if at_u64(in scan.alias_token.as_slice(), k) == i {
+            return true;
+        }
+    }
+    false
+}
+
 // The uses of the local `symbol`, its declaration first.
 pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inout spans: Spans) {
     for i in 0..scan.kind.len() {
@@ -1104,7 +1272,8 @@ pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inou
             && spelled_alike(in scan, in src, i, symbol.token)
             && local_of(in scan, in src, i) == symbol.token
         {
-            add_span(inout spans, in scan, i, false, false);
+            // A later alternative of an or-pattern declares the name again.
+            add_span(inout spans, in scan, i, declares_again(in scan, i), false);
         }
     }
 }
@@ -1509,6 +1678,50 @@ test {
     fn test_paths_into_other_packages_are_not_local_items() -> bool {
         let text = "use self::ops::{f};\n\nfn g() {\n    @dep::ops::f();\n    f();\n    ops::f();\n}\n";
         uses_at(in text, 16) == 3
+    }
+
+    fn test_contextual_words_name_bindings() -> bool {
+        let text = "fn f(state: u64) -> u64 {\n    state\n}\n";
+        uses_at(in text, 5) == 2
+    }
+
+    fn test_or_patterns_declare_one_binding() -> bool {
+        let text = "fn f(e: E) -> u64 {\n    match e {\n        E::A(x) | E::B(x) => x,\n    }\n}\n";
+        uses_at(in text, 47) == 3 && uses_at(in text, 57) == 3
+    }
+
+    // The declarations among the uses of the local at byte `at` of `text`.
+    fn declarations_at(in text: Str, at: u64) -> u64 {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        let Option::Some(symbol) = refs_symbol(in scan, in src, at, in root) else {
+            return 0;
+        };
+        let mut spans = spans_new();
+        refs_local_uses(in scan, in src, in symbol, inout spans);
+        let mut count: u64 = 0;
+        for k in 0..spans.declares.len() {
+            if spans.declares.try_get(k).unwrap_or(false) {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    fn test_each_alternative_declares() -> bool {
+        let text = "fn f(e: E) -> u64 {\n    match e {\n        E::A(x) | E::B(x) => x,\n    }\n}\n";
+        declarations_at(in text, 47) == 2
+    }
+
+    fn test_a_handler_state_is_not_in_scope_in_the_body() -> bool {
+        let text = "fn n() -> i64 { 1 }\n\nfn g() -> i64 {\n    handle c: C state n = 0 in {\n        n()\n    } with {\n        next(resume) => resume(n, n),\n    }\n}\n";
+        uses_at(in text, 3) == 2 && uses_at(in text, 59) == 3
+    }
+
+    fn test_a_labelled_operation_is_not_an_item() -> bool {
+        let text = "fn read() {}\n\nfn g() eff [io: Input] {\n    io::read();\n    self::read();\n}\n";
+        uses_at(in text, 3) == 2
     }
 
     fn test_raw_identifiers_are_the_same_name() -> bool {
