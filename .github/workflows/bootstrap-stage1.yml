@@ -17,9 +17,9 @@ name: Bootstrap Stage 1
 #
 # `stage0-two-seed` is the long Stage 0 run (two clean seed builds, Path B via
 # Lean's C emitter and gcc) that `cargo test` skips as #[ignore]; it runs on a
-# schedule and on demand. The Stage 0 seed is the Rust compiler, which leaves
-# main after the `rust-compiler-final` tag (#7032), so the job checks out that
-# tag: bootstrap/stage0_seed.lock records that seed.
+# schedule and on demand. The immutable rust-compiler-final revision contains
+# the Rust compiler. This job measures it with the pinned CI tools. The
+# committed Stage 0 evidence records its own source revision and tools.
 #
 # Not a required check. Linux x86-64 only: other hosts record their own seed.
 
@@ -47,8 +47,7 @@ on:
 
 permissions:
   contents: read
-  # The merge gate reads open pull requests and cancels blocked runs.
-  actions: write
+  actions: read
   pull-requests: read
 
 concurrency:
@@ -67,39 +66,24 @@ jobs:
     name: Approval
     uses: ./.github/workflows/ci-approval.yml
 
+  merge-gate:
+    name: Merge gate
+    needs: approval
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/merge-gate.yml
+
   stage1:
     name: Stage 1 reproducibility and cross-backend ratchet
-    needs: approval
+    needs: [approval, merge-gate]
+    if: ${{ !cancelled() && needs.approval.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
-      - name: Check out the pull request head for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: .gate
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/actions
-            .aspect
-      - name: Set up Aspect for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
-        with:
-          launcher-version: '2026.52.3'
-          bazelrc-generate: 'false'
-          bazelisk-cache: 'false'
-          disk-cache: 'false'
-      - name: Merge gate
-        if: github.event_name == 'pull_request'
-        uses: ./.gate/.github/actions/merge-gate
-        with:
-          number: ${{ github.event.pull_request.number }}
-          base-ref: ${{ github.event.pull_request.base.ref }}
-          head-sha: ${{ github.event.pull_request.head.sha }}
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/aspect
       # Stage 1 measures the shipped compiler (the Stage 2-built `vesper`),
       # which the step names to the tasks below as VESPER (#6898). Bazel
@@ -124,7 +108,7 @@ jobs:
         run: aspect ci stage1-cross-backend
       - name: Keep the measured locks
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stage1-locks-${{ github.run_id }}
           path: |
@@ -139,36 +123,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      # Merge gate (#1321, #1479): a pull request that cannot merge yet runs no CI.
-      - name: Check out the pull request head for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: .gate
-          fetch-depth: 0
-          sparse-checkout: |
-            .github/actions
-            .aspect
-      - name: Set up Aspect for the merge gate
-        if: github.event_name == 'pull_request'
-        uses: aspect-build/setup-aspect@ccc445383a7d4cea499744d823a7698ae077a407 # v2026.45.0
-        with:
-          launcher-version: '2026.52.3'
-          bazelrc-generate: 'false'
-          bazelisk-cache: 'false'
-          disk-cache: 'false'
-      - name: Merge gate
-        if: github.event_name == 'pull_request'
-        uses: ./.gate/.github/actions/merge-gate
-        with:
-          number: ${{ github.event.pull_request.number }}
-          base-ref: ${{ github.event.pull_request.base.ref }}
-          head-sha: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Check out the Rust seed at rust-compiler-final
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: rust-compiler-final
+          ref: 19b46099cfda0c8fb224b86762ede6fd60a0fa28 # rust-compiler-final
+          path: .rust-seed
+          persist-credentials: false
       - uses: ./.github/actions/aspect
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
@@ -176,4 +139,6 @@ jobs:
       - name: Install Lean
         run: aspect ci install-lean
       - name: Two clean seed builds compile the corpus bit-identically
+        env:
+          VESPER_RUST_SEED_ROOT: ${{ github.workspace }}/.rust-seed
         run: cargo test --locked --release -p vesper-codegen-verified --test model -- --ignored two_seed_builds_compile_the_corpus_bit_identically --nocapture

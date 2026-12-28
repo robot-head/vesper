@@ -1,10 +1,12 @@
 // Runs the sample I/O driver (driver.ves) as a child process of this program and checks what it wrote against
-// data/report.golden. The program has three roles: the test, the driver (when $VESPER_STD_DRIVER_ROOT is set) and
-// the compiler the driver spawns (`--version`).
+// data/report.golden. It also checks that `output` collects a child that writes much to both of its streams. The
+// program has four roles: the test, the driver (when $VESPER_STD_DRIVER_ROOT is set), the compiler the driver
+// spawns (`--version`) and the child that writes much (`--flood`).
 use @vesper-std/env::{arg_bytes, current_dir, current_exe_bytes, var, var_bytes};
 use @vesper-std/fmt::write_u64;
 use @vesper-std/fs::{IoError, read_path, remove_dir_all, write_path, write_stderr, write_stdout};
 use @vesper-std/fs::walk::{entry_count, walk_path};
+use @vesper-std/process::{arg, command, output};
 use @vesper-test/blackbox::{CommandSpec, Completion, Limits, discard, prepare, run, set_env};
 use @vesper-test/blackbox::scratch::reserve_directory;
 use self::driver::report_package;
@@ -15,6 +17,10 @@ const OUT_VARIABLE: Str = "VESPER_STD_DRIVER_OUT";
 const CC_VARIABLE: Str = "VESPER_STD_DRIVER_CC";
 const VERSION_FLAG: Str = "--version";
 const VERSION_LINE: Str = "std-driver stand-in 1.0";
+const FLOOD_FLAG: Str = "--flood";
+// Far more than a pipe holds, so a child that writes it waits for its reader.
+const FLOOD_BYTES: u64 = 1048576;
+const FLOOD_BYTE: u8 = 46;
 // The temporary directory: $TMPDIR (Unix, macOS), $TEMP (Windows), or /tmp.
 const TMPDIR_VARIABLE: Str = "TMPDIR";
 const TEMP_VARIABLE: Str = "TEMP";
@@ -196,6 +202,34 @@ fn discard_directory(in dir: Str) eff [Ffi[StdFs]] {
     }
 }
 
+// The child that writes much: its errors first, while its output stays open,
+// then its output.
+fn flood() -> u64 eff [Ffi[StdFs]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(FLOOD_BYTES, FLOOD_BYTE);
+    handle Fail[IoError] in {
+        write_stderr(in bytes.as_slice());
+        write_stdout(in bytes.as_slice());
+        EXIT_PASSED
+    } with {
+        return status => status,
+        raise(_, _) => EXIT_FAILED,
+    }
+}
+
+// Whether `output` of this program as that child holds all that it wrote.
+fn collects(in own: Str) -> bool eff [Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let mut child = command(in own);
+        arg(inout child, in FLOOD_FLAG);
+        let written = output(sink child);
+        written.stdout.len() == FLOOD_BYTES && written.stderr.len() == FLOOD_BYTES
+    } with {
+        return whole => whole,
+        raise(_, _) => false,
+    }
+}
+
 // The checks, with `dir` an empty scratch directory.
 fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
     let report = joined(in dir, in REPORT_FILE);
@@ -242,6 +276,10 @@ fn check(in repo: Str, in own: Str, in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[Std
         failures = failures +% 1;
         say(in "std-driver: a missing package is not reported as NotFound\n");
     }
+    if !collects(in own) {
+        failures = failures +% 1;
+        say(in "std-driver: the output of a child that writes much is not whole\n");
+    }
     if failures != 0 {
         return EXIT_FAILED;
     }
@@ -270,9 +308,10 @@ fn serve() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     EXIT_PASSED
 }
 
-fn asked_for_version() -> bool eff [Ffi[StdEnv]] {
+// Whether the first argument is `flag`.
+fn asked_for(in flag: Str) -> bool eff [Ffi[StdEnv]] {
     match arg_bytes(1) {
-        Option::Some(first) => same(in first.as_slice(), in VERSION_FLAG.as_bytes()),
+        Option::Some(first) => same(in first.as_slice(), in flag.as_bytes()),
         Option::None => false,
     }
 }
@@ -296,8 +335,11 @@ fn test() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    if asked_for_version() {
+    if asked_for(in VERSION_FLAG) {
         return stand_in();
+    }
+    if asked_for(in FLOOD_FLAG) {
+        return flood();
     }
     match var_bytes(in ROOT_VARIABLE) {
         Option::Some(_) => serve(),

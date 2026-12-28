@@ -21,6 +21,9 @@ use @vesper-std/hash::blake3::Digest;
 use @vesper/front::{Diags, P, Tokens};
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{k_reap, k_spec_hash, k_strong_update};
+use @vesper/vasm::{GridStatus, format_file};
+pub use @vesper/vasm::is_assembly_path;
+pub use @vesper/vasm::style::is_assembly;
 use @vesper/front::lex::{
     lex_format_with_limits,
     lex_spec_with_limits,
@@ -232,6 +235,38 @@ const E_SYNTAX: u64 = 9;
 const E_MACRO: u64 = 10;
 const E_CONSERVATION: u64 = 11;
 const E_IDEMPOTENT: u64 = 12;
+// 13 is the CLI's diagnostic for a sys library.
+pub const E_ASM_SIGIL: u64 = 14;
+pub const E_ASM_WRITES: u64 = 15;
+
+// Format the parsed assembly, with an explicit opt-in to hazard repair.
+// All other syntax, role, write-list and ABI checks remain in force.
+pub fn format_assembly(
+    in source: Slice[u8],
+    fix: bool,
+    max_input: u64,
+    max_output: u64,
+    max_tokens: u64,
+) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
+    if source.len() > max_input {
+        fail(E_INPUT);
+    }
+    let formatted = format_file(in source, fix, max_tokens);
+    let code = match formatted.status {
+        GridStatus::GridReady => {
+            if formatted.text.len() > max_output {
+                fail(E_OUTPUT);
+            }
+            return formatted.text;
+        },
+        GridStatus::GridWrongSigil => E_ASM_SIGIL,
+        GridStatus::GridWrongWrites => E_ASM_WRITES,
+        GridStatus::GridTooManyTokens => E_TOKEN,
+        GridStatus::GridUnstableGrid => E_IDEMPOTENT,
+        GridStatus::GridBadAssembly => E_SYNTAX,
+    };
+    Fail::raise(FmtFail { code, offset: formatted.offset })
+}
 
 const U64_MAX: u64 = 18446744073709551615;
 
@@ -5479,6 +5514,9 @@ pub fn format_items(
     if src.len() > max_input_bytes {
         fail(E_INPUT);
     }
+    if is_assembly(in src) {
+        return format_assembly(in src, false, max_input_bytes, max_output_bytes, max_tokens);
+    }
     let lim = Limits {
         compact_items,
         max_input_bytes,
@@ -5602,6 +5640,9 @@ pub fn format_with_proof_comments(
         max_depth,
         max_work,
     );
+    if is_assembly(in source.as_bytes()) {
+        return formatted;
+    }
     let text = match String::from_utf8(in formatted.as_slice()) {
         Option::Some(t) => t,
         Option::None => return formatted,

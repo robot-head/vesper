@@ -43,7 +43,8 @@ fn ack_removes_lease_and_pto_fires_the_rest() {
         t.park(Space::ApplicationData, pn, 1_000_000 + pn * 10, Lease(pn))
             .unwrap();
     }
-    t.park(Space::Handshake, 3, 2_000_000, Lease(1003)).unwrap();
+    t.park(Space::HandshakeSpace, 3, 2_000_000, Lease(1003))
+        .unwrap();
     for pn in [1, 4, 7] {
         assert_eq!(t.on_ack(Space::ApplicationData, pn).unwrap().consume(), pn);
     }
@@ -53,11 +54,11 @@ fn ack_removes_lease_and_pto_fires_the_rest() {
         LeaseError::NotOutstanding
     );
     assert_eq!(
-        t.on_ack(Space::Initial, 3).unwrap_err(),
+        t.on_ack(Space::InitialSpace, 3).unwrap_err(),
         LeaseError::NotOutstanding
     );
     assert!(t.contains(LeaseKey {
-        space: Space::Handshake,
+        space: Space::HandshakeSpace,
         pn: 3
     }));
 
@@ -93,17 +94,17 @@ fn ack_removes_lease_and_pto_fires_the_rest() {
 #[test]
 fn park_refusals_return_the_lease() {
     let mut t = RetransmitLeases::new(cfg(2)).unwrap();
-    t.park(Space::Initial, 0, 10, Lease(0)).unwrap();
-    let e = t.park(Space::Initial, 0, 10, Lease(100)).unwrap_err();
-    assert_eq!(e.kind, ParkErrorKind::Duplicate);
+    t.park(Space::InitialSpace, 0, 10, Lease(0)).unwrap();
+    let e = t.park(Space::InitialSpace, 0, 10, Lease(100)).unwrap_err();
+    assert_eq!(e.kind, ParkErrorKind::DuplicatePacket);
     assert_eq!(e.into_lease().consume(), 100);
     let e = t
-        .park(Space::Initial, MAX_PACKET_NUMBER, 10, Lease(101))
+        .park(Space::InitialSpace, MAX_PACKET_NUMBER, 10, Lease(101))
         .unwrap_err();
-    assert_eq!(e.kind, ParkErrorKind::PacketNumberOutOfRange);
+    assert_eq!(e.kind, ParkErrorKind::PacketNumberTooLarge);
     assert_eq!(e.into_lease().consume(), 101);
-    t.park(Space::Initial, 1, 10, Lease(1)).unwrap();
-    let e = t.park(Space::Initial, 2, 10, Lease(102)).unwrap_err();
+    t.park(Space::InitialSpace, 1, 10, Lease(1)).unwrap();
+    let e = t.park(Space::InitialSpace, 2, 10, Lease(102)).unwrap_err();
     assert_eq!(e.kind, ParkErrorKind::Full);
     assert_eq!(e.into_lease().consume(), 102);
     let mut out = Vec::new();
@@ -116,7 +117,11 @@ fn park_refusals_return_the_lease() {
 fn discard_space_and_index_stay_consistent_under_churn() {
     let mut t: RetransmitLeases<Lease> = RetransmitLeases::new(cfg(256)).unwrap();
     let mut model = BTreeSet::new();
-    let spaces = [Space::Initial, Space::Handshake, Space::ApplicationData];
+    let spaces = [
+        Space::InitialSpace,
+        Space::HandshakeSpace,
+        Space::ApplicationData,
+    ];
     let mut x = 1u64;
     for round in 0..2_000u64 {
         x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -135,14 +140,14 @@ fn discard_space_and_index_stay_consistent_under_churn() {
         }
         if round % 500 == 499 {
             let mut gone = Vec::new();
-            t.discard_space(Space::Handshake, |k, l| {
+            t.discard_space(Space::HandshakeSpace, |k, l| {
                 assert_eq!(l.consume(), k.pn);
                 gone.push(k);
             });
             for k in gone {
                 assert!(model.remove(&k));
             }
-            assert!(model.iter().all(|k| k.space != Space::Handshake));
+            assert!(model.iter().all(|k| k.space != Space::HandshakeSpace));
         }
         assert_eq!(t.len(), model.len());
         for k in &model {
