@@ -201,6 +201,17 @@ request, and posts `CI gate` on the commit:
   draft), and passes when all have passed. Its description names the checks it
   is waiting for or that failed.
 
+The runs of a pull request use its own copy of the workflows, so the gate,
+which runs from main, adds two rules:
+
+- A pull request from a fork that changes `.github/` or `.aspect/` stays
+  pending. A maintainer reads the change, then merges with the administrator
+  bypass or pushes the commits to a branch of this repository.
+- A pull request that changes the Stage 2 seed waits for a `Stage 2 seed`
+  status on its newest commit. Start the `Stage 2 seed` workflow on main with
+  that SHA: main's seed must build the new one from the commit's sources
+  ([Refreshing the seed](../bootstrap/stage2-seed/README.md#refreshing-the-seed)).
+
 `workflow_run` in `ci-gate.yml` must name every workflow it follows. Add a new
 workflow with a `pull_request` or `push` trigger to that list;
 `aspect ci tests workflows` fails until you do. Release validation requires

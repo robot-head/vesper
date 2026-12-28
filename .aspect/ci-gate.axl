@@ -6,11 +6,30 @@ that checks the commit (pull request and push runs, including Linux checks,
 and Platforms runs dispatched for it) must pass. A commit from before
 BuildBuddy was retired (#6781) also carries a buildbuddy.yaml, whose actions
 report commit statuses that must pass too.
+
+Two pull requests need more than their own runs, because the runs use the pull
+request's copy of the workflows: one from a fork that changes CI files waits
+for a maintainer, and one that changes the Stage 2 seed waits for the `Stage 2
+seed` status, which main's copy of stage2-seed.yml posts.
 """
 
 load("./lib/process.axl", "capture", "command")
+load("./lib/stage2_seed.axl", "SEED")
 
 GATE_CONTEXT = "CI gate"
+
+# The status of a commit whose Stage 2 seed main's seed rebuilds.
+SEED_CONTEXT = "Stage 2 seed"
+
+# What decides which checks run, and what they do.
+_CI_DIRECTORIES = [".github/", ".aspect/"]
+
+# What the gate waits for when a fork changes them.
+FORK_HOLD = "a maintainer (a fork changes .github/ or .aspect/)"
+
+# GitHub lists at most this many files of a pull request, so a list this long
+# may leave some out.
+_LISTED_FILES_LIMIT = 3000
 
 # GitHub caps a commit status description at 140 characters.
 _DESCRIPTION_LIMIT = 140
@@ -64,15 +83,32 @@ def _describe(verb, names):
         return text
     return text[:_DESCRIPTION_LIMIT - 3] + "..."
 
-def gate_verdict(expected, statuses, runs):
+def pull_request_rules(repo, pulls):
+    """The (statuses, holds) that open pull requests at the commit add.
+
+    Each of `pulls` has `head_repo`, the repository of its branch (None once
+    that is deleted), and `files`, every path it changes, old names included.
+    """
+    statuses, holds = [], []
+    for pull in pulls:
+        unlisted = len(pull["files"]) >= _LISTED_FILES_LIMIT
+        if (unlisted or SEED in pull["files"]) and SEED_CONTEXT not in statuses:
+            statuses.append(SEED_CONTEXT)
+        changes_ci = any([path.startswith(directory) for path in pull["files"] for directory in _CI_DIRECTORIES])
+        if pull["head_repo"] != repo and (unlisted or changes_ci) and FORK_HOLD not in holds:
+            holds.append(FORK_HOLD)
+    return statuses, holds
+
+def gate_verdict(expected, statuses, runs, holds = []):
     """The gate's (state, description) for one commit.
 
-    `expected` lists the BuildBuddy contexts, `statuses` maps each reported
-    context to its latest state, and `runs` holds the commit's GitHub
-    Actions workflow runs.
+    `expected` lists the status contexts that must pass, `statuses` maps each
+    reported context to its latest state, `runs` holds the commit's GitHub
+    Actions workflow runs, and `holds` names what keeps the gate pending
+    whatever they say.
     """
     failed = []
-    waiting = []
+    waiting = list(holds)
     for name in expected:
         state = statuses.get(name, "absent")
         if state in _STATUS_FAILED:
@@ -91,7 +127,7 @@ def gate_verdict(expected, statuses, runs):
         return (STATE_PENDING, _describe("Waiting for", waiting))
     if not expected:
         return (STATE_SUCCESS, "%d workflow runs passed" % len(checking))
-    return (STATE_SUCCESS, "%d BuildBuddy checks and %d workflow runs passed" % (len(expected), len(checking)))
+    return (STATE_SUCCESS, "%d status checks and %d workflow runs passed" % (len(expected), len(checking)))
 
 def _required(ctx, name):
     value = ctx.std.env.var(name)
@@ -130,26 +166,61 @@ def _runs(ctx, root, repo, sha):
     ])
     return [json.decode(row) for row in rows.splitlines() if row]
 
-def _gate(ctx: TaskContext) -> int:
-    root = ctx.std.env.aspect_root_dir()
-    repo = _required(ctx, "REPO")
-    sha = _required(ctx, "SHA")
-    state, description = gate_verdict(_expected(ctx, root, repo, sha), _statuses(ctx, root, repo, sha), _runs(ctx, root, repo, sha))
-    ctx.std.io.stdout.write("%s: %s (%s)\n" % (GATE_CONTEXT, state, description))
+def _pulls(ctx, root, repo, sha):
+    rows = _gh(ctx, root, [
+        "api", "--paginate", "repos/%s/pulls?state=open&per_page=100" % repo,
+        "--jq", ".[] | {number, sha: .head.sha, head_repo: .head.repo.full_name} | @json",
+    ])
+    pulls = [pull for pull in [json.decode(row) for row in rows.splitlines() if row] if pull["sha"] == sha]
+    for pull in pulls:
+        names = _gh(ctx, root, [
+            "api", "--paginate", "repos/%s/pulls/%d/files?per_page=100" % (repo, pull["number"]),
+            "--jq", ".[] | [.filename, .previous_filename // empty] | @json",
+        ])
+        pull["files"] = [path for row in names.splitlines() if row for path in json.decode(row)]
+    return pulls
+
+def _post(ctx, root, repo, sha, context, state, description):
+    ctx.std.io.stdout.write("%s: %s (%s)\n" % (context, state, description))
     argv = [
         "api", "repos/%s/statuses/%s" % (repo, sha),
-        "-f", "state=" + state, "-f", "context=" + GATE_CONTEXT, "-f", "description=" + description,
+        "-f", "state=" + state, "-f", "context=" + context, "-f", "description=" + description,
     ]
     target = ctx.std.env.var("RUN_URL")
     if target:
         argv.extend(["-f", "target_url=" + target])
     if not command(ctx, "gh", argv, root).status().success:
-        ctx.std.process.exit(1, "could not post the %s status" % GATE_CONTEXT)
+        ctx.std.process.exit(1, "could not post the %s status" % context)
+
+def _gate(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    repo = _required(ctx, "REPO")
+    sha = _required(ctx, "SHA")
+    required, holds = pull_request_rules(repo, _pulls(ctx, root, repo, sha))
+    state, description = gate_verdict(_expected(ctx, root, repo, sha) + required, _statuses(ctx, root, repo, sha), _runs(ctx, root, repo, sha), holds)
+    _post(ctx, root, repo, sha, GATE_CONTEXT, state, description)
     return 0
+
+def _report_seed(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    passed = _required(ctx, "RESULT") == STATE_SUCCESS
+    _post(
+        ctx, root, _required(ctx, "REPO"), _required(ctx, "SHA"), SEED_CONTEXT,
+        STATE_SUCCESS if passed else STATE_FAILURE,
+        "main's seed rebuilds this one" if passed else "main's seed does not rebuild this one",
+    )
+    return _gate(ctx)
+
+report_stage2_seed = task(
+    kind = "report-stage2-seed",
+    group = ["ci"],
+    summary = "Post the Stage 2 seed status of a commit, then its CI gate status",
+    implementation = _report_seed,
+)
 
 ci_gate = task(
     kind = "gate",
     group = ["ci"],
-    summary = "Post the single CI gate status for a commit from its BuildBuddy and GitHub Actions results",
+    summary = "Post the single CI gate status for a commit from its GitHub Actions and status results",
     implementation = _gate,
 )
