@@ -9,6 +9,8 @@ use @vesper/ast::{
     ExprNode,
     FnNode,
     PatNode,
+    SPLIT_SHARED_HEADER,
+    SPLIT_WRITTEN_PAYLOAD,
     StmtNode,
     arg_at,
     expr_at,
@@ -100,16 +102,17 @@ const PAYLOAD: u64 = 1;
 const BAD_CALL: Str = "wire view requires one wire struct type and no value arguments";
 const BAD_TYPE: Str = "wire view requires a layout-checked wire struct";
 const BAD_SOURCE: Str = "borrow a byte buffer place for a wire view";
-const BAD_SPLIT: Str = "bind a mutable split with let (inout header, in payload) = bytes.split_wire_mut[W]()?";
+const BAD_SPLIT: Str = "bind a mutable split with let (inout header, in payload) = bytes.split_wire_mut[W]()?, each binding in or inout";
 const BAD_VIEW: Str = "bind a borrowed wire header with let header = bytes.view_wire[W]()?";
 const BAD_FIELD: Str = "no such field in the projected wire layout";
 const BAD_ORDER: Str = "wire store uses the opposite byte order from the field declaration";
 const BAD_PADDING: Str = "ZeroPad bytes are not a value";
 const BAD_WRITE: Str = "only a scalar field of a mutable wire header can be assigned";
-const READ_ONLY: Str = "a shared wire view and the payload of a split are read-only";
+const READ_ONLY: Str = "a shared wire view, the `in` bindings of a split and its ByteArray fields are read-only";
 const ESCAPE: Str = "a borrowed wire header cannot escape its binding; project a field";
 const CONFLICT: Str = "byte buffer already borrowed by a wire view";
 const SHADOW: Str = "cannot rebind a live wire view or its byte buffer";
+const PAYLOAD_METHOD: Str = "write an `inout` payload by passing it `inout` to a function; a write through a method or an index is not supported";
 const CAPTURE: Str = "a closure cannot capture a borrowed wire view";
 
 copy struct Loan {
@@ -120,6 +123,9 @@ copy struct Loan {
     record: u64,
     size: u64,
     write: bool,
+    // Whether the split's header and payload may be written.
+    write_header: bool,
+    write_payload: bool,
     closure: u64,
 }
 
@@ -328,6 +334,8 @@ fn begin(
         record,
         size,
         write,
+        write_header: write,
+        write_payload: false,
         closure: p.closure,
     })
 }
@@ -360,6 +368,9 @@ fn register(
         if payload.kind == PAT_BIND {
             binding.payload = payload.a;
         }
+        let modes = if pat.c == none() { 0 } else { pat.c };
+        binding.write_header = (modes & SPLIT_SHARED_HEADER) == 0;
+        binding.write_payload = (modes & SPLIT_WRITTEN_PAYLOAD) != 0;
     } else if pat.kind == PAT_BIND {
         binding.header = pat.a;
     } else if pat.kind != PAT_WILD {
@@ -509,7 +520,7 @@ fn reader_method(in a: Ast, method: u32) -> bool {
     false
 }
 
-// A payload and the byte arrays of a shared view are shared borrows. Their
+// An `in` payload and the byte arrays of a view are shared borrows. Their
 // replacements are subslices of the buffer, which may be `inout`, so the pass
 // checks cannot tell and this pass refuses the uses that would write them.
 fn shared_bytes(in s: St, in l: Layouts, in a: Ast, inout p: Pass, id: u32) -> bool {
@@ -521,7 +532,7 @@ fn shared_bytes(in s: St, in l: Layouts, in a: Ast, inout p: Pass, id: u32) -> b
         for i in 0..p.loans.len() {
             if let Option::Some(loan) = p.loans.try_get(i) {
                 if n.a == loan.payload {
-                    return true;
+                    return !loan.write_payload;
                 }
             }
         }
@@ -543,20 +554,47 @@ fn shared_bytes(in s: St, in l: Layouts, in a: Ast, inout p: Pass, id: u32) -> b
     shared_bytes(in s, in l, in a, inout p, viewed)
 }
 
-// Refuses the node `n` when it writes bytes held by a shared borrow.
+// Whether `id` is a range of an `inout` payload.
+fn written_payload(in a: Ast, in p: Pass, id: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let n = expr_at(in a, id);
+    if n.kind == EX_NAME {
+        for i in 0..p.loans.len() {
+            if let Option::Some(loan) = p.loans.try_get(i) {
+                if n.a == loan.payload {
+                    return loan.write_payload;
+                }
+            }
+        }
+        return false;
+    }
+    if n.kind == EX_INDEX {
+        return written_payload(in a, in p, n.a);
+    }
+    written_payload(in a, in p, operand(in a, n, in AS_SLICE))
+}
+
+// Refuses the node `n` when it writes bytes held by a shared borrow, or writes
+// an `inout` payload other than by lending it to a function.
 fn check_shared_write(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: ExprNode) {
     if p.loans.is_empty() {
         return;
     }
     let mut written = false;
+    let mut in_place = false;
     if n.kind == EX_ASSIGN {
         written = shared_bytes(in s, in l, in a, inout p, n.b);
+        in_place = expr_at(in a, n.b).kind == EX_INDEX && written_payload(in a, in p, n.b);
     } else if n.kind == EX_UNARY && symbol_eq(in a, n.a, in INOUT_RECEIVER) {
         written = shared_bytes(in s, in l, in a, inout p, n.b);
+        in_place = written_payload(in a, in p, n.b);
     } else if n.kind == EX_CALL {
         let callee = expr_at(in a, n.a);
         if callee.kind == EX_FIELD && !reader_method(in a, callee.b) {
             written = shared_bytes(in s, in l, in a, inout p, callee.a);
+            in_place = written_payload(in a, in p, callee.a);
         }
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
@@ -567,6 +605,8 @@ fn check_shared_write(in s: St, in l: Layouts, in a: Ast, inout p: Pass, n: Expr
     }
     if written {
         fail(inout p, C_BORROW, n, in READ_ONLY);
+    } else if in_place {
+        fail(inout p, C_WIRE, n, in PAYLOAD_METHOD);
     }
 }
 
@@ -840,7 +880,7 @@ fn write_field(
     n: ExprNode,
     field: Place,
 ) {
-    if !field.loan.write {
+    if !field.loan.write_header {
         fail(inout p, C_BORROW, n, in READ_ONLY);
         return;
     }
@@ -880,7 +920,7 @@ fn write_field(
     install(inout p.b, id, op);
 }
 
-// A payload is a shared subslice, even when the original buffer is mutable.
+// A payload is a subslice of the buffer, written only when bound `inout`.
 fn read_name(inout p.{b, closure, error, loans, message}: Pass, id: u32, n: ExprNode) {
     for i in 0..p.loans.len() {
         if let Option::Some(loan) = p.loans.try_get(i) {
