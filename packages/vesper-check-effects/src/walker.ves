@@ -107,6 +107,8 @@ pub const NO_CTOR: u64 = 18446744073709551615;
 
 // The `::` between path segments.
 const PATH_SEP_LEN: u64 = 2;
+// The `__` before the item name in a package-qualified name.
+const QUALIFIER_LEN: u64 = 2;
 
 // The bytes of the integer and float kind names that are not in
 // @vesper-std/bytes::ascii (`isize`, `u16`, `i32`, `u64`, `f32`, ...).
@@ -380,12 +382,39 @@ fn row_effect(in ctx: Ctx, row: u32, i: u64) -> EffNode {
     ctx.types.effect_at(add(w(row_node.a), i))
 }
 
-fn is_secret_name(syms: Syms, name: u32) -> bool {
+// Whether the type `name` is the one declared as `short`: spelled so, or
+// qualified by its package and module, as in `vesper__vault__secret__SecU64`.
+// An underscore in a component is written `_1`, so `__` only separates them.
+fn declared_as(in ctx: Ctx, name: u32, short: u32) -> bool {
+    if name == short {
+        return true;
+    }
+    let size = ctx.names.size(name);
+    let tail = ctx.names.size(short);
+    if size < add(tail, QUALIFIER_LEN) {
+        return false;
+    }
+    let at = size -% tail;
+    if ctx.names.byte(name, at -% 1) != UNDERSCORE || ctx.names.byte(name, at -% 2) != UNDERSCORE {
+        return false;
+    }
+    for i in 0..tail {
+        if ctx.names.byte(name, add(at, i)) != ctx.names.byte(short, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether a type of this name is secret. The scalar types are recognized
+// wherever they are declared. A `Secret` is recognized only under its bare
+// name, as a single file declares it.
+fn is_secret_name(in ctx: Ctx, syms: Syms, name: u32) -> bool {
     name == syms.secret
-        || name == syms.sec_u8
-        || name == syms.sec_u32
-        || name == syms.sec_u64
-        || name == syms.sec_mask
+        || declared_as(in ctx, name, syms.sec_u8)
+        || declared_as(in ctx, name, syms.sec_u32)
+        || declared_as(in ctx, name, syms.sec_u64)
+        || declared_as(in ctx, name, syms.sec_mask)
 }
 
 // `REALTIME_FORBIDDEN`.
@@ -407,7 +436,7 @@ pub fn forbidden(in ctx: Ctx, name: u32) -> bool {
 fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> bool {
     let ty_node = ctx.types.node(ty);
     if ty_node.kind == TyKind::Named {
-        if is_secret_name(syms, ty_node.name) && ctx.world.lookup(ty_node.name) != NONE32 {
+        if is_secret_name(in ctx, syms, ty_node.name) && ctx.world.lookup(ty_node.name) != NONE32 {
             return true;
         }
         for i in 0..w(ty_node.n) {
@@ -1228,7 +1257,7 @@ fn secret_access_pattern(inout ctx: Ctx, in prog: Prog, inout walk: Walk, pat: u
         let ctor_key = ctor(in ctx, inout walk, pat_node.a);
         if ctor_key != NO_CTOR {
             let adt = ctx.world.adt(n32(ctor_key / HIGH_UNIT));
-            if is_secret_name(walk.syms, adt.name) && walk.emit {
+            if is_secret_name(in ctx, walk.syms, adt.name) && walk.emit {
                 let code_start = begin(inout walk, E_SECRET_PAYLOAD);
                 put(inout walk, "the payload of secret '");
                 put_ty(in ctx, inout walk, ty);
@@ -1400,7 +1429,9 @@ pub fn expr(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> bo
             let base_ty = ty_of(inout ctx, in prog, in walk, node.a);
             if base_ty != NONE32 && ctx.types.kind(base_ty) == TyKind::Named {
                 let ty_name = ctx.types.name(base_ty);
-                if is_secret_name(walk.syms, ty_name) && ctx.world.lookup(ty_name) != NONE32 {
+                if is_secret_name(in ctx, walk.syms, ty_name)
+                    && ctx.world.lookup(ty_name) != NONE32
+                {
                     let code_start = begin(inout walk, E_SECRET_PAYLOAD);
                     put(inout walk, "the payload of secret '");
                     put_ty(in ctx, inout walk, base_ty);

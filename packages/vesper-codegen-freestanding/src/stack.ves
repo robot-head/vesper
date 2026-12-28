@@ -1,0 +1,525 @@
+// The worst-case stack depth of an image's two roots, `main` and the trap
+// handler, read from the relocatable objects it is linked from. A function's
+// frame is the stack pointer decrements in its code, and its callees are
+// the targets of its call relocations. An indirect call would leave the call
+// graph, and another way of moving the stack pointer down would leave the
+// frame unmeasured, so code with either is refused. The objects are read
+// before they are linked, where the address literals inside the code are
+// still zero and cannot read as instructions.
+
+use self::codes::{Absent, Stt};
+use self::error::{fail_stack, push_number};
+use self::obj::{
+    Obj,
+    Sec,
+    parse_object,
+    rel_at,
+    rel_count,
+    sec,
+    sym,
+    sym_global,
+    sym_in_section,
+    sym_undefined,
+};
+use self::util::{Span, add};
+
+const ROOT_MAIN: Str = "vesper_freestanding_main";
+const ROOT_TRAP: Str = "vesper_freestanding_trap";
+// The exit stub is assembled, not encoded: its stack use is given.
+const BOARD_EXIT: Str = "vesper_board_exit";
+
+const TARGET_RISCV: u64 = 0;
+const TARGET_AARCH64: u64 = 1;
+const INSTRUCTION_BYTES: u64 = 4;
+
+const R_RISCV_CALL: u32 = 18;
+const R_RISCV_CALL_PLT: u32 = 19;
+const R_AARCH64_JUMP26: u32 = 282;
+const R_AARCH64_CALL26: u32 = 283;
+
+// `addi sp, sp, imm12`: the opcode, registers and funct3, and the sign bit of
+// the immediate above them.
+const RV_ADDI_SP_MASK: u32 = 0x000fffff;
+const RV_ADDI_SP: u32 = 0x00010113;
+const RV_IMM_SHIFT: u32 = 20;
+const RV_IMM_SIGN: u32 = 0x800;
+const RV_IMM_SPAN: u32 = 0x1000;
+// A frame too large for one `addi` is subtracted from `t1`: `lui t1, high`,
+// `addi t1, t1, low`, `sub sp, sp, t1`.
+const RV_LUI_T1_MASK: u32 = 0x00000fff;
+const RV_LUI_T1: u32 = 0x00000337;
+const RV_UPPER_IMM: u32 = 0xfffff000;
+const RV_ADDI_T1: u32 = 0x00030313;
+const RV_SUB_SP_MASK: u32 = 0xfe0fffff;
+const RV_SUB_SP: u32 = 0x40010133;
+const RV_SUB_SP_T1: u32 = 0x40610133;
+// `jalr` that links in `ra`, and the one form a direct call takes.
+const RV_JALR_LINK_MASK: u32 = 0x00000fff;
+const RV_JALR_LINK: u32 = 0x000000e7;
+const RV_DIRECT_CALL: u32 = 0x000080e7;
+// `sub sp, sp, #imm12`: the mask leaves out the immediate and its shift-by-12
+// bit.
+const ARM_SUB_SP_MASK: u32 = 0xff8003ff;
+const ARM_SUB_SP: u32 = 0xd10003ff;
+const ARM_IMM_SHIFT: u32 = 10;
+const ARM_IMM_MASK: u32 = 0xfff;
+const ARM_IMM_HIGH: u32 = 0x00400000;
+const ARM_HIGH_SHIFT: u32 = 12;
+// The other ways down on AArch64: a load or store that writes its new address
+// back to `sp` before the access (a pair, or one register), and
+// `sub sp, sp, xN`.
+const ARM_PAIR_PRE_MASK: u32 = 0x3b8003e0;
+const ARM_PAIR_PRE: u32 = 0x298003e0;
+const ARM_ONE_PRE_MASK: u32 = 0x3b200fe0;
+const ARM_ONE_PRE: u32 = 0x38000fe0;
+const ARM_SUB_REGISTER_MASK: u32 = 0xffe003ff;
+const ARM_SUB_REGISTER: u32 = 0xcb2003ff;
+// `blr xN`.
+const ARM_BLR_MASK: u32 = 0xfffffc1f;
+const ARM_BLR: u32 = 0xd63f0000;
+
+// Why a function's stack use has no bound, if it has none.
+enum Bound: _ {
+    Measured = 0,
+    IndirectCall = 1,
+    UnreadFrame = 2,
+}
+
+enum Visit: _ {
+    Unseen = 0,
+    Open = 1,
+    Done = 2,
+}
+
+// A function of one object: where its code is, and its symbol.
+copy struct Function {
+    obj: u64,
+    shndx: u64,
+    value: u64,
+    size: u64,
+    name: Span,
+    global: bool,
+    frame: u64,
+    bound: u8,
+}
+
+// One direct call: the caller's row, and the callee's row or `BOARD`.
+copy struct Edge {
+    from: u64,
+    to: u64,
+}
+
+// The callee of a call to the exit stub.
+const BOARD: u64 = 0xfffffffffffffffe;
+
+fn name_is(in req: Slice[u8], name: Span, in text: Str) -> bool {
+    req[name.start..add(name.start, name.len)].eq(in text.as_bytes())
+}
+
+fn same_name(in req: Slice[u8], a: Span, b: Span) -> bool {
+    req[a.start..add(a.start, a.len)].eq(in req[b.start..add(b.start, b.len)])
+}
+
+// The frame bytes of the code at `req[at..at + size]`, and its `Bound`.
+fn read_code(target: u64, in req: Slice[u8], at: u64, size: u64) -> (u64, u8) {
+    let mut frame: u64 = 0;
+    let mut bound: u8 = Bound::Measured;
+    let mut t1: u32 = 0;
+    for i in 0..(size / INSTRUCTION_BYTES) {
+        let word = req.try_read_u32_le(add(at, i *% INSTRUCTION_BYTES)).unwrap_or(0);
+        if target == TARGET_RISCV {
+            if (word & RV_LUI_T1_MASK) == RV_LUI_T1 {
+                t1 = word & RV_UPPER_IMM;
+            }
+            if (word & RV_ADDI_SP_MASK) == RV_ADDI_T1 {
+                let imm = wrapping_shr_u32(word, RV_IMM_SHIFT);
+                let low = if imm >= RV_IMM_SIGN {
+                    imm -% RV_IMM_SPAN
+                } else {
+                    imm
+                };
+                t1 = t1 +% low;
+            }
+            if word == RV_SUB_SP_T1 {
+                frame = add(frame, widen_u64(t1));
+            } else if (word & RV_SUB_SP_MASK) == RV_SUB_SP {
+                bound = Bound::UnreadFrame;
+            }
+            if (word & RV_ADDI_SP_MASK) == RV_ADDI_SP {
+                let imm = wrapping_shr_u32(word, RV_IMM_SHIFT);
+                if imm >= RV_IMM_SIGN {
+                    frame = add(frame, widen_u64(RV_IMM_SPAN -% imm));
+                }
+            }
+            if (word & RV_JALR_LINK_MASK) == RV_JALR_LINK && word != RV_DIRECT_CALL {
+                bound = Bound::IndirectCall;
+            }
+        } else {
+            if (word & ARM_SUB_SP_MASK) == ARM_SUB_SP {
+                let imm = wrapping_shr_u32(word, ARM_IMM_SHIFT) & ARM_IMM_MASK;
+                let bytes = if (word & ARM_IMM_HIGH) != 0 {
+                    wrapping_shl_u32(imm, ARM_HIGH_SHIFT)
+                } else {
+                    imm
+                };
+                frame = add(frame, widen_u64(bytes));
+            }
+            if (word & ARM_PAIR_PRE_MASK) == ARM_PAIR_PRE
+                || (word & ARM_ONE_PRE_MASK) == ARM_ONE_PRE
+                || (word & ARM_SUB_REGISTER_MASK) == ARM_SUB_REGISTER
+            {
+                bound = Bound::UnreadFrame;
+            }
+            if (word & ARM_BLR_MASK) == ARM_BLR {
+                bound = Bound::IndirectCall;
+            }
+        }
+    }
+    (frame, bound)
+}
+
+struct Graph {
+    functions: ChunkSeq[Function],
+    edges: ChunkSeq[Edge],
+}
+
+fn function_at(in functions: Slice[Function], row: u64) -> Function {
+    match functions.try_get(row) {
+        Option::Some(f) => f,
+        Option::None => Function {
+            obj: 0,
+            shndx: 0,
+            value: 0,
+            size: 0,
+            name: Span { start: 0, len: 0 },
+            global: false,
+            frame: 0,
+            bound: Bound::Measured,
+        },
+    }
+}
+
+// The function of object `obj`'s section `shndx` whose code holds `offset`.
+fn containing(in functions: Slice[Function], obj: u64, shndx: u64, offset: u64) -> u64 {
+    for row in 0..functions.len() {
+        let f = function_at(in functions, row);
+        if f.obj == obj && f.shndx == shndx && offset >= f.value && offset < add(f.value, f.size) {
+            return row;
+        }
+    }
+    Absent::Row
+}
+
+fn global_function(in req: Slice[u8], in functions: Slice[Function], name: Span) -> u64 {
+    for row in 0..functions.len() {
+        let f = function_at(in functions, row);
+        if f.global && same_name(in req, f.name, name) {
+            return row;
+        }
+    }
+    Absent::Row
+}
+
+fn add_functions(
+    target: u64,
+    in req: Slice[u8],
+    obj: Obj,
+    obj_index: u64,
+    in secs: ChunkSeq[Sec],
+    inout functions: ChunkSeq[Function],
+) {
+    for i in 1..obj.sym_count {
+        let symbol = sym(in req, obj, i);
+        if !symbol.name_ok || !sym_in_section(symbol) || (symbol.info & Stt::Mask) != Stt::Func {
+            continue;
+        }
+        let shndx = widen_u64(symbol.shndx);
+        let section = sec(in secs, obj, shndx);
+        let (frame, bound) = read_code(
+            target,
+            in req,
+            add(section.data_at, symbol.value),
+            symbol.size,
+        );
+        functions.push(Function {
+            obj: obj_index,
+            shndx,
+            value: symbol.value,
+            size: symbol.size,
+            name: Span { start: symbol.name_at, len: symbol.name_len },
+            global: sym_global(symbol),
+            frame,
+            bound,
+        });
+    }
+}
+
+fn is_call(target: u64, r_type: u32) -> bool {
+    if target == TARGET_RISCV {
+        r_type == R_RISCV_CALL || r_type == R_RISCV_CALL_PLT
+    } else {
+        r_type == R_AARCH64_CALL26 || r_type == R_AARCH64_JUMP26
+    }
+}
+
+fn add_calls(
+    target: u64,
+    in req: Slice[u8],
+    obj: Obj,
+    obj_index: u64,
+    in secs: ChunkSeq[Sec],
+    in functions: Slice[Function],
+    inout edges: ChunkSeq[Edge],
+) {
+    for shndx in 1..obj.sec_count {
+        let mut chain = sec(in secs, obj, shndx).rel_chain;
+        // A section's relocation sections; a relocation section has none of
+        // its own, so the walk ends.
+        loop {
+            if chain == 0 {
+                break;
+            }
+            let rel_sec = sec(in secs, obj, chain);
+            for k in 0..rel_count(rel_sec) {
+                let rel = rel_at(in req, rel_sec, k);
+                if !is_call(target, rel.r_type) {
+                    continue;
+                }
+                let from = containing(in functions, obj_index, shndx, rel.offset);
+                if from == Absent::Row {
+                    continue;
+                }
+                let symbol = sym(in req, obj, rel.sym_index);
+                let name = Span { start: symbol.name_at, len: symbol.name_len };
+                let to = if name_is(in req, name, in BOARD_EXIT) {
+                    BOARD
+                } else if sym_undefined(symbol) {
+                    global_function(in req, in functions, name)
+                } else {
+                    containing(
+                        in functions,
+                        obj_index,
+                        widen_u64(symbol.shndx),
+                        add(symbol.value, rel.addend),
+                    )
+                };
+                // An unresolved callee is the linker's error.
+                if to != Absent::Row {
+                    edges.push(Edge { from, to });
+                }
+            }
+            chain = rel_sec.rel_chain;
+        }
+    }
+}
+
+fn recursion(in req: Slice[u8], name: Span, inout err: ChunkSeq[u8]) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "`".as_bytes());
+    message.extend(in req[name.start..add(name.start, name.len)]);
+    message.extend(in "` is recursive, so the image's stack depth has no bound".as_bytes());
+    fail_stack(inout err, in message.as_slice());
+}
+
+// The deepest stack below and including `root`, without recursion of its own:
+// `open` holds the path, and `next` the edge each of its functions is at.
+fn depth_of(
+    in req: Slice[u8],
+    in graph: Graph,
+    root: u64,
+    exit_stack_bytes: u64,
+    inout state: ChunkSeq[u8],
+    inout depth: ChunkSeq[u64],
+    inout err: ChunkSeq[u8],
+) -> u64 {
+    let mut open = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    open.push(root);
+    next.push(0);
+    let _ = state.try_set(root, Visit::Open);
+    loop {
+        if open.is_empty() {
+            break;
+        }
+        let top = open.len() -% 1;
+        let row = open.try_get(top).unwrap_or(0);
+        let f = function_at(in graph.functions.as_slice(), row);
+        if f.bound != Bound::Measured {
+            let why = if f.bound == Bound::IndirectCall {
+                "` makes an indirect call, so the image's stack depth has no bound"
+            } else {
+                "` moves the stack pointer in a way the check cannot read"
+            };
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "`".as_bytes());
+            message.extend(in req[f.name.start..add(f.name.start, f.name.len)]);
+            message.extend(in why.as_bytes());
+            fail_stack(inout err, in message.as_slice());
+            return 0;
+        }
+        let mut at = next.try_get(top).unwrap_or(0);
+        let mut descended = false;
+        loop {
+            if at >= graph.edges.len() {
+                break;
+            }
+            let edge = graph.edges.try_get(at).unwrap_or(Edge { from: Absent::Row, to: 0 });
+            at = add(at, 1);
+            if edge.from != row || edge.to == BOARD {
+                continue;
+            }
+            let seen = state.try_get(edge.to).unwrap_or(Visit::Unseen);
+            if seen == Visit::Open {
+                let callee = function_at(in graph.functions.as_slice(), edge.to);
+                recursion(in req, callee.name, inout err);
+                return 0;
+            }
+            if seen == Visit::Unseen {
+                let _ = next.try_set(top, at);
+                let _ = state.try_set(edge.to, Visit::Open);
+                open.push(edge.to);
+                next.push(0);
+                descended = true;
+                break;
+            }
+        }
+        if descended {
+            continue;
+        }
+        let mut below: u64 = 0;
+        for i in 0..graph.edges.len() {
+            let edge = graph.edges.try_get(i).unwrap_or(Edge { from: Absent::Row, to: 0 });
+            if edge.from != row {
+                continue;
+            }
+            let callee = if edge.to == BOARD {
+                exit_stack_bytes
+            } else {
+                depth.try_get(edge.to).unwrap_or(0)
+            };
+            if callee > below {
+                below = callee;
+            }
+        }
+        let _ = depth.try_set(row, add(f.frame, below));
+        let _ = state.try_set(row, Visit::Done);
+        let _ = open.pop();
+        let _ = next.pop();
+    }
+    depth.try_get(root).unwrap_or(0)
+}
+
+// The depths of `main` and the trap handler over the objects
+// `req[bodies[i]]`, which together must fit in `stack_bytes`; false with
+// `err` set when they do not, or when a depth has no bound.
+pub fn stack_depths(
+    target: u64,
+    stack_bytes: u64,
+    exit_stack_bytes: u64,
+    in req: Slice[u8],
+    in names: Slice[Span],
+    in bodies: Slice[Span],
+    inout main_depth: u64,
+    inout trap_depth: u64,
+    inout err: ChunkSeq[u8],
+) -> bool {
+    let mut graph = Graph { functions: ChunkSeq::new[Function](), edges: ChunkSeq::new[Edge]() };
+    let mut secs = ChunkSeq::new[Sec]();
+    let mut objects = ChunkSeq::new[Obj]();
+    for i in 0..names.len() {
+        let name = names.try_get(i).unwrap_or(Span { start: 0, len: 0 });
+        let body = bodies.try_get(i).unwrap_or(Span { start: 0, len: 0 });
+        let mut why = ChunkSeq::new[u8]();
+        let obj = parse_object(in req, name, body.start, body.len, inout secs, inout why);
+        if !why.is_empty() {
+            fail_stack(inout err, in why.as_slice());
+            return false;
+        }
+        add_functions(target, in req, obj, i, in secs, inout graph.functions);
+        objects.push(obj);
+    }
+    for i in 0..objects.len() {
+        match objects.try_get(i) {
+            Option::Some(obj) => add_calls(
+                target,
+                in req,
+                obj,
+                i,
+                in secs,
+                in graph.functions.as_slice(),
+                inout graph.edges,
+            ),
+            Option::None => (),
+        }
+    }
+    let count = graph.functions.len();
+    let mut state = ChunkSeq::new[u8]();
+    state.resize(count, Visit::Unseen);
+    let mut depth = ChunkSeq::new[u64]();
+    depth.resize(count, 0);
+    let mut roots = ChunkSeq::new[u64]();
+    for row in 0..count {
+        let f = function_at(in graph.functions.as_slice(), row);
+        if f.global
+            && (name_is(in req, f.name, in ROOT_MAIN) || name_is(in req, f.name, in ROOT_TRAP))
+        {
+            roots.push(row);
+        }
+    }
+    if roots.len() != 2 {
+        fail_stack(inout err, in "the image lacks its main or trap function".as_bytes());
+        return false;
+    }
+    for i in 0..roots.len() {
+        let root = roots.try_get(i).unwrap_or(0);
+        let need = depth_of(
+            in req,
+            in graph,
+            root,
+            exit_stack_bytes,
+            inout state,
+            inout depth,
+            inout err,
+        );
+        if !err.is_empty() {
+            return false;
+        }
+        let f = function_at(in graph.functions.as_slice(), root);
+        if name_is(in req, f.name, in ROOT_MAIN) {
+            main_depth = need;
+        } else {
+            trap_depth = need;
+        }
+        if need > stack_bytes {
+            fail_stack_budget(inout err, need, stack_bytes);
+            return false;
+        }
+    }
+    true
+}
+
+fn fail_stack_budget(inout err: ChunkSeq[u8], need: u64, reserved: u64) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "the image needs ".as_bytes());
+    push_number(inout message, need);
+    message.extend(in " bytes of stack and reserves ".as_bytes());
+    push_number(inout message, reserved);
+    fail_stack(inout err, in message.as_slice());
+}
+
+test {
+    // `sub sp, sp, #2048`, `#0xca0` and `#3, lsl #12`, whose immediates
+    // reach bits 10 to 21.
+    fn test_every_aarch64_frame_immediate_counts() -> bool {
+        let words: [u32; 3] = [0xd12003ff, 0xd13283ff, 0xd1400fff];
+        let mut code = ChunkSeq::new[u8]();
+        for i in 0..3 {
+            let word = words[i];
+            for byte in 0..4u32 {
+                code.push(wrapping_u8(widen_u64(wrapping_shr_u32(word, byte *% 8))));
+            }
+        }
+        let (frame, bound) = read_code(TARGET_AARCH64, in code.as_slice(), 0, code.len());
+        frame == 2048 + 3232 + 12288 && bound == Bound::Measured
+    }
+}
