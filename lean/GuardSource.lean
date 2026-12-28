@@ -632,7 +632,9 @@ theorem checked_refutation_sound {occurrence terminal om orc tm tr : ByteArray}
   induction steps generalizing db with
   | nil => contradiction
   | cons step rest ih =>
-    rw [replay, checkFor_sound admitEnd] at ok
+    rw [replay] at ok
+    dsimp only at ok
+    rw [checkFor_sound admitEnd] at ok
     simp only [Rule.meaning, Bool.and_eq_true] at ok
     have proof := checked_rup_sound admitLiteral ok.1.1 a model
     by_cases last : rest = []

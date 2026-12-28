@@ -91,6 +91,7 @@ theorem position_frame (l : L) (n : Nat) :
     exact ⟨True.intro, True.intro, by omega⟩
   | succ n ih =>
     rw [positioned, positionWrite]
+    dsimp only
     split
     · simp only [Array.size_setIfInBounds]
       exact ih
@@ -111,6 +112,7 @@ theorem position_hit (l : L) (token : UInt32) (valid : token.toNat < l.p.ntok.to
       rw [frame.1, (at_exact ..).1, show n.toUInt64.toNat = n from Nat.mod_eq_of_lt (by omega), row]
       rfl
     rw [positioned, positionWrite, read]
+    dsimp only
     by_cases current : e = n
     · subst e
       have same := Option.some.inj (row.symm.trans hit)

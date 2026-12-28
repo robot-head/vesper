@@ -260,9 +260,9 @@ and emitted machine code remains open.
 extractor output—including defunctionalized `inout` callback lenses across
 abortable rows, partial enum/slice prisms, and predicate-transformer adequacy
 for fuelled stream loops—to accepted source programs is open.
-Simuliris/`blaze` certificate replay in `lean/RewriteWitness.lean`, and the
-unified multi-arity `Sek` representation of the built-in `ChunkSeq[T]` remain
-open between the specification and the shipped self-hosted toolchain.
+General Simuliris/`blaze` replay lies outside the arithmetic and side-condition
+models in `lean/RewriteWitness.lean`. The unified multi-arity `Sek`
+representation of the built-in `ChunkSeq[T]` remains open.
 `@vesper-std/collections::sek` implements that tree as a library. Its
 snapshot modes are two types: `LocalSnap` appends in place into a tail buffer
 beside the tree, not into the tree's own blocks, and `SeqSnap` never writes a
@@ -312,13 +312,14 @@ rewrites than before. The re-check follows the values a function owns and its
 function. It does not follow what a closure or handler body receives as
 `sink`, which may be a borrowed capture. `vesper run`, `jit` and `emit` only
 forward scalar reads and are not re-checked.
-The AST optimizer replays the integer rule steps of a rewrite as a `VRWC\x01`
-certificate chain with `@vesper/rewrite-cert` before it installs the rewrite.
-It leaves out a step that does not fit the format's term depth or size limits,
-and a guarded step that discards a term that can fail. No build keeps or writes
-a chain, no stage emits one for destination holes or handler refinements, and
-the bootstrap auditor refuses certificates (`RewriteCheckerNotWired`). The
-sequential extractor model is not
+`@vesper/optimize` serializes and checks arithmetic rewrites before installation.
+A single-source Wasm build can emit a version 2 `VRWC` chain for those
+rewrites and closed tail-arena specializations. `@vesper/rewrite-cert` replays
+both versions. Its version 2 reader also checks destination, region,
+handler and SIMD premises. The CLI does not emit a certificate for every
+optimization. The Lean proofs concern decoded steps. Relating the byte
+readers to the models and binding arbitrary step records to their program
+remain separate obligations. The sequential extractor model is not
 proved to match the emitted Lean text in general. The input proof starts from
 a parsed JSON tree; parsing the text, including duplicate keys, is outside
 it. Dominance of definitions over uses and constructor field typing are not
@@ -348,35 +349,77 @@ neither is the model's request accounting.
 
 **Guarded code-generation certificates.** Each RV64 scratch input still needs
 a source trace satisfying the postcondition. Execution of the external stub
-and the operating system is outside the proofs. For failing arithmetic rows on
-AArch64 and x86-64 the proof decodes the branch from the abstract inputs, not
-from executed flags. General correspondence with the compilers' emitted
-images is open. `CodegenComposition` and `CodegenControlFlow` do not prove
+and the operating system is outside the proofs. `CodegenHeapBounds` derives
+the RV64 heap index from a checked allocation and view. Proving allocation
+liveness across calls is open. `CodegenFailureEdges` models the relevant
+AArch64 and x86-64 flag updates before the failure branch. Its input registers
+and the link between a certified image and the loaded executable still need
+justification. `CodegenComposition` and `CodegenControlFlow` do not prove
 lowering, discharge the invariant for compiler output, or cover calls, frame
 layout, physical addresses, byte encodings or hardware semantics.
 
-**Bootstrap and DDC.** The Stage 2 fixed point is checked; a full
-Wheeler-style diverse double-compiling comparison is a design target. A Path B
-that consumes `PlaceIr` or Lean definitions extracted by Stage 0 still trusts
-the Stage 0 front end. Executable refinement for the actual compiler, and
-coverage of all release artifacts, are open.
+**Bootstrap and DDC.** The reference compiler in `tools/ddc-path-b` parses
+the Stage 2 source subset independently. The argument assumes a faithful
+translation to C11 and a trusted translator executable, runtime and host.
+A native Vesper compiler built from the same seed may introduce a common
+fault. The test uses public keys and simulated report data. The separate
+release verifier needs a trusted operator registry, platform pins, current
+collateral and an authenticated TDX quote or SEV-SNP report. Comparing the
+Stage 2 components leaves executable refinement and the other release
+artifacts to check separately.
 
-**Packages (Chapter 11).** The Loom closure and ceiling proofs cover the
-emitted worklist and table decisions. Not verified: system lookup
-construction, spelling order, system name syntax, external semver ordering,
-input offsets, candidate and feature-table ordering, full root traversal,
-scheduling and target resolution across packages, active graph construction,
-diagnostic text and order, and native execution. The full launcher path for
-cross-platform scripts is not verified. `CapabilityEffects` models a per-function
-effect graph that has no matching code: the checker tests declared effect rows at
-each call, `vesper publish` compares reported effects with `capability_ceiling`,
-and the unused-capability lint takes one union over the whole package.
+**Package resolution (Chapter 11).** `LoomCorrespondence` covers feature
+visits, scheduling, retained edges, capability closure, diagnostics and the
+snapshot decision on decoded tables with stated invariants. The proofs assume
+the input spans, lookup tables, ordering and storage bounds they use.
+They leave open the construction of those inputs from arbitrary manifests,
+the full root traversal, system lookup and name validation, conformance to
+external SemVer, completeness of version search, the wording and order of
+the full report, and native execution. `CapabilityEffects` models a per-function
+effect graph. The checker tests declared effect rows at each call, and the
+unused-capability lint takes a union over the package.
+
+The resolver can activate an optional dependency, include it in a solution
+and validate a locked feature request. Package checking and native builds
+reject an import of that dependency with `E0111` even when it is selected.
+Also, `@vesper/loom-registry` requests a declared `default` feature when
+admitting one edge. A catalog solve does not request that feature by name
+automatically.
+
+**Scripts and schema generation (Chapter 11).** `ScriptSafety` covers a
+canonical Windows argument codec and successful cleanup in a child-process
+model. It does not establish correspondence with each platform's launcher
+or with programs that parse their own command lines. The standard-library
+script path cannot combine native execution with a script lock. The script
+launcher does not maintain a persistent executable cache.
+
+The schema planner accepts the manifest tables in Section 11.10. The
+ordinary package reader rejects `[build-dependencies]` with `E0115` in both
+`vesper check` and the preliminary check in `vesper build`, before reaching
+the schema driver. The driver expects a host-supplied
+`VESPER_LOOM_BUILD_CONTEXT` and a runner that accepts
+`run --cache DIR --request FILE --out DIR`. The command
+`vesper-loom-step` runs a component directly or serves the sandbox protocol.
+The mixed-protocol acceptance test checks its output in a temporary package
+independently of the scheduler. `SchemaCodegenSafety` takes effect rows as
+input and models tag allocation and retirement within one message lineage.
+It leaves open the extraction of effects, guest isolation, compiler lowering
+and wire compatibility of generated codecs. A generated function can grow
+a `ChunkSeq` without declaring `Alloc`. With both bounds empty,
+`lower_schema_outputs` accepts this function. Ordinary package checking
+rejects the same source in a handwritten module with `E0700`.
+
+For the delivery handler in Section 11.10, `vesper check` diagnoses a
+parameter consumed on only one branch (`E0309`). It accepts two successive
+`(sink lease).ack()` calls on the same branch if the first result is
+discarded. A native build that reaches the handler rejects this example
+at the check of linear balance after optimization (`E0414`).
 
 **Package registry (Chapter 11).** `vesper-fetch`
 (`packages/vesper-tool-fetch`) reads a manifest's `[registries]`, verifies the
 releases its registry dependencies can reach and writes them to a catalog, from
-which `vesper resolve --catalog` selects and records a `releases` row per
-package in `Loom.lock`. These parts of Chapter 11 are missing:
+which `vesper resolve --catalog` selects a release for each registry
+dependency. The following limitations apply.
 
 - On Windows the registry state directory of `vesper fetch` is protected only by
   its access control list: `@vesper/loom-tuf` checks no owner and no permissions
@@ -410,23 +453,29 @@ package in `Loom.lock`. These parts of Chapter 11 are missing:
   by logging a new revision of its record, which carries no withdrawal reason and
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
-  plain HTTP on the loopback address, with fixed public test seeds. It runs on
-  Linux and macOS, takes one request at a time and confines the compiler on
-  Linux; elsewhere it publishes only `--unconfined`. Its server takes uploads
-  and yanks with the tokens of `@vesper/loom-auth`: a capability token bound to
-  the client's key, and a proof of that key on every request. Its identity
-  provider is a test one whose seed is public, so by default the server
-  authenticates nobody. Given GitHub's key set in a file it takes GitHub Actions
-  OIDC tokens instead, and then keeps each scope to the GitHub owner of the same
-  name, by the owner's numeric id. It does not fetch or refresh the key set,
-  takes no other provider and no WebAuthn, has no way to move or release a scope,
-  and compares a new scope only with the scopes it has recorded and with `std`. Its accounts and grants are lines in a file, and it remembers the
-  proofs it has taken only while it runs. A yank's reason is kept beside the
-  journal and is not in the log or the index. The directory commands `publish`
-  and `yank` ask for no token.
+  plain HTTP on the loopback address. A test registry has fixed public seeds. A
+  public one signs with a Cloud KMS key ring and a witness key of its own, under
+  a root that `vesper-loom-root` signs on another machine from a key in a file,
+  and is reached by an `https` URL through a web server that ends TLS, as
+  `deploy/registry` sets up. It runs on Linux and macOS, takes one request at a
+  time and confines the compiler on Linux; elsewhere only a test registry
+  publishes, `--unconfined`. Its server takes uploads and yanks with the tokens
+  of `@vesper/loom-auth`: a capability token bound to the client's key, and a
+  proof of that key on every request. A test registry's identity provider is a
+  test one whose seed is public, so it authenticates nobody unless given GitHub's
+  key set. A public one takes GitHub Actions OIDC tokens alone, and reads
+  GitHub's key set again as it ages. With those tokens a scope is kept to the
+  GitHub owner of the same name, by the owner's numeric id. It takes no other
+  provider and no WebAuthn, has no way to move or release a scope, compares a new
+  scope only with the scopes it has recorded and with `std`, and limits no
+  account's requests. Its accounts and grants are lines in a file, and it
+  remembers the proofs it has taken only while it runs. A yank's reason is kept
+  beside the journal and is not in the log or the index. The server is the only
+  witness of its log. The directory commands `publish` and `yank` ask for no
+  token.
 
-Only `loom-local` uploads a package, and only to itself. For a package directory
-`vesper publish` runs the
+Only `loom-local upload` uploads a package, and only to a `loom-local` server.
+For a package directory `vesper publish` runs the
 check, the SemVer gate over the package's interface, the SBOM and advisory
 gates over a solution snapshot, the Lean replay gate and the builder quorum gate
 over the archive's source tree. A signature that holds a constant expression is not written,

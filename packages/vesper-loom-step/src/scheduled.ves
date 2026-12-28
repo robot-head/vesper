@@ -1,0 +1,366 @@
+// A locked build-script execution. Snapshot the declared directories before
+// lookup, then give the guest private materializations of those exact trees.
+// A cached tree is still untrusted input to the schema loader and checker.
+use @vesper-codegen/planning::build_request::REQUEST_COMPONENT_FILE;
+use @vesper-codegen/planning::component::has_component_header;
+use @vesper-codegen/planning::derivation::{ARTIFACT_DOMAIN, SOURCE_DOMAIN};
+use @vesper-std/env::{arg, arg_count};
+use @vesper-std/fs::{
+    IoError,
+    create_dir_mode,
+    exists,
+    read_nofollow_limit,
+    remove_dir_all,
+    rename_path,
+};
+use @vesper/loom-host::{InputMount, StepConfig, run_step};
+use @vesper/loom-host::bytes::{copy_bytes, push_decimal};
+use @vesper/loom-host::config::validate;
+use @vesper/loom-host::outputs::scan_outputs;
+use @vesper/loom-transport::flat::{Diagnostic, Severity, check_invocation};
+use self::cache::{
+    BuildFailure,
+    failure,
+    ingest_dir,
+    io_failure,
+    lookup,
+    materialize,
+    open_store,
+    publish,
+    put_blob,
+    require,
+    snapshot_stable,
+};
+use self::key::{
+    Derivation,
+    add_host_identity,
+    add_input_object,
+    add_sandbox_options,
+    canonical_invocation,
+    encode_derivation,
+};
+use self::request::{SLASH, Scheduled, decode};
+use self::run::{
+    EXIT_FAILED,
+    EXIT_OK,
+    EXIT_USAGE,
+    OUT_FLAG,
+    STAGING_SUFFIX,
+    USAGE,
+    bytes_of,
+    complain,
+    guest_failure,
+};
+
+pub const RUN_COMMAND: Str = "run";
+const CACHE_FLAG: Str = "--cache";
+const REQUEST_FLAG: Str = "--request";
+const FIRST_FLAG: u64 = 2;
+const FLAG_PAIR: u64 = 2;
+const COMMAND_WORDS: u64 = 8;
+const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
+const MAX_REQUEST_BYTES: u64 = 1048576;
+const MAX_COMPONENT_BYTES: u64 = 16777216;
+const GUEST_OUTPUT: Str = "/out";
+const INPUT_PREFIX: Str = "/input-";
+const MOUNT_PREFIX: Str = "mount:";
+const COMPONENT_KEY: Str = "component";
+const INVOCATION_KEY: Str = "invocation";
+const INVALID_REQUEST: Str = "invalid schema build request";
+const BAD_COMPONENT: Str = "expected a Wasm component beside the build request";
+const INVALID_MOUNT: Str = "schema inputs must name canonical directories within the package";
+const DESTINATION_EXISTS: Str = "schema output already exists";
+const CACHE_OUTPUT_INVALID: Str = "cached schema output exceeds the sandbox limits";
+
+struct Paths {
+    cache: String,
+    request: String,
+    destination: String,
+}
+
+fn paths() -> Option[Paths] eff [Ffi[StdEnv]] {
+    if arg_count() != COMMAND_WORDS {
+        return Option::None;
+    }
+    let mut cache = String::new();
+    let mut request = String::new();
+    let mut destination = String::new();
+    let mut at = FIRST_FLAG;
+    while at < COMMAND_WORDS {
+        let flag = arg(at)?;
+        let value = arg(at +% 1)?;
+        if value.is_empty() {
+            return Option::None;
+        }
+        if flag.as_bytes().eq(in CACHE_FLAG.as_bytes()) && cache.is_empty() {
+            cache = value;
+        } else if flag.as_bytes().eq(in REQUEST_FLAG.as_bytes()) && request.is_empty() {
+            request = value;
+        } else if flag.as_bytes().eq(in OUT_FLAG.as_bytes()) && destination.is_empty() {
+            destination = value;
+        } else {
+            return Option::None;
+        }
+        at = at +% FLAG_PAIR;
+    }
+    Option::Some(Paths { cache, request, destination })
+}
+
+fn sibling_component(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut start = path.len();
+    while start != 0 && path.try_get(start -% 1) != Option::Some(SLASH) {
+        start = start -% 1;
+    }
+    let mut sibling = copy_bytes(in path[0..start]);
+    sibling.extend(in REQUEST_COMPONENT_FILE.as_bytes());
+    sibling
+}
+
+fn read_file(in path: Slice[u8], limit: u64) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[BuildFailure]] {
+    let opened = handle Fail[IoError] in {
+        read_nofollow_limit(in path, limit +% 1)
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(io_failure(in "read", in path, e)),
+    };
+    if !opened.id.regular || opened.id.size > limit || opened.bytes.len() != opened.id.size {
+        Fail::raise(failure(in path));
+    }
+    opened.bytes
+}
+
+fn has_error(in diagnostics: ChunkSeq[Diagnostic]) -> bool {
+    for diagnostic in diagnostics.as_slice() {
+        if diagnostic.severity == Severity::SevError {
+            return true;
+        }
+    }
+    false
+}
+
+fn input_directory(in dir: Slice[u8], index: u64) -> ChunkSeq[u8] {
+    let mut path = copy_bytes(in dir);
+    path.extend(in INPUT_PREFIX.as_bytes());
+    push_decimal(inout path, index);
+    path
+}
+
+struct Snapshot {
+    guest: ChunkSeq[u8],
+    tree: ChunkSeq[u8],
+}
+
+fn snapshots(
+    in store: Slice[u8],
+    in inputs: Slice[InputMount],
+    inout d.{ids, labels, names}: Derivation,
+) -> ChunkSeq[Snapshot] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    let mut saved = ChunkSeq::new[Snapshot]();
+    for mount in inputs {
+        let host = mount.host_path.as_slice();
+        let guest = mount.guest_path.as_slice();
+        let tree = snapshot_stable(in store, in host);
+        let mut name = bytes_of(MOUNT_PREFIX);
+        name.extend(in guest);
+        add_input_object(inout d, in name.as_slice(), in tree.as_slice());
+        saved.push(Snapshot { guest: copy_bytes(in guest), tree });
+    }
+    saved
+}
+
+fn materialized_inputs(
+    in store: Slice[u8],
+    in dir: Slice[u8],
+    in saved: ChunkSeq[Snapshot],
+) -> ChunkSeq[InputMount] eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    let mut inputs = ChunkSeq::new[InputMount]();
+    for snapshot in saved.as_slice() {
+        let host_path = input_directory(in dir, inputs.len());
+        materialize(in store, in snapshot.tree.as_slice(), in host_path.as_slice(), in dir);
+        inputs.push(InputMount { host_path, guest_path: copy_bytes(in snapshot.guest.as_slice()) });
+    }
+    inputs
+}
+
+fn execute(in paths: Paths, in scratch: Slice[u8])
+    eff [
+        Ffi[HostFiles],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Fail[BuildFailure]
+    ] {
+    let bytes = read_file(in paths.request.as_bytes(), MAX_REQUEST_BYTES);
+    let Scheduled { config, invocation, derivation } = match decode(
+        in bytes.as_slice(),
+        in scratch,
+    ) {
+        Option::Some(request) => request,
+        Option::None => Fail::raise(failure(in INVALID_REQUEST.as_bytes())),
+    };
+    if check_invocation(config.limits.transport, in invocation).is_some() {
+        Fail::raise(failure(in INVALID_REQUEST.as_bytes()));
+    }
+    let path = sibling_component(in paths.request.as_bytes());
+    let component = read_file(in path.as_slice(), MAX_COMPONENT_BYTES);
+    require(has_component_header(in component.as_slice()), in BAD_COMPONENT);
+    let layout = match validate(in config) {
+        Result::Ok(value) => value,
+        Result::Err(error) => Fail::raise(failure(in error.detail.as_slice())),
+    };
+    // The scheduler joins a canonical package directory and normalized
+    // relative components. Refuse a symlink in any component of that path.
+    for i in 0..config.inputs.len() {
+        let same = match config.inputs.try_get(i) {
+            Option::Some(a) => match layout.inputs.try_get(i) {
+                Option::Some(b) => a.host_path.as_slice().eq(in b.host_path.as_slice()),
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        require(same, in INVALID_MOUNT);
+    }
+    let dir = layout.output_dir.as_slice();
+    let store_path = open_store(in paths.cache.as_bytes(), in dir, in layout.inputs.as_slice());
+    let store = store_path.as_slice();
+    let mut d = derivation;
+    let det = config.determinism;
+    add_sandbox_options(inout d, det, config.limits);
+    let canonical = canonical_invocation(in invocation);
+    let wasm = put_blob(in store, ARTIFACT_DOMAIN, in component.as_slice());
+    let call = put_blob(in store, SOURCE_DOMAIN, in canonical.as_slice());
+    add_input_object(inout d, in COMPONENT_KEY.as_bytes(), in wasm.as_slice());
+    add_input_object(inout d, in INVOCATION_KEY.as_bytes(), in call.as_slice());
+    let saved = snapshots(in store, in layout.inputs.as_slice(), inout d);
+    let reusable = add_host_identity(inout d);
+    let enc = encode_derivation(in d);
+    let hit = if reusable {
+        lookup(in store, in enc.as_slice())
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    let mut output = copy_bytes(in dir);
+    output.extend(in GUEST_OUTPUT.as_bytes());
+    let target = output.as_slice();
+    if hit.is_empty() {
+        let inputs = materialized_inputs(in store, in dir, in saved);
+        let name = match String::from_utf8(in target) {
+            Option::Some(value) => value,
+            Option::None => Fail::raise(failure(in INVALID_REQUEST.as_bytes())),
+        };
+        handle Fail[IoError] in {
+            create_dir_mode(in name.as_str(), PRIVATE_DIRECTORY_MODE);
+        } with {
+            return v => v,
+            raise(e, _) => Fail::raise(io_failure(in "create", in target, e)),
+        };
+        let run = StepConfig {
+            inputs,
+            output_dir: copy_bytes(in target),
+            limits: config.limits,
+            determinism: det,
+        };
+        match run_step(in component.as_slice(), in run, in invocation) {
+            Result::Ok(report) => if !report.ok || has_error(in report.outcome.diagnostics) {
+                let reason = guest_failure(in report.outcome.diagnostics.as_slice());
+                Fail::raise(failure(in reason.as_slice()));
+            },
+            Result::Err(error) => Fail::raise(failure(in error.detail.as_slice())),
+        }
+        for i in 0..saved.len() {
+            let path = input_directory(in dir, i);
+            let after = ingest_dir(in store, SOURCE_DOMAIN, in path.as_slice());
+            let unchanged = match saved.try_get(i) {
+                Option::Some(snapshot) => after.as_slice().eq(in snapshot.tree.as_slice()),
+                Option::None => false,
+            };
+            require(unchanged, in "schema input changed during execution");
+        }
+        if reusable {
+            let tree = ingest_dir(in store, ARTIFACT_DOMAIN, in target);
+            publish(in store, in enc.as_slice(), in tree.as_slice());
+        }
+    } else {
+        // Materialization verifies every object in the tree.
+        materialize(in store, in hit.as_slice(), in target, in dir);
+        if let Result::Err(_) = scan_outputs(
+            in target,
+            config.limits.max_output_entries,
+            config.limits.max_output_bytes,
+        ) {
+            Fail::raise(failure(
+                in CACHE_OUTPUT_INVALID.as_bytes(),
+            ));
+        }
+    }
+    let dest = paths.destination.as_bytes();
+    handle Fail[IoError] in {
+        rename_path(in target, in dest);
+    } with {
+        return v => v,
+        raise(e, _) => Fail::raise(io_failure(in "publish", in dest, e)),
+    }
+}
+
+pub fn scheduled_command() -> i32
+    eff [
+        Ffi[HostFiles],
+        Ffi[Wasmtime],
+        Ffi[WasmtimeMemory],
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[StdEnv]
+    ] {
+    let paths = match paths() {
+        Option::Some(value) => value,
+        Option::None => {
+            complain(in USAGE.as_bytes());
+            return EXIT_USAGE;
+        },
+    };
+    if exists(in paths.destination.as_str()) {
+        complain(in DESTINATION_EXISTS.as_bytes());
+        return EXIT_FAILED;
+    }
+    let mut scratch = String::new();
+    scratch.push_str(in paths.destination.as_str());
+    scratch.push_str(in STAGING_SUFFIX);
+    let created = handle Fail[IoError] in {
+        create_dir_mode(in scratch.as_str(), PRIVATE_DIRECTORY_MODE);
+        true
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let detail = io_failure(in "create", in scratch.as_bytes(), e);
+            complain(in detail.message.as_slice());
+            false
+        },
+    };
+    if !created {
+        return EXIT_FAILED;
+    }
+    let status = handle Fail[BuildFailure] in {
+        execute(in paths, in scratch.as_bytes());
+        EXIT_OK
+    } with {
+        return v => v,
+        raise(error, _) => {
+            complain(in error.message.as_slice());
+            EXIT_FAILED
+        },
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in scratch.as_str());
+        status
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let detail = io_failure(in "remove", in scratch.as_bytes(), e);
+            complain(in detail.message.as_slice());
+            EXIT_FAILED
+        },
+    }
+}

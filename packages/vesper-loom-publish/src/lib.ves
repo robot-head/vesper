@@ -40,7 +40,12 @@ use @vesper/loom-tlog::{
     tile_path,
     truncate_log,
 };
-use @vesper/loom-tuf::tuf_percent_encode_role;
+use @vesper/loom-tuf::{
+    tuf_parse_time,
+    tuf_percent_encode_role,
+    tuf_root_header,
+    tuf_root_self_signed,
+};
 use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
 use self::json::{copy_of, empty, key, number, put, quoted};
 use self::manifest::{Manifest, read_manifest};
@@ -592,6 +597,51 @@ fn write_log(
 pub fn sign_root(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]) -> ChunkSeq[u8]
     eff [Ffi[Crypto], Fail[PublishError]] {
     root_file(in root, in online, in expires)
+}
+
+// Why a root signed elsewhere cannot be the root of a public registry.
+pub copy enum RootFault {
+    // It is not a root signed by its own root role.
+    RootUnsigned,
+    RootExpired,
+    // Its root role names the key that is not to be trusted.
+    RootNamesKey,
+}
+
+// `tuf_parse_time`'s seconds are two's complement: with this bit set the
+// instant is before 1970.
+const BEFORE_EPOCH: u64 = 0x8000_0000_0000_0000;
+const INSTANT_WORDS: u64 = 2;
+
+// Whether `expires`, an RFC 3339 time, is later than `time` in Unix seconds.
+pub fn unexpired(in expires: Slice[u8], time: u64) -> bool {
+    let mut instant = ChunkSeq::new[u64]();
+    instant.resize(INSTANT_WORDS, 0);
+    if !tuf_parse_time(in expires, inout instant.as_slice_mut()) {
+        return false;
+    }
+    let seconds = instant.try_get(0).unwrap_or(0);
+    seconds < BEFORE_EPOCH && seconds > time
+}
+
+// What is wrong with `root` as the root of a registry that must not trust the
+// public key `refused`, at `time`; nothing when it will do.
+pub fn root_fault(in root: Slice[u8], in refused: Slice[u8], time: u64) -> Option[RootFault]
+    eff [Ffi[Crypto]] {
+    let document = copy_of(in root);
+    if !tuf_root_self_signed(in document) {
+        return Option::Some(RootFault::RootUnsigned);
+    }
+    let header = tuf_root_header(in document);
+    if !unexpired(in header.expires.as_slice(), time) {
+        return Option::Some(RootFault::RootExpired);
+    }
+    // The served form is the signatures and the signed payload, which the
+    // check below reads.
+    if !root_omits(in root, in refused) {
+        return Option::Some(RootFault::RootNamesKey);
+    }
+    Option::None
 }
 
 // Whether the root role of `root` leaves out the key of every seed in `seeds`,
