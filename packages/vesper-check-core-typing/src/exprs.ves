@@ -9840,7 +9840,21 @@ fn nested_array_steps(
                 step_ex.y,
                 false,
             );
-            if ck.skip || next_ty == NONE32 {
+            if ck.skip {
+                return NONE32;
+            }
+            if next_ty == NONE32 {
+                let follows = untyped(in ck, cur_ty) || lost(in ck, root_ex.x);
+                fail_if(
+                    inout ck,
+                    follows,
+                    "E0202 unknown field in '$x'",
+                    w(step_id),
+                    0,
+                    0,
+                    step_ex.start,
+                    step_ex.end,
+                );
                 return NONE32;
             }
             cur_ty = next_ty;
@@ -9878,6 +9892,36 @@ fn nested_array_steps(
     cur_ty
 }
 
+// A write through a field path of the bound `root` that names no field, which
+// is E0202 as a read of it is.
+fn unknown_field_write(
+    inout ck: Ck,
+    target: u32,
+    root: u32,
+    root_ty: u32,
+    in path: ChunkSeq[u32],
+) {
+    let ex = ck.ex(target);
+    let column = tiled_column_read(inout ck, root_ty, in path);
+    if column != NONE32 {
+        tiled_field_error(inout ck, column, ex);
+    } else if private_projection(inout ck, root_ty, in path) {
+        error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
+    } else {
+        let follows = untyped(in ck, root_ty) || lost(in ck, root);
+        fail_if(
+            inout ck,
+            follows,
+            "E0202 unknown field in '$x'",
+            w(target),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
+}
+
 // `Checker::expr_expected`'s assignment arm for a binding, field, or nested
 // array place: the place's type is recorded for the target, and the value is
 // checked against it.
@@ -9890,9 +9934,14 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     if root == NONE32 {
         let mut nested_bind = NONE32;
+        let reported = ck.r#out.len();
         let nested_ty = nested_array_place(inout ck, ex.x, inout nested_bind);
         if ck.skip || nested_ty == NONE32 {
-            ck.skip = true;
+            if ck.r#out.len() == reported {
+                ck.skip = true;
+            } else if !ck.skip {
+                let _ = expr(inout ck, ex.z);
+            }
             return hole;
         }
         let target_ex = ck.ex(ex.x);
@@ -9937,9 +9986,11 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let root_ty = binding(in ck, bind_index).ty;
     note(inout ck, root_ty);
-    // `check_place`: an unknown field is E0202 there.
     let Option::Some(expected) = field_path(inout ck, root_ty, in path) else {
-        ck.skip = true;
+        unknown_field_write(inout ck, ex.x, root, root_ty, in path);
+        if !ck.skip {
+            let _ = expr(inout ck, ex.z);
+        }
         return hole;
     };
     if ck.skip {
@@ -10075,7 +10126,7 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         let root_ty = binding(in ck, bind_index).ty;
         note(inout ck, root_ty);
         let Option::Some(ty) = field_path(inout ck, root_ty, in path) else {
-            ck.skip = true;
+            unknown_field_write(inout ck, ex.x, root, root_ty, in path);
             return hole;
         };
         if ck.skip {
@@ -10092,8 +10143,12 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         }
         ty
     } else {
+        let reported = ck.r#out.len();
         let nested_ty = nested_array_place(inout ck, ex.x, inout bind_index);
         if ck.skip {
+            return hole;
+        }
+        if nested_ty == NONE32 && ck.r#out.len() != reported {
             return hole;
         }
         if nested_ty == NONE32 {
