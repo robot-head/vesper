@@ -53,6 +53,7 @@ use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use self::gate_diagnostic::{GateDiagnostic, needs_contract_check};
 use self::index_typestate::surface_and_typestate;
+use self::modes_4axis::{ERASED, annotation};
 use self::pact_ast::NO_BUILTINS;
 use self::refinements::check_refinements;
 use self::source_proof::{
@@ -1129,6 +1130,67 @@ pub fn erase_signatures(in a: Ast, inout erased: Ast) -> Decision {
     expand_aliases(in a, inout erased);
     erase_arguments(in a, inout erased);
     Decision::ContractVerified
+}
+
+// Whether a type of the module is written as `name`.
+fn spells_type(in a: Ast, name: u32) -> bool {
+    for i in 0..a.types.len() {
+        let node = type_at(in a, n32(i));
+        if node.kind == TYPE_NAMED && node.a == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Erases the contracts that ghost code cannot owe, to the types the checker
+// reads. A `~>` update asks nothing of a caller when it writes its predicate in
+// place after an unrefined `before`, on a runtime parameter of a runtime
+// function: the contract verifier proves it from the body alone. An alias that
+// no type names holds no value to its predicate. Every other refinement stays.
+pub fn erase_updates(in a: Ast, inout erased.{params, types}: Ast) {
+    for i in 0..a.fns.len() {
+        let f = match a.fns.get(idx_from_raw[FnNode](n32(i))) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if (annotation(in a, f.result) & ERASED) != 0 {
+            continue;
+        }
+        for k in 0..list_len(in a, f.params) {
+            let slot = idx_from_raw[ParamNode](list_at(in a, f.params, k));
+            let mut p = match a.params.get(slot) {
+                Option::Some(v) => v,
+                Option::None => continue,
+            };
+            let pre = before(in a, p.ty);
+            if pre == p.ty
+                || p.pass != TyPass::Inout
+                || list_len(in a, type_at(in a, p.ty).b) != UPDATE_ARGS
+                || (annotation(in a, p.ty) & ERASED) != 0
+                || refined_type(in a, pre)
+            {
+                continue;
+            }
+            let post = after(in a, p.ty);
+            if base(in a, post) == post
+                || !same_storage(in a, unrefined_type(in a, pre), unrefined_type(in a, post))
+            {
+                continue;
+            }
+            erase_subset(in a, inout erased, post);
+            erased.types.set(idx_from_raw[TypeNode](p.ty), type_at(in a, pre));
+            p.ty = pre;
+            erased.params.set(slot, p);
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if !spells_type(in a, alias.name) {
+                erase_subset(in a, inout erased, alias.ty);
+            }
+        }
+    }
 }
 
 // An alias keeps no wrapper either, or the type-validity pass would still see
