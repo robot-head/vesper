@@ -203,6 +203,8 @@ the enclosing cancellation handler. A deadline inside `Pulse::timeout`
 can therefore stop a candidate at its next check. Once a candidate
 publishes a result, its sibling stops at its next check. The race keeps
 both candidates' captures borrowed until the scope ends.
+The race uses the effects of both candidates. For example, a clock
+handler is required even when only the second candidate sleeps.
 
 A read through `Net::read_some` borrows a pinned destination for one
 operation. On a Linux socket the `io_uring` driver lends the allocation

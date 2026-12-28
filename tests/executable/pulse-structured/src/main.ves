@@ -49,6 +49,7 @@ const RECORD_CHILDREN: u64 = 34;
 const NESTED_QUEUE: u64 = 35;
 const TIMED_RACE: u64 = 36;
 const BOUND_TASK: u64 = 37;
+const NESTED_DEADLINES: u64 = 38;
 const SIBLING_COUNT: u64 = 4;
 const NESTED_COUNT: u64 = 8;
 const STACK_DEPTH: u64 = 15_000;
@@ -857,6 +858,57 @@ pub fn test_timed_race() -> bool {
     }
 }
 
+// The two timeouts specialize the same operation to bool and u64.
+// Only the second candidate uses Clock. Both task orders must include
+// its effects, and an earlier outer deadline must reach that candidate.
+fn nested_deadline(delay: u64) -> bool {
+    let completed = Atomic::new(0u64);
+    let (outcome, elapsed) = handle Cancel in {
+        handle Clock state now = 0u64 in {
+            Pulse::timeout(
+                DAY_NS,
+                || {
+                    let inner = Pulse::timeout(
+                        DAY_NS +% 1,
+                        || {
+                            let winner = Pulse::race[u64](
+                                || Option::None,
+                                || {
+                                    Clock::sleep_ns(delay);
+                                    Cancel::check();
+                                    completed.store(1, MemoryOrder::Release);
+                                    Option::Some(42u64)
+                                },
+                            );
+                            winner.unwrap_or(0)
+                        },
+                    );
+                    match inner {
+                        Result::Ok(value) => value == 42,
+                        Result::Err(_) => false,
+                    }
+                },
+            )
+        } with {
+            return (value, now) => (value, now),
+            now_ns(now, k) => k(now, now),
+            sleep_ns(d, now, k) => k((), now +% d),
+        }
+    } with {
+        return value => value,
+        check(k) => k(()),
+    };
+    let done = completed.load(MemoryOrder::Acquire);
+    elapsed == delay && match outcome {
+        Result::Ok(success) => success && delay < DAY_NS && done == 1,
+        Result::Err(_) => delay == DAY_NS && done == 0,
+    }
+}
+
+pub fn test_nested_deadlines() -> bool {
+    nested_deadline(1) && nested_deadline(DAY_NS)
+}
+
 // A local task keeps its handler both on a direct loan and when a race
 // captures it. Only timeout's final check sees each expired deadline.
 pub fn test_bound_task() -> bool {
@@ -1077,6 +1129,9 @@ pub fn main() -> u64 {
     }
     if !test_timed_race() {
         return TIMED_RACE;
+    }
+    if !test_nested_deadlines() {
+        return NESTED_DEADLINES;
     }
     if !test_bound_task() {
         return BOUND_TASK;

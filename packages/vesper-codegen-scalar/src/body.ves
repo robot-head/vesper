@@ -1132,6 +1132,8 @@ const RECORD_FUNCTION: u64 = 1;
 // The deepest a nested graph may sit in an inlined call chain: the walk's
 // `inline_depth` limit (`call_function_into`), past which it refuses.
 const INLINE_CALL_DEPTH: u64 = 64;
+// An operand offset and the type word that occupied it.
+const INLINE_TYPE_WORDS: u64 = 2;
 // A closure's `aliases` pair: a name and the name it has in the enclosing graph.
 const CLOSURE_HEADER_WORDS: u64 = 2;
 pub const ALIAS_PAIR_WORDS: u64 = 2;
@@ -1188,6 +1190,18 @@ const FORK_MARK_END: u64 = 3;
 // The top byte of a stack slot identifies the inlined frame. The
 // remaining bits hold its one-based local number from the balance check.
 const FRAME_SLOT_BITS: u32 = 24;
+
+// The declaration behind one active generic call, including the closure
+// and handler graphs that use its type parameters. Re-entering the same
+// function through a callback can bind those parameters differently.
+pub struct InlineTemplate {
+    fi: u64,
+    graphs: ChunkSeq[u64],
+    words: ChunkSeq[u64],
+    insts: ChunkSeq[InstRow],
+    handler_indices: ChunkSeq[u64],
+    handler_rows: ChunkSeq[HandlerRow],
+}
 
 pub copy struct SessionFrame {
     fi: u64,
@@ -3390,6 +3404,14 @@ impl Gen {
             self.body_substitute_graph(graph, in vars, inout saved, inout originals);
             self.instantiated.push(inc(graph.ha));
         }
+        self.inline_templates.push(InlineTemplate {
+            fi,
+            graphs,
+            words: saved,
+            insts: originals,
+            handler_indices,
+            handler_rows,
+        });
         let ok = self.body_inline_call(
             in h,
             i,
@@ -3400,37 +3422,83 @@ impl Gen {
             inout extra,
         );
         self.instantiated.truncate(mark);
-        for j in 0..handler_rows.len() {
-            match handler_rows.try_get(j) {
-                Option::Some(original) => {
-                    let _ = self.handlers.rows.try_set(u64_at(in handler_indices, j), original);
-                },
-                Option::None => {},
+        let Option::Some(saved) = self.inline_templates.pop() else {
+            return false;
+        };
+        let mut template = saved;
+        self.restore_inline(inout template, false);
+        self.recycle_words(sink template.handler_indices);
+        self.recycle_words(sink template.words);
+        ok
+    }
+
+    // While planning a nested call, trade the caller's concrete rows for
+    // the declaration. Trade them back even if that call is declined.
+    // Walk from the top so three nested uses restore in lexical order.
+    fn swap_inline_template(
+        inout self.{handlers.rows, inline_templates, program},
+        fi: u64,
+    ) -> bool {
+        let mut inner = ChunkSeq::new[InlineTemplate]();
+        let mut found = false;
+        while let Option::Some(saved) = self.inline_templates.pop() {
+            let mut frame = saved;
+            if frame.fi == fi {
+                self.restore_inline(inout frame, true);
+                self.inline_templates.push(sink frame);
+                found = true;
+                break;
+            }
+            inner.push(sink frame);
+        }
+        while let Option::Some(frame) = inner.pop() {
+            self.inline_templates.push(sink frame);
+        }
+        found
+    }
+
+    fn restore_inline(
+        inout self.{handlers.rows, program},
+        inout frame.{graphs, handler_indices, handler_rows, insts, words}: InlineTemplate,
+        keep_current: bool,
+    ) {
+        for j in 0..frame.handler_rows.len() {
+            let at = u64_at(in frame.handler_indices, j);
+            if let Option::Some(original) = frame.handler_rows.try_get(j) {
+                if keep_current {
+                    if let Option::Some(row) = self.handlers.rows.try_get(at) {
+                        let _ = frame.handler_rows.try_set(j, row);
+                    }
+                }
+                let _ = self.handlers.rows.try_set(at, original);
             }
         }
-        self.recycle_words(sink handler_indices);
-        for k in 0..saved.len() / 2 {
-            let off = k *% 2;
-            let _ = self.program.ops.try_set(u64_at(in saved, off), u64_at(in saved, inc(off)));
+        for k in 0..frame.words.len() / INLINE_TYPE_WORDS {
+            let off = k *% INLINE_TYPE_WORDS;
+            let at = u64_at(in frame.words, off);
+            let original = u64_at(in frame.words, inc(off));
+            if keep_current {
+                let _ = frame.words.try_set(inc(off), self.program.op(at));
+            }
+            let _ = self.program.ops.try_set(at, original);
         }
         let mut index: u64 = 0;
-        for g in 0..graphs.len() {
-            let graph = self.program.function(u64_at(in graphs, g));
+        for g in 0..frame.graphs.len() {
+            let graph = self.program.function(u64_at(in frame.graphs, g));
             for bi in 0..graph.bc {
                 let block = self.program.block(add(graph.b0, bi));
                 for j in 0..block.ic {
-                    match originals.try_get(index) {
-                        Option::Some(original) => {
-                            let _ = self.program.insts.try_set(add(block.i0, j), original);
-                        },
-                        Option::None => {},
+                    let at = add(block.i0, j);
+                    if let Option::Some(original) = frame.insts.try_get(index) {
+                        if keep_current {
+                            let _ = frame.insts.try_set(index, self.program.inst(at));
+                        }
+                        let _ = self.program.insts.try_set(at, original);
                     }
                     index = inc(index);
                 }
             }
         }
-        self.recycle_words(sink saved);
-        ok
     }
 
     // Infer a type occurring only in a named effect of a callback. Two
@@ -9162,7 +9230,11 @@ impl Gen {
         } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_INLINE_CALL;
             let callee = self.inline_callee(n32(self.program.op(i.a)));
-            if !self.body_inline_instance(
+            let reenter = self.body_instantiated(inc(self.program.function(callee).ha));
+            if reenter && !self.swap_inline_template(callee) {
+                return false;
+            }
+            let planned = self.body_inline_instance(
                 in h,
                 i,
                 call,
@@ -9170,7 +9242,11 @@ impl Gen {
                 inout builtin_calls,
                 inout ops,
                 inout extra,
-            ) {
+            );
+            if reenter && !self.swap_inline_template(callee) {
+                return false;
+            }
+            if !planned {
                 return false;
             }
         } else if i.op == Op::Indirect
