@@ -24,6 +24,7 @@ const TYPE_TILED: Str = "TiledSeq";
 const VIEW_BYTES: u64 = 24;
 const GENERIC_LAYOUT: Str = "generic layout needs concrete type/row arguments";
 const ENUM_LAYOUT: Str = "enum variants overlap; no single byte ruler";
+const UNSIZED_LAYOUT: Str = "a field's size is not known here";
 
 // `FieldNode.modality` of a field with no mode written.
 const MODALITY_UNWRITTEN: u8 = 3;
@@ -67,6 +68,40 @@ pub fn named_adt(in a: Ast, sym: u32) -> u32 {
     none()
 }
 
+// The scalar a name stands for through a type alias, as a value enum's
+// name and `type Offset = u64` do.
+pub fn scalar_alias(in a: Ast, sym: u32) -> Option[String] {
+    for i in 0..a.type_aliases.len() {
+        let Option::Some(alias) = a.type_aliases.at(i) else {
+            continue;
+        };
+        if alias.name != sym || list_len(in a, alias.params) != 0 {
+            continue;
+        }
+        let target = type_at(in a, alias.ty);
+        if target.kind != TYPE_NAMED || list_len(in a, target.b) != 0 {
+            return Option::None;
+        }
+        let name = name_text(in a, target.a);
+        return if is_scalar(in name.as_bytes()) {
+            Option::Some(name)
+        } else {
+            Option::None
+        };
+    }
+    Option::None
+}
+
+fn scalar_bytes(in name: Str) -> u64 {
+    if bytes_equal(in name.as_bytes(), in "u128".as_bytes())
+        || bytes_equal(in name.as_bytes(), in "i128".as_bytes())
+    {
+        return WIDE_BYTES;
+    }
+    WORD_BYTES
+}
+
+// The bytes a field of this type takes, or 0 when that is not known here.
 // Surface expansion has already bounded nested products and rejected cycles.
 fn field_bytes(in a: Ast, t: u32) -> u64 {
     let n = type_at(in a, t);
@@ -105,20 +140,37 @@ fn field_bytes(in a: Ast, t: u32) -> u64 {
     }
     if !is_scalar(in name.as_bytes()) {
         let nested = named_adt(in a, n.a);
-        if nested != none() && list_len(in a, adt_node(in a, nested).generics) == 0 {
-            return layout_bytes(in a, nested);
+        if nested != none() {
+            if list_len(in a, adt_node(in a, nested).generics) == 0 && sized(in a, nested) {
+                return layout_bytes(in a, nested);
+            }
+            return 0;
         }
-        return 0;
+        return match scalar_alias(in a, n.a) {
+            Option::Some(scalar) => scalar_bytes(in scalar.as_str()),
+            Option::None => 0,
+        };
     }
-    if bytes_equal(in name.as_bytes(), in "u128".as_bytes())
-        || bytes_equal(in name.as_bytes(), in "i128".as_bytes())
-    {
-        return WIDE_BYTES;
-    }
-    WORD_BYTES
+    scalar_bytes(in name.as_str())
 }
 
-fn plain_variant(in a: Ast, v: u32, needs_native_size: bool, tiled: bool) -> bool {
+// Whether every field of the type `id` has a known size, so that the type has
+// a layout.
+fn sized(in a: Ast, id: u32) -> bool {
+    let n = adt_node(in a, id);
+    for v in 0..list_len(in a, n.variants) {
+        let variant = variant_node(in a, list_at(in a, n.variants, v));
+        for i in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, i));
+            if field_bytes(in a, f.ty) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn plain_variant(in a: Ast, v: u32, tiled: bool) -> bool {
     let variant = variant_node(in a, v);
     let vname = name_text(in a, variant.name);
     if vname.len() > MAX_NAME_BYTES || list_len(in a, variant.fields) > MAX_FIELDS {
@@ -131,9 +183,6 @@ fn plain_variant(in a: Ast, v: u32, needs_native_size: bool, tiled: bool) -> boo
             || f.modality != MODALITY_UNWRITTEN
             || (!tiled && f.temperature != 0)
         {
-            return false;
-        }
-        if needs_native_size && field_bytes(in a, f.ty) == 0 {
             return false;
         }
     }
@@ -154,8 +203,7 @@ pub fn plain_adt(in a: Ast, id: u32) -> bool {
         return false;
     }
     for i in 0..count {
-        let native = !n.tiled && !n.wire && list_len(in a, n.generics) == 0;
-        if !plain_variant(in a, list_at(in a, n.variants, i), native, n.tiled) {
+        if !plain_variant(in a, list_at(in a, n.variants, i), n.tiled) {
             return false;
         }
     }
@@ -327,6 +375,12 @@ fn put_type(
     if generic {
         put(inout o, in ",\"layout\":{\"status\":\"Unsupported\",\"reason\":");
         put_json_string(inout o, in GENERIC_LAYOUT.as_bytes());
+        put(inout o, in "}}");
+        return;
+    }
+    if !sized(in a, id) {
+        put(inout o, in ",\"layout\":{\"status\":\"Unsupported\",\"reason\":");
+        put_json_string(inout o, in UNSIZED_LAYOUT.as_bytes());
         put(inout o, in "}}");
         return;
     }
@@ -514,14 +568,25 @@ fn omissions(inout o: ChunkSeq[u8], in a: Ast, in adts: Slice[u32]) {
     let start = o.len();
     for i in 0..adts.len() {
         let n = adt_node(in a, adts.try_get(i).unwrap_or(none()));
+        let id = adts.try_get(i).unwrap_or(none());
         let generic = list_len(in a, n.generics) != 0;
-        if (n.is_enum && n.mode != MODE_LINEAR) || (!n.is_enum && !generic) {
+        let unsized_struct = !n.is_enum && !generic && !n.wire && !n.tiled && !sized(in a, id);
+        if (n.is_enum && n.mode != MODE_LINEAR) || (!n.is_enum && !generic && !unsized_struct) {
             continue;
         }
         let mut message = ChunkSeq::new[u8]();
         message.extend(in name_text(in a, n.name).as_bytes());
         put(inout message, in ": ");
-        put(inout message, in if generic { GENERIC_LAYOUT } else { ENUM_LAYOUT });
+        put(
+            inout message,
+            in if generic {
+                GENERIC_LAYOUT
+            } else if unsized_struct {
+                UNSIZED_LAYOUT
+            } else {
+                ENUM_LAYOUT
+            },
+        );
         if start != o.len() {
             o.push(JSON_COMMA);
         }
@@ -544,7 +609,7 @@ pub fn put_visuals(
     for k in 0..adts.len() {
         let id = adts.try_get(k).unwrap_or(none());
         let n = adt_node(in a, id);
-        if n.is_enum || n.wire || n.tiled || list_len(in a, n.generics) != 0 {
+        if n.is_enum || n.wire || n.tiled || list_len(in a, n.generics) != 0 || !sized(in a, id) {
             continue;
         }
         if !first {

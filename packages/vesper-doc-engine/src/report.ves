@@ -11,7 +11,18 @@ use self::walk::{
     named_text,
 };
 use @vesper-std/arena::idx_from_raw;
-use @vesper-std/bytes::ascii::{COLON, HYPHEN, UPPER_A, UPPER_Z};
+use @vesper-std/bytes::ascii::{
+    COLON,
+    DIGIT_NINE,
+    DIGIT_ZERO,
+    HYPHEN,
+    LOWER_A,
+    LOWER_Z,
+    SLASH,
+    UNDERSCORE,
+    UPPER_A,
+    UPPER_Z,
+};
 use @vesper-std/sugar::guard;
 use @vesper/ast::{
     Ast,
@@ -135,7 +146,16 @@ use self::sets::{
     set_remove,
     set_union,
 };
-use self::types::{adt_name, max_types, named_adt, plain_adt, put_types, put_visuals, sorted_adts};
+use self::types::{
+    adt_name,
+    max_types,
+    named_adt,
+    plain_adt,
+    put_types,
+    put_visuals,
+    scalar_alias,
+    sorted_adts,
+};
 use self::walk::{
     adt_node,
     arg_node,
@@ -334,6 +354,23 @@ fn opens_test_block(in source: Slice[u8], in t: Tokens, brace: u64) -> bool {
     false
 }
 
+// `rest` starts at an `@`. A package-qualified path, `@scope/name::item`,
+// names a package and is not an attribute.
+fn package_path(in rest: Slice[u8]) -> bool {
+    let mut i: u64 = 1;
+    while i < rest.len() && scope_byte(rest.try_get(i).unwrap_or(0)) {
+        i = i +% 1;
+    }
+    i > 1 && rest.try_get(i).unwrap_or(0) == SLASH
+}
+
+fn scope_byte(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == HYPHEN
+        || b == UNDERSCORE
+}
+
 // Accept attributes whose semantics are present in the checked metadata.
 fn has_marker(in a: Ast, in source: Slice[u8], in t: Tokens) -> bool {
     let mut depth: u64 = 0;
@@ -398,6 +435,7 @@ fn has_marker(in a: Ast, in source: Slice[u8], in t: Tokens) -> bool {
             if starts_with(in rest, in COPY_ARROW)
                 || starts_with(in rest, in AFFINE_ARROW)
                 || starts_with(in rest, in LINEAR_ARROW)
+                || package_path(in rest)
             {
                 continue;
             }
@@ -463,7 +501,7 @@ fn type_mode(in a: Ast, gens: u32, t: u32) -> u8 {
     let name = name_text(in a, n.a);
     let argc = list_len(in a, n.b);
     if argc == 0 {
-        if is_scalar(in name.as_bytes()) {
+        if is_scalar(in name.as_bytes()) || scalar_alias(in a, n.a).is_some() {
             return MODE_COPY;
         }
         let bound = generic_bound(in a, gens, n.a);
@@ -890,11 +928,33 @@ fn effect_nodes(in a: Ast, id: u32) -> u64 {
     count
 }
 
-fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search: bool) -> bool {
+// Whether a type alias stands for something other than a scalar: the report
+// reads the modes and sizes of scalars through their names, and of no other.
+fn has_opaque_alias(in a: Ast) -> bool {
+    for i in 0..a.type_aliases.len() {
+        let Option::Some(alias) = a.type_aliases.at(i) else {
+            continue;
+        };
+        if scalar_alias(in a, alias.name).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+// `refused` is left at the item the report does not cover, if one is.
+fn admits(
+    in a: Ast,
+    in source: Slice[u8],
+    in t: Tokens,
+    assembled: bool,
+    search: bool,
+    inout refused: u32,
+) -> bool {
     if !assembled && (!a.m_uses.is_empty() || !a.m_model_uses.is_empty()) {
         return false;
     }
-    if a.type_aliases.len() != 0 {
+    if has_opaque_alias(in a) {
         return false;
     }
     if has_marker(in a, in source, in t) {
@@ -912,6 +972,7 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
         if item.kind == ITEM_CONSTANT {
             continue;
         }
+        refused = a.m_items.try_get(i).unwrap_or(none());
         if item.kind == ITEM_ADT {
             let decl = adt_node(in a, item.node);
             if search {
@@ -1009,7 +1070,26 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
             return false;
         }
     }
+    refused = none();
     !name_clash(in a)
+}
+
+// The name of the item `id`, empty when the report has none to give.
+fn item_label(in a: Ast, id: u32) -> String {
+    if id == none() {
+        return String::new();
+    }
+    let item = item_node(in a, id);
+    if item.kind == ITEM_ADT {
+        return adt_name(in a, item.node);
+    }
+    if item.kind == ITEM_FUNCTION {
+        return fn_name(in a, item.node);
+    }
+    if item.kind == ITEM_EFFECT {
+        return effect_decl_name(in a, item.node);
+    }
+    String::new()
 }
 
 // Whether two items share a name, or an effect declares an operation twice
@@ -2470,6 +2550,11 @@ pub fn inventory(
             push(inout c.unlisted, name_text(in a, constant.name).as_bytes());
         }
     }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            push(inout c.unlisted, name_text(in a, alias.name).as_bytes());
+        }
+    }
     true
 }
 
@@ -3515,7 +3600,14 @@ pub fn report_json(
         job.error = links.error;
         return declined_report();
     }
-    if !admits(in a, in source, in t, job.package_checked, false) {
+    let mut refused = none();
+    if !admits(in a, in source, in t, job.package_checked, false, inout refused) {
+        let label = item_label(in a, refused);
+        if !label.is_empty() {
+            put(inout job.error, in "the report does not cover `");
+            put(inout job.error, in label.as_str());
+            put(inout job.error, in "`");
+        }
         return declined_report();
     }
     let flow = analyze(in a, in order);
@@ -4169,7 +4261,8 @@ pub fn search_signatures(
 ) -> bool {
     let mut diagnostics = diags_new();
     let t = lex_raw(in source, inout diagnostics);
-    if !diagnostics.code.is_empty() || !admits(in a, in source, in t, false, true) {
+    let mut refused = none();
+    if !diagnostics.code.is_empty() || !admits(in a, in source, in t, false, true, inout refused) {
         return false;
     }
     let world = self::contracts::world(in a);
