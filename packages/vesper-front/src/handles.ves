@@ -1,0 +1,189 @@
+// Both the package driver and the virtual-module loader enforce the
+// prelude's private cells and Shared handoff rules on source tokens.
+use self::Tokens;
+use self::diag::diags_new;
+use self::kinds::{k_colon_colon, k_l_bracket, k_r_bracket};
+use self::lex::{
+    lex_sugar_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_count,
+    token_end,
+    token_kind,
+    token_start,
+    trivia_kind,
+};
+use self::util::inc;
+
+fn contains(in text: Slice[u8], in word: Slice[u8]) -> bool {
+    if text.len() < word.len() {
+        return false;
+    }
+    for i in 0..(text.len() -% word.len() +% 1) {
+        if text.try_get(i) == word.try_get(0) && text[i..i +% word.len()].eq(in word) {
+            return true;
+        }
+    }
+    false
+}
+
+pub const RAW_SHARED_CAPABILITY: Str = "SyncRaw";
+const SHARED_HEAD: Str = "Shared";
+const INTO_RAW_NAME: Str = "into_raw";
+const FROM_RAW_NAME: Str = "from_raw";
+
+// The first token at or after `i` that is not trivia.
+fn significant(in tokens: Tokens, i: u64) -> u64 {
+    let mut at = i;
+    while at < token_count(in tokens) && trivia_kind(token_kind(in tokens, at)) {
+        at = inc(at);
+    }
+    at
+}
+
+fn token_is(in text: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
+    i < token_count(in tokens)
+        && text[token_start(in tokens, i)..token_end(in tokens, i)].eq(in word.as_bytes())
+}
+
+// The atomic box's cell (§14.4) holds a box's address, so only the prelude
+// builds, matches or converts one: user code names no `AtomicBox::raw_*`
+// operation and no `AtomicBox::AtomicBox` variant (`E0822`).
+pub const ATOMIC_BOX_CELL_REFUSAL: Str = "E0822 an `AtomicBox` cell is private; use `AtomicBox::new`, `empty`, `take`, `swap`, `is_some` or `into_inner`";
+const ATOMIC_BOX_HEAD: Str = "AtomicBox";
+const RAW_PREFIX: Str = "raw_";
+
+// The append buffer's cell holds the sequence that handles append to, so only
+// the prelude reads it: user code names no `append_cell` field and no
+// `AppendBuffer::raw_*` operation (`E0822`).
+pub const APPEND_BUFFER_CELL_REFUSAL: Str = "E0822 an `AppendBuffer` cell is private; use `AppendBuffer::with_capacity`, `clone`, `len`, `get` or `try_push`";
+const APPEND_BUFFER_HEAD: Str = "AppendBuffer";
+const APPEND_BUFFER_FIELD: Str = "append_cell";
+
+// Most modules mention none of these names. Tokenize only after a
+// matching substring, leaving rejected input to the syntax diagnostics.
+fn handle_tokens(in text: Slice[u8]) -> Tokens {
+    let mut diags = diags_new();
+    lex_sugar_with_limits(
+        in text,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    )
+}
+
+// The member token of the path that starts with `head` at token `i`, with or
+// without type arguments on `head`, or the token count.
+fn member_of(in text: Slice[u8], in tokens: Tokens, i: u64, head: Str) -> u64 {
+    if !token_is(in text, in tokens, i, head) {
+        return token_count(in tokens);
+    }
+    let mut at = significant(in tokens, inc(i));
+    if token_kind(in tokens, at) == k_l_bracket() {
+        let mut depth: u64 = 0;
+        while at < token_count(in tokens) {
+            let kind = token_kind(in tokens, at);
+            if kind == k_l_bracket() {
+                depth = inc(depth);
+            } else if kind == k_r_bracket() {
+                depth = depth -% 1;
+            }
+            at = inc(at);
+            if depth == 0 {
+                break;
+            }
+        }
+        at = significant(in tokens, at);
+    }
+    if token_kind(in tokens, at) != k_colon_colon() {
+        return token_count(in tokens);
+    }
+    significant(in tokens, inc(at))
+}
+
+// Whether `text` names `Shared::into_raw` or `Shared::from_raw`.
+pub fn names_shared_handoff(in text: Slice[u8]) -> bool {
+    if !contains(in text, in SHARED_HEAD.as_bytes()) {
+        return false;
+    }
+    let tokens = handle_tokens(in text);
+    if tokens.rejected {
+        return false;
+    }
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, SHARED_HEAD);
+        if token_is(in text, in tokens, name, INTO_RAW_NAME)
+            || token_is(in text, in tokens, name, FROM_RAW_NAME)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `text` names the private cell of an `AtomicBox`.
+pub fn names_atomic_box_cell(in text: Slice[u8]) -> bool {
+    if !contains(in text, in ATOMIC_BOX_HEAD.as_bytes()) {
+        return false;
+    }
+    let tokens = handle_tokens(in text);
+    if tokens.rejected {
+        return false;
+    }
+    let prefix = RAW_PREFIX.as_bytes();
+    for i in 0..token_count(in tokens) {
+        let name = member_of(in text, in tokens, i, ATOMIC_BOX_HEAD);
+        if name >= token_count(in tokens) {
+            continue;
+        }
+        if token_is(in text, in tokens, name, ATOMIC_BOX_HEAD) {
+            return true;
+        }
+        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
+        if word.len() >= prefix.len() && word[0..prefix.len()].eq(in prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `text` names the private cell of an `AppendBuffer`.
+pub fn names_append_buffer_cell(in text: Slice[u8]) -> bool {
+    if !contains(in text, in APPEND_BUFFER_HEAD.as_bytes())
+        && !contains(in text, in APPEND_BUFFER_FIELD.as_bytes())
+    {
+        return false;
+    }
+    let tokens = handle_tokens(in text);
+    if tokens.rejected {
+        return false;
+    }
+    let prefix = RAW_PREFIX.as_bytes();
+    for i in 0..token_count(in tokens) {
+        if token_is(in text, in tokens, i, APPEND_BUFFER_FIELD) {
+            return true;
+        }
+        let name = member_of(in text, in tokens, i, APPEND_BUFFER_HEAD);
+        if name >= token_count(in tokens) {
+            continue;
+        }
+        let word = text[token_start(in tokens, name)..token_end(in tokens, name)];
+        if word.len() >= prefix.len() && word[0..prefix.len()].eq(in prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_raw_members_check_tokens_and_skip_type_arguments() -> bool {
+        names_shared_handoff(in "Shared[Option[u64]] /*...*/ ::from_raw".as_bytes())
+            && names_atomic_box_cell(in "AtomicBox::raw_read".as_bytes())
+            && names_append_buffer_cell(in "x.append_cell".as_bytes())
+            && !names_shared_handoff(in "// Shared::into_raw".as_bytes())
+            && !names_append_buffer_cell(in "\"append_cell\"".as_bytes())
+            && !names_atomic_box_cell(in "AtomicBox::new".as_bytes())
+    }
+}

@@ -19,6 +19,7 @@ use self::exprs::{
     HandlerObs,
     Inst,
     bind_mode,
+    binding,
     cap_label,
     check_clause_borrows,
     clause_at,
@@ -34,6 +35,7 @@ use self::exprs::{
     is_capability_effect,
     is_named,
     join,
+    mode,
     note,
     observe_handled,
     projects_continuation,
@@ -63,6 +65,7 @@ const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
 // Argument passing.
 const P_SINK: u8 = 2;
+const P_IN: u8 = 0;
 
 // The handler's inferred effects (`world.handler_effects`, sorted by name
 // and label) as an empty function type, or NONE32 before inference.
@@ -73,6 +76,17 @@ fn handler_effects(ex: Ex) -> u32 {
 // `Checker::handle` between its observations: the handler observes its
 // body and clauses, and the enclosing handler observes its outgoing
 // effects (`world.handler_effects` at the fixed point).
+// Records the non-copy bindings added from `first` on, which a clause pattern
+// takes from an `in` operation parameter.
+fn note_clause_loans(inout ck: Ck, first: u64) {
+    for j in first..ck.env.len() {
+        let local = binding(in ck, wrapping_u32(j));
+        if mode(in ck, local.ty) != TyMode::Copy {
+            ck.clause_loans.push(local.site);
+        }
+    }
+}
+
 pub fn handle_expr(inout ck: Ck, at: u32, ex: Ex, expected: u32) -> u32 {
     // `Checker::valid_type` of the handler's effect type arguments comes first,
     // an annotation site like a closure's.
@@ -718,7 +732,11 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     Option::Some(p) => p,
                     Option::None => P_SINK,
                 };
+                let first = ck.env.len();
                 bind_mode(inout ck, pat, ty, pass);
+                if pass == P_IN {
+                    note_clause_loans(inout ck, first);
+                }
             }
         }
         let actual = expr_expected(inout ck, clause.body, r#out);
@@ -750,6 +768,16 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         if !handled {
             fail(inout ck, "E0405 missing handler clause '$n'", w(short), 0, 0, ex.start, ex.end);
+        }
+    }
+    // Without an expected type, the body and the return clause were typed
+    // before the operation clauses completed the result, such as `Err` of a
+    // `Result`.
+    if unresolved(in ck.ctx.types, returned) && !unresolved(in ck.ctx.types, r#out) {
+        constrain_literals(inout ck, ret.body, r#out);
+        // A return clause of the body's own type passes its value through.
+        if returned == body_ty {
+            constrain_literals(inout ck, ex.x, r#out);
         }
     }
     ck.handlers = ck.handlers -% 1;

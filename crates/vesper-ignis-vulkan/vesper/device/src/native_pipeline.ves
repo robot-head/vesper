@@ -2,7 +2,7 @@
 // pipeline and, for deferred lighting, a full-screen pipeline that reads the
 // mesh pipeline's material attachment. All use descriptor buffers.
 
-use self::cmem::{Block, addr, block_new, flush, get64, pull, put32, put64, put_bytes, release};
+use self::cmem::{Block, addr, flush, get64, pull, put32, put64, put_bytes, release, try_block_new};
 use self::device::Device;
 use self::layout::{
     COLOR_COMPONENT_ALL,
@@ -42,7 +42,7 @@ use self::native_layout::{
     SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER,
     SHADER_STAGE_MESH,
 };
-use self::pipeline::{Created, PIPELINE_DESCRIPTOR_FLAGS};
+use self::pipeline::{Created, PIPELINE_DESCRIPTOR_FLAGS, host_memory_failure};
 use self::sys::ignis_vk::{vkCreateDescriptorSetLayout, vkCreateGraphicsPipelines};
 
 // The storage buffers come first, then the acceleration structure, then, for
@@ -68,7 +68,10 @@ pub fn native_set_layout(in d: Device, deferred: bool) -> Created
     };
     let entries_at = DescriptorSetLayoutCreateInfo::Bytes;
     let handle_at = entries_at + widen_u64(bindings) * DescriptorSetLayoutBinding::Bytes;
-    let mut s = block_new(handle_at + WORD_BYTES);
+    let mut s = match try_block_new(handle_at + WORD_BYTES) {
+        Option::Some(block) => block,
+        Option::None => return host_memory_failure(),
+    };
     for i in 0..widen_u64(bindings) {
         let at = entries_at + i * DescriptorSetLayoutBinding::Bytes;
         let binding = narrow_u32(i);
@@ -298,8 +301,8 @@ fn stage_block(
     stages: Stages,
     in first_entry: Slice[u8],
     in fragment_entry: Slice[u8],
-) -> Block eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
-    let mut s = block_new(at.bytes);
+) -> Option[Block] eff [Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    let mut s = try_block_new(at.bytes)?;
     put_bytes(inout s, at.first_name, in first_entry);
     put_bytes(inout s, at.fragment_name, in fragment_entry);
     let first_name = addr(in s, at.first_name);
@@ -312,7 +315,7 @@ fn stage_block(
         stages.fragment,
         fragment_name,
     );
-    s
+    Option::Some(s)
 }
 
 // A pipeline drawing mesh workgroups with a depth test into the material
@@ -326,7 +329,10 @@ pub fn mesh_pipeline(
     targets: Targets,
 ) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let at = parts(mesh_entry.len(), fragment_entry.len());
-    let mut s = stage_block(at, SHADER_STAGE_MESH, stages, in mesh_entry, in fragment_entry);
+    let mut s = match stage_block(at, SHADER_STAGE_MESH, stages, in mesh_entry, in fragment_entry) {
+        Option::Some(block) => block,
+        Option::None => return host_memory_failure(),
+    };
     put_fixed_state(inout s, at, true);
     put_attachments(inout s, at, targets, Writes::MaterialOutput);
     let created = create_pipeline(in d, inout s, at, layout);
@@ -345,7 +351,16 @@ pub fn lighting_pipeline(
     targets: Targets,
 ) -> Created eff [Ffi[IgnisVk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     let at = parts(vertex_entry.len(), fragment_entry.len());
-    let mut s = stage_block(at, SHADER_STAGE_VERTEX, stages, in vertex_entry, in fragment_entry);
+    let mut s = match stage_block(
+        at,
+        SHADER_STAGE_VERTEX,
+        stages,
+        in vertex_entry,
+        in fragment_entry,
+    ) {
+        Option::Some(block) => block,
+        Option::None => return host_memory_failure(),
+    };
     put_fixed_state(inout s, at, false);
     put_attachments(inout s, at, targets, Writes::ColorOutput);
     put32(inout s, at.vertex_input, St::PipelineVertexInputStateCreateInfo);

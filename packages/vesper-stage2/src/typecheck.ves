@@ -167,15 +167,15 @@ use self::box_types::{
 use self::closure_types::{
     block_statement,
     declared_regions,
-    explicit_capabilities,
+    declared_row,
     inferred_copy_body,
     inferred_detfloat_body,
+    inferred_row_body,
     inferred_total_body,
     total_body_candidate,
 };
 use self::expr_marks::{BITS_PER_WORD, mark, mark_words, marked, merge_marks};
 use self::facts::{LOOP_BREAKS, LOOP_NEVER_BREAKS, loop_break_values, loop_breaks};
-use self::ffi::OPEN_TYPE;
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, math_op};
 use self::guards::{guarded_arms_cover, stream_pattern_irrefutable};
 use self::handler_facts::region_block;
@@ -2043,11 +2043,12 @@ fn type_region_closure_with_buffers(
             branded = true;
         }
     }
+    let mut pending_row = false;
     let inherited_detfloat = inferred_detfloat_body(in tc, in a, e, expected);
-    let capability_row = explicit_capabilities(inout tc, in a, e, expected);
+    let annotated_row = declared_row(in tc, in a, e, expected);
     if !branded
         && !inherited_detfloat
-        && !capability_row
+        && !annotated_row
         && (ordinary_signature
             || (!inferred_copy_body(in tc, in a, e)
                 && !inferred_total_body(inout tc, in a, e, result)))
@@ -2067,7 +2068,10 @@ fn type_region_closure_with_buffers(
                 0,
             );
         }
-        return expected;
+        pending_row = !ordinary_signature && inferred_row_body(inout tc, in a, e, result);
+        if !pending_row {
+            return expected;
+        }
     }
     if !branded && !compatible(in tc.types, tc.world.k, result, body) {
         note_callable_fault(inout tc, e);
@@ -2081,12 +2085,17 @@ fn type_region_closure_with_buffers(
     };
     let effects = if !branded && inherited_detfloat {
         tc.sugar_ambient_row
-    } else if !branded && capability_row {
+    } else if !branded && annotated_row {
         n32(a.x(e.x +% CLOSURE_EFFECTS))
     } else {
         observed
     };
-    tc.types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, effects, 0)
+    let row = if pending_row {
+        tc.types.mk_pending_row(n32(e.c))
+    } else {
+        effects
+    };
+    tc.types.mk_with(TyKind::Fn, mode, 0, in params, in passes, result, row, 0)
 }
 
 // The checker defaults integer literals as it records codegen types. The
@@ -3340,15 +3349,13 @@ fn is_foreign_op(in tc: Tc, sym: u32) -> bool {
     true
 }
 
-// A call of a `.vsys` operation as `ffi_lowering::check_module`'s pass 1
-// checks it: each argument against its parameter, and a slice parameter
-// (`$open`) records the argument's own type, which ffi.ves
-// `close_foreign_ops` reads the slice lengths from.
+// A call of a `.vsys` operation: each argument against its parameter. A
+// slice argument's own type is recorded, since a slice of handles is passed
+// for a slice of their carriers.
 fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
     if has_codegen_policy_at(in tc.sugar, e.s0) {
         note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
     }
-    let open = tc.names.intern(in OPEN_TYPE.as_bytes());
     for ai in 0..e.n {
         let av = u64_at(in a.xs, e.b +% ((ai *% 2) +% 1));
         let mut pt = tc.infer_ty;
@@ -3362,7 +3369,7 @@ fn check_foreign_call(inout tc: Tc, in a: Ast, op: Eop, e: Ex, ce: Ex) -> u32 {
                 Option::None => {},
             }
         }
-        if tc.types.kind(pt) == TyKind::Named && tc.types.name(pt) == open {
+        if tc.types.kind(pt) == TyKind::Named && tc.types.name(pt) == tc.world.k.slice {
             pt = tc.infer_ty;
         }
         let actual = check_expr(inout tc, in a, av, pt);
@@ -3972,6 +3979,29 @@ fn check_projected_value_argument(inout tc: Tc, in a: Ast, id: u64, pass: u8, ty
         let access = projected_argument_pass(in tc, in a, pass, ty);
         check_projection_access(inout tc, in a, id, access);
     }
+}
+
+// Whether `name` is a type generic of `f` that no parameter type, result or
+// effect of `f` mentions.
+fn phantom_type_generic(inout tc: Tc, in a: Ast, f: FnR, name: u32) -> bool {
+    for gi in 0..f.generic_count {
+        if let Option::Some(g) = a.gens.try_get(f.generic_start +% gi) {
+            if g.name == name && g.is_row {
+                return false;
+            }
+        }
+    }
+    let mut only = vars_new();
+    only.set(name, tc.unit_ty);
+    for i in 0..f.param_count {
+        let ty = a.param(f.param_start +% i).ty;
+        if substitute(inout tc.types, ty, in only) != ty {
+            return false;
+        }
+    }
+    let row = tc.types.row_type(f.effects);
+    substitute(inout tc.types, f.result, in only) == f.result
+        && substitute(inout tc.types, row, in only) == row
 }
 
 fn check_projected_call(
@@ -5005,7 +5035,12 @@ fn check_fn_call_with_buffers(
         let mut vn: u64 = 0;
         for gi in 0..gnames.len() {
             let gn = u32_at(in gnames, gi);
-            let vty = vars.get(gn);
+            let mut vty = vars.get(gn);
+            // Nothing determines a type generic that the signature does not
+            // mention, such as a clock. Its instance takes `Unit`.
+            if vty == NONE32 && phantom_type_generic(inout tc, in a, f, gn) {
+                vty = tc.unit_ty;
+            }
             if vty != NONE32 {
                 tc.pairs.push(Pair { name: gn, ty: vty });
                 vn = vn +% 1;
@@ -7831,7 +7866,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             || tc.types.kind(expected) == TyKind::Fn
             || inferred_copy_body(in tc, in a, e)
             || total_body_candidate(inout tc, in a, e)
-            || explicit_capabilities(inout tc, in a, e, expected)
+            || declared_row(in tc, in a, e, expected)
             || inferred_detfloat_body(in tc, in a, e, expected))
     {
         type_region_closure(inout tc, in a, e, expected)

@@ -1,0 +1,204 @@
+// Module slot of @vesper/vault: the key slot (§30.1). A `SecretSlot` holds key
+// bytes in pages of its own, locked in RAM and left out of core dumps where
+// the system allows, with one exit: `Vault::shred`. A slot is linear, so one
+// that is not shredded is a compile error.
+use @vesper/crypto::{
+    CryptoError,
+    PAGES_FAIL_LEN,
+    Pages,
+    PagesFail,
+    PagesInfo,
+    Protection,
+    pages_all_zero,
+    pages_free,
+    pages_info,
+    pages_new,
+    pages_read,
+    pages_wipe,
+    pages_write,
+    wipe,
+};
+use @vesper/vault-cpu::{scrub_registers, scrub_stack};
+use self::secret::{SecU64, load_sec_u64le};
+
+const WORD_BYTES: u64 = 8;
+
+// What a slot asks of the operating system.
+pub copy enum LockPolicy {
+    // The slot is unusable without `mlock`.
+    RequireLock,
+    // A failed `mlock` is recorded in the protection report only.
+    BestEffort,
+}
+
+pub copy enum SlotError {
+    SlotZeroSize,
+    SlotMapFailed,
+    SlotMlockFailed,
+    SlotAccessFailed,
+}
+
+// What `Vault::shred` did: the bytes it zero-filled (the whole mapping), and
+// whether a read-back found every one zero.
+pub copy struct ShredReceipt {
+    pub wiped_bytes: u64,
+    pub verified_zero: bool,
+}
+
+// The protections in force on a slot.
+pub copy struct SlotProtection {
+    pub mlock_applied: bool,
+    pub dontdump_applied: bool,
+    pub page_aligned: bool,
+    pub mapped_bytes: u64,
+}
+
+pub linear struct SecretSlot {
+    pages: Pages,
+    len: u64,
+}
+
+// The pages_new failure kinds mapped to slot errors.
+fn fail_kind(in record: Slice[u8]) -> SlotError {
+    match record.try_read_u32_le(0) {
+        Option::Some(kind) => {
+            if kind == PagesFail::Mlock {
+                SlotError::SlotMlockFailed
+            } else if kind == PagesFail::ZeroSize {
+                SlotError::SlotZeroSize
+            } else {
+                SlotError::SlotMapFailed
+            }
+        },
+        Option::None => SlotError::SlotMapFailed,
+    }
+}
+
+// A zero-filled slot of `len` bytes.
+pub fn slot_new(len: u64, policy: LockPolicy) -> Result[SecretSlot, SlotError] eff [Ffi[Crypto]] {
+    let mut record = ChunkSeq::new[u8]();
+    record.resize(PAGES_FAIL_LEN, 0);
+    let require = match policy {
+        LockPolicy::RequireLock => true,
+        LockPolicy::BestEffort => false,
+    };
+    match pages_new(len, require, inout record.as_slice_mut()) {
+        Option::Some(pages) => Result::Ok[SecretSlot, SlotError](SecretSlot { pages, len }),
+        Option::None => Result::Err[SecretSlot, SlotError](fail_kind(in record.as_slice())),
+    }
+}
+
+// Moves `src` into a new slot and zeroizes `src`.
+pub fn slot_from_bytes(inout src: Slice[u8], policy: LockPolicy) -> Result[SecretSlot, SlotError]
+    eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut slot = match slot_new(src.len(), policy) {
+        Result::Ok(s) => s,
+        Result::Err(e) => {
+            wipe(inout src);
+            return Result::Err[SecretSlot, SlotError](e);
+        },
+    };
+    let wrote = slot_write(inout slot, in src);
+    wipe(inout src);
+    if !wrote {
+        let _receipt = Vault::shred(sink slot);
+        return Result::Err[SecretSlot, SlotError](SlotError::SlotAccessFailed);
+    }
+    Result::Ok[SecretSlot, SlotError](slot)
+}
+
+// Copies the slot's first bytes out; false when `dest` is longer than the slot.
+// The copy is the caller's to wipe.
+pub fn slot_read(in s: SecretSlot, inout dest: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if dest.len() > s.len {
+        return false;
+    }
+    read_at(in s, 0, inout dest)
+}
+
+fn read_at(in s: SecretSlot, offset: u64, inout dest: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        pages_read(in s.pages, offset, inout dest);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+// Writes `src` at the start of the slot; false when it does not fit.
+pub fn slot_write(inout s: SecretSlot, in src: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    if src.len() > s.len {
+        return false;
+    }
+    handle Fail[CryptoError] in {
+        pages_write(inout s.pages, 0, in src);
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+// The little-endian word at `offset` of the slot, as a secret, or `None` where
+// the slot has no eight bytes. It passes through a buffer that is wiped before
+// it is dropped.
+pub fn slot_load_sec_u64le(in s: SecretSlot, offset: u64) -> Option[SecU64] eff [Ffi[Crypto]] {
+    if offset > s.len || s.len -% offset < WORD_BYTES {
+        return Option::None;
+    }
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(WORD_BYTES, 0);
+    let value = if read_at(in s, offset, inout buf.as_slice_mut()) {
+        load_sec_u64le(in buf.as_slice(), 0)
+    } else {
+        Option::None
+    };
+    wipe(inout buf.as_slice_mut());
+    value
+}
+
+pub fn slot_len(in s: SecretSlot) -> u64 {
+    s.len
+}
+
+pub fn slot_protection(in s: SecretSlot) -> SlotProtection eff [Ffi[Crypto]] {
+    SlotProtection {
+        mlock_applied: pages_info(in s.pages, PagesInfo::Mlock) == Protection::Applied,
+        dontdump_applied: pages_info(in s.pages, PagesInfo::Dontdump) == Protection::Applied,
+        page_aligned: pages_info(in s.pages, PagesInfo::PageAligned) != 0,
+        mapped_bytes: pages_info(in s.pages, PagesInfo::MappedLen),
+    }
+}
+
+// The namespace of Vault's wiping operations.
+pub struct Vault {}
+
+impl Vault {
+    // The one exit of a key slot: zero-fills the whole mapping with volatile
+    // stores and a fence, reads it back, unlocks and unmaps it, then zeroes
+    // the stack below the call and the caller-saved registers.
+    pub fn shred(sink key: SecretSlot) -> ShredReceipt eff [Ffi[Crypto], Ffi[Cpu]] {
+        let SecretSlot { pages, len } = key;
+        let mut pages = pages;
+        let wiped = handle Fail[CryptoError] in {
+            pages_wipe(inout pages);
+            true
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        };
+        let mapped_bytes = pages_info(in pages, PagesInfo::MappedLen);
+        let verified_zero = wiped && pages_all_zero(in pages);
+        pages_free(sink pages);
+        scrub_stack();
+        scrub_registers();
+        ShredReceipt { wiped_bytes: mapped_bytes, verified_zero }
+    }
+
+    // Zeroes `buf` with volatile stores and a fence, so the writes are made
+    // even when nothing reads the buffer again.
+    pub fn volatile_zero_slice(inout buf: Slice[u8]) eff [Ffi[Crypto]] {
+        wipe(inout buf);
+    }
+}

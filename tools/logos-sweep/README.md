@@ -27,7 +27,7 @@ not part of the required BuildBuddy checks; the fixed three-closure
 
 1. `logos42 --verify-setup-source ROOT` checks the sealed root's source
    inventory, which binds the `Export.lean` the sweep compiles.
-2. Compiles every module from source with the pinned Lean 4.35.0 (no prebuilt
+2. Compiles every module from source with the pinned Lean 4.37.1 (no prebuilt
    objects are accepted), in dependency order and in parallel.
 3. `Sweep.lean --plan` partitions the modules into the fewest batches it finds
    whose joint import closures declare each name once (several fixtures each
@@ -51,7 +51,7 @@ allows zero declines and reports the failing declaration. Any Logos
 ## What it does not establish
 
 The skipped `unsafe`/`partial` declarations are the compiler's `_unsafe_rec`
-implementations of recursive definitions; the kernel-visible definitions are
-replayed. Axiom-policy auditing stays with `vesper proof-audit` and the other
+implementations of recursive definitions and its `ctorIdx._impl` implementations
+of constructor indexes; the kernel-visible definitions are replayed. Axiom-policy auditing stays with `vesper proof-audit` and the other
 audits. The exporter, this adapter, Logos, the Lean compiler and the host
 remain trusted; external replay is not a proof of any of them.

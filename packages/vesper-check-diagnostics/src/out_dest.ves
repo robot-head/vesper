@@ -160,6 +160,8 @@ pub enum Destinations {
     OutShadow(u32, u32, u32),
     // Local storage whose type Rust's out-storage schema rejects (`storable`).
     OutUnstorable,
+    // A body reaches outside the interval its `in` or `inout` parameter selects.
+    OutSelector(u32),
     OutChecked(Ast),
 }
 
@@ -368,6 +370,163 @@ fn select_indices(in a: Ast, ty: u32, inout picked: ChunkSeq[u64]) -> bool {
         picked.push(index);
     }
     true
+}
+
+// An integer literal's value, or `NO_EXTENT` for any other expression.
+fn literal_value(in a: Ast, id: u32) -> u64 {
+    let e = expr_at(in a, id);
+    if e.kind != EX_LITERAL {
+        return NO_EXTENT;
+    }
+    let lit = lit_at(in a, e.a);
+    if lit.kind == LIT_INT && !lit.neg && lit.hi == 0 {
+        return lit.bits;
+    }
+    NO_EXTENT
+}
+
+fn holds(in items: Slice[u64], item: u64) -> bool {
+    for held in items {
+        if held == item {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `e` is `name.len()` of the parameter `name`, whose receiver is then
+// written to `receiver`.
+fn length_read(in a: Ast, e: ExprNode, name: u32, inout receiver: u32) -> bool {
+    if e.kind != EX_CALL || list_len(in a, e.c) != 0 {
+        return false;
+    }
+    let method = expr_at(in a, e.a);
+    if method.kind != EX_FIELD || !named(in a, method.b, LENGTH) {
+        return false;
+    }
+    let base = expr_at(in a, method.a);
+    receiver = method.a;
+    base.kind == EX_NAME && base.a == name
+}
+
+// Whether every element the index `id` of the parameter `name` reaches is one
+// of `picked`: a literal, or an interval between literals, where an omitted end
+// is the parameter's whole length.
+fn index_selected(in a: Ast, id: u32, name: u32, len: u64, in picked: ChunkSeq[u64]) -> bool {
+    let e = expr_at(in a, id);
+    if e.kind != EX_BINARY || !named(in a, e.a, HALF_OPEN) {
+        return holds(in picked.as_slice(), literal_value(in a, id));
+    }
+    let low = literal_value(in a, e.b);
+    let mut receiver: u32 = 0;
+    let high = if length_read(in a, expr_at(in a, e.c), name, inout receiver) {
+        len
+    } else {
+        literal_value(in a, e.c)
+    };
+    if low == NO_EXTENT || high == NO_EXTENT || low > high || high > len {
+        return false;
+    }
+    for k in low..high {
+        if !holds(in picked.as_slice(), k) {
+            return false;
+        }
+    }
+    true
+}
+
+// The first use of the parameter `name` in `body` that reaches outside
+// `picked`: anything but its length and an index or interval within them.
+fn use_outside(
+    in a: Ast,
+    body: ExprNode,
+    name: u32,
+    len: u64,
+    in picked: ChunkSeq[u64],
+) -> Option[u32] {
+    let mut approved = ChunkSeq::new[u64]();
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.start < body.start || e.end > body.end {
+            continue;
+        }
+        let mut receiver: u32 = 0;
+        if length_read(in a, e, name, inout receiver) {
+            approved.push(widen_u32(receiver));
+        } else if e.kind == INDEX {
+            let base = expr_at(in a, e.a);
+            if base.kind == EX_NAME
+                && base.a == name
+                && index_selected(in a, e.b, name, len, in picked)
+            {
+                approved.push(widen_u32(e.a));
+            }
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_NAME
+            && e.a == name
+            && e.start >= body.start
+            && e.end <= body.end
+            && !holds(in approved.as_slice(), i)
+        {
+            return Option::Some(n32(i));
+        }
+    }
+    Option::None
+}
+
+// The `in` and `inout` parameters with a selector, whose bodies stay within
+// it: they are listed in `narrowed`, to take their array's type.
+fn selected_parameters(in a: Ast, inout narrowed: ChunkSeq[u64]) -> Option[Destinations] {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        for k in 0..list_len(in a, f.params) {
+            let at = list_at(in a, f.params, k);
+            let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) else {
+                continue;
+            };
+            if p.pass == TyPass::Out || !selector_type(in a, p.ty) {
+                continue;
+            }
+            let mut picked = ChunkSeq::new[u64]();
+            if f.body == none()
+                || list_len(in a, p.projections) != 0
+                || !select_indices(in a, p.ty, inout picked)
+            {
+                return Option::Some(Destinations::OutUnsupported);
+            }
+            let array = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            let body = expr_at(in a, f.body);
+            if let Option::Some(site) = use_outside(
+                in a,
+                body,
+                p.name,
+                array_len(in a, array),
+                in picked,
+            ) {
+                return Option::Some(Destinations::OutSelector(site));
+            }
+            narrowed.push(widen_u32(at));
+        }
+    }
+    Option::None
+}
+
+// Gives each parameter in `narrowed` its array's type: the selector only
+// narrowed what the body may reach, which is checked.
+fn widen_selected(in a: Ast, inout lowered.{params}: Ast, in narrowed: Slice[u64]) {
+    for listed in narrowed {
+        let at = n32(listed);
+        if let Option::Some(p) = a.params.get(idx_from_raw[ParamNode](at)) {
+            let mut param = p;
+            param.ty = list_at(in a, type_at(in a, p.ty).b, SELECTOR_ARRAY_INDEX);
+            lowered.params.set(idx_from_raw[ParamNode](at), param);
+        }
+    }
 }
 
 // The indices an `out` argument of `callee` at `slot` initializes, when that
@@ -2365,6 +2524,10 @@ pub fn destinations(in a: Ast) -> Destinations {
 }
 
 pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> Destinations {
+    let mut narrowed = ChunkSeq::new[u64]();
+    if let Option::Some(problem) = selected_parameters(in a, inout narrowed) {
+        return problem;
+    }
     let mut count: u64 = 0;
     for i in 0..a.params.len() {
         if let Option::Some(p) = a.params.at(i) {
@@ -2413,7 +2576,12 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
         if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
             return Destinations::OutUnsupported;
         }
-        return Destinations::OutAbsent;
+        if narrowed.is_empty() {
+            return Destinations::OutAbsent;
+        }
+        let mut widened = ast_clone_in_heap(in a);
+        widen_selected(in a, inout widened, in narrowed.as_slice());
+        return Destinations::OutChecked(widened);
     }
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
@@ -2539,6 +2707,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             }
         }
     }
+    widen_selected(in a, inout lowered, in narrowed.as_slice());
     storage.clear();
     lowered.list_spare = storage;
     Destinations::OutChecked(lowered)

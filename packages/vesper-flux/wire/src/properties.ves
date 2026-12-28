@@ -1,0 +1,200 @@
+// Properties of the reply parsers: whatever a broker sends is read or
+// refused, and the host names found in a metadata reply are inside it.
+test {
+    use self::KwErr;
+    use self::kafka_api::{
+        resp_add_partitions,
+        resp_api_versions,
+        resp_code,
+        resp_create_topic,
+        resp_delete_records,
+        resp_fetch,
+        resp_find_coordinator,
+        resp_header,
+        resp_init_producer,
+        resp_join_group,
+        resp_lead_code,
+        resp_list_offsets,
+        resp_metadata,
+        resp_offset_errors,
+        resp_offset_fetch,
+        resp_produce,
+        resp_sasl_authenticate,
+        resp_sync_group,
+    };
+
+    // Drawn numbers stay small, so that counts and lengths are often ones a
+    // reply can hold.
+    const SMALL: u8 = 4;
+    // Metadata words before the brokers: status, error code, broker count.
+    const STATUS_WORDS: u64 = 3;
+    const BROKER_WORDS: u64 = 4;
+    const BROKER_COUNT_AT: u64 = 2;
+    const HOST_START_AT: u64 = 1;
+    const HOST_LENGTH_AT: u64 = 2;
+    // The widths of the protocol's integers, in bytes.
+    const SHORT_BYTES: u64 = 2;
+    const INT_BYTES: u64 = 4;
+    const LONG_BYTES: u64 = 8;
+    const BYTE_BITS: u64 = 8;
+    // -1, at any width.
+    const NONE_BITS: u64 = 18446744073709551615;
+    const LETTER_T: u8 = 116;
+
+    @derive(Arbitrary)
+    copy enum Parser {
+        Header,
+        ApiVersions,
+        LeadCode,
+        Code,
+        SaslAuthenticate,
+        Metadata,
+        CreateTopic,
+        DeleteRecords,
+        ListOffsets,
+        Fetch,
+        Produce,
+        FindCoordinator,
+        OffsetFetch,
+        JoinGroup,
+        SyncGroup,
+        InitProducer,
+        AddPartitions,
+        OffsetErrors,
+    }
+
+    // One field of a drawn reply, big-endian as the protocol writes it.
+    @derive(Arbitrary)
+    copy enum Field {
+        Byte(u8),
+        Short(u8),
+        Int(u8),
+        Long(u8),
+        // Any four bytes.
+        Word(u32),
+        // A string of the topic's letter.
+        Text(u8),
+        // A length or an error of none.
+        Absent,
+    }
+
+    fn put(inout wire: ChunkSeq[u8], value: u64, width: u64) {
+        for i in 0..width {
+            let shift = wrapping_u32((width -% 1 -% i) *% BYTE_BITS);
+            wire.push(wrapping_u8(wrapping_shr_u64(value, shift)));
+        }
+    }
+
+    fn built(in fields: ChunkSeq[Field]) -> ChunkSeq[u8] {
+        let mut wire = ChunkSeq::new[u8]();
+        for i in 0..fields.len() {
+            match fields.try_get(i).unwrap_or(Field::Absent) {
+                Field::Byte(byte) => wire.push(byte),
+                Field::Short(n) => put(inout wire, widen_u64(n % SMALL), SHORT_BYTES),
+                Field::Int(n) => put(inout wire, widen_u64(n % SMALL), INT_BYTES),
+                Field::Long(n) => put(inout wire, widen_u64(n % SMALL), LONG_BYTES),
+                Field::Word(word) => put(inout wire, widen_u64(word), INT_BYTES),
+                Field::Text(n) => {
+                    let length = n % SMALL;
+                    put(inout wire, widen_u64(length), SHORT_BYTES);
+                    for _ in 0..length {
+                        wire.push(LETTER_T);
+                    }
+                },
+                Field::Absent => put(inout wire, NONE_BITS, SHORT_BYTES),
+            }
+        }
+        wire
+    }
+
+    fn metadata_is_sound(in wire: Slice[u8]) -> bool {
+        let topic = "t".as_bytes();
+        let words = resp_metadata(in wire, in topic);
+        if words.len() < STATUS_WORDS {
+            return false;
+        }
+        let brokers = wrapping_u64(words.try_get(BROKER_COUNT_AT).unwrap_or(0));
+        if brokers > wire.len() || STATUS_WORDS +% brokers *% BROKER_WORDS > words.len() {
+            return brokers == 0;
+        }
+        let mut inside = true;
+        for i in 0..brokers {
+            let at = STATUS_WORDS +% i *% BROKER_WORDS;
+            let start = wrapping_u64(words.try_get(at +% HOST_START_AT).unwrap_or(0));
+            let length = wrapping_u64(words.try_get(at +% HOST_LENGTH_AT).unwrap_or(0));
+            inside = inside && start <= wire.len() && length <= wire.len() -% start;
+        }
+        inside
+    }
+
+    // Runs one parser. A refusal reports true.
+    fn read(parser: Parser, in wire: Slice[u8], partition: i64, flex: bool) -> bool {
+        handle Fail[KwErr] in {
+            match parser {
+                Parser::Header => {
+                    return resp_header(in wire, partition, flex) <= wire.len();
+                },
+                Parser::Metadata => {
+                    return metadata_is_sound(in wire);
+                },
+                Parser::ApiVersions => {
+                    let _ = resp_api_versions(in wire);
+                },
+                Parser::LeadCode => resp_lead_code(in wire),
+                Parser::Code => resp_code(in wire),
+                Parser::SaslAuthenticate => {
+                    let _ = resp_sasl_authenticate(in wire);
+                },
+                Parser::CreateTopic => resp_create_topic(in wire),
+                Parser::DeleteRecords => resp_delete_records(in wire),
+                Parser::ListOffsets => {
+                    let _ = resp_list_offsets(in wire, partition);
+                },
+                Parser::Fetch => {
+                    let _ = resp_fetch(in wire, partition);
+                },
+                Parser::Produce => {
+                    let _ = resp_produce(in wire, partition);
+                },
+                Parser::FindCoordinator => {
+                    let _ = resp_find_coordinator(in wire);
+                },
+                Parser::OffsetFetch => {
+                    let _ = resp_offset_fetch(in wire);
+                },
+                Parser::JoinGroup => {
+                    let _ = resp_join_group(in wire);
+                },
+                Parser::SyncGroup => {
+                    let _ = resp_sync_group(in wire);
+                },
+                Parser::InitProducer => {
+                    let _ = resp_init_producer(in wire);
+                },
+                Parser::AddPartitions => resp_add_partitions(in wire),
+                Parser::OffsetErrors => resp_offset_errors(in wire, flex),
+            }
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => true,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_replies_are_read_or_refused(
+        parser: Parser,
+        in fields: ChunkSeq[Field],
+        partition: u8,
+        flex: bool,
+    ) -> bool {
+        let wire = built(in fields);
+        let partition = wrapping_i64(widen_u64(partition % SMALL));
+        read(parser, in wire.as_slice(), partition, flex)
+    }
+
+    @fuzz_prop
+    fn prop_arbitrary_bytes_are_read_or_refused(parser: Parser, in wire: ChunkSeq[u8]) -> bool {
+        read(parser, in wire.as_slice(), 0, false)
+    }
+}

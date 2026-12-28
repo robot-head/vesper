@@ -291,7 +291,7 @@ fn syn_received_ack_establishes() {
     let (mut t, _) = syn_received();
     t.ack().unwrap();
     assert_eq!(t.c.state(), State::Established);
-    assert_eq!(t.events(), vec![Event::Connected]);
+    assert_eq!(t.events(), vec![Event::ConnectionOpened]);
 }
 
 #[test]
@@ -400,7 +400,7 @@ fn syn_sent_offers_options_and_completes_on_syn_ack() {
     t.rx_opts(PEER_ISS, 5001, Flags::SYN | Flags::ACK, 200, &opts, &[])
         .unwrap();
     assert_eq!(t.c.state(), State::Established);
-    assert_eq!(t.events(), vec![Event::Connected]);
+    assert_eq!(t.events(), vec![Event::ConnectionOpened]);
     assert_eq!(t.c.window_shifts(), (3, 7));
     assert!(t.c.sack_enabled() && t.c.timestamps_enabled());
     assert_eq!(t.c.send_mss(), 1000 - 12);
@@ -487,7 +487,7 @@ fn syn_sent_close_and_syn_retransmission_limit() {
     t.now = d;
     t.c.on_timeout(d);
     assert_eq!(t.c.state(), State::Closed);
-    assert_eq!(t.c.close_reason(), Some(CloseReason::TimedOut));
+    assert_eq!(t.c.close_reason(), Some(CloseReason::RetransmitTimeout));
 }
 
 #[test]
@@ -607,7 +607,10 @@ fn simultaneous_open_then_simultaneous_close() {
     let pb = buf[..fb.len].to_vec();
     a.on_segment(1, ips_ab, &pb, &mut ra).unwrap();
     b.on_segment(1, ips_ab.reversed(), &pa, &mut rb).unwrap();
-    assert_eq!((a.state(), b.state()), (State::Closing, State::Closing));
+    assert_eq!(
+        (a.state(), b.state()),
+        (State::SimultaneousClose, State::SimultaneousClose)
+    );
     pump(&mut b, &mut a, 2);
     assert_eq!((a.state(), b.state()), (State::TimeWait, State::TimeWait));
     let d = a.poll_timeout().unwrap();
@@ -624,7 +627,10 @@ fn passive_close_close_wait_last_ack_closed() {
     let mut t = T::est();
     t.fin();
     assert_eq!(t.c.state(), State::CloseWait);
-    assert_eq!(t.events(), vec![Event::Connected, Event::PeerFinished]);
+    assert_eq!(
+        t.events(),
+        vec![Event::ConnectionOpened, Event::PeerFinished]
+    );
     let a = t.one();
     assert_eq!(a.ack, t.pseq);
     t.c.close().unwrap();
@@ -670,11 +676,11 @@ fn fin_wait_1_fin_without_ack_goes_closing_then_time_wait() {
     t.c.close().unwrap();
     t.one();
     t.fin(); // acks only up to before our FIN
-    assert_eq!(t.c.state(), State::Closing);
+    assert_eq!(t.c.state(), State::SimultaneousClose);
     t.one();
     // A segment in CLOSING that does not ACK our FIN is ignored.
     t.ack().unwrap();
-    assert_eq!(t.c.state(), State::Closing);
+    assert_eq!(t.c.state(), State::SimultaneousClose);
     t.pack = t.pack.wrapping_add(1);
     t.ack().unwrap();
     assert_eq!(t.c.state(), State::TimeWait);
@@ -708,7 +714,7 @@ fn in_state(target: State) -> T {
             t.fin();
             t.one();
         }
-        State::Closing => {
+        State::SimultaneousClose => {
             t.c.close().unwrap();
             t.one();
             t.fin();
@@ -738,7 +744,7 @@ const SYNC_STATES: [State; 7] = [
     State::FinWait1,
     State::FinWait2,
     State::CloseWait,
-    State::Closing,
+    State::SimultaneousClose,
     State::LastAck,
     State::TimeWait,
 ];

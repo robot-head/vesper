@@ -35,6 +35,7 @@ use self::sys::vmm_sys::{
     write_count,
 };
 use super::install::{
+    EFAULT,
     SeccompRefused,
     SeccompStep,
     errno_of,
@@ -141,13 +142,22 @@ pub fn vmm_job(name: Str, in program: Slice[u64], context: u64) -> Result[VmmJob
         return Result::Err(VmmSpawnError::VmmSpawnResource(0));
     }
     let bytes = name.as_bytes();
-    put_word(record +% VmmRecord::ReadyDescriptor, wrapping_u64(widen_i64(ready)));
-    put_word(record +% VmmRecord::Status, 0);
-    put_word(record +% VmmRecord::Done, 0);
-    put_word(record +% VmmRecord::Context, context);
-    put_word(record +% VmmRecord::NameLow, name_word(bytes, 0));
-    put_word(record +% VmmRecord::NameHigh, name_word(bytes, WORD_BYTES));
-    put_program(record +% VmmRecord::Filter, in program);
+    if !put_word(record +% VmmRecord::ReadyDescriptor, wrapping_u64(widen_i64(ready)))
+        || !put_word(record +% VmmRecord::Status, 0)
+        || !put_word(record +% VmmRecord::Done, 0)
+        || !put_word(record +% VmmRecord::Context, context)
+        || !put_word(record +% VmmRecord::NameLow, name_word(bytes, 0))
+        || !put_word(record +% VmmRecord::NameHigh, name_word(bytes, WORD_BYTES))
+    {
+        let _ = close(ready);
+        free(record);
+        return Result::Err(VmmSpawnError::VmmSpawnResource(EFAULT));
+    }
+    if let Result::Err(failure) = put_program(record +% VmmRecord::Filter, in program) {
+        let _ = close(ready);
+        free(record);
+        return Result::Err(VmmSpawnError::VmmSpawnRefused(failure));
+    }
     Result::Ok(VmmJob { record })
 }
 
@@ -175,7 +185,9 @@ pub fn vmm_job_discard(sink job: VmmJob) eff [Ffi[vmm_sys]] {
 // and reports the outcome. `Some` of the job's context means go ahead.
 pub fn vmm_enter(job: u64) -> Option[u64] eff [Ffi[vmm_sys]] {
     let _ = prctl(PR_SET_NAME, job +% VmmRecord::NameLow, 0, 0, 0);
-    put_word(job +% VmmRecord::Tid, wrapping_u64(widen_i64(gettid())));
+    if !put_word(job +% VmmRecord::Tid, wrapping_u64(widen_i64(gettid()))) {
+        return Option::None;
+    }
     let status = match install_at(job +% VmmRecord::Filter) {
         Result::Ok(_) => STATUS_INSTALLED,
         Result::Err(refused) => {
@@ -184,12 +196,17 @@ pub fn vmm_enter(job: u64) -> Option[u64] eff [Ffi[vmm_sys]] {
             } else {
                 1
             };
-            put_word(job +% VmmRecord::Step, step);
-            put_word(job +% VmmRecord::Errno, widen_u64(refused.errno));
+            if !put_word(job +% VmmRecord::Step, step)
+                || !put_word(job +% VmmRecord::Errno, widen_u64(refused.errno))
+            {
+                return Option::None;
+            }
             STATUS_REFUSED
         }
     };
-    put_word(job +% VmmRecord::Status, status);
+    if !put_word(job +% VmmRecord::Status, status) {
+        return Option::None;
+    }
     let one: u64 = 1;
     let _ = write_count(ready_descriptor(job), in one, WORD_BYTES);
     if status == STATUS_INSTALLED {
@@ -201,8 +218,10 @@ pub fn vmm_enter(job: u64) -> Option[u64] eff [Ffi[vmm_sys]] {
 
 // The last thing the thread does: leaves `value` for `vmm_wait`.
 pub fn vmm_finish(job: u64, value: u64) eff [Ffi[vmm_sys]] {
-    put_word(job +% VmmRecord::Value, value);
-    put_word(job +% VmmRecord::Done, 1);
+    // A missing completion flag reports a failed thread to vmm_wait.
+    if put_word(job +% VmmRecord::Value, value) {
+        let _ = put_word(job +% VmmRecord::Done, 1);
+    }
 }
 
 // Waits up to `POLL_MS` for `descriptor` to be readable; a negative

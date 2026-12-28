@@ -1,0 +1,186 @@
+// The layouts of the source's `wire struct`s, which the eBPF backend reads
+// packet views by. Lowering keeps each field's value type and drops its byte
+// order, so the layouts come from the parsed module.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    FieldNode,
+    TYPE_NAMED,
+    VariantNode,
+    is_wire_bytes,
+    list_at,
+    list_len,
+    type_at,
+    wire_integer_carrier,
+};
+use @vesper/ast::wire_consts::{WIRE_CONST_CARRIER, wire_const_type};
+use @vesper/ast::wire_views::{byte_length, integer_width};
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::w;
+use @vesper/ebpf-backend::extra::{Extra, XWire, XWireField, XWireKind};
+
+// A wire struct nests a few others at most; a deeper one is a cycle.
+const MAX_NESTING: u64 = 16;
+// The end of a big-endian type's name, and the head of a signed one's.
+const BIG_ENDIAN_END: Str = "be";
+const SIGNED_HEAD: u8 = 105;
+
+// The shape of one field: what it holds, in how many bytes.
+copy struct Shape {
+    kind: XWireKind,
+    width: u64,
+    big: bool,
+    // the ast symbol of a nested struct
+    nested: u32,
+}
+
+// Adds every wire struct of `a` whose fields all have a fixed size.
+pub fn add_wires(inout extra.{wire_fields, wires}: Extra, inout names: Names, in a: Ast) {
+    for k in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(k) else {
+            continue;
+        };
+        if !adt.wire || adt.is_enum || list_len(in a, adt.generics) != 0 {
+            continue;
+        }
+        if size_of(in a, adt, MAX_NESTING).is_none() {
+            continue;
+        }
+        let field_start = extra.wire_fields.len();
+        let mut offset: u64 = 0;
+        for f in 0..field_count(in a, adt) {
+            let Option::Some(field) = field_of(in a, adt, f) else {
+                continue;
+            };
+            let Option::Some(shape) = shape_of(in a, field.ty, MAX_NESTING) else {
+                continue;
+            };
+            let nested = if shape.kind == XWireKind::XFieldNested {
+                renamed(inout names, in a, shape.nested)
+            } else {
+                0
+            };
+            extra.wire_fields.push(XWireField {
+                name: renamed(inout names, in a, field.name),
+                kind: shape.kind,
+                offset,
+                width: shape.width,
+                big: shape.big,
+                nested,
+            });
+            offset = offset +% shape.width;
+        }
+        extra.wires.push(XWire {
+            name: renamed(inout names, in a, adt.name),
+            size: offset,
+            field_start,
+            field_count: extra.wire_fields.len() -% field_start,
+        });
+    }
+}
+
+// The name `sym` of the module, in the lowered context's ids.
+fn renamed(inout names: Names, in a: Ast, sym: u32) -> u32 {
+    let mut text = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(sym), inout text);
+    names.intern(in text.as_bytes())
+}
+
+fn field_count(in a: Ast, adt: AdtNode) -> u64 {
+    if list_len(in a, adt.variants) == 0 {
+        return 0;
+    }
+    let at = idx_from_raw[VariantNode](list_at(in a, adt.variants, 0));
+    match a.variants.get(at) {
+        Option::Some(variant) => list_len(in a, variant.fields),
+        Option::None => 0,
+    }
+}
+
+fn field_of(in a: Ast, adt: AdtNode, f: u64) -> Option[FieldNode] {
+    let at = idx_from_raw[VariantNode](list_at(in a, adt.variants, 0));
+    let variant = a.variants.get(at)?;
+    a.fields.get(idx_from_raw[FieldNode](list_at(in a, variant.fields, f)))
+}
+
+// The bytes of wire struct `adt`, or None when a field has no fixed size.
+fn size_of(in a: Ast, adt: AdtNode, depth: u64) -> Option[u64] {
+    let mut size: u64 = 0;
+    for f in 0..field_count(in a, adt) {
+        let field = field_of(in a, adt, f)?;
+        let shape = shape_of(in a, field.ty, depth)?;
+        size = size +% shape.width;
+    }
+    Option::Some(size)
+}
+
+fn shape_of(in a: Ast, ty: u32, depth: u64) -> Option[Shape] {
+    // a `const` field holds its declared integer or bytes
+    let ty = match wire_const_type(in a, ty) {
+        Option::Some(constant) => list_at(in a, constant.b, WIRE_CONST_CARRIER),
+        Option::None => ty,
+    };
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED {
+        return Option::None;
+    }
+    if is_wire_bytes(in a, node.a) {
+        let width = byte_length(in a, node.b)?;
+        return Option::Some(Shape { kind: XWireKind::XFieldBytes, width, big: false, nested: 0 });
+    }
+    if list_len(in a, node.b) != 0 {
+        return Option::None;
+    }
+    let mut spelled = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(node.a), inout spelled);
+    // the value type of a type that names its byte order
+    let carrier = wire_integer_carrier(in a, node.a);
+    let explicit = !carrier.is_empty();
+    let value = if explicit { carrier } else { spelled.as_str() };
+    let width = integer_width(in value);
+    if width != 0 {
+        let signed = value.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
+        let kind = if signed {
+            XWireKind::XFieldSigned
+        } else {
+            XWireKind::XFieldUnsigned
+        };
+        let big = explicit && ends_big(in spelled.as_str());
+        return Option::Some(Shape { kind, width, big, nested: 0 });
+    }
+    if depth == 0 {
+        return Option::None;
+    }
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if adt.name == node.a && adt.wire && !adt.is_enum {
+                let width = size_of(in a, adt, depth -% 1)?;
+                return Option::Some(Shape {
+                    kind: XWireKind::XFieldNested,
+                    width,
+                    big: false,
+                    nested: node.a,
+                });
+            }
+        }
+    }
+    Option::None
+}
+
+fn ends_big(in name: Str) -> bool {
+    let bytes = name.as_bytes();
+    let tail = BIG_ENDIAN_END.as_bytes();
+    if bytes.len() < tail.len() {
+        return false;
+    }
+    let start = bytes.len() -% tail.len();
+    for i in 0..tail.len() {
+        if bytes.try_get(start +% i) != tail.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
