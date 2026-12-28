@@ -7697,7 +7697,7 @@ let task = kernel_next_task_choosing(inout kernel, FuzzSource::draw_schedule(1))
 
 The evaluator also runs a tape symbolically. Each of its first 64 value choices is a bit vector, and the arithmetic on integers up to 64 bits and on `bool`, the comparisons, casts and patterns that depend on those choices, with the `assume_guard` conditions and the `bool` it returns, form the path the case takes. For a tape that reaches a new branch, the fuzzer turns each branch of its path the other way and solves for choices that follow it, with `@vesper/sundance`'s bit-vector circuits and SAT search, so a guard such as `x *% 3 +% 7 == 1000` is passed too. Every other operation, signed division and remainder among them, keeps the value the run computed. A branch whose circuit passes the size or search limit, or that shifts a signed value right by a drawn amount, is left to mutation.
 
-`--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters.
+`--native`, `--native-coverage`, `--mpk`, `--differential`, `--regressions` and `vesper verify --refute` take a target with scalar parameters. A scalar parameter is a `bool` or an integer of at most 64 bits. A scalar target whose result is `bool` fails when it returns `false`, except under `--differential`, where it fails when the two results differ.
 
 A file under a package's `src/` that has `use` imports is checked and run as a module of that package, so its target may call what it imports. `--native` and `--native-coverage` take a file that imports no package.
 
