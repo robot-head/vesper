@@ -563,6 +563,13 @@ mark them:
   row there to differ, and names a row that starts to match
   (`cli declined row 7 now matches the recording: move it to cli.calls`).
 
+A row of either form also ends with a result token `a<16 hex digits>`, the
+digest of the status, standard output and standard error that the compiler
+gives today. The row fails when the answer changes while still differing from
+the recording, and when the token is missing. The failure prints
+`cli row's answer token: a...`: check the new answer, then put that token in the
+row.
+
 A row that cannot run at all (no scratch directory, fixture files not written,
 compiler not started) is not a decline: it fails the replay.
 
@@ -677,5 +684,10 @@ Make the fields `pub` in the library when the replay must check them.
 With `BASE_SHA` set, as in pull request CI, the task runs a library replay
 only when a file it depends on changed since the merge base: its own package,
 the packages its `Loom.toml` reaches, or `.aspect/goldens.axl`. The
-command-line replays always run. Without `BASE_SHA` every replay runs. Keep
+command-line replays always run. A change to `packages/vesper-cli` or a
+package it reaches also runs a fixed sample of `tests/executable` programs
+(`_COMPILER_SAMPLE`), since no program depends on the compiler that builds it.
+Without `BASE_SHA` every replay runs: every `tests/cli` driver, every package
+with recorded data and every `tests/executable` program, except those in
+`_NOT_REPLAYED`. Keep
 the rows per function low: each replayed row is CI time.

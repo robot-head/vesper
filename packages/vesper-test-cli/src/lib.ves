@@ -28,8 +28,10 @@
 //
 // A row may end with a result token, `d<issue>` (decimal): the answer was
 // recorded from the Rust compiler and the Vesper compiler does not give it yet (an
-// expected decline, #7324). Such a row must still differ; when the compiler
-// starts to answer it, the replay says so and fails, and the token goes.
+// expected decline, #7324). Such a row also holds `a<digest>`, the answer the
+// Vesper compiler gives today, and must give it; when the compiler starts to give
+// the recorded answer, the replay says so and fails, and both tokens go. A row
+// whose answer is neither is named with the `a` token of what it got.
 //
 // The recordings describe x86-64 Linux. On an AArch64 Linux host a row that names no
 // `--target`, and a row that builds or runs a program there, builds for the host: the host's
@@ -121,6 +123,13 @@ const OUTCOME_DIFFERED: u64 = 1;
 const OUTCOME_FAILED: u64 = 2;
 // The row describes another host.
 const OUTCOME_OTHER_HOST: u64 = 3;
+// The output was not the recorded one but the one the row's `a` token holds.
+const OUTCOME_ANSWERED: u64 = 4;
+// How `same_output` found a row's output.
+const OUTPUT_DIFFERS: u64 = 0;
+const OUTPUT_RECORDED: u64 = 1;
+const OUTPUT_ANSWER: u64 = 2;
+const OUTPUT_BOTH: u64 = 3;
 const NUL: u8 = 0;
 const LINE_FEED: u8 = 10;
 const SLASH: u8 = 47;
@@ -141,8 +150,9 @@ const RESULT_STDOUT: u64 = 1;
 const RESULT_STDERR: u64 = 2;
 const RESULT_MARKED: u64 = 3;
 // The result tokens after the three always there: at most this many.
-const RESULT_MARKED_LAST: u64 = 5;
+const RESULT_MARKED_LAST: u64 = 7;
 const DECLINED_MARK: u8 = 100;
+const ANSWER_MARK: u8 = 97;
 const OUTPUTS_MARK: u8 = 111;
 // `p` forbids unrecorded deletions. A name after `p` also pins that file's identity
 // and permissions. `r` sets the named file read-only before pinning it.
@@ -883,7 +893,7 @@ fn same_output(
     status_only: bool,
     host_terms: bool,
     report: bool,
-) -> bool eff [Ffi[StdFs]] {
+) -> u64 eff [Ffi[StdFs]] {
     let (a, b) = result_at(in text, in ix, c, RESULT_STATUS);
     let (e, f) = result_at(in text, in ix, c, RESULT_STDOUT);
     let (g, h) = result_at(in text, in ix, c, RESULT_STDERR);
@@ -907,7 +917,18 @@ fn same_output(
         || same_text(in got_out.as_slice(), in expected_out.as_slice(), host_terms);
     let err_same = status_only
         || same_text(in got_err.as_slice(), in expected_err.as_slice(), host_terms);
-    if report && !(status_same && out_same && err_same) {
+    let recorded = status_same && out_same && err_same;
+    let today = answer_of(
+        status,
+        in got_out.as_slice(),
+        in got_err.as_slice(),
+        status_only,
+        host_terms,
+    );
+    let (ta, tb) = marked_result(in text, in ix, c, ANSWER_MARK);
+    let answered = ta < tb && text[(ta +% 1)..tb].eq(in today.as_slice());
+    if report && !recorded && !answered {
+        report_answer(in today.as_slice());
         report_difference(
             status_same,
             out_same,
@@ -916,7 +937,62 @@ fn same_output(
             in got_err.as_slice(),
         );
     }
-    status_same && out_same && err_same
+    match (recorded, answered) {
+        (true, true) => OUTPUT_BOTH,
+        (true, false) => OUTPUT_RECORDED,
+        (false, true) => OUTPUT_ANSWER,
+        (false, false) => OUTPUT_DIFFERS,
+    }
+}
+
+// The digest an `a` token holds: of the exit status and, unless the row compares the status
+// only, both output streams in recorded terms.
+fn answer_of(
+    status: i64,
+    in stdout: Slice[u8],
+    in stderr: Slice[u8],
+    status_only: bool,
+    host_terms: bool,
+) -> ChunkSeq[u8] {
+    let mut answer = ChunkSeq::new[u8]();
+    append_decimal(inout answer, wrapping_u64(status));
+    if !status_only {
+        let out_text = if host_terms {
+            in_recorded_terms(in stdout)
+        } else {
+            copied_bytes(in stdout)
+        };
+        let err_text = if host_terms {
+            in_recorded_terms(in stderr)
+        } else {
+            copied_bytes(in stderr)
+        };
+        answer.push(NUL);
+        answer.extend(in out_text.as_slice());
+        answer.push(NUL);
+        answer.extend(in err_text.as_slice());
+    }
+    hash_text(in answer.as_slice())
+}
+
+fn copied_bytes(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in data);
+    copy
+}
+
+// Says on standard error the `a` token of what a row that differed got.
+fn report_answer(in today: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut note = ChunkSeq::new[u8]();
+    note.extend(in "cli row's answer token: a".as_bytes());
+    note.extend(in today);
+    note.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in note.as_slice());
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
 }
 
 // Says on standard error which parts of a row differed, and what came out.
@@ -1531,7 +1607,7 @@ fn replay_in(
                 }
             }
             let digest = learn_digest(in directory.as_str());
-            let same = same_output(
+            let found = same_output(
                 output,
                 status.code,
                 in text,
@@ -1544,7 +1620,7 @@ fn replay_in(
                 host_terms,
                 report,
             );
-            if same
+            let recorded = (found == OUTPUT_RECORDED || found == OUTPUT_BOTH)
                 && outputs_match(
                     in directory.as_str(),
                     in repo,
@@ -1555,9 +1631,11 @@ fn replay_in(
                     c,
                     host_terms,
                     report,
-                )
-            {
+                );
+            if recorded {
                 OUTCOME_MATCHED
+            } else if found == OUTPUT_ANSWER || found == OUTPUT_BOTH {
+                OUTCOME_ANSWERED
             } else {
                 OUTCOME_DIFFERED
             }
@@ -1910,7 +1988,8 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
         let i = rows.try_get(k).unwrap_or(0);
         let issue = declined_issue(in text, in ix, call(in ix, i));
         let outcome = outcomes.try_get(k).unwrap_or(OUTCOME_FAILED);
-        if outcome == OUTCOME_FAILED || (issue == 0 && !agrees(outcome)) {
+        let unanswered = issue != 0 && outcome == OUTCOME_DIFFERED;
+        if outcome == OUTCOME_FAILED || unanswered || (issue == 0 && !agrees(outcome)) {
             report_row(i);
             all_match = false;
         } else if issue != 0 && outcome == OUTCOME_MATCHED {
@@ -1923,7 +2002,7 @@ pub fn replay_all(in compiler: Str, in repo: Str, in text: Slice[u8], least: u64
 
 // Replays the rows of a golden of expected declines (#7324): commands that
 // the compiler under test is known not to answer as the Rust compiler did.
-// Every row must still differ; one that now matches is named on standard
+// Every row must still give the answer its `a` token holds; one that now matches is named on standard
 // error, to be moved to the golden of rows that match. A row that could not
 // be run (the scratch directory, its files or the compiler) fails the replay
 // and is named as a row that differs. False if there are fewer than `least` rows.
@@ -1937,7 +2016,7 @@ pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], least
         in ix,
         0,
         call_count(in ix),
-        false,
+        true,
     );
     let mut all_differ = true;
     for k in 0..rows.len() {
@@ -1946,7 +2025,7 @@ pub fn replay_declined(in compiler: Str, in repo: Str, in text: Slice[u8], least
         if outcome == OUTCOME_MATCHED {
             report_matched(i);
             all_differ = false;
-        } else if outcome == OUTCOME_FAILED {
+        } else if outcome == OUTCOME_FAILED || outcome == OUTCOME_DIFFERED {
             report_row(i);
             all_differ = false;
         }
