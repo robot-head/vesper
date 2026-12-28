@@ -18,8 +18,8 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'wasmtime-c-api.ps1')
 
 $bindingsPackage = 'tests/wasmtime/components'
-# These two programs are given an empty directory to build a tree in.
-$treePackages = @('tests/wasmtime/wasi', 'tests/wasmtime/loom')
+# These programs are given an empty directory to build a tree in.
+$treePackages = @('tests/wasmtime/wasi', 'tests/wasmtime/loom', 'tests/wasmtime/host-files-limits')
 $nexusHostPackage = 'tests/wasmtime/nexus-host'
 
 $compilerPath = (Resolve-Path -LiteralPath $Compiler).Path

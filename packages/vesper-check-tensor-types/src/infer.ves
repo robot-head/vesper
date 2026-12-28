@@ -1,7 +1,25 @@
 // Shape inference and the static tensor rules (src/tensor_types/infer.rs):
 // signatures, obligations, the body checker and `analyze`.
 
-use @vesper/ast::{Ast, PatNode, expr_at, list_at, list_len, lit_at, pat_at, type_at};
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ARRAY_LITERAL,
+    AssocBindNode,
+    Ast,
+    ConfNode,
+    ITEM_CONSTANT,
+    PatNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    TraitRefNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    pat_at,
+    type_at,
+};
 use @vesper/check-data::names::OR_PATTERN;
 use @vesper/check-data::util::{
     add,
@@ -44,6 +62,7 @@ use self::state::{
     ty_named,
     ty_pair,
     has_tensor,
+    holds_tensor,
     err_code,
     diag_same,
 };
@@ -58,6 +77,8 @@ use self::kinds::{
     collect_kinds,
     collect_row_kinds,
     confn,
+    declared_ty,
+    declares_shaped_adt,
     diag_truncate_to,
     effdecln,
     effectn,
@@ -69,12 +90,14 @@ use self::kinds::{
     finish_diag,
     fnn,
     fns_mention,
+    fns_mention_dim_adt,
     function_mentions,
     genericn,
     impln,
     is_block,
     item_at,
     mark_blocks,
+    mentions_dim_adt,
     nm,
     paramn,
     push_diag,
@@ -88,6 +111,7 @@ use self::kinds::{
     stmtn,
     traitn,
     type_mentions,
+    used_as_shape,
     uses_clear,
     variantn,
 };
@@ -119,6 +143,8 @@ use self::codes::{
     ARG_DIM,
     ARG_DTYPE,
     ARG_TY,
+    CLAUSE_SEPARATOR,
+    CLAUSE_SEPARATOR_BYTE,
     CLOSE_BRACKET,
     CLOSE_PAREN,
     C_DIM,
@@ -143,6 +169,8 @@ use self::codes::{
     DT_VAR,
     DT_VAR_BIT,
     ELAB_DIMS,
+    ELAB_METHOD,
+    ELAB_REMOVED,
     ELAB_SHAPE,
     EX_ASSIGN,
     EX_BINARY,
@@ -175,17 +203,23 @@ use self::codes::{
     KD_DIM,
     KD_DTYPE,
     KD_NONE,
+    KD_TYPE,
     KV_ARGS,
     LIT_BOOL,
     LIT_FLOAT,
     LIT_INT,
     LIT_WIDE_INT,
+    METHOD_INHERENT,
+    METHOD_TRAIT,
     MODE_LINEAR,
+    NEVER_TYPE,
     NONE,
+    NONE64,
     OB_DIVIDES,
     OB_EVEN,
     OB_FAILED,
     PAIR,
+    PATH_SEPARATOR,
     PATH_SEPARATOR_LEN,
     PAT_BIND,
     PAT_CONSTRUCTOR,
@@ -197,6 +231,7 @@ use self::codes::{
     T_BASE,
     T_FN,
     T_LEASE,
+    T_NEVER,
     T_SEQ,
     T_TENSOR,
     T_TUPLE,
@@ -482,10 +517,65 @@ fn set_scope_from(
     }
 }
 
+const DIM_IN_EFFECT_ARG: Str = "an effect's type argument may not take a type with dimension parameters; name the type in the operation instead";
+const DIM_IN_TRAIT_METHOD: Str = "a trait method may not take a dimension parameter; use an `impl` method or a top-level function";
+const DIM_UNLIKE_TRAIT: Str = "this method's dimensions differ from those of the trait's method";
+const DIM_BY_PATH: Str = "call this method on its value: a path through a trait or model loses its result's dimensions";
+const DIM_ELEMENTS_DIFFER: Str = "these elements have different dimensions; take them by a literal index";
+const DIM_CONTESTED_METHOD: Str = "conformances give this method different signatures, so a call by name cannot tell which dimensions it has";
+// The type a projection such as `Self::Out` parses to, with the arguments
+// `[Self, Trait, Name]`.
+const PROJECTION_TYPE: Str = "$projection";
+const PROJECTION_ARGS: u64 = 3;
+const PROJECTION_ASSOC: u64 = 2;
+const DIM_THROUGH_BOUND: Str = "a trait method whose result has dimensions cannot be called through a generic bound; call it on the concrete type";
+const DIM_FROM_TRAIT_METHOD: Str = "a trait method has no value for its type's dimensions, so it cannot call a function that takes them; use an `impl` method or a top-level function";
+const SPECIALIZED_TARGET: Str = "a trait implementation gives each dimension and dtype argument of its target a parameter of its own, because a generic bound does not carry them; use an `impl` block for particular dimensions";
+
+// The type written for a parameter; a method's bare `self` has its block's
+// target.
+fn param_type(in ctx: Cx, in ast: Ast, param_id: u32, in state: St) -> u32 {
+    let param = paramn(in ast, param_id);
+    if ctx.self_ty != NONE
+        && nm(in state, param.name) == ctx.self_param_name
+        && type_at(in ast, param.ty).kind != TYPE_NAMED
+    {
+        return ctx.self_ty;
+    }
+    param.ty
+}
+
 // `signature`: adds the function's signature, or pushes its diagnostic.
 fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
+    let name = nm(in state, fnn(in ast, fn_id).name);
+    let row = signature_as(inout state, inout ctx, in ast, fn_id, name, 0, false);
+    if row != NONE {
+        set32(inout ctx.sig_rows, name, row);
+    }
+}
+
+// The signature row of the function `fn_id` under `name`, whose generics
+// follow those of `outer` (an effect's, for its operation, which then must be
+// types, or an `impl` block's, for its method), or NONE after its diagnostic.
+// A `self` written without a type has the block's target, `ctx.self_ty`.
+fn signature_as(
+    inout state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    fn_id: u32,
+    name: u32,
+    outer: u32,
+    outer_types_only: bool,
+) -> u32 {
     let func = fnn(in ast, fn_id);
     let mut names = take_vector[u32](inout state.vectors.ids);
+    for i in 0..list_len(in ast, outer) {
+        let generic = genericn(in ast, list_at(in ast, outer, i));
+        if !generic.row {
+            names.push(nm(in state, generic.name));
+        }
+    }
+    let outer_count = names.len();
     for i in 0..list_len(in ast, func.generics) {
         let generic = genericn(in ast, list_at(in ast, func.generics, i));
         if !generic.row {
@@ -496,12 +586,8 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     ctx.generic_set.extend(in names.as_slice());
     uses_clear(inout ctx);
     for i in 0..list_len(in ast, func.params) {
-        collect_kinds(
-            in state,
-            inout ctx,
-            in ast,
-            paramn(in ast, list_at(in ast, func.params, i)).ty,
-        );
+        let written = param_type(in ctx, in ast, list_at(in ast, func.params, i), in state);
+        collect_kinds(in state, inout ctx, in ast, written);
     }
     collect_kinds(in state, inout ctx, in ast, func.result);
     collect_row_kinds(in state, inout ctx, in ast, func.effects);
@@ -510,15 +596,27 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     let end = widen_u64(func.end);
     if !resolve_kinds(inout state, in ctx, in names, inout kinds) {
         err_last(inout state, C_KIND, start, end);
-        return;
+        return NONE;
+    }
+    for i in 0..outer_count {
+        if outer_types_only && u8_at(in kinds, i) != KD_TYPE {
+            err_s(
+                inout state,
+                C_UNSUPPORTED,
+                start,
+                end,
+                in "an effect may not take a dimension parameter; give it to the operation",
+            );
+            return NONE;
+        }
     }
     set_scope_from(inout ctx, in names, in kinds);
-    let name = nm(in state, func.name);
     let mut param_tys = take_vector[u32](inout state.vectors.ids);
     let mut param_passes = take_vector[u8](inout state.vectors.bytes);
     for i in 0..list_len(in ast, func.params) {
         let param = paramn(in ast, list_at(in ast, func.params, i));
-        let param_ty = scope_ty(inout state, in ctx, in ast, param.ty);
+        let written = param_type(in ctx, in ast, list_at(in ast, func.params, i), in state);
+        let param_ty = declared_ty(inout state, in ctx, in ast, written);
         if param_ty == NONE {
             let code = err_code(in state);
             let message_start = state.diag_text.len();
@@ -533,12 +631,12 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 (widen_u64(param.end)),
                 message_start,
             );
-            return;
+            return NONE;
         }
         param_tys.push(param_ty);
         param_passes.push(param.pass);
     }
-    let result = scope_ty(inout state, in ctx, in ast, func.result);
+    let result = declared_ty(inout state, in ctx, in ast, func.result);
     if result == NONE {
         let code = err_code(in state);
         let message_start = state.diag_text.len();
@@ -547,7 +645,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
         put(inout state.diag_text, in "': ");
         state.diag_text.extend(in state.err.as_slice());
         finish_diag(inout state, code, start, end, message_start);
-        return;
+        return NONE;
     }
     let mut pool: u8 = 0;
     let mut pool_kv_heads: u32 = 0;
@@ -555,6 +653,14 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     if func.effects != NONE {
         let row = effectsn(in ast, func.effects);
         for i in 0..list_len(in ast, row.instances) {
+            refuse_dim_argument(
+                inout state,
+                in ctx,
+                in ast,
+                list_at(in ast, row.instances, i),
+                start,
+                end,
+            );
             let effect = effectn(in ast, list_at(in ast, row.instances, i));
             if nm(in state, effect.name) == state.kv_pool_name
                 && list_len(in ast, effect.args) > 0
@@ -567,7 +673,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                         end,
                         in "KvCachePool takes two dimensions: KvCachePool[KvHeads, HeadDim]",
                     );
-                    return;
+                    return NONE;
                 }
                 let kv_heads = scope_dim(
                     inout state,
@@ -577,7 +683,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 );
                 if kv_heads == NONE {
                     err_last(inout state, C_KIND, start, end);
-                    return;
+                    return NONE;
                 }
                 let head_dim = scope_dim(
                     inout state,
@@ -587,7 +693,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 );
                 if head_dim == NONE {
                     err_last(inout state, C_KIND, start, end);
-                    return;
+                    return NONE;
                 }
                 pool = 1;
                 pool_kv_heads = kv_heads;
@@ -617,7 +723,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
         start,
         end,
     );
-    set32(inout ctx.sig_rows, name, row);
+    row
 }
 
 // ----- ADT infos --------------------------------------------------------------------------
@@ -658,6 +764,22 @@ fn adt_with_variant(in state: St, in ctx: Cx, variant: u32, enums: bool) -> u32 
         }
     }
     NONE
+}
+
+// The info row of the enum that the path `name` gives the variant `variant`,
+// or of the first enum that has one where the path names none, or NONE.
+fn variant_enum(inout state: St, in ctx: Cx, name: u32, variant: u32) -> u32 {
+    if name != variant {
+        let tail = state.names.size(variant) +% PATH_SEPARATOR_LEN;
+        let cut = state.names.size(name) -% tail;
+        let qualifier = name_prefix(inout state, name, cut);
+        let named = last_segment(inout state, qualifier);
+        let row = at32(in ctx.info_rows, named);
+        if row != NONE && info_variant(in state, in ctx, row, variant) != NONE {
+            return row;
+        }
+    }
+    adt_with_variant(in state, in ctx, variant, true)
 }
 
 // `adt_subst(info, args)` of an Adt type `ty`.
@@ -732,7 +854,7 @@ fn adt_infos(inout state: St, inout ctx: Cx, in ast: Ast) {
                     ctx.variant_field_tys.push(wire_ty);
                     continue;
                 }
-                let field_ty = scope_ty(inout state, in ctx, in ast, field.ty);
+                let field_ty = declared_ty(inout state, in ctx, in ast, field.ty);
                 if field_ty != NONE {
                     let field_kind = ty_node(in state, field_ty).kind;
                     if adt.mode != MODE_LINEAR && (field_kind == T_LEASE || field_kind == T_SEQ) {
@@ -850,16 +972,121 @@ fn lookup(in ctx: Cx, name: u32) -> u32 {
     }
 }
 
-// `Body::expect`.
-fn expect(
+// Whether `got` leaves unknown a part of `want` that has dimensions.
+fn hides_dims(in state: St, want: u32, got: u32) -> bool {
+    if !has_tensor(in state, want) {
+        return false;
+    }
+    let wanted = ty_node(in state, want);
+    let found = ty_node(in state, got);
+    if found.kind == T_UNKNOWN {
+        return true;
+    }
+    if wanted.kind != found.kind || wanted.arity != found.arity {
+        return false;
+    }
+    if wanted.kind == T_ADT && wanted.primary == found.primary {
+        for i in 0..widen_u64(wanted.arity) {
+            if ty_item(in state, want, i *% PAIR) == ARG_TY
+                && hides_dims(
+                    in state,
+                    ty_item(in state, want, inc(i *% PAIR)),
+                    ty_item(in state, got, inc(i *% PAIR)),
+                )
+            {
+                return true;
+            }
+        }
+    } else if wanted.kind == T_TUPLE || wanted.kind == T_FN {
+        for i in 0..widen_u64(wanted.arity) {
+            if hides_dims(in state, ty_item(in state, want, i), ty_item(in state, got, i)) {
+                return true;
+            }
+        }
+        return wanted.kind == T_FN && hides_dims(in state, wanted.secondary, found.secondary);
+    }
+    false
+}
+
+// Writes what the expression `value` is, for a message about it.
+fn put_value(in state: St, inout r#out: ChunkSeq[u8], in ast: Ast, value: u32) {
+    if value == NONE {
+        put(inout r#out, in "this value");
+        return;
+    }
+    let node = expr_at(in ast, value);
+    if node.kind == EX_NAME {
+        r#out.push(APOSTROPHE);
+        state.names.write(nm(in state, node.a), inout r#out);
+        r#out.push(APOSTROPHE);
+    } else if node.kind == EX_FIELD {
+        put(inout r#out, in "the field '");
+        state.names.write(nm(in state, node.b), inout r#out);
+        r#out.push(APOSTROPHE);
+    } else if node.kind == EX_CALL {
+        let callee = expr_at(in ast, node.a);
+        if callee.kind == EX_NAME {
+            put(inout r#out, in "the result of '");
+            state.names.write(nm(in state, callee.a), inout r#out);
+            r#out.push(APOSTROPHE);
+        } else if callee.kind == EX_FIELD {
+            put(inout r#out, in "the result of the method '");
+            state.names.write(nm(in state, callee.b), inout r#out);
+            r#out.push(APOSTROPHE);
+        } else {
+            put(inout r#out, in "the result of this call");
+        }
+    } else if node.kind == EX_INDEX {
+        put(inout r#out, in "this element");
+    } else {
+        put(inout r#out, in "this expression");
+    }
+}
+
+// Refuses the value of the expression `value`, whose type cannot be worked out
+// where `want` has dimensions to check. A value that already has a diagnostic
+// of its own gets no second one.
+fn refuse_untyped(
     inout state: St,
-    in ctx: Cx,
-    expected: u32,
-    actual: u32,
+    in ast: Ast,
+    want: u32,
+    value: u32,
     start: u64,
     end: u64,
     in context: ChunkSeq[u8],
 ) {
+    for i in 0.. state.diag_codes.len() {
+        if u64_at(in state.diag_starts, i) >= start && u64_at(in state.diag_ends, i) <= end {
+            return;
+        }
+    }
+    let mut message = take_vector[u8](inout state.vectors.bytes);
+    message.extend(in context.as_slice());
+    put(inout message, in ": cannot work out the type of ");
+    put_value(in state, inout message, in ast, value);
+    put(inout message, in ", so its dimensions cannot be checked against ");
+    put_ty(in state, inout message, want);
+    push_diag(inout state, C_INFER, start, end, in message);
+    return_vector[u8](inout state.vectors.bytes, sink message);
+}
+
+// `Body::expect`: the type `actual` of the expression `value` (NONE where there
+// is none) against `expected`.
+fn expect(
+    inout state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    expected: u32,
+    actual: u32,
+    value: u32,
+    start: u64,
+    end: u64,
+    in context: ChunkSeq[u8],
+) {
+    if hides_dims(in state, expected, actual) {
+        refuse_untyped(inout state, in ast, expected, value, start, end, in context);
+        return;
+    }
     let mut subst = subst_new();
     let code = unify_settle(inout state, inout subst, expected, actual);
     if code != 0 {
@@ -882,15 +1109,17 @@ fn expect(
 fn expect_s(
     inout state: St,
     in ctx: Cx,
+    in ast: Ast,
     expected: u32,
     actual: u32,
+    value: u32,
     start: u64,
     end: u64,
     in context: Str,
 ) {
     let mut context_bytes = ChunkSeq::new[u8]();
     put(inout context_bytes, in context);
-    expect(inout state, in ctx, expected, actual, start, end, in context_bytes);
+    expect(inout state, in ctx, in ast, expected, actual, value, start, end, in context_bytes);
 }
 
 fn ob_all_dims(in state: St, in ctx: Cx, dim: u32) -> bool {
@@ -991,17 +1220,97 @@ fn no_operator(inout state: St, ty: u32, start: u64, end: u64) {
 fn join(
     inout state: St,
     in ctx: Cx,
+    in ast: Ast,
     lhs: u32,
     rhs: u32,
+    value: u32,
     start: u64,
     end: u64,
     in what: Str,
 ) -> u32 {
+    if lhs == state.never {
+        return rhs;
+    }
+    if rhs == state.never {
+        return lhs;
+    }
+    // Either side may be the one whose type cannot be worked out.
+    if hides_dims(in state, rhs, lhs) {
+        let mut context = ChunkSeq::new[u8]();
+        put(inout context, in what);
+        refuse_untyped(inout state, in ast, rhs, NONE, start, end, in context);
+        return rhs;
+    }
     if lhs == state.unknown {
         return rhs;
     }
-    expect_s(inout state, in ctx, lhs, rhs, start, end, in what);
-    lhs
+    expect_s(inout state, in ctx, in ast, lhs, rhs, value, start, end, in what);
+    merged(inout state, lhs, rhs)
+}
+
+// Whether `ty` is yet to be settled: no value, or a type variable of its own.
+fn open_type(in state: St, ty: u32) -> bool {
+    let node = ty_node(in state, ty);
+    node.kind == T_NEVER
+        || (node.kind == T_VAR
+            && state.names.size(node.primary) > 0
+            && state.names.byte(node.primary, 0) == QUESTION)
+}
+
+// Whether `dim`, or `dtype` below, is a variable made for a value that holds
+// nothing, as `None` is.
+fn open_dim(in state: St, dim: u32) -> bool {
+    let node = dim_node(in state, dim);
+    node.factor_count == 1
+        && node.coeff == 1
+        && state.names.size(dim_var_at(in state, dim, 0)) > 0
+        && state.names.byte(dim_var_at(in state, dim, 0), 0) == QUESTION
+}
+
+fn open_dtype(in state: St, dtype: u32) -> bool {
+    if dtype < DT_BLOCK || (dtype & DT_VAR_BIT) != DT_VAR_BIT {
+        return false;
+    }
+    let name = (dtype -% DT_BLOCK) >> 1;
+    state.names.size(name) > 0 && state.names.byte(name, 0) == QUESTION
+}
+
+// `first` with the parts it leaves open taken from `second`, which agrees with
+// it, so that `None` on one branch keeps the dimensions of `Some` on another.
+fn merged(inout state: St, first: u32, second: u32) -> u32 {
+    if open_type(in state, first) {
+        return second;
+    }
+    let ours = ty_node(in state, first);
+    let theirs = ty_node(in state, second);
+    let tuples = ours.kind == T_TUPLE && theirs.kind == T_TUPLE;
+    let adts = ours.kind == T_ADT && theirs.kind == T_ADT && ours.primary == theirs.primary;
+    if ours.arity != theirs.arity || !(tuples || adts) {
+        return first;
+    }
+    let mut items = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(ours.arity) {
+        if tuples {
+            let left = ty_item(in state, first, i);
+            let right = ty_item(in state, second, i);
+            items.push(merged(inout state, left, right));
+        } else {
+            let tag = ty_item(in state, first, i *% PAIR);
+            let left = ty_item(in state, first, inc(i *% PAIR));
+            let right = ty_item(in state, second, inc(i *% PAIR));
+            items.push(tag);
+            if tag == ARG_TY {
+                items.push(merged(inout state, left, right));
+            } else if (tag == ARG_DIM && open_dim(in state, left))
+                || (tag == ARG_DTYPE && open_dtype(in state, left))
+            {
+                items.push(right);
+            } else {
+                items.push(left);
+            }
+        }
+    }
+    mk_ty(inout state, ours.kind, ours.primary, ours.secondary, in items)
 }
 
 // `Body::opaque`.
@@ -1024,15 +1333,16 @@ fn opaque(
     end: u64,
     in what: Str,
 ) -> bool {
-    let base_name = last_segment(inout state, name);
-    if base_name == state.tensor_name
-        || base_name == state.lease_name
-        || base_name == state.seq_name
-        || base_name == state.dims_name
+    // A name behind a path, such as a variant `Token::Dims`, is a declared one
+    // that only shares its last part with a built-in type.
+    if name == state.tensor_name
+        || name == state.lease_name
+        || name == state.seq_name
+        || name == state.dims_name
     {
         let message_start = state.diag_text.len();
         state.diag_text.push(APOSTROPHE);
-        state.names.write(base_name, inout state.diag_text);
+        state.names.write(name, inout state.diag_text);
         put(
             inout state.diag_text,
             in "' values are created and consumed only by Tensor and KvCachePool operations; a source program cannot ",
@@ -1175,19 +1485,18 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
             let at = last_binding(in first_names, name);
             let original = u32_at(in first_tys, at);
             let actual = u32_at(in tys, k);
-            if original == state.unknown {
-                let _ = first_tys.try_set(at, actual);
-            } else {
-                expect_s(
-                    inout state,
-                    in ctx,
-                    original,
-                    actual,
-                    widen_u64(choice.start),
-                    widen_u64(choice.end),
-                    in "or-pattern binding",
-                );
-            }
+            let joined = join(
+                inout state,
+                in ctx,
+                in ast,
+                original,
+                actual,
+                NONE,
+                widen_u64(choice.start),
+                widen_u64(choice.end),
+                in "or-pattern binding",
+            );
+            let _ = first_tys.try_set(at, joined);
         }
         return_vector[u32](inout state.vectors.ids, sink names);
         return_vector[u32](inout state.vectors.ids, sink tys);
@@ -1258,6 +1567,46 @@ fn field_index(in state: St, field_name: u32) -> u64 {
         value = (value *% DECIMAL) +% (widen_u64(byte) -% widen_u64(DIGIT_ZERO));
     }
     value
+}
+
+// The type of an element of the array or tuple `ty`: the one a literal `index`
+// names (NONE where there is none to read), or else the first, which every
+// element of an array shares. Elements that differ in their dimensions can
+// only be taken one by one. `other` when `ty` is no tuple.
+fn element_of(
+    inout state: St,
+    in ast: Ast,
+    ty: u32,
+    index: u32,
+    other: u32,
+    start: u64,
+    end: u64,
+) -> u32 {
+    let node = ty_node(in state, ty);
+    if node.kind != T_TUPLE || node.arity == 0 {
+        return other;
+    }
+    if index != NONE {
+        let written = expr_at(in ast, index);
+        if written.kind == EX_LITERAL {
+            let lit = lit_at(in ast, written.a);
+            if lit.kind == LIT_INT && !lit.neg && lit.bits < widen_u64(node.arity) {
+                return ty_item(in state, ty, lit.bits);
+            }
+        }
+    }
+    let first = ty_item(in state, ty, 0);
+    let mut differ = false;
+    let mut dimensioned = false;
+    for i in 0..widen_u64(node.arity) {
+        let item = ty_item(in state, ty, i);
+        differ = differ || item != first;
+        dimensioned = dimensioned || has_tensor(in state, item);
+    }
+    if differ && dimensioned {
+        err_s(inout state, C_SHAPE, start, end, in DIM_ELEMENTS_DIFFER);
+    }
+    first
 }
 
 // `Body::field`.
@@ -1512,6 +1861,21 @@ fn struct_literal(
         }
         let want = sub_ty_or(inout state, in subst, field_ty, state.unknown);
         let got = expr(inout state, inout ctx, in ast, field_expr, want);
+        if hides_dims(in state, want, got) {
+            let written = expr_at(in ast, field_expr);
+            let mut context = ChunkSeq::new[u8]();
+            put(inout context, in "field value");
+            refuse_untyped(
+                inout state,
+                in ast,
+                want,
+                field_expr,
+                widen_u64(written.start),
+                widen_u64(written.end),
+                in context,
+            );
+            continue;
+        }
         let code = unify(inout state, inout subst, field_ty, got);
         if code != 0 {
             let mut reason = ChunkSeq::new[u8]();
@@ -1574,6 +1938,84 @@ fn struct_literal(
     return_vector[u8](inout state.vectors.bytes, sink generic_kinds);
     return_vector[u32](inout state.vectors.ids, sink fresh);
     sub_ty_or(inout state, in subst, declared, state.unknown)
+}
+
+// The type of the fieldless variant `name` of `Option` or of an enum, or NONE
+// where `name` is none. It holds nothing, so the parts of its type that
+// `expected` does not give are open.
+fn unit_variant(inout state: St, inout ctx: Cx, name: u32, expected: u32) -> u32 {
+    let wanted = ty_node(in state, expected);
+    let none = state.names.spells(name, in "None".as_bytes())
+        || state.names.spells(name, in "Option::None".as_bytes());
+    if none {
+        if expected != NONE && wanted.kind == T_ADT && wanted.primary == state.option_name {
+            return expected;
+        }
+        return adt1(inout state, state.option_name, state.never);
+    }
+    let variant = last_segment(inout state, name);
+    let info_row = variant_enum(inout state, in ctx, name, variant);
+    if info_row == NONE {
+        return NONE;
+    }
+    let variant_row = info_variant(in state, in ctx, info_row, variant);
+    if u32_at(in ctx.variant_field_counts, widen_u64(variant_row)) != 0 {
+        return NONE;
+    }
+    let adt = u32_at(in ctx.info_names, widen_u64(info_row));
+    if expected != NONE && wanted.kind == T_ADT && wanted.primary == adt {
+        return expected;
+    }
+    let mut items = ChunkSeq::new[u32]();
+    for i in 0..info_gen_count(in ctx, info_row) {
+        ctx.fresh_count = inc(ctx.fresh_count);
+        let mut text = ChunkSeq::new[u8]();
+        text.push(QUESTION);
+        push_decimal(inout text, ctx.fresh_count);
+        let fresh = state.names.intern(in text.as_slice());
+        let kind = u8_at(
+            in ctx.info_kind_values,
+            widen_u64(u32_at(in ctx.info_kind_starts, widen_u64(info_row))) +% i,
+        );
+        if kind == KD_DIM {
+            items.push(ARG_DIM);
+            items.push(dim_var(inout state, fresh));
+        } else if kind == KD_DTYPE {
+            items.push(ARG_DTYPE);
+            items.push(DT_VAR +% (fresh *% DT_NAME_STRIDE));
+        } else {
+            items.push(ARG_TY);
+            items.push(state.never);
+        }
+    }
+    mk_ty(inout state, T_ADT, adt, 0, in items)
+}
+
+// Whether a call of `name`, which has no signature, yields no value: it raises
+// an error, or names a function or operation declared to yield `Never`.
+fn never_returns(inout state: St, in ast: Ast, name: u32) -> bool {
+    if state.names.spells(name, in "Fail::raise".as_bytes()) {
+        return true;
+    }
+    let operation = last_segment(inout state, name);
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_EFFECT {
+            continue;
+        }
+        let effect = effdecln(in ast, item.node);
+        for k in 0..list_len(in ast, effect.ops) {
+            let op = fnn(in ast, list_at(in ast, effect.ops, k));
+            let result = type_at(in ast, op.result);
+            if result.kind == TYPE_NAMED
+                && state.names.spells(nm(in state, result.a), in NEVER_TYPE.as_bytes())
+                && nm(in state, op.name) == operation
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // `Body::function_value`.
@@ -1639,8 +2081,10 @@ fn indirect(
             expect_s(
                 inout state,
                 in ctx,
+                in ast,
                 param_ty,
                 arg_ty,
+                arg_expr,
                 widen_u64(expr_at(in ast, arg_expr).start),
                 widen_u64(expr_at(in ast, arg_expr).end),
                 in "argument",
@@ -1740,9 +2184,13 @@ fn apply(
     type_args: u32,
     args: u32,
     expected: u32,
+    method_row: u32,
+    receiver: u32,
 ) -> u32 {
     let start = widen_u64(expr_at(in ast, expr_id).start);
     let end = widen_u64(expr_at(in ast, expr_id).end);
+    // NONE for anything but a method.
+    let method_kind = at32(in ctx.row_methods, method_row);
     let mut renaming = subst_new();
     let mut fresh = take_vector[u32](inout state.vectors.ids);
     fresh_generics(
@@ -1755,10 +2203,18 @@ fn apply(
     );
     let mut subst = subst_new();
     let type_arg_count = list_len(in ast, type_args);
-    if type_arg_count > 0 && type_arg_count == generic_names.len() {
+    // A method's explicit type arguments may leave out its block's generics.
+    let mut first_typed: u64 = 0;
+    if method_kind != NONE {
+        let outer = widen_u64(u32_at(in ctx.row_outers, widen_u64(method_row)));
+        if type_arg_count +% outer == generic_names.len() {
+            first_typed = outer;
+        }
+    }
+    if type_arg_count > 0 && type_arg_count +% first_typed == generic_names.len() {
         for i in 0..type_arg_count {
-            let generic = u32_at(in generic_names, i);
-            let kind = u8_at(in generic_kinds, i);
+            let generic = u32_at(in generic_names, first_typed +% i);
+            let kind = u8_at(in generic_kinds, first_typed +% i);
             let type_arg = list_at(in ast, type_args, i);
             let fresh_var = fresh_of(in generic_names, in fresh, generic);
             if kind == KD_DIM {
@@ -1824,16 +2280,35 @@ fn apply(
             return_vector[u8](inout state.vectors.bytes, sink message);
         }
     }
+    // A method call's receiver is its first argument.
+    let mut taken: u64 = 0;
+    if receiver != NONE && !param_tys.is_empty() {
+        taken = 1;
+        let self_ty = sub_ty_or(inout state, in renaming, u32_at(in param_tys, 0), state.unknown);
+        let code = unify(inout state, inout subst, self_ty, receiver);
+        if code != 0 {
+            let mut message = take_vector[u8](inout state.vectors.bytes);
+            put(inout message, in "receiver of '");
+            state.names.write(name, inout message);
+            put(inout message, in "': ");
+            message.extend(in state.err.as_slice());
+            push_diag(inout state, code, start, end, in message);
+            return_vector[u8](inout state.vectors.bytes, sink message);
+        }
+    }
     for i in 0..list_len(in ast, args) {
         let arg_expr = (argn(in ast, list_at(in ast, args, i)).expr);
-        if i >= param_tys.len() {
+        if i +% taken >= param_tys.len() {
             let value_ty = expr(inout state, inout ctx, in ast, arg_expr, NONE);
             continue;
         }
-        let param_ty = sub_ty_or(inout state, in renaming, u32_at(in param_tys, i), state.unknown);
+        let declared = u32_at(in param_tys, i +% taken);
+        let param_ty = sub_ty_or(inout state, in renaming, declared, state.unknown);
         let want = sub_ty_or(inout state, in subst, param_ty, state.unknown);
         let got = expr(inout state, inout ctx, in ast, arg_expr, want);
-        if has_tensor(in state, param_ty) && got == state.unknown {
+        if hides_dims(in state, want, got)
+            || (got == state.unknown && has_tensor(in state, param_ty))
+        {
             let message_start = state.diag_text.len();
             put(inout state.diag_text, in "cannot determine the shape of argument ");
             push_decimal(inout state.diag_text, inc(i));
@@ -1936,7 +2411,20 @@ fn apply(
             require(inout state, inout ctx, ob, start, end);
         }
     }
-    elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
+    // A trait method takes no hidden parameter.
+    if method_kind == METHOD_TRAIT {
+        dims.clear();
+    }
+    if method_kind == NONE {
+        elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
+    } else {
+        let mut record = ChunkSeq::new[u32]();
+        record.push(method_row);
+        for i in 0..dims.len() {
+            record.push(u32_at(in dims, i));
+        }
+        elab_insert(inout ctx, start, end, ELAB_METHOD, in record);
+    }
     return_vector[u32](inout state.vectors.ids, sink dims);
     let r#out = sub_ty_or(inout state, in subst, result, state.unknown);
     strip_flexible(inout state, r#out)
@@ -1952,7 +2440,18 @@ fn apply_sig(
     type_args: u32,
     args: u32,
     expected: u32,
+    receiver: u32,
 ) -> u32 {
+    if at32(in ctx.row_contested, row) != NONE {
+        let node = expr_at(in ast, expr_id);
+        err_s(
+            inout state,
+            C_SHAPE,
+            widen_u64(node.start),
+            widen_u64(node.end),
+            in DIM_CONTESTED_METHOD,
+        );
+    }
     let mut generic_names = take_vector[u32](inout state.vectors.ids);
     let mut generic_kinds = take_vector[u8](inout state.vectors.bytes);
     for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
@@ -1993,11 +2492,86 @@ fn apply_sig(
         type_args,
         args,
         expected,
+        row,
+        receiver,
     );
     return_vector[u32](inout state.vectors.ids, sink generic_names);
     return_vector[u8](inout state.vectors.bytes, sink generic_kinds);
     return_vector[u32](inout state.vectors.ids, sink param_tys);
     generic_names_result
+}
+
+// Whether the struct `adt` has a field `name`.
+fn has_field(in ctx: Cx, adt: u32, name: u32) -> bool {
+    let info_row = at32(in ctx.info_rows, adt);
+    if info_row == NONE
+        || u8_at(in ctx.info_is_enum, widen_u64(info_row)) == 1
+        || u32_at(in ctx.info_variant_counts, widen_u64(info_row)) == 0
+    {
+        return false;
+    }
+    let variant_row = widen_u64(u32_at(in ctx.info_variant_starts, widen_u64(info_row)));
+    let first = widen_u64(u32_at(in ctx.variant_field_starts, variant_row));
+    for i in 0..widen_u64(u32_at(in ctx.variant_field_counts, variant_row)) {
+        if u32_at(in ctx.variant_field_names, first +% i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// `receiver.method(args)` in a module with dimensioned types: checked against
+// the method's signature where the receiver's type is known.
+fn method_call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32) -> u32 {
+    let node = expr_at(in ast, expr_id);
+    let callee_node = expr_at(in ast, node.a);
+    let base_ty = expr(inout state, inout ctx, in ast, callee_node.a, NONE);
+    let method = nm(in state, callee_node.b);
+    let base = ty_node(in state, base_ty);
+    let start = widen_u64(node.start);
+    let end = widen_u64(node.end);
+    // A primitive type takes `impl` methods too. An integer literal's own
+    // type is not yet one of them.
+    let primitive = base.kind == T_BASE
+        && base.primary != state.int_name
+        && base_ty != state.unknown;
+    if primitive || (base.kind == T_ADT && !has_field(in ctx, base.primary, method)) {
+        let name = operation_name(inout state, base.primary, method);
+        let row = at32(in ctx.sig_rows, name);
+        if row != NONE && at32(in ctx.row_selves, row) != NONE {
+            return apply_sig(
+                inout state,
+                inout ctx,
+                in ast,
+                expr_id,
+                row,
+                node.b,
+                node.c,
+                expected,
+                base_ty,
+            );
+        }
+    } else if base.kind == T_VAR && at32(in ctx.dim_result_methods, method) != NONE {
+        err_s(inout state, C_UNSUPPORTED, start, end, in DIM_THROUGH_BOUND);
+    } else if (base_ty == state.unknown || (base.kind == T_BASE && !primitive))
+        && (at32(in ctx.hidden_methods, method) != NONE
+            || at32(in ctx.dim_result_methods, method) != NONE)
+    {
+        let message_start = state.diag_text.len();
+        put(inout state.diag_text, in "cannot determine the type of the receiver of '");
+        state.names.write(method, inout state.diag_text);
+        put(inout state.diag_text, in "'; annotate it");
+        finish_diag(inout state, C_INFER, start, end, message_start);
+    }
+    let fn_ty = field(
+        inout state,
+        in ctx,
+        base_ty,
+        method,
+        widen_u64(callee_node.start),
+        widen_u64(callee_node.end),
+    );
+    indirect(inout state, inout ctx, in ast, expr_id, fn_ty, node.c, expected)
 }
 
 // `Body::call`.
@@ -2007,6 +2581,9 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
     let type_args = node.b;
     let args = node.c;
     let callee_node = expr_at(in ast, callee);
+    if callee_node.kind == EX_FIELD && ctx.dim_module {
+        return method_call(inout state, inout ctx, in ast, expr_id, expected);
+    }
     if callee_node.kind != EX_NAME {
         let fn_ty = expr(inout state, inout ctx, in ast, callee, NONE);
         return indirect(inout state, inout ctx, in ast, expr_id, fn_ty, args, expected);
@@ -2024,13 +2601,23 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
     if local != NONE {
         return indirect(inout state, inout ctx, in ast, expr_id, local, args, expected);
     }
-    if (name == state.some_name || name == state.ok_name || name == state.err_name)
+    let mut constructor = name;
+    let option_variant = strip_prefix(inout state, name, in "Option::");
+    let result_variant = strip_prefix(inout state, name, in "Result::");
+    if option_variant == state.some_name {
+        constructor = option_variant;
+    } else if result_variant == state.ok_name || result_variant == state.err_name {
+        constructor = result_variant;
+    }
+    if (constructor == state.some_name
+        || constructor == state.ok_name
+        || constructor == state.err_name)
         && list_len(in ast, args) == 1
     {
         let expected_node = ty_node(in state, expected);
         let mut inner = NONE;
         if expected != NONE && expected_node.kind == T_ADT {
-            if name == state.err_name {
+            if constructor == state.err_name {
                 inner = adt_ty_arg(in state, expected, 1);
             } else {
                 inner = adt_ty_arg(in state, expected, 0);
@@ -2043,27 +2630,37 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
             (argn(in ast, list_at(in ast, args, 0)).expr),
             inner,
         );
-        let mut ok_ty = state.unknown;
-        let mut err_ty = state.unknown;
+        let mut ok_ty = state.never;
+        let mut err_ty = state.never;
         if expected != NONE && expected_node.kind == T_ADT {
             ok_ty = or_unknown(in state, adt_ty_arg(in state, expected, 0));
             err_ty = or_unknown(in state, adt_ty_arg(in state, expected, 1));
         }
-        if name == state.some_name {
+        if constructor == state.some_name {
             return adt1(inout state, state.option_name, payload_ty);
         }
-        if name == state.ok_name {
+        if constructor == state.ok_name {
             return adt2(inout state, state.result_name, payload_ty, err_ty);
         }
         return adt2(inout state, state.result_name, ok_ty, payload_ty);
     }
     let row = at32(in ctx.sig_rows, name);
     if row != NONE {
-        return apply_sig(inout state, inout ctx, in ast, expr_id, row, type_args, args, expected);
+        return apply_sig(
+            inout state,
+            inout ctx,
+            in ast,
+            expr_id,
+            row,
+            type_args,
+            args,
+            expected,
+            NONE,
+        );
     }
     // A tuple-variant constructor of a user enum.
     let variant = last_segment(inout state, name);
-    let info_row = adt_with_variant(in state, in ctx, variant, true);
+    let info_row = variant_enum(inout state, in ctx, name, variant);
     if info_row != NONE {
         let adt = u32_at(in ctx.info_names, widen_u64(info_row));
         let variant_row = info_variant(in state, in ctx, info_row, variant);
@@ -2120,6 +2717,8 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
             0,
             args,
             expected,
+            NONE,
+            NONE,
         );
         return_vector[u32](inout state.vectors.ids, sink param_tys);
         return_vector[u32](inout state.vectors.ids, sink generic_names);
@@ -2128,8 +2727,23 @@ fn call(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected: u32
         elab_remove(inout ctx, widen_u64(expr_node.start), widen_u64(expr_node.end));
         return r#out;
     }
+    // A method named by its trait or a model is not looked up, so a result
+    // with dimensions would go unchecked.
+    if variant != name && at32(in ctx.dim_result_methods, variant) != NONE {
+        err_s(
+            inout state,
+            C_UNSUPPORTED,
+            widen_u64(node.start),
+            widen_u64(node.end),
+            in DIM_BY_PATH,
+        );
+    }
     let arg_tys = args_none(inout state, inout ctx, in ast, args);
-    state.unknown
+    if never_returns(inout state, in ast, name) {
+        state.never
+    } else {
+        state.unknown
+    }
 }
 
 // `Body::arity` of a tensor operation.
@@ -3065,6 +3679,39 @@ fn pool_op(
 }
 
 // `Body::let_statement`.
+// The annotation `declared` with each part it leaves unknown taken from
+// `value`. An optimized module's inferred annotations name dimensioned types
+// without their dimensions.
+fn refined(inout state: St, declared: u32, value: u32) -> u32 {
+    if declared == state.unknown {
+        return value;
+    }
+    let wanted = ty_node(in state, declared);
+    let found = ty_node(in state, value);
+    let tuples = wanted.kind == T_TUPLE && found.kind == T_TUPLE;
+    let adts = wanted.kind == T_ADT && found.kind == T_ADT && wanted.primary == found.primary;
+    if wanted.arity != found.arity || !(tuples || adts) {
+        return declared;
+    }
+    let mut items = ChunkSeq::new[u32]();
+    for i in 0..widen_u64(wanted.arity) {
+        if tuples {
+            let part = ty_item(in state, declared, i);
+            items.push(refined(inout state, part, ty_item(in state, value, i)));
+        } else {
+            let tag = ty_item(in state, declared, i *% PAIR);
+            let part = ty_item(in state, declared, inc(i *% PAIR));
+            items.push(tag);
+            if tag == ARG_TY {
+                items.push(refined(inout state, part, ty_item(in state, value, inc(i *% PAIR))));
+            } else {
+                items.push(part);
+            }
+        }
+    }
+    mk_ty(inout state, wanted.kind, wanted.primary, wanted.secondary, in items)
+}
+
 fn let_statement(
     inout state: St,
     inout ctx: Cx,
@@ -3091,15 +3738,21 @@ fn let_statement(
         expect_s(
             inout state,
             in ctx,
+            in ast,
             annotated,
             value_ty,
+            value,
             widen_u64(expr_at(in ast, value).start),
             widen_u64(expr_at(in ast, value).end),
             in "let binding",
         );
-        if annotated != state.unknown {
-            binding_ty = annotated;
-        }
+        binding_ty = if ctx.dim_module {
+            refined(inout state, annotated, value_ty)
+        } else if annotated != state.unknown {
+            annotated
+        } else {
+            value_ty
+        };
     }
     pattern(inout state, inout ctx, in ast, pat_id, binding_ty);
 }
@@ -3141,6 +3794,16 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         if local_ty != NONE {
             return local_ty;
         }
+        let constant_ty = at32(in ctx.const_tys, name);
+        if constant_ty != NONE {
+            return constant_ty;
+        }
+        if at32(in ctx.sig_rows, name) == NONE {
+            let variant = unit_variant(inout state, inout ctx, name, expected);
+            if variant != NONE {
+                return variant;
+            }
+        }
         return function_value(inout state, in ctx, name, start, end);
     }
     if kind == EX_TUPLE {
@@ -3157,6 +3820,34 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             }
             let elem_ty = expr(inout state, inout ctx, in ast, list_at(in ast, node.a, i), want);
             items.push(elem_ty);
+        }
+        // The elements of an array literal share one type, dimensions included.
+        if ctx.dim_module && node.b == ARRAY_LITERAL {
+            let mut shared = state.never;
+            let mut shaped = false;
+            for i in 0..count {
+                shaped = shaped || has_tensor(in state, u32_at(in items, i));
+            }
+            if shaped {
+                for i in 0..count {
+                    let element_id = list_at(in ast, node.a, i);
+                    let element = expr_at(in ast, element_id);
+                    shared = join(
+                        inout state,
+                        in ctx,
+                        in ast,
+                        shared,
+                        u32_at(in items, i),
+                        element_id,
+                        widen_u64(element.start),
+                        widen_u64(element.end),
+                        in "array element",
+                    );
+                }
+                for i in 0..count {
+                    let _ = items.try_set(i, shared);
+                }
+            }
         }
         let checked = mk_ty(inout state, T_TUPLE, 0, 0, in items);
         return_vector[u32](inout state.vectors.ids, sink items);
@@ -3175,20 +3866,19 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     }
     if kind == EX_BLOCK {
         ctx.env_marks.push(ctx.env_names.len());
+        let mut left = false;
         for i in 0..list_len(in ast, node.a) {
             let stmt = stmtn(in ast, list_at(in ast, node.a, i));
             if stmt.kind == STMT_LET {
                 let_statement(inout state, inout ctx, in ast, stmt.pat, stmt.ty, stmt.value);
             } else {
                 let stmt_ty = expr(inout state, inout ctx, in ast, stmt.value, NONE);
+                left = left || stmt_ty == state.never;
             }
         }
-        let mut block_ty = state.unit;
+        let mut block_ty = if left { state.never } else { state.unit };
         if node.b != NONE {
             block_ty = expr(inout state, inout ctx, in ast, node.b, expected);
-        } else if diverges(in ast, expr_id) {
-            // The block never ends, so it gives whatever is expected of it.
-            block_ty = state.unknown;
         }
         env_pop(inout ctx);
         return block_ty;
@@ -3203,7 +3893,12 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     if kind == EX_INDEX {
         let base_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
         let index_ty = expr(inout state, inout ctx, in ast, node.b, NONE);
-        if has_tensor(in state, base_ty) {
+        let refused = if ctx.dim_module {
+            holds_tensor(in state, base_ty)
+        } else {
+            has_tensor(in state, base_ty)
+        };
+        if refused {
             err_s(
                 inout state,
                 C_UNSUPPORTED,
@@ -3211,6 +3906,9 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
                 end,
                 in "tensors are not indexed with []: use Tensor operations",
             );
+        }
+        if ctx.dim_module {
+            return element_of(inout state, in ast, base_ty, node.b, state.unknown, start, end);
         }
         return state.unknown;
     }
@@ -3246,8 +3944,10 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         expect_s(
             inout state,
             in ctx,
+            in ast,
             target_ty,
             value_ty,
+            node.c,
             widen_u64(expr_at(in ast, node.c).start),
             widen_u64(expr_at(in ast, node.c).end),
             in "assignment",
@@ -3268,8 +3968,10 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         return join(
             inout state,
             in ctx,
+            in ast,
             then_ty,
             else_ty,
+            node.c,
             widen_u64(expr_at(in ast, node.c).start),
             widen_u64(expr_at(in ast, node.c).end),
             in "the else branch",
@@ -3296,8 +3998,10 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
                 result = join(
                     inout state,
                     in ctx,
+                    in ast,
                     result,
                     arm_ty,
+                    body,
                     widen_u64(expr_at(in ast, body).start),
                     widen_u64(expr_at(in ast, body).end),
                     in "this match arm",
@@ -3308,32 +4012,30 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     }
     if kind == EX_LOOP {
         let outer_want = ctx.loop_want;
-        let outer_result = ctx.loop_result;
+        let outer_break = ctx.break_ty;
         ctx.loop_want = expected;
-        ctx.loop_result = NONE;
-        let operand_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
-        let result = ctx.loop_result;
+        ctx.break_ty = NONE;
+        let body_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
+        let broken = ctx.break_ty;
         ctx.loop_want = outer_want;
-        ctx.loop_result = outer_result;
-        // A `break` value that differs from a wanted shape is reported there.
-        let wanted = tensor_or_unknown(in state, expected);
-        if wanted != state.unknown {
-            return wanted;
-        }
-        return tensor_or_unknown(in state, result);
+        ctx.break_ty = outer_break;
+        // A loop that nothing breaks out of yields no value.
+        return if broken == NONE { state.never } else { broken };
     }
     if kind == EX_FOR {
-        let element = expr(inout state, inout ctx, in ast, node.b, NONE);
+        let mut element = expr(inout state, inout ctx, in ast, node.b, NONE);
+        if ctx.dim_module {
+            element = element_of(inout state, in ast, element, NONE, element, start, end);
+        }
         ctx.env_marks.push(ctx.env_names.len());
         pattern(inout state, inout ctx, in ast, node.a, element);
-        // A `break` in this body leaves this loop, and gives no value.
         let outer_want = ctx.loop_want;
-        let outer_result = ctx.loop_result;
+        let outer_break = ctx.break_ty;
         ctx.loop_want = NONE;
-        ctx.loop_result = NONE;
+        ctx.break_ty = NONE;
         let loop_body_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
         ctx.loop_want = outer_want;
-        ctx.loop_result = outer_result;
+        ctx.break_ty = outer_break;
         env_pop(inout ctx);
         return state.unit;
     }
@@ -3343,25 +4045,103 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         return join(
             inout state,
             in ctx,
+            in ast,
             range_start_ty,
             range_end_ty,
+            node.b,
             widen_u64(expr_at(in ast, node.b).start),
             widen_u64(expr_at(in ast, node.b).end),
             in "the range end",
         );
     }
-    if kind == EX_BREAK || kind == EX_RETURN {
+    if kind == EX_RETURN {
+        let mut value_ty = state.unit;
         if node.a != NONE {
-            jump_value(inout state, inout ctx, in ast, node.a, kind == EX_RETURN);
+            let want = if ctx.return_want != NONE {
+                ctx.return_want
+            } else {
+                ctx.return_ty
+            };
+            value_ty = expr(inout state, inout ctx, in ast, node.a, want);
         }
-        return state.unknown;
+        if ctx.return_want != NONE {
+            expect_s(
+                inout state,
+                in ctx,
+                in ast,
+                ctx.return_want,
+                value_ty,
+                node.a,
+                start,
+                end,
+                in "returned value",
+            );
+        } else if ctx.return_ty == NONE {
+            ctx.return_ty = value_ty;
+        } else {
+            ctx.return_ty = join(
+                inout state,
+                in ctx,
+                in ast,
+                ctx.return_ty,
+                value_ty,
+                node.a,
+                start,
+                end,
+                in "returned value",
+            );
+        }
+        return state.never;
+    }
+    if kind == EX_BREAK {
+        let mut value_ty = state.unit;
+        if node.a != NONE {
+            let want = if ctx.loop_want != NONE {
+                ctx.loop_want
+            } else {
+                ctx.break_ty
+            };
+            value_ty = expr(inout state, inout ctx, in ast, node.a, want);
+            if ctx.loop_want != NONE {
+                expect_s(
+                    inout state,
+                    in ctx,
+                    in ast,
+                    ctx.loop_want,
+                    value_ty,
+                    node.a,
+                    start,
+                    end,
+                    in "value of 'break'",
+                );
+            }
+        }
+        if ctx.break_ty == NONE {
+            ctx.break_ty = value_ty;
+        } else {
+            ctx.break_ty = join(
+                inout state,
+                in ctx,
+                in ast,
+                ctx.break_ty,
+                value_ty,
+                node.a,
+                start,
+                end,
+                in "value of 'break'",
+            );
+        }
+        return state.never;
+    }
+    if kind == EX_CONTINUE {
+        return state.never;
     }
     if kind == EX_CLOSURE {
         ctx.env_marks.push(ctx.env_names.len());
         let mut param_tys = take_vector[u32](inout state.vectors.ids);
         for i in 0..list_len(in ast, node.a) {
             let param = paramn(in ast, list_at(in ast, node.a, i));
-            let mut param_ty = scope_ty(inout state, in ctx, in ast, param.ty);
+            let mut param_ty = declared_ty(inout state, in ctx, in ast, param.ty);
             if param_ty == NONE {
                 err_last(inout state, C_KIND, widen_u64(param.start), widen_u64(param.end));
                 param_ty = state.unknown;
@@ -3371,15 +4151,32 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         let declared_ret = scope_ty(inout state, in ctx, in ast, node.c);
         let ret_ty = or_unknown(in state, declared_ret);
-        let outer_return = ctx.return_ty;
-        ctx.return_ty = ret_ty;
+        let outer_return = ctx.return_want;
+        let outer_want = ctx.loop_want;
+        let outer_break = ctx.break_ty;
+        let outer_returned = ctx.return_ty;
+        // With no result annotation, the returns are collected.
+        ctx.return_want = if ret_ty == state.unknown {
+            NONE
+        } else {
+            declared_ret
+        };
+        ctx.return_ty = NONE;
+        ctx.loop_want = NONE;
+        ctx.break_ty = NONE;
         let closure_body_ty = expr(inout state, inout ctx, in ast, node.e, ret_ty);
-        ctx.return_ty = outer_return;
+        let returned = ctx.return_ty;
+        ctx.return_want = outer_return;
+        ctx.return_ty = outer_returned;
+        ctx.loop_want = outer_want;
+        ctx.break_ty = outer_break;
         expect_s(
             inout state,
             in ctx,
+            in ast,
             ret_ty,
             closure_body_ty,
+            node.e,
             widen_u64(expr_at(in ast, node.e).start),
             widen_u64(expr_at(in ast, node.e).end),
             in "closure body",
@@ -3388,12 +4185,26 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let mut fn_ret_ty = ret_ty;
         if ret_ty == state.unknown {
             fn_ret_ty = closure_body_ty;
+            if returned != NONE {
+                fn_ret_ty = join(
+                    inout state,
+                    in ctx,
+                    in ast,
+                    returned,
+                    closure_body_ty,
+                    node.e,
+                    widen_u64(expr_at(in ast, node.e).start),
+                    widen_u64(expr_at(in ast, node.e).end),
+                    in "closure body",
+                );
+            }
         }
         let checked = mk_ty(inout state, T_FN, 0, fn_ret_ty, in param_tys);
         return_vector[u32](inout state.vectors.ids, sink param_tys);
         return checked;
     }
     if kind == EX_HANDLE {
+        refuse_dim_argument(inout state, in ctx, in ast, node.a, start, end);
         let handled_effect = effectn(in ast, node.a);
         let effect_name = nm(in state, handled_effect.name);
         if effect_name == state.tensor_name || effect_name == state.kv_pool_name {
@@ -3407,125 +4218,73 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             finish_diag(inout state, C_HANDLER, start, end, message_start);
         }
         ctx.env_marks.push(ctx.env_names.len());
+        // The type of the handler's state, or NONE for a stateless handler.
+        let mut state_ty = NONE;
         if node.b != NONE {
-            let bound_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
-            pattern(inout state, inout ctx, in ast, node.b, bound_ty);
+            state_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
+            pattern(inout state, inout ctx, in ast, node.b, state_ty);
         }
         let body_ty = expr(inout state, inout ctx, in ast, node.d, NONE);
-        let mut result = NONE;
+        // What the handler yields, from its `return` clause on.
+        let mut answer = NONE;
         for i in 0..list_len(in ast, node.e) {
             let clause = clausen(in ast, list_at(in ast, node.e, i));
             ctx.env_marks.push(ctx.env_names.len());
+            // Clause 0 is the `return` clause, which binds the body's value.
+            let mut op_name = NONE;
+            if i != 0 {
+                op_name = operation_name(inout state, effect_name, nm(in state, clause.name));
+            }
+            let clause_id = list_at(in ast, node.e, i);
+            let resumed = or_unknown(in state, answer);
+            let declared = clause_types(inout state, in ctx, op_name, state_ty, resumed, clause_id);
+            let pats = list_len(in ast, clause.pats);
             for j in 0..list_len(in ast, clause.pats) {
                 let mut pat_ty = state.unknown;
-                if i == 0 {
+                if i == 0 && j == 1 && state_ty != NONE {
+                    pat_ty = state_ty;
+                } else if i == 0 {
                     pat_ty = body_ty;
+                } else if j < declared.len() {
+                    pat_ty = u32_at(in declared, j);
+                } else if declared.is_empty() && answer != NONE && inc(j) == pats {
+                    pat_ty = continuation_type(inout state, state_ty, answer);
                 }
                 pattern(inout state, inout ctx, in ast, list_at(in ast, clause.pats, j), pat_ty);
             }
-            let mut want = expected;
-            if want == NONE {
-                want = tensor_or_unknown(in state, result);
-            }
-            // Nothing is wanted of the clause as it is read: a `resume` call
-            // has no function type to take a wanted shape.
-            let clause_ty = expr(inout state, inout ctx, in ast, clause.body, NONE);
+            let want = if i == 0 { expected } else { answer };
+            let clause_ty = expr(inout state, inout ctx, in ast, clause.body, want);
             env_pop(inout ctx);
-            // Every clause gives the handler's result.
-            if has_tensor(in state, want) || has_tensor(in state, clause_ty) {
-                expect_s(
+            let body = expr_at(in ast, clause.body);
+            if i == 0 {
+                answer = clause_ty;
+            } else {
+                answer = join(
                     inout state,
                     in ctx,
-                    or_unknown(in state, want),
+                    in ast,
+                    answer,
                     clause_ty,
-                    widen_u64(expr_at(in ast, clause.body).start),
-                    widen_u64(expr_at(in ast, clause.body).end),
-                    in "handler result",
+                    clause.body,
+                    widen_u64(body.start),
+                    widen_u64(body.end),
+                    in "this handler clause",
                 );
-                result = clause_ty;
             }
         }
         env_pop(inout ctx);
-        return tensor_or_unknown(in state, result);
+        return or_unknown(in state, answer);
     }
     state.unknown
 }
 
-// The type of a `loop` or `handle` as far as tensor shapes go: what it gives
-// otherwise is the type checker's to say.
-fn tensor_or_unknown(in state: St, ty: u32) -> u32 {
-    if ty == NONE || !has_tensor(in state, ty) {
-        state.unknown
-    } else {
-        ty
+// The expression whose value the block `body` yields, or `body` itself.
+fn tail_of(in ast: Ast, body: u32) -> u32 {
+    let node = expr_at(in ast, body);
+    if node.kind == EX_BLOCK && node.b != NONE {
+        return tail_of(in ast, node.b);
     }
-}
-
-// The value of a `return` (of the body or closure) or of a `break` (of the
-// loop), against what it has to be.
-fn jump_value(inout state: St, inout ctx: Cx, in ast: Ast, value: u32, returns: bool) {
-    let mut want = if returns {
-        ctx.return_ty
-    } else {
-        ctx.loop_want
-    };
-    if want == NONE && !returns {
-        want = ctx.loop_result;
-    }
-    // Read the value with nothing wanted of it, as a call through a function
-    // value of no known type needs, and compare the shapes after.
-    let value_ty = expr(inout state, inout ctx, in ast, value, NONE);
-    let given = or_unknown(in state, want);
-    if has_tensor(in state, given) || has_tensor(in state, value_ty) {
-        let context = if returns {
-            "return value"
-        } else {
-            "break value"
-        };
-        expect_s(
-            inout state,
-            in ctx,
-            given,
-            value_ty,
-            widen_u64(expr_at(in ast, value).start),
-            widen_u64(expr_at(in ast, value).end),
-            in context,
-        );
-    }
-    if !returns && ctx.loop_result == NONE {
-        ctx.loop_result = value_ty;
-    }
-}
-
-// Whether no path through the expression `id` reaches its end: it returns,
-// breaks or continues first.
-fn diverges(in ast: Ast, id: u32) -> bool {
-    let node = expr_at(in ast, id);
-    if node.kind == EX_RETURN || node.kind == EX_BREAK || node.kind == EX_CONTINUE {
-        return true;
-    }
-    if node.kind == EX_BLOCK {
-        for i in 0..list_len(in ast, node.a) {
-            let stmt = stmtn(in ast, list_at(in ast, node.a, i));
-            if diverges(in ast, stmt.value) {
-                return true;
-            }
-        }
-        return node.b != NONE && diverges(in ast, node.b);
-    }
-    if node.kind == EX_IF {
-        return node.c != NONE && diverges(in ast, node.b) && diverges(in ast, node.c);
-    }
-    if node.kind == EX_MATCH {
-        let arms = list_len(in ast, node.b) >> 1;
-        for i in 0..arms {
-            if !diverges(in ast, list_at(in ast, node.b, inc(i *% PAIR))) {
-                return false;
-            }
-        }
-        return arms != 0;
-    }
-    false
+    body
 }
 
 // `check_body`: the function's obligations into `ctx.body_obs`.
@@ -3567,10 +4326,12 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
     }
     if func.body != NONE {
         let ret_ty = u32_at(in ctx.sig_results, widen_u64(row));
-        ctx.return_ty = ret_ty;
+        ctx.return_want = ret_ty;
+        ctx.return_ty = NONE;
         ctx.loop_want = NONE;
-        ctx.loop_result = NONE;
+        ctx.break_ty = NONE;
         let body_ty = expr(inout state, inout ctx, in ast, func.body, ret_ty);
+        ctx.return_want = NONE;
         let mut context = take_vector[u8](inout state.vectors.bytes);
         put(inout context, in "body of '");
         state.names.write(nm(in state, func.name), inout context);
@@ -3578,8 +4339,10 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
         expect(
             inout state,
             in ctx,
+            in ast,
             ret_ty,
             body_ty,
+            tail_of(in ast, func.body),
             widen_u64(expr_at(in ast, func.body).start),
             widen_u64(expr_at(in ast, func.body).end),
             in context,
@@ -3607,6 +4370,891 @@ fn sig_obs_equal(in ctx: Cx, row: u32) -> bool {
 }
 
 // ----- analyze -----------------------------------------------------------------------------
+
+// The name `Effect::op` a call of the operation `op` of `effect` spells.
+fn operation_name(inout state.{names}: St, effect: u32, op: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    state.names.write(effect, inout text);
+    put(inout text, in PATH_SEPARATOR);
+    state.names.write(op, inout text);
+    state.names.intern(in text.as_slice())
+}
+
+// An effect whose operations take types with dimension parameters has its
+// calls and handler clauses checked against them.
+fn operation_signatures(inout state: St, inout ctx: Cx, in ast: Ast, effect_id: u32) {
+    let effect = effdecln(in ast, effect_id);
+    if !fns_mention_dim_adt(in state, in ctx, in ast, effect.ops) {
+        return;
+    }
+    let effect_name = nm(in state, effect.name);
+    for i in 0..list_len(in ast, effect.ops) {
+        let fn_id = list_at(in ast, effect.ops, i);
+        let op = nm(in state, fnn(in ast, fn_id).name);
+        let name = operation_name(inout state, effect_name, op);
+        let row = signature_as(inout state, inout ctx, in ast, fn_id, name, effect.generics, true);
+        if row != NONE {
+            set32(inout ctx.sig_rows, name, row);
+            set32(inout ctx.op_rows, name, row);
+            set32(inout ctx.op_fn_rows, fn_id, row);
+        }
+    }
+}
+
+fn single_item(item: u32) -> ChunkSeq[u32] {
+    let mut items = ChunkSeq::new[u32]();
+    items.push(item);
+    items
+}
+
+// The name of the dimension `generic` of `operation` in the clause `clause`.
+fn clause_dim(inout state.{names}: St, operation: u32, generic: u32, clause: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    state.names.write(operation, inout text);
+    put(inout text, in PATH_SEPARATOR);
+    state.names.write(generic, inout text);
+    put(inout text, in CLAUSE_SEPARATOR);
+    push_decimal(inout text, widen_u64(clause));
+    state.names.intern(in text.as_slice())
+}
+
+// The type of the continuation of an operation without a declared signature:
+// it takes the operation's result and, under a handler with state (of type
+// `state_ty`, unless NONE), the next state.
+fn continuation_type(inout state: St, state_ty: u32, answer: u32) -> u32 {
+    let mut taken = single_item(state.unknown);
+    if state_ty != NONE {
+        taken.push(state_ty);
+    }
+    mk_ty(inout state, T_FN, 0, answer, in taken)
+}
+
+// The types a clause of operation `op_name` binds: its parameters, then the
+// handler's state (of type `state_ty`, unless NONE), then the continuation,
+// which takes the operation's result and the next state. The operation's
+// generics stand for themselves, apart from the caller's and from those of
+// every other clause (`clause` numbers this one). Empty for a clause without a
+// declared signature.
+fn clause_types(
+    inout state: St,
+    in ctx: Cx,
+    op_name: u32,
+    state_ty: u32,
+    answer: u32,
+    clause: u32,
+) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    let mut row = NONE;
+    if op_name != NONE {
+        row = at32(in ctx.op_rows, op_name);
+    }
+    if row == NONE {
+        return r#out;
+    }
+    let mut subst = subst_new();
+    let starts = widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row)));
+    for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
+        let generic = u32_at(in ctx.sig_generic_names, starts +% i);
+        let kind = u8_at(in ctx.sig_generic_kinds, starts +% i);
+        let operation = u32_at(in ctx.sig_names, widen_u64(row));
+        let rigid = clause_dim(inout state, operation, generic, clause);
+        stand_in(inout state, inout subst, generic, kind, rigid);
+    }
+    let params = widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row)));
+    for i in 0..widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(row))) {
+        let declared = u32_at(in ctx.sig_param_tys, params +% i);
+        r#out.push(sub_ty_or(inout state, in subst, declared, state.unknown));
+    }
+    let declared = u32_at(in ctx.sig_results, widen_u64(row));
+    let result = sub_ty_or(inout state, in subst, declared, state.unknown);
+    let mut taken = single_item(result);
+    if state_ty != NONE {
+        r#out.push(state_ty);
+        taken.push(state_ty);
+    }
+    r#out.push(mk_ty(inout state, T_FN, 0, answer, in taken));
+    r#out
+}
+
+// The signatures of an `impl` block's or conformance's methods, under
+// `Type::method`, whose generics follow the block's. A method that names no
+// dimensioned type and has no readable signature is left unchecked.
+fn method_signatures(
+    inout state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    target: u32,
+    outer: u32,
+    methods: u32,
+    kind: u32,
+) {
+    let target_node = type_at(in ast, target);
+    if target_node.kind != TYPE_NAMED {
+        return;
+    }
+    let type_name = nm(in state, target_node.a);
+    ctx.self_ty = target;
+    drop_block_generics(in state, inout ctx, in ast, target, outer);
+    let required = mentions_dim_adt(in state, in ctx, in ast, target)
+        || fns_mention_dim_adt(in state, in ctx, in ast, methods);
+    let outer_count = list_len(in ast, outer);
+    for i in 0..list_len(in ast, methods) {
+        let fn_id = list_at(in ast, methods, i);
+        let func = fnn(in ast, fn_id);
+        let method = nm(in state, func.name);
+        let name = operation_name(inout state, type_name, method);
+        // A conformance method may share its name with an earlier method. It
+        // is checked all the same, but the earlier signature answers to that
+        // name.
+        let taken = at32(in ctx.sig_rows, name) != NONE;
+        let before = state.diag_codes.len();
+        let row = signature_as(inout state, inout ctx, in ast, fn_id, name, outer, false);
+        if row == NONE {
+            if !required {
+                diag_truncate_to(inout state, before);
+            }
+            continue;
+        }
+        if !taken {
+            set32(inout ctx.sig_rows, name, row);
+        }
+        set32(inout ctx.method_fn_rows, fn_id, row);
+        set32(inout ctx.row_methods, row, kind);
+        if required {
+            set32(inout ctx.row_dimmed, row, 1);
+        }
+        if taken && kind == METHOD_TRAIT {
+            check_shared_name(inout state, inout ctx, name, row);
+        }
+        set32(inout ctx.row_outers, row, wrapping_u32(outer_count));
+        if list_len(in ast, func.params) != 0 {
+            let first = paramn(in ast, list_at(in ast, func.params, 0));
+            if nm(in state, first.name) == ctx.self_param_name {
+                set32(inout ctx.row_selves, row, 1);
+            }
+        }
+        let first_generic = widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row)));
+        for k in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
+            if u8_at(in ctx.sig_generic_kinds, first_generic +% k) != KD_DIM {
+                continue;
+            }
+            if kind == METHOD_TRAIT && k >= outer_count {
+                err_s(
+                    inout state,
+                    C_UNSUPPORTED,
+                    widen_u64(func.start),
+                    widen_u64(func.end),
+                    in DIM_IN_TRAIT_METHOD,
+                );
+            }
+        }
+    }
+    ctx.self_ty = NONE;
+}
+
+// Marks the generics of a block that its target uses as dimensions or dtypes:
+// erasure drops them.
+fn drop_block_generics(in state: St, inout ctx: Cx, in ast: Ast, target: u32, generics: u32) {
+    ctx.generic_set.clear();
+    for i in 0..list_len(in ast, generics) {
+        ctx.generic_set.push(nm(in state, genericn(in ast, list_at(in ast, generics, i)).name));
+    }
+    uses_clear(inout ctx);
+    collect_kinds(in state, inout ctx, in ast, target);
+    for i in 0..list_len(in ast, generics) {
+        let id = list_at(in ast, generics, i);
+        if used_as_shape(in ctx, nm(in state, genericn(in ast, id).name)) {
+            set32(inout ctx.dropped_generics, id, 1);
+        }
+    }
+}
+
+// Whether `ty` is a projection such as `Self::Out`.
+fn is_projection(in state: St, in ast: Ast, ty: u32) -> bool {
+    let node = type_at(in ast, ty);
+    node.kind == TYPE_NAMED
+        && state.names.spells(nm(in state, node.a), in PROJECTION_TYPE.as_bytes())
+}
+
+// The trait a conformance names, with its arguments.
+fn trait_ref_of(in ast: Ast, conf: ConfNode) -> TraitRefNode {
+    ast.trait_refs.get_or(
+        idx_from_raw[TraitRefNode](conf.trait_ref),
+        TraitRefNode { package: NONE, name: NONE, args: 0, start: 0, end: 0 },
+    )
+}
+
+// The type that `ty`, written in a conformance's trait or in the conformance,
+// stands for there: `Self` is the target, a trait generic the trait argument
+// and an associated type its binding.
+fn in_conformance(
+    in state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    conf: ConfNode,
+    trait_generics: u32,
+    ty: u32,
+) -> u32 {
+    let node = type_at(in ast, ty);
+    if node.kind != TYPE_NAMED {
+        return ty;
+    }
+    let name = nm(in state, node.a);
+    if state.names.spells(name, in PROJECTION_TYPE.as_bytes())
+        && list_len(in ast, node.b) == PROJECTION_ARGS
+    {
+        let assoc = type_at(in ast, list_at(in ast, node.b, PROJECTION_ASSOC)).a;
+        for i in 0..list_len(in ast, conf.assoc) {
+            let id = list_at(in ast, conf.assoc, i);
+            let binding = ast.assoc_binds.get_or(
+                idx_from_raw[AssocBindNode](id),
+                AssocBindNode { name: NONE, ty: NONE, start: 0, end: 0 },
+            );
+            if binding.name == assoc {
+                return binding.ty;
+            }
+        }
+        return ty;
+    }
+    if list_len(in ast, node.b) != 0 {
+        return ty;
+    }
+    if name == ctx.self_type_name {
+        return conf.self_ty;
+    }
+    let trait_args = trait_ref_of(in ast, conf).args;
+    for i in 0..list_len(in ast, trait_generics) {
+        if genericn(in ast, list_at(in ast, trait_generics, i)).name == node.a
+            && i < list_len(in ast, trait_args)
+        {
+            return list_at(in ast, trait_args, i);
+        }
+    }
+    ty
+}
+
+// Whether the trait's type `theirs` and the conformance's type `ours` agree
+// on every dimension and dtype.
+fn same_dimensions(
+    inout state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    conf: ConfNode,
+    trait_generics: u32,
+    theirs: u32,
+    ours: u32,
+) -> bool {
+    let their_ty = in_conformance(in state, in ctx, in ast, conf, trait_generics, theirs);
+    let our_ty = in_conformance(in state, in ctx, in ast, conf, trait_generics, ours);
+    let a = type_at(in ast, their_ty);
+    let b = type_at(in ast, our_ty);
+    if a.kind == TYPE_NAMED
+        && b.kind == TYPE_NAMED
+        && a.a == b.a
+        && list_len(in ast, a.b) == list_len(in ast, b.b)
+    {
+        let row = at32(in ctx.adt_kind_rows, nm(in state, a.a));
+        for i in 0..list_len(in ast, a.b) {
+            let mut kind = KD_TYPE;
+            if row != NONE && i < widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+                kind = u8_at(
+                    in ctx.adt_kind_values,
+                    widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row))) +% i,
+                );
+            }
+            let left = list_at(in ast, a.b, i);
+            let right = list_at(in ast, b.b, i);
+            let same = if kind == KD_DIM {
+                scope_dim(inout state, in ctx, in ast, left)
+                    == scope_dim(inout state, in ctx, in ast, right)
+            } else if kind == KD_DTYPE {
+                scope_dtype(inout state, in ctx, in ast, left)
+                    == scope_dtype(inout state, in ctx, in ast, right)
+            } else {
+                same_dimensions(inout state, in ctx, in ast, conf, trait_generics, left, right)
+            };
+            if !same {
+                return false;
+            }
+        }
+        return true;
+    }
+    if a.kind == TYPE_TUPLE
+        && b.kind == TYPE_TUPLE
+        && list_len(in ast, a.a) == list_len(in ast, b.a)
+    {
+        for i in 0..list_len(in ast, a.a) {
+            let left = list_at(in ast, a.a, i);
+            let right = list_at(in ast, b.a, i);
+            if !same_dimensions(inout state, in ctx, in ast, conf, trait_generics, left, right) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if a.kind == TYPE_FUNCTION
+        && b.kind == TYPE_FUNCTION
+        && list_len(in ast, a.a) == list_len(in ast, b.a)
+    {
+        for i in 0..(list_len(in ast, a.a) >> 1) {
+            let left = list_at(in ast, a.a, inc(i *% PAIR));
+            let right = list_at(in ast, b.a, inc(i *% PAIR));
+            if !same_dimensions(inout state, in ctx, in ast, conf, trait_generics, left, right) {
+                return false;
+            }
+        }
+        return same_dimensions(inout state, in ctx, in ast, conf, trait_generics, a.b, b.b);
+    }
+    // Types of different shapes are refused downstream, but only here are any
+    // dimensions among them still visible.
+    !mentions_dim_adt(in state, in ctx, in ast, their_ty)
+        && !mentions_dim_adt(in state, in ctx, in ast, our_ty)
+}
+
+// Whether a dimension or dtype argument anywhere in `ty`, a part of `conf`'s
+// target, is something other than a parameter of `conf` that no other argument
+// names. `taken` holds the parameters already named.
+fn specializes(
+    in state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    conf: ConfNode,
+    ty: u32,
+    inout taken: ChunkSeq[u32],
+) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            if specializes(
+                in state,
+                in ctx,
+                in ast,
+                conf,
+                list_at(in ast, node.a, i),
+                inout taken,
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    let row = at32(in ctx.adt_kind_rows, nm(in state, node.a));
+    for i in 0..list_len(in ast, node.b) {
+        let arg = list_at(in ast, node.b, i);
+        let mut kind = KD_TYPE;
+        if row != NONE && i < widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+            kind = u8_at(
+                in ctx.adt_kind_values,
+                widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row))) +% i,
+            );
+        }
+        if kind == KD_TYPE {
+            if specializes(in state, in ctx, in ast, conf, arg, inout taken) {
+                return true;
+            }
+            continue;
+        }
+        let written = type_at(in ast, arg);
+        let mut own = false;
+        for k in 0..list_len(in ast, conf.generics) {
+            if genericn(in ast, list_at(in ast, conf.generics, k)).name == written.a {
+                own = written.kind == TYPE_NAMED && list_len(in ast, written.b) == 0;
+            }
+        }
+        for k in 0..taken.len() {
+            if u32_at(in taken, k) == written.a {
+                own = false;
+            }
+        }
+        if !own {
+            return true;
+        }
+        taken.push(written.a);
+    }
+    false
+}
+
+// Each method of a conformance takes and returns the dimensions its trait
+// declares: erasure removes them before the two are otherwise compared.
+fn check_conformance_dims(inout state: St, inout ctx: Cx, in ast: Ast, conf: ConfNode) {
+    let mut taken = ChunkSeq::new[u32]();
+    if specializes(in state, in ctx, in ast, conf, conf.self_ty, inout taken) {
+        err_s(
+            inout state,
+            C_UNSUPPORTED,
+            widen_u64(conf.start),
+            widen_u64(conf.end),
+            in SPECIALIZED_TARGET,
+        );
+    }
+    let named = trait_ref_of(in ast, conf).name;
+    let mut found = NONE;
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_TRAIT && traitn(in ast, item.node).name == named {
+            found = item.node;
+        }
+    }
+    if found == NONE {
+        return;
+    }
+    let trait_node = traitn(in ast, found);
+    for i in 0..list_len(in ast, conf.methods) {
+        let fn_id = list_at(in ast, conf.methods, i);
+        let row = at32(in ctx.method_fn_rows, fn_id);
+        if row == NONE {
+            continue;
+        }
+        let ours = fnn(in ast, fn_id);
+        ctx.scope_names.clear();
+        ctx.scope_kinds.clear();
+        let first_generic = widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row)));
+        for k in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
+            ctx.scope_names.push(u32_at(in ctx.sig_generic_names, first_generic +% k));
+            ctx.scope_kinds.push(u8_at(in ctx.sig_generic_kinds, first_generic +% k));
+        }
+        for m in 0..list_len(in ast, trait_node.methods) {
+            let theirs = fnn(in ast, list_at(in ast, trait_node.methods, m));
+            if theirs.name != ours.name {
+                continue;
+            }
+            let mut same = same_dimensions(
+                inout state,
+                in ctx,
+                in ast,
+                conf,
+                trait_node.generics,
+                theirs.result,
+                ours.result,
+            );
+            for k in 0..list_len(in ast, theirs.params) {
+                if k >= list_len(in ast, ours.params) {
+                    break;
+                }
+                let their_param = paramn(in ast, list_at(in ast, theirs.params, k));
+                let our_param = paramn(in ast, list_at(in ast, ours.params, k));
+                // A bare `self` is the target, and so is a written type that
+                // stands for it.
+                if nm(in state, their_param.name) == ctx.self_param_name
+                    && type_at(in ast, their_param.ty).kind != TYPE_NAMED
+                {
+                    if type_at(in ast, our_param.ty).kind == TYPE_NAMED {
+                        same = same
+                            && same_dimensions(
+                                inout state,
+                                in ctx,
+                                in ast,
+                                conf,
+                                trait_node.generics,
+                                conf.self_ty,
+                                our_param.ty,
+                            );
+                    }
+                    continue;
+                }
+                same = same
+                    && same_dimensions(
+                        inout state,
+                        in ctx,
+                        in ast,
+                        conf,
+                        trait_node.generics,
+                        their_param.ty,
+                        our_param.ty,
+                    );
+            }
+            if !same {
+                err_s(
+                    inout state,
+                    C_SHAPE,
+                    widen_u64(ours.start),
+                    widen_u64(ours.end),
+                    in DIM_UNLIKE_TRAIT,
+                );
+            }
+        }
+    }
+}
+
+// Which of two conformances with a method of this name a call runs depends on
+// the types and the models in scope, so the signature registered first stands
+// for both only if they are the same. Where they differ and take dimensions, a
+// call by that name is refused; without dimensions it reads neither.
+fn check_shared_name(inout state: St, inout ctx: Cx, name: u32, row: u32) {
+    let first = at32(in ctx.sig_rows, name);
+    if at32(in ctx.row_methods, first) != METHOD_TRAIT
+        || same_signature(inout state, in ctx, first, row)
+    {
+        return;
+    }
+    if at32(in ctx.row_dimmed, first) != NONE || at32(in ctx.row_dimmed, row) != NONE {
+        set32(inout ctx.row_contested, first, 1);
+    } else {
+        set32(inout ctx.row_selves, first, NONE);
+    }
+}
+
+// Whether the signatures `left` and `right` are the same, the generics of each
+// standing for those of the other at the same position.
+fn same_signature(inout state: St, in ctx: Cx, left: u32, right: u32) -> bool {
+    let generics = widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(left)));
+    let params = widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(left)));
+    if generics != widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(right)))
+        || params != widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(right)))
+    {
+        return false;
+    }
+    let ours = positional_generics(inout state, in ctx, left);
+    let theirs = positional_generics(inout state, in ctx, right);
+    let left_params = widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(left)));
+    let right_params = widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(right)));
+    for i in 0..params {
+        let a = u32_at(in ctx.sig_param_tys, left_params +% i);
+        let b = u32_at(in ctx.sig_param_tys, right_params +% i);
+        if sub_ty_or(inout state, in ours, a, state.unknown)
+            != sub_ty_or(inout state, in theirs, b, state.unknown)
+        {
+            return false;
+        }
+    }
+    let a = u32_at(in ctx.sig_results, widen_u64(left));
+    let b = u32_at(in ctx.sig_results, widen_u64(right));
+    sub_ty_or(inout state, in ours, a, state.unknown)
+        == sub_ty_or(inout state, in theirs, b, state.unknown)
+}
+
+// Renames the generics of the signature `row` after their positions.
+fn positional_generics(inout state: St, in ctx: Cx, row: u32) -> Subst {
+    let mut subst = subst_new();
+    let starts = widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row)));
+    for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
+        let mut text = ChunkSeq::new[u8]();
+        put(inout text, in CLAUSE_SEPARATOR);
+        push_decimal(inout text, i);
+        let rigid = state.names.intern(in text.as_slice());
+        let generic = u32_at(in ctx.sig_generic_names, starts +% i);
+        let kind = u8_at(in ctx.sig_generic_kinds, starts +% i);
+        stand_in(inout state, inout subst, generic, kind, rigid);
+    }
+    subst
+}
+
+// Substitutes the rigid name `rigid` for `generic`, of kind `kind`.
+fn stand_in(
+    inout state: St,
+    inout subst.{dim_keys, dim_values, dtype_keys, dtype_values, ty_keys, ty_values}: Subst,
+    generic: u32,
+    kind: u8,
+    rigid: u32,
+) {
+    if kind == KD_DIM {
+        let dim = dim_var(inout state, rigid);
+        set_dim(inout subst, generic, dim);
+    } else if kind == KD_DTYPE {
+        set_dtype(inout subst, generic, DT_VAR +% (rigid *% DT_NAME_STRIDE));
+    } else {
+        let var_ty = ty_named(inout state, T_VAR, rigid);
+        set_ty(inout subst, generic, var_ty);
+    }
+}
+
+// The methods of the module's `impl` blocks and conformances, the former first
+// so that they take a name both declare.
+fn block_signatures(inout state: St, inout ctx: Cx, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_IMPL {
+            let block = impln(in ast, item.node);
+            method_signatures(
+                inout state,
+                inout ctx,
+                in ast,
+                block.ty,
+                block.generics,
+                block.methods,
+                METHOD_INHERENT,
+            );
+        }
+    }
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind == ITEM_CONFORMANCE {
+            let block = confn(in ast, item.node);
+            method_signatures(
+                inout state,
+                inout ctx,
+                in ast,
+                block.self_ty,
+                block.generics,
+                block.methods,
+                METHOD_TRAIT,
+            );
+            check_conformance_dims(inout state, inout ctx, in ast, block);
+        }
+    }
+}
+
+// Whether `dim` reads a variable other than the dimensions a handler clause
+// binds, which the clause holds itself.
+fn reads_outer_dim(in state: St, dim: u32) -> bool {
+    for i in 0..widen_u64(dim_node(in state, dim).factor_count) {
+        let mut text = ChunkSeq::new[u8]();
+        state.names.write(dim_var_at(in state, dim, i), inout text);
+        let mut bound = false;
+        for k in 0..text.len() {
+            bound = bound || u8_at(in text, k) == CLAUSE_SEPARATOR_BYTE;
+        }
+        if !bound {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the call recorded at `call` passes a dimension that reads one of its
+// caller's.
+fn passes_dims_on(in state: St, in ctx: Cx, call: u64) -> bool {
+    let kind = u8_at(in ctx.elab_kinds, call);
+    if kind == ELAB_REMOVED {
+        return false;
+    }
+    let mut first = widen_u64(u32_at(in ctx.elab_dims_starts, call));
+    let mut count = widen_u64(u32_at(in ctx.elab_dims_lens, call));
+    if kind == ELAB_METHOD {
+        // The record starts with the callee's row.
+        if at32(in ctx.row_needs, u32_at(in ctx.elab_dims, first)) == NONE {
+            return false;
+        }
+        first = first +% 1;
+        count = count -% 1;
+    }
+    for i in 0..count {
+        if reads_outer_dim(in state, u32_at(in ctx.elab_dims, first +% i)) {
+            return true;
+        }
+    }
+    false
+}
+
+// The first call in `func`'s body that passes its dimensions on, or NONE64.
+fn dims_use(in state: St, in ctx: Cx, start: u64, end: u64) -> u64 {
+    for call in 0..ctx.elab_starts.len() {
+        if u64_at(in ctx.elab_starts, call) >= start
+            && u64_at(in ctx.elab_ends, call) <= end
+            && passes_dims_on(in state, in ctx, call)
+        {
+            return call;
+        }
+    }
+    NONE64
+}
+
+// Marks the methods that need hidden dimensions, from the calls their bodies
+// recorded: a method that needs them makes its callers in other methods need
+// theirs. Whether any was newly marked.
+fn mark_needed_dims(
+    in state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    in fns: ChunkSeq[u32],
+    in targets: ChunkSeq[u32],
+) -> bool {
+    let mut marked = false;
+    loop {
+        let mut more = false;
+        for i in 0..fns.len() {
+            if u32_at(in targets, i) == NONE {
+                continue;
+            }
+            let fn_id = u32_at(in fns, i);
+            let row = at32(in ctx.method_fn_rows, fn_id);
+            if at32(in ctx.row_methods, row) != METHOD_INHERENT
+                || at32(in ctx.row_needs, row) != NONE
+            {
+                continue;
+            }
+            let func = fnn(in ast, fn_id);
+            if dims_use(in state, in ctx, widen_u64(func.start), widen_u64(func.end)) != NONE64 {
+                set32(inout ctx.row_needs, row, 1);
+                set32(inout ctx.hidden_methods, nm(in state, func.name), 1);
+                more = true;
+            }
+        }
+        if !more {
+            return marked;
+        }
+        marked = true;
+    }
+}
+
+// A conformance method takes no hidden dimensions, so it must need none.
+fn check_trait_method_dims(
+    inout state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    in fns: ChunkSeq[u32],
+    in targets: ChunkSeq[u32],
+) {
+    for i in 0..fns.len() {
+        if u32_at(in targets, i) == NONE {
+            continue;
+        }
+        let fn_id = u32_at(in fns, i);
+        if at32(in ctx.row_methods, at32(in ctx.method_fn_rows, fn_id)) != METHOD_TRAIT {
+            continue;
+        }
+        let func = fnn(in ast, fn_id);
+        let call = dims_use(in state, in ctx, widen_u64(func.start), widen_u64(func.end));
+        if call != NONE64 {
+            err_s(
+                inout state,
+                C_UNSUPPORTED,
+                u64_at(in ctx.elab_starts, call),
+                u64_at(in ctx.elab_ends, call),
+                in DIM_FROM_TRAIT_METHOD,
+            );
+        }
+    }
+}
+
+// Refuses a trait method with its own dimension parameters: its callers would
+// have no dimensions to pass.
+fn check_trait_methods(inout state: St, inout ctx: Cx, in ast: Ast, methods: u32) {
+    for i in 0..list_len(in ast, methods) {
+        let func = fnn(in ast, list_at(in ast, methods, i));
+        if mentions_dim_adt(in state, in ctx, in ast, func.result)
+            || is_projection(in state, in ast, func.result)
+        {
+            set32(inout ctx.dim_result_methods, nm(in state, func.name), 1);
+        }
+        ctx.generic_set.clear();
+        for k in 0..list_len(in ast, func.generics) {
+            let generic = genericn(in ast, list_at(in ast, func.generics, k));
+            if !generic.row {
+                ctx.generic_set.push(nm(in state, generic.name));
+            }
+        }
+        uses_clear(inout ctx);
+        for k in 0..list_len(in ast, func.params) {
+            let written = paramn(in ast, list_at(in ast, func.params, k)).ty;
+            collect_kinds(in state, inout ctx, in ast, written);
+        }
+        collect_kinds(in state, inout ctx, in ast, func.result);
+        for k in 0..ctx.generic_set.len() {
+            if used_as_shape(in ctx, u32_at(in ctx.generic_set, k)) {
+                err_s(
+                    inout state,
+                    C_UNSUPPORTED,
+                    widen_u64(func.start),
+                    widen_u64(func.end),
+                    in DIM_IN_TRAIT_METHOD,
+                );
+                break;
+            }
+        }
+    }
+}
+
+// Refuses the effect instance `effect_id` when a type argument of it has
+// dimensions: the operations' types would not carry them.
+fn refuse_dim_argument(
+    inout state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    effect_id: u32,
+    start: u64,
+    end: u64,
+) {
+    let effect = effectn(in ast, effect_id);
+    for i in 0..list_len(in ast, effect.args) {
+        if mentions_dim_adt(in state, in ctx, in ast, list_at(in ast, effect.args, i)) {
+            err_s(inout state, C_UNSUPPORTED, start, end, in DIM_IN_EFFECT_ARG);
+            return;
+        }
+    }
+}
+
+// Records the declared type of each constant, so values and functions can name
+// them in any order.
+fn constant_types(inout state: St, inout ctx: Cx, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_CONSTANT {
+            continue;
+        }
+        let Option::Some(constant) = ast.constants.try_get(widen_u64(item.node)) else {
+            continue;
+        };
+        if constant.ty == NONE || !mentions_dim_adt(in state, in ctx, in ast, constant.ty) {
+            continue;
+        }
+        ctx.scope_names.clear();
+        ctx.scope_kinds.clear();
+        let ty = declared_ty(inout state, in ctx, in ast, constant.ty);
+        if ty == NONE {
+            let code = err_code(in state);
+            let message_start = state.diag_text.len();
+            put(inout state.diag_text, in "constant '");
+            state.names.write(nm(in state, constant.name), inout state.diag_text);
+            put(inout state.diag_text, in "': ");
+            state.diag_text.extend(in state.err.as_slice());
+            finish_diag(
+                inout state,
+                code,
+                widen_u64(constant.start),
+                widen_u64(constant.end),
+                message_start,
+            );
+            continue;
+        }
+        set32(inout ctx.const_tys, nm(in state, constant.name), ty);
+    }
+}
+
+// Checks each constant's value against its declared type.
+fn check_constants(inout state: St, inout ctx: Cx, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_CONSTANT {
+            continue;
+        }
+        let Option::Some(constant) = ast.constants.try_get(widen_u64(item.node)) else {
+            continue;
+        };
+        ctx.current_sig = NONE;
+        ctx.body_obs.clear();
+        ctx.fresh_count = 0;
+        ctx.env_names.clear();
+        ctx.env_tys.clear();
+        ctx.env_marks.clear();
+        ctx.env_marks.push(0);
+        ctx.scope_names.clear();
+        ctx.scope_kinds.clear();
+        let declared = at32(in ctx.const_tys, nm(in state, constant.name));
+        let value_ty = expr(inout state, inout ctx, in ast, constant.initializer, declared);
+        if declared != NONE {
+            let mut context = take_vector[u8](inout state.vectors.bytes);
+            put(inout context, in "value of '");
+            state.names.write(nm(in state, constant.name), inout context);
+            context.push(APOSTROPHE);
+            expect(
+                inout state,
+                in ctx,
+                in ast,
+                declared,
+                value_ty,
+                constant.initializer,
+                widen_u64(expr_at(in ast, constant.initializer).start),
+                widen_u64(expr_at(in ast, constant.initializer).end),
+                in context,
+            );
+            return_vector[u8](inout state.vectors.bytes, sink context);
+        }
+    }
+}
 
 // `infer::analyze` up to the elaboration: the tensor diagnostics in `state`,
 // kinds, ADT infos and signatures in `ctx`. Wire diagnostics and wires are
@@ -3691,36 +5339,86 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     widen_u64(trait_node.end),
                     in "traits may not mention tensor types (this slice)",
                 );
+            } else {
+                check_trait_methods(inout state, inout ctx, in ast, trait_node.methods);
             }
         }
     }
     adt_infos(inout state, inout ctx, in ast);
+    // Whether constants can hold, or call functions of, dimensioned types.
+    let shaped = declares_shaped_adt(in state, in ctx, in ast);
+    if shaped {
+        constant_types(inout state, inout ctx, in ast);
+    }
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind == ITEM_FN {
             signature(inout state, inout ctx, in ast, item.node);
+        } else if item.kind == ITEM_EFFECT {
+            operation_signatures(inout state, inout ctx, in ast, item.node);
         }
     }
-    // Functions with signatures, in item order.
+    ctx.dim_module = declares_shaped_adt(in state, in ctx, in ast);
+    if ctx.dim_module {
+        block_signatures(inout state, inout ctx, in ast);
+    }
+    // Functions with signatures, in item order, then methods with theirs: each
+    // with the target of its block, or NONE.
     let mut fns = take_vector[u32](inout state.vectors.ids);
+    let mut targets = take_vector[u32](inout state.vectors.ids);
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, i);
         if item.kind == ITEM_FN
             && at32(in ctx.sig_rows, (nm(in state, fnn(in ast, item.node).name))) != NONE
         {
             fns.push(item.node);
+            targets.push(NONE);
+        }
+    }
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        let mut target = NONE;
+        let mut methods = NONE;
+        if item.kind == ITEM_IMPL {
+            let block = impln(in ast, item.node);
+            target = block.ty;
+            methods = block.methods;
+        } else if item.kind == ITEM_CONFORMANCE {
+            let block = confn(in ast, item.node);
+            target = block.self_ty;
+            methods = block.methods;
+        }
+        if target == NONE {
+            continue;
+        }
+        for k in 0..list_len(in ast, methods) {
+            let fn_id = list_at(in ast, methods, k);
+            if at32(in ctx.method_fn_rows, fn_id) != NONE {
+                fns.push(fn_id);
+                targets.push(target);
+            }
         }
     }
     let base = state.diag_codes.len();
     for round in 0..inc(PRECONDITION_ROUNDS) {
         diag_truncate_to(inout state, base);
         elab_clear(inout ctx);
+        if shaped {
+            check_constants(inout state, inout ctx, in ast);
+        }
         let mut changed = false;
         for i in 0..fns.len() {
             let fn_id = u32_at(in fns, i);
             let func = fnn(in ast, fn_id);
-            let row = at32(in ctx.sig_rows, (nm(in state, func.name)));
+            let target = u32_at(in targets, i);
+            let row = if target == NONE {
+                at32(in ctx.sig_rows, (nm(in state, func.name)))
+            } else {
+                at32(in ctx.method_fn_rows, fn_id)
+            };
+            ctx.self_ty = target;
             check_body(inout state, inout ctx, in ast, fn_id, row);
+            ctx.self_ty = NONE;
             if ctx.body_obs.len() > MAX_PRECONDITIONS {
                 let message_start = state.diag_text.len();
                 state.diag_text.push(APOSTROPHE);
@@ -3746,6 +5444,9 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                 changed = true;
             }
         }
+        if mark_needed_dims(in state, inout ctx, in ast, in fns, in targets) {
+            changed = true;
+        }
         if !changed {
             break;
         }
@@ -3766,7 +5467,9 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
             );
         }
     }
+    check_trait_method_dims(inout state, in ctx, in ast, in fns, in targets);
     return_vector[u32](inout state.vectors.ids, sink fns);
+    return_vector[u32](inout state.vectors.ids, sink targets);
     // Keep the first of each (code, span, message).
     let n = state.diag_codes.len();
     let mut keep = take_vector[u8](inout state.vectors.bytes);

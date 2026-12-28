@@ -5,6 +5,7 @@
 
 use @vesper-std/bytes::ascii::{LOWER_A, LOWER_Z, UNDERSCORE, UPPER_A, UPPER_Z};
 use @vesper/check-data::util::{inc, u64_at, u8_at, w};
+use self::binding_v2::fresh;
 use self::iface::{
     FieldRow,
     FnRow,
@@ -20,6 +21,7 @@ use self::iface::{
     K_STR,
     K_TUPLE,
     M_REPR_C,
+    MAX_TUPLE_FIELDS,
     NONE32,
     P_IN,
     P_INOUT,
@@ -41,6 +43,16 @@ use self::text::{
     str_set,
     text,
 };
+
+// The fields one level of a Rust tuple holds before the rest nest, since
+// `vesper-port-abi` implements `Abi` up to `MAX_TUPLE_FIELDS` fields.
+const TUPLE_LEVEL_FIELDS: u64 = MAX_TUPLE_FIELDS - 1;
+
+// Whether field `j` of an `n`-field tuple opens a nested tuple of the rest,
+// which crosses as the same words.
+pub fn tuple_nests(n: u64, j: u64) -> bool {
+    j > 0 && j % TUPLE_LEVEL_FIELDS == 0 && n -% j >= 2
+}
 
 // `callback_id`'s 64-bit FNV-1a offset basis and prime.
 const FNV_OFFSET_BASIS: u64 = 14695981039346656037;
@@ -107,8 +119,22 @@ pub fn is_keyword(in b: ChunkSeq[u8]) -> bool {
         || same_str(in b, "while")
 }
 
-// `ident`: the name, `r#`-escaped when it is a keyword.
+// The keywords Rust refuses even as raw identifiers.
+fn is_path_keyword(in b: ChunkSeq[u8]) -> bool {
+    same_str(in b, "crate")
+        || same_str(in b, "self")
+        || same_str(in b, "Self")
+        || same_str(in b, "super")
+}
+
+// `ident`: the name, `r#`-escaped when it is a keyword, and with a trailing
+// `_` when Rust has no raw form of it.
 pub fn put_ident(inout o: ChunkSeq[u8], in name: ChunkSeq[u8]) {
+    if is_path_keyword(in name) {
+        put_seq(inout o, in name);
+        put(inout o, "_");
+        return;
+    }
     if is_keyword(in name) {
         put(inout o, "r#");
     }
@@ -268,13 +294,20 @@ impl Gen {
                 put(inout o, ",)");
             } else {
                 put(inout o, "(");
+                let mut depth: u64 = 1;
                 for j in 0..n.n {
                     if j > 0 {
                         put(inout o, ", ");
                     }
+                    if tuple_nests(n.n, j) {
+                        put(inout o, "(");
+                        depth = depth +% 1;
+                    }
                     self.rust_type(self.i.kid(t, j), in path, inout o);
                 }
-                put(inout o, ")");
+                for level in 0..depth {
+                    put(inout o, ")");
+                }
             }
         } else if k == K_NAMED {
             if n.name == self.i.known.option || n.name == self.i.known.result {
@@ -295,7 +328,7 @@ impl Gen {
                 self.put_name(inout o, n.name);
             }
         } else if k == K_SEQ {
-            put(inout o, "Vec<");
+            put(inout o, "::std::vec::Vec<");
             self.rust_type(self.i.kid(t, 0), in path, inout o);
             put(inout o, ">");
         } else if k == K_SLICE {
@@ -462,7 +495,7 @@ impl Gen {
                 self.put_ident_sym(inout o, f.name);
                 put(inout o, ": ");
             }
-            put(inout o, "Abi::get(&words[");
+            put(inout o, "::vesper_port_abi::Abi::get(&words[");
             put_u64(inout o, f.offset);
             put(inout o, "..])");
         }
@@ -508,7 +541,7 @@ impl Gen {
             }
             let mut full = copy_of(in self.tp);
             self.put_name(inout full, d.name);
-            put(inout r#out, "impl Abi for ");
+            put(inout r#out, "impl ::vesper_port_abi::Abi for ");
             put_seq(inout r#out, in full);
             put(inout r#out, " {\n    const WORDS: usize = ");
             put_u64(inout r#out, d.words);
@@ -528,7 +561,7 @@ impl Gen {
                     put(inout r#out, ";\n");
                     for j in 0..v.fc {
                         let f = self.i.field(v.f0 +% j);
-                        put(inout r#out, "                Abi::put(f");
+                        put(inout r#out, "                ::vesper_port_abi::Abi::put(f");
                         put_u64(inout r#out, j);
                         put(inout r#out, ", &mut out[");
                         put_u64(inout r#out, f.offset);
@@ -541,7 +574,7 @@ impl Gen {
                 let v = self.i.var(d.v0);
                 for j in 0..v.fc {
                     let f = self.i.field(v.f0 +% j);
-                    put(inout r#out, "        Abi::put(&self.");
+                    put(inout r#out, "        ::vesper_port_abi::Abi::put(&self.");
                     self.put_ident_sym(inout r#out, f.name);
                     put(inout r#out, ", &mut out[");
                     put_u64(inout r#out, f.offset);
@@ -697,7 +730,7 @@ impl Gen {
         for k in 0..checked.len() {
             put(inout r#out, "const _: () = assert!(<");
             checked.write(k, inout r#out);
-            put(inout r#out, " as Abi>::WORDS == ");
+            put(inout r#out, " as ::vesper_port_abi::Abi>::WORDS == ");
             put_u64(inout r#out, checked.val(k));
             put(inout r#out, ");\n");
         }
@@ -777,7 +810,7 @@ impl Gen {
             }
             put(inout r#out, "<");
             self.rust_type(t, in self.tp, inout r#out);
-            put(inout r#out, " as Abi>::get(&");
+            put(inout r#out, " as ::vesper_port_abi::Abi>::get(&");
             put_seq(inout r#out, in fail);
             put(inout r#out, "[1..])");
             if f.en != 1 {
@@ -833,13 +866,26 @@ fn v1_wrapper(
         put_seq(inout r#out, in value);
     }
     put(inout r#out, " {\n");
+    // Every local is a name no parameter has, so none hides one.
+    let mut names = str_set();
+    for j in 0..f.pn {
+        n.clear();
+        g.put_ident_sym(inout n, g.i.param(f.p0 +% j).name);
+        names.insert_key(in n, 0);
+    }
+    let result = fresh(inout names, in text("result"));
+    let fail = fresh(inout names, in text("fail"));
+    let raw = fresh(inout names, in text("raw"));
     args.clear();
     let mut first = true;
     if f.result_pointer {
-        put(inout r#out, "    let mut result = [0u64; ");
+        put(inout r#out, "    let mut ");
+        put_seq(inout r#out, in result);
+        put(inout r#out, " = [0u64; ");
         put_u64(inout r#out, f.result_words);
         put(inout r#out, "];\n");
-        put(inout args, "result.as_mut_ptr()");
+        put_seq(inout args, in result);
+        put(inout args, ".as_mut_ptr()");
         first = false;
     }
     for j in 0..f.pn {
@@ -851,30 +897,38 @@ fn v1_wrapper(
         }
         first = false;
         if p.pointer {
-            put(inout r#out, "    let mut arg_");
-            g.put_name(inout r#out, p.name);
+            let mut base = text("arg_");
+            g.put_name(inout base, p.name);
+            let arg = fresh(inout names, in base);
+            put(inout r#out, "    let mut ");
+            put_seq(inout r#out, in arg);
             put(inout r#out, " = [0u64; <");
             g.rust_type(p.ty, in g.tp, inout r#out);
-            put(inout r#out, " as Abi>::WORDS];\n    Abi::put(&");
+            put(
+                inout r#out,
+                " as ::vesper_port_abi::Abi>::WORDS];\n    ::vesper_port_abi::Abi::put(&",
+            );
             put_seq(inout r#out, in n);
-            put(inout r#out, ", &mut arg_");
-            g.put_name(inout r#out, p.name);
+            put(inout r#out, ", &mut ");
+            put_seq(inout r#out, in arg);
             put(inout r#out, ");\n");
-            put(inout args, "arg_");
-            g.put_name(inout args, p.name);
+            put_seq(inout args, in arg);
             put(inout args, ".as_mut_ptr()");
         } else {
             g.scalar_in(in n, p.ty, inout args);
         }
     }
     if f.fail != 0 {
-        put(inout r#out, "    let mut fail = [0u64; ");
+        put(inout r#out, "    let mut ");
+        put_seq(inout r#out, in fail);
+        put(inout r#out, " = [0u64; ");
         put_u64(inout r#out, f.fail -% 1);
         put(inout r#out, "];\n");
         if !first {
             put(inout args, ", ");
         }
-        put(inout args, "fail.as_mut_ptr()");
+        put_seq(inout args, in fail);
+        put(inout args, ".as_mut_ptr()");
     }
     put(inout r#out, "    // SAFETY: `");
     g.put_name(inout r#out, f.symbol);
@@ -883,7 +937,9 @@ fn v1_wrapper(
         "` has exactly this signature in the export ABI; every\n    // pointer is a live, writable buffer of the size the ABI requires.\n    ",
     );
     if !f.result_pointer {
-        put(inout r#out, "let raw = ");
+        put(inout r#out, "let ");
+        put_seq(inout r#out, in raw);
+        put(inout r#out, " = ");
     }
     put(inout r#out, "unsafe { ");
     g.put_name(inout r#out, f.symbol);
@@ -894,11 +950,13 @@ fn v1_wrapper(
     if f.result_pointer {
         put(inout n, "<");
         put_seq(inout n, in value);
-        put(inout n, " as Abi>::get(&result)");
+        put(inout n, " as ::vesper_port_abi::Abi>::get(&");
+        put_seq(inout n, in result);
+        put(inout n, ")");
     } else {
-        g.scalar_out(in text("raw"), f.result, inout n);
+        g.scalar_out(in raw, f.result, inout n);
     }
-    g.result_tail(f, in error, in text("fail"), in n, inout r#out);
+    g.result_tail(f, in error, in fail, in n, inout r#out);
     put(inout r#out, "}\n");
 }
 
@@ -907,7 +965,7 @@ pub fn binding_v1(in g: Gen, inout r#out: ChunkSeq[u8]) {
     g.header(inout r#out);
     put(
         inout r#out,
-        "#![allow(clippy::all, unused_imports, unused_mut, non_snake_case, dead_code)]\n\nuse vesper_port_abi::Abi;\n\n",
+        "#![allow(clippy::all, unused_imports, unused_mut, non_snake_case, dead_code)]\n\nuse vesper_port_abi::Abi as _;\n\n",
     );
     g.write_copy_types(inout r#out, true);
     let mut checked = str_set();

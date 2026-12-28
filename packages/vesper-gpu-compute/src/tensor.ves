@@ -421,6 +421,12 @@ fn step_layers(in model: GpuModel, in cache: GpuKvCache) -> ChunkSeq[BufferId]
     layers
 }
 
+// How recording a decode step ended.
+copy enum Stepped {
+    Recorded,
+    Failed(GpuErr),
+}
+
 // Runs one decode step for `token` at the session's next position and reads
 // its logits back into `session.logits`. The whole step is one submission.
 pub fn forward(
@@ -444,14 +450,15 @@ pub fn forward(
         raise_gpu(limit_error(LIMIT_SEQUENCE_LENGTH));
     }
     if position % TOKENS_PER_PAGE == 0 {
-        match cache.free.pop() {
-            Some(page) => {
-                session.pages.push(page);
-                let slot = position / TOKENS_PER_PAGE;
-                gpu.write_word(session.buffers.table, slot * FLOAT_BYTES, page);
+        let slot = position / TOKENS_PER_PAGE;
+        // A step that failed keeps its page, so a retry finds it leased.
+        if session.pages.len() == slot {
+            match cache.free.pop() {
+                Some(page) => session.pages.push(page),
+                None => raise_gpu(limit_error(LIMIT_KV_PAGES)),
             }
-            None => raise_gpu(limit_error(LIMIT_KV_PAGES)),
         }
+        gpu.write_word(session.buffers.table, slot * FLOAT_BYTES, session.pages[slot]);
     }
     let width = config.dim * FLOAT_BYTES;
     gpu.write(session.buffers.x, 0, in model.embedding[row * width..(row + 1) * width]);
@@ -469,7 +476,25 @@ pub fn forward(
     };
     let layers = step_layers(in model, in cache);
     let recording = gpu.record();
-    gpu.step(recording, model.kernels, shape, session.buffers, model.globals, in layers.as_slice());
+    let failure: Stepped = handle Fail[GpuErr] in {
+        gpu.step(
+            recording,
+            model.kernels,
+            shape,
+            session.buffers,
+            model.globals,
+            in layers.as_slice(),
+        );
+        Stepped::Recorded
+    } with {
+        return v => v,
+        raise(e, _) => Stepped::Failed(e),
+    };
+    if let Stepped::Failed(error) = failure {
+        // An open recording would keep the model's buffers from being freed.
+        gpu.discard(recording);
+        raise_gpu(error);
+    }
     let submitted = gpu.submit(recording);
     gpu.wait(submitted);
     gpu.read_floats(session.buffers.logits, 0, inout session.logits[0..config.vocab]);

@@ -49,14 +49,18 @@ pub use self::binary::{
 };
 pub use self::binary::MAX_BINARY;
 pub use self::module::{PRIVATE_MEMORY, PRIVATE_PAGES, RING_MEMORY, RING_MODULE};
-pub use self::blob::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, TAG, UNLEND};
+pub use self::blob::{CONSUME, CTOR, DROP, Free, LEND, PEEK, RAW, Row, TAG, UNLEND};
 pub use self::wit::{COLLISION, PARSE, TOO_LARGE, UNSUPPORTED, WORLD};
 pub use self::blob_image::{
     BLOB_SLOT_WORDS,
     BlobCall,
     blob_image_call,
     blob_image_count,
+    blob_image_put,
     blob_image_reclaim,
+    blob_image_resource,
+    blob_image_slot,
+    blob_image_ticket,
 };
 use self::attach::{attach, member_slot};
 use self::batch::{
@@ -2562,4 +2566,83 @@ fn sweep(inout t: WitTable, tenant: u64, collect: bool, inout values: ChunkSeq[u
         }
     }
     count
+}
+
+test {
+    // The module in hex, since the text reader has no `throw` or `try_table`:
+    //   (type $f (func (result i32))) (type $c (cont $f)) (tag $e)
+    //   (func $body (type $f) (throw $e))
+    //   (func $middle (type $f) (resume $c (cont.new $c (ref.func $body))))
+    // `direct` catches `$e` around a call of `$body`, `resumed` around a
+    // `resume` of it and `nested` around a `resume` of `$middle`. Each
+    // answers 42 from the catch.
+    fn thrown() -> ChunkSeq[u8] {
+        let mut digits = ChunkSeq::new[u8]();
+        digits.extend(
+            in "0061736d01000000010a036000017f5d0060000003060500000000000d030100".as_bytes()
+        );
+        digits.extend(
+            in "02071d0306646972656374000207726573756d65640003066e65737465640004".as_bytes()
+        );
+        digits.extend(
+            in "09060103000200010a5005040008000b0900d200e001e301000b110002401f7f".as_bytes()
+        );
+        digits.extend(
+            in "0100000010000b0f0b412a0b160002401f7f01000000d200e001e301000b0f0b".as_bytes()
+        );
+        digits.extend(in "412a0b160002401f7f01000000d201e001e301000b0f0b412a0b".as_bytes());
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..digits.len() / 2 {
+            bytes.push(digit(in digits, 2 *% i) *% HEX +% digit(in digits, 2 *% i +% 1));
+        }
+        bytes
+    }
+
+    const HEX: u8 = 16;
+    const ZERO: u8 = 48;
+    const NINE: u8 = 57;
+    // `a` stands for ten.
+    const LETTER_BASE: u8 = 87;
+
+    // The value of the lower-case hex digit at `at`.
+    fn digit(in digits: ChunkSeq[u8], at: u64) -> u8 {
+        let c = digits.try_get(at).unwrap_or(0);
+        if c <= NINE {
+            c -% ZERO
+        } else {
+            c -% LETTER_BASE
+        }
+    }
+
+    fn caught(name: Str) -> u64 eff [Fail[u64]] {
+        let bytes = thrown();
+        let mut mem = ChunkSeq::new[u8]();
+        let args = ChunkSeq::new[u64]();
+        let run = wasm_core(
+            in bytes.as_slice(),
+            in name,
+            in args.as_slice(),
+            inout mem.as_slice_mut(),
+            100000,
+        );
+        if run.status == 0 {
+            run.value
+        } else {
+            run.status
+        }
+    }
+
+    fn all_caught() -> bool eff [Fail[u64]] {
+        caught("direct") == 42 && caught("resumed") == 42 && caught("nested") == 42
+    }
+
+    @test
+    fn test_an_exception_that_leaves_a_continuation_reaches_the_resume() -> bool {
+        handle Fail[u64] in {
+            all_caught()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }

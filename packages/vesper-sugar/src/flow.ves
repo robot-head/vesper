@@ -23,6 +23,7 @@ use @vesper/ast::{
     ConfNode,
     EX_FIELD,
     EX_NAME,
+    EffectNode,
     ExprNode,
     FnNode,
     ImplNode,
@@ -42,14 +43,18 @@ use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vec
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_colon,
+    k_colon_colon,
     k_comma,
     k_eof,
     k_fat_arrow,
     k_in,
     k_inout,
     k_l_brace,
+    k_l_bracket,
     k_l_paren,
     k_let,
+    k_r_brace,
+    k_r_bracket,
     k_r_paren,
     k_semi,
     k_sink,
@@ -91,6 +96,17 @@ const E_ALWAYS: u64 = 0;
 const E_BRANCH: u64 = 1;
 const E_CONDITIONAL: u64 = 2;
 const E_REPEATED: u64 = 3;
+// A closure body or an operation clause: it runs any number of times, each on
+// its own copy of the variables around it.
+const E_DEFERRED: u64 = 4;
+// An operation clause that cannot resume: it runs at most once, on its own
+// copy of the variables around it.
+const E_ONCE_CLAUSE: u64 = 5;
+const PAT_WILD: u8 = 1;
+// The words of a `lex_rows` row: a token's kind, start and end.
+const LEXED_START: u64 = 1;
+const LEXED_END: u64 = 2;
+const LEXED_WORDS: u64 = 3;
 
 // Fresh-name purposes.
 const F_LOCAL: u64 = 0;
@@ -149,19 +165,19 @@ fn fail(inout flow.{failed, msg}: Fx, in text: Slice[u8]) {
 // ---------------------------------------------------------------- tokens
 
 fn ntok(in flow: Fx) -> u64 {
-    flow.tokens.len() / 3
+    flow.tokens.len() / LEXED_WORDS
 }
 
 fn tok_k(in flow: Fx, i: u64) -> u8 {
-    wrapping_u8(w64(in flow.tokens, i *% 3))
+    wrapping_u8(w64(in flow.tokens, i *% LEXED_WORDS))
 }
 
 fn tok_s(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, inc(i *% 3))
+    w64(in flow.tokens, add(i *% LEXED_WORDS, LEXED_START))
 }
 
 fn tok_e(in flow: Fx, i: u64) -> u64 {
-    w64(in flow.tokens, add(i *% 3, 2))
+    w64(in flow.tokens, add(i *% LEXED_WORDS, LEXED_END))
 }
 
 fn lex_rows(in text: ChunkSeq[u8]) -> ChunkSeq[u64] {
@@ -810,6 +826,150 @@ fn set_earlier(inout flow.{nodes}: Fx, child: u64, earlier: bool) {
     nd_set(inout flow, child, 5, if earlier { 1 } else { 0 });
 }
 
+// Whether the operation clause discards its continuation, its last parameter,
+// so that it runs at most once.
+fn never_resumes(in ast: Ast, clause: ClauseNode) -> bool {
+    let count = list_len(in ast, clause.pats);
+    count != 0 && pat_at(in ast, list_at(in ast, clause.pats, sub(count, 1))).kind == PAT_WILD
+}
+
+// Renames the label a template writes on a handler, so that it cannot capture
+// the caller's uses of the same name in the handled body.
+fn rename_label(
+    inout flow: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    inout env: ChunkSeq[u64],
+) {
+    let effect = ast.effect_nodes.get_or(
+        idx_from_raw[EffectNode](handler.a),
+        EffectNode { label: none(), name: none(), args: 0 },
+    );
+    if effect.label == none() || starts_with_mark(in flow, in ast, effect.label) {
+        return;
+    }
+    let start = widen_u64(handler.start);
+    let end = widen_u64(expr_at(in ast, handler.d).start);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let fragment_toks = lex_rows(in fragment);
+    for tok in 0..(fragment_toks.len() / LEXED_WORDS) {
+        let row = tok *% LEXED_WORDS;
+        let kind = wrapping_u8(w64(in fragment_toks, row));
+        let tok_start = w64(in fragment_toks, add(row, LEXED_START));
+        let tok_end = w64(in fragment_toks, add(row, LEXED_END));
+        // The declaration is the name ahead of the `:`. An earlier token, the
+        // `handle` keyword, can spell the same name as a raw identifier.
+        if parameter_name_token(kind)
+            && next_token_is(in fragment_toks, tok, k_colon())
+            && source_spells_name(in fragment, tok_start, tok_end, in ast, effect.label)
+        {
+            let num = fresh(inout flow);
+            let mut text = take_vector[u8](inout flow.scratch.bytes);
+            push_fresh(inout text, in flow.mark, F_PARAM, num);
+            rename(inout flow, in skeleton, add(start, tok_start), add(start, tok_end), in text);
+            return_vector[u8](inout flow.scratch.bytes, sink text);
+            env_push(inout env, effect.label, F_PARAM, num);
+            rename_selectors(inout flow, in skeleton, in ast, handler, effect.label, num);
+            return;
+        }
+    }
+}
+
+// Whether the first token after `tok` that is not trivia has the kind `want`.
+fn next_token_is(in rows: ChunkSeq[u64], tok: u64, want: u8) -> bool {
+    for next in inc(tok)..(rows.len() / LEXED_WORDS) {
+        let kind = wrapping_u8(w64(in rows, next *% LEXED_WORDS));
+        if !trivia_kind(kind) {
+            return kind == want;
+        }
+    }
+    false
+}
+
+// The expression kind of a handler in the surface tree.
+const EX_HANDLE: u8 = 16;
+// The bracket depth of a handler's clauses, inside the braces after `with`.
+const CLAUSE_DEPTH: u64 = 1;
+// The tokens of a clause selector from its label to its `(`: `a`, `::`, `op`.
+const SELECTOR_PAREN: u64 = 3;
+
+// Renames the clause selectors `label::op` of the handler whose label
+// `handler` writes. A handler with several heads nests them, and its clauses
+// follow the body of the innermost one.
+fn rename_selectors(
+    inout flow.{literals, mark, pool, scratch.bytes}: Fx,
+    in skeleton: Sk,
+    in ast: Ast,
+    handler: ExprNode,
+    label: u32,
+    num: u64,
+) {
+    let mut body = expr_at(in ast, handler.d);
+    while body.kind == EX_HANDLE && body.end == handler.end {
+        body = expr_at(in ast, body.d);
+    }
+    let start = widen_u64(body.end);
+    let end = widen_u64(handler.end);
+    if start < PREFIX_LEN || end < start || sub(end, PREFIX_LEN) > skeleton.src.len() {
+        return;
+    }
+    let mut fragment = ChunkSeq::new[u8]();
+    push_range(inout fragment, in skeleton.src, sub(start, PREFIX_LEN), sub(end, PREFIX_LEN));
+    let rows = lex_rows(in fragment);
+    // The rows of the tokens that are not trivia.
+    let mut toks = ChunkSeq::new[u64]();
+    for tok in 0..(rows.len() / LEXED_WORDS) {
+        let row = tok *% LEXED_WORDS;
+        if !trivia_kind(wrapping_u8(w64(in rows, row))) {
+            toks.push(row);
+        }
+    }
+    let mut depth: u64 = 0;
+    let mut at_clause = false;
+    for i in 0..toks.len() {
+        let row = w64(in toks, i);
+        let kind = wrapping_u8(w64(in rows, row));
+        if at_clause
+            && add(i, SELECTOR_PAREN) < toks.len()
+            && wrapping_u8(w64(in rows, w64(in toks, inc(i)))) == k_colon_colon()
+            && wrapping_u8(w64(in rows, w64(in toks, add(i, SELECTOR_PAREN)))) == k_l_paren()
+        {
+            let tok_start = w64(in rows, add(row, LEXED_START));
+            let tok_end = w64(in rows, add(row, LEXED_END));
+            if source_spells_name(in fragment, tok_start, tok_end, in ast, label) {
+                let mut text = take_vector[u8](inout flow.scratch.bytes);
+                push_fresh(inout text, in flow.mark, F_PARAM, num);
+                rename(
+                    inout flow,
+                    in skeleton,
+                    add(start, tok_start),
+                    add(start, tok_end),
+                    in text,
+                );
+                return_vector[u8](inout flow.scratch.bytes, sink text);
+            }
+        }
+        // A clause begins after the opening brace, after a comma between
+        // clauses, and after the brace that closes a clause's block.
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = inc(depth);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_l_brace();
+        } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+            && depth != 0
+        {
+            depth = sub(depth, 1);
+            at_clause = depth == CLAUSE_DEPTH && kind == k_r_brace();
+        } else {
+            at_clause = depth == CLAUSE_DEPTH && kind == k_comma();
+        }
+    }
+}
+
 // `self.walk(e, parent, edge, env)`.
 fn walk(
     inout flow: Fx,
@@ -1204,11 +1364,11 @@ fn walk(
             let fragment_toks = lex_rows(in fragment);
             let mut hit = NONE;
             let mut hit_end = NONE;
-            for tok in 0..(fragment_toks.len() / 3) {
-                let row = tok *% 3;
+            for tok in 0..(fragment_toks.len() / LEXED_WORDS) {
+                let row = tok *% LEXED_WORDS;
                 let kind = wrapping_u8(w64(in fragment_toks, row));
-                let tok_start = w64(in fragment_toks, inc(row));
-                let tok_end = w64(in fragment_toks, add(row, 2));
+                let tok_start = w64(in fragment_toks, add(row, LEXED_START));
+                let tok_end = w64(in fragment_toks, add(row, LEXED_END));
                 if parameter_name_token(kind)
                     && source_spells_name(in fragment, tok_start, tok_end, in ast, param.name)
                 {
@@ -1227,27 +1387,46 @@ fn walk(
                 env_push(inout env, param.name, F_PARAM, num);
             }
         }
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_REPEATED, inout env);
+        walk(inout flow, in skeleton, in caps, in ast, expr_node.e, parent, E_DEFERRED, inout env);
     } else if kind == 16 {
-        if expr_node.b != none() {
-            walk(
-                inout flow,
-                in skeleton,
-                in caps,
-                in ast,
-                expr_node.c,
-                parent,
-                E_ALWAYS,
-                inout env,
-            );
+        // A handler with several heads nests them. Every initializer is read
+        // outside the handler, and the labels of all heads cover the body only.
+        let mut heads = ChunkSeq::new[u32]();
+        heads.push(expr);
+        let mut body = expr_node.d;
+        loop {
+            let inner = expr_at(in ast, body);
+            if inner.kind != EX_HANDLE || inner.end != expr_node.end {
+                break;
+            }
+            heads.push(body);
+            body = inner.d;
+        }
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b == none() {
+                continue;
+            }
+            walk(inout flow, in skeleton, in caps, in ast, head.c, parent, E_ALWAYS, inout env);
             if flow.failed {
                 return;
             }
-            pattern(inout flow, in skeleton, in ast, expr_node.b, inout env);
         }
-        walk(inout flow, in skeleton, in caps, in ast, expr_node.d, parent, E_ALWAYS, inout env);
+        let unlabelled = env_len(in env.as_slice());
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            rename_label(inout flow, in skeleton, in ast, head, inout env);
+        }
+        walk(inout flow, in skeleton, in caps, in ast, body, parent, E_ALWAYS, inout env);
         if flow.failed {
             return;
+        }
+        env_truncate(inout env, unlabelled);
+        for h in 0..heads.len() {
+            let head = expr_at(in ast, heads.try_get(h).unwrap_or(expr));
+            if head.b != none() {
+                pattern(inout flow, in skeleton, in ast, head.b, inout env);
+            }
         }
         let base = env_len(in env.as_slice());
         for i in 0..list_len(in ast, expr_node.e) {
@@ -1261,7 +1440,13 @@ fn walk(
                     inout env,
                 );
             }
-            let inner_edge = if i == 0 { E_CONDITIONAL } else { E_REPEATED };
+            let inner_edge = if i == 0 {
+                E_CONDITIONAL
+            } else if never_resumes(in ast, clause) {
+                E_ONCE_CLAUSE
+            } else {
+                E_DEFERRED
+            };
             walk(
                 inout flow,
                 in skeleton,
@@ -1443,6 +1628,88 @@ fn path_len(in rows: ChunkSeq[u64], usage: u64) -> u64 {
     w64(in rows, add(usage *% 3, 2))
 }
 
+fn repeats(edge: u64) -> bool {
+    edge == E_REPEATED || edge == E_DEFERRED
+}
+
+// Whether some use is inside a closure or clause below the node `common`, so
+// that a value stored there would not reach the other uses or the next run.
+fn crosses_copy(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for usage in from..add(from, count) {
+        for i in inc(common)..path_len(in rows, usage) {
+            let edge = nd(in flow, path_at(in rows, in paths, usage, i), 1);
+            if edge == E_DEFERRED || edge == E_ONCE_CLAUSE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the uses below the node `common` are in alternative clauses of one
+// handler, its `return` clause and the clauses that never resume, so that one
+// run takes at most one of them. A loop around the handler rules this out.
+fn alternative_clauses(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for i in 0..inc(common) {
+        let node = path_at(in rows, in paths, from, i);
+        if node != NONE && repeats(nd(in flow, node, 1)) {
+            return false;
+        }
+    }
+    let mut stops = false;
+    for usage in from..add(from, count) {
+        let next_node = path_at(in rows, in paths, usage, inc(common));
+        if next_node == NONE {
+            return false;
+        }
+        let edge = nd(in flow, next_node, 1);
+        if edge == E_ONCE_CLAUSE {
+            stops = true;
+        } else if edge != E_CONDITIONAL {
+            return false;
+        }
+    }
+    stops
+}
+
+// Whether every run of the node `common` reaches a use.
+fn always_used(
+    in flow: Fx,
+    in rows: ChunkSeq[u64],
+    in paths: ChunkSeq[u64],
+    from: u64,
+    count: u64,
+    common: u64,
+) -> bool {
+    for usage in from..add(from, count) {
+        let mut always = true;
+        for i in inc(common)..path_len(in rows, usage) {
+            if nd(in flow, path_at(in rows, in paths, usage, i), 1) != E_ALWAYS {
+                always = false;
+                break;
+            }
+        }
+        if always {
+            return true;
+        }
+    }
+    false
+}
+
 // `self.plan(id, uses[from..from + count], depth)`.
 fn plan(
     inout flow: Fx,
@@ -1461,7 +1728,7 @@ fn plan(
     let mut repeatable = false;
     for usage in from..add(from, count) {
         for i in 0..path_len(in rows, usage) {
-            if nd(in flow, path_at(in rows, in paths, usage, i), 1) == E_REPEATED {
+            if repeats(nd(in flow, path_at(in rows, in paths, usage, i), 1)) {
                 repeatable = true;
             }
         }
@@ -1487,7 +1754,12 @@ fn plan(
         }
         common = inc(common);
     }
-    if !repeatable {
+    let exclusive = count > 1
+        && alternative_clauses(in flow, in rows, in paths, from, count, common);
+    if !exclusive && count > 1 && crosses_copy(in flow, in rows, in paths, from, count, common) {
+        repeatable = true;
+    }
+    if exclusive || !repeatable {
         let mut branches = true;
         for usage in from..add(from, count) {
             let next_node = path_at(in rows, in paths, usage, inc(common));
@@ -1496,7 +1768,7 @@ fn plan(
                 break;
             }
         }
-        if branches {
+        if exclusive || branches {
             let mut start = from;
             loop {
                 if start >= add(from, count) {
@@ -1561,14 +1833,26 @@ fn plan(
     if repeatable {
         for i in 0..inc(common) {
             let node = path_at(in rows, in paths, from, i);
-            if node != NONE && nd(in flow, node, 1) == E_REPEATED {
+            if node != NONE && repeats(nd(in flow, node, 1)) {
                 common = if i == 0 { 0 } else { sub(i, 1) };
                 break;
             }
         }
     }
-    let mut lazy = repeatable;
-    if !lazy {
+    // A value stored inside a closure or clause is lost with its copy, so a use
+    // there needs the value evaluated ahead of it. That keeps to the paths that
+    // use it only when another use is certain.
+    let copied = repeatable && crosses_copy(in flow, in rows, in paths, from, count, common);
+    if copied && !always_used(in flow, in rows, in paths, from, count, common) {
+        fail(
+            inout flow,
+            in "a sugar argument used in a closure or a resuming handler clause cannot be evaluated once, on use; bind it in the template first"
+                .as_bytes(),
+        );
+        return;
+    }
+    let mut lazy = repeatable && !copied;
+    if !repeatable {
         let len = path_len(in rows, from);
         for i in inc(common)..len {
             let node = path_at(in rows, in paths, from, i);

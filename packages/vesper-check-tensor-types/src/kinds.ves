@@ -31,6 +31,7 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
+use @vesper/ast::wire::{Integer, Order, integer};
 use @vesper/check-data::util::{
     add,
     inc,
@@ -43,6 +44,7 @@ use @vesper/check-data::util::{
     u8_at,
     w,
 };
+use @vesper/check-data::world::DIM_GENERIC_BOUND;
 use self::state::{
     St,
     put,
@@ -113,6 +115,7 @@ use self::codes::{
     MAX_RANK,
     MODE_AFFINE,
     MODE_COPY,
+    NEVER_TYPE,
     NONE,
     NONE64,
     OPEN_BRACKET,
@@ -146,22 +149,6 @@ use self::codes::{
 const KIND_BIT_DIM: u8 = 1;
 const KIND_BIT_DTYPE: u8 = 2;
 const KIND_BIT_TYPE: u8 = 4;
-
-// A wire integer name `[ui](16|32|64)(le|be)`: its length, the offsets of
-// its width and byte order, and the bytes it is spelled with.
-const WIRE_INTEGER_LEN: u64 = 5;
-const WIRE_WIDTH_AT: u64 = 1;
-const WIRE_ORDER_AT: u64 = 3;
-const DIGIT_ONE: u8 = 49;
-const DIGIT_TWO: u8 = 50;
-const DIGIT_THREE: u8 = 51;
-const DIGIT_FOUR: u8 = 52;
-const DIGIT_SIX: u8 = 54;
-const LOWER_B: u8 = 98;
-const LOWER_E: u8 = 101;
-const LOWER_I: u8 = 105;
-const LOWER_L: u8 = 108;
-const LOWER_U: u8 = 117;
 
 // Obligations (`infer::Obligation`): `kind` OB_EVEN (`dim` the dim) or
 // OB_DIVIDES (`dim` divisor, `multiple` value); `reason` the reason's name.
@@ -225,6 +212,37 @@ pub struct Cx {
     sig_ob_counts: ChunkSeq[u32],
     sig_starts: ChunkSeq[u64],
     sig_ends: ChunkSeq[u64],
+    // Signatures of the effect operations that take types with dimension
+    // parameters: by `Effect::op` name, and by the operation's function.
+    op_rows: ChunkSeq[u32],
+    op_fn_rows: ChunkSeq[u32],
+    // Signatures of the methods of a module with dimensioned types: the row by
+    // the method's function; by row, the kind (`METHOD_*`), the count of the
+    // block's generics and whether the first parameter is `self`; and the
+    // method names that take hidden dimensions.
+    method_fn_rows: ChunkSeq[u32],
+    row_methods: ChunkSeq[u32],
+    row_outers: ChunkSeq[u32],
+    row_selves: ChunkSeq[u32],
+    row_contested: ChunkSeq[u32],
+    row_dimmed: ChunkSeq[u32],
+    // The method rows whose bodies need their dimensions at run time, which
+    // alone take them as hidden parameters, and those methods' names.
+    row_needs: ChunkSeq[u32],
+    hidden_methods: ChunkSeq[u32],
+    // The names of the trait methods whose results have dimensions, which a
+    // call through a generic bound would lose.
+    dim_result_methods: ChunkSeq[u32],
+    // The generics of `impl` blocks and conformances that erasure drops.
+    dropped_generics: ChunkSeq[u32],
+    // The target of the block whose method is being read, or NONE.
+    self_ty: u32,
+    self_param_name: u32,
+    self_type_name: u32,
+    // Whether the module declares a type with dimension parameters.
+    dim_module: bool,
+    // The type of each constant in a module with dimensioned types, by name.
+    const_tys: ChunkSeq[u32],
     obs: ChunkSeq[Ob],
     // The scope of a conversion: generic name -> kind (newest first).
     scope_names: ChunkSeq[u32],
@@ -235,12 +253,13 @@ pub struct Cx {
     use_masks: ChunkSeq[u8],
     // The body being checked.
     current_sig: u32,
-    // What `return` gives in the body or closure being checked.
+    // What `return` must yield in the body being checked, what `break` must in
+    // the loop around it, and the type its `break`s yield so far; NONE where
+    // unknown.
+    return_want: u32,
     return_ty: u32,
-    // The type the enclosing `loop` is expected to have, and the join of
-    // its `break` values so far (NONE where there is neither).
     loop_want: u32,
-    loop_result: u32,
+    break_ty: u32,
     env_names: ChunkSeq[u32],
     env_tys: ChunkSeq[u32],
     env_marks: ChunkSeq[u64],
@@ -286,6 +305,23 @@ pub fn cx_new(inout state.{names}: St) -> Cx {
         wire_msg_starts: ChunkSeq::new[u64](),
         wire_msg_ends: ChunkSeq::new[u64](),
         wire_text: ChunkSeq::new[u8](),
+        op_rows: ChunkSeq::new[u32](),
+        op_fn_rows: ChunkSeq::new[u32](),
+        method_fn_rows: ChunkSeq::new[u32](),
+        row_methods: ChunkSeq::new[u32](),
+        row_outers: ChunkSeq::new[u32](),
+        row_selves: ChunkSeq::new[u32](),
+        row_contested: ChunkSeq::new[u32](),
+        row_dimmed: ChunkSeq::new[u32](),
+        row_needs: ChunkSeq::new[u32](),
+        hidden_methods: ChunkSeq::new[u32](),
+        dim_result_methods: ChunkSeq::new[u32](),
+        dropped_generics: ChunkSeq::new[u32](),
+        self_ty: NONE,
+        self_param_name: state.names.intern(in "self".as_bytes()),
+        self_type_name: state.names.intern(in "Self".as_bytes()),
+        dim_module: false,
+        const_tys: ChunkSeq::new[u32](),
         sig_rows: ChunkSeq::new[u32](),
         sig_names: ChunkSeq::new[u32](),
         sig_generic_starts: ChunkSeq::new[u32](),
@@ -311,9 +347,10 @@ pub fn cx_new(inout state.{names}: St) -> Cx {
         use_names: ChunkSeq::new[u32](),
         use_masks: ChunkSeq::new[u8](),
         current_sig: NONE,
+        return_want: NONE,
         return_ty: NONE,
         loop_want: NONE,
-        loop_result: NONE,
+        break_ty: NONE,
         env_names: ChunkSeq::new[u32](),
         env_tys: ChunkSeq::new[u32](),
         env_marks: ChunkSeq::new[u64](),
@@ -603,23 +640,23 @@ pub fn is_reserved(in state: St, name: u32) -> bool {
         || name == state.bf16_name
 }
 
-// `wire_integer(n).is_some()`: `[ui](16|32|64)(le|be)`.
-pub fn is_wire_integer(in state: St, name: u32) -> bool {
-    if name == NONE || state.names.size(name) != WIRE_INTEGER_LEN {
-        return false;
+// Only storage-specific integers imply a wire declaration.
+pub fn wire_integer(in state: St, name: u32) -> Option[Integer] {
+    if name == NONE {
+        return Option::None;
     }
-    let sign_byte = state.names.byte(name, 0);
-    let width_byte1 = state.names.byte(name, WIRE_WIDTH_AT);
-    let width_byte2 = state.names.byte(name, inc(WIRE_WIDTH_AT));
-    let order_byte1 = state.names.byte(name, WIRE_ORDER_AT);
-    let order_byte2 = state.names.byte(name, inc(WIRE_ORDER_AT));
-    let sign = sign_byte == LOWER_U || sign_byte == LOWER_I;
-    let bits = (width_byte1 == DIGIT_ONE && width_byte2 == DIGIT_SIX)
-        || (width_byte1 == DIGIT_THREE && width_byte2 == DIGIT_TWO)
-        || (width_byte1 == DIGIT_SIX && width_byte2 == DIGIT_FOUR);
-    let end = (order_byte1 == LOWER_L && order_byte2 == LOWER_E)
-        || (order_byte1 == LOWER_B && order_byte2 == LOWER_E);
-    sign && bits && end
+    let start = state.names.start(name);
+    let end = state.names.end(name);
+    let t = integer(in state.names.text[start..end])?;
+    if t.order == Order::Native {
+        Option::None
+    } else {
+        Option::Some(t)
+    }
+}
+
+pub fn is_wire_integer(in state: St, name: u32) -> bool {
+    wire_integer(in state, name).is_some()
 }
 
 fn reserved_or_wire(in state: St, name: u32) -> bool {
@@ -915,6 +952,13 @@ pub fn mentions_tensors(inout state: St, in ast: Ast) -> bool {
             if adt.wire {
                 return true;
             }
+            for generic_idx in 0..list_len(in ast, adt.generics) {
+                if genericn(in ast, list_at(in ast, adt.generics, generic_idx)).bound
+                    == DIM_GENERIC_BOUND
+                {
+                    return true;
+                }
+            }
             for variant_idx in 0..list_len(in ast, adt.variants) {
                 let variant = variantn(in ast, list_at(in ast, adt.variants, variant_idx));
                 for field_idx in 0..list_len(in ast, variant.fields) {
@@ -974,6 +1018,81 @@ pub fn active(inout state: St, in ast: Ast) -> bool {
         }
     }
     mentions_tensors(inout state, in ast)
+}
+
+// Whether `ty` names a struct or enum with a dimension or dtype parameter.
+pub fn mentions_dim_adt(in state: St, in ctx: Cx, in ast: Ast, ty: u32) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED {
+        let row = at32(in ctx.adt_kind_rows, nm(in state, node.a));
+        if row != NONE {
+            let first = widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row)));
+            for i in 0..widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+                if u8_at(in ctx.adt_kind_values, first +% i) != KD_TYPE {
+                    return true;
+                }
+            }
+        }
+        for i in 0..list_len(in ast, node.b) {
+            if mentions_dim_adt(in state, in ctx, in ast, list_at(in ast, node.b, i)) {
+                return true;
+            }
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            if mentions_dim_adt(in state, in ctx, in ast, list_at(in ast, node.a, i)) {
+                return true;
+            }
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in ast, node.a) >> 1) {
+            let param = list_at(in ast, node.a, inc(i *% PAIR));
+            if mentions_dim_adt(in state, in ctx, in ast, param) {
+                return true;
+            }
+        }
+        return mentions_dim_adt(in state, in ctx, in ast, node.b);
+    }
+    false
+}
+
+// Whether the module declares a struct or enum with a dimension or dtype
+// parameter.
+pub fn declares_shaped_adt(in state: St, in ctx: Cx, in ast: Ast) -> bool {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        let row = at32(in ctx.adt_kind_rows, nm(in state, adtn(in ast, item.node).name));
+        if row == NONE {
+            continue;
+        }
+        let first = widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row)));
+        for k in 0..widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+            if u8_at(in ctx.adt_kind_values, first +% k) != KD_TYPE {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a parameter or result of one of the functions `list` does.
+pub fn fns_mention_dim_adt(in state: St, in ctx: Cx, in ast: Ast, list: u32) -> bool {
+    for i in 0..list_len(in ast, list) {
+        let func = fnn(in ast, list_at(in ast, list, i));
+        if mentions_dim_adt(in state, in ctx, in ast, func.result) {
+            return true;
+        }
+        for k in 0..list_len(in ast, func.params) {
+            let param = paramn(in ast, list_at(in ast, func.params, k));
+            if mentions_dim_adt(in state, in ctx, in ast, param.ty) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ----- wire struct names (wire.rs) ------------------------------------------------------
@@ -1063,6 +1182,11 @@ pub fn uses_clear(inout ctx.{use_masks, use_names}: Cx) {
     ctx.use_masks.clear();
 }
 
+// Whether the generics being collected use `name` as a dimension or a dtype.
+pub fn used_as_shape(in ctx: Cx, name: u32) -> bool {
+    uses_of(in ctx, name) & (KIND_BIT_DIM | KIND_BIT_DTYPE) != 0
+}
+
 // `dim_names` with the `generics.contains` filter of its callers.
 fn dim_names(in state: St, inout ctx: Cx, in ast: Ast, ty: u32) {
     let node = type_at(in ast, ty);
@@ -1098,7 +1222,12 @@ pub fn collect_kinds(in state: St, inout ctx: Cx, in ast: Ast, ty: u32) {
         let name = nm(in state, node.a);
         let args = node.b;
         let arg_count = list_len(in ast, args);
-        if name == state.tensor_name && arg_count == TENSOR_ARGS {
+        if name == ctx.self_type_name && arg_count == 0 && ctx.self_ty != NONE {
+            let target = ctx.self_ty;
+            if target != ty {
+                collect_kinds(in state, inout ctx, in ast, target);
+            }
+        } else if name == state.tensor_name && arg_count == TENSOR_ARGS {
             let generic = bare_generic(in state, in ctx, in ast, list_at(in ast, args, 0));
             if generic != NONE {
                 use_kind(inout ctx, generic, KD_DTYPE);
@@ -1258,6 +1387,14 @@ pub fn adt_kinds(inout state: St, inout ctx: Cx, in ast: Ast) {
             ctx.generic_set.clear();
             ctx.generic_set.extend(in names.as_slice());
             uses_clear(inout ctx);
+            // A declared `N: dim` is a dimension even where no field holds it.
+            for generic_idx in 0..list_len(in ast, adt.generics) {
+                if genericn(in ast, list_at(in ast, adt.generics, generic_idx)).bound
+                    == DIM_GENERIC_BOUND
+                {
+                    use_kind(inout ctx, u32_at(in names, generic_idx), KD_DIM);
+                }
+            }
             for variant_idx in 0..list_len(in ast, adt.variants) {
                 let variant = variantn(in ast, list_at(in ast, adt.variants, variant_idx));
                 for field_idx in 0..list_len(in ast, variant.fields) {
@@ -1690,7 +1827,76 @@ fn err_named(inout state.{err, names}: St, in prefix: Str, name: u32, in suffix:
     NONE
 }
 
+// The first type in `ty` that has dimension or dtype parameters and is not
+// given all its arguments, or NONE.
+fn lacking_arguments(in state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED {
+        let name = nm(in state, node.a);
+        let row = at32(in ctx.adt_kind_rows, name);
+        if row != NONE {
+            let first = widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row)));
+            let count = widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row)));
+            for i in 0..count {
+                if u8_at(in ctx.adt_kind_values, first +% i) != KD_TYPE
+                    && count != list_len(in ast, node.b)
+                {
+                    return name;
+                }
+            }
+        }
+        for i in 0..list_len(in ast, node.b) {
+            let found = lacking_arguments(in state, in ctx, in ast, list_at(in ast, node.b, i));
+            if found != NONE {
+                return found;
+            }
+        }
+    } else if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            let found = lacking_arguments(in state, in ctx, in ast, list_at(in ast, node.a, i));
+            if found != NONE {
+                return found;
+            }
+        }
+    } else if node.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in ast, node.a) >> 1) {
+            let param = list_at(in ast, node.a, inc(i *% PAIR));
+            let found = lacking_arguments(in state, in ctx, in ast, param);
+            if found != NONE {
+                return found;
+            }
+        }
+        return lacking_arguments(in state, in ctx, in ast, node.b);
+    }
+    NONE
+}
+
+// `scope_ty` for a declared type: a parameter, result, field or constant. It
+// must give a dimensioned type all its arguments, since erasure removes what
+// the later checks would count. An annotation in a body may leave them out,
+// and then takes its value's.
+pub fn declared_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
+    let name = lacking_arguments(in state, in ctx, in ast, ty);
+    if name != NONE {
+        return err_named(
+            inout state,
+            in "'",
+            name,
+            in "' must be written with all of its dimension arguments",
+        );
+    }
+    scope_ty(inout state, in ctx, in ast, ty)
+}
+
 // `Scope::ty`: a type, or NONE with `err`.
+// Whether the type argument `ty` is written as a number.
+fn is_number_argument(in state: St, in ast: Ast, ty: u32) -> bool {
+    let node = type_at(in ast, ty);
+    node.kind == TYPE_NAMED
+        && list_len(in ast, node.b) == 0
+        && is_digits(in state, nm(in state, node.a))
+}
+
 pub fn scope_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
     let node = type_at(in ast, ty);
     if node.kind == TYPE_NAMED {
@@ -1740,6 +1946,12 @@ pub fn scope_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
                 inout state,
                 in "a shape literal is only valid as a tensor's second argument",
             );
+        }
+        if name == ctx.self_type_name && arg_count == 0 && ctx.self_ty != NONE {
+            let target = ctx.self_ty;
+            if target != ty {
+                return scope_ty(inout state, in ctx, in ast, target);
+            }
         }
         if arg_count == 0 {
             let kind = scope_kind(in ctx, name);
@@ -1819,7 +2031,13 @@ pub fn scope_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
             );
         }
         for i in 0..arg_count {
-            let arg_ty = scope_ty(inout state, in ctx, in ast, list_at(in ast, args, i));
+            let arg = list_at(in ast, args, i);
+            // A number is a length or lane count of a built-in type
+            // (`Vec[u32, 4]`, `Slice[u64, @2]`), which is no tensor's.
+            if is_number_argument(in state, in ast, arg) {
+                continue;
+            }
+            let arg_ty = scope_ty(inout state, in ctx, in ast, arg);
             if arg_ty == NONE {
                 return NONE;
             }
@@ -1831,6 +2049,9 @@ pub fn scope_ty(inout state: St, in ctx: Cx, in ast: Ast, ty: u32) -> u32 {
                     in "'",
                 );
             }
+        }
+        if state.names.spells(name, in NEVER_TYPE.as_bytes()) {
+            return state.never;
         }
         return ty_named(inout state, T_BASE, name);
     }

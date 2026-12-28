@@ -765,6 +765,16 @@ impl SafeTensors {
         }
     }
 
+    // What the values of tensor `name` are multiplied by: its FP8 scale, and 1
+    // for other formats.
+    fn scale_of(in self, in file: Slice[u8], in name: Slice[u8], format: WeightFormat) -> f32
+        eff [Fail[RuntimeError], Fail[TensorError]] {
+        if is_fp8(format) {
+            return self.fp8_scale_of(in file, in name);
+        }
+        1.0
+    }
+
     // The 2-D floating-point tensor `name` as a matrix over `file`.
     pub fn matrix(in self, in file: Slice[u8], in name: Slice[u8]) -> Matrix
         eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
@@ -773,10 +783,7 @@ impl SafeTensors {
             Fail::raise(TensorError::BadShape(SHAPE_SAFETENSORS_MATRIX_MUST_BE_2_D));
         }
         let format = dtype_format(e.dtype);
-        let mut scale: f32 = 1.0;
-        if is_fp8(format) {
-            scale = self.fp8_scale_of(in file, in name);
-        }
+        let scale = self.scale_of(in file, in name, format);
         matrix_from_file(format, e.rows, e.cols, in file, e.offset, e.len, scale)
     }
 
@@ -792,7 +799,9 @@ impl SafeTensors {
         if n == 0 {
             Fail::raise(TensorError::BadShape(SHAPE_EMPTY_VECTOR));
         }
-        let m = matrix_from_file(dtype_format(e.dtype), 1, n, in file, e.offset, e.len, 1.0);
+        let format = dtype_format(e.dtype);
+        let scale = self.scale_of(in file, in name, format);
+        let m = matrix_from_file(format, 1, n, in file, e.offset, e.len, scale);
         m.to_f32(in file)
     }
 }
@@ -935,4 +944,51 @@ pub fn write_safetensors(in tensors: ChunkSeq[StData], in metadata: StMetadata) 
         }
     }
     r#out
+}
+
+test {
+    // FP8 E4M3 codes and the F32 bytes of a scale of one half.
+    const CODE_ONE: u8 = 56;
+    const CODE_TWO: u8 = 64;
+    const HALF_TOP_BYTE: u8 = 63;
+
+    @test
+    fn a_one_dimensional_fp8_tensor_is_scaled() -> bool
+        eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+        let mut codes = ChunkSeq::new[u8]();
+        codes.push(CODE_ONE);
+        codes.push(CODE_TWO);
+        let mut half = ChunkSeq::new[u8]();
+        for byte in [0u8, 0u8, 0u8, HALF_TOP_BYTE] {
+            half.push(byte);
+        }
+        let mut shape = ChunkSeq::new[u64]();
+        shape.push(2);
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "v".as_bytes());
+        let mut scale_name = ChunkSeq::new[u8]();
+        scale_name.extend(in "v_scale".as_bytes());
+        let mut tensors = ChunkSeq::new[StData]();
+        tensors.push(StData { name, dtype: Dtype::DtF8E4M3, shape, bytes: codes });
+        tensors.push(
+            StData {
+                name: scale_name,
+                dtype: Dtype::DtF32,
+                shape: ChunkSeq::new[u64](),
+                bytes: half,
+            },
+        );
+        handle Fail[TensorError] in {
+            let meta = st_metadata();
+            let file = write_safetensors(in tensors, in meta);
+            let read = read_safetensors(in file.as_slice());
+            let values = read.vector(in file.as_slice(), in "v".as_bytes());
+            values.len() == 2
+                && values.try_get(0) == Option::Some(0.5)
+                && values.try_get(1) == Option::Some(1.0)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }

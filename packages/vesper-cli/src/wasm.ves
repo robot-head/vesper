@@ -5,17 +5,21 @@
 // written atomically.
 // Packages and erased streams share Stage 2's
 // package lowering, including its closed set of stream implementations.
-use @vesper/ast::{Ast, StmtNode, list_at, list_len, none, type_at, type_name};
+use @vesper/ast::{Ast, DYN_TYPE_NAME, StmtNode, none, type_at, type_name};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str, write_u64};
-use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
+use @vesper-std/fs::{IoError, is_file_path, process_id, read_path, remove_staged, replace_compiler_output};
 use @vesper-std/sugar::guard;
 use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::refined_values::takes_refinement;
+use @vesper/ast::wire_views::calls_wire_view;
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-diagnostics::ghost::project;
 use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
+use @vesper/check-diagnostics::refine_surface::refine_surface;
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-lower-input::{
     TensorModule,
     tensor_diagnostics_debug,
@@ -37,9 +41,10 @@ use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_strea
 use @vesper/driver::triple::{WASIP2, WASIP3, is_wasip3};
 use @vesper/optimize::optimize_checked_with_vrwc_v2;
 use @vesper/stage2::{GRANT_END, wasm_library_package, wasm_package, wasm_world_package};
-use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_target};
+use @vesper/wasm-backend::{WasmModuleResult, declares_continuations, wasm_backend_target};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
 use @vesper/wit-component::wit_component_command;
+use self::root_directives::{ROOT_LIB, ROOT_MAIN, SOURCE_DIR};
 use self::single::{package_new, package_remove, scratch_directory};
 
 native_effect NativeFs {
@@ -54,6 +59,7 @@ const DEFAULT_OUTPUT: Str = "a.wasm";
 // A requested sidecar must cover installed rewrites in this compilation.
 const REWRITE_VARIABLE: Str = "VESPER_WASM_REWRITE_CERT";
 const REWRITE_SUFFIX: Str = ".vrwc";
+const UNREMOVABLE_SIDECAR: Str = "cannot remove the rewrite chain an earlier build left beside the output";
 const MISSING_REWRITES: Str = "VESPER_WASM_REWRITE_CERT needs a single source with a nonempty checked rewrite chain";
 
 fn want_rewrites() -> bool eff [Ffi[StdEnv]] {
@@ -84,7 +90,13 @@ const WORLD_VARIABLE: Str = "VESPER_WASM_WORLD";
 const WORLD_IMPORTS_VARIABLE: Str = "VESPER_WASM_WORLD_IMPORTS";
 const WORLD_NOT_P3: Str = "wasm32-wasip3 does not build VESPER_WASM_WORLD components";
 const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
+// The source folders of a package and their root modules. A refinement in a
+// type that another module declares is not seen.
+const WASI_SOURCE_DIR: Str = "/src-wasip2";
+const REFINED_ENTRY: Str = "wasm32-wasip2: entry: a parameter of the entry has a refinement type, which a component cannot check";
 const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
+// Said after a build whose handlers resume outside tail position.
+const SWITCHES_STACKS: Str = "note: this build switches stacks: run it with `wasmtime run -W stack-switching=y,function-references=y,gc=y,exceptions=y`\n";
 const P3_BUILT: Str = " (wasm32-wasip3 component)\n";
 // The `/` of a Unix path.
 const SLASH: u8 = 47;
@@ -229,28 +241,15 @@ fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-const BOX_TYPE: Str = "Box";
-const OBJECT_TYPE: Str = "dyn";
-
-// Whether `ast` names a `Box[dyn ...]` type.
-fn boxes_objects(in ast: Ast) -> bool {
-    let boxed = match ast.names.lookup(in BOX_TYPE) {
-        Option::Some(s) => s.id(),
-        Option::None => return false,
-    };
-    let object = match ast.names.lookup(in OBJECT_TYPE) {
+// Whether `ast` names a `dyn` type.
+fn names_objects(in ast: Ast) -> bool {
+    let object = match ast.names.lookup(in DYN_TYPE_NAME) {
         Option::Some(s) => s.id(),
         Option::None => return false,
     };
     for i in 0..ast.types.len() {
-        let t = wrapping_u32(i);
-        if type_name(in ast, t) == boxed {
-            let args = type_at(in ast, t).b;
-            if list_len(in ast, args) == 1
-                && type_name(in ast, list_at(in ast, args, 0)) == object
-            {
-                return true;
-            }
+        if type_name(in ast, wrapping_u32(i)) == object {
+            return true;
         }
     }
     false
@@ -297,6 +296,9 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
     if !lowered.p.d.code.is_empty() {
         return Option::None;
     }
+    if exports_refinement(in lowered.ast, text.len(), entry.as_str()) {
+        return Option::Some(target_error(preview_three(in o), in REFINED_ENTRY.as_bytes()));
+    }
     let mut options = build_options(o.optimize && !holes);
     match var_bytes(in THREADS_VARIABLE) {
         Option::Some(named) => {
@@ -319,12 +321,13 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
             in "wasm32-wasip3 requires a component and cannot use VESPER_WASM_THREADS".as_bytes()
         ));
     }
-    // The standalone encoder below builds no object tables, so a module
-    // that boxes a `dyn` value is built as a package too.
-    let needs_objects = options.threads == 0
-        && boxes_objects(in lowered.ast)
+    // The standalone encoder below builds no object tables, and lays a wire
+    // struct out as a plain one, so a module that names a `dyn` type or views
+    // wire bytes is built as a package too.
+    let needs_package = options.threads == 0
+        && (names_objects(in lowered.ast) || calls_wire_view(in text.as_bytes()))
         && lowered.ast.names.lookup(in entry.as_str()) != Option::None;
-    if check_package || needs_objects {
+    if check_package || needs_package {
         return build_as_package(in o, in source, options.threads);
     }
     let mut evidence = ChunkSeq::new[u8]();
@@ -493,6 +496,69 @@ fn package_ceiling(in manifest: Slice[u8], inout grants: ChunkSeq[u8]) -> Option
     Option::Some(true)
 }
 
+// Every caller in the program proves a refined parameter; a host cannot.
+// `is` ranges and `where` predicates are refinements spelled another way.
+fn exports_refinement(in a: Ast, end: u64, entry: Str) -> bool {
+    match refine_surface(in a) {
+        Option::Some(rewritten) => expanded_refinement(in rewritten, end, entry),
+        Option::None => expanded_refinement(in a, end, entry),
+    }
+}
+
+fn expanded_refinement(in a: Ast, end: u64, entry: Str) -> bool {
+    match expand_type_aliases(in a) {
+        AliasExpansion::AliasExpanded(expanded) => passes_refinement(in expanded, end, entry),
+        _ => passes_refinement(in a, end, entry),
+    }
+}
+
+// A host passes no ghost parameter and no ghost field.
+fn passes_refinement(in a: Ast, end: u64, entry: Str) -> bool {
+    if has_modal(in a) {
+        takes_refinement(in project(in a, end, true), entry)
+    } else {
+        takes_refinement(in a, entry)
+    }
+}
+
+// The module `file` in the folder `dir` of the package at `root`, when there is
+// one.
+fn package_module(in root: Slice[u8], in dir: Str, in file: Str) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in root);
+    path.extend(in dir.as_bytes());
+    path.extend(in file.as_bytes());
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path.as_slice()))
+    } with {
+        return found => found,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// The same of the root module the package loader picks: `src-wasip2` when it
+// has a library root, else `src`, and `lib.ves` before `main.ves`.
+fn package_exports_refinement(in root: Slice[u8], entry: Str) -> bool eff [Ffi[StdFs]] {
+    let dir = match package_module(in root, in WASI_SOURCE_DIR, in ROOT_LIB) {
+        Option::Some(_) => WASI_SOURCE_DIR,
+        Option::None => SOURCE_DIR,
+    };
+    let found = match package_module(in root, in dir, in ROOT_LIB) {
+        Option::Some(library) => Option::Some(library),
+        Option::None => package_module(in root, in dir, in ROOT_MAIN),
+    };
+    let bytes = match found {
+        Option::Some(module) => module,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) =>
+            exports_refinement(in lower_source(in text.as_str()).ast, text.len(), entry),
+        Option::None => false,
+    }
+}
+
 pub fn build_wasm_package(in o: Options, in root: Slice[u8], in manifest: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv]] {
     if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
@@ -573,6 +639,9 @@ fn compile_root(
         }
         return write_component(in o, in bytes, in no_proof, false, false, false);
     }
+    if package_exports_refinement(in root, entry.as_str()) {
+        return target_error(p3, in REFINED_ENTRY.as_bytes());
+    }
     if !wasm_package(
         in root_text.as_str(),
         in entry.as_str(),
@@ -647,6 +716,22 @@ fn store_output(in path: ChunkSeq[u8], in component: ChunkSeq[u8]) -> i64 eff [F
     0
 }
 
+// Removes the sidecar an earlier build left at this output. Nothing in one
+// names its component, so it would pass for evidence about the new one.
+fn drop_sidecar(in o: Options) -> i64 eff [Ffi[StdFs]] {
+    let mut sidecar = component_path(in o);
+    sidecar.extend(in REWRITE_SUFFIX.as_bytes());
+    if !is_file_path(in sidecar.as_slice()) {
+        return 0;
+    }
+    // Removed by its bytes, which need not be UTF-8.
+    remove_staged(in sidecar.as_slice());
+    if is_file_path(in sidecar.as_slice()) {
+        return error(in UNREMOVABLE_SIDECAR.as_bytes());
+    }
+    0
+}
+
 fn write_component(
     in o: Options,
     in component: ChunkSeq[u8],
@@ -656,6 +741,12 @@ fn write_component(
     p3: bool,
 ) -> i64 eff [Ffi[StdFs]] {
     let path = component_path(in o);
+    // Old evidence goes first, so a failure below never leaves it beside
+    // the new component.
+    let dropped = drop_sidecar(in o);
+    if dropped != 0 {
+        return dropped;
+    }
     let status = store_output(in path, in component);
     if status != 0 {
         return status;
@@ -687,5 +778,8 @@ fn write_component(
         )
     };
     print(stdout_stream(), in line.as_slice());
+    if declares_continuations(in component.as_slice()) {
+        print(stdout_stream(), in SWITCHES_STACKS.as_bytes());
+    }
     0
 }

@@ -24,6 +24,8 @@ use @vesper/ast::{
     expr_at,
     field_at,
     fn_node_at,
+    generic_default_effects,
+    generic_default_type,
     item_at,
     list_at,
     list_len,
@@ -273,6 +275,27 @@ fn walk_expr(inout s: Sites, in a: Ast, e: u32, depth: u64) {
     }
 }
 
+// Defaults see the enclosing binders and the earlier parameters. Walking
+// them as sites also keeps the arguments of an alias live during expansion.
+fn declare_generics(
+    inout s.{cur_first, cur_len, end, kind, pool, root, scope_first, scope_len, start}: Sites,
+    in a: Ast,
+    list: u32,
+    start: u32,
+    end: u32,
+) {
+    s.cur_len = n32(s.pool.len()) -% s.cur_first;
+    for i in 0..list_len(in a, list) {
+        let id = list_at(in a, list, i);
+        add_type(inout s, generic_default_type(in a, id), start, end);
+        add_effects(inout s, in a, generic_default_effects(in a, id), start, end);
+        if let Option::Some(g) = a.generics.at(widen_u64(id)) {
+            s.pool.push(g.name);
+            s.cur_len = s.cur_len +% 1;
+        }
+    }
+}
+
 // Rust's `walk_function_spans`: each parameter at its own span, then the
 // result and the effect row at the function's, then the body. The scope is
 // `inherited` plus the function's generics.
@@ -280,8 +303,7 @@ fn walk_function(inout s: Sites, in a: Ast, id: u32, inherited: u32) {
     let f = fn_node_at(in a, id);
     s.cur_first = n32(s.pool.len());
     push_generics(in a, inherited, inout s.pool);
-    push_generics(in a, f.generics, inout s.pool);
-    s.cur_len = n32(s.pool.len()) -% s.cur_first;
+    declare_generics(inout s, in a, f.generics, f.start, f.end);
     for i in 0..list_len(in a, f.params) {
         let p = param_at(in a, list_at(in a, f.params, i));
         add_type(inout s, p.ty, p.start, p.end);
@@ -312,8 +334,7 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
     if kind == ITEM_ADT {
         let adt = adt_at(in a, node);
         s.cur_first = n32(s.pool.len());
-        push_generics(in a, adt.generics, inout s.pool);
-        s.cur_len = n32(s.pool.len()) -% s.cur_first;
+        declare_generics(inout s, in a, adt.generics, adt.start, adt.end);
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_at(in a, list_at(in a, adt.variants, v));
             for f in 0..list_len(in a, variant.fields) {
@@ -329,31 +350,33 @@ fn walk_item(inout s: Sites, in a: Ast, kind: u8, node: u32) {
         walk_function(inout s, in a, node, none());
     } else if kind == ITEM_EFFECT {
         if let Option::Some(decl) = a.effect_decls.at(widen_u64(node)) {
+            s.cur_first = n32(s.pool.len());
+            declare_generics(inout s, in a, decl.generics, decl.start, decl.end);
             walk_functions(inout s, in a, decl.ops, decl.generics);
         }
     } else if kind == ITEM_IMPL {
         if let Option::Some(block) = a.impls.at(widen_u64(node)) {
             s.cur_first = n32(s.pool.len());
-            push_generics(in a, block.generics, inout s.pool);
-            s.cur_len = n32(s.pool.len()) -% s.cur_first;
             // The impl's type is written at its first method's span.
             let first = if list_len(in a, block.methods) == 0 {
                 fn_node_at(in a, none())
             } else {
                 fn_node_at(in a, list_at(in a, block.methods, 0))
             };
+            declare_generics(inout s, in a, block.generics, first.start, first.end);
             add_type(inout s, block.ty, first.start, first.end);
             walk_functions(inout s, in a, block.methods, block.generics);
         }
     } else if kind == ITEM_TRAIT {
         if let Option::Some(decl) = a.traits.at(widen_u64(node)) {
+            s.cur_first = n32(s.pool.len());
+            declare_generics(inout s, in a, decl.generics, decl.start, decl.end);
             walk_functions(inout s, in a, decl.methods, decl.generics);
         }
     } else if kind == ITEM_CONFORMANCE {
         if let Option::Some(conf) = a.confs.at(widen_u64(node)) {
             s.cur_first = n32(s.pool.len());
-            push_generics(in a, conf.generics, inout s.pool);
-            s.cur_len = n32(s.pool.len()) -% s.cur_first;
+            declare_generics(inout s, in a, conf.generics, conf.start, conf.end);
             add_type(inout s, conf.self_ty, conf.start, conf.end);
             walk_trait_ref(inout s, in a, conf.trait_ref);
             for i in 0..list_len(in a, conf.wheres) {

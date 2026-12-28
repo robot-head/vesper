@@ -21,7 +21,7 @@ use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, TyPass, Types};
 use @vesper/check-data::util::push_decimal;
 use @vesper/check-data::world::field_step;
-use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-diagnostics::{CheckedFields, vector_lowering_module};
 use @vesper/check-lower-input::{
     DECLINED_LINT_TYPE_COMPLEXITY,
     LintFacts,
@@ -42,6 +42,7 @@ use @vesper/check-lower-input::{
     lint_sorted_functions,
     lint_world_of,
     lint_world_with_target,
+    mentions_vector,
 };
 use @vesper/place-ir::{Op, replay_program};
 use @vesper/place-ir-lower::lower::L;
@@ -97,6 +98,7 @@ use @vesper/lint::policy::{
     lint_cosmetic,
     lint_count,
     lint_include_limit,
+    lint_lists,
     lint_name,
     lint_sentinel_rule,
     lint_severity,
@@ -105,6 +107,7 @@ use @vesper/lint::policy::{
     policy_failure_code,
     policy_usage_offset,
     read_hierarchical_policy,
+    refused_policy_name,
     severity_name,
 };
 use @vesper/lint::restriction::GroupRestriction;
@@ -147,7 +150,7 @@ use self::flow_lints::{
     verified_findings,
 };
 use self::item_checks::item_checks;
-use self::listed_checks::{listed_members, listed_text};
+use self::listed_checks::{listed_members, listed_sugar_uses, listed_text};
 use self::manifest_checks::{include_findings, manifest_findings, module_findings};
 use self::pedantic_docs::documentation_checks;
 use self::pedantic_items::{declaration_checks, inherent_methods};
@@ -731,23 +734,51 @@ fn syntax_only(in pass: PassResult) -> bool {
 const PACKAGE_SIGIL: u8 = 64;
 const PATH_SEPARATOR: u8 = 47;
 
-// `policy <kind>: <message>` for a manifest the policy reader refuses, else
-// empty.
-pub fn lint_policy_refusal(in config: Str) -> ChunkSeq[u8] {
-    let refused = handle Fail[LintFail] in {
+const UNKNOWN_KIND: Str = "UnknownRule";
+
+fn policy_refusal_code(in config: Str) -> Option[u64] {
+    handle Fail[LintFail] in {
         let levels = read_hierarchical_policy(in config);
         let none: Option[u64] = Option::None;
         none
     } with {
         return v => v,
         raise(error, _) => Option::Some(policy_failure_code(error)),
-    };
+    }
+}
+
+// A policy refusal's message, naming the unknown rule or group.
+fn policy_message(in config: Str, code: u64) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in policy_error_message(code).as_bytes());
+    if policy_error_kind(code).as_bytes().eq(in UNKNOWN_KIND.as_bytes()) {
+        let name = refused_policy_name(in config);
+        if !name.is_empty() {
+            message.extend(in ": ".as_bytes());
+            message.extend(in name.as_slice());
+        }
+    }
+    message
+}
+
+fn refused_policy(in config: Str, code: u64) -> LintRun {
+    let mut run = failed_run(in "");
+    let message = policy_message(in config, code);
+    if let Option::Some(text) = String::from_utf8(in message.as_slice()) {
+        run.error = text;
+    }
+    run
+}
+
+// `policy <kind>: <message>` for a manifest the policy reader refuses, else
+// empty.
+pub fn lint_policy_refusal(in config: Str) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
-    if let Option::Some(code) = refused {
+    if let Option::Some(code) = policy_refusal_code(in config) {
         r#out.extend(in "policy ".as_bytes());
         r#out.extend(in policy_error_kind(code).as_bytes());
         r#out.extend(in ": ".as_bytes());
-        r#out.extend(in policy_error_message(code).as_bytes());
+        r#out.extend(in policy_message(in config, code).as_slice());
     }
     r#out
 }
@@ -2023,10 +2054,17 @@ pub fn lint_verified_contracts_with_origin(
     if levels.len() < lint_count() || bytes.len() != erased.len() {
         return failed_run(in "invalid verified lint input");
     }
-    let before = syntax_surface(in bytes, in levels.as_slice(), in erased, true, in "".as_bytes());
+    let mut before = syntax_surface(
+        in bytes,
+        in levels.as_slice(),
+        in erased,
+        true,
+        in "".as_bytes(),
+    );
     if before.declined {
         return failed_run(in "could not parse verified executable");
     }
+    report_sugar_uses(in bytes, in levels.as_slice(), inout before);
     prepare_lint_pass(
         in bytes,
         json,
@@ -2264,6 +2302,7 @@ pub fn lint_indexed_module_with_sugars(
     if pass.declined {
         return Option::None;
     }
+    report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
     if has_sugar_catalog {
         apply_generated_ranges(inout pass, in bytes, in generated);
         let mut unused_expansion = ChunkSeq::new[u8]();
@@ -2351,6 +2390,7 @@ pub fn lint_indexed_module_rewrites(
         return Option::None;
     }
     let changes_program = keep_body_repairs(inout pass);
+    report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
     let generated = ChunkSeq::new[GeneratedRange]();
     let run = prepare_lint_pass(
         in bytes,
@@ -2628,7 +2668,7 @@ pub fn lint_compiler_plan_with_sugars(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(error));
+        return refused_policy(in config, error);
     }
     let mut pass = if exact {
         surface_report(
@@ -2652,6 +2692,7 @@ pub fn lint_compiler_plan_with_sugars(
     if pass.declined {
         return failed_run(in "lint could not parse the source within the frontend limits");
     }
+    report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
     if fix
         && exact
         && generated.is_empty()
@@ -2915,67 +2956,113 @@ fn partial_report(
             Option::None => {},
         }
     }
-    for i in 0..items.len() {
-        match items.try_get(i) {
-            Option::Some(item) => {
-                if overlaps_generated(in pass.excluded_bodies.as_slice(), item.start, item.end) {
-                    continue;
-                }
-                let rule = rule_for_number(item.code);
-                let level = effective_level(in scopes, in levels, rule, item.start, item.end);
-                if level <= LEVEL_ALLOW {
-                    // A check that nothing names was never a finding. L0607 and
-                    // L0634 look at every body, so what they find while off
-                    // is not counted either.
-                    if (!is_check(item.code)
-                        || lint_configured(in levels, rule)
-                        || level != lint_severity(in levels, rule))
-                        && (!lint_sentinel_rule(rule) || lint_configured(in levels, rule))
-                    {
-                        pass.suppressed = pass.suppressed +% 1;
-                    }
-                    continue;
-                }
-                let mut finding = no_found();
-                finding.code = CODE_CATALOG_BASE +% rule;
-                finding.start = item.start;
-                finding.end = item.end;
-                finding.denied = level == LEVEL_DENY;
-                if finding.denied {
-                    pass.denied = pass.denied +% 1;
-                }
-                finding.function_at = pass.strings.len();
-                if item.function_index < ast.fns.len() {
-                    let f = lint_fn_node(in ast, wrapping_u32(item.function_index));
-                    let name = lint_name_bytes(in ast, f.name);
-                    pass.strings.extend(in name.as_slice());
-                } else if let Option::Some(name) = proof_names
-                    .try_get(item.function_index -% ast.fns.len())
-                {
-                    pass.strings.extend(in bytes[name.start..name.end]);
-                }
-                finding.function_len = pass.strings.len() -% finding.function_at;
-                finding.message_at = pass.strings.len();
-                let message = catalog_message(item);
-                put(inout pass.strings, in message);
-                // A check's message ends with the name that sets its level.
-                if is_check(item.code) {
-                    put(inout pass.strings, in CHECK_NAME_OPEN);
-                    put(inout pass.strings, in check_name(item.code));
-                    put(inout pass.strings, in CHECK_NAME_CLOSE);
-                }
-                finding.message_len = pass.strings.len() -% finding.message_at;
-                finding.detail_at = pass.strings.len();
-                put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
-                put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
-                put(inout pass.strings, in "\n      }");
-                finding.detail_len = pass.strings.len() -% finding.detail_at;
-                pass.items.push(finding);
-            },
-            Option::None => {},
+    for item in items {
+        let mut function = ChunkSeq::new[u8]();
+        if item.function_index < ast.fns.len() {
+            let f = lint_fn_node(in ast, wrapping_u32(item.function_index));
+            function = lint_name_bytes(in ast, f.name);
+        } else if let Option::Some(name) = proof_names
+            .try_get(item.function_index -% ast.fns.len())
+        {
+            function.extend(in bytes[name.start..name.end]);
         }
+        add_catalog_finding(inout pass, in scopes, in levels, item, in function.as_slice());
     }
     pass
+}
+
+// Adds what a catalog check found, at the level the policy gives its place.
+// `function` names the function that holds it, or is empty.
+fn add_catalog_finding(
+    inout pass.{denied, excluded_bodies, items, strings, suppressed}: PassResult,
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    item: IdiomFinding,
+    in function: Slice[u8],
+) {
+    if overlaps_generated(in pass.excluded_bodies.as_slice(), item.start, item.end) {
+        return;
+    }
+    let rule = rule_for_number(item.code);
+    let level = effective_level(in scopes, in levels, rule, item.start, item.end);
+    if level <= LEVEL_ALLOW {
+        // A check that nothing names was never a finding. L0607 and
+        // L0634 look at every body, so what they find while off
+        // is not counted either.
+        if (!is_check(item.code)
+            || lint_configured(in levels, rule)
+            || level != lint_severity(in levels, rule))
+            && (!lint_sentinel_rule(rule) || lint_configured(in levels, rule))
+        {
+            pass.suppressed = pass.suppressed +% 1;
+        }
+        return;
+    }
+    let mut finding = no_found();
+    finding.code = CODE_CATALOG_BASE +% rule;
+    finding.start = item.start;
+    finding.end = item.end;
+    finding.denied = level == LEVEL_DENY;
+    if finding.denied {
+        pass.denied = pass.denied +% 1;
+    }
+    finding.function_at = pass.strings.len();
+    pass.strings.extend(in function);
+    finding.function_len = pass.strings.len() -% finding.function_at;
+    finding.message_at = pass.strings.len();
+    let message = catalog_message(item);
+    put(inout pass.strings, in message);
+    // A check's message ends with the name that sets its level.
+    if is_check(item.code) {
+        put(inout pass.strings, in CHECK_NAME_OPEN);
+        put(inout pass.strings, in check_name(item.code));
+        put(inout pass.strings, in CHECK_NAME_CLOSE);
+    }
+    finding.message_len = pass.strings.len() -% finding.message_at;
+    finding.detail_at = pass.strings.len();
+    put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
+    put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
+    put(inout pass.strings, in "\n      }");
+    finding.detail_len = pass.strings.len() -% finding.detail_at;
+    pass.items.push(finding);
+}
+
+// Reports the sugar uses `disallowed-macros` lists. They are read from the
+// source as written, `bytes`: a checked module holds their expansions.
+fn report_sugar_uses(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    inout pass.{declined, denied, excluded_bodies, items, strings, suppressed}: PassResult,
+) {
+    if !lint_lists(in levels) {
+        return;
+    }
+    // A scan cut short by a limit would pass a source that uses a listed sugar.
+    let uses = match listed_sugar_uses(in bytes, in levels) {
+        Option::Some(uses) => uses,
+        Option::None => {
+            pass.declined = true;
+            return;
+        },
+    };
+    if uses.is_empty() {
+        return;
+    }
+    let scopes = read_scopes(in bytes, in levels);
+    for item in uses {
+        // A check of expanded text may have reported the use already.
+        let code = CODE_CATALOG_BASE +% rule_for_number(item.code);
+        let mut reported = false;
+        for found in pass.items {
+            if found.code == code && found.start == item.start {
+                reported = true;
+                break;
+            }
+        }
+        if !reported {
+            add_catalog_finding(inout pass, in scopes, in levels, item, in "".as_bytes());
+        }
+    }
 }
 
 /// The report on a package's `Loom.toml`, empty when it has nothing to say.
@@ -3659,7 +3746,7 @@ pub fn lint_prepare_package_report_with_decline(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(error));
+        return refused_policy(in config, error);
     }
     let included = match checked {
         Option::Some(module) => !module.include_sites.is_empty(),
@@ -3795,6 +3882,7 @@ pub fn lint_prepare_package_report_with_decline(
         }
     }
     apply_authority(inout pass, in levels.as_slice(), authority_complete, in unused_authority);
+    report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
     if !syntax_only(in pass) && !included {
         if let Option::Some(early) = attach_package_sugars(
             in bytes,
@@ -4489,6 +4577,28 @@ fn analyze_pass(
     native_regions: bool,
     lexical_sugar_edits: bool,
 ) -> PassResult {
+    let mut pass = analyze_written(
+        in bytes,
+        in levels,
+        semver_safe,
+        native_regions,
+        lexical_sugar_edits,
+    );
+    if !pass.declined && pass.error.as_bytes().is_empty() {
+        report_sugar_uses(in bytes, in levels, inout pass);
+    }
+    pass
+}
+
+// `analyze_pass` before the sugar uses, which the analyzed module no longer
+// holds.
+fn analyze_written(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    semver_safe: bool,
+    native_regions: bool,
+    lexical_sugar_edits: bool,
+) -> PassResult {
     if bytes.len() > MAX_SOURCE_BYTES {
         return empty_pass(true, String::new());
     }
@@ -4539,6 +4649,33 @@ fn analyze_pass(
     // Option prelude; standalone sugar replay keeps the parsed module.
     let parsed = ast_clone_in_heap(in lowered.ast);
     let mut code: u64 = 1;
+    // Use the checker's concrete SIMD instances for typed lints. A copy's
+    // text follows the input, so only the original instance maps to a
+    // source edit or diagnostic.
+    let (exp_text, parsed) = if mentions_vector(in exp_text.as_str()) {
+        let Option::Some((text, module, _)) = vector_lowering_module(
+            sink exp_text,
+            sink parsed,
+        ) else {
+            return declined_stage(in TYPED_LOWERING_DECLINED, code);
+        };
+        if !expanded && text.len() > bytes.len() {
+            let sites = ChunkSeq::new[u64]();
+            let Option::Some(rows) = module_mapping(
+                in bytes,
+                in text.as_bytes(),
+                0,
+                in sites.as_slice(),
+                in bytes,
+            ) else {
+                return declined_stage(in TYPED_LOWERING_DECLINED, code);
+            };
+            mappings = rows;
+        }
+        (text, module)
+    } else {
+        (exp_text, parsed)
+    };
     let (module, checked, facts) = match lint_module_with_target(
         in exp_text.as_str(),
         sink parsed,
@@ -6535,7 +6672,7 @@ pub fn analyze_source(
     in levels: Slice[u64],
     in provenance: Slice[u8],
 ) -> LintRun {
-    let pass = analyze_pass(in bytes, in levels, false, false, false);
+    let mut pass = analyze_pass(in bytes, in levels, false, false, false);
     if pass.declined {
         return declined_run();
     }
@@ -6963,7 +7100,7 @@ fn lint_prepare_target_mode(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(policy_error));
+        return refused_policy(in config, policy_error);
     }
     let mut before = analyze_pass(
         in bytes,
@@ -7062,10 +7199,10 @@ pub fn lint_prepare_checked_graph_with_origin(
         raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
     };
     if levels.len() < lint_count() {
-        return failed_run(in policy_error_message(policy_error));
+        return refused_policy(in config, policy_error);
     }
     let no_includes = ChunkSeq::new[u64]();
-    let before = analyze_package_pass(
+    let mut before = analyze_package_pass(
         in bytes,
         in levels.as_slice(),
         semver_safe,
@@ -7078,6 +7215,7 @@ pub fn lint_prepare_checked_graph_with_origin(
     if before.declined {
         return declined_run();
     }
+    report_sugar_uses(in bytes, in levels.as_slice(), inout before);
     prepare_lint_pass(
         in bytes,
         json,
@@ -7627,6 +7765,62 @@ fn prepare_lint_pass(
         native_regions,
         lexical_sugar_edits,
     );
+    // A repair that does not check on its own is left out, so one bad repair
+    // does not hold back the rest of the file.
+    let mut rejected = ChunkSeq::new[u64]();
+    if after.declined || !after.error.as_bytes().is_empty() {
+        for i in 0..before.items.len() {
+            if !scheduled_finding.try_get(i).unwrap_or(false) {
+                continue;
+            }
+            let mut alone = ChunkSeq::new[PlannedEdit]();
+            for edit in scheduled.as_slice() {
+                if edit.finding == i {
+                    alone.push(edit);
+                }
+            }
+            if alone.is_empty() {
+                continue;
+            }
+            let one = apply_scheduled(in bytes, in before, in alone.as_slice());
+            if one.declined || !one.error.as_bytes().is_empty() {
+                return one;
+            }
+            let checked = analyze_pass(
+                in one.candidate.as_slice(),
+                in levels.as_slice(),
+                semver_safe,
+                native_regions,
+                lexical_sugar_edits,
+            );
+            if checked.declined || !checked.error.as_bytes().is_empty() {
+                rejected.push(i);
+                let _ = scheduled_finding.try_set(i, false);
+            }
+        }
+        if rejected.is_empty() {
+            return failed_run(in "autofix candidate failed recheck");
+        }
+        let mut sound = ChunkSeq::new[PlannedEdit]();
+        for edit in scheduled.as_slice() {
+            if scheduled_finding.try_get(edit.finding).unwrap_or(false) {
+                sound.push(edit);
+            }
+        }
+        scheduled = sound;
+        let applied_sound = apply_scheduled(in bytes, in before, in scheduled.as_slice());
+        if applied_sound.declined || !applied_sound.error.as_bytes().is_empty() {
+            return applied_sound;
+        }
+        candidate = applied_sound.candidate;
+        after = analyze_pass(
+            in candidate.as_slice(),
+            in levels.as_slice(),
+            semver_safe,
+            native_regions,
+            lexical_sugar_edits,
+        );
+    }
     apply_generated_ranges(inout after, in candidate.as_slice(), in generated);
     apply_authority(inout after, in levels.as_slice(), authority_complete, in unused_authority);
     if after.declined || !after.error.as_bytes().is_empty() {
@@ -7787,7 +7981,7 @@ fn prepare_lint_pass(
     let provenance = policy_provenance(in config, in origin);
     let mut layout = empty_layout();
     layout.narrowed = narrowed;
-    let out_bytes = render_report(
+    let mut out_bytes = render_report(
         inout layout,
         in before,
         in after,
@@ -7799,6 +7993,18 @@ fn prepare_lint_pass(
         applied,
         semver_safe,
     );
+    if !json {
+        for i in rejected {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            put(inout out_bytes, in "lint: skipped the repair for ");
+            put(inout out_bytes, in code_text(item.code));
+            put(inout out_bytes, in " at ");
+            push_decimal(inout out_bytes, item.start);
+            put(inout out_bytes, in "..");
+            push_decimal(inout out_bytes, item.end);
+            put(inout out_bytes, in ": the file does not check with it\n");
+        }
+    }
     LintRun {
         partial: false,
         declined: false,
@@ -7815,6 +8021,32 @@ fn prepare_lint_pass(
 }
 
 test {
+    fn test_an_unknown_lint_name_is_named() -> bool {
+        let config = "[lints.vesper]\nunused_effect_capability = \"warn\"\nno_such_rule = \"deny\"\n";
+        contains(
+            in lint_policy_refusal(in config).as_slice(),
+            in "unknown Vesper lint name: no_such_rule",
+        )
+            && contains(
+                in lint_policy_refusal(in "[lints.vesper]\ngroups = { no_such_group = \"warn\" }\n")
+                    .as_slice(),
+                in "unknown Vesper lint group: no_such_group",
+            )
+            // A severity written across lines does not stand in for the name.
+        && contains(
+            in lint_policy_refusal(in "[lints.vesper]\nno_such_rule = '''\nwarn'''\n").as_slice(),
+            in "unknown Vesper lint name: no_such_rule",
+        )
+        // A string that spans lines is not policy.
+        && contains(
+            in lint_policy_refusal(
+                in "[package]\ndescription = '''\n[lints.vesper]\nfake_rule = \"deny\"\n'''\n[lints.vesper]\nactual_typo = \"deny\"\n"
+            )
+                .as_slice(),
+            in "unknown Vesper lint name: actual_typo",
+        )
+    }
+
     fn test_standalone_lint_document() -> bool {
         lint_document(in "[lints.vesper]\nunused_effect_capability='deny'")
             == LintDocument::PolicyDocument
@@ -7836,7 +8068,7 @@ test {
             .eq(in "policy Syntax: malformed TOML key".as_bytes())
             && lint_policy_refusal(in "[lints.vesper]\nno_such_rule='deny'")
                 .as_slice()
-                .eq(in "policy UnknownRule: unknown Vesper lint name".as_bytes())
+                .eq(in "policy UnknownRule: unknown Vesper lint name: no_such_rule".as_bytes())
             && lint_policy_refusal(in "[package]\nname=4").len() == 0
     }
 
@@ -8685,6 +8917,98 @@ test {
             && repeat.candidate.len() == 0
     }
 
+    fn test_compound_assignment_repair_waits_on_the_backends() -> bool {
+        let config = "[lints.vesper]\nassign_op_pattern = \"warn\"\n";
+        let narrow = "fn f(sink a: u8, b: u8) -> u8 { a = a +% b; a }";
+        let region = "fn f() -> u64 { region r(64) { let p = r.ref(30u64); let mut t = 1u64; t = t +% r.get(p); t } }";
+        let word = "fn f(sink a: u64, b: u64) -> u64 { a = a +% b; a }";
+        let held = lint_prepare(in narrow.as_bytes(), false, in config, true);
+        let kept = lint_prepare(in region.as_bytes(), false, in config, true);
+        let fixed = lint_prepare(in word.as_bytes(), false, in config, true);
+        held.candidate.len() == 0
+            && contains(in held.stdout.as_slice(), in "assign_op_pattern")
+            && kept.candidate.len() == 0
+            && contains(in fixed.candidate.as_slice(), in "a +%= b")
+    }
+
+    fn test_range_loop_repair_leaves_a_rebound_index() -> bool {
+        let config = "[lints.vesper]\nneedless_range_loop = \"warn\"\n";
+        let rebound = "fn g(in s: Slice[u64]) -> u64 eff [Fail[RuntimeError]] { let mut t: u64 = 0; for i in 0..s.len() { let i = t % 2; t = (t *% 3) +% s[i]; } t }";
+        let plain = "fn g(in s: Slice[u64]) -> u64 eff [Fail[RuntimeError]] { let mut t: u64 = 0; for i in 0..s.len() { t = (t *% 3) +% s[i]; } t }";
+        let kept = lint_prepare(in rebound.as_bytes(), false, in config, true);
+        let looped = lint_prepare(in plain.as_bytes(), false, in config, true);
+        kept.error.as_bytes().len() == 0
+            && kept.candidate.len() == 0
+            && looped.error.as_bytes().len() == 0
+            && contains(in looped.candidate.as_slice(), in "in s {")
+    }
+
+    fn test_one_bad_repair_leaves_the_rest_applied() -> bool {
+        let source = "fn f(c: bool) -> bool { if c { true } else { false } }\nfn g(c: bool) -> bool { if c { false } else { true } }";
+        let (levels, failure) = handle Fail[LintFail] in {
+            (read_hierarchical_policy(in ""), 0u64)
+        } with {
+            raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+        };
+        let mut before = analyze_pass(
+            in source.as_bytes(),
+            in levels.as_slice(),
+            false,
+            true,
+            false,
+        );
+        // Spoil the first repair's text so that it cannot check.
+        let mut spoiled = false;
+        for i in 0..before.items.len() {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            if !spoiled && item.has_edit && item.edit_kind == EDIT_REPLACE {
+                let bad = ")".as_bytes().try_get(0).unwrap_or(0);
+                let _ = before.reps.try_set(item.rep_at, bad);
+                spoiled = true;
+            }
+        }
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let authority = ChunkSeq::new[u8]();
+        let run = prepare_lint_pass(
+            in source.as_bytes(),
+            false,
+            in "",
+            in anonymous_policy(),
+            true,
+            false,
+            in generated.as_slice(),
+            in levels,
+            sink before,
+            false,
+            true,
+            false,
+            false,
+            in authority.as_slice(),
+        );
+        failure == 0
+            && spoiled
+            && run.error.as_bytes().len() == 0
+            && contains(in run.candidate.as_slice(), in "(!c)")
+                != contains(in run.candidate.as_slice(), in "(c)")
+            && contains(in run.stdout.as_slice(), in "skipped the repair for L0621")
+    }
+
+    // No operation performs a capability, and either label may answer an
+    // unlabelled request: none of these entries is unused.
+    fn test_l0102_keeps_capabilities_and_labelled_instances() -> bool {
+        let source = "linear effect Ask { fn ask() -> u64; }\nfn det(x: f32) -> f32 eff [DetFloat] { x + 0.0 }\nfn flush(x: f32) -> f32 eff [ConstDenorm] { x * 1.0 }\nfn steady(x: u64) -> u64 eff [ConstTime] { x }\nfn bounded(x: u64) -> u64 eff [Realtime] { x }\nfn first_outer() -> u64 eff [a: Ask, b: Ask] { Ask::ask() }\nfn idle() -> u64 eff [Ask] { 1 }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "eff [DetFloat]")
+            && contains(in candidate, in "eff [ConstDenorm]")
+            && contains(in candidate, in "eff [ConstTime]")
+            && contains(in candidate, in "eff [Realtime]")
+            && contains(in candidate, in "eff [a: Ask, b: Ask]")
+            && !contains(in candidate, in "fn idle() -> u64 eff [Ask]")
+    }
+
     fn test_search_folds_before_rechecking_forwarded_modes() -> bool {
         let source = "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => true, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }";
         let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
@@ -8803,6 +9127,83 @@ test {
             && !tied_fix.declined
             && tied_fix.candidate.len() == 0
             && contains(in tied_fix.stdout.as_slice(), in "\"fixable\": false")
+    }
+
+    fn test_disallowed_macros_reports_each_sugar_use() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(ok: bool) {\n    unless ok { ping(); }\n}";
+        let config = "[lints.vesper]\ndisallowed_macros = \"warn\"\n[lints.settings]\ndisallowed-macros = [\"unless\", \"twice\"]";
+        // The unrelated repair rechecks the candidate, which keeps the use.
+        let repaired = "sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; $n } } }\ncopy struct Pair { a: u64 }\nfn f(x: u64) -> Pair {\n    let a = twice x {};\n    Pair { a: a }\n}";
+        let report = lint_prepare(in source.as_bytes(), true, in config, false);
+        let fixed = lint_prepare(in repaired.as_bytes(), true, in config, true);
+        !report.declined
+            && contains(in report.stdout.as_slice(), in "this sugar (disallowed_macros)")
+            && !fixed.declined
+            && contains(in fixed.stdout.as_slice(), in "\"changed\": true")
+            && contains(in fixed.stdout.as_slice(), in "this sugar (disallowed_macros)")
+    }
+
+    // The uses of the sugar `pick` that `source` writes.
+    fn pick_uses_in(in source: Slice[u8]) -> u64 {
+        let levels = handle Fail[LintFail] in {
+            read_hierarchical_policy(
+                in "[lints.settings]\ndisallowed-macros = [\"pick\"]",
+            )
+        } with {
+            raise(_, _) => ChunkSeq::new[u64](),
+        };
+        match listed_sugar_uses(in source, in levels.as_slice()) {
+            Option::Some(uses) => uses.len(),
+            Option::None => 0,
+        }
+    }
+
+    fn pick_uses(in source: Str) -> u64 {
+        pick_uses_in(in source.as_bytes())
+    }
+
+    // Enough quoted operators to spend the source lexer's diagnostic budget.
+    fn test_listed_sugar_uses_reads_past_infix_declarations() -> bool {
+        let mut source = String::new();
+        for _ in 0..100 {
+            source.push_str(in "sugar p: infix(`|>`, pipeline, left) {}\n");
+        }
+        source.push_str(in "fn f() {\n    pick x {}\n}");
+        pick_uses_in(in source.as_bytes()) == 1
+    }
+
+    fn test_listed_sugar_uses_reads_each_phrase_shape() -> bool {
+        pick_uses(in "fn f() {\n    pick x {}\n}") == 1
+            && pick_uses(in "fn f() {\n    pick(x) { y };\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick x {};\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick { x };\n}") == 1
+            && pick_uses(in "fn f() {\n    g(a, pick(k) { x })\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = y + pick{ x };\n}") == 1
+            && pick_uses(in "fn f() {\n    return pick sink x {}\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick inout x {};\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick in x {};\n}") == 1
+    }
+
+    fn test_listed_sugar_uses_leaves_a_variable_of_the_name() -> bool {
+        pick_uses(in "fn f() {\n    if let Option::Some(v) = pick {\n        v\n    }\n}") == 0
+            && pick_uses(
+                in "fn f() {\n    while let Option::Some(v) = pick {\n        v\n    }\n}",
+            )
+                == 0
+            && pick_uses(in "fn f() {\n    if a == pick {\n        1\n    }\n}") == 0
+            && pick_uses(in "fn f() {\n    for pick in x {}\n}") == 0
+            && pick_uses(in "fn f(pick: u64) -> u64 {\n    pick as u64\n}") == 0
+            && pick_uses(
+                in "fn f(pick: u64) -> u64 {\n    let b = S { pick: pick };\n    g(b.pick, pick) + pick\n}",
+            )
+                == 0
+            && pick_uses(in "sugar pick: tag_expr { rule (pick{ $p:block }) => { $p } }") == 0
+            && pick_uses(
+                in "sugar pick: item { rule (pick model $m:ident) => { fn $m() {} } }",
+            )
+                == 0
+                // A call of a function named `rule` is not a pattern.
+        && pick_uses(in "fn f() {\n    rule(pick x {})\n}") == 1
     }
 
     fn test_transactional_fix_l0102_l0104_l0621_and_comments() -> bool {
@@ -9253,6 +9654,15 @@ test {
 
     fn test_uninitialized_locals_keep_typed_rules() -> bool {
         let source = "struct H { v: u64 }\nfn fill(out h: H) { h = H { v: 1 }; }\nfn main() -> u64 eff [Alloc] {\n    let mut x: u64;\n    x = 3;\n    let mut h: H;\n    fill(out h);\n    x\n}";
+        let run = lint_prepare(in source.as_bytes(), true, in "", false);
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && contains(in run.stdout.as_slice(), in "\"status\": \"checked\"")
+            && contains(in run.stdout.as_slice(), in "L0102")
+    }
+
+    fn test_struct_updates_keep_typed_rules() -> bool {
+        let source = "copy struct P { a: u64, b: u64 }\nfn bump(p: P) -> P eff [Alloc] { P { a: p.a +% 1, ..p } }\nfn main() -> u64 { bump(P { a: 1, b: 2 }).b }";
         let run = lint_prepare(in source.as_bytes(), true, in "", false);
         !run.declined
             && run.error.as_bytes().len() == 0

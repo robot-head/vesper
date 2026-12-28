@@ -2,7 +2,7 @@ namespace VesperProofs.Recursion
 open Vesper
 
 theorem length_two :
-    Vesper.length (.Cons 7 (.Cons 8 .Nil)) = 2 := by
+    «length$fuel» (m := Option) 3 (.Cons 7 (.Cons 8 .Nil)) = some 2 := by
   rfl
 
 theorem drain_returns_zero (n : UInt64) : drain n = 0 := by
@@ -58,7 +58,7 @@ theorem drain_state_fuel_exact (fuel : Nat) (n : UInt64) :
 theorem parity : is_even 10 = true ∧ is_odd 7 = true := by
   simp [is_even, is_odd]
 
-theorem main_value : Vesper.main = 2 := by
+theorem main_value : «main$fuel» (m := Option) 4 = some 2 := by
   rfl
 
 end VesperProofs.Recursion
