@@ -518,10 +518,12 @@ pub copy struct Sl {
 
 // Write-back link for an `inout` slice view over a fixed-size array (`T_TUPLE`):
 // writes to sequence `seq` propagate to `cell` at path `arr_back_segs[seg_start..]`
-// plus element index `base_lo + view.start + i`.
+// plus element index `base_lo + view.start + i`. `holder` says where `cell`
+// is, as `clos_holders` does for a written capture.
 pub copy struct ArrBack {
     seq: u64,
     cell: u64,
+    holder: u64,
     seg_start: u64,
     seg_count: u64,
     base_lo: u64,
@@ -1997,8 +1999,18 @@ fn writes_from(in machine: M, slot: u64, cell_base: u64, seg_base: u64) -> bool 
 }
 
 // The places from `handler`'s levels up are about to leave the stack: the
-// written captures on the stack that name them are held by `holder`.
+// written captures and array slices on the stack that name them are held by
+// `holder`.
 fn hold_writers(inout machine: M, handler: Fr, holder: u64) {
+    for i in 0..machine.arr_backs.len() {
+        if let Option::Some(back) = machine.arr_backs.try_get(i) {
+            if back.holder == HOLDER_STACK && back.cell >= handler.cell_base {
+                let mut held = back;
+                held.holder = holder;
+                let ok = machine.arr_backs.try_set(i, held);
+            }
+        }
+    }
     for i in 0..machine.clos_writers.len() {
         let slot = u64_at(in machine.clos_writers, i);
         if u64_at(in machine.clos_holders, slot) == HOLDER_STACK
@@ -2036,8 +2048,8 @@ fn hosted_in(in machine: M, serial: u64, host: u64) -> Option[u64] {
 }
 
 // Continuation `k`'s frames are going back on the stack, `saved_cells` cells
-// and `saved_segs` segments moved by the deltas: the written captures that
-// name them move too. `k`'s own captures return to the stack. A continuation
+// and `saved_segs` segments moved by the deltas: the array slices and written
+// captures that name them move too. `k`'s own captures return to the stack. A continuation
 // held in `k`'s frames keeps the places above its handler in the coordinates
 // it captured them in, so only those below it move.
 fn move_writers(
@@ -2048,6 +2060,7 @@ fn move_writers(
     cell_delta: u64,
     seg_delta: u64,
 ) {
+    move_array_slices(inout machine, k, saved_cells, cell_delta);
     for i in 0..machine.clos_writers.len() {
         let slot = u64_at(in machine.clos_writers, i);
         let holder = u64_at(in machine.clos_holders, slot);
@@ -2078,6 +2091,33 @@ fn move_writers(
         {
             let ok_seg = machine.clos_seg_starts.try_set(slot, add(seg_start, seg_delta));
         }
+    }
+}
+
+// The array slices of `move_writers`: each writes back to a cell, which moves
+// with the frames that hold it.
+fn move_array_slices(inout machine: M, k: Kt, saved_cells: u64, cell_delta: u64) {
+    for i in 0..machine.arr_backs.len() {
+        guard let Option::Some(back) = machine.arr_backs.try_get(i) else {
+            continue;
+        };
+        if back.holder == HOLDER_STACK || back.holder == HOLDER_DROPPED {
+            continue;
+        }
+        let mut moved = back;
+        let mut cell_stop = add(k.cell_base, saved_cells);
+        if back.holder == k.serial {
+            moved.holder = HOLDER_STACK;
+        } else {
+            guard let Option::Some(inner) = hosted_in(in machine, back.holder, k.serial) else {
+                continue;
+            };
+            cell_stop = kt_at(in machine, inner).cell_base;
+        }
+        if back.cell >= k.cell_base && back.cell < cell_stop {
+            moved.cell = add(back.cell, cell_delta);
+        }
+        let ok = machine.arr_backs.try_set(i, moved);
     }
 }
 
@@ -8270,6 +8310,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
                             machine.arr_backs.push(ArrBack {
                                 seq: sid,
                                 cell: env_entry.cell,
+                                holder: HOLDER_STACK,
                                 seg_start,
                                 seg_count: (machine.arr_back_segs.len() -% seg_start),
                                 base_lo: lo,
