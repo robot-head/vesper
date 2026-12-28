@@ -180,7 +180,16 @@ use @vesper/sugar::driver::{
     plan_bootstrap_sugars,
 };
 use @vesper/sugar::reverse::reverse_declaration_checked_candidate_supported;
-use self::ceiling::{ForeignName, add_foreign_names, beyond, bounds};
+use self::ceiling::{
+    Declared,
+    ForeignName,
+    Imported,
+    add_declared,
+    beyond,
+    bounds,
+    foreign_names,
+    import_items,
+};
 use self::lint_sugar::{
     LintSugarGraph,
     MAX_LINT_GRAPH_BYTES,
@@ -6075,37 +6084,125 @@ pub fn read_lint_graph_with(
     )
 }
 
-// The names the graph's modules give to foreign capabilities.
-fn foreign_names(in l: Ld) -> ChunkSeq[ForeignName] {
-    let mut names = ChunkSeq::new[ForeignName]();
-    let mut more = true;
-    while more {
-        more = false;
-        for m in 0..l.mods.len() / MODULE {
-            let (start, end) = source_range(in l, m);
-            more = add_foreign_names(in l.t.as_slice()[start..end], inout names) || more;
-        }
-    }
-    names
+// The package of module `m`.
+fn package_of(in l: Ld, m: u64) -> u64 {
+    w(in l.mods.as_slice(), m *% MODULE)
 }
 
-// What is wrong with the effect rows of package index `package` when `entries`
-// bound them; empty when nothing is. `dependency` names the package when
+// Whether the program has module `m`'s test blocks.
+fn has_tests(in l: Ld, m: u64) -> bool {
+    l.tests && package_of(in l, m) == ROOT_PACKAGE
+}
+
+// What the names that the graph's modules declare and import stand for, those
+// for foreign capabilities only.
+fn graph_foreign_names(inout l: Ld) -> ChunkSeq[ForeignName] {
+    let mut declared = ChunkSeq::new[Declared]();
+    let modules = l.mods.len() / MODULE;
+    for m in 0..modules {
+        let (start, end) = source_range(in l, m);
+        add_declared(
+            in l.t.as_slice()[start..end],
+            has_tests(in l, m),
+            m,
+            package_of(in l, m),
+            inout declared,
+        );
+    }
+    if declared.is_empty() {
+        return ChunkSeq::new[ForeignName]();
+    }
+    let mut texts = ChunkSeq::new[u64]();
+    for m in 0..modules {
+        let (start, end) = source_range(in l, m);
+        let items = import_items(in l.t.as_slice()[start..end], has_tests(in l, m));
+        let (first, last) = keep(inout l, in items.as_slice());
+        texts.push(first);
+        texts.push(last);
+    }
+    let mut input = assembly_envelope(in l, in texts);
+    put(inout input, declared.len());
+    for row in declared {
+        put(inout input, row.scope);
+        put_str(inout input, in row.name.as_slice());
+        put(inout input, if row.public { 1 } else { 0 });
+    }
+    let mut imported = ChunkSeq::new[Imported]();
+    let edges = resolve_sugar_imports_bytes(in input.as_slice());
+    for edge in edges {
+        let scope = widen_u64(edge.caller_module);
+        imported.push(
+            sink Imported {
+                scope,
+                package: package_of(in l, scope),
+                name: copy(in edge.local_name.as_bytes(), 0, edge.local_name.as_bytes().len()),
+                source_scope: widen_u64(edge.definition_module),
+                source: copy(
+                    in edge.definition_name.as_bytes(),
+                    0,
+                    edge.definition_name.as_bytes().len(),
+                ),
+            },
+        );
+    }
+    foreign_names(in declared.as_slice(), in imported.as_slice())
+}
+
+// `package` and the packages its manifest depends on that are in the graph.
+fn package_and_dependencies(in l: Ld, package: u64) -> ChunkSeq[u64] {
+    let mut packages = ChunkSeq::new[u64]();
+    packages.push(package);
+    if let Option::Some(edges) = l.dep_rows.try_get(package) {
+        for row in edges.as_slice() {
+            packages.push(w(in l.deps.as_slice(), row +% DEP_INDEX));
+        }
+    }
+    packages
+}
+
+// The package that `package`'s manifest depends on as `name`. An optional
+// dependency that is off is none, also when another package loads it.
+fn dependency_index(in l: Ld, package: u64, in name: Slice[u8]) -> Option[u64] {
+    if let Option::Some(edges) = l.dep_rows.try_get(package) {
+        for row in edges.as_slice() {
+            if same_text(
+                in l,
+                w(in l.deps.as_slice(), row +% DEP_NAME),
+                w(in l.deps.as_slice(), row +% DEP_ROW_NAME_END),
+                in name,
+            ) {
+                return Option::Some(w(in l.deps.as_slice(), row +% DEP_INDEX));
+            }
+        }
+    }
+    Option::None
+}
+
+// What is wrong with the effect rows of package index `package` when `entries`,
+// which name capabilities of `packages`, bound them; empty when nothing is. `dependency` names the package when
 // another one's manifest sets the bound, and is empty for its own ceiling.
 fn row_past(
     in l: Ld,
     package: u64,
     in dependency: Slice[u8],
     in entries: Slice[ChunkSeq[u8]],
+    in packages: Slice[u64],
     in names: Slice[ForeignName],
 ) -> ChunkSeq[u8] {
     let mut message = ChunkSeq::new[u8]();
     for m in 0..l.mods.len() / MODULE {
-        if w(in l.mods.as_slice(), m *% MODULE) != package {
+        if package_of(in l, m) != package {
             continue;
         }
         let (start, end) = source_range(in l, m);
-        let found = beyond(in l.t.as_slice()[start..end], in entries, in names);
+        let found = beyond(
+            in l.t.as_slice()[start..end],
+            has_tests(in l, m),
+            m,
+            in entries,
+            in packages,
+            in names,
+        );
         if found.is_empty() {
             continue;
         }
@@ -6136,16 +6233,16 @@ fn row_past(
 // The manifests and messages, in turn, of the packages with an effect row that
 // names a foreign capability past their own ceiling or past what a package that
 // depends on them grants.
-fn ceiling_errors(in l: Ld) -> ChunkSeq[ChunkSeq[u8]] {
+fn ceiling_errors(in l: Ld, in names: Slice[ForeignName]) -> ChunkSeq[ChunkSeq[u8]] {
     let mut errors = ChunkSeq::new[ChunkSeq[u8]]();
-    let names = foreign_names(in l);
     for manifest in l.manifests {
         let limits = bounds(in manifest.text.as_slice());
+        let packages = package_and_dependencies(in l, manifest.package);
         for limit in limits {
             let dependency = limit.dependency.as_slice();
             let mut package = manifest.package;
             if !dependency.is_empty() {
-                match l.package_names.find_row(in dependency) {
+                match dependency_index(in l, manifest.package, in dependency) {
                     Option::Some(found) => {
                         package = found;
                     },
@@ -6157,7 +6254,8 @@ fn ceiling_errors(in l: Ld) -> ChunkSeq[ChunkSeq[u8]] {
                 package,
                 in dependency,
                 in limit.entries.as_slice(),
-                in names.as_slice(),
+                in packages.as_slice(),
+                in names,
             );
             if !message.is_empty() {
                 errors.push(copy(in manifest.shown.as_slice(), 0, manifest.shown.len()));
@@ -6169,7 +6267,8 @@ fn ceiling_errors(in l: Ld) -> ChunkSeq[ChunkSeq[u8]] {
 }
 
 fn check_ceilings(inout l: Ld) {
-    let errors = ceiling_errors(in l);
+    let names = graph_foreign_names(inout l);
+    let errors = ceiling_errors(in l, in names.as_slice());
     let mut shown = ChunkSeq::new[u8]();
     let mut second = false;
     for error in errors {

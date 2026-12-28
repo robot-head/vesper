@@ -5,7 +5,10 @@
 // `check` does: a table inside a string is text. `build --lib` and
 // `emit --emit object` refuse a package that `check` refuses. An effect row that
 // names a foreign capability past the package's ceiling, or past the `effects`
-// of a dependency on it, is refused too (§11.2).
+// of a dependency on it, is refused too (§11.2). A name for a foreign capability
+// means what the row's module declares or imports, a test block of a dependency
+// is not part of the program, and an optional dependency that is off grants
+// nothing and takes nothing.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-std/sugar::guard;
@@ -46,6 +49,24 @@ const DEP: Str = "pub fn one() -> i32 {\n    1\n}\n";
 const DEP_WITH_TEXT: Str = "use self::embed::TEXT;\n\npub fn one() -> i32 {\n    if TEXT.as_bytes().eq(in \"named\".as_bytes()) { 1 } else { 0 }\n}\n";
 const HIDDEN_CALL: Str = "use self::sys::nat::nat_one;\n\npub fn one() -> i32 {\n    nat_one()\n}\n";
 const DECLARED_CALL: Str = "use self::sys::nat::nat_one;\n\nfn unused() -> i32 eff [Ffi[nat]] {\n    nat_one()\n}\n\npub fn one() -> i32 {\n    1\n}\n";
+// `Fs` means one thing in the application and another in the dependency.
+const APP_CEILING_HEAD: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"";
+const APP_CEILING_TAIL: Str = "\"]\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\" }\n";
+const APP_LIBRARY: Str = "\n[vsys.os]\npath = \"sys/os.vsys\"\n";
+const APP_CAPABILITY: Str = "Ffi[Os]";
+const DEP_CAPABILITY: Str = "Ffi[Nat]";
+const APP_MODULE: Str = "sys module os capability Os;\nlink system \"c\";\nfn getpid() -> c_int;\n";
+const DEP_MODULE: Str = "sys module nat capability Nat;\nlink bundled;\nfn nat_one() -> c_int;\n";
+const DEP_ALIAS_CEILING: Str = "capability_ceiling = [\"Ffi[Nat]\"]\n";
+const DEP_WITH_ALIAS: Str = "pub capability Fs = Ffi[Nat];\n\nfn unused() eff [Fs] {}\n\npub fn one() -> i32 {\n    1\n}\n";
+const APP_WITH_ALIAS: Str = "use @probe/dep::one;\n\npub capability Fs = Ffi[Os];\n\nfn unused() eff [Fs] {}\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
+const APP_WITH_IMPORT: Str = "use @probe/dep::{Fs as Disk, one};\n\nfn unused() eff [Disk] {}\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
+const TEST_HELPER: Str = "pub fn one() -> i32 {\n    1\n}\n\ntest {\n    fn helper() eff [Ffi[nat]] {}\n}\n";
+// The application reaches the dependency through `mid`.
+const APP_WITH_OPTION: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\", effects = [], optional = true }\n\"@probe/mid\" = { version = \"^0.1\", path = \"../mid\" }\n";
+const APP_OF_MID: Str = "use @probe/mid::two;\n\npub fn main() -> u64 {\n    if two() == 2 { 0 } else { 1 }\n}\n";
+const MID_MANIFEST: Str = "[package]\nname = \"@probe/mid\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\" }\n";
+const MID: Str = "use @probe/dep::one;\n\npub fn two() -> i32 {\n    one() +% 1\n}\n";
 const MODULE: Str = "sys module nat;\nlink bundled;\nfn nat_one() -> c_int;\n";
 const STATIC_MODULE: Str = "sys module nat;\nlink static \"nat\";\nfn nat_one() -> c_int;\n";
 // Its constructor ends the program before `main`.
@@ -131,6 +152,48 @@ fn both(in first: Str, in second: Str) -> String {
     result
 }
 
+// Writes the application: a manifest whose ceiling lists `capability`, with
+// `tables` after it, and its source.
+fn application(in dir: Str, in capability: Str, in tables: Str, in source: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = both(in APP_CEILING_HEAD, in capability);
+    manifest.push_str(in APP_CEILING_TAIL);
+    manifest.push_str(in tables);
+    write(in join(in dir, in "app/Loom.toml").as_str(), in manifest.as_bytes());
+    write(in join(in dir, in "app/src/main.ves").as_str(), in source.as_bytes());
+}
+
+// Which declarations a row is compared with.
+fn rows(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "app/sys").as_str());
+    write(in join(in dir, in "app/sys/os.vsys").as_str(), in APP_MODULE.as_bytes());
+    write(in join(in dir, in "dep/sys/nat.vsys").as_str(), in DEP_MODULE.as_bytes());
+    dependency(in dir, in DEP_ALIAS_CEILING, in LIBRARY, in DEP_WITH_ALIAS);
+    application(in dir, in APP_CAPABILITY, in APP_LIBRARY, in APP_WITH_ALIAS);
+    let mut ok = exits(in compiler, in dir, in CHECK, true);
+    application(in dir, in DEP_CAPABILITY, in "", in APP_WITH_ALIAS);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    application(in dir, in DEP_CAPABILITY, in "", in APP_WITH_IMPORT);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    application(in dir, in APP_CAPABILITY, in "", in APP_WITH_IMPORT);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+
+    write(in join(in dir, in "dep/sys/nat.vsys").as_str(), in MODULE.as_bytes());
+    write(in join(in dir, in "app/Loom.toml").as_str(), in APP_MANIFEST.as_bytes());
+    write(in join(in dir, in "app/src/main.ves").as_str(), in APP.as_bytes());
+    dependency(in dir, in NO_CAPABILITY, in "", in TEST_HELPER);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+
+    create_dir_all(in join(in dir, in "mid/src").as_str());
+    write(in join(in dir, in "mid/Loom.toml").as_str(), in MID_MANIFEST.as_bytes());
+    write(in join(in dir, in "mid/src/lib.ves").as_str(), in MID.as_bytes());
+    write(in join(in dir, in "app/Loom.toml").as_str(), in APP_WITH_OPTION.as_bytes());
+    write(in join(in dir, in "app/src/main.ves").as_str(), in APP_OF_MID.as_bytes());
+    dependency(in dir, in "", in LIBRARY, in DECLARED_CALL);
+    exits(in compiler, in dir, in CHECK, true) && ok
+}
+
 fn scenario(in compiler: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
     create_dir_all(in join(in dir, in "app/src").as_str());
@@ -200,7 +263,8 @@ fn scenario(in compiler: Str, in dir: Str) -> bool
     dependency(in dir, in "", in LIBRARY, in HIDDEN_CALL);
     ok = exits(in compiler, in dir, in CHECK, false) && ok;
     ok = exits(in compiler, in dir, in BUILD_LIBRARY, false) && ok;
-    exits(in compiler, in dir, in EMIT_OBJECT, false) && ok
+    ok = exits(in compiler, in dir, in EMIT_OBJECT, false) && ok;
+    rows(in compiler, in dir) && ok
 }
 
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
