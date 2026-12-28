@@ -1,0 +1,340 @@
+// Optional authenticated hardware evidence in Bundle.metadata. A VCHW
+// header, sorted executable extents and a single shard's packet stream
+// travel under the same keyed digest as the effect anchors. Unrelated
+// application metadata remains opaque. Decode only after authentication.
+use self::bundle::default_limits;
+use self::ete::{EteElementAt, VmidWidth, ete_decoder, next_elements};
+use self::ete_flow::{CodeImage, EteFlowError, FlowLimits, add_segment, new_code_image, walk_ete};
+use self::instructions::{
+    Instruction,
+    InstructionHistory,
+    TraceError,
+    empty_history,
+    index_instructions,
+    instruction_count,
+    reverse_next,
+    reverse_step,
+    rewind_to_end,
+    seek_tsc,
+};
+use self::ipt::{PtPacketAt, next_packet, pt_decoder};
+use self::ipt_flow::{PtFlowError, walk_pt};
+
+pub copy enum TraceSource {
+    PtPackets,
+    EtmPackets(VmidWidth),
+}
+
+// Source runs have no hardware stream. Their authenticated marker lets
+// every consumer distinguish an interrupted prefix from a normal return.
+pub const SOURCE_METADATA: Str = "vesper.source-observation/1";
+pub const SOURCE_INTERRUPTED: Str = "vesper.source-observation/1/interrupted";
+
+pub fn source_interrupted(in h: InstructionPlayback) -> bool {
+    h.metadata.as_slice().eq(in SOURCE_INTERRUPTED.as_bytes())
+}
+
+const MAGIC: u32 = 0x57484356;
+const VERSION: u16 = 1;
+const PT: u16 = 1;
+const ETM_8: u16 = 2;
+const ETM_16: u16 = 3;
+const ETM_32: u16 = 4;
+const VERSION_AT: u64 = 4;
+const SOURCE_AT: u64 = 6;
+const SEGMENTS_AT: u64 = 8;
+const PACKET_BYTES_AT: u64 = 16;
+const HEADER: u64 = 24;
+const LENGTH_AT: u64 = 8;
+const EXTENT: u64 = 16;
+
+// A short compressed packet can expand into many atoms or an arbitrary
+// run of packetless instructions. Bound every expansion independently.
+const MAX_EXTENTS: u64 = 256;
+const MAX_PACKETS: u64 = 524288;
+const MAX_INSTRUCTIONS: u64 = 1048576;
+const MAX_DEPTH: u64 = 4096;
+const MAX_ADDRESS: u64 = 0xffff_ffff_ffff_ffff;
+
+fn tag(source: TraceSource) -> u16 {
+    match source {
+        TraceSource::PtPackets => PT,
+        TraceSource::EtmPackets(width) => match width {
+            VmidWidth::Bits8 => ETM_8,
+            VmidWidth::Bits16 => ETM_16,
+            VmidWidth::Bits32 => ETM_32,
+        },
+    }
+}
+
+fn from_tag(value: u16) -> Result[TraceSource, TraceError] {
+    if value == PT {
+        Result::Ok(TraceSource::PtPackets)
+    } else if value == ETM_8 {
+        Result::Ok(TraceSource::EtmPackets(VmidWidth::Bits8))
+    } else if value == ETM_16 {
+        Result::Ok(TraceSource::EtmPackets(VmidWidth::Bits16))
+    } else if value == ETM_32 {
+        Result::Ok(TraceSource::EtmPackets(VmidWidth::Bits32))
+    } else {
+        Result::Err(TraceError::BadTraceMetadata)
+    }
+}
+
+pub fn trace_metadata(
+    source: TraceSource,
+    in image: CodeImage,
+    in packets: Slice[u8],
+) -> Result[ChunkSeq[u8], TraceError] {
+    let count = image.segments.len();
+    if packets.is_empty() || count == 0 {
+        return Result::Err(TraceError::MissingTrace);
+    }
+    let limit = default_limits().max_metadata;
+    if count > MAX_EXTENTS || packets.len() > limit -% HEADER {
+        return Result::Err(TraceError::TraceLimit);
+    }
+    let mut size = HEADER +% packets.len();
+    let mut end: u64 = 0;
+    for i in 0..count {
+        match image.segments.try_get(i) {
+            Option::None => return Result::Err(TraceError::BadTraceImage),
+            Option::Some(segment) => {
+                let len = segment.bytes.len();
+                if len == 0 || segment.base < end || len > MAX_ADDRESS -% segment.base {
+                    return Result::Err(TraceError::BadTraceImage);
+                }
+                if size > limit -% EXTENT || len > limit -% EXTENT -% size {
+                    return Result::Err(TraceError::TraceLimit);
+                }
+                size = size +% EXTENT +% len;
+                end = segment.base +% len;
+            },
+        }
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(size, 0);
+    bytes.try_write_u32_le(0, MAGIC);
+    bytes.try_write_u16_le(VERSION_AT, VERSION);
+    bytes.try_write_u16_le(SOURCE_AT, tag(source));
+    bytes.try_write_u64_le(SEGMENTS_AT, count);
+    bytes.try_write_u64_le(PACKET_BYTES_AT, packets.len());
+    let mut at = HEADER;
+    for i in 0..count {
+        match image.segments.try_get(i) {
+            Option::None => return Result::Err(TraceError::BadTraceImage),
+            Option::Some(segment) => {
+                bytes.try_write_u64_le(at, segment.base);
+                bytes.try_write_u64_le(at +% LENGTH_AT, segment.bytes.len());
+                at = at +% EXTENT;
+                bytes.try_copy_from(at, in segment.bytes.as_slice());
+                at = at +% segment.bytes.len();
+            },
+        }
+    }
+    bytes.try_copy_from(at, in packets);
+    Result::Ok(bytes)
+}
+
+fn read_image(in bytes: Slice[u8], count: u64) -> Result[CodeImage, TraceError] {
+    if count == 0 || count > MAX_EXTENTS {
+        return Result::Err(TraceError::BadTraceMetadata);
+    }
+    let mut image = new_code_image();
+    let mut at: u64 = 0;
+    let mut end: u64 = 0;
+    for i in 0..count {
+        if bytes.len() -% at < EXTENT {
+            return Result::Err(TraceError::BadTraceMetadata);
+        }
+        let base = bytes.try_read_u64_le(at).unwrap_or(0);
+        let len = bytes.try_read_u64_le(at +% LENGTH_AT).unwrap_or(0);
+        at = at +% EXTENT;
+        if len == 0 || len > bytes.len() -% at || base < end {
+            return Result::Err(TraceError::BadTraceMetadata);
+        }
+        let mut code = ChunkSeq::new[u8]();
+        code.extend(in bytes[at..at +% len]);
+        match add_segment(inout image, base, inout code) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return Result::Err(TraceError::BadTraceImage),
+        }
+        end = base +% len;
+        at = at +% len;
+    }
+    if at != bytes.len() {
+        return Result::Err(TraceError::BadTraceMetadata);
+    }
+    Result::Ok(image)
+}
+
+fn intel(
+    in bytes: Slice[u8],
+    in image: CodeImage,
+    in limits: FlowLimits,
+) -> Result[InstructionHistory, TraceError] {
+    let mut decoder = pt_decoder();
+    let mut packets = ChunkSeq::new[PtPacketAt]();
+    loop {
+        match next_packet(inout decoder, in bytes) {
+            Result::Ok(Option::Some(packet)) => {
+                if packets.len() == MAX_PACKETS {
+                    return Result::Err(TraceError::TraceLimit);
+                }
+                packets.push(packet);
+            },
+            Result::Ok(Option::None) => break,
+            Result::Err(_) => return Result::Err(TraceError::BadTracePacket),
+        }
+    }
+    let flow = match walk_pt(in packets.as_slice(), in image, in limits, true) {
+        Result::Ok(found) => found,
+        Result::Err(PtFlowError::Budget { limit: _ }) => return Result::Err(TraceError::TraceLimit),
+        Result::Err(_) => return Result::Err(TraceError::BadTraceImage),
+    };
+    index_instructions(in flow, true, limits.max_call_depth)
+}
+
+fn arm(
+    in bytes: Slice[u8],
+    width: VmidWidth,
+    in image: CodeImage,
+    in limits: FlowLimits,
+) -> Result[InstructionHistory, TraceError] {
+    let mut decoder = ete_decoder(width);
+    let mut elements = ChunkSeq::new[EteElementAt]();
+    loop {
+        match next_elements(inout decoder, in bytes, inout elements) {
+            Result::Ok(true) => {
+                if elements.len() > MAX_PACKETS {
+                    return Result::Err(TraceError::TraceLimit);
+                }
+            },
+            Result::Ok(false) => break,
+            Result::Err(_) => return Result::Err(TraceError::BadTracePacket),
+        }
+    }
+    let flow = match walk_ete(in elements.as_slice(), in image, in limits, true) {
+        Result::Ok(found) => found,
+        Result::Err(EteFlowError::InstructionBudget { limit: _ }) =>
+            return Result::Err(TraceError::TraceLimit),
+        Result::Err(_) => return Result::Err(TraceError::BadTraceImage),
+    };
+    index_instructions(in flow, false, limits.max_call_depth)
+}
+
+fn read_source(in bytes: Slice[u8]) -> Result[TraceSource, TraceError] {
+    if bytes.try_read_u32_le(0) != Option::Some(MAGIC) {
+        return Result::Err(TraceError::MissingTrace);
+    }
+    if bytes.len() > default_limits().max_metadata {
+        return Result::Err(TraceError::TraceLimit);
+    }
+    if bytes.len() < HEADER || bytes.try_read_u16_le(VERSION_AT) != Option::Some(VERSION) {
+        return Result::Err(TraceError::BadTraceMetadata);
+    }
+    from_tag(bytes.try_read_u16_le(SOURCE_AT).unwrap_or(0))
+}
+
+// Read only the authenticated header. A timeline needs the clock domain
+// even when the user never asks to disassemble a single instruction.
+pub fn trace_source(in h: InstructionPlayback) -> Option[TraceSource] {
+    match read_source(in h.metadata.as_slice()) {
+        Result::Ok(source) => Option::Some(source),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fn instruction_history(in bytes: Slice[u8]) -> Result[InstructionHistory, TraceError] {
+    let source = read_source(in bytes)?;
+    let count = bytes.try_read_u64_le(SEGMENTS_AT).unwrap_or(0);
+    let len = bytes.try_read_u64_le(PACKET_BYTES_AT).unwrap_or(0);
+    if len == 0 || len > bytes.len() -% HEADER {
+        return Result::Err(TraceError::BadTraceMetadata);
+    }
+    let start = bytes.len() -% len;
+    let offset = HEADER;
+    let image = read_image(in bytes[offset..start], count)?;
+    let packets = bytes[start..bytes.len()];
+    let limits = FlowLimits { max_instructions: MAX_INSTRUCTIONS, max_call_depth: MAX_DEPTH };
+    match source {
+        TraceSource::PtPackets => intel(in packets, in image, in limits),
+        TraceSource::EtmPackets(width) => arm(in packets, width, in image, in limits),
+    }
+}
+
+// Lazily decode the authenticated attachment on the first instruction
+// request. Ordinary watchpoints do not disassemble code, and repeated
+// steps never rescan the packet stream. The event cursor identifies the
+// starting boundary. The instruction cursor moves independently inside it.
+pub struct InstructionPlayback {
+    metadata: ChunkSeq[u8],
+    history: InstructionHistory,
+    failure: Option[TraceError],
+    anchor: Option[u64],
+    selected: Option[Instruction],
+}
+
+pub fn new_playback(sink metadata: ChunkSeq[u8]) -> InstructionPlayback {
+    InstructionPlayback {
+        metadata,
+        history: empty_history(),
+        failure: Option::None,
+        anchor: Option::None,
+        selected: Option::None,
+    }
+}
+
+pub fn redacted_playback() -> InstructionPlayback {
+    let mut state = new_playback(ChunkSeq::new());
+    state.failure = Option::Some(TraceError::RedactedTrace);
+    state
+}
+
+pub fn forget_instruction(inout h.{anchor, selected}: InstructionPlayback) {
+    h.anchor = Option::None;
+    h.selected = Option::None;
+}
+
+pub fn selected_instruction(in h: InstructionPlayback, seq: u64) -> Option[Instruction] {
+    if h.anchor == Option::Some(seq) {
+        h.selected
+    } else {
+        Option::None
+    }
+}
+
+pub fn move_instruction(
+    inout h.{anchor, failure, history, metadata, selected}: InstructionPlayback,
+    seq: u64,
+    time: Option[u64],
+    over: bool,
+) -> Result[Instruction, TraceError] {
+    if let Option::Some(err) = h.failure {
+        return Result::Err(err);
+    }
+    if instruction_count(in h.history) == 0 {
+        match instruction_history(in h.metadata.as_slice()) {
+            Result::Ok(decoded) => h.history = decoded,
+            Result::Err(err) => {
+                h.failure = Option::Some(err);
+                return Result::Err(err);
+            },
+        }
+    }
+    if h.anchor != Option::Some(seq) {
+        match time {
+            Option::Some(tsc) => seek_tsc(inout h.history, tsc)?,
+            Option::None => rewind_to_end(inout h.history),
+        }
+        h.anchor = Option::Some(seq);
+        h.selected = Option::None;
+    }
+    let point = if over {
+        reverse_next(inout h.history)?
+    } else {
+        reverse_step(inout h.history)?
+    };
+    h.selected = Option::Some(point);
+    Result::Ok(point)
+}

@@ -1,0 +1,676 @@
+// Exercise a shard through the public API, including authentication,
+// real linear moves and a second run with a deliberately unusable provider.
+use @vesper/chrono::flight::Clock;
+use @vesper/chrono::{
+    Chrono,
+    ChronoReplay,
+    FlightError,
+    FlightLog,
+    ReplayError,
+    active_cursor,
+    close_session,
+    diagnose,
+    open_bundle,
+    prepare_tape,
+    production_shard,
+    query_linear_lineage,
+    replay_lexical,
+    replay_worker,
+    reverse_step,
+    reverse_watch_inout,
+    seal_shard,
+    with_chrono_replay,
+};
+use @vesper/chrono-bundle::redact::{
+    FieldRule,
+    ImageRegion,
+    add_pii_field,
+    add_secret_region,
+    add_secret_value,
+    new_policy,
+};
+use @vesper/chrono-bundle::ring::small_config;
+use @vesper/chrono::flight::{
+    CLOCK_NOW,
+    Capability,
+    ClockSample,
+    ClockSource,
+    EvidenceVector,
+    Site,
+    channel_handoff,
+    checkpoint_yield,
+    effect_id,
+    effect_io,
+    inout_write,
+    mint,
+    new_shard,
+    obligation_id,
+    perform,
+    replay_from_tape,
+    restore_checkpoint,
+    resume_obligation,
+    sink_move,
+    unpack_discharge,
+    with_clock,
+};
+use @vesper/chrono::hwpath::{BranchTimeline, reverse_watch_path};
+use @vesper/chrono::instructions::TraceError;
+use @vesper/chrono::lineage::{ObligationHop, hop_mint};
+use @vesper/chrono::replay::REDACTED_INDEX;
+use @vesper/chrono::session::{LineageResult, WatchResult};
+use @vesper/chrono::wire::effect_inout_write;
+
+const KEY: Str = "0123456789abcdef0123456789abcdef";
+const PLACE: u64 = 0xffff_ffff_ffff_fff1;
+const LAST: u64 = 12;
+const EXPECTED: u64 = 35;
+const WRITER: u64 = 0xffff_ffff_ffff_fffe;
+const READER: u64 = 8;
+
+fn provide(inout bytes: ChunkSeq[u8]) -> u64 {
+    bytes.try_set(0, 7);
+    1
+}
+
+fn unavailable(inout bytes: ChunkSeq[u8]) -> u64 {
+    bytes.try_set(0, 255);
+    bytes.len() +% 1
+}
+
+fn request(
+    inout vector: EvidenceVector,
+    cap: Capability,
+    time: u64,
+    live: bool,
+) -> Result[u64, FlightError] {
+    let mut reply = ChunkSeq::new[u8]();
+    reply.resize(1, 0);
+    let site = Site { fiber_id: WRITER, anchor: time };
+    let n = if live {
+        perform(inout vector, site, cap, 1, inout reply, provide)?
+    } else {
+        perform(inout vector, site, cap, 1, inout reply, unavailable)?
+    };
+    if n != 1 {
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    Result::Ok(widen_u64(reply.try_get(0).unwrap_or(0)))
+}
+
+fn program(inout vector: EvidenceVector, live: bool) -> Result[u64, FlightError] {
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(1, 0);
+    let restored = restore_checkpoint(inout vector, inout image.as_slice_mut())?;
+    if restored == Option::None {
+        let clock = request(inout vector, Capability::Clock, 1, live)?;
+        let net = request(inout vector, Capability::Net, 2, live)?;
+        inout_write(inout vector, Site { fiber_id: WRITER, anchor: 3 }, PLACE, 20)?;
+        image.try_set(0, wrapping_u8(clock +% net));
+        checkpoint_yield(inout vector, 4, in image.as_slice())?;
+    }
+    let mut sum = widen_u64(image.try_get(0).unwrap_or(0));
+    sum = sum +% request(inout vector, Capability::Storage, 5, live)?;
+    sum = sum +% request(inout vector, Capability::RdmaQp, 6, live)?;
+    sum = sum +% request(inout vector, Capability::Ffi, 7, live)?;
+    let site = Site { fiber_id: WRITER, anchor: 8 };
+    let token = mint(inout vector, site, 41, 0)?;
+    let moved = sink_move(inout vector, site, 42, sink token)?;
+    let delivered = channel_handoff(inout vector, site, 43, sink moved, READER)?;
+    let id = obligation_id(in delivered);
+    let reader = Site { fiber_id: READER, anchor: 11 };
+    let written = inout_write(inout vector, reader, PLACE, 44);
+    unpack_discharge(inout vector, reader, 45, sink delivered)?;
+    let _ = written?;
+    if id != 1 {
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    Result::Ok(sum)
+}
+
+fn record(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    program(inout vector, true)
+}
+
+fn replay(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    program(inout vector, false)
+}
+
+linear struct BrokerShard {
+    live: bool,
+    total: u64,
+}
+
+fn serve(
+    inout vector: EvidenceVector,
+    inout shard.{live, total}: BrokerShard,
+) -> Result[Unit, FlightError] {
+    let n = program(inout vector, shard.live)?;
+    shard.total = shard.total +% n;
+    Result::Ok(())
+}
+
+fn run_again(in bytes: Slice[u8], snapshots: bool) -> bool {
+    let session = match open_bundle(in bytes, in KEY.as_bytes()) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return false,
+    };
+    match prepare_tape(sink session, LAST, snapshots) {
+        Result::Ok(tape) => {
+            let mut state = BrokerShard { live: false, total: 0 };
+            let result = replay_worker(sink tape, inout state, serve);
+            let BrokerShard { live: _, total } = state;
+            result == Result::Ok(()) && total == EXPECTED
+        },
+        Result::Err(_) => false,
+    }
+}
+
+fn triage(in bytes: Slice[u8]) -> bool {
+    let mut session = match open_bundle(in bytes, in KEY.as_bytes()) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return false,
+    };
+    let mut hops = ChunkSeq::new[ObligationHop]();
+    hops.resize(
+        4,
+        ObligationHop { lamport_seq: 0, fiber_id: 0, source_span_id: 0, kind: hop_mint(0) },
+    );
+    let empty = BranchTimeline { anchors: ChunkSeq::new(), steps: ChunkSeq::new() };
+    let before = active_cursor(in session);
+    let rollback = match reverse_watch_path(inout session.index, PLACE, in empty) {
+        Result::Err(_) => active_cursor(in session) == before,
+        Result::Ok(_) => false,
+    };
+    let short = match query_linear_lineage(in session, inout hops[0..3], 1) {
+        Result::Err(ReplayError::LineageScratchTooSmall { needed, available }) =>
+            needed == 4 && available == 3,
+        _ => false,
+    };
+    let untouched = match hops.try_get(0) {
+        Option::Some(h) => h.lamport_seq == 0,
+        _ => false
+    };
+    let found = match diagnose(inout session, PLACE, 1, inout hops.as_slice_mut()) {
+        Result::Ok(d) =>
+            d.cursor.epoch_id == 1
+                && d.cursor.lamport_seq == 11
+                && d.write.span_id == 44
+                && d.write.fiber_id == READER
+                && d.hop_count == 4,
+        Result::Err(_) => false,
+    };
+    let mut valid = true;
+    for i in 0..hops.len() {
+        match hops.try_get(i) {
+            Option::Some(h) => {
+                if widen_u64(h.kind.tag) != i
+                    || h.source_span_id != wrapping_u32(41 +% i +% if i == 3 { 1 } else { 0 })
+                    || (i == 2 && h.kind.aux != READER)
+                    || (i == 3 && h.fiber_id != READER)
+                {
+                    valid = false;
+                }
+            },
+            Option::None => valid = false,
+        }
+    }
+    let previous = match reverse_watch_inout(inout session, PLACE) {
+        Result::Ok(cursor) => cursor.epoch_id == 0 && cursor.lamport_seq == 3,
+        Result::Err(_) => false,
+    };
+    let missed = match reverse_watch_inout(inout session, PLACE) {
+        Result::Err(_) => active_cursor(in session).lamport_seq == 3,
+        Result::Ok(_) => false,
+    };
+    close_session(sink session);
+    rollback && short && untouched && found && valid && previous && missed
+}
+
+pub fn flight_check() -> bool {
+    let mut ring = match production_shard(new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    let mut state = BrokerShard { live: true, total: 0 };
+    let result = Chrono::with_worker(inout ring, inout state, serve);
+    let BrokerShard { live: _, total } = state;
+    if result != Result::Ok(()) || total != EXPECTED {
+        return false;
+    }
+    match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(bytes) =>
+            run_again(in bytes.as_slice(), false)
+                && run_again(in bytes.as_slice(), true)
+                && triage(in bytes.as_slice())
+                && rejects_divergence(in bytes.as_slice())
+                && privacy_check()
+                && eviction_check()
+                && with_chrono_replay(|| scripted_triage())
+                && across_yield()
+                && lexical_check()
+                && clock_check(false)
+                && clock_check(true)
+                && reentry_check()
+                && redacted_evidence(false)
+                && redacted_evidence(true),
+        Result::Err(_) => false,
+    }
+}
+
+fn ignored_mismatch(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    let _ = request(inout vector, Capability::Storage, 1, false);
+    Result::Ok(0)
+}
+
+fn premature(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    request(inout vector, Capability::Clock, 1, false)
+}
+
+fn outcome(
+    in bytes: Slice[u8],
+    target: u64,
+    snapshots: bool,
+    worker: fn(inout EvidenceVector) -> Result[u64, FlightError],
+) -> Result[u64, FlightError] {
+    let session = match open_bundle(in bytes, in KEY.as_bytes()) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return Result::Err(FlightError::InvalidOperation),
+    };
+    let tape = prepare_tape(sink session, target, snapshots)?;
+    replay_from_tape(sink tape, worker)
+}
+
+fn rejects_divergence(in bytes: Slice[u8]) -> bool {
+    outcome(in bytes, LAST, false, ignored_mismatch) == Result::Err(FlightError::Divergence(1))
+        && outcome(in bytes, LAST, false, premature)
+            == Result::Err(FlightError::UnconsumedRecord(2))
+        && outcome(in bytes, 1, false, replay) == Result::Err(FlightError::UnexpectedEnd(2))
+        && outcome(in bytes, LAST, true, premature) == Result::Err(FlightError::RestoreRequired(1))
+}
+
+fn privacy_check() -> bool {
+    let mut policy = new_policy();
+    add_pii_field(
+        inout policy,
+        FieldRule { effect_id: effect_id(Capability::Clock), op_tag: 1, offset: 0, len: 1 },
+    );
+    add_secret_region(inout policy, ImageRegion { offset: 0, len: 1 });
+    let mut ring = match new_shard(small_config(), sink policy) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout ring, record) != Result::Ok(EXPECTED) {
+        return false;
+    }
+    let bytes = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(sealed) => sealed,
+        Result::Err(_) => return false,
+    };
+    let refused = match outcome(in bytes.as_slice(), LAST, true, replay) {
+        Result::Err(FlightError::ReplayWindowError { code: _, seq }) => seq == 4,
+        _ => false,
+    };
+    refused
+        && outcome(in bytes.as_slice(), LAST, false, replay)
+            == Result::Err(FlightError::OpaqueRecord(1))
+}
+
+fn eviction_check() -> bool {
+    let mut config = small_config();
+    config.max_records = 8;
+    let mut ring = match new_shard(config, new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout ring, record) != Result::Ok(EXPECTED) {
+        return false;
+    }
+    match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(bytes) =>
+            !run_again(in bytes.as_slice(), false) && run_again(in bytes.as_slice(), true),
+        Result::Err(_) => false,
+    }
+}
+
+fn scripted_triage() -> bool eff [ChronoReplay] {
+    let mut ring = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout ring, record) != Result::Ok(EXPECTED) {
+        return false;
+    }
+    let bytes = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    let mut key = ChunkSeq::new[u8]();
+    key.extend(in KEY.as_bytes());
+    let sess = match ChronoReplay::open_bundle(sink bytes, sink key) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return false,
+    };
+    let mut hops = ChunkSeq::new[ObligationHop]();
+    hops.resize(
+        4,
+        ObligationHop { lamport_seq: 0, fiber_id: 0, source_span_id: 0, kind: hop_mint(0) },
+    );
+    let WatchResult { session, cursor } = ChronoReplay::reverse_watch_inout(sink sess, PLACE);
+    let hit = match cursor {
+        Result::Ok(at) => at.lamport_seq == 11,
+        Result::Err(_) => false,
+    };
+    let LineageResult {
+        session: final_session,
+        scratch,
+        count,
+    } = ChronoReplay::query_linear_lineage(sink session, sink hops, 1);
+    ChronoReplay::close_session(sink final_session);
+    hit && count == Result::Ok(4) && scratch.len() == 4
+}
+
+// A provider may append a completion, use only a prefix of the
+// destination, or reach EOF. Only the reported bytes are observable.
+fn packet_read(inout packet: ChunkSeq[u8]) -> u64 {
+    if packet.is_empty() {
+        packet.extend(in "abc".as_bytes());
+        return packet.len();
+    }
+    if packet.len() == 3 {
+        packet.try_set(0, 100);
+        return 1;
+    }
+    0
+}
+
+const PACKET_BYTES: u64 = 3 + 1 + 0 + 3 + 1;
+
+// The broker sees only its capabilities. An out-of-bounds live answer
+// during replay would fail, so this also checks provider suppression.
+fn broker(live: bool) -> Result[u64, FlightError] eff [FlightLog] {
+    let mut packet = ChunkSeq::with_capacity[u8](3);
+    let mut total: u64 = 0;
+    for i in 1..6 {
+        let capability = match i {
+            1 => Capability::Net,
+            2 => Capability::Storage,
+            3 => Capability::Clock,
+            4 => Capability::RdmaQp,
+            _ => Capability::Ffi,
+        };
+        let site = Site { fiber_id: WRITER, anchor: i };
+        let n = if live {
+            effect_io(site, capability, wrapping_u16(i), inout packet, packet_read)?
+        } else {
+            effect_io(site, capability, wrapping_u16(i), inout packet, unavailable)?
+        };
+        let expected = match i {
+            1 | 4 => "abc",
+            2 | 5 => "d",
+            _ => "",
+        };
+        if n != packet.len() || !packet.as_slice().eq(in expected.as_bytes()) {
+            return Result::Err(FlightError::InvalidOperation);
+        }
+        total = total +% n;
+    }
+    Result::Ok(total)
+}
+
+fn lexical_check() -> bool {
+    let mut ring = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_flight_recorder[u64](inout ring, || broker(true)) != Result::Ok(PACKET_BYTES) {
+        return false;
+    }
+    let bytes = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    let session = match open_bundle(in bytes.as_slice(), in KEY.as_bytes()) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return false,
+    };
+    match prepare_tape(sink session, 5, false) {
+        Result::Ok(tape) =>
+            replay_lexical[u64](sink tape, || broker(false)) == Result::Ok(PACKET_BYTES),
+        Result::Err(_) => false,
+    }
+}
+
+fn reenter() -> Result[u64, FlightError] eff [FlightLog] {
+    let first = FlightLog::enter_boundary();
+    let another = FlightLog::enter_boundary();
+    FlightLog::leave_boundary(sink another);
+    FlightLog::leave_boundary(sink first);
+    Result::Ok(0)
+}
+
+fn reentry_check() -> bool {
+    let mut ring = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_flight_recorder[u64](inout ring, || reenter())
+        != Result::Err(FlightError::InvalidOperation)
+    {
+        return false;
+    }
+    match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Err(FlightError::InvalidOperation) => true,
+        _ => false,
+    }
+}
+
+fn redacted_evidence(hide_write: bool) -> bool {
+    let mut policy = new_policy();
+    if hide_write {
+        add_pii_field(
+            inout policy,
+            FieldRule { effect_id: effect_inout_write(), op_tag: 0, offset: 0, len: 8 },
+        );
+    }
+    let secret = "hidden-evidence";
+    add_secret_value(inout policy, in secret.as_bytes());
+    let mut ring = match new_shard(small_config(), sink policy) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout ring, record) != Result::Ok(EXPECTED) {
+        return false;
+    }
+    let bytes = match seal_shard(in ring, in secret.as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(data) => data,
+        Result::Err(_) => return false,
+    };
+    match open_bundle(in bytes.as_slice(), in KEY.as_bytes()) {
+        Result::Err(ReplayError::Index { code, lineage: _, first, second: _ }) =>
+            hide_write && code == REDACTED_INDEX && first == 3,
+        Result::Err(_) => false,
+        Result::Ok(opened) => {
+            let mut session = opened;
+            let step = reverse_step(inout session);
+            let watch = reverse_watch_inout(inout session, PLACE);
+            close_session(sink session);
+            !hide_write
+                && step == Result::Err(ReplayError::Hardware(TraceError::RedactedTrace))
+                && match watch
+            {
+                Result::Ok(cursor) => cursor.lamport_seq == 11,
+                Result::Err(_) => false,
+            }
+        },
+    }
+}
+
+// A live, transferred obligation straddles a checkpoint. The image
+// stores its ID, never a second copy of the linear handle.
+const TOKEN_BYTES: u64 = 8;
+const RESUME_SEQ: u64 = 6;
+const DISCHARGE_SEQ: u64 = 7;
+
+fn span_yield(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(TOKEN_BYTES, 0);
+    let restored = restore_checkpoint(inout vector, inout image.as_slice_mut())?;
+    let owner = Site { fiber_id: READER, anchor: RESUME_SEQ };
+    let token = if restored == Option::None {
+        let origin = Site { fiber_id: WRITER, anchor: 1 };
+        let prior = mint(inout vector, origin, 50, 0)?;
+        unpack_discharge(inout vector, origin, 51, sink prior)?;
+        let active = mint(inout vector, origin, 52, 0)?;
+        let sent = channel_handoff(inout vector, origin, 53, sink active, READER)?;
+        image.try_write_u64_le(0, obligation_id(in sent));
+        let _ = checkpoint_yield(inout vector, 5, in image.as_slice());
+        sent
+    } else {
+        resume_obligation(inout vector, image.try_read_u64_le(0).unwrap_or(0), READER)?
+    };
+    let received = sink_move(inout vector, owner, 54, sink token)?;
+    unpack_discharge(inout vector, owner, 55, sink received)
+}
+
+fn invalid_claim(inout vector: EvidenceVector, attempt: u64) -> Result[u64, FlightError] {
+    let mut image = ChunkSeq::new[u8]();
+    image.resize(TOKEN_BYTES, 0);
+    restore_checkpoint(inout vector, inout image.as_slice_mut())?;
+    let id = image.try_read_u64_le(0).unwrap_or(0);
+    let owner = Site { fiber_id: READER, anchor: RESUME_SEQ };
+    let first = match attempt {
+        0 => resume_obligation(inout vector, id, WRITER),
+        1 => resume_obligation(inout vector, 1, WRITER),
+        _ => resume_obligation(inout vector, id, READER),
+    };
+    match first {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(token) => {
+            let duplicate = resume_obligation(inout vector, id, READER);
+            match duplicate {
+                Result::Ok(other) => {
+                    let _ = unpack_discharge(inout vector, owner, 55, sink other);
+                },
+                Result::Err(_) => (),
+            }
+            unpack_discharge(inout vector, owner, 55, sink token)
+        },
+    }
+}
+
+fn wrong_owner(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    invalid_claim(inout vector, 0)
+}
+
+fn already_closed(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    invalid_claim(inout vector, 1)
+}
+
+fn double_claim(inout vector: EvidenceVector) -> Result[u64, FlightError] {
+    invalid_claim(inout vector, 2)
+}
+
+fn across_yield() -> bool {
+    let mut ring = match new_shard(small_config(), new_policy()) {
+        Result::Ok(shard) => shard,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_evidence(inout ring, span_yield) != Result::Ok(DISCHARGE_SEQ) {
+        return false;
+    }
+    let data = match seal_shard(in ring, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return false,
+    };
+    let bytes = data.as_slice();
+    let rejected: Result[u64, FlightError] = Result::Err(FlightError::Divergence(RESUME_SEQ));
+    outcome(in bytes, DISCHARGE_SEQ, false, span_yield) == Result::Ok(DISCHARGE_SEQ)
+        && outcome(in bytes, DISCHARGE_SEQ, true, span_yield) == Result::Ok(DISCHARGE_SEQ)
+        && outcome(in bytes, DISCHARGE_SEQ, true, wrong_owner) == rejected
+        && outcome(in bytes, DISCHARGE_SEQ, true, already_closed) == rejected
+        && outcome(in bytes, DISCHARGE_SEQ, true, double_claim) == rejected
+}
+
+// The unmodified Pulse worker doesn't receive a ring, a provider or a tape.
+fn ordinary_pulse_worker() -> u64 eff [Clock] {
+    let a = Clock::now();
+    let b = Clock::now();
+    if a == 42 && b == 43 { a +% b } else { 0 }
+}
+
+fn live_clock() -> Result[u64, FlightError] eff [FlightLog] {
+    handle ClockSource state time = 42u64 in {
+        with_clock(WRITER, || ordinary_pulse_worker())
+    } with {
+        return (answer, current) => if current == 44 {
+            answer
+        } else {
+            Result::Err(FlightError::InvalidOperation)
+        },
+        sample(value, k) => k(ClockSample { ticks: value, anchor: 290 +% value }, value +% 1),
+    }
+}
+
+fn offline_clock() -> Result[u64, FlightError] eff [FlightLog] {
+    handle ClockSource state time = 0u64 in {
+        with_clock(WRITER, || ordinary_pulse_worker())
+    } with {
+        return (answer, current) => if current == 0 {
+            answer
+        } else {
+            Result::Err(FlightError::InvalidOperation)
+        },
+        sample(value, k) => k(ClockSample { ticks: value, anchor: 290 +% value }, value +% 1),
+    }
+}
+
+fn replay_clock(in bytes: Slice[u8], target: u64, masked: bool) -> Result[u64, FlightError] {
+    let session = match open_bundle(in bytes, in KEY.as_bytes()) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return Result::Err(FlightError::InvalidOperation),
+    };
+    let correct = match session.index.bundle.records.try_get(0) {
+        Option::Some(ev) =>
+            ev.time_ns == 332
+                && ev.payload.try_read_u64_le(0) == Option::Some(if masked { 0 } else { 42 }),
+        Option::None => false,
+    };
+    if !correct {
+        close_session(sink session);
+        return Result::Err(FlightError::InvalidOperation);
+    }
+    let tape = prepare_tape(sink session, target, false)?;
+    replay_lexical[u64](sink tape, || offline_clock())
+}
+
+fn clock_check(masked: bool) -> bool {
+    let mut policy = new_policy();
+    if masked {
+        add_pii_field(
+            inout policy,
+            FieldRule {
+                effect_id: effect_id(Capability::Clock),
+                op_tag: CLOCK_NOW,
+                offset: 0,
+                len: 1,
+            },
+        );
+    }
+    let mut shard = match new_shard(small_config(), sink policy) {
+        Result::Ok(r) => r,
+        Result::Err(_) => return false,
+    };
+    if Chrono::with_flight_recorder[u64](inout shard, || live_clock()) != Result::Ok(85) {
+        return false;
+    }
+    let bytes = match seal_shard(in shard, in "".as_bytes(), in KEY.as_bytes()) {
+        Result::Ok(b) => b,
+        Result::Err(_) => return false,
+    };
+    if masked {
+        return replay_clock(in bytes.as_slice(), 2, true)
+            == Result::Err(FlightError::OpaqueRecord(1));
+    }
+    replay_clock(in bytes.as_slice(), 2, false) == Result::Ok(85)
+        && replay_clock(in bytes.as_slice(), 1, false) == Result::Err(FlightError::UnexpectedEnd(2))
+}
