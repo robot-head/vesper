@@ -19,12 +19,14 @@ use @vesper/run::{
 use @vesper/run-input::checked_ir_bytes;
 use @vesper/run-input::bindings::empty_bindings;
 use @vesper/test-runner::util::push_decimal;
+use super::evaluate::ERR_PREFIX;
 
 const DEFAULT_SIM_SCHEDULES: u64 = 16;
 const DEFAULT_SIM_FUEL: u64 = 100000;
 const CLOCK_SKEW_BASE_NS: u64 = 1000000;
 const CLOCK_SKEW_MOD_NS: u64 = 500000;
-const DPOR_TWO_FIBER_EXECS: u64 = 3;
+// What a round under a fault profile runs: without the fault, and with it.
+const FAULT_ROUND_RUNS: u64 = 2;
 
 const FAULT_NONE: u64 = 0;
 const FAULT_TORN_WAL: u64 = 1;
@@ -139,11 +141,20 @@ fn run_one_exec(
     if ans.status != RUN_OK {
         return ExecStep::SimExecFail(ans.message);
     }
-    if same_bytes(in ans.message.as_slice(), in "false".as_bytes()) {
+    let answer = ans.message.as_slice();
+    let prefix = ERR_PREFIX.as_bytes().len();
+    let raised = answer.len() >= prefix && same_bytes(in answer[0..prefix], in ERR_PREFIX.as_bytes());
+    if raised || same_bytes(in answer, in "false".as_bytes()) {
         let mut msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
         push_str(inout msg, in "SimPulse test '");
         push_str(inout msg, in entry);
-        push_str(inout msg, in "' returned false under ");
+        push_str(inout msg, in "' returned ");
+        if raised {
+            msg.extend(in answer);
+        } else {
+            push_str(inout msg, in "false");
+        }
+        push_str(inout msg, in " under ");
         push_str(inout msg, in profile_name(profile));
         push_str(inout msg, in " (injected=");
         if fault_injected {
@@ -216,7 +227,7 @@ pub fn run_simpulse(
         DEFAULT_SIM_SCHEDULES
     };
     let mut rng = seed;
-    let mut total_execs: u64 = 0;
+    let mut runs: u64 = 0;
     for round in 0..rounds {
         let round_seed = if round == 0 {
             seed
@@ -237,7 +248,7 @@ pub fn run_simpulse(
             ExecStep::SimExecOk => {},
         };
         if profile == FAULT_NONE {
-            total_execs = total_execs +% 1;
+            runs = runs +% 1;
         } else {
             let skew = if profile == FAULT_CLOCK_SKEW {
                 CLOCK_SKEW_BASE_NS +% (round_seed % CLOCK_SKEW_MOD_NS)
@@ -257,14 +268,12 @@ pub fn run_simpulse(
                 ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
                 ExecStep::SimExecOk => {},
             };
-            total_execs = total_execs +% DPOR_TWO_FIBER_EXECS;
+            runs = runs +% FAULT_ROUND_RUNS;
         }
     }
     let mut ok_msg: ChunkSeq[u8] = ChunkSeq::new[u8]();
     push_str(inout ok_msg, in "ok (");
-    push_decimal(inout ok_msg, rounds);
-    push_str(inout ok_msg, in " schedule(s), ");
-    push_decimal(inout ok_msg, total_execs);
-    push_str(inout ok_msg, in " DPOR exec(s))");
+    push_decimal(inout ok_msg, runs);
+    push_str(inout ok_msg, in " run(s))");
     SimPulseResult::SimPulseDone(true, ok_msg)
 }
