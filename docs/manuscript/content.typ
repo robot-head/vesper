@@ -3642,7 +3642,7 @@ The basic receipt records the package, version, files, archive size and `source_
   kind: table,
 )
 
-The receipt describes only the gates requested. These commands send nothing to a registry and claim no version slot.
+The receipt describes only the gates requested. These commands send nothing to a registry and claim no version slot; `--registry` or `--url` sends the package to one (#link(<ch-10-3>)[Section 11.3]).
 
 ==== Replaying a release in a test registry
 
@@ -3682,7 +3682,7 @@ vesper add @example/codec --manifest app/Loom.toml
 
 The command reads the registry's table, verifies the served evidence as `vesper fetch` does and writes `"@example/codec" = { version = "^2.0.0", effects = [] }`. A release whose ceiling or requested features ask for a capability that `--effects` does not grant is refused, and the manifest stays as it was. The command selects one release for one dependency. The graph check remains the work of `resolve`.
 
-`vesper login`, `vesper yank @scope/name@VERSION --reason TEXT` and `vesper owner list|add|remove` send requests to the `api_url` of the registry. A registry signs in GitHub Actions workflows, so each command asks the runner for an identity token in a job with `id-token: write`, or takes the token in `VESPER_ID_TOKEN`. No credential is stored. `login` only reports the account that the registry reads from the token. The server checks that account against the package's owners for every yank and owner change.
+`vesper publish <PACKAGE_DIR> --registry NAME` or `--url URL` sends the package's archive to the registry, which checks and publishes it. `vesper login`, `vesper yank @scope/name@VERSION --reason TEXT` and `vesper owner list|add|remove` send requests to the `api_url` of the registry. A registry signs in GitHub Actions workflows, so each command asks the runner for an identity token in a job with `id-token: write`, or takes the token in `VESPER_ID_TOKEN`. No credential is stored. `login` only reports the account that the registry reads from the token. The server checks that account against the package's owners for every yank and owner change.
 
 ==== Requirements for hosted publication
 
