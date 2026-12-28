@@ -227,6 +227,10 @@ const WIRE_KEYWORD: Str = "wire";
 // A wire struct with a field of each kind a decoder reads. A sugar emits its
 // structs after the preludes are gathered, so these name what a decoder calls.
 const WIRE_DECODER_PROBE: Str = "wire struct WireProbe { const magic: ByteArray[1] = *b\"V\", a: u8, b: u16be, c: u32le, d: u64be, e: i8, f: i16le, g: i32be, h: i64le, i: usize, j: isize, k: ZeroPad[1] }";
+// The room `module_wire_decoders` leaves below a parse, and the longest
+// decoders' text it copies into it: the rest is the copy's header.
+const WIRE_DECODERS_RESERVE: u64 = 1048576;
+const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - 64;
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
 const ATOMIC_NAME: Str = "Atomic";
@@ -5687,11 +5691,32 @@ fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, u64) {
 
 // The decoders of the wire structs the module text `source` declares, for the
 // projections (`@vesper/ast::wire_views`) of any module of the program.
+//
+// Finding them parses the module, and many modules of a large program name
+// `wire`: the self-built compiler frees nothing by itself, so the decoders are
+// copied below the parse and the heap goes back to them.
 fn module_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
-    let mut r#out = ChunkSeq::new[u8]();
     if !contains_word(in source, in WIRE_KEYWORD) {
-        return r#out;
+        return ChunkSeq::new[u8]();
     }
+    let mark = stage2_heap_mark();
+    if mark == 0 || stage2_heap_room() <= WIRE_DECODERS_RESERVE {
+        return parsed_wire_decoders(in source);
+    }
+    let _ = stage2_heap_swap(mark +% WIRE_DECODERS_RESERVE);
+    let decoders = parsed_wire_decoders(in source);
+    // Decoders too long for the room below the parse keep the parse.
+    if decoders.len() > WIRE_DECODERS_LIMIT {
+        return decoders;
+    }
+    let _ = stage2_heap_swap(mark);
+    let mut kept = ChunkSeq::with_capacity[u8](decoders.len());
+    kept.extend(in decoders.as_slice());
+    kept
+}
+
+fn parsed_wire_decoders(in source: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
     let Option::Some(text) = String::from_utf8(in source) else {
         return r#out;
     };
