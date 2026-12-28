@@ -9,7 +9,7 @@ leaves the native tree untouched. If the host disagrees during replay, the
 session is poisoned.
 
 `swift/AuraSwiftHost.swift` is the Swift 6 slot host bound through
-`swiftui-macos.vsys`. Each widget and each bound slot is an `@Observable`
+`sys/swift_host.vsys`. Each widget and each bound slot is an `@Observable`
 object. A `SetSlot` writes one value in place, and SwiftUI re-evaluates only
 the views that read it; no `AnyView` tree is rebuilt.
 
