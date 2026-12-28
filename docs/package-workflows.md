@@ -163,13 +163,13 @@ loom-local init /var/lib/registry --kms RING --root root.json --public-url https
 vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...
 ```
 
-`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
+`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. They change no file's mode, owner, times or extended attributes, not even under a `--write` path. Of the files and sockets that `vesper-confine` was started with, they inherit only standard input, output and error. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
 
 It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
 ### Under gVisor
 
-`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
+`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. `runsc` inherits standard input, output and error and no other open file or socket. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
 
 ```sh
 vesper build packages/vesper-tool-gvisor -o vesper-gvisor
