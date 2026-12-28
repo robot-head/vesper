@@ -97,20 +97,17 @@ test {
     // Arrays and maps stay short, so that drawn items fill them.
     const MAX_ENTRIES: u8 = 8;
 
-    @derive(Arbitrary)
     copy enum PemSample {
         MilanChain,
         IntelRoot,
         TurinRoot,
     }
 
-    @derive(Arbitrary)
     copy enum CertSample {
         Vcek,
         FromPem(PemSample),
     }
 
-    @derive(Arbitrary)
     copy enum CertReader {
         Pck,
         AmdMilan,
@@ -119,7 +116,6 @@ test {
         Crl,
     }
 
-    @derive(Arbitrary)
     copy enum ReportSample {
         Milan,
         Genoa,
@@ -127,7 +123,6 @@ test {
         Vlek,
     }
 
-    @derive(Arbitrary)
     copy enum Collateral {
         QeIdentity,
         TdxTcb,
@@ -135,7 +130,6 @@ test {
     }
 
     // A quote's version, and in version 5 its body.
-    @derive(Arbitrary)
     copy enum Layout {
         V4,
         Td10,
@@ -143,21 +137,18 @@ test {
         Td15Ex,
     }
 
-    @derive(Arbitrary)
     copy enum Tail {
         Exact,
         Padded,
         Prefix,
     }
 
-    @derive(Arbitrary)
     copy enum Wrapper {
         Corim,
         CcaToken,
         Bare,
     }
 
-    @derive(Arbitrary)
     copy enum Damage {
         // Overwrite the byte at a position.
         Write(u16, u8),
@@ -171,6 +162,33 @@ test {
         Splice(u16, u16, u8, bool),
     }
 
+    // How many values each sample enum has, for `modulo` of a drawn byte.
+    const PEM_SAMPLES: u64 = 3;
+    const CERT_SAMPLES: u64 = 4;
+    const CERT_READERS: u64 = 5;
+    const REPORT_SAMPLES: u64 = 4;
+    const COLLATERALS: u64 = 3;
+    const LAYOUTS: u64 = 4;
+    const TAILS: u64 = 3;
+    const WRAPPERS: u64 = 3;
+
+    // Edits and CBOR items are decoded from drawn words. The package does not
+    // lower with a user-written effect or generator, which rules out drawing
+    // a sequence.
+    const DRAWN_WORDS: u64 = 4;
+    const LOW_BYTE: u64 = 255;
+    const EDIT_KINDS: u64 = 5;
+    // Where an edit's fields start in its word, above the kind.
+    const AT_SHIFT: u32 = 8;
+    const VALUE_SHIFT: u32 = 24;
+    const LENGTH_SHIFT: u32 = 40;
+    const INSERT_SHIFT: u32 = 48;
+    // A word holds two CBOR items, each a kind byte and a two-byte argument.
+    const ITEM_KINDS: u64 = 7;
+    const ITEMS_PER_WORD: u64 = 2;
+    const ITEM_SHIFT: u32 = 32;
+    const ITEM_ARGUMENT_SHIFT: u32 = 8;
+
     fn modulo(a: u64, b: u64) -> u64 {
         if b == 0 {
             return 0;
@@ -181,6 +199,48 @@ test {
             return value => value,
             raise(_error, _) => 0,
         }
+    }
+
+    fn drawn(draw: u8, count: u64) -> u64 {
+        modulo(widen_u64(draw), count)
+    }
+
+    fn drawn_words(a: u64, b: u64, c: u64, d: u64) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(a);
+        words.push(b);
+        words.push(c);
+        words.push(d);
+        words
+    }
+
+    fn drawn_edit(word: u64) -> Damage {
+        let kind = modulo(word & LOW_BYTE, EDIT_KINDS);
+        let at = wrapping_u16(wrapping_shr_u64(word, AT_SHIFT));
+        let value = wrapping_shr_u64(word, VALUE_SHIFT);
+        if kind == 0 {
+            Damage::Write(at, wrapping_u8(value))
+        } else if kind == 1 {
+            Damage::Word(at, wrapping_u32(value))
+        } else if kind == 2 {
+            Damage::Cut(at)
+        } else if kind == 3 {
+            Damage::Extend(wrapping_u8(value))
+        } else {
+            let to = wrapping_u16(value);
+            let length = wrapping_u8(wrapping_shr_u64(word, LENGTH_SHIFT));
+            let insert = (wrapping_shr_u64(word, INSERT_SHIFT) & 1) == 1;
+            Damage::Splice(at, to, length, insert)
+        }
+    }
+
+    // Up to `DRAWN_WORDS` edits.
+    fn drawn_edits(count: u8, in words: ChunkSeq[u64]) -> ChunkSeq[Damage] {
+        let mut edits = ChunkSeq::new[Damage]();
+        for i in 0..drawn(count, DRAWN_WORDS +% 1) {
+            edits.push(drawn_edit(words.try_get(i).unwrap_or(0)));
+        }
+        edits
     }
 
     fn damage(inout bytes: ChunkSeq[u8], in edits: ChunkSeq[Damage]) {
@@ -260,6 +320,100 @@ test {
         copied(in view)
     }
 
+    fn pem_sample(draw: u8) -> PemSample {
+        let pick = drawn(draw, PEM_SAMPLES);
+        if pick == 0 {
+            PemSample::MilanChain
+        } else if pick == 1 {
+            PemSample::IntelRoot
+        } else {
+            PemSample::TurinRoot
+        }
+    }
+
+    fn cert_sample(draw: u8) -> CertSample {
+        let pick = drawn(draw, CERT_SAMPLES);
+        if pick == 0 {
+            CertSample::Vcek
+        } else {
+            CertSample::FromPem(pem_sample(wrapping_u8(pick -% 1)))
+        }
+    }
+
+    fn cert_reader(draw: u8) -> CertReader {
+        let pick = drawn(draw, CERT_READERS);
+        if pick == 0 {
+            CertReader::Pck
+        } else if pick == 1 {
+            CertReader::AmdMilan
+        } else if pick == 2 {
+            CertReader::AmdTurin
+        } else if pick == 3 {
+            CertReader::Spki
+        } else {
+            CertReader::Crl
+        }
+    }
+
+    fn report_sample(draw: u8) -> ReportSample {
+        let pick = drawn(draw, REPORT_SAMPLES);
+        if pick == 0 {
+            ReportSample::Milan
+        } else if pick == 1 {
+            ReportSample::Genoa
+        } else if pick == 2 {
+            ReportSample::Turin
+        } else {
+            ReportSample::Vlek
+        }
+    }
+
+    fn collateral(draw: u8) -> Collateral {
+        let pick = drawn(draw, COLLATERALS);
+        if pick == 0 {
+            Collateral::QeIdentity
+        } else if pick == 1 {
+            Collateral::TdxTcb
+        } else {
+            Collateral::SgxTcb
+        }
+    }
+
+    fn layout_of(draw: u8) -> Layout {
+        let pick = drawn(draw, LAYOUTS);
+        if pick == 0 {
+            Layout::V4
+        } else if pick == 1 {
+            Layout::Td10
+        } else if pick == 2 {
+            Layout::Td15
+        } else {
+            Layout::Td15Ex
+        }
+    }
+
+    fn tail_of(draw: u8) -> Tail {
+        let pick = drawn(draw, TAILS);
+        if pick == 0 {
+            Tail::Exact
+        } else if pick == 1 {
+            Tail::Padded
+        } else {
+            Tail::Prefix
+        }
+    }
+
+    fn wrapper_of(draw: u8) -> Wrapper {
+        let pick = drawn(draw, WRAPPERS);
+        if pick == 0 {
+            Wrapper::Corim
+        } else if pick == 1 {
+            Wrapper::CcaToken
+        } else {
+            Wrapper::Bare
+        }
+    }
+
     fn pem_text(sample: PemSample) -> ChunkSeq[u8] {
         match sample {
             PemSample::MilanChain => {
@@ -327,11 +481,16 @@ test {
 
     @fuzz_prop
     fn prop_damaged_certificates_are_parsed_or_refused(
-        sample: CertSample,
-        in edits: ChunkSeq[Damage],
-        reader: CertReader,
+        sample: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        reader: u8,
     ) -> bool {
-        let mut der = certificate(sample);
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut der = certificate(cert_sample(sample));
         damage(inout der, in edits);
         let total = der.len();
         let mut parts = ChunkSeq::new[u64]();
@@ -352,15 +511,20 @@ test {
             sound = sound && inside(start, bits.try_get(1).unwrap_or(0), total);
         }
         let _ = parse_crl_this_update(in der.as_slice());
-        sound && certificate_reader(reader, in der.as_slice())
+        sound && certificate_reader(cert_reader(reader), in der.as_slice())
     }
 
     @fuzz_prop
     fn prop_damaged_pem_is_decoded_or_refused(
-        sample: PemSample,
-        in edits: ChunkSeq[Damage],
+        sample: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
     ) -> bool {
-        let mut pem = pem_text(sample);
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut pem = pem_text(pem_sample(sample));
         damage(inout pem, in edits);
         let mut der = ChunkSeq::new[u8]();
         der.resize(DER_ROOM, 0);
@@ -404,10 +568,15 @@ test {
 
     @fuzz_prop
     fn prop_damaged_snp_reports_are_parsed_or_refused(
-        sample: ReportSample,
-        in edits: ChunkSeq[Damage],
+        sample: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
     ) -> bool {
-        let mut report = snp_report_bytes(sample);
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut report = snp_report_bytes(report_sample(sample));
         damage(inout report, in edits);
         let etcb = handle Fail[AttestError] in {
             let _ = parse_snp_etcb(in report.as_slice());
@@ -510,22 +679,27 @@ test {
 
     // The damaged quotes start from ones the parser takes.
     @fuzz_prop
-    fn prop_whole_tdx_quotes_are_accepted(layout: Layout, auth_draw: u8, chain: u8) -> bool {
-        let q = quote(layout, auth_draw, chain);
+    fn prop_whole_tdx_quotes_are_accepted(layout: u8, auth_draw: u8, chain: u8) -> bool {
+        let q = quote(layout_of(layout), auth_draw, chain);
         quote_parses(in q.as_slice(), Tail::Exact, false)
     }
 
     @fuzz_prop
     fn prop_damaged_tdx_quotes_are_parsed_or_refused(
-        layout: Layout,
+        layout: u8,
         auth_draw: u8,
         chain: u8,
-        in edits: ChunkSeq[Damage],
-        tail: Tail,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+        tail: u8,
     ) -> bool {
-        let mut q = quote(layout, auth_draw, chain);
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut q = quote(layout_of(layout), auth_draw, chain);
         damage(inout q, in edits);
-        quote_parses(in q.as_slice(), tail, true)
+        quote_parses(in q.as_slice(), tail_of(tail), true)
     }
 
     fn sample_json(sample: Collateral) -> Str {
@@ -559,23 +733,29 @@ test {
     }
 
     @fuzz_prop
-    fn prop_whole_collateral_is_accepted(sample: Collateral) -> bool {
-        let json = text_bytes(in sample_json(sample));
-        collateral_parses(sample, in json.as_slice(), false)
+    fn prop_whole_collateral_is_accepted(sample: u8) -> bool {
+        let picked = collateral(sample);
+        let json = text_bytes(in sample_json(picked));
+        collateral_parses(picked, in json.as_slice(), false)
     }
 
     @fuzz_prop
     fn prop_damaged_collateral_is_parsed_or_refused(
-        sample: Collateral,
-        in edits: ChunkSeq[Damage],
+        sample: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
     ) -> bool {
-        let mut json = text_bytes(in sample_json(sample));
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let picked = collateral(sample);
+        let mut json = text_bytes(in sample_json(picked));
         damage(inout json, in edits);
-        collateral_parses(sample, in json.as_slice(), true)
+        collateral_parses(picked, in json.as_slice(), true)
     }
 
     // One CBOR head of a drawn kind, with a short argument.
-    @derive(Arbitrary)
     copy enum Item {
         // Major type and argument below 24, in one byte.
         Head(u8, u8),
@@ -621,6 +801,27 @@ test {
         }
     }
 
+    fn drawn_item(bits: u64) -> Item {
+        let kind = modulo(bits & LOW_BYTE, ITEM_KINDS);
+        let argument = wrapping_shr_u64(bits, ITEM_ARGUMENT_SHIFT);
+        let low = wrapping_u8(argument);
+        if kind == 0 {
+            Item::Head(wrapping_u8(wrapping_shr_u64(argument, ITEM_ARGUMENT_SHIFT)), low)
+        } else if kind == 1 {
+            Item::Bytes(low)
+        } else if kind == 2 {
+            Item::Text(low)
+        } else if kind == 3 {
+            Item::Array(low)
+        } else if kind == 4 {
+            Item::Map(low)
+        } else if kind == 5 {
+            Item::Tag(wrapping_u16(argument))
+        } else {
+            Item::Any(low)
+        }
+    }
+
     // Runs the CBOR readers on `bytes`; a refusal counts as handled.
     fn cbor_reads(in bytes: Slice[u8]) -> bool {
         let decoded = handle Fail[AErr] in {
@@ -652,15 +853,30 @@ test {
     }
 
     @fuzz_prop
-    fn prop_drawn_cbor_is_read_or_refused(wrapper: Wrapper, in items: ChunkSeq[Item]) -> bool {
+    fn prop_drawn_cbor_is_read_or_refused(
+        wrapper: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+    ) -> bool {
+        let words = drawn_words(a, b, c, d);
         let mut bytes = ChunkSeq::new[u8]();
-        match wrapper {
+        match wrapper_of(wrapper) {
             Wrapper::Corim => put_tag(inout bytes, CORIM_TAG),
             Wrapper::CcaToken => put_tag(inout bytes, CCA_TOKEN_TAG),
             Wrapper::Bare => {},
         }
-        for i in 0..items.len() {
-            put_item(inout bytes, items.try_get(i).unwrap_or(Item::Any(0)));
+        for i in 0..drawn(count, DRAWN_WORDS *% ITEMS_PER_WORD +% 1) {
+            let word = words.try_get(i / ITEMS_PER_WORD).unwrap_or(0);
+            let second = (i & 1) == 1;
+            let bits = if second {
+                wrapping_shr_u64(word, ITEM_SHIFT)
+            } else {
+                word
+            };
+            put_item(inout bytes, drawn_item(bits));
         }
         cbor_reads(in bytes.as_slice())
     }
