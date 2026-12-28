@@ -38,8 +38,8 @@ fn err(e: TcpFail) -> TcpError {
         TcpFail::InvalidState(s) => TcpError::InvalidState(s),
         TcpFail::ConnectionClosing => TcpError::ConnectionClosing,
         TcpFail::SendViewMissing { start, end } => TcpError::SendViewMissing { start, end },
-        TcpFail::BufferTooSmall => TcpError::BufferTooSmall,
-        TcpFail::InvalidConfig(code) => TcpError::InvalidConfig(
+        TcpFail::OutputTooSmall => TcpError::BufferTooSmall,
+        TcpFail::InvalidTcpConfig(code) => TcpError::InvalidConfig(
             CONFIG_ERRORS
                 .get(usize::from(code))
                 .copied()

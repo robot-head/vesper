@@ -5,6 +5,10 @@ load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture
 
 # `watch` samples memory every 30 s and prints a disk line every fourth sample.
 _WATCH_SAMPLES_BEFORE_FAILURE = 4
+# The named pipe on which the mock `bazel test` waits for the watcher's first sample.
+_FIRST_SAMPLE_PIPE = "/first-sample"
+# How long it waits before it gives the watcher up.
+_FIRST_SAMPLE_LIMIT_SECONDS = "30"
 
 # How the selection hands its targets to `bazel test`.
 _PATTERN_FILE = "--target_pattern_file="
@@ -46,7 +50,10 @@ def mock_disk_tool(ctx, cwd, tool, argv):
         # Four samples, one disk line, then the fifth sleep fails.
         if len(ctx.std.fs.try_read_to_string(slept) or "") >= _WATCH_SAMPLES_BEFORE_FAILURE:
             return 22
+        first = not ctx.std.fs.exists(slept)
         equal(ctx.std.fs.try_append(slept, "."), True)
+        if first and ctx.std.fs.exists(cwd + _FIRST_SAMPLE_PIPE):
+            ctx.std.fs.write(cwd + _FIRST_SAMPLE_PIPE, "")
         return 0
     if tool == "sudo":
         equal(argv, ["-n", "dmesg"])
@@ -61,11 +68,7 @@ def mock_disk_tool(ctx, cwd, tool, argv):
             return 1
         equal(argv[1:], ["--config=ci", "//:target name"])
         equal(ctx.std.env.var("VESPER_LEAN"), "/actual lean/bin/lean")
-        for _ in range(200):
-            if ctx.std.fs.exists(slept):
-                break
-            check(ctx, "sleep", ["0.05"], cwd)
-        equal(ctx.std.fs.exists(slept), True)
+        check(ctx, "timeout", [_FIRST_SAMPLE_LIMIT_SECONDS, "cat", cwd + _FIRST_SAMPLE_PIPE], cwd)
         ctx.std.io.stdout.write("Bazel test\n")
         return 37
     equal(ctx.std.fs.try_append(cwd + "/bazel.log", " ".join(argv) + "\n"), True)
@@ -76,7 +79,7 @@ def mock_disk_tool(ctx, cwd, tool, argv):
     return 23
 
 def _test(ctx):
-    workspace = fixture_workspace(ctx, "vesper-disk-ci-test-")
+    workspace = fixture_workspace(ctx, "vesper-disk-ci-test-", ["disk-ci.axl"])
     root, cwd = workspace.root, workspace.cwd
     user = capture(ctx, "id", ["-u"], root).strip()
     env = dict(fixture_launcher(ctx, workspace, "disk-clean", ["find", "df", "bazel", "du", "sleep", "sudo"]),
@@ -133,7 +136,9 @@ def _test(ctx):
     lean = root + "/.ci-lean-path"
     ctx.std.fs.write(lean, "/actual lean/bin/lean\r\n")
     lane = ["ci", "bazel-tests", "--", "--config=ci", "//:target name"]
+    check(ctx, "mkfifo", [root + _FIRST_SAMPLE_PIPE], root)
     output = invoke_fixture(ctx, lane, cwd, 37, env).stdout
+    ctx.std.fs.remove_file(root + _FIRST_SAMPLE_PIPE)
     equal(output.index("Bazel test") < output.index("reclaim-disk: disk use"), True)
     contains("reclaim-disk: 1 kernel out-of-memory lines\n  Out of memory: Killed process 77 (fixture)", output)
     equal(output.index("Out of memory: Killed process 77") < output.index("reclaim-disk: disk use"), True)

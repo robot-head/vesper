@@ -1,0 +1,164 @@
+// A recursive delete that fails closes its search handles, and `exists` asks
+// about what a link points to. The exit status is the number of the first
+// check that does not hold, or 0.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir, exists, remove_dir_all, set_permissions, write_path};
+use @vesper-std/process::{arg, command, output};
+use @vesper-test/blackbox::scratch::reserve_directory;
+use self::sys::handle_count::{get_current_process, get_process_handle_count};
+
+const TEMP_VARIABLE: Str = "TEMP";
+const SCRATCH_PREFIX: Str = "fs-links-";
+// The file at the bottom of the tree is read-only, so deleting it fails.
+const MODE_READ_ONLY: u32 = 292;
+const MODE_READ_WRITE: u32 = 438;
+const FAILED_DELETES: u64 = 20;
+// The system may open a few handles of its own meanwhile.
+const SPARE_HANDLES: u32 = 10;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_HANDLES: u64 = 2;
+// A link to a directory that is gone does not exist.
+const CHECK_DANGLING: u64 = 3;
+
+fn within(in dir: Str, in name: Str) -> String {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in "\\");
+    path.push_str(in name);
+    path
+}
+
+fn handles() -> u32 eff [Ffi[HandleCount]] {
+    let mut count: u32 = 0;
+    let _ = get_process_handle_count(get_current_process(), inout count);
+    count
+}
+
+fn made_directory(in path: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir(in path);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn made_file(in path: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in path.as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn set_mode(in path: Str, mode: u32) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        set_permissions(in path, mode);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn removed(in path: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path);
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn junction(in target: Str, in link: Str) -> bool eff [Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let mut maker = command(in "cmd.exe");
+        arg(inout maker, in "/c");
+        arg(inout maker, in "mklink");
+        arg(inout maker, in "/J");
+        arg(inout maker, in link);
+        arg(inout maker, in target);
+        let made = output(sink maker);
+        made.status.exited && made.status.code == 0
+    } with {
+        return made => made,
+        raise(_, _) => false,
+    }
+}
+
+fn check_handles(in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[HandleCount]] {
+    let top = within(in dir, in "top");
+    let middle = within(in top.as_str(), in "middle");
+    let bottom = within(in middle.as_str(), in "bottom");
+    let file = within(in bottom.as_str(), in "file");
+    let made = made_directory(in top.as_str())
+        && made_directory(in middle.as_str())
+        && made_directory(in bottom.as_str())
+        && made_file(in file.as_str())
+        && set_mode(in file.as_str(), MODE_READ_ONLY);
+    // The first attempt opens what the process keeps open.
+    if !made || removed(in top.as_str()) {
+        return CHECK_SET_UP;
+    }
+    let before = handles();
+    for _ in 0..FAILED_DELETES {
+        if removed(in top.as_str()) {
+            return CHECK_SET_UP;
+        }
+    }
+    if handles() > before +% SPARE_HANDLES {
+        return CHECK_HANDLES;
+    }
+    if !set_mode(in file.as_str(), MODE_READ_WRITE) || !removed(in top.as_str()) {
+        return CHECK_SET_UP;
+    }
+    0
+}
+
+fn check_dangling(in dir: Str) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let target = within(in dir, in "target");
+    let link = within(in dir, in "link");
+    if !made_directory(in target.as_str()) || !junction(in target.as_str(), in link.as_str()) {
+        return CHECK_SET_UP;
+    }
+    if !exists(in link.as_str()) || !removed(in target.as_str()) {
+        return CHECK_SET_UP;
+    }
+    if exists(in link.as_str()) {
+        CHECK_DANGLING
+    } else {
+        0
+    }
+}
+
+fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var(in TEMP_VARIABLE) {
+        Option::Some(parent) => handle Fail[IoError] in {
+            reserve_directory(in parent.as_bytes(), in SCRATCH_PREFIX)
+        } with {
+            return found => found,
+            raise(_, _) => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[HandleCount]] {
+    match scratch() {
+        Option::Some(dir) => {
+            let handles_kept = check_handles(in dir.as_str());
+            let verdict = if handles_kept == 0 {
+                check_dangling(in dir.as_str())
+            } else {
+                handles_kept
+            };
+            let _ = removed(in dir.as_str());
+            verdict
+        },
+        Option::None => CHECK_SET_UP,
+    }
+}

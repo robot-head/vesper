@@ -342,13 +342,17 @@ fn associated_owners(in a: Ast, inout owners: ChunkSeq[u64]) {
 }
 
 pub fn ghost_summary(in a: Ast) -> GhostSummary {
+    summarize(in a, false)
+}
+
+fn summarize(in a: Ast, bare: bool) -> GhostSummary {
     let mut owners = ChunkSeq::with_capacity[u64](a.m_items.len() +% a.type_aliases.len());
     let mut ghost_items = ChunkSeq::new[u64]();
     let ghost = has_ghost(in a);
     for i in 0..a.m_items.len() {
         if let Option::Some(item) = a.items.at(widen_u64(u32_at(in a.m_items, i))) {
             let name = item_name(in a, item.kind, item.node);
-            if qualified(in a, name) {
+            if (bare && name != none()) || qualified(in a, name) {
                 owners.push(name_hash(in a, name));
                 if ghost && ghost_item(in a, item.kind, item.node) {
                     ghost_items.push(name_hash(in a, name));
@@ -358,7 +362,7 @@ pub fn ghost_summary(in a: Ast) -> GhostSummary {
     }
     for i in 0..a.type_aliases.len() {
         if let Option::Some(t) = a.type_aliases.at(i) {
-            if qualified(in a, t.name) {
+            if bare || qualified(in a, t.name) {
                 owners.push(name_hash(in a, t.name));
             }
         }
@@ -434,6 +438,47 @@ impl GhostScope {
             owner_put(inout self.ghost_items, key, module);
         }
         self.modules.push(sink summary.facts);
+    }
+
+    // Within the root package, a sibling can name an item imported from
+    // its parent by its bare name, e.g. use super::kernel.
+    pub fn add_vector_scope(inout self, in a: Ast, root: bool) {
+        self.add_summary(sink summarize(in a, root));
+    }
+
+    // An unannotated caller can still invoke a function whose declaration
+    // requires an ISA. Follow only declarations that expose such types or
+    // effects, stopping at wrappers with a scalar interface.
+    pub fn include_signature_users(in self, inout chosen: ChunkSeq[bool], in exposed: Slice[bool]) {
+        let mut seeds = owners_with(FIRST_CAPACITY);
+        let mut growing = true;
+        while growing {
+            growing = false;
+            for i in 0..self.modules.len() {
+                if let Option::Some(m) = self.modules.try_get(i) {
+                    if chosen.try_get(i) == Option::Some(false)
+                        && mentions_any(in m.mentions.as_slice(), in seeds)
+                    {
+                        let _ = chosen.try_set(i, true);
+                    }
+                    if chosen.try_get(i) == Option::Some(true)
+                        && exposed.try_get(i) == Option::Some(true)
+                    {
+                        for key in m.declared.as_slice() {
+                            if owner_of(in seeds, key) == none() {
+                                owner_put(inout seeds, key, n32(i));
+                                growing = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve a name from a projected module back to its declaring module.
+    pub fn declaration_owner(in self, hash: u64) -> u32 {
+        owner_of(in self.owners, hash)
     }
 
     // For each recorded module, whether the ghost proof has to include it.

@@ -5,7 +5,7 @@ import VerifiedCodegen
 
 `VerifiedCodegen.lean` proves the instruction-selection table correct down to
 the abstract machine `M`. This file covers the next step for the x86-64
-target: the bytes `src/verified_codegen/x86_64.rs` writes for each `M`
+target: the bytes `packages/vesper-verified-codegen/src/x86_64.ves` writes for each `M`
 instruction. It follows `CodegenRv64Encoding.lean` and
 `CodegenA64Encoding.lean`, but x86-64 instructions have variable length, so
 the encoding is a byte list and the specification is a prefix decoder.
@@ -26,19 +26,18 @@ the encoding is a byte list and the specification is a prefix decoder.
   Displacements, immediates and branch offsets are the raw fields; the
   processor reads them sign-extended (except `imm64` and the `B8+r` forms).
   `compactImm_value` proves that the immediate selection preserves all 64 bits.
-* `encode` is the encoder, byte by byte like `x86_64.rs`.
+* `encode` is the encoder, byte by byte like `x86_64.ves`.
 * `decode_encode` proves that every well-formed instruction (registers below
   8, every field in its range) encodes to bytes below 256 that the
   specification decodes back to the same instruction, whatever bytes follow.
   `decodeAll_encodeAll` extends it to instruction sequences.
-* `emit` is `x86_64::emit` for one `M` instruction (Linux or Windows), as a
+* `emit` is `emit` of `x86_64.ves` for one `M` instruction (Linux or Windows), as a
   list of items; `emit_decodes` proves that the laid-out bytes of `emit`
   decode back to exactly its instruction sequence.
 * `listing` prints the bytes of `emit` for sample `M` instructions;
-  `tests/verified_codegen_lean.rs` checks it line for line against
-  `x86_64::encoding_listing()`, which runs the Rust emitter on the same
-  instructions. The theorems are about the Lean encoder; the listing ties the
-  Rust encoder to it on those samples, not in general.
+  `aspect ci test-verified-encodings` runs `emit` of `x86_64.ves` on the same
+  instructions and compares the bytes. The theorems are about the Lean
+  encoder; the listing ties `x86_64.ves` to it on those samples, not in general.
 
 Branch targets: `emit` resolves every `rel32` against a layout where the
 abort exits (labels below `firstFree`) sit at offset 0, before the instruction,
@@ -319,7 +318,7 @@ def decode : List Nat → Option (Inst × List Nat)
     else none
   | [] => none
 
-/-! ## The encoder (as `x86_64.rs` writes it) -/
+/-! ## The encoder (as `x86_64.ves` writes it) -/
 
 /-- A register-direct ModRM byte. -/
 def rr (reg rm : Nat) : Nat := 0xc0 + reg * 8 + rm
@@ -646,7 +645,7 @@ theorem decodeAll_encodeAll (is : List Inst) (h : ∀ i ∈ is, i.Wf) (f : Nat)
     simp only [List.cons_append] at hi
     rw [hi]; simp [tail]
 
-/-! ## `x86_64::emit` -/
+/-! ## `emit` of `x86_64.ves` -/
 
 /-- `rax`, `rcx`, `rdx`; `rsp`, `rbp`. -/
 def regX : Reg → Nat
@@ -668,9 +667,9 @@ def JGE : Nat := 0xd
 def JLE : Nat := 0xe
 def JG : Nat := 0xf
 
-/-- `FIRST_FREE_LABEL`: labels below it are the abort exits of
-`TrapKind::ALL` (`tests/verified_codegen_lean.rs` checks the value against the
-Rust constant); every label from it on is a function or block label. -/
+/-- `FIRST_FREE_LABEL`: labels below it are the abort exits of the trap kinds
+(the `T_*` codes of `machine.ves`); every label from it on is a function or
+block label. -/
 def firstFree : Nat := 4
 
 /-- The program-wide abort exits (`TrapKind::label`). -/
@@ -748,7 +747,7 @@ theorem compactImm_value (r w : Nat) (hw : w < 2 ^ 64) :
       omega
     · simp [compactImm, hz, hs, immValue]
 
-/-- `x86_64::emit`: `win` is `Asm::windows`, `frame` the frame bytes of the
+/-- `emit` of `x86_64.ves`: `win` is `Asm::windows`, `frame` the frame bytes of the
 function (`Asm::frame`, set by its `enter`). -/
 def emit (win : Bool) (frame : Nat) : M → List Item
   | .ld r l => [mem true (regX r) l]
@@ -863,7 +862,7 @@ theorem rel32_lt (x : Int) : rel32 x < 2 ^ 32 := by
   simp only [rel32]; omega
 
 /-- Layout keeps every instruction well formed (a `rel32` always fits its
-field; the Rust assembler refuses displacements outside `i32`). -/
+field; the assembler refuses displacements outside `i32`). -/
 theorem place_wf (n : Nat) :
     ∀ (items : List Item) (p : Nat), (∀ it ∈ items, it.Ok) → ∀ i ∈ place n p items, i.Wf := by
   intro items
@@ -881,7 +880,7 @@ theorem place_wf (n : Nat) :
           (try exact ⟨this, rel32_lt _⟩) <;> exact rel32_lt _
     · exact ih _ (fun it h => hok it (by simp [h])) i hi
 
-/-- `M` operands the Rust emitter can be given: frames hold at most
+/-- `M` operands the emitter can be given: frames hold at most
 `MAX_FRAME_WORDS` (4000) words, so every frame displacement and frame size
 fits its 32-bit field. -/
 def mBounded (frame : Nat) : M → Prop
@@ -996,7 +995,7 @@ theorem emit_decodes (win : Bool) (frame : Nat) (m : M) (hm : mBounded frame m) 
       simp only [List.length_cons, List.flatMap_cons, List.length_append]
       omega
 
-/-! ## The printed listing (compared with `x86_64::encoding_listing()`) -/
+/-! ## The printed listing (compared with `x86_64.ves` by `test-verified-encodings`) -/
 
 def hex2 (b : Nat) : String :=
   let d := Nat.toDigits 16 b

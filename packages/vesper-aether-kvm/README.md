@@ -116,6 +116,10 @@ descriptors each. The typed API accepts an image up to 256 MiB. The CLI
 retains its 64 MiB input limit. Set `devices.disk_read_only` to reject
 writes. Use `devices.disk_id = disk_id(in name);` for an application ID.
 GET_ID returns the first 20 bytes, zero-padded for shorter names.
+One request holds at most 1 MiB of descriptor buffers. The disk
+advertises `size_max` 65536 and `seg_max` 15, which keeps a request inside
+that limit. Requests posted together are served in as many 1 MiB passes as
+they need.
 The default remains one writable queue. A guest must negotiate
 `VIRTIO_BLK_F_MQ` before kicking a nonzero queue. Both split and packed
 completions update the selected queue's counter. Passing a nondefault

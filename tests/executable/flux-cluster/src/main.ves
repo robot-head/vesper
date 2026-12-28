@@ -87,6 +87,15 @@ const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 // A replay that could not set up its store.
 const BROKEN: u64 = 254;
+// The planned rescale after a decided one failed.
+const RESCALE_ORDER: u64 = 253;
+// The epochs of the run that takes a rescale request and of the one after it,
+// and the barrier the later run plans its own rescale at.
+const FIRST_EPOCHS: u64 = 4;
+const LATER_EPOCHS: u64 = 8;
+const PLANNED_AFTER: u64 = 5;
+// Enough bins a step for a rescale to take one.
+const ALL_BINS: u64 = 4096;
 
 // The bytes of a case, read in order.
 struct Reader {
@@ -678,6 +687,84 @@ fn discard(in path: Str) eff [Ffi[StdFs]] {
     }
 }
 
+// A case's settings with a checkpoint each epoch, no faults and no rescales.
+fn quiet(in case: Slice[u8], settings_at: u64, epochs: u64) -> Settings {
+    let mut r = Reader { at: settings_at };
+    let mut settings = read_settings(in case, inout r);
+    settings.epochs = epochs;
+    settings.cfg.checkpoint_interval = 1;
+    settings.cfg.migration_bins_per_step = ALL_BINS;
+    settings.cfg.live_rescales.clear();
+    settings.cfg.rescale_requests.clear();
+    settings.faults.clear();
+    settings
+}
+
+// An operator adds a worker in one run, and the next run's configuration plans
+// a rescale for a later epoch: the recorded decision keeps its place before it.
+fn planned_after_decided(in case: Slice[u8], in root: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs], Fail[FluxError]] {
+    let mut r = Reader { at: 0 };
+    let mut widths = ChunkSeq::new[u64]();
+    let built = circuit(in case, inout r, inout widths);
+    let epochs_at = r.at;
+    let mut held = Reader { at: epochs_at };
+    if byte(in case, inout held) < LATER_EPOCHS {
+        return false;
+    }
+    let _skipped = read_epochs(in case, inout r, in widths.as_slice(), 0);
+    let _runs = byte(in case, inout r);
+    let mut first = quiet(in case, r.at, FIRST_EPOCHS);
+    let workers = first.cfg.workers;
+    first.cfg.rescale_requests.push(RescaleRequest { at_step: 1, workers: workers +% 1 });
+    let mut later = quiet(in case, r.at, LATER_EPOCHS);
+    later.cfg.live_rescales.push(LiveRescale { after_epoch: PLANNED_AFTER, workers: workers +% 2 });
+    let mut again = Reader { at: epochs_at };
+    let some = read_epochs(in case, inout again, in widths.as_slice(), FIRST_EPOCHS);
+    let mut more = Reader { at: epochs_at };
+    let all = read_epochs(in case, inout more, in widths.as_slice(), LATER_EPOCHS);
+    let tried = attempt(in built, sink some, outside_new(), in root, in first);
+    let Attempt { code: refusal, result: done, outside: kept } = tried;
+    let mut result = done;
+    if refusal != 0 {
+        return false;
+    }
+    let decided = match result.pop() {
+        Option::Some(run) => {
+            let ClusterResult { run, .. } = run;
+            run.decided_rescales.len()
+        },
+        Option::None => 0,
+    };
+    let second = attempt(in built, sink all, sink kept, in root, in later);
+    decided == 1 && second.code == 0
+}
+
+// The first recorded case with enough epochs for two runs.
+fn rescale_order_holds(in path: Str, in text: Slice[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
+    let mut at: u64 = 0;
+    while at < text.len() {
+        let case = next_line(in text, inout at);
+        let _expected = next_line(in text, inout at);
+        let root = prepared(path);
+        if root.is_empty() {
+            return false;
+        }
+        let held = handle Fail[FluxError] in {
+            planned_after_decided(in case.as_slice(), in root.as_slice())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        if held {
+            discard(path);
+            return true;
+        }
+    }
+    false
+}
+
 // The number of the first case answered differently, or zero.
 fn replay(in path: Str, in text: Slice[u8]) -> u64
     eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
@@ -729,7 +816,11 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[QuarryOs]] {
     let failed = match String::from_utf8(in name.as_slice()) {
         Option::Some(path) => {
             let recorded = include_str("data/cluster.golden").as_bytes();
-            replay(path.as_str(), in recorded)
+            if rescale_order_holds(path.as_str(), in recorded) {
+                replay(path.as_str(), in recorded)
+            } else {
+                RESCALE_ORDER
+            }
         },
         Option::None => BROKEN,
     };

@@ -23,7 +23,7 @@ impl Abi for crate::port::types::CoreBatchFault {
     const WORDS: usize = 3;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::port::types::CoreBatchFault::TooLong(f0) => {
+            crate::port::types::CoreBatchFault::BatchTooLong(f0) => {
                 out[0] = 0;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -48,7 +48,7 @@ impl Abi for crate::port::types::CoreBatchFault {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::port::types::CoreBatchFault::TooLong(Abi::get(&words[1..])),
+            0 => crate::port::types::CoreBatchFault::BatchTooLong(Abi::get(&words[1..])),
             1 => crate::port::types::CoreBatchFault::StaleHandle(Abi::get(&words[1..])),
             2 => crate::port::types::CoreBatchFault::PacketNumberRange { index: Abi::get(&words[1..]), pn: Abi::get(&words[2..]) },
             3 => crate::port::types::CoreBatchFault::BytesInFlightUnderflow(Abi::get(&words[1..])),
@@ -73,7 +73,7 @@ impl Abi for crate::port::types::CoreFault {
                 out[0] = 2;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port::types::CoreFault::Full => {
+            crate::port::types::CoreFault::TableFull => {
                 out[0] = 3;
             }
             crate::port::types::CoreFault::DuplicateCid => {
@@ -83,7 +83,7 @@ impl Abi for crate::port::types::CoreFault {
                 out[0] = 5;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port::types::CoreFault::Stale => {
+            crate::port::types::CoreFault::StaleSlot => {
                 out[0] = 6;
             }
         }
@@ -93,10 +93,10 @@ impl Abi for crate::port::types::CoreFault {
             0 => crate::port::types::CoreFault::ZeroCapacity,
             1 => crate::port::types::CoreFault::CapacityTooLarge(Abi::get(&words[1..])),
             2 => crate::port::types::CoreFault::CidLength(Abi::get(&words[1..])),
-            3 => crate::port::types::CoreFault::Full,
+            3 => crate::port::types::CoreFault::TableFull,
             4 => crate::port::types::CoreFault::DuplicateCid,
             5 => crate::port::types::CoreFault::PacketNumberRange(Abi::get(&words[1..])),
-            6 => crate::port::types::CoreFault::Stale,
+            6 => crate::port::types::CoreFault::StaleSlot,
             tag => panic!("invalid CoreFault tag {tag} from Vesper"),
         }
     }
@@ -378,6 +378,7 @@ impl<'a> ToeplitzCoreRef<'a> {
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<(u64, Option<u64>) as Abi>::WORDS == 3);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<Option<(u64, u64)> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::port::types::CidKey> as Abi>::WORDS == 6);
@@ -679,14 +680,14 @@ pub fn table_core_remove(c: &mut TableCore, index: u64, generation: u64, hash: u
 }
 
 /// Calls `table_core_scan_idle` of the Vesper library `shard` (`vesper_shard_table_core_scan_idle`).
-pub fn table_core_scan_idle(c: &TableCore, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, u64) {
-    let mut result = [0u64; 2];
+pub fn table_core_scan_idle(c: &TableCore, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, Option<u64>) {
+    let mut result = [0u64; 3];
     let mut arg_c = c.words;
     // SAFETY: `vesper_shard_table_core_scan_idle` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_shard_table_core_scan_idle(result.as_mut_ptr(), arg_c.as_mut_ptr(), now as i64, from as i64, view_out, vector as i64) });
-    <(u64, u64) as Abi>::get(&result[0..])
+    <(u64, Option<u64>) as Abi>::get(&result[0..])
 }
 
 /// Calls `table_core_set` of the Vesper library `shard` (`vesper_shard_table_core_set`).
@@ -761,6 +762,14 @@ pub fn toeplitz_reference_hash(key: &[u8], input: &[u8]) -> Result<u32, u64> {
         status => panic!("invalid failure status {status} from vesper_shard_toeplitz_reference_hash"),
     }
 }
+
+pub const LANES: u64 = 16;
+
+pub const MAX_BATCH: u64 = 64;
+
+pub const MAX_CAPACITY: u64 = 67108864;
+
+pub const PN_LIMIT: u64 = 4611686018427387904;
 
 impl TableCore {
     /// `table_core_apply_batch` (`vesper_shard_table_core_apply_batch`).
@@ -859,7 +868,7 @@ impl TableCore {
     }
 
     /// `table_core_scan_idle` (`vesper_shard_table_core_scan_idle`).
-    pub fn scan_idle(&self, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, u64) {
+    pub fn scan_idle(&self, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, Option<u64>) {
         table_core_scan_idle(self, now, from, out, vector)
     }
 

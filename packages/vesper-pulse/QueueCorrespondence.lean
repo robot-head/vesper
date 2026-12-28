@@ -43,18 +43,139 @@ theorem read (pre : List ReadyEntry) (e : ReadyEntry) (i : UInt64)
 theorem narrow (n : Nat) (small : n < 2^64) : n.toUInt64.toNat = n :=
   Nat.mod_eq_of_lt small
 
-theorem empty (h : Live s []) : scheduler_pop_ready s = (none,s) := by
+open TableEquations
+
+abbrev Popped := Option ReadyEntry × SchedulerState
+
+abbrev PopLoop := UInt64 → UInt64 → ReadyEntry → UInt64 → SchedulerState → Popped
+
+-- One pass of the compaction loop moves a live entry toward the front.
+def shift (i : UInt64) (s : SchedulerState) : SchedulerState :=
+  {s with ready := s.ready.setIfInBounds i.toNat (ready_at s.ready (s.ready_head + i))}
+
+-- Open only the compaction loop's back edge, as for cancellation below.
+def popRound (rest : PopLoop) : PopLoop :=
+  «open_$block_scheduler_pop_ready_8»
+    («open_$block_scheduler_pop_ready_9» («open_$block_scheduler_pop_ready_11» rest))
+    («open_$block_scheduler_pop_ready_10» «open_$block_scheduler_pop_ready_7»)
+
+def popRounds (rest : PopLoop) : Nat → PopLoop
+  | 0 => rest
+  | k+1 => popRound (popRounds rest k)
+
+def executePop (rest : PopLoop) (depth : Nat) :=
+  «open_scheduler_pop_ready» («open_$block_scheduler_pop_ready_0» «open_$block_scheduler_pop_ready_1»
+    («open_$block_scheduler_pop_ready_2» («open_$block_scheduler_pop_ready_3»
+      («open_$block_scheduler_pop_ready_5» (popRounds rest depth))
+      («open_$block_scheduler_pop_ready_6» «open_$block_scheduler_pop_ready_7»))))
+
+theorem shift_round (rest : PopLoop) (i n : UInt64) (e : ReadyEntry) (r : UInt64)
+    (more : i < n) : popRound rest i n e r s = rest (i+1) n e r (shift i s) := by
+  simp only [popRound, «open_$block_scheduler_pop_ready_8», decide_eq_true_eq, more, ↓reduceIte]
+  rfl
+
+theorem shift_stop (rest : PopLoop) (n : UInt64) (e : ReadyEntry) (r : UInt64) :
+    popRound rest n n e r s =
+      (some e, {s with ready := s.ready.extract 0 r.toNat, ready_head := 0}) := by
+  simp only [popRound, «open_$block_scheduler_pop_ready_8», decide_eq_true_eq,
+    show ¬n < n from Nat.lt_irrefl n.toNat, ↓reduceIte]
+  rfl
+
+theorem shift_fuel (i n : UInt64) (e : ReadyEntry) (r : UInt64) (more : i < n) (fuel : Nat) :
+    «$block_scheduler_pop_ready_8$fuel» (m := Option) (fuel+3) i n e r s =
+      «$block_scheduler_pop_ready_8$fuel» (m := Option) fuel (i+1) n e r (shift i s) := by
+  simp only [«$block_scheduler_pop_ready_8$fuel», decide_eq_true_eq, more, ↓reduceIte,
+    «$block_scheduler_pop_ready_9$fuel», «$block_scheduler_pop_ready_11$fuel»]
+  rfl
+
+theorem stop_fuel (n : UInt64) (e : ReadyEntry) (r : UInt64) (fuel : Nat) :
+    «$block_scheduler_pop_ready_8$fuel» (m := Option) (fuel+3) n n e r s =
+      some (some e, {s with ready := s.ready.extract 0 r.toNat, ready_head := 0}) := by
+  simp only [«$block_scheduler_pop_ready_8$fuel», decide_eq_true_eq,
+    show ¬n < n from Nat.lt_irrefl n.toNat, ↓reduceIte, «$block_scheduler_pop_ready_10$fuel»,
+    «$block_scheduler_pop_ready_7$fuel»]
+  rfl
+
+-- After `done.length` passes the front holds `done`; the rest is untouched.
+theorem compact_suffix (rest : PopLoop) (k fuel : Nat) (slots : List ReadyEntry)
+    (start : Nat) (e : ReadyEntry) (head n i : UInt64) (done todo : List ReadyEntry)
+    (at_head : head.toNat = start) (room : slots.length < 2^64)
+    (count : n.toNat = (slots.drop start).length) (parts : done ++ todo = slots.drop start)
+    (idx : i.toNat = done.length) (eq : s.ready.toList = done ++ slots.drop done.length)
+    (hd : s.ready_head = head) :
+    popRounds rest (k + todo.length + 1) i n e n s =
+        (some e, {s with ready := (slots.drop start).toArray, ready_head := 0}) ∧
+      «$block_scheduler_pop_ready_8$fuel» (m := Option) (fuel + 3*todo.length + 3) i n e n s =
+        some (some e, {s with ready := (slots.drop start).toArray, ready_head := 0}) := by
+  induction todo generalizing s i done with
+  | nil =>
+    rw [List.append_nil] at parts
+    have last : i = n := UInt64.toNat_inj.mp (by rw [idx, count, parts])
+    subst i
+    have kept : s.ready.extract 0 n.toNat = (slots.drop start).toArray := by
+      apply Array.toList_inj.mp
+      rw [Array.toList_extract, eq, idx, ← parts]
+      simp
+    refine ⟨?_, ?_⟩
+    · simp only [List.length_nil, Nat.add_zero, popRounds, shift_stop, kept]
+    · simp only [List.length_nil, Nat.mul_zero, Nat.add_zero, stop_fuel, kept]
+  | cons x todo ih =>
+    have len := congrArg List.length parts
+    simp only [List.length_append, List.length_cons, List.length_drop] at len
+    have total : (slots.drop start).length = slots.length - start := List.length_drop ..
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt, idx, count, total]; omega
+    have source : (head + i).toNat = start + done.length := by
+      rw [UInt64.toNat_add, at_head, idx, Nat.mod_eq_of_lt (by omega)]
+    have next : (slots.drop done.length).drop start = x :: todo := by
+      rw [List.drop_drop, Nat.add_comm, ← List.drop_drop, ← parts, List.drop_left]
+    have row : ready_at s.ready (s.ready_head + i) = x := by
+      apply read s todo (done ++ (slots.drop done.length).take start) x
+      · rw [eq, ← next, List.append_assoc, List.take_append_drop]
+      · rw [hd, source, List.length_append, List.length_take, List.length_drop]
+        omega
+    have moved : (shift i s).ready.toList = (done ++ [x]) ++ slots.drop (done ++ [x]).length := by
+      have inside : done.length < slots.length := by omega
+      simp only [shift, row, Array.toList_setIfInBounds, eq, idx]
+      rw [List.set_append_right _ _ (Nat.le_refl _), Nat.sub_self,
+        List.drop_eq_getElem_cons inside, List.set_cons_zero]
+      simp
+    have step : (i+1).toNat = (done ++ [x]).length := by
+      have bound := n.toNat_lt
+      have small : i.toNat < n.toNat := UInt64.lt_iff_toNat_lt.mp more
+      rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega), idx]
+      simp
+    have tail := ih (shift i s) (i+1) (done ++ [x]) (by simpa using parts) step moved hd
+    refine ⟨?_, ?_⟩
+    · rw [popRounds, shift_round s _ i n e n more, List.length_cons, ← Nat.add_assoc, tail.1]
+      rfl
+    · rw [List.length_cons, show fuel + 3*(todo.length+1) + 3 = (fuel + 3*todo.length + 3) + 3 by omega,
+        shift_fuel s i n e n more, tail.2]
+      rfl
+
+theorem empty (h : Live s []) (rest : PopLoop) (depth fuel : Nat) :
+    executePop rest depth s = (none,s) ∧
+      «scheduler_pop_ready$fuel» (m := Option) (fuel+3) s = some (none,s) := by
   obtain ⟨pre, eq, hd, bound⟩ := h
   have size := congrArg List.length eq
   simp at size
   have done : s.ready_head ≥ s.ready.size.toUInt64 := by
     rw [ge_iff_le, UInt64.le_iff_toNat_le, hd, narrow _ bound, size]
     exact Nat.le_refl _
-  simp only [scheduler_pop_ready, «$block_scheduler_pop_ready_0», decide_eq_true_eq, done, ↓reduceIte]
-  rfl
+  refine ⟨?_, ?_⟩
+  · simp only [executePop, «open_scheduler_pop_ready», «open_$block_scheduler_pop_ready_0»,
+      decide_eq_true_eq, done, ↓reduceIte]
+    rfl
+  · simp only [«scheduler_pop_ready$fuel», «$block_scheduler_pop_ready_0$fuel», decide_eq_true_eq,
+      done, ↓reduceIte, «$block_scheduler_pop_ready_1$fuel»]
+    rfl
 
-theorem pop (e : ReadyEntry) (h : Live s (e :: xs)) :
-    (scheduler_pop_ready s).1 = some e ∧ Live (scheduler_pop_ready s).2 xs := by
+-- The executable pop returns the first live entry, whether or not it compacts,
+-- and the emitted fuel equation reaches the same entry and state.
+theorem pop (e : ReadyEntry) (h : Live s (e :: xs)) (rest : PopLoop) (k fuel : Nat) :
+    (executePop rest (k + xs.length + 1) s).1 = some e ∧
+      Live (executePop rest (k + xs.length + 1) s).2 xs ∧
+      «scheduler_pop_ready$fuel» (m := Option) (fuel + 3*xs.length + 8) s =
+        some (executePop rest (k + xs.length + 1) s) := by
   obtain ⟨pre, eq, hd, bound⟩ := h
   have size := congrArg List.length eq
   simp at size
@@ -63,19 +184,57 @@ theorem pop (e : ReadyEntry) (h : Live s (e :: xs)) :
     omega
   have next : (s.ready_head+1).toNat = pre.length+1 := by
     rw [UInt64.toNat_add, hd, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega)]
-  simp only [scheduler_pop_ready, «$block_scheduler_pop_ready_0», decide_eq_true_eq, more,
-    ↓reduceIte, «$block_scheduler_pop_ready_2», «$block_scheduler_pop_ready_3», read s xs pre e _ eq hd]
-  split
-  · rename_i last
-    have finish := congrArg UInt64.toNat (beq_iff_eq.mp last)
-    rw [next, narrow _ bound] at finish
-    have nil : xs = [] := List.length_eq_zero_iff.mp (by omega)
-    subst xs
-    exact ⟨rfl, [], rfl, rfl, by simp [«$block_scheduler_pop_ready_5»]⟩
-  · refine ⟨rfl, pre ++ [e], ?_, ?_, bound⟩
+  have left : (s.ready.size.toUInt64 - (s.ready_head+1)).toNat = xs.length := by
+    have le : s.ready_head + 1 ≤ s.ready.size.toUInt64 := by
+      rw [UInt64.le_iff_toNat_le, next, narrow _ bound]
+      omega
+    rw [UInt64.toNat_sub_of_le _ _ le, narrow _ bound, next]
+    omega
+  have row := read s xs pre e _ eq hd
+  have depth : «scheduler_pop_ready$fuel» (m := Option) (fuel + 3*xs.length + 8) s =
+      «$block_scheduler_pop_ready_3$fuel» (m := Option) (fuel + 3*xs.length + 5) s := by
+    simp only [«scheduler_pop_ready$fuel», «$block_scheduler_pop_ready_0$fuel», decide_eq_true_eq,
+      more, ↓reduceIte, «$block_scheduler_pop_ready_2$fuel»]
+  have code : executePop rest (k + xs.length + 1) s =
+      «open_$block_scheduler_pop_ready_3»
+        («open_$block_scheduler_pop_ready_5» (popRounds rest (k + xs.length + 1)))
+        («open_$block_scheduler_pop_ready_6» «open_$block_scheduler_pop_ready_7») s := by
+    simp only [executePop, «open_scheduler_pop_ready», «open_$block_scheduler_pop_ready_0»,
+      decide_eq_true_eq, more, ↓reduceIte]
+    rfl
+  rw [depth, code]
+  by_cases compact : s.ready_head + 1 ≥ s.ready.size.toUInt64 - (s.ready_head+1)
+  · have run := compact_suffix {s with ready_head := s.ready_head+1} rest k fuel
+      s.ready.toList (pre.length+1) e (s.ready_head+1)
+      (s.ready.size.toUInt64 - (s.ready_head+1)) 0 [] xs next
+      (by simpa using bound) (by rw [left, eq]; simp) (by rw [eq]; simp) rfl (by simp) rfl
+    have kept : s.ready.toList.drop (pre.length+1) = xs := by rw [eq]; simp
+    rw [kept] at run
+    have exec : «open_$block_scheduler_pop_ready_3»
+        («open_$block_scheduler_pop_ready_5» (popRounds rest (k + xs.length + 1)))
+        («open_$block_scheduler_pop_ready_6» «open_$block_scheduler_pop_ready_7») s =
+          (some e, {s with ready := xs.toArray, ready_head := 0}) := by
+      simp only [«open_$block_scheduler_pop_ready_3», decide_eq_true_eq, compact, ↓reduceIte, row]
+      exact run.1
+    rw [exec]
+    refine ⟨rfl, ⟨[], by simp, rfl, by simp; omega⟩, ?_⟩
+    simp only [«$block_scheduler_pop_ready_3$fuel», decide_eq_true_eq, compact, ↓reduceIte, row,
+      «$block_scheduler_pop_ready_5$fuel»]
+    exact run.2
+  · have exec : «open_$block_scheduler_pop_ready_3»
+        («open_$block_scheduler_pop_ready_5» (popRounds rest (k + xs.length + 1)))
+        («open_$block_scheduler_pop_ready_6» «open_$block_scheduler_pop_ready_7») s =
+          (some e, {s with ready_head := s.ready_head+1}) := by
+      simp only [«open_$block_scheduler_pop_ready_3», decide_eq_true_eq, compact, ↓reduceIte, row]
+      rfl
+    rw [exec]
+    refine ⟨rfl, ⟨pre ++ [e], ?_, ?_, bound⟩, ?_⟩
     · change s.ready.toList = _
       simp [eq]
     · simpa using next
+    · simp only [«$block_scheduler_pop_ready_3$fuel», decide_eq_true_eq, compact, ↓reduceIte, row,
+        «$block_scheduler_pop_ready_6$fuel», «$block_scheduler_pop_ready_7$fuel»]
+      rfl
 
 def cancelled (e : ReadyEntry) : ReadyEntry := {e with event := .Cancelled}
 
@@ -262,18 +421,19 @@ theorem cancel_owners (os : List (Owner α β)) (h : Live s (os.map Owner.entry)
     cancel_all s _ h fuel
 
 theorem pop_owner (tags : Operation → UInt32) (o : Owner α β) (os : List (Owner α β)) (scope : Bool)
-    (h : Live s ((o::os).map Owner.entry)) :
-    ∃ d e, parseDispatch dispatchSource = some d ∧ (scheduler_pop_ready s).1 = some e ∧
-      e.fiber_id = o.slot ∧ Live (scheduler_pop_ready s).2 (os.map Owner.entry) ∧
+    (h : Live s ((o::os).map Owner.entry)) (rest : PopLoop) (k : Nat) :
+    ∃ d e, parseDispatch dispatchSource = some d ∧
+      (executePop rest (k + os.length + 1) s).1 = some e ∧
+      e.fiber_id = o.slot ∧ Live (executePop rest (k + os.length + 1) s).2 (os.map Owner.entry) ∧
       o.event.inner = o.original.wake ∧
       d.validate tags (o.original.pending tags) o.event scope =
         some ⟨o.wrapped, scope, o.original.point⟩ := by
-  obtain ⟨head, tail⟩ := pop s _ o.entry h
+  have popped := pop s _ o.entry h rest k 0
+  rw [List.length_map] at popped
+  obtain ⟨head, tail, _⟩ := popped
   refine ⟨dispatch, o.entry, dispatch_decoded, head, ?_, tail, dispatch_owner tags o scope⟩
   obtain ⟨_, slot, original, wrapped⟩ := o
   cases wrapped <;> cases original <;> rfl
-
-open TableEquations
 
 abbrev Cursor := UInt64 → UInt64 → UInt64 → SchedulerState → UInt64 × SchedulerState
 
@@ -542,13 +702,14 @@ theorem cancel_joined (h : Joined q s os) (fuel : Nat) :
   exact ⟨after,run,marked,cancel_slots h.storage⟩
 
 theorem pop_joined (o : Owner α β) (h : Joined q s (o::os)) (tags : Operation → UInt32)
-    (scope : Bool) :
-    ∃ d e t, parseDispatch dispatchSource = some d ∧ (scheduler_pop_ready q).1 = some e ∧
+    (scope : Bool) (rest : PopLoop) (k : Nat) :
+    ∃ d e t, parseDispatch dispatchSource = some d ∧
+      (executePop rest (k + os.length + 1) q).1 = some e ∧
       s.remove e.fiber_id = some ((o.continuation,o.original,o.wrapped),t) ∧
-      Joined (scheduler_pop_ready q).2 t os ∧ o.event.inner = o.original.wake ∧
+      Joined (executePop rest (k + os.length + 1) q).2 t os ∧ o.event.inner = o.original.wake ∧
       d.validate tags (o.original.pending tags) o.event scope =
         some ⟨o.wrapped, scope, o.original.point⟩ := by
-  obtain ⟨d,e,decoded,popRow,id,tail,wake,validate⟩ := pop_owner q tags o os scope h.order
+  obtain ⟨d,e,decoded,popRow,id,tail,wake,validate⟩ := pop_owner q tags o os scope h.order rest k
   obtain ⟨t,taken,rest⟩ := remove_slot o h.storage
   exact ⟨d,e,t,decoded,popRow,id.symm ▸ taken,⟨tail,rest⟩,wake,validate⟩
 
@@ -584,16 +745,21 @@ def reference (xs : List (Payload α β)) : Action α β → Answer α β × Lis
   | .cancel => (none, xs.map wrap)
   | .take => (xs.head?, xs.tail)
 
-def Machine.act (m : Machine α β) (rest : Cursor) :
+-- The unreached bodies behind the two loops' opened back edges.
+structure Residual where
+  cancel : Cursor
+  pop : PopLoop
+
+def Machine.act (m : Machine α β) (rest : Residual) :
     Action α β → Option (Answer α β × Machine α β)
   | .put c r =>
     let pair := m.slab.insert (c,r,false)
     some (none, ⟨r.enqueue pair.1 m.q,pair.2⟩)
   | .cancel =>
-    let out := executeCancel rest (m.q.ready.size + 1) m.q
+    let out := executeCancel rest.cancel (m.q.ready.size + 1) m.q
     some (none, ⟨out.2,m.slab.live wrap⟩)
   | .take => do
-    let (entry,next) := scheduler_pop_ready m.q
+    let (entry,next) := executePop rest.pop (m.q.ready.size + 1) m.q
     let some e := entry | return (none,⟨next,m.slab⟩)
     let (v,after) ← m.slab.remove e.fiber_id
     guard (consistent e.event v.2.1 v.2.2)
@@ -607,12 +773,12 @@ def Fits (m : Machine α β) : Action α β → Prop
   | _ => True
 
 theorem cancel_machine (q : SchedulerState) (slab : Slab (Payload α β)) (os : List (Owner α β))
-    (h : Joined q slab os) (rest : Cursor) :
-    Joined (executeCancel rest (q.ready.size + 1) q).2 (slab.live wrap) (os.map Owner.cancel) := by
+    (h : Joined q slab os) (rest : Residual) :
+    Joined (executeCancel rest.cancel (q.ready.size + 1) q).2 (slab.live wrap) (os.map Owner.cancel) := by
   obtain ⟨pre, eq, _⟩ := h.order
   have len := congrArg List.length eq
   simp only [Array.length_toList, List.length_append] at len
-  have exactLoop := (cancel_exact q _ rest pre.length (3*os.length + 4) h.order).2.2
+  have exactLoop := (cancel_exact q _ rest.cancel pre.length (3*os.length + 4) h.order).2.2
   rw [List.length_map, ite_eq_left (Nat.le_refl _)] at exactLoop
   obtain ⟨after,run,joined⟩ := cancel_joined h 0
   rw [Nat.zero_add, exactLoop] at run
@@ -621,7 +787,7 @@ theorem cancel_machine (q : SchedulerState) (slab : Slab (Payload α β)) (os : 
   exact joined
 
 theorem act_refines (m : Machine α β) (xs : List (Payload α β)) (h : Models m xs)
-    (rest : Cursor) (a : Action α β) (fits : Fits m a) :
+    (rest : Residual) (a : Action α β) (fits : Fits m a) :
     ∃ next, m.act rest a = some ((reference xs a).1,next) ∧
       Models next (reference xs a).2 := by
   obtain ⟨os,joined,rfl⟩ := h
@@ -637,22 +803,30 @@ theorem act_refines (m : Machine α β) (xs : List (Payload α β)) (h : Models 
     cases os with
     | nil =>
       refine ⟨m, ?_, [], joined, rfl⟩
-      simp [Machine.act, empty m.q joined.order, reference]
+      simp [Machine.act, (empty m.q joined.order rest.pop _ 0).1, reference]
     | cons o os =>
-      obtain ⟨e,tail⟩ := pop m.q _ o.entry joined.order
+      have depth : m.q.ready.size + 1 =
+          (m.q.ready.size - os.length) + (os.map Owner.entry).length + 1 := by
+        obtain ⟨pre, eq, _⟩ := joined.order
+        have len := congrArg List.length eq
+        simp at len
+        simp
+        omega
+      obtain ⟨e,tail,_⟩ := pop m.q _ o.entry joined.order rest.pop (m.q.ready.size - os.length) 0
+      rw [← depth] at e tail
       obtain ⟨t,taken,after⟩ := remove_slot o joined.storage
       have slot : o.entry.fiber_id = o.slot := by
         obtain ⟨_,_,original,wrapped⟩ := o
         cases original <;> cases wrapped <;> rfl
-      refine ⟨⟨(scheduler_pop_ready m.q).2,t⟩,?_,os,⟨tail,after⟩,rfl⟩
+      refine ⟨⟨(executePop rest.pop (m.q.ready.size + 1) m.q).2,t⟩,?_,os,⟨tail,after⟩,rfl⟩
       simp [Machine.act, e, slot, taken, reference, Owner.value, tag_agrees, guard]
 
-def Representable (rest : Cursor) (m : Machine α β) : List (Action α β) → Prop
+def Representable (rest : Residual) (m : Machine α β) : List (Action α β) → Prop
   | [] => True
   | a :: as => Fits m a ∧ ∀ result next, m.act rest a = some (result,next) →
       Representable rest next as
 
-noncomputable def run (rest : Cursor) (m : Machine α β) :
+noncomputable def run (rest : Residual) (m : Machine α β) :
     List (Action α β) → Option (List (Answer α β) × Machine α β)
   | [] => some ([],m)
   | a::as => do
@@ -667,7 +841,7 @@ def fifo (xs : List (Payload α β)) : List (Action α β) → List (Answer α �
     let tail := fifo step.2 as
     (step.1::tail.1,tail.2)
 
-theorem replay_queue (rest : Cursor) (m : Machine α β) (xs : List (Payload α β))
+theorem replay_queue (rest : Residual) (m : Machine α β) (xs : List (Payload α β))
     (h : Models m xs) (actions : List (Action α β)) (fits : Representable rest m actions) :
     ∃ final, run rest m actions = some ((fifo xs actions).1,final) ∧
       Models final (fifo xs actions).2 := by
@@ -679,7 +853,7 @@ theorem replay_queue (rest : Cursor) (m : Machine α β) (xs : List (Payload α 
     obtain ⟨final,tail,model'⟩ := ih next _ model (fits.2 _ _ step)
     exact ⟨final, by simp [run, step, tail, fifo], model'⟩
 
-theorem ready_history (rest : Cursor) (actions : List (Action α β))
+theorem ready_history (rest : Residual) (actions : List (Action α β))
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ actions) :
     ∃ final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ actions = some ((fifo [] actions).1,final) ∧
       Models final (fifo [] actions).2 :=
@@ -947,7 +1121,7 @@ theorem taken_read (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf)
 -- Check the id assignment at submit and every step from a completion queue
 -- entry to the request it releases.
 noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
-  let [bit, ring, submit, index, complete, poll] := bodies | none
+  let [bit, ring, submit, index, complete, harvest, poll] := bodies | none
   guard <| bit == [")", "->", "u64", "{", "9223372036854775808"]
   let [_, initial] := ring.splitOn "next:" | none
   guard <| initial.take 3 == ["1,", "requests:", "ChunkSeq::new[UringRequest](),"]
@@ -959,7 +1133,11 @@ noncomputable def parseTable (bodies : List (List String)) : Option Bool := do
   let [_, stored] := pushed.splitOn "d.requests.push(UringRequest" | none
   guard <| stored == ["{", "id,", "fd,", "op,", "offset,", "token,", "buf,", "len", "});",
     "uring_flush_for_outside_loop(in", "d);", "Result::Ok(id)"]
-  let [_, called] := poll.splitOn "uring_complete(inout" | none
+  -- A poll collects through the harvest, on a refused submission and at its end.
+  let [_, retried, collected] := poll.splitOn "uring_harvest(inout" | none
+  guard <| retried.take 3 == ["d,", "inout", "r#out)"]
+  guard <| collected == ["d,", "inout", "r#out);", "r#out"]
+  let [_, called] := harvest.splitOn "uring_complete(inout" | none
   guard <| called.take 5 == ["d,", "c.user_data,", "c.res,", "c.flags,", "inout"]
   guard <| complete == ["inout", "d:", "UringDriver,", "user_data:", "u64,", "res:", "i32,", "flags:",
     "u32,", "inout", "r#out.{completions,", "data}:", "UringPoll,", ")", "->", "u32", "eff",
@@ -1142,7 +1320,7 @@ theorem drive_valid (tags : Operation → UInt32) (t : Table α σ β) (w : t.Wf
     · exact later a right
 
 theorem issued_history (tags : Operation → UInt32) (inputs : List (Input α σ β))
-    (rest : Cursor) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
+    (rest : QueueCorrespondence.Residual) (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩
       (drive tags Table.initial inputs).1) :
     ∃ answers final, run rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1 =
       some (answers,final) ∧
@@ -1521,7 +1699,7 @@ theorem answers_live (select : β → Bool) (scope : Nat → σ → Bool)
       cases sel : select v.1.owner <;> simpa [sel, resumeView, active] using ih (i+1)
 
 theorem scheduled_exit (tags : Operation → UInt32)
-    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
+    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : QueueCorrespondence.Residual)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
@@ -1770,7 +1948,7 @@ theorem wrong_projection (v : UInt64) (w : ExitWords) (ne : w.result ≠ v) :
   simp [ne]
 
 theorem scheduled_return (tags : Operation → UInt32)
-    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
+    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : QueueCorrespondence.Residual)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
