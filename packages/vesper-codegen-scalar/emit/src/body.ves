@@ -12,7 +12,12 @@ use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
 use @vesper/codegen-numeric::tiled::define_tiled_runtime;
-use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
+use @vesper/codegen-numeric::vector::{
+    store_vector_result,
+    vector_lane_op,
+    vector_slice_full,
+    vector_slice_io,
+};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
@@ -562,6 +567,11 @@ const FNV_PRIME: u64 = 1099511628211;
 // writes (§4.2): its record keeps the caller's own variable rather than a copy
 // (@vesper/codegen-scalar `CAPTURE_LENT`).
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// (@vesper/codegen-scalar `CAPTURE_MOVED`): the local is below
+// `MOVED_SIZE_SHIFT`, its bytes of storage above it.
+const CAPTURE_MOVED: u64 = 4611686018427387904;
+const MOVED_SIZE_SHIFT: u64 = 32;
+const MOVED_LOCAL_MASK: u64 = 4294967295;
 // (@vesper/codegen-scalar `OWNED_ENV_ARGUMENT`).
 const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
 // The bytes of one word of a record.
@@ -1552,8 +1562,23 @@ const FOREIGN_PARAM_USERDATA: u64 = 20;
 const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
 const FOREIGN_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
 const FOREIGN_PARAM_DESTROY: u64 = 24;
-// The words of one entry of `record_codes`.
-const RECORD_CODE_WORDS: u64 = 2;
+// The words of one entry of `record_codes`: the argument position, the
+// record's code and, for a record C keeps whose captures own memory, the
+// function that releases it (`NO_RELEASE` else).
+const RECORD_CODE_WORDS: u64 = 3;
+const RECORD_CODE_POSITION: u64 = 0;
+const RECORD_CODE_FUNCTION: u64 = 1;
+const RECORD_CODE_RELEASE: u64 = 2;
+const NO_RELEASE: u64 = 18446744073709551615;
+// The name of that function, before a hash of its captures.
+const RECORD_RELEASE_PREFIX: Str = "__vesper_release_record_";
+// The words of one capture's release in `releases`: the bytes of its storage
+// (0 for a value that is one word), and where its drop tree starts in the
+// instruction's words and how many it takes.
+const RELEASE_WORDS: u64 = 3;
+const RELEASE_SIZE: u64 = 0;
+const RELEASE_TREE: u64 = 1;
+const RELEASE_TREE_LEN: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
 const FOREIGN_CARRIER_FLOAT: u64 = 65536;
 // The width of a callback signature word's float bits.
@@ -4662,10 +4687,11 @@ impl Body {
         let c_sig = self.callback_signature(inout m, inout w);
         let mut code = invalid();
         for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
-            if at64(in self.record_codes.as_slice(), k *% RECORD_CODE_WORDS) == position {
+            let entry = k *% RECORD_CODE_WORDS;
+            if at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_POSITION) == position {
                 code = wrapping_u32(at64(
                     in self.record_codes.as_slice(),
-                    (k *% RECORD_CODE_WORDS) +% 1,
+                    entry +% RECORD_CODE_FUNCTION,
                 ));
             }
         }
@@ -4673,7 +4699,10 @@ impl Body {
             return Value { id: invalid() };
         }
         let target = FuncId { id: code };
-        let release = if owned {
+        let held = self.record_release(position);
+        let release = if owned && held != NO_RELEASE {
+            Option::Some(FuncId { id: wrapping_u32(held) })
+        } else if owned {
             let sig = sig_new(inout m, call_conv_default());
             sig_param_ext(inout m, sig, ty_i64(), ext_none());
             Option::Some(
@@ -4689,6 +4718,18 @@ impl Body {
             }
             Option::None => Value { id: invalid() },
         }
+    }
+
+    // The function that releases the record at argument `position`, or
+    // `NO_RELEASE` when freeing the block does.
+    fn record_release(in self, position: u64) -> u64 {
+        for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
+            let entry = k *% RECORD_CODE_WORDS;
+            if at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_POSITION) == position {
+                return at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_RELEASE);
+            }
+        }
+        NO_RELEASE
     }
 
     // `size` bytes for a record C keeps, zeroed up to its last whole word.
@@ -5077,8 +5118,15 @@ impl Body {
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_DESTROY {
                 // A kept callback's record is one heap block, so the C
-                // library's `free` releases it.
-                let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+                // library's `free` releases it, unless its captures own
+                // memory: then the record's own release does. `scalar` is
+                // the argument of the function the record is of.
+                let held = self.record_release(scalar);
+                let free = if held != NO_RELEASE {
+                    m.import_function(inout b, FuncId { id: wrapping_u32(held) })
+                } else {
+                    self.libc(inout b, inout m, in FREE_SYMBOL, 1, false)
+                };
                 let address = ins_func_addr(inout b, module_pointer_type(in m), free);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 work.args.push(address.id);
@@ -7564,7 +7612,7 @@ impl Body {
                 inout self.vector_batch,
                 inout self.call_args,
                 inout b,
-                in m,
+                inout m,
                 elem,
                 lanes,
                 store,
@@ -9801,7 +9849,7 @@ impl Body {
                 vector_lane_op(
                     in request.as_slice(),
                     inout b,
-                    in m,
+                    inout m,
                     inout self.vector_batch,
                     inout self.call_args,
                     inout self.vector_mask,
@@ -10056,7 +10104,7 @@ impl Body {
                 } else {
                     let t = temp(inout b, x);
                     let read = body_operand(inout b, t, temp_kind, self.optimize);
-                    if store >= STORE_AGGREGATE {
+                    if store >= STORE_AGGREGATE && temp_kind <= READ_VECTOR_COPY {
                         let size = store -% STORE_AGGREGATE;
                         let copy = self.zeroed(inout b, in m, size);
                         copy_bytes(inout b, read, copy, size);
@@ -10069,7 +10117,9 @@ impl Body {
                 for k in 0..nsteps {
                     field = ins_iadd_imm(inout b, field, wrapping_i64(w.arg(offsets +% k)));
                 }
-                if store >= STORE_AGGREGATE {
+                if temp_kind > READ_VECTOR_COPY {
+                    store_vector_result(inout b, in m, value, field, temp_kind -% READ_VECTOR_COPY);
+                } else if store >= STORE_AGGREGATE {
                     copy_bytes(inout b, value, field, store -% STORE_AGGREGATE);
                 } else {
                     let stored = body_coerce(inout b, value, store, self.optimize);
@@ -10383,7 +10433,17 @@ impl Body {
             let mut infos = checkout(inout self.free_words);
             for k in 0..captured {
                 let raw = w.next();
-                if (raw & CAPTURE_LENT) != 0 {
+                if (raw & CAPTURE_MOVED) != 0 {
+                    // The closure's from here on: C keeps its record.
+                    let local = raw & MOVED_LOCAL_MASK;
+                    let bytes = (raw & ~CAPTURE_MOVED) >> MOVED_SIZE_SHIFT;
+                    let word = self.move_into_closure(inout b, in m, local, bytes);
+                    let ty = value_type(inout b, word);
+                    let var = declare_var(inout b, ty);
+                    def_var(inout b, var, word);
+                    self.closures.push(widen_u64(var.id));
+                    infos.push(0);
+                } else if (raw & CAPTURE_LENT) != 0 {
                     // A lent capture keeps the caller's variable itself, which
                     // the closure's calls write back to (and through its slot
                     // address when the local has one).
@@ -10865,7 +10925,7 @@ impl Body {
         } else if kind == INST_ISA_SUPPORTED {
             // A profile the object is not built for is asked of the running
             // CPU where there is a way to ask: the scalable ones on Linux,
-            // and Avx2 and Avx512 on x86-64.
+            // and the fixed profiles on x86-64.
             let profile = wrapping_u32(w.next());
             match scalable_supported(inout b, inout m, profile) {
                 Option::Some(flag) => flag,
@@ -12990,6 +13050,23 @@ impl Body {
                 let ncodes = w.next();
                 w.at = w.at +% ncodes;
             }
+            // Then, for a record C keeps, its captures' releases.
+            let mut releases = checkout(inout self.free_words);
+            // The bytes of the storage copied into the record after its cells.
+            let mut copied: u64 = 0;
+            let mut owning = false;
+            if owned && kind == RECORD_CLOSURE {
+                for _ in 0..captured {
+                    let size = w.next();
+                    releases.push(size);
+                    let len = w.next();
+                    releases.push(w.at);
+                    releases.push(len);
+                    w.at = w.at +% len;
+                    copied = copied +% size;
+                    owning = owning || len != 0;
+                }
+            }
             let tag = self.value(value);
             let stride = if held { FN_FIELD_STRIDE } else { RECORD_STRIDE };
             let size = if held {
@@ -13034,19 +13111,33 @@ impl Body {
                     codes_at,
                     stride,
                     owned,
+                    in releases.as_slice(),
                 )
             };
             if code.id == invalid() {
                 return false;
             }
+            let release = if owning {
+                let made = self.release_code(inout m, in w, in releases.as_slice(), stride);
+                if made.id == invalid() {
+                    return false;
+                }
+                widen_u64(made.id)
+            } else {
+                NO_RELEASE
+            };
             if !held {
                 self.record_codes.push(position);
                 self.record_codes.push(widen_u64(code.id));
+                self.record_codes.push(release);
             }
+            // Where the next copied storage goes in the record.
+            let mut spare = size +% (captured *% RECORD_STRIDE);
             let record = if owned {
                 // Each capture has a cell after the record's words, so a call
-                // writes where the next one reads.
-                let made = self.heap_record(inout b, inout m, size +% (captured *% RECORD_STRIDE));
+                // writes where the next one reads, and the storage of the
+                // captures kept by value follows the cells.
+                let made = self.heap_record(inout b, inout m, spare +% copied);
                 if is_invalid(made) {
                     return false;
                 }
@@ -13082,13 +13173,27 @@ impl Body {
                 // C runs after the call returns, so what it writes stays in
                 // the record.
                 if owned {
-                    let own = ins_iadd_imm(
-                        inout b,
-                        record,
-                        wrapping_i64(size +% (k *% RECORD_STRIDE)),
-                    );
-                    ins_store(inout b, PLAIN, word, own, 0);
-                    ins_store(inout b, PLAIN, own, record, at);
+                    let release_at = k *% RELEASE_WORDS;
+                    let bytes = if releases.is_empty() {
+                        0
+                    } else {
+                        at64(in releases.as_slice(), release_at +% RELEASE_SIZE)
+                    };
+                    if bytes != 0 {
+                        // A `String` moves whole: `word` is its storage.
+                        let block = ins_iadd_imm(inout b, record, wrapping_i64(spare));
+                        copy_bytes(inout b, word, block, bytes);
+                        ins_store(inout b, PLAIN, block, record, at);
+                        spare = spare +% bytes;
+                    } else {
+                        let own = ins_iadd_imm(
+                            inout b,
+                            record,
+                            wrapping_i64(size +% (k *% RECORD_STRIDE)),
+                        );
+                        ins_store(inout b, PLAIN, word, own, 0);
+                        ins_store(inout b, PLAIN, own, record, at);
+                    }
                 } else if lent {
                     let copy_slot = create_stack_slot(
                         inout b,
@@ -13105,6 +13210,7 @@ impl Body {
                     ins_store(inout b, PLAIN, word, record, at);
                 }
             }
+            recycle(inout self.free_words, sink releases);
             values.push(value);
             originals.push(tag.id);
             self.stand_for(inout b, value, record);
@@ -13269,6 +13375,7 @@ impl Body {
         codes_at: u64,
         stride: u64,
         owned: bool,
+        releases: Slice[u64],
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -13285,6 +13392,10 @@ impl Body {
         let mut hash = FNV_OFFSET;
         for k in names_at..((codes_at +% 1) +% ncodes) {
             hash = (hash ^ w.arg(k)) *% FNV_PRIME;
+        }
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let size = at64(in releases, (k *% RELEASE_WORDS) +% RELEASE_SIZE);
+            hash = (hash ^ size) *% FNV_PRIME;
         }
         // Another record's code may hash the same: each gets its own name.
         let mut sym = ChunkSeq::new[u8]();
@@ -13340,7 +13451,13 @@ impl Body {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
             let at = wrapping_i32((k +% 1) *% stride);
-            if owned || (name & CAPTURE_LENT) != 0 {
+            let by_address = !releases.is_empty()
+                && at64(in releases, (k *% RELEASE_WORDS) +% RELEASE_SIZE) != 0;
+            if by_address {
+                // Its storage is in the record, lent from there to each call.
+                let storage = ins_load(inout h, ty_i64(), PLAIN, data, at);
+                s.bind_param(inout h, name & ~CAPTURE_LENT, storage);
+            } else if owned || (name & CAPTURE_LENT) != 0 {
                 // The variable is the caller's copy, or the record's own,
                 // written as a local whose address is taken is.
                 let copy = ins_load(inout h, ty_i64(), PLAIN, data, at);
@@ -13379,6 +13496,114 @@ impl Body {
             return FuncId { id: invalid() };
         }
         id
+    }
+
+    // The function that releases a record C keeps: each capture that owns
+    // memory through its drop tree, then the record. The invalid id when the
+    // module cannot build it.
+    fn release_code(
+        in self,
+        inout m: Module,
+        in w: Words,
+        releases: Slice[u64],
+        stride: u64,
+    ) -> FuncId {
+        let mut hash = (FNV_OFFSET ^ stride) *% FNV_PRIME;
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let release = k *% RELEASE_WORDS;
+            hash = (hash ^ at64(in releases, release +% RELEASE_SIZE)) *% FNV_PRIME;
+            let tree = at64(in releases, release +% RELEASE_TREE);
+            let len = at64(in releases, release +% RELEASE_TREE_LEN);
+            hash = (hash ^ len) *% FNV_PRIME;
+            for j in 0..len {
+                hash = (hash ^ w.arg(tree +% j)) *% FNV_PRIME;
+            }
+        }
+        let mut sym = ChunkSeq::new[u8]();
+        sym.extend(in RECORD_RELEASE_PREFIX.as_bytes());
+        hex16(inout sym, hash);
+        match m.get_function(in sym.as_slice()) {
+            Option::Some(id) => return id,
+            Option::None => (),
+        }
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        let record = block_param(inout h, entry, 0);
+        self.ensure_runtime(inout m);
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let release = k *% RELEASE_WORDS;
+            let tree = at64(in releases, release +% RELEASE_TREE);
+            let len = at64(in releases, release +% RELEASE_TREE_LEN);
+            if len == 0 {
+                continue;
+            }
+            let at = wrapping_i32((k +% 1) *% stride);
+            let held = ins_load(inout h, ty_i64(), PLAIN, record, at);
+            // A value of one word is read from its cell; storage copied into
+            // the record is released where it is.
+            let value = if at64(in releases, release +% RELEASE_SIZE) == 0 {
+                ins_load(inout h, ty_i64(), PLAIN, held, 0)
+            } else {
+                held
+            };
+            let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for j in 0..len {
+                words.push(w.arg(tree +% j));
+            }
+            let mut pos: u64 = 0;
+            emit_drop_tree_words(in words.as_slice(), inout pos, inout h, inout m, value);
+        }
+        let free = self.libc(inout h, inout m, in FREE_SYMBOL, 1, false);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(record.id);
+        let _ = ins_call(inout h, free, in args.as_slice());
+        let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_return(inout h, in empty.as_slice());
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
+    }
+
+    // What `local` holds, for a closure that C keeps: its one word or, with
+    // `bytes` of storage, the address of a copy. Its drop slot is left empty.
+    fn move_into_closure(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        local: u64,
+        bytes: u64,
+    ) -> Value {
+        let held = self.use_local(inout b, local);
+        let slot = self.drop_slot_of(local) != NO_LOCAL;
+        if bytes == 0 {
+            if slot {
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                self.def_local(inout b, local, zero);
+            }
+            return held;
+        }
+        let stack = create_stack_slot(inout b, wrapping_u32(bytes), RECORD_ALIGN_SHIFT);
+        let copy = ins_stack_addr(inout b, module_pointer_type(in m), stack, 0);
+        copy_bytes(inout b, held, copy, bytes);
+        if slot {
+            zero_bytes(inout b, held, 0, bytes);
+        }
+        copy
     }
 
     // `INST_DISPATCH`: each closure's call in a block entered when the callee
@@ -15523,7 +15748,9 @@ pub fn emit_session_body_words_why(
     if (runtime & RUNTIME_TMC) != 0 {
         // The result pointer, a cursor variable, and the parameters' own
         // variables the loop redefines.
-        if sret == invalid() || result_words != 0 || fail_lane != 0 {
+        // A result returned in registers is built in a buffer, which the
+        // loop writes through as it does the caller's storage.
+        if sret == invalid() || fail_lane != 0 {
             why = DECLINE_TMC;
             return DECLINED;
         }

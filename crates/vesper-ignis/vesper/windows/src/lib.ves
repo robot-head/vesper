@@ -206,6 +206,7 @@ use self::sys::win32::{
     SetMeshGraphRecordLimit,
     SetPrimitiveTopology,
     SetShaderApplicationIdentity,
+    SetStorageStagingSize,
     SetWorkGraphProgram,
     ShaderApplicationDesc,
     ShaderBufferSrvDesc,
@@ -523,6 +524,29 @@ fn abandon_object(sink object: IUnknown) {
 fn abandon_held(sink object: Option[IUnknown]) eff [Ffi[IgnisWin32]] {
     if let Option::Some(held) = object {
         abandon_object(sink held);
+    }
+}
+
+// Keeps `object` in `owned`, which releases it when dropped, and gives its
+// address for native calls.
+fn keep_object(inout owned: ChunkSeq[IUnknown], sink object: IUnknown) -> u64 {
+    let address = object_address(in object);
+    owned.push(sink object);
+    address
+}
+
+// Releases the references before the caller's scope ends, which a release
+// that must precede `free_library` or the device's release needs.
+fn release_listed(sink owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {}
+
+// Gives up the references without releasing them, for objects the GPU may
+// still use.
+fn abandon_listed(inout owned: ChunkSeq[IUnknown]) eff [Ffi[IgnisWin32]] {
+    loop {
+        match owned.pop() {
+            Option::Some(object) => abandon_object(sink object),
+            Option::None => return (),
+        }
     }
 }
 
@@ -1918,7 +1942,10 @@ const COMMAND_LIST_COPY: i32 = 3;
 const COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
 const COMMAND_QUEUE_FLAG_NONE: i32 = 0;
 const DEFAULT_NODE_MASK: u32 = 0;
-const CROSS_QUEUE_PROBE_TIMEOUT_MS: u64 = 5000;
+// How long one wait for GPU or storage work lasts before it is given up and the
+// objects in use are kept. Long dispatches, big loads and software adapters
+// need tens of seconds; a hung GPU is reset by Windows well before this.
+const QUEUE_COMPLETION_TIMEOUT_MS: u64 = 60000;
 const CROSS_QUEUE_COPY_PRODUCER: u32 = 1;
 const CROSS_QUEUE_COPY_CONSUMER: u32 = 0;
 const CROSS_QUEUE_POLL_INTERVAL_MS: u32 = 1;
@@ -1987,7 +2014,7 @@ fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff
                 return Result::Err(FenceProbeError::DeviceRemoved),
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
-        if (get_tick_count64() -% started) >= CROSS_QUEUE_PROBE_TIMEOUT_MS {
+        if (get_tick_count64() -% started) >= QUEUE_COMPLETION_TIMEOUT_MS {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
         sleep(CROSS_QUEUE_POLL_INTERVAL_MS);
@@ -2057,6 +2084,7 @@ fn create_recorded_queues(
     device: u64,
     in configs: Slice[NativeQueueConfig],
     inout queues: ChunkSeq[RecordedQueue],
+    inout owned: ChunkSeq[IUnknown],
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     for i in 0..configs.len() {
         let config = match configs.try_get(i) {
@@ -2069,23 +2097,11 @@ fn create_recorded_queues(
             Result::Err(error) => return Result::Err(error),
         };
         queues.push(RecordedQueue {
-            queue: into_address(sink queue),
-            fence: into_address(sink fence),
+            queue: keep_object(inout owned, sink queue),
+            fence: keep_object(inout owned, sink fence),
         });
     }
     Result::Ok(())
-}
-
-fn release_recorded_queues(in queues: Slice[RecordedQueue]) -> bool eff [Ffi[IgnisWin32]] {
-    let mut released = true;
-    for i in 0..queues.len() {
-        if let Option::Some(binding) = queues.try_get(i) {
-            let queue_released = release_interface(binding.queue);
-            let fence_released = release_interface(binding.fence);
-            released = released && queue_released && fence_released;
-        }
-    }
-    released
 }
 
 pub copy enum BufferGraphQueueKind {
@@ -2203,9 +2219,10 @@ struct BufferGraphObjects {
     timestamps: ChunkSeq[GraphTimestampTarget],
     queues: ChunkSeq[RecordedQueue],
     resources: ChunkSeq[u64],
-    allocators: ChunkSeq[u64],
+    // Every queue, fence, list, allocator, buffer, pipeline and heap the graph
+    // created. The words in the other fields borrow from these.
+    owned: ChunkSeq[IUnknown],
     lists: ChunkSeq[RecordedList],
-    scoped_fences: ChunkSeq[u64],
     render_target_heap: u64,
     compute: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
@@ -2537,9 +2554,8 @@ fn execute_buffer_graph_with_timestamps(
         timestamps,
         queues: ChunkSeq::new[RecordedQueue](),
         resources: ChunkSeq::new[u64](),
-        allocators: ChunkSeq::new[u64](),
+        owned: ChunkSeq::new[IUnknown](),
         lists: ChunkSeq::new[RecordedList](),
-        scoped_fences: ChunkSeq::new[u64](),
         render_target_heap: 0,
         compute: borrowed,
         graphics,
@@ -2563,6 +2579,7 @@ fn execute_buffer_graph_with_timestamps(
         inout signals,
     );
     if buffer_graph_completion_uncertain(in result) {
+        abandon_listed(inout objects.owned);
         return match result {
             Result::Err(error) => Result::Err(error),
             Result::Ok(word) => Result::Ok((word, ChunkSeq::new[GraphPassTiming]())),
@@ -2572,12 +2589,6 @@ fn execute_buffer_graph_with_timestamps(
         Result::Ok(word) => read_graph_pass_timings(device, in objects, word),
         Result::Err(error) => Result::Err(error),
     };
-    if let Option::Some(_) = borrowed {
-        objects.compute = Option::None;
-    }
-    if !release_buffer_graph(in objects) {
-        return Result::Err(FenceProbeError::ReleaseFailed);
-    }
     mesh_pixels = objects.mesh_pixels;
     measured
 }
@@ -2605,9 +2616,16 @@ fn run_bound_buffer_copy_graph(
             });
         }
     }
-    create_recorded_queues(device, in configs.as_slice(), inout objects.queues)?;
+    create_recorded_queues(
+        device,
+        in configs.as_slice(),
+        inout objects.queues,
+        inout objects.owned,
+    )?;
     if !shader.is_empty() {
-        objects.compute = Option::Some(create_buffer_graph_compute_pipeline(device, in shader)?);
+        objects.compute = Option::Some(
+            create_buffer_graph_compute_pipeline(device, in shader, inout objects.owned)?
+        );
     }
     for i in 0..resources.len() {
         if let Option::Some(imported) = imported_graph_buffer(in objects.imported.as_slice(), i) {
@@ -2635,13 +2653,14 @@ fn run_bound_buffer_copy_graph(
                         }
                     }
                 }
-                objects.resources.push(into_address(
+                objects.resources.push(keep_object(
+                    inout objects.owned,
                     sink create_committed_resource(
                         device,
                         HEAP_DEFAULT,
                         RESOURCE_STATE_COMMON,
                         in desc,
-                    )?
+                    )?,
                 ));
                 continue;
             }
@@ -2665,8 +2684,9 @@ fn run_bound_buffer_copy_graph(
             if let BufferGraphAllocation::BufferGraphUnordered = resource.allocation {
                 desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             }
-            let buffer = into_address(
-                sink create_committed_resource(device, heap, state, in desc)?
+            let buffer = keep_object(
+                inout objects.owned,
+                sink create_committed_resource(device, heap, state, in desc)?,
             );
             objects.resources.push(buffer);
             if let BufferGraphAllocation::BufferGraphUpload(word) = resource.allocation {
@@ -2799,7 +2819,7 @@ fn run_bound_buffer_copy_graph(
 
 fn record_buffer_graph_barriers(
     device: u64,
-    inout objects.{allocators, lists, force_legacy_barriers, resources}: BufferGraphObjects,
+    inout objects.{owned, lists, force_legacy_barriers, resources}: BufferGraphObjects,
     in queues: Slice[NativeQueueConfig],
     in resources: Slice[BufferGraphResource],
     command_count: u64,
@@ -2842,9 +2862,11 @@ fn record_buffer_graph_barriers(
         {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let allocator = into_address(sink create_allocator(device, kind)?);
-        objects.allocators.push(allocator);
-        let list = into_address(sink create_list(device, allocator, kind, enhanced, false)?);
+        let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
+        let list = keep_object(
+            inout objects.owned,
+            sink create_list(device, allocator, kind, enhanced, false)?,
+        );
         let binding = RecordedList { queue: batch.queue, list };
         objects.lists.push(binding);
         let end = batch.first +% batch.count;
@@ -2970,7 +2992,7 @@ fn scoped_buffer_batch(
 fn run_scoped_buffer_graph(
     device: u64,
     in configs: Slice[NativeQueueConfig],
-    inout objects.{allocators, lists, resources, scoped_fences, queues}: BufferGraphObjects,
+    inout objects.{owned, lists, resources, queues}: BufferGraphObjects,
     in resources: Slice[BufferGraphResource],
     in passes: Slice[BufferGraphPass],
     in commands: Slice[CopyPlanCommand],
@@ -3007,9 +3029,11 @@ fn run_scoped_buffer_graph(
                 Option::Some(queue) => queue.kind,
                 Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
             };
-            let allocator = into_address(sink create_allocator(device, kind)?);
-            objects.allocators.push(allocator);
-            list = into_address(sink create_list(device, allocator, kind, true, true)?);
+            let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
+            list = keep_object(
+                inout objects.owned,
+                sink create_list(device, allocator, kind, true, true)?,
+            );
             let binding = objects.lists.len();
             objects.lists.push(RecordedList { queue: current_queue, list });
             grouped.push(CopyPlanCommand {
@@ -3077,7 +3101,7 @@ fn run_scoped_buffer_graph(
 fn record_scoped_buffer_graph_barrier(
     device: u64,
     list: u64,
-    inout objects.{scoped_fences, resources}: BufferGraphObjects,
+    inout objects.{owned, resources}: BufferGraphObjects,
     in resources: Slice[BufferGraphResource],
     inout open: ChunkSeq[OpenBufferGraphSplit],
     barrier: CopyPlanBarrier,
@@ -3122,10 +3146,10 @@ fn record_scoped_buffer_graph_barrier(
                 full,
             )?;
             part.sync_after = BARRIER_SYNC_NONE;
-            let fence = into_address(
-                sink create_fence_with_flags(device, 0, FENCE_ALLOW_COMMAND_LIST_BARRIERS)?
+            let fence = keep_object(
+                inout objects.owned,
+                sink create_fence_with_flags(device, 0, FENCE_ALLOW_COMMAND_LIST_BARRIERS)?,
             );
-            objects.scoped_fences.push(fence);
             open.try_set((open.len() -% 1), OpenBufferGraphSplit { queue: 0, barrier, fence });
             record_graph_fence_barrier(list, in part, fence, true)
         },
@@ -3366,6 +3390,7 @@ const GRAPH_DISPATCH_MAX_GROUPS: u32 = 65535;
 fn create_buffer_graph_compute_pipeline(
     device: u64,
     in shader: Slice[u8],
+    inout owned: ChunkSeq[IUnknown],
 ) -> Result[BufferGraphPipeline, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let root = match open_shader_root_signature(device, in shader) {
         Result::Ok(root) => root,
@@ -3373,8 +3398,8 @@ fn create_buffer_graph_compute_pipeline(
     };
     match open_root_bound_compute_pipeline(device, object_address(in root), in shader) {
         Result::Ok(pipeline) => Result::Ok(BufferGraphPipeline {
-            root: into_address(sink root),
-            pipeline: into_address(sink pipeline),
+            root: keep_object(inout owned, sink root),
+            pipeline: keep_object(inout owned, sink pipeline),
             heap: 0,
             output_stride: 0,
             input_base: 0,
@@ -3440,9 +3465,11 @@ fn record_buffer_graph_compute(
         Option::Some(pipeline) => pipeline,
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = into_address(sink create_allocator(device, kind)?);
-    objects.allocators.push(allocator);
-    let list = into_address(sink create_list(device, allocator, kind, false, false)?);
+    let allocator = keep_object(inout objects.owned, sink create_allocator(device, kind)?);
+    let list = keep_object(
+        inout objects.owned,
+        sink create_list(device, allocator, kind, false, false)?,
+    );
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
@@ -3517,7 +3544,7 @@ fn write_buffer_graph_dispatch(
 
 fn prepare_render_target_pass(
     device: u64,
-    inout objects.{allocators, lists, render_target_heap, resources}: BufferGraphObjects,
+    inout objects.{owned, lists, render_target_heap, resources}: BufferGraphObjects,
     in queues: Slice[NativeQueueConfig],
     in resources: Slice[BufferGraphResource],
     queue: u32,
@@ -3548,7 +3575,7 @@ fn prepare_render_target_pass(
             count,
             DESCRIPTOR_HEAP_FLAG_NONE,
         ) {
-            Result::Ok(heap) => into_address(sink heap),
+            Result::Ok(heap) => keep_object(inout objects.owned, sink heap),
             Result::Err(StorageNativeError::ShaderViewHeapFailed(status)) =>
                 return Result::Err(FenceProbeError::CommandFailed(status)),
             Result::Err(_) => return Result::Err(FenceProbeError::InvalidInterface),
@@ -3580,13 +3607,21 @@ fn prepare_render_target_pass(
     };
     let resource = objects.resources.try_get(index).unwrap_or(0);
     view.call(device, resource, in desc, handle);
-    let allocator = into_address(sink create_allocator(device, COMMAND_LIST_DIRECT)?);
-    objects.allocators.push(allocator);
+    let allocator = keep_object(
+        inout objects.owned,
+        sink create_allocator(device, COMMAND_LIST_DIRECT)?,
+    );
     let list = if mesh {
         let iid = mesh_work_graph_list_iid();
-        into_address(sink create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?)
+        keep_object(
+            inout objects.owned,
+            sink create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?,
+        )
     } else {
-        into_address(sink create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?)
+        keep_object(
+            inout objects.owned,
+            sink create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?,
+        )
     };
     objects.lists.push(RecordedList { queue, list });
     Result::Ok((list, handle))
@@ -3792,12 +3827,14 @@ fn record_buffer_graph_texture(
         ) => RESOURCE_STATE_COPY_SOURCE,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let allocator = into_address(sink create_allocator(device, queue.kind)?);
-    objects.allocators.push(allocator);
+    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
     // Copy queues keep textures in COMMON and cannot record layout transitions.
     let transition = !planned && queue.kind != COMMAND_LIST_COPY;
     let enhanced = transition && !objects.force_legacy_barriers && query_enhanced_barriers(device)?;
-    let list = into_address(sink create_list(device, allocator, queue.kind, enhanced, false)?);
+    let list = keep_object(
+        inout objects.owned,
+        sink create_list(device, allocator, queue.kind, enhanced, false)?,
+    );
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let method = match vtable_method(list, LIST_COPY_TEXTURE_REGION_SLOT) {
         Option::Some(pointer) => CopyTextureRegion::from_raw(pointer),
@@ -3887,9 +3924,11 @@ fn record_buffer_graph_pass(
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let region = buffer_graph_region(in objects.resources.as_slice(), in resources, pass)?;
-    let allocator = into_address(sink create_allocator(device, queue.kind)?);
-    objects.allocators.push(allocator);
-    let list = into_address(sink create_list(device, allocator, queue.kind, false, false)?);
+    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
+    let list = keep_object(
+        inout objects.owned,
+        sink create_list(device, allocator, queue.kind, false, false)?,
+    );
     objects.lists.push(RecordedList { queue: pass.queue, list });
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
     write_buffer_copy_region(list, region)?;
@@ -3943,39 +3982,6 @@ fn buffer_graph_region(
     })
 }
 
-fn release_buffer_graph(in objects: BufferGraphObjects) -> bool eff [Ffi[IgnisWin32]] {
-    let mut released = true;
-    for i in 0..objects.lists.len() {
-        if let Option::Some(list) = objects.lists.try_get(i) {
-            let closed = release_interface(list.list);
-            released = released && closed;
-        }
-    }
-    for i in 0..objects.allocators.len() {
-        let closed = release_if_present(objects.allocators.try_get(i).unwrap_or(0));
-        released = released && closed;
-    }
-    for i in 0..objects.resources.len() {
-        if imported_graph_buffer(in objects.imported.as_slice(), i).is_some() {
-            continue;
-        }
-        let closed = release_if_present(objects.resources.try_get(i).unwrap_or(0));
-        released = released && closed;
-    }
-    for i in 0..objects.scoped_fences.len() {
-        let closed = release_if_present(objects.scoped_fences.try_get(i).unwrap_or(0));
-        released = released && closed;
-    }
-    let heap_released = release_if_present(objects.render_target_heap);
-    released = released && heap_released;
-    if let Option::Some(compute) = objects.compute {
-        let pipeline = release_interface(compute.pipeline);
-        let root = release_interface(compute.root);
-        released = released && pipeline && root;
-    }
-    release_recorded_queues(in objects.queues.as_slice()) && released
-}
-
 copy struct RecordedList {
     queue: u32,
     list: u64,
@@ -4021,6 +4027,8 @@ pub linear struct PendingCrossQueueReadback {
     device: IUnknown,
     objects: CrossQueueProbe,
     queues: ChunkSeq[RecordedQueue],
+    // The queues and fences that `queues` borrows.
+    queue_objects: ChunkSeq[IUnknown],
     progress: NativeSubmissionProgress,
 }
 
@@ -4260,7 +4268,7 @@ fn await_graph_fence_packet(
         inout dispatcher,
         GRAPH_FENCE_COMPLETION_KEY,
         token,
-        wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS),
+        wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS),
     ) {
         Result::Ok(Option::Some(packet)) => {
             let _ = iocp_close_event_watch(sink watch, true);
@@ -4315,6 +4323,7 @@ fn record_cross_queue_probe(
     device: u64,
     inout probe: CrossQueueProbe,
     inout queues: ChunkSeq[RecordedQueue],
+    inout owned: ChunkSeq[IUnknown],
     payload: Option[u64],
     in prefix: Slice[CopyPlanCommand],
     in commands: Slice[CopyPlanCommand],
@@ -4322,7 +4331,7 @@ fn record_cross_queue_probe(
     let mut configs = ChunkSeq::new[NativeQueueConfig]();
     configs.push(NativeQueueConfig { kind: COMMAND_LIST_DIRECT, initial_fence: 0 });
     configs.push(NativeQueueConfig { kind: COMMAND_LIST_COPY, initial_fence: 0 });
-    create_recorded_queues(device, in configs.as_slice(), inout queues)?;
+    create_recorded_queues(device, in configs.as_slice(), inout queues, inout owned)?;
     if let Option::Some(word) = payload {
         prepare_cross_queue_copy(device, inout probe, word)?;
     }
@@ -4610,12 +4619,19 @@ pub fn try_finish_cross_queue_readback(
     if pending.progress.next != pending.progress.signals.len() {
         return CrossQueueReadbackOutcome::ReadbackPending(pending);
     }
-    let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
+    let PendingCrossQueueReadback {
+        module,
+        device,
+        objects,
+        queues,
+        queue_objects,
+        progress,
+    } = pending;
     CrossQueueReadbackOutcome::ReadbackFinished(collect_cross_queue_readback(
         module,
         sink device,
         sink objects,
-        in queues.as_slice(),
+        sink queue_objects,
         in progress,
         Result::Ok(()),
     ))
@@ -4626,14 +4642,21 @@ pub fn finish_cross_queue_readback(
     sink pending: PendingCrossQueueReadback,
     inout signals: ChunkSeq[ObservedQueueSignal],
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
+    let PendingCrossQueueReadback {
+        module,
+        device,
+        objects,
+        queues,
+        queue_objects,
+        progress,
+    } = pending;
     let mut progress = progress;
     let retired = retire_recorded_submission(inout progress, inout signals);
     collect_cross_queue_readback(
         module,
         sink device,
         sink objects,
-        in queues.as_slice(),
+        sink queue_objects,
         in progress,
         retired,
     )
@@ -4643,7 +4666,7 @@ fn collect_cross_queue_readback(
     module: u64,
     sink device: IUnknown,
     sink objects: CrossQueueProbe,
-    in queues: Slice[RecordedQueue],
+    sink queue_objects: ChunkSeq[IUnknown],
     in progress: NativeSubmissionProgress,
     retired: Result[Unit, FenceProbeError],
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
@@ -4672,11 +4695,13 @@ fn collect_cross_queue_readback(
         Result::Err(FenceProbeError::QueueCompletionTimeout)
         | Result::Err(FenceProbeError::QueueCompletionUncertain) => {
             abandon_cross_queue_probe(sink objects);
+            let mut queue_objects = queue_objects;
+            abandon_listed(inout queue_objects);
             abandon_object(sink device);
             result
         },
         _ => {
-            release_cross_queue_readback(module, sink device, sink objects, in queues)?;
+            release_cross_queue_readback(module, sink device, sink objects, sink queue_objects)?;
             result
         },
     }
@@ -4761,10 +4786,12 @@ fn begin_cross_queue_readback(
         readback: Option::None,
     };
     let mut queues = ChunkSeq::new[RecordedQueue]();
+    let mut queue_objects = ChunkSeq::new[IUnknown]();
     let result = record_cross_queue_probe(
         object_address(in device),
         inout probe,
         inout queues,
+        inout queue_objects,
         payload,
         in prefix,
         in commands,
@@ -4775,15 +4802,17 @@ fn begin_cross_queue_readback(
             device,
             objects: probe,
             queues,
+            queue_objects,
             progress,
         }),
         Result::Err(FenceProbeError::QueueCompletionUncertain) => {
             abandon_cross_queue_probe(sink probe);
+            abandon_listed(inout queue_objects);
             abandon_object(sink device);
             Result::Err(FenceProbeError::QueueCompletionUncertain)
         },
         Result::Err(error) => {
-            release_cross_queue_readback(module, sink device, sink probe, in queues.as_slice())?;
+            release_cross_queue_readback(module, sink device, sink probe, sink queue_objects)?;
             Result::Err(error)
         },
     }
@@ -4793,14 +4822,11 @@ fn release_cross_queue_readback(
     module: u64,
     sink device: IUnknown,
     sink probe: CrossQueueProbe,
-    in queues: Slice[RecordedQueue],
+    sink queue_objects: ChunkSeq[IUnknown],
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     release_cross_queue_probe(sink probe);
-    let queues_released = release_recorded_queues(in queues);
+    release_listed(sink queue_objects);
     release_object(sink device);
-    if !queues_released {
-        return Result::Err(FenceProbeError::ReleaseFailed);
-    }
     let _ = free_library(module);
     Result::Ok(())
 }
@@ -6601,24 +6627,21 @@ pub fn execute_agility_timed_transfer_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal],
 ) -> Result[TimedCopyReadback, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    // One u64 timestamp selection.
-    let result = region selection(cap = 8) {
-        let mut selected = selection.seq[u64]();
-        selected.push(pass_index);
-        execute_agility_profiled_transfer_graph(
-            sdk,
-            in sdk_path,
-            in selected.as_slice(),
-            in queues,
-            in resources,
-            in passes,
-            in commands,
-            in batches,
-            in barriers,
-            readback,
-            inout signals,
-        )
-    };
+    let mut selected = ChunkSeq::new[u64]();
+    selected.push(pass_index);
+    let result = execute_agility_profiled_transfer_graph(
+        sdk,
+        in sdk_path,
+        in selected.as_slice(),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals,
+    );
     let (_, timings) = result?;
     match timings.try_get(0) {
         Option::Some(timing) => Result::Ok(timing.readback),
@@ -6671,8 +6694,7 @@ pub fn execute_agility_profiled_transfer_graph(
     let (module, owned_device) = open_agility_device_iid(sdk, in sdk_path, in iid)?;
     let device = object_address(in owned_device);
     let mut targets = ChunkSeq::new[GraphTimestampTarget]();
-    let mut heaps = ChunkSeq::new[u64]();
-    heaps.resize(pass_indices.len(), 0);
+    let mut heaps = ChunkSeq::new[IUnknown]();
     let mut result: Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] = Result::Err(
         FenceProbeError::InvalidInterface
     );
@@ -6683,8 +6705,7 @@ pub fn execute_agility_profiled_transfer_graph(
         };
         match create_cpu_timestamp_heap(device, selection.kind) {
             Result::Ok(heap) => {
-                let heap = into_address(sink heap);
-                heaps.try_set(i, heap);
+                let heap = keep_object(inout heaps, sink heap);
                 targets.push(GraphTimestampTarget { heap, pass_index: selection.pass_index });
             },
             Result::Err(error) => {
@@ -6721,18 +6742,12 @@ pub fn execute_agility_profiled_transfer_graph(
         );
     }
     if buffer_graph_completion_uncertain(in result) {
+        abandon_listed(inout heaps);
         abandon_object(sink owned_device);
         return result;
     }
-    let mut released = true;
-    for i in 0..heaps.len() {
-        let closed = release_if_present(heaps.try_get(i).unwrap_or(0));
-        released = released && closed;
-    }
+    release_listed(sink heaps);
     release_object(sink owned_device);
-    if !released {
-        return Result::Err(FenceProbeError::ReleaseFailed);
-    }
     let _ = free_library(module);
     result
 }
@@ -7127,6 +7142,7 @@ fn abandon_copy_objects(sink objects: CopyObjects) eff [Ffi[IgnisWin32]] {
 }
 
 const STORAGE_FACTORY_CREATE_QUEUE_SLOT: u64 = 3;
+const STORAGE_FACTORY_STAGING_SIZE_SLOT: u64 = 7;
 const STORAGE_QUEUE_CLOSE_SLOT: u64 = 8;
 const STORAGE_QUEUE2_COMPRESSION_SUPPORT_SLOT: u64 = 13;
 const STORAGE_SOURCE_FILE: u64 = 0;
@@ -7403,6 +7419,32 @@ fn open_storage_factory(module: u64) -> Result[u64, StorageNativeError] eff [Ffi
     Result::Ok(factory)
 }
 
+// Makes the staging buffer hold a request of `bytes`, before this caller opens
+// its queue. While another queue is open the size stays as it is, and a request
+// that does not fit it reports its own failure.
+fn size_storage_staging(factory: u64, bytes: u64) -> Result[Unit, StorageNativeError]
+    eff [Ffi[IgnisWin32]] {
+    if bytes <= STORAGE_STAGING_DEFAULT_BYTES {
+        return Result::Ok(());
+    }
+    if bytes > widen_u64(STORAGE_STAGING_LARGE_BYTES) {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let method = match vtable_method(factory, STORAGE_FACTORY_STAGING_SIZE_SLOT) {
+        Option::Some(method) => method,
+        Option::None => return Result::Err(StorageNativeError::InvalidStorageInterface),
+    };
+    let size = match SetStorageStagingSize::from_raw(method) {
+        Option::Some(size) => size,
+        Option::None => return Result::Err(StorageNativeError::InvalidStorageInterface),
+    };
+    let status = size.call(factory, STORAGE_STAGING_LARGE_BYTES);
+    if status < 0 && status != E_STORAGE_STAGING_LOCKED {
+        return Result::Err(StorageNativeError::FactoryFailed(status));
+    }
+    Result::Ok(())
+}
+
 fn create_storage_queue(factory: u64, device: u64) -> Result[u64, StorageNativeError]
     eff [Ffi[IgnisWin32]] {
     let method = match vtable_method(factory, STORAGE_FACTORY_CREATE_QUEUE_SLOT) {
@@ -7553,6 +7595,15 @@ const STORAGE_STATUS_INDEX: u32 = 0;
 const STORAGE_FENCE_VALUE: u64 = 1;
 const STORAGE_COMPLETION_KEY: u64 = 1;
 const E_PENDING: i32 = -2147483638;
+// DirectStorage copies each request through a staging buffer and fails one that
+// does not fit. The buffer is 32 MiB unless the factory is told otherwise. A
+// larger request raises it to one fixed size, so that no later caller shrinks
+// the buffer another one relies on.
+const STORAGE_STAGING_DEFAULT_BYTES: u64 = 0x2000000;
+const STORAGE_STAGING_LARGE_BYTES: u32 = 0x10000000;
+// `E_DSTORAGE_STAGING_BUFFER_LOCKED`: the size can change only while no queue
+// is created and no file is open.
+const E_STORAGE_STAGING_LOCKED: i32 = -1994129377;
 const UTF8_CODE_PAGE: u32 = 65001;
 const MB_ERR_INVALID_CHARS: u32 = 8;
 const NUL_TERMINATED_INPUT: i32 = -1;
@@ -7882,7 +7933,7 @@ fn await_storage_pair_first(
     inout dispatcher: IocpDispatcher,
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
 ) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError] eff [Ffi[PulseSys]] {
-    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS)) {
+    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS)) {
         Result::Ok(Option::Some(packet)) if packet.key == STORAGE_COMPLETION_KEY => {
             scheduler_enqueue_io(
                 inout scheduler,
@@ -7934,10 +7985,10 @@ fn await_storage_packet(
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
         let elapsed = get_tick_count64() -% started;
-        if elapsed >= CROSS_QUEUE_PROBE_TIMEOUT_MS {
+        if elapsed >= QUEUE_COMPLETION_TIMEOUT_MS {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
-        timeout_ms = wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS -% elapsed);
+        timeout_ms = wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS -% elapsed);
     }
 }
 
@@ -10406,7 +10457,12 @@ fn open_storage_word_objects(
     buffer_bytes: u32,
     texture: Option[StorageTextureBinding],
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    open_storage_word_io(storage, device, inout objects, in path)?;
+    // The bytes the request puts through the staging buffer.
+    let request_bytes = match texture {
+        Option::Some(binding) => widen_u64(binding.bytes),
+        Option::None => widen_u64(buffer_bytes),
+    };
+    open_storage_word_io(storage, device, inout objects, in path, request_bytes)?;
     let allocation = match texture {
         Option::Some(binding) => create_storage_placed_texture(device, in binding.desc),
         Option::None => create_storage_placed_buffer(device, buffer_bytes),
@@ -10436,8 +10492,10 @@ fn open_storage_word_io(
     device: u64,
     inout objects.{factory, fence, file, queue, status}: StorageWordObjects,
     in path: Str,
+    request_bytes: u64,
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
     objects.factory = open_storage_factory(storage)?;
+    size_storage_staging(objects.factory, request_bytes)?;
     objects.queue = create_storage_queue(objects.factory, device)?;
     objects.status = storage_create_status(objects.factory)?;
     objects.file = storage_open_file(objects.factory, in path)?;
@@ -10788,7 +10846,13 @@ pub fn open_storage_buffer_pool(
     let mut initialization: Result[Unit, StorageNativeError] = Result::Ok(());
     for i in 0..widen_u64(slot_count) {
         let mut objects = empty_storage_word_objects(Option::None);
-        let opened = open_storage_word_io(storage, device, inout objects, in path);
+        let opened = open_storage_word_io(
+            storage,
+            device,
+            inout objects,
+            in path,
+            widen_u64(slot_bytes),
+        );
         initialization = match opened {
             Result::Ok(_) => match place_storage_resource(device, heap, i *% slot_stride, in desc) {
                 Result::Ok(resource) => {
@@ -11509,8 +11573,15 @@ fn stream_storage_pair(
     first_range: StorageBufferRange,
     second_range: StorageBufferRange,
 ) -> Result[ChunkSeq[u64], StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    open_storage_word_io(storage, device, inout first, in path)?;
-    open_storage_word_io(storage, device, inout second, in path)?;
+    // The first queue locks the staging size, so it is opened for the larger of
+    // the two requests.
+    let larger = if first_range.buffer_bytes > second_range.buffer_bytes {
+        first_range.buffer_bytes
+    } else {
+        second_range.buffer_bytes
+    };
+    open_storage_word_io(storage, device, inout first, in path, widen_u64(larger))?;
+    open_storage_word_io(storage, device, inout second, in path, widen_u64(larger))?;
     match place_storage_buffer_pair(
         device,
         inout first,
@@ -11802,6 +11873,8 @@ pub linear struct StorageTextureSession {
     device: u64,
     heap: u64,
     pairs: ChunkSeq[DescriptorRetirement],
+    // The timeline fences that the words in `pairs` borrow.
+    fences: ChunkSeq[IUnknown],
     quarantined: bool,
     heap_policy: StorageHeapPolicy,
     decompression_policy: StorageGDeflatePolicy,
@@ -11881,6 +11954,7 @@ fn empty_storage_session(
         device: 0,
         heap: 0,
         pairs: ChunkSeq::new[DescriptorRetirement](),
+        fences: ChunkSeq::new[IUnknown](),
         quarantined: true,
         heap_policy,
         decompression_policy,
@@ -11936,7 +12010,7 @@ fn graph_descriptor_ceiling(pairs: u64) -> u64 {
 }
 
 fn reserve_texture_descriptors(
-    inout session.{pairs, device}: StorageTextureSession
+    inout session.{pairs, fences, device}: StorageTextureSession
 ) -> Result[TextureDescriptors, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let Option::Some(increment) = DescriptorHandleIncrement::from_raw(
         compute_method(session.device, DEVICE_DESCRIPTOR_HANDLE_INCREMENT_SLOT)?
@@ -11960,7 +12034,7 @@ fn reserve_texture_descriptors(
         if graph_descriptor_ceiling(index) <= widen_u64(STORAGE_SHADER_DESCRIPTOR_COUNT) {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let fence = into_address(sink create_fence(session.device, 0)?);
+        let fence = keep_object(inout session.fences, sink create_fence(session.device, 0)?);
         session.pairs.push(DescriptorRetirement { fence, generation: 0 });
     }
     let Option::Some(previous) = session.pairs.try_get(index) else {
@@ -12057,6 +12131,7 @@ pub fn begin_session_storage_texture_load(
         heap,
         heap_policy,
         pairs,
+        fences,
         decompression_policy,
         quarantined
     }: StorageTextureSession,
@@ -12130,7 +12205,7 @@ pub fn begin_session_storage_texture_load(
 }
 
 fn retain_texture_objects(
-    inout session.{device, pairs, heap, heap_policy}: StorageTextureSession,
+    inout session.{device, pairs, fences, heap, heap_policy}: StorageTextureSession,
     inout objects.{descriptors, sample, shader_view_heap}: StorageWordObjects,
     in shader: Slice[u8],
     in table_fallback: Slice[u8],
@@ -12825,7 +12900,8 @@ pub fn close_storage_texture_session(
         module,
         device,
         heap,
-        pairs,
+        pairs: _,
+        fences,
         quarantined,
         heap_policy: _,
         decompression_policy: _,
@@ -12834,17 +12910,14 @@ pub fn close_storage_texture_session(
         return Result::Ok(());
     }
     if quarantined {
+        let mut fences = fences;
+        abandon_listed(inout fences);
         return Result::Err(StorageNativeError::StorageReleaseFailed);
     }
-    let mut retired = true;
-    for i in 0..pairs.len() {
-        if let Option::Some(pair) = pairs.try_get(i) {
-            retired = release_interface(pair.fence) && retired;
-        }
-    }
+    release_listed(sink fences);
     let heap_closed = release_interface(heap);
     let device_closed = release_interface(device);
-    if !retired || !heap_closed || !device_closed {
+    if !heap_closed || !device_closed {
         return Result::Err(StorageNativeError::StorageReleaseFailed);
     }
     let _ = free_library(storage);
@@ -16384,9 +16457,6 @@ fn inspect_mesh_graph(
         Result::Ok(_) => inspect_graph_in_state(properties, name, tier),
         Result::Err(error) => Result::Err(error),
     };
-    if !release_interface(properties) {
-        return Result::Err(ShaderDeliveryError::DeliveryRelease);
-    }
     result
 }
 
@@ -17691,9 +17761,11 @@ fn record_buffer_graph_raygen(
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     };
     let iid = command_list4_iid();
-    let allocator = into_address(sink create_allocator(device, queue.kind)?);
-    objects.allocators.push(allocator);
-    let list = into_address(sink create_list_with_iid(device, allocator, queue.kind, in iid)?);
+    let allocator = keep_object(inout objects.owned, sink create_allocator(device, queue.kind)?);
+    let list = keep_object(
+        inout objects.owned,
+        sink create_list_with_iid(device, allocator, queue.kind, in iid)?,
+    );
     objects.lists.push(RecordedList { queue: pass.queue, list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
@@ -17771,11 +17843,13 @@ fn dispatch_raygen_target(
         prepare_work_graph_dispatch(device, bytes, exported == 0, inout copy)?;
     } else {
         reset_retired_list(held_address(in copy.allocator), held_address(in copy.list))?;
+        // The last submission left the buffer in COPY_SOURCE, and buffer
+        // states decay to COMMON between submissions.
         record_legacy_transition(
             held_address(in copy.list),
             held_address(in copy.intermediate),
             RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            RESOURCE_STATE_COPY_SOURCE,
+            RESOURCE_STATE_COMMON,
             RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
     }
@@ -20136,19 +20210,25 @@ test {
             },
         };
         let mut queues = ChunkSeq::new[RecordedQueue]();
-        let result = submit_three_queue_timelines(object_address(in device), inout queues);
+        let mut owned = ChunkSeq::new[IUnknown]();
+        let result = submit_three_queue_timelines(
+            object_address(in device),
+            inout queues,
+            inout owned,
+        );
         match result {
             Result::Err(FenceProbeError::QueueCompletionTimeout)
             | Result::Err(FenceProbeError::QueueCompletionUncertain) => {
+                abandon_listed(inout owned);
                 abandon_object(sink device);
                 return false;
             },
             _ => (),
         }
-        let released_queues = release_recorded_queues(in queues.as_slice());
+        release_listed(sink owned);
         release_object(sink device);
         let unloaded = free_library(module) != 0;
-        result == Result::Ok(true) && released_queues && unloaded
+        result == Result::Ok(true) && unloaded
     }
 
     // @case d3d12_bound_copy_graph(1153494538082247325)
@@ -20276,6 +20356,7 @@ test {
     fn submit_three_queue_timelines(
         device: u64,
         inout queues: ChunkSeq[RecordedQueue],
+        inout owned: ChunkSeq[IUnknown],
     ) -> Result[bool, FenceProbeError] eff [Ffi[IgnisWin32]] {
         let direct = 0;
         let compute = 1;
@@ -20296,7 +20377,7 @@ test {
             initial_fence: compute_initial,
         });
         configs.push(NativeQueueConfig { kind: COMMAND_LIST_COPY, initial_fence: copy_initial });
-        create_recorded_queues(device, in configs.as_slice(), inout queues)?;
+        create_recorded_queues(device, in configs.as_slice(), inout queues, inout owned)?;
         let mut prefix = ChunkSeq::new[CopyPlanCommand]();
         prefix.push(CopyPlanCommand { queue: copy, tag: IGNIS_COMMAND_SIGNAL, a: 0, b: copy_done });
         let mut commands = ChunkSeq::new[CopyPlanCommand]();

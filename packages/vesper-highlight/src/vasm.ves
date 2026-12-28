@@ -1,0 +1,261 @@
+// Chroma's structured assembly palette (§16.7). Read the same tokens as
+// the assembler, even when the current line is incomplete in the editor.
+// Keep the skipped trivia in the stream so that the spans cover the file.
+use @vesper/vasm::lex::{TOKEN_NUMBER, TOKEN_WORD, Token, byte_at, tokens};
+use @vesper/vasm::style::{hazard, spells, spine, token};
+pub use @vesper/vasm::style::is_assembly;
+use self::{
+    CLASS_SHIFT,
+    C_COMMENT_TRIVIA,
+    C_EFFECT_LINEAR,
+    C_FUNCTION_IDENT,
+    C_KEYWORD_CONTROL,
+    C_LITERAL_SCALAR,
+    C_MODAL_SPECIFIER,
+    C_PASS_MODE_INOUT,
+    C_PUNCT_LIGATURE,
+    C_TYPE_NOMINAL,
+    C_WHITESPACE,
+    FLAGS_SHIFT,
+    F_LIGATURE,
+};
+
+const NEWLINE: u8 = 10;
+const LIGATURE_BYTES: u64 = 2;
+const UTF8_CONTINUATION: u8 = 128;
+const UTF8_NEXT: u8 = 192;
+
+copy struct Binding {
+    role: Token,
+    reg: Token,
+}
+
+fn emit(inout words: ChunkSeq[u64], end: u64, class: u64, flags: u64) {
+    words.push(end | wrapping_shl_u64(class, CLASS_SHIFT) | wrapping_shl_u64(flags, FLAGS_SHIFT));
+}
+
+fn trivia(in src: Slice[u8], from: u64, end: u64, inout words: ChunkSeq[u64]) {
+    let mut pos = from;
+    while pos < end {
+        if byte_at(in src, pos) == b'/' {
+            while pos < end && byte_at(in src, pos) != NEWLINE {
+                pos = pos +% 1;
+            }
+            emit(inout words, pos, C_COMMENT_TRIVIA, 0);
+        } else {
+            while pos < end && byte_at(in src, pos) != b'/' {
+                pos = pos +% 1;
+            }
+            emit(inout words, pos, C_WHITESPACE, 0);
+        }
+    }
+}
+
+fn pinned(in src: Slice[u8], t: Token, in pins: Slice[Binding]) -> bool {
+    for p in 0..pins.len() {
+        if let Option::Some(b) = pins.try_get(p) {
+            let dot = t.start +% (b.role.end -% b.role.start);
+            if t.start == b.reg.start || t.start == b.role.start {
+                return true;
+            }
+            if dot < t.end
+                && byte_at(in src, dot) == b'.'
+                && src[t.start..dot].eq(in src[b.role.start..b.role.end])
+                && src[(dot +% 1)..t.end].eq(in src[b.reg.start..b.reg.end])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn register_pin(
+    in src: Slice[u8],
+    in toks: ChunkSeq[Token],
+    at: u64,
+    inout pins: ChunkSeq[Binding],
+) {
+    let role = token(in toks, at +% 1);
+    if role.kind != TOKEN_WORD {
+        return;
+    }
+    let mut k = at +% 1;
+    while k < toks.len() {
+        let t = token(in toks, k);
+        if t.line != role.line || spells(in src, t, in "}") {
+            break;
+        }
+        if spells(in src, t, in "=") {
+            let reg = token(in toks, k +% 1);
+            if reg.kind == TOKEN_WORD {
+                pins.push(Binding { role, reg });
+            }
+            break;
+        }
+        k = k +% 1;
+    }
+}
+
+fn classify(
+    in src: Slice[u8],
+    t: Token,
+    in pins: ChunkSeq[Binding],
+    write: bool,
+    store: bool,
+) -> u64 {
+    if t.kind == TOKEN_NUMBER {
+        return C_LITERAL_SCALAR;
+    }
+    if t.kind == TOKEN_WORD && pinned(in src, t, in pins.as_slice()) {
+        return C_EFFECT_LINEAR;
+    }
+    if store || spells(in src, t, in "!!") || spells(in src, t, in "~~") {
+        return C_MODAL_SPECIFIER;
+    }
+    if write && (t.kind == TOKEN_WORD || spells(in src, t, in "<-")) {
+        return C_PASS_MODE_INOUT;
+    }
+    if hazard(in src, t) {
+        return C_KEYWORD_CONTROL;
+    }
+    if t.kind != TOKEN_WORD {
+        return C_PUNCT_LIGATURE;
+    }
+    if spells(in src, t, in "module")
+        || spells(in src, t, in "layout")
+        || spells(in src, t, in "contract")
+        || spells(in src, t, in "routine")
+        || spells(in src, t, in "pin")
+        || spells(in src, t, in "frame")
+        || spells(in src, t, in "target")
+        || spells(in src, t, in "export")
+        || spells(in src, t, in "extern")
+        || spells(in src, t, in "address")
+    {
+        return C_KEYWORD_CONTROL;
+    }
+    if byte_at(in src, t.start) >= b'A' && byte_at(in src, t.start) <= b'Z' {
+        return C_TYPE_NOMINAL;
+    }
+    C_FUNCTION_IDENT
+}
+
+pub fn assembly_words(in src: Slice[u8]) -> ChunkSeq[u64] {
+    let toks = tokens(in src);
+    let mut words = ChunkSeq::new[u64]();
+    let mut pins = ChunkSeq::new[Binding]();
+    let mut end: u64 = 0;
+    let mut i: u64 = 0;
+    while i < toks.len() {
+        let first = token(in toks, i);
+        let mut next = i;
+        let mut op = toks.len();
+        while next < toks.len() {
+            let t = token(in toks, next);
+            if t.line != first.line {
+                break;
+            }
+            if op == toks.len() && spine(in src, t) {
+                op = next;
+            }
+            next = next +% 1;
+        }
+        let delimiter = token(in toks, op);
+        let write = spells(in src, delimiter, in "<-");
+        let store = spells(in src, delimiter, in "<=");
+        while i < next {
+            let t = token(in toks, i);
+            i = i +% 1;
+            trivia(in src, end, t.start, inout words);
+            if spells(in src, t, in "routine") {
+                pins.clear();
+            }
+            if spells(in src, t, in "pin") {
+                register_pin(in src, in toks, i -% 1, inout pins);
+            }
+            let dest = i -% 1 <= op && !hazard(in src, t);
+            let class = classify(in src, t, in pins, dest && write, dest && store);
+            let flags = if t.end -% t.start == LIGATURE_BYTES
+                && (spine(in src, t) || hazard(in src, t))
+            {
+                F_LIGATURE
+            } else {
+                0
+            };
+            end = t.end;
+            // The assembly grammar is ASCII. A malformed non-ASCII character
+            // still gets one complete UTF-8 span.
+            while i < next
+                && byte_at(in src, end) >= UTF8_CONTINUATION
+                && byte_at(in src, end) < UTF8_NEXT
+            {
+                end = token(in toks, i).end;
+                i = i +% 1;
+            }
+            emit(inout words, end, class, flags);
+        }
+    }
+    trivia(in src, end, src.len(), inout words);
+    words
+}
+
+test {
+    use self::{
+        CLASS_SHIFT,
+        C_COMMENT_TRIVIA,
+        C_EFFECT_LINEAR,
+        C_MODAL_SPECIFIER,
+        C_PASS_MODE_INOUT,
+        Refused,
+        tier0,
+        tier0_tokens,
+    };
+    use self::vasm::is_assembly;
+
+    fn test_assembly_palette_and_lossless_spans() -> bool {
+        let source = "//! χ\nmodule a::m;\nroutine f { pin ev : EvidencePtr = r15 } {\nrcx <- mov.u64 ev.r15\n[rdi] <= mov.u64 rcx\n!! -- lfence // ok\n~~ rsp <- mov.u64 rsi\n}\n";
+        if !is_assembly(in source.as_bytes()) {
+            return false;
+        }
+        handle Fail[Refused] in {
+            let words = tier0(in source);
+            let flat = tier0_tokens(in source);
+            let mut start: u64 = 0;
+            let mut hits: u64 = 0;
+            for i in 0..words.len() {
+                let word = words.try_get(i).unwrap_or(0);
+                if word != flat.try_get(i).unwrap_or(0) {
+                    return false;
+                }
+                let end = widen_u64(wrapping_u32(word));
+                if end <= start || end > source.len() {
+                    return false;
+                }
+                let text = source.as_bytes()[start..end];
+                let class = wrapping_shr_u64(word, CLASS_SHIFT) & 0xffff;
+                if text.eq(in "ev.r15".as_bytes()) && class == C_EFFECT_LINEAR {
+                    hits = hits +% 1;
+                }
+                if text.eq(in "rcx".as_bytes()) && class == C_PASS_MODE_INOUT {
+                    hits = hits +% 1;
+                }
+                if (text.eq(in "<=".as_bytes())
+                    || text.eq(in "!!".as_bytes())
+                    || text.eq(in "~~".as_bytes()))
+                    && class == C_MODAL_SPECIFIER
+                {
+                    hits = hits +% 1;
+                }
+                if text.eq(in "// ok".as_bytes()) && class == C_COMMENT_TRIVIA {
+                    hits = hits +% 1;
+                }
+                start = end;
+            }
+            hits == 6 && start == source.len() && words.len() == flat.len()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

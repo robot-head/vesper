@@ -2093,7 +2093,16 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64, id: u32) -> Val {
         return unknown();
     }
     let plain = term(result.kind, sink result.bits, truth(in p.ctx));
-    intern(inout p, in plain)
+    let value = intern(inout p, in plain);
+    // An unsigned remainder is below its divisor. The solver rarely finds that
+    // in the division circuit itself, so state it.
+    if op == Op::TermRem && l.kind == KIND_UNSIGNED {
+        let below = apply(inout p, Op::TermLt, value, r, guard, none());
+        if !assume_fact(inout p, guard, below) {
+            return unknown();
+        }
+    }
+    value
 }
 
 // Whether checked arithmetic cannot abort on the paths where `reach` holds. A
@@ -2919,8 +2928,10 @@ fn match_value(
     let mut no_arm = nothing;
     let mut have_yes = false;
     let mut have_no = false;
-    // The condition of `Some(x) if c => ..`, which only `_` or a name may follow.
+    // The condition of a guarded first arm, which only `_` or a name may follow, and
+    // whether that arm takes the first variant (`Some`, `Ok`) or the second.
     let mut guard = none();
+    let mut guarded_first = true;
     for i in 0..MATCH_ARMS {
         let at = i *% MATCH_ARM_WORDS;
         let pat = list_at(in a, e.b, at);
@@ -2948,6 +2959,9 @@ fn match_value(
                 }
             },
         };
+        if i == 0 && guard != none() {
+            guarded_first = arm.first;
+        }
         if arm.first && !have_yes {
             yes_arm = arm;
             have_yes = true;
@@ -2983,19 +2997,24 @@ fn match_value(
     {
         return unknown();
     }
-    let some_body = yes_arm.body;
-    let none_body = no_arm.body;
+    // The arm tried first runs where its variant holds and its guard passes; the other
+    // runs everywhere else.
+    let tried = if guarded_first { yes_arm } else { no_arm };
+    let other = if guarded_first { no_arm } else { yes_arm };
+    let tried_item = if guarded_first { item } else { failure };
+    let other_item = if guarded_first { failure } else { item };
+    let variant = if guarded_first { wire } else { opposite(wire) };
     let outer = fr.reach;
     let before_locals = copy_locals(in fr.locals);
-    fr.reach = match lit_and(inout p.ctx, outer, wire) {
+    fr.reach = match lit_and(inout p.ctx, outer, variant) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if yes_arm.bound != none() {
-        disown(inout p, yes_arm.bound);
-        fr.locals.push(Local { name: yes_arm.bound, val: item });
+    if tried.bound != none() {
+        disown(inout p, tried.bound);
+        fr.locals.push(Local { name: tried.bound, val: tried_item });
     }
-    let mut full = wire;
+    let mut full = variant;
     if guard != none() {
         let held = copy_locals(in fr.locals);
         let test = evaluate(in a, inout p, inout fr, in entry, guard, shape(KIND_BOOL, 1), depth);
@@ -3005,7 +3024,7 @@ fn match_value(
         }
         full = match term_of(in p, test) {
             Option::Some(t) => match t.bits.try_get(0) {
-                Option::Some(w) => match lit_and(inout p.ctx, wire, w) {
+                Option::Some(w) => match lit_and(inout p.ctx, variant, w) {
                     Option::Some(v) => v,
                     Option::None => return unknown(),
                 },
@@ -3018,22 +3037,22 @@ fn match_value(
             Option::None => return unknown(),
         };
     }
-    let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
+    let taken = evaluate(in a, inout p, inout fr, in entry, tried.body, want, depth);
     fr.locals.truncate(before_locals.len());
-    let reach_yes = fr.reach;
-    let locals_yes = copy_locals(in fr.locals);
+    let reach_taken = fr.reach;
+    let locals_taken = copy_locals(in fr.locals);
     restore(inout fr.locals, in before_locals);
     fr.reach = match lit_and(inout p.ctx, outer, opposite(full)) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if no_arm.bound != none() {
-        disown(inout p, no_arm.bound);
-        fr.locals.push(Local { name: no_arm.bound, val: failure });
+    if other.bound != none() {
+        disown(inout p, other.bound);
+        fr.locals.push(Local { name: other.bound, val: other_item });
     }
-    let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
+    let fallen = evaluate(in a, inout p, inout fr, in entry, other.body, want, depth);
     fr.locals.truncate(before_locals.len());
-    join_paths(inout p, inout fr, in locals_yes, reach_yes, full, yes, no)
+    join_paths(inout p, inout fr, in locals_taken, reach_taken, full, taken, fallen)
 }
 
 // `match` over an integer: literal arms tried in order, then `_` or a name. `value` is the
@@ -4103,6 +4122,9 @@ fn while_value(
         Option::Some(_) => true,
         Option::None => p.dirty,
     };
+    // The body and what follows the loop see only an invariant of the written
+    // locals, so a later counterexample need not be a run of the program.
+    p.approximate = true;
     while spend(inout p) {
         // Discard all facts from the stronger hypothesis, including calls
         // under speculative reachability. Never replenish the proof budget.
@@ -4895,6 +4917,8 @@ fn check(
     }
     if verdict == REFUTED && !p.approximate {
         p.failure = Option::Some(Decision::FailedProof(start, end, pred.expr));
+    } else if verdict != REFUTED {
+        p.failure = Option::Some(Decision::UnprovedRefinement(start, end, pred.expr));
     } else {
         p.declined = true;
     }
@@ -5684,9 +5708,11 @@ fn block_value(
         if pred.state == PRED_BAD || (pred.state == PRED_OK && stmt.mutable) {
             return unknown();
         }
+        // A binding's predicate speaks of the locals in scope at the `let`, not of
+        // the values the parameters had on entry.
         if pred.state == PRED_OK {
             let site = expr_at(in a, stmt.value);
-            if !check(in a, inout p, fr.reach, in pred, value, in entry, site.start, site.end) {
+            if !check(in a, inout p, fr.reach, in pred, value, in fr.locals, site.start, site.end) {
                 return unknown();
             }
         }
@@ -5699,7 +5725,7 @@ fn block_value(
                     fr.reach,
                     value,
                     stmt.ty,
-                    in entry,
+                    in fr.locals,
                     site.start,
                     site.end,
                 )
@@ -6143,13 +6169,21 @@ fn unrolled_for(
         Option::Some(t) => intern(inout p, in t),
         Option::None => return unknown(),
     };
+    // Iteration `k` binds `lo + k` and runs where every index so far was below
+    // `hi`, so the bound names need no merge of the earlier iterations.
     let mut index = lo;
+    let mut running = truth(in p.ctx);
     for _ in 0..n {
         let below = apply(inout p, Op::TermLt, index, hi, fr.reach, none());
-        let guard = match term_of(in p, below) {
+        let within = match term_of(in p, below) {
             Option::Some(t) => t.bits.try_get(0).unwrap_or(p.ctx.falsity),
             Option::None => return unknown(),
         };
+        running = match lit_and(inout p.ctx, running, within) {
+            Option::Some(v) => v,
+            Option::None => return unknown(),
+        };
+        let guard = running;
         let outer = fr.reach;
         let saved = fr.locals.len();
         let before_locals = copy_locals(in fr.locals.as_slice());
@@ -6189,15 +6223,51 @@ fn unrolled_for(
                 let _ = fr.locals.try_set(i, Local { name: ran.name, val: merged });
             }
         }
-        // An exhausted range stays exhausted: the index only moves on the
-        // paths that ran this iteration, so a skipped step cannot wrap it
-        // back below the bound.
-        let next = apply(inout p, Op::TermAdd, index, one, reach_body, none());
-        if next.kind == V_UNKNOWN {
+        // A path that ran this iteration has `index < hi`, so the step cannot
+        // wrap; one that did not stays stopped through `running`.
+        index = apply(inout p, Op::TermAdd, index, one, reach_body, none());
+        if index.kind == V_UNKNOWN {
             return unknown();
         }
-        index = merge_val(inout p, guard, next, index);
-        if index.kind == V_UNKNOWN {
+    }
+    unit()
+}
+
+// `for i in 2..5` or `2..=4`: both bounds are bare literals, so nothing here says which
+// integer type the loop variable has. A small range runs one iteration for each
+// value, bound as a literal that takes the type each use gives it. A use that
+// gives none declines, and so does a longer or negative range.
+fn literal_for(
+    in a: Ast,
+    inout p: Prover,
+    inout fr: Frame,
+    in entry: ChunkSeq[Local],
+    pat: u32,
+    body: u32,
+    lo: Val,
+    hi: Val,
+    inclusive: bool,
+    depth: u64,
+) -> Val {
+    if lo.width != 0 || hi.width != 0 {
+        return unknown();
+    }
+    let between = if lo.at <= hi.at { hi.at -% lo.at } else { 0u64 };
+    // Past the bound either way, so adding the last value cannot wrap.
+    let last = inclusive && lo.at <= hi.at && between <= LOOP_UNROLL_MAX;
+    let n = if last { between +% 1 } else { between };
+    if n > LOOP_UNROLL_MAX || (p.unrolled +% n) > LOOP_UNROLL_TOTAL {
+        return unknown();
+    }
+    p.unrolled = p.unrolled +% n;
+    for k in 0..n {
+        let saved = fr.locals.len();
+        let index = Val { kind: V_LITERAL, width: 0, at: lo.at +% k };
+        disown(inout p, pat);
+        fr.locals.push(Local { name: pat, val: index });
+        let _ = evaluate(in a, inout p, inout fr, in entry, body, unknown_shape(), depth);
+        fr.locals.truncate(saved);
+        if p.declined || p.failure.is_some() {
             return unknown();
         }
     }
@@ -6244,14 +6314,37 @@ fn for_value(
         }
     } else {
         let range = expr_at(in a, e.b);
-        if pat.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
+        if range.kind != EX_RANGE {
             return unknown();
         }
-        var = pat.a;
+        if pat.kind == PAT_BIND {
+            var = pat.a;
+        } else if pat.kind != PAT_WILD {
+            return unknown();
+        }
         let literal = shape(V_LITERAL, 0);
         lo = evaluate(in a, inout p, inout fr, in entry, range.a, literal, depth);
         hi = evaluate(in a, inout p, inout fr, in entry, range.b, literal, depth);
         if p.declined {
+            return unknown();
+        }
+        if lo.kind == V_LITERAL && hi.kind == V_LITERAL {
+            let inclusive = range.c != 0;
+            return literal_for(
+                in a,
+                inout p,
+                inout fr,
+                in entry,
+                var,
+                e.c,
+                lo,
+                hi,
+                inclusive,
+                depth,
+            );
+        }
+        // Typed bounds are modelled only half open.
+        if range.c != 0 {
             return unknown();
         }
         s = if typed(shape_of(lo)) {
@@ -6278,7 +6371,7 @@ fn for_value(
                     inout p,
                     inout fr,
                     in entry,
-                    pat.a,
+                    var,
                     e.c,
                     lo,
                     hi,
@@ -6297,6 +6390,10 @@ fn for_value(
     // and rounds are dropped after each, so later queries keep small cones.
     let base = p.ctx.assumed;
     let base_inputs = p.ctx.next;
+    // A probe or a round numbers its fresh values from `base_inputs` again, so
+    // the calls it recorded would otherwise speak of unrelated later values.
+    let calls = p.calls.len();
+    let args = p.call_args.len();
     // Probe: which locals does one iteration write?
     p.quiet = true;
     let probe_k = fresh_val(inout p, s);
@@ -6339,6 +6436,8 @@ fn for_value(
     fr.reach = outer;
     p.ctx.assumed = base;
     p.ctx.next = base_inputs;
+    p.calls.truncate(calls);
+    p.call_args.truncate(args);
     if p.declined || slots.len() > LOOP_MAX_WRITTEN {
         p.quiet = was_quiet;
         p.declined = true;
@@ -6404,6 +6503,8 @@ fn for_value(
         fr.reach = outer;
         p.ctx.assumed = base;
         p.ctx.next = base_inputs;
+        p.calls.truncate(calls);
+        p.call_args.truncate(args);
         if !ok {
             p.quiet = was_quiet;
             p.declined = true;
@@ -6424,6 +6525,8 @@ fn for_value(
     let _ = run_iteration(in a, inout p, inout fr, in entry, in site, k, depth);
     p.ctx.assumed = base;
     p.ctx.next = base_inputs;
+    p.calls.truncate(calls);
+    p.call_args.truncate(args);
     if p.declined || p.failure.is_some() {
         return unknown();
     }

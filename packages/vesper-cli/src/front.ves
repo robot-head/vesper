@@ -127,6 +127,7 @@ use @vesper/stage2::loader::PackageGraph;
 use super::bpf::build_bpf;
 use super::build::{
     BuildUi,
+    CONTRACT_FAILED,
     apply_target_features,
     build_diagnostic_palette,
     build_enabled,
@@ -137,9 +138,11 @@ use super::build::{
     build_single,
     build_ui,
     declined_emit,
+    host_triple,
     lib_no_exports,
     lib_tensor,
     park_build_frame,
+    source_contract,
 };
 use super::schema_build::check_schema_package;
 use super::single::{in_source_file, package_new, package_remove, scratch_directory};
@@ -319,7 +322,7 @@ fn emit_native_from_root(
         }
         return write_output(inout s, in o, in built.error.as_slice());
     }
-    // `--target-features`, and the host CPU for no `--target`.
+    // `--target-features`.
     if !apply_target_features(in o, in triple, in request_path) {
         remove_file_quietly(in request_path);
         return error(in BACKEND_NOT_YET.as_bytes());
@@ -340,10 +343,10 @@ fn emit_native_from_root(
     0
 }
 
-// The module emitter's verified object for the checked source file
-// `source`, written at `request_path`: the exit status of its verification,
-// or none when that emitter cannot lower the program.
-fn emit_verified_module(
+// The module emitter's object for the checked source file `source`, written
+// at `request_path`: the exit status of its verification, or none when that
+// emitter cannot lower the program.
+fn emit_module_object(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
@@ -438,7 +441,7 @@ fn emit_native_checked(
         // emitter runs, so the hosted lowering takes no program that names one:
         // what the module emitter refuses is refused below.
         if names_verified_effect(in source) {
-            if let Option::Some(status) = emit_verified_module(
+            if let Option::Some(status) = emit_module_object(
                 inout s,
                 in o,
                 in source,
@@ -449,16 +452,36 @@ fn emit_native_checked(
             ) {
                 return status;
             }
-        } else if let Option::Some(status) = emit_hosted_entry(
-            inout s,
-            in o,
-            in source,
-            in triple.as_slice(),
-            in scratch.as_slice(),
-            in BUILD_ENTRY,
-            in MAIN_MISSING,
-        ) {
-            return status;
+        } else {
+            let mut refusal = ChunkSeq::new[u8]();
+            if let Option::Some(status) = emit_hosted_entry(
+                inout s,
+                in o,
+                in source,
+                in triple.as_slice(),
+                in scratch.as_slice(),
+                in BUILD_ENTRY,
+                in MAIN_MISSING,
+                inout refusal,
+            ) {
+                return status;
+            }
+            // What the entry lowerer refuses, the module emitter still
+            // lowers where it can, as for a package.
+            if !refusal.is_empty() {
+                if let Option::Some(status) = emit_module_object(
+                    inout s,
+                    in o,
+                    in source,
+                    in triple.as_slice(),
+                    in scratch.as_slice(),
+                    in request_path.as_slice(),
+                    inout ui,
+                ) {
+                    return status;
+                }
+                return error(in refusal.as_slice());
+            }
         }
     }
     let main_status = check_main(inout s, in o, in source, held, false, inout ui);
@@ -526,22 +549,36 @@ fn build_checked(
 }
 
 // `vesper build --lib` of the checked source file (build.ves,
-// `build_lib_single`): the file is read again and written as the root
-// module of a one-module package. A file that cannot be read or a scratch
+// `build_lib_single`): the root module of a one-module package. A build
+// embedding its source contract uses the exact file the front end read.
+// Other builds read the file again. A file that cannot be read or a scratch
 // directory that cannot be written ends the process as a failed print
 // does (`BUILD_IO_FAILED`).
 fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
     eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
+    let contract = if o.embed_abi {
+        match source_contract(in s, in o, false) {
+            Option::Some(bytes) => bytes,
+            Option::None => return error(in CONTRACT_FAILED.as_bytes()),
+        }
+    } else {
+        ChunkSeq::new[u8]()
+    };
     let status = handle Fail[IoError] in {
-        let source = read_path(in input.as_slice());
+        let source = if o.embed_abi {
+            s.original_source()
+        } else {
+            read_path(in input.as_slice())
+        };
         // A source that is not UTF-8 goes to the build, which reports it.
         match String::from_utf8(in source.as_slice()) {
             Option::Some(text) => {
                 if source_names_tensor(in text.as_str()) {
                     lib_tensor(
                         in o,
+                        in contract.as_slice(),
                         in text.as_str(),
                         in input.as_slice(),
                         lib_has_instances(in o),
@@ -549,13 +586,24 @@ fn lib_checked(inout s: HostSession, in o: Options, inout ui: BuildUi) -> i64
                         inout ui,
                     )
                 } else if lib_has_instances(in o) || source_has_pub_fn(in text.as_str()) {
-                    build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui)
+                    build_lib_single(
+                        in o,
+                        in contract.as_slice(),
+                        in source.as_slice(),
+                        in scratch.as_slice(),
+                        inout ui,
+                    )
                 } else {
                     lib_no_exports()
                 }
             },
-            Option::None =>
-                build_lib_single(in o, in source.as_slice(), in scratch.as_slice(), inout ui),
+            Option::None => build_lib_single(
+                in o,
+                in contract.as_slice(),
+                in source.as_slice(),
+                in scratch.as_slice(),
+                inout ui,
+            ),
         }
     } with {
         return v => v,
@@ -661,7 +709,7 @@ fn checked_command(
     }
     if held
         && (o.command == cmd_run() || o.command == cmd_jit())
-        && source_needs_package_checker(in source, false)
+        && source_needs_package_checker(in source)
     {
         let path = value(in o, slot_input());
         let entry = value(in o, slot_entry());
@@ -803,10 +851,17 @@ fn stage2_front(
     libraries: bool,
 ) -> Stage2Front eff [Ffi[StdFs]] {
     let mut graph: Option[PackageGraph] = Option::None;
+    // Without `--target`, `.vsys` files are read for the host's architecture.
+    let mut triple = ChunkSeq::new[u8]();
+    if target.is_empty() {
+        triple = host_triple();
+    } else {
+        triple.extend(in target);
+    }
     guard let Option::Some(sources) = foreign_inputs_with_discovery(
         in path,
         in os,
-        in target,
+        in triple.as_slice(),
         inout graph,
     ) else {
         return Stage2Front::Stage2Declined;
@@ -1165,12 +1220,12 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
                 inout ui,
             )
         },
-        FrontEnd::FrontTypedInterface(source, package, held) => {
+        FrontEnd::FrontTypedInterface(package) => {
             let typed = typed_input(in s, in o);
             if typed != 0 {
                 typed
             } else {
-                emit_interface(inout s, in o, in source.as_slice(), package, held)
+                emit_interface(inout s, in o, package)
             }
         },
         FrontEnd::FrontTyped(source, held) => if o.command == cmd_run() || o.command == cmd_jit() {

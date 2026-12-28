@@ -1,15 +1,17 @@
 // `vesper-registry`: the registry commands `vesper` hands to it.
 //
+//     publish PACKAGE_DIR             send a release of the package
 //     add @scope/name[@REQUIREMENT]   write a dependency into Loom.toml
 //     login                           say which account this job signs in as
 //     yank @scope/name@VERSION        withdraw a release from new resolutions
 //     owner list|add|remove @scope/name [OWNER/REPOSITORY]
 //                                     who may publish and yank a package
 //
-// A registry signs in GitHub Actions workflows, so `login`, `yank` and `owner`
-// run in a job with `permissions: id-token: write`. Nothing is stored.
+// A registry signs in GitHub Actions workflows, so `publish`, `login`, `yank`
+// and `owner` run in a job with `permissions: id-token: write`. Nothing is
+// stored.
 use self::add::{AddOptions, add};
-use @vesper/loom-client::{holders, whoami, yanks_at};
+use @vesper/loom-client::{holders, publishes_at, whoami, yanks_at};
 use @vesper/loom-registry::package_name_ok;
 use @vesper/tool-kit::{
     Arguments,
@@ -23,10 +25,12 @@ use @vesper/tool-kit::{
     same,
     starts_with_byte,
 };
+use self::publish::{Release, manifest_in, packed};
 use self::site::{Target, registry_url};
 
-const HELP: Str = "Usage: vesper add @scope/name[@REQUIREMENT] [--effects E,..] [--features F,..] [--registry NAME] [--manifest Loom.toml] [--state DIR]\n       vesper login [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper yank @scope/name@VERSION --reason TEXT [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper owner list|add|remove @scope/name [OWNER/REPOSITORY] [--registry NAME | --url URL] [--manifest Loom.toml]\n\nadd verifies what the package's registry serves, takes the newest release that meets the requirement and writes it into Loom.toml. It refuses a release that asks for a capability --effects does not grant.\nlogin, yank and owner speak to the registry's api_url, from --url or the [registries] table of Loom.toml. A registry signs in GitHub Actions workflows: run them in a job with `permissions: id-token: write`, or set VESPER_ID_TOKEN to an identity token at hand. Nothing is stored.\n";
+const HELP: Str = "Usage: vesper publish PACKAGE_DIR (--registry NAME | --url URL) [--manifest Loom.toml]\n       vesper add @scope/name[@REQUIREMENT] [--effects E,..] [--features F,..] [--registry NAME] [--manifest Loom.toml] [--state DIR]\n       vesper login [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper yank @scope/name@VERSION --reason TEXT [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper owner list|add|remove @scope/name [OWNER/REPOSITORY] [--registry NAME | --url URL] [--manifest Loom.toml]\n\nadd verifies what the package's registry serves, takes the newest release that meets the requirement and writes it into Loom.toml. It refuses a release that asks for a capability --effects does not grant.\npublish, login, yank and owner speak to the registry's api_url, from --url or the [registries] table of Loom.toml. A registry signs in GitHub Actions workflows: run them in a job with `permissions: id-token: write`, or set VESPER_ID_TOKEN to an identity token at hand. Nothing is stored.\n";
 
+const COMMAND_PUBLISH: Str = "publish";
 const COMMAND_ADD: Str = "add";
 const COMMAND_LOGIN: Str = "login";
 const COMMAND_YANK: Str = "yank";
@@ -49,6 +53,7 @@ const COMMA: u8 = 44;
 const LINE_FEED: u8 = 10;
 const AT_SIGN: u8 = 64;
 // How many words, the command first, each command takes.
+const PUBLISH_WORDS: u64 = 2;
 const ADD_WORDS: u64 = 2;
 const LOGIN_WORDS: u64 = 1;
 const YANK_WORDS: u64 = 2;
@@ -211,6 +216,42 @@ fn adds(in o: Options, inout message: ChunkSeq[u8]) -> bool
     add(in wanted, inout message)
 }
 
+// Sends the release of the package directory. Without `--manifest`, the
+// registry's table is the package's own.
+fn publishes(inout o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    if o.words.len() != PUBLISH_WORDS {
+        say(inout message, in "publish takes one package directory: vesper publish PACKAGE_DIR");
+        return false;
+    }
+    let directory = word(in o, 1);
+    let mut release = Release {
+        name: ChunkSeq::new[u8](),
+        version: ChunkSeq::new[u8](),
+        archive: ChunkSeq::new[u8](),
+    };
+    if !packed(in directory.as_slice(), inout release, inout message) {
+        return false;
+    }
+    if o.manifest.is_empty() {
+        o.manifest = manifest_in(in directory.as_slice());
+    }
+    let url = endpoint(in o, in release.name.as_slice(), inout message);
+    if url.is_empty() {
+        return false;
+    }
+    let Release { name, version, archive } = release;
+    if !publishes_at(in url.as_slice(), in name.as_slice(), sink archive, inout message) {
+        return false;
+    }
+    let mut said = copy_of(in "published ".as_bytes());
+    said.extend(in name.as_slice());
+    said.extend(in " ".as_bytes());
+    said.extend(in version.as_slice());
+    said.extend(in "\n".as_bytes());
+    print(in said.as_slice())
+}
+
 fn logs_in(in o: Options, inout message: ChunkSeq[u8]) -> bool
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
     if o.words.len() != LOGIN_WORDS {
@@ -351,7 +392,9 @@ pub fn main() -> u64
     let mut done = false;
     if parse_options(in args, inout o, inout message) {
         let command = word(in o, 0);
-        if is(in command.as_slice(), in COMMAND_ADD) {
+        if is(in command.as_slice(), in COMMAND_PUBLISH) {
+            done = publishes(inout o, inout message);
+        } else if is(in command.as_slice(), in COMMAND_ADD) {
             done = adds(in o, inout message);
         } else if is(in command.as_slice(), in COMMAND_LOGIN) {
             done = logs_in(in o, inout message);
@@ -360,7 +403,7 @@ pub fn main() -> u64
         } else if is(in command.as_slice(), in COMMAND_OWNER) {
             done = owners(in o, inout message);
         } else {
-            say(inout message, in "expected add, login, yank or owner; see --help");
+            say(inout message, in "expected publish, add, login, yank or owner; see --help");
         }
     }
     if done {

@@ -59,6 +59,7 @@ use self::resource_grades::grades;
 
 pub copy enum Reason {
     InvalidGrade,
+    MaxVlen,
     Bound,
     Cost,
     Exceeded,
@@ -83,6 +84,7 @@ pub copy struct Problem {
 
 pub fn problem_code(reason: Reason) -> Str {
     match reason {
+        Reason::MaxVlen => "E1406",
         Reason::InvalidGrade | Reason::Bound | Reason::Cost | Reason::Exceeded => "E1594",
         _ => "E1598",
     }
@@ -91,6 +93,8 @@ pub fn problem_code(reason: Reason) -> Str {
 pub fn problem_message(reason: Reason) -> Str {
     match reason {
         Reason::InvalidGrade => "invalid or duplicate resource grade",
+        Reason::MaxVlen =>
+            "scalable SIMD stack spills require a target max_vlen bound in bits, e.g. Isa[Sve2] @ <= 2048",
         Reason::Bound => "resource grade needs a finite nonnegative bound",
         Reason::Cost => "cannot infer a finite resource grade",
         Reason::Exceeded => "inferred resource grade violates the declared contract",
@@ -410,6 +414,28 @@ pub const QUOTIENT_RELATION: u64 = 2;
 const QUOTIENT_MODE: u64 = 3;
 pub const QUOTIENT_ATTRIBUTES: u64 = 4;
 
+// Where a quotient declaration is reported: its relation, or else its first
+// method, whose spans the lowered `impl` keeps.
+fn quotient_site(in a: Ast, relation: u32, methods: u32) -> (u32, u32) {
+    for i in 0..a.fns.len() {
+        match a.fns.at(i) {
+            Option::Some(f) => {
+                if f.name == relation {
+                    return (f.start, f.end);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    if list_len(in a, methods) != 0 {
+        match a.fns.at(w(list_at(in a, methods, 0))) {
+            Option::Some(f) => return (f.start, f.end),
+            Option::None => {},
+        }
+    }
+    (0, 0)
+}
+
 fn quotients(inout a: Ast) -> Option[Problem] {
     for i in 0..a.impls.len() {
         let mut implementation = a.impls.at(i)?;
@@ -421,6 +447,7 @@ fn quotients(inout a: Ast) -> Option[Problem] {
         let repr = list_at(in a, marker.b, QUOTIENT_REPR);
         let relation = type_name(in a, list_at(in a, marker.b, QUOTIENT_RELATION));
         let bits = lit_at(in a, type_at(in a, list_at(in a, marker.b, QUOTIENT_MODE)).a).bits;
+        let (site_start, site_end) = quotient_site(in a, relation, implementation.methods);
         let mode = if bits == MODE_COPY_BIT {
             COPY_AST_MODE
         } else if bits == 0 || bits == MODE_AFFINE_BIT {
@@ -428,13 +455,13 @@ fn quotients(inout a: Ast) -> Option[Problem] {
         } else if bits == MODE_LINEAR_BIT {
             LINEAR_AST_MODE
         } else {
-            return failure(Reason::Mode, 0, 0);
+            return failure(Reason::Mode, site_start, site_end);
         };
         let Option::Some(projection) = equivalence(in a, relation, repr) else {
-            return failure(Reason::Relation, 0, 0);
+            return failure(Reason::Relation, site_start, site_end);
         };
         if generator_local_mode(in a, implementation.generics, repr) > mode {
-            return failure(Reason::Mode, 0, 0);
+            return failure(Reason::Mode, site_start, site_end);
         }
         let attrs = if list_len(in a, marker.b) > QUOTIENT_ATTRIBUTES {
             type_at(in a, list_at(in a, marker.b, QUOTIENT_ATTRIBUTES)).a
@@ -683,6 +710,13 @@ test {
             Option::Some(p) => same_code(in problem_code(p.reason), in expected),
             Option::None => false,
         }
+    }
+
+    fn test_resource_grades_use_the_folded_constant_value() -> bool {
+        let ok = "const RATE: u64 = 1 + 2; fn count(n: u32) -> u64 eff [Fuel @ == RATE * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }";
+        let low = "const RATE: u64 = 2; fn count(n: u32) -> u64 eff [Fuel @ <= RATE * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }";
+        let negative = "const BAD: i64 = -1; fn f() -> u64 eff [Fuel @ <= BAD] { 0 }";
+        check_ok(in ok) && check_code(in low, in "E1594") && check_code(in negative, in "E1594")
     }
 
     fn test_region_and_const_time_grades() -> bool {

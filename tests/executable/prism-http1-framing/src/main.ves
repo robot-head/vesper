@@ -386,7 +386,7 @@ fn wrap_case(in bytes: ChunkSeq[u8], head_bytes: u64, split: u64) -> bool eff [F
     let end = bytes.len();
     let mut core = decoder_core_new(limits());
     match decoder_core_next(inout core, in bytes[0..split], in bytes[split..end]) {
-        Step::Ready { head_bytes: found, consumed } =>
+        Step::StepReady { head_bytes: found, consumed } =>
             found == head_bytes && consumed == end && is(in copy_method(in core), "POST"),
         Step::StepIncomplete => false,
         Step::StepFailed(_) => false,
@@ -496,6 +496,9 @@ fn check_host() -> bool eff [Fail[Error]] {
         && host_refused("a::80")
         && host_refused("a..b")
         && host_refused("-a.test")
+        && host_refused("_a.test")
+        && host_refused("a_.test")
+        && host_accepted("my_service:8080")
         && host_refused("a-.test")
         && host_refused(".")
         && host_refused("[::gg]")
@@ -644,11 +647,14 @@ fn check_request_line() -> bool eff [Fail[Error]] {
         && line_refused("GET\t/ HTTP/1.1", Error::InvalidRequestLine)
         && line_refused("GET /", Error::InvalidRequestLine)
         && line_refused("", Error::InvalidRequestLine)
-        && line_refused("GET / HTTP/1.0", Error::UnsupportedVersion)
-        && line_refused("GET / HTTP/2.0", Error::UnsupportedVersion)
-        && line_refused("GET / http/1.1", Error::UnsupportedVersion)
-        && line_refused("GET / HTTP/1.10", Error::UnsupportedVersion)
-        && target_refused("http://a.test/x")
+        && line_refused("GET / HTTP/1.0", Error::UnsupportedHttpVersion)
+        && line_refused("GET / HTTP/2.0", Error::UnsupportedHttpVersion)
+        && line_refused("GET / http/1.1", Error::UnsupportedHttpVersion)
+        && line_refused("GET / HTTP/1.10", Error::UnsupportedHttpVersion)
+        && target_refused("ftp://a.test/x")
+        && target_refused("http:///x")
+        && target_refused("http://user@a.test/x")
+        && target_refused("http://a.test//x")
         && target_refused("//a.test/x")
         && target_refused("*")
         && target_refused("relative")
@@ -666,6 +672,37 @@ fn check_request_line() -> bool eff [Fail[Error]] {
         )
 }
 
+// Whether `wire` decodes with `target` as its target and `host` as its Host.
+fn routes_to(in wire: Str, in target: Str, in host: Str) -> bool eff [Fail[Error]] {
+    let bytes = text(wire);
+    if let NextRequest::RequestDecoded(request) = parse(in bytes) {
+        is(in request.head.target, target) && is(in request.head.values, host)
+    } else {
+        false
+    }
+}
+
+// The authority of an absolute-form target stands in for the Host field.
+fn check_absolute_form() -> bool eff [Fail[Error]] {
+    routes_to("GET http://a.test/x?y HTTP/1.1\r\nHost: b.test\r\n\r\n", "/x?y", "a.test")
+        && routes_to("GET HTTPS://a.test:8443 HTTP/1.1\r\nHost: b\r\n\r\n", "/", "a.test:8443")
+        && routes_to("GET http://a.test?q=/ HTTP/1.1\r\nHost: b\r\n\r\n", "/?q=/", "a.test")
+        && routes_to("OPTIONS http://a.test HTTP/1.1\r\nHost: b\r\n\r\n", "*", "a.test")
+        && routes_to("GET /x HTTP/1.1\r\nHost: b.test\r\n\r\n", "/x", "b.test")
+}
+
+// One empty line before a request line is ignored, and one left after the last
+// request is no unfinished request.
+fn check_empty_line() -> bool eff [Fail[Error]] {
+    let one = text("\r\nGET / HTTP/1.1\r\nHost: a.test\r\n\r\n");
+    let alone = text("\r\n");
+    let partial = text("\r\nGET /");
+    accepted(parse(in one))
+        && pending(parse(in alone))
+        && refused(parse(in partial), Error::UnexpectedEof)
+        && raw_refused("\r\n\r\nGET / HTTP/1.1\r\nHost: a.test\r\n\r\n", Error::InvalidRequestLine)
+}
+
 fn option_refused(in value: Str) -> bool eff [Fail[Error]] {
     let bytes = text3(
         "POST /events HTTP/1.1\r\nHost: example.test\r\nConnection: ",
@@ -675,11 +712,26 @@ fn option_refused(in value: Str) -> bool eff [Fail[Error]] {
     refused(parse(in bytes), Error::InvalidConnection)
 }
 
+// Whether `value` is accepted as a Connection field and closes as `close` says.
+fn option_closes(in value: Str, close: bool) -> bool eff [Fail[Error]] {
+    let bytes = text3(
+        "POST /events HTTP/1.1\r\nHost: example.test\r\nConnection: ",
+        value,
+        "\r\n\r\n",
+    );
+    if let NextRequest::RequestDecoded(request) = parse(in bytes) {
+        request.head.close == close
+    } else {
+        false
+    }
+}
+
 fn check_connection_options() -> bool eff [Fail[Error]] {
     let allowed = request("Connection: keep-alive, close\r\n");
-    option_refused("")
-        && option_refused(",")
-        && option_refused("close,")
+    option_closes("", false)
+        && option_closes(",", false)
+        && option_closes("keep-alive, ,", false)
+        && option_closes(" , close,", true)
         && option_refused("bad token")
         && option_refused("Host")
         && option_refused("content-length")
@@ -876,6 +928,12 @@ fn run() -> u8 eff [Fail[Error]] {
     }
     if !check_line_ending_splits() {
         return 16;
+    }
+    if !check_absolute_form() {
+        return 17;
+    }
+    if !check_empty_line() {
+        return 18;
     }
     0
 }

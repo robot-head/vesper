@@ -39,19 +39,22 @@ pub copy struct Binding {
     name: u32,
     effect: u32,
     has_term: bool,
+    // A register binding carries its slot width even when a wider
+    // profile is available in the surrounding effect row.
+    vector_bits: u32,
     value: Cost,
 }
 
 pub fn effect_binding(name: u32, effect: u32) -> Binding {
-    Binding { name, effect, has_term: false, value: constant(0) }
+    Binding { name, effect, has_term: false, vector_bits: 0, value: constant(0) }
 }
 
 pub fn local_binding(name: u32) -> Binding {
-    Binding { name, effect: none(), has_term: false, value: constant(0) }
+    effect_binding(name, none())
 }
 
 pub fn term_binding(name: u32, value: Cost) -> Binding {
-    Binding { name, effect: none(), has_term: true, value }
+    Binding { name, effect: none(), has_term: true, vector_bits: 0, value }
 }
 
 pub struct Proof {
@@ -62,6 +65,10 @@ pub struct Proof {
     // Set while reading a declared ceiling, which is a bound that no code
     // computes, so it may exceed a word at large parameter values.
     declared: bool,
+    // Local SIMD slots are allocated once in the function's frame, even
+    // if an instruction is inside a loop or a mutually exclusive branch.
+    spills: u64,
+    missing_vlen: bool,
 }
 
 pub fn proof() -> Proof {
@@ -71,6 +78,8 @@ pub fn proof() -> Proof {
         left: MAX_NODES,
         edges: 0,
         declared: false,
+        spills: 0,
+        missing_vlen: false,
     }
 }
 
@@ -300,6 +309,25 @@ pub fn length_param(in a: Ast, params: u32, id: u32) -> Option[u64] {
     Option::None
 }
 
+// Typed constant reads retain their name after folding. Use the value
+// established at its declared width, after ruling out lexical shadowing.
+fn named_constant(in a: Ast, name: u32) -> Option[Cost] {
+    for decl in a.constants {
+        if decl.name != name {
+            continue;
+        }
+        if decl.literal == none() {
+            return Option::None;
+        }
+        let value = lit_at(in a, decl.literal);
+        if value.kind == LIT_INT && value.hi == 0 && !value.neg {
+            return Option::Some(constant(value.bits));
+        }
+        return Option::None;
+    }
+    Option::None
+}
+
 pub fn term_in_scope(
     in a: Ast,
     inout p: Proof,
@@ -331,10 +359,14 @@ pub fn term_in_scope(
         }
         for i in 0..list_len(in a, params) {
             let param = a.params.at(w(list_at(in a, params, i)))?;
-            if param.name == e.a && maximum(in a, param).is_some() {
+            if param.name == e.a {
+                if maximum(in a, param).is_none() {
+                    return Option::None;
+                }
                 return Option::Some(variable(inout p, i));
             }
         }
+        return named_constant(in a, e.a);
     } else if e.kind == EX_BINARY {
         let x = term_in_scope(in a, inout p, params, first_binding, e.b, inc(depth))?;
         let y = term_in_scope(in a, inout p, params, first_binding, e.c, inc(depth))?;

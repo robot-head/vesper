@@ -20,6 +20,9 @@ const FORBID_KEY: Str = "forbid_unsafe_ffi";
 const DEPENDENCIES_TABLE: Str = "dependencies";
 const EFFECTS_KEY: Str = "effects";
 const FOREIGN: Str = "Ffi";
+const UNSAFE_FOREIGN: Str = "UnsafeFfi";
+// What a foreign capability without a module stands for: every module.
+const EVERY_MODULE: Str = "*";
 const ROW_WORD: Str = "eff";
 const CAPABILITY_WORD: Str = "capability";
 const EFFECT_WORD: Str = "effect";
@@ -107,8 +110,8 @@ pub struct Declared {
     pub package: u64,
     pub public: bool,
     pub name: ChunkSeq[u8],
-    // The module in the brackets when it is `foreign`, and else the name of another
-    // declaration.
+    // The foreign capability (`ForeignName.module`) when it is `foreign`, and else
+    // the name of another declaration.
     pub foreign: bool,
     pub target: ChunkSeq[u8],
     // The module that gives `target` its meaning, when it has the name.
@@ -137,7 +140,8 @@ pub struct ForeignName {
     pub scope: u64,
     pub package: u64,
     pub name: ChunkSeq[u8],
-    // The foreign module: `os` for `capability Fs = Ffi[os];`.
+    // The foreign capability: `os` for `capability Fs = Ffi[os];`, `*` for `Ffi`, and
+    // `UnsafeFfi:os` for `UnsafeFfi[os]`.
     pub module: ChunkSeq[u8],
 }
 
@@ -654,8 +658,49 @@ fn expanded_entries(
     found
 }
 
-fn is_foreign(in entry: Entry) -> bool {
-    entry.name.as_slice().eq(in FOREIGN.as_bytes())
+// The foreign capability that the head `name` with `module` in its brackets, or
+// none, is, as `ForeignName.module` has it. Empty for another head.
+fn foreign_meaning(in name: Slice[u8], in module: Slice[u8]) -> ChunkSeq[u8] {
+    let mut meaning = ChunkSeq::new[u8]();
+    if name.eq(in UNSAFE_FOREIGN.as_bytes()) {
+        meaning.extend(in name);
+        meaning.push(COLON);
+    } else if !name.eq(in FOREIGN.as_bytes()) {
+        return meaning;
+    }
+    if module.is_empty() {
+        meaning.extend(in EVERY_MODULE.as_bytes());
+    } else {
+        meaning.extend(in module);
+    }
+    meaning
+}
+
+fn row_meaning(in entry: Entry) -> ChunkSeq[u8] {
+    foreign_meaning(in entry.name.as_slice(), in entry.module.as_slice())
+}
+
+// The foreign capability that a manifest's `entry` writes out, or empty.
+fn written_meaning(in entry: Slice[u8]) -> ChunkSeq[u8] {
+    for i in 0..entry.len() {
+        if entry.try_get(i) == Option::Some(OPEN_BYTE) {
+            if entry.try_get(entry.len() -% 1) != Option::Some(CLOSE_BYTE) {
+                break;
+            }
+            let inner = entry[(i +% 1)..entry.len() -% 1];
+            return foreign_meaning(in entry[0..i], in inner[leaf(in inner)..inner.len()]);
+        }
+    }
+    foreign_meaning(in entry, in "".as_bytes())
+}
+
+// Whether the foreign capability `wide` takes in `narrow`.
+fn covers(in wide: Slice[u8], in narrow: Slice[u8]) -> bool {
+    let head = leaf(in wide);
+    wide.eq(in narrow)
+        || (wide[head..wide.len()].eq(in EVERY_MODULE.as_bytes())
+            && leaf(in narrow) == head
+            && wide[0..head].eq(in narrow[0..head]))
 }
 
 // Adds the capabilities that `text`, module `scope` of `package`, declares.
@@ -671,10 +716,10 @@ pub fn add_declared(
     if !holds(in text, in CAPABILITY_WORD) {
         return;
     }
-    let Option::Some(spans) = token_spans(in text, tests) else {
+    let Option::Some(found_spans) = token_spans(in text, tests) else {
         return;
     };
-    let spans = spans.as_slice();
+    let spans = found_spans.as_slice();
     let aliases = row_aliases(in text, in spans);
     for i in 0..spans.len() / SPAN {
         if !is_token(in text, in spans, i, in CAPABILITY_WORD)
@@ -685,7 +730,8 @@ pub fn add_declared(
         let public = i != 0 && is_token(in text, in spans, i -% 1, in PUBLIC_WORD);
         let targets = expanded_entries(in text, in spans, i +% 3, in aliases.as_slice());
         for entry in targets {
-            let foreign = is_foreign(in entry);
+            let meaning = row_meaning(in entry);
+            let foreign = !meaning.is_empty();
             declared.push(
                 sink Declared {
                     scope,
@@ -694,7 +740,7 @@ pub fn add_declared(
                     name: token(in text, in spans, i +% 1),
                     foreign,
                     target: if foreign {
-                        copied(in entry.module.as_slice())
+                        meaning
                     } else {
                         copied(in entry.name.as_slice())
                     },
@@ -751,10 +797,10 @@ pub fn import_items(
     inout found: ChunkSeq[ImportItems],
 ) {
     let mut items = ChunkSeq::new[u8]();
-    let Option::Some(spans) = token_spans(in text, tests) else {
+    let Option::Some(found_spans) = token_spans(in text, tests) else {
         return;
     };
-    let spans = spans.as_slice();
+    let spans = found_spans.as_slice();
     let mut depth: u64 = 0;
     // The depth of the module's items, which a test block can hold too.
     let mut items_at: u64 = 0;
@@ -846,7 +892,7 @@ fn leaf(in path: Slice[u8]) -> u64 {
 }
 
 // Whether `entries`, which name capabilities of `packages`, list the one a row
-// names as `name`, which stands for the foreign `module`.
+// names as `name`, which stands for the foreign capability `module`.
 fn listed(
     in entries: Slice[ChunkSeq[u8]],
     in packages: Slice[u64],
@@ -854,32 +900,28 @@ fn listed(
     in name: Slice[u8],
     in module: Slice[u8],
 ) -> bool {
-    for entry in entries {
-        let entry = entry.as_slice();
-        if entry.eq(in FOREIGN.as_bytes()) {
-            return true;
-        }
-        let head = FOREIGN.len();
-        if starts(in entry, in FOREIGN)
-            && entry.try_get(head) == Option::Some(OPEN_BYTE)
-            && entry.try_get(entry.len() -% 1) == Option::Some(CLOSE_BYTE)
-        {
-            let inner = entry[head +% 1..entry.len() -% 1];
-            if inner[leaf(in inner)..inner.len()].eq(in module) {
+    for listed_entry in entries {
+        let entry = listed_entry.as_slice();
+        let foreign = written_meaning(in entry);
+        if !foreign.is_empty() {
+            if covers(in foreign.as_slice(), in module)
+                || covers(in foreign.as_slice(), in EVERY_MODULE.as_bytes())
+                    && module.eq(in AMBIGUOUS.as_bytes())
+            {
                 return true;
             }
             continue;
         }
         let own = entry[leaf(in entry)..entry.len()];
-        let meaning = entry_stands_for(in names, in packages, in own);
-        let meaning = meaning.as_slice();
+        let stood = entry_stands_for(in names, in packages, in own);
+        let meaning = stood.as_slice();
         // An entry of unknown meaning lists the rows that write its name.
         let unknown = meaning.is_empty() || meaning.eq(in AMBIGUOUS.as_bytes());
         if unknown || module.eq(in AMBIGUOUS.as_bytes()) {
             if own.eq(in name) {
                 return true;
             }
-        } else if meaning.eq(in module) {
+        } else if covers(in meaning, in module) {
             return true;
         }
     }
@@ -892,12 +934,9 @@ pub fn lists_foreign(
     in packages: Slice[u64],
     in names: Slice[ForeignName],
 ) -> bool {
-    for entry in entries {
-        let entry = entry.as_slice();
-        let head = FOREIGN.len();
-        if starts(in entry, in FOREIGN)
-            && (entry.len() == head || entry.try_get(head) == Option::Some(OPEN_BYTE))
-        {
+    for listed_entry in entries {
+        let entry = listed_entry.as_slice();
+        if !written_meaning(in entry).is_empty() {
             return true;
         }
         let own = entry[leaf(in entry)..entry.len()];
@@ -952,7 +991,8 @@ fn ends_type(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
         || is_token(in text, in spans, index, in ";")
         || is_token(in text, in spans, index, in ASSIGN)
         || is_token(in text, in spans, index, in "{")
-        || is_token(in text, in spans, index, in FUNCTION_WORD)
+        || (is_token(in text, in spans, index, in FUNCTION_WORD)
+            && !starts_type(in text, in spans, index))
 }
 
 fn no_depths() -> ChunkSeq[u64] {
@@ -981,9 +1021,10 @@ fn beyond_row(
 ) -> ChunkSeq[u8] {
     for entry in row {
         let name = entry.name.as_slice();
-        let foreign = is_foreign(in entry);
+        let own = row_meaning(in entry);
+        let foreign = !own.is_empty();
         let module = if foreign {
-            copied(in entry.module.as_slice())
+            own
         } else if let Option::Some(path) = entry.path {
             let first = scope_at(in written, scope, entry.start, entry.end);
             let meaning = stands_for(in names, first, in path_name(scope, path).as_slice());
@@ -1002,9 +1043,9 @@ fn beyond_row(
             continue;
         }
         let mut found = copied(in name);
-        if foreign && !module.is_empty() {
+        if foreign && !entry.module.is_empty() {
             found.push(OPEN_BYTE);
-            found.extend(in module.as_slice());
+            found.extend(in entry.module.as_slice());
             found.push(CLOSE_BYTE);
         }
         return found;
@@ -1030,10 +1071,10 @@ pub fn beyond(
     if !holds(in text, in ROW_WORD) || (names.is_empty() && !holds(in text, in FOREIGN)) {
         return ChunkSeq::new[u8]();
     }
-    let Option::Some(spans) = token_spans(in text, tests) else {
+    let Option::Some(found_spans) = token_spans(in text, tests) else {
         return ChunkSeq::new[u8]();
     };
-    let spans = spans.as_slice();
+    let spans = found_spans.as_slice();
     let aliases = row_aliases(in text, in spans);
     let mut depth: u64 = 0;
     // The depths of the function types that a row can still follow.
@@ -1128,6 +1169,31 @@ test {
             && reported(in text, in "").as_slice().eq(in "Ffi[os]".as_bytes())
             && reported(in text, in "Ffi[time]").as_slice().eq(in "Ffi[os]".as_bytes())
             && reported(in "fn a() eff [Ffi] {}", in "Ffi[os]").as_slice().eq(in "Ffi".as_bytes())
+    }
+
+    fn test_unsafe_head() -> bool {
+        let text = "fn a() eff [UnsafeFfi[os]] {}";
+        allowed(in text, in "UnsafeFfi[os]")
+            && allowed(in text, in "UnsafeFfi")
+            && reported(in text, in "Ffi[os]").as_slice().eq(in "UnsafeFfi[os]".as_bytes())
+            && reported(in "fn a() eff [UnsafeFfi] {}", in "")
+                .as_slice()
+                .eq(in "UnsafeFfi".as_bytes())
+    }
+
+    fn test_name_of_every_module() -> bool {
+        let text = "pub capability Any = Ffi;\nfn a() eff [Any] {}";
+        allowed(in text, in "Ffi")
+            && allowed(in text, in "Any")
+            && reported(in text, in "").as_slice().eq(in "Any".as_bytes())
+            && reported(in text, in "Ffi[os]").as_slice().eq(in "Any".as_bytes())
+            && allowed(in "capability Any = Ffi;\nfn a() eff [Ffi[os]] {}", in "Any")
+    }
+
+    fn test_function_type_that_returns_one() -> bool {
+        allowed(in "fn a(f: fn() -> fn() eff [] eff [Ffi[os]]) {}", in "")
+            && !allowed(in "fn a() -> fn() eff [] eff [Ffi[os]] {}", in "")
+            && !allowed(in "type F = fn() -> fn();\nfn a() eff [Ffi[os]] {}", in "")
     }
 
     fn test_declared_name() -> bool {

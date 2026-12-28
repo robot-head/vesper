@@ -30,6 +30,9 @@ const FRAME_NAME: Str = "_generator_frame_";
 const METHOD_FRAME_NAME: Str = "_generator_method_frame_";
 const DOLLAR: u8 = 36;
 const APOSTROPHE: u8 = 39;
+const UNDERSCORE: u8 = 95;
+// The bytes of the `__` before the module in a generated type's name.
+const MODULE_SEPARATOR_BYTES: u64 = 2;
 // The words before a lowered parameter's projections (name, pass, count),
 // and in all beside them (those, its type and its two span words).
 const PARAM_HEAD_WORDS: u64 = 3;
@@ -119,6 +122,23 @@ fn push_sym(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
     let hi = names.end(sym);
     for i in lo..hi {
         r#out.push(u8_at(in names.text, i));
+    }
+}
+
+// The name of a `.vsys` type as its declaration writes it, without the suffix
+// of the module that the generated library adds.
+fn push_declared(inout r#out: ChunkSeq[u8], in names: Names, sym: u32) {
+    let start = names.start(sym);
+    let mut end = names.end(sym);
+    let mut at = start;
+    while at +% MODULE_SEPARATOR_BYTES <= names.end(sym) {
+        if u8_at(in names.text, at) == UNDERSCORE && u8_at(in names.text, at +% 1) == UNDERSCORE {
+            end = at;
+        }
+        at = at +% 1;
+    }
+    for k in start..end {
+        r#out.push(u8_at(in names.text, k));
     }
 }
 
@@ -819,6 +839,8 @@ fn refuse_unplaced(
     fi: u64,
     in handles: ChunkSeq[u32],
     inout err: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
 ) -> bool {
     let borrowed = borrowed_scrutinees(inout ctx, in program, fi);
     let func = program.function(fi);
@@ -846,6 +868,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' discards a handle with a drop import with `_` inside a pattern; bind it to a name so it is released",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -899,6 +923,8 @@ fn refuse_unplaced(
                                 inout err,
                                 in "' moves a handle with a drop import into a closure; a dropped closure does not release it, so pass the handle to the closure's call instead",
                             );
+                            start = inst.s0;
+                            end = inst.s1;
                             return false;
                         }
                     }
@@ -1212,8 +1238,9 @@ fn apply_plan(
 pub enum Insertion {
     // The calls, for the effect row check.
     Inserted(ChunkSeq[DropSite]),
-    // A release has no place, with why.
-    Unplaced(ChunkSeq[u8]),
+    // A release has no place: why, the function, and the source span of the
+    // instruction at fault, empty when it is the function as a whole.
+    Unplaced(ChunkSeq[u8], u32, u64, u64),
 }
 
 // Whether `ty` is a sequence or view whose elements hold a handle.
@@ -1328,8 +1355,15 @@ fn list_has_u64(in xs: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
+// Whether `item` releases the whole of a value of type `kept`, not a field of
+// another value that happens to have that type.
+fn keeps(in program: Program, in item: HandleDrop, kept: u32) -> bool {
+    item.ty == kept && (item.kind != DropKind::Place || program.path(item.path).n == 0)
+}
+
 // Adds the calls the drop plan of function `fi` names, except those releasing a
-// value of type `kept`. The pair says whether every release has a place and
+// whole value of type `kept`. The types of the sequences those calls release
+// are added to `uses`. The pair says whether every release has a place and
 // whether any call was added.
 fn place_drops(
     inout ctx: Ctx,
@@ -1339,12 +1373,23 @@ fn place_drops(
     in handles: Handles,
     in sequences: Sequences,
     in functions: Functions,
+    inout uses: ChunkSeq[u32],
     inout sites: ChunkSeq[DropSite],
     inout err: ChunkSeq[u8],
+    inout start: u64,
+    inout end: u64,
 ) -> (bool, bool) {
     let before = sites.len();
     release_wildcards(inout ctx, inout program, fi, in handles, inout sites);
-    if !refuse_unplaced(inout ctx, in program, fi, in handles.types, inout err) {
+    if !refuse_unplaced(
+        inout ctx,
+        in program,
+        fi,
+        in handles.types,
+        inout err,
+        inout start,
+        inout end,
+    ) {
         return (false, false);
     }
     let mut plan = ChunkSeq::new[HandleDrop]();
@@ -1364,7 +1409,10 @@ fn place_drops(
     }
     let mut wanted = ChunkSeq::new[HandleDrop]();
     for item in plan.as_slice() {
-        if item.ty != kept {
+        if !keeps(in program, in item, kept) {
+            if list_find_u32(in sequences.types, item.ty) != NONE64 {
+                uses.push(item.ty);
+            }
             wanted.push(item);
         }
     }
@@ -1387,8 +1435,9 @@ fn place_drops(
 }
 
 // Places the element releases in the sequence functions, inner sequences first.
-// A sequence whose functions cannot place theirs is left without a release, so
-// that only a program that drops one is refused. Whether a call was added.
+// A sequence whose functions cannot place theirs, or release a sequence that is
+// left without one, is left without a release, so that only a program that
+// drops one is refused. Whether a call was added.
 fn place_sequence_drops(
     inout ctx: Ctx,
     inout program: Program,
@@ -1397,14 +1446,21 @@ fn place_sequence_drops(
     in functions: Functions,
 ) -> bool {
     let mut emitted = false;
+    // Each pair is a sequence's index and the type of a sequence its functions
+    // release.
+    let mut dependents = ChunkSeq::new[u64]();
+    let mut needed = ChunkSeq::new[u32]();
     for k in 0..sequences.types.len() {
         let ty = u32_at(in sequences.types, k);
+        let mut uses = ChunkSeq::new[u32]();
         let release = find_fn_by_name(in program, u32_at(in sequences.releases, k));
         let drain = find_fn_by_name(in program, u32_at(in sequences.drains, k));
         // These functions are not the program's own, so their rows and
         // refusals are not reported.
         let mut sites = ChunkSeq::new[DropSite]();
         let mut err = ChunkSeq::new[u8]();
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
         let mut placed = drain != NONE64;
         if placed {
             // The emptied sequence a release ends with is native code's to free.
@@ -1416,8 +1472,11 @@ fn place_sequence_drops(
                 in handles,
                 in sequences,
                 in functions,
+                inout uses,
                 inout sites,
                 inout err,
+                inout start,
+                inout end,
             );
             placed = ok;
             emitted = emitted || any;
@@ -1431,14 +1490,34 @@ fn place_sequence_drops(
                 in handles,
                 in sequences,
                 in functions,
+                inout uses,
                 inout sites,
                 inout err,
+                inout start,
+                inout end,
             );
             placed = ok;
             emitted = emitted || any;
         }
         if !placed {
             let _ = sequences.types.try_set(k, NONE32);
+        }
+        for used in uses.as_slice() {
+            dependents.push(k);
+            needed.push(used);
+        }
+    }
+    let mut removed = true;
+    while removed {
+        removed = false;
+        for d in 0..dependents.len() {
+            let k = u64_at(in dependents, d);
+            if u32_at(in sequences.types, k) != NONE32
+                && list_find_u32(in sequences.types, u32_at(in needed, d)) == NONE64
+            {
+                let _ = sequences.types.try_set(k, NONE32);
+                removed = true;
+            }
         }
     }
     emitted
@@ -1484,7 +1563,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
                     inout err,
                     in "' uses that generator; open and release the handle between two `yield`s, or keep it outside the generator",
                 );
-                return Insertion::Unplaced(err);
+                return Insertion::Unplaced(err, func.name, 0, 0);
             }
             holding = holding || holds_one(inout ctx, ty, in handles.types);
         }
@@ -1502,8 +1581,11 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             inout err,
         );
         if !kept {
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, 0, 0);
         }
+        let mut uses = ChunkSeq::new[u32]();
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
         let (placed, any) = place_drops(
             inout ctx,
             inout program,
@@ -1512,11 +1594,14 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             in handles,
             in sequences,
             in functions,
+            inout uses,
             inout sites,
             inout err,
+            inout start,
+            inout end,
         );
         if !placed {
-            return Insertion::Unplaced(err);
+            return Insertion::Unplaced(err, func.name, start, end);
         }
         emitted = emitted || drained || any;
     }
@@ -1567,7 +1652,7 @@ pub fn row_message(in names: Names, site: DropSite) -> ChunkSeq[u8] {
     r#out.push(APOSTROPHE);
     push_sym(inout r#out, in names, site.graph);
     push_str(inout r#out, in "' may drop a `");
-    push_sym(inout r#out, in names, site.handle);
+    push_declared(inout r#out, in names, site.handle);
     push_str(inout r#out, in "`, which calls its drop import; add Ffi[");
     let start = if sym_starts_with(in names, site.effect, in EFFECT_PREFIX) {
         add(names.start(site.effect), EFFECT_PREFIX.as_bytes().len())

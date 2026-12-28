@@ -49,7 +49,7 @@ use @vesper/prism-http1::response::{
 };
 use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
 use @vesper/prism-http2::HTTP2_CLIENT_PREFACE;
-use @vesper/prism-http2::connection::{
+use @vesper/prism-http2-connection::{
     HTTP2_CANCEL,
     HTTP2_INTERNAL_ERROR,
     Http2Connection,
@@ -59,15 +59,17 @@ use @vesper/prism-http2::connection::{
     http2_end,
     http2_finished,
     http2_flush,
+    http2_mid_frame,
     http2_next_request,
+    http2_oldest_arrival,
     http2_open_streams,
     http2_preface_prefix,
     http2_receive,
-    http2_receiving,
     http2_reset,
     http2_retained_bytes,
     http2_send,
     http2_shutdown,
+    http2_stamp,
     http2_unframed,
 };
 use @vesper/prism-response::{ResponseContext, ResponseLimits};
@@ -1158,6 +1160,7 @@ fn h2_serve[S, e: eff](
     if !client.input.is_empty() {
         http2_receive(inout h2, in client.input.as_slice());
         client.input.clear();
+        http2_stamp(inout h2, now);
     }
     // A full queue stops the requests behind it; once the socket has taken
     // some, they go on.
@@ -1368,9 +1371,14 @@ fn h2_settle(
         }
         return;
     }
-    // Input the server is not ready for is not the peer's delay.
-    let arriving = http2_receiving(in h2) && h2_has_room(in h2, config);
+    // A frame or header block that is part way holds up everything behind it.
+    let arriving = http2_mid_frame(in h2) && h2_has_room(in h2, config);
     client_time_request(inout client, arriving, config, now);
+    // Each stream's request has its own time, since others finish beside it.
+    let oldest = http2_oldest_arrival(in h2);
+    if config.request_ms != 0 && oldest != 0 && now -% oldest >= config.request_ms {
+        client.dead = true;
+    }
 }
 
 // Close a connection whose request has been arriving for too long.
@@ -1777,7 +1785,7 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
             || (config.idle_ms != 0 && idle >= config.idle_ms);
         return;
     }
-    if connection_state(in client.http) == ConnectionState::ConnectionClosed
+    if connection_state(in client.http) == ConnectionState::StateClosed
         && connection_pending_len(in client.http) == 0
     {
         if client.peer_ended {
@@ -1791,9 +1799,12 @@ fn client_settle(inout client: Client, config: ServerConfig, now: u64) eff [Ffi[
         client.dead = true;
         return;
     }
-    // Input the server is not ready for is not the peer's delay.
-    let arriving = connection_buffered_input(in client.http) > 0
-        && client_has_room(in client, config.connection);
+    // Input the server is not ready for is not the peer's delay. Bytes held to
+    // tell the protocols apart are a request arriving too.
+    let held = !client.sniffed && !client.input.is_empty();
+    let arriving = held
+        || (connection_buffered_input(in client.http) > 0
+            && client_has_room(in client, config.connection));
     client_time_request(inout client, arriving, config, now);
 }
 

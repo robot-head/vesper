@@ -86,7 +86,8 @@ use @vesper/front::lex::{
     token_kind,
     token_start,
 };
-use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::{Lowered, assemble_file, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -132,7 +133,11 @@ use @vesper/check-names-packages::{
     assembly_sugar_horizon,
     resolve_sugar_imports_bytes,
 };
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/check-names-packages::load::{
+    PACKAGE_PRIVATE_MODULE,
+    simd_catalog_directory,
+    simd_catalog_name,
+};
 use @vesper/loom-calculus::loader::{
     DEP_HAS_PATH,
     DEP_NAME_END,
@@ -294,6 +299,8 @@ struct Ld {
     // `.vsys` libraries: package (start, end), display (start, end), text
     // (start, end), first target, target count.
     vsys: ChunkSeq[u64],
+    asm_sources: ChunkSeq[ChunkSeq[u8]],
+    asm_imports: AssemblyImports,
     // Their per-target files: target, display (start, end), text (start,
     // end).
     vt: ChunkSeq[u64],
@@ -311,6 +318,8 @@ struct Ld {
     // The files holding the original texts of the modules whose sugar was
     // expanded.
     originals: ChunkSeq[u64],
+    // File number and length-prefixed verified input for each erasure.
+    contracts: ChunkSeq[u8],
     // The loader's error (`Err` of `Loader::package`) that ended the
     // read.
     error: ChunkSeq[u8],
@@ -662,6 +671,8 @@ fn library_text(
     in source: Slice[u8],
     t: u64,
     wires: bool,
+    owner: SysOwner,
+    selected: bool,
     inout library: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let mut lowered = lower(in source, in target_triple(t).as_bytes());
@@ -675,6 +686,18 @@ fn library_text(
         let why = line_message(lowered.line, in lowered.message.as_slice());
         refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
+    }
+    if selected && l.tests {
+        let file = assemble_file(in source);
+        l.asm_imports.collect(
+            in file.assembly,
+            in file.library.as_slice(),
+            in l.t[owner.name_start..owner.name_end],
+            owner.index == ROOT_PACKAGE,
+        );
+        let mut checked = ChunkSeq::new[u8]();
+        checked.extend(in source);
+        l.asm_sources.push(sink checked);
     }
     library = lowered.library;
     true
@@ -2200,6 +2223,14 @@ fn needs_standard_import(
     false
 }
 
+fn catalog_directory(in l: Ld, in name: Slice[u8]) -> ChunkSeq[u8] {
+    if let Option::Some(dir) = simd_catalog_directory(in l.standard_root.as_slice(), in name) {
+        return dir;
+    }
+    let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+    join(in l.standard_root.as_slice(), in name[prefix.len()..name.len()], l.windows)
+}
+
 fn standard_manifest_matches(in l: Ld, in dir: Slice[u8], in name: Slice[u8]) -> bool
     eff [Ffi[StdFs]] {
     let path = join(in dir, in MANIFEST_FILE_NAME.as_bytes(), l.windows);
@@ -2214,7 +2245,11 @@ fn standard_manifest_matches(in l: Ld, in dir: Slice[u8], in name: Slice[u8]) ->
     }
     let manifest = parse_manifest(in bytes.as_slice());
     if !manifest.ok
-        || !eq(in manifest.pool[manifest.name_start..manifest.name_end], in name)
+        || (!eq(in manifest.pool[manifest.name_start..manifest.name_end], in name)
+            && !simd_catalog_name(
+                in name,
+                in manifest.pool[manifest.name_start..manifest.name_end],
+            ))
         || !standard_manifest_admitted(in l, in manifest)
     {
         return false;
@@ -2289,9 +2324,7 @@ fn load_standard_imports(
             if l.standard_root.is_empty() {
                 return;
             }
-            let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
-            let folder = start +% prefix.len();
-            let dir = join(in l.standard_root.as_slice(), in source[folder..end], l.windows);
+            let dir = catalog_directory(in l, in source[start..end]);
             if !standard_manifest_matches(in l, in dir.as_slice(), in source[start..end]) {
                 continue;
             }
@@ -2398,7 +2431,7 @@ fn registry_source(
         if l.standard_root.is_empty() || !standard_folder(in folder) {
             return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
         }
-        let dir = join(in l.standard_root.as_slice(), in folder, l.windows);
+        let dir = catalog_directory(in l, in name);
         if !standard_manifest_matches(in l, in dir.as_slice(), in name) {
             return refused_source(in name, in NO_STANDARD_PACKAGE.as_bytes());
         }
@@ -2856,6 +2889,10 @@ fn package_with_buffers(
         match prepare_package_source(in text.as_slice(), in pins, inout why) {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
+                // Keep the very bytes the verifier accepted. Spans in the
+                // erased module refer to these same byte positions.
+                put(inout l.contracts, l.files.len() / FILE);
+                put_str(inout l.contracts, in text.as_slice());
                 if capture {
                     // No composite map for contract erasure plus includes.
                     l.lint_includes.clear();
@@ -3023,6 +3060,8 @@ fn package_with_buffers(
                     in ttext.as_slice(),
                     t,
                     true,
+                    owner,
+                    t == l.host,
                     inout library,
                 ) {
                     refused = true;
@@ -3090,6 +3129,8 @@ fn package_with_buffers(
                     in source.as_slice(),
                     t,
                     t == 0,
+                    owner,
+                    t == l.host || (l.host == no_target() && t == 0),
                     inout library,
                 ) {
                     refused = true;
@@ -3327,7 +3368,9 @@ fn package_with_buffers(
         }
         let dn0 = w(in l.pkgs.as_slice(), d *% PKG);
         let dn1 = w(in l.pkgs.as_slice(), (d *% PKG) +% PKG_NAME_END);
-        if !same_text(in l, dn0, dn1, in dep_name) {
+        if !same_text(in l, dn0, dn1, in dep_name)
+            && !simd_catalog_name(in dep_name, in l.t[dn0..dn1])
+        {
             let found_name = tx(in l, dn0, dn1);
             message.clear();
             message.extend(in "dependency ".as_bytes());
@@ -3619,7 +3662,8 @@ fn foreign_type_rows(in l: Ld, np: u64) -> ChunkSeq[u64] {
 
 // The graph's bytes `HostSession::assembled` takes: the input, then the `.vsys` libraries, the
 // objects, the original texts of the modules whose sugar was expanded and the
-// files of the packages whose `capability_ceiling` omits `Alloc`.
+// files of the packages whose `capability_ceiling` omits `Alloc`, followed
+// by the verified inputs for the interface exporter.
 fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3688,6 +3732,7 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
             put(inout o, w(in l.mods.as_slice(), a +% MOD_FILE));
         }
     }
+    o.extend(in l.contracts.as_slice());
     o
 }
 
@@ -5754,6 +5799,8 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         activations: ChunkSeq::new[Activated](),
         in_registry: false,
         vsys: ChunkSeq::new[u64](),
+        asm_sources: ChunkSeq::new[ChunkSeq[u8]](),
+        asm_imports: no_imports(),
         vt: ChunkSeq::new[u64](),
         objs: ChunkSeq::new[u64](),
         of: ChunkSeq::new[u64](),
@@ -5761,6 +5808,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
         originals: ChunkSeq::new[u64](),
+        contracts: ChunkSeq::new[u8](),
         error: ChunkSeq::new[u8](),
         overlays: ChunkSeq::new[SourceOverlay](),
         script_path: ChunkSeq::new[u8](),
@@ -6592,6 +6640,8 @@ fn read_graph_internal(
     }
     // The graph's own bytes go to the host with the assembly (`HostSession::assembled`).
     let arg = graph_arg(in l, in graph_bytes.as_slice());
+    s.asm_sources = l.asm_sources;
+    s.asm_imports = l.asm_imports;
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
 }
 

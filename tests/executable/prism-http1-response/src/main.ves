@@ -10,6 +10,7 @@ use @vesper/prism-response::{
     ResponseError,
     ResponseLimits,
     response_plan_finish,
+    response_plan_finish_chunked,
     response_plan_header,
     response_plan_new,
 };
@@ -92,7 +93,7 @@ fn encode(status: u64, context: ResponseContext, in body: Str) -> Made {
     finish(
         status,
         context,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         body.len(),
         default_response_limits(),
         in body.as_bytes(),
@@ -133,7 +134,7 @@ fn field_answer(
     let mut plan = response_plan_new(
         200,
         ResponseContext::Ordinary,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         0,
         limits,
     );
@@ -167,7 +168,7 @@ fn check_binary_response() -> bool eff [Fail[ResponseError]] {
     let mut plan = response_plan_new(
         200,
         ResponseContext::Ordinary,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         4,
         default_response_limits(),
     );
@@ -222,7 +223,7 @@ fn check_head_length() -> bool {
             finish(
                 200,
                 ResponseContext::Head,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 5,
                 default_response_limits(),
                 in "".as_bytes(),
@@ -238,7 +239,7 @@ fn forbids_body(status: u64, context: ResponseContext) -> bool {
         finish(
             status,
             context,
-            ConnectionPolicy::Close,
+            ConnectionPolicy::CloseAfter,
             1,
             default_response_limits(),
             in "".as_bytes(),
@@ -249,7 +250,7 @@ fn forbids_body(status: u64, context: ResponseContext) -> bool {
             finish(
                 status,
                 context,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 0,
                 default_response_limits(),
                 in "x".as_bytes(),
@@ -313,7 +314,7 @@ fn check_statuses() -> bool {
             "HTTP/1.1 599 \r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         && refused(
-            encode(200, ResponseContext::Connect, ""),
+            encode(200, ResponseContext::ConnectMethod, ""),
             ResponseError::UnsupportedConnectResponse,
         )
 }
@@ -336,7 +337,7 @@ fn check_injection() -> bool eff [Fail[ResponseError]] {
     let mut plan = response_plan_new(
         200,
         ResponseContext::Ordinary,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         0,
         default_response_limits(),
     );
@@ -370,7 +371,7 @@ fn exact_length(context: ResponseContext) -> bool {
         finish(
             200,
             context,
-            ConnectionPolicy::Close,
+            ConnectionPolicy::CloseAfter,
             3,
             default_response_limits(),
             in "ab".as_bytes(),
@@ -382,7 +383,7 @@ fn exact_length(context: ResponseContext) -> bool {
             finish(
                 200,
                 context,
-                ConnectionPolicy::Close,
+                ConnectionPolicy::CloseAfter,
                 3,
                 default_response_limits(),
                 in "abcd".as_bytes(),
@@ -444,7 +445,7 @@ fn check_limits() -> bool {
     // bytes.
     let head_only = limited(head, 2, 3, head);
     let ordinary = ResponseContext::Ordinary;
-    let close = ConnectionPolicy::Close;
+    let close = ConnectionPolicy::CloseAfter;
     bytes_are(finish(200, ordinary, close, 3, exact, in body), baseline)
         && refused(
             finish(200, ordinary, close, 3, short_head, in body),
@@ -476,7 +477,7 @@ fn check_one_generated_field() -> bool {
         finish(
             204,
             ResponseContext::Ordinary,
-            ConnectionPolicy::Close,
+            ConnectionPolicy::CloseAfter,
             0,
             limits,
             in "".as_bytes(),
@@ -494,7 +495,7 @@ fn check_field_limits() -> bool eff [Fail[ResponseError]] {
     let mut plan = response_plan_new(
         200,
         ResponseContext::Ordinary,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         0,
         exact,
     );
@@ -510,12 +511,44 @@ fn check_field_limits() -> bool eff [Fail[ResponseError]] {
         && short_total == Option::Some(ResponseError::TotalLimit)
 }
 
+fn chunked_head(limits: ResponseLimits) -> ChunkSeq[u8] eff [Fail[ResponseError]] {
+    let plan = response_plan_new(
+        200,
+        ResponseContext::Ordinary,
+        ConnectionPolicy::CloseAfter,
+        0,
+        limits,
+    );
+    response_plan_finish_chunked(in plan)
+}
+
+// A chunked head is longer than the fixed one its plan allowed for, and counts
+// against the total too.
+fn check_chunked_limits() -> bool {
+    let wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let total = wire.len();
+    let fits = handle Fail[ResponseError] in {
+        chunked_head(limited(total, 2, 0, total)).as_slice().eq(in wire.as_bytes())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    let over = handle Fail[ResponseError] in {
+        let _ = chunked_head(limited(total, 2, 0, total -% 1));
+        false
+    } with {
+        return v => v,
+        raise(error, _) => error == ResponseError::TotalLimit,
+    };
+    fits && over
+}
+
 fn check_overflow() -> bool {
     let unbounded = limited(UNBOUNDED, UNBOUNDED, UNBOUNDED, UNBOUNDED);
     let ordinary = finish(
         200,
         ResponseContext::Ordinary,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         UNBOUNDED,
         unbounded,
         in "".as_bytes(),
@@ -525,7 +558,7 @@ fn check_overflow() -> bool {
     let head = finish(
         200,
         ResponseContext::Head,
-        ConnectionPolicy::Close,
+        ConnectionPolicy::CloseAfter,
         UNBOUNDED,
         unbounded,
         in "".as_bytes(),
@@ -604,6 +637,9 @@ fn run() -> u8 eff [Fail[ResponseError]] {
     }
     if !check_application_response() {
         return 13;
+    }
+    if !check_chunked_limits() {
+        return 14;
     }
     0
 }

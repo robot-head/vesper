@@ -53,6 +53,13 @@ const WIDE_HIGH_WORD_OFFSET: u64 = 8;
 const WIDE_AMOUNT_MASK: i64 = 127;
 const WRAP_SHIFT_LEFT: Str = "<<%";
 const WRAP_SHIFT_RIGHT: Str = ">>%";
+// The bit functions of a 128-bit kind lower as the operators they name; a
+// shift function takes its amount modulo the width, as `<<%` and `>>%` do.
+const BIT_AND: Str = "bit_and";
+const BIT_OR: Str = "bit_or";
+const BIT_XOR: Str = "bit_xor";
+const BIT_SHL: Str = "bit_shl";
+const BIT_SHR: Str = "bit_shr";
 const SAT_ADD: Str = "+|";
 const SAT_SUB: Str = "-|";
 const SAT_MUL: Str = "*|";
@@ -561,10 +568,16 @@ impl L {
             self.wide_shift(dest_val, lhs, amount, right, signed, !wrap_shift);
         } else if self.is_op(op_sym, "rotate_left") || self.is_op(op_sym, "rotate_right") {
             self.wide_rotate(dest_val, lhs, rhs, rhs_ty, self.is_op(op_sym, "rotate_right"));
-        } else if self.is_op(op_sym, "&") || self.is_op(op_sym, "|") || self.is_op(op_sym, "^") {
-            let bit_op = if self.is_op(op_sym, "&") {
+        } else if self.is_op(op_sym, "&")
+            || self.is_op(op_sym, "|")
+            || self.is_op(op_sym, "^")
+            || self.is_op(op_sym, BIT_AND)
+            || self.is_op(op_sym, BIT_OR)
+            || self.is_op(op_sym, BIT_XOR)
+        {
+            let bit_op = if self.is_op(op_sym, "&") || self.is_op(op_sym, BIT_AND) {
                 OP_I64_AND
-            } else if self.is_op(op_sym, "|") {
+            } else if self.is_op(op_sym, "|") || self.is_op(op_sym, BIT_OR) {
                 OP_I64_OR
             } else {
                 OP_I64_XOR
@@ -1000,8 +1013,8 @@ impl L {
     }
 
     pub fn wide_shift_operation(in self, op: u32) -> (bool, bool, bool) {
-        let wrap_left = self.is_op(op, WRAP_SHIFT_LEFT);
-        let wrap_right = self.is_op(op, WRAP_SHIFT_RIGHT);
+        let wrap_left = self.is_op(op, WRAP_SHIFT_LEFT) || self.is_op(op, BIT_SHL);
+        let wrap_right = self.is_op(op, WRAP_SHIFT_RIGHT) || self.is_op(op, BIT_SHR);
         let right = wrap_right || self.is_op(op, ">>");
         (right || wrap_left || self.is_op(op, "<<"), right, wrap_left || wrap_right)
     }
@@ -1243,7 +1256,7 @@ impl L {
         let mut code = code_for(self.heap_wide());
         if which == 0 {
             mul_code(inout code);
-            self.builder.define(func, in body_n(9, in code));
+            self.builder.define(func, in body_n(MUL_LOCALS, in code));
         } else {
             divrem_code(inout code);
             self.builder.define(func, in body_n(8, in code));
@@ -1252,90 +1265,123 @@ impl L {
     }
 }
 
-// `$u128_mul(dst 0, a 1, b 2)`, wrapping; locals a0 3, a1 4, b0 5,
-// b1 6, ll 7, lh 8, hl 9, mid 10, hi 11, (lo in ll).
+// Wasm parameters and i64 locals of the wrapping u128 multiplication.
+// The low half of the product reuses the low-low partial product.
+const MUL_DST: u32 = 0;
+const MUL_A: u32 = 1;
+const MUL_B: u32 = 2;
+const MUL_A_LO: u32 = 3;
+const MUL_A_HI: u32 = 4;
+const MUL_B_LO: u32 = 5;
+const MUL_B_HI: u32 = 6;
+const MUL_LO: u32 = 7;
+const MUL_LH: u32 = 8;
+const MUL_HL: u32 = 9;
+const MUL_MID: u32 = 10;
+const MUL_HI: u32 = 11;
+const MUL_LOCALS: u64 = 9;
+const HALF_BITS: i64 = 32;
+
 fn mul_code(inout code: Code) {
-    word(inout code, 1, 0);
-    code.set(3);
-    word(inout code, 1, 1);
-    code.set(4);
-    word(inout code, 2, 0);
-    code.set(5);
-    word(inout code, 2, 1);
-    code.set(6);
-    // the 128-bit product of a0 and b0 from 32-bit halves
-    half(inout code, 3, false);
-    half(inout code, 5, false);
-    code.op(OP_I64_MUL);
-    code.set(7);
-    half(inout code, 3, false);
-    half(inout code, 5, true);
-    code.op(OP_I64_MUL);
-    code.set(8);
-    half(inout code, 3, true);
-    half(inout code, 5, false);
-    code.op(OP_I64_MUL);
-    code.set(9);
-    code.get(7);
-    code.i64_const(32);
-    code.op(OP_I64_SHR_U);
-    code.get(8);
-    code.u64_const(LOW32);
-    code.op(OP_I64_AND);
-    code.op(OP_I64_ADD);
-    code.get(9);
-    code.u64_const(LOW32);
-    code.op(OP_I64_AND);
-    code.op(OP_I64_ADD);
-    code.set(10);
-    half(inout code, 3, true);
-    half(inout code, 5, true);
-    code.op(OP_I64_MUL);
-    code.get(8);
-    code.i64_const(32);
-    code.op(OP_I64_SHR_U);
-    code.op(OP_I64_ADD);
-    code.get(9);
-    code.i64_const(32);
-    code.op(OP_I64_SHR_U);
-    code.op(OP_I64_ADD);
-    code.get(10);
-    code.i64_const(32);
-    code.op(OP_I64_SHR_U);
-    code.op(OP_I64_ADD);
+    word(inout code, MUL_A, 0);
+    code.set(MUL_A_LO);
+    word(inout code, MUL_A, 1);
+    code.set(MUL_A_HI);
+    word(inout code, MUL_B, 0);
+    code.set(MUL_B_LO);
+    word(inout code, MUL_B, 1);
+    code.set(MUL_B_HI);
+    full_product(inout code, MUL_A_LO, MUL_B_LO, MUL_LO, MUL_HI, MUL_LH, MUL_HL, MUL_MID);
+    code.get(MUL_HI);
     // + a0 * b1 + a1 * b0 (wrapping)
-    code.get(3);
-    code.get(6);
+    code.get(MUL_A_LO);
+    code.get(MUL_B_HI);
     code.op(OP_I64_MUL);
     code.op(OP_I64_ADD);
-    code.get(4);
-    code.get(5);
+    code.get(MUL_A_HI);
+    code.get(MUL_B_LO);
     code.op(OP_I64_MUL);
     code.op(OP_I64_ADD);
-    code.set(11);
+    code.set(MUL_HI);
     // dst = lo, hi
-    code.get(0);
+    code.get(MUL_DST);
     code.addr();
-    code.get(7);
+    code.get(MUL_LO);
+    code.store(0);
+    code.get(MUL_DST);
+    code.addr();
+    code.get(MUL_HI);
+    code.store(WIDE_HIGH_WORD_OFFSET);
+    code.op(OP_END);
+}
+
+// Exact product of two u64 locals from their 32-bit halves. Both
+// u128 multiplication and binary64 fused multiply-add need every bit.
+pub fn full_product(
+    inout code.{bytes, count}: Code,
+    x: u32,
+    y: u32,
+    lo: u32,
+    hi: u32,
+    lh: u32,
+    hl: u32,
+    mid: u32,
+) {
+    half(inout code, x, false);
+    half(inout code, y, false);
+    code.op(OP_I64_MUL);
+    code.set(lo);
+    half(inout code, x, false);
+    half(inout code, y, true);
+    code.op(OP_I64_MUL);
+    code.set(lh);
+    half(inout code, x, true);
+    half(inout code, y, false);
+    code.op(OP_I64_MUL);
+    code.set(hl);
+    code.get(lo);
+    code.i64_const(HALF_BITS);
+    code.op(OP_I64_SHR_U);
+    code.get(lh);
     code.u64_const(LOW32);
     code.op(OP_I64_AND);
-    code.get(10);
-    code.i64_const(32);
+    code.op(OP_I64_ADD);
+    code.get(hl);
+    code.u64_const(LOW32);
+    code.op(OP_I64_AND);
+    code.op(OP_I64_ADD);
+    code.set(mid);
+    half(inout code, x, true);
+    half(inout code, y, true);
+    code.op(OP_I64_MUL);
+    code.get(lh);
+    code.i64_const(HALF_BITS);
+    code.op(OP_I64_SHR_U);
+    code.op(OP_I64_ADD);
+    code.get(hl);
+    code.i64_const(HALF_BITS);
+    code.op(OP_I64_SHR_U);
+    code.op(OP_I64_ADD);
+    code.get(mid);
+    code.i64_const(HALF_BITS);
+    code.op(OP_I64_SHR_U);
+    code.op(OP_I64_ADD);
+    code.set(hi);
+    code.get(lo);
+    code.u64_const(LOW32);
+    code.op(OP_I64_AND);
+    code.get(mid);
+    code.i64_const(HALF_BITS);
     code.op(OP_I64_SHL);
     code.op(OP_I64_OR);
-    code.store(0);
-    code.get(0);
-    code.addr();
-    code.get(11);
-    code.store(8);
-    code.op(OP_END);
+    code.set(lo);
 }
 
 // `code` pushes the low (`high` false) or high 32 bits of local `local`.
 fn half(inout code.{bytes, count}: Code, local: u32, high: bool) {
     code.get(local);
     if high {
-        code.i64_const(32);
+        code.i64_const(HALF_BITS);
         code.op(OP_I64_SHR_U);
     } else {
         code.u64_const(LOW32);

@@ -38,6 +38,9 @@ use @vesper/ast::lower::lower_surface_source;
 use @vesper/check-collect::name_text;
 use @vesper/check-data::names::{OR_PATTERN, PATTERN_REST};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector};
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::k_require_some;
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
 use self::callbacks::{
     Plan,
     add_edit,
@@ -68,16 +71,12 @@ const RESULT_PREFIX: Str = "vesper_arm_";
 const FIELD_PREFIX: Str = "vesper_field_";
 const MATCH_WORD: Str = "match";
 const INOUT_WORD: Str = "inout";
+const RAW_NAME_PREFIX: Str = "r#";
 const BOX_NAME: Str = "Box";
 const BOX_BUILD: Str = "Box::new";
 const PATH_MARK: u8 = 58;
 const QUESTION: u8 = 63;
 const DOT: u8 = 46;
-const QUOTE: u8 = 34;
-const APOSTROPHE: u8 = 39;
-const BACKSLASH: u8 = 92;
-const SLASH: u8 = 47;
-const NEWLINE: u8 = 10;
 const SYNTHETIC: u8 = 36;
 // Words after which an arm may end somewhere else than at its end.
 const EARLY_EXITS: Str = " return break continue yield ";
@@ -110,32 +109,9 @@ fn among(in words: Str, in word: Slice[u8]) -> bool {
     false
 }
 
-// The end of the comment or literal that starts at `at`, or `at` when neither
-// starts there.
-fn past_text(in src: Slice[u8], at: u64, to: u64) -> u64 {
-    let b = byte_at(in src, at);
-    if b == SLASH && byte_at(in src, inc(at)) == SLASH {
-        let mut i = at;
-        while i < to && byte_at(in src, i) != NEWLINE {
-            i = inc(i);
-        }
-        return i;
-    }
-    if b != QUOTE && b != APOSTROPHE {
-        return at;
-    }
-    let mut i = inc(at);
-    while i < to && byte_at(in src, i) != b {
-        if byte_at(in src, i) == BACKSLASH {
-            i = inc(i);
-        }
-        i = inc(i);
-    }
-    inc(i)
-}
-
 // Whether the code in `from..to` holds one of `words`, or the name `root` other
-// than as a field, or (when `exits`) a `?`.
+// than as a field, or (when `exits`) a `?` or `!?`. The lexer decides what is
+// code, so that nothing in a comment or a literal hides what follows it.
 fn code_holds(
     in src: Slice[u8],
     from: u64,
@@ -144,32 +120,34 @@ fn code_holds(
     in root: Slice[u8],
     exits: bool,
 ) -> bool {
-    let mut i = from;
-    while i < to {
-        let skipped = past_text(in src, i, to);
-        if skipped != i {
-            i = skipped;
+    let code = src[from..to];
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in code, inout diagnostics);
+    let mut field = false;
+    for i in 0..token_count(in tokens) {
+        if trivia_kind(token_kind(in tokens, i)) {
             continue;
         }
-        let b = byte_at(in src, i);
-        if exits && b == QUESTION {
+        let start = token_start(in tokens, i);
+        let word = code[start..token_end(in tokens, i)];
+        let first = byte_at(in word, 0);
+        if exits && (first == QUESTION || token_kind(in tokens, i) == k_require_some()) {
             return true;
         }
-        if !is_word_byte(b) {
-            i = inc(i);
-            continue;
-        }
-        let mut j = i;
-        while j < to && is_word_byte(byte_at(in src, j)) {
-            j = inc(j);
-        }
-        if among(in words, in src[i..j]) {
+        // `r#name` is the name `name`, and never a keyword.
+        let prefix = RAW_NAME_PREFIX.as_bytes();
+        let raw = word.len() > prefix.len() && same_bytes(in word[0..prefix.len()], in prefix);
+        let name = if raw {
+            word[prefix.len()..word.len()]
+        } else {
+            word[0..word.len()]
+        };
+        if is_word_byte(first)
+            && ((!raw && among(in words, in word)) || (!field && same_bytes(in name, in root)))
+        {
             return true;
         }
-        if same_bytes(in src[i..j], in root) && (i == 0 || byte_at(in src, i -% 1) != DOT) {
-            return true;
-        }
-        i = j;
+        field = word.len() == 1 && first == DOT;
     }
     false
 }

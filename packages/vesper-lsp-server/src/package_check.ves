@@ -31,15 +31,12 @@ use @vesper-std/process::{
     ProcChild,
     arg,
     capture,
-    capture_limit,
     close_input,
     command_path,
     cwd,
-    kill_tree,
     monotonic_millis,
     null,
     pipe_input,
-    process_group,
     release,
     send_input,
     spawn,
@@ -48,7 +45,6 @@ use @vesper-std/process::{
     stdio,
     stdout,
     stdout_stream,
-    wait_timeout,
 };
 use @vesper/driver-engines::lsp_publish_diagnostics;
 use @vesper/json-doc::json::{
@@ -335,9 +331,11 @@ fn loose_file(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let path = local_uri_path(in uri)?;
     if !ends_in(in path.as_slice(), in SOURCE_EXTENSION)
         || reads_as_sys_module(in uri)
-        || package_root(in uri).is_some()
         || !is_file_path(in path.as_slice())
     {
+        return Option::None;
+    }
+    if let Option::Some(_) = package_root(in uri) {
         return Option::None;
     }
     Option::Some(normalized(in path.as_slice()))
@@ -417,11 +415,11 @@ fn now_millis() -> u64 eff [Ffi[StdProcess]] {
 
 // Stops the running check and returns its package to the queue.
 fn cancel(inout checks.{running, running_root, queue}: PackageChecks) eff [Ffi[StdProcess]] {
-    let Option::Some(taken) = checks.running.pop() else {
-        return;
+    let mut child = match checks.running.pop() {
+        Option::Some(taken) => taken,
+        Option::None => return,
     };
-    let mut child = taken;
-    let _ = kill_tree(inout child);
+    let _ = child.kill_tree();
     release(sink child);
     mirror_set(inout checks.queue, in checks.running_root.as_slice(), in "".as_bytes());
     checks.running_root.clear();
@@ -653,11 +651,24 @@ fn shown_word(in record: Slice[u8], at: u64) -> u64 {
     record.try_read_u64_le(at).unwrap_or(0)
 }
 
-// The bytes of the line `i` of `text`, its newline included.
-fn line_of(in text: Slice[u8], in starts: Slice[u64], i: u64) -> Slice[u8] {
-    let start = starts.try_get(i).unwrap_or(0);
-    let end = starts.try_get(i +% 1).unwrap_or(text.len());
-    text[start..end]
+// Where the line `i` of `text` ends.
+fn line_end(in text: Slice[u8], in starts: Slice[u64], i: u64) -> u64 {
+    starts.try_get(i +% 1).unwrap_or(text.len())
+}
+
+// Whether the line `i` of `a` holds the bytes of the line `j` of `b`, their
+// newlines included.
+fn same_line(
+    in a: Slice[u8],
+    in a_starts: Slice[u64],
+    i: u64,
+    in b: Slice[u8],
+    in b_starts: Slice[u64],
+    j: u64,
+) -> bool {
+    let a_start = a_starts.try_get(i).unwrap_or(0);
+    let b_start = b_starts.try_get(j).unwrap_or(0);
+    a[a_start..line_end(in a, in a_starts, i)].eq(in b[b_start..line_end(in b, in b_starts, j)])
 }
 
 // Publishes what is still shown for `uri` after an edit: the diagnostics
@@ -706,16 +717,26 @@ fn withdraw_edited(
     };
     let mut above: u64 = 0;
     while above < common
-        && line_of(in old, in old_starts.as_slice(), above).eq(
-            in line_of(in text.as_slice(), in new_starts.as_slice(), above),
+        && same_line(
+            in old,
+            in old_starts.as_slice(),
+            above,
+            in text.as_slice(),
+            in new_starts.as_slice(),
+            above,
         )
     {
         above = above +% 1;
     }
     let mut below: u64 = 0;
     while below < (common -% above)
-        && line_of(in old, in old_starts.as_slice(), old_lines -% 1 -% below).eq(
-            in line_of(in text.as_slice(), in new_starts.as_slice(), new_lines -% 1 -% below),
+        && same_line(
+            in old,
+            in old_starts.as_slice(),
+            old_lines -% 1 -% below,
+            in text.as_slice(),
+            in new_starts.as_slice(),
+            new_lines -% 1 -% below,
         )
     {
         below = below +% 1;
@@ -1130,16 +1151,14 @@ pub fn route_close(
     } else {
         package_root(in uri.as_slice())
     };
-    if let Option::Some(closed_root) = root_dir {
-        // The close withdrew what a reopened document would show.
-        mirror_forget(inout checks.settled, in closed_root.as_slice());
-    }
     let Option::Some(closed_root) = root_dir else {
         if library_file(in uri.as_slice()) {
             recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
         }
         return;
     };
+    // The close withdrew what a reopened document would show.
+    mirror_forget(inout checks.settled, in closed_root.as_slice());
     if any_value(in members.as_slice(), in closed_root.as_slice()) {
         schedule(
             inout checks,
@@ -1171,10 +1190,43 @@ pub fn wait_millis(in checks: PackageChecks) -> i64 eff [Ffi[StdProcess]] {
     }
 }
 
-// Ends the running check, if any.
-pub fn stop(inout checks.{queue, running, running_root}: PackageChecks) eff [Ffi[StdProcess]] {
-    cancel(inout checks);
-    checks.queue.clear();
+// Ends the running check, if any, and lets go of the rest.
+pub fn close(sink checks: PackageChecks) eff [Ffi[StdProcess]] {
+    let PackageChecks {
+        running,
+        enabled: _,
+        flags: _,
+        noted_uri: _,
+        noted_params: _,
+        closed_uri: _,
+        queue: _,
+        due: _,
+        running_root: _,
+        reported: _,
+        unparsed: _,
+        declined: _,
+        shown: _,
+        running_input: _,
+        loose: _,
+        settled: _,
+    } = checks;
+    let mut running = running;
+    loop {
+        match running.pop() {
+            Option::Some(taken) => {
+                let mut child = taken;
+                let _ = child.kill_tree();
+                release(sink child);
+            },
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink running);
+    } with {
+        return unit => unit,
+        raise(error, resume) => (),
+    }
 }
 
 // Forgets every open document: stops the running check, so it cannot report on
@@ -1193,7 +1245,8 @@ pub fn forget_documents(
     }: PackageChecks,
     inout outbox: ChunkSeq[u8],
 ) eff [Ffi[StdProcess]] {
-    stop(inout checks);
+    cancel(inout checks);
+    checks.queue.clear();
     let mut at: u64 = 0;
     let mut uri = ChunkSeq::new[u8]();
     let mut owner = ChunkSeq::new[u8]();
@@ -1214,44 +1267,47 @@ pub fn forget_documents(
 // Takes a finished check's report, or starts the next queued one.
 pub fn advance(inout checks: PackageChecks, in docs: Documents, inout outbox: ChunkSeq[u8])
     eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    if let Option::Some(taken) = checks.running.pop() {
-        let mut child = taken;
-        match wait_timeout(inout child, 0) {
-            Result::Ok(Option::Some(status)) => {
-                let report = stdout(in child);
-                release(sink child);
-                let root_dir = copy_of(in checks.running_root.as_slice());
-                checks.running_root.clear();
-                finish(
-                    inout checks,
-                    in docs,
-                    in root_dir.as_slice(),
-                    in checks.loose.as_slice(),
-                    checks.flags,
-                    in checks.unparsed.as_slice(),
-                    status.exited && status.code == 0,
-                    in checks.running_input.as_slice(),
-                    in report.as_slice(),
-                    inout outbox,
-                );
-            },
-            Result::Ok(Option::None) => checks.running.push(sink child),
-            Result::Err(_) => {
-                let _ = kill_tree(inout child);
-                release(sink child);
-                let root_dir = copy_of(in checks.running_root.as_slice());
-                checks.running_root.clear();
-                unanswered(
-                    inout checks,
-                    in docs,
-                    in root_dir.as_slice(),
-                    in checks.loose.as_slice(),
-                    checks.flags,
-                    inout outbox,
-                );
-            },
-        }
-        return;
+    match checks.running.pop() {
+        Option::Some(taken) => {
+            let mut child = taken;
+            match child.wait_timeout(0) {
+                Result::Ok(Option::Some(status)) => {
+                    let report = stdout(in child);
+                    release(sink child);
+                    let root_dir = copy_of(in checks.running_root.as_slice());
+                    checks.running_root.clear();
+                    finish(
+                        inout checks,
+                        in docs,
+                        in root_dir.as_slice(),
+                        in checks.loose.as_slice(),
+                        checks.flags,
+                        in checks.unparsed.as_slice(),
+                        status.exited && status.code == 0,
+                        in checks.running_input.as_slice(),
+                        in report.as_slice(),
+                        inout outbox,
+                    );
+                },
+                Result::Ok(Option::None) => checks.running.push(sink child),
+                Result::Err(_) => {
+                    let _ = child.kill_tree();
+                    release(sink child);
+                    let root_dir = copy_of(in checks.running_root.as_slice());
+                    checks.running_root.clear();
+                    unanswered(
+                        inout checks,
+                        in docs,
+                        in root_dir.as_slice(),
+                        in checks.loose.as_slice(),
+                        checks.flags,
+                        inout outbox,
+                    );
+                },
+            }
+            return;
+        },
+        Option::None => {},
     }
     if checks.queue.is_empty() || now_millis() < checks.due {
         return;
@@ -1345,12 +1401,12 @@ fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]
             directory.as_str()
         },
     );
-    process_group(inout command);
-    capture_limit(inout command, MAX_REPORT_BYTES);
-    let Result::Ok(spawned) = spawn(sink command) else {
-        return false;
+    command.process_group();
+    command.capture_limit(MAX_REPORT_BYTES);
+    let mut child = match spawn(sink command) {
+        Result::Ok(spawned) => spawned,
+        Result::Err(_) => return false,
     };
-    let mut child = spawned;
     if !buffers.is_empty() {
         let mut sent: u64 = 0;
         while sent < buffers.len() {
@@ -1368,7 +1424,7 @@ fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]
         }
         close_input(inout child);
         if sent < buffers.len() {
-            let _ = kill_tree(inout child);
+            let _ = child.kill_tree();
             release(sink child);
             return false;
         }

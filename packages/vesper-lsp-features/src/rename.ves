@@ -32,14 +32,17 @@ use self::refs::{
     at_u64,
     before,
     clause_name,
+    contextual,
     cursor_new,
     first_from,
     identifier,
     kind_of,
     range_of,
+    refs_local_uses,
     refs_scan,
     refs_symbol,
     role_of,
+    spans_new,
     spelled_alike,
     spells,
     token_at,
@@ -73,19 +76,24 @@ pub fn rename_target(
 ) -> Option[Target] {
     let token = token_at(in scan, at);
     let symbol = refs_symbol(in scan, in src, at, in module)?;
-    if symbol.external || !spells(in scan, in src, token, in symbol.name.as_slice()) {
+    if symbol.external
+        || !spells(in scan, in src, token, in symbol.name.as_slice())
+        || symbol.name.as_slice().eq(in "self".as_bytes())
+    {
         return Option::None;
     }
     Option::Some(Target { symbol, token })
 }
 
-// Words the lexer reads as names and the grammar as more.
+// Words the lexer reads as names and the grammar as more. `escrow` is a name
+// in some places and a keyword where a parameter stands.
 fn reserved(in name: Slice[u8]) -> bool {
     name.eq(in "_".as_bytes())
         || name.eq(in "as".as_bytes())
         || name.eq(in "break".as_bytes())
         || name.eq(in "const".as_bytes())
         || name.eq(in "continue".as_bytes())
+        || name.eq(in "escrow".as_bytes())
         || name.eq(in "for".as_bytes())
         || name.eq(in "ghost".as_bytes())
         || name.eq(in "interface".as_bytes())
@@ -100,11 +108,24 @@ fn reserved(in name: Slice[u8]) -> bool {
         || name.eq(in "while".as_bytes())
 }
 
-// The kind of the one identifier `name` spells, else 0.
+// Whether `name`, a name the source declares, starts in upper case. A raw or
+// contextual name is told by its letters, not by the word the lexer reads.
+fn declared_kind(in name: Slice[u8]) -> u8 {
+    let first = name.try_get(0).unwrap_or(0);
+    if first >= b'A' && first <= b'Z' {
+        TK_UPPER
+    } else {
+        TK_LOWER
+    }
+}
+
+// The kind of the one identifier `name` spells, else 0. A contextual word the
+// grammar reads as a name is a lower-case one.
 fn name_kind(in name: Slice[u8]) -> u8 {
     let mut diags = diags_new();
     let tokens = lex(in name, inout diags);
-    let kind = tokens.kind.try_get(0).unwrap_or(0);
+    let word = tokens.kind.try_get(0).unwrap_or(0);
+    let kind = if contextual(word) { TK_LOWER } else { word };
     if (kind != TK_UPPER && kind != TK_LOWER)
         || token_start(in tokens, 0) != 0
         || token_end(in tokens, 0) != name.len()
@@ -123,7 +144,7 @@ pub fn rename_name_problem(in old: Slice[u8], in new: Slice[u8]) -> Str {
     if reserved(in new) {
         return RESERVED;
     }
-    if kind != name_kind(in old) {
+    if kind != declared_kind(in old) {
         return if kind == TK_LOWER {
             NEEDS_CAPITAL
         } else {
@@ -307,6 +328,36 @@ pub fn rename_module_problem(
     ""
 }
 
+// Whether a path of this module goes through the package whose name ends in
+// `package`: the name stands before a `::`, with any space or comments between.
+pub fn rename_reaches(in scan: Scan, in src: Slice[u8], in package: Slice[u8]) -> bool {
+    for i in 1..scan.kind.len() {
+        if kind_of(in scan, i) != TK_COLON_COLON {
+            continue;
+        }
+        let end = at_u64(in scan.end.as_slice(), i -% 1);
+        if end < package.len() || !src[(end -% package.len())..end].eq(in package) {
+            continue;
+        }
+        if end == package.len() {
+            return true;
+        }
+        let before = src.try_get(end -% package.len() -% 1).unwrap_or(0);
+        if !part_of_name(before) {
+            return true;
+        }
+    }
+    false
+}
+
+fn part_of_name(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'_'
+        || byte == b'-'
+}
+
 // Whether this module of another package imports or qualifies `name`. The
 // caller has found that it imports from the item's package.
 pub fn rename_imports_name(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) -> bool {
@@ -331,8 +382,8 @@ fn shorthand(in scan: Scan, token: u64) -> bool {
 }
 
 // Appends a `TextEdit` to `new` for each span that spells `old`, comma
-// separated; a use through an alias is left alone. A shorthand keeps its field's
-// name. False when the edits pass `limit` bytes, which leaves them partial.
+// separated; a use through an alias is left alone. A shorthand keeps the name of
+// the side that is not renamed: its field's, or with `field` its binding's. False when the edits pass `limit` bytes, which leaves them partial.
 pub fn rename_put_edits(
     inout r#out: ChunkSeq[u8],
     in scan: Scan,
@@ -340,6 +391,7 @@ pub fn rename_put_edits(
     in spans: Spans,
     in old: Slice[u8],
     in new: Slice[u8],
+    field: bool,
     limit: u64,
 ) -> bool {
     let mut cursor = cursor_new();
@@ -360,11 +412,20 @@ pub fn rename_put_edits(
         written = true;
         put(inout r#out, in "{\"newText\":");
         let mut text = ChunkSeq::new[u8]();
-        if shorthand(in scan, token) {
-            text.extend(in old);
+        // The other side of a shorthand keeps the spelling the source gives
+        // it, `r#` and all.
+        let written_as = src[start..at_u64(in spans.end.as_slice(), i)];
+        if !shorthand(in scan, token) {
+            text.extend(in new);
+        } else if field {
+            text.extend(in new);
             text.extend(in ": ".as_bytes());
+            text.extend(in written_as);
+        } else {
+            text.extend(in written_as);
+            text.extend(in ": ".as_bytes());
+            text.extend(in new);
         }
-        text.extend(in new);
         put_string(inout r#out, in text.as_slice());
         put(inout r#out, in ",\"range\":");
         put_range(inout r#out, range);
@@ -406,6 +467,63 @@ test {
             && !rename_name_problem(in "a".as_bytes(), in "while".as_bytes()).is_empty()
             && !rename_name_problem(in "a".as_bytes(), in "b c".as_bytes()).is_empty()
             && !rename_name_problem(in "a".as_bytes(), in " b".as_bytes()).is_empty()
+    }
+
+    fn test_a_raw_or_contextual_name_takes_a_plain_one() -> bool {
+        rename_name_problem(in "fn".as_bytes(), in "f".as_bytes()).is_empty()
+            && rename_name_problem(in "state".as_bytes(), in "s".as_bytes()).is_empty()
+    }
+
+    fn test_a_contextual_word_is_a_new_name() -> bool {
+        rename_name_problem(in "x".as_bytes(), in "state".as_bytes()).is_empty()
+            && rename_name_problem(in "x".as_bytes(), in "handle".as_bytes()).is_empty()
+            && !rename_name_problem(in "x".as_bytes(), in "escrow".as_bytes()).is_empty()
+    }
+
+    // The bytes of the edits that rename the local at byte `at` of `text`.
+    fn renamed(in text: Str, at: u64, in new: Str) -> ChunkSeq[u8] {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        let mut edits = ChunkSeq::new[u8]();
+        let limit: u64 = 4096;
+        if let Option::Some(target) = rename_target(in scan, in src, at, in root) {
+            let mut spans = spans_new();
+            refs_local_uses(in scan, in src, in target.symbol, inout spans);
+            let _whole = rename_put_edits(
+                inout edits,
+                in scan,
+                in src,
+                in spans,
+                in target.symbol.name.as_slice(),
+                in new.as_bytes(),
+                false,
+                limit,
+            );
+        }
+        edits
+    }
+
+    fn test_a_raw_shorthand_keeps_its_field_as_written() -> bool {
+        let text = "fn f(r#fn: u64) -> S {\n    S { r#fn }\n}\n";
+        let edits = renamed(in text, 8, in "value");
+        holds(in edits.as_slice(), in "r#fn: value".as_bytes())
+    }
+
+    fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        for i in 0..text.len() {
+            if i +% part.len() <= text.len() && text[i..(i +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_a_path_may_have_space_before_its_separator() -> bool {
+        let text = "use @a/b-c :: x;\n";
+        let scan = refs_scan(in text, in "".as_bytes());
+        rename_reaches(in scan, in text.as_bytes(), in "b-c".as_bytes())
+            && !rename_reaches(in scan, in text.as_bytes(), in "c".as_bytes())
     }
 
     fn test_a_shorthand_keeps_its_field() -> bool {

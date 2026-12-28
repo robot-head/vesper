@@ -4,6 +4,7 @@
 // lowering returns `None`, which declines the whole function.
 
 use @vesper/check-data::util::{return_vector, take_vector};
+use @vesper/native-backend::packed::{is_mask_bits, is_pair};
 use @vesper/native-backend::scalar::{
     CALL_FLOAT32_PAIR,
     CALL_FLOAT_PAIR,
@@ -241,6 +242,8 @@ use self::machine::{
     OP_XOR_IMMEDIATE,
     OP_XOR_NOT,
     OP_ZERO_EXTEND,
+    PACKED_NAMESPACE,
+    PACKED_PARAMETERS,
     SIMD_BYTES,
     SIMD_CONDITION_SHIFT,
     SIMD_LANE_INDEX_SHIFT,
@@ -420,8 +423,8 @@ const TE_SELECT: u32 = 1;
 const TE_BITSELECT: u32 = 2;
 const TE_FMA: u32 = 3;
 const TE_SELECT_SPECTRE_GUARD: u32 = 4;
-const RMW_ADD: u32 = 1;
-const RMW_SUB: u32 = 2;
+pub const RMW_ADD: u32 = 1;
+pub const RMW_SUB: u32 = 2;
 const RMW_AND: u32 = 3;
 const RMW_NAND: u32 = 4;
 const RMW_OR: u32 = 5;
@@ -444,8 +447,8 @@ const F32_PRECISION: u64 = 24;
 const F64_MINUS_ONE: u64 = 13830554455654793216;
 const F32_MINUS_ONE: u64 = 3212836864;
 // `Ieee32::NAN` and `Ieee64::NAN`.
-const F32_CANONICAL_NAN: u64 = 2143289344;
-const F64_CANONICAL_NAN: u64 = 9221120237041090560;
+pub const F32_CANONICAL_NAN: u64 = 2143289344;
+pub const F64_CANONICAL_NAN: u64 = 9221120237041090560;
 const LANE_I8X16_LOG2: u32 = 4;
 const LANE_PAIR_LOG2: u32 = 1;
 const LANE_QUAD_LOG2: u32 = 2;
@@ -1159,6 +1162,61 @@ fn user_index(ns: u32, index: u32, want: u32) -> u64 {
     if ns != want { ABSENT } else { w(index) }
 }
 
+const PACKED_DESTINATION: u32 = 2;
+
+// Check the instruction number and the exact CLIF signature. Packed
+// stores consume three operands. A mask read returns one scalar.
+fn packed_instruction(
+    inout m.{arity, t.x86, words}: Machine,
+    in f: Func,
+    inout values: Values,
+    inst: u32,
+    sig: u32,
+    code: u64,
+) -> bool {
+    let row = f.inst(inst);
+    let bits = is_mask_bits(code);
+    let params = if bits { 1 } else { PACKED_PARAMETERS };
+    let returns: u64 = if bits { 1 } else { 0 };
+    if !m.t.x86
+        || (!bits && !is_pair(code))
+        || row.cat != Cat::Call
+        || w(row.an) != params
+        || w(row.rn) != returns
+        || param_count(in f, sig) != params
+        || return_count(in f, sig) != returns
+    {
+        return false;
+    }
+    for i in 0..params {
+        let param = param_of(in f, sig, n32(i));
+        if !plain(param) || param.ty != TY_I64 || vty(in f, f.arg(inst, n32(i))) != TY_I64 {
+            return false;
+        }
+    }
+    let left = input(in f, in values, f.arg(inst, 0));
+    if left == ABSENT {
+        return false;
+    }
+    if bits {
+        let result = return_of(in f, sig, 0);
+        let dest = f.result(inst, 0);
+        if !plain(result) || result.ty != TY_I64 || f.value_type(dest) != TY_I64 {
+            return false;
+        }
+        let id = m.append(code, left, 0, 0);
+        values.set_lo(dest, id);
+        return true;
+    }
+    let right = input(in f, in values, f.arg(inst, 1));
+    let destination = input(in f, in values, f.arg(inst, PACKED_DESTINATION));
+    if right == ABSENT || destination == ABSENT {
+        return false;
+    }
+    m.append(code, left, right, destination);
+    true
+}
+
 // `direct_call` of `inst` (a call or a return_call) to import `fref`.
 pub fn direct_call(
     inout m: Machine,
@@ -1171,6 +1229,9 @@ pub fn direct_call(
     let sig = callee.sig;
     let mut target = ABSENT;
     if callee.kind == NameKind::User {
+        if callee.ns == PACKED_NAMESPACE {
+            return packed_instruction(inout m, in f, inout values, inst, sig, w(callee.index));
+        }
         target = user_index(callee.ns, callee.index, FUNCTION_NAMESPACE);
         if target == ABSENT || !m.decl_function_ok(target) {
             return false;
@@ -2712,6 +2773,42 @@ fn x86_dword_shuffle(
     m.append(OP_VECTOR_SHUFFLE_DWORDS, both, both, place)
 }
 
+// SSE2 has PEXTRW and PINSRW. Preserve word pairs when possible and
+// split only the destination words whose two bytes come from different
+// words. This also covers two-register shuffles without SSSE3.
+fn x86_shuffle_words(
+    inout m.{arity, words}: Machine,
+    in mask: Slice[u8],
+    left: u64,
+    right: u64,
+) -> u64 {
+    let mut result = m.append(OP_VECTOR_CONSTANT, 0, 0, 0);
+    for i in 0..(SIMD_BYTES / SHUFFLE_PAIR) {
+        let at = i *% SHUFFLE_PAIR;
+        let lo = widen_u64(mask.try_get(at).unwrap_or(0));
+        let hi = widen_u64(mask.try_get(at +% 1).unwrap_or(0));
+        if lo % SHUFFLE_PAIR == 0 && hi == lo +% 1 {
+            let source = if lo < SIMD_BYTES { left } else { right };
+            let from = (lo % SIMD_BYTES) / SHUFFLE_PAIR;
+            let width = BYTE_BITS *% SHUFFLE_PAIR;
+            let value = m.append(OP_VECTOR_EXTRACT, source, from, width);
+            let mode = wrapping_shl_u64(i, SIMD_LANE_INDEX_SHIFT) | width;
+            result = m.append(OP_VECTOR_INSERT, result, value, mode);
+        } else {
+            for j in 0..SHUFFLE_PAIR {
+                let index = if j == 0 { lo } else { hi };
+                let source = if index < SIMD_BYTES { left } else { right };
+                let value = m.append(OP_VECTOR_EXTRACT, source, index % SIMD_BYTES, BYTE_BITS);
+                let mode = wrapping_shl_u64(at +% j, SIMD_LANE_INDEX_SHIFT) | BYTE_BITS;
+                result = m.append(OP_VECTOR_INSERT, result, value, mode);
+            }
+        }
+    }
+    result
+}
+
+const SHUFFLE_PAIR: u64 = 2;
+
 fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -> u64 {
     let lanes = SIMD_BYTES;
     if mask.len() != lanes {
@@ -2760,6 +2857,9 @@ fn vector_shuffle(inout m: Machine, in mask: Slice[u8], left: u64, right: u64) -
         }
     }
     let x86_shuffle = m.has_x86_shuffle();
+    if m.t.x86 && !x86_shuffle {
+        return x86_shuffle_words(inout m, in mask, left, right);
+    }
     if !m.t.aarch64 && !x86_shuffle {
         return ABSENT;
     }

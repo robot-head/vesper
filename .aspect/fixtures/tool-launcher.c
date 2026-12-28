@@ -1,4 +1,4 @@
-/* Forward the original invocation to the AXL fixture in the source tree. */
+/* Forward the original invocation to the AXL fixture in the mock workspace. */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +19,7 @@ int main(int argc, char **argv) {
         return EXIT_FAILURE;
 
     char *cwd = getcwd(NULL, 0);
-    if (!cwd || chdir(required("VESPER_FIXTURE_SOURCE")) ||
+    if (!cwd || chdir(required("VESPER_FIXTURE_MOCKS")) ||
         setenv("PATH", required("VESPER_FIXTURE_PATH"), 1)) {
         perror("Aspect fixture launcher");
         return EXIT_FAILURE;

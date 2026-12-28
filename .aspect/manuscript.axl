@@ -85,6 +85,9 @@ def _source_errors(ctx, root, source, audits = None, listings = None):
             matches = [item for item in candidates if item.signature == decl.signature]
             if len(matches) != 1:
                 errors.append("Signature mismatch or ambiguous declaration %s in %s" % (decl.qualified, relative))
+            elif len(decl.body) > len(decl.signature) and decl.body != matches[0].body:
+                # A listing may stop at the header; a body it shows is whole.
+                errors.append("Definition body mismatch for %s in %s" % (decl.qualified, relative))
             elif audits != None:
                 names = audits.setdefault(relative[5:-5].replace("/", "."), [])
                 if decl.kind in ["theorem", "lemma"] and matches[0].qualified not in names:
@@ -560,6 +563,7 @@ _URING_BODIES = [
     "pub fn uring_driver_submit(",
     "fn uring_request_index(",
     "fn uring_complete(",
+    "fn uring_harvest(",
     "pub fn uring_driver_poll(",
 ]
 _EXPORT_BASE = "packages/vesper-semver/"
@@ -1924,9 +1928,11 @@ def _dispatch_input(ctx, root, resolver):
     body = _arena_bind(body, "plain(0)", "plain(missing, 0)")
     body = _arena_bind(body, "visit(in a, in g, inout s,", "step(inout s,")
     source = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
-    call = _checker_piece(source, "pub fn call(", "    let mut f = callee_fn(in a, id);")
+    call = _checker_piece(source, "pub fn call(", "    let (node, outer, adopted) = callee_fn(in a, id);")
     head = "pub fn call(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,\n    site: u32,"
     call = _arena_bind(call, head, args.replace("resolve[S]", "dispatch_call[S]") + "\n    seal_name: u32,\n    open_name: u32,")
+    # The expected result is read after dispatch, during argument inference.
+    call = _arena_bind(call, "    expected: Option[u32],\n", "")
     call = _arena_bind(call, ") -> Value {", ") -> (u32, u64, Value) {")
     call = _arena_bind(call, "expr_at(in a, e.a)", "read(e.a)")
     call = _arena_bind(call, "symbol(in a, SEAL)", "seal_name")
@@ -1951,10 +1957,11 @@ def _crossing_input(ctx, root):
     test = _arena_bind(test, "fn_node(in a, s.owner).generics", "caller_generics")
     test = _arena_bind(test, "scoped_facts(in a, in g,", "scoped(")
     test = _arena_bind(test, "annotation(in a,", "annotation(")
-    body = _checker_piece(calls, "        let mut required = if self_arg", "        for j in 0..list_len(in a, f.generics)")
+    body = _checker_piece(calls, "        let mut required = if self_arg", "        for j in 0..binders.len(in a)")
     body = _arena_bind(body, "list_len(in a,", "list_len(in lists,")
     body = _arena_bind(body, "annotation(in a,", "annotation(")
-    body = _arena_bind(body, "requirements(in a, in g,", "requirements(")
+    # At this call site the requirements query closes over the impl binders.
+    body = _arena_bind(body, "call_requirements(in a, in g, f.name, binders, p.ty)", "requirements(f, p.ty)")
     body = _arena_bind(body, "type_name(in a, base_type(in a, p.ty))", "head_name(p.ty)")
     body = _arena_bind(body, "beyond_shape(in a, in g,", "beyond_shape(")
     body = _arena_bind(body, "is_self_name(in a,", "is_self_name(")
@@ -12897,8 +12904,8 @@ _DECISION_CALLS = [
     ("packages/vesper-warp-wheel/src/wheel_api.ves", "match w.check(index, generation) {\n        Option::Some(e) => Option::Some(e),"),
     ("packages/vesper-front/src/parse.ves", "let high = wrapping_u64(magnitude >> 64);"),
     ("packages/vesper-front/src/parse.ves", "suffixed_magnitude_fits(bits, signed, negated, high, wrapping_u64(magnitude))"),
-    ("packages/vesper-cranelift-native/src/bare.ves", "self.outgoing +% home(v)"),
-    ("packages/vesper-cranelift-native/src/bare.ves", "scratch: (outgoing +% (WORD *% f.nvalues())),"),
+    ("packages/vesper-cranelift-native/src/bare.ves", "self.outgoing +% home(self.homes.try_get(w(v)).unwrap_or(v))"),
+    ("packages/vesper-cranelift-native/src/bare.ves", "scratch: (outgoing +% (WORD *% homes.count)),"),
     ("packages/vesper-cranelift-native/src/bare.ves", "let mut next = e.scratch +% home(params);"),
     ("packages/vesper-cranelift-native/src/bare.ves", "next = aligned(next, wrapping_shl_u64(1, slot.align_shift));\n        e.slots.push(next);\n        next = next +% w(slot.size);"),
     ("packages/vesper-cranelift-native/src/bare.ves", "e.frame = aligned(next +% SAVED_REGISTERS, STACK_ALIGNMENT);"),
@@ -13969,6 +13976,12 @@ structure Box (T : Type) where
     _require(not _source_errors(ctx, work, types), "Equivalent header whitespace must pass")
     _require(_source_errors(ctx, work, types.replace("T : Type", "T : Prop")) ==
              ["Signature mismatch or ambiguous declaration Box in lean/Types.lean"], "A changed structure parameter type must fail")
+    _require(_source_errors(ctx, work, types.replace("value : T", "value : Nat")) ==
+             ["Definition body mismatch for Box in lean/Types.lean"], "A changed structure field must fail")
+    _require(_source_errors(ctx, work, types.replace("T := n\n", "T := n + 1\n")) ==
+             ["Definition body mismatch for wrap in lean/Types.lean"], "A changed definition body must fail")
+    _require(not _source_errors(ctx, work, "```lean\n-- lean/Types.lean\ndef wrap (n : Nat) :\n  let T := Nat\n  T\n```\n"),
+             "A header without its body must pass")
     _require(_source_errors(ctx, work, source.replace("Example", "Absent")) == ["Missing Lean source: lean/Absent.lean"], "A missing Lean file must fail")
     _require(_source_errors(ctx, work, source.replace("-- lean/Example.lean\n", "")) ==
              ["Uncited Lean listing at line 1"], "Removing a source citation must fail")
