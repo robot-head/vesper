@@ -91,6 +91,7 @@ use self::projections::{
     projections_sound,
     receiver_projection,
 };
+use self::scopes::ident_byte;
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
 use self::linear::{
     SPAN_WIDTH,
@@ -170,6 +171,17 @@ pub const MOVE_CAUSE_WIDTH: u64 = 4;
 
 // The byte between a binding and a field in the text of a place (`b.f`).
 const PLACE_SEPARATOR: u8 = 46;
+// The source bytes `runs_after` reads.
+const SOURCE_BLOCK_OPEN: u8 = 123;
+const SOURCE_BLOCK_CLOSE: u8 = 125;
+const SOURCE_STRING_QUOTE: u8 = 34;
+const SOURCE_CHAR_QUOTE: u8 = 39;
+const SOURCE_SLASH: u8 = 47;
+const SOURCE_EQUALS: u8 = 61;
+const SOURCE_ARROW_HEAD: u8 = 62;
+// What stands before the name a `let` binds.
+const BINDS_AFTER_LET: Str = "let ";
+const BINDS_AFTER_MUT: Str = "mut ";
 
 // The byte between a vtable stub's trait and method names (`vtable$Trait$method`).
 const VTABLE_SEPARATOR: u8 = 36;
@@ -8359,6 +8371,161 @@ fn element_view_call(in ck: Ck, call: Ex) -> bool {
     element != ck.ctx.types.infer && mode_at(in ck, element, callee.start) != TyMode::Copy
 }
 
+// Whether the source from `from` to `to` can only be reached by way of
+// `from`: it leaves no block that was open at `from` and passes no match arm.
+// Text that would need lexing answers false.
+fn runs_after(in source: Slice[u8], from: u64, to: u64) -> bool {
+    let mut depth: u64 = 0;
+    let mut previous: u8 = 0;
+    for at in from..to {
+        let b = source.try_get(at).unwrap_or(SOURCE_STRING_QUOTE);
+        if b == SOURCE_STRING_QUOTE
+            || b == SOURCE_CHAR_QUOTE
+            || (b == SOURCE_SLASH && previous == SOURCE_SLASH)
+            || (b == SOURCE_ARROW_HEAD && previous == SOURCE_EQUALS)
+        {
+            return false;
+        }
+        if b == SOURCE_BLOCK_OPEN {
+            depth = depth +% 1;
+        } else if b == SOURCE_BLOCK_CLOSE {
+            if depth == 0 {
+                return false;
+            }
+            depth = depth -% 1;
+        }
+        previous = b;
+    }
+    true
+}
+
+// The last place in `source[from..to]` that spells the word `name`, only as
+// the name a `let` binds when `declared`, or NONE64.
+fn last_spelling(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    from: u64,
+    to: u64,
+    declared: bool,
+) -> u64 {
+    let mut found = NONE64;
+    let n = name.len();
+    for at in from..to {
+        if at +% n > to || at +% n > source.len() || !source[at..(at +% n)].eq(in name) {
+            continue;
+        }
+        if at > 0 && ident_byte(source.try_get(at -% 1).unwrap_or(0)) {
+            continue;
+        }
+        if ident_byte(source.try_get(at +% n).unwrap_or(0)) {
+            continue;
+        }
+        if declared
+            && !follows(in source, at, in BINDS_AFTER_LET)
+            && !follows(in source, at, in BINDS_AFTER_MUT)
+        {
+            continue;
+        }
+        found = at;
+    }
+    found
+}
+
+fn follows(in source: Slice[u8], at: u64, in word: Str) -> bool {
+    let n = word.as_bytes().len();
+    at >= n && source[(at -% n)..at].eq(in word.as_bytes())
+}
+
+// The E0303 of a move in a generator. The calls its `next` adds reach past the
+// function and hold every expression, which the move proof reads as the
+// arguments of one call. The next use of the name in the source settles it.
+fn generator_move_finding(
+    inout ck: Ck,
+    in source: Slice[u8],
+    e: u32,
+    root: u32,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    let moved = ck.ex(e);
+    let Option::Some((start, end)) = checked_function_around(in ck, moved.start, moved.end) else {
+        return false;
+    };
+    if moved.kind != E_NAME || moved.end > source.len() || access_pass(inout ck, e) != P_SINK {
+        return false;
+    }
+    let mut generator = false;
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind == E_CALL && call.start <= moved.start && call.end > end {
+            generator = true;
+            break;
+        }
+    }
+    if !generator {
+        return false;
+    }
+    let mut later = NONE32;
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let at = ck.ex(use_id);
+        if at.y == 0
+            && at.start >= moved.end
+            && at.end <= end
+            && (later == NONE32 || at.start < ck.ex_start(later))
+        {
+            later = use_id;
+        }
+        next = id_at(in ck.name_previous, widen_u64(use_id));
+    }
+    if later == NONE32 || assigned_place(in ck, later) != NONE32 {
+        return false;
+    }
+    let used = ck.ex(later);
+    if !runs_after(in source, moved.end, used.start) {
+        return false;
+    }
+    // The source's spelling: `next` renames a local it keeps across a `yield`.
+    let name = source[moved.start..moved.end];
+    // Another mention of the name may bind it anew.
+    if last_spelling(in source, in name, moved.end, used.start, false) != NONE64 {
+        return false;
+    }
+    // The binding the source declares, not one `next` restores.
+    let mut binding_start = last_spelling(in source, in name, start, moved.start, true);
+    let mut binding_end = if binding_start == NONE64 {
+        NONE64
+    } else {
+        binding_start +% name.len()
+    };
+    if binding_start == NONE64 {
+        for i in 0..ck.params.len() {
+            let p = ck.param(i);
+            if p.name == root
+                && p.end <= moved.start
+                && (binding_start == NONE64 || p.start > binding_start)
+            {
+                binding_start = p.start;
+                binding_end = p.end;
+            }
+        }
+    }
+    if binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_MOVED,
+        effect: NONE32,
+        start: used.start,
+        end: used.end,
+        name: ck.ctx.names.intern(in name),
+        binding_start,
+        binding_end,
+        use_start: moved.start,
+        use_end: moved.end,
+    });
+    true
+}
+
 // Whether a checked body may hold an ownership error core typing does
 // not write. `user[i]` marks `params[i]` as a parameter of the source. A
 // function from `generated` on is a generated stub (a bound stub of the
@@ -8371,6 +8538,7 @@ pub fn maybe_ownership_error(
     in proj: Projections,
     generated: u64,
     after: u64,
+    in source: Slice[u8],
 ) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
@@ -8892,6 +9060,9 @@ pub fn maybe_ownership_error(
             // Whatever else the analysis cannot follow here, a move out of a
             // borrowed binding is refused: accepting it frees one buffer twice.
             if borrowed_move_out(inout ck, in user, in spans, e, root, matched, inout found) {
+                continue;
+            }
+            if generator_move_finding(inout ck, in source, e, root, inout found) {
                 continue;
             }
             declined_expr = e;
