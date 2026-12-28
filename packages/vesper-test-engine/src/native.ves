@@ -79,6 +79,7 @@ const SKIPPED_BAZEL_PREFIX: Str = "bazel-";
 const BUILD: Str = "build";
 const RUN: Str = "run";
 const FUEL_OPTION: Str = "--fuel";
+const LINK_SEARCH: Str = "--link-search";
 // What a line of the compiler's own report starts with, and a warning.
 const REPORT_PREFIX: Str = "vesper: ";
 const WARNING_PREFIX: Str = "vesper: warning: ";
@@ -717,6 +718,7 @@ fn build_and_run(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let from = canonicalize_path(in root);
     let copy = joined(in scratch, in PACKAGE_DIRECTORY);
@@ -725,7 +727,7 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
-    harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel)
+    harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel, in search)
 }
 
 // Adds to the package at `copy` the `main` that runs test `name` of its
@@ -737,6 +739,7 @@ fn harness_and_run(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let handled = run_fuel.is_some();
     let (effectful, returned) = match write_harness(in copy, in display, in name, handled, true) {
@@ -745,13 +748,19 @@ fn harness_and_run(
     };
     if let Option::Some(fuel) = run_fuel {
         if !effectful {
-            let answer = run_program(in copy, in MAIN_ENTRY.as_bytes(), fuel, RUN_LIMIT_MS);
+            let answer = run_program(
+                in copy,
+                in MAIN_ENTRY.as_bytes(),
+                fuel,
+                RUN_LIMIT_MS,
+                in search,
+            );
             if let Option::Some(outcome) = answer {
                 return as_evaluated(sink outcome, sink returned);
             }
         }
     }
-    let outcome = build_program(in scratch, in copy);
+    let outcome = build_program(in scratch, in copy, in search);
     // `handled` is a test of a module with `dyn` objects (`run_objects_test`).
     if handled {
         as_evaluated(sink outcome, sink returned)
@@ -819,9 +828,23 @@ fn last_line(in said: Slice[u8]) -> Slice[u8] {
     said[start..to]
 }
 
+// Pass explicit directories to the compiler. Never change the loader
+// environment of the parent process or unrelated commands.
+fn search_options(inout cmd.{args, nul}: ProcCommand, in search: Slice[ChunkSeq[u8]]) {
+    for dir in search {
+        arg(inout cmd, in LINK_SEARCH);
+        arg_bytes(inout cmd, in dir.as_slice());
+    }
+}
+
 // `vesper run` of the package at `copy`; None when it declines the program.
-fn run_program(in copy: Slice[u8], in driver: Slice[u8], fuel: u64, limit: u64) -> Option[Outcome]
-    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn run_program(
+    in copy: Slice[u8],
+    in driver: Slice[u8],
+    fuel: u64,
+    limit: u64,
+    in search: Slice[ChunkSeq[u8]],
+) -> Option[Outcome] eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let compiler = current_exe_bytes();
     let digits = decimal_text(fuel);
     let mut run = command_path(in compiler.as_slice());
@@ -831,6 +854,7 @@ fn run_program(in copy: Slice[u8], in driver: Slice[u8], fuel: u64, limit: u64) 
     arg_bytes(inout run, in driver);
     arg(inout run, in FUEL_OPTION);
     arg_bytes(inout run, in digits.as_slice());
+    search_options(inout run, in search);
     let ran = run_limited(sink run, limit);
     if !ran.started {
         return Option::Some(ended(false, in NO_START, true));
@@ -1540,6 +1564,7 @@ fn guarded_case(
     in entry: Str,
     plan: GatePlan,
     deadline: Deadline,
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let copy = joined(in scratch, in PACKAGE_DIRECTORY);
     let module = if root.is_empty() {
@@ -1586,6 +1611,7 @@ fn guarded_case(
         in driver.as_slice(),
         plan.fuel,
         remaining(deadline, RUN_LIMIT_MS),
+        in search,
     );
     let Option::Some(answer) = result else {
         return not_run(in NO_ASSERTION);
@@ -1622,6 +1648,7 @@ pub fn run_guarded(
     in name: Slice[u8],
     in entry: Str,
     plan: GatePlan,
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(started) = monotonic_nanos() else {
         return not_run(in NO_CLOCK);
@@ -1640,6 +1667,7 @@ pub fn run_guarded(
             in entry,
             plan,
             deadline,
+            in search,
         )
     } with {
         return result => result,
@@ -1653,8 +1681,11 @@ pub fn run_guarded(
 }
 
 // Builds the package at `copy` into `scratch` and runs the program.
-fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
-    eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn build_program(
+    in scratch: Slice[u8],
+    in copy: Slice[u8],
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let compiler = current_exe_bytes();
     let program = joined(in scratch, in PROGRAM);
     let mut build = command_path(in compiler.as_slice());
@@ -1662,6 +1693,7 @@ fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
     arg_bytes(inout build, in copy);
     arg(inout build, in OUTPUT_OPTION);
     arg_bytes(inout build, in program.as_slice());
+    search_options(inout build, in search);
     let built = run_limited(sink build, BUILD_LIMIT_MS);
     if !built.finished || !built.exited || built.code != 0 {
         return Outcome::TestNotRun(build_reason(in built.said.as_slice()));
@@ -1688,9 +1720,13 @@ fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
 
 // Run test `name`, declared in the source `display` of the package at
 // `root`, as a natively built program.
-pub fn run_native(in root: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Outcome
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::None)
+pub fn run_native(
+    in root: Slice[u8],
+    in display: Slice[u8],
+    in name: Slice[u8],
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    test_of_package(in root, in display, in name, Option::None, in search)
 }
 
 // Run test `name` of the source `display` of the package at `root`, whose
@@ -1700,8 +1736,9 @@ pub fn run_objects_test(
     in display: Slice[u8],
     in name: Slice[u8],
     fuel: u64,
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::Some(fuel))
+    test_of_package(in root, in display, in name, Option::Some(fuel), in search)
 }
 
 fn test_of_package(
@@ -1709,12 +1746,13 @@ fn test_of_package(
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
+    in search: Slice[ChunkSeq[u8]],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(scratch) = scratch_new() else {
         return not_run(in NO_SCRATCH);
     };
     let outcome = handle Fail[IoError] in {
-        build_and_run(in scratch.as_slice(), in root, in display, in name, run_fuel)
+        build_and_run(in scratch.as_slice(), in root, in display, in name, run_fuel, in search)
     } with {
         return v => v,
         raise(_e, _k) => not_run(in NO_COPY),
@@ -1725,8 +1763,12 @@ fn test_of_package(
 
 // Run test `name` of the source file `source`, which writes `dyn` objects,
 // with `fuel`, as the one module of a package.
-pub fn run_objects_source(in source: Slice[u8], in name: Slice[u8], fuel: u64) -> Outcome
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn run_objects_source(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    fuel: u64,
+    in search: Slice[ChunkSeq[u8]],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let Option::Some(scratch) = scratch_new() else {
         return not_run(in NO_SCRATCH);
     };
@@ -1744,6 +1786,7 @@ pub fn run_objects_source(in source: Slice[u8], in name: Slice[u8], fuel: u64) -
             in ROOT_MAIN.as_bytes(),
             in name,
             Option::Some(fuel),
+            in search,
         )
     } with {
         return v => v,
