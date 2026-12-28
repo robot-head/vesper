@@ -137,6 +137,8 @@ use self::report::{
 };
 use self::simpulse::{SimPulseResult, run_simpulse};
 use self::source::{
+    CASE_MARKER,
+    MANIFEST,
     Probe,
     Source,
     manifest_name,
@@ -199,7 +201,6 @@ const SYNTAX: Str = "syntax";
 const FIRST_DIAGNOSTIC_OFFSET: u64 = 8;
 const WORD_BYTES: u64 = 8;
 // What a `// @case` row of a test function starts with.
-const CASE_MARKER: Str = "@case";
 
 // A refusal. When the command asked why, `error` holds the reason.
 fn declined_run(in o: Options, in why: Str) -> Run {
@@ -647,6 +648,21 @@ fn package_verdict(
         LoadEnd::LoadFailed(why) => Negative::NegativeFailed(why),
         LoadEnd::LoadRefused(why) => Negative::NegativeFailed(why),
     }
+}
+
+// What the `expect_error` verdicts of the package at `root` depend on besides
+// their own functions: every body and signature of its assembled modules,
+// `whole`, and its manifest.
+fn package_digest(in root: Slice[u8], in whole: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut all: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put_part(inout all, in whole);
+    let manifest = join(in root, in MANIFEST.as_bytes(), false);
+    if let Source::SourceText(text) = read_source(in manifest.as_slice()) {
+        put_part(inout all, in text.as_str().as_bytes());
+    }
+    let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    digest.extend(in key_name(in all.as_slice()).as_bytes());
+    digest
 }
 
 // `negative_case` of a test of a package, in the file `display`. Each check
@@ -1158,9 +1174,11 @@ fn file_step(
         let mut checks = cache_off();
         if !o.cache_dir.is_empty() && !dh_has_vsys(in session) {
             checks.dir.extend(in o.cache_dir.as_slice());
-            if let Option::Some(whole) = dh_session_text(in session) {
-                checks.declarations = source_digest(whole.as_bytes());
-            }
+            match dh_session_text(in session) {
+                Option::Some(whole) =>
+                    checks.declarations = package_digest(in package_root, in whole.as_bytes()),
+                Option::None => checks = cache_off(),
+            };
         }
         for t in selected.as_slice() {
             match package_negative_case(
@@ -1387,7 +1405,7 @@ fn file_step(
                 let mut checks = cache_off();
                 if !dh_has_vsys(in session) {
                     checks.dir.extend(in verdicts.dir.as_slice());
-                    checks.declarations.extend(in verdicts.declarations.as_slice());
+                    checks.declarations = package_digest(in package_root, in joined.as_bytes());
                 }
                 package_negative_case(
                     in package_root,
@@ -2220,14 +2238,17 @@ fn case_overlays(
             },
             Option::None => overlay.extend(in text.as_bytes()),
         };
+        // The wrappers extend the overlay, so they keep what it blanks.
         if has_cases {
-            let ast = parse_tests(in text.as_str());
-            if let Expanded::CasesDone(cases) = expand_cases(in text.as_bytes(), in ast) {
-                if !cases.rows.is_empty() {
-                    overlay = cases.text;
-                    case_rows = cases.rows;
-                    case_names = cases.texts;
-                    changed = true;
+            if let Option::Some(base) = String::from_utf8(in overlay.as_slice()) {
+                let ast = parse_tests(in base.as_str());
+                if let Expanded::CasesDone(cases) = expand_cases(in base.as_bytes(), in ast) {
+                    if !cases.rows.is_empty() {
+                        overlay = cases.text;
+                        case_rows = cases.rows;
+                        case_names = cases.texts;
+                        changed = true;
+                    }
                 }
             }
         }
