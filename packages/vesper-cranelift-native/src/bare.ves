@@ -4,6 +4,7 @@
 // keeps freestanding absolute addresses and Linux PIC relocations distinct.
 use @vesper-std/sugar::guard;
 use self::codes::{
+    AtomicOp,
     Bin,
     BinImm,
     Cv,
@@ -102,6 +103,9 @@ const B_ELEVEN: u32 = 0x800;
 const B_ELEVEN_SHIFT: u32 = 11;
 const B_HIGH: u32 = 0x7e0;
 const B_HIGH_SHIFT: u32 = 20;
+// The displacement's sign, imm[12], which goes to bit 31.
+const B_SIGN: u32 = 0x1000;
+const B_SIGN_SHIFT: u32 = 19;
 const RV_CHUNK: u32 = 10;
 const RV_CHUNK_MASK: u32 = 1023;
 const RV_XLEN: u64 = 64;
@@ -113,7 +117,20 @@ const RV_A1: u32 = RV_A0 + SECOND;
 const RV_A2: u32 = RV_A0 + THIRD;
 const RV_A3: u32 = 13;
 const RV_A4: u32 = 14;
-const ATOMIC_ADD: u32 = 1;
+// The `funct3` bit that turns a `.w` atomic into its `.d` form.
+const AMO_DOUBLE: u32 = 0x1000;
+const WORD32_BYTES: u64 = 4;
+// The byte offset in a word, the word's alignment mask (-4 in 12 bits) and
+// log2 of the bits in a byte.
+const FIELD_OFFSET: u32 = 3;
+const ALIGN_WORD: u32 = 0xffc;
+const BYTE_SHIFT: u32 = 3;
+const RV_A5: u32 = 15;
+const RV_XLEN_LOG2: u32 = 6;
+// Branch displacements, in bytes, inside the byte and halfword loops.
+const NARROW_CAS_EXIT: u32 = 24;
+const NARROW_CAS_RETRY: u32 = 0xffffffe4;
+const NARROW_UPDATE_RETRY: u32 = 0xffffffe8;
 
 enum Rv: _ {
     Addi = 0x13,
@@ -160,7 +177,14 @@ enum Rv: _ {
     AuipcRa = 0x97,
     JalrRa = 0x80e7,
     Fence = 0x0330000f,
-    AmoAddDaqrl = 0x0600302f,
+    // The word forms; `AMO_DOUBLE` makes each one a doubleword operation.
+    AmoAddWaqrl = 0x0600202f,
+    AmoSwapWaqrl = 0x0e00202f,
+    AmoXorWaqrl = 0x2600202f,
+    AmoOrWaqrl = 0x4600202f,
+    AmoAndWaqrl = 0x6600202f,
+    LrWAqrl = 0x1600202f,
+    ScWRl = 0x1a00202f,
     LrDaqrl = 0x1600302f,
     ScDrl = 0x1a00302f,
     // bne a3, a1, +12 (failed comparison); bne a4, zero, -12 (retry)
@@ -380,6 +404,33 @@ fn rv_store(op: u32, src: u32, base: u32, imm: u32) -> u32 {
         | (base << RV_RS1)
         | (src << RV_RS2)
         | ((imm & RV_UPPER) << RV_STORE_SHIFT)
+}
+
+// A B-type branch by `disp` bytes, either way.
+fn rv_branch(op: u32, lhs: u32, rhs: u32, disp: u32) -> u32 {
+    let low = (disp & B_LOW) | wrapping_shr_u32(disp & B_ELEVEN, B_ELEVEN_SHIFT);
+    let high = wrapping_shl_u32(disp & B_HIGH, B_HIGH_SHIFT)
+        | wrapping_shl_u32(disp & B_SIGN, B_SIGN_SHIFT);
+    op | (low << RV_RD) | (lhs << RV_RS1) | (rhs << RV_RS2) | high
+}
+
+// The zero-extending load and the store of `size` bytes.
+fn load_word(size: u64) -> u32 {
+    match size {
+        1 => Rv::Lbu,
+        2 => Rv::Lhu,
+        4 => Rv::Lwu,
+        _ => Rv::Ld,
+    }
+}
+
+fn store_word(size: u64) -> u32 {
+    match size {
+        1 => Rv::Sb,
+        2 => Rv::Sh,
+        4 => Rv::Sw,
+        _ => Rv::Sd,
+    }
 }
 
 fn rv_alu(op: u32, lhs: u32, rhs: u32) -> u32 {
@@ -824,6 +875,9 @@ impl Emitter {
         true
     }
 
+    // Hosted RV64GC atomics of every integer width. The A extension has word
+    // and doubleword operations only, so a byte or halfword updates its
+    // field of the aligned word around it.
     fn atomic(inout self, in f: Func, i: u32, row: InstData) -> bool {
         let store = row.cat == Cat::AtomicStore;
         let ty = if store {
@@ -831,15 +885,16 @@ impl Emitter {
         } else {
             row.ty
         };
-        if ty != TY_I64
+        if !self.integer(ty)
             || (row.flags & MemFlag::BigEndian) != 0
             || !self.read(in f, FIRST, f.arg(i, if store { SECOND } else { FIRST }))
         {
             return false;
         }
+        let size = bytes(ty);
         if row.cat == Cat::AtomicLoad {
             self.push(Rv::Fence);
-            self.push(rv_i(Rv::Ld, RV_A0, RV_A0, 0));
+            self.push(rv_i(load_word(size), RV_A0, RV_A0, 0));
             self.push(Rv::Fence);
             return true;
         }
@@ -848,19 +903,108 @@ impl Emitter {
         }
         if store {
             self.push(Rv::Fence);
-            self.push(rv_store(Rv::Sd, RV_A1, RV_A0, 0));
+            self.push(rv_store(store_word(size), RV_A1, RV_A0, 0));
             self.push(Rv::Fence);
-        } else if row.cat == Cat::AtomicRmw && row.op == ATOMIC_ADD {
-            self.push(rv_alu(Rv::AmoAddDaqrl, RV_A0, RV_A1));
+        } else if row.cat == Cat::AtomicRmw {
+            return self.atomic_update(row.op, ty);
         } else if row.cat == Cat::AtomicCas && self.read(in f, THIRD, f.arg(i, THIRD)) {
-            self.push(rv_r(Rv::LrDaqrl, RV_A3, RV_A0, 0));
-            self.push(Rv::CasMismatch);
-            self.push(rv_r(Rv::ScDrl, RV_A4, RV_A0, RV_A2));
-            self.push(Rv::CasRetry);
-            self.push(rv_i(Rv::Addi, RV_A0, RV_A3, 0));
+            self.atomic_compare_exchange(ty);
         } else {
             return false;
         }
+        true
+    }
+
+    // The address is in a0 and the operand in a1; a0 receives the old value.
+    fn atomic_update(inout self.{body.bytes, rv}, op: u32, ty: u32) -> bool {
+        let size = bytes(ty);
+        if size < WORD32_BYTES {
+            return self.narrow_update(op, ty);
+        }
+        let amo = match op {
+            // RV64A has no subtraction: it adds the negation.
+            AtomicOp::Add | AtomicOp::Sub => Rv::AmoAddWaqrl,
+            AtomicOp::And => Rv::AmoAndWaqrl,
+            AtomicOp::Or => Rv::AmoOrWaqrl,
+            AtomicOp::Xor => Rv::AmoXorWaqrl,
+            AtomicOp::Xchg => Rv::AmoSwapWaqrl,
+            _ => return false,
+        };
+        if op == AtomicOp::Sub {
+            self.push(rv_r(Rv::Sub, RV_A1, 0, RV_A1));
+        }
+        let width = if size == WORD { AMO_DOUBLE } else { 0 };
+        self.push(rv_alu(amo | width, RV_A0, RV_A1));
+        true
+    }
+
+    // The address is in a0, the expected value in a1 and the replacement in
+    // a2; a0 receives the old value.
+    fn atomic_compare_exchange(inout self.{body.bytes, linux, rv}, ty: u32) {
+        let size = bytes(ty);
+        if size < WORD32_BYTES {
+            self.narrow_field(ty);
+            self.push(rv_r(Rv::Sll, RV_A2, RV_A2, RV_T0));
+            self.push(rv_r(Rv::And, RV_A2, RV_A2, RV_A5));
+            self.push(rv_r(Rv::LrWAqrl, RV_A3, RV_A0, 0));
+            self.push(rv_r(Rv::And, RV_A4, RV_A3, RV_A5));
+            self.push(rv_branch(Rv::Bne, RV_A4, RV_A1, NARROW_CAS_EXIT));
+            self.push(rv_r(Rv::Xor, RV_A4, RV_A3, RV_A2));
+            self.push(rv_r(Rv::And, RV_A4, RV_A4, RV_A5));
+            self.push(rv_r(Rv::Xor, RV_A4, RV_A4, RV_A3));
+            self.push(rv_r(Rv::ScWRl, RV_A4, RV_A0, RV_A4));
+            self.push(rv_branch(Rv::Bne, RV_A4, 0, NARROW_CAS_RETRY));
+            self.push(rv_r(Rv::Srl, RV_A0, RV_A3, RV_T0));
+            return;
+        }
+        let word = size == WORD32_BYTES;
+        if word {
+            // `lr.w` sign-extends the word it loads.
+            self.extend(SECOND, ty, true);
+        }
+        self.push(rv_r(if word { Rv::LrWAqrl } else { Rv::LrDaqrl }, RV_A3, RV_A0, 0));
+        self.push(Rv::CasMismatch);
+        self.push(rv_r(if word { Rv::ScWRl } else { Rv::ScDrl }, RV_A4, RV_A0, RV_A2));
+        self.push(Rv::CasRetry);
+        self.push(rv_i(Rv::Addi, RV_A0, RV_A3, 0));
+    }
+
+    // Turn the address in a0 into its aligned word, with the field's shift
+    // in t0 and its mask in a5, and move the operand in a1 into the field.
+    fn narrow_field(inout self.{body.bytes, rv}, ty: u32) {
+        self.push(rv_i(Rv::Andi, RV_T0, RV_A0, FIELD_OFFSET));
+        self.push(rv_i(Rv::Slli, RV_T0, RV_T0, BYTE_SHIFT));
+        self.push(rv_i(Rv::Andi, RV_A0, RV_A0, ALIGN_WORD));
+        self.imm(RV_A5 -% RV_A0, wrapping_shl_u64(1, n32(lane_bits(ty))) -% 1);
+        self.push(rv_r(Rv::Sll, RV_A5, RV_A5, RV_T0));
+        self.push(rv_r(Rv::Sll, RV_A1, RV_A1, RV_T0));
+        self.push(rv_r(Rv::And, RV_A1, RV_A1, RV_A5));
+    }
+
+    // An `lr.w`/`sc.w` loop that changes one byte or halfword of a word.
+    fn narrow_update(inout self.{body.bytes, rv}, op: u32, ty: u32) -> bool {
+        let combine = match op {
+            AtomicOp::Add => Rv::Add,
+            AtomicOp::Sub => Rv::Sub,
+            AtomicOp::And => Rv::And,
+            AtomicOp::Or => Rv::Or,
+            AtomicOp::Xor => Rv::Xor,
+            AtomicOp::Xchg => 0,
+            _ => return false,
+        };
+        self.narrow_field(ty);
+        self.push(rv_r(Rv::LrWAqrl, RV_A3, RV_A0, 0));
+        if op == AtomicOp::Xchg {
+            self.push(rv_i(Rv::Addi, RV_A4, RV_A1, 0));
+        } else {
+            self.push(rv_r(combine, RV_A4, RV_A3, RV_A1));
+        }
+        self.push(rv_r(Rv::Xor, RV_A4, RV_A4, RV_A3));
+        self.push(rv_r(Rv::And, RV_A4, RV_A4, RV_A5));
+        self.push(rv_r(Rv::Xor, RV_A4, RV_A4, RV_A3));
+        self.push(rv_r(Rv::ScWRl, RV_A4, RV_A0, RV_A4));
+        self.push(rv_branch(Rv::Bne, RV_A4, 0, NARROW_UPDATE_RETRY));
+        self.push(rv_r(Rv::Srl, RV_A0, RV_A3, RV_T0));
         true
     }
 
@@ -1550,11 +1694,10 @@ impl Emitter {
                 self.store(SECOND, self.value_home(f.result(i, SECOND)));
                 return true;
             }
-            if r.cat == Cat::Unary && r.op == Un::Ineg {
-                self.push(rv_r(Rv::Sltu, RV_A2, 0, RV_A0));
-                self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
-                self.push(rv_r(Rv::Sub, RV_A1, 0, RV_A1));
-                self.push(rv_r(Rv::Sub, RV_A1, RV_A1, RV_A2));
+            if r.cat == Cat::Unary {
+                if !self.wide_unary(r.op) {
+                    return false;
+                }
             } else if r.cat == Cat::Binary
                 || r.cat == Cat::Icmp
                 || r.cat == Cat::IcmpImm
@@ -1599,6 +1742,56 @@ impl Emitter {
         let at = self.value_home(f.result(i, FIRST));
         self.store(FIRST, at);
         self.store(SECOND, at +% self.upper);
+        true
+    }
+
+    // A one-operand operation on the pair in a0 (low) and a1 (high).
+    fn wide_unary(inout self.{body.bytes, rv}, op: u32) -> bool {
+        if op == Un::Ineg {
+            self.push(rv_r(Rv::Sltu, RV_A2, 0, RV_A0));
+            self.push(rv_r(Rv::Sub, RV_A0, 0, RV_A0));
+            self.push(rv_r(Rv::Sub, RV_A1, 0, RV_A1));
+            self.push(rv_r(Rv::Sub, RV_A1, RV_A1, RV_A2));
+        } else if op == Un::Bnot {
+            self.push(rv_i(Rv::Xori, RV_A0, RV_A0, RV_IMM_MASK));
+            self.push(rv_i(Rv::Xori, RV_A1, RV_A1, RV_IMM_MASK));
+        } else if op == Un::Popcnt {
+            self.push(rv_i(Rv::Addi, RV_A3, RV_A1, 0));
+            if !self.population_count() {
+                return false;
+            }
+            self.push(rv_i(Rv::Addi, RV_A4, RV_A0, 0));
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A3, 0));
+            if !self.population_count() {
+                return false;
+            }
+            self.push(rv_r(Rv::Add, RV_A0, RV_A0, RV_A4));
+            self.push(rv_i(Rv::Addi, RV_A1, 0, 0));
+        } else if op == Un::Clz || op == Un::Ctz {
+            // The half counted first is the high one for leading zeroes.
+            let leading = op == Un::Clz;
+            self.push(rv_i(Rv::Addi, RV_A3, if leading { RV_A0 } else { RV_A1 }, 0));
+            if leading {
+                self.push(rv_i(Rv::Addi, RV_A0, RV_A1, 0));
+            }
+            if !self.count_zeroes(leading, TY_I64) {
+                return false;
+            }
+            self.push(rv_i(Rv::Addi, RV_A4, RV_A0, 0));
+            self.push(rv_i(Rv::Addi, RV_A0, RV_A3, 0));
+            if !self.count_zeroes(leading, TY_I64) {
+                return false;
+            }
+            // Add the second count only when the first half was all zeroes:
+            // a count of 64 is the only one with bit 6 set.
+            self.push(rv_i(Rv::Srli, RV_A2, RV_A4, RV_XLEN_LOG2));
+            self.push(rv_r(Rv::Sub, RV_A2, 0, RV_A2));
+            self.push(rv_r(Rv::And, RV_A0, RV_A0, RV_A2));
+            self.push(rv_r(Rv::Add, RV_A0, RV_A0, RV_A4));
+            self.push(rv_i(Rv::Addi, RV_A1, 0, 0));
+        } else {
+            return false;
+        }
         true
     }
 
