@@ -32,14 +32,17 @@ use self::refs::{
     at_u64,
     before,
     clause_name,
+    contextual,
     cursor_new,
     first_from,
     identifier,
     kind_of,
     range_of,
+    refs_local_uses,
     refs_scan,
     refs_symbol,
     role_of,
+    spans_new,
     spelled_alike,
     spells,
     token_at,
@@ -82,13 +85,15 @@ pub fn rename_target(
     Option::Some(Target { symbol, token })
 }
 
-// Words the lexer reads as names and the grammar as more.
+// Words the lexer reads as names and the grammar as more. `escrow` is a name
+// in some places and a keyword where a parameter stands.
 fn reserved(in name: Slice[u8]) -> bool {
     name.eq(in "_".as_bytes())
         || name.eq(in "as".as_bytes())
         || name.eq(in "break".as_bytes())
         || name.eq(in "const".as_bytes())
         || name.eq(in "continue".as_bytes())
+        || name.eq(in "escrow".as_bytes())
         || name.eq(in "for".as_bytes())
         || name.eq(in "ghost".as_bytes())
         || name.eq(in "interface".as_bytes())
@@ -114,11 +119,13 @@ fn declared_kind(in name: Slice[u8]) -> u8 {
     }
 }
 
-// The kind of the one identifier `name` spells, else 0.
+// The kind of the one identifier `name` spells, else 0. A contextual word the
+// grammar reads as a name is a lower-case one.
 fn name_kind(in name: Slice[u8]) -> u8 {
     let mut diags = diags_new();
     let tokens = lex(in name, inout diags);
-    let kind = tokens.kind.try_get(0).unwrap_or(0);
+    let word = tokens.kind.try_get(0).unwrap_or(0);
+    let kind = if contextual(word) { TK_LOWER } else { word };
     if (kind != TK_UPPER && kind != TK_LOWER)
         || token_start(in tokens, 0) != 0
         || token_end(in tokens, 0) != name.len()
@@ -405,14 +412,17 @@ pub fn rename_put_edits(
         written = true;
         put(inout r#out, in "{\"newText\":");
         let mut text = ChunkSeq::new[u8]();
+        // The other side of a shorthand keeps the spelling the source gives
+        // it, `r#` and all.
+        let written_as = src[start..at_u64(in spans.end.as_slice(), i)];
         if !shorthand(in scan, token) {
             text.extend(in new);
         } else if field {
             text.extend(in new);
             text.extend(in ": ".as_bytes());
-            text.extend(in old);
+            text.extend(in written_as);
         } else {
-            text.extend(in old);
+            text.extend(in written_as);
             text.extend(in ": ".as_bytes());
             text.extend(in new);
         }
@@ -462,6 +472,51 @@ test {
     fn test_a_raw_or_contextual_name_takes_a_plain_one() -> bool {
         rename_name_problem(in "fn".as_bytes(), in "f".as_bytes()).is_empty()
             && rename_name_problem(in "state".as_bytes(), in "s".as_bytes()).is_empty()
+    }
+
+    fn test_a_contextual_word_is_a_new_name() -> bool {
+        rename_name_problem(in "x".as_bytes(), in "state".as_bytes()).is_empty()
+            && rename_name_problem(in "x".as_bytes(), in "handle".as_bytes()).is_empty()
+            && !rename_name_problem(in "x".as_bytes(), in "escrow".as_bytes()).is_empty()
+    }
+
+    // The bytes of the edits that rename the local at byte `at` of `text`.
+    fn renamed(in text: Str, at: u64, in new: Str) -> ChunkSeq[u8] {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        let mut edits = ChunkSeq::new[u8]();
+        let limit: u64 = 4096;
+        if let Option::Some(target) = rename_target(in scan, in src, at, in root) {
+            let mut spans = spans_new();
+            refs_local_uses(in scan, in src, in target.symbol, inout spans);
+            let _whole = rename_put_edits(
+                inout edits,
+                in scan,
+                in src,
+                in spans,
+                in target.symbol.name.as_slice(),
+                in new.as_bytes(),
+                false,
+                limit,
+            );
+        }
+        edits
+    }
+
+    fn test_a_raw_shorthand_keeps_its_field_as_written() -> bool {
+        let text = "fn f(r#fn: u64) -> S {\n    S { r#fn }\n}\n";
+        let edits = renamed(in text, 8, in "value");
+        holds(in edits.as_slice(), in "r#fn: value".as_bytes())
+    }
+
+    fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        for i in 0..text.len() {
+            if i +% part.len() <= text.len() && text[i..(i +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
     }
 
     fn test_a_path_may_have_space_before_its_separator() -> bool {

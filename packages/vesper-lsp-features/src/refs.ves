@@ -35,6 +35,7 @@ use self::json::{CLOSE_BRACE, ITEM_SEPARATOR, put, put_range, put_string};
 use self::nav::{
     E_BLOCK,
     E_CLOSURE,
+    E_FIELD,
     E_FOR,
     E_HANDLE,
     E_MATCH,
@@ -53,6 +54,8 @@ use self::nav::{
 pub const NO_TOKEN_INDEX: u64 = 4294967295;
 // An absent child in the syntax tree.
 const NO_NODE: u32 = 4294967295;
+// The clause of a handler that lowering puts first: `return`.
+const RETURN_CLAUSE: u64 = 0;
 
 // Token kinds (@vesper/front kinds.ves) this analysis tells apart.
 const TK_COMMENT: u8 = 1;
@@ -295,7 +298,7 @@ fn add_tokens(inout scan.{end, kind, role, start}: Scan, in tokens: Tokens) {
 
 // Words the parser reads as a name wherever it does not read them as a
 // keyword.
-fn contextual(kind: u8) -> bool {
+pub fn contextual(kind: u8) -> bool {
     kind == k_state()
         || kind == k_reap()
         || kind == k_escrow()
@@ -785,19 +788,45 @@ fn bind_expression(inout scan: Scan, in src: Slice[u8], in ast: Ast, id: u32) {
             widen_u64(body.end),
         );
     } else if node.kind == E_HANDLE {
+        // An empty scope still records the state's declaring token.
         if node.b != NO_NODE {
-            let body = expr_at(in ast, node.d);
-            bind_pattern(inout scan, in src, in ast, node.b, widen_u64(body.start), end);
+            bind_pattern(inout scan, in src, in ast, node.b, end, end);
         }
         for i in 0..list_len(in ast, node.e) {
             let clause = clause_at(in ast, list_at(in ast, node.e, i));
             let body = expr_at(in ast, clause.body);
+            // The state is in scope in the operation clauses, behind the
+            // names their patterns declare.
+            if node.b != NO_NODE && i != RETURN_CLAUSE {
+                let mut from = widen_u64(body.start);
+                if list_len(in ast, clause.pats) != 0 {
+                    let first = list_at(in ast, clause.pats, 0);
+                    from = widen_u64(pat_at(in ast, first).start);
+                }
+                bind_pattern(inout scan, in src, in ast, node.b, from, widen_u64(body.end));
+            }
             for k in 0..list_len(in ast, clause.pats) {
                 let pat = list_at(in ast, clause.pats, k);
                 let from = widen_u64(pat_at(in ast, pat).start);
                 bind_pattern(inout scan, in src, in ast, pat, from, widen_u64(body.end));
             }
         }
+    } else if node.kind == E_FIELD {
+        let receiver = expr_at(in ast, node.a);
+        mark_labelled_operation(inout scan, start, widen_u64(receiver.end), end);
+    }
+}
+
+// `x::op` of the capability label `x`, which lowering reads as the field
+// `x.op`: the operation names no item of a module `x`.
+fn mark_labelled_operation(inout scan: Scan, start: u64, receiver_end: u64, end: u64) {
+    let receiver = first_from(in scan, start);
+    let operation = receiver +% 2;
+    if kind_of(in scan, receiver +% 1) == TK_COLON_COLON
+        && at_u64(in scan.end.as_slice(), receiver) == receiver_end
+        && at_u64(in scan.end.as_slice(), operation) == end
+    {
+        scan.role.try_set(operation, ROLE_MEMBER);
     }
 }
 
@@ -968,6 +997,12 @@ pub fn local_of(in scan: Scan, in src: Slice[u8], i: u64) -> u64 {
         }
     }
     found
+}
+
+// Whether token `i` declares or names a local binding, a generic parameter
+// among them.
+pub fn refs_is_local(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
+    local_of(in scan, in src, i) != NO_TOKEN_INDEX
 }
 
 // Whether the module declares the item `name` at its top level.
@@ -1225,6 +1260,15 @@ fn add_span(inout spans: Spans, in scan: Scan, i: u64, declares: bool, alias: bo
     spans.alias.push(alias);
 }
 
+fn declares_again(in scan: Scan, i: u64) -> bool {
+    for k in 0..scan.alias_token.len() {
+        if at_u64(in scan.alias_token.as_slice(), k) == i {
+            return true;
+        }
+    }
+    false
+}
+
 // The uses of the local `symbol`, its declaration first.
 pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inout spans: Spans) {
     for i in 0..scan.kind.len() {
@@ -1234,7 +1278,8 @@ pub fn refs_local_uses(in scan: Scan, in src: Slice[u8], in symbol: Symbol, inou
             && spelled_alike(in scan, in src, i, symbol.token)
             && local_of(in scan, in src, i) == symbol.token
         {
-            add_span(inout spans, in scan, i, false, false);
+            // A later alternative of an or-pattern declares the name again.
+            add_span(inout spans, in scan, i, declares_again(in scan, i), false);
         }
     }
 }
@@ -1649,6 +1694,59 @@ test {
     fn test_or_patterns_declare_one_binding() -> bool {
         let text = "fn f(e: E) -> u64 {\n    match e {\n        E::A(x) | E::B(x) => x,\n    }\n}\n";
         uses_at(in text, 47) == 3 && uses_at(in text, 57) == 3
+    }
+
+    // The declarations among the uses of the local at byte `at` of `text`.
+    fn declarations_at(in text: Str, at: u64) -> u64 {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        let Option::Some(symbol) = refs_symbol(in scan, in src, at, in root) else {
+            return 0;
+        };
+        let mut spans = spans_new();
+        refs_local_uses(in scan, in src, in symbol, inout spans);
+        let mut count: u64 = 0;
+        for k in 0..spans.declares.len() {
+            if spans.declares.try_get(k).unwrap_or(false) {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    fn test_each_alternative_declares() -> bool {
+        let text = "fn f(e: E) -> u64 {\n    match e {\n        E::A(x) | E::B(x) => x,\n    }\n}\n";
+        declarations_at(in text, 47) == 2
+    }
+
+    fn test_a_handler_state_is_not_in_scope_in_the_body() -> bool {
+        let text = "fn n() -> i64 { 1 }\n\nfn g() -> i64 {\n    handle c: C state n = 0 in {\n        n()\n    } with {\n        next(resume) => resume(n, n),\n    }\n}\n";
+        uses_at(in text, 3) == 2 && uses_at(in text, 59) == 3
+    }
+
+    fn test_a_labelled_operation_is_not_an_item() -> bool {
+        let text = "fn read() {}\n\nfn g() eff [io: Input] {\n    io::read();\n    self::read();\n}\n";
+        uses_at(in text, 3) == 2
+    }
+
+    fn test_a_bare_variant_is_no_binding_and_a_generic_is() -> bool {
+        let text = "enum E {\n    A,\n    B,\n}\n\nfn f(e: E) -> u64 {\n    match e {\n        A => 1,\n        B => 2,\n    }\n}\n\nfn g[A](x: A) -> A {\n    x\n}\n";
+        let src = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        let mut bindings: u64 = 0;
+        let mut others: u64 = 0;
+        for i in 0..scan.kind.len() {
+            if identifier(in scan, i) && spells(in scan, in src, i, in "A".as_bytes()) {
+                if refs_is_local(in scan, in src, i) {
+                    bindings = bindings +% 1;
+                } else {
+                    others = others +% 1;
+                }
+            }
+        }
+        // The variant and its pattern, then the generic and its two uses.
+        bindings == 3 && others == 2
     }
 
     fn test_raw_identifiers_are_the_same_name() -> bool {
