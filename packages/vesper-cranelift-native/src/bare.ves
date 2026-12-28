@@ -1,7 +1,9 @@
-// Scalar code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA definition
-// gets a stable stack home, and block arguments move in parallel via scratch
-// homes. A call can therefore clobber every argument register. This path
-// keeps freestanding absolute addresses and Linux PIC relocations distinct.
+// Scalar code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA value lives
+// in a stack home, and block arguments move in parallel via scratch homes. A
+// call can therefore clobber every argument register. Linux RV64GC shares homes
+// between values whose lives don't overlap (`slots.ves`); the freestanding
+// targets give each value its own. This path keeps freestanding absolute
+// addresses and Linux PIC relocations distinct.
 use @vesper-std/sugar::guard;
 use self::codes::{
     AtomicOp,
@@ -23,6 +25,7 @@ use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NONE, NameKind, n
 use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
 use self::machine_ops::RMW_SUB;
 use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
+use self::slots::{own_homes, shared_homes};
 use self::types::{
     TY_F32,
     TY_F64,
@@ -393,6 +396,8 @@ struct Emitter {
     labels: ChunkSeq[u64],
     jumps: ChunkSeq[Jump],
     slots: ChunkSeq[u64],
+    // Each value's home number.
+    homes: ChunkSeq[u32],
     outgoing: u64,
     scratch: u64,
     upper: u64,
@@ -495,7 +500,7 @@ fn outgoing_bytes(in f: Func) -> u64 {
 
 impl Emitter {
     fn value_home(in self, v: u32) -> u64 {
-        self.outgoing +% home(v)
+        self.outgoing +% home(self.homes.try_get(w(v)).unwrap_or(v))
     }
 
     fn integer(in self, ty: u32) -> bool {
@@ -2812,6 +2817,11 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
     } else {
         0
     };
+    let homes = if target == BareTarget::Rv64Linux {
+        shared_homes(in f, entry)
+    } else {
+        own_homes(in f)
+    };
     let mut e = Emitter {
         rv: target != BareTarget::Arm64,
         linux: target == BareTarget::Rv64Linux,
@@ -2823,9 +2833,10 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
         labels: ChunkSeq::new[u64](),
         jumps: ChunkSeq::new[Jump](),
         slots: ChunkSeq::new[u64](),
+        homes: homes.slot,
         outgoing,
         upper: 0,
-        scratch: (outgoing +% (WORD *% f.nvalues())),
+        scratch: (outgoing +% (WORD *% homes.count)),
         frame: 0,
         far,
     };
