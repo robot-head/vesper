@@ -13,7 +13,7 @@ compact writer (`json.ves`) rather than `@vesper/serde`.
 | Proof-lens models | `lsp_proof_models` | `proof.ves`, `proof_types.ves`, `lean.ves` |
 | Lens ownership facts and live linear obligations | `lsp_lens_facts` | `ownership.ves` |
 | The repaired Lens view of syntax-damaged source | `lsp_lens_repair` | `repair.ves` |
-| Lens views of semantic-error and repaired text and their queries (outstanding obligations at the cut, poisoned bindings, member completion, signatures, method ranking) | `lsp_lens_view` | `ownership.ves` |
+| Lens views of semantic-error and repaired text and their queries (outstanding obligations at the cut, poisoned bindings, member completion over methods and struct fields, signatures, method ranking) | `lsp_lens_view` | `ownership.ves` |
 | The Lens request layer: poison notices and Lens metadata, completion items, obligation hover text, inlay hints | `lsp_lens_requests` | `ownership.ves` |
 | Proof code lenses, proof ledgers, `vesper.proofAudit` results and `vesper/proofStatus` notices | `lsp_proof_lenses` | `proof_lenses.ves` |
 | Lens request bookkeeping: debouncer, pending requests, cancel tokens | `lsp_lens_state` | `lens_state.ves` |

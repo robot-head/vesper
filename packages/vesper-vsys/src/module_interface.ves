@@ -1,0 +1,251 @@
+// The `interface` declarations of a `sys module`. A value of an interface is a
+// resource that holds a non-null pointer to a COM object, whose first word
+// points at the object's table of methods. It has the methods of its interface
+// and of every base, and `Name::iid()`, its id as the module's `Guid`.
+// `module_library` writes the wrappers.
+use self::module_error::{ModuleError, SysRefusal, refuse_name};
+use self::module_ir::{
+    MAX_CHAIN,
+    SYS_NONE,
+    SysErrorContract,
+    SysFun,
+    SysGroup,
+    SysModuleIr,
+    SysName,
+    SysScalar,
+    SysStruct,
+    SysStructKind,
+    SysTypeKind,
+    field_at,
+    fun_at,
+    group_at,
+    no_name,
+    struct_at,
+    type_at,
+};
+use self::module_memory::RELEASE_SLOT;
+use self::module_names::{name_is, same_name};
+use self::module_target::{SysTarget, resolve_scalar, scalar_bytes};
+
+// The `c struct` an `iid` is a value of.
+const GUID_NAME: Str = "Guid";
+pub const GUID_BYTES: u64 = 16;
+// The conversions a resource has in `sys::<module>`, an interface's included.
+pub const AS_RAW: Str = "as_raw";
+pub const INTO_RAW: Str = "into_raw";
+pub const FROM_RAW: Str = "from_raw";
+pub const IID_NAME: Str = "iid";
+// The digits of an id, `8-4-4-4-12`.
+pub const ASCII_HYPHEN: u8 = 45;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_LOWER_CASE_BIT: u8 = 32;
+const HEX_LETTER_FIRST: u8 = 10;
+const HEX_RADIX: u8 = 16;
+// The bytes of the three integers an id starts with, which `Guid` holds
+// least significant byte first. The eight bytes after them are in order.
+const FIRST_INTEGER_END: u64 = 4;
+const SECOND_INTEGER_END: u64 = 6;
+const THIRD_INTEGER_END: u64 = 8;
+const BYTE_BITS: u64 = 8;
+
+// The indices in `ir.funs` of the methods of the interface at `group` and of
+// its bases, the root's first.
+pub fn interface_methods(in ir: SysModuleIr, group: u64) -> ChunkSeq[u64] {
+    let mut chain: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut current = group;
+    for _ in 0..MAX_CHAIN {
+        if current == SYS_NONE {
+            break;
+        }
+        chain.push(current);
+        current = group_at(in ir, current).base;
+    }
+    let mut methods: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut depth = chain.len();
+    while depth > 0 {
+        depth = depth -% 1;
+        let range = group_at(in ir, chain.try_get(depth).unwrap_or(0)).methods;
+        for m in range.start..(range.start +% range.count) {
+            methods.push(m);
+        }
+    }
+    methods
+}
+
+// Whether `fun` is the method an interface's `drop` calls.
+pub fn releases(fun: SysFun) -> bool {
+    fun.slot == RELEASE_SLOT
+}
+
+// Whether the module declares an interface.
+pub fn has_interfaces(in ir: SysModuleIr) -> bool {
+    for i in 0..ir.groups.len() {
+        if group_at(in ir, i).interface {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `fun` is a method of an interface.
+pub fn is_method(in ir: SysModuleIr, fun: SysFun) -> bool {
+    fun.group < ir.groups.len() && group_at(in ir, fun.group).interface
+}
+
+// The module's `c struct Guid`, when it is 16 bytes of unsigned integers, or
+// arrays of them, with no gap.
+pub fn guid_struct(in ir: SysModuleIr, target: SysTarget) -> Option[SysStruct] {
+    for i in 0..ir.structs.len() {
+        let item = struct_at(in ir, i);
+        if !name_is(in ir, item.name, in GUID_NAME) {
+            continue;
+        }
+        if item.kind != SysStructKind::YsCStruct || item.size != GUID_BYTES {
+            return Option::None;
+        }
+        let mut at: u64 = 0;
+        for f in item.fields.start..(item.fields.start +% item.fields.count) {
+            let field = field_at(in ir, f);
+            let node = type_at(in ir, field.ty);
+            let array = node.kind == SysTypeKind::YtArray;
+            let element = if array {
+                type_at(in ir, node.inner)
+            } else {
+                node
+            };
+            let unsigned = element.kind == SysTypeKind::YtInteger
+                && is_unsigned(resolve_scalar(element.scalar, target));
+            if !unsigned || field.offset != at {
+                return Option::None;
+            }
+            let count = if array { node.length } else { 1 };
+            at = at +% (count *% scalar_bytes(element.scalar, target));
+        }
+        return if at == GUID_BYTES {
+            Option::Some(item)
+        } else {
+            Option::None
+        };
+    }
+    Option::None
+}
+
+fn is_unsigned(scalar: SysScalar) -> bool {
+    match scalar {
+        SysScalar::YcU8 | SysScalar::YcU16 | SysScalar::YcU32 | SysScalar::YcU64 => true,
+        _ => false,
+    }
+}
+
+// Refuses an interface whose chain repeats a method's name or takes one the
+// compiler declares, or that has no method of the form `fn release() -> u32` in the release slot,
+// and a module with an interface and no `Guid`.
+pub fn check_interfaces(in ir: SysModuleIr, target: SysTarget) eff [Fail[ModuleError]] {
+    for i in 0..ir.groups.len() {
+        let group = group_at(in ir, i);
+        if !group.interface {
+            continue;
+        }
+        if guid_struct(in ir, target).is_none() {
+            return refuse_name(SysRefusal::YrInterfaceGuid, group.span, group.name);
+        }
+        check_chain(in ir, group, i, target);
+    }
+}
+
+fn check_chain(in ir: SysModuleIr, group: SysGroup, index: u64, target: SysTarget)
+    eff [Fail[ModuleError]] {
+    let methods = interface_methods(in ir, index);
+    let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
+    let mut released = false;
+    for m in methods {
+        let fun = fun_at(in ir, m);
+        if name_is(in ir, fun.name, in AS_RAW)
+            || name_is(in ir, fun.name, in INTO_RAW)
+            || name_is(in ir, fun.name, in FROM_RAW)
+            || name_is(in ir, fun.name, in IID_NAME)
+            || declared(in ir, in names.as_slice(), fun.name)
+        {
+            return refuse_name(SysRefusal::YrDuplicateName, fun.span, fun.name);
+        }
+        names.push(fun.name);
+        if releases(fun) {
+            let result = type_at(in ir, fun.result);
+            released = fun.params.count == 0
+                && fun.contract == SysErrorContract::YeTotal
+                && result.kind == SysTypeKind::YtInteger
+                && resolve_scalar(result.scalar, target) == SysScalar::YcU32;
+        }
+    }
+    if !released {
+        return refuse_name(SysRefusal::YrInterfaceRelease, group.span, group.name);
+    }
+}
+
+fn declared(in ir: SysModuleIr, in names: Slice[SysName], name: SysName) -> bool {
+    for i in 0..names.len() {
+        if same_name(in ir, names.try_get(i).unwrap_or(no_name()), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// The value of the hexadecimal digit `byte`.
+fn hex_value(byte: u8) -> u8 {
+    if byte >= ASCII_ZERO && byte <= ASCII_NINE {
+        return byte -% ASCII_ZERO;
+    }
+    let lower = byte | ASCII_LOWER_CASE_BIT;
+    (lower -% ASCII_LOWER_A) +% HEX_LETTER_FIRST
+}
+
+// The 16 bytes in memory of the id `iid`, which `module_check` has validated.
+pub fn iid_bytes(in ir: SysModuleIr, iid: SysName) -> ChunkSeq[u8] {
+    let mut read: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut high: u8 = 0;
+    let mut half = false;
+    for i in iid.start..iid.end {
+        let byte = ir.arena.try_get(i).unwrap_or(0);
+        if byte == ASCII_HYPHEN {
+            continue;
+        }
+        if half {
+            read.push((high *% HEX_RADIX) +% hex_value(byte));
+        } else {
+            high = hex_value(byte);
+        }
+        half = !half;
+    }
+    let mut memory: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    append_reversed(inout memory, in read.as_slice(), 0, FIRST_INTEGER_END);
+    append_reversed(inout memory, in read.as_slice(), FIRST_INTEGER_END, SECOND_INTEGER_END);
+    append_reversed(inout memory, in read.as_slice(), SECOND_INTEGER_END, THIRD_INTEGER_END);
+    for i in THIRD_INTEGER_END..GUID_BYTES {
+        memory.push(read.try_get(i).unwrap_or(0));
+    }
+    memory
+}
+
+fn append_reversed(inout into: ChunkSeq[u8], in from: Slice[u8], start: u64, end: u64) {
+    let mut i = end;
+    while i > start {
+        i = i -% 1;
+        into.push(from.try_get(i).unwrap_or(0));
+    }
+}
+
+// The integer of `count` bytes of `memory` at `start`, least significant first.
+pub fn integer_at(in memory: Slice[u8], start: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    let mut i = count;
+    while i > 0 {
+        i = i -% 1;
+        let byte = memory.try_get(start +% i).unwrap_or(0);
+        value = wrapping_shl_u64(value, wrapping_u32(BYTE_BITS)) | widen_u64(byte);
+    }
+    value
+}
