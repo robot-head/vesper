@@ -4,6 +4,8 @@ use @vesper/stage2::{
     ForeignSource,
     LibraryFront,
     load_lint_graph_compact,
+    load_lint_graph_generated,
+    GeneratedModule,
     ModuleOverlay,
     lint_override_dir,
     load_lint_overlay,
@@ -19,6 +21,7 @@ use @vesper/stage2::{
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use @vesper/cli-commands::fmt::lint_candidate_formats;
+use @vesper/driver-front::source_overlays;
 use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::host::{
     HostSession,
@@ -51,6 +54,7 @@ use @vesper/driver-front::host::{
 use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
 use @vesper/driver-front::lint_sugar::{LintSugarGraph, empty_lint_sugar_graph};
 use @vesper/driver-front::load::{
+    GENERATED_OVERLAY_PREFIX,
     GraphRead,
     LintPackageSugarCatalog,
     SourceOverlay,
@@ -871,6 +875,7 @@ pub fn lint_package_paths(
     capacity: u64,
     budget: u64,
     in manifest: Slice[u8],
+    in generated: Slice[u8],
     inout buffers.{
         authority_complete,
         checked_sessions,
@@ -889,7 +894,7 @@ pub fn lint_package_paths(
         in root,
         in target,
         windows,
-        sink ChunkSeq::new[SourceOverlay](),
+        source_overlays(in generated),
         budget,
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
@@ -1160,11 +1165,18 @@ fn compact_sugar_catalog(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    in generated: Slice[u8],
 ) -> ChunkSeq[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
     let mut kept = ChunkSeq::with_capacity[LintPackageSugarCatalog](1);
     let base = stage2_heap_mark();
     let mut session = host_session_new();
-    let loaded = match load_lint_package_sugar_catalog(inout session, in root, in target, windows) {
+    let loaded = match load_lint_package_sugar_catalog(
+        inout session,
+        in root,
+        in target,
+        windows,
+        source_overlays(in generated),
+    ) {
         Option::Some(catalog) => catalog,
         Option::None => {
             stage2_heap_reset(base);
@@ -1184,6 +1196,32 @@ fn compact_sugar_catalog(
     kept
 }
 
+// The generated modules among `records`, the overlays that mount them, as the
+// compiler's loader takes them.
+fn generated_modules(in records: Slice[u8]) -> Option[ChunkSeq[GeneratedModule]] {
+    let width = GENERATED_OVERLAY_PREFIX.len();
+    let mut modules = ChunkSeq::new[GeneratedModule]();
+    for overlay in source_overlays(in records) {
+        let path = overlay.path.as_slice();
+        if path.len() <= width {
+            return Option::None;
+        }
+        let name = String::from_utf8(in path[width..path.len()])?;
+        let source = String::from_utf8(in overlay.text.as_slice())?;
+        // The steps' effect bounds are checked before the modules are handed
+        // to lint, which lowers them like any source.
+        modules.push(
+            sink GeneratedModule {
+                path: name,
+                source,
+                step_effects: String::new(),
+                package_ceiling: String::new(),
+            },
+        );
+    }
+    Option::Some(modules)
+}
+
 pub fn compiler_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -1192,6 +1230,7 @@ pub fn compiler_paths(
     capacity: u64,
     fix: bool,
     in checked_sessions: Slice[HostSession],
+    in generated: Slice[u8],
     inout error: ChunkSeq[u8],
 ) -> Option[CompilerGraph] eff [Ffi[StdFs]] {
     let mut os = match source_os(!target.is_empty(), in target) {
@@ -1206,10 +1245,16 @@ pub fn compiler_paths(
     let sugar_catalog = if fix {
         ChunkSeq::new[LintPackageSugarCatalog]()
     } else {
-        compact_sugar_catalog(in root, in target, windows)
+        compact_sugar_catalog(in root, in target, windows, in generated)
     };
     let mut discovered = lint_discovery(in root, in os.as_slice(), in target);
-    let encoded = match load_lint_graph_compact(in root, in os.as_slice(), in discovered) {
+    let loaded = if generated.is_empty() {
+        load_lint_graph_compact(in root, in os.as_slice(), in discovered)
+    } else {
+        let modules = generated_modules(in generated)?;
+        load_lint_graph_generated(in root, in os.as_slice(), in discovered, in modules)
+    };
+    let encoded = match loaded {
         Option::Some(bytes) => bytes,
         Option::None => return Option::None,
     };

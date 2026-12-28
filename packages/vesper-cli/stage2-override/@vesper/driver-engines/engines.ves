@@ -38,6 +38,7 @@ use @vesper/cli-commands::fmt::{lint_candidate_formats, lint_candidate_stable};
 use @vesper/driver-front::{editor_sys_triple, lint_verified_source};
 use @vesper/driver-front::host::{HostSession, LintGraphCheck, stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
+use @vesper/driver-front::load::GENERATED_OVERLAY_PREFIX;
 use @vesper/lint-engine::{
     GeneratedSnapshot,
     LintDocument,
@@ -169,6 +170,9 @@ pub fn lint_run(
     json: bool,
     has_config: bool,
     in config: Slice[u8],
+    // The records that mount the modules a package's `[[codegen]]` steps
+    // generated, for a report over that package.
+    in generated: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
@@ -377,6 +381,7 @@ pub fn lint_run(
             json,
             fix,
             semver_safe,
+            in generated,
         );
     }
     let report_only = !fix;
@@ -484,6 +489,7 @@ pub fn lint_run(
             json,
             false,
             false,
+            in generated,
         );
     }
     let provenance = if fix {
@@ -1302,6 +1308,7 @@ fn lint_batch(
     json: bool,
     fix: bool,
     semver_safe: bool,
+    in generated: Slice[u8],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     let mut no_parent = false;
     let mut directory = parent(in manifest, windows, inout no_parent);
@@ -1331,6 +1338,7 @@ fn lint_batch(
                 lint_report_limit()
             },
             in manifest_file.bytes.as_slice(),
+            in generated,
             inout buffers,
         )
     };
@@ -1347,6 +1355,7 @@ fn lint_batch(
             MAX_LINT_PATH_BYTES,
             lint_report_limit(),
             in manifest_file.bytes.as_slice(),
+            in generated,
             inout buffers,
         );
         kind = match retry {
@@ -1409,6 +1418,7 @@ fn lint_batch(
             MAX_LINT_PATH_BYTES,
             fix && !rewriting,
             in buffers.checked_sessions.as_slice(),
+            in generated,
             inout buffers.error,
         ) {
             Option::Some(compiler) => compiler,
@@ -1480,9 +1490,11 @@ fn lint_batch(
     let mut unused = ChunkSeq::new[u8]();
     unused.extend(in buffers.unused.as_slice());
     let mut narrowed = false;
+    // Generated modules are part of the graph but not of the report.
+    let mut unreported: u64 = 0;
     for i in 0..count {
         // One manifest diagnostic per capability, even in multi-file packages.
-        if selected.is_empty() && i != 0 {
+        if selected.is_empty() && i != unreported {
             buffers.unused.clear();
         }
         let size = paths.as_slice().try_read_u64_le(at).unwrap_or(0);
@@ -1491,6 +1503,13 @@ fn lint_batch(
         // The package graph joins the Unix root component and the first
         // name with a separator. WASI preopens require a single leading /.
         let display = paths[start..at];
+        if is_generated(in display) {
+            unreported = unreported +% 1;
+            if kind == PackagePaths::LintPathsCompiler {
+                at = at +% COMPILER_RANGE_BYTES;
+            }
+            continue;
+        }
         let skip_root_separator = !policy_only && doubled_root(in root, in display, windows);
         let raw_path = paths[
             if skip_root_separator {
@@ -1576,7 +1595,8 @@ fn lint_batch(
             if report.partial {
                 partial_files = partial_files +% 1;
             }
-            append_batch_report(inout details, in path, in retained[0..report.bytes], json, i);
+            let place = i -% unreported;
+            append_batch_report(inout details, in path, in retained[0..report.bytes], json, place);
             continue;
         }
         let failure = lint_fix_file(
@@ -1748,12 +1768,19 @@ fn lint_batch(
         json,
         inout details,
         partial_files,
-        count,
+        count -% unreported,
         edits.len(),
         denied,
         in root,
         in manifest,
     )
+}
+
+// Whether a module of the package graph is one `[[codegen]]` generated, which
+// is no file the user can change.
+fn is_generated(in shown: Slice[u8]) -> bool {
+    let width = GENERATED_OVERLAY_PREFIX.len();
+    shown.len() > width && shown[0..width].eq(in GENERATED_OVERLAY_PREFIX.as_bytes())
 }
 
 // Whether the package graph joined the Unix root and the first name with a
@@ -1785,6 +1812,12 @@ fn lint_module_paths(
         let size = paths.try_read_u64_le(at).unwrap_or(0);
         let start = at +% LINT_WORD_BYTES;
         at = start +% size;
+        if is_generated(in paths[start..at]) {
+            if compiler_ranges {
+                at = at +% COMPILER_RANGE_BYTES;
+            }
+            continue;
+        }
         let skip = doubled_root(in root, in paths[start..at], windows);
         let path = normalize_batch_path(
             in paths[
@@ -1852,7 +1885,7 @@ const DOT: u8 = 46;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
 // Why a package with `[[codegen]]` steps has no checked graph to lint.
-const CODEGEN_UNLINTED: Str = "package lint requires a checked package graph (assembly failed; package lint does not run [[codegen]] steps yet)";
+const CODEGEN_UNLINTED: Str = "package lint requires a checked package graph (assembly failed; lint runs [[codegen]] steps only for the package directory, without --fix or --isolated)";
 const MAX_LINT_PATH_BYTES: u64 = 1048576;
 const MAX_LINT_CONFIG_BYTES: u64 = 65536;
 const MAX_LINT_CONFIG_PATH_BYTES: u64 = 4096;
