@@ -7,6 +7,9 @@ use @vesper-std/sugar::guard;
 use @vesper/ast::Ast;
 use @vesper/cli-commands::join;
 use @vesper/driver-front::load::SourceOverlay;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_count, token_start};
 use @vesper/test-runner::source::{Expanded, discover_input, expand_cases, function_of};
 use self::evaluate::parse_tests;
 use self::source::{CASE_MARKER, Source, read_source, source_display, source_path, walk_below};
@@ -26,8 +29,13 @@ const SOURCE_DIRECTORY_PREFIX: Str = "src/";
 const EXPECT_ERROR: Str = "expect_error";
 const NEWLINE_BYTE: u8 = 10;
 const SPACE_BYTE: u8 = 32;
-const SLASH_BYTE: u8 = 47;
-const AT_BYTE: u8 = 64;
+const OPEN_PAREN_BYTE: u8 = 40;
+const CLOSE_PAREN_BYTE: u8 = 41;
+const SEMICOLON_BYTE: u8 = 59;
+const OPEN_BRACKET_BYTE: u8 = 91;
+const CLOSE_BRACKET_BYTE: u8 = 93;
+const OPEN_BRACE_BYTE: u8 = 123;
+const CLOSE_BRACE_BYTE: u8 = 125;
 
 // A source file of a package that declares `expect_error` tests.
 pub struct NegativeFile {
@@ -181,23 +189,21 @@ pub fn negative_file_at(in files: Slice[NegativeFile], in display: Slice[u8]) ->
     Option::None
 }
 
-// `text` with each function item of `drop` blanked, its attribute lines too,
-// so what is left keeps its lines and offsets.
+// `text` with each function item of `drop` blanked, its attributes too, so
+// what is left keeps its lines and offsets.
 pub fn without_items(in text: Slice[u8], in a: Ast, in drop: Slice[u64]) -> ChunkSeq[u8] {
     let mut kept = ChunkSeq::new[u8]();
     kept.extend(in text);
+    if drop.is_empty() {
+        return kept;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in text, inout diagnostics);
     for index in drop {
         guard let Option::Some(item) = function_of(in a, index) else {
             continue;
         };
-        let mut from = line_start(in text, widen_u64(item.start));
-        while from > 0 {
-            let above = line_start(in text, from -% 1);
-            if !is_attribute_line(in text[above..from]) {
-                break;
-            }
-            from = above;
-        }
+        let from = attributes_start(in text, in tokens, widen_u64(item.start));
         for i in from..widen_u64(item.end) {
             if text.try_get(i).unwrap_or(NEWLINE_BYTE) != NEWLINE_BYTE {
                 let _ = kept.try_set(i, SPACE_BYTE);
@@ -207,25 +213,30 @@ pub fn without_items(in text: Slice[u8], in a: Ast, in drop: Slice[u64]) -> Chun
     kept
 }
 
-// Where the line that holds byte `at` of `text` starts.
-fn line_start(in text: Slice[u8], at: u64) -> u64 {
-    let mut from = at;
-    while from > 0 && text.try_get(from -% 1).unwrap_or(NEWLINE_BYTE) != NEWLINE_BYTE {
-        from = from -% 1;
+// Where the function that starts at `at` begins with its attributes: after the
+// last `{`, `}` or `;` before it that no parentheses or brackets hold. What
+// lies between is its attributes and comments, on its line or above it.
+fn attributes_start(in text: Slice[u8], in tokens: Tokens, at: u64) -> u64 {
+    let mut from: u64 = 0;
+    let mut depth: u64 = 0;
+    for i in 0..token_count(in tokens) {
+        let start = token_start(in tokens, i);
+        if start >= at {
+            break;
+        }
+        // A string or comment token starts with its quote or slash.
+        let first = text.try_get(start).unwrap_or(NEWLINE_BYTE);
+        if first == OPEN_PAREN_BYTE || first == OPEN_BRACKET_BYTE {
+            depth = depth +% 1;
+        } else if (first == CLOSE_PAREN_BYTE || first == CLOSE_BRACKET_BYTE) && depth > 0 {
+            depth = depth -% 1;
+        } else if depth == 0
+            && (first == OPEN_BRACE_BYTE || first == CLOSE_BRACE_BYTE || first == SEMICOLON_BYTE)
+        {
+            from = start +% 1;
+        }
     }
     from
-}
-
-// Whether `line` starts, after its indentation, an attribute or a comment.
-fn is_attribute_line(in line: Slice[u8]) -> bool {
-    for i in 0..line.len() {
-        let b = line.try_get(i).unwrap_or(NEWLINE_BYTE);
-        if b == SPACE_BYTE {
-            continue;
-        }
-        return b == AT_BYTE || b == SLASH_BYTE;
-    }
-    false
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {

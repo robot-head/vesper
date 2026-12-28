@@ -11,6 +11,24 @@ const VMID_8_BYTES: u64 = 1;
 const VMID_16_BYTES: u64 = 2;
 const VMID_32_BYTES: u64 = 4;
 const BITS_PER_BYTE: u64 = 8;
+// The four five-atom packets, each pattern named from its oldest atom, which
+// is its lowest bit.
+const F5_NEEEE: u64 = 0x1e;
+const F5_NNNNN: u64 = 0x00;
+const F5_NENEN: u64 = 0x0a;
+const F5_ENENE: u64 = 0x15;
+const F5_ATOMS: u64 = 5;
+// The addresses an exact-match packet can name.
+const ADDRESS_HISTORY: u64 = 3;
+// The bits of a Trace Info packet's control field that announce its sections,
+// in the order the sections follow. The last is one the decoder only skips.
+const PLCTL_INFO: u64 = 0x01;
+const PLCTL_KEY: u64 = 0x02;
+const PLCTL_SPEC: u64 = 0x04;
+const PLCTL_CYCT: u64 = 0x08;
+const PLCTL_WINDOW: u64 = 0x10;
+// The most bytes of one section.
+const PLCTL_SECTION_BYTES: u64 = 5;
 const CONTEXT_HAS_VMID: u8 = 0x40;
 const CONTEXT_HAS_ID: u8 = 0x80;
 const CONTEXT_ID_BYTES: u64 = 4;
@@ -259,6 +277,25 @@ fn push_address(
     st.has_h0 = true;
     st.h0_addr = address;
     st.h0_isa = clone_isa(in isa);
+}
+
+// A Trace Info packet starts the address history again, at zero.
+fn zero_history(
+    inout st.{
+        h0_addr,
+        h0_isa,
+        h1_addr,
+        h1_isa,
+        h2_addr,
+        h2_isa,
+        has_h0,
+        has_h1,
+        has_h2
+    }: EteDecoder,
+) {
+    for _ in 0..ADDRESS_HISTORY {
+        push_address(inout st, 0, in InstructionSet::Is0);
+    }
 }
 
 fn latest_addr(in st: EteDecoder) -> u64 {
@@ -548,38 +585,46 @@ fn decode_packet(
         let mut f1: u64 = 0;
         let mut f2: u64 = 0;
         let mut f3: u64 = 0;
-        if (plctl & 1) != 0 {
-            let r = match uleb(in bytes, (at +% len), 5, offset) {
+        if (plctl & PLCTL_INFO) != 0 {
+            let r = match uleb(in bytes, (at +% len), PLCTL_SECTION_BYTES, offset) {
                 Result::Ok(v) => v,
                 Result::Err(e) => return Result::Err(e),
             };
             f0 = r.value;
             len = len +% r.len;
         }
-        if (plctl & 2) != 0 {
-            let r = match uleb(in bytes, (at +% len), 5, offset) {
+        if (plctl & PLCTL_KEY) != 0 {
+            let r = match uleb(in bytes, (at +% len), PLCTL_SECTION_BYTES, offset) {
                 Result::Ok(v) => v,
                 Result::Err(e) => return Result::Err(e),
             };
             f1 = r.value;
             len = len +% r.len;
         }
-        if (plctl & 4) != 0 {
-            let r = match uleb(in bytes, (at +% len), 5, offset) {
+        if (plctl & PLCTL_SPEC) != 0 {
+            let r = match uleb(in bytes, (at +% len), PLCTL_SECTION_BYTES, offset) {
                 Result::Ok(v) => v,
                 Result::Err(e) => return Result::Err(e),
             };
             f2 = r.value;
             len = len +% r.len;
         }
-        if (plctl & 8) != 0 {
-            let r = match uleb(in bytes, (at +% len), 5, offset) {
+        if (plctl & PLCTL_CYCT) != 0 {
+            let r = match uleb(in bytes, (at +% len), PLCTL_SECTION_BYTES, offset) {
                 Result::Ok(v) => v,
                 Result::Err(e) => return Result::Err(e),
             };
             f3 = r.value;
             len = len +% r.len;
         }
+        if (plctl & PLCTL_WINDOW) != 0 {
+            let r = match uleb(in bytes, (at +% len), PLCTL_SECTION_BYTES, offset) {
+                Result::Ok(v) => v,
+                Result::Err(e) => return Result::Err(e),
+            };
+            len = len +% r.len;
+        }
+        zero_history(inout st);
         r#out.push(EteElementAt {
             offset,
             element: EteElement::TraceInfo { info: f0, key: f1, spec: f2, cyct: f3 },
@@ -764,15 +809,15 @@ fn decode_packet(
     }
     if (h >= 0xd5 && h <= 0xd7) || h == 0xf5 {
         let pattern: u64 = if h == 0xf5 {
-            0x0f
+            F5_NEEEE
         } else if h == 0xd5 {
-            0x00
+            F5_NNNNN
         } else if h == 0xd6 {
-            0x0a
+            F5_NENEN
         } else {
-            0x15
+            F5_ENENE
         };
-        emit_atoms(inout r#out, offset, pattern, 5);
+        emit_atoms(inout r#out, offset, pattern, F5_ATOMS);
         return Result::Ok(1);
     }
     if (h >= 0xc0 && h <= 0xd4) || (h >= 0xe0 && h <= 0xf4) {
@@ -904,5 +949,86 @@ pub fn decode_configured(
     match first_async(in bytes) {
         Result::Ok(at) => decode_from(in bytes, at, width),
         Result::Err(e) => Result::Err(e),
+    }
+}
+
+test {
+    // The atoms of one packet as a pattern, the oldest atom in the lowest bit.
+    // `ATOMS_REFUSED` if the decoder refuses the stream.
+    const ATOMS_REFUSED: u64 = 1000;
+
+    fn atoms_of(header: u8) -> u64 {
+        let mut bytes = ChunkSeq::new[u8]();
+        for _ in 0..11 {
+            bytes.push(0);
+        }
+        bytes.push(0x80);
+        bytes.push(header);
+        let elements = match decode_elements(in bytes.as_slice()) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return ATOMS_REFUSED,
+        };
+        let mut pattern: u64 = 0;
+        let mut bit: u64 = 1;
+        for i in 0..elements.len() {
+            if let Option::Some(e) = elements.try_get(i) {
+                if let EteElement::Atom {
+                    executed
+                } = e.element {
+                    if executed {
+                        pattern = pattern | bit;
+                    }
+                    bit = bit +% bit;
+                }
+            }
+        }
+        pattern
+    }
+
+    // The last address `bytes` yields after the alignment sync, else one.
+    fn last_address(in packets: Slice[u8]) -> u64 {
+        let mut bytes = ChunkSeq::new[u8]();
+        for _ in 0..async_len() -% 1 {
+            bytes.push(0x00);
+        }
+        bytes.push(0x80);
+        bytes.extend(in packets);
+        let mut last: u64 = 1;
+        match decode_elements(in bytes.as_slice()) {
+            Result::Ok(elements) => for i in 0..elements.len() {
+                if let Option::Some(e) = elements.try_get(i) {
+                    if let EteElement::Address {
+                        address,
+                        isa: _
+                    } = e.element {
+                        last = address;
+                    }
+                }
+            },
+            Result::Err(_) => last = 2,
+        }
+        last
+    }
+
+    fn test_trace_info_starts_the_address_history_again() -> bool {
+        // A 64-bit address, a Trace Info packet, then a short address.
+        let packets: [u8; 15] = [
+            0x01, 0x00, 0x9d, 0x00, 0x08, 0x00, 0x08, 0x00, 0x80, 0xff, 0xff, 0x01, 0x00, 0x95,
+            0x08,
+        ];
+        last_address(in packets[0..15]) == 0x20
+    }
+
+    fn test_trace_info_window_section_is_skipped() -> bool {
+        // Trace Info with a window section, then the address 0x401000.
+        let packets: [u8; 8] = [0x01, 0x10, 0x05, 0x9a, 0x00, 0x08, 0x40, 0x00];
+        last_address(in packets[0..8]) == 0x401000
+    }
+
+    fn test_five_atom_packets_read_the_oldest_atom_first() -> bool {
+        atoms_of(0xf5) == 0x1e
+            && atoms_of(0xd5) == 0x00
+            && atoms_of(0xd6) == 0x0a
+            && atoms_of(0xd7) == 0x15
     }
 }

@@ -33,13 +33,13 @@ use self::{
     ent,
     fnv,
     link,
-    lookup,
     min_u64,
     node,
     put,
     put_type_name,
     put_u64,
     render_error,
+    text_eq,
     unlink,
 };
 
@@ -127,6 +127,12 @@ struct P {
     current: u32,
     current_is_array: bool,
     current_path: ChunkSeq[Part],
+    // The keyed entries, found by container and key: open addressing over
+    // entry ids, NONE in an empty slot. `owners[e]` is entry `e`'s container
+    // and `keys` how many slots are taken.
+    index: ChunkSeq[u32],
+    owners: ChunkSeq[u32],
+    keys: u64,
 }
 
 // ---------------------------------------------------------- errors
@@ -1540,9 +1546,94 @@ fn set_span(inout p.{nodes}: P, id: u32, s: u64, e: u64) {
     p.nodes.try_set(widen_u64(id), n);
 }
 
+// The first size of `P.index`; a size is a power of two.
+const INDEX_SLOTS: u64 = 64;
+// The factor the index grows by; a power of two, so a size stays one.
+const INDEX_GROWTH: u64 = 2;
+// At least this many slots for each key, so that a search meets an empty slot.
+const SLOTS_PER_KEY: u64 = 2;
+// The multiplier that spreads container ids over the slots.
+const OWNER_MIX: u64 = 0x9e3779b97f4a7c15;
+
+fn home_slot(owner: u32, hash: u64, slots: u64) -> u64 {
+    (hash ^ (widen_u64(owner) *% OWNER_MIX)) & (slots -% 1)
+}
+
+fn next_slot(at: u64, slots: u64) -> u64 {
+    (at +% 1) & (slots -% 1)
+}
+
+fn slot_at(in index: ChunkSeq[u32], at: u64) -> u32 {
+    match index.try_get(at) {
+        Option::Some(e) => e,
+        Option::None => NONE,
+    }
+}
+
+fn place(inout index: ChunkSeq[u32], owner: u32, hash: u64, e: u32) {
+    let slots = index.len();
+    let mut at = home_slot(owner, hash, slots);
+    while slot_at(in index, at) != NONE {
+        at = next_slot(at, slots);
+    }
+    index.try_set(at, e);
+}
+
+// Grows the index and places every keyed entry again.
+fn grow_index(inout p.{index, owners, ents}: P) {
+    let slots = if p.index.is_empty() {
+        INDEX_SLOTS
+    } else {
+        p.index.len() *% INDEX_GROWTH
+    };
+    p.index.clear();
+    for _ in 0..slots {
+        p.index.push(NONE);
+    }
+    for i in 0..p.ents.len() {
+        let e = wrapping_u32(i);
+        let x = ent(in p.ents, e);
+        if x.has_key {
+            place(inout p.index, slot_at(in p.owners, i), x.hash, e);
+        }
+    }
+}
+
+// The entry of table `c` with key `k`, or NONE: `lookup` without the walk
+// along the table. An unlinked entry has no key, so it is passed over.
+fn find(in p.{index, owners, ents, text}: P, c: u32, k: Part) -> u32 {
+    let slots = p.index.len();
+    if slots == 0 {
+        return NONE;
+    }
+    let mut at = home_slot(c, k.hash, slots);
+    loop {
+        let e = slot_at(in p.index, at);
+        if e == NONE {
+            break;
+        }
+        let x = ent(in p.ents, e);
+        if x.has_key
+            && slot_at(in p.owners, widen_u64(e)) == c
+            && x.hash == k.hash
+            && text_eq(in p.text, x.koff, x.klen, k.koff, k.klen)
+        {
+            return e;
+        }
+        at = next_slot(at, slots);
+    }
+    NONE
+}
+
 // Pushes an entry (keyed by part `k`, or keyless) for `child`, and links
 // it into container `c`.
-fn add_entry(inout p.{ents, nodes}: P, c: u32, keyed: bool, k: Part, child: u32) -> u32 {
+fn add_entry(
+    inout p.{ents, index, keys, nodes, owners}: P,
+    c: u32,
+    keyed: bool,
+    k: Part,
+    child: u32,
+) -> u32 {
     let e = wrapping_u32(p.ents.len());
     p.ents.push(Ent {
         has_key: keyed,
@@ -1555,6 +1646,15 @@ fn add_entry(inout p.{ents, nodes}: P, c: u32, keyed: bool, k: Part, child: u32)
         next: NONE,
     });
     link(inout p.nodes, inout p.ents, c, e);
+    p.owners.push(c);
+    if keyed {
+        p.keys = p.keys +% 1;
+        if p.keys *% SLOTS_PER_KEY > p.index.len() {
+            grow_index(inout p);
+        } else {
+            place(inout p.index, c, k.hash, e);
+        }
+    }
     e
 }
 
@@ -1966,7 +2066,7 @@ fn descend_inline(inout p: P, root: u32, from: u64, to: u64) -> u32 {
     let mut t = root;
     for i in from..to {
         let k = part_at(in p.path.as_slice(), i);
-        let e = lookup(in p.nodes, in p.ents, in p.text, t, k);
+        let e = find(in p, t, k);
         if e == NONE {
             let mut n = empty_node(K_INLINE);
             n.implicit = true;
@@ -2012,7 +2112,7 @@ fn table_from_pairs(inout p: P, root: u32, pair_base: u64) -> bool {
         if tn.dotted == (len == 1) {
             return dup_key_err(inout p, leaf);
         }
-        let e = lookup(in p.nodes, in p.ents, in p.text, t, leaf);
+        let e = find(in p, t, leaf);
         if e != NONE {
             let x = ent(in p.ents, e);
             return dup_key_err(
@@ -2059,7 +2159,7 @@ fn descend(
     let mut t = table;
     for i in from..to {
         let k = part_at(in path.as_slice(), i);
-        let e = lookup(in p.nodes, in p.ents, in p.text, t, k);
+        let e = find(in p, t, k);
         if e == NONE {
             let mut n = empty_node(K_TABLE);
             n.implicit = true;
@@ -2128,7 +2228,7 @@ fn on_keyval(inout p: P, base: u64, v: u32) -> bool {
     if tn.dotted == (n == 1) {
         return dup_key_err(inout p, leaf);
     }
-    let e = lookup(in p.nodes, in p.ents, in p.text, t, leaf);
+    let e = find(in p, t, leaf);
     if e != NONE {
         let x = ent(in p.ents, e);
         fresh(inout p);
@@ -2181,7 +2281,7 @@ fn finalize_table(inout p: P, in s: Slice[u8]) -> bool {
         return false;
     }
     let k = part_at(in path.as_slice(), n -% 1);
-    let e = lookup(in p.nodes, in p.ents, in p.text, parent, k);
+    let e = find(in p, parent, k);
     if p.current_is_array {
         let mut a = NONE;
         if e == NONE {
@@ -2221,7 +2321,7 @@ fn start_table(inout p: P, in s: Slice[u8], base: u64, hs: u64, he: u64, is_arra
         return false;
     }
     let k = part_at(in path.as_slice(), n -% 1);
-    let e = lookup(in p.nodes, in p.ents, in p.text, parent, k);
+    let e = find(in p, parent, k);
     if is_array {
         if e == NONE {
             let a = new_node(inout p, empty_node(K_AOT));
@@ -2399,6 +2499,9 @@ pub fn parse_document(in s: Slice[u8]) -> Doc {
         current: 0,
         current_is_array: false,
         current_path: ChunkSeq::new[Part](),
+        index: ChunkSeq::new[u32](),
+        owners: ChunkSeq::new[u32](),
+        keys: 0,
     };
     p.root = new_table(inout p);
     let mut cur_table = empty_node(K_TABLE);

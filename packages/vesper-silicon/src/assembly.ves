@@ -1,0 +1,140 @@
+// Stack usage of a structured assembly entry (§16.7, §27.5). The verifier
+// measured each routine while following its CFG, so no prologue decoding or
+// inference about register values from opcodes is needed here.
+use @vesper/vasm::{Assembly, symbol_named};
+
+pub copy enum AssemblyBound {
+    AssemblyDepth(u64),
+    AssemblyMissingEntry,
+    AssemblyUnknownDepth,
+    AssemblyRecursive,
+    AssemblyUnboundedCall,
+    AssemblyIsrSuspension,
+    AssemblyOverBudget,
+}
+
+copy struct Visit {
+    frame: u64,
+    edge: u64,
+    deepest: u64,
+}
+
+// The top of the work list represents the last active call. An already
+// measured callee costs its maximum just once along a path. This avoids
+// recursion on the host even for very deep graphs in the input.
+pub fn stack_bound(
+    in assembly: Assembly,
+    target: u64,
+    in name: Str,
+    interrupt: bool,
+    exception_bytes: u64,
+    limit: u64,
+) -> AssemblyBound {
+    let Option::Some(index) = symbol_named(in assembly, target, in name.as_bytes()) else {
+        return AssemblyBound::AssemblyMissingEntry;
+    };
+    let Option::Some(symbol) = assembly.symbols.try_get(index) else {
+        return AssemblyBound::AssemblyMissingEntry;
+    };
+    let root = match symbol.frame {
+        Option::Some(id) => id,
+        Option::None => return AssemblyBound::AssemblyUnknownDepth,
+    };
+    let count = assembly.frames.len();
+    let mut active = ChunkSeq::new[bool]();
+    let mut depth = ChunkSeq::new[Option[u64]]();
+    active.resize(count, false);
+    depth.resize(count, Option::None);
+    let mut work = ChunkSeq::new[Visit]();
+    work.push(Visit { frame: root, edge: 0, deepest: 0 });
+    while !work.is_empty() {
+        let top = work.len() -% 1;
+        let mut v = match work.try_get(top) {
+            Option::Some(entry) => entry,
+            Option::None => return AssemblyBound::AssemblyUnknownDepth,
+        };
+        let Option::Some(info) = assembly.frames.try_get(v.frame) else {
+            return AssemblyBound::AssemblyUnknownDepth;
+        };
+        if interrupt && info.suspends_fiber {
+            return AssemblyBound::AssemblyIsrSuspension;
+        }
+        if info.has_indirect_call {
+            return AssemblyBound::AssemblyUnboundedCall;
+        }
+        let _ = active.try_set(v.frame, true);
+        if info.first_callee +% v.edge < info.callee_end {
+            let callee = assembly.callees.try_get(info.first_callee +% v.edge).unwrap_or(count);
+            if callee >= count {
+                return AssemblyBound::AssemblyUnknownDepth;
+            }
+            if active.try_get(callee).unwrap_or(false) {
+                return AssemblyBound::AssemblyRecursive;
+            }
+            if let Option::Some(size) = depth.try_get(callee).unwrap_or(Option::None) {
+                if size > v.deepest {
+                    v.deepest = size;
+                }
+                v.edge = v.edge +% 1;
+                let _ = work.try_set(top, v);
+            } else {
+                work.push(Visit { frame: callee, edge: 0, deepest: 0 });
+            }
+            continue;
+        }
+        let local = match info.frame_bytes {
+            Option::Some(size) => size,
+            Option::None => return AssemblyBound::AssemblyUnknownDepth,
+        };
+        if local > limit || v.deepest > limit -% local {
+            return AssemblyBound::AssemblyOverBudget;
+        }
+        let size = local +% v.deepest;
+        let _ = depth.try_set(v.frame, Option::Some(size));
+        let _ = active.try_set(v.frame, false);
+        work.truncate(top);
+        if top == 0 {
+            if exception_bytes > limit -% size {
+                return AssemblyBound::AssemblyOverBudget;
+            }
+            return AssemblyBound::AssemblyDepth(size +% exception_bytes);
+        }
+    }
+    AssemblyBound::AssemblyUnknownDepth
+}
+
+test {
+    use @vesper/vasm::{assemble_file, triple_target};
+
+    fn test_assembly_stack_includes_nested_calls_and_reserve() -> bool {
+        let source = "module a::frame;\ncontract f() -> Unit;\ncontract g() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n~~ rsp <- lea.u64 [rsp - 8]\n>> caller_saved <- call g\n~~ rsp <- lea.u64 [rsp + 8]\n>> -- ret\n}\n@target(arch = x86_64, abi = sysv)\nroutine g {} {\n>> -- ret\n}\n";
+        let file = assemble_file(in source.as_bytes());
+        let target = triple_target(in "x86_64-unknown-linux-gnu".as_bytes());
+        if !file.ok {
+            return false;
+        }
+        match stack_bound(in file.assembly, target, in "f", false, 16, 40) {
+            AssemblyBound::AssemblyDepth(n) => if n != 40 {
+                return false;
+            },
+            _ => return false,
+        }
+        match stack_bound(in file.assembly, target, in "f", false, 16, 39) {
+            AssemblyBound::AssemblyOverBudget => true,
+            _ => false,
+        }
+    }
+
+    fn test_unbounded_assembly_recursion() -> bool {
+        let source = "module a::frame;\ncontract f() -> Unit;\n@target(arch = x86_64, abi = sysv)\nroutine f {} {\n~~ rsp <- lea.u64 [rsp - 8]\n>> caller_saved <- call f\n~~ rsp <- lea.u64 [rsp + 8]\n>> -- ret\n}\n";
+        let file = assemble_file(in source.as_bytes());
+        let target = triple_target(in "x86_64-unknown-linux-gnu".as_bytes());
+        if !file.ok {
+            return false;
+        }
+        match stack_bound(in file.assembly, target, in "f", false, 0, 4096) {
+            AssemblyBound::AssemblyRecursive => true,
+            _ => false,
+        }
+    }
+}

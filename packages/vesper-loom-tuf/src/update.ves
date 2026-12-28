@@ -19,6 +19,9 @@ use @vesper/loom-fetch::{
 };
 use self::{
     AGENT,
+    BYTE_NINE,
+    BYTE_SLASH,
+    BYTE_ZERO,
     FetchPlan,
     tuf_artifact_plan,
     tuf_bound_json,
@@ -266,6 +269,10 @@ pub struct Source {
     pub io_ms: u64,
     // Every name requested, one per line: what tests observe.
     pub requested: ChunkSeq[u8],
+    // Versioned metadata already downloaded, by URL: a name such as
+    // `3.snapshot.json` never changes what it holds. It is verified again
+    // wherever it is used.
+    pub kept: Tree,
 }
 
 fn empty_base() -> Url {
@@ -289,6 +296,7 @@ pub fn source_local(in metadata_dir: Slice[u8], in targets_dir: Slice[u8]) -> So
         connect_ms: 0,
         io_ms: 0,
         requested: ChunkSeq::new[u8](),
+        kept: new_tree(),
     }
 }
 
@@ -305,6 +313,7 @@ pub fn source_script(sink script: Script) -> Source {
         connect_ms: 0,
         io_ms: 0,
         requested: ChunkSeq::new[u8](),
+        kept: new_tree(),
     }
 }
 
@@ -326,7 +335,40 @@ pub fn source_network(
         connect_ms,
         io_ms,
         requested: ChunkSeq::new[u8](),
+        kept: new_tree(),
     }
+}
+
+// Starts the source from the versioned metadata that earlier ones kept.
+pub fn source_keep(inout source.{kept}: Source, sink kept: Tree) {
+    source.kept = kept;
+}
+
+// Whether the metadata name starts with a version, `N.`.
+fn versioned(in name: Slice[u8]) -> bool {
+    let mut digits: u64 = 0;
+    while digits < name.len()
+        && byte_at(in name, digits) >= BYTE_ZERO
+        && byte_at(in name, digits) <= BYTE_NINE
+    {
+        digits = digits +% 1;
+    }
+    digits > 0 && byte_at(in name, digits) == BYTE_DOT
+}
+
+// The URL that `name` has under the metadata base, as the key it is kept by.
+fn kept_key(secure: bool, in host: Slice[u8], port: u64, in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    if secure {
+        key.extend(in "https://".as_bytes());
+    } else {
+        key.extend(in "http://".as_bytes());
+    }
+    key.extend(in host);
+    key.extend(in ":".as_bytes());
+    push_u64_dec(inout key, port);
+    key.extend(in path);
+    key
 }
 
 // Verify `https` servers against `roots` in place of the system's.
@@ -710,6 +752,7 @@ fn fetch(
     inout source.{
         connect_ms,
         io_ms,
+        kept,
         metadata,
         metadata_base.host,
         metadata_base.path,
@@ -734,6 +777,22 @@ fn fetch(
     }
     let text = string_of(in name)?;
     let _ = check_relative(in text.as_str())?;
+    let keeps = source.mode == SOURCE_NETWORK && kind == KIND_METADATA && versioned(in name);
+    let mut key = kept_key(
+        source.metadata_base.secure,
+        in source.metadata_base.host.as_slice(),
+        source.metadata_base.port,
+        in source.metadata_base.path.as_slice(),
+    );
+    if keeps {
+        key.push(BYTE_SLASH);
+        key.extend(in name);
+        if let Option::Some(held) = tree_find(in source.kept, in key.as_slice()) {
+            if held.len() <= limit {
+                return Result::Ok(Option::Some(held));
+            }
+        }
+    }
     note_request(inout source, in name);
     if source.mode == SOURCE_NETWORK {
         let mut host = ChunkSeq::new[u8]();
@@ -767,7 +826,15 @@ fn fetch(
             connect_ms: source.connect_ms,
             io_ms: source.io_ms,
         };
-        return download(in Url { secure, host, port, path }, in source.roots, limits);
+        let found = download(in Url { secure, host, port, path }, in source.roots, limits)?;
+        if keeps {
+            if let Option::Some(body) = found {
+                tree_add(inout source.kept, in key.as_slice(), in body.as_slice());
+                return Result::Ok(Option::Some(body));
+            }
+            return Result::Ok(Option::None);
+        }
+        return Result::Ok(found);
     }
     if kind == KIND_METADATA {
         return Result::Ok(tree_find(in source.metadata, in name));
