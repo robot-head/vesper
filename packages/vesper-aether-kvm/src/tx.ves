@@ -531,6 +531,18 @@ fn need_event(event: u64, next: u64, count: u64) -> bool {
     ((next -% event -% 1) & VQ_INDEX_MASK) < count
 }
 
+// What one pass over the available chains did. `more` is set when a chain was
+// left for the next pass because this one had no room for it.
+copy struct Pass {
+    count: u64,
+    next: u64,
+    interrupt: bool,
+    more: bool,
+}
+
+// Serves the available chains, in passes that each hold at most `MAX_TRANSFER`
+// bytes, so only a single chain larger than that faults the queue. Answers the
+// chains completed, the next position and whether an interrupt is due.
 pub fn transmit(
     base: u64,
     capacity: u64,
@@ -542,6 +554,47 @@ pub fn transmit(
     inout backends.{disk.data, disk.durable, disk.state, nic, socket}: Backends,
     kind: QueueKind,
 ) -> Option[(u64, u64, bool)] eff [Ffi[KvmHost]] {
+    let n = widen_u64(q.num);
+    let mut cursor = position;
+    let mut count: u64 = 0;
+    let mut interrupt = false;
+    loop {
+        let pass = match transmit_pass(
+            base,
+            capacity,
+            q,
+            index,
+            cursor,
+            features,
+            inout output,
+            inout backends,
+            kind,
+        ) {
+            Option::Some(pass) => pass,
+            Option::None => return Option::None,
+        };
+        count = count +% pass.count;
+        interrupt = interrupt || pass.interrupt;
+        cursor.used = pass.next;
+        // One call serves no more than a queue's worth of chains.
+        if !pass.more || count >= n {
+            break;
+        }
+    }
+    Option::Some((count, cursor.used, interrupt))
+}
+
+fn transmit_pass(
+    base: u64,
+    capacity: u64,
+    q: MmioQueue,
+    index: u16,
+    position: QueueCursor,
+    features: u64,
+    inout output: ChunkSeq[u8],
+    inout backends.{disk.data, disk.durable, disk.state, nic, socket}: Backends,
+    kind: QueueKind,
+) -> Option[Pass] eff [Ffi[KvmHost]] {
     let cursor = position.used;
     let packed = (features & MMIO_F_RING_PACKED) != 0;
     if !valid_layout(q, capacity, packed) {
@@ -575,6 +628,7 @@ pub fn transmit(
         MAX_TRANSFER -% output.len()
     };
     let mut occupied: u64 = 0;
+    let mut deferred = false;
     for i in 0..n {
         let mut indirect = DIRECT_ONLY;
         let start = if packed {
@@ -646,6 +700,12 @@ pub fn transmit(
                     }
                     indirect = TABLE_PRESENT;
                 },
+                // The chain waits for a pass with room for it. With nothing
+                // collected it never fits.
+                Result::Err(VqFault::Limit) if batch.chains.len() > 0 => {
+                    deferred = true;
+                    break;
+                },
                 Result::Err(_) => return Option::None,
             }
         }
@@ -673,6 +733,7 @@ pub fn transmit(
     if !disjoint_tables(in batch) {
         return Option::None;
     }
+    let collected = batch.chains.len();
     let in_order = (features & MMIO_F_IN_ORDER) != 0;
     let (count, slots) = if batch.chains.try_get(0) == Option::None {
         (0, 0)
@@ -693,22 +754,27 @@ pub fn transmit(
             Option::None => return Option::None,
         }
     };
+    // A pass that stopped early for its backend has no use for another.
+    let more = deferred && count == collected;
     let event_idx = (features & MMIO_F_EVENT_IDX) != 0;
     if packed {
         let zero: u64 = 0;
         let _ = store(base +% q.device, in zero, PACKED_EVENT_BYTES);
         let mode = mem.try_read_u16_le(driver +% EVENT_BYTES).unwrap_or(0);
         let interrupt = packed_interrupt(cursor, slots, n, flags, mode, event_idx);
-        return Option::Some((count, packed_advance(cursor, slots, n), interrupt));
+        let next = packed_advance(cursor, slots, n);
+        return Option::Some(Pass { count, next, interrupt, more });
     }
     let next = (cursor +% count) & VQ_INDEX_MASK;
     if event_idx {
         let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
         let at = base +% q.device +% used_bytes(n, packed) -% EVENT_BYTES;
         let _ = store(at, in next, EVENT_BYTES);
-        return Option::Some((count, next, need_event(widen_u64(event), next, count)));
+        let interrupt = need_event(widen_u64(event), next, count);
+        return Option::Some(Pass { count, next, interrupt, more });
     }
-    Option::Some((count, next, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
+    let interrupt = count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0;
+    Option::Some(Pass { count, next, interrupt, more })
 }
 
 test {
