@@ -416,6 +416,15 @@ struct BranchRead {
     expr: u32,
 }
 
+// An assignment that replaces a moved local's whole value before anything reads
+// it. The local is not carried into its step, so the step declares it again.
+copy struct BranchOverwrite {
+    statement: u32,
+    declaration: u32,
+    pat: u32,
+    value: u32,
+}
+
 pub fn branch_generator_parameters(in l: L, params: u32, generics: u32, allow_owned: bool) -> bool {
     for i in 0..list_len(in l.ast, params) {
         let id = list_at(in l.ast, params, i);
@@ -3061,6 +3070,7 @@ pub fn plan_branch_locals(
         });
     }
     let mut reads = ChunkSeq::new[BranchRead]();
+    let mut overwrites = ChunkSeq::new[BranchOverwrite]();
     let mut live = take_vector[bool](inout l.scratch.flags);
     let mut defines = take_vector[bool](inout l.scratch.flags);
     for i in 0..locals.len() {
@@ -3069,6 +3079,10 @@ pub fn plan_branch_locals(
         };
         let binding = pat_at(in l.ast, local.pat);
         let name = binding.a;
+        let movable = local.mutable
+            && local.statement_id != none()
+            && !local.nested
+            && branch_moves_name(in l, name, context, in steps.as_slice());
         let mut uses = take_vector[u32](inout l.scratch.ids);
         for j in 0..steps.len() {
             if let Option::Some(step) = steps.try_get(j) {
@@ -3076,7 +3090,22 @@ pub fn plan_branch_locals(
                 let mut assigned = false;
                 let mut reads_before_assignment = false;
                 for k in 0..step.statements.len() {
-                    let stmt = generator_statement(in l, u32_at(in step.statements, k));
+                    let id = u32_at(in step.statements, k);
+                    let stmt = generator_statement(in l, id);
+                    if movable
+                        && !assigned
+                        && uses.len() == before
+                        && branch_overwrites(inout l, stmt, i, name, in locals.as_slice())
+                    {
+                        overwrites.push(BranchOverwrite {
+                            statement: id,
+                            declaration: local.statement_id,
+                            pat: local.pat,
+                            value: ex(in l, stmt.value).c,
+                        });
+                        assigned = true;
+                        continue;
+                    }
                     let in_scope = local.scope_end != 0
                         || local.statement_id == none()
                         || assigned
@@ -3286,6 +3315,17 @@ pub fn plan_branch_locals(
         }
         let row = list_from(inout l, row);
         push(inout l, row);
+    }
+    for i in 0..overwrites.len() {
+        let overwrite = overwrites.try_get(i)?;
+        let ty = generator_statement(in l, overwrite.declaration).ty;
+        // Each declaration has its own pattern, as for a copied one.
+        let pattern = pat_at(in l.ast, overwrite.pat);
+        let pat = l.ast.pats.alloc(pattern).raw();
+        l.ast.stmts.set(
+            idx_from_raw[StmtNode](overwrite.statement),
+            StmtNode { kind: STMT_LET, pat, ty, value: overwrite.value, mutable: true },
+        );
     }
     return_vector[u32](inout l.scratch.ids, sink names);
     return_vector[bool](inout l.scratch.flags, sink live);
@@ -3735,6 +3775,88 @@ fn branch_match_type(
         }
     }
     none()
+}
+
+// Whether the generator moves `name` away, as a `sink` argument or into a `let`.
+// A value moved before a `yield` cannot be saved across it.
+fn branch_moves_name(
+    in l: L,
+    name: u32,
+    context: BranchContext,
+    in steps: Slice[GeneratorStep],
+) -> bool {
+    for i in 0..l.ast.args.len() {
+        if let Option::Some(arg) = l.ast.args.get(idx_from_raw[ArgNode](n32(i))) {
+            if arg.pass != TyPass::Sink {
+                continue;
+            }
+            let value = ex(in l, arg.expr);
+            if value.kind == EX_NAME
+                && value.a == name
+                && value.start >= context.start
+                && value.end <= context.end
+            {
+                return true;
+            }
+        }
+    }
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if stmt.kind == STMT_LET {
+                    let value = ex(in l, stmt.value);
+                    if value.kind == EX_NAME && value.a == name {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether `stmt` is `local = value`, where `value` does not read the local.
+fn branch_overwrites(
+    inout l: L,
+    stmt: StmtNode,
+    owner: u64,
+    name: u32,
+    in locals: Slice[BranchLocal],
+) -> bool {
+    if stmt.kind != STMT_EXPR {
+        return false;
+    }
+    let assign = ex(in l, stmt.value);
+    if assign.kind != EX_ASSIGN || !l.ast.names.symbol_eq(symbol_from_id(assign.a), in "=") {
+        return false;
+    }
+    if ex(in l, assign.b).kind != EX_NAME {
+        return false;
+    }
+    let mut found = take_vector[u32](inout l.scratch.ids);
+    let value_known = branch_scoped_reads(
+        in l,
+        assign.c,
+        name,
+        owner,
+        true,
+        in locals,
+        inout found,
+    );
+    let value_reads = found.len();
+    let target_known = branch_scoped_reads(
+        in l,
+        assign.b,
+        name,
+        owner,
+        true,
+        in locals,
+        inout found,
+    );
+    let targets = found.len();
+    return_vector[u32](inout l.scratch.ids, sink found);
+    value_known && target_known && value_reads == 0 && targets == 1
 }
 
 fn resolve_branch_shadow_scopes(
