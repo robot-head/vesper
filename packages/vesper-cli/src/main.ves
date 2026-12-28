@@ -38,8 +38,13 @@ use @vesper/cli-commands::tool::{
 use @vesper/cli-commands::verify::run_verify;
 use @vesper/cli-engine-commands::doc::run_doc;
 use @vesper/cli-engine-commands::forge::run_forge;
-use @vesper/cli-engine-commands::lint::run_lint;
-use @vesper/cli-engine-commands::test::run_test;
+use @vesper/cli-engine-commands::lint::{codegen_lint_package, refuse_codegen_lint, run_lint};
+use @vesper/cli-engine-commands::test::{
+    check_test_options,
+    codegen_test_package,
+    run_test,
+    run_test_with,
+};
 use @vesper/cli-platform::native_effect;
 use @vesper/driver-front::{BuildCheck, check_package_build, check_package_run};
 use @vesper/driver::cli::{cli_help, version_banner};
@@ -51,6 +56,7 @@ use self::front::{CHECK, check_package_with_stage2, front_command};
 use self::integration::integration;
 use self::lint_target::{LintGate, lint_target_gate};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
+use self::schema_build::{generated_lint_overlays, generated_test_options};
 use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
 use self::tool_facts::run_tool_facts;
@@ -271,7 +277,22 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
     if eq(in name, in FORGE) {
         return run_forge(in args);
     }
-    run_test(in args)
+    // A package with `[[codegen]]` steps is checked and its modules generated
+    // before its tests run.
+    match codegen_test_package(in args) {
+        Option::Some(root) => {
+            // A command line `test` refuses runs no generator.
+            let refused = check_test_options(in args);
+            if refused != 0 {
+                return refused;
+            }
+            match generated_test_options(in root.as_slice()) {
+                Result::Ok(options) => run_test_with(in args, in options.as_slice()),
+                Result::Err(code) => code,
+            }
+        },
+        Option::None => run_test(in args),
+    }
 }
 
 // The exit status of the engine command `name`: a failed print panics
@@ -288,12 +309,32 @@ fn engine_command(in name: Slice[u8]) -> u64
     wrapping_u64(code)
 }
 
+// `vesper lint` over `args`. A package with `[[codegen]]` steps is checked and
+// its modules generated before it is linted.
+fn lint_package(in args: Args, types_unchecked: bool) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[PrintFailed]] {
+    match codegen_lint_package(in args) {
+        Option::Some(request) =>
+            match generated_lint_overlays(in request.root.as_slice(), in request.target.as_slice())
+        {
+            Result::Ok(records) => run_lint(in args, types_unchecked, in records.as_slice()),
+            Result::Err(code) => if request.json {
+                refuse_codegen_lint()
+            } else {
+                code
+            },
+        },
+        Option::None => run_lint(in args, types_unchecked, in "".as_bytes()),
+    }
+}
+
 // The exit status of `lint`. `types_unchecked` is set when the check of its
 // target could not answer (`lint_target_gate`).
-fn lint_command(types_unchecked: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands]] {
+fn lint_command(types_unchecked: bool) -> u64
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
-        run_lint(in args, types_unchecked)
+        lint_package(in args, types_unchecked)
     } with {
         return v => v,
         raise(failure, _) => print_panic(failure),
