@@ -33,7 +33,7 @@ use @vesper/prism-http1::decoder::{request_assembled, request_head_field, reques
 use @vesper/prism-http1::response::{Response, response_check};
 use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
 use @vesper/prism-response::ResponseContext;
-use @vesper/prism-response-wire::{carries_length, push_decimal};
+use @vesper/prism-response-wire::carries_length;
 use @vesper/prism-target::TargetLimits;
 use @vesper/prism::http2::{lowercase, of_connection, start_of};
 use @vesper/prism::responder::{
@@ -61,6 +61,7 @@ use @vesper/warp-tls::{
     listener_new,
     listener_register,
     listener_release,
+    mux_idle,
     quic_tls_close,
     server_chain_add,
     server_chain_new,
@@ -140,7 +141,6 @@ const QUANTUM_BYTES: u64 = 1024;
 const INTERNAL_ERROR: u64 = 500;
 const BAD_REQUEST: u64 = 400;
 const NOT_IMPLEMENTED: u64 = 501;
-const LENGTH_FIELD: Str = "content-length";
 // Words of a `HeaderList` for one field: the name's length, the value's and
 // whether it is sensitive.
 const FIELD_WORDS: u64 = 3;
@@ -344,9 +344,9 @@ pub fn h3_listen(
     }
 }
 
-// The connections past their handshake.
+// The connections held, those still in their handshake among them.
 pub fn h3_connections(in server: H3Server) -> u64 {
-    server.live.len()
+    server.opening.len() +% server.live.len()
 }
 
 // The port the server is bound to, or 0.
@@ -476,10 +476,8 @@ fn receive(inout server: H3Server, now: u64) eff [Ffi[Crypto], Ffi[WarpUdp]] {
         };
         if found.action == DispatchAction::AcceptInitial {
             accept(inout server, size, packet.peer, now);
-        } else if found.action == DispatchAction::DeliverPacket {
-            // The rest waits for the handshake to be attached, which the turn
-            // does next.
-            if deliver(
+        } else if found.action == DispatchAction::DeliverPacket
+            && deliver(
                 inout server.live,
                 inout server.opening,
                 inout server.buffer[0..size],
@@ -488,10 +486,12 @@ fn receive(inout server: H3Server, now: u64) eff [Ffi[Crypto], Ffi[WarpUdp]] {
                 in server.certificate.as_slice(),
                 in server.key.as_slice(),
                 now,
-            ) {
-                server.busy = true;
-                return;
-            }
+            )
+        {
+            // The rest waits for the handshake to be attached, which the turn
+            // does next.
+            server.busy = true;
+            return;
         }
     }
     server.busy = true;
@@ -517,7 +517,12 @@ fn dispatch(in listener: Listener, in datagram: Slice[u8]) -> Option[Dispatch] {
 
 // Begin a connection for the Initial packet at the start of the buffer, unless
 // the server has as many as it takes.
-fn accept(inout server: H3Server, size: u64, peer: UdpPeer, now: u64) eff [Ffi[Crypto]] {
+fn accept(
+    inout server.{buffer, certificate, config, key, listener, live, opening, secret}: H3Server,
+    size: u64,
+    peer: UdpPeer,
+    now: u64,
+) eff [Ffi[Crypto]] {
     if server.opening.len() +% server.live.len() >= server.config.server.max_connections {
         return;
     }
@@ -586,14 +591,15 @@ fn deliver(
 }
 
 // Attach the handshakes that are done, and run and send for the others.
-fn shake(inout server: H3Server, now: u64) eff [Ffi[Crypto], Ffi[WarpUdp]] {
+fn shake(inout server.{accepted, config, listener, live, opening, socket}: H3Server, now: u64)
+    eff [Ffi[Crypto], Ffi[WarpUdp]] {
     let mut kept = ChunkSeq::new[Opening]();
     loop {
         match server.opening.pop() {
             Option::Some(popped) => {
                 let mut opening = popped;
                 if opening.channel.progress == Progress::ChannelDone {
-                    match attach(inout opening, now) {
+                    match attach(inout opening, server.config.server.idle_ms, now) {
                         Option::Some(endpoint) => {
                             server.accepted = server.accepted +% 1;
                             let number = server.accepted;
@@ -651,7 +657,7 @@ fn established(
 
 // Give each connection its turn, dropping the ones that are over.
 fn serve_connections[S, e: eff](
-    inout server: H3Server,
+    inout server.{config.server, listener, live, socket}: H3Server,
     inout state: S,
     in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
         e
@@ -883,7 +889,7 @@ fn targets(peer: UdpPeer) -> Targets {
 }
 
 // The transport of a connection whose handshake is done.
-fn attach(inout opening: Opening, now: u64) -> Option[Endpoint] eff [Ffi[Crypto]] {
+fn attach(inout opening: Opening, idle_ms: u64, now: u64) -> Option[Endpoint] eff [Ffi[Crypto]] {
     let config = EndpointConfig {
         slots: STREAM_SLOTS,
         history: HISTORY,
@@ -901,13 +907,17 @@ fn attach(inout opening: Opening, now: u64) -> Option[Endpoint] eff [Ffi[Crypto]
     frame: Fail[FrameErr],
     route: Fail[RouteError],
     stream: Fail[WarpError] in {
-        Option::Some(scheduled_attach(
+        let mut endpoint = scheduled_attach(
             inout opening.channel,
             inout opening.tls,
             in opening.local.as_slice(),
             config,
             now,
-        ))
+        );
+        // The idle time is set before anything crosses the transport. It is
+        // the limit the server's parameters tell the client.
+        let _ = mux_idle(inout endpoint.io.path, idle_ms, 0, now);
+        Option::Some(endpoint)
     } with {
         return v => v,
         keys::raise(_, _) => Option::None,
@@ -989,11 +999,6 @@ fn response_fields(in response: Response) -> HeaderList {
             );
         }
     }
-    if carries_length(response.status) {
-        let mut digits = ChunkSeq::new[u8]();
-        push_decimal(inout digits, response.body.len());
-        headers_add(inout fields, in LENGTH_FIELD.as_bytes(), in digits.as_slice(), false);
-    }
     fields
 }
 
@@ -1062,7 +1067,8 @@ fn live_turn[S, e: eff](
                 _ => break,
             }
         }
-        endpoint_phase(in live.service.endpoint) != ConnectionPhase::Terminated
+        let phase = endpoint_phase(in live.service.endpoint);
+        phase != ConnectionPhase::Terminated && phase != ConnectionPhase::TimedOut
     } with {
         return v => v,
         keys::raise(_, _) => false,
@@ -1078,7 +1084,7 @@ fn live_turn[S, e: eff](
 }
 
 fn serve_requests[S, e: eff](
-    inout live: Live,
+    inout live.{core, number, service.driver}: Live,
     inout state: S,
     in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
         e
@@ -1136,7 +1142,12 @@ fn serve_requests[S, e: eff](
     }
 }
 
-fn refuse(inout batch: ServeBatch, inout live: Live, id: u64, status: u64) {
+fn refuse(
+    inout batch.{pending, report.answered, report.goaway, report.refused, report.reset}: ServeBatch,
+    inout live.{core, service.driver.dec, service.driver.enc, service.driver.huff}: Live,
+    id: u64,
+    status: u64,
+) {
     let fields = headers_new();
     let none = ChunkSeq::new[u8]();
     let _ = prism_respond(
@@ -1153,8 +1164,8 @@ fn refuse(inout batch: ServeBatch, inout live: Live, id: u64, status: u64) {
 
 // Send the response of the request `id`, which was a `HEAD` one if `head`.
 fn reply(
-    inout batch: ServeBatch,
-    inout live: Live,
+    inout batch.{pending, report.answered, report.goaway, report.refused, report.reset}: ServeBatch,
+    inout live.{core, service.driver.dec, service.driver.enc, service.driver.huff}: Live,
     id: u64,
     sink response: Response,
     head: bool,
