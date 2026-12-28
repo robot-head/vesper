@@ -1,7 +1,14 @@
 // Only a checker installed beside the actual executable may certify a receipt.
 // Supply the same immutable manifest and receipt bytes on cold and warm runs.
 use @vesper-std/env::{current_exe_bytes, os, os_windows};
-use @vesper-std/fs::{IoError, canonicalize_path, process_id, write_path};
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    process_id,
+    symlink_metadata_path,
+    write_path,
+    write_stderr,
+};
 use @vesper-std/hash::blake3::{Digest, digest_bytes, digest_hex};
 use @vesper-std/process::{
     ProcCommand,
@@ -60,6 +67,31 @@ fn accepted_bytes(sink request: ProcCommand, in manifest: Slice[u8], in receipt:
         && same(in receipt, in bytes[manifest.len()..total])
 }
 
+// Names a helper that is not beside the compiler, so that "uncertified" does not
+// read as a failed proof. The message is best effort: the verdict stands without it.
+fn report_missing(in helper: Slice[u8]) eff [Ffi[StdFs]] {
+    let found = handle Fail[IoError] in {
+        let _ = symlink_metadata_path(in helper);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if found {
+        return;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "vesper: no receipt was checked: ".as_bytes());
+    message.extend(in helper);
+    message.extend(in " is missing; it ships beside vesper\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stderr(in message.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => {},
+    }
+}
+
 pub fn certify(in manifest: Slice[u8], in receipt: Slice[u8], in pins: ChunkSeq[Digest]) -> bool
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut allowed = ChunkSeq::new[u8]();
@@ -92,6 +124,9 @@ pub fn certify(in manifest: Slice[u8], in receipt: Slice[u8], in pins: ChunkSeq[
     } else {
         join(in dir.as_slice(), in "vesper-receipt-runtime".as_bytes(), windows)
     };
+    let checker = join(in dir.as_slice(), in "vesper-receipt-checker.wasm".as_bytes(), windows);
+    report_missing(in program.as_slice());
+    report_missing(in checker.as_slice());
     let mut state = Au { failed: false, err: ChunkSeq::new[u8]() };
     let stage = stage_new(inout state, widen_u64(process_id()));
     if state.failed {
@@ -110,7 +145,6 @@ pub fn certify(in manifest: Slice[u8], in receipt: Slice[u8], in pins: ChunkSeq[
     let mut accepted = false;
     if staged {
         let mut command = command_path(in program.as_slice());
-        let checker = join(in dir.as_slice(), in "vesper-receipt-checker.wasm".as_bytes(), windows);
         let mut preopen = ChunkSeq::new[u8]();
         preopen.extend(in stage.as_slice());
         preopen.extend(in "::.".as_bytes());
