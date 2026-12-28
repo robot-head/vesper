@@ -96,6 +96,9 @@ const RV_LOW: u32 = 31;
 const RV_UPPER: u32 = 0xfe0;
 const RV_STORE_SHIFT: u32 = 20;
 const RV_MAX_JUMP: u64 = 1048576;
+// What rounds a displacement to its upper 20 bits, and the mask that keeps them.
+const RV_HI_ROUND: u32 = 0x800;
+const RV_HI_MASK: u32 = 0xfffff000;
 // The reach of a conditional branch and the fields of its displacement.
 const RV_BRANCH_LIMIT: u32 = 4096;
 const B_LOW: u32 = 0x1e;
@@ -176,6 +179,8 @@ enum Rv: _ {
     Ret = 0x8067,
     AuipcRa = 0x97,
     JalrRa = 0x80e7,
+    // `auipc t1`, the first half of a jump past `jal`'s reach.
+    AuipcT1 = 0x317,
     Fence = 0x0330000f,
     // The word forms; `AMO_DOUBLE` makes each one a doubleword operation.
     AmoAddWaqrl = 0x0600202f,
@@ -392,6 +397,8 @@ struct Emitter {
     scratch: u64,
     upper: u64,
     frame: u64,
+    // Whether block jumps take two instructions, for a function `jal` cannot span.
+    far: bool,
 }
 
 fn rv_i(op: u32, rd: u32, base: u32, imm: u32) -> u32 {
@@ -1230,6 +1237,17 @@ impl Emitter {
         self.body.bytes.try_write_u32_le(at, op)
     }
 
+    // A two-instruction jump at `at` to `destination`, either way.
+    fn patch_far(inout self.{body.bytes}, at: u64, destination: u64) -> bool {
+        if destination == NO_ADDRESS {
+            return false;
+        }
+        let disp = n32(destination -% at);
+        let upper = (disp +% RV_HI_ROUND) & RV_HI_MASK;
+        self.body.bytes.try_write_u32_le(at, Rv::AuipcT1 | upper)
+            && self.body.bytes.try_write_u32_le(at +% INSTRUCTION, rv_i(Rv::Jalr, 0, RV_T1, disp))
+    }
+
     fn read(inout self, in f: Func, reg: u32, v: u32) -> bool {
         if w(v) >= f.nvalues() {
             return false;
@@ -1268,6 +1286,9 @@ impl Emitter {
         }
         self.jumps.push(Jump { at: self.body.bytes.len(), block: d.block });
         self.push(0);
+        if self.far {
+            self.push(0);
+        }
         true
     }
 
@@ -2747,6 +2768,12 @@ fn touches_float(in f: Func, i: u32) -> bool {
 }
 
 pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[BareCode] {
+    encode_function(in f, target, false, inout failure)
+}
+
+// `bare_code` with block jumps of one length. A RISC-V function too long for
+// `jal` is encoded again with two-instruction jumps.
+fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -> Option[BareCode] {
     let entry = f.first_block();
     if (target != BareTarget::Rv64
         && target != BareTarget::Arm64
@@ -2780,6 +2807,7 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         upper: 0,
         scratch: (outgoing +% (WORD *% f.nvalues())),
         frame: 0,
+        far,
     };
     e.labels.resize(f.nblocks(), NO_ADDRESS);
     let mut params = 0;
@@ -2887,7 +2915,15 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
             return Option::None;
         };
         let target_at = e.labels.try_get(w(j.block)).unwrap_or(NO_ADDRESS);
-        if !e.patch(j.at, target_at) {
+        let patched = if far {
+            e.patch_far(j.at, target_at)
+        } else {
+            e.patch(j.at, target_at)
+        };
+        if !patched {
+            if !far && e.rv && target_at != NO_ADDRESS {
+                return encode_function(in f, target, true, inout failure);
+            }
             failure.detail.extend(in "scalar encoder: branch target out of range".as_bytes());
             return Option::None;
         }
