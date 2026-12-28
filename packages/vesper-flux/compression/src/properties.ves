@@ -1,0 +1,208 @@
+// Properties of the four Kafka codecs: each reads back what its encoder
+// wrote, and a damaged or arbitrary frame is refused or decoded within the
+// cap the caller gives.
+test {
+    use self::CompressionError;
+    use self::deflate::{deflate_encode, inflate};
+    use self::gzip::{gzip_decode, gzip_encode};
+    use self::lz4::{decode_frame, encode_frame};
+    use self::snappy::{decode_snappy, encode_xerial};
+    use self::zstd::{zstd_decode, zstd_encode};
+
+    // The most bytes of drawn data, and the most a damaged frame may expand to.
+    const MAX_DATA: u64 = 2048;
+    // Drawn run and copy lengths are below this, long enough for every match
+    // length code to start.
+    const MAX_RUN: u64 = 300;
+    // Where a drawn position is spread over a frame.
+    const POSITION_STEP: u64 = 7;
+    const WORD_BYTES: u64 = 4;
+    const BYTE_BITS: u64 = 8;
+
+    // DEFLATE is the stream inside gzip, without the wrapper.
+    @derive(Arbitrary)
+    copy enum Format {
+        Gzip,
+        Snappy,
+        Lz4,
+        Zstd,
+        Deflate,
+    }
+
+    @derive(Arbitrary)
+    copy enum Piece {
+        Byte(u8),
+        // A byte repeated: the first draw picks it, the second how often.
+        Run(u8, u16),
+        // Earlier bytes again: how far back, and how many.
+        Again(u16, u16),
+    }
+
+    @derive(Arbitrary)
+    copy enum Damage {
+        // Overwrite the byte at a position.
+        Write(u16, u8),
+        // Overwrite a little-endian word there.
+        Word(u16, u32),
+        // Keep only the bytes before a position.
+        Cut(u16),
+        // Append a byte.
+        Extend(u8),
+    }
+
+    fn modulo(a: u64, b: u64) -> u64 {
+        if b == 0 {
+            return 0;
+        }
+        handle Fail[RuntimeError] in {
+            a % b
+        } with {
+            return value => value,
+            raise(_error, _) => 0,
+        }
+    }
+
+    fn built(in pieces: ChunkSeq[Piece]) -> ChunkSeq[u8] {
+        let mut data = ChunkSeq::new[u8]();
+        for i in 0..pieces.len() {
+            match pieces.try_get(i).unwrap_or(Piece::Byte(0)) {
+                Piece::Byte(byte) => data.push(byte),
+                Piece::Run(byte, count) => {
+                    for _ in 0..modulo(widen_u64(count), MAX_RUN) {
+                        data.push(byte);
+                    }
+                },
+                Piece::Again(back, count) => {
+                    let held = data.len();
+                    let from = held -% 1 -% modulo(widen_u64(back), held);
+                    for n in 0..modulo(widen_u64(count), MAX_RUN) {
+                        if held != 0 {
+                            data.push(data.try_get(from +% n).unwrap_or(0));
+                        }
+                    }
+                },
+            }
+            if data.len() >= MAX_DATA {
+                data.truncate(MAX_DATA);
+                break;
+            }
+        }
+        data
+    }
+
+    // `data` in `format`. Empty if the encoder refuses, which no property
+    // accepts.
+    fn encoded(format: Format, in data: Slice[u8]) -> ChunkSeq[u8] {
+        match format {
+            Format::Gzip => gzip_encode(in data),
+            Format::Snappy => encode_xerial(in data),
+            Format::Lz4 => encode_frame(in data),
+            Format::Zstd => handle Fail[CompressionError] in {
+                zstd_encode(in data)
+            } with {
+                return value => value,
+                raise(_error, _) => ChunkSeq::new[u8](),
+            },
+            Format::Deflate => deflate_encode(in data),
+        }
+    }
+
+    fn read(format: Format, in frame: Slice[u8], limit: u64) -> ChunkSeq[u8]
+        eff [Fail[CompressionError]] {
+        match format {
+            Format::Gzip => gzip_decode(in frame, limit),
+            Format::Snappy => decode_snappy(in frame, limit),
+            Format::Lz4 => decode_frame(in frame, limit),
+            Format::Zstd => zstd_decode(in frame, limit),
+            Format::Deflate => {
+                let mut offset: u64 = 0;
+                inflate(in frame, inout offset, limit)
+            },
+        }
+    }
+
+    // Decodes into `back` and reports whether the decoder took the frame.
+    fn decoded(format: Format, in frame: Slice[u8], limit: u64, inout back: ChunkSeq[u8]) -> bool {
+        handle Fail[CompressionError] in {
+            let bytes = read(format, in frame, limit);
+            back.extend(in bytes.as_slice());
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => false,
+        }
+    }
+
+    fn damage(inout frame: ChunkSeq[u8], in edits: ChunkSeq[Damage]) {
+        for i in 0..edits.len() {
+            match edits.try_get(i).unwrap_or(Damage::Extend(0)) {
+                Damage::Write(at, byte) => {
+                    let spot = modulo(widen_u64(at), frame.len());
+                    let _ = frame.try_set(spot, byte);
+                },
+                Damage::Word(at, word) => {
+                    let spot = modulo(widen_u64(at) *% POSITION_STEP, frame.len());
+                    for n in 0..WORD_BYTES {
+                        let shift = wrapping_u32(n *% BYTE_BITS);
+                        let byte = wrapping_u8(wrapping_shr_u32(word, shift));
+                        let _ = frame.try_set(spot +% n, byte);
+                    }
+                },
+                Damage::Cut(at) => {
+                    let spot = modulo(widen_u64(at), frame.len() +% 1);
+                    frame.truncate(spot);
+                },
+                Damage::Extend(byte) => frame.push(byte),
+            }
+        }
+    }
+
+    @fuzz_prop
+    fn prop_each_format_reads_back_what_it_wrote(
+        format: Format,
+        in pieces: ChunkSeq[Piece],
+    ) -> bool {
+        let data = built(in pieces);
+        let frame = encoded(format, in data.as_slice());
+        let mut back = ChunkSeq::new[u8]();
+        if !decoded(format, in frame.as_slice(), data.len(), inout back)
+            || !back.as_slice().eq(in data.as_slice())
+        {
+            return false;
+        }
+        // One byte less room than the data needs is refused.
+        let mut short = ChunkSeq::new[u8]();
+        data.len() == 0 || !decoded(format, in frame.as_slice(), data.len() -% 1, inout short)
+    }
+
+    @fuzz_prop
+    fn prop_damaged_frames_stay_within_the_cap(
+        format: Format,
+        in pieces: ChunkSeq[Piece],
+        in edits: ChunkSeq[Damage],
+        limit: u16,
+    ) -> bool {
+        let data = built(in pieces);
+        let mut frame = encoded(format, in data.as_slice());
+        damage(inout frame, in edits);
+        let limit = modulo(widen_u64(limit), MAX_DATA);
+        let mut back = ChunkSeq::new[u8]();
+        !decoded(format, in frame.as_slice(), limit, inout back) || back.len() <= limit
+    }
+
+    @fuzz_prop
+    fn prop_arbitrary_bytes_stay_within_the_cap(
+        format: Format,
+        in bytes: ChunkSeq[u8],
+        limit: u16,
+    ) -> bool {
+        // Drawn bytes follow the opening of a real frame, past its magic.
+        let mut frame = encoded(format, in bytes[0..0]);
+        let opening = modulo(widen_u64(limit), frame.len() +% 1);
+        frame.truncate(opening);
+        frame.extend(in bytes.as_slice());
+        let limit = modulo(widen_u64(limit), MAX_DATA);
+        let mut back = ChunkSeq::new[u8]();
+        !decoded(format, in frame.as_slice(), limit, inout back) || back.len() <= limit
+    }
+}

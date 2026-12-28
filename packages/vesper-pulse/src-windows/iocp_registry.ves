@@ -21,6 +21,7 @@ use self::sys::pulse_sys::{
     heap_alloc,
     heap_free,
     map_view_of_file,
+    open_file_mapping_a,
     put_bytes,
     put_half,
     put_word,
@@ -35,7 +36,6 @@ const PAGE_READWRITE: u32 = 4;
 const SEC_RESERVE: u32 = 67108864;
 const MEM_COMMIT: u32 = 4096;
 const FILE_MAP_ALL_ACCESS: u32 = 983071;
-const ERROR_ALREADY_EXISTS: u32 = 183;
 const INFINITE: u32 = 4294967295;
 
 // Kernel handles are multiples of 4 in a table of at most 2^24 entries.
@@ -154,14 +154,21 @@ fn process_name(in prefix: Slice[u8]) -> u64 eff [Ffi[PulseSys]] {
 pub fn registry_open() -> Result[Registry, u32] eff [Ffi[PulseSys]] {
     let mapping_name = process_name(in MAPPING_NAME.as_bytes());
     let mutex_name = process_name(in MUTEX_NAME.as_bytes());
-    let (mapping, mapped) = size_outcome(create_file_mapping_a(
-        INVALID_HANDLE,
-        0,
-        PAGE_READWRITE | SEC_RESERVE,
-        0,
-        TABLE_BYTES,
-        mapping_name,
-    ));
+    // A later registry finds the table the first one made. Creating it again
+    // would answer a handle without saying that the table existed.
+    let (found, _) = size_outcome(open_file_mapping_a(FILE_MAP_ALL_ACCESS, 0, mapping_name));
+    let (mapping, mapped) = if found != 0 {
+        (found, 0)
+    } else {
+        size_outcome(create_file_mapping_a(
+            INVALID_HANDLE,
+            0,
+            PAGE_READWRITE | SEC_RESERVE,
+            0,
+            TABLE_BYTES,
+            mapping_name,
+        ))
+    };
     let (mutex, locked) = size_outcome(create_mutex_a(0, 0, mutex_name));
     block_free(mapping_name);
     block_free(mutex_name);
@@ -177,7 +184,7 @@ pub fn registry_open() -> Result[Registry, u32] eff [Ffi[PulseSys]] {
     }
     let (view, viewed) = size_outcome(map_view_of_file(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
     // The creator's handle stays open for the life of the process.
-    if mapped == ERROR_ALREADY_EXISTS {
+    if found != 0 {
         let _ = close_handle(mapping);
     }
     if view == 0 {

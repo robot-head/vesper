@@ -2,20 +2,23 @@
 // Wrapping arithmetic works on unsigned patterns and narrows at the
 // source width, avoiding signed overflow in the target language.
 use self::catalog::{RECORD, ALIAS};
-use @vesper-std/bytes::ascii::LOWER_U;
+use @vesper-std/bytes::ascii::DOT;
 use self::expr::expr;
 use self::frame::{Frame, Val, reject, unit, val};
 use self::gen::Gen;
 use self::lex::digit;
-use self::literal::numeric;
-use self::text::{char_at, find};
+use self::literal::{numeric, untyped_integer};
+use self::text::{char_at, ends, find};
 use self::tree::{ATOM, Node};
 use self::types::{element, layout, result, scalar, sequence, signed, unknown, wide, width};
 
-const LOWER_I: u8 = 105;
 const WRAPPING: Str = "V_WRAP";
 const SATURATING: Str = "V_SATURATE";
 const CHECKED: Str = "V_CHECK";
+
+fn suffixed_float(in s: Str) -> bool {
+    ends(in s, in "f32") || ends(in s, in "f64")
+}
 
 fn floating(in g: Gen, ty: u64) -> bool {
     g.eq(ty, in "f32") || g.eq(ty, in "f64")
@@ -116,7 +119,9 @@ pub fn arithmetic(inout g: Gen, inout f: Frame, op: u64, left: Val, right: Val, 
         if !g.eq(op, in "+") && !g.eq(op, in "-") && !g.eq(op, in "*") && !g.eq(op, in "/") {
             return reject(inout g, in "invalid floating-point operator", op);
         }
-        let code = g.three(in "($)$($)", left.c, op, right.c);
+        let a = f.value(inout g, left, ty);
+        let b = f.value(inout g, right, ty);
+        let code = g.three(in "($)$($)", a, op, b);
         return f.temp(inout g, ty, code);
     }
     let sign = g.flag(signed(in g.db, ty));
@@ -304,6 +309,12 @@ pub fn binary(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
         f.line(g.lit(in "}"));
         return r;
     }
+    // An assignment keeps its place. Every other left operand is read now.
+    let left = if assign {
+        left
+    } else {
+        f.snapshot(inout g, left)
+    };
     let shifting = shift(in g, op);
     let hint_b = if shifting { g.lit(in "u64") } else { left.ty };
     let right = expr(inout g, inout f, x.b, hint_b);
@@ -327,11 +338,12 @@ pub fn binary(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
         };
         return compare(inout g, inout f, op, left, right, t);
     }
-    let unsuffixed = literal
-        && find(in raw.as_str(), 0, LOWER_U) == raw.len()
-        && find(in raw.as_str(), 0, LOWER_I) == raw.len();
+    let unsuffixed = literal && untyped_integer(in raw.as_str());
+    // An unsuffixed float literal takes the other operand's precision.
+    let fraction = literal && find(in raw.as_str(), 0, DOT) < raw.len();
     let use_right = wide(in g.db, right.ty)
-        || (unsuffixed && unknown(in g.db, hint) && width(in g.db, right.ty) != 0);
+        || (unsuffixed && unknown(in g.db, hint) && width(in g.db, right.ty) != 0)
+        || (fraction && floating(in g, right.ty) && !suffixed_float(in raw.as_str()));
     let ty = if !shifting && use_right {
         right.ty
     } else {

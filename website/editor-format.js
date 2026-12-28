@@ -8,9 +8,21 @@ const historyEdits = new Set(['historyUndo', 'historyRedo']);
 const syntaxErrorPrefix = 'Syntax';
 const formatKey = 'KeyF';
 
-// Vesper preserves the tokens and changes the whitespace between them.
+// The formatter changes the whitespace between tokens and adds or drops the
+// trailing comma of a list it splits or joins.
+const listComma = ',';
+
 // Count UTF-16 code units, like textarea.selectionStart. A selection starts
 // at its first character, but a typing caret stays after the last character.
+// The first position at or after `position` that can stand for `wanted`: not
+// whitespace, and not a comma the formatter added.
+function nextMatch(formatted, position, wanted) {
+  while (/\s/.test(formatted[position]) || (formatted[position] === listComma && wanted !== listComma)) {
+    position++;
+  }
+  return position;
+}
+
 export function formattedOffset(source, formatted, offset, selectionStart = false) {
   let position = 0;
   let spaces = 0;
@@ -18,14 +30,14 @@ export function formattedOffset(source, formatted, offset, selectionStart = fals
     if (/\s/.test(source[i])) {
       spaces++;
     } else {
-      while (/\s/.test(formatted[position])) position++;
-      position++;
+      position = nextMatch(formatted, position, source[i]);
+      // A comma the formatter dropped has no counterpart to step over.
+      if (formatted[position] === source[i] || source[i] !== listComma) position++;
       spaces = 0;
     }
   }
   if (!spaces && !selectionStart) return position;
-  let next = position;
-  while (/\s/.test(formatted[next])) next++;
+  const next = nextMatch(formatted, position, source[offset]);
   return /\s/.test(source[offset]) ? Math.min(position + spaces, next) : next;
 }
 

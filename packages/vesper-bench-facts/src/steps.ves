@@ -7,9 +7,10 @@
 // program: the source is lowered without the IR optimizer, as Rust's
 // `Runtime` with `optimize = false`. A step is one unit of the machine's
 // fuel, as in Rust.
-use @vesper/check-lower-input::{lowered_run_source};
+use @vesper-std/sugar::guard;
+use @vesper/check-lower-input::lowered_run_source;
 use @vesper/json-doc::json::{put, put_string, put_u64};
-use @vesper/run::{STOP_DONE, STOP_ERROR, foreign_message, task_begin, task_start};
+use @vesper/run::{OUT_OF_FUEL, STOP_DONE, STOP_ERROR, foreign_message, task_begin, task_start};
 use @vesper/run-input::lowered_source_bytes;
 use @vesper/run::machine::display;
 
@@ -23,6 +24,8 @@ pub const MAX_STEP_REPETITIONS: u64 = 64;
 pub const REPETITIONS_OUT_OF_RANGE: Str = "bench step repetitions out of range";
 const ZERO_STEPS: Str = "evaluator reported zero steps";
 const NOT_DETERMINISTIC: Str = "evaluator step count is not deterministic";
+const LOOP_UNBOUNDED_PREFIX: Str = "bench kernel did not finish within ";
+const LOOP_UNBOUNDED_SUFFIX: Str = " evaluator steps";
 
 // What one run gave: its steps and result, its error, or a program the
 // Vesper evaluator does not run.
@@ -77,6 +80,53 @@ fn steps_error(in message: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// The evaluator's input for `entry` of `source`, or None when the Vesper
+// evaluator does not take the program.
+fn evaluator_input(in source: Slice[u8], in entry: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in source)?;
+    let name = String::from_utf8(in entry)?;
+    let mut atomic = false;
+    let mut declined: u64 = 0;
+    let mut l = lowered_run_source(in text.as_str(), inout atomic, inout declined)?;
+    lowered_source_bytes(inout l, in name.as_str(), STEP_FUEL, atomic)
+}
+
+// What running a looping kernel once showed.
+pub enum LoopWork {
+    // It returned after this many evaluator steps.
+    LoopSteps(u64),
+    // It failed, or did not return within STEP_FUEL steps: why.
+    LoopRefused(ChunkSeq[u8]),
+    // The Vesper evaluator does not run it.
+    LoopDeclined,
+}
+
+// A looping kernel has no static bound on its work, so it is run once before
+// any native code is measured. A kernel takes no arguments and has no
+// observable effect, so a run that returns shows that every call does, as
+// long as the evaluator's `Isa::supported` answers are the host's
+// (`dispatches_unlike_evaluator`).
+pub fn loop_work(in source: Slice[u8], in entry: Slice[u8]) -> LoopWork {
+    guard let Option::Some(input) = evaluator_input(in source, in entry) else {
+        return LoopWork::LoopDeclined;
+    };
+    match run_once(in input.as_slice()) {
+        Run::Ran(steps, _) => LoopWork::LoopSteps(steps),
+        Run::RunDeclined => LoopWork::LoopDeclined,
+        Run::RunError(message) => {
+            if same(in message.as_slice(), in OUT_OF_FUEL.as_bytes()) {
+                let mut unbounded = ChunkSeq::new[u8]();
+                put(inout unbounded, in LOOP_UNBOUNDED_PREFIX);
+                put_u64(inout unbounded, STEP_FUEL);
+                put(inout unbounded, in LOOP_UNBOUNDED_SUFFIX);
+                LoopWork::LoopRefused(unbounded)
+            } else {
+                LoopWork::LoopRefused(message)
+            }
+        },
+    }
+}
+
 // The answer's `steps` object for `entry` of `source`: `{"ok": {"steps",
 // "value"}}` or `{"error": message}`; None when the Vesper evaluator does
 // not run the program. `repetitions` is in range.
@@ -85,12 +135,7 @@ pub fn bench_steps(
     in entry: Slice[u8],
     repetitions: u64,
 ) -> Option[ChunkSeq[u8]] {
-    let text = String::from_utf8(in source)?;
-    let name = String::from_utf8(in entry)?;
-    let mut atomic = false;
-    let mut declined: u64 = 0;
-    let mut l = lowered_run_source(in text.as_str(), inout atomic, inout declined)?;
-    let input = lowered_source_bytes(inout l, in name.as_str(), STEP_FUEL, atomic)?;
+    let input = evaluator_input(in source, in entry)?;
     let (steps, value) = match run_once(in input.as_slice()) {
         Run::Ran(steps, value) => (steps, value),
         Run::RunError(message) => return Option::Some(steps_error(in message.as_slice())),

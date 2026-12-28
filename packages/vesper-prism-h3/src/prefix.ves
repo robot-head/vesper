@@ -3,8 +3,8 @@
 // buffer, so callers never re-slice.
 
 use self::{Huff, HuffmanError, PrefixError};
-use self::huffman::{huff_decode, huff_encode, huff_encoded_len};
-use self::int::{bit, byte, div_ceil, inc, max64, sat_mul, shl, shr};
+use self::huffman::{huff_decode, huff_encode, huff_encoded_len, huff_tables};
+use self::int::{bit, byte, div_ceil, inc, sat_mul, shl, shr};
 
 // RFC 7541 §5.1: each byte after the prefix carries 7 bits and a
 // continuation flag; past a 56-bit shift the value cannot fit.
@@ -12,9 +12,10 @@ const CONTINUATION: u64 = 0x80;
 const PAYLOAD_MASK: u64 = 0x7f;
 const PAYLOAD_BITS: u64 = 7;
 const MAX_SHIFT: u64 = 56;
-// The shortest Huffman code is 5 bits (RFC 7541 Appendix B), which bounds
+// The longest Huffman code is 30 bits (RFC 7541 Appendix B), which bounds
 // the encoded length of `max_len` decoded bytes.
-const MIN_CODE_BITS: u64 = 5;
+const MAX_CODE_BITS: u64 = 30;
+const BYTE_BITS: u64 = 8;
 
 // 2^62 - 1, the largest QUIC varint and the largest prefixed integer kept.
 pub fn max_int() -> u64 { 4611686018427387903 }
@@ -108,7 +109,7 @@ pub fn decode_string(
     };
     let len = num.value;
     let limit = if huff {
-        max64(div_ceil(sat_mul(max_len, 8), MIN_CODE_BITS), max_len)
+        div_ceil(sat_mul(max_len, MAX_CODE_BITS), BYTE_BITS)
     } else {
         max_len
     };
@@ -154,5 +155,37 @@ pub fn encode_string(
     } else {
         encode_int(inout r#out, flags, bits, value.len());
         r#out.extend(in value);
+    }
+}
+
+test {
+    // `count` line feeds, each a 30-bit code, as a Huffman string literal.
+    fn line_feeds(in h: Huff, count: u64) -> ChunkSeq[u8] {
+        let mut value = ChunkSeq::new[u8]();
+        value.resize(count, 10);
+        let len = huff_encoded_len(in h, in value.as_slice());
+        let mut wire = ChunkSeq::new[u8]();
+        encode_int(inout wire, 128, 7, len);
+        huff_encode(in h, in value.as_slice(), len, inout wire);
+        wire
+    }
+
+    fn test_string_of_long_codes_that_fits_is_decoded() -> bool {
+        let h = huff_tables();
+        let fits = line_feeds(in h, 10);
+        let over = line_feeds(in h, 11);
+        let mut decoded = ChunkSeq::new[u8]();
+        let first = decode_string(in h, in fits.as_slice(), 0, 7, 10, inout decoded);
+        let kept = decoded.len() == 10;
+        decoded.clear();
+        let second = decode_string(in h, in over.as_slice(), 0, 7, 10, inout decoded);
+        kept && match first {
+            Result::Ok(end) => end == fits.len(),
+            Result::Err(_) => false,
+        }
+        && match second {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        }
     }
 }

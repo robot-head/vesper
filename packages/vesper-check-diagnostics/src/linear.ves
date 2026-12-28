@@ -71,7 +71,14 @@ use @vesper/check-data::names::{
     REGION_REWIND,
     SEQUENCE_IS_EMPTY,
 };
-use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
+use @vesper/check-data::types::{
+    GENERATED_REPLACE_NAME,
+    TyKind,
+    TyMode,
+    TyPass,
+    substitute,
+    vars_new,
+};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
 use self::ownership::lent_in_argument;
@@ -287,6 +294,18 @@ pub const FINDING_PROJECTED_OVERLAP: u8 = 31;
 // A handler clause that moves a binding from outside its `handle`, though the
 // clause can run again or a clause that resumes uses the binding (E0312).
 pub const FINDING_CLAUSE_MOVE: u8 = 32;
+// A handled body that replaces a binding which a clause of its handler names
+// (E0301).
+pub const FINDING_CLAUSE_REPLACED: u8 = 33;
+// A bound view of a value that no binding holds, or a view that a `handle`
+// answers of a value inside it (E1531).
+pub const FINDING_VIEW_ESCAPE: u8 = 34;
+// A handler clause that replaces a binding from outside its `handle` (E0301).
+pub const FINDING_CLAUSE_WRITE: u8 = 35;
+// A change of what other code of the same `handle` borrows while it runs: a
+// clause's of what the handled body borrows across an operation, or any of what
+// a clause borrows across its continuation (E0301).
+pub const FINDING_HANDLED_WRITE: u8 = 36;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -849,21 +868,28 @@ pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
 
 // Whether the symbol `name` is `<type>::method`.
 pub fn names_method(in ck: Ck, name: u32, method: u32) -> bool {
-    let mut full = ChunkSeq::new[u8]();
-    ck.ctx.names.write(name, inout full);
-    let mut tail = ChunkSeq::new[u8]();
-    tail.extend(in METHOD_SEPARATOR.as_bytes());
-    ck.ctx.names.write(method, inout tail);
-    if tail.len() > full.len() {
+    // Compared byte by byte: ownership asks this of every function for each
+    // method name, so it must not allocate.
+    let size = ck.ctx.names.size(name);
+    let method_size = ck.ctx.names.size(method);
+    let separator = METHOD_SEPARATOR.as_bytes();
+    let tail = separator.len() +% method_size;
+    if tail > size {
         return false;
     }
-    let from = full.len() -% tail.len();
-    for i in 0..tail.len() {
-        if u8_at(in full, from +% i) != u8_at(in tail, i) {
+    let from = size -% tail;
+    for i in 0..separator.len() {
+        if ck.ctx.names.byte(name, from +% i) != separator.try_get(i).unwrap_or(0) {
             return false;
         }
     }
-    from == 0 || u8_at(in full, from -% 1) != COLON
+    let after = from +% separator.len();
+    for i in 0..method_size {
+        if ck.ctx.names.byte(name, after +% i) != ck.ctx.names.byte(method, i) {
+            return false;
+        }
+    }
+    from == 0 || ck.ctx.names.byte(name, from -% 1) != COLON
 }
 
 // Whether `ty` is a builtin text or sequence type, whose methods core
@@ -2939,7 +2965,8 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
     } else if callee.kind == E_NAME {
         // `replace(inout place, value)`: the value moves into the place.
-        replaces = name_is(in ck, callee.x, PLACE_REPLACE);
+        replaces = name_is(in ck, callee.x, PLACE_REPLACE)
+            || name_is(in ck, callee.x, GENERATED_REPLACE_NAME);
         let local = if callee.y == 0 {
             find(in st, callee.x)
         } else {
@@ -2995,6 +3022,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     || name_is(in ck, callee.x, SEQ_NEW)
                     || name_is(in ck, callee.x, SEQ_WITH_CAPACITY)
                     || name_is(in ck, callee.x, PLACE_REPLACE)
+                    || name_is(in ck, callee.x, GENERATED_REPLACE_NAME)
                     || name_is(in ck, callee.x, PLACE_SWAP)
                 {
                     effectful = false;
@@ -4417,9 +4445,15 @@ fn declares_operation(in ck: Ck, ex: Ex, op: u32) -> bool {
 // it resume the handled body and so run again. The `return` clause is for no
 // operation, so it has none.
 pub fn clause_resumes(in ck: Ck, ex: Ex, c: u64) -> bool {
+    continuation(in ck, ex, c).is_some()
+}
+
+// The pattern by which clause `c` of the handler `ex` names its continuation,
+// if it does and uses the name.
+pub fn continuation(in ck: Ck, ex: Ex, c: u64) -> Option[u32] {
     let cl = match ck.clauses.try_get(widen_u64(ex.a) +% c) {
         Option::Some(x) => x,
-        Option::None => return false,
+        Option::None => return Option::None,
     };
     // The continuation follows the operation's arguments and the state.
     let mut at = NONE64;
@@ -4434,15 +4468,14 @@ pub fn clause_resumes(in ck: Ck, ex: Ex, c: u64) -> bool {
         }
     }
     if at == NONE64 || at >= widen_u64(cl.pat_count) {
-        return false;
+        return Option::None;
     }
     let pat = u32_at(in ck.clause_pats, widen_u64(cl.pat_start) +% at);
     let body = ck.ex(cl.body);
     match ck.pat_extras.try_get(widen_u64(pat)) {
-        Option::Some(x) => {
-            ck.pats.pat(pat).kind == PAT_BIND && names_inside(in ck, x.name, body.start, body.end)
-        },
-        Option::None => false,
+        Option::Some(x) if ck.pats.pat(pat).kind == PAT_BIND
+            && names_inside(in ck, x.name, body.start, body.end) => Option::Some(pat),
+        _ => Option::None,
     }
 }
 
