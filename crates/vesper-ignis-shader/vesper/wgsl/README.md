@@ -48,6 +48,15 @@ immediate 8
 
 Entry lines give stage, name and compute workgroup dimensions. A buffer line gives slot, access and record size in bytes. For runtime arrays the size is the element stride. Indented lines give member offsets, names and types, including array counts and strides. Image bindings give access and image type. Records include unused fields. The check compares the exact text, including its final newline. The declaration order of bindings can change without changing this layout.
 
+## Buffers and workgroup memory
+
+Workgroup memory starts at zero. The entry's first invocation stores zeros and
+the workgroup waits for it before the body runs.
+
+A record that is bound as a whole buffer or as the immediate block can be bound
+more than once, but it cannot also be the element of a buffer array, because
+SPIR-V forbids one block inside another. The compiler refuses that module.
+
 ## Function-local values
 
 The frontend checks explicit types on scalar and vector `let` and `var` declarations.

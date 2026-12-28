@@ -154,6 +154,13 @@ pub struct Compiler {
     pub arguments: ChunkSeq[u32],
     pub inputs: ChunkSeq[u32],
     pub params: u32,
+    // The workgroup variables as (variable, type) pairs, and the
+    // `local_invocation_index` input, or 0.
+    pub shared: ChunkSeq[u32],
+    pub local_index: u32,
+    // Record types decorated `Block`, and those used as array elements.
+    pub blocks: ChunkSeq[u32],
+    pub elements: ChunkSeq[u32],
     pub param_name: Token,
     pub param_type: Token,
     pub bindings: ChunkSeq[Binding],
@@ -464,6 +471,26 @@ impl Compiler {
     }
 }
 
+fn listed(in ids: Slice[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids.try_get(i) == Option::Some(id) {
+            return true;
+        }
+    }
+    false
+}
+
+// Decorates `record` as a buffer or immediate block, once however often it is
+// bound. SPIR-V forbids a block inside another, so a record that is also an
+// array element is refused.
+fn block_record(inout c.{annotations, blocks, elements}: Compiler, record: u32) eff [Fail[Bad]] {
+    typecheck(!listed(in c.elements.as_slice(), record));
+    if !listed(in c.blocks.as_slice(), record) {
+        op2(inout c.annotations, OP_DECORATE, record, BLOCK);
+        c.blocks.push(record);
+    }
+}
+
 pub fn variable(inout c: Compiler, buffer: bool) eff [Fail[Bad]] {
     let mut slot: u32 = 0;
     if buffer {
@@ -536,7 +563,7 @@ pub fn variable(inout c: Compiler, buffer: bool) eff [Fail[Bad]] {
         typecheck(record.role == Role::Record);
         c.lex.expect(in ";");
         let structure = record.value.ty;
-        op2(inout c.annotations, OP_DECORATE, structure, BLOCK);
+        block_record(inout c, structure);
         c.params = global(inout c, PUSH, structure);
         return;
     }
@@ -566,8 +593,10 @@ pub fn variable(inout c: Compiler, buffer: bool) eff [Fail[Bad]] {
     // Workgroup array bounds are known here. Storage arrays get their length at dispatch.
     let mut arity: u32 = if array { 1 } else { 0 };
     if buffer && !array {
-        op2(inout c.annotations, OP_DECORATE, object, BLOCK);
+        block_record(inout c, object);
     } else if buffer {
+        typecheck(!listed(in c.blocks.as_slice(), ty));
+        c.elements.push(ty);
         let runtime = fresh(inout c.bound);
         object = fresh(inout c.bound);
         op2(inout c.declarations, OP_TYPE_RUNTIME_ARRAY, runtime, ty);
@@ -593,6 +622,10 @@ pub fn variable(inout c: Compiler, buffer: bool) eff [Fail[Bad]] {
     c.lex.expect(in ";");
     let storage = if buffer { STORAGE } else { WORKGROUP };
     let id = global(inout c, storage, object);
+    if !buffer {
+        c.shared.push(id);
+        c.shared.push(object);
+    }
     if buffer {
         op3(inout c.annotations, OP_DECORATE, id, DESCRIPTOR_SET, 0);
         op3(inout c.annotations, OP_DECORATE, id, BINDING, slot);
@@ -610,8 +643,18 @@ pub fn variable(inout c: Compiler, buffer: bool) eff [Fail[Bad]] {
     declare(in c.lex, inout c.symbols, name, Value { id, ty }, role, arity);
 }
 
-pub fn input(inout c.{annotations, bound, declarations, inputs, lex, pointers, symbols}: Compiler)
-    eff [Fail[Bad]] {
+pub fn input(
+    inout c.{
+        annotations,
+        bound,
+        declarations,
+        inputs,
+        lex,
+        local_index,
+        pointers,
+        symbols
+    }: Compiler
+) eff [Fail[Bad]] {
     c.lex.expect(in "@");
     c.lex.expect(in "builtin");
     c.lex.expect(in "(");
@@ -639,5 +682,8 @@ pub fn input(inout c.{annotations, bound, declarations, inputs, lex, pointers, s
     let id = global(inout c, INPUT, ty);
     op3(inout c.annotations, OP_DECORATE, id, BUILTIN, builtin);
     c.inputs.push(id);
+    if builtin == LOCAL_INDEX {
+        c.local_index = id;
+    }
     declare(in c.lex, inout c.symbols, name, Value { id, ty }, Role::Invocation, 0);
 }
