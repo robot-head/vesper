@@ -197,6 +197,10 @@ pub struct R {
     // The first error by span (`Rewriter::finish`).
     has_err: bool,
     err: Err,
+    // Where the first callback C keeps is passed: what E0832 points at.
+    kept: bool,
+    kept_start: u32,
+    kept_end: u32,
     // Resolve callback names after visiting the entire function, so even
     // a later local binder disqualifies a trampoline (`expr_binders`).
     locals: ChunkSeq[u32],
@@ -254,6 +258,9 @@ fn r_new(sink state: S, sink ast: Ast) -> R {
         ast,
         has_err: false,
         err: no_err(),
+        kept: false,
+        kept_start: 0,
+        kept_end: 0,
         locals: ChunkSeq::new[u32](),
         callbacks: ChunkSeq::new[CallbackUse](),
         prove_callbacks: false,
@@ -432,6 +439,15 @@ fn raise(inout r.{err, has_err}: R, kind: u8, msg: u32, start: u32, end: u32) {
     r.err = Err { kind, msg, has_span: true, start: span_start, end: span_end };
 }
 
+// Remember where C is first handed a callback it keeps.
+fn note_kept(inout r.{kept, kept_start, kept_end}: R, start: u32, end: u32) {
+    if !r.kept {
+        r.kept = true;
+        r.kept_start = start;
+        r.kept_end = end;
+    }
+}
+
 // The S symbol of the output text from `mark`, which it then drops.
 fn message(inout r.{r#state}: R, mark: u64) -> u32 {
     r.state.intern_tail(mark)
@@ -569,12 +585,14 @@ fn function(inout r: R, fi: u32, top: bool) {
         let arg = expr_at(in r.ast, use_site.arg);
         if context && arg.kind == E_CLOSURE {
             if r.prove_callbacks {
+                note_kept(inout r, arg.start, arg.end);
                 r.callback_closures.push(arg.e);
             }
             continue;
         }
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
             if r.prove_callbacks && r.state.par(use_site.param).retained {
+                note_kept(inout r, arg.start, arg.end);
                 r.callback_roots.push(arg.a);
             }
             continue;
@@ -851,6 +869,9 @@ fn settle_forwards(
         forwards,
         handed,
         has_err,
+        kept,
+        kept_end,
+        kept_start,
         prove_callbacks,
         r#state
     }: R
@@ -875,10 +896,12 @@ fn settle_forwards(
             }
             if site.plain != NONE {
                 if r.prove_callbacks && forward.retained {
+                    note_kept(inout r, site.start, site.end);
                     r.callback_roots.push(site.plain);
                 }
             } else if forward.context && site.closure != NONE {
                 if r.prove_callbacks {
+                    note_kept(inout r, site.start, site.end);
                     r.callback_closures.push(site.closure);
                 }
             } else if site.own != NONE64 {
@@ -1524,7 +1547,6 @@ fn collision_items(in ast: Ast, inout state: S) -> ChunkSeq[Item] {
 const DECLINE_NONE: u64 = 0;
 const DECLINE_PARSE: u64 = 1;
 const DECLINE_GENERATE: u64 = 2;
-const DECLINE_CALLBACK: u64 = 4;
 const DECLINE_COLLISION: u64 = 6;
 const DECLINE_REWRITE: u64 = 7;
 const DECLINE_BUFFER_TYPES: u64 = 10;
@@ -1658,8 +1680,12 @@ test {
         descriptor(sink library)
     }
 
-    // What `worker_reason` answers for a refusal, which is no decline code.
+    // What `worker_reason` answers for a refusal, a reported E0831 or E0832,
+    // and another mistake: none is a decline code.
     const WORKER_REFUSED: u64 = DECLINE_BUFFER_TYPES + 1;
+    const WORKER_E0831: u64 = WORKER_REFUSED + 1;
+    const WORKER_E0832: u64 = WORKER_REFUSED + 2;
+    const WORKER_MISTAKE: u64 = WORKER_REFUSED + 3;
 
     fn worker_reason(in source: Str, in library: Slice[u8]) -> u64 {
         let mut bytes = ChunkSeq::new[u8]();
@@ -1671,6 +1697,15 @@ test {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
             BridgeLowered::BridgeDeclined(code) => code,
             BridgeLowered::BridgeRefused(_) => WORKER_REFUSED,
+            BridgeLowered::BridgeRejected(error) =>
+                if error.code.as_bytes().eq(in CODE_CALLBACK_ARGUMENT.as_bytes())
+            {
+                WORKER_E0831
+            } else if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+                WORKER_E0832
+            } else {
+                WORKER_MISTAKE
+            },
         }
     }
 
@@ -1723,7 +1758,7 @@ test {
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } fn outer(f: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { listen(f) } pub fn main() -> i32 eff [Ffi[Host]] { outer(|sig| ()) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_forwarder_is_not_a_value() -> bool {
@@ -1731,7 +1766,7 @@ test {
             in "fn listen(h: fn(i32) eff [Ffi[Host]]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { let g = listen; 0 }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_bare_ffi_row_is_the_callback_row() -> bool {
@@ -1744,7 +1779,7 @@ test {
                 in "fn listen(h: fn(i32) eff [Ffi, Realtime]) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { 0 }",
                 in worker_abi().as_slice(),
             )
-                == DECLINE_REWRITE
+                == WORKER_E0831
     }
 
     fn test_bridge_forwarder_is_not_generic() -> bool {
@@ -1752,7 +1787,7 @@ test {
             in "fn handler(sig: i32) { } fn listen[T](h: fn(i32) eff [Ffi[Host]], x: T) -> i32 eff [Ffi[Host]] { Host::on_signal(h) } pub fn main() -> i32 eff [Ffi[Host]] { listen(handler, 1) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_restricts_only_retained_bodies() -> bool {
@@ -1765,7 +1800,7 @@ test {
                 in "pub fn main() -> i32 eff [Ffi[Host]] { Host::run(|ctx| ctx) }",
                 in worker_abi().as_slice(),
             )
-                == DECLINE_REWRITE
+                == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_tiled() -> bool {
@@ -1773,7 +1808,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_tiled_in_helper() -> bool {
@@ -1781,7 +1816,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { helper(ctx) } fn helper(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_generic_entry() -> bool {
@@ -1789,7 +1824,7 @@ test {
             in "fn worker[T](ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_shadowed_entry() -> bool {
@@ -1797,7 +1832,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { let worker = |ctx| ctx; Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_closure_entry() -> bool {
@@ -1805,7 +1840,7 @@ test {
             in "pub fn main() -> i32 eff [Ffi[Host]] { Host::start(|ctx| ctx) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_REWRITE
+            == WORKER_E0831
     }
 
     fn test_bridge_worker_rejects_shadowed_helper() -> bool {
@@ -1813,7 +1848,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let helper = bad; helper(ctx) } fn bad(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } fn helper(ctx: u64) -> u64 { ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_closure_in_body() -> bool {
@@ -1821,7 +1856,7 @@ test {
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let f = |x| x; f(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_copied_string() -> bool {
@@ -1829,7 +1864,7 @@ test {
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 eff [Ffi[Host]] { let _ = Host::copy(); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_unresolved_call() -> bool {
@@ -1837,7 +1872,7 @@ test {
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { unknown(ctx) } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_ignores_unreachable_tiled() -> bool {
@@ -1853,7 +1888,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { if ctx == 0 { return 0; } else { let _ = TiledSeq::new[u64](); } ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_checks_discarded_tuple() -> bool {
@@ -1861,7 +1896,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let _ = (ctx, TiledSeq::new[u64]()); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_rejects_unproven_generic_call() -> bool {
@@ -1869,7 +1904,7 @@ test {
             in "fn unused() { let t = TiledSeq::new[u64](); } fn worker(ctx: u64) -> u64 { let b = ChunkSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     // With nothing per thread in the module, any body may run on a new thread.
@@ -1886,7 +1921,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let b: TiledSeq[u64] = unknown; ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_checks_tuple_bindings() -> bool {
@@ -1894,7 +1929,7 @@ test {
             in "fn worker(ctx: u64) -> u64 { let (a,b) = (TiledSeq::new[u64](), ctx); ctx } pub fn main() -> i32 eff [Ffi[Host]] { Host::start(worker) }",
             in worker_abi().as_slice(),
         )
-            == DECLINE_CALLBACK
+            == WORKER_E0832
     }
 
     fn test_bridge_worker_admits_boxed_values() -> bool {
@@ -1924,11 +1959,9 @@ pub fn decline_name(reason: u64) -> Str {
         "library-parse"
     } else if reason == DECLINE_GENERATE {
         "generate"
-    } else if reason == DECLINE_CALLBACK {
-        "retained callback thread affinity could not be proven (E0832)"
     } else if reason == DECLINE_COLLISION {
         "collision"
-    } else if reason == DECLINE_REWRITE {
+    } else if reason == WORKER_E0831 {
         "rewrite"
     } else if reason == DECLINE_BUFFER_TYPES {
         "buffer-types"
@@ -1973,6 +2006,61 @@ pub enum BridgeLowered {
     BridgeDeclined(u64),
     // A use of foreign memory the rules of buffers.ves refuse: why.
     BridgeRefused(ChunkSeq[u8]),
+    // A mistake in the module's foreign calls.
+    BridgeRejected(BridgeError),
+}
+
+// A mistake in the module's foreign calls, at `start..end` of the source.
+// `code` is its diagnostic code, or "" where the language gives it none;
+// `kind` names it then.
+pub struct BridgeError {
+    pub code: Str,
+    pub kind: Str,
+    pub message: ChunkSeq[u8],
+    pub start: u64,
+    pub end: u64,
+}
+
+const CODE_CALLBACK_ARGUMENT: Str = "E0831";
+const CODE_CALLBACK_THREAD: Str = "E0832";
+const CALLBACK_THREAD_MESSAGE: Str = "C may call this kept function on another thread, where per-thread values (`TiledSeq`, regions) do not exist, and the check cannot prove that it reaches none (E0832)";
+
+// The name of a kind of mistake that has no diagnostic code.
+fn error_kind_name(kind: u8) -> Str {
+    if kind == K_MALFORMED {
+        "MalformedCapability"
+    } else if kind == K_UNKNOWN_LIBRARY {
+        "UnknownLibrary"
+    } else if kind == K_REALTIME {
+        "Realtime"
+    } else if kind == K_FOREIGN_VALUE {
+        "ForeignValue"
+    } else if kind == K_HANDLE_MISUSE {
+        "HandleMisuse"
+    } else if kind == K_FOREIGN_HANDLER {
+        "ForeignHandler"
+    } else if kind == K_UNKNOWN_FUNCTION {
+        "UnknownFunction"
+    } else {
+        ""
+    }
+}
+
+// The mistake the walk recorded, for the reader of the source.
+fn walk_error(in state: S, err: Err) -> BridgeError {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in state.text[state.start(err.msg).. state.end(err.msg)]);
+    BridgeError {
+        code: if err.kind == K_CALLBACK_ARGUMENT {
+            CODE_CALLBACK_ARGUMENT
+        } else {
+            ""
+        },
+        kind: error_kind_name(err.kind),
+        message,
+        start: err.start,
+        end: err.end,
+    }
 }
 
 // Why a library function named like a carrier read is refused: the checker
@@ -2130,7 +2218,12 @@ pub fn bridge_lower(
     r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
     module(inout r);
     if r.has_err {
-        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        // A function shape the rewrite does not lower is its own limit, not
+        // a mistake in the module.
+        if r.err.kind == K_UNSUPPORTED {
+            return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        }
+        return BridgeLowered::BridgeRejected(walk_error(in r.state, r.err));
     }
     if !callbacks_supported(
         in r.ast,
@@ -2139,7 +2232,17 @@ pub fn bridge_lower(
         in r.callback_closures,
         in r.direct_calls,
     ) {
-        return BridgeLowered::BridgeDeclined(DECLINE_CALLBACK);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in CALLBACK_THREAD_MESSAGE.as_bytes());
+        return BridgeLowered::BridgeRejected(
+            BridgeError {
+                code: CODE_CALLBACK_THREAD,
+                kind: "",
+                message,
+                start: w(r.kept_start),
+                end: w(r.kept_end),
+            },
+        );
     }
     let used = r.used;
     append_generated(inout r.ast, inout r.state, in used);
