@@ -60,6 +60,7 @@ use @vesper/flux-kafka::{
     kafka_config,
     kafka_connect,
     kafka_create_topic,
+    kafka_delete_before,
     kafka_deliver_once,
     kafka_fenced,
     kafka_fetch,
@@ -979,6 +980,69 @@ fn sink_round_trip(in cfg: KafkaConfig, run: u64) eff [LiveEff] {
     kafka_close(inout conn);
 }
 
+// Whether publishing is refused because the progress offsets are gone.
+fn progress_lost(
+    inout writer: KafkaSink,
+    in fp: Slice[u8],
+    in epochs: Slice[u64],
+    in sets: ChunkSeq[ZSet],
+) -> bool eff [LiveEff] {
+    handle Fail[KafkaError] in {
+        kafka_sink_publish(inout writer, in fp, in epochs, in sets);
+        false
+    } with {
+        return value => value,
+        raise(error, _) => match error {
+            KafkaError::KafkaOutputProgressLost => true,
+            _ => false,
+        },
+    }
+}
+
+// A sink that finds no progress offsets, as after the broker expired them,
+// publishes only to a topic nothing was committed to.
+fn sink_without_progress(in cfg: KafkaConfig, run: u64) eff [LiveEff] {
+    let circuit = job();
+    let fp = identity_of(in circuit);
+    let output = named(in "kept".as_bytes(), run);
+    let txn = named(in "kept-sink".as_bytes(), run);
+    let mut conn = kafka_connect(in cfg);
+    kafka_create_topic(inout conn, in output.as_slice(), SINK_PARTITIONS);
+    let want = outputs_of(in circuit);
+    let epochs = epoch_numbers(EPOCHS);
+
+    // Records of an aborted transaction don't count: the next incarnation
+    // publishes, though the topic's end has moved.
+    let mut failed = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    kafka_sink_inject_fault(inout failed, PublishFault::FaultAfterRecords);
+    expect(publish_faults(inout failed, in fp.as_slice(), in epochs.as_slice(), in want), 62);
+    let mut retry = open_sink(in cfg, in circuit, in output.as_slice(), in txn.as_slice());
+    kafka_sink_publish(inout retry, in fp.as_slice(), in epochs.as_slice(), in want);
+    let back = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    expect(same_output(in back, in want), 63);
+
+    // Another transactional id has no progress offsets for this written topic.
+    let other = named(in "kept-other".as_bytes(), run);
+    let mut lost = open_sink(in cfg, in circuit, in output.as_slice(), in other.as_slice());
+    expect(progress_lost(inout lost, in fp.as_slice(), in epochs.as_slice(), in want), 64);
+    let same = kafka_read_output(inout conn, in circuit, in output.as_slice(), SINK_PARTITIONS);
+    expect(same_output(in same, in want), 65);
+
+    // Nor once the records themselves are gone.
+    for partition in 0..SINK_PARTITIONS {
+        let end = kafka_offsets(inout conn, in output.as_slice(), partition).latest;
+        kafka_delete_before(inout conn, in output.as_slice(), partition, end);
+    }
+    let emptied = named(in "kept-emptied".as_bytes(), run);
+    let mut late = open_sink(in cfg, in circuit, in output.as_slice(), in emptied.as_slice());
+    expect(progress_lost(inout late, in fp.as_slice(), in epochs.as_slice(), in want), 66);
+    kafka_sink_close(inout failed);
+    kafka_sink_close(inout retry);
+    kafka_sink_close(inout lost);
+    kafka_sink_close(inout late);
+    kafka_close(inout conn);
+}
+
 // The job's width of output, computed differently: its identity differs.
 fn other_circuit() -> Circuit eff [Fail[CheckFailed]] {
     handle Fail[FluxError] in {
@@ -1498,6 +1562,7 @@ fn scenarios(in bootstrap: Slice[u8], root: Str, run: u64, role: Str) eff [LiveE
         malformed_records(in cfg, root, run);
         transactions(in cfg, run);
         sink_round_trip(in cfg, run);
+        sink_without_progress(in cfg, run);
         group_round_trip(in cfg, root, run);
     }
 }
