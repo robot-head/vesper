@@ -488,17 +488,21 @@ fn comment_end(in src: Slice[u8], s: u64, e: u64) -> u64 {
     }
 }
 
-// `Doc::Text` or `Doc::Comment` of `src[s..e]`.
+// `Doc::Text` or `Doc::Comment` of `src[s..e]`. A comment of a `// fmt: off`
+// region keeps every byte; elsewhere a line comment drops a CR before its
+// line feed.
 fn push_text(
     inout d.{a, b, depth, kind, max_nodes, w.max, w.used, width}: Doc,
     in src: Slice[u8],
     s: u64,
     e: u64,
     comment: bool,
+    verbatim: bool,
 ) -> u64 eff [Fail[FmtFail]] {
     begin(inout d);
     charge(inout d.w, e -% s);
     let line_comment = comment
+        && !verbatim
         && (e -% s) >= 2
         && byte(in src, s) == SLASH
         && byte(in src, s +% 1) == SLASH;
@@ -522,7 +526,7 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
     let mut diags = diags_new();
     let t = lex_format_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
     if t.rejected || !diags.code.is_empty() {
-        return push_text(inout d, in src, s, e, false);
+        return push_text(inout d, in src, s, e, false, true);
     }
     let mut ids = take_buffer[u32](inout d.w.ids);
     let mut at = s;
@@ -534,17 +538,17 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
         let cs = s +% widen_u64(t.start.try_get(i).unwrap_or(0));
         let ce = s +% token_end(in t, i);
         if cs > at {
-            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false)));
+            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false, true)));
         }
-        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true)));
+        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true, true)));
         at = ce;
     }
     if ids.is_empty() {
         recycle[u32](inout d.w.ids, sink ids);
-        return push_text(inout d, in src, s, e, false);
+        return push_text(inout d, in src, s, e, false, true);
     }
     if at < e {
-        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false)));
+        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false, true)));
     }
     let concat = push_concat(inout d, in ids.as_slice());
     recycle[u32](inout d.w.ids, sink ids);
@@ -3065,7 +3069,7 @@ fn delimited(
                 && !(in_type && mode));
     let close = close_of(c);
     let empty = pos < n && akind(in at, pos) == close;
-    let mut start = push_text(inout d, in src, cs, ce, false);
+    let mut start = push_text(inout d, in src, cs, ce, false, false);
     // A line comment after a block's `{` on its line stays there
     // (`fn f() { // note`).
     if is_block
@@ -3085,6 +3089,7 @@ fn delimited(
             w32(in at.start.as_slice(), pos),
             w32(in at.end.as_slice(), pos),
             true,
+            false,
         );
         let mut parts = take_buffer[u32](inout d.w.ids);
         parts.push(wrapping_u32(start));
@@ -3252,7 +3257,7 @@ fn delimited(
     let fs = w32(in at.start.as_slice(), pos);
     let fe = w32(in at.end.as_slice(), pos);
     pos = pos +% 1;
-    let finish = push_text(inout d, in src, fs, fe, false);
+    let finish = push_text(inout d, in src, fs, fe, false, false);
     let next = akind(in at, pos);
     let params = c == K_L_PAREN
         && !empty
@@ -3829,7 +3834,7 @@ fn sequence(
             {
                 push_region(inout d, in src, cs, ce)
             } else {
-                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT)
+                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT, false)
             };
             (node, false, false)
         };
@@ -6823,7 +6828,11 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
             Option::None => 0,
         };
         let e = token_end(in t, i);
-        if !comment_is(in v.model, c, in src[a..e]) {
+        // The output's comment is the source's, or the source's line comment
+        // without its CR.
+        if !comment_is(in v.model, c, in src[a..e])
+            && !(k == K_COMMENT && comment_is(in v.model, c, in src[a..comment_end(in src, a, e)]))
+        {
             same = false;
             break;
         }
