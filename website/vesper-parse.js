@@ -18,6 +18,19 @@ const KEYWORDS = new Set([
   'false', 'as', 'eff', 'where', 'gen', 'yield', 'defer', 'dyn', 'emits',
 ]);
 
+const SIMPLE_ESCAPES = { n: '\n', r: '\r', t: '\t', 0: '\0' };
+const CODE_ESCAPE = /^\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]{1,6})\})/;
+// The longest escape, \u{10FFFF}.
+const MAX_ESCAPE_LENGTH = 10;
+
+// The character the escape at `at` stands for, and the position after it.
+function readEscape(source, at) {
+  const code = CODE_ESCAPE.exec(source.slice(at, at + MAX_ESCAPE_LENGTH));
+  if (code) return [String.fromCodePoint(parseInt(code[1] || code[2], 16)), at + code[0].length];
+  const letter = source[at + 1];
+  return [SIMPLE_ESCAPES[letter] ?? letter, at + 2];
+}
+
 export function tokenize(source) {
   const tokens = [];
   const verifyNotes = [];
@@ -65,9 +78,9 @@ export function tokenize(source) {
       let val = '';
       while (i < n && source[i] !== quote) {
         if (source[i] === '\\') {
-          i++;
-          const esc = source[i++];
-          val += esc === 'n' ? '\n' : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc === '0' ? '\0' : esc;
+          const [ch, next] = readEscape(source, i);
+          val += ch;
+          i = next;
         } else {
           if (source[i] === '\n') line++;
           val += source[i++];
@@ -127,9 +140,9 @@ export function tokenize(source) {
       let val = '';
       while (i < n && source[i] !== quote) {
         if (source[i] === '\\') {
-          i++;
-          const esc = source[i++];
-          val += esc === 'n' ? '\n' : esc === 'r' ? '\r' : esc === 't' ? '\t' : esc === '0' ? '\0' : esc;
+          const [ch, next] = readEscape(source, i);
+          val += ch;
+          i = next;
         } else {
           if (source[i] === '\n') line++;
           val += source[i++];
