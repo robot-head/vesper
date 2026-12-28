@@ -4,7 +4,18 @@
 // (`scalar_source`). Each answers None when the source passes, else the
 // refusal Rust words.
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{Ast, expr_at, list_at, list_len, lit_at, none, pat_at, symbol_eq, type_at};
+use @vesper/ast::{
+    Ast,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+    symbol_eq,
+    symbol_eq_bytes,
+    type_at,
+};
 use @vesper/editor-guard::nodes::{
     EXPR_ASSIGN,
     EXPR_BINARY,
@@ -94,6 +105,7 @@ pub const UNKNOWN_CALL: u64 = 14;
 pub const COMPOSITE_PATTERN: u64 = 15;
 pub const COMPOSITE_EXPRESSION: u64 = 16;
 pub const FOR_ITERABLE: u64 = 17;
+pub const ENTRY_EFFECTS: u64 = 18;
 
 // The words Rust answers for a refusal code.
 pub fn refusal_text(code: u64, inout r#out: String) {
@@ -131,6 +143,10 @@ pub fn refusal_text(code: u64, inout r#out: String) {
         r#out.push_str(in "bench composite/closure/handler expressions are unsupported");
     } else if code == FOR_ITERABLE {
         r#out.push_str(in "bench `for` loops must count over an integer range");
+    } else if code == ENTRY_EFFECTS {
+        r#out.push_str(
+            in "bench entry must be pure; call an `eff [Isa[..]]` function behind `Isa::supported`",
+        );
     }
 }
 
@@ -201,6 +217,53 @@ pub fn source_refusal(in text: Str) -> Option[u64] {
 
 // ------------------------------------------------------ the scalar profile
 
+// The entry is called by a pure wrapper, so it may not need an `Isa`
+// capability itself.
+pub fn entry_refusal(in ast: Ast, in entry: Slice[u8]) -> Option[u64] {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(none()));
+        if item.kind != ITEM_FUNCTION {
+            continue;
+        }
+        let f = fn_at(in ast, item.node);
+        if symbol_eq_bytes(in ast, f.name, in entry)
+            && f.effects != none()
+            && list_len(in ast, effects_at(in ast, f.effects).instances) != 0
+        {
+            return Option::Some(ENTRY_EFFECTS);
+        }
+    }
+    Option::None
+}
+
+// Whether an `Isa::supported` query names a profile this host lacks. The
+// evaluator answers yes to it and native code answers no, so an evaluator run
+// says nothing about the branch that would be measured.
+pub fn dispatches_past_host(in ast: Ast) -> bool {
+    let avx2 = Isa::supported[Avx2]();
+    let avx512 = Isa::supported[Avx512]();
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.kind != EXPR_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, e.a);
+        if callee.kind != EXPR_NAME
+            || !symbol_eq(in ast, callee.a, in ISA_SUPPORTED)
+            || list_len(in ast, e.b) == 0
+        {
+            continue;
+        }
+        let profile = type_at(in ast, list_at(in ast, e.b, 0)).a;
+        if (!avx2 && symbol_eq(in ast, profile, in AVX2_PROFILE))
+            || (!avx512 && symbol_eq(in ast, profile, in AVX512_PROFILE))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // The primitive scalar names a bench signature may use.
 fn primitive_name(in ast: Ast, sym: u32) -> bool {
     symbol_eq(in ast, sym, in "i64")
@@ -225,8 +288,12 @@ const VECTOR_PREFIX: Str = "Vec::";
 const MASK_PREFIX: Str = "Mask::";
 const ISA_SUPPORTED: Str = "Isa::supported";
 const ISA_EFFECT: Str = "Isa";
-const VECTOR_TYPE: Str = "Vec";
-const MASK_TYPE: Str = "Mask";
+pub const VECTOR_TYPE: Str = "Vec";
+pub const MASK_TYPE: Str = "Mask";
+// The profiles the evaluator always answers yes to that a host may lack.
+// Baseline128 is on every host bench measures on.
+const AVX2_PROFILE: Str = "Avx2";
+const AVX512_PROFILE: Str = "Avx512";
 
 // Whether the symbol's text starts with `prefix`.
 fn symbol_starts(in ast: Ast, sym: u32, in prefix: Str) -> bool {
