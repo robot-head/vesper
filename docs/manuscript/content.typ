@@ -4964,6 +4964,8 @@ Three invariants follow from `[T-RegionAlloc]` and `[T-RegionScope]`:
   - When `T : mod affine` holds external OS handles, it registers on the region's LIFO finalizer list; if `T` owns only allocations inside the same region `r`, its finalizer is elided.
 + Because `[T-RegionScope]` discharges `r` from the outer effect row `ε`, a pure Vesper Loom package with `effects = []` in `Loom.toml` can run bounded local `Region::scoped(64.kib(), ...)` scratchpads without acquiring global heap authority.
 
+The capacity of `Region::scoped` and `Region::scoped_exact` is a byte count between one byte and one GiB inclusive. It is written as an integer literal, such as `65_536`; as a literal with a unit, `n.kib()`, `n.mib()` or `n.gib()`; or as the name of a constant that the same file declares as `const NAME: T = n;`, where `n` is an integer literal. Any other capacity, such as an expression, an imported constant or a value computed at run time, is `E0797`. The closure argument is a literal with one parameter. The capacity of a `region` block is always an integer literal.
+
 A dereference `*box` reads a copy payload through the box's allocating capability. The capability identity survives source label shadowing and calls to functions that declare the region in their effect row. Standalone Stage 2 Wasm charges each payload its native layout size with a minimum of eight bytes. It uses the region's allocation and watermark order to account for `take`, `commit`, and `rewind`. Copy reads snapshot the payload, and a stale handle or an allocation past capacity traps.
 
 
