@@ -41,6 +41,7 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::simd::count_parameter;
 use @vesper/check-data::id_slots::{IdSlots, grow_ids, id_at, id_count, set_id};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
@@ -123,6 +124,7 @@ use @vesper/check-data::world::{
     ISA_PROFILE_BOUND,
     Known,
     SENTINEL_UNPACKABLE,
+    SIMD_ELEMENT_BOUND,
     SentinelRow,
     Variant,
     World,
@@ -140,6 +142,7 @@ use self::traits::{
     BoundAssocRow,
     BoundRow,
     ConfRow,
+    LaneBound,
     ModelUseRow,
     MonoPlan,
     ProjectionSite,
@@ -1576,6 +1579,22 @@ pub fn collect_declarations(
                             inout cache,
                             inout tmp,
                         );
+                        // The Wasm ABI depends on N in Vec[T, N] and
+                        // Mask[T, N], even with no trait bounds on the
+                        // function. Instantiate each requested width.
+                        if traits {
+                            for gi in 0..list_len(in m.ast, fn_node.generics) {
+                                let id = list_at(in m.ast, fn_node.generics, gi);
+                                if let Option::Some(g) = m.ast.generics
+                                    .get(idx_from_raw[GenericNode](id))
+                                {
+                                    if !g.row && count_parameter(in m.ast, fn_node, g.name) {
+                                        mark_for_instantiation(inout tr, fname);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         collect_fn_into(
                             in m.ast,
                             fn_node,
@@ -3535,7 +3554,14 @@ fn collect_bounds(
     inout types: Types,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
-    inout tr.{bound_assocs, bounds, invalid_profile, isa_params, specialized}: TraitInfo,
+    inout tr.{
+        bound_assocs,
+        bounds,
+        invalid_profile,
+        isa_params,
+        lane_bounds,
+        specialized
+    }: TraitInfo,
 ) {
     for i in 0..ast.m_bounds.len() {
         let b = match ast.bounds.get(idx_from_raw[BoundNode](u32_at(in ast.m_bounds, i))) {
@@ -3566,6 +3592,14 @@ fn collect_bounds(
             continue;
         }
         let param = translate_sym(in ast, b.param, inout names, inout cache, inout tmp);
+        if names.spells(trait_name, in SIMD_ELEMENT_BOUND.as_bytes()) {
+            if tref.args != 0 {
+                tr.invalid_profile = true;
+            }
+            tr.lane_bounds.push(LaneBound { owner, param });
+            mark_for_instantiation(inout tr, owner);
+            continue;
+        }
         let trait_type = lower_trait_application(
             in ast,
             tref,

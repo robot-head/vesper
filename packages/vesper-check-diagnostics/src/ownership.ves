@@ -4269,6 +4269,53 @@ fn shared_element_view(
     root != NONE32 && borrowed_param(in ck, in user, in spans, ex.start, root, false, false)
 }
 
+// A whole sequence view lends its receiver for the duration of the
+// call. If an inout loan conflicts, diagnose the two actual arguments
+// in evaluation order, including views forwarded through Isa::dispatch.
+// The ordinary projection and interval checks still own disjointness.
+fn whole_view_conflict(
+    inout ck: Ck,
+    in proj: Projections,
+    id: u32,
+    call: Ex,
+    i: u64,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    let first = arg_at(in ck, widen_u64(call.a) +% i);
+    let a = view_place(in ck, first.expr);
+    for j in 0..widen_u64(call.n) {
+        if i == j {
+            continue;
+        }
+        let second = arg_at(in ck, widen_u64(call.a) +% j);
+        if widen_u64(second.expr) >= ck.exs.len() {
+            continue;
+        }
+        let b = view_place(in ck, second.expr);
+        if (a == first.expr && b == second.expr)
+            || arg_pass(inout ck, call, j, second) == P_SINK
+            || !borrows_view(in ck, second.expr)
+        {
+            continue;
+        }
+        let root = overlapping_root(in ck, a, b);
+        if root == NONE32 || disjoint_args(inout ck, in proj, call, id, i, j) {
+            continue;
+        }
+        let name = ck.ex(root).x;
+        let x = ck.ex(first.expr);
+        let y = ck.ex(second.expr);
+        let row = if i < j {
+            overlap_row(name, x, y)
+        } else {
+            overlap_row(name, y, x)
+        };
+        found.push(row);
+        return true;
+    }
+    false
+}
+
 fn call_conflicts(
     inout ck: Ck,
     in uses: NameUses,
@@ -4434,7 +4481,7 @@ fn call_conflicts(
             && names_outside_views(inout ck, in uses, in proj, root, scan_lo, a.start, ex, e, i)
             || !pair && names_outside_views(inout ck, in uses, in proj, root, a.end, hi, ex, e, i)
         {
-            return true;
+            return !whole_view_conflict(inout ck, in proj, e, ex, i, inout found);
         }
     }
     false

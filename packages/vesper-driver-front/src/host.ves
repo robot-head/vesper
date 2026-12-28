@@ -27,14 +27,17 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
+    DeferredFields,
     InjectedModule,
     REASON_FRONTEND,
     REASON_PUSH_GENERATOR,
+    checked_fields_of_deferred,
     contract_free_module,
     empty_effect_row,
     has_source_contracts,
     module_above_garbage,
     option_try_module,
+    vector_lowering_module,
     wire_view_merged,
 };
 use @vesper/check-diagnostics::builtin_prelude::CONSTRUCTOR_MARK;
@@ -52,7 +55,7 @@ use @vesper/check-diagnostics::match_writes::{
 };
 use @vesper/check-diagnostics::modes_4axis::{has_modal, has_mode_spec};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
-use @vesper/check-diagnostics::profiles::drop_profile_bounds;
+use @vesper/check-diagnostics::profiles::{drop_profile_bounds, has_simd_bound, uses_vector_syntax};
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
 use @vesper/check-diagnostics::type_alias::{
     AliasExpansion,
@@ -90,6 +93,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/check-lower-input::wire::before_optimization;
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -109,6 +113,7 @@ use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
+use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
@@ -185,7 +190,7 @@ use super::{
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, source_interface};
 use super::interface_contract::{destination_slots, headers, restore_destinations};
-use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
+use super::ir::{IrStatus, emit_checked_ir_json, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -320,11 +325,16 @@ pub struct HostSession {
     as_published: bool,
     ast_optimize: bool,
     ir_optimize: bool,
+    // The lowering stream omits the source functions' @fip annotations.
+    // Keep the answer alongside the stream for the IR optimizer.
+    ir_needs_reuse: bool,
     entry: ChunkSeq[u8],
     fuel: u64,
     // The loaded package carries `.vsys` libraries.
     vsys: bool,
     vsys_target: u64,
+    pub asm_sources: ChunkSeq[ChunkSeq[u8]],
+    pub asm_imports: AssemblyImports,
     // The command, and whether an option this host does not answer for a
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
@@ -377,10 +387,13 @@ pub fn host_session_new() -> HostSession {
         as_published: false,
         ast_optimize: true,
         ir_optimize: true,
+        ir_needs_reuse: true,
         entry: ChunkSeq::new[u8](),
         fuel: 0,
         vsys: false,
         vsys_target: VSYS_REFERENCE_TARGET,
+        asm_sources: ChunkSeq::new[ChunkSeq[u8]](),
+        asm_imports: no_imports(),
         command: 0,
         native: false,
         exclusive: false,
@@ -746,17 +759,16 @@ fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
                 Option::None => return declined(inout s, WHY_WORLD_NO_DECLARATIONS),
             }
         };
-        // The native paths read only the entry signature here, which needs
-        // no elaboration. The package backend lowers and checks the rest,
-        // generator bodies, trait impls and function objects included, and
-        // specializes `IsaProfile` kernels itself.
-        if s.native {
+        if !s.native && has_generator(in parsed) {
+            return declined(inout s, WHY_WORLD_GENERATORS);
+        }
+        // Native output and source JIT only need the entry signature here.
+        // Read it before specializing SIMD kernels. The package backend
+        // and the evaluator each specialize the original checked module.
+        if s.native || (s.command == cmd_jit() && has_simd_bound(in parsed)) {
             drop_profile_bounds(inout parsed);
             s.text = checked_declarations(sink parsed);
             return PASS_DONE;
-        }
-        if has_generator(in parsed) {
-            return declined(inout s, WHY_WORLD_GENERATORS);
         }
         return match decls_bytes_of(in text.as_str(), sink parsed) {
             Option::Some(bytes) => {
@@ -820,9 +832,24 @@ fn session_has_generator(in s: HostSession) -> bool {
 // an expression (`optimize::optimize`'s answer): when it did not, the
 // shipped compiler lowers the module it checked, as it would without the
 // optimizer. `lowered` says the module's generators were lowered.
-fn optimized_ast_of(in text: Str, sink ast: Ast, lowered: bool) -> Option[(Ast, bool)] {
+fn optimized_ast_of(
+    in text: Str,
+    sink ast: Ast,
+    lowered: bool,
+    specialized: bool,
+) -> Option[(Ast, bool)] {
     let typed = if lowered {
         optimizer_types_lowered(in text, sink ast)
+    } else if specialized && (has_modal(in ast) || typing_declined(in text, in ast)) {
+        // A SIMD kernel can share its graph with modal or trait-bounded
+        // helpers. Read their resolved types, but apply the rewrites to
+        // the specialized source. The recheck needs the original bounds
+        // to build the runtime projection itself.
+        let resolved = match checked_fields_of_deferred(in text, in ast) {
+            DeferredFields::CleanModule(m) => m,
+            _ => return Option::None,
+        };
+        optimizer_types_parsed(in resolved, in ast, text.len())
     } else {
         optimizer_types(in text, sink ast)
     };
@@ -883,7 +910,13 @@ fn hir_input(inout s: HostSession) -> i64 {
         }
     };
     let ast = if s.ast_optimize {
-        match optimized_ast_of(in text.as_str(), sink parsed, lowered) {
+        // The optimizer needs a concrete profile for each register and
+        // receiver. Use the instances that run and emit-ir also lower.
+        let (text, parsed, specialized) = match vector_lowering_module(sink text, sink parsed) {
+            Option::Some(module) => module,
+            Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
+        };
+        match optimized_ast_of(in text.as_str(), sink parsed, lowered, specialized) {
             Option::Some(result) => {
                 let (a, changed) = result;
                 // A rewritten tensor module is checked again, as
@@ -1449,6 +1482,7 @@ fn lowering_parse(
     if !parsed.generic_type_defaults.is_empty() || !parsed.generic_defaults.is_empty() {
         elaborate_model_brands(inout parsed);
     }
+    let parsed = before_optimization(in text, sink parsed)?;
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
     }
@@ -1574,6 +1608,10 @@ fn lowering_module_of(
             return Lowering::LowerModule(text, lowered.module);
         }
     }
+    let (text, parsed, specialized) = match vector_lowering_module(sink text, sink parsed) {
+        Option::Some(lowered) => lowered,
+        Option::None => return Lowering::LowerDeclined,
+    };
     let mut rewritten = false;
     let parsed = if s.ast_optimize
         && (project_runtime || !has_modal(in parsed))
@@ -1583,6 +1621,7 @@ fn lowering_module_of(
             in text.as_str(),
             sink parsed,
             lowered_generators,
+            specialized,
         ) {
             Option::Some(result) => result,
             // Lean can elaborate a standalone Pact module after injecting
@@ -1609,7 +1648,7 @@ fn lowering_module_of(
                 _ => return Lowering::LowerDeclined,
             }
         }
-        if changed {
+        if changed || specialized {
             rewritten = true;
             optimized
         } else {
@@ -1658,6 +1697,23 @@ fn lowering_failed(inout s.{text}: HostSession, in message: ChunkSeq[u8]) -> i64
     PASS_FAILED
 }
 
+// SIMD scanners can pull in the Box prelude through a shared collection
+// without consuming reuse facts. Keep the normal Box check for scalar
+// modules and for any module with an @fip function.
+fn needs_reuse(in a: Ast) -> bool {
+    if !uses_vector_syntax(in a) {
+        return true;
+    }
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.fip {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn emit_ir_input(inout s: HostSession) -> i64 {
     let why = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => {
@@ -1667,7 +1723,18 @@ fn emit_ir_input(inout s: HostSession) -> i64 {
                 emit_ir_input_words_of(in text.as_str(), in parsed)
             };
             if words.try_get(0).unwrap_or(0) == INPUT_PRODUCED {
+                s.ir_needs_reuse = needs_reuse(in parsed);
                 return emit_ir_answer(inout s, in words);
+            }
+            // Keep the kernel copies and their source spans when another
+            // generic in the module still needs Pact elaboration.
+            if uses_vector_syntax(in parsed) && typing_declined(in text.as_str(), in parsed) {
+                if let Option::Some(m) = pact_lowering_module(in text.as_str(), in parsed) {
+                    if let Option::Some(json) = pact_ir_of(in m, s.ir_optimize, text.len()) {
+                        s.text = json;
+                        return EMIT_IR_JSON;
+                    }
+                }
             }
             WHY_IR_INPUT_NOT_PRODUCED
         },
@@ -1689,13 +1756,22 @@ fn pact_ir_json(in s: HostSession) -> Option[ChunkSeq[u8]] {
     let text = pact_emit_text(in s)?;
     let parsed = session_ast_mode(in s, in text.as_str(), false)?;
     let m = pact_resolved_module(in text.as_str(), in parsed, s.ast_optimize)?;
+    pact_ir_of(in m, s.ir_optimize, text.len())
+}
+
+fn pact_ir_of(in m: InjectedModule, optimize: bool, source_len: u64) -> Option[ChunkSeq[u8]] {
     let words = emit_ir_input_words_pact(in m);
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return Option::None;
     }
     let mut input = ChunkSeq::new[u8]();
     push_word_bytes(inout input, in words.as_slice(), 1);
-    let (status, json) = emit_ir_json_of_source(in input.as_slice(), s.ir_optimize, text.len());
+    let (status, json) = emit_checked_ir_json(
+        in input.as_slice(),
+        optimize,
+        source_len,
+        needs_reuse(in m.module),
+    );
     if status != IrStatus::Ok {
         return Option::None;
     }
@@ -4046,8 +4122,8 @@ const WORD_SHIFT_STEP: u32 = 8;
 const WORD_SHIFT_END: u32 = 64;
 // The link mode a static library's descriptor records.
 const LINK_STATIC: Str = "static";
-// The link of a `.vasm` file's library.
-const LINK_ASSEMBLY: Str = "asm";
+// The link mode an assembly library's descriptor records.
+const LINK_ASM: Str = "asm";
 
 // `bytes` as a length word and its bytes packed little-endian into words.
 fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
@@ -4074,9 +4150,15 @@ fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
 pub struct VsysLibrary {
     name: ChunkSeq[u8],
     words: ChunkSeq[u64],
-    // Linked statically or assembled from `.vasm`: only `vesper build` links
-    // it, so the evaluator's host must not stand in.
-    built_only: bool,
+    // Linked statically: its objects come from a package, which only
+    // `vesper build` links, so the evaluator's host must not stand in.
+    statically: bool,
+    // Assembled from `.vasm`: the host loads its routines where it can.
+    assembly: bool,
+}
+
+pub fn dh_assembly_target(in s: HostSession) -> Str {
+    target_triple(s.vsys_target)
 }
 
 // The `.vsys` libraries of the session's package and its dependencies, for
@@ -4090,14 +4172,14 @@ pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
     for descriptor in descriptors.as_slice() {
         let facts = descriptor_facts(in descriptor.as_slice())?;
         let linked = facts.link.as_slice();
-        let built_only = linked.eq(in LINK_STATIC.as_bytes())
-            || linked.eq(in LINK_ASSEMBLY.as_bytes());
+        let statically = linked.eq(in LINK_STATIC.as_bytes());
         let mut name = ChunkSeq::new[u8]();
         name.extend(in facts.name.as_slice());
         let mut words = ChunkSeq::new[u64]();
         words.push(LIBRARY_HANDLER_DIRECT);
         push_text_words(inout words, in descriptor);
-        libraries.push(VsysLibrary { name, words, built_only });
+        let assembly = linked.eq(in LINK_ASM.as_bytes());
+        libraries.push(VsysLibrary { name, words, statically, assembly });
     }
     Option::Some(libraries)
 }
@@ -4497,6 +4579,62 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 }
 
 test {
+    use @vesper/check-lower-input::lower_input_words;
+    use @vesper/ir-opt::simd::optimize_vectors;
+
+    @test
+    fn test_shared_buffer_needs_no_fip_reuse() -> bool {
+        let shared = lower_source(
+            in "fn n(in s: Shared[ChunkSeq[u8]]) -> u64 eff [Isa[Baseline128]] { match s { Shared(b) => b.len(), } }",
+        );
+        let scalar = lower_source(
+            in "fn n(in s: Shared[ChunkSeq[u8]]) -> u64 { match s { Shared(b) => b.len(), } }",
+        );
+        let reuse = lower_source(
+            in "fn n() -> u64 eff [Isa[Baseline128]] { 1 } @fip fn keep(sink b: Box[u64]) -> Box[u64] { b }",
+        );
+        !needs_reuse(in shared.ast) && needs_reuse(in scalar.ast) && needs_reuse(in reuse.ast)
+    }
+
+    // Count actual register rewrites in the lowered body, then check
+    // that a second pass has no fusion or permutation left to perform.
+    fn register_rewrites(in source: Str, expected: u64) -> bool {
+        let words = lower_input_words(in source);
+        if words.try_get(0) != Option::Some(INPUT_PRODUCED) {
+            return false;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        push_word_bytes(inout bytes, in words.as_slice(), 1);
+        let mut r = Reader { pos: 0 };
+        let ctx = read_ctx(inout r, in bytes.as_slice());
+        let ast = read_ast(inout r, in bytes.as_slice(), in ctx);
+        let mut l = l_new(sink ctx, sink ast);
+        lower_all(inout l);
+        l.skipped == 0
+            && optimize_vectors(inout l.program, inout l.ctx.names) == expected
+            && optimize_vectors(inout l.program, inout l.ctx.names) == 0
+    }
+
+    @test
+    fn test_named_register_fusion() -> bool {
+        let shuffles = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.swizzle(2, 3, 0, 1); y.swizzle(1, 2, 3, 0) }";
+        let product = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); y.add(x) }";
+        let dot = "fn f(x: Vec[u8, 16], z: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Avx2]] { let a = x.widen_u16(); let b = x.widen_u16(); let p = a.mul(b); let q = p.sum_quads(); q.add(z) }";
+        register_rewrites(in shuffles, 1)
+            && register_rewrites(in product, 1)
+            && register_rewrites(in dot, 2)
+    }
+
+    @test
+    fn test_register_fusion_preserves_other_uses() -> bool {
+        let shared = "fn f(x: Vec[u32, 4], b: bool) -> Vec[u32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); let z = y.add(x); if b { y } else { z } }";
+        let written = "fn f(x: Vec[u32, 4]) -> Vec[u32, 4] eff [Isa[Baseline128]] { let mut y = x.mul(x); y = x; y.add(x) }";
+        let rounded = "fn f(x: Vec[f32, 4]) -> Vec[f32, 4] eff [Isa[Baseline128]] { let y = x.mul(x); y.add(x) }";
+        register_rewrites(in shared, 0)
+            && register_rewrites(in written, 0)
+            && register_rewrites(in rounded, 0)
+    }
+
     fn test_package_report_looks_up_a_copied_display() -> bool {
         let mut files = ChunkSeq::new[u8]();
         put_u64(inout files, 2);
