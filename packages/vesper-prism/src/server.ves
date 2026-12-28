@@ -41,7 +41,7 @@ use @vesper/prism-http1::response::{
     response_new,
 };
 use @vesper/prism-http1::routing::{ParsedRequest, Parsing, parsed_request};
-use @vesper/prism-response::ResponseContext;
+use @vesper/prism-response::{ResponseContext, ResponseLimits};
 use @vesper/prism-target::{TargetError, TargetLimits};
 use @vesper/prism-websocket::{
     CLOSE_ABNORMAL,
@@ -94,6 +94,9 @@ const INTERNAL_ERROR: u64 = 500;
 const NOT_IMPLEMENTED: u64 = 501;
 // A silent session is pinged after this fraction of `idle_ms`.
 const PING_FRACTION: u64 = 2;
+const LINE_FEED: u8 = 10;
+// The status line and the blank line of a response head.
+const NON_FIELD_LINES: u64 = 2;
 const MAX_MESSAGE_BYTES: u64 = 1048576;
 
 pub copy struct ServerConfig {
@@ -582,8 +585,13 @@ fn session_run[S, e: eff](
                     session_call(inout client, inout state, on_event, in event, now);
                 }
             },
+            // Answered until the peer's Close (RFC 6455 section 5.5.2), and
+            // after ours only while its queue has room.
             WsIncoming::ReadPing(body) => {
-                if client.socket.closed_ms == 0 {
+                if client.socket.closed_ms == 0
+                    || client.socket.outbound.len() -% client.socket.sent
+                        < config.connection.max_outbound_bytes
+                {
                     ws_write(
                         inout client.socket.outbound,
                         WsFrameKind::FramePong,
@@ -862,19 +870,26 @@ fn client_upgrade(
         client_fail(inout client, id, BAD_REQUEST);
         return;
     }
-    match response_encode(
-        in response,
-        ResponseContext::Ordinary,
-        false,
-        client.http.limits.response,
-    ) {
-        Encoded::EncodedBytes(_) => {
+    let limits = client.http.limits.response;
+    match response_encode(in response, ResponseContext::Ordinary, false, limits) {
+        Encoded::EncodedBytes(_) if head_fits(in upgrade.as_slice(), limits) => {
             client.socket.outbound = upgrade;
             client.socket.upgraded = true;
             client.socket.heard_ms = now;
         },
-        Encoded::EncodeRefused(_) => client_fail(inout client, id, INTERNAL_ERROR),
+        _ => client_fail(inout client, id, INTERNAL_ERROR),
     }
+}
+
+// Whether the response head `head` is within the limits a response is held to.
+fn head_fits(in head: Slice[u8], limits: ResponseLimits) -> bool {
+    let mut lines: u64 = 0;
+    for i in 0..head.len() {
+        if head.try_get(i) == Option::Some(LINE_FEED) {
+            lines = lines +% 1;
+        }
+    }
+    head.len() <= limits.max_head_bytes && lines -% NON_FIELD_LINES <= limits.max_headers
 }
 
 // Answer `id` with an empty `status` and close: the server's own reply.
