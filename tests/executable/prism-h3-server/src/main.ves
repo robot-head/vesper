@@ -31,6 +31,7 @@ use @vesper/prism-h3-warp::{
 };
 use @vesper/prism-h3-warp::events::{Event, EventBatch, EventKind};
 use @vesper/prism-h3-warp::streams::WarpError;
+use @vesper/prism-http1::decoder::{header_find, header_value};
 use @vesper/prism-http1::routing::ParsedRequest;
 use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
@@ -99,8 +100,12 @@ const CANCELLED: u64 = 0x10c;
 // The first byte of each request's path past its slash.
 const AT_ABORT: u8 = 97;
 const AT_BIG: u8 = 98;
+const AT_CLOSE: u8 = 99;
 const AT_ECHO: u8 = 101;
 const AT_STREAM: u8 = 115;
+const AT_COOKIE: u8 = 119;
+// A step the server would not finish waiting, were nothing to do at once.
+const LONG_MS: i32 = 5000;
 
 struct App {
     // Requests the handler has seen, and those that named the test's host.
@@ -127,6 +132,18 @@ fn answer(
     }
     if kind == AT_STREAM {
         return res.stream(200, in "text/plain");
+    }
+    if kind == AT_CLOSE {
+        let mut reply = res;
+        reply.close_connection();
+        return reply.text(200, in "bye");
+    }
+    if kind == AT_COOKIE {
+        let mut cookie = ChunkSeq::new[u8]();
+        if let Option::Some(at) = header_find(in request.request.head, in "cookie".as_bytes(), 0) {
+            cookie = header_value(in request.request.head, at);
+        }
+        return res.send(200, in "text/plain", in cookie.as_slice());
     }
     if kind == AT_BIG {
         let mut body = ChunkSeq::new[u8]();
@@ -155,6 +172,8 @@ struct Session {
     service: Service,
     core: ClientCore,
     buffer: ChunkSeq[u8],
+    // The server has said it will take no more requests.
+    leaving: bool,
 }
 
 // What came back for one request.
@@ -341,6 +360,7 @@ fn connect(
         service: service_new(sink endpoint, client_settings()),
         core: client_core_new(client_settings()),
         buffer,
+        leaving: false,
     }
 }
 
@@ -392,6 +412,46 @@ fn turned_away(inout server: H3Server, inout app: App, in socket: BoundSocket, p
     sent && h3_connections(in server) == held
 }
 
+// Send what the client has to send.
+fn flush(inout session.{channel, pending, service, tls, to}: Session, in socket: BoundSocket)
+    eff [
+        Ffi[Crypto],
+        Ffi[WarpUdp],
+        Ffi[StdProcess],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[ChannelError],
+        Fail[RouteError],
+        Fail[AckErr],
+        Fail[WarpError],
+        Fail[DatagramError]
+    ] {
+    for _ in 0..PACKETS_PER_TURN {
+        let sent = send_udp(
+            inout session.pending,
+            inout session.channel,
+            inout session.service.endpoint,
+            in session.tls,
+            in socket,
+            in targets(session.to),
+            now_ns(),
+        );
+        match sent {
+            Tx::Sent(_) => {},
+            _ => break,
+        }
+    }
+}
+
 // Turn the server and the client once.
 fn pump(
     inout session.{buffer, channel, core, pending, service, tls, to}: Session,
@@ -440,21 +500,7 @@ fn pump(
     if service_begin(inout session.service, now_ns()) {
         let _ = service_client_poll(inout session.service, inout session.core);
     }
-    for _ in 0..PACKETS_PER_TURN {
-        let sent = send_udp(
-            inout session.pending,
-            inout session.channel,
-            inout session.service.endpoint,
-            in session.tls,
-            in socket,
-            in targets(session.to),
-            now_ns(),
-        );
-        match sent {
-            Tx::Sent(_) => {},
-            _ => break,
-        }
-    }
+    flush(inout session, in socket);
 }
 
 // Send a request for `path`, and answer its stream.
@@ -499,6 +545,8 @@ fn ask(
     }
     let mut extra = headers_new();
     headers_add(inout extra, in "x-test".as_bytes(), in "one".as_bytes(), false);
+    headers_add(inout extra, in "cookie".as_bytes(), in "x=1".as_bytes(), false);
+    headers_add(inout extra, in "cookie".as_bytes(), in "y=2".as_bytes(), false);
     let sent = warp_request(
         inout session.service.driver,
         inout session.core,
@@ -570,22 +618,29 @@ fn response(
     let start = now_ns();
     loop {
         let mut events = warp_events(inout session.core.conn);
+        let mut found: Option[Event] = Option::None;
         loop {
             let event = next_event(inout events);
             if event.kind == EventKind::NoEvent {
                 break;
             }
+            if event.kind == EventKind::PeerGoAway {
+                session.leaving = true;
+            }
             if event.id == id
                 && (event.kind == EventKind::Response || event.kind == EventKind::ResponseFailed)
             {
-                return Reply {
-                    kind: event.kind,
-                    status: event.status,
-                    code: event.code,
-                    declared: declared_length(in events, event),
-                    body: event_bytes(in events, event.body),
-                };
+                found = Option::Some(event);
             }
+        }
+        if let Option::Some(event) = found {
+            return Reply {
+                kind: event.kind,
+                status: event.status,
+                code: event.code,
+                declared: declared_length(in events, event),
+                body: event_bytes(in events, event.body),
+            };
         }
         if waited(start) {
             Fail::raise(TestError::TestClosed);
@@ -600,7 +655,16 @@ fn answered(in reply: Reply, status: u64, in body: Slice[u8]) -> bool {
 
 // Release the client without closing its connection.
 fn leave(sink session: Session) eff [Ffi[Crypto]] {
-    let Session { to: _, tls, channel, pending: _, service, core: _, buffer: _ } = session;
+    let Session {
+        to: _,
+        tls,
+        channel,
+        pending: _,
+        service,
+        core: _,
+        buffer: _,
+        leaving: _,
+    } = session;
     let mut ended = service;
     endpoint_dispose(inout ended.endpoint);
     let mut old = channel;
@@ -734,6 +798,29 @@ fn requests(
     if !answered(in reply, 501, in none.as_slice()) {
         return 9;
     }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/w",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "x=1; y=2".as_bytes()) {
+        return 14;
+    }
+    // The turn that receives a request answers it, however long it may wait.
+    settle(inout server, inout app);
+    pump(inout first, in one, inout server, inout app);
+    let seen = app.seen;
+    let _ = ask(inout first, in one, inout server, inout app, in "GET", in "/", in none.as_slice());
+    flush(inout first, in one);
+    let _ = h3_step(inout server, inout app, answer, LONG_MS);
+    if app.seen != seen +% 1 {
+        return 15;
+    }
     // Two connections share the port.
     let mut second = connect(
         inout server,
@@ -772,6 +859,38 @@ fn requests(
     // A third is past the limit.
     if !turned_away(inout server, inout app, in one, port) {
         return 13;
+    }
+    // A response that closes its connection says so.
+    let id = ask(
+        inout second,
+        in two,
+        inout server,
+        inout app,
+        in "GET",
+        in "/c",
+        in none.as_slice(),
+    );
+    let reply = response(inout second, in two, inout server, inout app, id);
+    if !answered(in reply, 200, in "bye".as_bytes()) {
+        return 16;
+    }
+    for _ in 0..SETTLE_TURNS {
+        if !second.leaving {
+            pump(inout second, in two, inout server, inout app);
+            let mut events = warp_events(inout second.core.conn);
+            loop {
+                let event = next_event(inout events);
+                if event.kind == EventKind::NoEvent {
+                    break;
+                }
+                if event.kind == EventKind::PeerGoAway {
+                    second.leaving = true;
+                }
+            }
+        }
+    }
+    if !second.leaving {
+        return 17;
     }
     leave(sink first);
     leave(sink second);

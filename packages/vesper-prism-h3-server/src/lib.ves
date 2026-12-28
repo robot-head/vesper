@@ -143,6 +143,11 @@ const NOT_IMPLEMENTED: u64 = 501;
 // Words of a `HeaderList` for one field: the name's length, the value's and
 // whether it is sensitive.
 const FIELD_WORDS: u64 = 3;
+// A connection is reached by the ID its client first addressed and by ours.
+const IDS_PER_CONNECTION: u64 = 2;
+const COOKIE_FIELD: Str = "cookie";
+// What joins the `cookie` fields of one request (RFC 9114 section 4.2.1).
+const COOKIE_SEPARATOR: Str = "; ";
 
 pub copy struct H3ServerConfig {
     // Its `target`, `connection.response`, `max_connections`, `idle_ms` and
@@ -307,7 +312,7 @@ pub fn h3_listen(
         return H3Listening::H3Failed(H3ServerError::H3Limits);
     }
     let made = handle sized: Fail[ListenerError] in {
-        Option::Some(listener_new(capacity, capacity *% 2, CID_BYTES))
+        Option::Some(listener_new(capacity, capacity *% IDS_PER_CONNECTION, CID_BYTES))
     } with {
         return v => v,
         sized::raise(_, _) => Option::None,
@@ -1008,12 +1013,27 @@ fn assembled(
     let mut head = request_head_new(in method, in target);
     let mut at: u64 = 0;
     let mut pos: u64 = 0;
+    let mut cookies = ChunkSeq::new[u8]();
     while at +% FIELD_WORDS <= headers.meta.len() {
         let name = pos +% headers.meta.try_get(at).unwrap_or(0);
         let value = name +% headers.meta.try_get(at +% 1).unwrap_or(0);
-        request_head_field(inout head, in headers.bytes[pos..name], in headers.bytes[name..value]);
+        if headers.bytes[pos..name].eq(in COOKIE_FIELD.as_bytes()) {
+            if !cookies.is_empty() {
+                cookies.extend(in COOKIE_SEPARATOR.as_bytes());
+            }
+            cookies.extend(in headers.bytes[name..value]);
+        } else {
+            request_head_field(
+                inout head,
+                in headers.bytes[pos..name],
+                in headers.bytes[name..value],
+            );
+        }
         pos = value;
         at = at +% FIELD_WORDS;
+    }
+    if !cookies.is_empty() {
+        request_head_field(inout head, in COOKIE_FIELD.as_bytes(), in cookies.as_slice());
     }
     let mut owned = ChunkSeq::new[u8]();
     owned.extend(in body);
@@ -1043,6 +1063,11 @@ fn live_turn[S, e: eff](
     channel: Fail[ChannelError],
     route: Fail[RouteError],
     bytes: Fail[DatagramError] in {
+        // Decode what has arrived, so that a request is answered by the turn
+        // that received it, then answer and hand the answers to the transport.
+        if service_begin(inout live.service, now) {
+            let _ = service_server_poll(inout live.service, inout live.core);
+        }
         if service_begin(inout live.service, now) {
             serve_requests(inout live, inout state, handler, config, inout answered);
             let _ = service_server_poll(inout live.service, inout live.core);
@@ -1180,6 +1205,7 @@ fn reply(
     if !head && carries_length(response.status) {
         body.extend(in response.body.as_slice());
     }
+    // A response that closes the connection sends `GOAWAY` after it.
     let _ = prism_respond(
         inout batch,
         inout live.service.driver,
@@ -1188,6 +1214,6 @@ fn reply(
         wrapping_u16(response.status),
         in fields,
         in body.as_slice(),
-        false,
+        response.close,
     );
 }
