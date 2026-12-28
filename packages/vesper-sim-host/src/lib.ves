@@ -17,10 +17,16 @@
 use @vesper-std/sugar::guard;
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
 use @vesper-std/sugar::guard;
-use @vesper/check-collect::facts_bytes;
+use @vesper/check-collect::{facts_bytes, facts_bytes_tests};
 use @vesper/check-data::pack_text;
 use @vesper/check-diagnostics::CheckedFields;
-use @vesper/check-lower-input::{checked_all, lowered_run_source};
+use @vesper/check-lower-input::{
+    checked_all,
+    checked_all_tests,
+    has_test_functions,
+    lowered_run_source,
+    lowered_run_tests,
+};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/json-doc::json::{
@@ -108,6 +114,10 @@ const MEMBER_INDEX: Str = "index";
 const MEMBER_VALUE: Str = "value";
 const MEMBER_FUEL: Str = "fuel";
 const MEMBER_OPTIMIZE: Str = "optimize";
+// Asks a load for the functions of the `test { }` blocks too.
+const MEMBER_TESTS: Str = "tests";
+// Follows the facts in the reply of a load that found such functions.
+const LOADED_TEST_BLOCKS: Str = ",\"test_blocks\":true";
 // The members of the world facts the entry's row is read from.
 const MEMBER_FUNCTIONS: Str = "functions";
 const MEMBER_EFFECT_DECLS: Str = "effects";
@@ -208,6 +218,8 @@ pub enum SimStep {
 pub struct SimHost {
     loaded: bool,
     source: String,
+    // Whether the program includes the functions of its `test { }` blocks.
+    tests: bool,
     facts: ChunkSeq[u8],
     // The evaluator input of each entry already begun, by its key (the entry,
     // the fuel and the optimization mode): lowering the program is the cost
@@ -221,6 +233,7 @@ pub fn sim_host_new() -> SimHost {
     SimHost {
         loaded: false,
         source: String::new(),
+        tests: false,
         facts: ChunkSeq::new[u8](),
         input_keys: ChunkSeq::new[ChunkSeq[u8]](),
         inputs: ChunkSeq::new[ChunkSeq[u8]](),
@@ -669,7 +682,7 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
 
 // `Host::load`.
 fn load_request(
-    inout host.{facts, input_keys, inputs, loaded, source}: SimHost,
+    inout host.{facts, input_keys, inputs, loaded, source, tests}: SimHost,
     in doc: Doc,
     body: u64,
 ) -> SimStep {
@@ -682,14 +695,22 @@ fn load_request(
     guard let Option::Some(text) = String::from_utf8(in source.as_slice()) else {
         return SimStep::SimDeclined;
     };
-    let words = parse_for(in text.as_str(), false);
+    let asked = is_true(in doc, field(in doc, body, MEMBER_TESTS));
+    let words = parse_for(in text.as_str(), asked);
     if diagnostic_count(in words) != 0 {
         let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let fields = syntax_fields(in words);
         put_rejected(inout r#out, in fields.as_slice());
         return SimStep::SimReply(r#out);
     }
-    match checked_all(in text.as_str()) {
+    // A program without test functions loads as it does for any other client.
+    let blocks = asked && has_test_functions(in text.as_str());
+    let checked = if blocks {
+        checked_all_tests(in text.as_str())
+    } else {
+        checked_all(in text.as_str())
+    };
+    match checked {
         CheckedFields::Fields(count, fields) => {
             if count != 0 {
                 let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -699,15 +720,24 @@ fn load_request(
         },
         CheckedFields::Declined(_) => return SimStep::SimDeclined,
     }
-    match facts_bytes(in text.as_str()) {
+    let found = if blocks {
+        facts_bytes_tests(in text.as_str())
+    } else {
+        facts_bytes(in text.as_str())
+    };
+    match found {
         Option::Some(facts) => {
             host.loaded = true;
             host.source = text;
+            host.tests = blocks;
             host.input_keys.clear();
             host.inputs.clear();
             let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
             put_text(inout r#out, "{\"loaded\":");
             r#out.extend(in facts.as_slice());
+            if blocks {
+                put_text(inout r#out, LOADED_TEST_BLOCKS);
+            }
             r#out.push(CLOSE_BRACE);
             host.facts = facts;
             SimStep::SimReply(r#out)
@@ -978,11 +1008,12 @@ fn begin(inout host: SimHost, in doc: Doc, body: u64) -> SimStep {
         Option::None => {
             let mut atomic = false;
             let mut code: u64 = 0;
-            let mut lowered = match lowered_run_source(
-                in host.source.as_str(),
-                inout atomic,
-                inout code,
-            ) {
+            let program = if host.tests {
+                lowered_run_tests(in host.source.as_str(), inout atomic, inout code)
+            } else {
+                lowered_run_source(in host.source.as_str(), inout atomic, inout code)
+            };
+            let mut lowered = match program {
                 Option::Some(lowered) => lowered,
                 Option::None => return SimStep::SimDeclined,
             };
