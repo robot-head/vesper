@@ -1,7 +1,11 @@
 // What `derivedFrom`, peripheral arrays and `alternateRegister` load as.
+use @vesper/silicon-host::mmio::{BusError, RegReadOnly, RegWriteOnly, SimBus};
 use @vesper/silicon-host::model::{DeviceModel, SvdError, access_code};
 
 const ACCESS_READ_ONLY_CODE: u64 = 1;
+// What the read-only view holds at reset, and what the write-only view writes.
+const RESET_VALUE: u64 = 7;
+const WRITTEN_VALUE: u64 = 5;
 
 // A device holding `peripherals`, with 32-bit registers.
 fn model_of(in peripherals: Str) -> Option[DeviceModel] {
@@ -79,6 +83,10 @@ fn broken_refused() -> bool {
         && refused(
             in "<peripheral><name>P</name><baseAddress>0</baseAddress><registers><cluster><name>A</name><addressOffset>0</addressOffset><register><name>R</name><addressOffset>0</addressOffset></register><cluster derivedFrom='A'><name>X</name><addressOffset>4</addressOffset></cluster></cluster></registers></peripheral>",
         )
+        // The third element's displacement does not fit in 64 bits.
+    && refused(
+        in "<peripheral><dim>3</dim><dimIncrement>0x8000000000000000</dimIncrement><name>P%s</name><baseAddress>0</baseAddress><registers><register><name>R</name><addressOffset>0</addressOffset></register></registers></peripheral>",
+    )
 }
 
 // Two views of one address load when one names the other; a third does not.
@@ -91,11 +99,48 @@ fn alternates() -> bool {
             && holds(in m, in "T.IN", 0x1018, 1)
             && refused(
                 in "<peripheral><name>T</name><baseAddress>0x1000</baseAddress><registers><register><name>OUT</name><addressOffset>0x18</addressOffset></register><register><name>IN</name><alternateRegister>OUT</alternateRegister><addressOffset>0x18</addressOffset></register><register><name>OTHER</name><addressOffset>0x18</addressOffset></register></registers></peripheral>",
-            );
+            )
+            // A register derived from an alternate view is one too.
+        && !refused(
+            in "<peripheral><name>P</name><baseAddress>0</baseAddress><registers><register><name>OUT</name><addressOffset>0</addressOffset></register><register><name>IN</name><alternateRegister>OUT</alternateRegister><addressOffset>0</addressOffset></register></registers></peripheral><peripheral><name>Q</name><baseAddress>0x100</baseAddress><registers><register><name>OUT</name><addressOffset>0</addressOffset></register><register derivedFrom='P.IN'><name>IN</name></register></registers></peripheral>",
+        );
     }
     false
 }
 
+// Whether each view of one address binds with its own class, and reads and
+// writes the value they share.
+fn views_bind(in registers: Str) -> bool {
+    let mut s = String::new();
+    s.push_str("<peripheral><name>T</name><baseAddress>0</baseAddress><registers>");
+    s.push_str(in registers);
+    s.push_str("</registers></peripheral>");
+    let Option::Some(model) = model_of(in s.as_str()) else {
+        return false;
+    };
+    let mut bus = SimBus::new(in model);
+    handle Fail[BusError] in {
+        let writer = RegWriteOnly::bind(in bus, "T.OUT");
+        let input = RegReadOnly::bind(in bus, "T.IN");
+        let reset = input.read(inout bus);
+        writer.write(inout bus, WRITTEN_VALUE);
+        reset == RESET_VALUE && input.read(inout bus) == WRITTEN_VALUE
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The view that is read gives the reset value, whichever is described last.
+fn views_on_the_bus() -> bool {
+    views_bind(
+        in "<register><name>OUT</name><addressOffset>0</addressOffset><access>write-only</access></register><register><name>IN</name><alternateRegister>OUT</alternateRegister><addressOffset>0</addressOffset><access>read-only</access><resetValue>7</resetValue></register>",
+    )
+        && views_bind(
+            in "<register><name>IN</name><addressOffset>0</addressOffset><access>read-only</access><resetValue>7</resetValue></register><register><name>OUT</name><alternateRegister>IN</alternateRegister><addressOffset>0</addressOffset><access>write-only</access></register>",
+        )
+}
+
 pub fn derivation_holds() -> bool {
-    inherited() && broken_refused() && alternates()
+    inherited() && broken_refused() && alternates() && views_on_the_bus()
 }
