@@ -1,0 +1,376 @@
+// A method or path call that resolves to no function body is still held to the
+// modes its declaration writes: a trait's method, a conformance's, or an
+// inherent method of a receiver that is not a place.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    Ast,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    FnNode,
+    TraitRefNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    type_at,
+    type_name,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{n32, u32_at};
+use self::gate_diagnostic::GateReason;
+use self::ghost::EX_STRUCT;
+use self::index_binders::generic_name;
+use self::modal_builtins::definitely_contended;
+use self::modal_flow::EX_INDEX;
+use self::modal_projection::place;
+use self::modal_resolve::{bound_fn, callee_fn, function_named};
+use self::modal_rows::method_row;
+use self::modal_state::{Flow, Value, fail, find_local, scoped_facts};
+use self::modal_transfer::{bound_matches, call_conflict, loses_order};
+use self::modal_types::{mentions, modal_bits, requirements};
+use self::modes_4axis::{annotation, base_type, symbol};
+use self::unknown_types::{fn_node, param_node};
+
+const SELF_TYPE: Str = "Self";
+// An associated type reached through `Self`.
+const SELF_PATH: Str = "Self::";
+const PATH_COLON: u8 = 58;
+const PATH_SEPARATOR_LEN: u64 = 2;
+
+pub copy struct Declared {
+    f: FnNode,
+    // The generics and associated types of the trait or `impl` around the
+    // declaration: what a conformance or a caller chooses.
+    outer: u32,
+    assoc: u32,
+    // 1 when the call writes the receiver before the dot.
+    shift: u64,
+}
+
+fn in_methods(in a: Ast, methods: u32, name: u32) -> u32 {
+    for i in 0..list_len(in a, methods) {
+        let id = list_at(in a, methods, i);
+        if fn_node(in a, id).name == name {
+            return id;
+        }
+    }
+    none()
+}
+
+fn trait_ref_name(in a: Ast, id: u32) -> u32 {
+    match a.trait_refs.get(idx_from_raw[TraitRefNode](id)) {
+        Option::Some(r) => r.name,
+        Option::None => none(),
+    }
+}
+
+// The declaration of `method` in the trait named `name`.
+fn trait_method(in a: Ast, name: u32, method: u32) -> Option[Declared] {
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.at(i) {
+            if t.name == name {
+                let id = in_methods(in a, t.methods, method);
+                if id != none() {
+                    return Option::Some(Declared {
+                        f: fn_node(in a, id),
+                        outer: t.generics,
+                        assoc: t.assoc,
+                        shift: 0,
+                    });
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+// `method` for a value of the named type `owner`: an inherent method, one a
+// conformance writes, or the default of a trait it conforms to.
+fn concrete_method(in a: Ast, owner: u32, method: u32) -> Option[Declared] {
+    let inherent = method_row(
+        in a.impls.items.as_slice(),
+        in a.types.items.as_slice(),
+        in a.lists.items.as_slice(),
+        in a.pool.as_slice(),
+        in a.fns.items.as_slice(),
+        owner,
+        method,
+        none(),
+    );
+    if inherent != none() {
+        return Option::Some(Declared {
+            f: callee_fn(in a, inherent),
+            outer: 0,
+            assoc: 0,
+            shift: 0,
+        });
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            if type_name(in a, base_type(in a, c.self_ty)) == owner {
+                let id = in_methods(in a, c.methods, method);
+                if id != none() {
+                    return Option::Some(Declared {
+                        f: fn_node(in a, id),
+                        outer: c.generics,
+                        assoc: 0,
+                        shift: 0,
+                    });
+                }
+            }
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(c) = a.confs.at(i) {
+            if type_name(in a, base_type(in a, c.self_ty)) == owner {
+                let found = trait_method(in a, trait_ref_name(in a, c.trait_ref), method);
+                if let Option::Some(_) = found {
+                    return found;
+                }
+            }
+        }
+    }
+    // A trait object, or a path call on the trait itself.
+    trait_method(in a, owner, method)
+}
+
+fn caller_type_parameter(in a: Ast, caller: u32, name: u32) -> bool {
+    let generics = callee_fn(in a, caller).generics;
+    for i in 0..list_len(in a, generics) {
+        if generic_name(in a, generics, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// `method` for a value of the caller's type parameter `owner`: from a trait
+// that bounds it, or else (a supertrait) from any trait that declares it.
+fn bounded_method(in a: Ast, caller: u32, owner: u32, method: u32) -> Option[Declared] {
+    let scope = callee_fn(in a, caller).name;
+    for i in 0..a.m_bounds.len() {
+        if let Option::Some(b) = a.bounds.at(widen_u64(u32_at(in a.m_bounds, i))) {
+            if bound_matches(scope, owner, b.owner, b.param) {
+                let found = trait_method(in a, trait_ref_name(in a, b.trait_ref), method);
+                if let Option::Some(_) = found {
+                    return found;
+                }
+            }
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.at(i) {
+            let found = trait_method(in a, t.name, method);
+            if let Option::Some(_) = found {
+                return found;
+            }
+        }
+    }
+    Option::None
+}
+
+fn method_of(in a: Ast, caller: u32, owner: u32, method: u32) -> Option[Declared] {
+    if owner == none() || method == none() {
+        Option::None
+    } else if caller_type_parameter(in a, caller, owner) {
+        bounded_method(in a, caller, owner, method)
+    } else {
+        concrete_method(in a, owner, method)
+    }
+}
+
+// The two halves of an interned path name `Type::method`.
+fn path_parts(in a: Ast, name: u32) -> (u32, u32) {
+    if name == none() {
+        return (none(), none());
+    }
+    let text = name_text(in a, name);
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut split = n;
+    for i in 1..n {
+        if bytes.try_get(i -% 1) == Option::Some(PATH_COLON)
+            && bytes.try_get(i) == Option::Some(PATH_COLON)
+        {
+            split = i -% 1;
+        }
+    }
+    if split == n {
+        return (none(), none());
+    }
+    (symbol(in a, in text[0..split]), symbol(in a, in text[split +% PATH_SEPARATOR_LEN..n]))
+}
+
+// The type a method of a value of type `owner` returns.
+fn result_name(in a: Ast, found: Option[Declared], owner: u32) -> u32 {
+    match found {
+        Option::Some(d) => {
+            let name = type_name(in a, base_type(in a, d.f.result));
+            if name != none() && name == symbol(in a, SELF_TYPE) {
+                owner
+            } else {
+                name
+            }
+        }
+        Option::None => none(),
+    }
+}
+
+// The name of the type of receiver `x`, as far as its own spelling tells.
+fn receiver_type(in a: Ast, in g: ChunkSeq[u64], in s: Flow, x: ExprNode) -> u32 {
+    if let Option::Some(v) = place(in a, in g, in s, x) {
+        return v.name;
+    }
+    if x.kind == EX_UNARY {
+        return receiver_type(in a, in g, in s, expr_at(in a, x.b));
+    }
+    if x.kind == EX_STRUCT {
+        return x.a;
+    }
+    if x.kind == EX_INDEX {
+        if let Option::Some(v) = place(in a, in g, in s, expr_at(in a, x.a)) {
+            if v.ty != none() {
+                let sequence = type_at(in a, base_type(in a, v.ty));
+                return type_name(in a, base_type(in a, list_at(in a, sequence.b, 0)));
+            }
+        }
+    }
+    if x.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in a, x.a);
+    if callee.kind == EX_FIELD {
+        let owner = receiver_type(in a, in g, in s, expr_at(in a, callee.a));
+        return result_name(in a, method_of(in a, s.owner, owner, callee.b), owner);
+    }
+    if callee.kind != EX_NAME || find_local(in s, callee.a) != s.locals.len() {
+        return none();
+    }
+    let id = function_named(in a, callee.a);
+    if id != none() {
+        return type_name(in a, base_type(in a, fn_node(in a, id).result));
+    }
+    let (owner, method) = path_parts(in a, callee.a);
+    result_name(in a, method_of(in a, s.owner, owner, method), owner)
+}
+
+// The declaration that call `e`, which resolved to no function, is held to.
+pub fn declared(in a: Ast, in g: ChunkSeq[u64], in s: Flow, e: ExprNode) -> Option[Declared] {
+    let target = expr_at(in a, e.a);
+    if target.kind == EX_FIELD {
+        let owner = receiver_type(in a, in g, in s, expr_at(in a, target.a));
+        return match method_of(in a, s.owner, owner, target.b) {
+            Option::Some(found) => {
+                let mut d = found;
+                d.shift = 1;
+                Option::Some(d)
+            }
+            Option::None => Option::None,
+        };
+    }
+    if target.kind != EX_NAME
+        || find_local(in s, target.a) != s.locals.len()
+        || function_named(in a, target.a) != none()
+    {
+        return Option::None;
+    }
+    let (owner, method) = path_parts(in a, target.a);
+    method_of(in a, s.owner, owner, method)
+}
+
+// Whether `ty` names a type that the declaration leaves open.
+fn open_type(in a: Ast, d: Declared, ty: u32) -> bool {
+    let own = symbol(in a, SELF_TYPE);
+    if own != none() && mentions(in a, ty, own) {
+        return true;
+    }
+    let head = type_name(in a, base_type(in a, ty));
+    if head != none() {
+        let text = name_text(in a, head);
+        if text.as_str().starts_with(in SELF_PATH) {
+            return true;
+        }
+    }
+    for i in 0..list_len(in a, d.outer) {
+        if mentions(in a, ty, generic_name(in a, d.outer, i)) {
+            return true;
+        }
+    }
+    for i in 0..list_len(in a, d.assoc) {
+        if let Option::Some(item) = a.assoc_decls.at(widen_u64(list_at(in a, d.assoc, i))) {
+            if mentions(in a, ty, item.name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Hold value `v`, written at `e` and passed by `pass`, to parameter `at`.
+fn hold(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    d: Declared,
+    at: u64,
+    e: ExprNode,
+    v: Value,
+    pass: u8,
+) {
+    if at >= list_len(in a, d.f.params) {
+        return;
+    }
+    let p = param_node(in a, list_at(in a, d.f.params, at));
+    if p.ty == none() {
+        return;
+    }
+    let required = if open_type(in a, d, p.ty) {
+        annotation(in a, p.ty)
+    } else {
+        requirements(in a, in g, d.f, p.ty)
+    };
+    let layout = modal_bits();
+    let moved = pass == TyPass::Sink;
+    let formal = if moved && (v.bits & layout.lifo) != 0 {
+        scoped_facts(in a, in g, p.ty, d.f.generics)
+    } else {
+        0
+    };
+    if loses_order(v.bits, required, formal, moved, layout) {
+        fail(inout s, GateReason::Lifo, e);
+    }
+    let exclusive = pass == TyPass::Inout && definitely_contended(in a, in g, in s, v);
+    if call_conflict(v.bits, required, exclusive, layout) {
+        fail(inout s, GateReason::ModeMismatch, e);
+    }
+}
+
+// Hold the receiver written before the dot, when it is a place.
+pub fn hold_receiver(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, d: Declared, e: ExprNode) {
+    if d.shift == 0 {
+        return;
+    }
+    let target = expr_at(in a, e.a);
+    let x = expr_at(in a, target.a);
+    if let Option::Some(v) = place(in a, in g, in s, x) {
+        hold(in a, in g, inout s, d, 0, x, v, TyPass::In);
+    }
+}
+
+// Hold argument `i` of the call.
+pub fn hold_argument(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    d: Declared,
+    i: u64,
+    expr: u32,
+    v: Value,
+    pass: u8,
+) {
+    hold(in a, in g, inout s, d, i +% d.shift, expr_at(in a, expr), v, pass);
+}
