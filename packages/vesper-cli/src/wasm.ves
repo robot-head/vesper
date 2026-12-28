@@ -86,10 +86,12 @@ const WORLD_VARIABLE: Str = "VESPER_WASM_WORLD";
 const WORLD_IMPORTS_VARIABLE: Str = "VESPER_WASM_WORLD_IMPORTS";
 const WORLD_NOT_P3: Str = "wasm32-wasip3 does not build VESPER_WASM_WORLD components";
 const THREADED_BUILT: Str = " (wasm32-wasip2 threaded core module)\n";
-// The root modules of a package. A refinement in a type that another module
-// declares is not seen.
-const PROGRAM_MODULE: Str = "/src/main.ves";
-const LIBRARY_MODULE: Str = "/src/lib.ves";
+// The source folders of a package and their root modules. A refinement in a
+// type that another module declares is not seen.
+const WASI_SOURCE_DIR: Str = "/src-wasip2";
+const SOURCE_DIR: Str = "/src";
+const PROGRAM_MODULE: Str = "/main.ves";
+const LIBRARY_MODULE: Str = "/lib.ves";
 const REFINED_ENTRY: Str = "wasm32-wasip2: entry: a parameter of the entry has a refinement type, which a component cannot check";
 const COMPONENT_BUILT: Str = " (wasm32-wasip2 component)\n";
 const P3_BUILT: Str = " (wasm32-wasip3 component)\n";
@@ -304,7 +306,7 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
     if !lowered.p.d.code.is_empty() {
         return Option::None;
     }
-    if exports_refinement(in lowered.ast, entry.as_str()) {
+    if exports_refinement(in lowered.ast, text.len(), entry.as_str()) {
         return Option::Some(target_error(preview_three(in o), in REFINED_ENTRY.as_bytes()));
     }
     let mut options = build_options(o.optimize && !holes);
@@ -504,27 +506,56 @@ fn package_ceiling(in manifest: Slice[u8], inout grants: ChunkSeq[u8]) -> Option
 }
 
 // Every caller in the program proves a refined parameter; a host cannot.
-fn exports_refinement(in a: Ast, entry: Str) -> bool {
+fn exports_refinement(in a: Ast, end: u64, entry: Str) -> bool {
     match expand_type_aliases(in a) {
-        AliasExpansion::AliasExpanded(expanded) => takes_refinement(in expanded, entry),
-        _ => takes_refinement(in a, entry),
+        AliasExpansion::AliasExpanded(expanded) => passes_refinement(in expanded, end, entry),
+        _ => passes_refinement(in a, end, entry),
     }
 }
 
-// The same of the module `file` of the package at `root`, when there is one.
-fn module_exports_refinement(in root: Slice[u8], in file: Str, entry: Str) -> bool
+// A host passes no ghost parameter and no ghost field.
+fn passes_refinement(in a: Ast, end: u64, entry: Str) -> bool {
+    if has_modal(in a) {
+        takes_refinement(in project(in a, end, true), entry)
+    } else {
+        takes_refinement(in a, entry)
+    }
+}
+
+// The module `file` in the folder `dir` of the package at `root`, when there is
+// one.
+fn package_module(in root: Slice[u8], in dir: Str, in file: Str) -> Option[ChunkSeq[u8]]
     eff [Ffi[StdFs]] {
     let mut path = ChunkSeq::new[u8]();
     path.extend(in root);
+    path.extend(in dir.as_bytes());
     path.extend(in file.as_bytes());
-    let found = handle Fail[IoError] in {
-        read_path(in path.as_slice())
+    handle Fail[IoError] in {
+        Option::Some(read_path(in path.as_slice()))
     } with {
-        return bytes => bytes,
-        raise(_e, _k) => ChunkSeq::new[u8](),
+        return found => found,
+        raise(_e, _k) => Option::None,
+    }
+}
+
+// The same of the root module the package loader picks: `src-wasip2` when it
+// has a library root, else `src`, and `lib.ves` before `main.ves`.
+fn package_exports_refinement(in root: Slice[u8], entry: Str) -> bool eff [Ffi[StdFs]] {
+    let dir = match package_module(in root, in WASI_SOURCE_DIR, in LIBRARY_MODULE) {
+        Option::Some(_) => WASI_SOURCE_DIR,
+        Option::None => SOURCE_DIR,
     };
-    match String::from_utf8(in found.as_slice()) {
-        Option::Some(text) => exports_refinement(in lower_source(in text.as_str()).ast, entry),
+    let found = match package_module(in root, in dir, in LIBRARY_MODULE) {
+        Option::Some(library) => Option::Some(library),
+        Option::None => package_module(in root, in dir, in PROGRAM_MODULE),
+    };
+    let bytes = match found {
+        Option::Some(module) => module,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(text) =>
+            exports_refinement(in lower_source(in text.as_str()).ast, text.len(), entry),
         Option::None => false,
     }
 }
@@ -609,9 +640,7 @@ fn compile_root(
         }
         return write_component(in o, in bytes, in no_proof, false, false, false);
     }
-    if module_exports_refinement(in root, in PROGRAM_MODULE, entry.as_str())
-        || module_exports_refinement(in root, in LIBRARY_MODULE, entry.as_str())
-    {
+    if package_exports_refinement(in root, entry.as_str()) {
         return target_error(p3, in REFINED_ENTRY.as_bytes());
     }
     if !wasm_package(
