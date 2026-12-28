@@ -135,9 +135,6 @@ impl ConnTable<RandomState> {
     }
 }
 
-/// The core's "no slot" index.
-const NO_INDEX: u64 = u64::MAX;
-
 /// Handles per idle-scan call into the core (the stack buffer it fills).
 const IDLE_SCAN_CHUNK: usize = 64;
 
@@ -411,12 +408,12 @@ impl<S: BuildHasher> ConnTable<S> {
                 *dst = SlotHandle::from_raw((packed >> PACKED_INDEX_SHIFT) as u32, packed as u32);
             }
             written += n;
-            if resume == NO_INDEX {
+            let Some(resume) = resume else {
                 return IdleScan {
                     written,
                     resume_at: None,
                 };
-            }
+            };
             if written == out.len() {
                 return IdleScan {
                     written,
