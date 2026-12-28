@@ -17,16 +17,19 @@
 //   declaration Function [0, function], Struct [1, generics, mode, fields],
 //               Enum [2, generics, mode, open, m, (name, payload) * m],
 //               Effect [3, generics, sealed, resumption, m,
-//               (name, function) * m], Unsupported [4, description]
+//               (name, function) * m], Unsupported [4, description],
+//               Signature [5, text], NominalSignature [6, generics, mode, text]
 //   fields     Closed [0], Public [1, m, (name, type) * m]
-//   payload    [m, type * m]
+//   payload    [m, type * m, named, (name * m if named)]
 //   generics   [m, (kind, value) * m]
 //   function   [generics, mode, result, result mode, effects, m,
-//               parameter * m]
-//   parameter  [pass, type, projection]
+//               parameter * m, optional pre and post lists of clauses]
+//   clause     [m, difference * m] (at least one must hold)
+//   difference [lhs, rhs, decimal bound string id]
+//   parameter  [pass, type, projection, optional output type if HAS_OUTPUT]
 //   projection All [0], Paths [1, m, path * m]; path [m, string * m]
 //   effects    [m, capability * m, r, row variable * r, heap free]
-//   capability [identity, effect, resumption, has ceiling, ceiling,
+//   capability [identity, effect, resumption, cost form, scalar or cost node,
 //               grade relation, m, argument type * m]
 //   type       Primitive [0, name], I64Range [1, min, max], U64Range
 //              [2, min, max], Parameter [3, index], Named [4, name, m,
@@ -35,19 +38,67 @@
 //              cut by the encoder past 256 levels is [7, description, k]
 // Maps and sets are in Rust iteration order (sorted).
 use @vesper-std/core::iter::{all, any};
-use self::{PathNode, Q};
+use @vesper-std/verify::{from_decimal, from_i64, from_u64};
+use self::{Countermodel, PathNode, Q};
+use self::contract::{
+    ABI_RULE,
+    CostForm,
+    DeclTag,
+    HAS_DEFAULT,
+    HAS_OUTPUT,
+    HAS_PREDICATES,
+    PARAM_MODE,
+    PINNED,
+    PROOF_ONLY_POST,
+    RESULT,
+    WIRE_SIGNATURE,
+    WORD_CLAUSE,
+    below,
+    input_column,
+    join,
+    output_column,
+};
+use self::cost::{covers, valid_grade};
+use self::refinement::{
+    Assignment,
+    Conditions,
+    Verdict,
+    append,
+    clause,
+    conditions,
+    constraint,
+    domain,
+    implies,
+    same_columns,
+    word_filter,
+};
+use self::spelling::preserves_spelling;
 use self::util::{Class, put, put_i64, put_text, put_u64};
+use self::witness::programs;
+use self::word_term::scalar;
 
 // SCHEMA_VERSION and SEMANTICS_VERSION of src/lib.rs.
 const SCHEMA_VERSION: u64 = 1;
 const SEMANTICS_VERSION: u64 = 2;
 // Recursion limit of validation, `type_mode` and subtyping.
-const MAX_DEPTH: u64 = 128;
+pub const MAX_DEPTH: u64 = 128;
 // i64::MIN and i64::MAX as u64 bit patterns.
 const I64_MIN: u64 = 9223372036854775808;
 const I64_MAX: u64 = 9223372036854775807;
 // The upper bound of the whole u64 type.
-const U64_MAX: u64 = 18446744073709551615;
+pub const U64_MAX: u64 = 18446744073709551615;
+pub const U32_MAX: u64 = 4294967295;
+pub const U8_MAX: u64 = 255;
+pub const U16_MAX: u64 = 65535;
+const I8_MIN: i64 = -128;
+const I8_MAX: i64 = 127;
+const I16_MIN: i64 = -32768;
+const I16_MAX: i64 = 32767;
+const I32_MIN: i64 = -2147483648;
+const I32_MAX: i64 = 2147483647;
+const U128_MAX: Str = "340282366920938463463374607431768211455";
+const I128_MIN: Str = "-170141183460469231731687303715884105728";
+const I128_MAX: Str = "170141183460469231731687303715884105727";
 
 // Input header words.
 enum Input: _ {
@@ -61,7 +112,7 @@ enum Input: _ {
 const STR_WORDS: u64 = 2;
 
 // A list node [m, item * m]: the count, then the items.
-enum List: _ {
+pub enum List: _ {
     Count,
     First,
 }
@@ -87,20 +138,10 @@ enum Ext: _ {
 
 const EXT_WORDS: u64 = 3;
 
-// Declaration tags.
-enum DeclTag: _ {
-    Function,
-    Struct,
-    Enum,
-    Effect,
-    Unsupported,
-    Signature,
-}
-
 // Declaration words, by kind (Function, Description: Function and
 // Unsupported and Signature, whose text is the written signature; Generics, Mode, Fields: Struct; Generics, Mode, Open and the
 // entries: Enum; Generics, Sealed, Resumption and the entries: Effect).
-enum Decl: _ {
+pub enum Decl: _ {
     Tag = 0,
     Function = 1,
     Description = 1,
@@ -108,6 +149,7 @@ enum Decl: _ {
     Mode = 2,
     Sealed = 2,
     Fields = 3,
+    NominalText = 3,
     Open = 3,
     Resumption = 3,
     EntryCount = 4,
@@ -118,18 +160,19 @@ enum Decl: _ {
 const ENTRY_WORDS: u64 = 2;
 
 // Struct fields: Closed [Closed], Public [Public, m, (name, type) * m].
-enum Fields: _ {
+pub enum Fields: _ {
     Closed,
     Public,
 }
 
-enum FieldList: _ {
+pub enum FieldList: _ {
     Kind = 0,
     Count = 1,
+    FirstName = 2,
     FirstType = 3,
 }
 
-const FIELD_WORDS: u64 = 2;
+pub const FIELD_WORDS: u64 = 2;
 
 // Generic binders: (kind, value) entries of a list.
 enum Gen: _ {
@@ -141,13 +184,13 @@ const GEN_WORDS: u64 = 2;
 
 // A binder kind, with the value a bound `Mode` (Type) or a minimum
 // `Resumption` (Row).
-enum GenKind: _ {
+pub enum GenKind: _ {
     Type,
     Row,
 }
 
 // Type tags.
-enum TypeTag: _ {
+pub enum TypeTag: _ {
     Primitive,
     I64Range,
     U64Range,
@@ -161,7 +204,7 @@ enum TypeTag: _ {
 // Type words, by tag (Name: Primitive and Named; Min, Max: the ranges;
 // Index: Parameter; ArgCount, FirstArg: Named; ElementCount, FirstElement:
 // Tuple; Function: Function; Description: Unsupported).
-enum Ty: _ {
+pub enum Ty: _ {
     Tag = 0,
     Name = 1,
     Min = 1,
@@ -176,7 +219,7 @@ enum Ty: _ {
 }
 
 // Primitive type names.
-enum Prim: _ {
+pub enum Prim: _ {
     Unit,
     Never,
     Bool,
@@ -186,16 +229,26 @@ enum Prim: _ {
     I64,
     F64,
     String,
+    I8,
+    I16,
+    I32,
+    I128,
+    U16,
+    U128,
+    F32,
+    Usize,
+    Isize,
+    StrView,
 }
 
 // Modal kinds, ordered from most to least reusable.
-enum Mode: _ {
+pub enum Mode: _ {
     Copy,
     Affine,
     Linear,
 }
 
-enum Resumption: _ {
+pub enum Resumption: _ {
     Affine,
     Linear,
 }
@@ -212,26 +265,28 @@ enum Func: _ {
 }
 
 // Parameter words.
-enum Param: _ {
+pub enum Param: _ {
     Pass,
     Type,
     Projection,
+    Output,
 }
 
-enum Pass: _ {
+pub enum Pass: _ {
     In,
     Inout,
     Sink,
     Escrow,
+    Out,
 }
 
 // Projections: All [All], Paths [Paths, m, path * m].
-enum ProjKind: _ {
+pub enum ProjKind: _ {
     All,
     Paths,
 }
 
-enum Proj: _ {
+pub enum Proj: _ {
     Kind,
     Count,
     First,
@@ -242,7 +297,7 @@ enum Cap: _ {
     Identity,
     Effect,
     Resumption,
-    HasCeiling,
+    Form,
     Ceiling,
     Grade,
     ArgCount,
@@ -250,14 +305,14 @@ enum Cap: _ {
 }
 
 // `GradeRelation`.
-enum Grade: _ {
+pub enum Grade: _ {
     UpperBound,
     Exact,
 }
 
 // Path node kinds: a root string id, the `Side`, `.{string id}`,
 // `.parameter[{value}]` and `.result`.
-enum PathKind: _ {
+pub enum PathKind: _ {
     Root,
     Side,
     Field,
@@ -270,20 +325,28 @@ enum Side: _ {
     New,
 }
 
-enum IssueKind: _ {
+pub enum IssueKind: _ {
     Breaking,
     Unsupported,
 }
 
 // Words of a found issue in `q.found`: kind, path node, then the rule,
 // message and witness pool ranges copied to `q.issues`.
-enum Found: _ {
+pub enum Found: _ {
     Kind,
     Path,
     Rule,
+    RuleLength,
+    Message,
+    MessageLength,
 }
 
-const FOUND_WORDS: u64 = 8;
+pub const DEFAULT_ROW_CHANGED: Str = "default effect row removed or changed";
+pub const DEFAULT_TYPE_CHANGED: Str = "generic default removed or changed";
+pub const WIDEN: Str = "borrowed projection widened";
+pub const RESUME: Str = "resumption guarantee weakened";
+
+pub const FOUND_WORDS: u64 = 8;
 
 // Words of a found adapter in `q.adapts`.
 enum Adapt: _ {
@@ -303,15 +366,15 @@ fn word(in w: Slice[u64], i: u64) -> u64 {
     }
 }
 
-fn at(in w: ChunkSeq[u64], p: u64, k: u64) -> u64 {
+pub fn at(in w: ChunkSeq[u64], p: u64, k: u64) -> u64 {
     word(in w.as_slice(), p +% k)
 }
 
-fn str_off(in w: ChunkSeq[u64], id: u64) -> u64 {
+pub fn str_off(in w: ChunkSeq[u64], id: u64) -> u64 {
     word(in w.as_slice(), word(in w.as_slice(), Input::StringTable) +% id *% STR_WORDS)
 }
 
-fn str_len(in w: ChunkSeq[u64], id: u64) -> u64 {
+pub fn str_len(in w: ChunkSeq[u64], id: u64) -> u64 {
     word(in w.as_slice(), (word(in w.as_slice(), Input::StringTable) +% 1 +% id *% STR_WORDS))
 }
 
@@ -319,8 +382,20 @@ fn str_empty(in w: ChunkSeq[u64], id: u64) -> bool {
     str_len(in w, id) == 0
 }
 
-fn max_mode(a: u64, b: u64) -> u64 {
-    if a > b { a } else { b }
+pub fn passing(in w: ChunkSeq[u64], p: u64) -> u64 {
+    at(in w, p, Param::Pass) % HAS_OUTPUT
+}
+
+fn has_output(in w: ChunkSeq[u64], p: u64) -> bool {
+    (at(in w, p, Param::Pass) & HAS_OUTPUT) != 0
+}
+
+pub fn updated_type(in w: ChunkSeq[u64], p: u64) -> u64 {
+    if has_output(in w, p) {
+        at(in w, p, Param::Output)
+    } else {
+        at(in w, p, Param::Type)
+    }
 }
 
 // Signed comparison of two i64 bit patterns: a <= b.
@@ -331,20 +406,20 @@ fn le_i64(a: u64, b: u64) -> bool {
 // Whether declaration `d` is a nominal type (a struct or an enum).
 fn is_nominal(in w: ChunkSeq[u64], d: u64) -> bool {
     let tag = at(in w, d, Decl::Tag);
-    tag == DeclTag::Struct || tag == DeclTag::Enum
+    tag == DeclTag::Struct || tag == DeclTag::Enum || tag == DeclTag::NominalSignature
 }
 
 // Interfaces.
 
-fn export_count(in w: ChunkSeq[u64], i: u64) -> u64 {
+pub fn export_count(in w: ChunkSeq[u64], i: u64) -> u64 {
     at(in w, i, Iface::ExportCount)
 }
 
-fn export_name(in w: ChunkSeq[u64], i: u64, k: u64) -> u64 {
+pub fn export_name(in w: ChunkSeq[u64], i: u64, k: u64) -> u64 {
     at(in w, i, Iface::FirstExport +% k *% EXPORT_WORDS)
 }
 
-fn export_decl(in w: ChunkSeq[u64], i: u64, k: u64) -> u64 {
+pub fn export_decl(in w: ChunkSeq[u64], i: u64, k: u64) -> u64 {
     at(in w, i, (Iface::FirstExport + 1) +% k *% EXPORT_WORDS)
 }
 
@@ -384,7 +459,7 @@ fn find_sorted(in w: ChunkSeq[u64], base: u64, m: u64, stride: u64, id: u64) -> 
 }
 
 // `exports.get(name)`: the declaration node, or none.
-fn find_export(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[u64] {
+pub fn find_export(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[u64] {
     match find_sorted(in w, (i +% Iface::FirstExport), export_count(in w, i), EXPORT_WORDS, id) {
         Option::Some(entry) => Option::Some(export_decl(in w, i, entry)),
         Option::None => Option::None,
@@ -396,18 +471,45 @@ fn find_ext(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[u64] {
     find_sorted(in w, (ext_base(in w, i) +% List::First), ext_count(in w, i), EXT_WORDS, id)
 }
 
+// The external type has no exported fields or default arguments. A
+// witness can rely on its arity and the permissions in its mode.
+pub fn external_contract(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[(u64, u64)] {
+    let k = find_ext(in w, i, id)?;
+    Option::Some((ext_field(in w, i, k, Ext::Arity), ext_field(in w, i, k, Ext::Mode)))
+}
+
 // Generics.
 
-fn gen_count(in w: ChunkSeq[u64], g: u64) -> u64 {
+pub fn gen_count(in w: ChunkSeq[u64], g: u64) -> u64 {
     word(in w.as_slice(), g)
 }
 
-fn gen_kind(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
+fn gen_tag(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
     at(in w, g, (List::First + Gen::Kind) +% k *% GEN_WORDS)
 }
 
-fn gen_value(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
+pub fn gen_kind(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
+    gen_tag(in w, g, k) % HAS_DEFAULT
+}
+
+fn gen_word(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
     at(in w, g, (List::First + Gen::Value) +% k *% GEN_WORDS)
+}
+
+pub fn gen_value(in w: ChunkSeq[u64], g: u64, k: u64) -> u64 {
+    let value = gen_word(in w, g, k);
+    if (gen_tag(in w, g, k) & HAS_DEFAULT) != 0 {
+        at(in w, value, 0)
+    } else {
+        value
+    }
+}
+
+pub fn generic_default(in w: ChunkSeq[u64], g: u64, k: u64) -> Option[u64] {
+    if (gen_tag(in w, g, k) & HAS_DEFAULT) != 0 {
+        return Option::Some(at(in w, gen_word(in w, g, k), 1));
+    }
+    Option::None
 }
 
 // `a.starts_with(b)` for generic lists.
@@ -417,8 +519,8 @@ fn gen_starts_with(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
         return false;
     }
     for k in 0..n {
-        if gen_kind(in w, a, k) != gen_kind(in w, b, k)
-            || gen_value(in w, a, k) != gen_value(in w, b, k)
+        if gen_tag(in w, a, k) != gen_tag(in w, b, k)
+            || gen_word(in w, a, k) != gen_word(in w, b, k)
         {
             return false;
         }
@@ -428,39 +530,43 @@ fn gen_starts_with(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
 
 // Functions, parameters, effects and capabilities.
 
-fn fn_generics(in w: ChunkSeq[u64], f: u64) -> u64 {
+pub fn fn_generics(in w: ChunkSeq[u64], f: u64) -> u64 {
     at(in w, f, Func::Generics)
 }
 
-fn fn_mode(in w: ChunkSeq[u64], f: u64) -> u64 {
-    at(in w, f, Func::Mode)
+pub fn fn_mode(in w: ChunkSeq[u64], f: u64) -> u64 {
+    at(in w, f, Func::Mode) % HAS_PREDICATES
 }
 
-fn fn_result(in w: ChunkSeq[u64], f: u64) -> u64 {
+pub fn proof_only_post(in w: ChunkSeq[u64], f: u64) -> bool {
+    (at(in w, f, Func::Mode) & PROOF_ONLY_POST) != 0
+}
+
+pub fn fn_result(in w: ChunkSeq[u64], f: u64) -> u64 {
     at(in w, f, Func::Result)
 }
 
-fn fn_result_mode(in w: ChunkSeq[u64], f: u64) -> u64 {
+pub fn fn_result_mode(in w: ChunkSeq[u64], f: u64) -> u64 {
     at(in w, f, Func::ResultMode)
 }
 
-fn fn_effects(in w: ChunkSeq[u64], f: u64) -> u64 {
+pub fn fn_effects(in w: ChunkSeq[u64], f: u64) -> u64 {
     at(in w, f, Func::Effects)
 }
 
-fn fn_param_count(in w: ChunkSeq[u64], f: u64) -> u64 {
+pub fn fn_param_count(in w: ChunkSeq[u64], f: u64) -> u64 {
     at(in w, f, Func::ParamCount)
 }
 
-fn fn_param(in w: ChunkSeq[u64], f: u64, k: u64) -> u64 {
+pub fn fn_param(in w: ChunkSeq[u64], f: u64, k: u64) -> u64 {
     at(in w, f, Func::FirstParam +% k)
 }
 
-fn cap_count(in w: ChunkSeq[u64], e: u64) -> u64 {
+pub fn cap_count(in w: ChunkSeq[u64], e: u64) -> u64 {
     word(in w.as_slice(), e)
 }
 
-fn cap_at(in w: ChunkSeq[u64], e: u64, k: u64) -> u64 {
+pub fn cap_at(in w: ChunkSeq[u64], e: u64, k: u64) -> u64 {
     at(in w, e, List::First +% k)
 }
 
@@ -468,48 +574,52 @@ fn row_base(in w: ChunkSeq[u64], e: u64) -> u64 {
     (e +% List::First +% cap_count(in w, e))
 }
 
-fn row_count(in w: ChunkSeq[u64], e: u64) -> u64 {
+pub fn row_count(in w: ChunkSeq[u64], e: u64) -> u64 {
     word(in w.as_slice(), row_base(in w, e))
 }
 
-fn row_at(in w: ChunkSeq[u64], e: u64, k: u64) -> u64 {
+pub fn row_at(in w: ChunkSeq[u64], e: u64, k: u64) -> u64 {
     at(in w, row_base(in w, e), List::First +% k)
 }
 
 // Whether the function with effects `e` promises not to grow the heap.
-fn heap_free(in w: ChunkSeq[u64], e: u64) -> bool {
+pub fn heap_free(in w: ChunkSeq[u64], e: u64) -> bool {
     at(in w, row_base(in w, e), List::First +% row_count(in w, e)) != 0
 }
 
-fn cap_identity(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_identity(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Identity)
 }
 
-fn cap_effect(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_effect(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Effect)
 }
 
-fn cap_resumption(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_resumption(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Resumption)
 }
 
-fn cap_has_ceiling(in w: ChunkSeq[u64], c: u64) -> bool {
-    at(in w, c, Cap::HasCeiling) != 0
+pub fn cap_form(in w: ChunkSeq[u64], c: u64) -> u64 {
+    at(in w, c, Cap::Form)
 }
 
-fn cap_ceiling(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_has_ceiling(in w: ChunkSeq[u64], c: u64) -> bool {
+    cap_form(in w, c) != CostForm::Absent
+}
+
+pub fn cap_ceiling(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Ceiling)
 }
 
-fn cap_grade(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_grade(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::Grade)
 }
 
-fn cap_arg_count(in w: ChunkSeq[u64], c: u64) -> u64 {
+pub fn cap_arg_count(in w: ChunkSeq[u64], c: u64) -> u64 {
     at(in w, c, Cap::ArgCount)
 }
 
-fn cap_arg(in w: ChunkSeq[u64], c: u64, k: u64) -> u64 {
+pub fn cap_arg(in w: ChunkSeq[u64], c: u64, k: u64) -> u64 {
     at(in w, c, Cap::FirstArg +% k)
 }
 
@@ -541,7 +651,7 @@ fn proj_full(in w: ChunkSeq[u64], p: u64) -> bool {
 }
 
 // `path a` starts with `path b`.
-fn path_starts_with(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
+pub fn path_starts_with(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
     let n = word(in w.as_slice(), b);
     if word(in w.as_slice(), a) < n {
         return false;
@@ -620,7 +730,7 @@ fn put_path(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], p: u64) {
     }
 }
 
-fn found_word(in q: Q, i: u64) -> u64 {
+pub fn found_word(in q: Q, i: u64) -> u64 {
     match q.found.try_get(i) {
         Option::Some(x) => x,
         Option::None => 0,
@@ -792,13 +902,28 @@ fn nominal_export(in w: ChunkSeq[u64], found: Option[u64]) -> Option[u64] {
 }
 
 // `type_mode`: the modal kind of a type, or none.
-fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
+pub fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
+    component_mode(in w, i, ty, g, depth, false)
+}
+
+// An instantiation of an enum already joins in every type argument.
+// When checking a new payload, remove that common join on both sides.
+// The least argument is copyable, portable, uncontended and unordered.
+// Every concrete restriction of the payload still has to fit the old mode.
+fn component_mode(
+    in w: ChunkSeq[u64],
+    i: u64,
+    ty: u64,
+    g: u64,
+    depth: u64,
+    covered: bool,
+) -> Option[u64] {
     if depth > MAX_DEPTH {
         return Option::None;
     }
     let tag = at(in w, ty, Ty::Tag);
     if tag == TypeTag::Primitive {
-        if at(in w, ty, Ty::Name) == Prim::String {
+        if at(in w, ty, Ty::Name) == Prim::String || at(in w, ty, Ty::Name) == Prim::StrView {
             Option::Some(Mode::Affine)
         } else {
             Option::Some(Mode::Copy)
@@ -808,7 +933,13 @@ fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option
     } else if tag == TypeTag::Parameter {
         let index = at(in w, ty, Ty::Index);
         if index < gen_count(in w, g) && gen_kind(in w, g, index) == GenKind::Type {
-            Option::Some(gen_value(in w, g, index))
+            Option::Some(
+                if covered {
+                    Mode::Copy
+                } else {
+                    gen_value(in w, g, index)
+                }
+            )
         } else {
             Option::None
         }
@@ -817,8 +948,15 @@ fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option
     } else if tag == TypeTag::Tuple {
         let mut m: u64 = Mode::Copy;
         for k in 0..at(in w, ty, Ty::ElementCount) {
-            match type_mode(in w, i, at(in w, ty, Ty::FirstElement +% k), g, (depth +% 1)) {
-                Option::Some(n) => m = max_mode(m, n),
+            match component_mode(
+                in w,
+                i,
+                at(in w, ty, Ty::FirstElement +% k),
+                g,
+                depth +% 1,
+                covered,
+            ) {
+                Option::Some(n) => m = join(m, n),
                 Option::None => return Option::None,
             }
         }
@@ -840,8 +978,8 @@ fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option
             },
         }
         for k in 0..at(in w, ty, Ty::ArgCount) {
-            match type_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, (depth +% 1)) {
-                Option::Some(n) => m = max_mode(m, n),
+            match component_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, depth +% 1, covered) {
+                Option::Some(n) => m = join(m, n),
                 Option::None => return Option::None,
             }
         }
@@ -849,6 +987,26 @@ fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option
     } else {
         Option::None
     }
+}
+
+// A generic result's published mode is the join over all admitted
+// instantiations. A wider binder can raise that join without changing the
+// mode of any result at an old instantiation. Recompute only a mode
+// determined by the same type. Keep independent restrictions intact.
+// At a callback input the baseline and candidate exchange roles.
+pub fn instantiated_mode(in w: ChunkSeq[u64], a: u64, b: u64, reversed: bool) -> u64 {
+    let result = fn_result(in w, b);
+    let advertised = fn_result_mode(in w, b);
+    let old = fn_generics(in w, a);
+    let new = fn_generics(in w, b);
+    if old == new || fn_result(in w, a) != result || gen_count(in w, old) != gen_count(in w, new) {
+        return advertised;
+    }
+    let interface = word(in w.as_slice(), if reversed { Input::Old } else { Input::New });
+    if type_mode(in w, interface, result, new, 0) != Option::Some(advertised) {
+        return advertised;
+    }
+    type_mode(in w, interface, result, old, 0).unwrap_or(advertised)
 }
 
 // Validation (`Checker::validate`, `validate_function`, `validate_type`).
@@ -912,7 +1070,7 @@ fn validate_type(
                 let arg = at(in w, ty, Ty::FirstArg +% k);
                 if gen_kind(in w, ps, k) == GenKind::Type {
                     if let Option::Some(m) = type_mode(in w, i, arg, g, 0) {
-                        if m > gen_value(in w, ps, k) {
+                        if !below(m, gen_value(in w, ps, k)) {
                             unsupported(
                                 inout q,
                                 path,
@@ -976,6 +1134,12 @@ fn validate_function(
         return;
     }
     let g = fn_generics(in w, f);
+    if proof_only_post(in w, f) && !has_clauses(in w, f, true) {
+        unsupported(inout q, path, "proof_only_post requires an explicit postcondition");
+    }
+    if refined(in w, f) && !predicates(in w, in t, f).valid {
+        unsupported(inout q, path, "invalid or unrepresentable integer refinement");
+    }
     for k in 0..fn_param_count(in w, f) {
         let p = fn_param(in w, f, k);
         validate_type(inout q, in w, in t, i, at(in w, p, Param::Type), g, path, (depth +% 1));
@@ -999,7 +1163,13 @@ fn validate_function(
                 unsupported(inout q, path, "projection paths must have nonempty components");
             }
         }
-        if at(in w, p, Param::Pass) == Pass::Sink && at(in w, proj, Proj::Kind) != ProjKind::All {
+        if has_output(in w, p) {
+            if passing(in w, p) != Pass::Inout {
+                unsupported(inout q, path, "only an inout parameter has two stored types");
+            }
+            validate_type(inout q, in w, in t, i, updated_type(in w, p), g, path, depth +% 1);
+        }
+        if passing(in w, p) == Pass::Sink && at(in w, proj, Proj::Kind) != ProjKind::All {
             unsupported(
                 inout q,
                 path,
@@ -1009,7 +1179,7 @@ fn validate_function(
     }
     validate_type(inout q, in w, in t, i, fn_result(in w, f), g, path, depth +% 1);
     if let Option::Some(kind) = type_mode(in w, i, fn_result(in w, f), g, 0) {
-        if kind > fn_result_mode(in w, f) {
+        if !below(kind, fn_result_mode(in w, f)) {
             unsupported(inout q, path, "exported return mode weakens the result type's modal kind");
         }
     }
@@ -1019,7 +1189,13 @@ fn validate_function(
     for k in 0..cap_count(in w, e) {
         let c = cap_at(in w, e, k);
         if cap_grade(in w, c) == Grade::Exact && !cap_has_ceiling(in w, c) {
-            unsupported(inout q, path, "an exact grade requires a constant value");
+            unsupported(inout q, path, "an exact grade requires a value");
+        } else if cap_form(in w, c) >= CostForm::Affine && !valid_grade(in w, in t, f, c) {
+            unsupported(
+                inout q,
+                path,
+                "invalid resource grade for this effect or parameter domain",
+            );
         }
         let id = cap_identity(in w, c);
         let mut fresh = !str_empty(in w, id) && !str_empty(in w, cap_effect(in w, c));
@@ -1062,6 +1238,55 @@ fn validate_function(
         let index = row_at(in w, e, k);
         if !(index < gen_count(in w, g) && gen_kind(in w, g, index) == GenKind::Row) {
             unsupported(inout q, path, "unbound or non-row effect variable");
+        }
+    }
+}
+
+// A saved receiver such as Holder[T] is closed only if the signature
+// binds T or T names a concrete specialization of Holder.
+fn known_argument(
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    i: u64,
+    id: u64,
+    in arg: Slice[u8],
+) -> bool {
+    if self::witness::primitive_name(in arg) || self::spelling::intrinsic(in arg) {
+        return true;
+    }
+    let start = str_off(in w, id);
+    let owner = t[start..start +% str_len(in w, id)];
+    let count = export_count(in w, i);
+    for k in 0..count +% ext_count(in w, i) {
+        let name = if k < count {
+            export_name(in w, i, k)
+        } else {
+            ext_field(in w, i, k -% count, Ext::Name)
+        };
+        let off = str_off(in w, name);
+        let qualified = t[off..off +% str_len(in w, name)];
+        let mut p = 0u64;
+        if self::spelling::pop_name(in arg, inout p, in owner, in qualified) && p == arg.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn bound_receiver(
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    i: u64,
+    id: u64,
+    in sig: Slice[u8],
+) -> bool {
+    let mut p = 0u64;
+    loop {
+        let Option::Some((start, end)) = self::written::receiver_argument(in sig, inout p) else {
+            return true;
+        };
+        if !known_argument(in w, in t, i, id, in sig[start..end]) {
+            return false;
         }
     }
 }
@@ -1130,6 +1355,15 @@ fn validate(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], i: u64, side: u64)
                 }
                 validate_function(inout q, in w, in t, i, op, path, 0);
             }
+        } else if tag == DeclTag::Signature {
+            let id = at(in w, d, Decl::Description);
+            let start = str_off(in w, id);
+            let sig = t[start..start +% str_len(in w, id)];
+            if self::written::unresolved_yield(in sig) {
+                unsupported(inout q, path, "generator yield type is missing from the interface");
+            } else if !bound_receiver(in w, in t, i, name, in sig) {
+                unsupported(inout q, path, "generator receiver has an unbound type argument");
+            }
         } else if tag == DeclTag::Unsupported {
             let (mo, ml) = text_range(inout q, in w, in t, at(in w, d, Decl::Description));
             unsupported_range(inout q, path, mo, ml);
@@ -1156,7 +1390,27 @@ fn generic_bounds(inout q.{found, pool}: Q, in w: ChunkSeq[u64], path: u64, a: u
         let kb = gen_kind(in w, b, k);
         let va = gen_value(in w, a, k);
         let vb = gen_value(in w, b, k);
-        let safe = (ka == GenKind::Type && kb == GenKind::Type && va <= vb)
+        let prior = generic_default(in w, a, k);
+        if prior.is_some() && prior != generic_default(in w, b, k) {
+            if ka == GenKind::Row {
+                breaking(
+                    inout q,
+                    path,
+                    "SV-EffRow",
+                    in DEFAULT_ROW_CHANGED,
+                    "A caller omits the row argument and relies on its original capabilities.",
+                );
+            } else {
+                breaking(
+                    inout q,
+                    path,
+                    "SV-ModelBrand",
+                    in DEFAULT_TYPE_CHANGED,
+                    "An omitted type argument must select the same type and model identity.",
+                );
+            }
+        }
+        let safe = (ka == GenKind::Type && kb == GenKind::Type && below(va, vb))
             || (ka == GenKind::Row && kb == GenKind::Row && vb <= va);
         if !safe {
             breaking(
@@ -1193,8 +1447,226 @@ fn i64_bounds(in w: ChunkSeq[u64], ty: u64) -> (bool, u64, u64) {
     }
 }
 
+// A direct interval is also a pair of predicates. Include it in both
+// implications whenever either function mentions a dependent predicate.
+fn scalar_domain(
+    inout c.{active, columns, count, inputs, outputs, valid}: Conditions,
+    in w: ChunkSeq[u64],
+    ty: u64,
+    column: u64,
+) {
+    let primitive = match at(in w, ty, Ty::Tag) {
+        TypeTag::U64Range => Prim::U64,
+        TypeTag::I64Range => Prim::I64,
+        TypeTag::Primitive => at(in w, ty, Ty::Name),
+        _ => Prim::Unit,
+    };
+    let _ = c.columns.try_set(column, scalar(primitive));
+    let (unsigned, low, high) = u64_bounds(in w, ty);
+    if unsigned {
+        domain(inout c, column, in from_u64(low), from_u64(high));
+        return;
+    }
+    let (signed, lo, hi) = i64_bounds(in w, ty);
+    if signed {
+        domain(inout c, column, in from_i64(wrapping_i64(lo)), from_i64(wrapping_i64(hi)));
+    } else if at(in w, ty, Ty::Tag) == TypeTag::Primitive {
+        let name = at(in w, ty, Ty::Name);
+        match name {
+            Prim::Bool => domain(inout c, column, in from_u64(0), from_u64(1)),
+            Prim::U8 => domain(inout c, column, in from_u64(0), from_u64(U8_MAX)),
+            Prim::U16 => domain(inout c, column, in from_u64(0), from_u64(U16_MAX)),
+            Prim::U32 => domain(inout c, column, in from_u64(0), from_u64(U32_MAX)),
+            Prim::I8 => domain(inout c, column, in from_i64(I8_MIN), from_i64(I8_MAX)),
+            Prim::I16 => domain(inout c, column, in from_i64(I16_MIN), from_i64(I16_MAX)),
+            Prim::I32 => domain(inout c, column, in from_i64(I32_MIN), from_i64(I32_MAX)),
+            Prim::Usize => domain(inout c, column, in from_u64(0), from_u64(U64_MAX)),
+            Prim::Isize =>
+                domain(inout c, column, in from_i64(wrapping_i64(I64_MIN)), from_u64(I64_MAX)),
+            Prim::U128 => if let Option::Some(max) = from_decimal(in U128_MAX.as_bytes()) {
+                domain(inout c, column, in from_u64(0), sink max);
+            },
+            Prim::I128 => if let Option::Some(min) = from_decimal(in I128_MIN.as_bytes()) {
+                if let Option::Some(max) = from_decimal(in I128_MAX.as_bytes()) {
+                    domain(inout c, column, in min, sink max);
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn same_integer(in w: ChunkSeq[u64], a: u64, b: u64) -> bool {
+    let (ua, _, _) = u64_bounds(in w, a);
+    let (ub, _, _) = u64_bounds(in w, b);
+    let (ia, _, _) = i64_bounds(in w, a);
+    let (ib, _, _) = i64_bounds(in w, b);
+    (ua && ub) || (ia && ib)
+}
+
+pub fn refined(in w: ChunkSeq[u64], f: u64) -> bool {
+    (at(in w, f, Func::Mode) & HAS_PREDICATES) != 0
+}
+
+pub fn has_clauses(in w: ChunkSeq[u64], f: u64, post: bool) -> bool {
+    if !refined(in w, f) {
+        return false;
+    }
+    let pre = f +% Func::FirstParam +% fn_param_count(in w, f);
+    let count = word(in w.as_slice(), pre);
+    if !post {
+        return count != 0;
+    }
+    word(in w.as_slice(), pre +% List::First +% count) != 0
+}
+
+fn bottom(in w: ChunkSeq[u64], ty: u64) -> bool {
+    at(in w, ty, Ty::Tag) == TypeTag::Primitive && at(in w, ty, Ty::Name) == Prim::Never
+}
+
+fn direct_range(in w: ChunkSeq[u64], ty: u64) -> bool {
+    let tag = at(in w, ty, Ty::Tag);
+    tag == TypeTag::I64Range || tag == TypeTag::U64Range
+}
+
+fn visible_post(in w: ChunkSeq[u64], f: u64) -> bool {
+    if proof_only_post(in w, f) {
+        return false;
+    }
+    if has_clauses(in w, f, true) || direct_range(in w, fn_result(in w, f)) {
+        return true;
+    }
+    for i in 0..fn_param_count(in w, f) {
+        let p = fn_param(in w, f, i);
+        let pass = passing(in w, p);
+        if (pass == Pass::Inout || pass == Pass::Out) && direct_range(in w, updated_type(in w, p)) {
+            return true;
+        }
+    }
+    false
+}
+
+enum Difference: _ {
+    Left,
+    Right,
+    Bound,
+}
+
+fn clauses(inout c: Conditions, in w: ChunkSeq[u64], in t: Slice[u8], inout p: u64, post: bool) {
+    let count = word(in w.as_slice(), p);
+    p = p +% 1;
+    for _ in 0..count {
+        let group = word(in w.as_slice(), p);
+        p = p +% 1;
+        let length = word(in w.as_slice(), group);
+        if length == WORD_CLAUSE {
+            let id = at(in w, group, List::First);
+            let start = str_off(in w, id);
+            word_filter(inout c, post, in t[start..start +% str_len(in w, id)]);
+            continue;
+        }
+        let mut alternatives = clause();
+        for j in 0..length {
+            let edge = at(in w, group, List::First +% j);
+            let bound = at(in w, edge, Difference::Bound);
+            let start = str_off(in w, bound);
+            constraint(
+                inout c,
+                inout alternatives,
+                post,
+                at(in w, edge, Difference::Left),
+                at(in w, edge, Difference::Right),
+                in t[start..start +% str_len(in w, bound)],
+            );
+        }
+        append(inout c, post, sink alternatives);
+    }
+}
+
+// The solver needs the entire scalar domain. A source caller already
+// states its primitive types and any inout refinement in the signature.
+pub fn source_inputs(in w: ChunkSeq[u64], in t: Slice[u8], f: u64) -> Conditions {
+    read_predicates(in w, in t, f, true)
+}
+
+fn predicates(in w: ChunkSeq[u64], in t: Slice[u8], f: u64) -> Conditions {
+    read_predicates(in w, in t, f, false)
+}
+
+fn read_predicates(in w: ChunkSeq[u64], in t: Slice[u8], f: u64, source: bool) -> Conditions {
+    let arity = fn_param_count(in w, f);
+    let mut c = conditions(arity);
+    scalar_domain(inout c, in w, fn_result(in w, f), RESULT);
+    for k in 0..arity {
+        let param = fn_param(in w, f, k);
+        let pass = passing(in w, param);
+        if pass != Pass::Out {
+            let mark = c.inputs.len();
+            let ty = at(in w, param, Param::Type);
+            scalar_domain(inout c, in w, ty, input_column(k));
+            if source && (!direct_range(in w, ty) || (pass != Pass::In && pass != Pass::Sink)) {
+                c.inputs.truncate(mark);
+            }
+        }
+        if pass == Pass::Inout || pass == Pass::Out {
+            scalar_domain(inout c, in w, updated_type(in w, param), output_column(k));
+        }
+    }
+    if refined(in w, f) {
+        let mut p = f +% Func::FirstParam +% arity;
+        clauses(inout c, in w, in t, inout p, false);
+        if !source {
+            clauses(inout c, in w, in t, inout p, true);
+        }
+    }
+    c
+}
+
+fn implication(
+    inout q.{found, models, pool}: Q,
+    path: u64,
+    in a: Conditions,
+    in b: Conditions,
+    post: bool,
+) {
+    match implies(in a, in b, post) {
+        Verdict::RefinementPreserved => {},
+        Verdict::RefinementUnresolved => unsupported(
+            inout q,
+            path,
+            "integer refinement implication is outside the solver budget",
+        ),
+        Verdict::RefinementCounterexample(values) => {
+            let start = q.pool.len();
+            let Assignment { text, columns } = values;
+            q.pool.extend(in text.as_slice());
+            q.models.push(sink Countermodel { issue: q.found.len() / FOUND_WORDS, post, columns });
+            let len = q.pool.len() -% start;
+            if post {
+                breaking_witness(
+                    inout q,
+                    path,
+                    "SV-Refine-Post",
+                    "postcondition weakened",
+                    start,
+                    len,
+                );
+            } else {
+                breaking_witness(
+                    inout q,
+                    path,
+                    "SV-Refine-Pre",
+                    "precondition strengthened",
+                    start,
+                    len,
+                );
+            }
+        },
+    }
+}
+
 // `u64_counterexample(sub, sup)`: (found, value).
-fn u64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
+pub fn u64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
     let (a, sub_min, sub_max) = u64_bounds(in w, sub);
     let (b, sup_min, sup_max) = u64_bounds(in w, sup);
     if !a || !b {
@@ -1208,7 +1680,7 @@ fn u64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
     }
 }
 
-fn i64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
+pub fn i64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
     let (a, sub_min, sub_max) = i64_bounds(in w, sub);
     let (b, sup_min, sup_max) = i64_bounds(in w, sup);
     if !a || !b {
@@ -1223,7 +1695,7 @@ fn i64_counterexample(in w: ChunkSeq[u64], sub: u64, sup: u64) -> (bool, u64) {
 }
 
 // `resumption(effects, generics)`.
-fn resumption(in w: ChunkSeq[u64], e: u64, g: u64) -> u64 {
+pub fn resumption(in w: ChunkSeq[u64], e: u64, g: u64) -> u64 {
     let mut r: u64 = Resumption::Linear;
     for k in 0..cap_count(in w, e) {
         let x = cap_resumption(in w, cap_at(in w, e, k));
@@ -1268,6 +1740,7 @@ fn function(
     path: u64,
     a: u64,
     b: u64,
+    reversed: bool,
     depth: u64,
 ) {
     if depth > MAX_DEPTH {
@@ -1275,7 +1748,7 @@ fn function(
         return;
     }
     generic_bounds(inout q, in w, path, fn_generics(in w, a), fn_generics(in w, b));
-    if fn_mode(in w, b) > fn_mode(in w, a) {
+    if !below(fn_mode(in w, b), fn_mode(in w, a)) {
         breaking(
             inout q,
             path,
@@ -1295,6 +1768,41 @@ fn function(
             "Call the function with the old argument list.",
         );
     }
+    if proof_only_post(in w, b) && visible_post(in w, a) {
+        breaking(
+            inout q,
+            path,
+            "SV-Refine-Post",
+            "the postcondition is no longer available to the caller's type checker",
+            "Use the previous result or updated place at its declared refined type.",
+        );
+    }
+    let mut input_query = false;
+    let mut output_query = false;
+    if a != b && na == nb && (refined(in w, a) || refined(in w, b)) {
+        let old = predicates(in w, in t, a);
+        let new = predicates(in w, in t, b);
+        input_query = same_columns(in old, in new, false);
+        if input_query {
+            implication(inout q, path, in old, in new, false);
+        } else if has_clauses(in w, b, false) {
+            unsupported(inout q, path, "cannot align the input domains for the new precondition");
+        }
+        // A function returning never has no normal return at which an
+        // old result or post-state obligation could be falsified.
+        if !bottom(in w, fn_result(in w, b)) {
+            output_query = same_columns(in old, in new, true);
+            if output_query {
+                implication(inout q, path, in old, in new, true);
+            } else if has_clauses(in w, a, true) {
+                unsupported(
+                    inout q,
+                    path,
+                    "cannot align the value domains for the old postcondition",
+                );
+            }
+        }
+    }
     for index in 0..na {
         if index >= nb {
             break;
@@ -1302,8 +1810,21 @@ fn function(
         let old = fn_param(in w, a, index);
         let new = fn_param(in w, b, index);
         let xpath = path_node(inout q, Option::Some(path), PathKind::Parameter, index);
-        let old_pass = at(in w, old, Param::Pass);
-        let new_pass = at(in w, new, Param::Pass);
+        let old_pass = passing(in w, old);
+        let new_pass = passing(in w, new);
+        let old_mode = at(in w, old, Param::Pass) / PARAM_MODE;
+        let new_mode = at(in w, new, Param::Pass) / PARAM_MODE;
+        if (old_pass != Pass::Out && !below(old_mode, new_mode))
+            || ((old_pass == Pass::Out || old_pass == Pass::Inout) && !below(new_mode, old_mode))
+        {
+            breaking(
+                inout q,
+                xpath,
+                "SV-Fn",
+                "parameter mode is incompatible",
+                "Pass a value or reuse a destination under the old modal requirements.",
+            );
+        }
         let narrowed = subset_q(
             in w,
             at(in w, new, Param::Projection),
@@ -1314,8 +1835,21 @@ fn function(
                 inout q,
                 xpath,
                 "SV-Fn",
-                "borrowed projection widened",
+                in WIDEN,
                 "Borrow a newly selected field separately at the same call site.",
+            );
+        }
+        if old_pass == Pass::Out
+            && new_pass == Pass::Out
+            && narrowed
+            && !subset_q(in w, at(in w, old, Param::Projection), at(in w, new, Param::Projection))
+        {
+            breaking(
+                inout q,
+                xpath,
+                "SV-Pass",
+                "destination initializes fewer fields",
+                "Read every field promised initialized by the old out argument.",
             );
         }
         if old_pass != new_pass {
@@ -1341,15 +1875,38 @@ fn function(
         }
         let old_ty = at(in w, old, Param::Type);
         let new_ty = at(in w, new, Param::Type);
-        let ok = if old_pass == Pass::Inout {
-            old_ty == new_ty
-        } else {
-            subtype(inout q, in w, in t, old_ty, new_ty, xpath, depth +% 1)
-        };
+        // Identical stored contracts already passed through validation.
+        // Avoid duplicate diagnostics for a shared unsupported type.
+        if old_pass == Pass::Inout
+            && old_ty == new_ty
+            && updated_type(in w, old) == updated_type(in w, new)
+        {
+            continue;
+        }
+        // A destination only produces a value. An update accepts the old
+        // input and must establish the old post-state on normal return.
+        let accepts = old_pass == Pass::Out
+            || (input_query && same_integer(in w, old_ty, new_ty))
+            || subtype(inout q, in w, in t, old_ty, new_ty, xpath, !reversed, depth +% 1);
+        let writes = old_pass == Pass::Inout || old_pass == Pass::Out;
+        let ok = accepts
+            && (!writes
+                || (output_query
+                    && same_integer(in w, updated_type(in w, new), updated_type(in w, old)))
+                || subtype(
+                    inout q,
+                    in w,
+                    in t,
+                    updated_type(in w, new),
+                    updated_type(in w, old),
+                    xpath,
+                    reversed,
+                    depth +% 1,
+                ));
         if !ok {
             let mut witnessed = false;
             let wo = q.pool.len();
-            if old_pass == new_pass && old_pass != Pass::Inout {
+            if old_pass == new_pass && !writes {
                 let (fu, vu) = u64_counterexample(in w, old_ty, new_ty);
                 if fu {
                     put(inout q.pool, "Pass ");
@@ -1372,6 +1929,17 @@ fn function(
                     }
                 }
             }
+            if !witnessed
+                && writes
+                && accepts
+                && (old_pass == Pass::Out || has_output(in w, old) || has_output(in w, new))
+            {
+                put(
+                    inout q.pool,
+                    "Read the updated place using the old guarantee on its contents.",
+                );
+                witnessed = true;
+            }
             if !witnessed {
                 put(
                     inout q.pool,
@@ -1382,7 +1950,7 @@ fn function(
             breaking_witness(inout q, xpath, "SV-Fn", "parameter type is incompatible", wo, wl);
         }
     }
-    if fn_result_mode(in w, b) > fn_result_mode(in w, a) {
+    if !below(instantiated_mode(in w, a, b, reversed), fn_result_mode(in w, a)) {
         breaking(
             inout q,
             path,
@@ -1394,7 +1962,9 @@ fn function(
     let rpath = path_node(inout q, Option::Some(path), PathKind::Result, 0);
     let br = fn_result(in w, b);
     let ar = fn_result(in w, a);
-    if !subtype(inout q, in w, in t, br, ar, rpath, depth +% 1) {
+    if !(output_query && same_integer(in w, br, ar))
+        && !subtype(inout q, in w, in t, br, ar, rpath, reversed, depth +% 1)
+    {
         let wo = q.pool.len();
         let (fu, vu) = u64_counterexample(in w, br, ar);
         if fu {
@@ -1432,7 +2002,8 @@ fn function(
             break;
         }
     }
-    if !subset || !rows_subset(in w, eb, ea) {
+    let retained_rows = rows_subset(in w, eb, ea);
+    if !subset || !retained_rows {
         breaking(
             inout q,
             path,
@@ -1488,10 +2059,14 @@ fn function(
                     path,
                     "SV-Grade",
                     "grade relation changed",
-                    "An equality contract cannot be replaced by an upper-bound contract.",
+                    if cap_grade(in w, o) == Grade::Exact {
+                        "The caller relies on an exact charge. The new contract guarantees only an upper bound."
+                    } else {
+                        "The caller specifies an upper bound. The new contract specifies an exact charge."
+                    },
                 );
             } else if cap_grade(in w, o) == Grade::Exact {
-                if cap_has_ceiling(in w, o) != cap_has_ceiling(in w, n)
+                if cap_form(in w, o) != cap_form(in w, n)
                     || cap_ceiling(in w, o) != cap_ceiling(in w, n)
                 {
                     breaking(
@@ -1506,14 +2081,20 @@ fn function(
                 let oh = cap_has_ceiling(in w, o);
                 let nh = cap_has_ceiling(in w, n);
                 if oh && nh {
-                    if cap_ceiling(in w, n) > cap_ceiling(in w, o) {
-                        breaking(
+                    match covers(in w, in t, a, o, n) {
+                        Option::Some(false) => breaking(
                             inout q,
                             path,
                             "SV-Grade",
                             "resource ceiling increased",
                             "Call under the old resource ceiling.",
-                        );
+                        ),
+                        Option::None => unsupported(
+                            inout q,
+                            path,
+                            "cannot align the parameters of the resource grades",
+                        ),
+                        Option::Some(true) => (),
                     }
                 } else if oh != nh {
                     unsupported(
@@ -1525,12 +2106,20 @@ fn function(
             }
         }
     }
-    if resumption(in w, eb, fn_generics(in w, b)) < resumption(in w, ea, fn_generics(in w, a)) {
+    // Retained row variables stand for the caller's original arguments.
+    // A relaxed minimum admits more rows without weakening any old row.
+    let old_bounds = fn_generics(in w, a);
+    let bounds = if retained_rows {
+        old_bounds
+    } else {
+        fn_generics(in w, b)
+    };
+    if resumption(in w, eb, bounds) < resumption(in w, ea, old_bounds) {
         breaking(
             inout q,
             path,
             "SV-EffRow",
-            "resumption guarantee weakened",
+            in RESUME,
             "Hold a live linear obligation across a formerly guaranteed-resumptive call.",
         );
     }
@@ -1543,6 +2132,7 @@ fn subtype(
     sub: u64,
     sup: u64,
     path: u64,
+    reversed: bool,
     depth: u64,
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -1551,7 +2141,7 @@ fn subtype(
     }
     let a = at(in w, sub, Ty::Tag);
     let b = at(in w, sup, Ty::Tag);
-    if a == TypeTag::Primitive && at(in w, sub, Ty::Name) == Prim::Never {
+    if bottom(in w, sub) {
         return true;
     }
     if a == TypeTag::Unsupported || b == TypeTag::Unsupported {
@@ -1588,6 +2178,7 @@ fn subtype(
             path,
             at(in w, sup, Ty::Function),
             at(in w, sub, Ty::Function),
+            reversed,
             (depth +% 1),
         );
         return before == issue_count(in q) && adapters == q.adapts.len();
@@ -1600,7 +2191,7 @@ fn subtype(
         for k in 0..n {
             let x = at(in w, sub, Ty::FirstElement +% k);
             let y = at(in w, sup, Ty::FirstElement +% k);
-            if !subtype(inout q, in w, in t, x, y, path, depth +% 1) {
+            if !subtype(inout q, in w, in t, x, y, path, reversed, depth +% 1) {
                 return false;
             }
         }
@@ -1610,23 +2201,115 @@ fn subtype(
 }
 
 // The (name, value) entry list of an enum or effect declaration.
-fn entry_count(in w: ChunkSeq[u64], d: u64) -> u64 {
+pub fn entry_count(in w: ChunkSeq[u64], d: u64) -> u64 {
     at(in w, d, Decl::EntryCount)
 }
 
-fn entry_name(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
+pub fn entry_name(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
     at(in w, d, Decl::FirstEntry +% k *% ENTRY_WORDS)
 }
 
-fn entry_value(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
+pub fn entry_value(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
     at(in w, d, (Decl::FirstEntry + 1) +% k *% ENTRY_WORDS)
 }
 
-fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
+pub fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
     match find_sorted(in w, (d +% Decl::FirstEntry), entry_count(in w, d), ENTRY_WORDS, id) {
         Option::Some(entry) => Option::Some(entry_value(in w, d, entry)),
         Option::None => Option::None,
     }
+}
+
+// The payload's name tag follows its types. Empty braces still differ
+// from a unit constructor. Only a named payload carries field names.
+pub fn named_payload(in w: ChunkSeq[u64], payload: u64) -> bool {
+    let count = at(in w, payload, List::Count);
+    at(in w, payload, List::First +% count) != 0
+}
+
+pub fn payload_field(in w: ChunkSeq[u64], payload: u64, index: u64) -> u64 {
+    let count = at(in w, payload, List::Count);
+    at(in w, payload, List::First +% count +% 1 +% index)
+}
+
+// A new variant must fit the old kind for every instantiation an old
+// caller could have used. The same join selects the caller's lost use.
+pub fn payload_mode(
+    in w: ChunkSeq[u64],
+    new_i: u64,
+    payload: u64,
+    old_generics: u64,
+) -> Option[u64] {
+    let mut widest = Mode::Copy;
+    for x in 0..word(in w.as_slice(), payload) {
+        let field = at(in w, payload, List::First +% x);
+        widest = join(widest, component_mode(in w, new_i, field, old_generics, 0, true)?);
+    }
+    Option::Some(widest)
+}
+
+fn wire_record(in w: ChunkSeq[u64], in t: Slice[u8], d: u64) -> bool {
+    at(in w, d, Decl::Tag) == DeclTag::NominalSignature
+        && holds_part(in w, in t, at(in w, d, Decl::NominalText), 0, in WIRE_SIGNATURE.as_bytes())
+}
+
+fn wire_break(inout q.{found, pool}: Q, path: u64) {
+    breaking(
+        inout q,
+        path,
+        in ABI_RULE,
+        "wire layout removed or changed",
+        "Read the same bytes at the old offsets, with the old field widths and byte order.",
+    );
+}
+
+// After the fixed function header come parameter ids and, when present,
+// two lists of interned predicates. Each list starts with its length.
+fn signature_length(in w: ChunkSeq[u64], f: u64) -> u64 {
+    let pre = Func::FirstParam +% fn_param_count(in w, f);
+    if !refined(in w, f) {
+        return pre;
+    }
+    let post = pre +% List::First +% at(in w, f, pre);
+    post +% List::First +% at(in w, f, post)
+}
+
+// The effect binders are repeated at the front of each operation. Compare
+// operations at the same old effect arguments. The operation's own binders,
+// parameter contracts, result, row and predicates are still invariant.
+fn same_operation(in w: ChunkSeq[u64], a: u64, b: u64, ag: u64, bg: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let outer = gen_count(in w, ag);
+    let left = fn_generics(in w, a);
+    let right = fn_generics(in w, b);
+    if ag == bg
+        || outer != gen_count(in w, bg)
+        || gen_count(in w, left) != gen_count(in w, right)
+        || at(in w, a, Func::Mode) != at(in w, b, Func::Mode)
+        || fn_result(in w, a) != fn_result(in w, b)
+        || fn_result_mode(in w, a) != instantiated_mode(in w, a, b, false)
+    {
+        return false;
+    }
+    for k in outer..gen_count(in w, left) {
+        if gen_tag(in w, left, k) != gen_tag(in w, right, k)
+            || gen_word(in w, left, k) != gen_word(in w, right, k)
+        {
+            return false;
+        }
+    }
+    let length = signature_length(in w, a);
+    if length != signature_length(in w, b) {
+        return false;
+    }
+    for k in Func::Effects..length {
+        if at(in w, a, k) != at(in w, b, k) {
+            return false;
+        }
+    }
+    true
 }
 
 fn declaration(
@@ -1634,6 +2317,7 @@ fn declaration(
     in w: ChunkSeq[u64],
     in t: Slice[u8],
     new_i: u64,
+    name: u64,
     path: u64,
     a: u64,
     b: u64,
@@ -1644,6 +2328,38 @@ fn declaration(
         return;
     }
     if ta != tb {
+        let nominal = ta == DeclTag::NominalSignature
+            && (tb == DeclTag::Enum || tb == DeclTag::Struct)
+            && at(in w, a, Decl::Mode) == at(in w, b, Decl::Mode)
+            && at(in w, a, Decl::Generics) == at(in w, b, Decl::Generics);
+        let field = if nominal {
+            Decl::NominalText
+        } else {
+            Decl::Description
+        };
+        if (ta == DeclTag::Signature || nominal)
+            && preserves_spelling(in w, in t, new_i, name, at(in w, a, field), b)
+        {
+            return;
+        }
+        if wire_record(in w, in t, a) {
+            wire_break(inout q, path);
+            return;
+        }
+        if ta == DeclTag::Signature
+            || ta == DeclTag::NominalSignature
+            || tb == DeclTag::Signature
+            || tb == DeclTag::NominalSignature
+        {
+            breaking(
+                inout q,
+                path,
+                "SV-Signature",
+                "written and structured signatures do not establish the same contract",
+                "A caller relies on every part of the original signature. Export both versions with the same compiler to check the source change.",
+            );
+            return;
+        }
         breaking(
             inout q,
             path,
@@ -1653,9 +2369,33 @@ fn declaration(
         );
         return;
     }
-    if ta == DeclTag::Signature {
-        // Signatures are compared as written; equal texts are one string.
-        if at(in w, a, Decl::Description) != at(in w, b, Decl::Description) {
+    if ta == DeclTag::Signature || ta == DeclTag::NominalSignature {
+        let mut field = Decl::Description;
+        if ta == DeclTag::NominalSignature {
+            field = Decl::NominalText;
+            generic_bounds(
+                inout q,
+                in w,
+                path,
+                at(in w, a, Decl::Generics),
+                at(in w, b, Decl::Generics),
+            );
+            if !below(at(in w, b, Decl::Mode), at(in w, a, Decl::Mode)) {
+                breaking(
+                    inout q,
+                    path,
+                    "SV-Adt-Closed",
+                    "nominal kind became stricter",
+                    "A caller relies on the permitted uses of this type.",
+                );
+            }
+        }
+        // Signatures are compared as written. Equal texts are one string.
+        if at(in w, a, field) != at(in w, b, field) {
+            if wire_record(in w, in t, a) {
+                wire_break(inout q, path);
+                return;
+            }
             breaking(
                 inout q,
                 path,
@@ -1672,6 +2412,7 @@ fn declaration(
             path,
             at(in w, a, Decl::Function),
             at(in w, b, Decl::Function),
+            false,
             0,
         );
     } else if ta == DeclTag::Struct {
@@ -1682,7 +2423,7 @@ fn declaration(
             at(in w, a, Decl::Generics),
             at(in w, b, Decl::Generics),
         );
-        if at(in w, b, Decl::Mode) > at(in w, a, Decl::Mode) {
+        if !below(at(in w, b, Decl::Mode), at(in w, a, Decl::Mode)) {
             breaking(
                 inout q,
                 path,
@@ -1706,7 +2447,7 @@ fn declaration(
         let ao = at(in w, a, Decl::Open) != 0;
         let bo = at(in w, b, Decl::Open) != 0;
         generic_bounds(inout q, in w, path, ag, at(in w, b, Decl::Generics));
-        if at(in w, b, Decl::Mode) > am || ao != bo {
+        if !below(at(in w, b, Decl::Mode), am) || ao != bo {
             breaking(
                 inout q,
                 path,
@@ -1740,29 +2481,26 @@ fn declaration(
                     );
                 }
                 let payload = entry_value(in w, b, k);
-                let mut widest: Option[u64] = Option::Some(Mode::Copy);
-                for x in 0..word(in w.as_slice(), payload) {
-                    let added = type_mode(in w, new_i, at(in w, payload, List::First +% x), ag, 0);
-                    let (Option::Some(n), Option::Some(m)) = (added, widest) else {
-                        widest = Option::None;
-                        break;
-                    };
-                    widest = Option::Some(max_mode(m, n));
-                }
-                match widest {
+                match payload_mode(in w, new_i, payload, ag) {
                     Option::None => unsupported(
                         inout q,
                         path,
                         "cannot establish the added payload's modal kind",
                     ),
-                    Option::Some(m) => if m > am {
+                    Option::Some(m) => if !below(m, am) {
                         let vpath = path_node(inout q, Option::Some(path), PathKind::Field, name);
                         breaking(
                             inout q,
                             vpath,
                             "SV-Enum-Open",
                             "added payload exceeds the old enum kind",
-                            "An old wildcard arm discards an unknown variant containing a linear obligation.",
+                            if am % PINNED == Mode::Copy && m % PINNED != Mode::Copy {
+                                "An old caller can make a second copy of the enum, including an unfamiliar variant."
+                            } else if am % PINNED == Mode::Affine && m % PINNED == Mode::Linear {
+                                "An old wildcard arm discards an unknown variant containing a linear obligation."
+                            } else {
+                                "An old caller relies on the enum's portability, contention or release order."
+                            },
                         );
                     },
                 }
@@ -1808,12 +2546,15 @@ fn declaration(
                 "An old handler implements exactly the old operation set.",
             );
         }
-        // Even sealed operation signature changes are conservatively
-        // invariant until bidirectional handler/caller variance exists.
+        let ag = at(in w, a, Decl::Generics);
+        let bg = at(in w, b, Decl::Generics);
         for k in 0..n {
             let name = entry_name(in w, a, k);
-            let new = find_entry(in w, b, name);
-            if new != Option::None && new != Option::Some(entry_value(in w, a, k)) {
+            let new = match find_entry(in w, b, name) {
+                Option::Some(op) => op,
+                Option::None => continue,
+            };
+            if !same_operation(in w, entry_value(in w, a, k), new, ag, bg) {
                 let vpath = path_node(inout q, Option::Some(path), PathKind::Field, name);
                 breaking(
                     inout q,
@@ -1827,9 +2568,13 @@ fn declaration(
     }
 }
 
-fn new_q() -> Q {
+pub fn new_q() -> Q {
     Q {
         class: Class::Patch,
+        caller: Option::None,
+        examples: ChunkSeq::new[ChunkSeq[u8]](),
+        models: ChunkSeq::new[Countermodel](),
+        native: Option::None,
         issues: ChunkSeq::new[u64](),
         adapters: ChunkSeq::new[u64](),
         pool: ChunkSeq::new[u8](),
@@ -1838,6 +2583,33 @@ fn new_q() -> Q {
         found: ChunkSeq::new[u64](),
         adapts: ChunkSeq::new[u64](),
     }
+}
+
+fn part(inout q.{issues, pool}: Q, in value: Slice[u8]) {
+    q.issues.push(q.pool.len());
+    q.issues.push(value.len());
+    q.pool.extend(in value);
+}
+
+// Add independent evidence after materializing the paths of source issues.
+// The caller appends the path directly to the pool, starting at path_start.
+// Missing information on either channel still prevents certification.
+pub fn record_break(
+    inout q.{class, issues, pool}: Q,
+    path_start: u64,
+    in rule: Str,
+    in message: Slice[u8],
+    in witness: Slice[u8],
+) {
+    if q.class != Class::Unknown {
+        q.class = Class::Major;
+    }
+    q.issues.push(IssueKind::Breaking);
+    q.issues.push(path_start);
+    q.issues.push(q.pool.len() -% path_start);
+    part(inout q, in rule.as_bytes());
+    part(inout q, in message);
+    part(inout q, in witness);
 }
 
 // What marks, in an export's name, a conformance for every type, and what
@@ -1893,7 +2665,7 @@ fn core_arity(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> Option[u64] {
 }
 
 // Where the export name `id` marks a conformance for every type, if it does.
-fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> Option[u64] {
+pub fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> Option[u64] {
     for from in 0..str_len(in w, id) {
         if holds_part(in w, in t, id, from, in BLANKET_CONFORMANCE.as_bytes()) {
             return Option::Some(from);
@@ -1904,7 +2676,7 @@ fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> Option[u64] {
 
 // Whether export `other` is the trait that the conformance for every type
 // `name`, marked at `mark`, implements.
-fn is_trait_of(in w: ChunkSeq[u64], in t: Slice[u8], other: u64, name: u64, mark: u64) -> bool {
+pub fn is_trait_of(in w: ChunkSeq[u64], in t: Slice[u8], other: u64, name: u64, mark: u64) -> bool {
     let tail = mark +% BLANKET_CONFORMANCE.len();
     let trait_len = str_len(in w, name) -% tail;
     if str_len(in w, other) != mark +% TRAIT_EXPORT.len() +% trait_len
@@ -1979,7 +2751,7 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
         let name = ext_field(in w, old, k, Ext::Name);
         if let Option::Some(e) = find_ext(in w, new, name) {
             if ext_field(in w, new, e, Ext::Arity) != ext_field(in w, old, k, Ext::Arity)
-                || ext_field(in w, new, e, Ext::Mode) > ext_field(in w, old, k, Ext::Mode)
+                || !below(ext_field(in w, new, e, Ext::Mode), ext_field(in w, old, k, Ext::Mode))
             {
                 let path = path_node(inout q, Option::None, PathKind::Root, name);
                 breaking(
@@ -1996,7 +2768,9 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
         let name = export_name(in w, old, k);
         let path = path_node(inout q, Option::None, PathKind::Root, name);
         if let Option::Some(after) = find_export(in w, new, name) {
-            declaration(inout q, in w, in t, new, path, export_decl(in w, old, k), after);
+            declaration(inout q, in w, in t, new, name, path, export_decl(in w, old, k), after);
+        } else if wire_record(in w, in t, export_decl(in w, old, k)) {
+            wire_break(inout q, path);
         } else {
             breaking(
                 inout q,
@@ -2018,5 +2792,8 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
         Class::Minor
     };
     finish_paths(inout q, in w, in t);
+    if q.class == Class::Major {
+        q.examples = programs(in q, in w, in t, old, new);
+    }
     q
 }

@@ -30,6 +30,7 @@ use @vesper/check-data::names::{
     SCOPE_FORK_END,
     SCOPE_FORK_MID,
     SEQUENCE_IS_EMPTY,
+    WIRE_ACCESS,
 };
 use @vesper/check-data::types::{
     EffNode,
@@ -1487,7 +1488,49 @@ fn argument_with(
     Arg { pass, value, root: 0, path: 0 }
 }
 
+// Whether the index expression `ex` takes a range, as `a[i..j]` does.
+fn is_range_index(in l: L, ex: Ex) -> bool {
+    let index = l.ast.ex(ex.b);
+    index.kind == X_BINARY && n32(index.a) == l.dotdot_sym
+}
+
+// Whether `base` has a tuple type: a tuple, or a fixed array, whose elements
+// need not share one type word here (an unsuffixed literal keeps its own).
+fn is_tuple_typed(in l: L, base: Ex) -> bool {
+    let ty = span_type(in l, base.s0, base.s1);
+    ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Tuple
+}
+
+// Whether the place `id` reaches through an element of a fixed array at an
+// index known only when the program runs. It has no place of its own, so
+// lowering it as a value copies it, and a write through the copy is lost.
+fn copies_array_element(inout l: L, id: u64) -> bool {
+    let mut cur = id;
+    let mut indexed = false;
+    loop {
+        let ex = l.ast.ex(cur);
+        if ex.kind == X_INDEX && is_range_index(in l, ex) {
+            // A slice of a slice reaches the same storage.
+        } else if ex.kind == X_INDEX && is_tuple_typed(in l, l.ast.ex(ex.a)) {
+            indexed = true;
+        } else if ex.kind != X_FIELD {
+            break;
+        }
+        cur = ex.a;
+    }
+    if !indexed {
+        return false;
+    }
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
+    let placed = place(inout l, id, inout path, true) != NONE32;
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    !placed
+}
+
 fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
+    if base_pass == TyPass::Inout && copies_array_element(inout l, ex.a) {
+        l.skip = true;
+    }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     args.push(argument(inout l, ex.a, base_pass, 0, 0));
     args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
@@ -2064,6 +2107,21 @@ fn element_receiver_pass(inout l: L, ex: Ex, callee: Ex) -> u8 {
     TyPass::In
 }
 
+// The element `Index` the method call `ex` borrows its receiver through, or
+// NONE64, and how. As for an argument, native code lends a whole element to a
+// method that takes it `inout`.
+fn receiver_site(inout l: L, ex: Ex, callee: Ex) -> (u64, u8) {
+    let site = element_bottom(inout l, callee.a);
+    if site != NONE64 {
+        return (site, element_receiver_pass(inout l, ex, callee));
+    }
+    if l.ast.ex(callee.a).kind != X_INDEX {
+        return (NONE64, TyPass::In);
+    }
+    let pass = element_receiver_pass(inout l, ex, callee);
+    (argument_bottom(inout l, callee.a, pass), pass)
+}
+
 // The element `Index` that the assignment or call `ex` borrows through, or
 // NONE64, and how it borrows it: a view is made where the form changes the
 // element (`inout`), or the element is not copy.
@@ -2073,12 +2131,9 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
     }
     let callee = l.ast.ex(ex.a);
     if callee.kind == X_FIELD {
-        let site = element_bottom(inout l, callee.a);
-        if site != NONE64 {
-            let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(in l, site) {
-                return (site, pass);
-            }
+        let (site, pass) = receiver_site(inout l, ex, callee);
+        if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
+            return (site, pass);
         }
     }
     for i in 0..ex.n {
@@ -2113,12 +2168,9 @@ fn element_sites(inout l: L, ex: Ex, anchor: u64) -> ChunkSeq[u64] {
     }
     let callee = l.ast.ex(ex.a);
     if callee.kind == X_FIELD {
-        let site = element_bottom(inout l, callee.a);
-        if site != NONE64 {
-            let pass = element_receiver_pass(inout l, ex, callee);
-            if pass == TyPass::Inout || !element_copy(in l, site) {
-                sites.push(site);
-            }
+        let (site, pass) = receiver_site(inout l, ex, callee);
+        if site != NONE64 && (pass == TyPass::Inout || !element_copy(in l, site)) {
+            sites.push(site);
         }
     }
     for i in 0..ex.n {
@@ -3830,7 +3882,23 @@ fn lower_seq_call(inout l: L, ex: Ex, callee: Ex, seq_res: SeqRes) -> u32 {
         let ty = bool_type(inout l);
         return binary_at(inout l, eq, len, zero, ex.s0, ty);
     }
-    emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, seq_res.label, in args, ex.s0, ex.s1)
+    let mut label = seq_res.label;
+    if callee.kind == X_FIELD
+        && callee.x == w(WIRE_ACCESS)
+        && seq_res.has_receiver
+        && (l.ctx.names.has_prefix(label, in "Wide(Wide { ".as_bytes())
+            || l.ctx.names.spells(label, in "TryGet".as_bytes())
+            || l.ctx.names.spells(label, in "TrySet".as_bytes()))
+    {
+        // Share the optimizer's proved-in-bounds operation. The success
+        // edge of the view check dominates this constant-offset access.
+        let mut proved = ChunkSeq::new[u8]();
+        proved.extend(in "Hoisted(".as_bytes());
+        l.ctx.names.write(label, inout proved);
+        proved.extend(in ")".as_bytes());
+        label = l.ctx.names.intern(in proved.as_slice());
+    }
+    emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, label, in args, ex.s0, ex.s1)
 }
 
 // The world row of the tiled struct whose operation `tiled_res` a native build

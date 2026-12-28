@@ -9,6 +9,12 @@
 // old one and aborts its open transaction, then reads the progress offsets and
 // skips what the topic already holds. With a group source, the input offsets
 // at the end of each epoch commit in the same transaction.
+//
+// The broker drops the progress offsets `offsets.retention.minutes` after the
+// last publication (7 days by default). A sink that finds none while the
+// output topic has been written fails with `KafkaOutputProgressLost`, so keep
+// that setting above the longest time the pipeline stays idle or stopped. An
+// output topic is one sink's: a new sink needs one nothing was written to.
 use self::{
     Connection,
     CommittedOffsets,
@@ -33,6 +39,7 @@ use self::{
     kafka_producer_close,
     kafka_producer_deferred,
     kafka_producer_group_offsets,
+    kafka_producer_partition_written,
     kafka_producer_renew,
     kafka_read_committed,
     kafka_retry_ms,
@@ -294,6 +301,24 @@ fn take_progress(inout writer: KafkaSink, in found: CommittedOffsets, in tag: Sl
     writer.known = true;
 }
 
+// No progress is committed. A new sink finds that, and so does one whose
+// offsets the broker expired: only an unwritten topic may be published from
+// the start.
+fn require_unwritten_output(inout writer.{partitions, producer.conn, topic}: KafkaSink)
+    eff [KafkaEff] {
+    let mut partition: i64 = 0;
+    while partition < writer.partitions {
+        if kafka_producer_partition_written(
+            inout writer.producer,
+            in writer.topic.as_slice(),
+            partition,
+        ) {
+            Fail::raise(KafkaError::KafkaOutputProgressLost);
+        }
+        partition = partition +% 1;
+    }
+}
+
 // Ask for a producer identity (fencing every earlier one), then read the
 // progress offsets.
 fn ensure_producer(inout writer: KafkaSink, in tag: Slice[u8]) eff [KafkaEff] {
@@ -313,6 +338,9 @@ fn ensure_producer(inout writer: KafkaSink, in tag: Slice[u8]) eff [KafkaEff] {
         in writer.topic.as_slice(),
         in parts.as_slice(),
     );
+    if committed_count(in found) == 0 {
+        require_unwritten_output(inout writer);
+    }
     take_progress(inout writer, in found, in tag);
 }
 

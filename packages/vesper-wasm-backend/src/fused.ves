@@ -1,0 +1,468 @@
+// Wasm SIMD128 has no instruction with the single-rounding semantics of
+// binary64 mul_add. Emit one local helper per module. Its two significands
+// have 127 bits plus a carry bit, enough for the exact 106-bit product,
+// the addend, and the alignment bits needed for cancellation and rounding.
+// The helper receives and returns raw bits and does not allocate.
+use @vesper/check-data::util::u32_at;
+use self::enc::{
+    Code,
+    OP_BLOCK,
+    OP_ELSE,
+    OP_END,
+    OP_F64_ADD,
+    OP_F64_MUL,
+    OP_F64_REINTERPRET_I64,
+    OP_I32_AND,
+    OP_I32_OR,
+    OP_I64_ADD,
+    OP_I64_AND,
+    OP_I64_CLZ,
+    OP_I64_EQ,
+    OP_I64_EQZ,
+    OP_I64_EXTEND_I32_U,
+    OP_I64_GE_U,
+    OP_I64_GT_S,
+    OP_I64_GT_U,
+    OP_I64_LT_S,
+    OP_I64_LT_U,
+    OP_I64_NE,
+    OP_I64_OR,
+    OP_I64_REINTERPRET_F64,
+    OP_I64_SHL,
+    OP_I64_SHR_U,
+    OP_I64_SUB,
+    OP_I64_XOR,
+    OP_IF,
+    OP_LOOP,
+    OP_RETURN,
+    OP_SELECT,
+    code_for,
+};
+use self::host::i64s;
+use self::lower::{L, body_n};
+use self::wide::full_product;
+
+// Indices in the module's wide arithmetic helper table follow mul and divrem.
+const FMA_HELPER: u64 = 2;
+const UNDECLARED: u32 = 4294967295;
+const INPUTS: u64 = 3;
+const X: u32 = 0;
+const Y: u32 = 1;
+const Z: u32 = 2;
+const MX: u32 = 3;
+const MY: u32 = 4;
+const EX: u32 = 5;
+const EY: u32 = 6;
+const PH: u32 = 7;
+const PL: u32 = 8;
+const PE: u32 = 9;
+const PS: u32 = 10;
+const CH: u32 = 11;
+const CL: u32 = 12;
+const CE: u32 = 13;
+const CS: u32 = 14;
+const SHIFT: u32 = 15;
+const SCRATCH: u32 = 16;
+const PARTIAL: u32 = 17;
+const LOCALS: u64 = 15;
+
+const SIGN: u64 = 0x8000000000000000;
+const MAGNITUDE: u64 = 0x7fffffffffffffff;
+const INFINITY: u64 = 0x7ff0000000000000;
+const FRACTION: u64 = 0x000fffffffffffff;
+const HIDDEN: u64 = 0x0010000000000000;
+const FRACTION_BITS: i64 = 52;
+const BIAS: i64 = 1023;
+const MIN_EXP: i64 = -1022;
+const MAX_EXP: i64 = 1023;
+const WORD: i64 = 64;
+const PAIR: i64 = 128;
+const TOP: i64 = 62;
+const LEADING_ONE: u64 = 0x4000000000000000;
+const DROP: i64 = TOP - FRACTION_BITS;
+const HALF: u64 = 512;
+const TAIL: u64 = 1023;
+const NEXT_BIT: u64 = 1024;
+const LOOP_HEAD: u32 = 0;
+const AFTER_LOOP: u32 = 1;
+
+fn masked(inout code.{bytes, count}: Code, local: u32, mask: u64) {
+    code.get(local);
+    code.u64_const(mask);
+    code.op(OP_I64_AND);
+}
+
+fn float_value(inout code.{bytes, count}: Code, local: u32) {
+    code.get(local);
+    code.op(OP_F64_REINTERPRET_I64);
+}
+
+fn float_return(inout code.{bytes, count}: Code) {
+    code.op(OP_I64_REINTERPRET_F64);
+    code.op(OP_RETURN);
+}
+
+fn exceptional(inout code.{bytes, count}: Code, local: u32) {
+    masked(inout code, local, MAGNITUDE);
+    code.u64_const(INFINITY);
+    code.op(OP_I64_GE_U);
+    masked(inout code, local, MAGNITUDE);
+    code.op(OP_I64_EQZ);
+    code.op(OP_I32_OR);
+}
+
+// Multiplication is exact for zero operands. Hardware handles the zero
+// signs and invalid operations such as zero times infinity. Check an
+// infinite addend before multiplying two finite inputs that may overflow.
+fn special_cases(inout code.{bytes, count}: Code) {
+    exceptional(inout code, X);
+    exceptional(inout code, Y);
+    code.op(OP_I32_OR);
+    code.open(OP_IF);
+    float_value(inout code, X);
+    float_value(inout code, Y);
+    code.op(OP_F64_MUL);
+    float_value(inout code, Z);
+    code.op(OP_F64_ADD);
+    float_return(inout code);
+    code.op(OP_END);
+    masked(inout code, Z, MAGNITUDE);
+    code.u64_const(INFINITY);
+    code.op(OP_I64_GE_U);
+    code.open(OP_IF);
+    float_value(inout code, Z);
+    float_value(inout code, Z);
+    code.op(OP_F64_ADD);
+    float_return(inout code);
+    code.op(OP_END);
+    masked(inout code, Z, MAGNITUDE);
+    code.op(OP_I64_EQZ);
+    code.open(OP_IF);
+    float_value(inout code, X);
+    float_value(inout code, Y);
+    code.op(OP_F64_MUL);
+    float_return(inout code);
+    code.op(OP_END);
+}
+
+// finite, nonzero |value| = mantissa * 2^exponent
+fn unpack(inout code.{bytes, count}: Code, value: u32, mantissa: u32, exponent: u32) {
+    masked(inout code, value, MAGNITUDE);
+    code.i64_const(FRACTION_BITS);
+    code.op(OP_I64_SHR_U);
+    code.set(exponent);
+    masked(inout code, value, FRACTION);
+    code.i64_const(0);
+    code.u64_const(HIDDEN);
+    code.get(exponent);
+    code.op(OP_I64_EQZ);
+    code.op(OP_SELECT);
+    code.op(OP_I64_OR);
+    code.set(mantissa);
+    code.i64_const(1);
+    code.get(exponent);
+    code.get(exponent);
+    code.op(OP_I64_EQZ);
+    code.op(OP_SELECT);
+    code.i64_const(BIAS + FRACTION_BITS);
+    code.op(OP_I64_SUB);
+    code.set(exponent);
+}
+
+fn inverse_shift(inout code.{bytes, count}: Code) {
+    code.i64_const(WORD);
+    code.get(SHIFT);
+    code.op(OP_I64_SUB);
+}
+
+// Move the leading one of a nonzero pair to bit 126. A zero high
+// word takes a step of 63, so no Wasm shift ever wraps modulo 64.
+fn normalize(inout code.{bytes, count}: Code, hi: u32, lo: u32, exp: u32) {
+    code.open(OP_BLOCK);
+    code.open(OP_LOOP);
+    code.get(hi);
+    code.u64_const(LEADING_ONE);
+    code.op(OP_I64_GE_U);
+    code.br_if(AFTER_LOOP);
+    code.get(hi);
+    code.op(OP_I64_CLZ);
+    code.i64_const(1);
+    code.op(OP_I64_SUB);
+    code.set(SHIFT);
+    code.get(hi);
+    code.get(SHIFT);
+    code.op(OP_I64_SHL);
+    code.get(lo);
+    inverse_shift(inout code);
+    code.op(OP_I64_SHR_U);
+    code.op(OP_I64_OR);
+    code.set(hi);
+    code.get(lo);
+    code.get(SHIFT);
+    code.op(OP_I64_SHL);
+    code.set(lo);
+    code.get(exp);
+    code.get(SHIFT);
+    code.op(OP_I64_SUB);
+    code.set(exp);
+    code.br(LOOP_HEAD);
+    code.op(OP_END);
+    code.op(OP_END);
+}
+
+fn nonzero_bit(inout code.{bytes, count}: Code) {
+    code.i64_const(0);
+    code.op(OP_I64_NE);
+    code.op(OP_I64_EXTEND_I32_U);
+}
+
+// Right shift a nonzero pair by SHIFT, jamming lost bits into bit 0.
+// Large gaps and gradual underflow share the same operation.
+fn shift_right(inout code.{bytes, count}: Code, hi: u32, lo: u32) {
+    code.get(SHIFT);
+    code.i64_const(PAIR);
+    code.op(OP_I64_GE_U);
+    code.open(OP_IF);
+    code.i64_const(1);
+    code.set(lo);
+    code.i64_const(0);
+    code.set(hi);
+    code.op(OP_ELSE);
+    code.get(SHIFT);
+    code.i64_const(WORD);
+    code.op(OP_I64_GE_U);
+    code.open(OP_IF);
+    code.get(hi);
+    code.get(lo);
+    nonzero_bit(inout code);
+    code.op(OP_I64_OR);
+    code.set(lo);
+    code.i64_const(0);
+    code.set(hi);
+    code.get(SHIFT);
+    code.i64_const(WORD);
+    code.op(OP_I64_SUB);
+    code.set(SHIFT);
+    code.op(OP_END);
+    code.get(SHIFT);
+    code.i64_const(0);
+    code.op(OP_I64_NE);
+    code.open(OP_IF);
+    code.get(lo);
+    code.get(SHIFT);
+    code.op(OP_I64_SHR_U);
+    code.get(hi);
+    inverse_shift(inout code);
+    code.op(OP_I64_SHL);
+    code.op(OP_I64_OR);
+    code.get(lo);
+    inverse_shift(inout code);
+    code.op(OP_I64_SHL);
+    nonzero_bit(inout code);
+    code.op(OP_I64_OR);
+    code.set(lo);
+    code.get(hi);
+    code.get(SHIFT);
+    code.op(OP_I64_SHR_U);
+    code.set(hi);
+    code.op(OP_END);
+    code.op(OP_END);
+}
+
+fn exchange(inout code.{bytes, count}: Code, x: u32, y: u32) {
+    code.get(x);
+    code.get(y);
+    code.set(x);
+    code.set(y);
+}
+
+// Keep the larger magnitude in P. Before alignment CL is zero, so
+// equality of the two high words always leaves P at least as large.
+fn align(inout code.{bytes, count}: Code) {
+    normalize(inout code, PH, PL, PE);
+    normalize(inout code, CH, CL, CE);
+    code.get(PE);
+    code.get(CE);
+    code.op(OP_I64_LT_S);
+    code.get(PE);
+    code.get(CE);
+    code.op(OP_I64_EQ);
+    code.get(PH);
+    code.get(CH);
+    code.op(OP_I64_LT_U);
+    code.op(OP_I32_AND);
+    code.op(OP_I32_OR);
+    code.open(OP_IF);
+    exchange(inout code, PE, CE);
+    exchange(inout code, PH, CH);
+    exchange(inout code, PL, CL);
+    exchange(inout code, PS, CS);
+    code.op(OP_END);
+    code.get(PE);
+    code.get(CE);
+    code.op(OP_I64_SUB);
+    code.set(SHIFT);
+    shift_right(inout code, CH, CL);
+}
+
+fn accumulate(inout code.{bytes, count}: Code) {
+    code.get(PS);
+    code.get(CS);
+    code.op(OP_I64_EQ);
+    code.open(OP_IF);
+    code.get(PH);
+    code.get(CH);
+    code.op(OP_I64_ADD);
+    code.get(PL);
+    code.get(CL);
+    code.op(OP_I64_ADD);
+    code.tee(PL);
+    code.get(CL);
+    code.op(OP_I64_LT_U);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_ADD);
+    code.set(PH);
+    // Two leading ones may carry into bit 127.
+    code.get(PH);
+    code.i64_const(0);
+    code.op(OP_I64_LT_S);
+    code.open(OP_IF);
+    code.i64_const(1);
+    code.set(SHIFT);
+    shift_right(inout code, PH, PL);
+    code.get(PE);
+    code.i64_const(1);
+    code.op(OP_I64_ADD);
+    code.set(PE);
+    code.op(OP_END);
+    code.op(OP_ELSE);
+    code.get(PH);
+    code.get(CH);
+    code.op(OP_I64_SUB);
+    code.get(PL);
+    code.get(CL);
+    code.op(OP_I64_LT_U);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_SUB);
+    code.set(PH);
+    code.get(PL);
+    code.get(CL);
+    code.op(OP_I64_SUB);
+    code.set(PL);
+    code.get(PH);
+    code.get(PL);
+    code.op(OP_I64_OR);
+    code.op(OP_I64_EQZ);
+    code.open(OP_IF);
+    code.i64_const(0);
+    code.op(OP_RETURN);
+    code.op(OP_END);
+    normalize(inout code, PH, PL, PE);
+    code.op(OP_END);
+}
+
+fn round_result(inout code.{bytes, count}: Code) {
+    code.get(PE);
+    code.i64_const(MAX_EXP);
+    code.op(OP_I64_GT_S);
+    code.open(OP_IF);
+    code.get(PS);
+    code.u64_const(INFINITY);
+    code.op(OP_I64_OR);
+    code.op(OP_RETURN);
+    code.op(OP_END);
+    code.get(PE);
+    code.i64_const(MIN_EXP);
+    code.op(OP_I64_LT_S);
+    code.open(OP_IF);
+    code.i64_const(MIN_EXP);
+    code.get(PE);
+    code.op(OP_I64_SUB);
+    code.set(SHIFT);
+    shift_right(inout code, PH, PL);
+    code.i64_const(MIN_EXP);
+    code.set(PE);
+    code.op(OP_END);
+
+    // The implicit one is included in the significand. Adding it to
+    // biased exponent minus one handles the subnormal boundary and a
+    // rounding carry into the next exponent (including infinity).
+    code.get(PE);
+    code.i64_const(BIAS - 1);
+    code.op(OP_I64_ADD);
+    code.i64_const(FRACTION_BITS);
+    code.op(OP_I64_SHL);
+    code.get(PH);
+    code.i64_const(DROP);
+    code.op(OP_I64_SHR_U);
+    code.op(OP_I64_ADD);
+    // Round up above half, or at half if the retained bit is odd.
+    masked(inout code, PH, TAIL);
+    code.u64_const(HALF);
+    code.op(OP_I64_GT_U);
+    masked(inout code, PH, TAIL);
+    code.u64_const(HALF);
+    code.op(OP_I64_EQ);
+    masked(inout code, PH, NEXT_BIT);
+    code.get(PL);
+    code.op(OP_I64_OR);
+    code.i64_const(0);
+    code.op(OP_I64_NE);
+    code.op(OP_I32_AND);
+    code.op(OP_I32_OR);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_ADD);
+    code.get(PS);
+    code.op(OP_I64_OR);
+}
+
+fn fused_code(inout code.{bytes, count}: Code) {
+    special_cases(inout code);
+    unpack(inout code, X, MX, EX);
+    unpack(inout code, Y, MY, EY);
+    unpack(inout code, Z, CH, CE);
+    full_product(inout code, MX, MY, PL, PH, SHIFT, SCRATCH, PARTIAL);
+    code.get(EX);
+    code.get(EY);
+    code.op(OP_I64_ADD);
+    code.i64_const(WORD + TOP);
+    code.op(OP_I64_ADD);
+    code.set(PE);
+    code.get(CE);
+    code.i64_const(TOP);
+    code.op(OP_I64_ADD);
+    code.set(CE);
+    code.get(X);
+    code.get(Y);
+    code.op(OP_I64_XOR);
+    code.u64_const(SIGN);
+    code.op(OP_I64_AND);
+    code.set(PS);
+    masked(inout code, Z, SIGN);
+    code.set(CS);
+    align(inout code);
+    accumulate(inout code);
+    round_result(inout code);
+    code.op(OP_END);
+}
+
+impl L {
+    pub fn fused_binary64(inout self) -> u32 {
+        if self.needs_binding() {
+            return 0;
+        }
+        while self.wide_fns.len() <= FMA_HELPER {
+            self.wide_fns.push(UNDECLARED);
+        }
+        let previous = u32_at(in self.wide_fns, FMA_HELPER);
+        if previous != UNDECLARED {
+            return previous;
+        }
+        let function = self.builder.declare(in i64s(INPUTS), in i64s(1));
+        let _ = self.wide_fns.try_set(FMA_HELPER, function);
+        let mut code = code_for(self.heap_wide());
+        fused_code(inout code);
+        self.builder.define(function, in body_n(LOCALS, in code));
+        function
+    }
+}

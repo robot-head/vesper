@@ -1,0 +1,115 @@
+// A copy of a file onto itself is refused and leaves it whole, and a replaced
+// file keeps its permissions. The exit status is the number of the first check
+// that does not hold, or 0.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, copy, metadata, remove_dir_all, replace, set_permissions, write_path};
+use @vesper-test/blackbox::scratch::reserve_directory;
+
+const TMPDIR_VARIABLE: Str = "TMPDIR";
+const DEFAULT_TEMPORARY: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "fs-copy-replace-";
+const FILE: Str = "/file";
+const CONTENTS: Str = "precious data";
+const REPLACEMENT: Str = "new";
+// Read and write for the owner only.
+const PRIVATE_MODE: u32 = 0o600;
+const PERMISSION_BITS: u32 = 0o777;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_COPY_REFUSED: u64 = 2;
+const CHECK_COPY_WHOLE: u64 = 3;
+const CHECK_REPLACED: u64 = 4;
+const CHECK_MODE: u64 = 5;
+
+fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        reserve_directory(in parent, in SCRATCH_PREFIX)
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var(in TMPDIR_VARIABLE) {
+        Option::Some(parent) => reserve(in parent.as_bytes()),
+        Option::None => reserve(in DEFAULT_TEMPORARY.as_bytes()),
+    }
+}
+
+fn copies_itself(in file: Str) -> u64 eff [Ffi[StdFs]] {
+    let refused = handle Fail[IoError] in {
+        let _ = copy(in file, in file);
+        false
+    } with {
+        return copied => copied,
+        raise(_, _) => true,
+    };
+    if !refused {
+        return CHECK_COPY_REFUSED;
+    }
+    handle Fail[IoError] in {
+        if metadata(in file).size == CONTENTS.len() {
+            0
+        } else {
+            CHECK_COPY_WHOLE
+        }
+    } with {
+        return verdict => verdict,
+        raise(_, _) => CHECK_COPY_WHOLE,
+    }
+}
+
+fn replaces_private(in file: Str) -> u64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        set_permissions(in file, PRIVATE_MODE);
+        replace(in file, in REPLACEMENT.as_bytes());
+        let found = metadata(in file);
+        if found.size != REPLACEMENT.len() {
+            CHECK_REPLACED
+        } else if (found.mode & PERMISSION_BITS) != PRIVATE_MODE {
+            CHECK_MODE
+        } else {
+            0
+        }
+    } with {
+        return verdict => verdict,
+        raise(_, _) => CHECK_REPLACED,
+    }
+}
+
+fn check(in dir: Str) -> u64 eff [Ffi[StdFs]] {
+    let mut file = String::new();
+    file.push_str(in dir);
+    file.push_str(in FILE);
+    let written = handle Fail[IoError] in {
+        write_path(in file.as_bytes(), in CONTENTS.as_bytes());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !written {
+        return CHECK_SET_UP;
+    }
+    let copied = copies_itself(in file.as_str());
+    if copied != 0 {
+        return copied;
+    }
+    replaces_private(in file.as_str())
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match scratch() {
+        Option::Some(dir) => {
+            let verdict = check(in dir.as_str());
+            handle Fail[IoError] in {
+                remove_dir_all(in dir.as_str());
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            }
+            verdict
+        },
+        Option::None => CHECK_SET_UP,
+    }
+}

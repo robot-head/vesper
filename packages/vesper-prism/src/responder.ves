@@ -8,6 +8,7 @@ use @vesper/prism-http1::connection::RequestId;
 use @vesper/prism-http1::response::{Response, response_close, response_header, response_new};
 use @vesper/prism-http1::routing::ParsedRequest;
 use @vesper/prism-response-wire::push_decimal;
+use @vesper/tcp::{socket_now_ms, socket_peer_gone};
 use self::handshake::{Handshake, handshake_check, handshake_response};
 
 const JSON_TYPE: Str = "application/json";
@@ -27,6 +28,13 @@ const NIBBLE_MASK: u8 = 15;
 // The typestate of a responder that has sent nothing.
 pub copy struct HeadersPending {}
 
+// The typestate of a responder whose head is sent and whose body is not.
+pub copy struct StreamingBody {}
+
+// A stream's id holds its connection's above its request's.
+const STREAM_ID_SHIFT: u32 = 32;
+const REQUEST_BITS: u64 = 0xffffffff;
+
 struct Field {
     name: ChunkSeq[u8],
     value: ChunkSeq[u8],
@@ -36,6 +44,21 @@ pub linear struct Responder[S] {
     id: RequestId,
     fields: ChunkSeq[Field],
     close: bool,
+    // The part of a streamed body that one call writes.
+    chunk: ChunkSeq[u8],
+    // The connection's socket, and when the request is out of time, or 0.
+    peer: i32,
+    expires_ms: u64,
+}
+
+// What the server is to do with a `ResponseSent`.
+pub copy enum SentKind {
+    // Send the response.
+    SentWhole,
+    // Send its head; the body follows.
+    SentStreamed,
+    // Send nothing and give the request up.
+    SentAborted,
 }
 
 // What a `Responder` turns into: the response of one request.
@@ -44,18 +67,48 @@ pub linear struct ResponseSent {
     response: Response,
     // The `101` of an upgrade, which replaces `response`, or nothing.
     upgrade: ChunkSeq[u8],
+    kind: SentKind,
 }
 
 // The server makes one responder for each request it hands to a handler.
-pub fn responder_new(id: RequestId) -> Responder[HeadersPending] {
-    Responder { id, fields: ChunkSeq::new[Field](), close: false }
+// The `peer` of a request whose connection is not one socket of its own.
+pub const NO_SOCKET: i32 = -1;
+
+pub fn responder_new(id: RequestId, peer: i32, expires_ms: u64) -> Responder[HeadersPending] {
+    Responder {
+        id,
+        fields: ChunkSeq::new[Field](),
+        close: false,
+        chunk: ChunkSeq::new[u8](),
+        peer,
+        expires_ms,
+    }
 }
 
-// The request the receipt answers, its response, and the `101` that replaces
-// the response when the handler upgraded.
-pub fn response_sent_take(sink sent: ResponseSent) -> (RequestId, Response, ChunkSeq[u8]) {
-    let ResponseSent { id, response, upgrade } = sent;
-    (id, response, upgrade)
+// The server makes one of these for each call of a body handler.
+pub fn streaming_responder_new(id: RequestId) -> Responder[StreamingBody] {
+    Responder {
+        id,
+        fields: ChunkSeq::new[Field](),
+        close: false,
+        chunk: ChunkSeq::new[u8](),
+        peer: NO_SOCKET,
+        expires_ms: 0,
+    }
+}
+
+// Names the streamed response to request `id`.
+pub fn stream_id_of(id: RequestId) -> u64 {
+    (id.connection << STREAM_ID_SHIFT) | (id.sequence & REQUEST_BITS)
+}
+
+// The request the receipt answers, its response, the `101` that replaces the
+// response when the handler upgraded, and what to do with them.
+pub fn response_sent_take(
+    sink sent: ResponseSent
+) -> (RequestId, Response, ChunkSeq[u8], SentKind) {
+    let ResponseSent { id, response, upgrade, kind } = sent;
+    (id, response, upgrade, kind)
 }
 
 fn owned(in bytes: Slice[u8]) -> ChunkSeq[u8] {
@@ -76,9 +129,47 @@ impl Responder[HeadersPending] {
         self.close = true;
     }
 
+    // Names the response to the body handler, if it is streamed.
+    pub fn stream_id(in self) -> u64 {
+        stream_id_of(self.id)
+    }
+
+    // Whether the client has closed or reset the connection since it sent the
+    // request, so that a handler can skip work done for no one. False while
+    // bytes the client sent are unread, and for an HTTP/2 stream reset on a
+    // connection that is still open.
+    pub fn peer_stream_reset(in self) -> bool eff [Ffi[TcpNet]] {
+        self.peer != NO_SOCKET && socket_peer_gone(self.peer)
+    }
+
+    // Whether the request has had longer than `ServerConfig::deadline_ms`,
+    // counted from the start of the turn that called the handler.
+    pub fn deadline_passed(in self) -> bool eff [Ffi[TcpNet]] {
+        self.expires_ms != 0 && socket_now_ms() >= self.expires_ms
+    }
+
+    // Give the request up without an answer: the HTTP/1.1 connection closes,
+    // and the HTTP/2 stream is reset.
+    pub fn abort_on_peer_reset(sink self) -> ResponseSent {
+        let Responder { id, fields: _, close: _, chunk: _, peer: _, expires_ms: _ } = self;
+        let none = ChunkSeq::new[u8]();
+        let response = response_new(OK_STATUS, in none.as_slice());
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8](), kind: SentKind::SentAborted }
+    }
+
+    // Send the head now, and the body in later calls of the body handler of
+    // `serve_streaming`; a server that has none answers 501. An empty
+    // `content_type` sends no `Content-Type`.
+    pub fn stream(sink self, status: u64, in content_type: Str) -> ResponseSent {
+        let none = ChunkSeq::new[u8]();
+        let sent = self.send(status, in content_type, in none.as_slice());
+        let ResponseSent { id, response, upgrade, kind: _ } = sent;
+        ResponseSent { id, response, upgrade, kind: SentKind::SentStreamed }
+    }
+
     // Answer with `body`. An empty `content_type` sends no `Content-Type`.
     pub fn send(sink self, status: u64, in content_type: Str, in body: Slice[u8]) -> ResponseSent {
-        let Responder { id, fields, close } = self;
+        let Responder { id, fields, close, chunk: _, peer: _, expires_ms: _ } = self;
         let mut response = response_new(status, in body);
         if !content_type.as_bytes().is_empty() {
             response_header(
@@ -99,7 +190,7 @@ impl Responder[HeadersPending] {
         if close {
             response_close(inout response);
         }
-        ResponseSent { id, response, upgrade: ChunkSeq::new[u8]() }
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8](), kind: SentKind::SentWhole }
     }
 
     // Accept a WebSocket handshake, with any fields already added, such as
@@ -111,7 +202,7 @@ impl Responder[HeadersPending] {
     pub fn upgrade_websocket(sink self, in request: ParsedRequest) -> ResponseSent {
         match handshake_check(in request) {
             Handshake::HandshakeAccepted(accept) => {
-                let Responder { id, fields, close: _ } = self;
+                let Responder { id, fields, close: _, chunk: _, peer: _, expires_ms: _ } = self;
                 let mut upgrade = ChunkSeq::new[u8]();
                 handshake_response(inout upgrade, in accept.as_slice());
                 // The server checks the added fields by framing this
@@ -132,7 +223,7 @@ impl Responder[HeadersPending] {
                     }
                 }
                 upgrade.extend(in "\r\n".as_bytes());
-                ResponseSent { id, response, upgrade }
+                ResponseSent { id, response, upgrade, kind: SentKind::SentWhole }
             },
             // RFC 6455 asks for 426 here, which the response encoder does
             // not frame.

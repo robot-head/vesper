@@ -51,6 +51,7 @@ use self::store::{
     CHECKPOINT_FILL_DIVISOR,
     Commit,
     Store,
+    StoreLimits,
     Txn,
     check_store,
     check_usable,
@@ -69,6 +70,9 @@ use self::store::{
 };
 
 const MAX_TS: u64 = 18446744073709551615;
+// A transaction with more writes than this loads their pages before its group
+// runs. With fewer, running the group once for each page it lacks costs less.
+const PRELOAD_ABOVE_WRITES: u64 = 64;
 // Attempts to append a group: the second follows a log region switch.
 const GROUP_APPEND_ATTEMPTS: u64 = 2;
 const LSN_END: u64 = 8;
@@ -588,17 +592,9 @@ fn build_group[B: GroupBody](
     txn: u64,
     ts: u64,
 ) -> Result[Built, StoreError] eff [Ffi[QuarryOs]] {
-    let cfg = TreeCfg { fanout: s.limits.btree_fanout, leaf_max: s.limits.leaf_max_versions };
+    let cfg = tree_cfg(in s.limits);
     loop {
-        st.map.meta = meta_copy(in s.meta);
-        let mut free_copy = ChunkSeq::new[u64]();
-        free_copy.extend(in s.free.as_slice());
-        st.map.free = free_copy;
-        let mut free_before = ChunkSeq::new[u64]();
-        free_before.extend(in s.free.as_slice());
-        st.map.free_before = free_before;
-        let loaded = st.map.loaded_ids.len();
-        drop_written(inout st.frames, inout st.map.written_ids, loaded);
+        start_run(inout st, in s.meta, in s.free);
         let mut failure = TreeError { fault: Fault::TreeCorrupt, why: Why::NoFailure };
         let mut failed = false;
         let mut collected: u64 = 0;
@@ -640,12 +636,85 @@ fn build_group[B: GroupBody](
     }
 }
 
+fn tree_cfg(in limits: StoreLimits) -> TreeCfg {
+    TreeCfg { fanout: limits.btree_fanout, leaf_max: limits.leaf_max_versions }
+}
+
+// Puts the staged state back to the store's, keeping the loaded pages.
+fn start_run(inout st: Pages[Staging], in meta: Meta, in free: ChunkSeq[u64]) {
+    st.map.meta = meta_copy(in meta);
+    let mut free_copy = ChunkSeq::new[u64]();
+    free_copy.extend(in free.as_slice());
+    st.map.free = free_copy;
+    let mut free_before = ChunkSeq::new[u64]();
+    free_before.extend(in free.as_slice());
+    st.map.free_before = free_before;
+    let loaded = st.map.loaded_ids.len();
+    drop_written(inout st.frames, inout st.map.written_ids, loaded);
+}
+
+// A group's staging with nothing loaded.
+fn staging(in meta: Meta, in limits: StoreLimits) -> Pages[Staging] {
+    Pages {
+        frames: ChunkSeq::new[u8](),
+        map: Staging {
+            loaded_ids: ChunkSeq::new[u64](),
+            written_ids: ChunkSeq::new[u64](),
+            meta: meta_copy(in meta),
+            free: ChunkSeq::new[u64](),
+            free_before: ChunkSeq::new[u64](),
+            max_pages: limits.max_pages,
+            max_group_pages: limits.max_group_pages,
+        },
+    }
+}
+
+// The pages the writes read, each applied on its own to the committed trees. A
+// run of the whole group stops at the first page it lacks and starts again, so
+// loading these first keeps a large group from running once for every page.
+// What goes wrong here but a failed load is left for the group to report.
+fn pages_of_writes(
+    inout s.{core, free, limits, meta, txns}: Store,
+    in writes: Slice[Ent],
+    in snapshots: Slice[u64],
+    ts: u64,
+) -> Result[ChunkSeq[u64], StoreError] eff [Ffi[QuarryOs]] {
+    let cfg = tree_cfg(in s.limits);
+    let mut st = staging(in s.meta, in s.limits);
+    for n in 0..writes.len() {
+        let Option::Some(w) = writes.try_get(n) else {
+            continue;
+        };
+        let mut one = ChunkSeq::new[Ent]();
+        one.push(w);
+        let mut held = ChunkSeq::new[u64]();
+        held.extend(in snapshots);
+        let mut body = WriteBody { writes: one, snapshots: held, ts };
+        loop {
+            start_run(inout st, in s.meta, in s.free);
+            let Result::Err(e) = body.run(inout st, in s.txns, cfg) else {
+                break;
+            };
+            match e.fault {
+                Fault::TreeMissing(id) if staged_count(in st.map) < s.limits.max_group_pages => {
+                    load(inout s.core, inout st, id)?;
+                },
+                _ => break,
+            }
+        }
+    }
+    let mut pages = ChunkSeq::new[u64]();
+    pages.extend(in st.map.loaded_ids.as_slice());
+    Result::Ok(pages)
+}
+
 // Builds, logs and installs one commit group; returns the commit LSN. On
 // `LogFull` it finishes any running checkpoint, switches log regions and
 // retries once.
 pub fn run_group[B: GroupBody](
     inout s: Store,
     inout body: B,
+    in preload: ChunkSeq[u64],
     txn: u64,
     ts: u64,
 ) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
@@ -655,18 +724,10 @@ pub fn run_group[B: GroupBody](
         checkpoint_begin_inner(inout s)?;
     }
     for attempt in 0..GROUP_APPEND_ATTEMPTS {
-        let mut st = Pages {
-            frames: ChunkSeq::new[u8](),
-            map: Staging {
-                loaded_ids: ChunkSeq::new[u64](),
-                written_ids: ChunkSeq::new[u64](),
-                meta: meta_copy(in s.meta),
-                free: ChunkSeq::new[u64](),
-                free_before: ChunkSeq::new[u64](),
-                max_pages: s.limits.max_pages,
-                max_group_pages: s.limits.max_group_pages,
-            },
-        };
+        let mut st = staging(in s.meta, in s.limits);
+        for i in 0..preload.len() {
+            load(inout s.core, inout st, preload.try_get(i).unwrap_or(0))?;
+        }
         let built = build_group(inout s, inout st, inout body, txn, ts)?;
         let Built { fin, collected, meta, free } = built;
         let lsns = match log_append_group(inout s.core.log, in fin.records) {
@@ -747,8 +808,16 @@ pub fn store_commit_deferred(inout s: Store, inout txn: Txn) -> Result[Commit, S
     }
     let mut snapshots = ChunkSeq::new[u64]();
     s.txns.snapshots(inout snapshots);
+    let preload = if writes.len() > PRELOAD_ABOVE_WRITES {
+        pages_of_writes(inout s, in writes.as_slice(), in snapshots.as_slice(), ts)
+    } else {
+        Result::Ok(ChunkSeq::new[u64]())
+    };
     let mut body = WriteBody { writes, snapshots, ts };
-    let r = run_group(inout s, inout body, txn.id, ts);
+    let r = match preload {
+        Result::Ok(pages) => run_group(inout s, inout body, in pages, txn.id, ts),
+        Result::Err(e) => Result::Err(e),
+    };
     let lsn = match r {
         Result::Ok(lsn) => lsn,
         Result::Err(e) => {

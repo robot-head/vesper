@@ -11,6 +11,7 @@ use @vesper/loom-publish::{
     TestRegistry,
     create,
     daily_public,
+    file,
     publish,
     root_digest,
     sign_root,
@@ -47,6 +48,9 @@ const UNUSED_ID: Str = "00000000000000000000000000000000000000000000000000000000
 
 const STR_PACKAGE: Str = "@acme/str";
 const FMT_PACKAGE: Str = "@acme/fmt";
+// Where the registry serves @acme/str's index, and what refuses an old copy.
+const STR_INDEX: Str = "index/@acme/str/records.ndjson";
+const HELD_BACK: Str = "the index is not the one the registry signed";
 const STR_SOURCE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n";
 const STR_SOURCE_MORE: Str = "// Doubles a count.\npub fn twice(n: u64) -> u64 {\n    n +% n\n}\n\n// Triples a count.\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
 const STR_SOURCE_LESS: Str = "// Triples a count.\npub fn thrice(n: u64) -> u64 {\n    n +% n +% n\n}\n";
@@ -79,6 +83,9 @@ fn test_settings() -> Settings {
         witness_name: bytes_of(in "witness.test/a"),
         operator_group: bytes_of(in "op-a"),
         expires: bytes_of(in "2999-01-01T00:00:00Z"),
+        timestamp_expires: bytes_of(in "2999-01-01T00:00:00Z"),
+        generation: 0,
+        timestamp_generation: 0,
         issuer: bytes_of(in "https://ci.test"),
     }
 }
@@ -344,6 +351,7 @@ fn consume(
     in root: Slice[u8],
     in id: Slice[u8],
     archive: bool,
+    in held_back: Slice[u8],
     inout text: ChunkSeq[u8],
 ) -> bool
     eff [
@@ -356,7 +364,7 @@ fn consume(
         Ffi[HostTest]
     ] {
     let pin = root_digest(in registry);
-    let pid = start_registry_server(listener, in registry);
+    let pid = start_registry_server(listener, in registry, in held_back);
     let lock = ChunkSeq::new[u8]();
     let request = SyncRequest {
         directory: path_of(in root, in "app"),
@@ -499,8 +507,19 @@ pub fn publishing_cases(inout report: Report, listener: Listener, in root: Slice
     // A client that has seen the registry accepts what it publishes later.
     let none = ChunkSeq::new[u8]();
     let mut before = ChunkSeq::new[u8]();
-    let early = consume(in registry, listener, in root, in none.as_slice(), false, inout before);
+    let early = consume(
+        in registry,
+        listener,
+        in root,
+        in none.as_slice(),
+        false,
+        in none.as_slice(),
+        inout before,
+    );
     check(inout report, early, in "the first releases are accepted", in before.as_slice());
+
+    // An index held back from before what comes next.
+    let early_index = file(in registry, in STR_INDEX.as_bytes());
 
     published(
         inout report,
@@ -544,12 +563,21 @@ pub fn publishing_cases(inout report: Report, listener: Listener, in root: Slice
     }
     let id = source_id(in grown.as_slice());
     let mut after = ChunkSeq::new[u8]();
-    let late = consume(in registry, listener, in root, in id.as_slice(), true, inout after);
+    let late = consume(
+        in registry,
+        listener,
+        in root,
+        in id.as_slice(),
+        true,
+        in none.as_slice(),
+        inout after,
+    );
     check(inout report, late, in "the later releases are accepted", in after.as_slice());
     let listed = occurs(in after.as_slice(), in "\"version\":\"1.1.256\"".as_bytes())
         && occurs(in after.as_slice(), in id.as_slice());
     check(inout report, listed, in "the catalog names the releases", in after.as_slice());
 
+    let unyanked_index = file(in registry, in STR_INDEX.as_bytes());
     let newest = patch_version(PATCHES);
     check(
         inout report,
@@ -558,9 +586,108 @@ pub fn publishing_cases(inout report: Report, listener: Listener, in root: Slice
         in "refused".as_bytes(),
     );
     let mut last = ChunkSeq::new[u8]();
-    let yanked = consume(in registry, listener, in root, in none.as_slice(), false, inout last);
+    let yanked = consume(
+        in registry,
+        listener,
+        in root,
+        in none.as_slice(),
+        false,
+        in none.as_slice(),
+        inout last,
+    );
     check(inout report, yanked, in "a yanked release is accepted", in last.as_slice());
     let left_out = !occurs(in last.as_slice(), in "\"version\":\"1.1.256\"".as_bytes())
         && occurs(in last.as_slice(), in "\"version\":\"1.1.255\"".as_bytes());
     check(inout report, left_out, in "the catalog leaves out the yanked one", in last.as_slice());
+
+    // A server cannot hold back a yank, or a release, that the registry signed.
+    let mut hidden = ChunkSeq::new[u8]();
+    let took_yank = consume(
+        in registry,
+        listener,
+        in root,
+        in none.as_slice(),
+        false,
+        in unyanked_index.as_slice(),
+        inout hidden,
+    );
+    check(
+        inout report,
+        !took_yank && occurs(in hidden.as_slice(), in HELD_BACK.as_bytes()),
+        in "an index without a yank is refused",
+        in hidden.as_slice(),
+    );
+    let mut stale = ChunkSeq::new[u8]();
+    let took_release = consume(
+        in registry,
+        listener,
+        in root,
+        in none.as_slice(),
+        false,
+        in early_index.as_slice(),
+        inout stale,
+    );
+    check(
+        inout report,
+        !took_release && occurs(in stale.as_slice(), in HELD_BACK.as_bytes()),
+        in "an index without a release is refused",
+        in stale.as_slice(),
+    );
+
+    version_cases(inout report, inout registry);
+}
+
+// Releases of major number 2, each with the interface it names.
+fn version_cases(inout report: Report, inout registry: TestRegistry)
+    eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let base = include_str("data/publish-str-1.0.0.vhir");
+    let more = include_str("data/publish-str-1.1.0.vhir");
+    let less = include_str("data/publish-str-1.1.1.vhir");
+    let first = release_of(in "2.0.0");
+    published(inout report, in "a new major release", inout registry, in first.as_slice(), in base);
+    let next = release_of(in "2.1.0");
+    published(inout report, in "its minor release", inout registry, in next.as_slice(), in more);
+    let backport = release_of(in "2.0.1");
+    published(
+        inout report,
+        in "a patch of the older minor version",
+        inout registry,
+        in backport.as_slice(),
+        in base,
+    );
+    let grown = release_of(in "2.0.2");
+    rejected(
+        inout report,
+        in "an addition in such a patch",
+        inout registry,
+        in grown.as_slice(),
+        in more,
+        PublishError::VersionTooLow,
+    );
+    let early = release_of(in "2.2.0-alpha.1");
+    published(inout report, in "a prerelease", inout registry, in early.as_slice(), in less);
+    let fixed = release_of(in "2.1.1");
+    published(
+        inout report,
+        in "a patch beside a higher prerelease",
+        inout registry,
+        in fixed.as_slice(),
+        in more,
+    );
+    let later = release_of(in "2.3.0");
+    published(inout report, in "a later release", inout registry, in later.as_slice(), in more);
+    let skipped = release_of(in "2.2.0");
+    rejected(
+        inout report,
+        in "a minor version below the newest release",
+        inout registry,
+        in skipped.as_slice(),
+        in more,
+        PublishError::VersionSkipped,
+    );
+}
+
+fn release_of(in version: Str) -> ChunkSeq[u8] {
+    let number = bytes_of(in version);
+    package(in STR_PACKAGE, in number.as_slice(), in NO_DEPENDENCIES, in STR_SOURCE)
 }

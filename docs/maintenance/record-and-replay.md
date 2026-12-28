@@ -157,8 +157,9 @@ replay lists edits to the Vesper source: the `file`, a `from` text that occurs
 once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
 architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
 and other hosts skip it.
-`aspect acceptance test-goldens` applies each edit, runs the named tests, and
-restores the file. A mutant counts as caught only when the failure is a
+`aspect acceptance test-goldens` replays in scratch copies of the repository, one per worker,
+so it never edits the checkout. It applies each edit in a copy, runs the named tests, and
+restores the file there. A mutant counts as caught only when the failure is a
 mismatch, not exhausted fuel. The task kills a build, replay or mutant run that
 does not finish in half an hour and reports it as an error, so a test program
 ends with a failing status when it cannot go on, and never retries without
@@ -199,7 +200,7 @@ The rows are the answers of the Rust standard library's `sin` and `cos`,
 recorded once from the Rust crate.
 
 The reference semantics of the other float intrinsics are Vesper programs, run
-by `vesper test --engines all`: `tests/vesper/float_reference` holds the nine
+by `vesper test`: `tests/vesper/float_reference` holds the nine
 math operations on signed zeros, NaN payloads, infinities and subnormals, the
 single rounding of `fma`, narrowing and widening, the checked and saturating
 float to integer conversions at their bounds, and integers converted with ties

@@ -208,7 +208,7 @@ Use one `CryptoPath` for both Initial and Handshake. Queue each TLS flight once 
 
 For an incoming Retry, call `crypto_path_retry` before processing any authenticated server packets. On success use the returned Initial keys, the stored Retry SCID and token for the next Initial and the original destination plus Retry SCID when validating the peer parameters. The path resends the original CRYPTO bytes with new packet numbers.
 
-Servers use `address_token` with a dedicated 32-byte random key, IP octets, UDP port and issuance time. For Retry include the original destination ID and pass the result to `retry_packet`. For NEW_TOKEN omit the ID and pass the result to `new_token_frame` and `mux_offer`. Validate incoming tokens with `address_validate` using the same clock and separate lifetimes in nanoseconds. A client route retains the most recent authenticated NEW_TOKEN of up to 128 bytes in `saved_token`. Scope any longer-lived cache to the server identity. Use `reset_secret` and `stateless_reset` with a separate random reset key for local IDs and unknown short-header destinations.
+Servers use `address_token` with a dedicated 32-byte random key, IP octets, UDP port and issuance time. A Retry token is bound to the address and port, and a NEW_TOKEN token to the address alone, because a returning client usually has another port. For Retry include the original destination ID and pass the result to `retry_packet`. For NEW_TOKEN omit the ID and pass the result to `new_token_frame` and `mux_offer`. Validate incoming tokens with `address_validate` using the same clock and separate lifetimes in nanoseconds. A client route retains the most recent authenticated NEW_TOKEN of up to 128 bytes in `saved_token`. Scope any longer-lived cache to the server identity. Use `reset_secret` and `stateless_reset` with a separate random reset key for local IDs and unknown short-header destinations.
 
 Once confirmed, `quic_tls_first_stream` allocates one locally initiated bidirectional stream using the peer's authenticated transport parameters. This path owns the entire connection send credit and the application packet number sequence. Its first packet number is zero. Use it before sending any application packets. Keep at least three history slots so the path can reserve two for probes.
 
@@ -322,6 +322,8 @@ estimates. Port-only rebinding preserves them.
 The `:bbr_differential` test compares these outputs with Warp's
 `QuicBbr` through overlapping number spaces, key discard, timer expiry,
 congestion marks, packet loss and repeated ring reuse.
+
+A probe timeout always sends a `Mux` probe. When the packet history is full, the `Mux` stops tracking its oldest packet, without treating it as lost, and queues that packet's payload to be sent again.
 
 Install the idle policy with `mux_idle` before application traffic. The two timeout inputs are milliseconds from the local and authenticated peer parameters. Clock timestamps and `mux_deadline` are monotonic nanoseconds. The deadline includes delayed ACKs, recovery and connection shutdown. An idle timeout never sends a packet. Call `mux_close` for a transport or application close, then poll `mux_send` immediately. Keep receiving until expiry. An authenticated packet arriving during local close can schedule a rate-limited reply and reports `SpaceError::ConnectionEnded`. A peer close delivers the close frame alone, records its details in `numbers.peer_close` and starts silent draining. Release the path and erase the keys on `TimedOut` or `Terminated`.
 

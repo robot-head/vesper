@@ -1,0 +1,112 @@
+// HPACK encoding without a dynamic table or Huffman coding (RFC 7541): a
+// block written here reads the same whatever the peer's table holds.
+
+// The first byte of a literal field that is not added to the table, with a new
+// name or the name of a static entry.
+const LITERAL_NEW_NAME: u8 = 0;
+const LITERAL_PREFIX_BITS: u64 = 4;
+const INDEXED: u8 = 0x80;
+const INDEXED_PREFIX_BITS: u64 = 7;
+const STRING_PREFIX_BITS: u64 = 7;
+const CONTINUED: u8 = 0x80;
+const CONTINUED_BITS: u32 = 7;
+const CONTINUED_LIMIT: u64 = 128;
+const CONTINUED_MASK: u64 = 127;
+// The static entries of `:status` (RFC 7541 Appendix A).
+const STATUS_NAME_INDEX: u64 = 8;
+const STATUS_200: u64 = 8;
+const STATUS_204: u64 = 9;
+const STATUS_206: u64 = 10;
+const STATUS_304: u64 = 11;
+const STATUS_400: u64 = 12;
+const STATUS_404: u64 = 13;
+const STATUS_500: u64 = 14;
+// A status code has three digits.
+const HUNDREDS: u64 = 100;
+const TENS: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+
+// Append an integer with a `prefix_bits`-bit prefix in a byte whose other
+// bits are `flags` (RFC 7541 section 5.1).
+pub fn hpack_write_integer(inout r#out: ChunkSeq[u8], flags: u8, prefix_bits: u64, value: u64) {
+    let limit = wrapping_shl_u64(1, wrapping_u32(prefix_bits)) -% 1;
+    if value < limit {
+        r#out.push(flags | wrapping_u8(value));
+        return;
+    }
+    r#out.push(flags | wrapping_u8(limit));
+    let mut rest = value -% limit;
+    while rest >= CONTINUED_LIMIT {
+        r#out.push(CONTINUED | wrapping_u8(rest & CONTINUED_MASK));
+        rest = wrapping_shr_u64(rest, CONTINUED_BITS);
+    }
+    r#out.push(wrapping_u8(rest));
+}
+
+// Append the length that starts a string literal sent without Huffman coding.
+pub fn hpack_write_string_length(inout r#out: ChunkSeq[u8], length: u64) {
+    hpack_write_integer(inout r#out, 0, STRING_PREFIX_BITS, length);
+}
+
+// Append a string literal (RFC 7541 section 5.2).
+pub fn hpack_write_string(inout r#out: ChunkSeq[u8], in value: Slice[u8]) {
+    hpack_write_string_length(inout r#out, value.len());
+    r#out.extend(in value);
+}
+
+// Append one field as a literal that is not indexed.
+pub fn hpack_write_field(inout r#out: ChunkSeq[u8], in name: Slice[u8], in value: Slice[u8]) {
+    r#out.push(LITERAL_NEW_NAME);
+    hpack_write_string(inout r#out, in name);
+    hpack_write_string(inout r#out, in value);
+}
+
+// Append `:status`, for a status of three digits.
+pub fn hpack_write_status(inout r#out: ChunkSeq[u8], status: u64) {
+    let index = match status {
+        200 => STATUS_200,
+        204 => STATUS_204,
+        206 => STATUS_206,
+        304 => STATUS_304,
+        400 => STATUS_400,
+        404 => STATUS_404,
+        500 => STATUS_500,
+        _ => 0,
+    };
+    if index != 0 {
+        hpack_write_integer(inout r#out, INDEXED, INDEXED_PREFIX_BITS, index);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    digits.push(DIGIT_ZERO +% wrapping_u8(status / HUNDREDS % TENS));
+    digits.push(DIGIT_ZERO +% wrapping_u8(status / TENS % TENS));
+    digits.push(DIGIT_ZERO +% wrapping_u8(status % TENS));
+    hpack_write_integer(inout r#out, 0, LITERAL_PREFIX_BITS, STATUS_NAME_INDEX);
+    hpack_write_string(inout r#out, in digits.as_slice());
+}
+
+test {
+    fn wrote(in r#out: ChunkSeq[u8], in want: Str) -> bool {
+        r#out.as_slice().eq(in want.as_bytes())
+    }
+
+    // RFC 7541 Appendix C.1.
+    fn test_integers() -> bool {
+        let mut short = ChunkSeq::new[u8]();
+        hpack_write_integer(inout short, 0, 5, 10);
+        let mut long = ChunkSeq::new[u8]();
+        hpack_write_integer(inout long, 0, 5, 1337);
+        wrote(in short, in "\x0a")
+            && long.len() == 3
+            && long.try_get(0) == Option::Some(31)
+            && long.try_get(1) == Option::Some(154)
+            && long.try_get(2) == Option::Some(10)
+    }
+
+    fn test_status_and_field() -> bool {
+        let mut block = ChunkSeq::new[u8]();
+        hpack_write_status(inout block, 201);
+        hpack_write_field(inout block, in "a".as_bytes(), in "bc".as_bytes());
+        wrote(in block, in "\x08\x03201\x00\x01a\x02bc")
+    }
+}
