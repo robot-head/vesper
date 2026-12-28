@@ -22,6 +22,7 @@ compact writer (`json.ves`) rather than `@vesper/serde`.
 | Extract function: the parameters, borrow modes, field projections, results and effect row of a selection, and the edited source. A checker chooses among the candidates | `extract_plan`, `extract_render` | `extract.ves` |
 | Find references: the local or item under the cursor, and its uses in a module | `refs_symbol`, `refs_local_uses`, `refs_item_uses` | `refs.ves` |
 | Rename: what may be renamed, why a new name is refused, and the edits | `rename_target`, `rename_local_problem`, `rename_module_problem`, `rename_put_edits` | `rename.ves` |
+| Quick fixes for compiler errors, from the published diagnostics and the document: a missing `;` (`E0002`), a misspelled name (`E0201`), an unconsumed linear value (`E0302`), a write to an `in` parameter (`E0307`) or to a `let` binding (`E0313`), and a missing effect (`E0401`, `E0700`), with type arguments only where the raised value or the called function writes them | `fixes::quick_fixes` | `fixes.ves` |
 | Benchmark code lenses and `vesper.runBenchmark` | `run_benchmark` | `benchmark.ves` |
 | Macro preview | `lsp_macro_preview` | `macro_preview.ves` |
 | The recovery gate: limits, source identity, syntax diagnostic bound, declaration, site and token census, checked before any complete item is parsed | `lsp_recovery_gate` | `recovery.ves` |

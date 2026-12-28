@@ -14,6 +14,9 @@
 //
 // Edit only the comments of a checked package buffer. `vesper lsp` answers with
 // the check's diagnostic, moved, without waiting for another check.
+//
+// Ask for code actions on a buffer with a misspelled name. `vesper lsp` offers
+// the declared name as a quick fix.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -69,6 +72,14 @@ const TYPE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/def
 const BINDING_TYPE: Str = "\"value\":\"type: Point";
 const CALLEE_SIGNATURE: Str = "\"value\":\"fn area(";
 const DECLARED_AT: Str = "\"start\":{\"character\":12,\"line\":0}";
+// A client that takes literal code actions, a buffer that misspells a function
+// name, and a request for the actions on that line.
+const ACTIONS_INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\"]}}}},\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true}}}}}";
+const MISSPELLED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:fix\",\"text\":\"fn count_rows() -> i64 { 3 }\\nfn main() -> i64 { count_row() }\\nfn other(count_rowz: i64) -> i64 { count_rowz }\\n\"}}}";
+const ACTIONS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/codeAction\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:fix\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":32}},\"context\":{\"diagnostics\":[]}}}";
+const FIX_TITLE: Str = "\"title\":\"Replace with `count_rows`\"";
+// Another function's parameter is as close, and `main` cannot see it.
+const HIDDEN_TITLE: Str = "\"title\":\"Replace with `count_rowz`\"";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
 // The package buffer, then the same with a comment line above and one after the
 // unknown name, which a check reads alike.
@@ -406,6 +417,57 @@ fn navigation_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
+// Sends the buffer and the request and reads frames until one offers the fix.
+fn fix_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in ACTIONS_INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in MISSPELLED_OPEN.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in ACTIONS.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in FIX_TITLE) {
+            if contains(in frame.as_slice(), in HIDDEN_TITLE) {
+                return false;
+            }
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn fix_session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = fix_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -422,6 +484,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
             && field_session(in cli.as_str(), in dir.as_str())
             && layout_session(in cli.as_str(), in dir.as_str())
             && navigation_session(in cli.as_str(), in dir.as_str())
+            && fix_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,
