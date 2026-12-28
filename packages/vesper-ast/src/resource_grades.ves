@@ -66,6 +66,8 @@ use self::generators::{
     EX_RANGE,
     EX_STRUCT,
     PAT_BIND,
+    PAT_TUPLE,
+    PAT_WILD,
     STMT_LET,
     pattern_child,
     pattern_child_count,
@@ -1199,6 +1201,24 @@ fn guarded_arm(in a: Ast, body: u32) -> bool {
     fallback.kind == EX_TUPLE && fallback.start == fallback.end
 }
 
+// Whether a pattern matches every value it is tried against, so that reaching
+// it runs its guard.
+fn irrefutable(in a: Ast, pat: u32) -> bool {
+    let pattern = pat_at(in a, pat);
+    if pattern.kind == PAT_WILD || pattern.kind == PAT_BIND {
+        return true;
+    }
+    if pattern.kind != PAT_TUPLE {
+        return false;
+    }
+    for i in 0..pattern_child_count(in a, pat) {
+        if !irrefutable(in a, pattern_child(in a, pat, i)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[Cost] {
     if id == none() {
         return Option::Some(constant(0));
@@ -1285,7 +1305,8 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     if e.kind == EX_MATCH || e.kind == EX_STRUCT {
         let mut amount = constant(0);
         // What the guards of the earlier arms spend: each may run and fail
-        // before a later arm is taken.
+        // before a later arm is taken. A guard behind a pattern that can miss
+        // may not run at all, so an exact meter refuses one that spends.
         let mut failed = constant(0);
         for i in 0..(list_len(in a, e.b) / PAIR_WORDS) {
             let value = list_at(in a, e.b, inc(i *% PAIR_WORDS));
@@ -1316,6 +1337,12 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
             p.bindings.truncate(mark);
             if e.kind == EX_MATCH {
                 let spent = test?;
+                if g.exact
+                    && !same_cost(in p, spent, constant(0))
+                    && !irrefutable(in a, list_at(in a, e.b, i *% PAIR_WORDS))
+                {
+                    return Option::None;
+                }
                 failed = seq(inout p, g, failed, spent)?;
                 let part = seq(inout p, g, failed, part)?;
                 if conditional_edge(g, arm_edges, p.edges) {
