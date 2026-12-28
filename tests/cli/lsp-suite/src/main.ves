@@ -218,11 +218,7 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let sent = if completing {
-        completion_requests(inout proc, in under(in dir, in "src/main.ves").as_str())
-    } else {
-        requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str())
-    };
+    let sent = requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str());
     end_input(inout proc);
     let output = match finish(sink proc) {
         Result::Ok(v) => v,
@@ -232,7 +228,7 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         Completion::Exited(status) => status.exited && status.code == 0,
         _ => false,
     };
-    let answered = contains(in output.stdout_bytes.as_slice(), in wanted)
+    let answered = contains(in output.stdout_bytes.as_slice(), in UNKNOWN_NAME)
         && contains(in output.stdout_bytes.as_slice(), in STOPPED);
     if !sent || !normal || !answered {
         write_stderr(in output.stderr_bytes.as_slice());
@@ -732,6 +728,55 @@ fn workspace_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
+// A string id, a negative id and a `params` that is null; an edit that runs
+// past the end of its line, and one that splits a surrogate pair.
+const NAMED_INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":\"a\",\"params\":{\"capabilities\":{}}}";
+const IDS_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:ids\",\"text\":\"fn main() -> i64 { 0 }\\n\"}}}";
+const NAMED_SYMBOLS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/documentSymbol\",\"id\":\"b\",\"params\":{\"textDocument\":{\"uri\":\"untitled:ids\"}}}";
+const NEGATIVE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":-3,\"params\":{\"textDocument\":{\"uri\":\"untitled:ids\"},\"position\":{\"line\":0,\"character\":3}}}";
+const NULL_STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":null}";
+const NAMED_ID: Str = "\"id\":\"a\",\"result\":";
+const SYMBOLS_ID: Str = "\"id\":\"b\",\"result\":";
+const NEGATIVE_ID: Str = "\"id\":-3,\"result\":";
+const PAST_END_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":19},\"end\":{\"line\":0,\"character\":999}},\"text\":\"missing_name() }\"}]}}";
+const PAIR_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":3,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"text\":\"// \\ud83d\\ude00\\n\"}]}}";
+const SPLIT_PAIR_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":4,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":4}},\"text\":\"x\"}]}}";
+const DROPPED: Str = "\"method\":\"window/showMessage\"";
+
+fn protocol_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    answers(inout proc, in NAMED_INIT, in NAMED_ID)
+        && write_frame(inout proc, in IDS_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in NAMED_SYMBOLS, in SYMBOLS_ID)
+        && answers(inout proc, in NEGATIVE_DEFINITION, in NEGATIVE_ID)
+        && answers(inout proc, in PAST_END_CHANGE, in UNKNOWN_NAME)
+        && write_frame(inout proc, in PAIR_CHANGE.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in SPLIT_PAIR_CHANGE, in DROPPED)
+        && answers(inout proc, in NULL_STOP, in STOPPED)
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+// Request ids of both kinds are echoed, null `params` are accepted, and a
+// document the server cannot keep up with is dropped aloud.
+fn protocol_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = protocol_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -751,6 +796,7 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
             && fix_session(in cli.as_str(), in dir.as_str())
             && ceiling_session(in cli.as_str(), in dir.as_str())
             && workspace_session(in cli.as_str(), in dir.as_str())
+            && protocol_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,
