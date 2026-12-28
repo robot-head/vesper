@@ -262,6 +262,29 @@ pub fn unload_wsa_api(in api: WsaApi) eff [HostPulse] {
     }
 }
 
+// `sockaddr_in6`: the flow information and the interface's scope id, each a
+// little-endian u32, on either side of the address.
+const FLOWINFO_AT: u64 = 4;
+const SCOPE_ID_AT: u64 = 24;
+const U32_BYTES: u64 = 4;
+const BITS_PER_BYTE: u32 = 8;
+
+fn put_le_u32(inout buf: ChunkSeq[u8], at: u64, value: u32) {
+    for i in 0..U32_BYTES {
+        let shift = wrapping_u32(i) *% BITS_PER_BYTE;
+        let _ = buf.try_set(at +% i, wrapping_u8(wrapping_shr_u32(value, shift)));
+    }
+}
+
+fn get_le_u32(in buf: Slice[u8], at: u64) -> u32 {
+    let mut value: u32 = 0;
+    for i in 0..U32_BYTES {
+        let shift = wrapping_u32(i) *% BITS_PER_BYTE;
+        value = value | wrapping_shl_u32(widen_u32(buf.try_get(at +% i).unwrap_or(0)), shift);
+    }
+    value
+}
+
 pub fn pack_sockaddr_bytes(addr: SocketAddr) -> (ChunkSeq[u8], i32) {
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(SOCKADDR_BUF_BYTES, 0);
@@ -275,6 +298,8 @@ pub fn pack_sockaddr_bytes(addr: SocketAddr) -> (ChunkSeq[u8], i32) {
         for i in 0..16 {
             let _ = buf.try_set(8 +% i, octets.try_get(i).unwrap_or(0));
         }
+        put_le_u32(inout buf, FLOWINFO_AT, addr.flowinfo);
+        put_le_u32(inout buf, SCOPE_ID_AT, addr.scope_id);
         return (buf, SOCKADDR_V6_LEN);
     }
     let _ = buf.try_set(0, wrapping_u8(AF_INET_WIN));
@@ -307,7 +332,12 @@ pub fn unpack_sockaddr_bytes(in buf: Slice[u8], port_override: Option[u16]) -> O
         ));
     }
     if fam == AF_INET6_WIN {
-        return socket_addr_from_v6_slice(in buf[8..24], port, 0, 0);
+        return socket_addr_from_v6_slice(
+            in buf[8..24],
+            port,
+            get_le_u32(in buf, FLOWINFO_AT),
+            get_le_u32(in buf, SCOPE_ID_AT),
+        );
     }
     Option::None
 }
