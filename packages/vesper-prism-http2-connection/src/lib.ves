@@ -128,6 +128,8 @@ struct Stream {
     received: u64,
     // The peer has ended its side.
     ended: bool,
+    // When the request began, 0 until `http2_stamp` dates it.
+    arrived_ms: u64,
     // The request was handed out.
     issued: bool,
     // The response head is queued.
@@ -246,34 +248,46 @@ pub fn http2_finished(in c: Http2Connection) -> bool {
     c.failed || ((c.peer_leaving || c.shut) && c.streams.is_empty())
 }
 
-// Whether part of a request has arrived and the rest has not.
-pub fn http2_receiving(in c: Http2Connection) -> bool {
-    if c.failed {
-        return false;
-    }
-    if c.block_stream != 0
-        || !c.input.is_empty()
-        || c.preface < HTTP2_CLIENT_PREFACE.as_bytes().len()
-    {
-        return true;
-    }
+// Whether a frame, a header block or the preface is part way. Nothing else
+// can be read until it is whole.
+pub fn http2_mid_frame(in c: Http2Connection) -> bool {
+    !c.failed
+        && (c.block_stream != 0
+            || !c.input.is_empty()
+            || c.preface < HTTP2_CLIENT_PREFACE.as_bytes().len())
+}
+
+// Date the requests that have begun since the last call. `now_ms` is not 0.
+pub fn http2_stamp(inout c.{streams}: Http2Connection, now_ms: u64) {
     for i in 0..c.streams.len() {
-        if let Option::Some(stream) = c.streams.try_get(i) {
-            if !stream.ended {
-                return true;
+        if let Option::Some(stream) = c.streams.try_get_mut(i) {
+            if stream.arrived_ms == 0 {
+                stream.arrived_ms = now_ms;
             }
         }
     }
-    false
 }
 
-// The bytes held to be sent: unsent output and the response bodies the peer's
-// windows have not let through.
+// The date of the oldest request still arriving, or 0.
+pub fn http2_oldest_arrival(in c: Http2Connection) -> u64 {
+    let mut oldest: u64 = 0;
+    for i in 0..c.streams.len() {
+        if let Option::Some(stream) = c.streams.try_get(i) {
+            if !c.failed && !stream.ended && (oldest == 0 || stream.arrived_ms < oldest) {
+                oldest = stream.arrived_ms;
+            }
+        }
+    }
+    oldest
+}
+
+// The bytes held to be sent: unsent output, and the response bodies that are
+// not yet wholly in frames. A body keeps what has been framed until it all has.
 pub fn http2_retained_bytes(in c: Http2Connection) -> u64 {
     let mut total = c.output.len() -% c.sent;
     for i in 0..c.streams.len() {
         if let Option::Some(stream) = c.streams.try_get(i) {
-            total = total +% (stream.pending.len() -% stream.framed);
+            total = total +% stream.pending.len();
         }
     }
     total
@@ -481,6 +495,7 @@ fn open(
             pending: ChunkSeq::new[u8](),
             framed: 0,
             credit,
+            arrived_ms: 0,
         },
     );
 }
@@ -1063,6 +1078,11 @@ fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i:
         c.output.extend(in open.pending[from..to]);
         open.framed = to;
         open.credit = open.credit -% wrapping_i64(n);
+        // A body that is wholly in frames is released.
+        if to == length {
+            open.pending = ChunkSeq::new[u8]();
+            open.framed = 0;
+        }
     }
     c.credit = c.credit -% wrapping_i64(n);
     true
