@@ -1129,6 +1129,11 @@ pub const ALIAS_PAIR_WORDS: u64 = 2;
 // Marks a captured local (or a closure graph's capture name) that a lent
 // closure writes (§4.2): the closure borrows the caller's variable `inout`.
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// Or-ed into a capture of a closure C keeps that moves out of the caller's
+// local, with the bytes of its storage from `MOVED_SIZE_SHIFT` up (0 for a
+// value of one word).
+const CAPTURE_MOVED: u64 = 4611686018427387904;
+const MOVED_SIZE_SHIFT: u32 = 32;
 // Where a closure call's `inout` parameter name keeps the caller's local it
 // shares, above the name's symbol and marked `CAPTURE_LENT`.
 const LENT_LOCAL_SHIFT: u64 = 32;
@@ -3652,6 +3657,7 @@ impl Gen {
         let made = widen_u64(i.dest);
         let owns = self.body_sunk_value(self.program.function(self.fi), made);
         let lends = self.body_lent_value(self.program.function(self.fi), made);
+        let kept = self.body_keeps(self.fi, made, 0, false);
         for k in 0..captured {
             let name = u64_at(in ch.params, k);
             let mut outer = NONE64;
@@ -3675,6 +3681,18 @@ impl Gen {
             let local_ty = n32(u64_at(in h.lty, local));
             let local_def = default_type(inout self.ctx.types, local_ty);
             let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
+            // A closure C keeps takes what it captures out of its local.
+            if kept && !tag && !self.body_scalar_type(local_ty) {
+                if !self.body_owned_local(in h, outer, local_ty) {
+                    return false;
+                }
+                let size = self.body_moved_capture(self.program.function(fi), name, local_ty);
+                if size == NONE64 {
+                    return false;
+                }
+                extra.push(local | CAPTURE_MOVED | wrapping_shl_u64(size, MOVED_SIZE_SHIFT));
+                continue;
+            }
             if !tag
                 && !self.body_scalar_type(local_ty)
                 && !(self.body_borrowed_capture(
@@ -4117,7 +4135,7 @@ impl Gen {
         // No operand is named ahead of a struct's build or a field's write.
         records.push(0);
         records.push(v);
-        self.body_record(in h, value, true, inout builtin_calls, inout records)
+        self.body_record(in h, value, true, false, inout builtin_calls, inout records)
     }
 
     // The function value write `i` assigns to a struct field, which takes a
@@ -4233,6 +4251,7 @@ impl Gen {
                 k,
                 value,
                 inout base,
+                false,
                 inout builtin_calls,
                 inout records,
             ) {
@@ -4268,6 +4287,7 @@ impl Gen {
                 position,
                 value,
                 inout base,
+                self.body_kept_argument(n32(self.program.op(i.a)), k),
                 inout builtin_calls,
                 inout records,
             ) {
@@ -4287,6 +4307,7 @@ impl Gen {
         k: u64,
         value: u64,
         inout base: u64,
+        kept: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -4299,7 +4320,7 @@ impl Gen {
         let target = self.body_static_function(self.fi, in self.fn_env, value);
         let outer_base = self.handle_base;
         self.handle_base = base;
-        let ok = self.body_record(in h, value, false, inout builtin_calls, inout records);
+        let ok = self.body_record(in h, value, false, kept, inout builtin_calls, inout records);
         self.handle_base = outer_base;
         if ok && target >= CLOSURE_TARGET {
             base = add(base, self.closure_call_count(target));
@@ -4319,6 +4340,7 @@ impl Gen {
         in h: Header,
         v: u64,
         stored: bool,
+        kept: bool,
         inout builtin_calls: ChunkSeq[u64],
         inout records: ChunkSeq[u64],
     ) -> bool {
@@ -4368,12 +4390,45 @@ impl Gen {
         if !ch.plain || !self.body_scalar_type(ch.result) {
             return false;
         }
+        // A record C keeps owns what its closure captures: for each capture,
+        // the bytes of storage moved and the drop tree after its length.
+        let mut releases = self.take_words();
         for k in 0..ch.params.len() {
             let pass = u64_at(in ch.ppass, k);
-            if !self.body_scalar_type(n32(u64_at(in ch.pty, k)))
-                || (k >= captured && pass != PASS_IN)
-            {
+            let pty = n32(u64_at(in ch.pty, k));
+            if k < captured && !self.body_scalar_type(pty) {
+                // The record takes only what the closure moved out of its
+                // frame where it was made.
+                if !kept || !self.body_moves_captures(fi) {
+                    return false;
+                }
+                let name = u64_at(in ch.params, k);
+                let size = self.body_moved_capture(f, name, pty);
+                if size == NONE64 {
+                    return false;
+                }
+                let mut tree = self.take_words();
+                let owned = default_type(inout self.ctx.types, pty);
+                // The record owns a box outright, whatever it holds.
+                let boxes = self.owned_boxes;
+                self.owned_boxes = true;
+                let planned = self.body_drop_tree(owned, inout tree);
+                self.owned_boxes = boxes;
+                if !planned {
+                    return false;
+                }
+                releases.push(size);
+                releases.push(tree.len());
+                releases.extend(in tree.as_slice());
+                self.recycle_words(sink tree);
+                continue;
+            }
+            if !self.body_scalar_type(pty) || (k >= captured && pass != PASS_IN) {
                 return false;
+            }
+            if k < captured {
+                releases.push(0);
+                releases.push(0);
             }
         }
         for bi in 0..f.bc {
@@ -4435,8 +4490,184 @@ impl Gen {
         for k in 0..fails.len() {
             records.push(self.body_fail_code(u64_at(in fails, k)));
         }
+        // Then, for a record C keeps, its captures' releases.
+        if kept {
+            records.extend(in releases.as_slice());
+        }
+        self.recycle_words(sink releases);
         self.recycle_words(sink fails);
         planned
+    }
+
+    // Whether the closure whose graph is `graph` moves what it captures into a
+    // record C keeps.
+    fn body_moves_captures(inout self, graph: u64) -> bool {
+        let Option::Some((owner, made, _)) = self.closure_of_graph(graph) else {
+            return false;
+        };
+        self.body_keeps(owner, made, 0, false)
+    }
+
+    // Whether the frame being planned owns local `name`, of type `t`, so a
+    // record may take it and free it: it is not a capture, a borrowed
+    // parameter or a name bound from a borrow.
+    fn body_owned_local(inout self, in h: Header, name: u64, t: u32) -> bool {
+        if self.body_borrowed_param(in h, name) || self.body_is_capture(in h, name) {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let ty = default_type(inout self.ctx.types, t);
+        // A sequence or `String` the frame frees is one of its drop slots.
+        if !self.body_is_box(ty) {
+            let mut slots = self.take_words();
+            let owned = self.body_drop_slots(f, in h, inout slots) && word_in(in slots, name);
+            self.recycle_words(sink slots);
+            return owned;
+        }
+        let borrowed = match self.body_borrowed_scrutinees(in h, f) {
+            Option::Some(marked) => marked,
+            Option::None => return false,
+        };
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op != Op::Bind || !self.body_binds(inc(i.a), name, 0) {
+                    continue;
+                }
+                let value = self.program.op(i.a);
+                if word_in(in borrowed, value) || self.body_borrowing_read(f, value) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // Whether value `v` of `f` is a read that leaves what it reads in place.
+    fn body_borrowing_read(in self, f: FnRow, v: u64) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if widen_u64(i.dest) == v {
+                    return i.op == Op::Read && self.program.op(add(i.a, READ_PASS)) != PASS_SINK;
+                }
+            }
+        }
+        false
+    }
+
+    // The bytes of storage that `name`, a capture of type `t` of the closure
+    // graph `f`, moves into a record C keeps with (0 for a value of one word),
+    // or NONE64 when the record cannot own it: it is a sequence, a `String` or
+    // a `Box` that the graph neither assigns nor moves out.
+    fn body_moved_capture(inout self, f: FnRow, name: u64, t: u32) -> u64 {
+        let ty = default_type(inout self.ctx.types, t);
+        let string = self.body_string_type(ty);
+        if !(string || self.body_seq_type(ty) || self.body_is_box(ty))
+            || self.body_lane(ty) == 0
+            || self.body_written(f, name)
+            || self.body_moved_out(f, name)
+        {
+            return NONE64;
+        }
+        if self.body_lane(ty) != LANE_PRODUCT {
+            return 0;
+        }
+        let size = self.body_product_size(ty);
+        if size == 0 || size % WORD_BYTES != 0 {
+            NONE64
+        } else {
+            size
+        }
+    }
+
+    // Whether C keeps the value `v` of graph `fi` as a callback's context,
+    // followed through the functions it is passed on to, and gets it however
+    // the graph runs: nothing between the value and the call that takes it, or
+    // from a function's start with `entry`, can leave or skip that call.
+    fn body_keeps(inout self, fi: u64, v: u64, depth: u64, entry: bool) -> bool {
+        if depth >= INLINE_CALL_DEPTH || fi >= self.program.fn_count() {
+            return false;
+        }
+        let f = self.program.function(fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            let mut since: u64 = if entry && bi == 0 { 0 } else { NONE64 };
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if !entry && widen_u64(i.dest) == v {
+                    since = inc(ii);
+                    continue;
+                }
+                if i.op != Op::Call {
+                    continue;
+                }
+                let name = n32(self.program.op(i.a));
+                for k in 0..self.program.op(inc(i.a)) {
+                    let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                    if self.program.op(inc(at)) != v {
+                        continue;
+                    }
+                    if since == NONE64 || !self.body_runs_on(row.i0, since, ii) {
+                        return false;
+                    }
+                    if self.foreign.row(name).is_some() {
+                        return self.body_kept_argument(name, k);
+                    }
+                    let callee = self.body_function(name);
+                    if callee == NONE64 {
+                        return false;
+                    }
+                    let inner = self.body_header(self.program.function(callee));
+                    if k >= inner.params.len() {
+                        return false;
+                    }
+                    return self.body_keeps_param(callee, u64_at(in inner.params, k), inc(depth));
+                }
+            }
+        }
+        false
+    }
+
+    // `body_keeps` of the values that read parameter `name` in graph `fi`.
+    fn body_keeps_param(inout self, fi: u64, name: u64, depth: u64) -> bool {
+        let f = self.program.function(fi);
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if i.op == Op::Read
+                    && self.program.op(i.a) == name
+                    && self.body_keeps(fi, widen_u64(i.dest), depth, true)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether the instructions `from..to` of the block at `first` run on to
+    // the next: none can fail, return or branch.
+    fn body_runs_on(in self, first: u64, from: u64, to: u64) -> bool {
+        for ii in from..to {
+            let op = self.program.inst(add(first, ii)).op;
+            if !(op == Op::Const
+                || op == Op::Unit
+                || op == Op::Read
+                || op == Op::Bind
+                || op == Op::Tuple
+                || op == Op::Data
+                || op == Op::Project
+                || op == Op::Closure
+                || op == Op::ScopeEnd)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     // The record of the function named `name`, whose header is `ch`: its code
@@ -11888,6 +12119,11 @@ impl Gen {
                     let mut taken = self.take_words();
                     if !self.body_closure_owned(f, add(row.i0, ii), inout taken) {
                         return self.drop_refused(DROP_INST);
+                    }
+                    // A record C keeps takes its captures out of their slots,
+                    // which the call leaves empty (`body_closure`).
+                    if self.body_keeps(self.fi, widen_u64(i.dest), 0, false) {
+                        taken.clear();
                     }
                     for k in 0..taken.len() {
                         if word_in(in slots, u64_at(in taken, k)) {
