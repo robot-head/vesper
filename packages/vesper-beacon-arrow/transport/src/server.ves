@@ -6,6 +6,7 @@ use @vesper/beacon-arrow-grpc::{
     WAIT_ADMISSION,
     WAIT_CREDIT,
     call_admission,
+    call_buffered,
     call_close_stream,
     call_compression,
     call_drain,
@@ -18,6 +19,7 @@ use @vesper/beacon-arrow-grpc::{
     call_next,
     call_open,
     call_peer_ended,
+    call_refuse,
     call_reply,
     call_replying,
     call_select,
@@ -80,12 +82,23 @@ const READ_BYTES: u64 = 65536;
 const NANOS_PER_MILLI: u64 = 1000000;
 // How often a held batch looks for queue space.
 const HOLD_POLL_MS: i32 = 5;
+// The longest poll.
+const MAX_WAIT_MS: u64 = 2147483647;
 const MAX_HEADER_BYTES: u64 = 65536;
 const HPACK_TABLE_BYTES: u64 = 4096;
 const MAX_MESSAGE_BYTES: u64 = 16777216;
 const QUEUE_DEPTH: u64 = 64;
 const ADMISSION_MS: u64 = 1000;
 const CONNECTIONS: u64 = 64;
+// The default limits on what the queue holds and on unread request bytes.
+const BUFFERED_BYTES: u64 = 134217728;
+// Output a peer leaves unread before the receiver stops reading from it.
+const UNSENT_BYTES: u64 = 262144;
+const SETUP_MS: u64 = 10000;
+const IDLE_MS: u64 = 300000;
+// About what a decoded row takes.
+const ROW_BYTES: u64 = 256;
+const WORD_BYTES: u64 = 8;
 const REJECTED: Str = "batch rejected by the OTAP decoder";
 
 pub struct ReceiverConfig {
@@ -96,6 +109,19 @@ pub struct ReceiverConfig {
     // `RESOURCE_EXHAUSTED`.
     pub admission_ms: u64,
     pub max_connections: u64,
+    // Bytes of decoded batches and requests the receiver holds before it
+    // stops reading more messages. The last one may go over.
+    pub max_queued_bytes: u64,
+    // Bytes of unread messages all connections hold together. Over it, the
+    // receiver closes the connection that holds the most. Leave room for a
+    // message of `max_message`.
+    pub max_unread_bytes: u64,
+    // How long a connection may take from the accept to its first admitted
+    // call, handshake included. 0 is forever.
+    pub setup_ms: u64,
+    // How long a connection may have no open call, or send nothing on the
+    // calls it has open. 0 is forever.
+    pub idle_ms: u64,
     // Comma-separated bearer tokens. Every call must carry one of them
     // unless the list is empty.
     pub tokens: ChunkSeq[u8],
@@ -117,6 +143,10 @@ pub fn receiver_config() -> ReceiverConfig {
         queue_depth: QUEUE_DEPTH,
         admission_ms: ADMISSION_MS,
         max_connections: CONNECTIONS,
+        max_queued_bytes: BUFFERED_BYTES,
+        max_unread_bytes: BUFFERED_BYTES,
+        setup_ms: SETUP_MS,
+        idle_ms: IDLE_MS,
         tokens: ChunkSeq::new[u8](),
         compression: ChunkSeq::new[u8](),
         limits,
@@ -165,6 +195,28 @@ pub struct Arrival {
     pub request: ChunkSeq[u8],
 }
 
+// About the memory `a` takes.
+fn arrival_bytes(in a: Arrival) -> u64 {
+    let rows = a.batch.header_fields.len()
+        +% a.batch.nodes.len()
+        +% a.batch.attributes.len()
+        +% a.batch.resources.len()
+        +% a.batch.scopes.len()
+        +% a.batch.spans.len()
+        +% a.batch.events.len()
+        +% a.batch.links.len()
+        +% a.batch.exemplars.len()
+        +% a.batch.numbers.len()
+        +% a.batch.histograms.len()
+        +% a.batch.exp_histograms.len()
+        +% a.batch.logs.len();
+    a.request.len()
+        +% a.batch.headers.len()
+        +% a.batch.text.len()
+        +% a.batch.words.len() *% WORD_BYTES
+        +% rows *% ROW_BYTES
+}
+
 struct Peer {
     fd: i32,
     call: Call,
@@ -183,6 +235,16 @@ struct Peer {
     // A stream waits for queue space, and every reply has left.
     holding: bool,
     flushed: bool,
+    // A stream waits for the queue, and not for the peer to take its replies.
+    waiting: bool,
+    // A call was admitted, and when the connection last had something to
+    // show for itself: the accept, then input, or a wait for the queue, while
+    // a call is open.
+    admitted: bool,
+    active_ms: u64,
+    // The bytes of its unread messages and of its held batches.
+    unread_bytes: u64,
+    held_bytes: u64,
     dead: bool,
 }
 
@@ -195,10 +257,9 @@ struct PeerStream {
     held_id: i64,
     reason: ChunkSeq[u8],
     since_ms: u64,
-    // The unary request was read, and whether it waits for queue space.
-    taken: bool,
+    // The stream waits until the queue has room: for its held batch, or to
+    // read its next message.
     waiting: bool,
-    request: ChunkSeq[u8],
     // Trailers follow once the queued reply leaves.
     finishing: bool,
 }
@@ -212,9 +273,7 @@ fn peer_stream(id: u32, limits: DecodeLimits) -> PeerStream {
         held_id: 0,
         reason: ChunkSeq::new[u8](),
         since_ms: 0,
-        taken: false,
         waiting: false,
-        request: ChunkSeq::new[u8](),
         finishing: false,
     }
 }
@@ -229,6 +288,10 @@ pub struct Receiver {
     arrived: ChunkSeq[Arrival],
     // `arrived`, reversed, so that taking is a pop.
     ready: ChunkSeq[Arrival],
+    // The bytes of `arrived` and `ready`, and of the batches streams held
+    // when the step began or have come to hold since.
+    queued_bytes: u64,
+    held_bytes: u64,
     set: WaitSet,
     closing: bool,
 }
@@ -247,6 +310,8 @@ pub fn receiver_listen(
                 served: ChunkSeq::new[Peer](),
                 arrived: ChunkSeq::new[Arrival](),
                 ready: ChunkSeq::new[Arrival](),
+                queued_bytes: 0,
+                held_bytes: 0,
                 set: wait_set(),
                 closing: false,
             },
@@ -275,7 +340,7 @@ pub fn receiver_close(inout r.{listener, peers}: Receiver) eff [Ffi[TcpNet]] {
     r.listener = -1;
 }
 
-pub fn receiver_take(inout r.{arrived, ready}: Receiver) -> Option[Arrival] {
+pub fn receiver_take(inout r.{arrived, queued_bytes, ready}: Receiver) -> Option[Arrival] {
     if r.ready.is_empty() {
         loop {
             match r.arrived.pop() {
@@ -284,10 +349,21 @@ pub fn receiver_take(inout r.{arrived, ready}: Receiver) -> Option[Arrival] {
             }
         }
     }
-    r.ready.pop()
+    match r.ready.pop() {
+        Option::Some(item) => {
+            r.queued_bytes = r.queued_bytes -% arrival_bytes(in item);
+            Option::Some(item)
+        },
+        Option::None => Option::None,
+    }
 }
 
-fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64) -> Peer {
+fn receiver_queue(inout r.{arrived, queued_bytes}: Receiver, sink item: Arrival) {
+    r.queued_bytes = r.queued_bytes +% arrival_bytes(in item);
+    r.arrived.push(sink item);
+}
+
+fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64, now_ms: u64) -> Peer {
     // Clients index header fields before they read our settings.
     let mut call = call_serve(config.max_message);
     Peer {
@@ -303,7 +379,88 @@ fn peer_new(fd: i32, in config: ReceiverConfig, now_secs: u64) -> Peer {
         ids: ChunkSeq::new[u32](),
         holding: false,
         flushed: true,
+        waiting: false,
+        admitted: false,
+        active_ms: now_ms,
+        unread_bytes: 0,
+        held_bytes: 0,
         dead: false,
+    }
+}
+
+// How many milliseconds `p` may still go on as it is.
+fn peer_left_ms(in p: Peer, in config: ReceiverConfig, now: u64) -> Option[u64] {
+    let limit = if p.admitted {
+        config.idle_ms
+    } else {
+        config.setup_ms
+    };
+    if limit == 0 {
+        return Option::None;
+    }
+    let past = now -% p.active_ms;
+    Option::Some(if past < limit { limit -% past } else { 0 })
+}
+
+// The shorter of a poll timeout, which is negative for forever, and `left`.
+fn sooner(wait: i32, left: u64) -> i32 {
+    let bounded = wrapping_i32(
+        if left < MAX_WAIT_MS {
+            left
+        } else {
+            MAX_WAIT_MS
+        }
+    );
+    if wait < 0 || bounded < wait {
+        bounded
+    } else {
+        wait
+    }
+}
+
+// Close the connections that hold the most unread bytes until the rest are
+// within the limit.
+fn receiver_shed(inout r.{config.max_unread_bytes, peers, served}: Receiver) eff [Ffi[TcpNet]] {
+    loop {
+        let mut total: u64 = 0;
+        let mut most: u64 = 0;
+        let mut worst: u64 = 0;
+        for i in 0..r.peers.len() {
+            match r.peers.try_get(i) {
+                Option::Some(p) => {
+                    total = total +% p.unread_bytes;
+                    if p.unread_bytes > most {
+                        most = p.unread_bytes;
+                        worst = i;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+        if total <= r.config.max_unread_bytes {
+            return;
+        }
+        while r.peers.len() > worst +% 1 {
+            match r.peers.pop() {
+                Option::Some(p) => r.served.push(sink p),
+                Option::None => break,
+            }
+        }
+        match r.peers.pop() {
+            Option::Some(p) => socket_close_fd(p.fd),
+            Option::None => {},
+        }
+        receiver_gather(inout r);
+    }
+}
+
+// Move the connections from `served` back to `peers`.
+fn receiver_gather(inout r.{peers, served}: Receiver) {
+    loop {
+        match r.served.pop() {
+            Option::Some(p) => r.peers.push(sink p),
+            Option::None => break,
+        }
     }
 }
 
@@ -316,14 +473,22 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
     let listening = wait_add(inout r.set, r.listener, room, false);
     let count = r.peers.len();
     let mut wait = timeout_ms;
+    let before = socket_now_ms();
+    r.held_bytes = 0;
     for i in 0..count {
         match r.peers.try_get(i) {
             Option::Some(p) => {
-                let reading = !p.holding || !p.flushed;
+                let unsent = p.pending.len() +% p.wire.len() -% p.sent;
+                let reading = (!p.holding || !p.flushed) && unsent <= UNSENT_BYTES;
                 let _ = wait_add(inout r.set, p.fd, reading, p.sent < p.wire.len());
                 if p.holding && wait > HOLD_POLL_MS {
                     wait = HOLD_POLL_MS;
                 }
+                match peer_left_ms(in p, in r.config, before) {
+                    Option::Some(ms) => wait = sooner(wait, ms),
+                    Option::None => {},
+                }
+                r.held_bytes = r.held_bytes +% p.held_bytes;
             },
             Option::None => {},
         }
@@ -341,7 +506,7 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
                 left = left -% 1;
                 let readable = wait_readable(in r.set, listening +% 1 +% left);
                 peer_serve(inout r, inout p, readable, now);
-                if p.dead {
+                if p.dead || peer_left_ms(in p, in r.config, now) == Option::Some(0) {
                     socket_close_fd(p.fd);
                 } else {
                     r.served.push(sink p);
@@ -350,16 +515,12 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
             Option::None => break,
         }
     }
-    loop {
-        match r.served.pop() {
-            Option::Some(p) => r.peers.push(sink p),
-            Option::None => break,
-        }
-    }
+    receiver_gather(inout r);
+    receiver_shed(inout r);
     if room && wait_readable(in r.set, listening) {
         match socket_accept(r.listener) {
             Result::Ok(fd) => {
-                let mut p = peer_new(fd, in r.config, socket_now_secs());
+                let mut p = peer_new(fd, in r.config, socket_now_secs(), now);
                 peer_flush(inout p);
                 r.peers.push(sink p);
             },
@@ -371,6 +532,7 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
 
 fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
     eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut received = false;
     if readable {
         let mut input = ChunkSeq::new[u8]();
         match socket_receive(p.fd, inout input, READ_BYTES) {
@@ -392,6 +554,7 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
             }
         }
         if !input.is_empty() {
+            received = true;
             let status = if r.config.tokens.is_empty() {
                 call_feed(inout p.call, in input.as_slice())
             } else {
@@ -408,6 +571,10 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
         }
     }
     peer_drive(inout r, inout p, now);
+    // `ids` has the streams this step served, also the ones it finished.
+    if (received && !p.ids.is_empty() || p.waiting) && p.admitted {
+        p.active_ms = now;
+    }
     peer_flush(inout p);
 }
 
@@ -502,7 +669,9 @@ fn peer_open(
 fn queue_state(in r: Receiver) -> u64 {
     if r.closing {
         CLOSED
-    } else if r.arrived.len() +% r.ready.len() >= r.config.queue_depth {
+    } else if r.arrived.len() +% r.ready.len() >= r.config.queue_depth
+        || r.queued_bytes >= r.config.max_queued_bytes
+    {
         FULL
     } else {
         RESERVED
@@ -533,7 +702,7 @@ fn peer_admit(
         dead,
         pending
     }: Peer,
-    inout s.{held, held_id, holding, reason, since_ms}: PeerStream,
+    inout s.{held, held_id, holding, reason, since_ms, waiting}: PeerStream,
     now: u64,
 ) -> bool {
     peer_pump(inout p);
@@ -550,7 +719,8 @@ fn peer_admit(
         (now -% s.since_ms) *% NANOS_PER_MILLI,
         r.config.admission_ms *% NANOS_PER_MILLI,
     );
-    if status == WAIT_ADMISSION || status == WAIT_CREDIT {
+    s.waiting = status == WAIT_ADMISSION;
+    if s.waiting || status == WAIT_CREDIT {
         return false;
     }
     if status != OK {
@@ -560,7 +730,7 @@ fn peer_admit(
     match s.held.pop() {
         Option::Some(item) => {
             if state == RESERVED {
-                r.arrived.push(sink item);
+                receiver_queue(inout r, sink item);
             }
         },
         Option::None => {},
@@ -572,6 +742,7 @@ fn peer_admit(
 
 // Decode one OTAP message and hold its result for admission.
 fn peer_decode(
+    inout r.{held_bytes}: Receiver,
     inout p.{dead}: Peer,
     inout s.{decoder, held, held_id, holding, reason, since_ms}: PeerStream,
     service: Service,
@@ -593,9 +764,9 @@ fn peer_decode(
     s.since_ms = now;
     match decode(inout s.decoder, in batch) {
         Result::Ok(decoded) => {
-            s.held.push(
-                sink Arrival { service, batch: decoded, request: ChunkSeq::new[u8]() },
-            );
+            let item = Arrival { service, batch: decoded, request: ChunkSeq::new[u8]() };
+            r.held_bytes = r.held_bytes +% arrival_bytes(in item);
+            s.held.push(sink item);
         },
         Result::Err(_) => {
             s.reason.extend(in REJECTED.as_bytes());
@@ -635,19 +806,8 @@ fn arrow(service: Service) -> bool {
 // Answer what the selected stream, whose state is `s`, has sent.
 fn stream_drive(
     inout r: Receiver,
-    inout p.{call, dead, pending}: Peer,
-    inout s.{
-        decoder,
-        finishing,
-        held,
-        held_id,
-        holding,
-        reason,
-        request,
-        since_ms,
-        taken,
-        waiting
-    }: PeerStream,
+    inout p.{admitted, call, dead, pending}: Peer,
+    inout s.{decoder, finishing, held, held_id, holding, reason, since_ms, waiting}: PeerStream,
     now: u64,
 ) {
     loop {
@@ -661,6 +821,7 @@ fn stream_drive(
             return;
         }
         let service = call_service(in p.call);
+        p.admitted = p.admitted || call_grpc_status(in p.call) == UNSET;
         if s.finishing {
             peer_finish(inout p, OK);
         } else if call_grpc_status(in p.call) != UNSET {
@@ -670,10 +831,23 @@ fn stream_drive(
             peer_finish(inout p, UNIMPLEMENTED);
         } else if arrow(service) {
             peer_reply(in r, inout p);
+            // A closing receiver refuses the message, so it needs no room.
+            s.waiting = !r.closing && r.queued_bytes +% r.held_bytes >= r.config.max_queued_bytes;
+            if s.waiting {
+                return;
+            }
             if call_next(inout p.call) {
                 let message = call_take_message(inout p.call);
                 let max_payloads = r.config.limits.max_payloads;
-                peer_decode(inout p, inout s, service, in message.as_slice(), max_payloads, now);
+                peer_decode(
+                    inout r,
+                    inout p,
+                    inout s,
+                    service,
+                    in message.as_slice(),
+                    max_payloads,
+                    now,
+                );
                 continue;
             }
             if call_peer_ended(in p.call) {
@@ -689,7 +863,20 @@ fn stream_drive(
 // Serve every open stream in turn, oldest first.
 fn peer_drive(
     inout r: Receiver,
-    inout p.{call, dead, flushed, holding, ids, pending, streams, turns}: Peer,
+    inout p.{
+        admitted,
+        call,
+        dead,
+        flushed,
+        held_bytes,
+        holding,
+        ids,
+        pending,
+        streams,
+        turns,
+        unread_bytes,
+        waiting
+    }: Peer,
     now: u64,
 ) {
     p.ids.clear();
@@ -714,7 +901,9 @@ fn peer_drive(
         }
     }
     p.holding = false;
+    p.waiting = false;
     p.flushed = true;
+    p.held_bytes = 0;
     loop {
         match p.turns.pop() {
             Option::Some(taken) => {
@@ -723,8 +912,12 @@ fn peer_drive(
                 if call_select(inout p.call, s.id) {
                     stream_drive(inout r, inout p, inout s, now);
                     p.holding = p.holding || s.holding || s.waiting;
+                    p.waiting = p.waiting || s.waiting;
                     p.flushed = p.flushed && call_flushed(in p.call);
                     if !call_close_stream(inout p.call) {
+                        for item in s.held {
+                            p.held_bytes = p.held_bytes +% arrival_bytes(in item);
+                        }
                         p.streams.push(sink s);
                     }
                 }
@@ -732,52 +925,49 @@ fn peer_drive(
             Option::None => break,
         }
     }
+    p.unread_bytes = call_buffered(in p.call);
 }
 
-// Answer a unary OTLP export once its request ends.
+// Answer a unary OTLP export once its request ends. The request stays as it
+// came, compressed or not, until the queue has room for it.
 fn peer_unary(
     inout r: Receiver,
     inout p.{call, dead, pending}: Peer,
-    inout s.{finishing, request, since_ms, taken, waiting}: PeerStream,
+    inout s.{finishing, since_ms, waiting}: PeerStream,
     service: Service,
     now: u64,
 ) {
     if !call_peer_ended(in p.call) {
         return;
     }
-    if !s.taken {
-        if !call_next(inout p.call) {
-            peer_reply(in r, inout p);
-            peer_finish(inout p, INTERNAL);
-            return;
-        }
-        s.request = call_take_message(inout p.call);
-        s.taken = true;
+    if !s.waiting {
         s.since_ms = now;
     }
     let state = queue_state(in r);
-    if !r.config.compression.is_empty() {
-        let _ = call_compression(inout p.call, in r.config.compression.as_slice());
-    }
-    let status = call_unary(
-        inout p.call,
-        state,
-        (now -% s.since_ms) *% NANOS_PER_MILLI,
-        r.config.admission_ms *% NANOS_PER_MILLI,
-    );
-    s.waiting = status == WAIT_ADMISSION;
+    s.waiting = state == FULL && now -% s.since_ms < r.config.admission_ms;
     if s.waiting {
         return;
     }
-    if status != OK {
+    if !r.config.compression.is_empty() {
+        let _ = call_compression(inout p.call, in r.config.compression.as_slice());
+    }
+    if state != RESERVED {
+        if call_refuse(inout p.call, state) != OK {
+            p.dead = true;
+        }
+        return;
+    }
+    if !call_next(inout p.call) {
+        peer_reply(in r, inout p);
+        peer_finish(inout p, INTERNAL);
+        return;
+    }
+    let request = call_take_message(inout p.call);
+    if call_unary(inout p.call, state, 0, 0) != OK {
         p.dead = true;
         return;
     }
-    if state == RESERVED {
-        let mut request = ChunkSeq::new[u8]();
-        swap(inout request, inout s.request);
-        r.arrived.push(sink Arrival { service, batch: empty_decoded(0), request });
-        s.finishing = true;
-        peer_finish(inout p, OK);
-    }
+    receiver_queue(inout r, sink Arrival { service, batch: empty_decoded(0), request });
+    s.finishing = true;
+    peer_finish(inout p, OK);
 }
