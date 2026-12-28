@@ -214,14 +214,28 @@ fn read_le_u64(in bytes: Slice[u8], start: u64) -> u64 {
 const SA_V4_ADDR_AT: u64 = 4;
 const SA_V6_ADDR_AT: u64 = 8;
 const SA_V6_ADDR_END: u64 = 24;
+// `sockaddr_in6`: the flow information and the interface's scope id, on either
+// side of the address.
+const SA_FLOWINFO_AT: u64 = 4;
+const SA_SCOPE_ID_AT: u64 = 24;
+// `ai_addrlen` of `struct addrinfo`, a `socklen_t`.
+const AI_ADDRLEN_AT: u64 = 16;
+const SOCKLEN_MASK: u64 = 4294967295;
 
-fn decode_addr_at(ptr: u64, port_override: u16) -> Option[SocketAddr] eff [HostPulse] {
+fn decode_addr_at(ptr: u64, addr_len: u64, port_override: u16) -> Option[SocketAddr]
+    eff [HostPulse] {
     if ptr == 0 {
         return Option::None;
     }
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(widen_u64(SOCKADDR_V6_LEN), 0);
-    get_bytes(ptr, inout buf.as_slice_mut());
+    // The resolver allocates only `addr_len` bytes: a `sockaddr_in` is shorter.
+    let taken = if addr_len < widen_u64(SOCKADDR_V6_LEN) {
+        addr_len
+    } else {
+        widen_u64(SOCKADDR_V6_LEN)
+    };
+    get_bytes(ptr, inout buf[(0)..(taken)]);
     let fam = widen_i32(
         widen_u16(buf.try_get(0).unwrap_or(0))
             | wrapping_shl_u16(widen_u16(buf.try_get(1).unwrap_or(0)), SHIFT_8),
@@ -239,8 +253,8 @@ fn decode_addr_at(ptr: u64, port_override: u16) -> Option[SocketAddr] eff [HostP
         return socket_addr_from_v6_slice(
             in buf[(SA_V6_ADDR_AT)..(SA_V6_ADDR_END)],
             port_override,
-            0,
-            0,
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_FLOWINFO_AT)),
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_SCOPE_ID_AT)),
         );
     }
     Option::None
@@ -352,7 +366,8 @@ fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoError
     while cur != 0 {
         get_bytes(cur, inout node_bytes.as_slice_mut());
         let addr_ptr = read_le_u64(in node_bytes.as_slice(), AI_ADDR_AT);
-        if let Option::Some(decoded) = decode_addr_at(addr_ptr, port) {
+        let addr_len = read_le_u64(in node_bytes.as_slice(), AI_ADDRLEN_AT) & SOCKLEN_MASK;
+        if let Option::Some(decoded) = decode_addr_at(addr_ptr, addr_len, port) {
             out_addrs.push(decoded);
         }
         cur = read_le_u64(in node_bytes.as_slice(), AI_NEXT_AT);

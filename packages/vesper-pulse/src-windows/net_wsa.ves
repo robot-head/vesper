@@ -24,6 +24,7 @@ use self::sys::pulse_sys::{
     SocketTransfer,
     WsaAcceptFn,
     WsaAddrOpFn,
+    WsaCleanupFn,
     WsaCloseFn,
     WsaFreeAddrInfoFn,
     WsaGetAddrInfoFn,
@@ -50,6 +51,7 @@ use self::sys::pulse_sys::{
     resolve_socket_transfer,
     resolve_wsa_accept,
     resolve_wsa_addr_op,
+    resolve_wsa_cleanup,
     resolve_wsa_close,
     resolve_wsa_freeaddrinfo,
     resolve_wsa_get_last_error,
@@ -72,6 +74,8 @@ pub const SOCK_DGRAM_WIN: i32 = 2;
 pub const IPPROTO_TCP_WIN: i32 = 6;
 pub const SOL_SOCKET_WIN: i32 = 65535;
 pub const SO_REUSEADDR_WIN: i32 = 4;
+// `~SO_REUSEADDR`: no other socket may bind the listener's address.
+pub const SO_EXCLUSIVEADDRUSE_WIN: i32 = -5;
 pub const SO_ERROR_WIN: i32 = 4103;
 pub const TCP_NODELAY_WIN: i32 = 1;
 pub const FIONBIO_CMD: i32 = -2147195266;
@@ -89,6 +93,8 @@ const WSADATA_BYTES: u64 = 416;
 const HEAP_ZERO_MEMORY: u32 = 8;
 const AI_ADDR_OFFSET_WIN: u64 = 32;
 const AI_NEXT_OFFSET_WIN: u64 = 40;
+// `ai_addrlen`, a `size_t`.
+const AI_ADDRLEN_OFFSET_WIN: u64 = 16;
 const HINTS_BYTES_WIN: u64 = 48;
 const WORD_BYTES: u64 = 8;
 
@@ -116,6 +122,7 @@ pub copy struct WsaApi {
     pub fn_poll: WsaPollFn,
     pub fn_last_error: WsaLastError,
     pub fn_getaddrinfo: WsaGetAddrInfoFn,
+    pub fn_cleanup: WsaCleanupFn,
     pub fn_freeaddrinfo: WsaFreeAddrInfoFn,
 }
 
@@ -148,6 +155,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         Result::Err(e) => return Result::Err(map_win32_code(os_err_code(e))),
     };
     let n_startup = cstr_lit(in "WSAStartup")?;
+    let n_cleanup = cstr_lit(in "WSACleanup")?;
     let n_socket = cstr_lit(in "socket")?;
     let n_bind = cstr_lit(in "bind")?;
     let n_connect = cstr_lit(in "connect")?;
@@ -171,6 +179,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
 
     let (
         Result::Ok(Option::Some(fn_startup)),
+        Result::Ok(Option::Some(fn_cleanup)),
         Result::Ok(Option::Some(fn_socket)),
         Result::Ok(Option::Some(fn_bind)),
         Result::Ok(Option::Some(fn_connect)),
@@ -193,6 +202,7 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         Result::Ok(Option::Some(fn_freeaddrinfo)),
     ) = (
         resolve_wsa_startup(module, in n_startup),
+        resolve_wsa_cleanup(module, in n_cleanup),
         resolve_wsa_socket(module, in n_socket),
         resolve_wsa_addr_op(module, in n_bind),
         resolve_wsa_addr_op(module, in n_connect),
@@ -253,11 +263,13 @@ pub fn load_wsa_api() -> Result[WsaApi, IoError] eff [HostPulse] {
         fn_last_error,
         fn_getaddrinfo,
         fn_freeaddrinfo,
+        fn_cleanup,
     })
 }
 
 pub fn unload_wsa_api(in api: WsaApi) eff [HostPulse] {
     if api.module != 0 {
+        let _ = api.fn_cleanup.call();
         let _ = free_library(api.module);
     }
 }
@@ -394,7 +406,16 @@ pub fn wsa_resolve(
         let mut addr_ptr: u64 = 0;
         get_word(inout addr_ptr, cur +% AI_ADDR_OFFSET_WIN, WORD_BYTES);
         if addr_ptr != 0 {
-            get_bytes(inout raw_addr.as_slice_mut(), addr_ptr, SOCKADDR_BUF_BYTES);
+            // The resolver allocates only `ai_addrlen` bytes: a `sockaddr_in` is
+            // shorter.
+            let mut addr_len: u64 = 0;
+            get_word(inout addr_len, cur +% AI_ADDRLEN_OFFSET_WIN, WORD_BYTES);
+            let taken = if addr_len < SOCKADDR_BUF_BYTES {
+                addr_len
+            } else {
+                SOCKADDR_BUF_BYTES
+            };
+            get_bytes(inout raw_addr.as_slice_mut(), addr_ptr, taken);
             if let Option::Some(decoded) = unpack_sockaddr_bytes(
                 in raw_addr.as_slice(),
                 Option::Some(port),
