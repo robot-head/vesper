@@ -147,6 +147,11 @@ const CH_MINUS: u8 = 45;
 const CH_ZERO: u8 = 48;
 const CH_NINE: u8 = 57;
 const CH_LBRACKET: u8 = 91;
+// UTF-8 up to U+00FF: one byte below `ASCII_END`, else a lead and a tail.
+const ASCII_END: u64 = 128;
+const UTF8_PAIR_LEAD_MASK: u64 = 31;
+const UTF8_TAIL_BITS: u64 = 6;
+const UTF8_TAIL_MASK: u64 = 63;
 const CH_BACKSLASH: u8 = 92;
 const CH_RBRACKET: u8 = 93;
 const CH_UPPER_A: u8 = 65;
@@ -312,6 +317,36 @@ fn json_sym(inout o: ChunkSeq[u8], in names: Names, sym: u32) {
     let a = names.start(sym);
     let e = names.end(sym);
     json_bytes(inout o, in names.text[a..e]);
+}
+
+// The name of a byte string holds each byte as the scalar of its value, so a
+// byte above ASCII takes two bytes of UTF-8 in it.
+fn json_byte_array(inout o: ChunkSeq[u8], in names: Names, sym: u32, depth: u64) {
+    let start = names.start(sym);
+    let finish = names.end(sym);
+    if start == finish {
+        put(inout o, "[]");
+        return;
+    }
+    o.push(CH_LBRACKET);
+    let mut at = start;
+    while at < finish {
+        if at != start {
+            o.push(CH_COMMA);
+        }
+        let lead = widen_u64(u8_at(in names.text, at));
+        at = inc(at);
+        let mut value = lead;
+        if lead >= ASCII_END {
+            let tail = widen_u64(u8_at(in names.text, at));
+            at = inc(at);
+            value = ((lead & UTF8_PAIR_LEAD_MASK) << UTF8_TAIL_BITS) | (tail & UTF8_TAIL_MASK);
+        }
+        newline_indent(inout o, inc(depth));
+        push_decimal(inout o, value);
+    }
+    newline_indent(inout o, depth);
+    o.push(CH_RBRACKET);
 }
 
 fn json_opt_sym(inout o: ChunkSeq[u8], in names: Names, opt_sym: u64) {
@@ -759,10 +794,11 @@ fn json_literal(
         // Text and bytes may hold the same bytes; the key tells them apart.
         if kind == Lit::ByteString {
             json_field_key(inout o, inner, "ByteString");
+            json_byte_array(inout o, in names, n32(lo), inner);
         } else {
             json_field_key(inout o, inner, "String");
+            json_sym(inout o, in names, n32(lo));
         }
-        json_sym(inout o, in names, n32(lo));
     }
     newline_indent(inout o, depth);
     o.push(CH_RBRACE);
@@ -3145,18 +3181,8 @@ test {
         let extras = json_extras_new();
         let mut printed = ChunkSeq::new[u8]();
         json_literal(inout printed, in p, in names, in extras, 0, 0);
-        let expected = "ByteString".as_bytes();
-        for start in 0..printed.len() {
-            let mut same = true;
-            for i in 0..expected.len() {
-                if printed.try_get(start +% i) != expected.try_get(i) {
-                    same = false;
-                }
-            }
-            if same {
-                return true;
-            }
-        }
-        false
+        let expected = "{\n  \"ByteString\": [\n    97,\n    98\n  ]\n}"
+            .as_bytes(); // json-literal-allow: the serde form of the literal
+        printed.as_slice().eq(in expected)
     }
 }
