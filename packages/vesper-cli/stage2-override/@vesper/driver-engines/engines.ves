@@ -76,6 +76,7 @@ use @vesper/lsp-session::{
     CEILING_END,
     Ceiling,
     MAX_MODULE_BYTES,
+    MemberSearch,
     PROJECT_FOUND,
     PROJECT_NEEDS,
     PackageReferences,
@@ -92,6 +93,19 @@ use @vesper/lsp-session::{
     joined_uri,
     manifest_dependency_path,
     manifest_sys_path,
+    member_search_add,
+    member_search_answer,
+    member_search_count,
+    member_search_key,
+    member_search_new,
+    member_search_outside,
+    member_search_public,
+    member_search_query,
+    member_search_references,
+    member_search_rename,
+    member_search_start,
+    member_search_unnamed,
+    member_search_unread,
     open_text,
     package_action_request,
     package_notification,
@@ -116,6 +130,7 @@ use @vesper/lsp-session::{
     package_rename_unread,
     parent_uri_len,
     project_add,
+    project_declaration,
     project_definition,
     project_missing,
     project_need_dependency,
@@ -2756,17 +2771,17 @@ fn repository_root(in from: Slice[u8], windows: bool) -> ChunkSeq[u8] eff [Ffi[S
     ChunkSeq::new[u8]()
 }
 
-// Offers the `.ves` files of the repository that are not the package's modules
-// to the rename, which refuses when one uses the item or cannot be searched.
-fn search_repository(
-    in job: PackageRename,
-    inout found: RenameFound,
+// The `.ves` files of the repository under `top` that are not the package's
+// modules, packed into `paths`. False, with the path in `failed`, when a
+// directory cannot be listed or there are too many.
+fn repository_sources(
     in top: Slice[u8],
     in sources: Slice[u8],
-    in import: Slice[u8],
     windows: bool,
-    in docs: Slice[u8],
-) eff [Ffi[StdFs]] {
+    inout paths: ChunkSeq[u8],
+    inout path_ends: ChunkSeq[u64],
+    inout failed: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
     let mut pending = ChunkSeq::new[u8]();
     pending.extend(in top);
     let mut ends = ChunkSeq::new[u64]();
@@ -2775,8 +2790,8 @@ fn search_repository(
     let mut from: u64 = 0;
     while next < ends.len() {
         if next >= MAX_REPOSITORY_DIRECTORIES {
-            package_rename_unread(inout found, in top);
-            return;
+            failed.extend(in top);
+            return false;
         }
         let to = ends.try_get(next).unwrap_or(from);
         let mut directory = ChunkSeq::new[u8]();
@@ -2793,8 +2808,8 @@ fn search_repository(
             raise(_, _) => Option::None,
         };
         let Option::Some(entries) = listed else {
-            package_rename_unread(inout found, in directory.as_slice());
-            return;
+            failed.extend(in directory.as_slice());
+            return false;
         };
         for i in 0..entry_count(in entries) {
             let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
@@ -2810,26 +2825,260 @@ fn search_repository(
                 ends.push(pending.len());
             } else if entry_kind(in entries, i) == kind_file() && is_source(in name) {
                 let path = join(in directory.as_slice(), in name, windows);
-                let mut uri = ChunkSeq::new[u8]();
-                push_local_uri(inout uri, in path.as_slice());
-                let Option::Some(text) = module_text(
-                    in path.as_slice(),
-                    in uri.as_slice(),
-                    in docs,
-                ) else {
-                    package_rename_unread(inout found, in path.as_slice());
-                    return;
-                };
-                package_rename_outside(
-                    in job,
-                    inout found,
-                    in path.as_slice(),
-                    in text.as_slice(),
-                    in import,
-                );
+                paths.extend(in path.as_slice());
+                path_ends.push(paths.len());
             }
         }
     }
+    true
+}
+
+// Offers the `.ves` files of the repository that are not the package's modules
+// to the rename, which refuses when one uses the item or cannot be searched.
+fn search_repository(
+    in job: PackageRename,
+    inout found: RenameFound,
+    in top: Slice[u8],
+    in sources: Slice[u8],
+    in import: Slice[u8],
+    windows: bool,
+    in docs: Slice[u8],
+) eff [Ffi[StdFs]] {
+    let mut paths = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut failed = ChunkSeq::new[u8]();
+    if !repository_sources(in top, in sources, windows, inout paths, inout ends, inout failed) {
+        package_rename_unread(inout found, in failed.as_slice());
+        return;
+    }
+    let mut from: u64 = 0;
+    for i in 0..ends.len() {
+        let to = ends.try_get(i).unwrap_or(from);
+        let path = paths.as_slice()[from..to];
+        from = to;
+        let mut uri = ChunkSeq::new[u8]();
+        push_local_uri(inout uri, in path);
+        let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
+            package_rename_unread(inout found, in path);
+            return;
+        };
+        package_rename_outside(in job, inout found, in path, in text.as_slice(), in import);
+    }
+}
+
+// The same files for a member's rename: those that import from the package.
+fn search_repository_members(
+    inout job: MemberSearch,
+    in top: Slice[u8],
+    in sources: Slice[u8],
+    in import: Slice[u8],
+    windows: bool,
+    in docs: Slice[u8],
+) eff [Ffi[StdFs]] {
+    let mut paths = ChunkSeq::new[u8]();
+    let mut ends = ChunkSeq::new[u64]();
+    let mut failed = ChunkSeq::new[u8]();
+    if !repository_sources(in top, in sources, windows, inout paths, inout ends, inout failed) {
+        member_search_unread(inout job, in failed.as_slice());
+        return;
+    }
+    let mut from: u64 = 0;
+    for i in 0..ends.len() {
+        let to = ends.try_get(i).unwrap_or(from);
+        let path = paths.as_slice()[from..to];
+        from = to;
+        let mut uri = ChunkSeq::new[u8]();
+        push_local_uri(inout uri, in path);
+        let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
+            member_search_unread(inout job, in path);
+            return;
+        };
+        member_search_outside(inout job, in path, in uri.as_slice(), in text.as_slice(), in import);
+    }
+}
+
+// The canonical path of the file `uri`, by which a member search knows a
+// module.
+fn declaration_key(in uri: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return ChunkSeq::new[u8]();
+    };
+    handle Fail[IoError] in {
+        canonicalize_path(in path.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    }
+}
+
+// Asks the resolver what each place of a member search refers to, from query
+// `next` on. Queries over one text share its loaded modules.
+fn answer_member_queries(inout job: MemberSearch, inout next: u64, in docs: Slice[u8])
+    eff [Ffi[StdFs]] {
+    let mut uri = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
+    let mut id: u64 = NO_TEXT;
+    while next < member_search_count(in job) {
+        let mut position = member_search_query(in job, next, inout uri, inout text, inout id);
+        let held = id;
+        let mut directory = ChunkSeq::new[u8]();
+        if let Option::Some(package) = package_holding(in uri.as_slice()) {
+            directory.extend(in package.directory.as_slice());
+        }
+        let mut project = project_new(
+            in uri.as_slice(),
+            in directory.as_slice(),
+            in text.as_slice(),
+        );
+        loop {
+            let mut declared = ChunkSeq::new[u8]();
+            let mut start: u64 = 0;
+            let mut end: u64 = 0;
+            let mut outcome = PROJECT_NEEDS;
+            for _ in 0..MAX_PROJECT_MODULES {
+                outcome = project_declaration(
+                    inout project,
+                    position,
+                    inout declared,
+                    inout start,
+                    inout end,
+                );
+                if outcome != PROJECT_NEEDS {
+                    break;
+                }
+                match needed_module(in project, in docs) {
+                    Option::Some(module) => project_add(
+                        inout project,
+                        in module.uri.as_slice(),
+                        in module.directory.as_slice(),
+                        in module.text.as_slice(),
+                    ),
+                    Option::None => project_missing(inout project),
+                }
+            }
+            let key = declaration_key(in declared.as_slice());
+            member_search_answer(
+                inout job,
+                next,
+                outcome == PROJECT_FOUND,
+                in key.as_slice(),
+                start,
+            );
+            next = next +% 1;
+            if next >= member_search_count(in job) {
+                break;
+            }
+            position = member_search_query(in job, next, inout uri, inout text, inout id);
+            if id != held {
+                break;
+            }
+        }
+        // The next text is read again under its own id.
+        id = NO_TEXT;
+    }
+}
+
+// A field's, method's or variant's references or rename over the modules under
+// the package's `src`. None leaves the request to the session: not a member,
+// or a document that is none of them.
+fn package_members(
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: ReferencesSelection,
+    in new_name: Slice[u8],
+    renames: bool,
+    in docs: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let mut job = member_search_new(in selection, in new_name, renames)?;
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let package = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    // A member is renamed everywhere or not at all.
+    if file.is_empty() || package.is_empty() {
+        return if renames {
+            Option::Some(unsearchable(in path, inout r#out))
+        } else {
+            Option::None
+        };
+    }
+    let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    if !is_dir_path(in sources.as_slice()) {
+        return Option::None;
+    }
+    let loaded = load_modules(
+        in sources.as_slice(),
+        windows,
+        in file.as_slice(),
+        in selection,
+        in docs,
+    );
+    let Option::Some(modules) = loaded else {
+        return if renames {
+            Option::Some(unsearchable(in sources.as_slice(), inout r#out))
+        } else {
+            Option::None
+        };
+    };
+    if !modules.held {
+        return Option::None;
+    }
+    if !modules.unread.is_empty() {
+        member_search_unread(inout job, in modules.unread.as_slice());
+    }
+    member_search_key(inout job, in file.as_slice());
+    let pool = modules.pool.as_slice();
+    for i in 0..module_count(in modules) {
+        let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+        let (uri_from, uri_to) = module_part(in modules, i, URI_PART);
+        let (from, to) = module_part(in modules, i, TEXT_PART);
+        if !same(in pool[path_from..path_to], in file.as_slice()) {
+            member_search_add(
+                inout job,
+                in pool[path_from..path_to],
+                in pool[uri_from..uri_to],
+                in pool[from..to],
+            );
+        }
+    }
+    member_search_start(inout job);
+    let mut next: u64 = 0;
+    answer_member_queries(inout job, inout next, in docs);
+    if member_search_public(in job) {
+        let top = repository_root(in package.as_slice(), windows);
+        let import = import_prefix(in manifest);
+        if import.is_empty() {
+            member_search_unnamed(inout job);
+        } else if !top.is_empty() {
+            search_repository_members(
+                inout job,
+                in top.as_slice(),
+                in sources.as_slice(),
+                in import.as_slice(),
+                windows,
+                in docs,
+            );
+            answer_member_queries(inout job, inout next, in docs);
+        }
+    }
+    Option::Some(
+        if renames {
+            member_search_rename(in job, inout r#out)
+        } else {
+            member_search_references(in job, inout r#out)
+        },
+    )
 }
 
 // Refuses a package rename because `path` cannot be searched.
@@ -3024,10 +3273,13 @@ fn package_references(
     true
 }
 
+// No text of a member search has been read yet.
+const NO_TEXT: u64 = 18446744073709551615;
 // The most modules one definition request loads.
 const MAX_PROJECT_MODULES: u64 = 64;
 // Where a package keeps its modules, and the files of its root module.
 const MODULE_PREFIX: Str = "src/";
+const MODULE_SUFFIX: Str = ".ves";
 const DIRECTORY_FILE: Str = "/mod.ves";
 // The session's answer to a definition it has no location for.
 const NO_LOCATION: Str = "null";
@@ -3101,6 +3353,7 @@ fn needed_module(in project: Project, in docs: Slice[u8]) -> Option[ProjectModul
     }
     let stem = file.len();
     file.extend(in VES_SUFFIX.as_bytes());
+    file.extend(in MODULE_SUFFIX.as_bytes());
     let found = project_file(in directory.as_slice(), in file.as_slice(), in docs);
     if let Option::Some(module) = found {
         return Option::Some(module);
@@ -3186,6 +3439,20 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
                     ) {
                         return (Answer::AnsResult, result);
                     }
+                    let none = ChunkSeq::new[u8]();
+                    if let Option::Some(outcome) = package_members(
+                        in root.as_slice(),
+                        in none.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in none.as_slice(),
+                        false,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (outcome, result);
+                    }
                 }
             }
         }
@@ -3209,6 +3476,19 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
                         in path.as_slice(),
                         windows,
                         in selection,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (outcome, result);
+                    }
+                    if let Option::Some(outcome) = package_members(
+                        in root.as_slice(),
+                        in config.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection.at,
+                        in selection.new_name.as_slice(),
+                        true,
                         in docs,
                         inout result,
                     ) {

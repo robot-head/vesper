@@ -117,8 +117,8 @@ its gates:
 | --- | --- |
 | `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
 | `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
-| `textDocument/references` | `references.ves` |
-| `textDocument/prepareRename`, `textDocument/rename` | `rename.ves` |
+| `textDocument/references` | `references.ves`, `members.ves` |
+| `textDocument/prepareRename`, `textDocument/rename` | `rename.ves`, `members.ves` |
 | `textDocument/hover` | `hover.ves` |
 | `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
 | `textDocument/codeLens` | `lenses.ves` |
@@ -148,9 +148,8 @@ the user made (`context.only`, or `triggerKind` 1), not for an automatic one.
 ### Find references
 
 `textDocument/references` lists the uses of a local binding (a parameter, a
-pattern binding or a generic parameter) or of a top-level item (a function,
-type, effect, trait or constant). Fields, methods and enum variants have no
-result.
+pattern binding or a generic parameter), of a top-level item (a function,
+type, effect, trait or constant) or of a field, a method or an enum variant.
 
 A local's uses come from its document. An item's uses come from every `.ves`
 file under the package's `src`, including uses through `use` lists, aliases,
@@ -159,14 +158,20 @@ holds it. Modules of other packages are not searched. The request reads
 tokens and the syntax tree, so it does not need the package to check. For a
 document outside `src`, or outside a package, only its own uses are listed.
 
+For a field, method or variant, what a `value.name` belongs to is read from
+the types the source writes: annotations, struct literals, `self` and the
+result types of calls. A use whose type cannot be told that way, such as
+`.name` on a loop binding or on a generic parameter, is left out.
+
 ### Rename
 
 `textDocument/rename` renames what find references resolves: a local binding,
-or an item of this package. `textDocument/prepareRename` answers null on
-anything else, including fields, methods, enum variants, aliases and items of
-other packages. A local's rename edits its document. An item's rename edits
-every module under the package's `src` that uses it. A `{ name }` shorthand in
-a struct literal or pattern becomes `name: new`, so the field keeps its name.
+or an item, field, method or enum variant of this package.
+`textDocument/prepareRename` answers null on aliases and on items of other
+packages. A local's rename edits its document. The others edit every module
+under the package's `src` that uses the name. A `{ name }` shorthand in a
+struct literal or pattern keeps the side that is not renamed: renaming a local
+writes `name: new`, and renaming a field writes `new: name`.
 
 The request is refused, with the reason as its error message, when:
 
@@ -174,12 +179,22 @@ The request is refused, with the reason as its error message, when:
   the same case as the old one.
 - The new name is already used in the local's top-level declaration, or, for
   an item, in any module the rename changes.
-- A module that uses the name does not parse or cannot be read.
+- A module that uses the name does not parse or cannot be read. A field,
+  method or variant is refused only when such a module may hold a shorthand of
+  the name.
 - The item is `main`, or has an `@export` or `@link_name` attribute.
 - The item is public and a file elsewhere in the repository imports it from
   this package. The repository is the nearest directory above the package that
   holds `.git`.
 - The document is in no package and imports the item from another module.
+- For a field, method or variant: any `value.name`, `Type::name` or bare
+  variant of that name belongs to a type that cannot be told. The message
+  names the first one.
+- The method belongs to a trait or implements one.
+- The new name is already a field or method of the type, or for a variant, a
+  variant or item of a module that uses the old one.
+- The member's type is public, or it is a method, and a file elsewhere in the
+  repository that imports from this package uses it or may use it.
 
 The rename does not run the checker. Uses in other repositories are not seen.
 
