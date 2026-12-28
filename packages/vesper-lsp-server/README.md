@@ -30,6 +30,13 @@ comments count as code, as does adding or removing a line break between two
 tokens. A file that changes on disk without an open buffer is read by the next
 check, so an edit of only white space and comments does not pick it up.
 
+`src/quick_fix.ves` adds quick fixes to the answer of
+`textDocument/codeAction`, in the live loop. The server keeps the params it last
+published for each document and computes the fixes from those diagnostics and
+the open buffer, for a client with literal code actions and versioned
+`documentChanges`. A client without `publishDiagnostics.relatedInformation`
+gets no fix for `E0307` or `E0313`, which edit the declaration.
+
 `serve_live` reads its `Client` as bytes arrive and writes its frames itself,
 with `read_wait` (`poll` on Unix, `PeekNamedPipe` on Windows) and `write_all`
 of `@vesper-std/process`. `serve_stdio_native` serves standard input and

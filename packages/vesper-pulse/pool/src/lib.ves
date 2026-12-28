@@ -545,7 +545,9 @@ fn wake_worker(base: u64, worker: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
     }
 }
 
-/// Wake one parked worker, if any, to pick up newly published work.
+/// Wake one parked worker, if any, to pick up newly published work. A worker
+/// with a signal on its way is passed over: it is marked as parked until it
+/// runs, and a second signal would wake nobody.
 fn notify_one(base: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
     if hget(base, H_PARKED) == 0 {
         return;
@@ -558,7 +560,7 @@ fn notify_one(base: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
         }
     }
     for i in 0..n {
-        if wget(base, i, W_STATE) == STATE_PARKED_DRIVER {
+        if wget(base, i, W_STATE) == STATE_PARKED_DRIVER && wget(base, i, W_ARMED) == 0 {
             wake_worker(base, i);
             return;
         }
@@ -862,6 +864,14 @@ pub fn pool_live(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
     let live = hget(pool.base, H_LIVE);
     unlock(pool.base);
     live
+}
+
+/// Workers parked with nothing to run.
+pub fn pool_parked(pool: Pool) -> u64 eff [Ffi[PoolSys]] {
+    lock(pool.base);
+    let parked = hget(pool.base, H_PARKED);
+    unlock(pool.base);
+    parked
 }
 
 /// Keep the pool alive while it has no fiber, until `pool_close_open`.
@@ -1389,6 +1399,17 @@ fn give_up(inout w: PoolWorker) eff [Ffi[PoolSys], Ffi[PulseSys]] {
     wake_all(base);
 }
 
+/// The next record of the shared queue, or 0. With more left, another worker is
+/// woken for them: their publisher may have woken only this one. The lock is
+/// held.
+fn take_shared(base: u64) -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let record = queue_pop(injector(base));
+    if record != 0 && queue_len(injector(base)) != 0 {
+        notify_one(base);
+    }
+    record
+}
+
 /// A runnable record and the worker it was stolen from, plus one. The lock is
 /// held.
 fn next_job(inout w.{base, index, lifo_streak, rng, ticks}: PoolWorker) -> (u64, u64)
@@ -1397,7 +1418,7 @@ fn next_job(inout w.{base, index, lifo_streak, rng, ticks}: PoolWorker) -> (u64,
     let me = w.index;
     w.ticks = w.ticks +% 1;
     if w.ticks % INJECTOR_PERIOD == 0 {
-        let record = queue_pop(injector(base));
+        let record = take_shared(base);
         if record != 0 {
             return (record, 0);
         }
@@ -1430,7 +1451,7 @@ fn next_job(inout w.{base, index, lifo_streak, rng, ticks}: PoolWorker) -> (u64,
         record = take_lifo(base, me);
     }
     if record == 0 {
-        record = queue_pop(injector(base));
+        record = take_shared(base);
     }
     if record != 0 {
         return (record, 0);
@@ -2124,6 +2145,12 @@ fn seeded_harvest(inout s: PoolSeeded, index: u64, wait: bool) eff [Ffi[PoolSys]
     }
 }
 
+fn seeded_observe_cancel(inout s: PoolSeeded, index: u64) eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    if let Option::Some(worker) = s.workers.try_get_mut(index) {
+        observe_cancel(inout worker);
+    }
+}
+
 fn seeded_busy(inout s: PoolSeeded, index: u64) -> bool {
     if let Option::Some(worker) = s.workers.try_get_mut(index) {
         return !worker.gave_up && fiber_io(in worker) > 0;
@@ -2159,7 +2186,12 @@ pub fn pool_seeded_turn(inout s: PoolSeeded) -> PoolTurn eff [Ffi[PoolSys], Ffi[
             continue;
         }
         s.idle_rounds = 0;
-        // Nobody found a fiber in a full round: wait for I/O.
+        // Nobody found a fiber in a full round: wait for I/O. A worker that
+        // the chooser has passed over since the pool was cancelled cancels its
+        // reads first, or the wait could be for one that never ends.
+        for i in 0..n {
+            seeded_observe_cancel(inout s, i);
+        }
         lock(base);
         let mut runnable = has_stealable(base);
         for i in 0..n {

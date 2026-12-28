@@ -14,9 +14,15 @@ use self::actions::{PackageSelection, code_action_result};
 use self::answer::{Answer, document_uri, find_document};
 use self::command::command_result;
 use self::formatting::{formatting_result, range_formatting_result};
-use self::hover::hover_result;
-use self::lens::{completion_result, inlay_result};
+use self::hover::{hover_result, member_definition};
+use self::lens::{Ceiling, completion_result, inlay_result, no_ceiling};
 use self::lenses::code_lens_result;
+use self::members::{
+    member_references_alone,
+    member_rename_alone,
+    member_search_new,
+    member_search_placeholder,
+};
 use self::navigation::{document_error, signature_answer, workspace_error};
 use self::preview::macro_preview_result;
 use self::recovery_status::recovery_status_result;
@@ -141,6 +147,39 @@ pub fn package_rename_request(in body: Slice[u8], in docs: Slice[u8]) -> Option[
     rename_selection(in doc, in body, env.params, in docs, inout error)
 }
 
+// The URI of the document a `textDocument/completion` request asks about.
+pub fn completion_uri(in body: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut doc = new_doc();
+    let env = parse_request(inout doc, in body)?;
+    let mut method = ChunkSeq::new[u8]();
+    decoded(in doc, in body, env.method, inout method);
+    if !method_is(in method.as_slice(), in "textDocument/completion") {
+        return Option::None;
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    let mut error = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, env.params, inout uri, inout error) {
+        return Option::None;
+    }
+    Option::Some(uri)
+}
+
+// The answer to a completion request over a document of a package with the
+// capability ceiling `ceiling`, as `session_request` gives it.
+pub fn ceiling_completion(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    in ceiling: Ceiling,
+    inout result: ChunkSeq[u8],
+) -> u64 {
+    let mut doc = new_doc();
+    let env = match parse_request(inout doc, in body) {
+        Option::Some(e) => e,
+        Option::None => return Answer::AnsDeclined,
+    };
+    completion_result(in doc, in body, env.params, in docs, in ceiling, inout result)
+}
+
 // The answer to the request `body` over the open documents `docs`, written
 // to `result`: `Answer::AnsResult` (a result text), `Answer::AnsError` (an error
 // object) or `Answer::AnsDeclined`. `ledger` holds what the session's earlier
@@ -178,23 +217,44 @@ pub fn session_request(
         return document_error(in doc, in body, env.params, in docs, false, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/definition") {
-        return document_error(in doc, in body, env.params, in docs, true, inout result);
+        let answer = document_error(in doc, in body, env.params, in docs, true, inout result);
+        if answer == Answer::AnsDeclined
+            && member_definition(in doc, in body, env.params, in docs, inout result)
+        {
+            return Answer::AnsResult;
+        }
+        return answer;
     }
     if method_is(in method.as_slice(), in "textDocument/references") {
         return match references_selection(in doc, in body, env.params, in docs, inout result) {
-            Option::Some(selection) => references_in_document(in selection, inout result),
+            Option::Some(selection) =>
+                match member_search_new(in selection, in "".as_bytes(), false)
+            {
+                Option::Some(search) => member_references_alone(sink search, inout result),
+                Option::None => references_in_document(in selection, inout result),
+            },
             Option::None => Answer::AnsError,
         };
     }
     if method_is(in method.as_slice(), in "textDocument/prepareRename") {
         return match references_selection(in doc, in body, env.params, in docs, inout result) {
-            Option::Some(selection) => prepare_rename(in selection, inout result),
+            Option::Some(selection) =>
+                match member_search_new(in selection, in "".as_bytes(), false)
+            {
+                Option::Some(search) => member_search_placeholder(in search, inout result),
+                Option::None => prepare_rename(in selection, inout result),
+            },
             Option::None => Answer::AnsError,
         };
     }
     if method_is(in method.as_slice(), in "textDocument/rename") {
         return match rename_selection(in doc, in body, env.params, in docs, inout result) {
-            Option::Some(selection) => rename_in_document(in selection, inout result),
+            Option::Some(selection) =>
+                match member_search_new(in selection.at, in selection.new_name.as_slice(), true)
+            {
+                Option::Some(search) => member_rename_alone(sink search, inout result),
+                Option::None => rename_in_document(in selection, inout result),
+            },
             Option::None => Answer::AnsError,
         };
     }
@@ -205,7 +265,14 @@ pub fn session_request(
         return workspace_error(in doc, in body, env.params, in docs, inout result);
     }
     if method_is(in method.as_slice(), in "textDocument/completion") {
-        return completion_result(in doc, in body, env.params, in docs, inout result);
+        return completion_result(
+            in doc,
+            in body,
+            env.params,
+            in docs,
+            in no_ceiling(),
+            inout result,
+        );
     }
     if method_is(in method.as_slice(), in "textDocument/inlayHint") {
         return inlay_result(in doc, in body, env.params, in docs, inout result);

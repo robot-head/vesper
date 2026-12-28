@@ -1,7 +1,9 @@
-// Scalar code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA definition
-// gets a stable stack home, and block arguments move in parallel via scratch
-// homes. A call can therefore clobber every argument register. This path
-// keeps freestanding absolute addresses and Linux PIC relocations distinct.
+// Scalar code for RV64IMAC, AArch64 and Linux RV64GC. Every SSA value lives
+// in a stack home, and block arguments move in parallel via scratch homes. A
+// call can therefore clobber every argument register. Linux RV64GC shares homes
+// between values whose lives don't overlap (`slots.ves`); the freestanding
+// targets give each value its own. This path keeps freestanding absolute
+// addresses and Linux PIC relocations distinct.
 use @vesper-std/sugar::guard;
 use self::codes::{
     AtomicOp,
@@ -21,7 +23,9 @@ use self::codes::{
 };
 use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NONE, NameKind, n32, u32_at, w};
 use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
+use self::machine_ops::RMW_SUB;
 use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
+use self::slots::{own_homes, shared_homes};
 use self::types::{
     TY_F32,
     TY_F64,
@@ -392,6 +396,8 @@ struct Emitter {
     labels: ChunkSeq[u64],
     jumps: ChunkSeq[Jump],
     slots: ChunkSeq[u64],
+    // Each value's home number.
+    homes: ChunkSeq[u32],
     outgoing: u64,
     scratch: u64,
     upper: u64,
@@ -494,7 +500,7 @@ fn outgoing_bytes(in f: Func) -> u64 {
 
 impl Emitter {
     fn value_home(in self, v: u32) -> u64 {
-        self.outgoing +% home(v)
+        self.outgoing +% home(self.homes.try_get(w(v)).unwrap_or(v))
     }
 
     fn integer(in self, ty: u32) -> bool {
@@ -2601,11 +2607,25 @@ impl Emitter {
                 self.store_lane(in f, FIRST, result, k, l);
             }
         } else {
-            let signed = op == Bin::Smin || op == Bin::Smax;
+            let saturating = op == Bin::SaddSat || op == Bin::SsubSat;
+            let signed = op == Bin::Smin || op == Bin::Smax || saturating;
             for k in 0..l.count {
                 self.load_lane(in f, FIRST, a, k, l, signed);
                 self.load_lane(in f, SECOND, b, k, l, signed);
-                if op == Bin::UaddSat {
+                if saturating && l.size < WORD {
+                    // The sum/difference of two narrow lanes fits XLEN.
+                    let math = if op == Bin::SaddSat { Rv::Add } else { Rv::Sub };
+                    self.push(rv_alu(math, RV_A0, RV_A1));
+                    let max = lane_maximum(l.size) >> 1;
+                    self.imm(SECOND, max);
+                    if !self.binary(Bin::Smin) {
+                        return false;
+                    }
+                    self.imm(SECOND, max ^ ALL_ONES);
+                    if !self.binary(Bin::Smax) {
+                        return false;
+                    }
+                } else if op == Bin::UaddSat {
                     // All ones when the sum passes the lane's maximum: the
                     // store keeps the low bits.
                     self.push(rv_r(Rv::Add, RV_A2, RV_A0, RV_A1));
@@ -2797,6 +2817,11 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
     } else {
         0
     };
+    let homes = if target == BareTarget::Rv64Linux {
+        shared_homes(in f, entry)
+    } else {
+        own_homes(in f)
+    };
     let mut e = Emitter {
         rv: target != BareTarget::Arm64,
         linux: target == BareTarget::Rv64Linux,
@@ -2808,9 +2833,10 @@ fn encode_function(in f: Func, target: u32, far: bool, inout failure: Failure) -
         labels: ChunkSeq::new[u64](),
         jumps: ChunkSeq::new[Jump](),
         slots: ChunkSeq::new[u64](),
+        homes: homes.slot,
         outgoing,
         upper: 0,
-        scratch: (outgoing +% (WORD *% f.nvalues())),
+        scratch: (outgoing +% (WORD *% homes.count)),
         frame: 0,
         far,
     };
@@ -3185,6 +3211,28 @@ test {
         signed_offsets(BareTarget::Rv64Linux)
             && signed_offsets(BareTarget::Rv64)
             && signed_offsets(BareTarget::Arm64)
+    }
+
+    @test
+    fn test_rv64_linux_releases_shared_buffers() -> bool {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let count = b.block_param(entry, FIRST);
+        let one = b.iconst(TY_I64, 1);
+        let old = b.atomic_rmw(RMW_SUB, TY_I64, MemFlag::Notrap, count, one);
+        let code = emitted(sink b, old, BareTarget::Rv64Linux);
+        // neg a1,a1 followed by amoadd.d.aqrl a0,a1,(a0)
+        for i in 1..(code.len() / INSTRUCTION) {
+            let at = i *% INSTRUCTION;
+            if code.try_read_u32_le(at -% INSTRUCTION) == Option::Some(0x40b005b3)
+                && code.try_read_u32_le(at) == Option::Some(0x06b5352f)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // Each kind of vector row lowers for the hosted RISC-V target.

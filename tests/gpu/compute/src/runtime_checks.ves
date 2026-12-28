@@ -6,7 +6,13 @@
 use self::support::{check, gpu_word, open_device, repository_file};
 use @vesper-std/fs::IoError;
 use @vesper/gpu-compute::GpuErr;
-use @vesper/gpu-compute::errors::{SHAPE_RECORDING_STATE, foreign_error, limit_error, shape_error};
+use @vesper/gpu-compute::errors::{
+    SHAPE_BOUND_BY_RECORDING,
+    SHAPE_RECORDING_STATE,
+    foreign_error,
+    limit_error,
+    shape_error,
+};
 use @vesper/gpu-compute::gpu::{
     BufferId,
     Gpu,
@@ -55,6 +61,10 @@ fn clamp_source() -> Str {
 
 fn nested_source() -> Str {
     include_str("shaders/nested.wgsl")
+}
+
+fn defined_source() -> Str {
+    include_str("shaders/defined.wgsl")
 }
 
 fn words1(a: u32) -> ChunkSeq[u32] {
@@ -228,6 +238,28 @@ fn dispatch_error(
 ) -> u64 eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
     handle Fail[GpuErr] in {
         gpu.dispatch(r, kernel, in buffers, in words, count);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn free_buffer_error(inout gpu: Gpu, b: BufferId) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.free_buffer(b);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => gpu_word(e)
+    }
+}
+
+fn free_kernel_error(inout gpu: Gpu, k: KernelId) -> u64
+    eff [Ffi[Vk], Ffi[LibC], Fail[RuntimeError], Fail[ArithOverflow]] {
+    handle Fail[GpuErr] in {
+        gpu.free_kernel(k);
         0
     } with {
         return v => v,
@@ -510,6 +542,19 @@ fn clamping(inout gpu: Gpu) -> u64
             "runtime: nested indices clamped before read-modify-write",
         );
 
+    // A shift count of 33 counts as 1, `7 / 0` is 7 and `7 % 0` is 0.
+    let defined = pipeline(inout gpu, in defined_source(), in "m", 1, 0);
+    let operands = words4(33, 0, 9, 9);
+    let results = word_buffer(inout gpu, in operands.as_slice());
+    let bound_results = one(results);
+    run(inout gpu, defined, in bound_results.as_slice(), in none.as_slice(), g);
+    let expected = words4(2, 7, 0, 32);
+    failed = failed
+        +% check(
+            holds(in gpu, results, in expected.as_slice()),
+            "runtime: shifts and divisions by zero have WGSL results",
+        );
+
     // A module with no bounds checks of its own, as a caller may supply: the
     // device's `robustBufferAccess` discards the out-of-bounds writes, so a
     // neighbouring buffer keeps its contents.
@@ -646,6 +691,12 @@ fn arguments(inout gpu: Gpu, inout other: Gpu) -> u64
             "runtime: workgroup limit",
         );
     failed = failed +% check(gpu.dispatches(r) == 0, "runtime: refused dispatches record nothing");
+    // What an open recording binds cannot be freed from under it.
+    gpu.dispatch(r, kernel, in pair.as_slice(), in params.as_slice(), g);
+    let held = gpu_word(shape_error(SHAPE_BOUND_BY_RECORDING));
+    failed = failed
+        +% check(free_buffer_error(inout gpu, a) == held, "runtime: a recorded buffer stays")
+        +% check(free_kernel_error(inout gpu, kernel) == held, "runtime: a recorded kernel stays");
     // An unsubmitted recording can be dropped.
     gpu.discard(r);
     let state = gpu_word(shape_error(SHAPE_RECORDING_STATE));

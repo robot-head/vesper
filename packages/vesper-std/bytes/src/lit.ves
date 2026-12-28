@@ -19,6 +19,8 @@ const ASCII_LF: u8 = 10;
 const ASCII_CR: u8 = 13;
 const ASCII_SPACE: u8 = 32;
 const ASCII_DOLLAR: u8 = 36;
+const ASCII_LPAREN: u8 = 40;
+const ASCII_RPAREN: u8 = 41;
 const ASCII_STAR: u8 = 42;
 const ASCII_PLUS: u8 = 43;
 const ASCII_HYPHEN: u8 = 45;
@@ -50,6 +52,9 @@ const ASCII_LOWER_S: u8 = 115;
 const ASCII_LOWER_U: u8 = 117;
 const ASCII_LOWER_W: u8 = 119;
 const ASCII_LOWER_Z: u8 = 122;
+const ASCII_LBRACE: u8 = 123;
+const ASCII_PIPE: u8 = 124;
+const ASCII_RBRACE: u8 = 125;
 
 const SCALE_ONE: u64 = 1;
 const SCALE_KB: u64 = 1000;
@@ -423,6 +428,17 @@ fn is_escaped_literal(code: u8) -> bool {
         || code == ASCII_CARET
         || code == ASCII_DOLLAR
         || code == ASCII_HYPHEN
+        || is_unsupported_operator(code)
+}
+
+// The characters of groups, alternation and counted repetition, which the
+// matcher does not have. Bare, outside a class, they are refused.
+fn is_unsupported_operator(code: u8) -> bool {
+    code == ASCII_LPAREN
+        || code == ASCII_RPAREN
+        || code == ASCII_PIPE
+        || code == ASCII_LBRACE
+        || code == ASCII_RBRACE
 }
 
 fn apply_escape_class(inout step.{w0, w1, w2, w3}: RegexStep, code: u8) -> bool {
@@ -451,7 +467,9 @@ fn apply_escape_class(inout step.{w0, w1, w2, w3}: RegexStep, code: u8) -> bool 
 
 // Compile a bounded regular expression (literals, `.`, `[a-z0-9_]` / `[^...]`,
 // `\d`/`\w`/`\s`/escaped metacharacters, `?`, `*`, `+`, and `^` / `$` anchors)
-// into a linear-time bitmask NFA of at most 63 character steps.
+// into a linear-time bitmask NFA of at most 63 character steps. Groups,
+// alternation, counted repetition and an anchor inside the pattern answer
+// `None`; escaped, those characters stand for themselves.
 pub fn compile_regex_str(in pattern: Str) -> Option[Regex] {
     let raw = pattern.as_bytes();
     if raw.is_empty() {
@@ -484,7 +502,14 @@ pub fn compile_regex_str(in pattern: Str) -> Option[Regex] {
             return Option::None;
         }
         let ch = raw.try_get(at).unwrap_or(0);
-        if ch == ASCII_STAR || ch == ASCII_PLUS || ch == ASCII_QUESTION || ch == ASCII_RBRACKET {
+        if ch == ASCII_STAR
+            || ch == ASCII_PLUS
+            || ch == ASCII_QUESTION
+            || ch == ASCII_RBRACKET
+            || ch == ASCII_CARET
+            || ch == ASCII_DOLLAR
+            || is_unsupported_operator(ch)
+        {
             return Option::None;
         }
         let mut step = step_empty(QUANT_EXACT);
@@ -722,6 +747,42 @@ test {
             Option::Some(_) => false,
         };
         ident_rx && digits_rx && escaped_backslash_anchor_rx && literal_dollar_rx && invalid_rx
+    }
+
+    // Syntax the matcher does not have is refused, not matched as text.
+    fn test_regex_refuses_unsupported_syntax() -> bool {
+        let group = match re"(a)" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let choice = match re"x|y" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let counted = match re"a{2}" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let inner_start = match re"a^b" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        let inner_end = match re"a$b" {
+            Option::None => true,
+            Option::Some(_) => false,
+        };
+        group && choice && counted && inner_start && inner_end
+    }
+
+    // Escaped, or in a class, those characters are themselves.
+    fn test_regex_matches_escaped_operators() -> bool {
+        match re"^\\(a\\|\\{[)}^$]$" {
+            Option::Some(rx) =>
+                regex_is_match(in rx, in "(a|{}".as_bytes())
+                    && regex_is_match(in rx, in "(a|{$".as_bytes())
+                    && !regex_is_match(in rx, in "(a|{x".as_bytes()),
+            Option::None => false,
+        }
     }
 
     // A range can end in an escaped character.

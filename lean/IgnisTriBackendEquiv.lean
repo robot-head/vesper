@@ -8,6 +8,8 @@
 --   `RenderFeatureFlags` profiles (raster-only, raster+post-compute,
 --   meshlet+raytrace+present, async compute shadow copy, split-event G-Buffer
 --   lighting, and TBDR tile fusion), with explicit `SyncScope` and `AccessScope`.
+-- * The Vulkan backend refuses ray tracing sync scopes, so `lowersDag`
+--   excludes them and no Vulkan theorem covers a graph that names one.
 -- * `lowerBarriers` maps each `HazardEdge` to DirectX 12 enhanced barriers
 --   (sync + access scopes), Vulkan 1.4 `VkImageMemoryBarrier2` or paired split
 --   `VkEvent` handles (sync + access scopes, matching `stages`/`accesses`
@@ -107,6 +109,19 @@ structure HazardEdge where
 def HazardEdge.hasValidAccess (e : HazardEdge) : Bool :=
   !e.kind.isDataHazard || (e.beforeAccess != .noAccess && e.afterAccess != .noAccess)
 
+/-- Whether a backend translates a sync scope. `stages` in `translate.ves`
+    returns `UnsupportedSync` for ray tracing. -/
+def SyncScope.loweredBy (s : SyncScope) : GpuBackend → Bool
+  | .vulkan14 => s != .raytracing
+  | _ => true
+
+def HazardEdge.loweredBy (backend : GpuBackend) (e : HazardEdge) : Bool :=
+  e.beforeSync.loweredBy backend && e.afterSync.loweredBy backend
+
+/-- Whether a backend translates every edge of a graph. -/
+def lowersDag (backend : GpuBackend) (dag : List HazardEdge) : Bool :=
+  dag.all (HazardEdge.loweredBy backend)
+
 inductive NativeBarrier where
   | d3d12 (beforePass afterPass resourceId : Nat)
       (syncBefore syncAfter accessBefore accessAfter : Nat)
@@ -150,7 +165,8 @@ def d3d12AccessBits : AccessScope → Nat
 
 /-- Vulkan 1.4 `VkPipelineStageFlags2` masks matching
     `stages` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves` (including
-    `VERTEX_ATTRIBUTE_INPUT = 0x2000000000` in `.vertexShading` and `.allShading`). -/
+    `VERTEX_ATTRIBUTE_INPUT = 0x2000000000` in `.vertexShading` and `.allShading`).
+    `.raytracing` is refused (`SyncScope.loweredBy`) and has no mask. -/
 def vkStageMask : SyncScope → Nat
   | .all => 0x10000
   | .vertexShading => 0x2000000008
@@ -158,7 +174,7 @@ def vkStageMask : SyncScope → Nat
   | .depthStencil => 0x300
   | .renderTarget => 0x400
   | .computeShading => 0x800
-  | .raytracing => 0x200000
+  | .raytracing => 0
   | .copy => 0x900000000
   | .allShading => 0x6000000880
 
@@ -336,8 +352,9 @@ abbrev HappensBeforeSound (dag : List HazardEdge) (barriers : List NativeBarrier
 theorem d3d12SyncBits_ne_zero (s : SyncScope) : (d3d12SyncBits s != 0) = true := by
   cases s <;> decide
 
-theorem vkStageMask_ne_zero (s : SyncScope) : (vkStageMask s != 0) = true := by
-  cases s <;> decide
+theorem vkStageMask_ne_zero (s : SyncScope) (h : s.loweredBy .vulkan14 = true) :
+    (vkStageMask s != 0) = true := by
+  cases s <;> first | decide | cases h
 
 theorem vkStageMask_covers_self (s : SyncScope) :
     ((vkStageMask s &&& vkStageMask s) == vkStageMask s) = true := by
@@ -373,18 +390,27 @@ theorem compileIgnisRenderGraph_valid (cfg : RenderFeatureFlags) :
     (compileIgnisRenderGraph cfg).all HazardEdge.hasValidAccess = true := by
   cases cfg <;> decide
 
+/-- The two modeled configurations that trace rays have no Vulkan lowering;
+    every other one does. -/
+theorem vulkan14_refuses_raytracing_graphs (cfg : RenderFeatureFlags) :
+    lowersDag .vulkan14 (compileIgnisRenderGraph cfg) =
+      (cfg != .meshletRaytracePresent && cfg != .splitEventGbufferLighting) := by
+  cases cfg <;> decide
+
 /-- §41.10 canonical decidable theorem across all modeled render-graph configurations. -/
 theorem tri_backend_barriers_preserve_hazards (cfg : RenderFeatureFlags) :
     let dag := compileIgnisRenderGraph cfg
     HappensBeforeSound dag (lowerBarriers .d3d12 dag) ∧
-    HappensBeforeSound dag (lowerBarriers .vulkan14 dag) ∧
+    (lowersDag .vulkan14 dag = true →
+      HappensBeforeSound dag (lowerBarriers .vulkan14 dag)) ∧
     HappensBeforeSound dag (lowerBarriers .metal4 dag) := by
   cases cfg <;> decide
 
 /-- General single-edge hazard preservation across DirectX 12, Vulkan 1.4, and Metal 4
-    for well-formed edges carrying valid access scopes on data hazards. -/
+    for well-formed edges carrying valid access scopes on data hazards, on
+    the backends that translate the edge. -/
 theorem lowerEdge_preserves_edge (backend : GpuBackend) (e : HazardEdge)
-    (h_valid : e.hasValidAccess = true) :
+    (h_valid : e.hasValidAccess = true) (h_low : e.loweredBy backend = true) :
     edgePreservedBy e (lowerEdge backend e) = true := by
   cases hk : e.kind.isDataHazard with
   | false =>
@@ -406,8 +432,10 @@ theorem lowerEdge_preserves_edge (backend : GpuBackend) (e : HazardEdge)
           simp [lowerEdge, edgePreservedBy, hk, d3d12SyncBits_ne_zero,
             d3d12AccessBits_ne_noAccess h_ba, d3d12AccessBits_ne_noAccess h_aa]
       | vulkan14 =>
+          obtain ⟨h_before, h_after⟩ := (Bool.and_eq_true _ _).mp h_low
           cases hsplit : isSplitEligible e.beforeLayout e.afterLayout e.beforePass e.afterPass <;>
-            simp [lowerEdge, hsplit, edgePreservedBy, hk, vkStageMask_ne_zero,
+            simp [lowerEdge, hsplit, edgePreservedBy, hk,
+              vkStageMask_ne_zero _ h_before, vkStageMask_ne_zero _ h_after,
               vkAccessMask_ne_zero_of_ne_noAccess h_ba,
               vkAccessMask_ne_zero_of_ne_noAccess h_aa]
       | metal4 =>
@@ -415,23 +443,32 @@ theorem lowerEdge_preserves_edge (backend : GpuBackend) (e : HazardEdge)
 
 /-- Arbitrary DAG hazard preservation theorem for any backend. -/
 theorem lowerBarriers_sound (backend : GpuBackend) (dag : List HazardEdge)
-    (h_valid : dag.all HazardEdge.hasValidAccess = true) :
+    (h_valid : dag.all HazardEdge.hasValidAccess = true)
+    (h_low : lowersDag backend dag = true) :
     HappensBeforeSound dag (lowerBarriers backend dag) := by
   simp only [HappensBeforeSound, happensBeforeSoundB, List.all_eq_true]
   intro e he
   have h_e : e.hasValidAccess = true := (List.all_eq_true.mp h_valid) e he
   simp only [List.any_eq_true, lowerBarriers, List.mem_map]
-  exact ⟨lowerEdge backend e, ⟨e, he, rfl⟩, lowerEdge_preserves_edge backend e h_e⟩
+  exact ⟨lowerEdge backend e, ⟨e, he, rfl⟩,
+    lowerEdge_preserves_edge backend e h_e ((List.all_eq_true.mp h_low) e he)⟩
+
+theorem lowersDag_d3d12 (dag : List HazardEdge) : lowersDag .d3d12 dag = true :=
+  List.all_eq_true.mpr fun _ _ => rfl
+
+theorem lowersDag_metal4 (dag : List HazardEdge) : lowersDag .metal4 dag = true :=
+  List.all_eq_true.mpr fun _ _ => rfl
 
 /-- Arbitrary DAG tri-backend equivalence corollary. -/
 theorem tri_backend_barriers_preserve_any_dag (dag : List HazardEdge)
     (h_valid : dag.all HazardEdge.hasValidAccess = true) :
     HappensBeforeSound dag (lowerBarriers .d3d12 dag) ∧
-    HappensBeforeSound dag (lowerBarriers .vulkan14 dag) ∧
+    (lowersDag .vulkan14 dag = true →
+      HappensBeforeSound dag (lowerBarriers .vulkan14 dag)) ∧
     HappensBeforeSound dag (lowerBarriers .metal4 dag) :=
-  ⟨lowerBarriers_sound .d3d12 dag h_valid,
+  ⟨lowerBarriers_sound .d3d12 dag h_valid (lowersDag_d3d12 dag),
    lowerBarriers_sound .vulkan14 dag h_valid,
-   lowerBarriers_sound .metal4 dag h_valid⟩
+   lowerBarriers_sound .metal4 dag h_valid (lowersDag_metal4 dag)⟩
 
 /-- The emitter omits an elided Metal transition entirely. Strip the
     explanatory placeholders from the model's trace before checking it. -/
@@ -444,13 +481,14 @@ def emittedBarriers (backend : GpuBackend) (dag : List HazardEdge) : List Native
     Positions and resource identity, as well as both access scopes on
     explicit-memory targets, are checked by edgePreservedBy. -/
 theorem emitted_data_hazards_sound (backend : GpuBackend) (dag : List HazardEdge)
-    (h_valid : dag.all HazardEdge.hasValidAccess = true) :
+    (h_valid : dag.all HazardEdge.hasValidAccess = true)
+    (h_low : lowersDag backend dag = true) :
     HappensBeforeSound (dag.filter fun e => e.kind.isDataHazard) (emittedBarriers backend dag) := by
   simp only [HappensBeforeSound, happensBeforeSoundB, List.all_eq_true, List.any_eq_true]
   intro e he
   obtain ⟨member, data⟩ := List.mem_filter.mp he
   refine ⟨lowerEdge backend e, ?_, lowerEdge_preserves_edge backend e
-    (List.all_eq_true.mp h_valid e member)⟩
+    (List.all_eq_true.mp h_valid e member) (List.all_eq_true.mp h_low e member)⟩
   apply List.mem_filter.mpr
   refine ⟨List.mem_map.mpr ⟨e, member, rfl⟩, ?_⟩
   cases backend with
@@ -511,6 +549,7 @@ theorem vertex_shader_only_missing_attribute_input_rejected :
 
 end Vesper.IgnisTriBackendEquiv
 
+#print axioms Vesper.IgnisTriBackendEquiv.vulkan14_refuses_raytracing_graphs
 #print axioms Vesper.IgnisTriBackendEquiv.tri_backend_barriers_preserve_hazards
 #print axioms Vesper.IgnisTriBackendEquiv.lowerEdge_preserves_edge
 #print axioms Vesper.IgnisTriBackendEquiv.lowerBarriers_sound

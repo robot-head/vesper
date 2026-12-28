@@ -54,7 +54,7 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::names::{LAZY_DRIVE_PREFIX, LAZY_FORCE_PREFIX, OR_PATTERN};
-use @vesper/check-data::types::TyPass;
+use @vesper/check-data::types::{GENERATED_REPLACE_NAME, TyPass};
 use @vesper/check-data::util::inc;
 use self::{
     AdtNode,
@@ -113,7 +113,6 @@ const FORCE_BOX_PREFIX: Str = "$lazy_force_box$";
 const PLACE_PREFIX: Str = "$lazy_place$";
 const PLACE_BOX_PREFIX: Str = "$lazy_place_box$";
 const FORCING_VARIANT: Str = "$Forcing";
-const REPLACE_NAME: Str = "replace";
 // `LazyEnum.mode`, as `lower.ves` numbers declaration modes.
 pub const MODE_COPY: u8 = 0;
 pub const MODE_AFFINE: u8 = 1;
@@ -1088,7 +1087,7 @@ fn force_box_function(inout l: L, item: LazyEnum, inout at.{start, end}: Spans) 
 
 // `replace(inout value, sink next)`.
 fn replace_call(inout l: L, value: u32, next: u32, inout at.{start, end}: Spans) -> u32 {
-    let replace_name = l.ast.names.intern(in REPLACE_NAME).id();
+    let replace_name = l.ast.names.intern(in GENERATED_REPLACE_NAME).id();
     let callee = read(inout l, replace_name, inout at);
     let place = read(inout l, value, inout at);
     let first = inout_arg(inout l, place);
@@ -1286,36 +1285,37 @@ fn bind(inout l.{ast.pats}: L, name: u32, inout at.{start, end}: Spans) -> u32 {
 
 test {
     fn diagnostics(in source: Str) -> u64 {
-        lower_source(in source).p.d.code.len()
+        let lowered = lower_source(in source);
+        lowered.p.d.code.len()
     }
 
-    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::N => 0 } }")
-    // @case accepted("enum S { N, C(Box[S]), lazy L(x: !Box[S]) => S::C(x) }")
-    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { _ => 0 } }")
-    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match s { S::N => 0 } }")
-    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match inout s { S::N => 0 } }")
-    // @case accepted("copy enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
-    // @case accepted("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
+    // @case consuming_match("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::N => 0 } }")
+    // @case boxed_field("enum S { N, C(Box[S]), lazy L(x: !Box[S]) => S::C(x) }")
+    // @case wildcard_match("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { _ => 0 } }")
+    // @case inout_subject("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match s { S::N => 0 } }")
+    // @case inout_match("enum S { N, lazy L() => S::N }\nfn f(inout s: S) -> u64 { match inout s { S::N => 0 } }")
+    // @case copy_subject("copy enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
+    // @case consuming_if_let("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
     fn accepted(source: Str) -> bool {
         diagnostics(in source) == 0
     }
 
     // A pattern names a lazy variant.
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::L() => 0, _ => 1 } }")
+    // @case lazy_pattern("enum S { N, lazy L() => S::N }\nfn f(sink s: S) -> u64 { match s { S::L() => 0, _ => 1 } }")
     // A nested pattern looks at an unforced tag.
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(sink s: Option[S]) -> u64 { match s { Option::Some(S::N) => 0, _ => 1 } }")
+    // @case nested_pattern("enum S { N, lazy L() => S::N }\nfn f(sink s: Option[S]) -> u64 { match s { Option::Some(S::N) => 0, _ => 1 } }")
     // Forcing writes the value, which a shared borrow cannot.
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: Box[S]) -> u64 { match s { Box(S::N) => 0 } }")
-    // @case refused("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
+    // @case shared_match("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { match s { S::N => 0 } }")
+    // @case shared_box("enum S { N, lazy L() => S::N }\nfn f(in s: Box[S]) -> u64 { match s { Box(S::N) => 0 } }")
+    // @case shared_if_let("enum S { N, lazy L() => S::N }\nfn f(in s: S) -> u64 { if let S::N = s { 1 } else { 0 } }")
     // Writing through `match inout` would write the temporary.
-    // @case refused("enum S { N, lazy L() => S::N }\nfn g() -> S { S::L() }\nfn f() -> u64 { match inout g() { S::N => 0 } }")
+    // @case temporary_inout("enum S { N, lazy L() => S::N }\nfn g() -> S { S::L() }\nfn f() -> u64 { match inout g() { S::N => 0 } }")
     // `!` marks a `Box` of the enum, once.
-    // @case refused("enum S { N, lazy L(x: !u64) => S::N }")
-    // @case refused("enum S { N, lazy L(x: !Box[S], y: !Box[S]) => S::N }")
+    // @case non_box_field("enum S { N, lazy L(x: !u64) => S::N }")
+    // @case two_box_fields("enum S { N, lazy L(x: !Box[S], y: !Box[S]) => S::N }")
     // Matches of other modules would not be rewritten, and derived code
     // would look at the unforced tag.
-    // @case refused("pub enum S { N, lazy L() => S::N }")
+    // @case public_enum("pub enum S { N, lazy L() => S::N }")
     fn refused(source: Str) -> bool {
         diagnostics(in source) == 1
     }

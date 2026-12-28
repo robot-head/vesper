@@ -53,6 +53,8 @@ const SHIFT: u8 = 9;
 const ADD: u8 = 10;
 const MULTIPLY: u8 = 11;
 const PREFIX: u8 = 13;
+// Where the clause after a handled effect starts, counted from `handle`.
+const HANDLER_CLAUSE: u64 = 2;
 
 fn precedence(in l: Lex, c: Span) -> u8 {
     if l.head(c, in "=")
@@ -120,6 +122,25 @@ fn upper(in l: Lex, id: u64) -> bool {
     let key = l.n.text(id);
     let b = char_at(in key.as_str(), 0);
     b >= UPPER_A && b <= UPPER_Z
+}
+
+// `handle` is also an ordinary name, so a handler is one whose effect is named
+// like a type and followed by `in` or `state`, or `Fail[..]`, `Cancel` or
+// `Allocation`. Every handler parses, so a package can hold ones `main` never
+// reaches.
+fn handler_head(in l: Lex, c: Span) -> bool {
+    if !l.head(c, in "handle") {
+        return false;
+    }
+    if l.at(c, 1, in "Fail") || l.at(c, 1, in "Cancel") || l.at(c, 1, in "Allocation") {
+        return true;
+    }
+    if !l.at(c, HANDLER_CLAUSE, in "in") && !l.at(c, HANDLER_CLAUSE, in "state") {
+        return false;
+    }
+    let mut effect = c;
+    effect.pos = effect.pos +% 1;
+    upper(in l, l.peek(effect))
 }
 
 fn atom(inout l: Lex, inout c: Span) -> u64 {
@@ -328,10 +349,10 @@ fn primary(inout db: Catalog, inout t: Tree, inout c: Span, records: bool) -> u6
     if db.lex.eat(inout c, in "for") {
         let p = pattern(inout db, inout t, inout c);
         db.lex.expect(inout c, in "in");
-        mode(in db.lex, inout c);
+        let lent = widen_u64(mode(in db.lex, inout c));
         let it = binary(inout db, inout t, inout c, ASSIGNMENT, false);
         let body = braced(inout db, inout t, inout c);
-        return t.add(pos, FOR, 0, p, it, body, empty());
+        return t.add(pos, FOR, lent, p, it, body, empty());
     }
     if db.lex.head(c, in "while") || db.lex.head(c, in "loop") {
         c.pos = c.pos +% 1;
@@ -358,11 +379,7 @@ fn primary(inout db: Catalog, inout t: Tree, inout c: Span, records: bool) -> u6
         };
         return t.form(pos, EXIT, head, arg, 0);
     }
-    if db.lex.head(c, in "handle")
-        && (db.lex.at(c, 1, in "Fail")
-            || db.lex.at(c, 1, in "Cancel")
-            || db.lex.at(c, 1, in "Allocation"))
-    {
+    if handler_head(in db.lex, c) {
         c.pos = c.pos +% 1;
         let effect_type = read_type(inout db, inout c);
         if db.lex.eat(inout c, in "state") {
