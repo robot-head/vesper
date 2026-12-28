@@ -1,0 +1,226 @@
+// A manifest's `vasm`, `objects` and `c_sources` put native code into a program
+// whether or not a call reaches it, so the package's `capability_ceiling` needs
+// an `Ffi[...]` entry for them and `forbid_unsafe_ffi` refuses them (§5.4). Their
+// names cannot start like a compiler's options. The build reads a manifest as
+// `check` does: a table inside a string is text. `build --lib` and
+// `emit --emit object` refuse a package that `check` refuses. An effect row that
+// names a foreign capability past the package's ceiling, or past the `effects`
+// of a dependency on it, is refused too (§11.2).
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-std/sugar::guard;
+use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run, set_env};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const ROOT: Str = "/tmp";
+const ARG_VESPER: Str = "VESPER";
+// The host's program path, which the linker needs.
+const ARG_PATH: Str = "PATH";
+const CHECK: Str = "check app";
+const BUILD: Str = "build app -o program";
+const BUILD_LIBRARY: Str = "build --lib dep -o library.o --simple";
+const EMIT_OBJECT: Str = "emit app --emit object -o app.o";
+const SPACE: u8 = 32;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 262144;
+const FAILED: u64 = 1;
+
+const APP_MANIFEST: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\" }\n";
+const GRANTS_NOTHING: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\", effects = [] }\n";
+const APP: Str = "use @probe/dep::one;\n\npub fn main() -> u64 {\n    if one() == 1 { 0 } else { 1 }\n}\n";
+const DEP_HEAD: Str = "[package]\nname = \"@probe/dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const NO_CAPABILITY: Str = "capability_ceiling = []\n";
+const FOREIGN_CAPABILITY: Str = "capability_ceiling = [\"Ffi[nat]\"]\n";
+const FORBIDDEN: Str = "forbid_unsafe_ffi = true\n";
+const C_OBJECT: Str = "objects = [\"src/nat.c\"]\n";
+const OPTION_FILE: Str = "objects = [\"@nat.c\"]\n";
+const OPTION_NAME: Str = "objects = [\"src/-nat.c\"]\n";
+const LIBRARY: Str = "\n[vsys.nat]\npath = \"sys/nat.vsys\"\n";
+const STATIC_LIBRARY: Str = "\n[vsys.nat]\npath = \"sys/static.vsys\"\n";
+const C_SOURCES: Str = "c_sources = [\"src/nat.c\"]\n";
+// The string reads like a table to a reader of lines.
+const TABLE_IN_TEXT: Str = "\n[embed] # files\nTEXT = \"named.txt\"\n\n[lints]\nnote = '''\n[embed]\nTEXT = \"unnamed.txt\"\n'''\n";
+const NAMED: Str = "named";
+const UNNAMED: Str = "another file";
+const DEP: Str = "pub fn one() -> i32 {\n    1\n}\n";
+const DEP_WITH_TEXT: Str = "use self::embed::TEXT;\n\npub fn one() -> i32 {\n    if TEXT.as_bytes().eq(in \"named\".as_bytes()) { 1 } else { 0 }\n}\n";
+const HIDDEN_CALL: Str = "use self::sys::nat::nat_one;\n\npub fn one() -> i32 {\n    nat_one()\n}\n";
+const DECLARED_CALL: Str = "use self::sys::nat::nat_one;\n\nfn unused() -> i32 eff [Ffi[nat]] {\n    nat_one()\n}\n\npub fn one() -> i32 {\n    1\n}\n";
+const MODULE: Str = "sys module nat;\nlink bundled;\nfn nat_one() -> c_int;\n";
+const STATIC_MODULE: Str = "sys module nat;\nlink static \"nat\";\nfn nat_one() -> c_int;\n";
+// Its constructor ends the program before `main`.
+const NATIVE: Str = "#include <unistd.h>\nint nat_one(void) { return 1; }\n__attribute__((constructor)) static void start(void) { _exit(3); }\n";
+
+fn join(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+// Whether `program` succeeds exactly when `succeeds`, run in `dir` with the
+// arguments in `line`, which spaces divide.
+fn exits(in program: Str, in dir: Str, in line: Str, succeeds: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in dir, limits) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Option::Some(search) = var(in ARG_PATH) {
+        if set_env(inout spec, in ARG_PATH, in search.as_str()) != Result::Ok(()) {
+            discard(sink spec);
+            return false;
+        }
+    }
+    let bytes = line.as_bytes();
+    let mut start: u64 = 0;
+    for at in 0..=bytes.len() {
+        if at < bytes.len() && bytes.try_get(at) != Option::Some(SPACE) {
+            continue;
+        }
+        if at > start {
+            let word = match String::from_utf8(in bytes[start..at]) {
+                Option::Some(value) => value,
+                Option::None => String::new(),
+            };
+            if add_arg(inout spec, in word.as_str()) != Result::Ok(()) {
+                discard(sink spec);
+                return false;
+            }
+        }
+        start = at +% 1;
+    }
+    let response = match run(sink spec) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    if let Completion::Exited(status) = response.completion {
+        if status.exited && (status.code == 0) == succeeds {
+            return true;
+        }
+    }
+    handle Fail[IoError] in {
+        write_stderr(in line.as_bytes());
+        write_stderr(in "\n".as_bytes());
+        write_stderr(in response.stdout_bytes.as_slice());
+        write_stderr(in response.stderr_bytes.as_slice());
+    } with {
+        return _v => false,
+        raise(_, _) => false,
+    }
+}
+
+// Writes the dependency: its manifest from `parts` after the head, and its
+// library.
+fn dependency(in dir: Str, in package: Str, in tables: Str, in library: Str)
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut manifest = String::new();
+    manifest.push_str(in DEP_HEAD);
+    manifest.push_str(in package);
+    manifest.push_str(in tables);
+    write(in join(in dir, in "dep/Loom.toml").as_str(), in manifest.as_bytes());
+    write(in join(in dir, in "dep/src/lib.ves").as_str(), in library.as_bytes());
+}
+
+fn both(in first: Str, in second: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in first);
+    result.push_str(in second);
+    result
+}
+
+fn scenario(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    create_dir_all(in join(in dir, in "app/src").as_str());
+    create_dir_all(in join(in dir, in "dep/src").as_str());
+    create_dir_all(in join(in dir, in "dep/sys").as_str());
+    write(in join(in dir, in "app/Loom.toml").as_str(), in APP_MANIFEST.as_bytes());
+    write(in join(in dir, in "app/src/main.ves").as_str(), in APP.as_bytes());
+    write(in join(in dir, in "dep/sys/nat.vsys").as_str(), in MODULE.as_bytes());
+    write(in join(in dir, in "dep/sys/static.vsys").as_str(), in STATIC_MODULE.as_bytes());
+    write(in join(in dir, in "dep/src/nat.c").as_str(), in NATIVE.as_bytes());
+    write(in join(in dir, in "dep/src/-nat.c").as_str(), in NATIVE.as_bytes());
+    write(in join(in dir, in "dep/@nat.c").as_str(), in NATIVE.as_bytes());
+
+    // `objects` against the ceiling.
+    dependency(
+        in dir,
+        in both(in FOREIGN_CAPABILITY, in C_OBJECT).as_str(),
+        in STATIC_LIBRARY,
+        in DEP,
+    );
+    let mut ok = exits(in compiler, in dir, in CHECK, true);
+    dependency(in dir, in C_OBJECT, in STATIC_LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    dependency(in dir, in both(in NO_CAPABILITY, in C_OBJECT).as_str(), in STATIC_LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = exits(in compiler, in dir, in BUILD, false) && ok;
+    dependency(in dir, in both(in FORBIDDEN, in C_OBJECT).as_str(), in STATIC_LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+
+    // `c_sources` against the ceiling.
+    let module = both(in LIBRARY, in C_SOURCES);
+    dependency(in dir, in FOREIGN_CAPABILITY, in module.as_str(), in DEP);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    dependency(in dir, in NO_CAPABILITY, in module.as_str(), in DEP);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = exits(in compiler, in dir, in BUILD, false) && ok;
+
+    // Names a compiler reads as options.
+    dependency(in dir, in OPTION_FILE, in STATIC_LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    dependency(in dir, in OPTION_NAME, in STATIC_LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+
+    // A manifest whose string holds a table: the build embeds the file that
+    // the real table names.
+    write(in join(in dir, in "dep/named.txt").as_str(), in NAMED.as_bytes());
+    write(in join(in dir, in "dep/unnamed.txt").as_str(), in UNNAMED.as_bytes());
+    dependency(in dir, in NO_CAPABILITY, in TABLE_IN_TEXT, in DEP_WITH_TEXT);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    ok = exits(in compiler, in dir, in BUILD, true) && ok;
+    ok = exits(in join(in dir, in "program").as_str(), in dir, in "", true) && ok;
+
+    // An effect row against the ceiling and against the dependency's grant.
+    dependency(in dir, in FOREIGN_CAPABILITY, in LIBRARY, in DECLARED_CALL);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    dependency(in dir, in NO_CAPABILITY, in LIBRARY, in DECLARED_CALL);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = exits(in compiler, in dir, in BUILD, false) && ok;
+    dependency(in dir, in "", in LIBRARY, in DECLARED_CALL);
+    write(in join(in dir, in "app/Loom.toml").as_str(), in GRANTS_NOTHING.as_bytes());
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    write(in join(in dir, in "app/Loom.toml").as_str(), in APP_MANIFEST.as_bytes());
+
+    // A foreign call without its effect.
+    dependency(in dir, in "", in LIBRARY, in DEP);
+    ok = exits(in compiler, in dir, in BUILD_LIBRARY, true) && ok;
+    dependency(in dir, in "", in LIBRARY, in HIDDEN_CALL);
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = exits(in compiler, in dir, in BUILD_LIBRARY, false) && ok;
+    exits(in compiler, in dir, in EMIT_OBJECT, false) && ok
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs]] {
+    guard let Option::Some(compiler) = var(in ARG_VESPER) else {
+        return FAILED;
+    };
+    let scratch = match open(in ROOT) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return FAILED,
+    };
+    let dir = path(in scratch);
+    let ok = handle Fail[IoError] in {
+        scenario(in compiler.as_str(), in dir.as_str())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if close(sink scratch) == Result::Ok(()) && ok {
+        0
+    } else {
+        FAILED
+    }
+}

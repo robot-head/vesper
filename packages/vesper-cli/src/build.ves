@@ -44,6 +44,7 @@ use @vesper-std/fs::{
     arch_name,
     create_new,
     error_text,
+    is_dir_path,
     is_file_path,
     metadata_path,
     read_path,
@@ -199,6 +200,7 @@ use @vesper/port-builder::steps::{
     request_step_shared,
     request_step_tensor,
 };
+use @vesper/stage2::lint_override_dir;
 use @vesper/stage2-native::{entry_object, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
 use self::bridge_inspect::inspect_archive;
@@ -1289,6 +1291,22 @@ fn package_object_path(in object: Slice[u8], index: u64) -> ChunkSeq[u8] {
     path
 }
 
+const OPTION_MARK: u8 = 45;
+const OPTION_FILE_MARK: u8 = 64;
+const CURRENT_DIRECTORY: Str = "./";
+
+// The source `file` as an argument of a compiler, which reads one that starts
+// with `-` or `@` as options: such a path gets a `./` in front.
+fn file_argument(in file: Slice[u8]) -> ChunkSeq[u8] {
+    let first = file.try_get(0);
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if first == Option::Some(OPTION_MARK) || first == Option::Some(OPTION_FILE_MARK) {
+        path.extend(in CURRENT_DIRECTORY.as_bytes());
+    }
+    path.extend(in file);
+    path
+}
+
 fn run_package_assembler(
     sink command: ProcCommand,
     in assembler: Slice[u8],
@@ -1354,7 +1372,8 @@ fn masm_package_object(
     let mut fo = str_bytes(in MASM_FO);
     fo.extend(in path.as_slice());
     arg_bytes(inout command, in fo.as_slice());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     run_package_assembler(sink command, in assembler.as_slice(), in file, sink path)
 }
 
@@ -1379,7 +1398,8 @@ fn package_object(
         arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
     }
     arg_bytes(inout command, in COMPILE_FLAG.as_bytes());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path.as_slice());
     run_package_assembler(sink command, in linker, in file, sink path)
@@ -1404,7 +1424,8 @@ fn package_object_cl(
     let mut out_flag = str_bytes(in CL_OBJECT_OUT);
     out_flag.extend(in path.as_slice());
     arg_bytes(inout command, in out_flag.as_slice());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     let command = if apply_environment {
         apply_compile_environment(sink command, in tools)
     } else {
@@ -2273,6 +2294,20 @@ pub fn run_build(in args: Args, schema: bool) -> u64
     status
 }
 
+const OVERRIDES_USED: Str = "vesper: warning: this build replaces modules of dependencies with the files under ";
+const OVERRIDES_UNCHECKED: Str = ", which `vesper check` does not read\n";
+
+// Says so when the package at `input` has files that stand in for modules of
+// its dependencies, because only the build reads them.
+fn warn_overrides(in input: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let overrides = lint_override_dir(in input);
+    if is_dir_path(in overrides.as_slice()) {
+        write_stderr(in OVERRIDES_USED.as_bytes());
+        write_stderr(in overrides.as_slice());
+        write_stderr(in OVERRIDES_UNCHECKED.as_bytes());
+    }
+}
+
 fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
     eff [
         Ffi[StdFs],
@@ -2282,11 +2317,12 @@ fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
         Ffi[CodegenProgress],
         Fail[IoError]
     ] {
+    let input = value(in o, slot_input());
+    warn_overrides(in input.as_slice());
     if lib_mode(in o) {
         build_progress(inout ui, Event::BuildVizExport);
         return build_lib(in o, inout ui);
     }
-    let input = value(in o, slot_input());
     let target = value(in o, slot_target());
     if is_wasi_target(has(in o, slot_target()), in target.as_slice())
         && !has(in o, slot_codegen())

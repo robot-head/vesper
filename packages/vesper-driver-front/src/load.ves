@@ -157,7 +157,14 @@ use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Pinned, root_releases};
-use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists, declares_codegen};
+use @vesper/loom-sources::manifest::{
+    HEAP_CAPABILITY,
+    NativeCode,
+    c_sources,
+    ceiling_lists,
+    declares_codegen,
+    native_code,
+};
 use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
     HelperAlias,
@@ -173,6 +180,7 @@ use @vesper/sugar::driver::{
     plan_bootstrap_sugars,
 };
 use @vesper/sugar::reverse::reverse_declaration_checked_candidate_supported;
+use self::ceiling::{ForeignName, add_foreign_names, beyond, bounds};
 use self::lint_sugar::{
     LintSugarGraph,
     MAX_LINT_GRAPH_BYTES,
@@ -249,6 +257,8 @@ struct Ld {
     private_mods: ChunkSeq[u64],
     // The packages whose `capability_ceiling` omits `Alloc`.
     capped_pkgs: ChunkSeq[u64],
+    // The packages' manifests.
+    manifests: ChunkSeq[PackageManifest],
     // Module path segments (start, end).
     segs: ChunkSeq[u64],
     // The packages being loaded, outermost first.
@@ -302,6 +312,13 @@ struct Ld {
     lint_source_budget: u64,
     lint_graph_budget: u64,
     lint_source_too_large: bool,
+}
+
+// The manifest of package index `package`, and the package's shown path.
+struct PackageManifest {
+    package: u64,
+    shown: ChunkSeq[u8],
+    text: ChunkSeq[u8],
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -502,6 +519,11 @@ const NOT_VSYS: Str = "expected a .vsys file";
 const NOT_VASM: Str = "expected a .vasm file";
 const NOT_OBJECT: Str = "expected a C source (.c), an assembly source (.s, .S, .asm) or an object (.o, .obj)";
 const NOT_RELATIVE: Str = "expected a relative path inside the package, with `/` separators and no `..`";
+const OPTION_LIKE: Str = "expected a path whose names do not start with `-` or `@`, which a compiler reads as options";
+const C_SOURCES_FIELD: Str = "c_sources";
+const CEILING_EXCEEDED: Str = "E0700";
+const NATIVE_UNLISTED: Str = "a package with `vasm`, `objects` or `c_sources` needs an `Ffi[...]` entry in its `capability_ceiling`";
+const NATIVE_FORBIDDEN: Str = "a package with `forbid_unsafe_ffi = true` cannot have `vasm`, `objects` or `c_sources`";
 const NAMED_TWICE: Str = "named twice";
 const NO_FILE: Str = "no such file";
 const NO_TARGET_FILE: Str = "no such file for any target";
@@ -1201,6 +1223,35 @@ fn plain_relative(in path: Slice[u8], windows: bool) -> bool {
     true
 }
 
+fn begins(in path: Slice[u8], in mark: Str) -> bool {
+    path.len() >= mark.len() && eq(in path[0..mark.len()], in mark.as_bytes())
+}
+
+const DASH: u8 = 45;
+const AT_SIGN: u8 = 64;
+
+// Whether a compiler reads a directory or file name of `path` as an option
+// (`-x`) or as a file of options (`@x`). A name that starts with a target mark
+// starts with the target's name instead.
+fn option_like(in path: Slice[u8]) -> bool {
+    let mut start = true;
+    for i in 0..path.len() {
+        let c = b(in path, i);
+        let rest = path[i..path.len()];
+        if start
+            && (c == DASH
+                || (c == AT_SIGN
+                    && !begins(in rest, in "@TARGET@")
+                    && !begins(in rest, in "@OS@")
+                    && !begins(in rest, in "@ARCH@")))
+        {
+            return true;
+        }
+        start = c == SLASH;
+    }
+    false
+}
+
 // `normalize(relative)` of a plain relative path: its components without
 // `.` and empty ones, joined by `/`.
 fn plain_key(in path: Slice[u8]) -> ChunkSeq[u8] {
@@ -1477,6 +1528,7 @@ const EMBED_HEAD: Str = "pub const ";
 const EMBED_TYPE: Str = ": Str = ";
 const EMBED_END: Str = ";\n";
 const EMBED_FILE: Str = "$embed.ves";
+const EMBED_FIELD: Str = "[embed]";
 const INVALID_EMBED: Str = "[embed] maps upper-case constant names to relative file paths";
 const EMBED_TAKEN: Str = "a package with an [embed] table cannot have a module named embed";
 
@@ -2583,6 +2635,13 @@ fn package_with_buffers(
     if ceiling_lists(in manifest_text.as_slice(), in HEAP_CAPABILITY) == Option::Some(false) {
         l.capped_pkgs.push(index);
     }
+    l.manifests.push(
+        sink PackageManifest {
+            package: index,
+            shown: copy(in shown, 0, shown.len()),
+            text: copy(in manifest_text.as_slice(), 0, manifest_text.len()),
+        },
+    );
     if index == ROOT_PACKAGE {
         l.standard_anchor.extend(in dir);
     }
@@ -2839,6 +2898,34 @@ fn package_with_buffers(
     if l.failed {
         return 0;
     }
+    match native_code(in manifest_text.as_slice()) {
+        NativeCode::NativeAllowed => {},
+        NativeCode::NativeUnlisted =>
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in NATIVE_UNLISTED.as_bytes()),
+        NativeCode::NativeForbidden =>
+            manifest_error(inout l, in shown, INVALID_PACKAGE, in NATIVE_FORBIDDEN.as_bytes()),
+    }
+    let sources = c_sources(in manifest_text.as_slice());
+    for source in sources {
+        let path = source.as_slice();
+        if !object_extension(in path) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, NOT_OBJECT);
+        } else if !plain_relative(in path, l.windows) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, NOT_RELATIVE);
+        } else if option_like(in path) {
+            path_error(inout l, in shown, C_SOURCES_FIELD, in path, OPTION_LIKE);
+        }
+    }
+    // A release is read where the lock put it, so a path out of the package
+    // names a file of whoever builds it.
+    if l.in_registry {
+        for embed in embeds {
+            if !plain_relative(in embed.path.as_slice(), l.windows) {
+                path_error(inout l, in shown, EMBED_FIELD, in embed.path.as_slice(), NOT_RELATIVE);
+                return NO_PACKAGE;
+            }
+        }
+    }
     if !embeds.is_empty() {
         if embed_module_taken(in l, index, first_module) {
             manifest_error(inout l, in shown, INVALID_PACKAGE, in EMBED_TAKEN.as_bytes());
@@ -2878,6 +2965,10 @@ fn package_with_buffers(
         }
         if !plain_relative(in ps, l.windows) {
             path_error(inout l, in shown, VASM_FIELD, in written, NOT_RELATIVE);
+            continue;
+        }
+        if option_like(in ps) {
+            path_error(inout l, in shown, VASM_FIELD, in written, OPTION_LIKE);
             continue;
         }
         let key = plain_key(in ps);
@@ -3034,6 +3125,10 @@ fn package_with_buffers(
         }
         if !plain_relative(in path, l.windows) {
             path_error(inout l, in shown, OBJECTS_FIELD, in path, NOT_RELATIVE);
+            continue;
+        }
+        if option_like(in path) {
+            path_error(inout l, in shown, OBJECTS_FIELD, in path, OPTION_LIKE);
             continue;
         }
         let key = plain_key(in path);
@@ -5622,6 +5717,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         mods: ChunkSeq::new[u64](),
         private_mods: ChunkSeq::new[u64](),
         capped_pkgs: ChunkSeq::new[u64](),
+        manifests: ChunkSeq::new[PackageManifest](),
         segs: ChunkSeq::new[u64](),
         stack: ChunkSeq::new[u64](),
         root_dir: ChunkSeq::new[u8](),
@@ -5979,6 +6075,120 @@ pub fn read_lint_graph_with(
     )
 }
 
+// The names the graph's modules give to foreign capabilities.
+fn foreign_names(in l: Ld) -> ChunkSeq[ForeignName] {
+    let mut names = ChunkSeq::new[ForeignName]();
+    let mut more = true;
+    while more {
+        more = false;
+        for m in 0..l.mods.len() / MODULE {
+            let (start, end) = source_range(in l, m);
+            more = add_foreign_names(in l.t.as_slice()[start..end], inout names) || more;
+        }
+    }
+    names
+}
+
+// What is wrong with the effect rows of package index `package` when `entries`
+// bound them; empty when nothing is. `dependency` names the package when
+// another one's manifest sets the bound, and is empty for its own ceiling.
+fn row_past(
+    in l: Ld,
+    package: u64,
+    in dependency: Slice[u8],
+    in entries: Slice[ChunkSeq[u8]],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    for m in 0..l.mods.len() / MODULE {
+        if w(in l.mods.as_slice(), m *% MODULE) != package {
+            continue;
+        }
+        let (start, end) = source_range(in l, m);
+        let found = beyond(in l.t.as_slice()[start..end], in entries, in names);
+        if found.is_empty() {
+            continue;
+        }
+        let file = w(in l.mods.as_slice(), (m *% MODULE) +% MOD_FILE) *% FILE;
+        let display = tx(
+            in l,
+            w(in l.files.as_slice(), file),
+            w(in l.files.as_slice(), file +% FILE_DISPLAY_END),
+        );
+        message.extend(in "an effect row in ".as_bytes());
+        message.extend(in display.as_slice());
+        message.extend(in " names `".as_bytes());
+        message.extend(in found.as_slice());
+        if dependency.is_empty() {
+            message.extend(
+                in "`, which the package's `capability_ceiling` does not list".as_bytes(),
+            );
+        } else {
+            message.extend(in "`, which the `effects` of dependency ".as_bytes());
+            message.extend(in dependency);
+            message.extend(in " do not grant".as_bytes());
+        }
+        return message;
+    }
+    message
+}
+
+// The manifests and messages, in turn, of the packages with an effect row that
+// names a foreign capability past their own ceiling or past what a package that
+// depends on them grants.
+fn ceiling_errors(in l: Ld) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut errors = ChunkSeq::new[ChunkSeq[u8]]();
+    let names = foreign_names(in l);
+    for manifest in l.manifests {
+        let limits = bounds(in manifest.text.as_slice());
+        for limit in limits {
+            let dependency = limit.dependency.as_slice();
+            let mut package = manifest.package;
+            if !dependency.is_empty() {
+                match l.package_names.find_row(in dependency) {
+                    Option::Some(found) => {
+                        package = found;
+                    },
+                    Option::None => continue,
+                }
+            }
+            let message = row_past(
+                in l,
+                package,
+                in dependency,
+                in limit.entries.as_slice(),
+                in names.as_slice(),
+            );
+            if !message.is_empty() {
+                errors.push(copy(in manifest.shown.as_slice(), 0, manifest.shown.len()));
+                errors.push(sink message);
+            }
+        }
+    }
+    errors
+}
+
+fn check_ceilings(inout l: Ld) {
+    let errors = ceiling_errors(in l);
+    let mut shown = ChunkSeq::new[u8]();
+    let mut second = false;
+    for error in errors {
+        if second {
+            manifest_error(inout l, in shown.as_slice(), CEILING_EXCEEDED, in error.as_slice());
+        } else {
+            shown.clear();
+            shown.extend(in error.as_slice());
+        }
+        second = !second;
+    }
+}
+
+// Where the source of module `m` starts and ends in the arena.
+fn source_range(in l: Ld, m: u64) -> (u64, u64) {
+    let file = w(in l.mods.as_slice(), (m *% MODULE) +% MOD_FILE) *% FILE;
+    (w(in l.files.as_slice(), file +% FILE_TEXT), w(in l.files.as_slice(), file +% FILE_TEXT_END))
+}
+
 fn read_graph_internal(
     inout s: HostSession,
     in input: Slice[u8],
@@ -6057,6 +6267,7 @@ fn read_graph_internal(
     } else {
         NO_TESTS_PACKAGE
     };
+    check_ceilings(inout l);
     let graph = assembly_input(in l);
     if l.manifest_errors != 0 {
         let mut json: ChunkSeq[u8] = ChunkSeq::new[u8]();
