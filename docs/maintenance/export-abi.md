@@ -211,7 +211,7 @@ root module are an error.
 
 What is exportable:
 
-- Scalars: every integer kind (`u8 u16 u32 u64 usize i8 i16 i32 i64 isize`), `f64`, `bool` and `Unit`.
+- Scalars: every integer kind (`u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize`), `f32`, `f64`, `bool` and `Unit`.
 - Tuples, and non-generic `copy` structs and enums built from exportable types.
 - `Option[T]`, `Result[T, E]`, `ArithOverflow` and `RuntimeError`.
 - Effect rows that hold only unlabeled `Fail[E]` and imported `Ffi[Lib]`.
@@ -224,7 +224,8 @@ What is exportable:
   buffer of the library, which the callee owns and may keep in a returned
   handle), and `String` fields of handles.
 - Handle types (non-`copy` structs and enums, affine or linear), with
-  sequence, box, `Option` and nested handle fields.
+  sequence, box, `Option` and nested handle fields. A by-value handle
+  (`sink`) belongs to the callee, which frees what it holds.
 - With `abi 4`: `in` parameters of the library's `.vsys` extern types,
   lent by Rust.
 - Instances of generic functions.
@@ -232,9 +233,6 @@ What is exportable:
 Everything else is refused, with a message that names the function:
 
 - generic functions without an instance
-- a handle that owns a sequence or string, taken by value (`sink`): native
-  code does not free the sequences inside a dropped handle, so take it
-  `in` or `inout`
 - strings as sequence or slice elements, and `String` errors
 - a `Box[T]` as a parameter or result of its own (wrap it in a handle type)
 - any other effect, including capability effects and unlabeled rows
