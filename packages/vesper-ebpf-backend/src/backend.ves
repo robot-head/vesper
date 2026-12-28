@@ -45,7 +45,20 @@ use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::asm::{Asm, MapRow, asm_new, slot_off};
 use self::extra::{Extra, XEff, XFn, XOp, XParam, XWireField, XWireKind};
-use self::loops::{BPF_MAX_LOOPS, Loops, carried, find_loops, live_blocks, loops_new};
+use self::loops::{
+    BPF_MAX_LOOPS,
+    BRANCH_ELSE_WORD,
+    JUMP_ARGS_WORD,
+    Loops,
+    MATCH_ARMS_WORD,
+    WIDEN_U16,
+    WIDEN_U32,
+    WIDEN_U64,
+    carried,
+    find_loops,
+    live_blocks,
+    loops_new,
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -166,6 +179,8 @@ const H_RINGBUF_SUBMIT: i32 = 132;
 const H_RINGBUF_DISCARD: i32 = 133;
 // Every ring buffer helper takes flags, and none are used.
 const NO_RINGBUF_FLAGS: i32 = 0;
+// The words of one of `G.stubs`: its label, then the block it goes to.
+const STUB_WORDS: u64 = 2;
 // The code a `bpf_loop` callback records for an early `return`; the codes of
 // the loop's exits count from 1.
 const LOOP_RETURN: i32 = -1;
@@ -590,7 +605,7 @@ fn term_uses(in program: Program, block: BlockRow, inout r#out: ChunkSeq[u32]) {
     } else if block.term == Term::Jump {
         let n = program.op(inc(term_at));
         for k in 0..n {
-            r#out.push(pos32(in program, add(add(term_at, 2), k)));
+            r#out.push(pos32(in program, add(add(term_at, JUMP_ARGS_WORD), k)));
         }
     }
 }
@@ -1640,14 +1655,20 @@ fn map_effect(
     true
 }
 
+// The operations of a ring buffer effect.
+const RING_OUTPUT: Str = "output";
+const RING_RESERVE: Str = "reserve";
+const RING_SUBMIT: Str = "submit";
+const RING_DISCARD: Str = "discard";
+
 // Whether every operation of `decl` is a ring buffer's.
 fn ringbuf_shaped(in names: Names, in extra: Extra, decl: XEff) -> bool {
     for k in 0..decl.op_count {
         let op = extra.op(add(decl.op_start, k));
-        if !(is(in names, op.name, "output")
-            || is(in names, op.name, "reserve")
-            || is(in names, op.name, "submit")
-            || is(in names, op.name, "discard"))
+        if !(is(in names, op.name, RING_OUTPUT)
+            || is(in names, op.name, RING_RESERVE)
+            || is(in names, op.name, RING_SUBMIT)
+            || is(in names, op.name, RING_DISCARD))
         {
             return false;
         }
@@ -1708,17 +1729,17 @@ fn ringbuf_effect(
         let unit = is_unit_type(in ctx, op.result);
         let mut slot_ty: u32 = NONE32;
         let mut value_param: u64 = NONE64;
-        let ring_op = if is(in ctx.names, op.name, "output") && op.param_count == 1 && unit {
+        let ring_op = if is(in ctx.names, op.name, RING_OUTPUT) && op.param_count == 1 && unit {
             value_param = 0;
             MO_OUTPUT
-        } else if is(in ctx.names, op.name, "reserve") && op.param_count == 0 {
+        } else if is(in ctx.names, op.name, RING_RESERVE) && op.param_count == 0 {
             slot_ty = option_of(in ctx, in ctx.names, op.result);
             MO_RESERVE
-        } else if is(in ctx.names, op.name, "submit") && op.param_count == 2 && unit {
+        } else if is(in ctx.names, op.name, RING_SUBMIT) && op.param_count == 2 && unit {
             slot_ty = op_param(in extra, op, 0);
             value_param = 1;
             MO_SUBMIT
-        } else if is(in ctx.names, op.name, "discard") && op.param_count == 1 && unit {
+        } else if is(in ctx.names, op.name, RING_DISCARD) && op.param_count == 1 && unit {
             slot_ty = op_param(in extra, op, 0);
             MO_DISCARD
         } else {
@@ -1931,6 +1952,14 @@ fn data_field(
     program.inst(NONE64)
 }
 
+// The `BpfMapKind` constants a map effect's spec names.
+const KIND_HASH: Str = "BpfMapKind::Hash";
+const KIND_ARRAY: Str = "BpfMapKind::Array";
+const KIND_PERCPU_HASH: Str = "BpfMapKind::PerCpuHash";
+const KIND_PERCPU_ARRAY: Str = "BpfMapKind::PerCpuArray";
+const KIND_LRU_HASH: Str = "BpfMapKind::LruHash";
+const KIND_RINGBUF: Str = "BpfMapKind::RingBuf";
+
 // `map_spec`: the kind and size of a constant `BpfMapSpec` function, or
 // the reason it is not one.
 fn map_spec(
@@ -1983,17 +2012,17 @@ fn map_spec(
         return false;
     }
     let kind_name = pos32(in program, kind_inst.a);
-    kind = if is(in ctx.names, kind_name, "BpfMapKind::Hash") {
+    kind = if is(in ctx.names, kind_name, KIND_HASH) {
         MK_HASH
-    } else if is(in ctx.names, kind_name, "BpfMapKind::Array") {
+    } else if is(in ctx.names, kind_name, KIND_ARRAY) {
         MK_ARRAY
-    } else if is(in ctx.names, kind_name, "BpfMapKind::PerCpuHash") {
+    } else if is(in ctx.names, kind_name, KIND_PERCPU_HASH) {
         MK_PERCPU_HASH
-    } else if is(in ctx.names, kind_name, "BpfMapKind::PerCpuArray") {
+    } else if is(in ctx.names, kind_name, KIND_PERCPU_ARRAY) {
         MK_PERCPU_ARRAY
-    } else if is(in ctx.names, kind_name, "BpfMapKind::LruHash") {
+    } else if is(in ctx.names, kind_name, KIND_LRU_HASH) {
         MK_LRU_HASH
-    } else if is(in ctx.names, kind_name, "BpfMapKind::RingBuf") {
+    } else if is(in ctx.names, kind_name, KIND_RINGBUF) {
         MK_RINGBUF
     } else {
         txt(inout why, "unsupported map kind `");
@@ -3625,9 +3654,9 @@ fn emit_stubs(
         stubs
     }: G,
 ) -> bool {
-    for i in 0..(backend.stubs.len() / 2) {
-        let label = u64_at(in backend.stubs, i *% 2);
-        let target = u64_at(in backend.stubs, inc(i *% 2));
+    for i in 0..(backend.stubs.len() / STUB_WORDS) {
+        let label = u64_at(in backend.stubs, i *% STUB_WORDS);
+        let target = u64_at(in backend.stubs, inc(i *% STUB_WORDS));
         if !asm_err_bind(inout backend, label) || !edge(inout backend, target, NO_BLOCK) {
             return false;
         }
@@ -3847,9 +3876,9 @@ fn instruction(
             backend.asm.alu64(AluOp::Xor, R1, Operand::Imm(1));
         } else if is(in ctx.names, unary_op, "-") && rep == add8(REP_SCALAR, S_I64) {
             backend.asm.alu64(AluOp::Neg, R1, Operand::Imm(0));
-        } else if is(in ctx.names, unary_op, "widen_u16")
-            || is(in ctx.names, unary_op, "widen_u32")
-            || is(in ctx.names, unary_op, "widen_u64")
+        } else if is(in ctx.names, unary_op, WIDEN_U16)
+            || is(in ctx.names, unary_op, WIDEN_U32)
+            || is(in ctx.names, unary_op, WIDEN_U64)
         {
             let source = vrep(in backend, pos32(in program, inc(operand_at)));
             if source == add8(REP_SCALAR, S_U8) || source == add8(REP_SCALAR, S_BOOL) {
@@ -4397,7 +4426,7 @@ fn field_read(
     let mut offset: u64 = 0;
     let mut field = XWireField {
         name: 0,
-        kind: XWireKind::Bytes,
+        kind: XWireKind::XFieldBytes,
         offset: 0,
         width: 0,
         big: false,
@@ -4420,14 +4449,14 @@ fn field_read(
     }
     let slot = u32_at(in backend.local_slot, local_pos -% 1);
     match field.kind {
-        XWireKind::Bytes => true,
-        XWireKind::Nested => {
+        XWireKind::XFieldBytes => true,
+        XWireKind::XFieldNested => {
             ld_slot(inout backend, R1, slot);
             backend.asm.add_i(R1, wrapping_i32(wrapping_i64(offset)));
             st(inout backend, dest, R1);
             true
         },
-        XWireKind::Signed if field.width != 8 => {
+        XWireKind::XFieldSigned if field.width != 8 => {
             err_at(inout backend, R_OPERATION, s0, s1);
             txt(
                 inout backend.message,
@@ -4766,7 +4795,7 @@ fn terminator(
                     inout backend,
                     in ctx,
                     n32(loc_val(in backend, param_value)),
-                    pos32(in program, add(add(term_at, 2), k)),
+                    pos32(in program, add(add(term_at, JUMP_ARGS_WORD), k)),
                     parts,
                     s0,
                     s1,
@@ -4789,7 +4818,8 @@ fn terminator(
         } else {
             NO_BLOCK
         };
-        return edge(inout backend, program.op(add(term_at, 2)), fall) && emit_stubs(inout backend);
+        return edge(inout backend, program.op(add(term_at, BRANCH_ELSE_WORD)), fall)
+            && emit_stubs(inout backend);
     }
     if block.term == Term::Match {
         let v = pos32(in program, term_at);
@@ -4804,7 +4834,7 @@ fn terminator(
             return false;
         }
         let narms = program.op(inc(term_at));
-        let mut at = add(term_at, 2);
+        let mut at = add(term_at, MATCH_ARMS_WORD);
         for k in 0..narms {
             let last = inc(k) == narms;
             let pat = at;

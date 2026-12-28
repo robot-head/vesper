@@ -25,6 +25,22 @@ const BOUND_SUFFIX: Str = "_bound";
 const INCLUSIVE_TEST: Str = "<=";
 // No block.
 const NO_BLOCK: u64 = 18446744073709551615;
+// The largest count, which one more would wrap.
+const MOST_TRIPS: u64 = 18446744073709551615;
+// The front end's unsigned widenings, which keep the value.
+pub const WIDEN_U16: Str = "widen_u16";
+pub const WIDEN_U32: Str = "widen_u32";
+pub const WIDEN_U64: Str = "widen_u64";
+// Place IR record offsets: the name a `let` binds, from its instruction's
+// operands, and the high word of an integer literal, from its constant.
+const BIND_NAME_WORD: u64 = 4;
+const LITERAL_HIGH_WORD: u64 = 2;
+// Terminator operands: a jump's arguments follow its target and their count,
+// a branch's second target follows the condition and the first, and a match's
+// arms follow the value and their count.
+pub const JUMP_ARGS_WORD: u64 = 2;
+pub const BRANCH_ELSE_WORD: u64 = 2;
+pub const MATCH_ARMS_WORD: u64 = 2;
 
 // The `bpf_loop` regions of one function; loop `l` counts from 1, and
 // every list is indexed by `l - 1`.
@@ -131,7 +147,10 @@ impl Loops {
         deepest
     }
 
-    // The target blocks of the edges out of loop `l`, in block order.
+    // The target blocks of the edges out of loop `l`: those that leave early
+    // in block order, then where the finished range goes. The last takes the
+    // code 0 too, which the verifier sees when it explores a call that runs
+    // no iteration.
     pub fn exits(in self, l: u64) -> ChunkSeq[u64] {
         let mut targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for i in 0..self.exit_loops.len() {
@@ -182,10 +201,10 @@ fn successors(in program: Program, block: BlockRow, inout r#out: ChunkSeq[u64]) 
         r#out.push(program.op(term_at));
     } else if block.term == Term::Branch {
         r#out.push(program.op(inc(term_at)));
-        r#out.push(program.op(add(term_at, 2)));
+        r#out.push(program.op(add(term_at, BRANCH_ELSE_WORD)));
     } else if block.term == Term::Match {
         let narms = program.op(inc(term_at));
-        let mut at = add(term_at, 2);
+        let mut at = add(term_at, MATCH_ARMS_WORD);
         for k in 0..narms {
             let kind = program.op(at);
             let end = pattern_end(in program, at);
@@ -339,7 +358,10 @@ fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) 
     } else {
         inst
     };
-    if inst.op == Op::Const && program.op(inst.a) == Lit::Int && program.op(add(inst.a, 2)) == 0 {
+    if inst.op == Op::Const
+        && program.op(inst.a) == Lit::Int
+        && program.op(add(inst.a, LITERAL_HIGH_WORD)) == 0
+    {
         Option::Some(program.op(inc(inst.a)))
     } else {
         Option::None
@@ -348,7 +370,16 @@ fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) 
 
 // Whether `op` is an unsigned widening, which keeps the value.
 fn widening(in names: Names, op: u32) -> bool {
-    names.spells(op, in "widen_u32".as_bytes()) || names.spells(op, in "widen_u64".as_bytes())
+    names.spells(op, in WIDEN_U16.as_bytes())
+        || names.spells(op, in WIDEN_U32.as_bytes())
+        || names.spells(op, in WIDEN_U64.as_bytes())
+}
+
+// Whether `inst` is a `let` of the one name `name`.
+fn binds(in program: Program, inst: InstRow, name: u32) -> bool {
+    inst.op == Op::Bind
+        && program.op(inc(inst.a)) == Pat::Bind
+        && program.op(add(inst.a, BIND_NAME_WORD)) == widen_u64(name)
 }
 
 // The constant a `for`'s local `name` starts with, when the instruction
@@ -359,10 +390,7 @@ fn bound_constant(in program: Program, in names: Names, func: FnRow, name: u32) 
         let block = program.block(add(func.b0, b));
         for k in 0..block.ic {
             let inst = inst_of(in program, block, k);
-            if inst.op == Op::Bind
-                && program.op(inc(inst.a)) == Pat::Bind
-                && program.op(add(inst.a, 4)) == widen_u64(name)
-            {
+            if binds(in program, inst, name) {
                 value = program.op(inst.a);
             }
         }
@@ -406,7 +434,7 @@ fn for_range(in program: Program, in names: Names, func: FnRow, block: BlockRow)
         Option::Some(start) => match bound_constant(in program, in names, func, bound) {
             Option::Some(end) => {
                 let below = if end > start { end -% start } else { 0 };
-                let trips = if inclusive && end >= start {
+                let trips = if inclusive && end >= start && below < MOST_TRIPS {
                     add(below, 1)
                 } else {
                     below
@@ -512,10 +540,7 @@ fn declares(in program: Program, func: FnRow, in loops: Loops, l: u64, name: u32
         let block = program.block(add(func.b0, b));
         for k in 0..block.ic {
             let inst = inst_of(in program, block, k);
-            if inst.op == Op::Bind
-                && program.op(inc(inst.a)) == Pat::Bind
-                && program.op(add(inst.a, 4)) == widen_u64(name)
-            {
+            if binds(in program, inst, name) {
                 return true;
             }
         }
@@ -577,6 +602,9 @@ pub fn find_loops(
         let h = loops.header(l);
         loops.parents.push(innermost(in loops, h, l));
         let mut returns: u8 = 0;
+        // Where the header goes when the range is done.
+        let header = program.block(add(func.b0, h));
+        let done = program.op(add(header.ta, BRANCH_ELSE_WORD));
         for b in 0..func.bc {
             if !loops.holds(l, b) {
                 continue;
@@ -589,13 +617,15 @@ pub fn find_loops(
             }
             for e in u64_at(in edges.from, b)..u64_at(in edges.from, inc(b)) {
                 let target = u64_at(in edges.to, e);
-                if !loops.holds(l, target) && loops.exit_code(l, target) == 0 {
+                if !loops.holds(l, target) && target != done && loops.exit_code(l, target) == 0 {
                     loops.exit_loops.push(l);
                     loops.exit_targets.push(target);
                 }
             }
         }
         loops.returns.push(returns);
+        loops.exit_loops.push(l);
+        loops.exit_targets.push(done);
     }
     loops
 }
