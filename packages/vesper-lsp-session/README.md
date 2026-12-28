@@ -54,6 +54,20 @@ work allowance is counted exactly (a document that exhausts it gets
 bounded from above by tokens and bytes, so a document that could reach them
 is declined.
 
+### Definition across files
+
+The single-file checker does not judge a module that imports from another one,
+so `textDocument/definition` in a document of a package first asks
+`project_definition` (`project.ves`). It reads the written sources: a name a
+`use` brings in, `Type::member`, and the field or method of `value.name`,
+following the types that annotations, struct literals, return types, fields and
+variant payloads write, including what a call returns inside `Option` or
+`Result` when a pattern or `?` unwraps it. It runs again for each module the driver loads, from the
+package and from its path dependencies. It does not follow a type it would have
+to infer, such as a field declared with a type parameter. It reads no scoped
+`use model`, so a method call goes to the first `impl` of the type that declares
+the name.
+
 ### `sys module` documents
 
 A `.vsys` document is read by the `.vsys` reader (`@vesper/vsys`), not the
