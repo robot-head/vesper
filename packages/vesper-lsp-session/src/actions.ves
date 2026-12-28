@@ -9,9 +9,6 @@
 // (`prepare` then has no edit: no candidate, no action). A document
 // with checked lexical sugar matches can offer independent quick fixes.
 // Never send mutually exclusive choices as source.fixAll.
-//
-// A selection also gets the extract-function refactoring (extract.ves) when
-// the checker accepts both the document and the extracted form.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::interface_scalar_only;
 use @vesper/front::diag::diags_new;
@@ -27,10 +24,9 @@ use @vesper/lsp-features::{
 };
 use @vesper/lsp-features::json::{put, put_i64, put_string};
 use @vesper/lsp-features::nav::{cursor, index_new, put_source_range};
-use @vesper/lsp::commands::{SESSION_CODE_ACTIONS, get, int32, kind_is, token};
+use @vesper/lsp::commands::{SESSION_CODE_ACTIONS, get, kind_is, token};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, analysis_unavailable, document_uri, find_document, invalid_params};
-use self::extract::{KIND_EXTRACT, append_action, one_file_action};
 use self::lens::read_range;
 use self::navigation::snapshot_error;
 use self::publish::{DOCUMENT_BOUND_BYTES, Standing, analyze};
@@ -46,8 +42,6 @@ const MAX_ACTION_KIND_BYTES: u64 = 128;
 const KIND_QUICKFIX: Str = "quickfix";
 const KIND_FIX_ALL: Str = "source.fixAll.vesper";
 const DOT: u8 = 46;
-// `CodeActionTriggerKind.Invoked`: the user asked for the actions.
-const TRIGGER_INVOKED: i64 = 1;
 // The answer when no action is offered.
 const NO_ACTIONS: Str = "[]";
 // What `lint_source(.., true)` prints for a document with no finding and
@@ -72,16 +66,14 @@ fn kind_matches(in offered: Str, in requested: Slice[u8]) -> bool {
     o.len() == requested.len() || o.try_get(requested.len()) == Option::Some(DOT)
 }
 
-// The `quickfix`, `source.fixAll.vesper` and refactoring selection of
-// `context.only`: false with the parameter error in `result` when the filter
-// is malformed.
+// The `quickfix` and `source.fixAll.vesper` selection of `context.only`:
+// false with the parameter error in `result` when the filter is malformed.
 fn read_only(
     in doc: Doc,
     in body: Slice[u8],
     only: u64,
     inout quickfix: bool,
     inout fix_all: bool,
-    inout refactor: bool,
     inout result: ChunkSeq[u8],
 ) -> bool {
     if !kind_is(in doc, only, Kind::Array) {
@@ -122,9 +114,6 @@ fn read_only(
         }
         if kind_matches(in KIND_FIX_ALL, in requested.as_slice()) {
             fix_all = true;
-        }
-        if kind_matches(in KIND_EXTRACT, in requested.as_slice()) {
-            refactor = true;
         }
         j = token(in doc, j).next;
     }
@@ -250,9 +239,6 @@ pub struct PackageSelection {
     pub version: i64,
     pub first: u64,
     pub last: u64,
-    // The actions the request is for.
-    pub quickfix: bool,
-    pub extract: bool,
 }
 
 pub fn package_actions(
@@ -357,20 +343,10 @@ pub fn code_action_result(
     }
     let mut quickfix = true;
     let mut fix_all = false;
-    let mut refactor = true;
     let only = get(in doc, in body, context, in "only");
     if only != NO_TOKEN {
         quickfix = false;
-        refactor = false;
-        if !read_only(
-            in doc,
-            in body,
-            only,
-            inout quickfix,
-            inout fix_all,
-            inout refactor,
-            inout result,
-        ) {
+        if !read_only(in doc, in body, only, inout quickfix, inout fix_all, inout result) {
             return Answer::AnsError;
         }
     }
@@ -395,58 +371,45 @@ pub fn code_action_result(
     if selection != SELECTION_ACCEPTED {
         return Answer::AnsDeclined;
     }
-    if !quickfix && !fix_all && !refactor {
+    if !quickfix && !fix_all {
         result.truncate(0);
         result.extend(in NO_ACTIONS.as_bytes());
         return Answer::AnsResult;
     }
-    let mut first: u64 = 0;
-    let mut last: u64 = 0;
-    if text.len() <= DOCUMENT_BOUND_BYTES {
+    // A package buffer can use imports the isolated checker cannot see.
+    // Validate the request here, then let the live driver check the actual
+    // graph with the versioned, possibly unsaved buffer as its overlay.
+    if package_lookup && quickfix && text.len() <= DOCUMENT_BOUND_BYTES {
         let source = match String::from_utf8(in text) {
             Option::Some(v) => v,
             Option::None => return Answer::AnsDeclined,
         };
         let mut index = index_new(sink source, in default_index_limits());
-        if !cursor(
+        let mut first: u64 = 0;
+        let mut last: u64 = 0;
+        if cursor(
             inout index,
             word_u32(in positions[0..4], 0),
             word_u32(in positions[0..4], 1),
             inout first,
         )
-            || !cursor(
+            && cursor(
                 inout index,
                 word_u32(in positions[0..4], 2),
                 word_u32(in positions[0..4], 3),
                 inout last,
             )
         {
-            first = 0;
-            last = 0;
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in text);
+            selected = Option::Some(PackageSelection {
+                uri,
+                text: bytes,
+                version: found.version,
+                first,
+                last,
+            });
         }
-    }
-    let extract = refactor && first < last;
-    // A package buffer can use imports the isolated checker cannot see.
-    // Validate the request here, then let the live driver check the actual
-    // graph with the versioned, possibly unsaved buffer as its overlay.
-    // Checking a package takes long, so only a request the user made gets an
-    // extraction from it.
-    let invoked = only != NO_TOKEN
-        || int32(in doc, in body, get(in doc, in body, context, in "triggerKind"))
-            == Option::Some(TRIGGER_INVOKED);
-    let package_extract = extract && invoked;
-    if package_lookup && (quickfix || package_extract) && text.len() <= DOCUMENT_BOUND_BYTES {
-        let mut bytes = ChunkSeq::new[u8]();
-        bytes.extend(in text);
-        selected = Option::Some(PackageSelection {
-            uri,
-            text: bytes,
-            version: found.version,
-            first,
-            last,
-            quickfix,
-            extract: package_extract,
-        });
         return Answer::AnsDeclined;
     }
     let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
@@ -457,17 +420,8 @@ pub fn code_action_result(
         Option::Some(v) => v,
         Option::None => return Answer::AnsDeclined,
     };
-    let mut refactoring = ChunkSeq::new[u8]();
-    if extract {
-        one_file_action(
-            in source.as_str(),
-            in uri.as_slice(),
-            found.version,
-            first,
-            last,
-            inout refactoring,
-        );
-    }
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
     if quickfix
         && sugar_actions(
             in text,
@@ -477,18 +431,8 @@ pub fn code_action_result(
             inout result,
         )
     {
-        append_action(inout result, in refactoring.as_slice());
         return Answer::AnsResult;
     }
-    // A refactoring stands whatever else could not be answered.
-    if !refactoring.is_empty() || (!quickfix && !fix_all) {
-        result.truncate(0);
-        result.extend(in NO_ACTIONS.as_bytes());
-        append_action(inout result, in refactoring.as_slice());
-        return Answer::AnsResult;
-    }
-    let mut count: u64 = 0;
-    let mut fields = ChunkSeq::new[u8]();
     if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
         return Answer::AnsDeclined;
     }

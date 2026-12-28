@@ -145,7 +145,7 @@ use super::build::{
     park_build_frame,
 };
 use super::schema_build::check_schema_package;
-use super::single::{package_new, package_remove, scratch_directory};
+use super::single::{in_source_file, package_new, package_remove, scratch_directory};
 use super::verified::build_verified;
 use super::wasm::build_wasm;
 
@@ -268,6 +268,19 @@ fn clif_request_path(in scratch: Slice[u8]) -> ChunkSeq[u8] eff [NativeFs] {
     path
 }
 
+// A back end's `message` about the package at `root`: when the input is a
+// source file, the package is its one module and locations name the file.
+fn in_input(in o: Options, in root: Slice[u8], in message: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    if is_dir_path(in input.as_slice()) {
+        let mut same = ChunkSeq::new[u8]();
+        same.extend(in message);
+        return same;
+    }
+    in_source_file(in message, in root, in input.as_slice())
+}
+
 fn emit_native_from_root(
     inout s: HostSession,
     in o: Options,
@@ -294,15 +307,16 @@ fn emit_native_from_root(
         let built = clif_from_request(in request_path);
         remove_file_quietly(in request_path);
         if built.reason != OBJECT_BUILT {
+            let located = in_input(in o, in root, in built.error.as_slice());
             if built.reason == OBJECT_FINDINGS {
-                print(stderr_stream(), in built.error.as_slice());
+                print(stderr_stream(), in located.as_slice());
                 return VERIFICATION_FAILED;
             }
             if built.reason == STEP_IO {
                 return object_write_error(in request_path);
             }
-            if !built.error.is_empty() {
-                return error(in built.error.as_slice());
+            if !located.is_empty() {
+                return error(in located.as_slice());
             }
             return error(in CLIF_FAILED.as_bytes());
         }
@@ -316,14 +330,15 @@ fn emit_native_from_root(
     let built = object_from_request(in request_path);
     if built.reason != OBJECT_BUILT {
         remove_file_quietly(in request_path);
+        let located = in_input(in o, in root, in built.error.as_slice());
         if built.reason == OBJECT_FINDINGS {
-            print(stderr_stream(), in built.error.as_slice());
+            print(stderr_stream(), in located.as_slice());
             return VERIFICATION_FAILED;
         }
         if built.reason == STEP_IO {
             return object_write_error(in request_path);
         }
-        return error(in built.error.as_slice());
+        return error(in located.as_slice());
     }
     0
 }
@@ -359,7 +374,8 @@ fn emit_verified_module(
                         remove_file_quietly(in plan_path.as_slice());
                     }
                 } else if built.reason == OBJECT_FINDINGS {
-                    print(stderr_stream(), in built.error.as_slice());
+                    let located = in_input(in o, in root.as_slice(), in built.error.as_slice());
+                    print(stderr_stream(), in located.as_slice());
                     status = Option::Some(VERIFICATION_FAILED);
                 }
             }
@@ -926,8 +942,9 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
         in o,
         inout unlowered,
     );
+    let located = in_input(in o, in root.as_slice(), in text.as_slice());
     package_remove(in root.as_slice());
-    evaluation_result(ok, sink text)
+    evaluation_result(ok, sink located)
 }
 
 // The session's `step_run`, then `run_objects` for a program with `dyn`
@@ -981,7 +998,8 @@ fn run_objects(in s: HostSession, in o: Options) -> i64
     if unlowered {
         return pass_failed(in s, fail_code());
     }
-    evaluation_result(ok, sink text)
+    let located = in_input(in o, in root.as_slice(), in text.as_slice());
+    evaluation_result(ok, sink located)
 }
 
 // 0 when the Stage 2 typer accepts the package at `path`; else the exit code
