@@ -4542,6 +4542,28 @@ fn analyze_pass(
     native_regions: bool,
     lexical_sugar_edits: bool,
 ) -> PassResult {
+    let mut pass = analyze_written(
+        in bytes,
+        in levels,
+        semver_safe,
+        native_regions,
+        lexical_sugar_edits,
+    );
+    if !pass.declined && pass.error.as_bytes().is_empty() {
+        report_sugar_uses(in bytes, in levels, inout pass);
+    }
+    pass
+}
+
+// `analyze_pass` before the sugar uses, which the analyzed module no longer
+// holds.
+fn analyze_written(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    semver_safe: bool,
+    native_regions: bool,
+    lexical_sugar_edits: bool,
+) -> PassResult {
     if bytes.len() > MAX_SOURCE_BYTES {
         return empty_pass(true, String::new());
     }
@@ -6595,7 +6617,6 @@ pub fn analyze_source(
     if !pass.error.as_bytes().is_empty() {
         return failed_run(in pass.error.as_str());
     }
-    report_sugar_uses(in bytes, in levels, inout pass);
     let mut layout = empty_layout();
     let stdout = render_report(
         inout layout,
@@ -7043,7 +7064,6 @@ fn lint_prepare_target_mode(
             return failed_run(in "lint could not parse the source within the frontend limits");
         }
     }
-    report_sugar_uses(in bytes, in levels.as_slice(), inout before);
     prepare_lint_pass(
         in bytes,
         json,
@@ -8864,14 +8884,53 @@ test {
     fn test_disallowed_macros_reports_each_sugar_use() -> bool {
         let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(ok: bool) {\n    unless ok { ping(); }\n}";
         let config = "[lints.vesper]\ndisallowed_macros = \"warn\"\n[lints.settings]\ndisallowed-macros = [\"unless\", \"twice\"]";
-        // An expression sugar is used in the middle of a statement.
-        let nested = "sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; $n } } }\nfn f(x: u64) -> u64 {\n    let a = twice x {};\n    a\n}";
+        // The unrelated repair rechecks the candidate, which keeps the use.
+        let repaired = "sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; $n } } }\ncopy struct Pair { a: u64 }\nfn f(x: u64) -> Pair {\n    let a = twice x {};\n    Pair { a: a }\n}";
         let report = lint_prepare(in source.as_bytes(), true, in config, false);
-        let second = lint_prepare(in nested.as_bytes(), true, in config, false);
+        let fixed = lint_prepare(in repaired.as_bytes(), true, in config, true);
         !report.declined
             && contains(in report.stdout.as_slice(), in "this sugar (disallowed_macros)")
-            && !second.declined
-            && contains(in second.stdout.as_slice(), in "this sugar (disallowed_macros)")
+            && !fixed.declined
+            && contains(in fixed.stdout.as_slice(), in "\"changed\": true")
+            && contains(in fixed.stdout.as_slice(), in "this sugar (disallowed_macros)")
+    }
+
+    // The uses of the sugar `pick` that `source` writes.
+    fn pick_uses(in source: Str) -> u64 {
+        let levels = handle Fail[LintFail] in {
+            read_hierarchical_policy(
+                in "[lints.settings]\ndisallowed-macros = [\"pick\"]",
+            )
+        } with {
+            raise(_, _) => ChunkSeq::new[u64](),
+        };
+        let mut diagnostics = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diagnostics);
+        listed_sugar_uses(in tokens, in source.as_bytes(), in levels.as_slice()).len()
+    }
+
+    fn test_listed_sugar_uses_reads_each_phrase_shape() -> bool {
+        pick_uses(in "fn f() {\n    pick x {}\n}") == 1
+            && pick_uses(in "fn f() {\n    pick(x) { y };\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick x {};\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick { x };\n}") == 1
+            && pick_uses(in "fn f() {\n    g(a, pick(k) { x })\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = y + pick{ x };\n}") == 1
+    }
+
+    fn test_listed_sugar_uses_leaves_a_variable_of_the_name() -> bool {
+        pick_uses(in "fn f() {\n    if let Option::Some(v) = pick {\n        v\n    }\n}") == 0
+            && pick_uses(
+                in "fn f() {\n    while let Option::Some(v) = pick {\n        v\n    }\n}",
+            )
+                == 0
+            && pick_uses(in "fn f() {\n    if a == pick {\n        1\n    }\n}") == 0
+            && pick_uses(in "fn f(pick: u64) -> u64 {\n    pick as u64\n}") == 0
+            && pick_uses(
+                in "fn f(pick: u64) -> u64 {\n    let b = S { pick: pick };\n    g(b.pick, pick) + pick\n}",
+            )
+                == 0
+            && pick_uses(in "sugar pick: tag_expr { rule (pick{ $p:block }) => { $p } }") == 0
     }
 
     fn test_transactional_fix_l0102_l0104_l0621_and_comments() -> bool {
