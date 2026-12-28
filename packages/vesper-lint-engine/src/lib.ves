@@ -3002,14 +3002,19 @@ fn add_catalog_finding(
 fn report_sugar_uses(
     in bytes: Slice[u8],
     in levels: Slice[u64],
-    inout pass.{denied, excluded_bodies, items, strings, suppressed}: PassResult,
+    inout pass.{declined, denied, excluded_bodies, items, strings, suppressed}: PassResult,
 ) {
     if !lint_lists(in levels) {
         return;
     }
-    let mut diagnostics = diags_new();
-    let tokens = lex_raw(in bytes, inout diagnostics);
-    let uses = listed_sugar_uses(in tokens, in bytes, in levels);
+    // A scan cut short by a limit would pass a source that uses a listed sugar.
+    let uses = match listed_sugar_uses(in bytes, in levels) {
+        Option::Some(uses) => uses,
+        Option::None => {
+            pass.declined = true;
+            return;
+        },
+    };
     if uses.is_empty() {
         return;
     }
@@ -8896,7 +8901,7 @@ test {
     }
 
     // The uses of the sugar `pick` that `source` writes.
-    fn pick_uses(in source: Str) -> u64 {
+    fn pick_uses_in(in source: Slice[u8]) -> u64 {
         let levels = handle Fail[LintFail] in {
             read_hierarchical_policy(
                 in "[lints.settings]\ndisallowed-macros = [\"pick\"]",
@@ -8904,9 +8909,24 @@ test {
         } with {
             raise(_, _) => ChunkSeq::new[u64](),
         };
-        let mut diagnostics = diags_new();
-        let tokens = lex_raw(in source.as_bytes(), inout diagnostics);
-        listed_sugar_uses(in tokens, in source.as_bytes(), in levels.as_slice()).len()
+        match listed_sugar_uses(in source, in levels.as_slice()) {
+            Option::Some(uses) => uses.len(),
+            Option::None => 0,
+        }
+    }
+
+    fn pick_uses(in source: Str) -> u64 {
+        pick_uses_in(in source.as_bytes())
+    }
+
+    // Enough quoted operators to spend the source lexer's diagnostic budget.
+    fn test_listed_sugar_uses_reads_past_infix_declarations() -> bool {
+        let mut source = String::new();
+        for _ in 0..100 {
+            source.push_str(in "sugar p: infix(`|>`, pipeline, left) {}\n");
+        }
+        source.push_str(in "fn f() {\n    pick x {}\n}");
+        pick_uses_in(in source.as_bytes()) == 1
     }
 
     fn test_listed_sugar_uses_reads_each_phrase_shape() -> bool {
@@ -8916,6 +8936,9 @@ test {
             && pick_uses(in "fn f() {\n    let a = pick { x };\n}") == 1
             && pick_uses(in "fn f() {\n    g(a, pick(k) { x })\n}") == 1
             && pick_uses(in "fn f() {\n    let a = y + pick{ x };\n}") == 1
+            && pick_uses(in "fn f() {\n    return pick sink x {}\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick inout x {};\n}") == 1
+            && pick_uses(in "fn f() {\n    let a = pick in x {};\n}") == 1
     }
 
     fn test_listed_sugar_uses_leaves_a_variable_of_the_name() -> bool {
@@ -8925,6 +8948,7 @@ test {
             )
                 == 0
             && pick_uses(in "fn f() {\n    if a == pick {\n        1\n    }\n}") == 0
+            && pick_uses(in "fn f() {\n    for pick in x {}\n}") == 0
             && pick_uses(in "fn f(pick: u64) -> u64 {\n    pick as u64\n}") == 0
             && pick_uses(
                 in "fn f(pick: u64) -> u64 {\n    let b = S { pick: pick };\n    g(b.pick, pick) + pick\n}",

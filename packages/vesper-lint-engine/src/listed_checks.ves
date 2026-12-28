@@ -4,6 +4,7 @@ use @vesper/ast::{Ast, EX_CALL, EX_FIELD, ExprNode, FnNode, expr_at, list_at, li
 use @vesper/check-data::types::TyKind;
 use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
     k_at,
     k_byte,
@@ -41,7 +42,7 @@ use @vesper/front::kinds::{
     k_upper,
     k_with,
 };
-use @vesper/front::lex::token_end;
+use @vesper/front::lex::{lex_sugar_raw_with_limits, max_diagnostics, max_tokens, token_end};
 use @vesper/lint::checks::CheckedRule;
 use @vesper/lint::policy::{Listed, lint_listed, lint_lists};
 use @vesper/lint::restriction::GroupRestriction;
@@ -62,6 +63,7 @@ use self::pedantic_util::{
     token_bytes_are,
     type_of,
 };
+use self::preflight::MAX_SOURCE_BYTES;
 use self::restriction_text::{matching, owner};
 
 // Between the parts of a written path.
@@ -69,6 +71,8 @@ const PATH: Str = "::";
 // Parts a package's scope from its name.
 const SCOPE_SLASH: Str = "/";
 const CAST_WORD: Str = "as";
+const RULE_WORD: Str = "rule";
+const WHILE_WORD: Str = "while";
 const RENAMED: Str = " as ";
 // Stands in a prefix where a group opens; no path holds it.
 const GROUP_OPEN: Str = "{";
@@ -445,16 +449,23 @@ fn opens_sugar(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
         && !token_bytes_are(in tokens, in bytes, next, CAST_WORD)
 }
 
-// Whether the word at `at` is followed by a name or a literal. Only a sugar
-// phrase reads so in the middle of an expression.
+// Whether the word at `at` is followed by a name, a literal or a mode word.
+// Only a sugar phrase reads so in the middle of an expression. `in` also ends
+// the pattern of a `for`, so it counts only where a value is read.
 fn takes_operand(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
     if token_kind(in tokens, at) != k_lower() {
         return false;
     }
     let next = next_significant(in tokens, at +% 1);
-    next < tokens.start.len()
-        && names_value(token_kind(in tokens, next))
-        && !token_bytes_are(in tokens, in bytes, next, CAST_WORD)
+    if next >= tokens.start.len() || token_bytes_are(in tokens, in bytes, next, CAST_WORD) {
+        return false;
+    }
+    let kind = token_kind(in tokens, next);
+    names_value(kind)
+        || kind == k_inout()
+        || kind == k_out()
+        || kind == k_sink()
+        || (kind == k_in() && reads_value(in tokens, in bytes, at))
 }
 
 // Whether the `=` at `eq` ends the pattern of an `if let` or a `while let`,
@@ -467,13 +478,28 @@ fn let_header(in tokens: Tokens, in bytes: Slice[u8], eq: u64) -> bool {
         if kind == k_let() {
             let head = previous_significant(in tokens, at);
             return token_kind(in tokens, head) == k_if()
-                || token_bytes_are(in tokens, in bytes, head, "while");
+                || token_bytes_are(in tokens, in bytes, head, WHILE_WORD);
         }
         if kind == k_semi() {
             break;
         }
     }
     false
+}
+
+// Whether the word at `at` stands where a value is read, which the header of
+// an `if let` or a `while let` body is not.
+fn reads_value(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
+    let before = previous_significant(in tokens, at);
+    let kind = token_kind(in tokens, before);
+    if kind == k_eq() {
+        return !let_header(in tokens, in bytes, before);
+    }
+    kind == k_l_paren()
+        || kind == k_comma()
+        || kind == k_l_bracket()
+        || kind == k_fat_arrow()
+        || kind == k_return()
 }
 
 // Whether the word at `at` starts a phrase whose first operand is a block: a
@@ -486,26 +512,15 @@ fn takes_block(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> bool {
     if next >= tokens.start.len() || token_kind(in tokens, next) != k_l_brace() {
         return false;
     }
-    let before = previous_significant(in tokens, at);
-    let kind = token_kind(in tokens, before);
-    if token_end(in tokens, at) == tokens_start(in tokens, next) {
-        return true;
-    }
-    if kind == k_eq() {
-        return !let_header(in tokens, in bytes, before);
-    }
-    kind == k_l_paren()
-        || kind == k_comma()
-        || kind == k_l_bracket()
-        || kind == k_fat_arrow()
-        || kind == k_return()
+    token_end(in tokens, at) == tokens_start(in tokens, next)
+        || reads_value(in tokens, in bytes, at)
 }
 
 // The `)` that ends the pattern of the sugar rule `at` begins, or `at`. A
 // pattern's words are the shape a sugar declares, not uses of one.
 fn past_rule_pattern(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> u64 {
     let open = next_significant(in tokens, at +% 1);
-    if !token_bytes_are(in tokens, in bytes, at, "rule")
+    if !token_bytes_are(in tokens, in bytes, at, RULE_WORD)
         || open >= tokens.start.len()
         || token_kind(in tokens, open) != k_l_paren()
     {
@@ -520,12 +535,23 @@ fn past_rule_pattern(in tokens: Tokens, in bytes: Slice[u8], at: u64) -> u64 {
     }
 }
 
-/// The words that use a sugar `disallowed-macros` lists.
+/// The words of `bytes` that use a sugar `disallowed-macros` lists, or None
+/// when the source passes a lexer limit.
 pub fn listed_sugar_uses(
-    in tokens: Tokens,
     in bytes: Slice[u8],
     in levels: Slice[u64],
-) -> ChunkSeq[IdiomFinding] {
+) -> Option[ChunkSeq[IdiomFinding]] {
+    let mut diagnostics = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in bytes,
+        inout diagnostics,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected || tokens.limited {
+        return Option::None;
+    }
     let mut r#out = ChunkSeq::new[IdiomFinding]();
     let mut at = next_significant(in tokens, 0);
     while at < tokens.start.len() {
@@ -538,7 +564,7 @@ pub fn listed_sugar_uses(
         }
         at = next_significant(in tokens, past_rule_pattern(in tokens, in bytes, at) +% 1);
     }
-    r#out
+    Option::Some(r#out)
 }
 
 /// The listed paths the source writes.
