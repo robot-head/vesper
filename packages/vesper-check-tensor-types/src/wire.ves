@@ -615,6 +615,16 @@ fn put_padding(inout r#out: ChunkSeq[u8], offset: u64, align: u64) {
     r#out.push(CLOSE_BRACKET_CHAR);
 }
 
+// For editors, a field's half-open byte range in its declaring wire
+// struct. Both indices are independent of the checker's name interner.
+// Nested fields get their own rows when visiting their declaration.
+pub copy struct WireMember {
+    pub declaration_start: u64,
+    pub index: u64,
+    pub offset: u64,
+    pub end: u64,
+}
+
 // What `visit` answers: the size and alignment of a layout.
 copy struct Visited {
     ok: bool,
@@ -635,6 +645,8 @@ fn visit(
     inout visiting: ChunkSeq[u32],
     inout budget: u64,
     inout message: ChunkSeq[u8],
+    record: bool,
+    inout members: ChunkSeq[WireMember],
 ) -> Visited {
     if seen_name(in visiting, name) {
         put_layout_head(in state, name, 0, false, inout message);
@@ -672,6 +684,11 @@ fn visit(
     visiting.push(name);
     let first = u64_at(in l.first, at);
     let count = u64_at(in l.count, at);
+    let declaration_start = if record {
+        u64_at(in l.span_starts, span_row(in l, name))
+    } else {
+        0
+    };
     let mut size: u64 = 0;
     let mut align: u64 = 1;
     for k in 0..count {
@@ -710,6 +727,8 @@ fn visit(
                 inout visiting,
                 inout budget,
                 inout message,
+                false,
+                inout members,
             );
             if !nested.ok {
                 return visit_failed();
@@ -725,6 +744,14 @@ fn visit(
             put_layout_head(in state, name, field, true, inout message);
             put_padding(inout message, size, field_align);
             return visit_failed();
+        }
+        if record {
+            members.push(WireMember {
+                declaration_start,
+                index: k,
+                offset: size,
+                end: add(size, field_size),
+            });
         }
         size = add(size, field_size);
         if field_align > align {
@@ -786,6 +813,17 @@ fn wire_diag(
 // False when a field type is one this port cannot print in its message (the
 // caller declines).
 pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
+    let (checked, _) = check_layouts(inout state, inout ctx, in ast, false);
+    checked
+}
+
+pub fn check_layouts(
+    inout state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    record: bool,
+) -> (bool, ChunkSeq[WireMember]) {
+    let mut members = ChunkSeq::new[WireMember]();
     let mut l = layouts_new();
     let mut diagnosed = diagnose_const_writes(inout state, in ast);
     for i in 0..ast.m_items.len() {
@@ -819,7 +857,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
                 let mut error = take_vector[u8](inout state.vectors.bytes);
                 let layout = field_layout(in state, in ctx, in ast, field.ty, inout error);
                 if layout.status == FIELD_DECLINED {
-                    return false;
+                    return (false, members);
                 }
                 if layout.status == FIELD_ERROR {
                     let mut message = ChunkSeq::new[u8]();
@@ -847,7 +885,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         l.count.push(count);
     }
     if diagnosed {
-        return true;
+        return (true, members);
     }
     // `Registry::new`: the first repeated declaration.
     for i in 0..l.names.len() {
@@ -865,7 +903,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
                     in message,
                 );
                 return_vector[u8](inout state.vectors.bytes, sink message);
-                return true;
+                return (true, members);
             }
         }
     }
@@ -890,9 +928,20 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         let mut visiting = take_vector[u32](inout state.vectors.ids);
         let mut budget: u64 = LAYOUT_FIELD_BUDGET;
         let mut message = take_vector[u8](inout state.vectors.bytes);
-        let layout = visit(in state, in l, name, inout visiting, inout budget, inout message);
+        let before = members.len();
+        let layout = visit(
+            in state,
+            in l,
+            name,
+            inout visiting,
+            inout budget,
+            inout message,
+            record,
+            inout members,
+        );
         return_vector[u32](inout state.vectors.ids, sink visiting);
         if !layout.ok {
+            members.truncate(before);
             let row = span_row(in l, name);
             wire_diag(
                 inout state,
@@ -931,7 +980,7 @@ pub fn check_wires(inout state: St, inout ctx: Cx, in ast: Ast) -> bool {
         }
     }
     return_vector[u32](inout state.vectors.ids, sink order);
-    true
+    (true, members)
 }
 
 fn bool_at(in values: Slice[bool], i: u64) -> bool {

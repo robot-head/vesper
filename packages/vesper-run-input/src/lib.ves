@@ -233,31 +233,44 @@ fn whole_program_needs_sites(
 // scan. A computed call target can escape this graph, so keep the whole
 // program check when an indirect call is reachable.
 fn has_sites(in p: Program, in names: Names, entry: u32, in sites: Sites) -> bool {
+    let roots: [u32; 1] = [entry];
+    missing_sites(in p, in names, in roots[0..1], in sites)
+}
+
+// A merged doctest module has several independent roots. Visit the union
+// of their call graphs so a later entry can require a handler even if the
+// first one is pure. Each function still enters the worklist just once.
+fn missing_sites(in p: Program, in names: Names, in roots: Slice[u32], in sites: Sites) -> bool {
     let mut rows = ChunkSeq::new[u32]();
     rows.resize(names.len(), 0);
     for i in 0..p.fn_count() {
         // The evaluator indexes function rows by symbol, plus one for presence.
         let _ = rows.try_set(w(p.function(i).name), n32(inc(i)));
     }
-    let entry_slot = u32_at(in rows, w(entry));
-    if entry_slot == 0 {
-        return whole_program_needs_sites(in p, in names, in rows, in sites);
-    }
-    let views = view_binds(in p, in names);
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(p.fn_count(), false);
     let mut todo = ChunkSeq::new[u64]();
-    let first = w(entry_slot) -% 1;
-    let _ = seen.try_set(first, true);
     todo.resize(p.fn_count(), 0);
-    let _ = todo.try_set(0, first);
-    let mut top: u64 = 1;
+    let mut top: u64 = 0;
+    for root in roots {
+        let slot = u32_at(in rows, w(root));
+        if slot == 0 {
+            return whole_program_needs_sites(in p, in names, in rows, in sites);
+        }
+        let row = w(slot) -% 1;
+        if !seen.try_get(row).unwrap_or(true) {
+            let _ = seen.try_set(row, true);
+            let _ = todo.try_set(top, row);
+            top = inc(top);
+        }
+    }
+    let views = view_binds(in p, in names);
     loop {
         if top == 0 {
             return false;
         }
         top = top -% 1;
-        let fi = todo.try_get(top).unwrap_or(first);
+        let fi = todo.try_get(top).unwrap_or(0);
         let f = p.function(fi);
         for bi in f.b0..add(f.b0, f.bc) {
             let b = p.block(bi);
@@ -659,21 +672,22 @@ fn lowered_source_words(
 
 fn checked_words(inout l: L, in entry: Str, fuel: u64, inout why: u64) -> Option[ChunkSeq[u64]] {
     let bindings = empty_bindings();
-    checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why)
+    let roots: [u32; 1] = [l.ctx.names.intern(in entry.as_bytes())];
+    checked_words_with_bindings(inout l, in roots[0..1], fuel, in bindings, inout why)
 }
 
 fn checked_words_with_bindings(
     inout l: L,
-    in entry: Str,
+    in roots: Slice[u32],
     fuel: u64,
     in bindings: Bindings,
     inout why: u64,
 ) -> Option[ChunkSeq[u64]] {
     let mut sites = empty_sites();
-    let entry_name = l.ctx.names.intern(in entry.as_bytes());
-    if bindings.has_sites() || has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
+    let entry_name = roots.try_get(0)?;
+    if bindings.has_sites() || missing_sites(in l.program, in l.ctx.names, in roots, in sites) {
         sites = effect_sites_with_bindings(inout l, in bindings);
-        if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
+        if missing_sites(in l.program, in l.ctx.names, in roots, in sites) {
             why = WHY_SITES;
             return Option::None;
         }
@@ -796,13 +810,25 @@ pub fn checked_ir_bytes(
     fuel: u64,
     in bindings: Bindings,
 ) -> Result[ChunkSeq[u8], ObservedOutput] {
+    let roots: [u32; 1] = [l.ctx.names.intern(in entry.as_bytes())];
+    checked_ir_module(inout l, in roots[0..1], fuel, in bindings)
+}
+
+// Encode a single checked execution image for the given lowered symbols.
+// The first symbol remains the default for ordinary single-entry drivers.
+pub fn checked_ir_module(
+    inout l: L,
+    in roots: Slice[u32],
+    fuel: u64,
+    in bindings: Bindings,
+) -> Result[ChunkSeq[u8], ObservedOutput] {
     if bindings.tables.is_empty()
         && holds_dyn_value(in l.program, in l.ctx.types, l.ctx.world.k.dyn_)
     {
         return Result::Err(declined_observed(in MISSING_RUNTIME_ROWS));
     }
     let mut why = WHY_LOWERING;
-    match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {
+    match checked_words_with_bindings(inout l, in roots, fuel, in bindings, inout why) {
         Option::Some(checked) => {
             let mut words = checked;
             let atomic = prelude_atomic_present(in l.ctx);

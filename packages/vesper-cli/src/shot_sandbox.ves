@@ -1,0 +1,226 @@
+// Execution boundary for a checked, merged Codex module. No host imports
+// or ambient I/O are available. Only the named virtual devices can resume
+// a suspended linear operation. An unrecognized operation fails closed.
+use @vesper/check-data::names::Names;
+use @vesper/run::{
+    K_U64,
+    M,
+    RUN_OK,
+    STOP_CALL,
+    STOP_DECLINED,
+    int_val,
+    resume_operation,
+    task_begin_entry,
+    task_continue,
+    task_entry_arity,
+    task_result,
+    task_start,
+};
+use @vesper/sim-driver::doctest::{DeviceOp, Journal, Sandbox, finish, journal, perform, start};
+use @vesper/test-runner::doctest::{device_clock, device_disk, device_net};
+use @vesper/test-runner::words::{put_text, put_word};
+
+const CLOCK: Str = "Clock";
+const NET: Str = "Net";
+const DISK: Str = "Disk";
+const NOW: Str = "now";
+const SLEEP: Str = "sleep";
+const SEND: Str = "send";
+const RECEIVE: Str = "recv";
+const WRITE: Str = "write";
+const READ: Str = "read";
+const FLUSH: Str = "flush";
+const NAME_SEPARATOR: u8 = 0;
+const NO_SYMBOL: u32 = 4294967295;
+const TWO_ARGUMENTS: u64 = 2;
+const REPLAY_ERROR: Str = "SimPulse journal replay failed";
+const DEVICE_ERROR: Str = "unsupported or over-budget SimPulse operation";
+const TASK_ERROR: Str = "unsupported doctest execution";
+const ENTRY_ERROR: Str = "the doctest entry must take no arguments";
+const RESULT_ERROR: Str = "repeated results differ";
+
+pub const EXAMPLE_SEED: u64 = 0x5EED_CAFE;
+
+pub fn all_devices() -> u64 {
+    device_clock() | device_net() | device_disk()
+}
+
+// The Codex generator needs a counted row of names, while the task
+// interface takes the same names separated by NUL bytes.
+pub fn put_devices(inout buf: ChunkSeq[u8], devices: u64) {
+    let mut count: u64 = 0;
+    if (devices & device_clock()) != 0 {
+        count = count +% 1;
+    }
+    if (devices & device_net()) != 0 {
+        count = count +% 1;
+    }
+    if (devices & device_disk()) != 0 {
+        count = count +% 1;
+    }
+    put_word(inout buf, count);
+    if (devices & device_clock()) != 0 {
+        put_text(inout buf, in CLOCK.as_bytes());
+    }
+    if (devices & device_net()) != 0 {
+        put_text(inout buf, in NET.as_bytes());
+    }
+    if (devices & device_disk()) != 0 {
+        put_text(inout buf, in DISK.as_bytes());
+    }
+}
+
+fn names(devices: u64) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    if (devices & device_clock()) != 0 {
+        buf.extend(in CLOCK.as_bytes());
+        buf.push(NAME_SEPARATOR);
+    }
+    if (devices & device_net()) != 0 {
+        buf.extend(in NET.as_bytes());
+        buf.push(NAME_SEPARATOR);
+    }
+    if (devices & device_disk()) != 0 {
+        buf.extend(in DISK.as_bytes());
+    }
+    buf
+}
+
+fn error(in text: Str) -> ChunkSeq[u8] {
+    let mut msg = ChunkSeq::new[u8]();
+    msg.extend(in text.as_bytes());
+    msg
+}
+
+// Use the same operation table to validate the checked signatures and
+// dispatch a suspended call. Symbol IDs are local to each representation.
+pub fn device_op(in table: Names, effect: u32, op: u32) -> Option[(u8, u64)] {
+    if table.spells(effect, in CLOCK.as_bytes()) {
+        if table.spells(op, in NOW.as_bytes()) {
+            return Option::Some((DeviceOp::Now, 0));
+        }
+        if table.spells(op, in SLEEP.as_bytes()) {
+            return Option::Some((DeviceOp::Sleep, 1));
+        }
+    } else if table.spells(effect, in NET.as_bytes()) {
+        if table.spells(op, in SEND.as_bytes()) {
+            return Option::Some((DeviceOp::Send, TWO_ARGUMENTS));
+        }
+        if table.spells(op, in RECEIVE.as_bytes()) {
+            return Option::Some((DeviceOp::Receive, TWO_ARGUMENTS));
+        }
+    } else if table.spells(effect, in DISK.as_bytes()) {
+        if table.spells(op, in READ.as_bytes()) {
+            return Option::Some((DeviceOp::Read, 1));
+        }
+        if table.spells(op, in WRITE.as_bytes()) {
+            return Option::Some((DeviceOp::Write, TWO_ARGUMENTS));
+        }
+        if table.spells(op, in FLUSH.as_bytes()) {
+            return Option::Some((DeviceOp::Flush, 0));
+        }
+    }
+    Option::None
+}
+
+pub fn op_mask(op: u8) -> u64 {
+    wrapping_shl_u64(1, widen_u32(op))
+}
+
+fn virtual_call(in m: M, signatures: u64, inout sandbox: Sandbox) -> Option[u64] {
+    let index = m.ctx.world.effect_index(m.foreign_effect);
+    if index == NO_SYMBOL || !m.ctx.world.effect_row(index).linear {
+        return Option::None;
+    }
+    let (op, arity) = device_op(in m.ctx.names, m.foreign_effect, m.foreign_op)?;
+    if (signatures & op_mask(op)) == 0 || m.arg_vals.len() != arity {
+        return Option::None;
+    }
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    for i in 0..arity {
+        let arg = m.arg_vals.try_get(i)?;
+        if arg.tag != K_U64 {
+            return Option::None;
+        }
+        if i == 0 {
+            a = arg.payload;
+        } else {
+            b = arg.payload;
+        }
+    }
+    perform(inout sandbox, op, a, b)
+}
+
+struct Execution {
+    log: Journal,
+    result: ChunkSeq[u8],
+}
+
+fn run(
+    in program: Slice[u8],
+    entry: u32,
+    in devices: Slice[u8],
+    signatures: u64,
+    seed: u64,
+    replay: bool,
+    in expected: Journal,
+) -> Result[Execution, ChunkSeq[u8]] {
+    let Option::Some(initial) = start(seed, replay, in expected) else {
+        return Result::Err(error(in REPLAY_ERROR));
+    };
+    let mut sandbox = initial;
+    let mut machine = task_begin_entry(in program, in devices, Option::Some(entry));
+    let Option::Some(arity) = task_entry_arity(in machine) else {
+        return Result::Err(error(in TASK_ERROR));
+    };
+    if arity != 0 {
+        return Result::Err(error(in ENTRY_ERROR));
+    }
+    let mut status = task_start(inout machine);
+    while status == STOP_CALL {
+        let Option::Some(value) = virtual_call(in machine, signatures, inout sandbox) else {
+            return Result::Err(error(in DEVICE_ERROR));
+        };
+        resume_operation(inout machine, int_val(K_U64, widen_i128(value)));
+        status = task_continue(inout machine);
+    }
+    if status == STOP_DECLINED {
+        return Result::Err(error(in TASK_ERROR));
+    }
+    let answer = task_result(inout machine);
+    if answer.status != RUN_OK {
+        return Result::Err(answer.message);
+    }
+    let Option::Some(log) = finish(sink sandbox, replay, in expected) else {
+        return Result::Err(error(in REPLAY_ERROR));
+    };
+    Result::Ok(Execution { log, result: answer.message })
+}
+
+// Both executions load the same immutable entry bytes. The second must
+// consume every recorded event and return the same value.
+pub fn verify_entry(
+    in program: Slice[u8],
+    entry: u32,
+    seed: u64,
+    devices: u64,
+    signatures: u64,
+) -> Result[(), ChunkSeq[u8]] {
+    let effects = names(devices);
+    let blank = journal();
+    let first = run(in program, entry, in effects.as_slice(), signatures, seed, false, in blank)?;
+    let second = run(
+        in program,
+        entry,
+        in effects.as_slice(),
+        signatures,
+        seed,
+        true,
+        in first.log,
+    )?;
+    if !first.result.as_slice().eq(in second.result.as_slice()) {
+        return Result::Err(error(in RESULT_ERROR));
+    }
+    Result::Ok(())
+}

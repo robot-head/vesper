@@ -12,14 +12,21 @@
 // - format: @vesper/fmt with `vesper_fmt::Limits::default()`.
 // - check: @vesper/check-diagnostics (check.ves); a source its chain
 //   declines answers that the mode is not available.
-// - highlight: Tier 0 HTML (highlight.ves) for a source with diagnostics.
+// - highlight: the tour's static core fragment, with checked binding titles.
+// - chroma: the interactive surface fragment, with checked lifetimes,
+//   projections, effect rows and sugar. Both fall back to lossless syntax
+//   while the current edit has diagnostics.
 // - run: the check's diagnostics, else @vesper/run-input (run.ves).
 // - expand, macro: a source with `sugar` items (expand.ves).
 // - lean, test, test-case and
 //   check-tests: these need the checked world, the Forge host or the
 //   evaluator over it, which are not in Vesper yet. They answer that the
 //   mode is not available in this build.
-use @vesper/fmt::{FmtFail, format_items, fail_code, fail_offset};
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-lower-input::checked_all;
+use @vesper/fmt::{FmtFail, fail_code, fail_offset, format_items};
+use @vesper/highlight::directives::card_analysis_source;
+use @vesper/test-runner::guard::admits_highlight;
 use self::check::{
     Check,
     SUCCESS_TEXT,
@@ -34,7 +41,7 @@ use self::json::{put_decimal, read_request, response};
 use self::lean::lean_response;
 use self::run::run_response;
 use self::tests::{TestMode, blank, no_case_response, tests_response};
-use self::tier1::tier1_html;
+use self::tier1::{expanded_html, sugar_source, tier1_html};
 
 // `MAX_SOURCE`: the largest source an example may have.
 const MAX_SOURCE: u64 = 16384;
@@ -79,6 +86,7 @@ copy enum Mode {
     Lean,
     Format,
     Highlight,
+    Chroma,
     Unrecognized,
 }
 
@@ -116,6 +124,8 @@ fn mode_of(in name: Slice[u8]) -> Mode {
         Mode::Format
     } else if same(in name, in "highlight") {
         Mode::Highlight
+    } else if same(in name, in "chroma") {
+        Mode::Chroma
     } else {
         Mode::Unrecognized
     }
@@ -209,10 +219,7 @@ fn expand_mode(in source: Str, run: bool) -> Option[ChunkSeq[u8]] {
         return Option::None;
     }
     let text = expanded_source(in source)?;
-    let expanded = match String::from_utf8(in text.as_slice()) {
-        Option::Some(s) => s,
-        Option::None => return Option::None,
-    };
+    let expanded = String::from_utf8(in text.as_slice())?;
     match check_outcome(in expanded.as_str(), parses(in expanded.as_str()), true) {
         Check::Passed => {
             if run {
@@ -276,44 +283,52 @@ fn checked_mode(in source: Str, mode: Mode, in name: Slice[u8]) -> ChunkSeq[u8] 
     }
 }
 
-// `Mode::Highlight`: Tier 1 for a source that checks, Tier 0 for one that
-// does not. The Rust tour's `check_source` does not expand `sugar` items,
-// so a source with some has Tier 0.
-fn highlight_mode(in source: Str, in name: Slice[u8]) -> ChunkSeq[u8] {
-    let mut settled = false;
-    if mentions_sugar(in source.as_bytes()) {
-        match desugared(in source) {
-            Sugared::SugarNone => {
-                settled = true;
-            },
-            _ => {
-                match tier0_html(in source) {
-                    Option::Some(html) => {
-                        return response(true, in html.as_slice());
-                    },
-                    Option::None => {
-                        return unavailable(in name);
-                    },
-                }
-            },
+// Highlight the current snapshot, including incomplete edits. Semantic
+// facts require a clean check. A declined check still has a lossless CST.
+fn checked_html(in source: Str, interactive: bool) -> Option[ChunkSeq[u8]] {
+    if interactive {
+        if let Option::Some(card) = card_analysis_source(in source.as_bytes()) {
+            let text = String::from_utf8(in card.as_slice())?;
+            return checked_listing(in text.as_str(), in source, true);
         }
     }
-    // A source the parser rejects has the checker's syntax diagnostics: Tier 0.
-    if !parses(in source) {
-        return match tier0_html(in source) {
-            Option::Some(html) => response(true, in html.as_slice()),
-            Option::None => unavailable(in name),
-        };
+    checked_listing(in source, in source, interactive)
+}
+
+fn checked_listing(in source: Str, in display: Str, interactive: bool) -> Option[ChunkSeq[u8]] {
+    let mentions = mentions_sugar(in source.as_bytes());
+    if mentions {
+        if let Option::Some(bytes) = sugar_source(in source) {
+            // Checking the unexpanded AST after a rejected expansion would
+            // lose the template's effect and mutation checks.
+            if interactive {
+                return expanded_html(in display, in bytes);
+            }
+            return Option::None;
+        }
     }
-    match has_diagnostics(in source, true, settled) {
-        Option::Some(true) => match tier0_html(in source) {
-            Option::Some(html) => response(true, in html.as_slice()),
-            Option::None => unavailable(in name),
-        },
-        Option::Some(false) => match tier1_html(in source) {
-            Option::Some(html) => response(true, in html.as_slice()),
-            Option::None => unavailable(in name),
-        },
+    if !admits_highlight(in source) || !parses(in source) {
+        return Option::None;
+    }
+    if interactive {
+        // As in Lens and the CLI, check the passing markers before
+        // displaying a move as the end of a live obligation.
+        match checked_all(in source) {
+            CheckedFields::Fields(0, _) => {},
+            _ => return Option::None,
+        }
+    } else if has_diagnostics(in source, true, mentions) != Option::Some(false) {
+        return Option::None;
+    }
+    tier1_html(in source, in display, interactive)
+}
+
+fn highlight_mode(in source: Str, in name: Slice[u8], interactive: bool) -> ChunkSeq[u8] {
+    if let Option::Some(html) = checked_html(in source, interactive) {
+        return response(true, in html.as_slice());
+    }
+    match tier0_html(in source, interactive) {
+        Option::Some(html) => response(true, in html.as_slice()),
         Option::None => unavailable(in name),
     }
 }
@@ -341,23 +356,16 @@ pub fn execute(in request: Slice[u8]) -> ChunkSeq[u8] {
         return invalid_request();
     }
     let mode = mode_of(in parsed.mode.as_slice());
-    match mode {
-        Mode::Unrecognized => {
-            return invalid_request();
-        },
-        _ => {},
+    if let Mode::Unrecognized = mode {
+        return invalid_request();
     }
     if parsed.source.len() > MAX_SOURCE {
         return response(false, in "This example exceeds the 16 KiB source limit.".as_bytes());
     }
-    let source = match String::from_utf8(in parsed.source.as_slice()) {
-        Option::Some(s) => s,
-        Option::None => {
-            return invalid_request();
-        },
+    let Option::Some(source) = String::from_utf8(in parsed.source.as_slice()) else {
+        return invalid_request();
     };
-    // The modes that check the source answer a syntax error with the
-    // parser's diagnostics, as the Rust tour does before anything else.
+    // Run the diagnostic preflight before the checked modes.
     match mode {
         Mode::Run | Mode::Lean | Mode::Check | Mode::Test | Mode::CheckTests | Mode::TestCase => {
             let named = !(!parsed.has_test_case || blank(in parsed.test_case.as_slice()));
@@ -388,7 +396,8 @@ pub fn execute(in request: Slice[u8]) -> ChunkSeq[u8] {
         },
         Mode::Run => checked_mode(in source.as_str(), Mode::Run, in parsed.mode.as_slice()),
         Mode::Lean => checked_mode(in source.as_str(), Mode::Lean, in parsed.mode.as_slice()),
-        Mode::Highlight => highlight_mode(in source.as_str(), in parsed.mode.as_slice()),
+        Mode::Highlight => highlight_mode(in source.as_str(), in parsed.mode.as_slice(), false),
+        Mode::Chroma => highlight_mode(in source.as_str(), in parsed.mode.as_slice(), true),
         Mode::Check => checked_mode(in source.as_str(), Mode::Check, in parsed.mode.as_slice()),
         Mode::Test =>
             match tests_response(
@@ -433,5 +442,88 @@ pub fn main(request: String) -> String {
     match String::from_utf8(in r#out.as_slice()) {
         Option::Some(s) => s,
         Option::None => String::new(),
+    }
+}
+
+test {
+    fn test_tour_highlight_protocols() -> bool {
+        let source = "copy struct P {}";
+        let classic = r#"{"source":"copy struct P {}","mode":"highlight"}"#;
+        let playground = r#"{"source":"copy struct P {}","mode":"chroma"}"#;
+        let Option::Some(plain) = tier1_html(in source, in source, false) else {
+            return false;
+        };
+        let Option::Some(rich) = tier1_html(in source, in source, true) else {
+            return false;
+        };
+        let before = response(true, in plain.as_slice());
+        let after = response(true, in rich.as_slice());
+        let static_result = execute(in classic.as_bytes());
+        let live_result = execute(in playground.as_bytes());
+        !plain.as_slice().eq(in rich.as_slice())
+            && static_result.as_slice().eq(in before.as_slice())
+            && live_result.as_slice().eq(in after.as_slice())
+    }
+
+    fn test_tour_card_snapshot() -> bool {
+        let src = "@shot(title = 'sugar — 例')\r\nlinear struct Tx {}\r\nfn end(sink tx: Tx) { let Tx {} = tx; }\r\n";
+        let masked = "//hot(title = 'sugar — 例')\r\nlinear struct Tx {}\r\nfn end(sink tx: Tx) { let Tx {} = tx; }\r\n";
+        let Option::Some(actual) = checked_html(in src, true) else {
+            return false;
+        };
+        let Option::Some(expected) = tier1_html(in masked, in src, true) else {
+            return false;
+        };
+        if !actual.as_slice().eq(in expected.as_slice())
+            || checked_html(in src, false).is_some()
+            || checked_html(in "@shot(title='bad', dpi=0)\nfn f() {}", true).is_some()
+        {
+            return false;
+        }
+        let phrase = r#"@shot(title = 'Phrase')
+sugar skip: stmt {
+    rule (skip $b:block) => { $b }
+}
+fn main() { skip { let _ = 1; } }"#;
+        checked_html(in phrase, true).is_some()
+    }
+
+    fn test_tour_chroma_requires_sink_at_call() -> bool {
+        let missing = r#"linear struct Ticket {}
+fn close(sink t: Ticket) { let Ticket {} = t; }
+fn use_ticket(sink t: Ticket) { close(t); }"#;
+        let explicit = r#"linear struct Ticket {}
+fn close(sink t: Ticket) { let Ticket {} = t; }
+fn use_ticket(sink t: Ticket) { close(sink t); }"#;
+        let Option::Some(raw) = tier0_html(in missing, true) else {
+            return false;
+        };
+        let expected = response(true, in raw.as_slice());
+        let rendered = highlight_mode(in missing, in "chroma".as_bytes(), true);
+        rendered.as_slice().eq(in expected.as_slice()) && checked_html(in explicit, true).is_some()
+    }
+
+    fn test_tour_chroma_fallback() -> bool {
+        let src = r#"effect Audit { fn record(code: u64); }
+sugar audit: stmt {
+    rule (audit $code:expr;) => { Audit::record($code); }
+}
+fn run() eff [Audit] { audit 7; }"#;
+        if let Option::Some(_) = checked_html(in src, true) {
+            return false;
+        }
+        let Option::Some(raw) = tier0_html(in src, true) else {
+            return false;
+        };
+        let expected = response(true, in raw.as_slice());
+        let rendered = highlight_mode(in src, in "chroma".as_bytes(), true);
+        if !rendered.as_slice().eq(in expected.as_slice()) {
+            return false;
+        }
+        // The word in trivia cannot disable checking of a regular function.
+        match checked_html(in "// sugar\nfn main() -> i64 { 42 }", true) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
     }
 }

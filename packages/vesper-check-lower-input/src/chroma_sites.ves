@@ -1,0 +1,106 @@
+// The word AST keeps ranges for entire parameters and declarations.
+// Recover individual source tokens from the same lexer as the parser.
+// Trivia is never a candidate, even if a comment repeats the next name.
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_dot, k_eof, k_lower, k_self_kw, k_upper};
+use @vesper/front::lex::{lex, token_count, token_end, token_kind, token_start, trivia_kind};
+use @vesper/front::parse::contextual_name;
+
+pub copy struct Site {
+    pub start: u64,
+    pub end: u64,
+    pub kind: u8,
+}
+
+pub fn sites(in source: Str) -> ChunkSeq[Site] {
+    let mut d = diags_new();
+    let tokens = lex(in source.as_bytes(), inout d);
+    let mut result = ChunkSeq::new[Site]();
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if !trivia_kind(kind) && kind != k_eof() {
+            let start = token_start(in tokens, i);
+            let end = token_end(in tokens, i);
+            result.push(Site { start, end, kind });
+        }
+    }
+    result
+}
+
+pub fn at_or_after(in tokens: ChunkSeq[Site], start: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = tokens.len();
+    while lo < hi {
+        let mid = lo +% wrapping_shr_u64(hi -% lo, 1);
+        if site_at(in tokens, mid).start < start {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn site_at(in tokens: ChunkSeq[Site], position: u64) -> Site {
+    tokens.try_get(position).unwrap_or(Site { start: 0, end: 0, kind: k_eof() })
+}
+
+// The AST interns the name without r#. Compare the logical identifier
+// while leaving every reported range on the original token boundaries.
+const RAW_IDENTIFIER_PREFIX: Str = "r#";
+
+pub fn logical_start(in source: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+    let prefix = RAW_IDENTIFIER_PREFIX.as_bytes();
+    let after = start +% prefix.len();
+    if start < end
+        && end <= source.len()
+        && end -% start > prefix.len()
+        && source[start..after].eq(in prefix)
+    {
+        after
+    } else {
+        start
+    }
+}
+
+pub fn spells_name(in source: ChunkSeq[u8], start: u64, end: u64, in word: Slice[u8]) -> bool {
+    if start > end || end > source.len() {
+        return false;
+    }
+    let at = logical_start(in source, start, end);
+    source[at..end].eq(in word)
+}
+
+pub fn spelling(
+    in tokens: ChunkSeq[Site],
+    in source: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    in word: Slice[u8],
+    leaf: bool,
+) -> Option[Site] {
+    for i in at_or_after(in tokens, start)..tokens.len() {
+        let token = site_at(in tokens, i);
+        if token.end > end {
+            break;
+        }
+        // A contextual keyword like copy can itself be a binding. A
+        // passing keyword cannot, even when the binding is named r#in.
+        let name = token.kind == k_lower()
+            || token.kind == k_upper()
+            || token.kind == k_self_kw()
+            || contextual_name(token.kind);
+        // In x.member.method(), the second dot belongs to the method
+        // call, outside the receiver's span. Only skip an intermediate
+        // name when the dot is part of the path being matched.
+        if name
+            && spells_name(in source, token.start, token.end, in word)
+            && (!leaf
+                || site_at(in tokens, i +% 1).start >= end
+                || site_at(in tokens, i +% 1).kind != k_dot())
+        {
+            return Option::Some(token);
+        }
+    }
+    Option::None
+}
