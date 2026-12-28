@@ -254,6 +254,7 @@ const RESULT_ALIGN_SHIFT: u32 = 3;
 pub const MALFORMED: Str = "malformed native-lib request";
 // The audit reads x86_64 and aarch64 machine code, so a build that asks for it
 // for another target is refused.
+const PHASED_AUDIT: Str = "capability verification of a library this large, which is built in phases, is not supported";
 const NO_AUDIT: Str = "`ConstTime`, `Realtime` and `DetFloat` code is checked in its machine code, which supports x86_64 and aarch64 targets only";
 pub const UNKNOWN_FUNCTION: Str = "a definition names an unknown function";
 const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
@@ -3057,11 +3058,18 @@ fn object_of_measured(
     // The `.vasm` files a library request carries. A routine with exported
     // labels runs on into the next symbol, which a section per function
     // would part, so such a library has one text section.
-    let (files_start, files_end) = if executable {
-        (0, 0)
+    // And where its verifiers' metadata is, which an executable's request
+    // has after the calls input instead.
+    let (files_start, files_end, source_start, source_end) = if executable {
+        (0, 0, 0, 0)
     } else {
         let trailers = self::exports::library_trailers(in req);
-        (trailers.assembly_start, trailers.assembly_end)
+        (
+            trailers.assembly_start,
+            trailers.assembly_end,
+            trailers.verifier_start,
+            trailers.verifier_end,
+        )
     };
     let has_assembly = files_end > files_start;
     if split_sections && !has_assembly {
@@ -3072,8 +3080,17 @@ fn object_of_measured(
     let options = r.word(in req);
     let verified = (options & VERIFY_SOURCE) != 0;
     let locations = options & SET;
-    if options != locations && (!executable || options != (VERIFY_SOURCE | SET)) {
+    if options != locations && options != (VERIFY_SOURCE | SET) {
         return malformed();
+    }
+    if !executable && verified != (source_end > source_start) {
+        return malformed();
+    }
+    // The audit reads every definition in one run.
+    if !executable && verified && phase != PHASE_ALL {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in PHASED_AUDIT.as_bytes());
+        return failure(sink message);
     }
     if r.bad {
         return malformed();
@@ -3242,6 +3259,7 @@ fn object_of_measured(
             publish,
             in batches,
             in req[files_start..files_end],
+            in req[source_start..source_end],
             phase == PHASE_PROBE,
             inout fs_log,
             inout stats,
@@ -3325,6 +3343,7 @@ fn object_of_measured(
         publish,
         in NO_WALK.as_bytes(),
         in req[files_start..files_end],
+        in req[source_start..source_end],
         false,
         inout fs_log,
         inout stats,
@@ -3353,6 +3372,7 @@ fn define_walked(
     publish: bool,
     in batches: Slice[u8],
     in files: Slice[u8],
+    in library_source: Slice[u8],
     probe: bool,
     inout fs_log: FreestandingLog,
     inout stats: BuildStats,
@@ -3378,6 +3398,7 @@ fn define_walked(
         keep,
         in main,
         in batches,
+        in library_source,
         inout fs_log,
         inout stats,
     );
@@ -3679,6 +3700,9 @@ pub fn define_into(
     keep: bool,
     in main: Slice[u8],
     in batches: Slice[u8],
+    // A verified library's source metadata, else empty. An executable's is
+    // at `r`, after its calls input.
+    in library_source: Slice[u8],
     inout fs_log: FreestandingLog,
     inout stats: BuildStats,
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[CodegenProgress]] {
@@ -3751,7 +3775,11 @@ pub fn define_into(
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
     let mut log = clif_log_new(keep);
-    let checking = executable && r.pos < req.len();
+    let checking = if executable {
+        r.pos < req.len()
+    } else {
+        !library_source.is_empty()
+    };
     match stats.coverage_arity {
         Option::Some(n) => {
             if !executable
@@ -3769,11 +3797,16 @@ pub fn define_into(
             message.extend(in NO_AUDIT.as_bytes());
             return failure(sink message);
         }
-        let (first, last) = r.span(in req);
-        if r.bad || last != req.len() {
-            return malformed();
-        }
-        match prepare_audit(in m, in d, in calls, in req[first..last], in provenance) {
+        let metadata = if executable {
+            let (first, last) = r.span(in req);
+            if r.bad || last != req.len() {
+                return malformed();
+            }
+            req[first..last]
+        } else {
+            library_source[0..library_source.len()]
+        };
+        match prepare_audit(in m, in d, in calls, in metadata, in provenance, executable) {
             Option::Some(audit) => log.audits.push(sink audit),
             Option::None => return malformed(),
         }
