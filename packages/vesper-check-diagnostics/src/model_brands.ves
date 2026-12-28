@@ -74,6 +74,10 @@ use self::pact_ast::{
 };
 
 const PAIR_WORDS: u64 = 2;
+// The place primitives and the handler clause that answers the body's value.
+const SWAP: Str = "swap";
+const REPLACE: Str = "replace";
+const RETURN_CLAUSE: Str = "return";
 // `::` separates the segments of a path.
 const SEPARATOR_BYTE: u8 = 58;
 const SEPARATOR_BYTES: u64 = 2;
@@ -142,6 +146,10 @@ struct Flow {
     // The methods left in their inherent impls, and the type of each.
     methods: ChunkSeq[u32],
     heads: ChunkSeq[u32],
+    // By a closure's value, where the count of its parameters and then their
+    // values start in `closure_values`, plus one.
+    closures: ChunkSeq[u32],
+    closure_values: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
@@ -173,6 +181,8 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         functions: ChunkSeq::new[u32](),
         methods: ChunkSeq::new[u32](),
         heads: ChunkSeq::new[u32](),
+        closures: ChunkSeq::new[u32](),
+        closure_values: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u32](),
@@ -810,20 +820,7 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         let value = walk(inout flow, in a, n.a);
         let _ = join(inout flow, flow.result, value, n.start, n.end);
     } else if k == EX_CLOSURE {
-        let outer = flow.result;
-        let broken = flow.broken;
-        let mark = flow.names.len();
-        flow.result = NO_SLOT;
-        flow.broken = NO_SLOT;
-        for i in 0..list_len(in a, n.a) {
-            flow.names.push(param_at(in a, list_at(in a, n.a, i)).name);
-            flow.values.push(NO_SLOT);
-        }
-        let _ = walk(inout flow, in a, n.e);
-        flow.names.truncate(mark);
-        flow.values.truncate(mark);
-        flow.result = outer;
-        flow.broken = broken;
+        return walk_closure(inout flow, in a, e);
     } else if k == EX_TUPLE {
         walk_list(inout flow, in a, n.a);
     } else if k == EX_STRUCT {
@@ -869,29 +866,124 @@ fn walk(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         flow.names.truncate(mark);
         flow.values.truncate(mark);
     } else if k == EX_HANDLE {
-        let _ = walk(inout flow, in a, n.c);
-        let _ = walk(inout flow, in a, n.d);
-        for i in 0..list_len(in a, n.e) {
-            let Option::Some(clause) = a.clauses
-                .get(idx_from_raw[ClauseNode](list_at(in a, n.e, i))) else {
-                continue;
-            };
-            let mark = flow.names.len();
-            if n.b != none() {
-                shadow(inout flow, in a, n.b);
-            }
-            for p in 0..list_len(in a, clause.pats) {
-                shadow(inout flow, in a, list_at(in a, clause.pats, p));
-            }
-            let outer = flow.result;
-            flow.result = NO_SLOT;
-            let _ = walk(inout flow, in a, clause.body);
-            flow.result = outer;
-            flow.names.truncate(mark);
-            flow.values.truncate(mark);
-        }
+        return walk_handle(inout flow, in a, e);
     }
     NO_SLOT
+}
+
+// A closure's value is the value it returns; its parameters' values are kept
+// for the calls to it.
+fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+    let n = expr_at(in a, e);
+    let outer = flow.result;
+    let broken = flow.broken;
+    let mark = flow.names.len();
+    let result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+    flow.result = result;
+    flow.broken = NO_SLOT;
+    let count = list_len(in a, n.a);
+    record(inout flow.closures, result, wrapping_u32(flow.closure_values.len()) +% 1);
+    flow.closure_values.push(wrapping_u32(count));
+    for i in 0..count {
+        let p = param_at(in a, list_at(in a, n.a, i));
+        let brands = if collection_kind_of_type(in a, p.ty) != 0 {
+            written_brands(in a, p.ty)
+        } else {
+            Brands { first: UNBRANDED, second: UNBRANDED }
+        };
+        let value = new_slot(inout flow, brands);
+        flow.names.push(p.name);
+        flow.values.push(value);
+        flow.closure_values.push(value);
+    }
+    let value = walk(inout flow, in a, n.e);
+    let _ = join(inout flow, result, value, n.start, n.end);
+    flow.names.truncate(mark);
+    flow.values.truncate(mark);
+    flow.result = outer;
+    flow.broken = broken;
+    result
+}
+
+// A call of a local value: a closure relates its arguments and result.
+fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
+    let n = expr_at(in a, e);
+    let known = recorded(in flow.closures.as_slice(), value);
+    let start = widen_u64(known) -% 1;
+    let count = if known == 0 {
+        0
+    } else {
+        widen_u64(flow.closure_values.try_get(start).unwrap_or(0))
+    };
+    for i in 0..list_len(in a, n.c) {
+        let argument = arg_at(in a, list_at(in a, n.c, i));
+        let found = walk(inout flow, in a, argument.expr);
+        if i >= count || list_len(in a, argument.projections) != 0 {
+            continue;
+        }
+        let at = expr_at(in a, argument.expr);
+        let parameter = flow.closure_values.try_get(start +% 1 +% i).unwrap_or(NO_SLOT);
+        let _ = join(inout flow, parameter, found, at.start, at.end);
+    }
+    if known == 0 { NO_SLOT } else { value }
+}
+
+// `swap(a, b)` and `replace(place, value)` exchange their operands' values;
+// `replace` answers the old value of the place.
+fn walk_exchange(inout flow: Flow, in a: Ast, e: u32, answers: bool) -> u32 {
+    let n = expr_at(in a, e);
+    let mut first = NO_SLOT;
+    for i in 0..list_len(in a, n.c) {
+        let argument = arg_at(in a, list_at(in a, n.c, i));
+        let found = walk(inout flow, in a, argument.expr);
+        if list_len(in a, argument.projections) == 0 {
+            first = join(inout flow, first, found, n.start, n.end);
+        }
+    }
+    if answers { first } else { NO_SLOT }
+}
+
+// A handler answers what its clauses answer; without a `return` clause, also
+// what its body does.
+fn walk_handle(inout flow: Flow, in a: Ast, e: u32) -> u32 {
+    let n = expr_at(in a, e);
+    let _ = walk(inout flow, in a, n.c);
+    let body = walk(inout flow, in a, n.d);
+    let mut answer = NO_SLOT;
+    let mut returns = false;
+    for i in 0..list_len(in a, n.e) {
+        let Option::Some(clause) = a.clauses
+            .get(idx_from_raw[ClauseNode](list_at(in a, n.e, i))) else {
+            continue;
+        };
+        let mark = flow.names.len();
+        if n.b != none() {
+            shadow(inout flow, in a, n.b);
+        }
+        let is_return = name_is(in a, clause.name, in RETURN_CLAUSE);
+        returns = returns || is_return;
+        for p in 0..list_len(in a, clause.pats) {
+            let pattern = list_at(in a, clause.pats, p);
+            let node = pat_at(in a, pattern);
+            if is_return && node.kind == PAT_BIND {
+                flow.names.push(node.a);
+                flow.values.push(body);
+            } else {
+                shadow(inout flow, in a, pattern);
+            }
+        }
+        let outer = flow.result;
+        flow.result = NO_SLOT;
+        let found = walk(inout flow, in a, clause.body);
+        answer = join(inout flow, answer, found, n.start, n.end);
+        flow.result = outer;
+        flow.names.truncate(mark);
+        flow.values.truncate(mark);
+    }
+    if !returns {
+        answer = join(inout flow, answer, body, n.start, n.end);
+    }
+    answer
 }
 
 fn walk_statement(inout flow: Flow, in a: Ast, id: u32) {
@@ -938,11 +1030,21 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     let callee = expr_at(in a, n.a);
     let mut target = 0;
     let mut receiver = none();
-    if callee.kind == EX_NAME && lookup(in flow, callee.a) == NO_SLOT {
+    if callee.kind == EX_NAME && lookup(in flow, callee.a) != NO_SLOT {
+        let value = lookup(in flow, callee.a);
+        return walk_local_call(inout flow, in a, e, value);
+    }
+    if callee.kind == EX_NAME {
         flow.used = flow.used | called_bit(in a, callee.a);
         target = recorded(in flow.functions.as_slice(), callee.a);
         if target == 0 {
             target = associated_target(in flow, in a, callee.a);
+        }
+        if target == 0 && names_type(in a, callee.a, in SWAP) {
+            return walk_exchange(inout flow, in a, e, false);
+        }
+        if target == 0 && names_type(in a, callee.a, in REPLACE) {
+            return walk_exchange(inout flow, in a, e, true);
         }
     } else if callee.kind == EX_FIELD {
         let base = expr_at(in a, callee.a);
