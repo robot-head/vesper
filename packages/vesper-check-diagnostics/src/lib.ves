@@ -323,7 +323,13 @@ use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destination
 use self::refine_surface::refine_surface;
 use self::refinements::check_refinements;
 use self::sentinels::sentinel_faults;
-use self::source_contracts::{Decision, verify_contracts, verify_whole_module};
+use self::source_contracts::{
+    Decision,
+    erase_ensures,
+    erase_signatures,
+    verify_contracts,
+    verify_whole_module,
+};
 use self::source_proof::nonzero_reserved_ok;
 use self::type_alias::{ALIAS_RELATED, AliasExpansion, alias_rejection_code, expand_type_aliases};
 use self::unknown_types::{
@@ -851,6 +857,9 @@ struct Diags {
     unported: bool,
     // A `U` row: an effect requirement core typing did not follow.
     unhandled: bool,
+    // Type a module whose contracts are not proved: the caller rejects it
+    // already and wants the type error that stopped the proof.
+    types_only: bool,
     // The forwarded `dyn` arguments of the lowered module (`DynLowered`),
     // checked once pass 1 is clean.
     dyn_forwards: ChunkSeq[u64],
@@ -891,6 +900,7 @@ fn diags_new() -> Diags {
         annots: ChunkSeq::new[AnnotMark](),
         unported: false,
         unhandled: false,
+        types_only: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         native_ownership: false,
@@ -4620,14 +4630,34 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
 // Preserve the verifier failure unless the independent checker identifies
 // a contract violation. In particular, private projections need typed fields.
 pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
+    rejected_row(in source, in a, false)
+}
+
+// The type error that a source with contracts has, if it has one. A caller asks only
+// once it has decided to reject the source, so this never changes a verdict.
+pub fn rejected_type_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
+    rejected_row(in source, in a, true)
+}
+
+// The first row of the checker's diagnostics whose code is one asked for, as `code message`.
+fn rejected_row(in source: Str, in a: Ast, types: bool) -> Option[ChunkSeq[u8]] {
     let mut details = diags_new();
+    details.types_only = types;
     // A later pass may decline after typing has diagnosed a private field.
     // This path can only add detail to an already rejected source.
     let _ = checked_of(in source, in a, true, inout details);
     for row in details.rows.as_slice() {
-        if code_is(in details, row, in RESOURCE_GRADE_CODE)
-            || code_is(in details, row, in CLOCK_OR_QUOTIENT_CODE)
-        {
+        let wanted = if types {
+            code_is(in details, row, in TYPE_MISMATCH_CODE)
+                || code_is(in details, row, in CODE_UNKNOWN_NAME)
+                || code_is(in details, row, in UNKNOWN_FIELD_CODE)
+                || code_is(in details, row, in NOT_CALLABLE_CODE)
+                || code_is(in details, row, in CODE_ARITY)
+        } else {
+            code_is(in details, row, in RESOURCE_GRADE_CODE)
+                || code_is(in details, row, in CLOCK_OR_QUOTIENT_CODE)
+        };
+        if wanted {
             let mut message = ChunkSeq::new[u8]();
             message.extend(in details.text.as_slice()[row.code_a..row.code_b]);
             message.extend(in " ".as_bytes());
@@ -5791,6 +5821,19 @@ fn checked_gated(
         || check_refinements(in a, inout gate)
     {
         if let Option::Some(rejection) = gate {
+            if d.types_only {
+                let mut erased = ast_clone_in_heap(in a);
+                let _ = erase_signatures(in a, inout erased);
+                erase_ensures(in a, inout erased);
+                return checked_modal(
+                    in source,
+                    in erased,
+                    standalone,
+                    builtin_from,
+                    scan_len,
+                    inout d,
+                );
+            }
             if needs_contract_check(in a, rejection.reason) {
                 let mut erased = ast_clone_in_heap(in a);
                 match verify_contracts(in a, builtin_from, scan_len, inout erased) {
