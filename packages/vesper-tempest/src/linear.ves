@@ -53,16 +53,63 @@ pub fn check[S: mod copy + Eq, O: mod copy, R: mod copy + Eq](
         }
         index = index +% 1;
     }
-    let mut search: Search[S] = Search {
-        failed: ChunkSeq::new[Memo[S]](),
-        required,
-        budget,
-        deepest: 0,
-    };
-    match search.visit(in ops, apply, initial, ignored, 0) {
-        Decision::Found => LinearVerdict::Linearizable,
-        Decision::DeadEnd => LinearVerdict::NotLinearizable(search.deepest),
-        Decision::Budget => LinearVerdict::UnknownBudget,
+    let mut failed: Failed[S] = failed_new(budget);
+    // The search is a loop over an explicit path, not a recursion, so that
+    // `apply` is a function the native build can see at each call.
+    let mut path = ChunkSeq::new[Frame[S]]();
+    let mut steps = budget;
+    let mut deepest: u64 = 0;
+    let mut arrived = Node { state: initial, done: ignored, committed: 0 };
+    let mut arriving = true;
+    loop {
+        if arriving {
+            arriving = false;
+            if (arrived.done & required) == required {
+                return LinearVerdict::Linearizable;
+            }
+            if arrived.committed > deepest {
+                deepest = arrived.committed;
+            }
+            if !failed_holds(in failed, arrived.done, arrived.state) {
+                if steps == 0 {
+                    return LinearVerdict::UnknownBudget;
+                }
+                steps = steps -% 1;
+                path.push(Frame {
+                    node: arrived,
+                    earliest: earliest_end(in ops, arrived.done),
+                    next: 0,
+                });
+            }
+        }
+        if path.is_empty() {
+            return LinearVerdict::NotLinearizable(deepest);
+        }
+        let top = path.len() -% 1;
+        let Option::Some(frame) = path.try_get(top) else {
+            return LinearVerdict::NotLinearizable(deepest);
+        };
+        let Option::Some(operation) = ops.try_get(frame.next) else {
+            failed_add(inout failed, frame.node.done, frame.node.state);
+            let _ = path.pop();
+            continue;
+        };
+        let mask = bit(frame.next);
+        let _ = path.try_set(
+            top,
+            Frame { node: frame.node, earliest: frame.earliest, next: frame.next +% 1 },
+        );
+        if (frame.node.done & mask) == 0 && operation.invoke_ns <= frame.earliest {
+            let (next, actual) = apply(frame.node.state, operation.op);
+            let (matches, count) = match operation.completion {
+                Completion::Ok(_, expected) => (actual.eq(expected), frame.node.committed +% 1),
+                _ => (true, frame.node.committed),
+            };
+            if matches {
+                arrived = Node { state: next, done: frame.node.done | mask, committed: count };
+                arriving = true;
+            }
+        }
     }
 }
 
@@ -70,84 +117,100 @@ fn bit(index: u64) -> u128 {
     wrapping_shl_u128(widen_u128(1), wrapping_u32(index))
 }
 
-copy enum Decision {
-    Found,
-    DeadEnd,
-    Budget,
+// The least end of an operation that is not in `done`: nothing invoked after
+// it can come next.
+fn earliest_end[O: mod copy, R: mod copy](in ops: Slice[Operation[O, R]], done: u128) -> u64 {
+    let mut earliest: u64 = 18446744073709551615;
+    let mut index: u64 = 0;
+    for operation in ops {
+        if (done & bit(index)) == 0 {
+            if let Completion::Ok(end, _) = operation.completion {
+                if end < earliest {
+                    earliest = end;
+                }
+            }
+        }
+        index = index +% 1;
+    }
+    earliest
 }
 
+// A point of the search: the state after the operations in `done`, of which
+// `committed` completed with a response.
+copy struct Node[S] {
+    state: S,
+    done: u128,
+    committed: u64,
+}
+
+// A node on the current path, and the next operation to try from it.
+copy struct Frame[S] {
+    node: Node[S],
+    earliest: u64,
+    next: u64,
+}
+
+// A node that leads nowhere, and the next entry of its bucket.
 copy struct Memo[S] {
     mask: u128,
     state: S,
+    next: u64,
 }
 
-struct Search[S] {
-    failed: ChunkSeq[Memo[S]],
-    required: u128,
-    budget: u64,
-    deepest: u64,
+// The failed nodes, chained in buckets by their operation set.
+struct Failed[S] {
+    entries: ChunkSeq[Memo[S]],
+    // One more than the index of each bucket's last entry, or 0.
+    heads: ChunkSeq[u64],
 }
 
-impl [S: mod copy + Eq] Search[S] {
-    fn visit[O: mod copy, R: mod copy + Eq](
-        inout self,
-        in ops: Slice[Operation[O, R]],
-        apply: fn(S, O) -> (S, R),
-        state: S,
-        done: u128,
-        committed: u64,
-    ) -> Decision {
-        if (done & self.required) == self.required {
-            return Decision::Found;
-        }
-        if committed > self.deepest {
-            self.deepest = committed;
-        }
-        for entry in self.failed.as_slice() {
-            if entry.mask == done && entry.state.eq(state) {
-                return Decision::DeadEnd;
-            }
-        }
-        if self.budget == 0 {
-            return Decision::Budget;
-        }
-        self.budget = self.budget -% 1;
+// The most buckets the failed nodes are spread over, a power of two.
+const MAX_BUCKETS: u64 = 65536;
 
-        let mut earliest: u64 = 18446744073709551615;
-        let mut index: u64 = 0;
-        for operation in ops {
-            if (done & bit(index)) == 0 {
-                if let Completion::Ok(end, _) = operation.completion {
-                    if end < earliest {
-                        earliest = end;
-                    }
-                }
-            }
-            index = index +% 1;
-        }
-        index = 0;
-        for operation in ops {
-            let mask = bit(index);
-            if (done & mask) == 0 && operation.invoke_ns <= earliest {
-                let (next, actual) = apply(state, operation.op);
-                let (matches, count) = match operation.completion {
-                    Completion::Ok(_, expected) => (actual.eq(expected), committed +% 1),
-                    _ => (true, committed),
-                };
-                if matches {
-                    match self.visit(in ops, apply, next, done | mask, count) {
-                        Decision::DeadEnd => {},
-                        other => {
-                            return other;
-                        },
-                    }
-                }
-            }
-            index = index +% 1;
-        }
-        self.failed.push(Memo { mask: done, state });
-        Decision::DeadEnd
+// The 64-bit golden ratio, for multiplicative hashing.
+const HASH_MULTIPLIER: u64 = 11400714819323198485;
+
+const HASH_SHIFT: u32 = 32;
+
+fn failed_new[S: mod copy + Eq](budget: u64) -> Failed[S] {
+    let mut buckets: u64 = 1;
+    while buckets < budget && buckets < MAX_BUCKETS {
+        buckets = buckets *% 2;
     }
+    let mut heads = ChunkSeq::new[u64]();
+    heads.resize(buckets, 0);
+    Failed { entries: ChunkSeq::new[Memo[S]](), heads }
+}
+
+fn bucket_of(mask: u128, buckets: u64) -> u64 {
+    let words = wrapping_u64(mask) ^ (wrapping_u64(wrapping_shr_u128(mask, 64)) *% HASH_MULTIPLIER);
+    // A product's middle bits depend on the lower bits alone, so fold the upper
+    // half down first: the sets of one search often differ there only.
+    let folded = words ^ wrapping_shr_u64(words, HASH_SHIFT);
+    wrapping_shr_u64(folded *% HASH_MULTIPLIER, HASH_SHIFT) & (buckets -% 1)
+}
+
+fn failed_holds[S: mod copy + Eq](in failed: Failed[S], mask: u128, state: S) -> bool {
+    let mut at = failed.heads.try_get(bucket_of(mask, failed.heads.len())).unwrap_or(0);
+    while at != 0 {
+        match failed.entries.try_get(at -% 1) {
+            Option::Some(entry) => {
+                if entry.mask == mask && entry.state.eq(state) {
+                    return true;
+                }
+                at = entry.next;
+            },
+            Option::None => return false,
+        }
+    }
+    false
+}
+
+fn failed_add[S: mod copy + Eq](inout failed: Failed[S], mask: u128, state: S) {
+    let bucket = bucket_of(mask, failed.heads.len());
+    let next = failed.heads.try_get(bucket).unwrap_or(0);
+    failed.entries.push(Memo { mask, state, next });
+    let _ = failed.heads.try_set(bucket, failed.entries.len());
 }
 
 test {
@@ -198,6 +261,43 @@ test {
         };
         match check(in ops.as_slice(), 0, apply, 0) {
             LinearVerdict::UnknownBudget => true,
+            _ => false,
+        }
+    }
+
+    // Both orders of the two writes reach the same set of operations. The
+    // first one tried leaves a state the read cannot follow.
+    fn test_one_set_of_operations_can_leave_several_states() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.push(Operation { invoke_ns: 0, op: 1, completion: Completion::Ok(2, 0) });
+        ops.push(Operation { invoke_ns: 0, op: 2, completion: Completion::Ok(2, 0) });
+        ops.push(Operation { invoke_ns: 3, op: 0, completion: Completion::Ok(4, 1) });
+        let apply = |state: u64, op: u64| -> (u64, u64) {
+            if op == 0 { (state, state) } else { (op, 0) }
+        };
+        let initial: u64 = 0;
+        match check(in ops.as_slice(), initial, apply, 100) {
+            LinearVerdict::Linearizable => true,
+            _ => false,
+        }
+    }
+
+    // Concurrent writes and then a read of a value nobody wrote: every order
+    // of the writes is a dead end. Finding the remembered ones takes the same
+    // short time however many there are, so this runs within the default fuel.
+    fn test_many_dead_ends_are_cheap_to_remember() -> bool {
+        let writes: u64 = 7;
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        for i in 0..writes {
+            ops.push(Operation { invoke_ns: 0, op: i +% 1, completion: Completion::Ok(10, 0) });
+        }
+        ops.push(Operation { invoke_ns: 20, op: 0, completion: Completion::Ok(21, 999) });
+        let apply = |state: u64, op: u64| -> (u64, u64) {
+            if op == 0 { (state, state) } else { (op, 0) }
+        };
+        let initial: u64 = 0;
+        match check(in ops.as_slice(), initial, apply, DEFAULT_WGL_STEP_BUDGET) {
+            LinearVerdict::NotLinearizable(committed) => committed == writes,
             _ => false,
         }
     }
