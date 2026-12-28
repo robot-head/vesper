@@ -1,13 +1,18 @@
 # The export ABI
 
-`vesper build --lib` compiles a Loom package, or one `.ves` file, to a static
-library with a C ABI. Vesper and Rust programs call it. The language rule is
+`vesper build --lib` compiles a Loom package, or one `.ves` file, to one
+relocatable object with a C ABI. Vesper and Rust programs call it. The language rule is
 manuscript §16.6; this page describes the boundary and the tools around it.
 
 ```
 vesper build --lib --lib-name <name> <package dir or file.ves> [--target <triple>] \
-    -o lib<name>.a [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+    -o <name>.o [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+ar rcs lib<name>.a <name>.o
 ```
+
+The output is an object whatever its name is. `ar rcs` puts it in a static
+library, which `--link-search` and a Rust `-l static=<name>` find by the name
+`lib<name>.a`.
 
 A Vesper program declares the symbols in a `.vsys` file and links the library
 with `vesper build <package> --link-search <dir>`.
