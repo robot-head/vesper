@@ -484,6 +484,9 @@ pub fn build_file_size(inout ui: BuildUi, event: Event, in path: Slice[u8], in u
 const DEFAULT_OUTPUT: Str = "a.out";
 const SCRATCH_SUFFIX: Str = ".vesper.o";
 const PARTIAL_PREFIX: Str = ".partial-";
+const PARTIAL_SEPARATOR: Str = "-";
+// Names tried for a partial file before the output is reported as unwritable.
+const PARTIAL_ATTEMPTS: u64 = 64;
 const SOURCE_SUFFIX: Str = ".ves";
 const MANIFEST_NAME: Str = "Loom.toml";
 const OUTPUT_IS_SOURCE: Str = ": refusing to write output over a source file or manifest";
@@ -2397,10 +2400,15 @@ fn existing_path(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 }
 
 // The device and file numbers of the file at `path`, without reading it.
+// `None` where the system reports none: Windows gives zero for both.
 fn file_numbers(in path: Slice[u8]) -> Option[(u64, u64)] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         let opened = read_nofollow_limit(in path, 0);
-        Option::Some((opened.id.dev, opened.id.ino))
+        if opened.id.dev == 0 && opened.id.ino == 0 {
+            Option::None
+        } else {
+            Option::Some((opened.id.dev, opened.id.ino))
+        }
     } with {
         return v => v,
         raise(_, _) => Option::None,
@@ -2424,6 +2432,9 @@ fn holds_source(in path: Slice[u8], in input: Slice[u8]) -> bool eff [Ffi[StdFs]
         Option::Some(found) => found,
         Option::None => return false,
     };
+    if target.as_slice().eq(in source.as_slice()) {
+        return true;
+    }
     match (file_numbers(in target.as_slice()), file_numbers(in source.as_slice())) {
         (Option::Some(a), Option::Some(b)) => a == b,
         _ => false,
@@ -2998,19 +3009,63 @@ struct LibPartials {
     binding: ChunkSeq[u8],
 }
 
-// The partial file of the output at `path`: beside it, so the rename stays on
-// one file system, and with its extension.
-fn partial_path(in path: Slice[u8]) -> ChunkSeq[u8] {
+// A candidate for the partial file of the output at `path`: beside it, so the
+// rename stays on one file system, and with its extension.
+fn partial_path(in path: Slice[u8], attempt: u64) -> ChunkSeq[u8] {
     let mut partial = ChunkSeq::new[u8]();
-    if path.is_empty() {
-        return partial;
-    }
     let name = file_name(in path, eq(in os_name(), in OS_WINDOWS));
     let start = if name.found { name.start } else { path.len() };
     partial.extend(in path[0..start]);
     partial.extend(in PARTIAL_PREFIX.as_bytes());
+    if attempt != 0 {
+        push_dec(inout partial, attempt);
+        partial.extend(in PARTIAL_SEPARATOR.as_bytes());
+    }
     partial.extend(in path[start..path.len()]);
     partial
+}
+
+// Create the partial file of the output at `path` under a name no file has, so
+// that a build never writes over or removes a file it did not make. An output
+// that was not asked for has none. `None` when no file can be created.
+fn reserve_partial(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if path.is_empty() {
+        return Option::Some(ChunkSeq::new[u8]());
+    }
+    let nothing = ChunkSeq::new[u8]();
+    for attempt in 0..PARTIAL_ATTEMPTS {
+        let candidate = partial_path(in path, attempt);
+        if bridge_file(in candidate.as_slice(), in nothing.as_slice()) {
+            return Option::Some(candidate);
+        }
+    }
+    Option::None
+}
+
+// The partial files of a library build, or `None`, with none left, when one
+// cannot be created.
+fn reserve_lib_partials(
+    in object: Slice[u8],
+    in interface: Slice[u8],
+    in binding: Slice[u8],
+) -> Option[LibPartials] eff [Ffi[StdFs]] {
+    let object = reserve_partial(in object)?;
+    let interface = match reserve_partial(in interface) {
+        Option::Some(path) => path,
+        Option::None => {
+            remove_quietly(in object.as_slice());
+            return Option::None;
+        },
+    };
+    let binding = match reserve_partial(in binding) {
+        Option::Some(path) => path,
+        Option::None => {
+            remove_quietly(in object.as_slice());
+            remove_quietly(in interface.as_slice());
+            return Option::None;
+        },
+    };
+    Option::Some(LibPartials { object, interface, binding })
 }
 
 // Remove what a failed `build --lib` wrote.
@@ -3334,11 +3389,6 @@ fn build_lib_at(
     let output = value(in o, slot_output());
     let interface_output = value(in o, slot_interface());
     let binding_output = value(in o, slot_rust_binding());
-    let partials = LibPartials {
-        object: partial_path(in output.as_slice()),
-        interface: partial_path(in interface_output.as_slice()),
-        binding: partial_path(in binding_output.as_slice()),
-    };
     let types = value(in o, slot_rust_types());
     // The `abi` directive of another file of the package, or the refusal
     // of any other directive outside the root module.
@@ -3357,6 +3407,19 @@ fn build_lib_at(
     reuse.instances.extend(in directives.extra.as_slice());
     reuse.tensor_source.extend(in tensor_source);
     reuse.scratch = stage2_heap_mark();
+    let partials = match reserve_lib_partials(
+        in output.as_slice(),
+        in interface_output.as_slice(),
+        in binding_output.as_slice(),
+    ) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            m.extend(in output.as_slice());
+            m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+            return error(in m.as_slice());
+        },
+    };
     let exported = export_step(
         in input,
         in name.as_slice(),
