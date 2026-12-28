@@ -83,6 +83,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/check-names-packages::assembly_begin_tests_bytes;
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -105,6 +106,7 @@ use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
+use self::assemble::{assembled_words_from, no_sugar_origins};
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -834,10 +836,11 @@ fn hir_input(inout s: HostSession) -> i64 {
     // bodies, which is the module the other stages read. A package's are not
     // lowered here.
     let lowered = has_generator(in parsed);
+    if lowered && s.packaged {
+        return declined(inout s, WHY_HIR_GENERATORS);
+    }
     let parsed = if !lowered {
         parsed
-    } else if s.packaged {
-        return declined(inout s, WHY_HIR_GENERATORS);
     } else {
         match lower_shells(in text.as_str(), sink parsed) {
             ShellLowering::Lowered(module) => module,
@@ -1121,6 +1124,64 @@ pub fn dh_session_text(in s: HostSession) -> Option[String] {
 
 pub fn dh_session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
     session_ast(in s, in text)
+}
+
+// Fork the already loaded graph for a negative test. Reassemble its
+// modules from the same resolved sources, replacing only declaration
+// spans by spaces. This keeps dependency identities, file offsets and
+// foreign libraries fixed and never reads the workspace a second time.
+pub fn dh_test_fork(in s: HostSession, in source: Slice[u8]) -> Option[Ast] eff [Ffi[StdFs]] {
+    if !s.packaged {
+        return Option::None;
+    }
+    let ranges = graph_text(in s.graph.as_slice(), GraphText::JoinedRanges);
+    let mut graph = ChunkSeq::new[u8]();
+    graph.extend(in s.graph.as_slice());
+    let length = graph.as_slice().try_read_u64_le(0)?;
+    let end = WORD_BYTES +% length;
+    let mut offset: u64 = 0;
+    let mut at: u64 = 0;
+    while at < ranges.len() {
+        let lo = read_word(in ranges.as_slice(), inout at);
+        let hi = read_word(in ranges.as_slice(), inout at);
+        let next = offset +% (hi -% lo);
+        if hi < lo || hi > graph.len() || next >= source.len() {
+            return Option::None;
+        }
+        let part = source[offset..next];
+        if !s.graph[lo..hi].eq(in part) {
+            // Authored text outside the assembly input is diagnostic
+            // metadata. It must never be rewritten as a module.
+            if lo < WORD_BYTES || hi > end {
+                return Option::None;
+            }
+            for i in 0..part.len() {
+                let replacement = part.try_get(i)?;
+                if s.graph.try_get(lo +% i) != Option::Some(replacement) {
+                    if replacement != SPACE_BYTE {
+                        return Option::None;
+                    }
+                    let _ = graph.try_set(lo +% i, replacement);
+                }
+            }
+        }
+        offset = next +% 1;
+    }
+    let start = WORD_BYTES;
+    let input = graph[start..end];
+    let assembly = assembly_begin_tests_bytes(in input, ROOT_PACKAGE_INDEX);
+    let words = assembled_words_from(sink assembly, in input, in no_sugar_origins(), true);
+    let mut fork = host_session_new();
+    fork.vsys_target = s.vsys_target;
+    dh_set_quiet(inout fork);
+    if fork.assembled(in words.as_slice(), in graph.as_slice()) != 0 {
+        return Option::None;
+    }
+    if fork.vsys {
+        return dh_vsys_ast(in fork);
+    }
+    let text = session_text(in fork)?;
+    dh_session_ast(in fork, in text.as_str())
 }
 
 // Only commands that take ownership of an AST need a working copy. Keep
@@ -2444,6 +2505,18 @@ fn assembled_text(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[u8] {
     text
 }
 
+// Names owned by the root, in the NUL-separated form kept by the session.
+fn assembled_own(inout r: WordReader, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let own_count = r.word(in bytes);
+    for _ in 0..own_count {
+        let (start, end) = read_range(in bytes, inout r.pos);
+        own.extend(in bytes[start..end]);
+        own.push(0);
+    }
+    own
+}
+
 // The root package's index in the graph.
 const ROOT_PACKAGE_INDEX: u64 = 0;
 
@@ -2764,6 +2837,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
+    // File ranges in the stored graph, in joined-source order.
+    JoinedRanges,
     ExpandedFiles,
     RootDeclarations,
     RootExpansion,
@@ -3205,14 +3280,17 @@ fn graph_text_for(
         return result;
     }
     let joined = kind == GraphText::JoinedSource;
-    if !joined {
+    if !joined && kind != GraphText::JoinedRanges {
         put_u64(inout result, files);
     }
     for f in 0..files {
         let row = f *% GRAPH_FILE_ROW;
         let text_start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
         let text_end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
-        if joined {
+        if kind == GraphText::JoinedRanges {
+            put_u64(inout result, text_start);
+            put_u64(inout result, text_end);
+        } else if joined {
             result.extend(in graph[text_start..text_end]);
             result.push(CH_LF);
         } else {
@@ -3826,8 +3904,9 @@ pub fn lint_foreign_sources(in sessions: Slice[HostSession]) -> Option[ChunkSeq[
 const LIBRARY_HANDLER_DIRECT: u64 = 0;
 const WORD_SHIFT_STEP: u32 = 8;
 const WORD_SHIFT_END: u32 = 64;
-// The link mode a static library's descriptor records.
+// The link modes whose routines require a native build.
 const LINK_STATIC: Str = "static";
+const LINK_ASSEMBLY: Str = "asm";
 
 // `bytes` as a length word and its bytes packed little-endian into words.
 fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
@@ -3854,8 +3933,8 @@ fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
 pub struct VsysLibrary {
     name: ChunkSeq[u8],
     words: ChunkSeq[u64],
-    // Linked statically: its objects come from a package, which only
-    // `vesper build` links, so the evaluator's host must not stand in.
+    // The native linker supplies both static objects and assembled routines.
+    // A test that reaches neither can run without opening a host library.
     statically: bool,
 }
 
@@ -3870,7 +3949,8 @@ pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
     for descriptor in descriptors.as_slice() {
         let facts = descriptor_facts(in descriptor.as_slice())?;
         let linked = facts.link.as_slice();
-        let statically = linked.eq(in LINK_STATIC.as_bytes());
+        let statically = linked.eq(in LINK_STATIC.as_bytes())
+            || linked.eq(in LINK_ASSEMBLY.as_bytes());
         let mut name = ChunkSeq::new[u8]();
         name.extend(in facts.name.as_slice());
         let mut words = ChunkSeq::new[u64]();
@@ -4090,7 +4170,7 @@ fn check_libraries(
 
 // The bytes that end and indent a line of a library's text.
 const LINE_END: u8 = 10;
-const INDENT_BYTE: u8 = 32;
+const SPACE_BYTE: u8 = 32;
 
 // The `DOMAIN_DIRECTIVE` lines of the session's libraries, without their
 // indentation and prefix.
@@ -4114,7 +4194,7 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
         if body.try_get(end).unwrap_or(0) != LINE_END {
             continue;
         }
-        while start < end && body.try_get(start).unwrap_or(0) == INDENT_BYTE {
+        while start < end && body.try_get(start).unwrap_or(0) == SPACE_BYTE {
             start = start +% 1;
         }
         if end -% start > prefix.len() && body[start..(start +% prefix.len())].eq(in prefix) {
@@ -4127,7 +4207,23 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
 }
 
 // `check_libraries` for `vesper build`.
-pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+pub fn dh_check_libraries(
+    inout s.{
+        retry_package_check,
+        typer_check,
+        explain,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        json,
+        merged,
+        quiet,
+        vsys_target,
+        pairs
+    }: HostSession
+) -> i64 eff [Ffi[StdFs]] {
     check_libraries(inout s, false)
 }
 
@@ -4354,13 +4450,7 @@ impl HostSession {
             let id = merged.names.intern(in name.as_str()).id();
             merged.m_public.push(id);
         }
-        let mut own: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let own_count = r.word(in bytes);
-        for _ in 0..own_count {
-            let (start, end) = read_range(in bytes, inout r.pos);
-            own.extend(in bytes[start..end]);
-            own.push(0);
-        }
+        let own = assembled_own(inout r, in bytes);
         // The qualified pairs: each mangled name's text, then its shown text.
         let mut pairs: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();

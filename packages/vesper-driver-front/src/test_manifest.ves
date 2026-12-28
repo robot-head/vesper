@@ -1,0 +1,397 @@
+// Build the manifest for a standalone test entry. The scratch copy needs
+// the same dependency roots as the package the checker loaded. The edits
+// apply only to this private copy, never to the library or its lockfile.
+
+use @vesper-std/fs::{IoError, is_file_path, read_nofollow_limit};
+use @vesper-std/sugar::guard;
+use @vesper-std/toml::{Doc, parse};
+use @vesper/cli-commands::{join, json_string, root_len};
+
+const DEPENDENCIES: Str = "dependencies";
+const DEV_DEPENDENCIES: Str = "dev-dependencies";
+const SANDBOX: Str = "test-sandbox";
+const CEILING: Str = "capability_ceiling";
+const TEST_CEILING: Str = "test_capability_ceiling";
+const PATH: Str = "path";
+const INLINE_OPEN: u8 = 123;
+
+pub fn configured(in doc: Doc, root: u32) -> bool {
+    doc.field(root, in DEV_DEPENDENCIES).is_some()
+        || doc.field(root, in SANDBOX).is_some()
+        || doc.field(root, in "test-artifacts").is_some()
+        || doc.field(root, in "test-containers").is_some()
+}
+
+pub fn declared_ceiling(in doc: Doc, root: u32) -> Option[u32] {
+    let sandbox = doc.field(root, in SANDBOX)?;
+    doc.field(sandbox, in TEST_CEILING)
+}
+
+const EFFECT_ARGS: u8 = 91;
+
+// A ceiling may admit a whole capability (Ffi) or only a specific
+// instantiation (Ffi[StdFs]). A shared prefix is insufficient.
+pub fn allows_effect(in doc: Doc, limit: u32, in effect: Slice[u8]) -> bool {
+    let Option::Some(names) = doc.array_values(limit) else {
+        return false;
+    };
+    let mut admitted = false;
+    for id in names.as_slice() {
+        let Option::Some(name) = doc.string_bytes(id) else {
+            return false;
+        };
+        let cap = name.as_slice();
+        if cap.is_empty() {
+            return false;
+        }
+        if cap.eq(in effect)
+            || (effect.try_get(cap.len()) == Option::Some(EFFECT_ARGS)
+                && effect [0..cap.len()].eq(in cap))
+        {
+            admitted = true;
+        }
+    }
+    admitted
+}
+
+const MANIFEST: Str = "Loom.toml";
+const OVERLAY: Str = "tests/Anvil.toml";
+const MANIFEST_LIMIT: u64 = 1048576;
+const CONSUMER: Str = "@vesper-test/anvil-consumer";
+
+pub struct TestScope {
+    library: Doc,
+    sandbox: Doc,
+    published: Option[u32],
+    tests: Option[u32],
+    pub active: bool,
+}
+
+fn read_table(in file: Slice[u8]) -> Option[Doc] eff [Ffi[StdFs], Fail[IoError]] {
+    let opened = read_nofollow_limit(in file, MANIFEST_LIMIT +% 1);
+    if !opened.id.regular
+        || opened.id.size != opened.bytes.len()
+        || opened.id.size > MANIFEST_LIMIT
+    {
+        return Option::None;
+    }
+    let doc = parse(in opened.bytes.as_slice());
+    let _ = doc.root_id()?;
+    Option::Some(doc)
+}
+
+pub fn read_scope(in root: Slice[u8], windows: bool, consumer: bool) -> Option[TestScope]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = join(in root, in MANIFEST.as_bytes(), windows);
+    let library = read_table(in file.as_slice())?;
+    let id = library.root_id()?;
+    let package = library.field(id, in "package")?;
+    let name = library.string_bytes(library.field(package, in "name")?)?;
+    let published = library.field(package, in CEILING);
+    let overlay = join(in root, in OVERLAY.as_bytes(), windows);
+    let external = !configured(in library, id) && is_file_path(in overlay.as_slice());
+    let sandbox = if external {
+        read_table(in overlay.as_slice())?
+    } else {
+        parse(in "".as_bytes())
+    };
+    let tests = if external {
+        declared_ceiling(in sandbox, sandbox.root_id()?)
+    } else {
+        declared_ceiling(in library, id)
+    };
+    let active = configured(in library, id)
+        || external
+        || consumer
+        || name.as_slice().eq(in CONSUMER.as_bytes());
+    if let Option::Some(limit) = tests {
+        let entries = if external {
+            sandbox.array_values(limit)?
+        } else {
+            library.array_values(limit)?
+        };
+        for key in entries {
+            let name = if external {
+                sandbox.string_bytes(key)?
+            } else {
+                library.string_bytes(key)?
+            };
+            if name.is_empty() {
+                return Option::None;
+            }
+        }
+    }
+    Option::Some(TestScope { library, sandbox, published, tests, active })
+}
+
+pub fn admitted(in scope: TestScope, test_only: bool, in effect: Slice[u8]) -> bool {
+    if test_only {
+        if let Option::Some(limit) = scope.tests {
+            if configured(in scope.library, scope.library.root_id().unwrap_or(0)) {
+                return allows_effect(in scope.library, limit, in effect);
+            }
+            return allows_effect(in scope.sandbox, limit, in effect);
+        }
+    }
+    match scope.published {
+        Option::Some(limit) => allows_effect(in scope.library, limit, in effect),
+        Option::None => false,
+    }
+}
+
+// The absence of a published ceiling leaves heap growth unrestricted.
+// Tests inherit the library limit unless a separate ceiling was declared.
+pub fn heap_limits(in scope: TestScope) -> (bool, bool) {
+    let cap = "Alloc".as_bytes();
+    let library = scope.published.is_some() && !admitted(in scope, false, in cap);
+    let tests = if scope.tests.is_some() {
+        !admitted(in scope, true, in cap)
+    } else {
+        library
+    };
+    (library, tests)
+}
+
+struct Edit {
+    start: u64,
+    end: u64,
+    replacement: ChunkSeq[u8],
+}
+
+fn quote_path(in root: Slice[u8], in path: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let mut quoted = ChunkSeq::new[u8]();
+    if root_len(in path, windows) != 0 {
+        json_string(inout quoted, in path);
+    } else {
+        let absolute = join(in root, in path, windows);
+        json_string(inout quoted, in absolute.as_slice());
+    }
+    quoted
+}
+
+// The JIT and object engines read dependencies as rows on the dependency
+// table. Keep that representation for every generated edge. Insert at
+// the parsed table boundary, even for an empty or inline table.
+fn development(
+    in doc: Doc,
+    in config: Doc,
+    in root: Slice[u8],
+    in text: Slice[u8],
+    windows: bool,
+) -> Option[Edit] {
+    let deps = doc.field(doc.root_id()?, in DEPENDENCIES);
+    let dev = config.field(config.root_id()?, in DEV_DEPENDENCIES)?;
+    let mut start = text.len();
+    let mut inline = false;
+    let mut comma = false;
+    let mut added = ChunkSeq::new[u8]();
+    if let Option::Some(table) = deps {
+        if let Option::Some((from, end)) = doc.value_span(table) {
+            inline = text.try_get(from) == Option::Some(INLINE_OPEN);
+            start = if inline { end -% 1 } else { end };
+            comma = inline && doc.entry_value(table, 0).is_some();
+        } else {
+            added.extend(in "\n[dependencies]".as_bytes());
+        }
+    } else {
+        added.extend(in "\n[dependencies]".as_bytes());
+    }
+    let fields = config.table_fields(dev)?;
+    for entry in fields {
+        let name = String::from_utf8(in entry.name.as_slice())?;
+        if let Option::Some(table) = deps {
+            if doc.field(table, in name.as_str()).is_some() {
+                continue;
+            }
+        }
+        let path = config.string_bytes(config.field(entry.value, in PATH)?)?;
+        let version = config.string_bytes(config.field(entry.value, in "version")?)?;
+        if !inline {
+            added.extend(in "\n".as_bytes());
+        } else if comma {
+            added.extend(in ", ".as_bytes());
+        } else {
+            comma = true;
+        }
+        json_string(inout added, in name.as_bytes());
+        added.extend(in " = { version = ".as_bytes());
+        json_string(inout added, in version.as_slice());
+        added.extend(in ", path = ".as_bytes());
+        let quoted = quote_path(in root, in path.as_slice(), windows);
+        added.extend(in quoted.as_slice());
+        if let Option::Some(id) = config.field(entry.value, in "effects") {
+            let effects = config.array_values(id)?;
+            added.extend(in ", effects = [".as_bytes());
+            let mut first = true;
+            for key in effects.as_slice() {
+                let effect = config.string_bytes(key)?;
+                if !first {
+                    added.extend(in ", ".as_bytes());
+                }
+                first = false;
+                json_string(inout added, in effect.as_slice());
+            }
+            added.extend(in "]".as_bytes());
+        }
+        added.extend(in " }".as_bytes());
+    }
+    if !inline {
+        added.extend(in "\n".as_bytes());
+    }
+    Option::Some(Edit { start, end: start, replacement: added })
+}
+
+fn splice(in text: Slice[u8], in edits: ChunkSeq[Edit]) -> Option[ChunkSeq[u8]] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut kept: u64 = 0;
+    let mut done: u64 = 0;
+    let mut after: u64 = 0;
+    // TOML dotted keys need not occur in table order.
+    while done < edits.len() {
+        let mut next = text.len() +% 1;
+        for edit in edits.as_slice() {
+            if edit.start >= after && edit.start < next {
+                next = edit.start;
+            }
+        }
+        if next > text.len() || next < kept {
+            return Option::None;
+        }
+        for edit in edits.as_slice() {
+            if edit.start == next {
+                if edit.end < edit.start || edit.end > text.len() {
+                    return Option::None;
+                }
+                r#out.extend(in text[kept..edit.start]);
+                r#out.extend(in edit.replacement.as_slice());
+                kept = edit.end;
+                break;
+            }
+        }
+        after = next +% 1;
+        done = done +% 1;
+    }
+    r#out.extend(in text[kept..text.len()]);
+    Option::Some(r#out)
+}
+
+pub fn for_harness(
+    in text: Slice[u8],
+    in root: Slice[u8],
+    in overlay: Slice[u8],
+    windows: bool,
+) -> Option[ChunkSeq[u8]] {
+    let doc = parse(in text);
+    let id = doc.root_id()?;
+    let config_text = if configured(in doc, id) {
+        text[0..text.len()]
+    } else {
+        overlay[0..overlay.len()]
+    };
+    let config = parse(in config_text);
+    let selected = config.root_id()?;
+    let mut edits = ChunkSeq::new[Edit]();
+    if let Option::Some(table) = doc.field(id, in DEPENDENCIES) {
+        let fields = doc.table_fields(table)?;
+        for entry in fields {
+            if let Option::Some(field) = doc.field(entry.value, in PATH) {
+                let path = doc.string_bytes(field)?;
+                let (start, end) = doc.value_span(field)?;
+                edits.push(Edit {
+                    start,
+                    end,
+                    replacement: quote_path(in root, in path.as_slice(), windows),
+                });
+            }
+        }
+    }
+    if let Option::Some(limit) = declared_ceiling(in config, selected) {
+        let package = doc.field(id, in "package")?;
+        if let Option::Some(old) = doc.field(package, in CEILING) {
+            let (start, end) = doc.value_span(old)?;
+            let (from, to) = config.value_span(limit)?;
+            let mut replacement = ChunkSeq::new[u8]();
+            replacement.extend(in config_text[from..to]);
+            edits.push(Edit { start, end, replacement });
+        }
+    }
+    if config.field(selected, in DEV_DEPENDENCIES).is_some() {
+        let extra = development(in doc, in config, in root, in text, windows)?;
+        edits.push(sink extra);
+    }
+    splice(in text, in edits)
+}
+
+test {
+    fn test_harness_preserves_paths_and_uses_one_sandbox() -> bool {
+        let original = "[package]\nname = '@example/root'\ncapability_ceiling = []\n[dependencies]\n'@example/base'={path='../lib',version='^1'}\n[dev-dependencies]\n'@example/dev' = { version='^1',path='tools/dev' }\n[test-sandbox]\ntest_capability_ceiling = ['Fail']\n";
+        let overlay = "[dev-dependencies]\n'@example/ignored' = {version='^1',path='../ignored'}";
+        guard let Option::Some(bytes) = for_harness(
+            in original.as_bytes(),
+            in "/root".as_bytes(),
+            in overlay.as_bytes(),
+            false,
+        ) else {
+            return false;
+        };
+        let doc = parse(in bytes.as_slice());
+        guard let Option::Some(id) = doc.root_id() else {
+            return false;
+        };
+        guard let Option::Some(table) = doc.field(id, in DEPENDENCIES) else {
+            return false;
+        };
+        doc.field(table, in "@example/ignored").is_none()
+            && dependency_path(in doc, table, in "@example/base", in "/root/../lib")
+            && dependency_path(in doc, table, in "@example/dev", in "/root/tools/dev")
+    }
+
+    fn generated_edge(in source: Str) -> bool {
+        let overlay = "[dev-dependencies]\n'@example/dev' = {version='^1', path='tools/dev', effects=['Fail']}\n";
+        guard let Option::Some(bytes) = for_harness(
+            in source.as_bytes(),
+            in "/root".as_bytes(),
+            in overlay.as_bytes(),
+            false,
+        ) else {
+            return false;
+        };
+        let doc = parse(in bytes.as_slice());
+        guard let Option::Some(root) = doc.root_id() else {
+            return false;
+        };
+        guard let Option::Some(table) = doc.field(root, in DEPENDENCIES) else {
+            return false;
+        };
+        guard let Option::Some(dep) = doc.field(table, in "@example/dev") else {
+            return false;
+        };
+        guard let Option::Some(effects) = doc.field(dep, in "effects") else {
+            return false;
+        };
+        allows_effect(in doc, effects, in "Fail".as_bytes())
+            && dependency_path(in doc, table, in "@example/dev", in "/root/tools/dev")
+    }
+
+    fn test_harness_extends_missing_empty_and_inline_tables() -> bool {
+        generated_edge(in "[package]\nname='@example/root'")
+            && generated_edge(in "[dependencies] # empty\n[package]\nname='@example/root'\n")
+            && generated_edge(in "dependencies = {}\n[package]\nname='@example/root'\n")
+            && generated_edge(
+                in "dependencies = {'@base/lib'={version='^1',path='lib'}}\n[package]\nname='@example/root'\n"
+            )
+    }
+
+    fn dependency_path(in doc: Doc, table: u32, in name: Str, in expected: Str) -> bool {
+        guard let Option::Some(row) = doc.field(table, in name) else {
+            return false;
+        };
+        guard let Option::Some(path) = doc.field(row, in PATH) else {
+            return false;
+        };
+        guard let Option::Some(value) = doc.string_bytes(path) else {
+            return false;
+        };
+        value.as_slice().eq(in expected.as_bytes())
+    }
+}
