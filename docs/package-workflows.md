@@ -176,9 +176,11 @@ vesper-loom-root sign root.key root.request root.json 2036-01-01T00:00:00Z   # o
 loom-local init /var/lib/registry --kms RING --root root.json --public-url https://registry.example.org
 ```
 
+A public registry's metadata expires, so that an old copy of it stops being taken: `timestamp.json` is good for a day and the other documents for a week. `serve` signs them again as it runs, the timestamp each hour and the rest each day, each time with higher version numbers. A server that is down for more than a day serves metadata that clients refuse until it runs again. The root's expiry is the date `sign` was given.
+
 `root.request` is the public half of the `loom-metadata` key and `root.json` is served to every client, so neither is secret. `root.key` is: whoever holds it can replace every key of the registry, and a root cannot be rotated, so a lost key or an expired root means a new registry that clients pin anew. `init` refuses a root that its own root key did not sign, that has expired, that trusts the test root key, or that does not name the ring's `loom-metadata` key.
 
-`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
+`init` writes the witness key to `DIR/witness-key`, readable by its owner alone; keep it with the registry. `serve` listens on 127.0.0.1 and takes plain HTTP, one request at a time, so a web server that answers the public URL and ends TLS stands in front of it: it passes `POST` and `PUT` on and may serve `GET` from `DIR/public/` itself. That web server reads a request whole before passing it on, so it has to bound the size of a request, the time a client may take to send one and the connections one address may hold, as [`deploy/registry`](../deploy/registry/README.md#limits) does. A proof names the request under the public URL, so clients must use that URL. `publish`, `yank` and `grant` work on the directory as they do for a test registry.
 
 ## Running a program confined
 

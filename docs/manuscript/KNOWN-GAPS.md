@@ -433,7 +433,8 @@ dependency. The following limitations apply.
   `daily_public` and `daily_signature`, which use keys in a Cloud KMS key
   ring, through `gcloud`, when the seeds name one: an ECDSA P-256 key for the
   targets, snapshot and timestamp, and Ed25519 keys for the rest. The root
-  cannot be rotated, and every document expires on the one date the caller gives.
+  cannot be rotated, and the targets, delegated roles and snapshot expire on the
+  one date the caller gives, the timestamp on another.
   `@vesper/loom-replay` publishes into it from the upload alone: the compiler
   exports the interface `--as-published`, against the newest published release
   that meets each dependency, without backtracking. The caller may have the
@@ -447,7 +448,9 @@ dependency. The following limitations apply.
   asks for no token; the library's caller is trusted. Nothing tombstones a release.
 - `@vesper/loom-local` keeps such a registry in a directory and serves it over
   plain HTTP on the loopback address. A test registry has fixed public seeds. A
-  public one signs with a Cloud KMS key ring and a witness key of its own, under
+  public one signs with a Cloud KMS key ring and a witness key of its own, signs
+  its metadata again each hour as it serves, one Cloud KMS call a document with
+  no request answered meanwhile, so that it expires within a week, under
   a root that `vesper-loom-root` signs on another machine from a key in a file,
   and is reached by an `https` URL through a web server that ends TLS, as
   `deploy/registry` sets up. It runs on Linux and macOS, takes one request at a

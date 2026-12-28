@@ -55,6 +55,8 @@ use @vesper/github-oidc-fixture::{
 };
 use @vesper/loom-auth::{Request, member_text, mint_proof, parsed_object, text_claim};
 use @vesper/loom-fetch::{Limits, Url, UrlFault, no_roots, parse_url, submit};
+use @vesper/loom-publish::unexpired;
+use @vesper/tool-kit::same;
 
 const COMPILER: Str = "VESPER";
 const REPOSITORY: Str = "VESPER_REPO";
@@ -238,6 +240,15 @@ const SERVED_KEYS: Str = "/public/jwks.json";
 const KEYS_PATH: Str = "/jwks.json";
 const PAST: Str = "2001-01-01T00:00:00Z";
 const FAR: Str = "2999-01-01T00:00:00Z";
+const TIMESTAMP_METADATA: Str = "/public/tuf/timestamp.json";
+const ROOT_METADATA: Str = "/public/tuf/1.root.json";
+// What a metadata document's expiry follows, and how long the time is.
+const EXPIRES_MARKER: Str = "\"expires\":\"";
+const INSTANT_BYTES: u64 = 20;
+const HOUR: u64 = 3600;
+const DAY: u64 = 86400;
+// The most the clock moves between the registry's signing and the check.
+const SLACK: u64 = 600;
 const OVERWRITE: Str = "it is not written over";
 const NOT_LATER: Str = "EXPIRES is a later time";
 const SIGNED: Str = "signed the root";
@@ -1566,6 +1577,39 @@ fn server_of(
     server
 }
 
+// Whether the metadata at `path` expires between `least` and `most` seconds
+// after `time`.
+fn expires_within(in path: Slice[u8], time: u64, least: u64, most: u64) -> bool
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let document = read_path(in path);
+    let marker = EXPIRES_MARKER.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..document.len() {
+        if i +% marker.len() +% INSTANT_BYTES <= document.len()
+            && same(in document.as_slice()[i..i +% marker.len()], in marker)
+        {
+            start = i +% marker.len();
+        }
+    }
+    if start == 0 {
+        return false;
+    }
+    let expires = document.as_slice()[start..start +% INSTANT_BYTES];
+    unexpired(in expires, time +% least) && !unexpired(in expires, time +% most)
+}
+
+// A public registry's metadata is good for a day or a week, so that an old copy
+// stops being taken.
+fn public_freshness(in kms: Kms, inout all: bool) eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let time = unix_seconds().unwrap_or(0);
+    let timestamp = under(in kms.registry.as_slice(), in TIMESTAMP_METADATA);
+    let fresh = expires_within(in timestamp.as_slice(), time, DAY -% HOUR -% SLACK, DAY +% SLACK);
+    expect(fresh, in "public: a timestamp good for a day", in "".as_bytes(), inout all);
+    let root = under(in kms.registry.as_slice(), in ROOT_METADATA);
+    let signed = holds(in read_path(in root.as_slice()).as_slice(), in FAR);
+    expect(signed, in "public: the signed root's own date", in "".as_bytes(), inout all);
+}
+
 // Serves the public registry, with the test registry serving GitHub's keys.
 fn public_served(in kms: Kms, in test_registry: Slice[u8], in package: Slice[u8], inout all: bool)
     eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys], Fail[IoError]] {
@@ -1801,6 +1845,7 @@ fn public_cases(
         in said.as_slice(),
         inout all,
     );
+    public_freshness(in kms, inout all);
     public_served(in kms, in test_registry, in package, inout all);
 }
 
