@@ -9,7 +9,6 @@ use self::mini::{field, is_null, is_string, number, read_string};
 use self::model::{
     FALLBACK_BUDGET,
     FALLBACK_CHECK,
-    FALLBACK_NONE,
     FALLBACK_NOT_REQUESTED,
     FALLBACK_SYNTAX,
     Fallback,
@@ -23,6 +22,9 @@ use self::model::{
 pub const MAX_BYTES: u64 = 1048576;
 // The `vesper tool-facts` kind with Chroma's Tier 1 facts.
 pub const CHROMA_FACTS: Str = "chroma";
+// The unqualified tool-facts table has only binding hovers. Both
+// renderers request checked lifetime, projection and effect annotations.
+pub const OPTION_ANNOTATIONS: Str = "--annotations";
 // The budget fallback of a source past `MAX_BYTES`.
 const BUDGET_CODE: Str = "E0003";
 const BUDGET_MESSAGE: Str = "source exceeds the highlighter budget";
@@ -90,7 +92,7 @@ pub enum Outcome {
 // Why a source past the budget gets no Tier 1 facts.
 pub fn over_budget_reason() -> Fallback {
     let mut f = no_fallback();
-    f.kind = FALLBACK_SYNTAX;
+    f.kind = FALLBACK_BUDGET;
     f.code.extend(in BUDGET_CODE.as_bytes());
     f.message.extend(in BUDGET_MESSAGE.as_bytes());
     f
@@ -123,7 +125,13 @@ pub fn facts_of(in source: Slice[u8]) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], F
         return Outcome::Unavailable(over_budget_reason());
     }
     let mut failure: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let answer = match facts_about(in CHROMA_FACTS, in source, 0, in "".as_bytes(), inout failure) {
+    let answer = match facts_about(
+        in CHROMA_FACTS,
+        in source,
+        0,
+        in OPTION_ANNOTATIONS.as_bytes(),
+        inout failure,
+    ) {
         Option::Some(a) => a,
         Option::None => {
             let mut f = no_fallback();
@@ -135,23 +143,40 @@ pub fn facts_of(in source: Slice[u8]) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], F
     outcome_at(in answer.as_slice(), 0)
 }
 
-// `highlight_source` once the outcome of the facts is known: Tier 1 when
-// the snippet checks, else Tier 0 with a reason. None, with the message in
-// `failure`, on an error.
+// Decorate the same lossless snapshot that supplied the query anchors.
+// A rejected facts table must leave a complete Tier 0 partition behind.
+pub fn decorate_with(in source: Str, inout h: Highlight, sink outcome: Outcome) {
+    match outcome {
+        Outcome::Unavailable(reason) => h.fallback = reason,
+        Outcome::Semantic(f) => {
+            let mut from: u64 = 0;
+            let mut to: u64 = 0;
+            if first_bad_range(in source.as_bytes(), in f, inout from, inout to) {
+                let mut reason = budget(in "semantic fact range ");
+                push_decimal(inout reason.message, from);
+                reason.message.extend(in "..".as_bytes());
+                push_decimal(inout reason.message, to);
+                reason.message.extend(in " is not in the source".as_bytes());
+                h.fallback = reason;
+            } else if too_many_hovers(in f) {
+                let mut reason = budget(in "hover table has ");
+                push_decimal(inout reason.message, f.hover_start.len());
+                reason.message.extend(in " entries".as_bytes());
+                h.fallback = reason;
+            } else {
+                decorate(inout h, in source.as_bytes(), in f);
+            }
+        },
+    }
+}
+
+// The source classifier's ceiling is the only hard failure.
 pub fn highlight_with(
     in source: Str,
     sink outcome: Outcome,
     inout failure: ChunkSeq[u8],
 ) -> Option[Highlight] {
-    let text = source.as_bytes();
-    let mut reason = no_fallback();
-    let mut semantic: Option[Facts] = Option::None;
-    match outcome {
-        Outcome::Semantic(f) => semantic = Option::Some(f),
-        Outcome::Unavailable(r) => reason = r,
-    }
-    let highlighted = tier0_highlight(in source, TIER_LOSSLESS, sink reason);
-    let mut h = match highlighted {
+    let mut h = match tier0_highlight(in source, TIER_LOSSLESS, sink no_fallback()) {
         Option::Some(h) => h,
         Option::None => {
             failure.extend(
@@ -160,28 +185,7 @@ pub fn highlight_with(
             return Option::None;
         },
     };
-    match semantic {
-        Option::None => (),
-        Option::Some(f) => {
-            let mut bad_start: u64 = 0;
-            let mut bad_end: u64 = 0;
-            if first_bad_range(in text, in f, inout bad_start, inout bad_end) {
-                failure.extend(in "semantic fact range ".as_bytes());
-                push_decimal(inout failure, bad_start);
-                failure.extend(in "..".as_bytes());
-                push_decimal(inout failure, bad_end);
-                failure.extend(in " is not in the source".as_bytes());
-                return Option::None;
-            }
-            if too_many_hovers(in f) {
-                failure.extend(in "hover table has ".as_bytes());
-                push_decimal(inout failure, f.hover_start.len());
-                failure.extend(in " entries".as_bytes());
-                return Option::None;
-            }
-            decorate(inout h, in text, in f);
-        },
-    }
+    decorate_with(in source, inout h, sink outcome);
     Option::Some(h)
 }
 

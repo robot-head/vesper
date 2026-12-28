@@ -12,6 +12,7 @@
 // for example, a term with no known printed size.
 use @vesper/ast::{
     Ast,
+    Lit,
     expr_at,
     list_at,
     list_len,
@@ -48,6 +49,7 @@ use @vesper/front::kinds::{
     k_whitespace,
 };
 use @vesper/front::lex::{lex_raw, token_end};
+use self::chroma::direct_generics;
 use self::growth::{
     GrowthLimits,
     R_TUPLE_BUDGET,
@@ -55,6 +57,7 @@ use self::growth::{
     R_TUPLE_UNCERTAIN,
     R_TUPLE_WORK,
     admit,
+    admit_profile,
 };
 use self::nodes::{
     EXPR_ASSIGN,
@@ -90,6 +93,7 @@ use self::nodes::{
     STMT_LET,
     TYPE_FUNCTION,
     TYPE_INFER,
+    TYPE_INT_LITERAL,
     TYPE_NAMED,
     TYPE_ROW,
     TYPE_TUPLE,
@@ -465,6 +469,8 @@ const DECIMAL_RADIX: u128 = 10;
 const LIMB_BITS: u32 = 64;
 const GRADE_SHAPE: Str = "Expr(Expr { kind: Literal(Int()), span: .. })";
 const WIDE_GRADE_SHAPE: Str = "Expr(Expr { kind: Literal(WideInt()), span: .. })";
+const INTEGER_SHAPE: Str = "integer literal ";
+const DEBUG_INTEGER_SHAPE: Str = "IntLiteral()";
 const TERM_WRAPPER: Str = "PartITerm()";
 
 fn digits(value: u128) -> u64 {
@@ -475,6 +481,21 @@ fn digits(value: u128) -> u64 {
         count = count +% 1;
     }
     count
+}
+
+fn integer_len(v: Lit) -> u64 {
+    let value = (widen_u128(v.hi) << LIMB_BITS) | widen_u128(v.bits);
+    digits(value) +% (if v.neg { 1 } else { 0 })
+}
+
+// Wire constants lower to a literal type or a tuple of one literal per byte.
+// Charge each value at its decimal width, including the sign.
+fn literal_type_len(in ast: Ast, id: u32, in shape: Str) -> u64 {
+    let v = lit_at(in ast, id);
+    if v.kind != LIT_INT && v.kind != LIT_WIDE_INT {
+        return PRINT_UNKNOWN;
+    }
+    shape.as_bytes().len() +% integer_len(v)
 }
 
 fn operand_len(in ast: Ast, id: u32) -> u64 {
@@ -490,8 +511,7 @@ fn operand_len(in ast: Ast, id: u32) -> u64 {
     } else {
         return PRINT_UNKNOWN;
     };
-    let value = (widen_u128(v.hi) << LIMB_BITS) | widen_u128(v.bits);
-    let number = digits(value) +% (if v.neg { 1 } else { 0 });
+    let number = integer_len(v);
     let span = digits(widen_u128(e.start)) +% digits(widen_u128(e.end));
     shape.as_bytes().len() +% number +% span
 }
@@ -594,6 +614,9 @@ fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
 // The length of the derived `Debug` of the type `type_id`, or PRINT_UNKNOWN.
 fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
     let node = type_at(in ast, type_id);
+    if node.kind == TYPE_INT_LITERAL {
+        return literal_type_len(in ast, node.a, in DEBUG_INTEGER_SHAPE);
+    }
     if node.kind == TYPE_PART_I_EXPR {
         let inner = operand_len(in ast, node.a);
         if inner == PRINT_UNKNOWN {
@@ -729,8 +752,12 @@ fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 
         if total == PRINT_UNKNOWN {
             return PRINT_UNKNOWN;
         }
+    } else if node.kind == TYPE_INT_LITERAL {
+        total = literal_type_len(in ast, node.a, in INTEGER_SHAPE);
+        if total == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
     } else {
-        // An integer literal type that no source writes.
         return PRINT_UNKNOWN;
     }
     if total > cap {
@@ -766,6 +793,8 @@ struct Guard {
     closures: ChunkSeq[u64],
     count: u64,
     growth: bool,
+    // Admit only direct generic calls (`admits_direct`, `chroma_trip`).
+    direct_mode: bool,
     // Count only what can double an inferred type (`cannot_double`).
     doubling_only: bool,
     scratch: String,
@@ -933,6 +962,7 @@ fn inventory(
     inout g.{ctors, direct, values, doubling_only}: Guard,
     inout ast: Ast,
     codex: bool,
+    direct_mode: bool,
 ) -> u64 {
     let mut buf = String::new();
     // The prelude's constructors take one value, so they cannot double a type.
@@ -951,7 +981,7 @@ fn inventory(
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(0));
         if item.kind == ITEM_FUNCTION {
             let f = fn_at(in ast, item.node);
-            if list_len(in ast, f.generics) != 0 {
+            if !direct_mode && list_len(in ast, f.generics) != 0 {
                 mark(inout g.values, f.name);
                 if codex {
                     mark(inout g.direct, f.name);
@@ -1176,13 +1206,16 @@ fn visit_function(
     0
 }
 
-fn visit_type(in ast: Ast, inout g.{todo}: Guard, id: u32, next: u64) {
+fn visit_type(in ast: Ast, inout g.{direct_mode, growth, todo}: Guard, id: u32, next: u64) {
     let node = type_at(in ast, id);
     if node.kind == TYPE_NAMED {
         for i in 0..list_len(in ast, node.b) {
             push_node(inout g, TAG_TYPE, list_at(in ast, node.b, i), next);
         }
     } else if node.kind == TYPE_TUPLE {
+        if g.direct_mode && list_len(in ast, node.a) != 0 {
+            g.growth = true;
+        }
         for i in 0..list_len(in ast, node.a) {
             push_node(inout g, TAG_TYPE, list_at(in ast, node.a, i), next);
         }
@@ -1255,6 +1288,9 @@ fn visit_expr(in ast: Ast, inout g: Guard, id: u32, next: u64) -> u64 {
             return R_GENERIC_VALUE;
         }
         if marked(in g.ctors.as_slice(), e.a) {
+            if g.direct_mode {
+                return R_GENERIC_VALUE;
+            }
             g.growth = true;
         }
     } else if kind == EXPR_TUPLE {
@@ -1267,6 +1303,9 @@ fn visit_expr(in ast: Ast, inout g: Guard, id: u32, next: u64) -> u64 {
         }
     } else if kind == EXPR_STRUCT {
         if marked(in g.ctors.as_slice(), e.a) {
+            if g.direct_mode {
+                return R_GENERIC_VALUE;
+            }
             g.growth = true;
         }
         let fields = list_len(in ast, e.b) / PAIR_WORDS;
@@ -1664,14 +1703,37 @@ pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
 // Use a module already parsed from the guarded source. Inventory and
 // growth analysis intern constructor names, preserving all existing IDs.
 pub fn ast_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
-    guarded(inout a, in limits, false)
+    guarded_ast(inout a, in limits, false, false)
 }
 
 pub fn codex_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
-    guarded(inout a, in limits, true)
+    guarded_ast(inout a, in limits, true, false)
 }
 
-fn guarded(inout a: Ast, in limits: GuardLimits, codex: bool) -> u64 {
+// An interactive example has the editor's budget, including after a
+// phrase expands. Apply the lexical bound before building its AST.
+pub fn admits_highlight(in source: Str) -> bool {
+    let limits = editor_limits();
+    lexical_trip(in source, in limits) == 0 && chroma_trip(in source, in limits) == 0
+}
+
+// Use the same checked admission for a shot's runnable module. The
+// test runner still applies its own depth and device-specific limits.
+pub fn admits_direct(inout a: Ast, limits: GuardLimits) -> bool {
+    direct_generics(in a, limits.ast_nodes) && guarded_ast(inout a, in limits, false, true) == 0
+}
+
+// Recover the mode of a generic result without relaxing other profiles.
+pub fn chroma_trip(in text: Str, in limits: GuardLimits) -> u64 {
+    let mut lowered = lower_source(in text);
+    let original = ast_trip_of(inout lowered.ast, in limits);
+    if original != R_GENERIC_VALUE || !direct_generics(in lowered.ast, limits.ast_nodes) {
+        return original;
+    }
+    guarded_ast(inout lowered.ast, in limits, false, true)
+}
+
+fn guarded_ast(inout a: Ast, in limits: GuardLimits, codex: bool, direct_mode: bool) -> u64 {
     let mut g = Guard {
         todo: ChunkSeq::new[u64](),
         values: ChunkSeq::new[u8](),
@@ -1680,6 +1742,7 @@ fn guarded(inout a: Ast, in limits: GuardLimits, codex: bool) -> u64 {
         closures: ChunkSeq::new[u64](),
         count: 0,
         growth: false,
+        direct_mode,
         doubling_only: false,
         scratch: String::new(),
     };
@@ -1687,7 +1750,7 @@ fn guarded(inout a: Ast, in limits: GuardLimits, codex: bool) -> u64 {
     if a.m_items.len() > limits.ast_nodes {
         return R_NODES;
     }
-    let inventoried = inventory(inout g, inout a, codex);
+    let inventoried = inventory(inout g, inout a, codex, direct_mode);
     if inventoried != 0 {
         return inventoried;
     }
@@ -1701,7 +1764,16 @@ fn guarded(inout a: Ast, in limits: GuardLimits, codex: bool) -> u64 {
     }
     let gated = gate(in a, inout g, limits);
     if gated == GROWTH_PENDING {
-        let admitted = admit(inout a, growth_limits(limits));
+        let admitted = if direct_mode {
+            // The tuple bound models named leaves, not a type alias
+            // that can expand into another tuple after this walk.
+            if !a.type_aliases.is_empty() {
+                return R_GENERIC_VALUE;
+            }
+            admit_profile(inout a, growth_limits(limits), true)
+        } else {
+            admit(inout a, growth_limits(limits))
+        };
         if admitted != 0 {
             return admitted;
         }
@@ -1727,10 +1799,11 @@ pub fn cannot_double(in text: Str) -> bool {
         closures: ChunkSeq::new[u64](),
         count: 0,
         growth: false,
+        direct_mode: false,
         doubling_only: true,
         scratch: String::new(),
     };
-    if inventory(inout g, inout lowered.ast, false) != 0 {
+    if inventory(inout g, inout lowered.ast, false, false) != 0 {
         return false;
     }
     let unbounded = GuardLimits {

@@ -4,6 +4,7 @@
 use @vesper-std/bytes::ascii::NEWLINE;
 use @vesper-std/bytes::views::find;
 use @vesper/ast::lower::lower_source;
+use @vesper/forge-engine::chroma::{checked_expansion, expand_sugar_snippet};
 use @vesper/test-runner::{
     doctest_extract_words,
     doctest_generate_words,
@@ -24,7 +25,15 @@ use @vesper/test-runner::words::{
     put_word,
     status_error,
 };
-use super::doc_check::{check_source, entries_owned, fn_in_range, preflight};
+use super::doc_check::{
+    BAD_EXPANSION,
+    NOT_UTF8,
+    admit,
+    check_source,
+    entries_owned,
+    fn_in_range,
+    preflight,
+};
 use super::doc_report::{Diagnostic, Example, Plan, bytes};
 use super::doc_sim::{Simulation, scoped_simulation, signatures, wrapper_effects};
 
@@ -34,7 +43,6 @@ const MAX_EXAMPLES: u64 = 64;
 const MAX_COMBINED_BYTES: u64 = 524288;
 const MERGED_LIMIT: Str = "doctest merged source byte limit";
 const BAD_ENTRY: Str = "merged positive module check/provenance failed";
-const NOT_UTF8: Str = "doctest source is not UTF-8";
 
 copy struct Line {
     start: u64,
@@ -209,6 +217,38 @@ fn verdict(
     e
 }
 
+// A positive example may declare sugar. Its fragment is expanded under the
+// compiler's sugar policy and checked before the module around it is.
+// Negative examples keep the source their diagnostics point into.
+fn expand_positive(
+    inout module: ChunkSeq[u8],
+    start: u64,
+    inout checked: u64,
+) -> Result[(), ChunkSeq[u8]] {
+    let mut fragment = ChunkSeq::new[u8]();
+    fragment.extend(in module[start..module.len()]);
+    let Option::Some(expanded) = expand_sugar_snippet(in fragment)? else {
+        return Result::Ok(());
+    };
+    if expanded.text.len() > MAX_SNIPPET_BYTES
+        || start +% expanded.text.len() > MAX_COMBINED_BYTES
+    {
+        return Result::Err(bytes(in MERGED_LIMIT.as_bytes()));
+    }
+    let text = admit(in expanded.text.as_slice(), inout checked)?;
+    let Option::Some(expansion) = checked_expansion(
+        in fragment.as_slice(),
+        sink text,
+        sink expanded.map,
+        in expanded.regions,
+    ) else {
+        return Result::Err(bytes(in BAD_EXPANSION.as_bytes()));
+    };
+    module.truncate(start);
+    module.extend(in expansion.text.as_bytes());
+    Result::Ok(())
+}
+
 fn append(
     inout plan.{entries, examples, file, marker, merged}: Plan,
     in root: Slice[u8],
@@ -261,7 +301,7 @@ fn append(
     } else {
         bytes(in plan.marker.as_slice())
     };
-    let expanded = expand(
+    let mut expanded = expand(
         sink generated_module,
         start,
         code,
@@ -274,6 +314,11 @@ fn append(
     } else {
         bytes(in entry.as_slice())
     };
+    if f.expected.is_empty() && !expanded.assertions {
+        if let Result::Err(error) = expand_positive(inout expanded.source, start, inout checked) {
+            return Option::Some(error);
+        }
+    }
     let module = expanded.source.as_slice();
     let ds = match check_source(in root, in plan.file.as_slice(), in module, inout checked) {
         Result::Ok(items) => items,
