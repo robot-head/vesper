@@ -27,7 +27,7 @@ use @vesper/ast::lower::lower_source;
 use @vesper/ast::merge::{append_shifted_items, reachable_module};
 use @vesper/ast::try_option::child_exprs;
 use @vesper/ast::wire::{Order, lower_fields};
-use @vesper/ast::wire_views::{declares_method, has_decoder};
+use @vesper/ast::wire_views::{declares_method, has_decoder, push_method_names};
 use @vesper/check-data::util::{u32_at, u64_at};
 use self::codes::{
     C_WIRE,
@@ -189,16 +189,41 @@ fn decoded_elsewhere(in l: Layouts, record: u64) -> bool {
     false
 }
 
-// Notes the records whose `view_wire` the module `a` writes by hand, so the
-// other modules of its package leave their calls of it to the method.
-pub fn note_decoders(in s: St, inout l.{decoded, names}: Layouts, in a: Ast) {
+// Notes the methods the module `a` writes on the records, so the other modules
+// of its package know them: a hand-written `view_wire` is left to the method,
+// and a header that a method is called on is kept as a value.
+pub fn note_methods(
+    inout s.{names}: St,
+    inout l.{decoded, method_names, method_records, names}: Layouts,
+    in a: Ast,
+) {
     for i in 0..l.names.len() {
         let mut name = ChunkSeq::new[u8]();
         s.names.write(u32_at(in l.names, i), inout name);
         if has_decoder(in a, in name.as_slice()) {
             l.decoded.push(i);
         }
+        let mut text = ChunkSeq::new[u8]();
+        let mut ends = ChunkSeq::new[u64]();
+        push_method_names(in a, in name.as_slice(), inout text, inout ends);
+        let mut start: u64 = 0;
+        for k in 0..ends.len() {
+            let end = u64_at(in ends, k);
+            l.method_records.push(i);
+            l.method_names.push(s.names.intern(in text[start..end]));
+            start = end;
+        }
     }
+}
+
+// Whether a module of the package writes the method `method` on `record`.
+fn method_elsewhere(in l: Layouts, record: u64, method: u32) -> bool {
+    for i in 0..l.method_names.len() {
+        if u64_at(in l.method_records, i) == record && u32_at(in l.method_names, i) == method {
+            return true;
+        }
+    }
+    false
 }
 
 // The parser writes `bytes.view_wire[T]()` as `T::view_wire(in bytes)`.
@@ -648,6 +673,7 @@ fn header_path(
                         }
                     }
                 }
+                unknown_method = unknown_method || method_elsewhere(in l, record, nm(in s, name));
                 // A method of the struct takes the value; an unknown field
                 // is reported by the projection.
                 scratch.truncate(start);
