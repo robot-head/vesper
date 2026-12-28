@@ -30,6 +30,11 @@ export function indexProgram(tracer, ast) {
   tracer.consts.set('i8::MIN', mkInt(-0x80n, 'i8'));
 
   for (const it of ast.items) {
+    // `[T: copy, const N: u64]`: the names before each bound.
+    for (const param of (typeof it.generics === 'string' ? it.generics.split(',') : [])) {
+      const name = param.split(':')[0].trim().split(/\s+/).pop();
+      if (name) tracer.typeParameters.add(name);
+    }
     if (it.kind === 'type_alias') {
       tracer.typeAliases.set(it.name, it.target);
     } else if (it.kind === 'struct') {

@@ -4,7 +4,7 @@ import { parseVesper } from './vesper-parse.js';
 import {
   INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
   EffectSignal, RUNTIME_ERROR, evalIntBinOp, evalFloatBinOp, evalCast,
-  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput,
+  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput, compilerDisplay,
 } from './vesper-runtime.js';
 import {
   indexProgram, inferOwnershipMode, consumeBox, captureSnapshot, formatMacroVarName,
@@ -95,6 +95,7 @@ export class Tracer {
     this.structs = new Map();
     this.enums = new Map();
     this.typeAliases = new Map();
+    this.typeParameters = new Set();
     this.quotients = new Map();
     this.methods = new Map();
     this.traits = new Map();
@@ -957,7 +958,7 @@ export class Tracer {
           if (v.variant === 'Err') {
             // A function that returns a Result returns the error; any other raises it.
             const curFn = this.fns.get(frame.name);
-            if (curFn && !curFn.retType?.startsWith('Result')) {
+            if (curFn && this.namedType(curFn.retType ?? '') !== 'Result') {
               return this.performEffect('Fail', 'raise', [deepCloneValue(v.fields['0'])], null, expr.line);
             }
             throw new ReturnSignal(v);
@@ -1449,9 +1450,9 @@ export class Tracer {
     }
   }
 
-  // The enum a handler's failure type names: without module path or type
-  // arguments, and through transparent aliases.
-  failTypeName(type) {
+  // The type a spelling names: without module path or type arguments, and
+  // through transparent aliases.
+  namedType(type) {
     const head = spelled => spelled.split('[')[0].split('::').pop();
     const seen = new Set();
     let name = head(type);
@@ -1465,7 +1466,11 @@ export class Tracer {
   // `Fail[E]` handles only an `E`, where the raised value names its type.
   handlesFailure(handler, raised) {
     if (raised?.tag !== 'enum' || !handler.failTypes.length) return true;
-    return handler.failTypes.some(type => this.failTypeName(type) === raised.enumName);
+    return handler.failTypes.some(type => {
+      const name = this.namedType(type);
+      // A type parameter stands for whatever the caller chose.
+      return name === raised.enumName || (this.typeParameters.has(name) && !this.enums.has(name));
+    });
   }
 
   matchesHandler(handler, effectName, opName, label, args = []) {
@@ -1673,7 +1678,7 @@ export function traceProgram(source, options = {}) {
       throw runErr;
     }
     const output = formatOutput(resultVal, tracer.heap);
-    const comparable = formatOutput(resultVal, tracer.heap, true);
+    const comparable = compilerDisplay(resultVal, tracer.heap);
 
     const finalFrame = tracer.createFrame(entry.fn.name, entry.fn.line);
     tracer.defineBinding(finalFrame, 'return', resultVal, { ty: entry.fn.retType });

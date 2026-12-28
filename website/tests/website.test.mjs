@@ -709,9 +709,19 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['fn main() -> i64 { let x = 1; let f = || x; let x = 2; f() +% x *% 100 }', '201'],
     ['fn main() -> i64 { handle Fail[Option[i64]] in { Fail::raise(Option::Some(1)) } with { return v => v, raise(e, _) => 42 } }', '42'],
     ['enum Problem { Bad } type Alias = Problem; type Again = Alias; fn main() -> i64 { handle Fail[Again] in { Fail::raise(Problem::Bad) } with { return v => v, raise(e, _) => 42 } }', '42'],
+    ['fn catch[E: copy](e: E) -> i64 { handle Fail[E] in { Fail::raise(e) } with { return v => v, raise(_e, _) => 42 } } fn main() -> i64 { catch[Option[i64]](Option::Some(1)) }', '42'],
+    ['type R = Result[i64, i64]; fn f() -> R { let x: Result[i64, i64] = Err(42); let y = x?; Ok(y) } fn main() -> i64 { match f() { Ok(v) => v, Err(e) => e +% 1 } }', '43'],
   ];
   for (const [program, expected] of cases) {
     assert.equal(traceProgram(program).output, expected, program);
+  }
+  // Each right side is what `vesper run` prints for the program.
+  const displays = [
+    ['struct P { z: i64, a: i64 } fn main() -> (P, Box[i64]) { (P { z: 1, a: 2 }, Box::new(4)) }', '(P { a: 2, z: 1 }, Box(4))'],
+    ['fn main() -> ChunkSeq[i64] { ChunkSeq::new[i64]() }', '<ChunkSeq len=0>'],
+  ];
+  for (const [program, printed] of displays) {
+    assert(sameResult(traceProgram(program).comparable, printed), program);
   }
   // Floats compare as the compiler writes them.
   const floats = 'fn main() -> (f64, f64, f32, f64, f64) { (1.0, -0.0, 0.1f32, 1000000000000.0 * 1000000000000.0, 0.0000001) }';

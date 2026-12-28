@@ -285,16 +285,13 @@ function compilerFloat(val, ty) {
   return withoutExponent(text);
 }
 
-// With `asCompiler`, floats are written as the compiler writes them.
-export function formatOutput(v, heap = null, asCompiler = false) {
+export function formatOutput(v, heap = null) {
   if (!v || typeof v !== 'object') return String(v ?? '()');
-  const show = item => formatOutput(item, heap, asCompiler);
   switch (v.tag) {
     case 'int': return String(v.val);
     case 'float': {
       if (Number.isNaN(v.val)) return 'NaN';
       if (!Number.isFinite(v.val)) return v.val > 0 ? 'inf' : '-inf';
-      if (asCompiler) return compilerFloat(v.val, v.ty);
       if (Number.isInteger(v.val)) return Object.is(v.val, -0) ? '-0.0' : `${v.val}.0`;
       return String(v.val);
     }
@@ -305,43 +302,91 @@ export function formatOutput(v, heap = null, asCompiler = false) {
     case 'unit': return '()';
     case 'uninit': return 'uninit';
     case 'moved': return '<moved>';
-    case 'ghost': return show(v.inner);
-    case 'tuple': return `(${v.items.map(x => show(x)).join(', ')})`;
-    case 'array': return `[${v.items.map(x => show(x)).join(', ')}]`;
+    case 'ghost': return formatOutput(v.inner, heap);
+    case 'tuple': return `(${v.items.map(x => formatOutput(x, heap)).join(', ')})`;
+    case 'array': return `[${v.items.map(x => formatOutput(x, heap)).join(', ')}]`;
     case 'box': {
       const cell = heap?.get(v.heapId);
-      return cell ? `Box(${show(cell.value)})` : `Box#${v.heapId}`;
+      return cell ? `Box(${formatOutput(cell.value, heap)})` : `Box#${v.heapId}`;
     }
     case 'seq': {
       const cell = heap?.get(v.heapId);
-      return cell ? `[${cell.items.map(x => show(x)).join(', ')}]` : `Seq#${v.heapId}`;
+      return cell ? `[${cell.items.map(x => formatOutput(x, heap)).join(', ')}]` : `Seq#${v.heapId}`;
     }
     case 'slice': {
       const arr = v.getItems ? v.getItems() : (v.items || []);
-      return `&[${arr.slice(v.start, v.end).map(x => show(x)).join(', ')}]`;
+      return `&[${arr.slice(v.start, v.end).map(x => formatOutput(x, heap)).join(', ')}]`;
     }
     case 'atomic':
     case 'shared': {
       const cell = heap?.get(v.heapId);
-      return cell ? `${v.tag === 'atomic' ? 'Atomic' : 'Shared'}(${show(cell.value)})` : `${v.tag}#${v.heapId}`;
+      return cell ? `${v.tag === 'atomic' ? 'Atomic' : 'Shared'}(${formatOutput(cell.value, heap)})` : `${v.tag}#${v.heapId}`;
     }
     case 'region_handle': return `${v.regionName || 'r'}:${v.kind}@+0x${(v.offset || 0).toString(16)}`;
     case 'closure': return `<fn(${(v.params || []).map(p => p.name).join(', ')})>`;
     case 'struct': {
       if (v.isQuotient) return `${v.name} ⟨quotient repr hidden⟩`;
-      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${show(fv)}`);
+      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${formatOutput(fv, heap)}`);
       return parts.length ? `${v.name} { ${parts.join(', ')} }` : v.name;
     }
     case 'enum': {
       const prefix = v.enumName ? `${v.enumName}::${v.variant}` : v.variant;
       if (v.shape === 'unit') return prefix;
       if (v.shape === 'tuple') {
-        const vals = Object.keys(v.fields || {}).sort((a, b) => Number(a) - Number(b)).map(k => show(v.fields[k]));
+        const vals = Object.keys(v.fields || {}).sort((a, b) => Number(a) - Number(b)).map(k => formatOutput(v.fields[k], heap));
         return `${prefix}(${vals.join(', ')})`;
       }
-      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${show(fv)}`);
+      const parts = Object.entries(v.fields || {}).map(([k, fv]) => `${k}: ${formatOutput(fv, heap)}`);
       return `${prefix} { ${parts.join(', ')} }`;
     }
     default: return String(v.val ?? v.tag);
+  }
+}
+
+// A value as the compiler's `run` prints it, or null where the debugger does
+// not know that form, so that the two are not compared.
+export function compilerDisplay(v, heap = null) {
+  if (!v || typeof v !== 'object') return null;
+  const list = items => {
+    const parts = items.map(item => compilerDisplay(item, heap));
+    return parts.includes(null) ? null : parts;
+  };
+  switch (v.tag) {
+    case 'int':
+    case 'bool':
+    case 'unit': return formatOutput(v);
+    // A character literal is a `u32`, printed as its number.
+    case 'char': return String(v.val);
+    case 'str': return JSON.stringify(v.val);
+    case 'float': return Number.isFinite(v.val) ? compilerFloat(v.val, v.ty) : formatOutput(v);
+    case 'ghost': return compilerDisplay(v.inner, heap);
+    case 'tuple': {
+      const parts = list(v.items);
+      return parts && `(${parts.join(', ')})`;
+    }
+    case 'box': {
+      const cell = heap?.get(v.heapId);
+      const inner = cell ? compilerDisplay(cell.value, heap) : null;
+      return inner === null ? null : `Box(${inner})`;
+    }
+    case 'seq': {
+      const cell = heap?.get(v.heapId);
+      return cell ? `<ChunkSeq len=${cell.items.length}>` : null;
+    }
+    case 'struct':
+    case 'enum': {
+      if (v.isQuotient) return null;
+      const name = v.tag === 'struct' ? v.name : v.variant;
+      // The compiler writes fields by name, and positional ones by number.
+      const keys = Object.keys(v.fields || {});
+      const positional = keys.every(key => /^\d+$/.test(key));
+      keys.sort(positional ? (a, b) => Number(a) - Number(b) : undefined);
+      const parts = list(keys.map(key => v.fields[key]));
+      if (!parts) return null;
+      if (!keys.length) return name;
+      if (positional) return `${name}(${parts.join(', ')})`;
+      return `${name} { ${keys.map((key, i) => `${key}: ${parts[i]}`).join(', ')} }`;
+    }
+    default: return null;
   }
 }
