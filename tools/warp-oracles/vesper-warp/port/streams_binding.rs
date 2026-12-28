@@ -223,10 +223,10 @@ impl Abi for SetConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Stream { pub id: u64, pub has_send: bool, pub s_slot: u64, pub st: vesper__warp__SendSt, pub s_max: u64, pub has_fin: bool, pub fin: u64, pub fin_sent: bool, pub fin_pending: bool, pub fin_acked: bool, pub has_reset: bool, pub reset_code: u64, pub reset_final: u64, pub reset_pending: bool, pub reset_acked: bool, pub blocked_at: u64, pub blocked_pending: bool, pub want_writable: bool, pub has_recv: bool, pub r_slot: u64, pub rst: vesper__warp__RecvSt, pub r_max: u64, pub r_max_pending: bool, pub has_final: bool, pub final_size: u64, pub has_rreset: bool, pub rreset_code: u64, pub rreset_final: u64, pub rreset_read: bool, pub has_stop: bool, pub stop_code: u64, pub stop_pending: bool, pub all_read: bool, pub readable_signalled: bool, pub urgency: u64, pub incremental: bool }
+pub struct Stream { pub id: u64, pub has_send: bool, pub s_slot: u64, pub st: vesper__warp__SendSt, pub s_max: u64, pub has_fin: bool, pub fin: u64, pub fin_sent: bool, pub fin_pending: bool, pub fin_acked: bool, pub has_reset: bool, pub reset_code: u64, pub reset_final: u64, pub reset_pending: bool, pub reset_acked: bool, pub blocked_at: Option<u64>, pub blocked_pending: bool, pub want_writable: bool, pub has_recv: bool, pub r_slot: u64, pub rst: vesper__warp__RecvSt, pub r_max: u64, pub r_max_pending: bool, pub has_final: bool, pub final_size: u64, pub has_rreset: bool, pub rreset_code: u64, pub rreset_final: u64, pub rreset_read: bool, pub has_stop: bool, pub stop_code: u64, pub stop_pending: bool, pub all_read: bool, pub readable_signalled: bool, pub urgency: u64, pub incremental: bool }
 
 impl Abi for Stream {
-    const WORDS: usize = 43;
+    const WORDS: usize = 44;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.id, &mut out[0..]);
         Abi::put(&self.has_send, &mut out[1..]);
@@ -244,29 +244,29 @@ impl Abi for Stream {
         Abi::put(&self.reset_pending, &mut out[17..]);
         Abi::put(&self.reset_acked, &mut out[18..]);
         Abi::put(&self.blocked_at, &mut out[19..]);
-        Abi::put(&self.blocked_pending, &mut out[20..]);
-        Abi::put(&self.want_writable, &mut out[21..]);
-        Abi::put(&self.has_recv, &mut out[22..]);
-        Abi::put(&self.r_slot, &mut out[23..]);
-        Abi::put(&self.rst, &mut out[24..]);
-        Abi::put(&self.r_max, &mut out[28..]);
-        Abi::put(&self.r_max_pending, &mut out[29..]);
-        Abi::put(&self.has_final, &mut out[30..]);
-        Abi::put(&self.final_size, &mut out[31..]);
-        Abi::put(&self.has_rreset, &mut out[32..]);
-        Abi::put(&self.rreset_code, &mut out[33..]);
-        Abi::put(&self.rreset_final, &mut out[34..]);
-        Abi::put(&self.rreset_read, &mut out[35..]);
-        Abi::put(&self.has_stop, &mut out[36..]);
-        Abi::put(&self.stop_code, &mut out[37..]);
-        Abi::put(&self.stop_pending, &mut out[38..]);
-        Abi::put(&self.all_read, &mut out[39..]);
-        Abi::put(&self.readable_signalled, &mut out[40..]);
-        Abi::put(&self.urgency, &mut out[41..]);
-        Abi::put(&self.incremental, &mut out[42..]);
+        Abi::put(&self.blocked_pending, &mut out[21..]);
+        Abi::put(&self.want_writable, &mut out[22..]);
+        Abi::put(&self.has_recv, &mut out[23..]);
+        Abi::put(&self.r_slot, &mut out[24..]);
+        Abi::put(&self.rst, &mut out[25..]);
+        Abi::put(&self.r_max, &mut out[29..]);
+        Abi::put(&self.r_max_pending, &mut out[30..]);
+        Abi::put(&self.has_final, &mut out[31..]);
+        Abi::put(&self.final_size, &mut out[32..]);
+        Abi::put(&self.has_rreset, &mut out[33..]);
+        Abi::put(&self.rreset_code, &mut out[34..]);
+        Abi::put(&self.rreset_final, &mut out[35..]);
+        Abi::put(&self.rreset_read, &mut out[36..]);
+        Abi::put(&self.has_stop, &mut out[37..]);
+        Abi::put(&self.stop_code, &mut out[38..]);
+        Abi::put(&self.stop_pending, &mut out[39..]);
+        Abi::put(&self.all_read, &mut out[40..]);
+        Abi::put(&self.readable_signalled, &mut out[41..]);
+        Abi::put(&self.urgency, &mut out[42..]);
+        Abi::put(&self.incremental, &mut out[43..]);
     }
     fn get(words: &[u64]) -> Self {
-        Stream { id: Abi::get(&words[0..]), has_send: Abi::get(&words[1..]), s_slot: Abi::get(&words[2..]), st: Abi::get(&words[3..]), s_max: Abi::get(&words[8..]), has_fin: Abi::get(&words[9..]), fin: Abi::get(&words[10..]), fin_sent: Abi::get(&words[11..]), fin_pending: Abi::get(&words[12..]), fin_acked: Abi::get(&words[13..]), has_reset: Abi::get(&words[14..]), reset_code: Abi::get(&words[15..]), reset_final: Abi::get(&words[16..]), reset_pending: Abi::get(&words[17..]), reset_acked: Abi::get(&words[18..]), blocked_at: Abi::get(&words[19..]), blocked_pending: Abi::get(&words[20..]), want_writable: Abi::get(&words[21..]), has_recv: Abi::get(&words[22..]), r_slot: Abi::get(&words[23..]), rst: Abi::get(&words[24..]), r_max: Abi::get(&words[28..]), r_max_pending: Abi::get(&words[29..]), has_final: Abi::get(&words[30..]), final_size: Abi::get(&words[31..]), has_rreset: Abi::get(&words[32..]), rreset_code: Abi::get(&words[33..]), rreset_final: Abi::get(&words[34..]), rreset_read: Abi::get(&words[35..]), has_stop: Abi::get(&words[36..]), stop_code: Abi::get(&words[37..]), stop_pending: Abi::get(&words[38..]), all_read: Abi::get(&words[39..]), readable_signalled: Abi::get(&words[40..]), urgency: Abi::get(&words[41..]), incremental: Abi::get(&words[42..]) }
+        Stream { id: Abi::get(&words[0..]), has_send: Abi::get(&words[1..]), s_slot: Abi::get(&words[2..]), st: Abi::get(&words[3..]), s_max: Abi::get(&words[8..]), has_fin: Abi::get(&words[9..]), fin: Abi::get(&words[10..]), fin_sent: Abi::get(&words[11..]), fin_pending: Abi::get(&words[12..]), fin_acked: Abi::get(&words[13..]), has_reset: Abi::get(&words[14..]), reset_code: Abi::get(&words[15..]), reset_final: Abi::get(&words[16..]), reset_pending: Abi::get(&words[17..]), reset_acked: Abi::get(&words[18..]), blocked_at: Abi::get(&words[19..]), blocked_pending: Abi::get(&words[21..]), want_writable: Abi::get(&words[22..]), has_recv: Abi::get(&words[23..]), r_slot: Abi::get(&words[24..]), rst: Abi::get(&words[25..]), r_max: Abi::get(&words[29..]), r_max_pending: Abi::get(&words[30..]), has_final: Abi::get(&words[31..]), final_size: Abi::get(&words[32..]), has_rreset: Abi::get(&words[33..]), rreset_code: Abi::get(&words[34..]), rreset_final: Abi::get(&words[35..]), rreset_read: Abi::get(&words[36..]), has_stop: Abi::get(&words[37..]), stop_code: Abi::get(&words[38..]), stop_pending: Abi::get(&words[39..]), all_read: Abi::get(&words[40..]), readable_signalled: Abi::get(&words[41..]), urgency: Abi::get(&words[42..]), incremental: Abi::get(&words[43..]) }
     }
 }
 
@@ -890,15 +890,15 @@ impl<'a> PacketFramesRef<'a> {
 /// Owned handle of a Vesper `StreamSet` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_warp_streams_StreamSet_drop`.
 pub struct StreamSet {
-    words: [u64; 79],
+    words: [u64; 80],
 }
 
 impl StreamSet {
     /// # Safety
     /// `words` must hold a `StreamSet` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 79];
-        owned.copy_from_slice(&words[..79]);
+        let mut owned = [0u64; 80];
+        owned.copy_from_slice(&words[..80]);
         Self { words: owned }
     }
 
@@ -1002,7 +1002,7 @@ impl<'a> StreamSetRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
     }
-    pub fn streams_blocked_at(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+    pub fn streams_blocked_at(&self) -> vesper_port_abi::SeqRef<'a, Option<u64>> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
     }
@@ -1026,125 +1026,125 @@ impl<'a> StreamSetRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[34..])
     }
-    pub fn data_blocked_at(&self) -> u64 {
+    pub fn data_blocked_at(&self) -> Option<u64> {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[35..])
+        <Option<u64> as Abi>::get(&w[35..])
     }
     pub fn data_blocked_pending(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[36..])
+        <bool as Abi>::get(&w[37..])
     }
     pub fn rx_max_data(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[37..])
+        <u64 as Abi>::get(&w[38..])
     }
     pub fn rx_highest(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[38..])
+        <u64 as Abi>::get(&w[39..])
     }
     pub fn rx_consumed(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[39..])
+        <u64 as Abi>::get(&w[40..])
     }
     pub fn max_data_pending(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[40..])
+        <bool as Abi>::get(&w[41..])
     }
     pub fn handshake_done_pending(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[41..])
+        <bool as Abi>::get(&w[42..])
     }
     pub fn handshake_done_acked(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[42..])
+        <bool as Abi>::get(&w[43..])
     }
     pub fn c_s(&self) -> vesper_port_abi::SeqRef<'a, vesper__warp__SendSt> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[43]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[44]) }
     }
     pub fn c_sdata(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[44]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
     }
     pub fn c_sacked(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
     }
     pub fn c_slost(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[47]) }
     }
     pub fn c_r(&self) -> vesper_port_abi::SeqRef<'a, vesper__warp__RecvSt> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[47]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[48]) }
     }
     pub fn c_rdata(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[48]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
     }
     pub fn c_rhave(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[49]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
     }
     pub fn sent(&self) -> vesper_port_abi::SeqRef<'a, Sent> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[50]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
     }
     pub fn scratch_frames(&self) -> vesper_port_abi::SeqRef<'a, SentFrame> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[51]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[52]) }
     }
     pub fn events(&self) -> vesper_port_abi::SeqRef<'a, StreamEvent> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[52]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[53]) }
     }
     pub fn ev_head(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[53..])
+        <u64 as Abi>::get(&w[54..])
     }
     pub fn ev_count(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[54..])
+        <u64 as Abi>::get(&w[55..])
     }
     pub fn rr(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[55..])
+        <u64 as Abi>::get(&w[56..])
     }
     pub fn stats(&self) -> StreamStats {
         let w: &'a [u64] = self.words;
-        <StreamStats as Abi>::get(&w[56..])
+        <StreamStats as Abi>::get(&w[57..])
     }
     pub fn new_cids(&self) -> vesper_port_abi::SeqRef<'a, NewCid> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[71]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[72]) }
     }
     pub fn cid_bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[72]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[73]) }
     }
     pub fn cid_tokens(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[73]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[74]) }
     }
     pub fn retire_cids(&self) -> vesper_port_abi::SeqRef<'a, RetireCid> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[74]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[75]) }
     }
     pub fn has_token(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[75..])
+        <bool as Abi>::get(&w[76..])
     }
     pub fn token_pending(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[76..])
+        <bool as Abi>::get(&w[77..])
     }
     pub fn token_len(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[77..])
+        <u64 as Abi>::get(&w[78..])
     }
     pub fn token_bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[78]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[79]) }
     }
 }
 
@@ -1156,6 +1156,7 @@ const _: () = assert!(<(u64, u64, u64, u64) as Abi>::WORDS == 4);
 const _: () = assert!(<NewCid as Abi>::WORDS == 5);
 const _: () = assert!(<Option<(u64, bool)> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<StreamEvent> as Abi>::WORDS == 4);
+const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<vesper__warp__RecvState> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<vesper__warp__SendState> as Abi>::WORDS == 2);
 const _: () = assert!(<ParamsError as Abi>::WORDS == 1);
@@ -1164,7 +1165,7 @@ const _: () = assert!(<RetireCid as Abi>::WORDS == 3);
 const _: () = assert!(<Sent as Abi>::WORDS == 6);
 const _: () = assert!(<SentFrame as Abi>::WORDS == 5);
 const _: () = assert!(<SetConfig as Abi>::WORDS == 8);
-const _: () = assert!(<Stream as Abi>::WORDS == 43);
+const _: () = assert!(<Stream as Abi>::WORDS == 44);
 const _: () = assert!(<StreamError as Abi>::WORDS == 3);
 const _: () = assert!(<StreamEvent as Abi>::WORDS == 3);
 const _: () = assert!(<StreamStats as Abi>::WORDS == 15);
@@ -1199,7 +1200,7 @@ unsafe extern "C" {
     fn vesper_warp_streams_crypto_write_frame(result: *mut u64, set: *mut u64, space: i64, out: *mut u64) -> i64;
     fn vesper_warp_streams_default_config(result: *mut u64) -> i64;
     fn vesper_warp_streams_event(set: *mut u64, ev: *mut u64) -> i64;
-    fn vesper_warp_streams_find(set: *mut u64, id: i64) -> i64;
+    fn vesper_warp_streams_find(result: *mut u64, set: *mut u64, id: i64) -> i64;
     fn vesper_warp_streams_flag(v: i64, k: i64) -> i64;
     fn vesper_warp_streams_frames_at(result: *mut u64, r: *mut u64, i: i64) -> i64;
     fn vesper_warp_streams_frames_clear(r: *mut u64) -> i64;
@@ -1334,7 +1335,7 @@ pub fn blank_retire_cid() -> RetireCid {
 
 /// Calls `blank_stream` of the Vesper library `warp_streams` (`vesper_warp_streams_blank_stream`).
 pub fn blank_stream(id: u64) -> Stream {
-    let mut result = [0u64; 43];
+    let mut result = [0u64; 44];
     // SAFETY: `vesper_warp_streams_blank_stream` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
@@ -1423,13 +1424,14 @@ pub fn event(set: &mut StreamSet, ev: StreamEvent) -> () {
 }
 
 /// Calls `find` of the Vesper library `warp_streams` (`vesper_warp_streams_find`).
-pub fn find(set: &StreamSet, id: u64) -> u64 {
+pub fn find(set: &StreamSet, id: u64) -> Option<u64> {
+    let mut result = [0u64; 2];
     let mut arg_set = set.words;
     // SAFETY: `vesper_warp_streams_find` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = unsafe { vesper_warp_streams_find(arg_set.as_mut_ptr(), id as i64) };
-    raw as u64
+    let raw = unsafe { vesper_warp_streams_find(result.as_mut_ptr(), arg_set.as_mut_ptr(), id as i64) };
+    <Option<u64> as Abi>::get(&result[0..])
 }
 
 /// Calls `flag` of the Vesper library `warp_streams` (`vesper_warp_streams_flag`).
@@ -2048,7 +2050,7 @@ pub fn set_len(s: &StreamSet) -> u64 {
 
 /// Calls `set_new` of the Vesper library `warp_streams` (`vesper_warp_streams_set_new`).
 pub fn set_new(server: bool, cfg: SetConfig, peer: vesper__warp__PeerParams) -> Result<StreamSet, vesper__warp__CfgErr> {
-    let mut result = [0u64; 79];
+    let mut result = [0u64; 80];
     let mut arg_cfg = [0u64; <SetConfig as Abi>::WORDS];
     Abi::put(&cfg, &mut arg_cfg);
     let mut arg_peer = [0u64; <vesper__warp__PeerParams as Abi>::WORDS];
@@ -2430,7 +2432,7 @@ pub fn set_write_space(set: &StreamSet, id: u64) -> Result<u64, StreamError> {
 
 /// Calls `stream_at` of the Vesper library `warp_streams` (`vesper_warp_streams_stream_at`).
 pub fn stream_at(set: &StreamSet, i: u64) -> Stream {
-    let mut result = [0u64; 43];
+    let mut result = [0u64; 44];
     let mut arg_set = set.words;
     // SAFETY: `vesper_warp_streams_stream_at` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -2554,8 +2556,6 @@ pub const MAX_NEW_TOKEN_LEN: u64 = 128;
 pub const MAX_URGENCY: u64 = 7;
 
 pub const MIN_STREAM_FRAME_ROOM: u64 = 8;
-
-pub const NONE: u64 = 18446744073709551615;
 
 pub const PROTOCOL_VIOLATION: u64 = 10;
 
