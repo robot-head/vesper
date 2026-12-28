@@ -4350,7 +4350,7 @@ Under adversarial heap preconditioning, general-purpose allocators suffer up to 
 
 === 13.1 Core Memory, Region, and Cache-Layout Guarantees
 <ch-12-1>
-Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. The process supplies the heap, so the `main` of an executable or a script may declare `Alloc` without handling it. `ConstTime`, `Realtime`, `DetFloat` and `ConstDenorm` have no operations to handle, so `main` may declare them too. Five boundaries forbid heap growth, directly or through any function the body calls or names:
+Growing the global heap is the `Alloc` effect, and `Alloc` is ambient: no row has to list it. A function that omits `eff` may grow the heap, and so may one whose row names other effects. Writing `eff [Alloc]` states that it does. The process supplies the heap, so the `main` of an executable or a script may declare `Alloc` without handling it. `ConstTime`, `Realtime`, `DetFloat` and `ConstDenorm` have no operations to handle, and neither does an effect declared without any, unless it is `linear`, generic or `Trace`, so `main` may declare these too. Five boundaries forbid heap growth, directly or through any function the body calls or names:
 
 - an explicit empty row, `eff []`;
 - `@fip`, which builds its cells in the ones it consumes;

@@ -23,7 +23,9 @@
 use @vesper/check-data::names::{
     ALLOC_EFFECT,
     ESCROW_MEM,
+    FOREIGN_EFFECT_PREFIX,
     REAPER_GRADES,
+    TRACE_EFFECT,
     is_static_capability,
     reaper_grade,
 };
@@ -180,6 +182,10 @@ pub struct World {
     fn_at: ChunkSeq[u64],
     // Whether a source declaration gives `Alloc` operations.
     heap_operations: bool,
+    // The key of each effect declared without operations that a host does
+    // not supply: not `linear`, generic, foreign or `Trace`.
+    marker_start: ChunkSeq[u64],
+    marker_len: ChunkSeq[u64],
 }
 
 pub fn function_count(in w: World) -> u64 {
@@ -199,17 +205,36 @@ pub fn world_of(sink b: ChunkSeq[u8]) -> World {
     let mut fn_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut fn_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut heap_operations = false;
-    scan(in b.as_slice(), inout fn_start, inout fn_len, inout fn_at, inout heap_operations);
-    World { b, fn_start, fn_len, fn_at, heap_operations }
+    let mut marker_start: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut marker_len: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    scan(
+        in b.as_slice(),
+        inout fn_start,
+        inout fn_len,
+        inout fn_at,
+        inout heap_operations,
+        inout marker_start,
+        inout marker_len,
+    );
+    World { b, fn_start, fn_len, fn_at, heap_operations, marker_start, marker_len }
 }
 
-// Each function's key and the position of its signature.
+fn is_foreign_name(in s: Slice[u8], start: u64, len: u64) -> bool {
+    let prefix = FOREIGN_EFFECT_PREFIX.as_bytes();
+    let n = prefix.len();
+    len >= n && s[start..start +% n].eq(in prefix)
+}
+
+// Each function's key and the position of its signature, and what the
+// effect declarations say about an entry's row.
 fn scan(
     in s: Slice[u8],
     inout fn_start: ChunkSeq[u64],
     inout fn_len: ChunkSeq[u64],
     inout fn_at: ChunkSeq[u64],
     inout heap_operations: bool,
+    inout marker_start: ChunkSeq[u64],
+    inout marker_len: ChunkSeq[u64],
 ) {
     let mut p: u64 = 0;
     let adts = num(in s, inout p);
@@ -241,11 +266,23 @@ fn scan(
     }
     for _ in 0..effs {
         let (start, len) = text(in s, inout p);
-        num(in s, inout p);
+        let linear = num(in s, inout p);
+        // The count of generics leads their list.
+        let mut q = p;
+        let generics = num(in s, inout q);
         skip_generics(in s, inout p);
         let n = num(in s, inout p);
         if n != 0 && is_name(in s, start, len, in ALLOC_EFFECT) {
             heap_operations = true;
+        }
+        if n == 0
+            && linear == 0
+            && generics == 0
+            && !is_foreign_name(in s, start, len)
+            && !is_name(in s, start, len, in TRACE_EFFECT)
+        {
+            marker_start.push(start);
+            marker_len.push(len);
         }
         for _ in 0..n {
             text(in s, inout p);
@@ -384,8 +421,8 @@ pub fn has_effects(in w: World, p: u64) -> bool {
     effects_beyond(in w, p, false)
 }
 
-// `has_effects` of an entry: a static capability has no operations to
-// handle, so `main` may declare one.
+// `has_effects` of an entry: a static capability or an effect declared
+// without operations has nothing to handle, so `main` may declare one.
 pub fn entry_has_effects(in w: World, p: u64) -> bool {
     effects_beyond(in w, p, true)
 }
@@ -402,11 +439,11 @@ fn effects_beyond(in w: World, p: u64, entry: bool) -> bool {
             && args == 0
             && !w.heap_operations
             && is_name(in b, start, len, in ALLOC_EFFECT);
-        let static_capability = entry
-            && labeled == 0
+        let operationless = entry
             && args == 0
-            && is_static_capability(in b[start..start +% len]);
-        if !heap && !static_capability && !quarantine_name(in b, start, len) {
+            && ((labeled == 0 && is_static_capability(in b[start..start +% len]))
+                || is_marker(in w, start, len));
+        if !heap && !operationless && !quarantine_name(in b, start, len) {
             return true;
         }
         for _ in 0..args {
@@ -414,6 +451,20 @@ fn effects_beyond(in w: World, p: u64, entry: bool) -> bool {
         }
     }
     num(in b, inout q) == 1
+}
+
+// Whether the effect named at `start` is one of the world's markers.
+fn is_marker(in w: World, start: u64, len: u64) -> bool {
+    let b = w.b.as_slice();
+    for i in 0..w.marker_start.len() {
+        let at_marker = at(in w.marker_start.as_slice(), i);
+        if at(in w.marker_len.as_slice(), i) == len
+            && b[at_marker..at_marker +% len].eq(in b[start..start +% len])
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the entry declares a Pulse or Source session effect.
