@@ -6,7 +6,7 @@
 // core typing knew: each update's variant fields in declaration order, with
 // their types under the update's checked type arguments.
 
-use @vesper/ast::{Ast, TypeNode, ast_clone_in_heap, none};
+use @vesper/ast::{Ast, TypeNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::try_option::desugar_struct_updates;
 use @vesper/check-core-typing::exprs::{Ck, ctor_of};
 use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
@@ -19,9 +19,11 @@ use self::pact_mono::{intern_text, row_into};
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 
-// `TypeNode::kind` of a type left to inference, a named type and a tuple.
+// `TypeNode::kind` of a named type, a tuple, a function and a type left to
+// inference.
 const TYPE_NAMED: u8 = 1;
 const TYPE_TUPLE: u8 = 2;
+const TYPE_FUNCTION: u8 = 3;
 const TYPE_INFER: u8 = 5;
 
 // The `E_STRUCT` kind of core typing's expressions.
@@ -60,7 +62,7 @@ const CTOR_VARIANT_MASK: u64 = 4294967295;
 const SPAN_WIDTH: u64 = 2;
 
 // The type `ty` of `types` as a type node of `b`, or `none()` for a type the
-// rewrite does not spell (a function type, a literal).
+// rewrite does not spell (a literal).
 fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     let node = types.node(ty);
     if node.kind == TyKind::Infer {
@@ -68,6 +70,9 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     }
     if node.kind == TyKind::Row {
         return row_into(inout b, in types, in names, node.r2);
+    }
+    if node.kind == TyKind::Fn {
+        return function_into(inout b, in types, in names, ty);
     }
     if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
         return none();
@@ -87,6 +92,37 @@ fn type_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
     }
     let name = intern_text(inout b, in names, node.name);
     b.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: list, c: 0, d: 0 }).raw()
+}
+
+// The function type `ty`: its parameters with their passes, its result, its
+// effects and its mode.
+fn function_into(inout b: Ast, in types: Types, in names: Names, ty: u32) -> u32 {
+    let node = types.node(ty);
+    let mark = b.list_mark();
+    for i in 0..w(node.n) {
+        let param = type_into(inout b, in types, in names, types.arg(ty, i));
+        if param == none() {
+            b.list_spare.truncate(mark);
+            return none();
+        }
+        b.list_word(widen_u32(types.param_pass(ty, i)));
+        b.list_word(param);
+    }
+    let params = b.finish_list(mark);
+    let result = type_into(inout b, in types, in names, node.r);
+    let row = row_into(inout b, in types, in names, node.r2);
+    if result == none() || row == none() {
+        return none();
+    }
+    let effects = type_at(in b, row).a;
+    b.types.alloc(TypeNode {
+        kind: TYPE_FUNCTION,
+        a: params,
+        b: result,
+        c: effects,
+        d: widen_u32(node.mode),
+    })
+        .raw()
 }
 
 // The struct literal expression of `ck` of each update of `ck.struct_updates`
