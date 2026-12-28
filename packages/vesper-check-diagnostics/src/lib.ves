@@ -419,6 +419,7 @@ use self::ownership::{
     maybe_ownership_error,
     method_range,
     one_function,
+    outside_functions_of,
     receiver_match,
     shared_builtin_read,
     sorted_by_start,
@@ -644,7 +645,6 @@ const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
 const VIEW_SOURCE_HELP: Str = "A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.";
-const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 const VIEW_ESCAPE_START: Str = "a `handle` cannot answer a view of '";
 const VIEW_ESCAPE_END: Str = "', which it drops when it ends";
 const VIEW_ESCAPE_OWNER: Str = "bound here, inside the `handle`";
@@ -883,6 +883,9 @@ struct Diags {
     // Only a caller that runs the native ownership pass on this same graph
     // can defer an unsupported ownership walk after core typing.
     native_ownership: bool,
+    // The ownership walk or the check of immutable bindings found an error, so
+    // no other checker may answer for this module.
+    ownership_found: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -915,6 +918,7 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         native_ownership: false,
+        ownership_found: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -8050,9 +8054,9 @@ fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
     borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
 }
 
-// The module the reference checker checks in place of `a` where its first typing run answers no
-// row but goes through elements (`element_path_module`), with the first span
-// past it; none otherwise. The run's heap is freed again, as
+// The module the reference checker checks in place of `a` where its first typing run goes
+// through elements (`element_path_module`), with the first span past it; none
+// otherwise. The run's heap is freed again, as
 // `struct_update_scout` does.
 fn element_path_scout(
     in source: Str,
@@ -8103,9 +8107,8 @@ fn scout_element_paths(
             if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
                 return (Option::None, 0);
             }
-            if !scratch.rows.is_empty() {
-                return (Option::None, 0);
-            }
+            // A row of this run stands in the rewritten module too, whose own
+            // typing reports it.
             let after = option_try_after(in a, in ck);
             (element_path_module(in a, inout ck, after), after)
         },
@@ -9061,10 +9064,13 @@ fn typed_checks(
         }
         return why;
     }
+    d.ownership_found = !unwinds.is_empty();
     let binders = frozen_binders(inout ck, in source, in a);
     let mut frozen_found = ChunkSeq::new[FailUnwind]();
     let mut frozen_at = NONE32;
-    if borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at) {
+    let undecided = borrows_frozen(inout ck, in binders, inout frozen_found, inout frozen_at);
+    d.ownership_found = d.ownership_found || !frozen_found.is_empty();
+    if undecided {
         let mut why = reason_text(in REASON_FROZEN);
         if d.defer_world && frozen_at != NONE32 {
             let ex = ck.ex(frozen_at);
@@ -9082,18 +9088,19 @@ fn typed_checks(
     }
     if !frozen_found.is_empty() {
         unwinds = without_frozen_writes(in frozen_found.as_slice(), in unwinds.as_slice());
-        // The linear proof's findings come per function; one order for
-        // both kinds is not modelled. A bound view's source finding closes
-        // with its block, after the frozen rows inside it.
-        if !unwinds.is_empty()
-            && (!view_sources_only(in unwinds) || !one_function(in ck, in frozen_found, in unwinds))
-        {
-            return reason_text(in REASON_FROZEN);
+        // A bound view's source finding closes with its block, after the
+        // frozen rows inside it. Any other findings are told in source order.
+        let closes_later = !unwinds.is_empty()
+            && view_sources_only(in unwinds)
+            && one_function(in ck, in frozen_found, in unwinds);
+        if closes_later {
+            let mut ordered = sorted_by_start(in frozen_found);
+            ordered.extend(in unwinds.as_slice());
+            unwinds = ordered;
+        } else {
+            frozen_found.extend(in unwinds.as_slice());
+            unwinds = sorted_by_start(in frozen_found);
         }
-        // The frozen rows come first: a bound view's finding closes later.
-        let mut ordered = sorted_by_start(in frozen_found);
-        ordered.extend(in unwinds.as_slice());
-        unwinds = ordered;
     }
     let mut found = ChunkSeq::new[DeclRow]();
     let check_declarations = type_rows || maybe_declaration_error(in a);
@@ -9146,28 +9153,30 @@ fn typed_checks(
         && !store_pass_precedes(in d, in unwinds.as_slice())
         && !witness_precedes(in d, in unwinds.as_slice())
     {
-        // The ownership walk runs separately from core typing. Mixed diagnostics
-        // need their original evaluation order before the driver can print them.
         // The value of an unknown call has no type, so the walk's findings
         // beside that error say nothing: the typing rows answer alone.
-        if !unknown_callee_row(in d) {
-            return reason_text(in REASON_UNWIND_ORDER);
-        }
-        unwinds = ChunkSeq::new[FailUnwind]();
+        unwinds = if unknown_callee_row(in d) {
+            ChunkSeq::new[FailUnwind]()
+        } else {
+            findings_apart(in ck, in d, in unwinds)
+        };
     }
     if !found.is_empty() || place_moved_uses || place_scope_exits {
-        let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
-        if !assemble_rows(inout d, in a, in ck, in found.as_slice(), in proof, collect_end) {
-            return reason_text(
-                in if !found.is_empty() {
-                    REASON_DECLARATION
-                } else {
-                    REASON_UNWIND_ORDER
-                }
-            );
+        placed_unwinds = assemble_rows(
+            inout d,
+            in a,
+            in ck,
+            in found.as_slice(),
+            in proof,
+            collect_end,
+        );
+        if !placed_unwinds {
+            if !found.is_empty() {
+                return reason_text(in REASON_DECLARATION);
+            }
+            unwinds = findings_apart(in ck, in d, in unwinds);
         }
-        placed_unwinds = true;
     }
     if clean {
         // The trace rules run only under the built-in Beacon prelude; a
@@ -9262,6 +9271,21 @@ fn typed_checks(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// The ownership findings of the functions that hold no typing row. A type error
+// may change what the walk makes of its own function, so that function's
+// findings wait until the error is gone.
+fn findings_apart(
+    in ck: Ck,
+    in d: Diags,
+    in unwinds: ChunkSeq[FailUnwind],
+) -> ChunkSeq[FailUnwind] {
+    let mut starts = ChunkSeq::with_capacity[u64](d.rows.len());
+    for i in 0..d.rows.len() {
+        starts.push(diag_at(in d.rows.as_slice(), i).start);
+    }
+    outside_functions_of(in ck, in unwinds, in starts)
 }
 
 // Whether the ownership walk found an error that stands whatever the unvetted
@@ -9718,7 +9742,11 @@ pub fn checked_markers_deferred_of(in source: Str, in a: Ast) -> (DeferredFields
 // before moving the diagnostic rows, so lint cannot mistake it for a clean
 // front-end refusal and retry the graph on another checker.
 fn graph_retry_allowed(in d: Diags) -> bool {
-    d.rows.is_empty() && d.world_pending.is_empty() && !d.unported && !d.unhandled
+    d.rows.is_empty()
+        && d.world_pending.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && !d.ownership_found
 }
 
 pub fn checked_markers_for_graph(
@@ -9819,6 +9847,11 @@ test {
         }
         d.unhandled = false;
         d.unported = true;
+        if graph_retry_allowed(in d) {
+            return false;
+        }
+        d.unported = false;
+        d.ownership_found = true;
         !graph_retry_allowed(in d)
     }
 }
