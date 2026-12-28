@@ -318,6 +318,7 @@ use self::index_check::check_ghost;
 use self::index_typestate::{Typestate, surface_and_typestate, typestate};
 use self::lent_adapters::{FINDING_WORDS, HELD_CODE, lent_adapter_module};
 use self::modal_check::{check_modal, rebuilt_ops};
+use self::model_brands::{BrandConflict, brand_conflicts, model_trait};
 use self::modes_4axis::{has_ghost, has_modal, needs_capsule, symbol};
 use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refine_surface::refine_surface;
@@ -671,6 +672,7 @@ const INVALID_UPDATE: Str = "a strong update requires a whole inout parameter, a
 const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
 const REASON_SKIPPED: Str = "skipped-function";
+const BRAND_MISMATCH_CODE: Str = "E0200";
 const HELD_MESSAGE_HOLDS: Str = "' holds the lent callback '";
 const HELD_MESSAGE_END: Str = "', so it cannot leave this call; call it or read the other fields";
 // A receiver written with a pass that the checker cannot vouch for
@@ -6392,13 +6394,67 @@ fn checked_pass2(
         NONE64,
         inout d,
     );
-    if reason.is_empty()
+    let mut branded = false;
+    if d.rows.is_empty() && (reason.is_empty() || is_clean_decline(in reason.as_slice())) {
+        let conflicts = brand_conflicts(in inst.ast, in plan);
+        branded = !conflicts.is_empty();
+        push_brand_rows(in inst.ast, in conflicts.as_slice(), inout d);
+    }
+    if (branded || reason.is_empty())
         && !d.rows.is_empty()
         && !relocate_pass2_diags(in inst, source.len(), inout d)
     {
         return reason_text(in REASON_MONOMORPHIZE);
     }
+    if branded {
+        return ChunkSeq::new[u8]();
+    }
     reason
+}
+
+// A collection ordered by one model and used as ordered by another
+// (`[T-ModelBrand]`).
+fn push_brand_rows(
+    in a: Ast,
+    in conflicts: Slice[BrandConflict],
+    inout d.{rels, rows, text}: Diags,
+) {
+    for i in 0..conflicts.len() {
+        let Option::Some(conflict) = conflicts.try_get(i) else {
+            continue;
+        };
+        let model = if conflict.found != none() {
+            conflict.found
+        } else {
+            conflict.expected
+        };
+        let trait_name = model_trait(in a, model);
+        let mut message = String::new();
+        message.push_str(in "mismatched collection models: expected ");
+        push_brand_name(in a, conflict.expected, in trait_name, inout message);
+        message.push_str(in ", found ");
+        push_brand_name(in a, conflict.found, in trait_name, inout message);
+        message.push_str(in "; build and use a collection under the same `use model`");
+        let row = new_diag(
+            inout d,
+            in BRAND_MISMATCH_CODE.as_bytes(),
+            in message.as_bytes(),
+            widen_u64(conflict.start),
+            widen_u64(conflict.end),
+        );
+        d.rows.push(row);
+    }
+}
+
+fn push_brand_name(in a: Ast, model: u32, in trait_name: Str, inout message: String) {
+    if model == none() {
+        message.push_str(in "the canonical `");
+        message.push_str(in trait_name);
+    } else {
+        message.push_str(in "model `");
+        message.push_str(in name_text(in a, model).as_str());
+    }
+    message.push_str(in "`");
 }
 
 fn relocate_pass2_offset(in inst: Instantiated, source_len: u64, offset: u64) -> u64 {
