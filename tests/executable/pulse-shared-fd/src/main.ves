@@ -24,6 +24,14 @@ const CHECK_ORDER: u64 = 3;
 const CHECK_CANCEL: u64 = 4;
 // Polls that may return nothing before a request counts as lost.
 const POLLS: u64 = 8;
+// A completion is the digit `token * BYTE_VALUES + byte` in base
+// `COMPLETION_BASE`.
+const BYTE_VALUES: u64 = 256;
+const COMPLETION_BASE: u64 = 65536;
+
+fn completion_digit(token: u64, byte: u8) -> u64 {
+    token *% BYTE_VALUES +% widen_u8(byte)
+}
 
 // The byte the request of `token` read, or None for anything but one read byte.
 fn byte_of(in completion: IoCompletion, in data: Slice[u8], token: u64) -> Option[u8] {
@@ -43,8 +51,8 @@ fn submit(inout d: AnyDriver, fd: i32, token: u64) -> Option[RequestId] eff [Ffi
     }
 }
 
-// The tokens and bytes of the next `wanted` completions, as `token * 256 +
-// byte` digits in base 65,536; 0 when they do not come.
+// The next `wanted` completions, as digits of one number; 0 when they do not
+// come.
 fn collect(inout d: AnyDriver, wanted: u64) -> u64 eff [Ffi[PulseSys]] {
     let mut seen: u64 = 0;
     let mut got: u64 = 0;
@@ -56,7 +64,7 @@ fn collect(inout d: AnyDriver, wanted: u64) -> u64 eff [Ffi[PulseSys]] {
         for i in 0..polled.completions.len() {
             if let Option::Some(c) = polled.completions.try_get(i) {
                 let byte = byte_of(in c, in polled.data.as_slice(), c.token).unwrap_or(0);
-                seen = seen *% 65536 +% (c.token *% 256 +% widen_u8(byte));
+                seen = seen *% COMPLETION_BASE +% completion_digit(c.token, byte);
                 got = got +% 1;
             }
         }
@@ -73,7 +81,9 @@ fn checks(inout d: AnyDriver, in ends: Pipe) -> u64 eff [Ffi[PulseSys], Ffi[Pipe
         (Option::Some(first), Option::Some(_)) => {
             put(ends.writer, in "ab");
             // 'a' then 'b', for the first request then the second.
-            if collect(inout d, 2) != (FIRST *% 256 +% 97) *% 65536 +% (SECOND *% 256 +% 98) {
+            let both = completion_digit(FIRST, 97) *% COMPLETION_BASE
+                +% completion_digit(SECOND, 98);
+            if collect(inout d, 2) != both {
                 return CHECK_ORDER;
             }
         },
@@ -86,11 +96,11 @@ fn checks(inout d: AnyDriver, in ends: Pipe) -> u64 eff [Ffi[PulseSys], Ffi[Pipe
                 Result::Err(_) => return CHECK_CANCEL,
             }
             // The cancelled request reads nothing.
-            if collect(inout d, 1) != FIRST *% 256 {
+            if collect(inout d, 1) != completion_digit(FIRST, 0) {
                 return CHECK_CANCEL;
             }
             put(ends.writer, in "c");
-            if collect(inout d, 1) != SECOND *% 256 +% 99 {
+            if collect(inout d, 1) != completion_digit(SECOND, 99) {
                 return CHECK_CANCEL;
             }
             0
