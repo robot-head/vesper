@@ -237,7 +237,7 @@ fn poll_all(inout c: Connection, inout issued: ChunkSeq[Issued]) {
             RequestEvent::RequestNeedInput => break,
             RequestEvent::RequestNoMore => break,
             RequestEvent::RequestBlocked => break,
-            RequestEvent::RequestFailed(_) => break,
+            RequestEvent::RequestUndecodable(_) => break,
         }
     }
 }
@@ -381,7 +381,7 @@ fn split_case(
     if !feed(inout conn, in first, inout issued) || !feed(inout conn, in second, inout issued) {
         return false;
     }
-    if issued.len() != 4 || connection_state(in conn) != ConnectionState::Closing {
+    if issued.len() != 4 || connection_state(in conn) != ConnectionState::StateClosing {
         return false;
     }
     let mut wire = ChunkSeq::new[u8]();
@@ -397,7 +397,7 @@ fn split_case(
     if !drain(inout conn, inout wire, write_size) || !same(in wire, in expected) {
         return false;
     }
-    if connection_state(in conn) != ConnectionState::ConnectionClosed
+    if connection_state(in conn) != ConnectionState::StateClosed
         || connection_retained_bytes(in conn) != 0
     {
         return false;
@@ -516,7 +516,7 @@ fn check_refused_submissions() -> bool eff [Fail[ConnectionError]] {
         return false;
     }
     let retained = connection_retained_bytes(in conn);
-    if !refusal(inout conn, third.id, in response, Refusal::Duplicate)
+    if !refusal(inout conn, third.id, in response, Refusal::RefusedDuplicate)
         || connection_retained_bytes(in conn) != retained
     {
         return false;
@@ -581,7 +581,7 @@ fn check_application_close() -> bool eff [Fail[ConnectionError]] {
     let mut closing = answer(503, "");
     response_close(inout closing);
     if !submit(inout conn, second.id, in closing)
-        || connection_state(in conn) != ConnectionState::Closing
+        || connection_state(in conn) != ConnectionState::StateClosing
     {
         return false;
     }
@@ -611,7 +611,7 @@ fn check_application_close() -> bool eff [Fail[ConnectionError]] {
         RequestEvent::RequestNeedInput => return false,
         RequestEvent::RequestBlocked => return false,
         RequestEvent::RequestIssued(_) => return false,
-        RequestEvent::RequestFailed(_) => return false,
+        RequestEvent::RequestUndecodable(_) => return false,
     }
     let ok = answer(200, "ok");
     let mut wire = ChunkSeq::new[u8]();
@@ -621,9 +621,7 @@ fn check_application_close() -> bool eff [Fail[ConnectionError]] {
     let expected = text(
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nokHTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     );
-    if !same(in wire, in expected)
-        || connection_state(in conn) != ConnectionState::ConnectionClosed
-    {
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::StateClosed {
         return false;
     }
     let shutdown = connection_shutdown(sink conn);
@@ -661,10 +659,10 @@ fn malformed_case(in bad: ChunkSeq[u8], e: Error, in error_response: Str) -> boo
         RequestEvent::RequestNeedInput => return false,
         RequestEvent::RequestNoMore => return false,
         RequestEvent::RequestBlocked => return false,
-        RequestEvent::RequestFailed(_) => return false,
+        RequestEvent::RequestUndecodable(_) => return false,
     }
     match connection_poll(inout conn) {
-        RequestEvent::RequestFailed(found) => {
+        RequestEvent::RequestUndecodable(found) => {
             if found != e {
                 return false;
             }
@@ -679,7 +677,7 @@ fn malformed_case(in bad: ChunkSeq[u8], e: Error, in error_response: Str) -> boo
         RequestEvent::RequestNeedInput => return false,
         RequestEvent::RequestBlocked => return false,
         RequestEvent::RequestIssued(_) => return false,
-        RequestEvent::RequestFailed(_) => return false,
+        RequestEvent::RequestUndecodable(_) => return false,
     }
     // The error response waits behind the outstanding first response.
     if !failed_with(in connection_failure(in conn), e) || !pending_empty(in conn) {
@@ -691,9 +689,7 @@ fn malformed_case(in bad: ChunkSeq[u8], e: Error, in error_response: Str) -> boo
     }
     let mut expected = ra();
     add(inout expected, error_response);
-    if !same(in wire, in expected)
-        || connection_state(in conn) != ConnectionState::ConnectionClosed
-    {
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::StateClosed {
         return false;
     }
     let shutdown = connection_shutdown(sink conn);
@@ -724,7 +720,7 @@ fn check_malformed_later_request() -> bool eff [Fail[ConnectionError]] {
         )
         && malformed_case(
             in old,
-            Error::UnsupportedVersion,
+            Error::UnsupportedHttpVersion,
             "HTTP/1.1 505 HTTP Version Not Supported\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         && malformed_case(
@@ -740,7 +736,7 @@ fn no_more(inout c: Connection) -> bool {
         RequestEvent::RequestNeedInput => false,
         RequestEvent::RequestBlocked => false,
         RequestEvent::RequestIssued(_) => false,
-        RequestEvent::RequestFailed(_) => false,
+        RequestEvent::RequestUndecodable(_) => false,
     }
 }
 
@@ -779,7 +775,7 @@ fn clean_end() -> bool eff [Fail[ConnectionError]] {
     }
     let mut expected = ra();
     add(inout expected, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
-    same(in wire, in expected) && connection_state(in conn) == ConnectionState::ConnectionClosed
+    same(in wire, in expected) && connection_state(in conn) == ConnectionState::StateClosed
 }
 
 // End of input inside a frame: earlier responses still go out, with no error
@@ -796,7 +792,7 @@ fn truncated_end() -> bool eff [Fail[ConnectionError]] {
     }
     connection_end_input(inout conn);
     match connection_poll(inout conn) {
-        RequestEvent::RequestFailed(e) => {
+        RequestEvent::RequestUndecodable(e) => {
             if e != Error::UnexpectedEof {
                 return false;
             }
@@ -811,9 +807,7 @@ fn truncated_end() -> bool eff [Fail[ConnectionError]] {
         return false;
     }
     let expected = ra();
-    if !same(in wire, in expected)
-        || connection_state(in conn) != ConnectionState::ConnectionClosed
-    {
+    if !same(in wire, in expected) || connection_state(in conn) != ConnectionState::StateClosed {
         return false;
     }
     let shutdown = connection_shutdown(sink conn);
@@ -823,7 +817,7 @@ fn truncated_end() -> bool eff [Fail[ConnectionError]] {
 fn idle_end() -> bool eff [Fail[ConnectionError]] {
     let mut conn = open();
     connection_end_input(inout conn);
-    no_more(inout conn) && connection_state(in conn) == ConnectionState::ConnectionClosed
+    no_more(inout conn) && connection_state(in conn) == ConnectionState::StateClosed
 }
 
 fn check_end_of_input() -> bool eff [Fail[ConnectionError]] {
@@ -1026,7 +1020,7 @@ fn blocked(inout c: Connection) -> bool {
         RequestEvent::RequestNeedInput => false,
         RequestEvent::RequestNoMore => false,
         RequestEvent::RequestIssued(_) => false,
-        RequestEvent::RequestFailed(_) => false,
+        RequestEvent::RequestUndecodable(_) => false,
     }
 }
 
@@ -1040,7 +1034,7 @@ fn take_one(inout c: Connection, inout issued: ChunkSeq[Issued]) -> bool {
         RequestEvent::RequestNeedInput => false,
         RequestEvent::RequestNoMore => false,
         RequestEvent::RequestBlocked => false,
-        RequestEvent::RequestFailed(_) => false,
+        RequestEvent::RequestUndecodable(_) => false,
     }
 }
 
