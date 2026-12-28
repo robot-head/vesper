@@ -34,6 +34,7 @@ use @vesper/check-core-typing::exprs::{
     ex_site,
     field_path,
     first_span,
+    fn_generics,
     fn_index,
     index_binder_starts,
     index_spans,
@@ -9186,6 +9187,84 @@ pub fn outside_functions_of(
         }
     }
     r#out
+}
+
+// How deep `names_open_type` looks into a type's arguments.
+const OPEN_TYPE_DEPTH_LIMIT: u64 = 16;
+
+fn contains_id(in ids: ChunkSeq[u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if u32_at(in ids, i) == id {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `name` is a type parameter of some function.
+fn type_parameter(in ck: Ck, name: u32) -> bool {
+    for i in 0..ck.generics.len() {
+        let generic = ck.gen(i);
+        if generic.name == name && !generic.row {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `ty` names a type parameter other than those of its own function,
+// `own`.
+fn names_open_type(in ck: Ck, ty: u32, in own: ChunkSeq[u32], depth: u64) -> bool {
+    if ty == NONE32 || depth >= OPEN_TYPE_DEPTH_LIMIT {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named
+        && ck.ctx.world.lookup(node.name) == NONE32
+        && !contains_id(in own, node.name)
+        && type_parameter(in ck, node.name)
+    {
+        return true;
+    }
+    for i in 0..widen_u64(node.n) {
+        if names_open_type(in ck, ck.ctx.types.arg(ty, i), in own, depth +% 1) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a function around one of the positions `starts` holds a value whose
+// type names a type parameter of the function that it calls: a call leaves the
+// item type of a trait open when no argument fixes it. A finding about such a
+// value says nothing about the program.
+pub fn open_call_types(in ck: Ck, in starts: ChunkSeq[u64]) -> bool {
+    for i in 0..starts.len() {
+        let at = u64_at(in starts, i);
+        for k in 0..ck.checked_functions.len() {
+            let function = match ck.checked_functions.try_get(k) {
+                Option::Some(found) => found,
+                Option::None => continue,
+            };
+            if function.signature == NONE32 || at < function.start || at >= function.end {
+                continue;
+            }
+            let own = fn_generics(in ck, ck.fsig(function.signature));
+            for e in 0..ck.ex_types.len() {
+                let ex = ck.ex(wrapping_u32(e));
+                if function.start <= ex.start
+                    && ex.end <= function.end
+                    && names_open_type(in ck, u32_at(in ck.ex_types, e), in own, 0)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // Evaluation order within the straight-line runs affine_findings accepts.
