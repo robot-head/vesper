@@ -9,7 +9,6 @@ use @vesper/ast::{
     GenericNode,
     TYPE_NAMED,
     TYPE_TUPLE,
-    TypeAliasNode,
     find_local_trait_node,
     list_at,
     list_len,
@@ -17,10 +16,9 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 
 const ORPHAN_CODE: Str = "E0605";
-// Aliases of aliases followed before a type counts as foreign.
-const MAX_ALIAS_DEPTH: u64 = 64;
 
 // An implementation that breaks the rule.
 pub struct Orphan {
@@ -35,6 +33,15 @@ copy enum HeadCover {
     AllForeign,
     OwnType,
     BareParameter,
+    // The type is not known before the module's aliases are expanded.
+    NamesAlias,
+}
+
+// The first implementation that breaks the rule, if one does.
+enum OrphanScan {
+    NoOrphan,
+    OrphanFound(Orphan),
+    AliasInHead,
 }
 
 // A source file of a graph: its package and the bytes it takes.
@@ -84,15 +91,15 @@ fn names_generic(in a: Ast, generics: u32, name: u32) -> bool {
     false
 }
 
-fn alias_of(in a: Ast, name: u32) -> Option[TypeAliasNode] {
+fn names_alias(in a: Ast, name: u32) -> bool {
     for i in 0..a.type_aliases.len() {
         if let Option::Some(alias) = a.type_aliases.at(i) {
             if alias.name == name {
-                return Option::Some(alias);
+                return true;
             }
         }
     }
-    Option::None
+    false
 }
 
 fn covered_list(
@@ -101,10 +108,9 @@ fn covered_list(
     package: u64,
     generics: u32,
     list: u32,
-    depth: u64,
 ) -> HeadCover {
     for i in 0..list_len(in a, list) {
-        let cover = covered(in a, in files, package, generics, list_at(in a, list, i), depth);
+        let cover = covered(in a, in files, package, generics, list_at(in a, list, i));
         if cover != HeadCover::AllForeign {
             return cover;
         }
@@ -114,17 +120,10 @@ fn covered_list(
 
 // What the type `id` says for an implementation in `package` whose type
 // parameters are `generics`.
-fn covered(
-    in a: Ast,
-    in files: PackageFiles,
-    package: u64,
-    generics: u32,
-    id: u32,
-    depth: u64,
-) -> HeadCover {
+fn covered(in a: Ast, in files: PackageFiles, package: u64, generics: u32, id: u32) -> HeadCover {
     let node = type_at(in a, id);
     if node.kind == TYPE_TUPLE {
-        return covered_list(in a, in files, package, generics, node.a, depth);
+        return covered_list(in a, in files, package, generics, node.a);
     }
     if node.kind != TYPE_NAMED {
         return HeadCover::AllForeign;
@@ -139,16 +138,10 @@ fn covered(
             }
         }
     }
-    if depth < MAX_ALIAS_DEPTH {
-        if let Option::Some(alias) = alias_of(in a, node.a) {
-            // The alias's own parameters stand for the arguments, read next.
-            let target = covered(in a, in files, package, none(), alias.ty, depth +% 1);
-            if target != HeadCover::AllForeign {
-                return target;
-            }
-        }
+    if names_alias(in a, node.a) {
+        return HeadCover::NamesAlias;
     }
-    covered_list(in a, in files, package, generics, node.b, depth)
+    covered_list(in a, in files, package, generics, node.b)
 }
 
 fn is_orphan(in a: Ast, in files: PackageFiles, conf: ConfNode) -> Option[HeadCover] {
@@ -163,9 +156,9 @@ fn is_orphan(in a: Ast, in files: PackageFiles, conf: ConfNode) -> Option[HeadCo
             return Option::None;
         }
     }
-    let own = covered(in a, in files, package, conf.generics, conf.self_ty, 0);
+    let own = covered(in a, in files, package, conf.generics, conf.self_ty);
     let cover = if own == HeadCover::AllForeign {
-        covered_list(in a, in files, package, conf.generics, applied.args, 0)
+        covered_list(in a, in files, package, conf.generics, applied.args)
     } else {
         own
     };
@@ -179,6 +172,22 @@ fn is_orphan(in a: Ast, in files: PackageFiles, conf: ConfNode) -> Option[HeadCo
 // The first canonical implementation of the graph's module `a` that breaks
 // the rule.
 pub fn first_orphan(in a: Ast, in files: PackageFiles) -> Option[Orphan] {
+    match scan(in a, in files) {
+        OrphanScan::NoOrphan => Option::None,
+        OrphanScan::OrphanFound(orphan) => Option::Some(orphan),
+        // Expanding copies the module, so only a head that names an alias
+        // pays for it.
+        OrphanScan::AliasInHead => match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) => match scan(in expanded, in files) {
+                OrphanScan::OrphanFound(orphan) => Option::Some(orphan),
+                _ => Option::None,
+            },
+            _ => Option::None,
+        },
+    }
+}
+
+fn scan(in a: Ast, in files: PackageFiles) -> OrphanScan {
     for i in 0..a.confs.len() {
         let Option::Some(conf) = a.confs.at(i) else {
             continue;
@@ -189,6 +198,9 @@ pub fn first_orphan(in a: Ast, in files: PackageFiles) -> Option[Orphan] {
         let Option::Some(cover) = is_orphan(in a, in files, conf) else {
             continue;
         };
+        if cover == HeadCover::NamesAlias {
+            return OrphanScan::AliasInHead;
+        }
         let mut message = ChunkSeq::new[u8]();
         message.extend(in "PACT0101: orphan canonical impl: ".as_bytes());
         if cover == HeadCover::BareParameter {
@@ -201,12 +213,12 @@ pub fn first_orphan(in a: Ast, in files: PackageFiles) -> Option[Orphan] {
             message.extend(in " nor any type it names is defined in this package".as_bytes());
         }
         message.extend(in "; declare a named `model` instead".as_bytes());
-        return Option::Some(Orphan {
+        return OrphanScan::OrphanFound(Orphan {
             code: ORPHAN_CODE,
             message,
             start: widen_u64(conf.start),
             end: widen_u64(conf.end),
         });
     }
-    Option::None
+    OrphanScan::NoOrphan
 }
