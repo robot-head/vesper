@@ -68,6 +68,7 @@ use self::module_names::{
     find_signature,
     find_struct,
     name_is,
+    name_starts,
     same_name,
     scalar_named,
 };
@@ -129,6 +130,38 @@ fn declare_type(in ir: SysModuleIr, inout names: ChunkSeq[SysName], name: SysNam
     declare(in ir, inout names, name, span);
 }
 
+// Whether Vesper reserves `name`, so that no function or parameter of the
+// generated module can have it.
+fn is_keyword(in ir: SysModuleIr, name: SysName) -> bool {
+    name_is(in ir, name, in "in")
+        || name_is(in ir, name, in "inout")
+        || name_is(in ir, name, in "out")
+        || name_is(in ir, name, in "sink")
+        || name_is(in ir, name, in "match")
+        || name_is(in ir, name, in "impl")
+        || name_is(in ir, name, in "true")
+        || name_is(in ir, name, in "false")
+        || name_is(in ir, name, in "return")
+        || name_is(in ir, name, in "fn")
+        || name_is(in ir, name, in "struct")
+        || name_is(in ir, name, in "enum")
+        || name_is(in ir, name, in "if")
+        || name_is(in ir, name, in "let")
+        || name_is(in ir, name, in "else")
+}
+
+// A function name must also leave the built-ins the generated wrappers call:
+// `replace` and the `wrapping_` conversions.
+fn check_function_name(in ir: SysModuleIr, name: SysName, span: SysSpan)
+    eff [Fail[ModuleError]] {
+    if is_keyword(in ir, name)
+        || name_is(in ir, name, in "replace")
+        || name_starts(in ir, name, in "wrapping_")
+    {
+        return refuse_name(SysRefusal::YrReservedName, span, name);
+    }
+}
+
 fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     let mut types: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
     for i in 0..ir.aliases.len() {
@@ -169,6 +202,7 @@ fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     }
     for i in 0..ir.funs.len() {
         let item = fun_at(in ir, i);
+        check_function_name(in ir, item.name, item.span);
         if item.group == SYS_NONE {
             declare(in ir, inout values, item.name, item.span);
         }
@@ -214,6 +248,9 @@ fn check_parameter_names(in ir: SysModuleIr, range: SysRange) eff [Fail[ModuleEr
     let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
     for i in range.start..(range.start +% range.count) {
         let item = param_at(in ir, i);
+        if is_keyword(in ir, item.name) {
+            return refuse_name(SysRefusal::YrReservedName, item.span, item.name);
+        }
         declare(in ir, inout names, item.name, item.span);
     }
 }
@@ -473,6 +510,9 @@ fn pointer_of(in ir: SysModuleIr, ty: u64) -> Option[SysTypeNode] {
     Option::None
 }
 
+// The alignment of a byte sequence's storage.
+const SLICE_COPY_ALIGN: u64 = 8;
+
 // What may be behind a pointer: the value, or each element of a slice.
 fn check_pointee(in ir: SysModuleIr, pointer: SysTypeNode, span: SysSpan) eff [Fail[ModuleError]] {
     let mut pointee = type_at(in ir, pointer.inner);
@@ -508,6 +548,13 @@ fn check_pointee(in ir: SysModuleIr, pointer: SysTypeNode, span: SysSpan) eff [F
             }
         },
         _ => return refuse(SysRefusal::YrParameterType, span),
+    }
+    // C is given a slice of structs as a copy in a byte sequence.
+    if ty != pointer.inner
+        && pointee.kind == SysTypeKind::YtStruct
+        && struct_at(in ir, pointee.item).align > SLICE_COPY_ALIGN
+    {
+        return refuse(SysRefusal::YrOveralignedSlice, span);
     }
     if pointer.kind == SysTypeKind::YtPointerConst {
         return ();
