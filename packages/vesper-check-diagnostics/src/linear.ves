@@ -1035,6 +1035,40 @@ fn drop_of(inout ck: Ck, ty: u32) -> u8 {
     if droppable { DROP_YES } else { DROP_NO }
 }
 
+// Whether `e` names the one field of a struct binding that owes a destructor,
+// the struct having none of its own: moving it out leaves nothing to drop.
+fn only_droppable_field(inout ck: Ck, e: u32) -> bool {
+    let place = ck.ex(e);
+    if place.kind != E_FIELD || ck.ex(place.x).kind != E_NAME {
+        return false;
+    }
+    let base = ex_type(in ck, place.x);
+    if base == NONE32 || ck.ctx.types.node(base).kind != TyKind::Named {
+        return false;
+    }
+    let name = ck.ctx.types.node(base).name;
+    if has_drop_import(inout ck, name) {
+        return false;
+    }
+    let adt_index = ck.ctx.world.lookup(name);
+    if adt_index == NONE32 {
+        return false;
+    }
+    let adt = ck.ctx.world.adt(adt_index);
+    if adt.vn != 1 {
+        return false;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    let mut droppable: u64 = 0;
+    for fi in 0..widen_u64(variant.fc) {
+        let field = ck.ctx.world.field(widen_u64(variant.fa) +% fi);
+        if drop_of(inout ck, field.ty) == DROP_YES {
+            droppable = droppable +% 1;
+        }
+    }
+    droppable == 1 && drop_of(inout ck, ex_type(in ck, e)) == DROP_YES
+}
+
 fn is_never(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
@@ -1863,7 +1897,10 @@ fn join(
             },
         };
         let lin = if a.lin != LIN_UNKNOWN { a.lin } else { b.lin };
-        let drop = if a.drop != DROP_UNKNOWN {
+        // A path that drained the binding leaves what the other still owes.
+        let drop = if a.drop == DROP_YES || b.drop == DROP_YES {
+            DROP_YES
+        } else if a.drop != DROP_UNKNOWN {
             a.drop
         } else {
             b.drop
@@ -2269,7 +2306,7 @@ fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
 // A move out of part of the place `e`: never of a linear binding (E0306,
 // or a linear value left partly consumed).
 fn part_move(in ck: Ck, inout st: Proof, e: u32) {
-    part_place(in ck, inout st, e, true);
+    part_place(in ck, inout st, e, true, false);
 }
 
 // A write into part of the place `e` (`x.f = v`) is a borrow of the place
@@ -2277,10 +2314,11 @@ fn part_move(in ck: Ck, inout st: Proof, e: u32) {
 // be written through, and only the part's own mode matters (E0302 at the
 // assignment). The handlers' exact moves stay unknown, as for a move.
 fn part_write(in ck: Ck, inout st: Proof, e: u32) {
-    part_place(in ck, inout st, e, false);
+    part_place(in ck, inout st, e, false, false);
 }
 
-fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool) {
+// `drains`: the moved part is all the binding owed (`only_droppable_field`).
+fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool, drains: bool) {
     let root = place_root(in ck, e);
     if root == NONE32 {
         note_part_move(inout st, NONE64);
@@ -2293,12 +2331,14 @@ fn part_place(in ck: Ck, inout st: Proof, e: u32, moved: bool) {
         return;
     }
     note_part_move(inout st, i);
-    // A field moves out of a binding that only owes destructors: what is left
-    // of it is still dropped, and a second use of the moved field is the move
-    // check's to report.
-    let bound = bound_at(in st, i);
-    let field = ck.ex(e).kind == E_FIELD;
-    if bound.lin != LIN_NO || (bound.drop != DROP_NO && !(field && bound.drop == DROP_YES)) {
+    let mut bound = bound_at(in st, i);
+    if drains && bound.lin == LIN_NO && bound.drop == DROP_YES {
+        // What is left owes nothing, on this path and any later one.
+        bound.drop = DROP_NO;
+        set_bound(inout st, i, bound);
+        return;
+    }
+    if bound.lin != LIN_NO || bound.drop != DROP_NO {
         st.ok = false;
     }
 }
@@ -4859,7 +4899,8 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             return;
         }
         if own && (ty == NONE32 || mode_at(in ck, ty, st.scope) != TyMode::Copy) {
-            part_move(in ck, inout st, e);
+            let drains = only_droppable_field(inout ck, e);
+            part_place(in ck, inout st, e, true, drains);
         }
         walk(inout ck, inout st, ex.x, false);
     } else if k == E_INDEX {
