@@ -658,6 +658,8 @@ fn dispatch_exception(
     current: Activation,
     inout vm: Machine,
     inout callers: ChunkSeq[Activation],
+    inout handlers: ChunkSeq[Handler],
+    inout retained: u64,
 ) -> Activation eff [Fail[u64]] {
     let item = object(in heap, token);
     if item.kind != EXNREF {
@@ -700,14 +702,31 @@ fn dispatch_exception(
         // surrounding try_table cannot catch a callee's exception.
         unwind(inout vm.stack, active.height, 0);
         unwind(inout vm.locals, active.base, 0);
-        active = match callers.pop() {
-            Option::Some(caller) => caller,
-            Option::None => return Fail::raise(UNHANDLED_TAG),
-        };
-        head = match program.code.try_get(active.pc -% 1) {
-            Option::Some(call) => call.end,
-            Option::None => return Fail::raise(INVALID),
-        };
+        match callers.pop() {
+            Option::Some(caller) => {
+                active = caller;
+                head = match program.code.try_get(active.pc -% 1) {
+                    Option::Some(call) => call.end,
+                    Option::None => return Fail::raise(INVALID),
+                };
+            },
+            Option::None => {
+                // The exception leaves the continuation, which is over, and
+                // goes on from the `resume` that entered it.
+                let handler = match handlers.pop() {
+                    Option::Some(h) => h,
+                    Option::None => return Fail::raise(UNHANDLED_TAG),
+                };
+                retained = retained -% weight(in handler.fiber);
+                vm = handler.fiber.vm;
+                active = handler.fiber.active;
+                callers = handler.fiber.callers;
+                head = match program.code.try_get(active.pc -% 1) {
+                    Option::Some(resume) => resume.height,
+                    Option::None => return Fail::raise(INVALID),
+                };
+            },
+        }
     }
 }
 
@@ -1678,6 +1697,8 @@ fn run(
                 active,
                 inout vm,
                 inout callers,
+                inout handlers,
+                inout retained,
             );
         } else if op == BR
             || op == BR_IF
