@@ -71,6 +71,7 @@ use @vesper/ast::{
 use @vesper/ast::contracts::QUOTIENT_ATTRIBUTES;
 use @vesper/ast::lower::{fold_constant_body, fold_constant_value, type_leaves};
 use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, CORE_TRAIT_PREFIX, GENERATOR_STREAM_PACKAGE};
+use self::PULSE_PACKAGE;
 use self::constants::PATH_SEPARATOR_LEN;
 use self::state::{
     St,
@@ -90,7 +91,9 @@ use self::state::{
     kind_associated,
     kind_model,
     kind_type,
+    lo,
     mod_path_len,
+    mod_seg,
     kind_trait,
     kind_value,
     mark_const_symbol,
@@ -1704,11 +1707,25 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
 
 // ---------------------------------------------------------------- items
 
-// A discharged handler does not appear in this row. Row parameters
-// receive their authority at the instantiation site. A concrete effect
-// on a function, including a private helper, needs a nonempty ceiling.
 const CEILING_ERROR: u32 = 115;
+const CORE_PACKAGE: Str = "@vesper-std/core";
+const PULSE_MODULE: Str = "pulse";
 
+// Pulse re-exports effects from core::pulse and its own submodules.
+// Look at the declaration behind an import before renaming the row.
+fn pulse_module(in loader: St, module: u32) -> bool {
+    let package = at32(in loader.mod_pkg, w(module));
+    let name = symbol_from_id(at32(in loader.pkg_name, w(package)));
+    loader.interner.symbol_eq(name, in PULSE_PACKAGE)
+        || (loader.interner.symbol_eq(name, in CORE_PACKAGE)
+            && mod_path_len(in loader, module) != 0
+            && loader.interner
+                .symbol_eq(symbol_from_id(mod_seg(in loader, module, 0)), in PULSE_MODULE))
+}
+
+// An empty ceiling excludes unhandled Pulse requests in private helpers
+// as well as exports. Row parameters and unrelated effects (including a
+// library's exported Ffi contract) keep their own rules.
 fn check_ceiling(inout loader: St, in ast: Ast, node: FnNode) {
     if node.effects == ast_none()
         || node.body == ast_none()
@@ -1723,8 +1740,14 @@ fn check_ceiling(inout loader: St, in ast: Ast, node: FnNode) {
         if has(in loader.types, name) {
             continue;
         }
+        let Option::Some(binding) = loader.names.get(name) else {
+            continue;
+        };
+        if !pulse_module(in loader, hi(binding.definition)) {
+            continue;
+        }
         let mut shown = String::new();
-        push_sym(in loader, name, inout shown);
+        push_sym(in loader, lo(binding.definition), inout shown);
         err(inout loader, CEILING_ERROR, node.start, node.end);
         loader.err_msg.push_str(in "empty package capability_ceiling excludes ");
         loader.err_msg.push_str(in shown.as_str());

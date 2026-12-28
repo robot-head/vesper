@@ -305,10 +305,12 @@ vesper top --trace target/worker.json --fail-on-cycle
 
 The recorder publishes per-worker sequences. The reader checks both ends
 of each record and follows the fiber's revision across migrations. Elapsed
-run and idle times are cumulative. Each retained transition also records
-the duration of the state it leaves. A dispatch from the runnable queue
-contributes both an idle interval and a wake-to-poll latency. Attaching to
-an already parked worker starts timing at the first observation.
+run and idle times are cumulative. The active percentage is the share of
+that time spent running, rounded down to one decimal place. Each retained
+transition records the duration of the state it leaves. A dispatch from
+the runnable queue contributes both an idle interval and a wake-to-poll
+latency. Attaching to an already parked worker starts timing at the first
+observation.
 
 In the human report, each duration bucket shows the number of running
 intervals followed by the number of idle intervals. For example, `1-10us 3/2`
@@ -341,9 +343,12 @@ line finishes the session.
 
 ## Package and interface checks
 
-An empty `effects = []` in the package manifest excludes unhandled
-capabilities. A function can install a local handler and expose a pure
-row. Adding `Cancel` or `Net` to a public function's row is a major
+An empty `capability_ceiling = []` or `effects = []` in the package
+manifest excludes unhandled Pulse effects, including in private helpers.
+Renaming an imported effect keeps this restriction. A function can
+install a local handler and expose a pure row.
+
+Adding `Cancel` or `Net` to a public function's row is a major
 `SV-EffRow` change. Changing a portable callback or generic bound to
 pinned changes the interface under `SV-Signature`. Reordering the
 same mode axes leaves the signature unchanged.
