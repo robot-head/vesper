@@ -156,7 +156,7 @@ use @vesper/loom-calculus::loader::{
 use @vesper/loom-calculus::manifest_toml::manifest_from_toml;
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
-use @vesper/loom-sources::{Pinned, root_releases};
+use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
 use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, ceiling_lists, declares_codegen};
 use @vesper/loom-verify::locked_source;
 use @vesper/sugar::driver::{
@@ -261,6 +261,10 @@ struct Ld {
     lock_read: bool,
     lock_error: ChunkSeq[u8],
     locked: ChunkSeq[Pinned],
+    // The optional dependencies the root's `Loom.lock` switches on (read at
+    // most once).
+    activations_read: bool,
+    activations: ChunkSeq[Activated],
     // Whether the package being read is a registry release.
     in_registry: bool,
     // `.vsys` libraries: package (start, end), display (start, end), text
@@ -3153,7 +3157,8 @@ fn package_with_buffers(
     l.dep_rows.push(sink ChunkSeq::new[u64]());
     l.opt_rows.push(sink ChunkSeq::new[u64]());
     l.stack.push(index);
-    // The dependencies, in name order; optional ones are not loaded.
+    // The dependencies, in name order. An optional one is loaded only when a
+    // feature the root's `Loom.lock` selects switches it on.
     let ndep = rd(in ms, inout at);
     for _k in 0..ndep {
         let (ds, de) = rd_str(in ms, inout at);
@@ -3163,7 +3168,12 @@ fn package_with_buffers(
         let (qs, qe) = rd_str(in ms, inout at);
         let dep_seq = copy(in ms, ds, de);
         let dep_name = dep_seq.as_slice();
-        if optional {
+        // A lint suite's root is made up, so no lockfile is beside it.
+        if optional && !l.activations_read && !l.root_dir.is_empty() {
+            l.activations_read = true;
+            l.activations = root_activations(in l.root_dir.as_slice());
+        }
+        if optional && !activates(in l.activations.as_slice(), in name, in dep_name) {
             let (ks, ke) = keep(inout l, in dep_name);
             if let Option::Some(rows) = l.opt_rows.try_get_mut(index) {
                 rows.push(l.opts.len());
@@ -5629,6 +5639,8 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         lock_read: false,
         lock_error: ChunkSeq::new[u8](),
         locked: ChunkSeq::new[Pinned](),
+        activations_read: false,
+        activations: ChunkSeq::new[Activated](),
         in_registry: false,
         vsys: ChunkSeq::new[u64](),
         vt: ChunkSeq::new[u64](),

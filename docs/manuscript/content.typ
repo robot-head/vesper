@@ -3584,7 +3584,13 @@ vesper resolve --catalog Loom.catalog.json --features compression --locked --loc
 
 Omitting `--features compression` from the second command gives `locked_features_mismatch`. The root feature request belongs to the snapshot.
 
-There is a limit to what this exercise establishes. The resolver can select optional dependencies and record their features. The package checker does not activate optional imports from that selection. Checking or building the example with the codec marked optional gives `E0111` at `use @example/codec::{identity};`. Keep the dependency mandatory for a program that imports it.
+Checking and building read the selection from the root's `Loom.lock`. An optional dependency that a selected feature names in `deps` is loaded like a mandatory one; any other optional dependency is not loaded, and importing it is `E0111`. With no `Loom.lock`, or one resolved without `--features compression`, the example gives `E0111` at `use @example/codec::{identity};`. To build it with the feature, resolve into `Loom.lock`.
+
+```text
+vesper resolve --catalog Loom.catalog.json --features compression -o Loom.lock
+vesper fetch
+vesper check .
+```
 
 ==== Registry routing and evidence
 
@@ -3675,7 +3681,7 @@ An imported model can be selected by its local name in `with model Alias { ... }
     columns: (18%, 82%),
     table.header([*Diagnostic*], [*Name or package error*]),
     [`E0110`], [A package import or qualified package path appears in a standalone file outside a package.],
-    [`E0111`], [Lookup fails, an import names an optional dependency, a name needs an import, or `super` goes above the package root.],
+    [`E0111`], [Lookup fails, an import names an optional dependency that no selected feature enables, a name needs an import, or `super` goes above the package root.],
     [`E0112`], [The selected item is private to another module.],
     [`E0113`], [An import collides with a binding, a module alias names two modules or the root re-exports an item twice.],
   ),
