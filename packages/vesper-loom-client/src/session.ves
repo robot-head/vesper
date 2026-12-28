@@ -1,0 +1,408 @@
+// One publisher's exchange with a registry: a key made for it, the capability
+// token it is given and the requests it proves with that key; and the requests
+// that yank a release and that list or change who holds a package.
+use self::identity::identity_token;
+use @vesper/crypto::{CryptoError, random};
+use @vesper/loom-auth::{
+    Request,
+    Withdrawal,
+    base64url,
+    member_text,
+    mint_proof,
+    mint_withdrawal,
+    parsed_object,
+    text_claim,
+};
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SKind, SNode, SeedDoc};
+use @vesper/loom-fetch::{Limits, Roots, Url, UrlFault, no_roots, parse_url, submit, system_roots};
+use @vesper/tool-kit::{push_decimal, same};
+use self::site::server_url;
+use self::wire::{
+    EXCHANGE_PATH,
+    HttpRequest,
+    MEMBER_ACCOUNT,
+    MEMBER_ADD,
+    MEMBER_DETAIL,
+    MEMBER_ID_TOKEN,
+    MEMBER_OWNERS,
+    MEMBER_REMOVE,
+    MEMBER_SCOPE,
+    MEMBER_STATEMENT,
+    OWNERS_ACTION,
+    OWNERS_PATH_END,
+    PACKAGES_PATH,
+    POST,
+    Reply,
+    STATUS_OK,
+    WHOAMI_PATH,
+    YANK_ACTION,
+    YANK_PATH_END,
+    now,
+    request_bytes,
+    say,
+    url_of,
+};
+
+const SEED_BYTES: u64 = 32;
+const ID_BYTES: u64 = 16;
+// The longest wait for an answer: a commit compiles the upload first.
+const ANSWER_MS: u64 = 1800000;
+// The longest wait for a connection, and the most of an answer that is read: a
+// refused build's report.
+const CONNECT_MS: u64 = 10000;
+const ANSWER_BYTES: u64 = 4194304;
+const SCHEME: Str = "DPoP ";
+const ACCESS_TOKEN_MEMBER: Str = "access_token";
+
+pub struct Session {
+    pub base: ChunkSeq[u8],
+    pub seed: ChunkSeq[u8],
+    pub token: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn fill_random(inout r#out: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        random(inout r#out.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// A session with the registry `url` names, holding a new key. Its `base` is
+// empty, with why in `message`, when the URL is not one to speak to or no key
+// can be made.
+pub fn new_session(in url: Slice[u8], inout message: ChunkSeq[u8]) -> Session eff [Ffi[Crypto]] {
+    let mut base = server_url(in url);
+    if base.is_empty() {
+        say(inout message, in "the registry must be at https://HOST, or http://127.0.0.1:PORT");
+    }
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(SEED_BYTES, 0);
+    if !fill_random(inout seed) {
+        say(inout message, in "cannot make a key");
+        base.clear();
+    }
+    Session { base, seed, token: ChunkSeq::new[u8]() }
+}
+
+// Sends one request with a fresh proof. An answer with another status than
+// `wanted` is a failure, said in `message`.
+pub fn sends(
+    in session: Session,
+    in method: Str,
+    in path: Slice[u8],
+    sink body: ChunkSeq[u8],
+    wanted: u64,
+    inout reply: Reply,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let time = now(inout message);
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(ID_BYTES, 0);
+    if time == 0 || !fill_random(inout nonce) {
+        say(inout message, in "cannot make a proof");
+        return false;
+    }
+    let id = base64url(in nonce.as_slice());
+    let proven = Request {
+        method: copy_of(in method.as_bytes()),
+        url: url_of(in session.base.as_slice(), in path),
+        token: copy_of(in session.token.as_slice()),
+    };
+    let proof = mint_proof(in proven, in id.as_slice(), time, in session.seed.as_slice());
+    let mut authorization = ChunkSeq::new[u8]();
+    if !session.token.is_empty() {
+        authorization.extend(in SCHEME.as_bytes());
+        authorization.extend(in session.token.as_slice());
+    }
+    let request = HttpRequest {
+        method: copy_of(in method.as_bytes()),
+        path: copy_of(in path),
+        authorization,
+        proof,
+        body,
+    };
+    if !exchanged(in session.base.as_slice(), in request, inout reply, inout message) {
+        return false;
+    }
+    if reply.status == wanted {
+        return true;
+    }
+    say(inout message, in "the registry answers ");
+    push_decimal(inout message, reply.status);
+    message.extend(in ": ".as_bytes());
+    let mut detail = ChunkSeq::new[u8]();
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        detail = text_claim(in doc, 0, in MEMBER_DETAIL);
+    }
+    if detail.is_empty() {
+        message.extend(in reply.body.as_slice());
+    } else {
+        message.extend(in detail.as_slice());
+    }
+    false
+}
+
+// Sends `request` to the server at `base` and reads its answer into `reply`.
+fn exchanged(
+    in base: Slice[u8],
+    in request: HttpRequest,
+    inout reply: Reply,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[FetchSys]] {
+    let parsed: Result[Url, UrlFault] = parse_url(in base);
+    let Result::Ok(url) = parsed else {
+        say(inout message, in "the registry did not answer");
+        return false;
+    };
+    let roots: Roots = if url.secure {
+        match system_roots() {
+            Result::Ok(found) => found,
+            Result::Err(_) => {
+                say(
+                    inout message,
+                    in "this system has no root certificates to check the server with",
+                );
+                return false;
+            },
+        }
+    } else {
+        no_roots()
+    };
+    let bytes = request_bytes(in request, in url.host.as_slice());
+    let limits = Limits { max_bytes: ANSWER_BYTES, connect_ms: CONNECT_MS, io_ms: ANSWER_MS };
+    match submit(in url, in roots, in bytes.as_slice(), limits) {
+        Result::Ok(response) => {
+            reply.status = response.status;
+            reply.body.clear();
+            reply.body.extend(in response.body.as_slice());
+            true
+        },
+        Result::Err(error) => {
+            say(inout message, in "the registry did not answer: ");
+            message.extend(in error.message.as_slice());
+            false
+        },
+    }
+}
+
+// The body that shows `identity`, with the capability `scope` when there is
+// one.
+fn identity_body(in identity: Slice[u8], in scope: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{".as_bytes());
+    member_text(inout body, in MEMBER_ID_TOKEN, in identity);
+    if !scope.is_empty() {
+        body.extend(in ",".as_bytes());
+        member_text(inout body, in MEMBER_SCOPE, in scope);
+    }
+    body.extend(in "}".as_bytes());
+    body
+}
+
+// Trades the identity token for a capability token for `action` on `name`.
+pub fn signs_in(
+    inout session: Session,
+    in action: Str,
+    in name: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let identity = identity_token(in session.base.as_slice(), inout message);
+    if identity.is_empty() {
+        return false;
+    }
+    let mut scope = copy_of(in action.as_bytes());
+    scope.extend(in name);
+    let body = identity_body(in identity.as_slice(), in scope.as_slice());
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    if !sends(
+        in session,
+        in POST,
+        in EXCHANGE_PATH.as_bytes(),
+        sink body,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        session.token = text_claim(in doc, 0, in ACCESS_TOKEN_MEMBER);
+    }
+    if session.token.is_empty() {
+        say(inout message, in "the registry gave no token");
+        return false;
+    }
+    true
+}
+
+// The account the registry at `url` reads in this run's identity token; empty,
+// with why in `message`, when it takes none. No capability is asked for and
+// nothing is kept.
+pub fn whoami(in url: Slice[u8], inout message: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let session = new_session(in url, inout message);
+    if session.base.is_empty() {
+        return ChunkSeq::new[u8]();
+    }
+    let identity = identity_token(in session.base.as_slice(), inout message);
+    if identity.is_empty() {
+        return ChunkSeq::new[u8]();
+    }
+    let none = "".as_bytes();
+    let body = identity_body(in identity.as_slice(), in none);
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    if !sends(
+        in session,
+        in POST,
+        in WHOAMI_PATH.as_bytes(),
+        sink body,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return ChunkSeq::new[u8]();
+    }
+    let mut account = ChunkSeq::new[u8]();
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        account = text_claim(in doc, 0, in MEMBER_ACCOUNT);
+    }
+    if account.is_empty() {
+        say(inout message, in "the registry named no account");
+    }
+    account
+}
+
+// `/v1/packages/<name><tail>`.
+fn package_path(in name: Slice[u8], in version: Slice[u8], in tail: Str) -> ChunkSeq[u8] {
+    let mut path = copy_of(in PACKAGES_PATH.as_bytes());
+    path.extend(in name);
+    if !version.is_empty() {
+        path.extend(in "/".as_bytes());
+        path.extend(in version);
+    }
+    path.extend(in tail.as_bytes());
+    path
+}
+
+// Yanks the release `name` at `version` at the registry at `url`, for
+// `reason`.
+pub fn yanks_at(
+    in url: Slice[u8],
+    in name: Slice[u8],
+    in version: Slice[u8],
+    in reason: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let mut session = new_session(in url, inout message);
+    if session.base.is_empty() || !signs_in(inout session, in YANK_ACTION, in name, inout message) {
+        return false;
+    }
+    let time = now(inout message);
+    if time == 0 {
+        return false;
+    }
+    let withdrawal = Withdrawal {
+        name: copy_of(in name),
+        version: copy_of(in version),
+        reason: copy_of(in reason),
+    };
+    let statement = mint_withdrawal(in withdrawal, time, in session.seed.as_slice());
+    let path = package_path(in name, in version, in YANK_PATH_END);
+    let mut body = copy_of(in "{".as_bytes());
+    member_text(inout body, in MEMBER_STATEMENT, in statement.as_slice());
+    body.extend(in "}".as_bytes());
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    sends(in session, in POST, in path.as_slice(), sink body, STATUS_OK, inout reply, inout message)
+}
+
+fn node(in doc: SeedDoc, i: u64) -> SNode {
+    match doc.nodes.try_get(i) {
+        Option::Some(n) => n,
+        Option::None => SNode { kind: SKind::Null, a: 0, b: 0, first: SEED_NONE, next: SEED_NONE },
+    }
+}
+
+// The strings of the array `member` of the answer, one a line; false when the
+// answer has no such array.
+fn lines_of(in body: Slice[u8], in member: Str, inout r#out: ChunkSeq[u8]) -> bool {
+    let Option::Some(doc) = parsed_object(in body) else {
+        return false;
+    };
+    let mut key = node(in doc, 0).first;
+    while key != SEED_NONE {
+        let value = node(in doc, key).next;
+        let held = node(in doc, key);
+        if held.kind == SKind::Text && same(in doc.st[held.a..held.b], in member.as_bytes()) {
+            let list = node(in doc, value);
+            if list.kind != SKind::Array {
+                return false;
+            }
+            let mut item = list.first;
+            while item != SEED_NONE {
+                let found = node(in doc, item);
+                if found.kind != SKind::Text {
+                    return false;
+                }
+                r#out.extend(in doc.st[found.a..found.b]);
+                r#out.extend(in "\n".as_bytes());
+                item = found.next;
+            }
+            return true;
+        }
+        key = node(in doc, value).next;
+    }
+    false
+}
+
+// The accounts that hold `name` at the registry at `url`, one a line in
+// `found`, after adding `add` or removing `remove` when that is not empty.
+pub fn holders(
+    in url: Slice[u8],
+    in name: Slice[u8],
+    in add: Slice[u8],
+    in remove: Slice[u8],
+    inout found: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let mut session = new_session(in url, inout message);
+    if session.base.is_empty()
+        || !signs_in(inout session, in OWNERS_ACTION, in name, inout message)
+    {
+        return false;
+    }
+    let mut body = copy_of(in "{".as_bytes());
+    if !add.is_empty() {
+        member_text(inout body, in MEMBER_ADD, in add);
+    } else if !remove.is_empty() {
+        member_text(inout body, in MEMBER_REMOVE, in remove);
+    }
+    body.extend(in "}".as_bytes());
+    let none = "".as_bytes();
+    let path = package_path(in name, in none, in OWNERS_PATH_END);
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    if !sends(
+        in session,
+        in POST,
+        in path.as_slice(),
+        sink body,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    if !lines_of(in reply.body.as_slice(), in MEMBER_OWNERS, inout found) {
+        say(inout message, in "the registry did not list the owners");
+        return false;
+    }
+    true
+}

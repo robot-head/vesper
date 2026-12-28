@@ -54,6 +54,7 @@ use @vesper/ast::{
     AssocDeclNode,
     Ast,
     ConfNode,
+    EX_IF,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -102,7 +103,8 @@ use @vesper/ast::contracts::{
     problem_code,
     problem_message,
 };
-use @vesper/ast::lower::{lower_source, source_may_name_upper};
+use @vesper/ast::lower::{lower_source, lower_source_tests, source_may_name_upper};
+use @vesper/ast::simd::{DISPATCH_ROOT, SUPPORTED};
 use @vesper/check-collect::{
     Collected,
     TYPING_CONFORMANCE,
@@ -146,18 +148,21 @@ use @vesper/check-diagnostics::{
     checked_graph_markers,
     checked_markers_deferred,
     compact_words,
+    elaborate_aliased,
     element_group_lowering_module,
     hole_refusal,
     injected_answers,
     names_beacon_types,
     option_try_module,
     option_try_plain_module,
+    plain_move_fields,
     recheck_pact_bodies,
     source_params,
     struct_update_lowering_module,
     telemetry_injected_module,
     typed_answers,
     use_spans,
+    vector_graph_fields,
     view_args_first_module,
     view_args_lowering_module,
     with_module,
@@ -185,6 +190,7 @@ use @vesper/check-diagnostics::linear::{
     span_end,
     span_start,
 };
+use @vesper/ast::wire::has_wire;
 use @vesper/check-data::diag::{Diags, diags_clone, diags_new};
 use @vesper/check-diagnostics::fission::{
     Fission,
@@ -219,13 +225,12 @@ use @vesper/check-diagnostics::trace::{
     merge_diags,
     trace_rows,
 };
-use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/check-effects::check_effects_bytes;
 use @vesper/check-fip::check_fip_bytes;
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
 use @vesper/check-loops-atomics::stack::sort_u64;
 use @vesper/check-regions-seqs::{PostWorld, post_world_bytes, regions_seqs_world_bytes};
-use @vesper/check-regions-seqs::isa::isa_text_of;
+use @vesper/check-regions-seqs::isa::isa_text_for_target;
 use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
 use @vesper/check-tensor-types::{TensorDiagnostics, TensorStage, elaborate_module};
 use @vesper/check-tensor-types::elaborate_ast::Elaborated;
@@ -319,7 +324,7 @@ pub use self::lint_surface::{
     lint_surface_verdict,
 };
 use self::markers::{markers_text, with_marker_rows};
-use self::post::{mentions_any, post_new};
+use self::post::{Post, mentions_any, post_new, remapped_fields};
 use self::regions::{
     regions_adt_mismatch,
     regions_as_written,
@@ -330,7 +335,7 @@ use self::regions::{
 };
 use self::rewind::{record_region_spans, rewind_rows};
 use self::rows::{read_rows, set_world_rows};
-use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known, method_facts};
+use self::section::{Facts, add_fact, facts_new, lowering_section_kind, mark_known, method_facts};
 
 // The first word of `lower_input_words`: the stream follows `PRODUCED`;
 // any other value names why the module is declined.
@@ -391,9 +396,7 @@ const DECLINED_VIEW_ARGS: u64 = 16;
 // to a match, which @vesper/place-ir-lower lowers from a `?` row marked with
 // its function's `Result` type (`ex.b`), which section.ves does not write.
 const DECLINED_EARLY_TRY: u64 = 17;
-// `emit_ir_input_words` only: a closure, a handler or a float literal, whose
-// JSON `emit --emit ir` takes from Rust's `serde_json` (the extras table of
-// @vesper/place-ir's `read_json_extras`).
+// IR printing requires complete HIR for every closure and handler.
 const DECLINED_JSON_EXTRAS: u64 = 18;
 // A `?` on `Option` that returns `None` early: Rust checks and lowers the
 // module with each as a match and return (`try_option::desugar`), which only
@@ -405,9 +408,6 @@ const DECLINED_OPTION_TRY: u64 = 19;
 // base supplies.
 const DECLINED_STRUCT_UPDATE: u64 = 20;
 pub const DECLINED_LINT_TYPE_COMPLEXITY: u64 = 21;
-// The extras table of a program with no closure, handler or float literal:
-// no expression JSON, no float JSON.
-const NO_JSON_EXTRAS: u64 = 0;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
@@ -461,7 +461,7 @@ pub fn run_lowering_of(in source: Str, in a: Ast) -> RunLowering {
 
 // `run_lowering_of` for a module whose generators `lower_shells` lowered.
 pub fn run_lowering_lowered_of(in source: Str, in a: Ast) -> RunLowering {
-    let input = lower_input_kind(in source, in a, true);
+    let input = lower_input_kind(in source, in a, true, false);
     RunLowering { words: input.words, calls: input.calls }
 }
 
@@ -530,18 +530,17 @@ fn run_lowering_pact_kind(in m: InjectedModule, views_ok: bool) -> Option[RunLow
     Option::Some(RunLowering { words: input.words, calls: input.calls })
 }
 
-// The input of the driver's `vesper emit --emit ir` (`emit_ir_json` of
-// @vesper/driver-passes) for `source`: `PRODUCED` and `lower_input_words`'
-// stream, then the JSON extras table (empty), or a decline code. A closure,
-// a handler or a float literal is declined: its JSON is Rust's.
+// The driver's Place IR stream includes the expression table for
+// specialized closures and handlers, indexed by payload pool position.
 pub fn emit_ir_input_words(in source: Str) -> ChunkSeq[u64] {
-    emit_ir_words_of(lower_input(in source))
+    let a = lower_source(in source).ast;
+    emit_ir_input_words_of(in source, in a)
 }
 
 // `emit_ir_input_words` over the module `a` the caller lowered (a package
 // graph's merged module), `source` being the text its spans index.
 pub fn emit_ir_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
-    emit_ir_words_of(lower_input_of(in source, in a))
+    lower_input_kind(in source, in a, false, true).words
 }
 
 // `emit_ir_input_words` of a module the Pact front end ends with
@@ -552,12 +551,12 @@ pub fn emit_ir_input_words_pact(in m: InjectedModule) -> ChunkSeq[u64] {
         Option::Some(t) => t,
         Option::None => return status(code),
     };
-    emit_ir_words_of(lower_typed(inout t))
+    lower_typed_kind(inout t, true).words
 }
 
 // `emit_ir_input_words_of` for a module whose generators `lower_shells` lowered.
 pub fn emit_ir_input_words_lowered_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
-    emit_ir_words_of(lower_input_kind(in source, in a, true))
+    lower_input_kind(in source, in a, true, true).words
 }
 
 // The input of @vesper/lean-extract (`extract_text_bytes_from_lowering`)
@@ -1048,29 +1047,14 @@ fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
     r#out
 }
 
-fn emit_ir_words_of(sink input: LowerInput) -> ChunkSeq[u64] {
-    if word_at(in input.words.as_slice(), 0) != PRODUCED {
-        return input.words;
-    }
-    if input.extras {
-        return status(DECLINED_JSON_EXTRAS);
-    }
-    let mut r#out = input.words;
-    // The table of expressions, then the table of floats.
-    r#out.push(NO_JSON_EXTRAS);
-    r#out.push(NO_JSON_EXTRAS);
-    r#out
-}
-
 // `lower_input_words`' answer, and whether the section met an element view.
-use @vesper/check-data::names::{OUT_INITIALIZE};
+use @vesper/check-data::names::{GENERATOR_LOCAL_SLOT_PREFIX, OUT_INITIALIZE};
 const CHECKED_ASSIGN: u8 = 16;
 
 struct LowerInput {
     initializers: ChunkSeq[u64],
     words: ChunkSeq[u64],
     element_views: bool,
-    extras: bool,
     // `calls_words` of the typed world: the call sites' instantiations
     // (`world.calls`), which the IR check substitutes into open rows.
     calls: ChunkSeq[u64],
@@ -1084,7 +1068,6 @@ fn declined(code: u64) -> LowerInput {
         words: status(code),
         initializers: ChunkSeq::new[u64](),
         element_views: false,
-        extras: false,
         calls: ChunkSeq::new[u64](),
         views: ChunkSeq::new[u64](),
     }
@@ -1317,8 +1300,9 @@ fn lint_world_kind(
     inout code: u64,
 ) -> Option[(LintWorld, Ast)] {
     let mut t = match storage_rewrite(in a) {
-        Option::Some(rewritten) => typed_of_kind(in source, in rewritten, generators, inout code)?,
-        Option::None => typed_of_kind(in source, in a, generators, inout code)?,
+        Option::Some(rewritten) =>
+            typed_with_updates(in source, in rewritten, generators, inout code)?,
+        Option::None => typed_with_updates(in source, in a, generators, inout code)?,
     };
     let after = if order_only {
         0
@@ -1338,8 +1322,8 @@ pub fn lint_world_with_target(
     inout code: u64,
 ) -> Option[LintWorld] {
     let mut typed = match storage_rewrite(in a) {
-        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code)?,
-        Option::None => typed_of(in source, in a, inout code)?,
+        Option::Some(rewritten) => typed_with_updates(in source, in rewritten, false, inout code)?,
+        Option::None => typed_with_updates(in source, in a, false, inout code)?,
     };
     lint_world_from_typed(inout typed, native_regions, 0, inout code)
 }
@@ -1354,8 +1338,8 @@ pub fn lint_replay_world_with_target(
     inout code: u64,
 ) -> Option[LintWorld] {
     let first = match storage_rewrite(in a) {
-        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code),
-        Option::None => typed_of(in source, in a, inout code),
+        Option::Some(rewritten) => typed_with_updates(in source, in rewritten, false, inout code),
+        Option::None => typed_with_updates(in source, in a, false, inout code),
     };
     let mut typed = match first {
         Option::Some(typed) => typed,
@@ -1710,6 +1694,12 @@ pub fn lower_package_destinations(
             }
             push_decimal(inout detail, widen_u64(e.start));
         },
+        Destinations::OutSelector(site) => {
+            detail.extend(
+                in "E0304: access outside the parameter's selected interval at byte ".as_bytes()
+            );
+            push_decimal(inout detail, widen_u64(expr_at(in a, site).start));
+        },
         Destinations::OutUnwind(_, site) => {
             let e = expr_at(in a, site);
             detail.extend(
@@ -1767,9 +1757,9 @@ fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed
     // Rust lowers the module its checker rewrote where a call borrows two
     // elements of one sequence: their indices are checked unequal first.
     if let Option::Some(grouped) = element_group_lowering_module(in source, in a) {
-        return typed_with_updates(in source, in grouped, inout code);
+        return typed_with_updates(in source, in grouped, false, inout code);
     }
-    match typed_with_updates(in source, in a, inout code) {
+    match typed_with_updates(in source, in a, false, inout code) {
         Option::Some(t) => Option::Some(t),
         // As in `post_checks_of`, an early-returning `?` is typed and lowered
         // as a match and return; one nested in another expression needs that
@@ -1777,19 +1767,26 @@ fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed
         Option::None => {
             let rewritten = option_try_module(in source, in a)?;
             code = PRODUCED;
-            typed_with_updates(in source, in rewritten, inout code)
+            typed_with_updates(in source, in rewritten, false, inout code)
         },
     }
 }
 
-// The typed module `a`, or the module its struct updates desugar to.
-fn typed_with_updates(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
-    let t = typed_of(in source, in a, inout code)?;
+// The typed module `a`, or the module its struct updates desugar to
+// (`generators` as `typed_of_kind`). The rewrite keeps the spans of the
+// authored expressions, so lint reads `a` against the rewritten world.
+fn typed_with_updates(
+    in source: Str,
+    in a: Ast,
+    generators: bool,
+    inout code: u64,
+) -> Option[Typed] {
+    let t = typed_of_kind(in source, in a, generators, inout code)?;
     if t.ck.struct_updates.is_empty() {
         return Option::Some(t);
     }
     match struct_update_lowering_module(in source, in a) {
-        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code),
+        Option::Some(rewritten) => typed_of_kind(in source, in rewritten, generators, inout code),
         Option::None => Option::Some(t),
     }
 }
@@ -2165,10 +2162,10 @@ fn lower_input(in source: Str) -> LowerInput {
 }
 
 fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
-    lower_input_kind(in source, in a, false)
+    lower_input_kind(in source, in a, false, false)
 }
 
-fn lower_input_kind(in source: Str, in a: Ast, generators: bool) -> LowerInput {
+fn lower_input_kind(in source: Str, in a: Ast, generators: bool, emit_json: bool) -> LowerInput {
     let mut code = PRODUCED;
     let typed = if generators {
         typed_of_kind(in source, in a, true, inout code)
@@ -2179,7 +2176,7 @@ fn lower_input_kind(in source: Str, in a: Ast, generators: bool) -> LowerInput {
         Option::Some(t) => t,
         Option::None => return declined(code),
     };
-    lower_typed(inout t)
+    lower_typed_kind(inout t, emit_json)
 }
 
 // Parses `source`, lowering any deferred generator shells when present.
@@ -2196,11 +2193,18 @@ pub fn lower_source_generators(in source: Str) -> Option[(Ast, bool)] {
 
 // `lower_input` of a typed world.
 fn lower_typed(inout t.{ck, checked, w}: Typed) -> LowerInput {
+    lower_typed_kind(inout t, false)
+}
+
+fn lower_typed_kind(inout t.{ck, checked, w}: Typed, emit_json: bool) -> LowerInput {
     if !t.ck.struct_updates.is_empty() {
         return declined(DECLINED_STRUCT_UPDATE);
     }
     let facts = closure_facts(inout t.ck);
-    let section = lowering_section(inout t.ck.ctx, in t.w, sink facts);
+    let section = lowering_section_kind(inout t.ck.ctx, in t.w, sink facts, emit_json);
+    if emit_json && section.extras {
+        return declined(DECLINED_JSON_EXTRAS);
+    }
     if section.foreign {
         return declined(DECLINED_FOREIGN);
     }
@@ -2225,7 +2229,6 @@ fn lower_typed(inout t.{ck, checked, w}: Typed) -> LowerInput {
         initializers,
         words: r#out,
         element_views: section.element_views,
-        extras: section.extras,
         calls: calls_words(in t.ck.calls, in t.ck.call_vars, inout t.ck.ctx.types.work.words),
         views: copy_seq[u64](in t.ck.views),
     }
@@ -2974,16 +2977,87 @@ const REASON_VECTOR_ADTS: Str = "post-checks vector isa: ADT spans do not match 
 // `isa_text`' line for a function whose body its tree lacks.
 const ISA_MISSING_LINE: Str = "missing ";
 const ISA_LINE_END: u8 = 10;
-const VECTOR_WORDS: Str = " Vec Mask Isa Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
+const VECTOR_WORDS: Str = " Vec Mask VVec VMask Isa IsaProfile SimdElem Baseline128 Avx2 Avx512 Sve2 Rvv1 ";
 
 // Confirm a raw hit with the lexer before constructing the full ISA
 // model. A quoted example or a comment like `Vec<T>` is not a type.
 // Lexer limits or diagnostics conservatively retain the ISA walk.
-fn mentions_vector(in source: Str) -> bool {
+pub fn mentions_vector(in source: Str) -> bool {
     mentions_any(in source, VECTOR_WORDS) && source_may_name_upper(in source, in VECTOR_WORDS)
 }
 
 test {
+    fn package_isa(in source: Str, chunked: bool, in expected: Str) -> bool {
+        let parsed = lower_source(in source);
+        match checked_isa_for_graph(in source, in parsed.ast, chunked) {
+            CheckedFields::Declined(_) => false,
+            CheckedFields::Fields(count, rows) => {
+                // Count, length, then the first diagnostic's code.
+                let first_code = WORD_BYTES +% WORD_BYTES;
+                if expected.as_bytes().is_empty() {
+                    count == 0
+                } else {
+                    count != 0
+                        && starts_with_at(in rows.as_slice(), first_code, in expected.as_bytes())
+                }
+            },
+        }
+    }
+
+    fn test_scalar_closure_needs_complete_hir_for_ir_printing() -> bool {
+        let source = "fn f(x: u64) -> u64 { let inc = |y: u64| -> u64 { y +% 1 }; inc(x) }";
+        let words = emit_ir_input_words(in source);
+        word_at(in words.as_slice(), 0) == DECLINED_JSON_EXTRAS
+    }
+
+    // The child closure is allocated before the enclosing handler.
+    // IR printing uses those exact payload indices after specialization.
+    fn test_simd_ir_expression_payloads() -> bool {
+        let source = "fn first(in bytes: ByteSlice) -> u64 eff [Isa[Baseline128]] { handle Fail[RuntimeError] in { let head = |v: Vec[u8, 16]| -> u8 eff [Isa[Baseline128]] { Vec::extract(v, 0) }; let v = Vec::load[u8, 16](in bytes, 0); widen_u64(head(v)) } with { return n => n, raise(_, _) => 0, } }";
+        let words = emit_ir_input_words(in source);
+        if word_at(in words.as_slice(), 0) != PRODUCED {
+            return false;
+        }
+        let bytes = le_bytes(in words, 1);
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in bytes.as_slice());
+        let _ = read_ast(inout reader, in bytes.as_slice(), in ctx);
+        let extra = @vesper/place-ir::read_json_extras(inout reader, in bytes.as_slice(), in ctx);
+        let closure = extra.expr_sym(0);
+        let handler = extra.expr_sym(1);
+        reader.pos == bytes.len()
+            && closure != handler
+            && ctx.names.contains(closure, in "\"Closure\"".as_bytes())
+            && ctx.names.contains(closure, in "Vec::extract".as_bytes())
+            && ctx.names.contains(handler, in "\"Handle\"".as_bytes())
+            && ctx.names.contains(handler, in "Vec::load".as_bytes())
+    }
+
+    fn test_package_checks_unused_and_live_register_operations() -> bool {
+        let uncalled = "fn bad() -> u64 { Sve2::active_mask[u8](0, 4).count_ones() } fn main() -> u64 { 0 }";
+        let live = "fn main() -> u8 { VVec::splat[Rvv1, u8](2).reduce_xor() }";
+        let guarded = "fn main() -> u64 { if Isa::supported[Sve2]() { Sve2::active_mask[u8](0, 4).count_ones() } else { 0 } }";
+        package_isa(in uncalled, false, in "E1403")
+            && package_isa(in live, false, in "E1403")
+            && package_isa(in live, true, in "E1403")
+            && package_isa(in guarded, false, in "")
+    }
+
+    fn test_package_storage_check_sees_aliases_before_elimination() -> bool {
+        let stored = "type Predicate = VMask[Sve2, i16]; struct Bad { saved: Predicate } fn main() -> u64 { 0 }";
+        package_isa(in stored, false, in "E1405") && package_isa(in stored, true, in "E1405")
+    }
+
+    fn test_component_chunks_only_dispatched_fixed_operations() -> bool {
+        let idle = "fn wide() -> u64 eff [Isa[Baseline128]] { Vec::splat[u64, 4](1).reduce_add() }";
+        let called = "fn wide() -> u64 eff [Isa[Baseline128]] { Vec::splat[u64, 4](1).reduce_add() } fn main() -> u64 { if Isa::supported[Baseline128]() { wide() } else { 0 } }";
+        let other = "fn main() -> u64 { if Isa::supported[Baseline128]() { VVec::splat[Avx2, u64](1).reduce_add() } else { 0 } }";
+        package_isa(in idle, true, in "E1403")
+            && package_isa(in called, true, in "")
+            && package_isa(in called, false, in "E1403")
+            && package_isa(in other, true, in "E1403")
+    }
+
     fn test_isa_detection_matches_whole_identifiers_only() -> bool {
         !mentions_vector(in "fn f() -> Str { \"Vec\" } // Isa Mask Baseline128")
             && !mentions_vector(in "struct Vector { x: u64 }")
@@ -3015,6 +3089,10 @@ const BYTE_SPACE: u8 = 32;
 const BYTE_DELETE: u8 = 127;
 // `checked_fields`' decline for a clean front end.
 const REASON_CLEAN: Str = "post-checks";
+// A generator frame that would save a local its body has moved.
+const REASON_FRAME_MOVE: Str = "generator frame move";
+// How the IR check's E0410 message starts, before the place it names.
+const IR_MOVED_PLACE: Str = "IR uses moved place '";
 // A module with `use` imports that was appended to (its spans do not index
 // the user's text).
 const REASON_USE_INJECTED: Str = "post-checks use";
@@ -3108,20 +3186,21 @@ fn packed_bytes(in words: ChunkSeq[u64], from: u64) -> ChunkSeq[u8] {
 // The caller (@vesper/cli's front end) asks only when the front end found
 // no diagnostics (`checked_fields`' "post-checks" decline).
 pub fn post_checks_from_source(in source: Str) -> CheckedFields {
-    match telemetry_injected_module(in source) {
-        Option::Some(m) => return post_checks_injected(in m),
-        Option::None => {},
-    }
-    let direct = match lowered_standalone(in source) {
-        ShellLowering::Lowered(a) => match elaborate_module(in a) {
-            TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
-            TensorStage::NoTensors => post_checks_of(in source, in a),
-            TensorStage::TensorRefused => post_checks_of(in source, in a),
-            // Asked only after a clean front end, which a shape diagnostic is not.
-            TensorStage::TensorDiagnosed(_) => post_checks_of(in source, in a),
+    let direct = match telemetry_injected_module(in source) {
+        Option::Some(m) => post_checks_injected(in m),
+        Option::None => match lowered_standalone(in source) {
+            ShellLowering::Lowered(a) => match elaborate_aliased(in a) {
+                TensorStage::TensorLowered(lowered) => lowered_post_checks(in source, in lowered),
+                TensorStage::NoTensors => post_checks_of(in source, in a),
+                TensorStage::TensorRefused => post_checks_of(in source, in a),
+                // Asked only after a clean front end, which a shape diagnostic is not.
+                TensorStage::TensorDiagnosed(_) => post_checks_of(in source, in a),
+            },
+            ShellLowering::Refused(_) => post_declined_code(DECLINED_WORLD),
         },
-        ShellLowering::Refused(_) => post_declined_code(DECLINED_WORLD),
     };
+    // The module the front end typed has its `wire struct`s lowered, which
+    // neither reading above does for a source with injected items.
     match direct {
         CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
         CheckedFields::Declined(reason) => match checked_fields_deferred(in source) {
@@ -3133,12 +3212,14 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
 
 // The post-checks of a tensor module are `check_core`'s on the module
 // `tensor_types` lowers it to, their diagnostics pointed back at the source.
-// Only a clean answer is carried over here: a diagnostic is Rust's to report.
 fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields {
     match post_checks_of(in source, in lowered.ast) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 {
-                return post_declined(REASON_TENSOR);
+                return CheckedFields::Fields(
+                    count,
+                    remapped_fields(in bytes.as_slice(), in lowered),
+                );
             }
             CheckedFields::Fields(count, bytes)
         },
@@ -3149,6 +3230,13 @@ fn lowered_post_checks(in source: Str, in lowered: Elaborated) -> CheckedFields 
 // `post_checks_from_source` over the module `a` the caller lowered (a
 // package graph's merged module), `source` being the text its spans index.
 pub fn post_checks_of(in source: Str, in a: Ast) -> CheckedFields {
+    // Callers checking an already parsed test or package use the same core
+    // module as post_checks_from_source, including its generated loan checks.
+    if has_wire(in a) {
+        if let TensorStage::TensorLowered(low) = elaborate_module(in a) {
+            return lowered_post_checks(in source, in low);
+        }
+    }
     // Rust's checks all read the module with each early-returning `?` on
     // `Option` rewritten to a match and return.
     match option_try_module(in source, in a) {
@@ -3324,6 +3412,93 @@ fn post_checks_typed(
     post_checks_graph(in source, in a, in original, sink typed, injected, inout retry)
 }
 
+// Look only at guards in this body. Lowering distinguishes a real
+// dispatcher from a call of the same spelling to a local function.
+pub fn has_vector_guard(in source: Slice[u8], start: u64, end: u64) -> bool {
+    let Option::Some(text) = String::from_utf8(in source) else {
+        return false;
+    };
+    let a = lower_source(in text.as_str()).ast;
+    for i in 0..a.exprs.len() {
+        let branch = expr_at(in a, wrapping_u32(i));
+        if branch.kind != EX_IF || widen_u64(branch.start) < start || widen_u64(branch.end) > end {
+            continue;
+        }
+        if branch.d == DISPATCH_ROOT {
+            return true;
+        }
+        let cond = expr_at(in a, branch.a);
+        if cond.kind == AST_EXPR_CALL {
+            let callee = expr_at(in a, cond.a);
+            if callee.kind == AST_EXPR_NAME && symbol_eq(in a, callee.a, in SUPPORTED) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Stack verification erases the ceiling before lowering a frame. Check
+// the unchanged source first so the erase step cannot hide a missing
+// max_vlen or turn an invalid ISA profile into a verified contract.
+pub fn valid_vector_stack_source(in source: Str) -> Option[bool] {
+    match checked_all(in source) {
+        CheckedFields::Fields(count, _) => Option::Some(count == 0),
+        CheckedFields::Declined(_) => Option::None,
+    }
+}
+
+// The two package builders check the original declarations and calls
+// before optimization. Share the typed ISA walk with check and emit-ir,
+// without running unrelated region and IR passes a second time.
+pub fn checked_isa_for_graph(in source: Str, in a: Ast, chunked_fixed: bool) -> CheckedFields {
+    let mut m = match vector_graph_fields(in source, in a) {
+        DeferredFields::Complete(fields) => return fields,
+        DeferredFields::WorldPending(count, bytes, why) => {
+            if count == 0 && !why.is_empty() {
+                return CheckedFields::Declined(why);
+            }
+            return CheckedFields::Fields(count, bytes);
+        },
+        DeferredFields::CleanModule(module) => module,
+    };
+    let _ = without_generated_bodies(inout m.module);
+    let mut code = PRODUCED;
+    let mut t = match typed_injected(in m, inout code) {
+        Option::Some(t) => t,
+        Option::None => return post_declined_code(code),
+    };
+    let mut post = post_new();
+    if let Option::Some(reason) = check_typed_isa(inout t, chunked_fixed, inout post) {
+        return reason;
+    }
+    let (count, bytes) = post.fields();
+    CheckedFields::Fields(count, bytes)
+}
+
+fn check_typed_isa(
+    inout t.{ck.ctx, ck.work.ids, w}: Typed,
+    chunked_fixed: bool,
+    inout post: Post,
+) -> Option[CheckedFields] {
+    let mut body_ids = take_vector[u32](inout t.ck.work.ids);
+    let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
+        Option::Some(input) => input,
+        Option::None => {
+            return_vector[u32](inout t.ck.work.ids, sink body_ids);
+            return Option::Some(post_declined(REASON_VECTOR_ADTS));
+        },
+    };
+    let mut tree = ast_clone_in_heap(in t.w.s.module);
+    let text = isa_text_for_target(in walk.as_slice(), inout tree, in body_ids, chunked_fixed);
+    return_vector[u32](inout t.ck.work.ids, sink body_ids);
+    if isa_lacks_body(in text.as_slice()) {
+        return Option::Some(post_declined(REASON_VECTOR));
+    }
+    post.add_isa_lines(in text.as_slice());
+    Option::None
+}
+
 fn post_checks_graph(
     in source: Str,
     in a: Ast,
@@ -3343,21 +3518,9 @@ fn post_checks_graph(
     let effects_bytes = packed_bytes(in effects, 1);
     post.add_bin(in effects_bytes.as_slice());
     if mentions_vector(in source) {
-        let mut body_ids = take_vector[u32](inout t.ck.work.ids);
-        let walk = match isa_input(inout t.ck.ctx, in t.w, inout body_ids) {
-            Option::Some(input) => input,
-            Option::None => {
-                return_vector[u32](inout t.ck.work.ids, sink body_ids);
-                return post_declined(REASON_VECTOR_ADTS);
-            },
-        };
-        let mut tree = ast_clone_in_heap(in t.w.s.module);
-        let text = isa_text_of(in walk.as_slice(), inout tree, in body_ids);
-        return_vector[u32](inout t.ck.work.ids, sink body_ids);
-        if isa_lacks_body(in text.as_slice()) {
-            return post_declined(REASON_VECTOR);
+        if let Option::Some(reason) = check_typed_isa(inout t, false, inout post) {
+            return reason;
         }
-        post.add_isa_lines(in text.as_slice());
     }
     let results = str_results(in t.ck);
     let bodies = str_bodies(in t.ck, in results);
@@ -3428,6 +3591,7 @@ fn post_checks_graph(
             return post_declined_code(ir_first);
         }
         post.add_ir_words(in checked, 1);
+        post.end_within(in source.as_bytes());
         post.add_lines(in split.program.as_slice());
     }
     // `BeaconModule::check`: the `Trace` rules, then the `Telemetrable` rules,
@@ -3785,7 +3949,10 @@ fn checked_all_expanded(in source: Str) -> CheckedFields {
             let a = lower_source(in source).ast;
             world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_checks_module(sink m),
+        DeferredFields::CleanModule(m) => {
+            let a = lower_source(in source).ast;
+            post_checks_source(in source, in a, sink m)
+        },
     };
     if may_have_untyped_enum(in source) {
         let more = with_member_rows(in lower_source(in source).ast, sink fields);
@@ -3800,6 +3967,17 @@ pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
     let mut retry = false;
     let empty = ChunkSeq::new[u64]();
     checked_all_for_graph(in source, in a, in empty.as_slice(), inout retry)
+}
+
+// Whether the `test { }` blocks of `source` hold functions.
+pub fn has_test_functions(in source: Str) -> bool {
+    lower_source_tests(in source, false).ast.fns.len() > lower_source(in source).ast.fns.len()
+}
+
+// `checked_all` of `source` with the functions of its `test { }` blocks, which
+// keep what a test block may do, such as reading ghost values.
+pub fn checked_all_tests(in source: Str) -> CheckedFields {
+    checked_all_of(in source, lower_source_tests(in source, false).ast)
 }
 
 // Preserve the distinction between an unavailable front-end pass and an
@@ -3876,12 +4054,45 @@ fn graph_before_markers(
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, in bytes, sink why)
         },
-        DeferredFields::CleanModule(m) => post_module_for_graph(sink m, inout retry),
+        DeferredFields::CleanModule(m) =>
+            post_module_of_source(in source, in a, sink m, inout retry),
     };
     if !markers.is_empty() {
         retry = false;
     }
     graph_member_rows(in a, sink fields, inout retry)
+}
+
+// `post_module_for_graph` of the module typed from `a`, `source` being the text
+// its spans index. A tensor module's rows index the lowered module, so when it
+// reports any, its post-checks run again on a lowering of `a` that maps them
+// back to the source.
+fn post_module_of_source(
+    in source: Str,
+    in a: Ast,
+    sink m: InjectedModule,
+    inout retry: bool,
+) -> CheckedFields {
+    let tensor = m.tensor;
+    let fields = post_module_for_graph(sink m, inout retry);
+    match fields {
+        CheckedFields::Declined(reason) => {
+            if tensor {
+                if let TensorStage::TensorLowered(lowered) = elaborate_aliased(in a) {
+                    if let CheckedFields::Fields(count, bytes) = lowered_post_checks(
+                        in source,
+                        in lowered,
+                    ) {
+                        if count != 0 {
+                            return CheckedFields::Fields(count, bytes);
+                        }
+                    }
+                }
+            }
+            CheckedFields::Declined(reason)
+        },
+        CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
+    }
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -3890,6 +4101,58 @@ fn graph_before_markers(
 pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
     let mut retry = false;
     post_module_for_graph(sink module, inout retry)
+}
+
+// The post-checks of `source`'s module. A generator frame's own slot found
+// moved is either a move the generator's plain form reports, or a gap of the
+// generator lowering.
+fn post_checks_source(in source: Str, in a: Ast, sink module: InjectedModule) -> CheckedFields {
+    let mut retry = false;
+    let checked = post_module_of_source(in source, in a, sink module, inout retry);
+    if !reports_frame_move(in checked) {
+        return checked;
+    }
+    match plain_move_fields(in source) {
+        Option::Some(fields) => fields,
+        Option::None => post_declined(REASON_FRAME_MOVE),
+    }
+}
+
+// Whether the IR check found a frame's own slot moved.
+fn reports_frame_move(in checked: CheckedFields) -> bool {
+    match checked {
+        CheckedFields::Fields(_, bytes) => moves_frame_slot(in bytes.as_slice()),
+        CheckedFields::Declined(_) => false,
+    }
+}
+
+// Whether a message in `rows` says a generator frame's slot is used once moved.
+fn moves_frame_slot(in rows: Slice[u8]) -> bool {
+    let message = IR_MOVED_PLACE.as_bytes();
+    let slot = GENERATOR_LOCAL_SLOT_PREFIX.as_bytes();
+    let length = message.len() +% slot.len();
+    if rows.len() < length {
+        return false;
+    }
+    for at in 0..(rows.len() -% length) +% 1 {
+        let mut same = true;
+        for k in 0..message.len() {
+            if rows.try_get(at +% k) != message.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        for k in 0..slot.len() {
+            if !same || rows.try_get(at +% message.len() +% k) != slot.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
 }
 
 fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> CheckedFields {
@@ -4198,6 +4461,18 @@ pub fn lowered_run_source(
     inout code: u64,
 ) -> Option[L] {
     let mut t = typed_for_lowering(in source, false, false, inout code)?;
+    atomic_prelude = preludes(in t.w).atomic;
+    lowered_world(inout t, false, false, inout code)
+}
+
+// `lowered_run_source` with the functions of the `test { }` blocks.
+pub fn lowered_run_tests(
+    in source: Str,
+    inout atomic_prelude: bool,
+    inout code: u64,
+) -> Option[L] {
+    let a = lower_source_tests(in source, false).ast;
+    let mut t = typed_lowering_of(in source, in a, inout code)?;
     atomic_prelude = preludes(in t.w).atomic;
     lowered_world(inout t, false, false, inout code)
 }
@@ -4682,7 +4957,7 @@ fn optimizer_types_kind(
             _ => return Option::None,
         }
     }
-    match elaborate_module(in ast) {
+    match elaborate_aliased(in ast) {
         TensorStage::TensorLowered(lowered) => {
             let mut t = match typed_of(in source, in lowered.ast, inout code) {
                 Option::Some(t) => t,
@@ -4884,15 +5159,7 @@ fn expression_type_rows_plain(
     // `tensor_types` lowers it, as the package check types it. The module's own
     // expressions keep their spans.
     if uses_tensor_types(in a) {
-        // The lowering takes no type aliases, so a module that has some, a
-        // package graph's included, is lowered with them expanded.
-        if a.type_aliases.len() != 0 {
-            if let AliasExpansion::AliasExpanded(expanded) = expand_type_aliases(in a) {
-                if let TensorStage::TensorLowered(low) = elaborate_module(in expanded) {
-                    return expression_type_rows_typed(in source, in low.ast, in spans, inout why);
-                }
-            }
-        } else if let TensorStage::TensorLowered(low) = elaborate_module(in a) {
+        if let TensorStage::TensorLowered(low) = elaborate_aliased(in a) {
             return expression_type_rows_typed(in source, in low.ast, in spans, inout why);
         }
     }
@@ -5273,7 +5540,7 @@ pub fn tensor_diagnostics_lines(in found: TensorDiagnostics, in path: Slice[u8])
 // `tensor_types::check` of the module `a` as far as the Vesper chain follows
 // it, for the module the CLI lowers (after the AST optimizer, when it ran).
 pub fn tensor_module_of(in a: Ast) -> TensorModule {
-    match elaborate_module(in a) {
+    match elaborate_aliased(in a) {
         TensorStage::NoTensors => TensorModule::NotTensor,
         TensorStage::TensorRefused => TensorModule::TensorUnsupported,
         TensorStage::TensorDiagnosed(found) => TensorModule::TensorInvalid(found),
@@ -5462,6 +5729,58 @@ fn lowered_has_function(in lowered_mod: Ast, in target_bytes: Slice[u8]) -> bool
     false
 }
 
+// Adds the trait node `id` to `trait_ids` unless it is there.
+fn add_trait(inout trait_ids: ChunkSeq[u32], id: u32) {
+    for j in 0..trait_ids.len() {
+        if trait_ids.try_get(j).unwrap_or(none()) == id {
+            return;
+        }
+    }
+    trait_ids.push(id);
+}
+
+// Adds the trait `name` of `sat` to `trait_ids`, so that an `instance` of a
+// built-in trait such as `Ord` has its `class`. False when `sat` declares no
+// trait of that name.
+fn include_trait(in sat: Ast, name: u32, inout trait_ids: ChunkSeq[u32]) -> bool {
+    for i in 0..sat.m_items.len() {
+        let item_id = sat.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = sat.items.get(idx_from_raw[ItemNode](item_id)) {
+            if item.kind == PACT_ITEM_TRAIT {
+                if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](item.node)) {
+                    if tr.name == name {
+                        add_trait(inout trait_ids, item.node);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_effects(in a: Ast, effects: u32) -> bool {
+    let row = effects_at(in a, effects);
+    list_len(in a, row.instances) != 0 || row.tail != none()
+}
+
+// Whether a method of the trait `name` has effects, so that its `class` field
+// returns in a monad and a pure method does not fit it.
+fn trait_has_effects(in sat: Ast, name: u32) -> bool {
+    let node = find_local_trait_node(in sat, name);
+    if node != none() {
+        if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](node)) {
+            for m in 0..list_len(in sat, tr.methods) {
+                let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
+                if has_effects(in sat, mf.effects) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u32], ChunkSeq[u32]) {
     let mut trait_ids = ChunkSeq::new[u32]();
     let mut conf_ids = ChunkSeq::new[u32]();
@@ -5471,7 +5790,7 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
             if item.kind == PACT_ITEM_TRAIT {
                 if let Option::Some(tr) = sat.traits.get(idx_from_raw[TraitNode](item.node)) {
                     if widen_u64(tr.start) < source_len {
-                        trait_ids.push(item.node);
+                        add_trait(inout trait_ids, item.node);
                     }
                 }
             } else if item.kind == PACT_ITEM_CONF {
@@ -5480,9 +5799,19 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
                         if let Option::Some(tref) = sat.trait_refs
                             .get(idx_from_raw[TraitRefNode](cf.trait_ref))
                         {
-                            let mut all_present = true;
+                            // A method bounded by a `where` clause is emitted
+                            // only as its instantiations, so an instance has
+                            // no one function to name. A method with effects
+                            // takes their evidence, which an instance does
+                            // not bind, and a pure one does not fit a trait
+                            // method that has them.
+                            let mut all_present = list_len(in sat, cf.wheres) == 0
+                                && !trait_has_effects(in sat, tref.name);
                             for m in 0..list_len(in sat, cf.methods) {
                                 let mf = fn_node_at(in sat, list_at(in sat, cf.methods, m));
+                                if has_effects(in sat, mf.effects) {
+                                    all_present = false;
+                                }
                                 match conformance_function_name(in sat, cf, tref.name, mf.name) {
                                     Option::Some(fname) => {
                                         if !lowered_has_function(
@@ -5497,7 +5826,7 @@ fn pact_items(in sat: Ast, in lowered_mod: Ast, source_len: u64) -> (ChunkSeq[u3
                                     },
                                 }
                             }
-                            if all_present {
+                            if all_present && include_trait(in sat, tref.name, inout trait_ids) {
                                 conf_ids.push(item.node);
                             }
                         }
@@ -5564,8 +5893,7 @@ fn append_pact_lean_section(
         let method_total = list_len(in sat, tr.methods);
         for m in 0..method_total {
             let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
-            let effs = effects_at(in sat, mf.effects);
-            if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+            if has_effects(in sat, mf.effects) {
                 any_method_eff = true;
             }
         }
@@ -5583,8 +5911,7 @@ fn append_pact_lean_section(
         for m in 0..method_total {
             let mf = fn_node_at(in sat, list_at(in sat, tr.methods, m));
             put_pact_sym(in sat, mf.name, inout words);
-            let effs = effects_at(in sat, mf.effects);
-            let meff: u64 = if list_len(in sat, effs.instances) != 0 || effs.tail != none() {
+            let meff: u64 = if has_effects(in sat, mf.effects) {
                 1
             } else {
                 0
@@ -5692,10 +6019,28 @@ fn append_pact_lean_section(
     }
 }
 
-// Like `lean_lower_input_words_of`, additionally appending the opt-in
-// `PACT_LEAN_SECTION_MAGIC` trailer so `@vesper/lean-extract` emits Lean 4
-// `class` definitions for `trait`s and `instance` definitions for canonical
-// `impl`s and named `model`s (§7.3).
+// `lean_lower_input_words_of`, then the `PACT_LEAN_SECTION_MAGIC` trailer that
+// makes `@vesper/lean-extract` print each `trait` as a Lean `class` and each
+// `impl` and `model` whose methods the module holds as an `instance` (§7.3).
+pub fn lean_lower_input_words_with_traits_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
+    let mut words = lean_lower_input_words_of(in source, in a);
+    if word_at(in words.as_slice(), 0) != PRODUCED {
+        return words;
+    }
+    // An `instance` names its method functions, and only the Pact front end's
+    // module holds them under the extracted names.
+    if a.confs.len() != 0 {
+        if let Option::Some(m) = pact_lowering_module(in source, in a) {
+            append_pact_lean_section(in m.original, in m.module, source.len(), inout words);
+            return words;
+        }
+    }
+    append_pact_lean_section(in a, in a, source.len(), inout words);
+    words
+}
+
+// `lean_lower_input_words_with_traits_of`, reading through the Pact front end
+// a module that needs it.
 pub fn lean_lower_input_words_with_pact_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     if let Option::Some(m) = pact_lowering_module(in source, in a) {
         let mut words = lean_lower_input_words_pact(in m);
@@ -5704,11 +6049,7 @@ pub fn lean_lower_input_words_with_pact_of(in source: Str, in a: Ast) -> ChunkSe
         }
         return words;
     }
-    let mut words = lean_lower_input_words_of(in source, in a);
-    if word_at(in words.as_slice(), 0) == PRODUCED {
-        append_pact_lean_section(in a, in a, source.len(), inout words);
-    }
-    words
+    lean_lower_input_words_with_traits_of(in source, in a)
 }
 
 pub fn lean_lower_input_words_with_pact(in source: Str) -> ChunkSeq[u64] {

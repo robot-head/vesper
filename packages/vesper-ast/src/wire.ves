@@ -1,0 +1,344 @@
+// Bridge wire fields (§16.2). A wire integer has a storage order and a
+// source value type. The storage order applies at the byte boundary only.
+// The checker, tensor elaboration and native compiler use this same table.
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use self::{
+    AdtNode,
+    Ast,
+    EX_TUPLE,
+    ExprNode,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
+    field_at,
+    list_at,
+    list_len,
+    none,
+    symbol_eq,
+    type_at,
+    variant_at,
+};
+use self::generators::EX_STRUCT;
+use self::wire_consts::{WIRE_CONST_CARRIER, wire_const_type};
+use self::wire_views::{WIRE_SPLIT_METHOD, WIRE_VIEW_METHOD};
+
+pub const SINGLE: u64 = 1;
+pub const HALF: u64 = 2;
+pub const WORD: u64 = 4;
+pub const DOUBLE: u64 = 8;
+pub const QUAD: u64 = 16;
+pub const PAD: Str = "ZeroPad";
+pub const BYTES: Str = "ByteArray";
+pub const FLAG: Str = "WireFlag8";
+pub const TAG: Str = "WireTag16";
+const DIGIT_ZERO: u8 = 48;
+const DECIMAL: u64 = 10;
+const MAX_ARRAY_LENGTH: u64 = 1048576;
+const FIELD_PAIR: u64 = 2;
+
+pub copy enum Order {
+    Native,
+    Little,
+    Big,
+}
+
+pub copy struct Integer {
+    pub bytes: u64,
+    pub signed: bool,
+    pub order: Order,
+    // `usize` or `isize`, a type of its own beside its carrier.
+    pub pointer: bool,
+}
+
+pub fn carrier(t: Integer) -> Str {
+    match t.bytes {
+        SINGLE => if t.signed { "i8" } else { "u8" },
+        HALF => if t.signed { "i16" } else { "u16" },
+        WORD => if t.signed { "i32" } else { "u32" },
+        DOUBLE => if t.signed { "i64" } else { "u64" },
+        _ => if t.signed { "i128" } else { "u128" },
+    }
+}
+
+const ORDER_BYTES: u64 = 2;
+const MIN_INTEGER_BYTES: u64 = 2;
+const SIGN: u64 = 0;
+const DIGITS: u64 = 1;
+
+// WireFlag8 and WireTag16 are total, byte-aligned carriers, not a
+// Vesper bool or enum. The targets with a native Bridge ABI are little endian.
+pub fn integer(in name: Slice[u8]) -> Option[Integer] {
+    if name.eq(in FLAG.as_bytes()) {
+        return Option::Some(Integer {
+            bytes: SINGLE,
+            signed: false,
+            order: Order::Little,
+            pointer: false,
+        });
+    }
+    if name.eq(in TAG.as_bytes()) {
+        return Option::Some(Integer {
+            bytes: HALF,
+            signed: false,
+            order: Order::Little,
+            pointer: false,
+        });
+    }
+    if name.eq(in "usize".as_bytes()) {
+        return Option::Some(Integer {
+            bytes: DOUBLE,
+            signed: false,
+            order: Order::Native,
+            pointer: true,
+        });
+    }
+    if name.eq(in "isize".as_bytes()) {
+        return Option::Some(Integer {
+            bytes: DOUBLE,
+            signed: true,
+            order: Order::Native,
+            pointer: true,
+        });
+    }
+    let sign = name.try_get(SIGN).unwrap_or(0);
+    if sign != b'i' && sign != b'u' {
+        return Option::None;
+    }
+    let signed = sign == b'i';
+    if name.len() < MIN_INTEGER_BYTES {
+        return Option::None;
+    }
+    let suffix = name.len() -% ORDER_BYTES;
+    let order = if name[suffix..name.len()].eq(in "le".as_bytes()) {
+        Order::Little
+    } else if name[suffix..name.len()].eq(in "be".as_bytes()) {
+        Order::Big
+    } else {
+        Order::Native
+    };
+    let end = if order == Order::Native {
+        name.len()
+    } else {
+        suffix
+    };
+    let width = name[(DIGITS)..end];
+    let bytes = if order == Order::Native && width.eq(in "8".as_bytes()) {
+        SINGLE
+    } else if width.eq(in "16".as_bytes()) {
+        HALF
+    } else if width.eq(in "32".as_bytes()) {
+        WORD
+    } else if width.eq(in "64".as_bytes()) {
+        DOUBLE
+    } else if width.eq(in "128".as_bytes()) {
+        QUAD
+    } else {
+        return Option::None;
+    };
+    Option::Some(Integer { bytes, signed, order, pointer: false })
+}
+
+pub fn field_integer(in a: Ast, name: u32) -> Option[Integer] {
+    if name == none() {
+        return Option::None;
+    }
+    let (from, to) = a.names.span(symbol_from_id(name));
+    integer(in a.names.text.as_bytes()[from..to])
+}
+
+// Whether `a` names a wire view method, and so reads or splits a buffer.
+pub fn names_views(in a: Ast) -> bool {
+    a.names.lookup(in WIRE_VIEW_METHOD).is_some() || a.names.lookup(in WIRE_SPLIT_METHOD).is_some()
+}
+
+pub fn has_wire(in a: Ast) -> bool {
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            if adt.wire {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn array_length(in a: Ast, ty: TypeNode) -> u64 {
+    if list_len(in a, ty.b) != 1 {
+        return 0;
+    }
+    let arg = type_at(in a, list_at(in a, ty.b, 0));
+    if arg.kind != TYPE_NAMED || list_len(in a, arg.b) != 0 {
+        return 0;
+    }
+    let (start, end) = a.names.span(symbol_from_id(arg.a));
+    let mut length: u64 = 0;
+    for i in start..end {
+        let digit = a.names.text.as_bytes().try_get(i).unwrap_or(0);
+        if digit < DIGIT_ZERO || digit >= DIGIT_ZERO +% wrapping_u8(DECIMAL) {
+            return 0;
+        }
+        length = (length *% DECIMAL) +% widen_u64(digit -% DIGIT_ZERO);
+        if length > MAX_ARRAY_LENGTH {
+            return 0;
+        }
+    }
+    length
+}
+
+fn has_field(in a: Ast, list: u32, name: u32) -> bool {
+    for i in 0..(list_len(in a, list) / FIELD_PAIR) {
+        if list_at(in a, list, i *% FIELD_PAIR) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Padding has exactly one source value, so a constructor supplies it when
+// omitted. No user bytes can enter the padding or affect value equality.
+fn pad_constructors(inout a: Ast, record: u32, fields: u32) {
+    let count = a.exprs.len();
+    for i in 0..count {
+        let id = wrapping_u32(i);
+        let mut n = match a.exprs.at(i) {
+            Option::Some(node) => node,
+            Option::None => continue,
+        };
+        if n.kind != EX_STRUCT || n.a != record {
+            continue;
+        }
+        let original = n.b;
+        let mut missing = false;
+        for k in 0..list_len(in a, fields) {
+            let field = field_at(in a, list_at(in a, fields, k));
+            let ty = type_at(in a, field.ty);
+            if ty.kind == TYPE_NAMED
+                && symbol_eq(in a, ty.a, in PAD)
+                && !has_field(in a, original, field.name)
+            {
+                missing = true;
+            }
+        }
+        if !missing {
+            continue;
+        }
+        let mark = a.list_mark();
+        for k in 0..list_len(in a, original) {
+            let word = list_at(in a, original, k);
+            a.list_word(word);
+        }
+        for k in 0..list_len(in a, fields) {
+            let field = field_at(in a, list_at(in a, fields, k));
+            let ty = type_at(in a, field.ty);
+            if ty.kind == TYPE_NAMED
+                && symbol_eq(in a, ty.a, in PAD)
+                && !has_field(in a, original, field.name)
+            {
+                let unit = a.exprs.alloc(ExprNode {
+                    kind: EX_TUPLE,
+                    start: n.start,
+                    end: n.end,
+                    a: 0,
+                    b: none(),
+                    c: none(),
+                    d: none(),
+                    e: none(),
+                })
+                    .raw();
+                a.list_word(field.name);
+                a.list_word(unit);
+            }
+        }
+        n.b = a.finish_list(mark);
+        a.exprs.set(idx_from_raw[ExprNode](id), n);
+    }
+}
+
+// Keep the declaration and the nominal struct, replacing just the
+// storage-specific types *after* the layout has been checked. In a borrowed
+// projection arrays are slices of the original buffer. Padding carries no
+// value, so ordinary comparisons cannot observe foreign padding bytes.
+pub fn lower_fields(inout a: Ast) {
+    // A module that projects views reads each const field as its carrier, so
+    // that its type names only types the module can see. Elsewhere the
+    // checker reads the declared type.
+    let projects = names_views(in a);
+    lower_fields_with(inout a, projects);
+}
+
+// `lower_fields`, reading each const field as its carrier when
+// `erase_consts`.
+pub fn lower_fields_with(inout a: Ast, erase_consts: bool) {
+    for i in 0..a.adts.len() {
+        let adt = match a.adts.at(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if !adt.wire {
+            continue;
+        }
+        let variant = variant_at(in a, list_at(in a, adt.variants, 0));
+        pad_constructors(inout a, adt.name, variant.fields);
+        for k in 0..list_len(in a, variant.fields) {
+            let field = field_at(in a, list_at(in a, variant.fields, k));
+            let mut ty = type_at(in a, field.ty);
+            // A const field has the type of its carrier; its bytes, like
+            // padding, have no value.
+            let constant = if erase_consts {
+                wire_const_type(in a, field.ty)
+            } else {
+                Option::None
+            };
+            if let Option::Some(wrapped) = constant {
+                ty = type_at(in a, list_at(in a, wrapped.b, WIRE_CONST_CARRIER));
+            }
+            if ty.kind != TYPE_NAMED {
+                continue;
+            }
+            if symbol_eq(in a, ty.a, in PAD)
+                || (constant.is_some() && symbol_eq(in a, ty.a, in BYTES))
+            {
+                ty.kind = TYPE_TUPLE;
+                ty.a = 0;
+                ty.b = 0;
+            } else if symbol_eq(in a, ty.a, in BYTES) {
+                let length = array_length(in a, ty);
+                let element_name = a.names.intern(in "u8").id();
+                let element = a.types.alloc(TypeNode {
+                    kind: TYPE_NAMED,
+                    a: element_name,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                })
+                    .raw();
+                let mark = a.list_mark();
+                for _ in 0..length {
+                    a.list_word(element);
+                }
+                ty.kind = TYPE_TUPLE;
+                ty.a = a.finish_list(mark);
+                ty.b = 0;
+            } else if let Option::Some(t) = field_integer(in a, ty.a) {
+                if t.order != Order::Native {
+                    ty.a = a.names.intern(in carrier(t)).id();
+                } else if constant.is_none() {
+                    continue;
+                }
+            } else if constant.is_none() {
+                continue;
+            }
+            a.types.set(idx_from_raw[TypeNode](field.ty), ty);
+            // The checker reads every type node, referenced or not, so the
+            // carrier's holds the value type too.
+            if let Option::Some(wrapped) = constant {
+                let at = list_at(in a, wrapped.b, WIRE_CONST_CARRIER);
+                a.types.set(idx_from_raw[TypeNode](at), ty);
+            }
+        }
+        let mut plain = adt;
+        plain.wire = false;
+        a.adts.set(idx_from_raw[AdtNode](wrapping_u32(i)), plain);
+    }
+}

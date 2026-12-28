@@ -1,0 +1,86 @@
+// A name too long for the system is refused and names no other file, and a
+// write at the last offset there is is refused. The argument is an empty
+// directory. The exit status is the number of the first check that does not
+// hold, or 0.
+use @vesper-std/env::{arg_bytes};
+use @vesper/host-files::{close_file, open_beneath, open_path, remove_file, write_at};
+use @vesper/host-types::{O_CREAT, O_DIRECTORY, O_RDONLY, O_WRONLY};
+use @vesper/wasmtime::{allocate, release, write_byte, write_bytes};
+
+// The long name below starts with this one.
+const SHORT: Str = "a";
+const SHORT_BYTE: u8 = 97;
+// Windows keeps a name's length in bytes in 16 bits, so two bytes a unit: this
+// many units wrap to one.
+const LONG_NAME: u64 = 32769;
+const LAST_OFFSET: u64 = 18446744073709551615;
+// A result past this is `0 -% errno`.
+const FIRST_ERROR: u64 = 9223372036854775808;
+const CHECK_SET_UP: u64 = 1;
+const CHECK_OFFSET_REFUSED: u64 = 2;
+const CHECK_NAME_REFUSED: u64 = 3;
+const CHECK_FILE_KEPT: u64 = 4;
+
+fn failed(result: u64) -> bool {
+    result >= FIRST_ERROR
+}
+
+fn text(in value: Str) -> u64 eff [Ffi[WasmtimeMemory]] {
+    let address = allocate(value.len() +% 1, 1);
+    if address != 0 {
+        write_bytes(address, in value.as_bytes());
+    }
+    address
+}
+
+fn long_name() -> u64 eff [Ffi[WasmtimeMemory]] {
+    let address = allocate(LONG_NAME +% 1, 1);
+    if address != 0 {
+        for i in 0..LONG_NAME {
+            write_byte(address +% i, SHORT_BYTE);
+        }
+    }
+    address
+}
+
+fn checks(probe: u64, short: u64, long: u64) -> u64 eff [Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let file = open_beneath(probe, short, O_WRONLY | O_CREAT);
+    if failed(file) {
+        return CHECK_SET_UP;
+    }
+    let refused = failed(write_at(file, short, 1, LAST_OFFSET));
+    close_file(file);
+    if !refused {
+        return CHECK_OFFSET_REFUSED;
+    }
+    if !failed(remove_file(probe, long)) {
+        return CHECK_NAME_REFUSED;
+    }
+    let kept = open_beneath(probe, short, O_RDONLY);
+    if failed(kept) {
+        return CHECK_FILE_KEPT;
+    }
+    close_file(kept);
+    0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[HostFiles], Ffi[WasmtimeMemory]] {
+    let path = match arg_bytes(1) {
+        Option::Some(given) => given,
+        Option::None => {
+            return CHECK_SET_UP;
+        },
+    };
+    let probe = open_path(in path.as_slice(), O_DIRECTORY);
+    let short = text(in SHORT);
+    let long = long_name();
+    if failed(probe) || short == 0 || long == 0 {
+        return CHECK_SET_UP;
+    }
+    let verdict = checks(probe, short, long);
+    let _ = remove_file(probe, short);
+    close_file(probe);
+    release(long);
+    release(short);
+    verdict
+}

@@ -28,6 +28,7 @@ const FUNCTION_BYTES: u64 = 12;
 const AT_END: u64 = 4;
 const AT_UNWIND: u64 = 8;
 const HEADER: u64 = 4;
+const AT_PROLOG_BYTES: u64 = 1;
 const CODE_BYTES: u64 = 2;
 const AT_CODE_COUNT: u64 = 2;
 const AT_FRAME_INFO: u64 = 3;
@@ -108,6 +109,33 @@ fn record_of(in functions: Section, pc: u64) -> Option[u64] {
     Option::None
 }
 
+/// The stack pointer the prolog of the record at `info` left after its fixed
+/// allocation, from the frame register that record names.
+fn frame_register_base(
+    in data: Section,
+    info: u64,
+    in registers: Registers,
+    frame: u64,
+    inout ok: bool,
+) -> Result[u64, UnwindError] {
+    let info_byte = byte(in data, info +% AT_FRAME_INFO, inout ok);
+    let Option::Some(number) = nonvolatile(info_byte % NIBBLE) else {
+        return Result::Err(bad(frame));
+    };
+    let Option::Some(register) = register_index(ABI_WINDOWS_X64, number) else {
+        return Result::Err(bad(frame));
+    };
+    if !register_known(in registers, register) {
+        return Result::Err(bad(frame));
+    }
+    let value = register_low(in registers, register);
+    let scaled = info_byte / NIBBLE *% FRAME_SCALE;
+    if value < scaled {
+        return Result::Err(bad(frame));
+    }
+    Result::Ok(value -% scaled)
+}
+
 /// The caller of the frame at `cursor`, whose program counter is `address`, in
 /// the image at `base` with the function table `functions` and the unwind info
 /// in `data`.
@@ -134,7 +162,7 @@ pub fn pe_step(
     let mut info_at = number(in functions, found +% AT_UNWIND, 4, inout ok);
     let mut sp = cursor.sp;
     let mut registers = registers_copy(in cursor.registers);
-    for _ in 0..MAX_CHAIN {
+    for depth in 0..MAX_CHAIN {
         let unwind_address = base +% info_at;
         if unwind_address < data.address {
             return Result::Err(bad(frame));
@@ -150,6 +178,20 @@ pub fn pe_step(
         if !ok || codes +% count *% CODE_BYTES > data.bytes.len() {
             return Result::Err(bad(frame));
         }
+        // Past the prolog of a function with a frame register, its saves are
+        // at offsets from that base: the stack pointer may have moved since
+        // (`alloca`). A chained record's prolog has run in full.
+        let frame_info = byte(in data, info +% AT_FRAME_INFO, inout ok);
+        let prolog_bytes = byte(in data, info +% AT_PROLOG_BYTES, inout ok);
+        let framed = frame_info % NIBBLE != 0 && (depth > 0 || pc -% begin >= prolog_bytes);
+        let save_base = if framed {
+            match frame_register_base(in data, info, in registers, frame, inout ok) {
+                Result::Ok(value) => Option::Some(value),
+                Result::Err(error) => return Result::Err(error),
+            }
+        } else {
+            Option::None
+        };
         let mut index = 0u64;
         while index < count {
             let prolog_offset = byte(in data, codes +% index *% CODE_BYTES, inout ok);
@@ -226,22 +268,10 @@ pub fn pe_step(
             } else if op == ALLOC_LARGE || op == ALLOC_SMALL {
                 sp = sp +% offset;
             } else if op == SET_FPREG {
-                let info_byte = byte(in data, info +% AT_FRAME_INFO, inout ok);
-                let Option::Some(number) = nonvolatile(info_byte % NIBBLE) else {
-                    return Result::Err(bad(frame));
+                sp = match frame_register_base(in data, info, in registers, frame, inout ok) {
+                    Result::Ok(value) => value,
+                    Result::Err(error) => return Result::Err(error),
                 };
-                let Option::Some(register) = register_index(ABI_WINDOWS_X64, number) else {
-                    return Result::Err(bad(frame));
-                };
-                if !register_known(in registers, register) {
-                    return Result::Err(bad(frame));
-                }
-                let value = register_low(in registers, register);
-                let scaled = info_byte / NIBBLE *% FRAME_SCALE;
-                if value < scaled {
-                    return Result::Err(bad(frame));
-                }
-                sp = value -% scaled;
             } else {
                 let xmm = op == SAVE_XMM128 || op == SAVE_XMM128_FAR;
                 let saved = if xmm {
@@ -252,6 +282,12 @@ pub fn pe_step(
                 let Option::Some(dwarf) = saved else {
                     return Result::Err(bad(frame));
                 };
+                // A push is at the stack pointer, a save at its offset from
+                // the frame's base.
+                let from = match save_base {
+                    Option::Some(value) if op != PUSH_NONVOL => value,
+                    _ => sp,
+                };
                 // xmm0 to xmm5 are volatile: nothing to recover.
                 if let Option::Some(register) = register_index(ABI_WINDOWS_X64, dwarf) {
                     match load_register(
@@ -259,7 +295,7 @@ pub fn pe_step(
                         ABI_WINDOWS_X64,
                         register,
                         in stack,
-                        sp +% offset,
+                        from +% offset,
                         frame,
                     ) {
                         Result::Ok(_) => {},

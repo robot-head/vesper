@@ -601,7 +601,178 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         }
         self.lcount.try_set(leaf, n -% 1);
         self.len = self.len -% 1;
-        self.take_value(id, k)
+        let value = self.take_value(id, k);
+        if n == 1 && self.height > 0 {
+            self.drop_leaf(leaf, k);
+        }
+        value
+    }
+
+    // Take the emptied `leaf`, whose range holds `k`, out of the tree, with
+    // every node that is left without a child. The arenas stay dense: the
+    // last leaf or node moves into each slot that is freed.
+    fn drop_leaf(inout self, leaf: u64, k: K) {
+        self.path.clear();
+        self.slots.clear();
+        let mut node = self.root;
+        let mut h = self.height;
+        while h > 0 {
+            let slot = self.child_slot(node, k);
+            self.path.push(node);
+            self.slots.push(slot);
+            node = self.kid(node, slot);
+            h = h -% 1;
+        }
+        let prev = self.leaf_prev(leaf);
+        let next = self.leaf_next(leaf);
+        if prev != none_id() {
+            self.lnext.try_set(prev, next);
+        }
+        if next != none_id() {
+            self.lprev.try_set(next, prev);
+        }
+        let mut dead = ChunkSeq::new[u64]();
+        let mut depth = self.path.len();
+        while depth > 0 {
+            depth = depth -% 1;
+            let parent = at(in self.path.as_slice(), depth, 0);
+            // A node with no separator had only this child, so it goes too.
+            if at(in self.icount.as_slice(), parent, 0) == 0 {
+                dead.push(parent);
+            } else {
+                self.remove_child(parent, at(in self.slots.as_slice(), depth, 0));
+                break;
+            }
+        }
+        // A root with one child gives way to it.
+        while self.height > 0 && at(in self.icount.as_slice(), self.root, 0) == 0 {
+            dead.push(self.root);
+            self.root = self.kid(self.root, 0);
+            self.height = self.height -% 1;
+        }
+        self.free_leaf(leaf);
+        // Highest first, so the node that moves is never one still to be freed.
+        while !dead.is_empty() {
+            let mut highest: u64 = 0;
+            for i in 1..dead.len() {
+                if at(in dead.as_slice(), i, 0) > at(in dead.as_slice(), highest, 0) {
+                    highest = i;
+                }
+            }
+            let hole = at(in dead.as_slice(), highest, 0);
+            let kept = at(in dead.as_slice(), dead.len() -% 1, 0);
+            dead.try_set(highest, kept);
+            let _ = dead.pop();
+            self.free_internal(hole);
+        }
+    }
+
+    // Remove child `slot` of `node`, which has another, and the separator
+    // beside it: the neighbour's range takes over the removed one.
+    fn remove_child(inout self.{icount, ikeys, ikids}, node: u64, slot: u64) {
+        let n = at(in self.icount.as_slice(), node, 0);
+        let kbase = node *% INTERNAL_KEY_WIDTH;
+        let cbase = node *% INTERNAL_CHILD_WIDTH;
+        for i in slot..n {
+            let child = at(in self.ikids.as_slice(), cbase +% i +% 1, none_id());
+            self.ikids.try_set(cbase +% i, child);
+        }
+        let first = if slot == 0 { 0 } else { slot -% 1 };
+        for i in first +% 1..n {
+            if let Option::Some(sep) = self.ikeys.try_get(kbase +% i) {
+                self.ikeys.try_set(kbase +% i -% 1, sep);
+            }
+        }
+        self.icount.try_set(node, n -% 1);
+    }
+
+    // Point the parent of `old`, a leaf or an internal node, at `new`. `k` is
+    // in the range of `old`. Leaf ids and node ids overlap, so only the
+    // children of the leaves' parents are taken for leaves.
+    fn repoint(inout self, k: K, leaf: bool, old: u64, new: u64) {
+        let mut node = self.root;
+        let mut h = self.height;
+        while h > 0 {
+            let slot = self.child_slot(node, k);
+            let child = self.kid(node, slot);
+            if child == old && leaf == (h == 1) {
+                self.ikids.try_set(node *% INTERNAL_CHILD_WIDTH +% slot, new);
+                return;
+            }
+            node = child;
+            h = h -% 1;
+        }
+    }
+
+    // Free leaf `hole`, which nothing refers to.
+    fn free_leaf(inout self, hole: u64) {
+        let last = self.lcount.len() -% 1;
+        if hole != last {
+            let from = last *% LEAF_WIDTH;
+            let to = hole *% LEAF_WIDTH;
+            for i in 0..LEAF_WIDTH {
+                if let Option::Some(key) = self.lkeys.try_get(from +% i) {
+                    self.lkeys.try_set(to +% i, key);
+                }
+                let id = at(in self.lvids.as_slice(), from +% i, none_id());
+                self.lvids.try_set(to +% i, id);
+            }
+            self.lcount.try_set(hole, self.leaf_count(last));
+            let prev = self.leaf_prev(last);
+            let next = self.leaf_next(last);
+            self.lprev.try_set(hole, prev);
+            self.lnext.try_set(hole, next);
+            if prev != none_id() {
+                self.lnext.try_set(prev, hole);
+            }
+            if next != none_id() {
+                self.lprev.try_set(next, hole);
+            }
+            // The root is a leaf only in a tree of height 0.
+            if self.height == 0 && self.root == last {
+                self.root = hole;
+            } else if let Option::Some(key) = self.lkeys.try_get(to) {
+                self.repoint(key, true, last, hole);
+            }
+        }
+        self.lkeys.truncate(last *% LEAF_WIDTH);
+        self.lvids.truncate(last *% LEAF_WIDTH);
+        self.lcount.truncate(last);
+        self.lnext.truncate(last);
+        self.lprev.truncate(last);
+    }
+
+    // Free internal node `hole`, which nothing refers to. A node's first
+    // separator slot holds a key of its range, also when it has one child:
+    // ranges widen when a neighbour goes, and a split writes the slot anew.
+    fn free_internal(inout self, hole: u64) {
+        let last = self.icount.len() -% 1;
+        if hole != last {
+            let kfrom = last *% INTERNAL_KEY_WIDTH;
+            let kto = hole *% INTERNAL_KEY_WIDTH;
+            for i in 0..INTERNAL_KEY_WIDTH {
+                if let Option::Some(sep) = self.ikeys.try_get(kfrom +% i) {
+                    self.ikeys.try_set(kto +% i, sep);
+                }
+            }
+            for i in 0..INTERNAL_CHILD_WIDTH {
+                let child = at(
+                    in self.ikids.as_slice(),
+                    last *% INTERNAL_CHILD_WIDTH +% i,
+                    none_id(),
+                );
+                self.ikids.try_set(hole *% INTERNAL_CHILD_WIDTH +% i, child);
+            }
+            self.icount.try_set(hole, at(in self.icount.as_slice(), last, 0));
+            if self.height > 0 && self.root == last {
+                self.root = hole;
+            } else if let Option::Some(key) = self.ikeys.try_get(kto) {
+                self.repoint(key, false, last, hole);
+            }
+        }
+        self.ikeys.truncate(last *% INTERNAL_KEY_WIDTH);
+        self.ikids.truncate(last *% INTERNAL_CHILD_WIDTH);
+        self.icount.truncate(last);
     }
 }
 
@@ -705,6 +876,79 @@ test {
         tree.ikeys.try_get(right_base) == Option::Some(99)
             && tree.ikeys.try_get(15) == Option::Some(15)
             && tree.kid(left, 16) == 16
+    }
+
+    // A queue holds `held` keys while `count` pass through it: the leaves and
+    // nodes it has emptied are gone, so they stay as many as `held` needs.
+    // @case one_leaf(8, 200)
+    // @case two_levels(40, 1000)
+    // @case three_levels(300, 2000)
+    fn test_queue_frees_emptied_nodes(held: u64, count: u64) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        for k in 0..count {
+            tree.insert(k, k);
+            if k >= held
+                && tree.remove(wrapping_sub(k, held)) != Option::Some(wrapping_sub(k, held))
+            {
+                return false;
+            }
+        }
+        let mut cursor = tree.cursor_first();
+        for k in wrapping_sub(count, held)..count {
+            if tree.entry(cursor) != Option::Some((k, k)) {
+                return false;
+            }
+            cursor = tree.advance(cursor);
+        }
+        tree.entry(cursor) == Option::None
+            && tree.lcount.len() <= (held >> 2) +% 2
+            && tree.icount.len() <= (held >> 4) +% 3
+    }
+
+    // Keys leave in a scattered order. After each, the leaf chain lists the
+    // keys that are left, and every one of them is still found.
+    // @case two_levels(200, 37)
+    // @case three_levels(320, 187)
+    // @case from_the_end(300, 299)
+    // @case from_the_front(300, 1)
+    fn test_remove_scattered(count: u64, step: u64) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        let mut there = ChunkSeq::new[u64]();
+        for k in 0..count {
+            tree.insert(k, k);
+            there.push(1);
+        }
+        let mut at_key: u64 = 0;
+        for removed in 0..count {
+            at_key = at_key +% step;
+            if at_key >= count {
+                at_key = wrapping_sub(at_key, count);
+            }
+            if tree.remove(at_key) != Option::Some(at_key) || !there.try_set(at_key, 0) {
+                return false;
+            }
+            let mut cursor = tree.cursor_first();
+            for k in 0..count {
+                if there.try_get(k) == Option::Some(1) {
+                    if tree.entry(cursor) != Option::Some((k, k))
+                        || tree.get(k) != Option::Some(k)
+                    {
+                        return false;
+                    }
+                    cursor = tree.advance(cursor);
+                }
+            }
+            if tree.entry(cursor) != Option::None {
+                return false;
+            }
+        }
+        // The emptied tree takes keys again.
+        for k in 0..count {
+            if tree.insert(k, k) != Option::None {
+                return false;
+            }
+        }
+        tree.len() == count && tree.get(count >> 1) == Option::Some(count >> 1)
     }
 
     // @case empty(0)

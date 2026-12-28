@@ -2,16 +2,47 @@
 // Internal helpers
 // ----------------------------------------------------------------
 
-fn clock_iss(in t: Tcb, now: u64) -> u32 {
+use self::conn::{
+    CHALLENGE_ACK_WINDOW_NS,
+    CcCmd,
+    CloseReason,
+    ISN_TICK_NS,
+    RstSpec,
+    State,
+    TS_TICK_NS,
+    Tcb,
+    cc_cmd,
+    ev_closed,
+    ev_connected,
+    is_some,
+    min_send_mss,
+    sq_clear,
+};
+use self::int::{max32, min32, sat_add64, sat_mul32, sat_sub32, sat_sub64};
+use self::rtt::rtt_new;
+use self::segment::{ips_default_mss, ips_reversed};
+use self::seq::sn_add;
+use self::wire::{
+    DEFAULT_IPV4_MSS,
+    Ips,
+    MAX_WINDOW_SCALE,
+    Opts,
+    PADDED_TIMESTAMPS_LEN,
+    Parsed,
+    ack_bit,
+    has,
+};
+
+pub fn clock_iss(in t: Tcb, now: u64) -> u32 {
     t.iss_base +% wrapping_u32(now / ISN_TICK_NS)
 }
 
-fn ts_now(now: u64) -> u32 {
+pub fn ts_now(now: u64) -> u32 {
     // The timestamp clock wraps by design (RFC 7323 §5.2).
     wrapping_u32(now / TS_TICK_NS)
 }
 
-fn reset_tcb(
+pub fn reset_tcb(
     inout t.{
         ack_now,
         ack_pending,
@@ -123,7 +154,7 @@ fn reset_tcb(
     t.close_reason = Option::None;
 }
 
-fn enter_closed(
+pub fn enter_closed(
     inout t.{
         ack_now,
         close_reason,
@@ -157,7 +188,7 @@ fn enter_closed(
     t.probe_due = false;
 }
 
-fn enter_time_wait(
+pub fn enter_time_wait(
     inout t.{persist_deadline, rto_deadline, st, time_wait_deadline, cfg.time_wait_ns}: Tcb,
     now: u64,
 ) {
@@ -167,7 +198,7 @@ fn enter_time_wait(
     t.time_wait_deadline = Option::Some(sat_add64(now, t.cfg.time_wait_ns));
 }
 
-fn enter_established(inout t.{events, st, fin_requested}: Tcb) {
+pub fn enter_established(inout t.{events, st, fin_requested}: Tcb) {
     t.st = State::Established;
     t.events = t.events | ev_connected();
     if t.fin_requested {
@@ -176,27 +207,27 @@ fn enter_established(inout t.{events, st, fin_requested}: Tcb) {
 }
 
 // Absolute right edge of the receive window (1 + read offset + ring).
-fn recv_right(in t: Tcb) -> u64 {
+pub fn recv_right(in t: Tcb) -> u64 {
     (1 +% t.read_off) +% widen_u64(t.cfg.recv_buffer)
 }
 
-fn recv_window(in t: Tcb) -> u32 {
+pub fn recv_window(in t: Tcb) -> u32 {
     // Bounded by recv_buffer (<= 2^30).
     wrapping_u32(sat_sub64(recv_right(in t), t.rcv_nxt))
 }
 
-fn sws_threshold(in t: Tcb) -> u64 {
+pub fn sws_threshold(in t: Tcb) -> u64 {
     widen_u64(max32(min32(t.cfg.recv_buffer / 2, widen_u32(t.cfg.mss)), 1))
 }
 
-fn fin_acked(in t: Tcb) -> bool {
+pub fn fin_acked(in t: Tcb) -> bool {
     match t.fin_abs {
         Option::Some(f) => t.snd_una > f,
         Option::None => false,
     }
 }
 
-fn pipe(in t: Tcb) -> u32 {
+pub fn pipe(in t: Tcb) -> u32 {
     // `sent_pipe` is the sum the sq_* helpers keep; entries are at most one
     // MSS each, so it fits u32 exactly when the old per-entry saturating
     // sum did not saturate.
@@ -230,7 +261,7 @@ fn set_send_mss(inout t.{cmds, smss, cfg.mss, peer_mss, ts_ok}: Tcb) {
     cc_cmd(inout t, CcCmd::Mss(m));
 }
 
-fn negotiate(
+pub fn negotiate(
     inout t.{
         cfg.mss,
         cmds,
@@ -292,7 +323,7 @@ fn negotiate(
     set_send_mss(inout t);
 }
 
-fn queue_rst_reply(inout t.{pending_rst}: Tcb, ips_in: Ips, seg: Parsed, seq_len: u32) {
+pub fn queue_rst_reply(inout t.{pending_rst}: Tcb, ips_in: Ips, seg: Parsed, seq_len: u32) {
     // RFC 9293 §3.10.7.1: <SEQ=SEG.ACK><CTL=RST> if ACK is set, else
     // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
     let with_ack = has(seg.flags, ack_bit());
@@ -309,7 +340,7 @@ fn queue_rst_reply(inout t.{pending_rst}: Tcb, ips_in: Ips, seg: Parsed, seq_len
     });
 }
 
-fn challenge_ack(
+pub fn challenge_ack(
     inout t.{
         ack_now,
         challenge_count,

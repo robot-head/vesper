@@ -1,8 +1,9 @@
 //! Stage 2 type checking for vector and fixed-array calls.
 use @vesper/check-data::types::{TyKind, TyPass, default_type};
-use @vesper/check-data::util::{n32, u64_at};
+use @vesper/check-data::util::{n32, push_decimal, u64_at};
+use @vesper/check-data::world::DOT_GROUP_LANES;
 use @vesper/place-ir-lower::ast::{Ast, Ex};
-use @vesper/place-ir-lower::ops::vector_method;
+use @vesper/place-ir-lower::ops::{parse_u16_sym, vector_method};
 use self::traits::{needs_instance, split_last_colon};
 use self::typecheck::{
     NONE32,
@@ -18,10 +19,13 @@ use self::typecheck::{
     span_ty,
 };
 use self::vector_operand::{
+    VC_DOT,
     VC_FROM_BITS,
     VC_NARROW,
+    VC_SUM_QUADS,
     VC_TO_BITS,
     VC_WIDEN,
+    VC_WIDEN_U16,
     VECTOR_AT_ARG,
     VECTOR_LOAD_ARGS,
     VECTOR_MASK_ARG,
@@ -77,6 +81,7 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
             return (VI_FROM, 0);
         }
         if is_op(in tc, m, in "add")
+            || is_op(in tc, m, in "wrapping_add")
             || is_op(in tc, m, in "sub")
             || is_op(in tc, m, in "mul")
             || is_op(in tc, m, in "div")
@@ -105,6 +110,15 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
         }
         if is_op(in tc, m, in "from_bits") {
             return (VI_CONVERT, VC_FROM_BITS);
+        }
+        if is_op(in tc, m, in "widen_u16") {
+            return (VI_CONVERT, VC_WIDEN_U16);
+        }
+        if is_op(in tc, m, in "sum_quads") {
+            return (VI_CONVERT, VC_SUM_QUADS);
+        }
+        if is_op(in tc, m, in "dot") {
+            return (VI_CONVERT, VC_DOT);
         }
         if is_op(in tc, m, in "widen_f64") {
             return (VI_CONVERT, VC_WIDEN);
@@ -151,7 +165,7 @@ fn vector_family(in tc: Tc, qual: u32, m: u32) -> (u8, u8) {
         if is_op(in tc, m, in REPLACE_OPERATION) {
             return (VI_REPLACE, 0);
         }
-        if is_op(in tc, m, in "shuffle") {
+        if is_op(in tc, m, in "shuffle") || is_op(in tc, m, in "swizzle") {
             return (VI_SHUFFLE, 0);
         }
         if is_op(in tc, m, in "load_masked") {
@@ -208,7 +222,7 @@ pub fn vector_type(inout tc.{scratch1, types}: Tc, kind: u32, elem: u32, lanes: 
 
 // The lane type a conversion of `elem` lanes produces (`Conv::target`).
 fn convert_target(
-    inout tc.{types, world.k.f32_, world.k.f64_, world.k.u32_, world.k.u64_}: Tc,
+    inout tc.{types, world.k.f32_, world.k.f64_, world.k.u16_, world.k.u32_, world.k.u64_}: Tc,
     conv: u8,
     elem: u32,
 ) -> u32 {
@@ -219,12 +233,71 @@ fn convert_target(
         } else {
             tc.world.k.u64_
         }
+    } else if conv == VC_WIDEN_U16 {
+        tc.world.k.u16_
+    } else if conv == VC_SUM_QUADS || conv == VC_DOT {
+        tc.world.k.u32_
     } else if conv == VC_NARROW || (conv == VC_FROM_BITS && name == tc.world.k.u32_) {
         tc.world.k.f32_
     } else {
         tc.world.k.f64_
     };
     tc.types.named0(target)
+}
+
+const VECTOR_METHOD_PAIR: u64 = 2;
+
+fn converted_type(
+    inout tc.{
+        callable_fault,
+        infer_ty,
+        names,
+        scratch1,
+        types,
+        world.k.f32_,
+        world.k.f64_,
+        world.k.u8_,
+        world.k.u16_,
+        world.k.u32_,
+        world.k.u64_,
+        world.k.vec,
+    }: Tc,
+    e: Ex,
+    conv: u8,
+    elem: u32,
+    count_type: u32,
+    operands: u64,
+) -> u32 {
+    let mut lanes = count_type;
+    let target = convert_target(inout tc, conv, elem);
+    if conv == VC_DOT || conv == VC_SUM_QUADS || conv == VC_WIDEN_U16 {
+        let required = if conv == VC_SUM_QUADS {
+            tc.world.k.u16_
+        } else {
+            tc.world.k.u8_
+        };
+        let arity = if conv == VC_DOT {
+            VECTOR_METHOD_PAIR
+        } else {
+            1
+        };
+        let count = parse_u16_sym(in tc.names, tc.types.name(lanes));
+        if tc.types.name(elem) != required
+            || operands != arity
+            || count == 0
+            || count % DOT_GROUP_LANES != 0
+        {
+            tc.callable_fault = Option::Some(e);
+            return tc.infer_ty;
+        }
+        if conv != VC_WIDEN_U16 {
+            let mut text = ChunkSeq::new[u8]();
+            push_decimal(inout text, count / DOT_GROUP_LANES);
+            let symbol = tc.names.intern(in text.as_slice());
+            lanes = tc.types.named0(symbol);
+        }
+    }
+    return vector_type(inout tc, tc.world.k.vec, target, lanes);
 }
 
 // Checks every argument of `e` from `from` on against Infer.
@@ -257,6 +330,9 @@ pub fn check_vector_method(
     method: u32,
 ) -> Option[u32] {
     let kind = tc.types.name(receiver);
+    if kind != tc.world.k.mask && kind != tc.world.k.vec {
+        return Option::None;
+    }
     let (elem, lanes) = vector_shape(in tc, receiver, kind);
     if elem == NONE32 {
         return Option::None;
@@ -267,9 +343,19 @@ pub fn check_vector_method(
     }
     let sym = tc.names.intern(in path.as_bytes());
     let (qual, op) = split_last_colon(inout tc.names, sym);
-    let (fam, _) = vector_family(in tc, qual, op);
-    let arity: u64 = if fam == VI_REDUCE || fam == VI_MASK_COUNT {
+    let (fam, conv) = vector_family(in tc, qual, op);
+    let arity = if fam == VI_REDUCE
+        || fam == VI_MASK_COUNT
+        || fam == VI_MASK_NOT
+        || fam == VI_MASK_TEST
+        || fam == VI_UNARY
+        || (fam == VI_CONVERT && conv != VC_DOT)
+    {
         0
+    } else if fam == VI_MUL_ADD || fam == VI_REPLACE {
+        VECTOR_METHOD_PAIR
+    } else if fam == VI_SHUFFLE {
+        e.n
     } else {
         1
     };
@@ -277,19 +363,31 @@ pub fn check_vector_method(
         tc.callable_fault = Option::Some(e);
         return Option::Some(tc.infer_ty);
     }
-    if arity != 0 {
-        let arg = check_expr(inout tc, in a, call_arg_expr(in a, e, 0), receiver);
-        check_argument_mode(inout tc, in a, e, 0, TyPass::In, arg);
-        if arg != receiver {
+    for i in 0..arity {
+        let operand = vector_operand(fam, i +% 1, e.n +% 1);
+        let goal = if operand == VG_U64 {
+            tc.u64_ty
+        } else if operand == VG_LANE {
+            elem
+        } else {
+            receiver
+        };
+        let arg = check_expr(inout tc, in a, call_arg_expr(in a, e, i), goal);
+        check_argument_mode(inout tc, in a, e, i, TyPass::In, arg);
+        if arg != goal && operand != VG_U64 && operand != VG_LANE {
             tc.callable_fault = Option::Some(e);
         }
     }
-    let result = if fam == VI_REDUCE {
+    let result = if fam == VI_REDUCE || fam == VI_EXTRACT {
         elem
     } else if fam == VI_MASK_COUNT {
         tc.u64_ty
+    } else if fam == VI_MASK_TEST {
+        tc.bool_ty
     } else if fam == VI_COMPARE {
         vector_type(inout tc, tc.world.k.mask, elem, lanes)
+    } else if fam == VI_CONVERT {
+        converted_type(inout tc, e, conv, elem, lanes, e.n +% 1)
     } else {
         receiver
     };
@@ -385,7 +483,11 @@ fn vector_call_type(inout tc: Tc, in a: Ast, e: Ex, fam: u8, conv: u8, expected:
     let vec_ty = vector_type(inout tc, vec_k, elem, lanes);
     let mask_ty = vector_type(inout tc, mask_k, elem, lanes);
     for i in rest..e.n {
-        let g = vector_operand(fam, i, e.n);
+        let g = if fam == VI_CONVERT && conv == VC_DOT {
+            VG_VEC
+        } else {
+            vector_operand(fam, i, e.n)
+        };
         let goal = if g == VG_VEC {
             vec_ty
         } else if g == VG_MASK {
@@ -402,8 +504,7 @@ fn vector_call_type(inout tc: Tc, in a: Ast, e: Ex, fam: u8, conv: u8, expected:
         let _ = check_expr(inout tc, in a, call_arg_expr(in a, e, i), goal);
     }
     if fam == VI_CONVERT {
-        let target = convert_target(inout tc, conv, elem);
-        return vector_type(inout tc, vec_k, target, lanes);
+        return converted_type(inout tc, e, conv, elem, lanes, e.n);
     }
     if fam == VI_MASK_COUNT {
         return tc.u64_ty;
