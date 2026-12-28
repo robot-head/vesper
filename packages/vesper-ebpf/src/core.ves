@@ -94,6 +94,14 @@ const PTR_SIZE: u64 = 8;
 const MAX_MOD_CHAIN: u64 = 64;
 const MAX_SIZE_DEPTH: u64 = 64;
 const MAX_MATCH_DEPTH: u64 = 32;
+// The word of a BTF record that counts its members or enumerators, and the
+// words of one member: name, type, bit offset and bitfield size.
+const RECORD_COUNT: u64 = 6;
+const MEMBER_WORDS: u64 = 4;
+const MEMBER_NAME: u64 = 0;
+const MEMBER_TYPE: u64 = 1;
+const MEMBER_OFFSET: u64 = 2;
+const MEMBER_BITS: u64 = 3;
 
 // `essential_name` cuts at the first `___` (a flavor suffix).
 const ASCII_UNDERSCORE: u64 = 95;
@@ -406,12 +414,12 @@ fn find_member(
     if k != BtfKind::Struct && k != BtfKind::Union {
         return (false, 0, 0, 0);
     }
-    let n = tf(in tab, in idx, t, 6);
+    let n = tf(in tab, in idx, t, RECORD_COUNT);
     for i in 0..n {
-        let mname = te(in tab, in idx, t, 4, i, 0);
-        let mty = te(in tab, in idx, t, 4, i, 1);
-        let moff = te(in tab, in idx, t, 4, i, 2);
-        let mbf = te(in tab, in idx, t, 4, i, 3);
+        let mname = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_NAME);
+        let mty = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_TYPE);
+        let moff = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_OFFSET);
+        let mbf = te(in tab, in idx, t, MEMBER_WORDS, i, MEMBER_BITS);
         if name_is(in ltext, loff, llen, in strs, mname) {
             return (true, mty, moff, mbf);
         }
@@ -447,11 +455,11 @@ fn is_last_member(
     depth: u64,
 ) -> bool {
     let t = skip_mods(in tab, in idx, id);
-    let n = tf(in tab, in idx, t, 6);
+    let n = tf(in tab, in idx, t, RECORD_COUNT);
     if depth > MAX_MATCH_DEPTH || n == 0 {
         return false;
     }
-    let mname = te(in tab, in idx, t, 4, n -% 1, 0);
+    let mname = te(in tab, in idx, t, MEMBER_WORDS, n -% 1, MEMBER_NAME);
     if name_is(in ltext, loff, llen, in strs, mname) {
         return true;
     }
@@ -460,7 +468,7 @@ fn is_last_member(
             in tab,
             in idx,
             in strs,
-            te(in tab, in idx, t, 4, n -% 1, 1),
+            te(in tab, in idx, t, MEMBER_WORDS, n -% 1, MEMBER_TYPE),
             in ltext,
             loff,
             llen,
@@ -511,7 +519,7 @@ pub fn types_match(
             return false;
         }
         let n = wd(in lt, p +% 5);
-        let tn = tf(in tab, in idx, tid, 6);
+        let tn = tf(in tab, in idx, tid, RECORD_COUNT);
         if wd(in lt, p +% 3) != tf(in tab, in idx, tid, 2) || n > tn {
             return false;
         }
@@ -577,7 +585,7 @@ pub fn types_match(
         return true;
     }
     let n = wd(in lt, p +% 5);
-    let tn = tf(in tab, in idx, tid, 6);
+    let tn = tf(in tab, in idx, tid, RECORD_COUNT);
     if n > tn {
         return false;
     }
@@ -589,7 +597,13 @@ pub fn types_match(
         let mut any = false;
         for j in 0..tn {
             if !any
-                && names_match(in ltext, mo, ml, in strs, te(in tab, in idx, tid, 4, j, 0))
+                && names_match(
+                    in ltext,
+                    mo,
+                    ml,
+                    in strs,
+                    te(in tab, in idx, tid, MEMBER_WORDS, j, MEMBER_NAME),
+                )
                 && types_match(
                     in lt,
                     in ltext,
@@ -597,7 +611,7 @@ pub fn types_match(
                     in tab,
                     in idx,
                     in strs,
-                    te(in tab, in idx, tid, 4, j, 1),
+                    te(in tab, in idx, tid, MEMBER_WORDS, j, MEMBER_TYPE),
                     false,
                     d1,
                 )
@@ -883,6 +897,8 @@ fn target_field(
 // may change between the program's type and the kernel's. `NO_SHAPE` for an
 // access that is not a field a load can read.
 pub const NO_SHAPE: u64 = 0;
+// The candidates that have the field give it different shapes.
+pub const MIXED_SHAPE: u64 = 1;
 const SHAPE_CLASSES: u64 = 4;
 const SHAPE_OTHER: u64 = 1;
 const SHAPE_UNSIGNED: u64 = 2;
@@ -917,7 +933,19 @@ pub fn local_shape(in lt: Slice[u64], in access: Slice[u64]) -> u64 {
     field_shape(bits, width, lsize(in lt, node), class)
 }
 
-// The shape the first of `cands` that has the field gives it.
+// The shape of a field two candidates give the shapes `a` and `b`, either of
+// which may be `NO_SHAPE` for a candidate without the field.
+pub fn agreed_shape(a: u64, b: u64) -> u64 {
+    if a == NO_SHAPE {
+        b
+    } else if b == NO_SHAPE || a == b {
+        a
+    } else {
+        MIXED_SHAPE
+    }
+}
+
+// The shape the candidates of `cands` that have the field give it.
 pub fn target_shape(
     in lt: Slice[u64],
     in ltext: Slice[u8],
@@ -927,6 +955,7 @@ pub fn target_shape(
     in strs: Slice[u8],
     in cands: Slice[u64],
 ) -> u64 {
+    let mut agreed = NO_SHAPE;
     for c in 0..cands.len() {
         let mut value: u64 = 0;
         let mut bad: u64 = 0;
@@ -945,10 +974,10 @@ pub fn target_shape(
             inout shape,
         );
         if code == CORE_OK {
-            return shape;
+            agreed = agreed_shape(agreed, shape);
         }
     }
-    NO_SHAPE
+    agreed
 }
 
 // The code of the load or store `code` of a field that has the shape `local`
@@ -1089,7 +1118,7 @@ pub fn values_over(
                     let at = 6 +% i *% 3;
                     let wo = wd(in lt, at);
                     let wl = wd(in lt, at +% 1);
-                    let tn = tf(in tab, in idx, id, 6);
+                    let tn = tf(in tab, in idx, id, RECORD_COUNT);
                     code = NO_VALUE;
                     for j in 0..tn {
                         if code == NO_VALUE

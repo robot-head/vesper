@@ -7,6 +7,7 @@ use @vesper/ebpf::core::{
     ARR_BAD_INDEX,
     ARR_OUT_OF_RANGE,
     CORE_ACCESS,
+    CORE_AMBIGUOUS,
     CORE_BITFIELD,
     CORE_EMPTY_ACCESS,
     CORE_ENUMERATOR,
@@ -24,6 +25,7 @@ use @vesper/ebpf::core::{
     LOCAL_TAG_PTR,
     LOCAL_TAG_STRUCT,
     LOCAL_TAG_VOID,
+    MIXED_SHAPE,
     NO_SHAPE,
     PATCH_BAD_INSN,
     PATCH_IMM,
@@ -41,6 +43,7 @@ use @vesper/ebpf::core::{
     VALUES_FOUND,
     access_code,
     access_string,
+    agreed_shape,
     combine,
     essential_name_len,
     filter_candidates,
@@ -687,6 +690,12 @@ impl CoreSpec {
         local_shape(in self.words.as_slice(), in self.access.as_slice())
     }
 
+    // The refusal of a memory access whose field the candidates shape
+    // differently.
+    pub fn disagreement(in self) -> CoreError {
+        self.result_error(CORE_AMBIGUOUS, 0)
+    }
+
     pub fn reads_field_offset(in self) -> bool {
         self.kind == CoreReloc::FieldByteOffset
     }
@@ -730,9 +739,7 @@ impl CoreSpec {
                     Option::Some(m) => {
                         let from = m.base_len;
                         self.collect_values(in m, from, inout values);
-                        if shape == NO_SHAPE {
-                            shape = self.shape_in(in m, from);
-                        }
+                        shape = agreed_shape(shape, self.shape_in(in m, from));
                     },
                     Option::None => (),
                 }
@@ -844,14 +851,18 @@ pub fn poison_insn(inout insns: ChunkSeq[RawInsn], slot: u64) {
 }
 
 // Gives the load or store at `slot` the size of the kernel's field, shaped
-// `target`, or poisons it when the size cannot change from `local`.
-pub fn resize_access(inout insns: ChunkSeq[RawInsn], slot: u64, local: u64, target: u64) {
+// `target`, or poisons it when the size cannot change from `local`. Answers
+// `false` for a load or store when the candidates disagree on the shape.
+pub fn resize_access(inout insns: ChunkSeq[RawInsn], slot: u64, local: u64, target: u64) -> bool {
     let Option::Some(i) = insns.try_get(slot) else {
-        return;
+        return true;
     };
     let class = i.code & BpfClass::Mask;
     if class != BpfClass::Ldx && class != BpfClass::St && class != BpfClass::Stx {
-        return;
+        return true;
+    }
+    if target == MIXED_SHAPE && local != NO_SHAPE {
+        return false;
     }
     match access_code(widen_u64(i.code), local, target) {
         Option::Some(code) => {
@@ -868,6 +879,7 @@ pub fn resize_access(inout insns: ChunkSeq[RawInsn], slot: u64, local: u64, targ
         },
         Option::None => poison_insn(inout insns, slot),
     }
+    true
 }
 
 // Write `value` into the instruction at `slot`, which must hold `expected`.
