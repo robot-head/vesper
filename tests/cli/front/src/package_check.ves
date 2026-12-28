@@ -4,7 +4,7 @@
 // `for` loop over a list may not move its element, or a part of it, out.
 use @vesper-std/fs::{IoError, create_dir_all, write};
 
-use self::run::{Context, problem, spawn};
+use self::run::{Answer, Context, problem, spawn};
 use self::text::{contains, join, join3, owned};
 
 const SCRATCH_DIRECTORY: Str = "package-check";
@@ -69,15 +69,6 @@ const BORROWED_CAPTURE: Str = "E0320";
 const CHECKED: Str = "checked ";
 const NO_CODE: Str = "";
 
-struct Case {
-    name: Str,
-    // The source is `declarations`, then `consumer`.
-    declarations: Str,
-    consumer: Str,
-    // The diagnostic `check` reports, or `NO_CODE` for a program it passes.
-    code: Str,
-}
-
 fn under(in directory: Str, in relative: Str) -> String {
     join3(in directory, in "/", in relative)
 }
@@ -102,8 +93,14 @@ fn file_of(in directory: Str, in name: Str, in source: Str) -> String
     file
 }
 
-// `vesper check` of `target` answers as `case` says.
-fn check(inout context: Context, in directory: Str, in target: Str, in case: Case)
+// Whether the output or the diagnostics of `answer` hold `needle`.
+fn says(in answer: Answer, in needle: Str) -> bool {
+    contains(in answer.stdout.as_slice(), in needle.as_bytes())
+        || contains(in answer.stderr.as_slice(), in needle.as_bytes())
+}
+
+// `vesper check` of `target` reports `code`, or passes it for `NO_CODE`.
+fn check(inout context: Context, in directory: Str, in target: Str, in code: Str)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let mut args = ChunkSeq::new[String]();
     args.push(owned(in "check"));
@@ -116,10 +113,12 @@ fn check(inout context: Context, in directory: Str, in target: Str, in case: Cas
         in ChunkSeq::new[String](),
     ) {
         Option::Some(answer) => {
-            let passes = case.code.as_bytes().eq(in NO_CODE.as_bytes());
-            let needle = if passes { CHECKED } else { case.code };
-            let found = contains(in answer.stdout.as_slice(), in needle.as_bytes())
-                || contains(in answer.stderr.as_slice(), in needle.as_bytes());
+            let passes = code.as_bytes().eq(in NO_CODE.as_bytes());
+            let found = if passes {
+                says(in answer, in CHECKED)
+            } else {
+                says(in answer, in code)
+            };
             if !found || (answer.code == 0) != passes {
                 problem(
                     inout context,
@@ -134,181 +133,247 @@ fn check(inout context: Context, in directory: Str, in target: Str, in case: Cas
     }
 }
 
+// `vesper check` of the package made of `declarations` then `consumer`
+// answers `code`.
+fn packaged(
+    inout context: Context,
+    in directory: Str,
+    in name: Str,
+    in declarations: Str,
+    in consumer: Str,
+    in code: Str,
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in declarations, in consumer);
+    let package = package_of(in directory, in name, in source.as_str());
+    check(inout context, in directory, in package.as_str(), in code);
+}
+
+// The same program answers `code` as a package and as a source file.
+fn both_forms(
+    inout context: Context,
+    in directory: Str,
+    in name: Str,
+    in declarations: Str,
+    in consumer: Str,
+    in code: Str,
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    packaged(inout context, in directory, in name, in declarations, in consumer, in code);
+    let source = join(in declarations, in consumer);
+    let file = file_of(in directory, in name, in source.as_str());
+    check(inout context, in directory, in file.as_str(), in code);
+}
+
 pub fn check_package_generators(inout context: Context)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in directory.as_str());
-    let mut cases = ChunkSeq::new[Case]();
-    cases.push(Case { name: "borrowed", declarations: BORROWED, consumer: CONSUME, code: NO_CODE });
-    cases.push(Case {
-        name: "borrowed-beside-error",
-        declarations: BORROWED,
-        consumer: MISTYPED,
-        code: TYPE_MISMATCH,
-    });
-    cases.push(Case {
-        name: "borrowed-consumer",
-        declarations: BORROWED,
-        consumer: CONSUME_DIVIDING,
-        code: UNHANDLED_EFFECT,
-    });
-    cases.push(Case {
-        name: "borrowed-body",
-        declarations: INDEXED,
-        consumer: CONSUME,
-        code: UNHANDLED_EFFECT,
-    });
-    cases.push(Case {
-        name: "borrowed-mistyped-body",
-        declarations: MISTYPED_BODY,
-        consumer: CONSUME,
-        code: TYPE_MISMATCH,
-    });
-    cases.push(Case {
-        name: "borrowed-source-changed",
-        declarations: BORROWED,
-        consumer: CONSUME_MUTATING,
-        code: BORROWED_SOURCE_CHANGED,
-    });
-    cases.push(Case {
-        name: "deferred-beside-error",
-        declarations: DEFERRED,
-        consumer: MISTYPED,
-        code: TYPE_MISMATCH,
-    });
-    cases.push(Case {
-        name: "untyped-items",
-        declarations: UNTYPED,
-        consumer: CONSUME,
-        code: NO_CODE,
-    });
-    cases.push(Case {
-        name: "untyped-consumer",
-        declarations: UNTYPED,
-        consumer: CONSUME_DIVIDING,
-        code: UNHANDLED_EFFECT,
-    });
-    cases.push(Case {
-        name: "untyped-delegating",
-        declarations: UNTYPED_DELEGATING,
-        consumer: CONSUME,
-        code: NO_CODE,
-    });
-    cases.push(Case {
-        name: "linear-items",
-        declarations: LINEAR_ITEMS,
-        consumer: REDEEM,
-        code: NO_CODE,
-    });
-    cases.push(Case {
-        name: "linear-item-dropped",
-        declarations: LINEAR_ITEMS,
-        consumer: CONSUME_NOTHING,
-        code: LINEAR_DROPPED,
-    });
-    cases.push(Case {
-        name: "linear-item-reused",
-        declarations: LINEAR_ITEMS,
-        consumer: REDEEM_TWICE,
-        code: LINEAR_REUSED,
-    });
-    cases.push(Case {
-        name: "linear-held",
-        declarations: HELD,
-        consumer: CONSUME,
-        code: LINEAR_DROPPED,
-    });
-    cases.push(Case {
-        name: "linear-spent",
-        declarations: SPENT,
-        consumer: CONSUME,
-        code: NO_CODE,
-    });
-    for i in 0..cases.len() {
-        if let Option::Some(case) = cases.try_get(i) {
-            let source = join(in case.declarations, in case.consumer);
-            let package = package_of(in directory.as_str(), in case.name, in source.as_str());
-            check(inout context, in directory.as_str(), in package.as_str(), in case);
-            let file = file_of(in directory.as_str(), in case.name, in source.as_str());
-            check(inout context, in directory.as_str(), in file.as_str(), in case);
-        }
-    }
-    let undecided = Case {
-        name: "undecided-items",
-        declarations: UNDECIDED,
-        consumer: CONSUME_NOTHING,
-        code: BORROWED_CAPTURE,
-    };
-    let source = join(in undecided.declarations, in undecided.consumer);
-    let file = file_of(in directory.as_str(), in undecided.name, in source.as_str());
-    check(inout context, in directory.as_str(), in file.as_str(), in undecided);
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed",
+        in BORROWED,
+        in CONSUME,
+        in NO_CODE,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed-beside-error",
+        in BORROWED,
+        in MISTYPED,
+        in TYPE_MISMATCH,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed-consumer",
+        in BORROWED,
+        in CONSUME_DIVIDING,
+        in UNHANDLED_EFFECT,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed-body",
+        in INDEXED,
+        in CONSUME,
+        in UNHANDLED_EFFECT,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed-mistyped-body",
+        in MISTYPED_BODY,
+        in CONSUME,
+        in TYPE_MISMATCH,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "borrowed-source-changed",
+        in BORROWED,
+        in CONSUME_MUTATING,
+        in BORROWED_SOURCE_CHANGED,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "deferred-beside-error",
+        in DEFERRED,
+        in MISTYPED,
+        in TYPE_MISMATCH,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "untyped-items",
+        in UNTYPED,
+        in CONSUME,
+        in NO_CODE,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "untyped-consumer",
+        in UNTYPED,
+        in CONSUME_DIVIDING,
+        in UNHANDLED_EFFECT,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "untyped-delegating",
+        in UNTYPED_DELEGATING,
+        in CONSUME,
+        in NO_CODE,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "linear-items",
+        in LINEAR_ITEMS,
+        in REDEEM,
+        in NO_CODE,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "linear-item-dropped",
+        in LINEAR_ITEMS,
+        in CONSUME_NOTHING,
+        in LINEAR_DROPPED,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "linear-item-reused",
+        in LINEAR_ITEMS,
+        in REDEEM_TWICE,
+        in LINEAR_REUSED,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "linear-held",
+        in HELD,
+        in CONSUME,
+        in LINEAR_DROPPED,
+    );
+    both_forms(
+        inout context,
+        in directory.as_str(),
+        in "linear-spent",
+        in SPENT,
+        in CONSUME,
+        in NO_CODE,
+    );
+    let source = join(in UNDECIDED, in CONSUME_NOTHING);
+    let file = file_of(in directory.as_str(), in "undecided-items", in source.as_str());
+    check(inout context, in directory.as_str(), in file.as_str(), in BORROWED_CAPTURE);
 }
 
 pub fn check_package_loops(inout context: Context)
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let directory = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in directory.as_str());
-    let mut cases = ChunkSeq::new[Case]();
-    cases.push(Case { name: "loop-reads", declarations: OWNERS, consumer: READS, code: NO_CODE });
-    cases.push(Case {
-        name: "loop-moves-into-struct",
-        declarations: OWNERS,
-        consumer: MOVES_INTO_STRUCT,
-        code: MOVE_OF_BORROWED,
-    });
-    cases.push(Case {
-        name: "loop-moves-into-local",
-        declarations: OWNERS,
-        consumer: MOVES_INTO_LOCAL,
-        code: MOVE_OF_BORROWED,
-    });
-    cases.push(Case {
-        name: "loop-moves-by-match",
-        declarations: OWNERS,
-        consumer: MOVES_BY_MATCH,
-        code: MOVE_OF_BORROWED,
-    });
-    cases.push(Case {
-        name: "loop-moves-from-temporary",
-        declarations: OWNERS,
-        consumer: MOVES_FROM_TEMPORARY,
-        code: MOVE_OF_BORROWED,
-    });
-    cases.push(Case {
-        name: "loop-reads-fields",
-        declarations: OWNERS,
-        consumer: READS_FIELDS,
-        code: NO_CODE,
-    });
-    cases.push(Case {
-        name: "loop-moves-a-field",
-        declarations: OWNERS,
-        consumer: MOVES_FIELD,
-        code: MOVE_OF_BORROWED,
-    });
-    cases.push(Case {
-        name: "while-moves",
-        declarations: OWNERS,
-        consumer: WHILE_MOVES,
-        code: MOVED_IN_LOOP,
-    });
-    cases.push(Case {
-        name: "while-refills",
-        declarations: OWNERS,
-        consumer: WHILE_REFILLS,
-        code: NO_CODE,
-    });
-    cases.push(Case {
-        name: "while-leaves",
-        declarations: OWNERS,
-        consumer: WHILE_LEAVES,
-        code: NO_CODE,
-    });
-    for i in 0..cases.len() {
-        if let Option::Some(case) = cases.try_get(i) {
-            let source = join(in case.declarations, in case.consumer);
-            let package = package_of(in directory.as_str(), in case.name, in source.as_str());
-            check(inout context, in directory.as_str(), in package.as_str(), in case);
-        }
-    }
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-reads",
+        in OWNERS,
+        in READS,
+        in NO_CODE,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-moves-into-struct",
+        in OWNERS,
+        in MOVES_INTO_STRUCT,
+        in MOVE_OF_BORROWED,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-moves-into-local",
+        in OWNERS,
+        in MOVES_INTO_LOCAL,
+        in MOVE_OF_BORROWED,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-moves-by-match",
+        in OWNERS,
+        in MOVES_BY_MATCH,
+        in MOVE_OF_BORROWED,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-moves-from-temporary",
+        in OWNERS,
+        in MOVES_FROM_TEMPORARY,
+        in MOVE_OF_BORROWED,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-reads-fields",
+        in OWNERS,
+        in READS_FIELDS,
+        in NO_CODE,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "loop-moves-a-field",
+        in OWNERS,
+        in MOVES_FIELD,
+        in MOVE_OF_BORROWED,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "while-moves",
+        in OWNERS,
+        in WHILE_MOVES,
+        in MOVED_IN_LOOP,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "while-refills",
+        in OWNERS,
+        in WHILE_REFILLS,
+        in NO_CODE,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
+        in "while-leaves",
+        in OWNERS,
+        in WHILE_LEAVES,
+        in NO_CODE,
+    );
 }

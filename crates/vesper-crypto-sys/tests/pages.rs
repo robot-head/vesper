@@ -4,7 +4,7 @@
 use std::sync::Mutex;
 
 use vesper_crypto_sys::pages::*;
-use vesper_crypto_sys::{LENGTH, OK, live_handles};
+use vesper_crypto_sys::{FAILED, LENGTH, OK, live_handles};
 
 /// The live-handle counters are process-wide, so tests that read them run
 /// one at a time.
@@ -23,6 +23,21 @@ fn new_pages(len: u64, require_lock: u32) -> (*mut Pages, [u8; PAGES_FAIL_LEN]) 
 
 fn fail_kind(fail: &[u8; PAGES_FAIL_LEN]) -> u32 {
     u32::from_le_bytes(fail[..FAIL_KIND_BYTES].try_into().unwrap())
+}
+
+#[test]
+fn missing_handles_leave_buffers_untouched() {
+    let p = std::ptr::null_mut();
+    let mut out = [0xaa; SECRET_LEN];
+    // SAFETY: null handles are allowed and the buffer is live.
+    unsafe {
+        assert_eq!(vcr_pages_info(p, INFO_LEN), 0);
+        assert_eq!(vcr_pages_all_zero(p), 0);
+        assert_eq!(vcr_pages_read(p, 0, out.as_mut_ptr(), out.len()), FAILED);
+        assert_eq!(vcr_pages_write(p, 0, out.as_ptr(), out.len()), FAILED);
+        assert_eq!(vcr_pages_wipe(p), FAILED);
+    }
+    assert_eq!(out, [0xaa; SECRET_LEN]);
 }
 
 #[test]
@@ -61,6 +76,10 @@ fn out_of_range_copies_are_refused_untouched() {
     let (p, _) = new_pages(SECRET_LEN as u64, 0);
     let ones = [0xffu8; SECRET_LEN];
     unsafe {
+        assert_eq!(vcr_pages_write(p, 0, std::ptr::null(), 1), LENGTH);
+        assert_eq!(vcr_pages_read(p, 0, std::ptr::null_mut(), 1), LENGTH);
+        assert_eq!(vcr_pages_write(p, 0, std::ptr::null(), 0), OK);
+        assert_eq!(vcr_pages_read(p, 0, std::ptr::null_mut(), 0), OK);
         assert_eq!(vcr_pages_write(p, 1, ones.as_ptr(), ones.len()), LENGTH);
         assert_eq!(vcr_pages_write(p, u64::MAX, ones.as_ptr(), 1), LENGTH);
         assert_eq!(

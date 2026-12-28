@@ -1,0 +1,1180 @@
+// Module loops of @vesper/backend-checks (see lib.ves): the trip counts of the
+// loops of an emitted function, for the realtime verifier.
+//
+// A loop has a known bound when it has one entry (its header) and an exit test
+// that every iteration passes through, comparing a counter with a constant:
+// the counter is a header parameter plus a constant, and every back edge moves
+// that parameter by a nonzero constant step in one direction. The arithmetic is
+// modular at the counter's width, so the test must fail before the counter can
+// wrap around. A loop inside another is checked again with the outer back edges
+// removed. Any other cycle has no known bound.
+
+use @vesper/check-data::util::{SRCLOC_NONE, n32, srcloc_source};
+// `I_COND` of `icmp` and `icmp_imm` holds Cranelift's `IntCC` code.
+use @vesper/cranelift-native::machine::{
+    CC_EQ,
+    CC_NE,
+    CC_SGE,
+    CC_SGT,
+    CC_SLE,
+    CC_SLT,
+    CC_UGE,
+    CC_UGT,
+    CC_ULE,
+    CC_ULT,
+};
+use self::input::{
+    B_INSTS,
+    B_NINSTS,
+    B_NPARAMS,
+    B_PARAMS,
+    Cx,
+    DEST_ARG_WORDS,
+    DEST_HEADER_WORDS,
+    F_NBLOCKS,
+    F_NVALS,
+    I_COND,
+    I_DESTS,
+    I_HAS_LOC,
+    I_IMM,
+    I_LOC,
+    I_OPNAME,
+    TYPE_FIELD_MASK,
+    TYPE_FLOAT_SHIFT,
+    TYPE_LANES_SHIFT,
+    V_DEF,
+    V_RESOLVED,
+    V_TYPE,
+    arg,
+    block_row,
+    ent_row,
+    fw,
+    iw,
+    nargs,
+    pw,
+    val,
+};
+use self::ops::BA_VALUE;
+use self::util::{NONE, dv, filled, g, intern_str, st};
+
+// The widest counter the u64 arithmetic here holds.
+const MAX_WIDTH: u64 = 64;
+
+// How a compared value extends the counter's bits.
+enum Extension: _ {
+    None,
+    Zero,
+    Sign,
+}
+
+// The opcode names the analysis tells apart, as interned symbols.
+copy struct Ops {
+    iconst: u64,
+    iadd: u64,
+    isub: u64,
+    iadd_imm: u64,
+    uextend: u64,
+    sextend: u64,
+    ireduce: u64,
+    select: u64,
+    icmp: u64,
+    icmp_imm: u64,
+    brif: u64,
+}
+
+fn ops_new(inout ctx.{names}: Cx) -> Ops {
+    Ops {
+        iconst: intern_str(inout ctx.names, "iconst"),
+        iadd: intern_str(inout ctx.names, "iadd"),
+        isub: intern_str(inout ctx.names, "isub"),
+        iadd_imm: intern_str(inout ctx.names, "iadd_imm"),
+        uextend: intern_str(inout ctx.names, "uextend"),
+        sextend: intern_str(inout ctx.names, "sextend"),
+        ireduce: intern_str(inout ctx.names, "ireduce"),
+        select: intern_str(inout ctx.names, "select"),
+        icmp: intern_str(inout ctx.names, "icmp"),
+        icmp_imm: intern_str(inout ctx.names, "icmp_imm"),
+        brif: intern_str(inout ctx.names, "brif"),
+    }
+}
+
+// Edges (EDGE_WORDS): source block, destination block, the destination's
+// record in `pool`. A block's edges are contiguous, from `first[block]`.
+const EDGE_WORDS: u64 = 3;
+const EDGE_TO: u64 = 1;
+const EDGE_DEST: u64 = 2;
+
+// The state of one value in a memoised walk.
+enum Visit: _ {
+    New,
+    Open,
+    Known,
+    Failed,
+}
+
+// A function's control-flow graph, the block parameters that define values,
+// and the memo of the current step walk.
+struct Flow {
+    func: u64,
+    blocks: u64,
+    edges: ChunkSeq[u64],
+    first: ChunkSeq[u64],
+    reached: ChunkSeq[u64],
+    // per value: the block it is a parameter of, plus one, and its position
+    owner: ChunkSeq[u64],
+    position: ChunkSeq[u64],
+    // per block: whether it belongs to the loop being checked
+    member: ChunkSeq[u64],
+    // per value: Visit, and the least and greatest step of a known one
+    state: ChunkSeq[u64],
+    low: ChunkSeq[u64],
+    high: ChunkSeq[u64],
+    // per value: Visit, and the constant of a known one
+    constant_state: ChunkSeq[u64],
+    constants: ChunkSeq[u64],
+}
+
+fn flow_new(in ctx: Cx, func: u64) -> Flow {
+    let blocks = fw(in ctx, func, F_NBLOCKS);
+    let values = fw(in ctx, func, F_NVALS);
+    let mut edges: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut first: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut owner = filled(values, 0);
+    let mut position = filled(values, 0);
+    for blk in 0..blocks {
+        first.push(edges.len() / EDGE_WORDS);
+        let params_at = block_row(in ctx, func, blk, B_PARAMS);
+        for k in 0..block_row(in ctx, func, blk, B_NPARAMS) {
+            let v = pw(in ctx, params_at +% k);
+            st(inout owner, v, blk +% 1);
+            st(inout position, v, k);
+        }
+        let count = block_row(in ctx, func, blk, B_NINSTS);
+        if count > 0 {
+            let row = block_row(in ctx, func, blk, B_INSTS) +% (count -% 1);
+            let mut dest_at = iw(in ctx, row, I_DESTS);
+            for j in 0..iw(in ctx, row, I_DESTS +% 1) {
+                edges.push(blk);
+                edges.push(pw(in ctx, dest_at));
+                edges.push(dest_at);
+                dest_at = dest_at
+                    +% (DEST_HEADER_WORDS +% (pw(in ctx, dest_at +% 1) *% DEST_ARG_WORDS));
+            }
+        }
+    }
+    first.push(edges.len() / EDGE_WORDS);
+    let mut reached = filled(blocks, 0);
+    let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if blocks > 0 {
+        st(inout reached, 0, 1);
+        queue.push(0);
+    }
+    let mut at: u64 = 0;
+    loop {
+        if at >= queue.len() {
+            break;
+        }
+        let blk = g(in queue, at);
+        at = at +% 1;
+        for e in g(in first, blk)..g(in first, blk +% 1) {
+            let to = g(in edges, (e *% EDGE_WORDS) +% EDGE_TO);
+            if g(in reached, to) == 0 {
+                st(inout reached, to, 1);
+                queue.push(to);
+            }
+        }
+    }
+    Flow {
+        func,
+        blocks,
+        edges,
+        first,
+        reached,
+        owner,
+        position,
+        member: filled(blocks, 0),
+        state: filled(values, Visit::New),
+        low: filled(values, 0),
+        high: filled(values, 0),
+        constant_state: filled(values, Visit::New),
+        constants: filled(values, 0),
+    }
+}
+
+// ----- values ---------------------------------------------------------------
+
+// The value `v` stands for, through aliases.
+fn canonical(in ctx: Cx, in flow: Flow, v: u64) -> u64 {
+    val(in ctx, flow.func, v, V_RESOLVED)
+}
+
+// The bits of `v`'s integer type, or 0 for any other type.
+fn width(in ctx: Cx, in flow: Flow, v: u64) -> u64 {
+    let ty = val(in ctx, flow.func, v, V_TYPE);
+    let lanes = wrapping_shr_u64(ty, TYPE_LANES_SHIFT) & TYPE_FIELD_MASK;
+    let bits = ty & TYPE_FIELD_MASK;
+    if lanes != 1 || wrapping_shr_u64(ty, TYPE_FLOAT_SHIFT) != 0 || bits > MAX_WIDTH {
+        return 0;
+    }
+    bits
+}
+
+// The instruction row that defines `v`, or NONE for a block parameter.
+fn definition(in ctx: Cx, in flow: Flow, v: u64) -> u64 {
+    let def = val(in ctx, flow.func, v, V_DEF);
+    if def == 0 {
+        NONE
+    } else {
+        ent_row(in ctx, flow.func, def -% 1)
+    }
+}
+
+fn mask(bits: u64) -> u64 {
+    if bits >= MAX_WIDTH {
+        NONE
+    } else {
+        wrapping_shl_u64(1, wrapping_u32(bits)) -% 1
+    }
+}
+
+fn sign_bit(bits: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(bits -% 1))
+}
+
+fn sign_extend(value: u64, from: u64, to: u64) -> u64 {
+    let sign = sign_bit(from);
+    ((value ^ sign) -% sign) & mask(to)
+}
+
+// The argument edge `e` passes to parameter `k` of its destination, or NONE
+// when it passes none that is a value.
+fn edge_arg(in ctx: Cx, in flow: Flow, e: u64, k: u64) -> u64 {
+    let dest_at = g(in flow.edges, (e *% EDGE_WORDS) +% EDGE_DEST);
+    if k >= pw(in ctx, dest_at +% 1) {
+        return NONE;
+    }
+    let at = dest_at +% (DEST_HEADER_WORDS +% (k *% DEST_ARG_WORDS));
+    if pw(in ctx, at) != BA_VALUE {
+        return NONE;
+    }
+    canonical(in ctx, in flow, pw(in ctx, at +% 1))
+}
+
+fn edge_from(in flow: Flow, e: u64) -> u64 {
+    g(in flow.edges, e *% EDGE_WORDS)
+}
+
+fn edge_to(in flow: Flow, e: u64) -> u64 {
+    g(in flow.edges, (e *% EDGE_WORDS) +% EDGE_TO)
+}
+
+// The constant `v` always holds, in the low bits of its type. Each value is
+// resolved once: values share operands, and a value met again while it is
+// being resolved is on a cycle and holds no constant.
+fn constant(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
+    let state = g(in flow.constant_state, v);
+    if state == Visit::Known {
+        return Option::Some(g(in flow.constants, v));
+    }
+    if state != Visit::New {
+        return Option::None;
+    }
+    st(inout flow.constant_state, v, Visit::Open);
+    let found = constant_of(in ctx, inout flow, in ops, v);
+    match found {
+        Option::Some(x) => {
+            st(inout flow.constant_state, v, Visit::Known);
+            st(inout flow.constants, v, x);
+        },
+        Option::None => st(inout flow.constant_state, v, Visit::Failed),
+    }
+    found
+}
+
+fn constant_of(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
+    let bits = width(in ctx, in flow, v);
+    if bits == 0 {
+        return Option::None;
+    }
+    let row = definition(in ctx, in flow, v);
+    if row == NONE {
+        return param_constant(in ctx, inout flow, in ops, v);
+    }
+    let op = iw(in ctx, row, I_OPNAME);
+    if op == ops.iconst {
+        return Option::Some(iw(in ctx, row, I_IMM) & mask(bits));
+    }
+    if nargs(in ctx, row) == 0 {
+        return Option::None;
+    }
+    let a = canonical(in ctx, in flow, arg(in ctx, row, 0));
+    let x = constant(in ctx, inout flow, in ops, a)?;
+    if op == ops.uextend || op == ops.ireduce {
+        return Option::Some(x & mask(bits));
+    }
+    if op == ops.sextend {
+        return Option::Some(sign_extend(x, width(in ctx, in flow, a), bits));
+    }
+    if op == ops.iadd_imm {
+        return Option::Some((x +% iw(in ctx, row, I_IMM)) & mask(bits));
+    }
+    if (op == ops.iadd || op == ops.isub) && nargs(in ctx, row) > 1 {
+        let b = canonical(in ctx, in flow, arg(in ctx, row, 1));
+        let y = constant(in ctx, inout flow, in ops, b)?;
+        let sum = if op == ops.iadd { x +% y } else { x -% y };
+        return Option::Some(sum & mask(bits));
+    }
+    Option::None
+}
+
+// The constant every branch into `v`'s block passes for the parameter `v`.
+fn param_constant(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
+    let owner = g(in flow.owner, v);
+    if owner == 0 {
+        return Option::None;
+    }
+    let k = g(in flow.position, v);
+    let mut found: Option[u64] = Option::None;
+    let mut ok = true;
+    for e in 0..flow.edges.len() / EDGE_WORDS {
+        if edge_to(in flow, e) != owner -% 1 || g(in flow.reached, edge_from(in flow, e)) == 0 {
+            continue;
+        }
+        let passed = edge_arg(in ctx, in flow, e, k);
+        if passed == v {
+            continue;
+        }
+        if passed == NONE {
+            ok = false;
+            break;
+        }
+        match constant(in ctx, inout flow, in ops, passed) {
+            Option::Some(x) => {
+                if found != Option::None && found != Option::Some(x) {
+                    ok = false;
+                    break;
+                }
+                found = Option::Some(x);
+            },
+            Option::None => {
+                ok = false;
+                break;
+            },
+        }
+    }
+    if ok { found } else { Option::None }
+}
+
+// ----- steps ------------------------------------------------------------------
+
+// The amounts `v - base` can take modulo `2^bits`, as the least and greatest
+// of them in signed order: each is held with the sign bit flipped, so unsigned
+// comparison orders them. `ok` is false when `v` is not `base` plus constants.
+copy struct Steps {
+    ok: bool,
+    low: u64,
+    high: u64,
+}
+
+const NO_STEPS_LOW: u64 = 0;
+
+fn no_steps() -> Steps {
+    Steps { ok: false, low: NO_STEPS_LOW, high: NO_STEPS_LOW }
+}
+
+fn shifted(steps: Steps, by: u64, bits: u64) -> Steps {
+    if !steps.ok {
+        return steps;
+    }
+    let low = (steps.low +% by) & mask(bits);
+    let high = (steps.high +% by) & mask(bits);
+    if high < low || (high -% low) != (steps.high -% steps.low) {
+        return no_steps();
+    }
+    Steps { ok: true, low, high }
+}
+
+fn joined(a: Steps, b: Steps) -> Steps {
+    if !a.ok || !b.ok {
+        return no_steps();
+    }
+    Steps {
+        ok: true,
+        low: if a.low < b.low { a.low } else { b.low },
+        high: if a.high > b.high { a.high } else { b.high },
+    }
+}
+
+fn steps(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64, base: u64, bits: u64) -> Steps {
+    if v == base {
+        let zero = sign_bit(bits);
+        return Steps { ok: true, low: zero, high: zero };
+    }
+    if width(in ctx, in flow, v) < bits {
+        return no_steps();
+    }
+    let state = g(in flow.state, v);
+    if state == Visit::Known {
+        return Steps { ok: true, low: g(in flow.low, v), high: g(in flow.high, v) };
+    }
+    if state != Visit::New {
+        return no_steps();
+    }
+    st(inout flow.state, v, Visit::Open);
+    let found = steps_of(in ctx, inout flow, in ops, v, base, bits);
+    if found.ok {
+        st(inout flow.state, v, Visit::Known);
+        st(inout flow.low, v, found.low);
+        st(inout flow.high, v, found.high);
+    } else {
+        st(inout flow.state, v, Visit::Failed);
+    }
+    found
+}
+
+fn steps_of(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64, base: u64, bits: u64) -> Steps {
+    let row = definition(in ctx, in flow, v);
+    if row == NONE {
+        return param_steps(in ctx, inout flow, in ops, v, base, bits);
+    }
+    let op = iw(in ctx, row, I_OPNAME);
+    if nargs(in ctx, row) == 0 {
+        return no_steps();
+    }
+    let a = canonical(in ctx, in flow, arg(in ctx, row, 0));
+    if op == ops.uextend || op == ops.sextend || op == ops.ireduce {
+        return steps(in ctx, inout flow, in ops, a, base, bits);
+    }
+    if op == ops.iadd_imm {
+        let inner = steps(in ctx, inout flow, in ops, a, base, bits);
+        return shifted(inner, iw(in ctx, row, I_IMM), bits);
+    }
+    if op == ops.select && nargs(in ctx, row) > 2 {
+        let yes = canonical(in ctx, in flow, arg(in ctx, row, 1));
+        let no = canonical(in ctx, in flow, arg(in ctx, row, 2));
+        let first = steps(in ctx, inout flow, in ops, yes, base, bits);
+        let second = steps(in ctx, inout flow, in ops, no, base, bits);
+        return joined(first, second);
+    }
+    if (op == ops.iadd || op == ops.isub) && nargs(in ctx, row) > 1 {
+        let b = canonical(in ctx, in flow, arg(in ctx, row, 1));
+        if let Option::Some(y) = constant(in ctx, inout flow, in ops, b) {
+            let inner = steps(in ctx, inout flow, in ops, a, base, bits);
+            let by = if op == ops.iadd { y } else { 0 -% y };
+            return shifted(inner, by, bits);
+        }
+        if op == ops.iadd {
+            if let Option::Some(x) = constant(in ctx, inout flow, in ops, a) {
+                let inner = steps(in ctx, inout flow, in ops, b, base, bits);
+                return shifted(inner, x, bits);
+            }
+        }
+    }
+    no_steps()
+}
+
+// The steps of a parameter other than `base`: of every value passed to it. It
+// must belong to a block of the loop below the header `base` belongs to, so
+// that every branch into it is part of the same iteration.
+fn param_steps(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64, base: u64, bits: u64) -> Steps {
+    let owner = g(in flow.owner, v);
+    if owner == 0 {
+        return no_steps();
+    }
+    let blk = owner -% 1;
+    if owner == g(in flow.owner, base) || g(in flow.member, blk) != 1 {
+        return no_steps();
+    }
+    let k = g(in flow.position, v);
+    let mut found = no_steps();
+    for e in 0..flow.edges.len() / EDGE_WORDS {
+        if edge_to(in flow, e) != owner -% 1 || g(in flow.reached, edge_from(in flow, e)) == 0 {
+            continue;
+        }
+        let passed = edge_arg(in ctx, in flow, e, k);
+        if passed == v {
+            continue;
+        }
+        if passed == NONE {
+            return no_steps();
+        }
+        let next = steps(in ctx, inout flow, in ops, passed, base, bits);
+        found = if found.ok { joined(found, next) } else { next };
+        if !found.ok {
+            return found;
+        }
+    }
+    found
+}
+
+fn steps_from(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64, base: u64, bits: u64) -> Steps {
+    for i in 0..flow.state.len() {
+        st(inout flow.state, i, Visit::New);
+    }
+    steps(in ctx, inout flow, in ops, v, base, bits)
+}
+
+// ----- exit tests --------------------------------------------------------------
+
+fn negated(cc: u64) -> u64 {
+    if cc == CC_EQ {
+        CC_NE
+    } else if cc == CC_NE {
+        CC_EQ
+    } else if cc == CC_SLT {
+        CC_SGE
+    } else if cc == CC_SGE {
+        CC_SLT
+    } else if cc == CC_SGT {
+        CC_SLE
+    } else if cc == CC_SLE {
+        CC_SGT
+    } else if cc == CC_ULT {
+        CC_UGE
+    } else if cc == CC_UGE {
+        CC_ULT
+    } else if cc == CC_UGT {
+        CC_ULE
+    } else {
+        CC_UGT
+    }
+}
+
+// The condition with its operands exchanged.
+fn swapped(cc: u64) -> u64 {
+    if cc == CC_SLT {
+        CC_SGT
+    } else if cc == CC_SGT {
+        CC_SLT
+    } else if cc == CC_SGE {
+        CC_SLE
+    } else if cc == CC_SLE {
+        CC_SGE
+    } else if cc == CC_ULT {
+        CC_UGT
+    } else if cc == CC_UGT {
+        CC_ULT
+    } else if cc == CC_UGE {
+        CC_ULE
+    } else if cc == CC_ULE {
+        CC_UGE
+    } else {
+        cc
+    }
+}
+
+fn is_signed(cc: u64) -> bool {
+    cc == CC_SLT || cc == CC_SGE || cc == CC_SGT || cc == CC_SLE
+}
+
+// The test `counter cc limit` under which a loop goes on. The counter is the
+// header parameter at `index` plus `offset`, in `bits` bits. `limit` is held in
+// the order the test uses: a signed one with the sign bit flipped, and then
+// `bias` is that bit.
+copy struct Test {
+    index: u64,
+    offset: u64,
+    bits: u64,
+    cc: u64,
+    limit: u64,
+    bias: u64,
+}
+
+// `x` as a counter of the loop at `header`, compared with the constant `limit`.
+fn counter_test(
+    in ctx: Cx,
+    inout flow: Flow,
+    in ops: Ops,
+    header: u64,
+    x: u64,
+    cc: u64,
+    limit: u64,
+) -> Option[Test] {
+    let wide = width(in ctx, in flow, x);
+    let mut core = x;
+    let mut extension: u64 = Extension::None;
+    loop {
+        let row = definition(in ctx, in flow, core);
+        if row == NONE {
+            break;
+        }
+        let op = iw(in ctx, row, I_OPNAME);
+        if op != ops.uextend && op != ops.sextend {
+            break;
+        }
+        let next = if op == ops.uextend {
+            Extension::Zero
+        } else {
+            Extension::Sign
+        };
+        if extension == Extension::Zero && next == Extension::Sign {
+            return Option::None;
+        }
+        if extension != Extension::Zero || next == Extension::Zero {
+            extension = next;
+        }
+        core = canonical(in ctx, in flow, arg(in ctx, row, 0));
+    }
+    let bits = width(in ctx, in flow, core);
+    if bits == 0 || wide == 0 {
+        return Option::None;
+    }
+    let mut narrow = limit;
+    let mut signed = is_signed(cc);
+    if extension == Extension::Zero {
+        // A negative limit of a signed test is above every counter too.
+        if limit > mask(bits) {
+            return Option::None;
+        }
+        if signed {
+            signed = false;
+        }
+    } else if extension == Extension::Sign {
+        if (!signed && cc != CC_EQ && cc != CC_NE)
+            || sign_extend(limit & mask(bits), bits, wide) != limit
+        {
+            return Option::None;
+        }
+        narrow = limit & mask(bits);
+    }
+    let bias = if signed { sign_bit(bits) } else { 0 };
+    let order = if !signed && is_signed(cc) {
+        // The signed condition of a zero-extended counter orders unsigned.
+        if cc == CC_SLT {
+            CC_ULT
+        } else if cc == CC_SGE {
+            CC_UGE
+        } else if cc == CC_SGT {
+            CC_UGT
+        } else {
+            CC_ULE
+        }
+    } else {
+        cc
+    };
+    let params_at = block_row(in ctx, flow.func, header, B_PARAMS);
+    for index in 0..block_row(in ctx, flow.func, header, B_NPARAMS) {
+        let p = pw(in ctx, params_at +% index);
+        if width(in ctx, in flow, p) < bits {
+            continue;
+        }
+        let found = steps_from(in ctx, inout flow, in ops, core, p, bits);
+        if found.ok && found.low == found.high {
+            return Option::Some(
+                Test {
+                    index,
+                    offset: found.low ^ sign_bit(bits),
+                    bits,
+                    cc: order,
+                    limit: narrow ^ bias,
+                    bias,
+                },
+            );
+        }
+    }
+    Option::None
+}
+
+// The test under which the loop at `header` goes on past block `blk`, when
+// `blk` ends in a branch that leaves the loop one way.
+fn exit_test(in ctx: Cx, inout flow: Flow, in ops: Ops, header: u64, blk: u64) -> Option[Test] {
+    let first = g(in flow.first, blk);
+    if g(in flow.first, blk +% 1) != (first +% BRIF_DESTS) {
+        return Option::None;
+    }
+    let count = block_row(in ctx, flow.func, blk, B_NINSTS);
+    let row = block_row(in ctx, flow.func, blk, B_INSTS) +% (count -% 1);
+    if iw(in ctx, row, I_OPNAME) != ops.brif || nargs(in ctx, row) == 0 {
+        return Option::None;
+    }
+    let then_inside = g(in flow.member, edge_to(in flow, first)) == 1;
+    let else_inside = g(in flow.member, edge_to(in flow, first +% 1)) == 1;
+    if then_inside == else_inside {
+        return Option::None;
+    }
+    let mut cond = canonical(in ctx, in flow, arg(in ctx, row, 0));
+    let mut def = definition(in ctx, in flow, cond);
+    loop {
+        if def == NONE || iw(in ctx, def, I_OPNAME) != ops.uextend {
+            break;
+        }
+        cond = canonical(in ctx, in flow, arg(in ctx, def, 0));
+        def = definition(in ctx, in flow, cond);
+    }
+    let op = if def == NONE {
+        0
+    } else {
+        iw(in ctx, def, I_OPNAME)
+    };
+    let mut cc = CC_NE;
+    let mut left = cond;
+    let mut right: Option[u64] = Option::Some(0);
+    let mut flipped: Option[(u64, u64)] = Option::None;
+    if op == ops.icmp_imm {
+        cc = iw(in ctx, def, I_COND);
+        left = canonical(in ctx, in flow, arg(in ctx, def, 0));
+        right = Option::Some(iw(in ctx, def, I_IMM) & mask(width(in ctx, in flow, left)));
+    } else if op == ops.icmp {
+        cc = iw(in ctx, def, I_COND);
+        left = canonical(in ctx, in flow, arg(in ctx, def, 0));
+        let other = canonical(in ctx, in flow, arg(in ctx, def, 1));
+        right = constant(in ctx, inout flow, in ops, other);
+        if let Option::Some(k) = constant(in ctx, inout flow, in ops, left) {
+            flipped = Option::Some((other, k));
+        }
+    }
+    if let Option::Some(limit) = right {
+        let go_on = if then_inside { cc } else { negated(cc) };
+        if let Option::Some(test) = counter_test(
+            in ctx,
+            inout flow,
+            in ops,
+            header,
+            left,
+            go_on,
+            limit,
+        ) {
+            return Option::Some(test);
+        }
+    }
+    match flipped {
+        Option::Some((x, limit)) => {
+            let turned = swapped(cc);
+            let go_on = if then_inside { turned } else { negated(turned) };
+            counter_test(in ctx, inout flow, in ops, header, x, go_on, limit)
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The destinations of `brif`.
+const BRIF_DESTS: u64 = 2;
+
+// Whether every path of the loop from `header` back to it passes `blk`.
+fn on_every_cycle(in flow: Flow, header: u64, blk: u64) -> bool {
+    if blk == header {
+        return true;
+    }
+    let mut seen = filled(flow.blocks, 0);
+    let mut queue: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    queue.push(header);
+    let mut at: u64 = 0;
+    loop {
+        if at >= queue.len() {
+            break;
+        }
+        let from = g(in queue, at);
+        at = at +% 1;
+        for e in g(in flow.first, from)..g(in flow.first, from +% 1) {
+            let to = edge_to(in flow, e);
+            if to == header {
+                return false;
+            }
+            if to != blk && g(in flow.member, to) == 1 && g(in seen, to) == 0 {
+                st(inout seen, to, 1);
+                queue.push(to);
+            }
+        }
+    }
+    true
+}
+
+// The most times `test` can pass in one run of the loop at `header`, or None
+// when nothing bounds it.
+fn passes(in ctx: Cx, inout flow: Flow, in ops: Ops, header: u64, test: Test) -> Option[u64] {
+    let params_at = block_row(in ctx, flow.func, header, B_PARAMS);
+    let param = pw(in ctx, params_at +% test.index);
+    let top = mask(test.bits);
+    let zero = sign_bit(test.bits);
+    // The steps of the back edges, and the initial values of the entries.
+    let mut moves = no_steps();
+    let mut inits: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut any_unknown = header == 0;
+    for e in 0..flow.edges.len() / EDGE_WORDS {
+        let from = edge_from(in flow, e);
+        if edge_to(in flow, e) != header || g(in flow.reached, from) == 0 {
+            continue;
+        }
+        let passed = edge_arg(in ctx, in flow, e, test.index);
+        if passed == NONE {
+            return Option::None;
+        }
+        if g(in flow.member, from) == 1 {
+            let next = steps_from(in ctx, inout flow, in ops, passed, param, test.bits);
+            moves = if moves.ok { joined(moves, next) } else { next };
+            if !moves.ok {
+                return Option::None;
+            }
+        } else {
+            match constant(in ctx, inout flow, in ops, passed) {
+                Option::Some(x) => inits.push(((x +% test.offset) & top) ^ test.bias),
+                Option::None => {
+                    any_unknown = true;
+                },
+            }
+        }
+    }
+    if !moves.ok {
+        return Option::None;
+    }
+    let up = moves.low > zero;
+    if !up && moves.high >= zero {
+        return Option::None;
+    }
+    // A counter that goes down is checked as its complement, which goes up.
+    let small = if up {
+        moves.low -% zero
+    } else {
+        zero -% moves.high
+    };
+    let large = if up {
+        moves.high -% zero
+    } else {
+        zero -% moves.low
+    };
+    let limit = if up { test.limit } else { top -% test.limit };
+    let cc = if up { test.cc } else { swapped(test.cc) };
+    let below = cc == CC_ULT || cc == CC_SLT;
+    let at_most = cc == CC_ULE || cc == CC_SLE;
+    if any_unknown {
+        // Only an unsigned counter that goes up to a limit is bounded from
+        // every start.
+        if !up || test.bias != 0 || !(below || at_most) {
+            return Option::None;
+        }
+        inits.push(0);
+    }
+    let mut most: u64 = 0;
+    for raw in inits.as_slice() {
+        let start = if up { raw } else { top -% raw };
+        let count = if cc == CC_EQ {
+            1
+        } else if cc == CC_NE {
+            if small != large || start > limit || dv_rem(limit -% start, small) != 0 {
+                return Option::None;
+            }
+            dv(limit -% start, small)
+        } else if below || at_most {
+            if at_most && limit == top {
+                return Option::None;
+            }
+            let end = if at_most { limit +% 1 } else { limit };
+            if end == 0 || start >= end {
+                0
+            } else {
+                // A step from below `end` must not wrap around.
+                if large > (top -% (end -% 1)) {
+                    return Option::None;
+                }
+                dv((end -% start) -% 1, small) +% 1
+            }
+        } else {
+            return Option::None;
+        };
+        if count > most {
+            most = count;
+        }
+    }
+    Option::Some(most)
+}
+
+fn dv_rem(a: u64, b: u64) -> u64 {
+    a -% (dv(a, b) *% b)
+}
+
+// The most iterations of the loop `body` with header `header`, or None.
+fn trips(
+    in ctx: Cx,
+    inout flow: Flow,
+    in ops: Ops,
+    header: u64,
+    in body: ChunkSeq[u64],
+) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
+    for blk in body.as_slice() {
+        let test = match exit_test(in ctx, inout flow, in ops, header, blk) {
+            Option::Some(test) => test,
+            Option::None => continue,
+        };
+        if !on_every_cycle(in flow, header, blk) {
+            continue;
+        }
+        let count = match passes(in ctx, inout flow, in ops, header, test) {
+            Option::Some(count) => count,
+            Option::None => continue,
+        };
+        // A test below the header lets one more iteration start than it passes,
+        // and that one must still fit in a `u64`.
+        if blk != header && count == NONE {
+            continue;
+        }
+        let total = if blk == header { count } else { count +% 1 };
+        best = match best {
+            Option::Some(other) => Option::Some(if total < other { total } else { other }),
+            Option::None => Option::Some(total),
+        };
+    }
+    best
+}
+
+// ----- loops ---------------------------------------------------------------
+
+// The strongly connected components of `body` without the edges into `cut`,
+// each written to `found` as its size and its blocks (Tarjan, iterative).
+fn components(in flow: Flow, in body: ChunkSeq[u64], cut: u64, inout found: ChunkSeq[u64]) {
+    let mut inside = filled(flow.blocks, 0);
+    for blk in body.as_slice() {
+        st(inout inside, blk, 1);
+    }
+    let mut index = filled(flow.blocks, 0);
+    let mut lowest = filled(flow.blocks, 0);
+    let mut open = filled(flow.blocks, 0);
+    let mut stack: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // (block, next edge)
+    let mut path: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut next: u64 = 1;
+    for root in body.as_slice() {
+        if g(in index, root) != 0 {
+            continue;
+        }
+        path.push(root);
+        path.push(g(in flow.first, root));
+        st(inout index, root, next);
+        st(inout lowest, root, next);
+        st(inout open, root, 1);
+        stack.push(root);
+        next = next +% 1;
+        loop {
+            let top = path.len();
+            if top == 0 {
+                break;
+            }
+            let blk = g(in path, top -% PATH_FRAME_WORDS);
+            let e = g(in path, top -% 1);
+            if e < g(in flow.first, blk +% 1) {
+                st(inout path, top -% 1, e +% 1);
+                let to = edge_to(in flow, e);
+                if to == cut || g(in inside, to) == 0 {
+                    continue;
+                }
+                if g(in index, to) == 0 {
+                    path.push(to);
+                    path.push(g(in flow.first, to));
+                    st(inout index, to, next);
+                    st(inout lowest, to, next);
+                    st(inout open, to, 1);
+                    stack.push(to);
+                    next = next +% 1;
+                } else if g(in open, to) == 1 && g(in index, to) < g(in lowest, blk) {
+                    st(inout lowest, blk, g(in index, to));
+                }
+                continue;
+            }
+            path.truncate(top -% PATH_FRAME_WORDS);
+            if !path.is_empty() {
+                let parent = g(in path, path.len() -% PATH_FRAME_WORDS);
+                if g(in lowest, blk) < g(in lowest, parent) {
+                    st(inout lowest, parent, g(in lowest, blk));
+                }
+            }
+            if g(in lowest, blk) == g(in index, blk) {
+                let size_at = found.len();
+                found.push(0);
+                loop {
+                    let member = g(in stack, stack.len() -% 1);
+                    stack.truncate(stack.len() -% 1);
+                    st(inout open, member, 0);
+                    found.push(member);
+                    if member == blk {
+                        break;
+                    }
+                }
+                st(inout found, size_at, found.len() -% (size_at +% 1));
+            }
+        }
+    }
+}
+
+const PATH_FRAME_WORDS: u64 = 2;
+
+// Whether block `blk` has an edge to itself that `cut` does not remove.
+fn self_edge(in flow: Flow, blk: u64, cut: u64) -> bool {
+    if blk == cut {
+        return false;
+    }
+    for e in g(in flow.first, blk)..g(in flow.first, blk +% 1) {
+        if edge_to(in flow, e) == blk {
+            return true;
+        }
+    }
+    false
+}
+
+// What the loops of a function amount to.
+pub copy struct LoopBound {
+    // Whether every loop that needs a bound has one.
+    pub bounded: bool,
+    // The product of the trip counts along the deepest nest of loops.
+    pub iterations: u64,
+    // The header of the loop without a bound, or of that nest; NONE if no
+    // loop needed one.
+    pub header: u64,
+}
+
+// The trip count of a nest, or none when it does not fit in a `u64`.
+fn nest_product(a: u64, b: u64) -> Option[u64] {
+    if a != 0 && b > dv(NONE, a) {
+        return Option::None;
+    }
+    Option::Some(a *% b)
+}
+
+// Bounds the loops of function `func`. With `marked`, only the loops with a
+// back edge from a block that `marked` holds need a bound.
+pub fn loop_bound(inout ctx: Cx, func: u64, in marked: ChunkSeq[u64]) -> LoopBound {
+    let ops = ops_new(inout ctx);
+    let mut flow = flow_new(in ctx, func);
+    let mut result = LoopBound { bounded: true, iterations: 0, header: NONE };
+    // Regions still to split, each a header (the cut), a product and its
+    // blocks, the last one first.
+    let mut headers: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut products: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bodies: ChunkSeq[ChunkSeq[u64]] = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut all: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for blk in 0..flow.blocks {
+        if g(in flow.reached, blk) == 1 {
+            all.push(blk);
+        }
+    }
+    headers.push(NONE);
+    products.push(1);
+    bodies.push(sink all);
+    loop {
+        let body = match bodies.pop() {
+            Option::Some(body) => body,
+            Option::None => break,
+        };
+        let cut = headers.pop().unwrap_or(NONE);
+        let product = products.pop().unwrap_or(1);
+        let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        components(in flow, in body, cut, inout found);
+        let mut at: u64 = 0;
+        loop {
+            if at >= found.len() {
+                break;
+            }
+            let size = g(in found, at);
+            let mut component: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for k in 0..size {
+                component.push(g(in found, at +% (1 +% k)));
+            }
+            at = at +% (1 +% size);
+            if size == 1 && !self_edge(in flow, g(in component, 0), cut) {
+                continue;
+            }
+            for i in 0..flow.blocks {
+                st(inout flow.member, i, 0);
+            }
+            for blk in component.as_slice() {
+                st(inout flow.member, blk, 1);
+            }
+            // The blocks that enter the component from outside it, and whether
+            // a marked block branches back to one of them.
+            let mut entered = filled(flow.blocks, 0);
+            if g(in flow.member, 0) == 1 {
+                st(inout entered, 0, 1);
+            }
+            for e in 0..flow.edges.len() / EDGE_WORDS {
+                let from = edge_from(in flow, e);
+                if g(in flow.reached, from) == 1 && g(in flow.member, from) == 0 {
+                    st(inout entered, edge_to(in flow, e), 1);
+                }
+            }
+            let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for blk in component.as_slice() {
+                if g(in entered, blk) == 1 {
+                    entries.push(blk);
+                }
+            }
+            let header = g(in entries, 0);
+            let reducible = entries.len() == 1;
+            let mut needed = false;
+            for e in 0..flow.edges.len() / EDGE_WORDS {
+                let from = edge_from(in flow, e);
+                if g(in flow.member, from) == 1
+                    && g(in marked, from) == 1
+                    && (!reducible || edge_to(in flow, e) == header)
+                {
+                    needed = true;
+                }
+            }
+            let count = if reducible {
+                trips(in ctx, inout flow, in ops, header, in component)
+            } else {
+                Option::None
+            };
+            if needed && count == Option::None {
+                return LoopBound { bounded: false, iterations: 0, header };
+            }
+            if !reducible {
+                continue;
+            }
+            let mut within = product;
+            if needed {
+                // A nest too long to count has no bound.
+                within = match nest_product(product, count.unwrap_or(1)) {
+                    Option::Some(nest) => nest,
+                    Option::None => return LoopBound { bounded: false, iterations: 0, header },
+                };
+                if result.header == NONE || within > result.iterations {
+                    result.iterations = within;
+                    result.header = header;
+                }
+            }
+            headers.push(header);
+            products.push(within);
+            bodies.push(sink component);
+        }
+    }
+    result
+}
+
+// The source offset of the loop at `header` plus one, or 0: that of the first
+// located instruction of its header, else of a branch into it.
+pub fn loop_site(in ctx: Cx, func: u64, header: u64) -> u64 {
+    let first = block_row(in ctx, func, header, B_INSTS);
+    for k in 0..block_row(in ctx, func, header, B_NINSTS) {
+        let site = located(in ctx, first +% k);
+        if site != 0 {
+            return site;
+        }
+    }
+    for blk in 0..fw(in ctx, func, F_NBLOCKS) {
+        let count = block_row(in ctx, func, blk, B_NINSTS);
+        if count == 0 {
+            continue;
+        }
+        let row = block_row(in ctx, func, blk, B_INSTS) +% (count -% 1);
+        let mut dest_at = iw(in ctx, row, I_DESTS);
+        for j in 0..iw(in ctx, row, I_DESTS +% 1) {
+            if pw(in ctx, dest_at) == header && located(in ctx, row) != 0 {
+                return located(in ctx, row);
+            }
+            dest_at = dest_at
+                +% (DEST_HEADER_WORDS +% (pw(in ctx, dest_at +% 1) *% DEST_ARG_WORDS));
+        }
+    }
+    0
+}
+
+fn located(in ctx: Cx, row: u64) -> u64 {
+    if iw(in ctx, row, I_HAS_LOC) != 1 {
+        return 0;
+    }
+    let source = srcloc_source(n32(iw(in ctx, row, I_LOC)));
+    if source == SRCLOC_NONE {
+        0
+    } else {
+        widen_u64(source) +% 1
+    }
+}
