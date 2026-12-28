@@ -485,9 +485,35 @@ fn vector_end(in pixels: Slice[u8], from: u64, end: u64, pixel: u32) -> u64
     at
 }
 
+// A 16-lane load shares a single bounds check across the entire group.
+// The first clear bit is the first unequal quadruplet of RGBA8 bytes.
+const WIDE_EQUAL_PIXELS: u64 = 0xffff;
+
+fn wide_end(in pixels: Slice[u8], from: u64, end: u64, pixel: u32) -> u64
+    eff [Isa[Avx512], Fail[RuntimeError]] {
+    let mut at = from;
+    let same = Vec::splat[u32, 16](pixel);
+    while at +% GROUP_BYTES <= end {
+        let group = Vec::load[u32, 16](in pixels, at);
+        let mask = Mask::bitmask(Vec::eq(group, same));
+        if mask != WIDE_EQUAL_PIXELS {
+            return at +% BYTES_PER_PIXEL *% widen_u64(trailing_zeros_u64(mask ^ WIDE_EQUAL_PIXELS));
+        }
+        at = at +% GROUP_BYTES;
+    }
+    at
+}
+
 fn run_end(in pixels: Slice[u8], start: u64, end: u64, pixel: u32) -> u64 {
     let mut at = start;
-    if Isa::supported[Baseline128]() {
+    if Isa::supported[Avx512]() {
+        at = handle Fail[RuntimeError] in {
+            wide_end(in pixels, start, end, pixel)
+        } with {
+            return next => next,
+            raise(_, _) => start,
+        };
+    } else if Isa::supported[Baseline128]() {
         at = handle Fail[RuntimeError] in {
             vector_end(in pixels, start, end, pixel)
         } with {
@@ -501,6 +527,11 @@ fn run_end(in pixels: Slice[u8], start: u64, end: u64, pixel: u32) -> u64 {
     at
 }
 
+// Two maximum DEFLATE copies cover 129 RGBA pixels. The shadow and
+// side margins of a card often repeat exactly on the following row.
+const EDGE_BYTES: u64 = MAX_MATCH +% MAX_MATCH;
+const BOTH_EDGES: u64 = EDGE_BYTES +% EDGE_BYTES;
+
 pub struct PngRows {
     w: Bits,
     width: u64,
@@ -508,59 +539,124 @@ pub struct PngRows {
     dest: u64,
     a: u64,
     b: u64,
+    edges: ChunkSeq[u8],
+    edge_sum: u64,
+    edge_weight: u64,
 }
 
 pub fn begin_png(width: u64, height: u64) -> PngRows {
     let w = begin_stream();
     let n = (width *% BYTES_PER_PIXEL +% 1) *% height;
-    PngRows { w, width, height, dest: 0, a: 1, b: n }
+    PngRows {
+        w,
+        width,
+        height,
+        dest: 0,
+        a: 1,
+        b: n,
+        edges: ChunkSeq::new[u8](),
+        edge_sum: 0,
+        edge_weight: 0,
+    }
+}
+
+// The Adler-32 high sum weights byte i by n-i. Within a run of k
+// identical pixels the average weight of red is n-i-2*(k-1).
+fn encode_span(
+    inout w: Bits,
+    in pixels: Slice[u8],
+    from: u64,
+    end: u64,
+    position: u64,
+    n: u64,
+) -> (u64, u64) {
+    let mut dest = position;
+    let mut at = from;
+    let mut a: u64 = 0;
+    let mut b: u64 = 0;
+    while at < end {
+        let start = at;
+        let pixel = pixels.try_read_u32_le(at).unwrap_or(0);
+        let word = widen_u64(pixel);
+        at = at +% BYTES_PER_PIXEL;
+        if at < end && pixels.try_read_u32_le(at) == Option::Some(pixel) {
+            at = at +% BYTES_PER_PIXEL;
+            at = run_end(in pixels, at, end, pixel);
+        }
+        put_pixel(inout w, word, dest, at -% start);
+        let count = (at -% start) / BYTES_PER_PIXEL;
+        let r = word & BYTE_MASK;
+        let g = wrapping_shr_u64(word, SHIFT_BYTE_1) & BYTE_MASK;
+        let blue = wrapping_shr_u64(word, SHIFT_BYTE_2) & BYTE_MASK;
+        let alpha = wrapping_shr_u64(word, SHIFT_BYTE_3);
+        let sum = r +% g +% blue +% alpha;
+        let offset = g +% (blue *% BLUE_WEIGHT) +% (alpha *% ALPHA_WEIGHT);
+        let weight = n -% dest -% (count -% 1) *% HALF_PIXEL;
+        a = a +% count *% sum;
+        b = b +% count *% (sum *% weight -% offset);
+        dest = dest +% (at -% start);
+    }
+    (a, b)
 }
 
 // Submit complete rows in order. The zero filter byte leaves pixels
-// unchanged. The Adler-32 high sum weights byte i by n-i. Within a run
-// of k identical pixels the average weight of red is n-i-2*(k-1).
-// Reduce per row to bound both accumulators for maximum-size cards.
+// unchanged. Keep the edges across calls so strip height cannot affect
+// a match. Reduce per row to bound both accumulators on large cards.
 pub fn feed_png(sink stream: PngRows, in pixels: Slice[u8], height: u64) -> PngRows {
     let mut rows = stream;
     let stride = rows.width *% BYTES_PER_PIXEL;
-    let n = (stride +% 1) *% rows.height;
-    let mut a = rows.a;
-    let mut b = rows.b;
-    let mut at: u64 = 0;
-    let mut dest = rows.dest;
+    let distance = stride +% 1;
+    let n = distance *% rows.height;
+    let edge = if stride >= BOTH_EDGES && distance <= WINDOW {
+        EDGE_BYTES
+    } else {
+        0
+    };
     let zero = code_at(in rows.w.table.as_slice(), LITERAL_CODES +% UNFILTERED);
     for y in 0..height {
         put_bits(inout rows.w, wrapping_shr_u64(zero, SHIFT_BYTE_1), zero & BYTE_MASK);
-        dest = dest +% 1;
+        let dest = rows.dest +% 1;
+        let at = y *% stride;
         let end = at +% stride;
-        while at < end {
-            let start = at;
-            let pixel = pixels.try_read_u32_le(at).unwrap_or(0);
-            let word = widen_u64(pixel);
-            at = at +% BYTES_PER_PIXEL;
-            if at < end && pixels.try_read_u32_le(at) == Option::Some(pixel) {
-                at = at +% BYTES_PER_PIXEL;
-                at = run_end(in pixels, at, end, pixel);
-            }
-            put_pixel(inout rows.w, word, dest, at -% start);
-            let count = (at -% start) / BYTES_PER_PIXEL;
-            let r = word & BYTE_MASK;
-            let g = wrapping_shr_u64(word, SHIFT_BYTE_1) & BYTE_MASK;
-            let blue = wrapping_shr_u64(word, SHIFT_BYTE_2) & BYTE_MASK;
-            let alpha = wrapping_shr_u64(word, SHIFT_BYTE_3);
-            let sum = r +% g +% blue +% alpha;
-            let offset = g +% (blue *% BLUE_WEIGHT) +% (alpha *% ALPHA_WEIGHT);
-            let weight = n -% dest -% (count -% 1) *% HALF_PIXEL;
-            a = a +% count *% sum;
-            b = b +% count *% (sum *% weight -% offset);
-            dest = dest +% (at -% start);
+        let left = at +% edge;
+        let right = end -% edge;
+        let same = edge != 0
+            && rows.edges.len() == BOTH_EDGES
+            && rows.edges[0..edge].eq(in pixels[at..left])
+            && rows.edges[edge..BOTH_EDGES].eq(in pixels[right..end]);
+        if same {
+            put_match(inout rows.w, MAX_MATCH, distance);
+            put_match(inout rows.w, MAX_MATCH, distance);
+            // Every byte retained its value and moved one row later.
+            rows.edge_weight = rows.edge_weight -% distance *% rows.edge_sum;
+        } else if edge != 0 {
+            let (sum, weight) = encode_span(inout rows.w, in pixels, at, left, dest, n);
+            rows.edge_sum = sum;
+            rows.edge_weight = weight;
         }
-        a = a % ADLER_MOD;
-        b = b % ADLER_MOD;
+        let (a, b) = encode_span(inout rows.w, in pixels, left, right, dest +% edge, n);
+        if same {
+            put_match(inout rows.w, MAX_MATCH, distance);
+            put_match(inout rows.w, MAX_MATCH, distance);
+        } else if edge != 0 {
+            let (sum, weight) = encode_span(
+                inout rows.w,
+                in pixels,
+                right,
+                end,
+                dest +% stride -% edge,
+                n,
+            );
+            rows.edge_sum = rows.edge_sum +% sum;
+            rows.edge_weight = rows.edge_weight +% weight;
+            rows.edges.clear();
+            rows.edges.extend(in pixels[at..left]);
+            rows.edges.extend(in pixels[right..end]);
+        }
+        rows.a = (rows.a +% a +% rows.edge_sum) % ADLER_MOD;
+        rows.b = (rows.b +% b +% rows.edge_weight) % ADLER_MOD;
+        rows.dest = dest +% stride;
     }
-    rows.dest = dest;
-    rows.a = a;
-    rows.b = b;
     rows
 }
 
@@ -627,11 +723,27 @@ pub fn band_count(width: u64, height: u64) -> u64 {
     }
 }
 
+// End bands also rasterize the rounded corners of the window and all
+// of its shadow rings. Leave more of the long straight rows to the
+// middle workers. Four rows always have four non-empty bands.
+const OUTER_SHARE: u64 = 5;
+
+fn boundary(height: u64, at: u64) -> u64 {
+    let outer = (height +% OUTER_SHARE -% 1) / OUTER_SHARE;
+    if at == 1 {
+        outer
+    } else if at == BANDS -% 1 {
+        height -% outer
+    } else {
+        height *% at / BANDS
+    }
+}
+
 pub fn band_bounds(width: u64, height: u64, i: u64) -> (u64, u64) {
     if band_count(width, height) == 1 {
         (0, height)
     } else {
-        (height *% i / BANDS, height *% (i +% 1) / BANDS)
+        (boundary(height, i), boundary(height, i +% 1))
     }
 }
 
