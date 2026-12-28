@@ -1,4 +1,4 @@
-use @vesper/serde::{Kind, Limits, doc_new, string_decode};
+use @vesper/serde::{Doc, Kind, Limits, Token, doc_new, string_decode};
 use @vesper/serde::index::tok;
 use self::{JsonBudget, SourceRange, lookup_checked, parsed};
 
@@ -17,13 +17,15 @@ pub enum PatchString {
     StringSet(ChunkSeq[u8]),
 }
 
-// Read a nullable boolean member of a JSON object. This is a bounded
-// primitive for PATCH decoding, not a generated schema validator.
-pub fn boolean_field(
+// The member `name` of the JSON object in `input`, parsed into `doc`. The
+// outer `Option` is `None` for a name or input that is refused, the inner one
+// for an absent member.
+fn member(
+    inout doc: Doc,
     in input: Slice[u8],
     in name: Slice[u8],
     budget: JsonBudget,
-) -> Option[PatchField[bool]] {
+) -> Option[Option[Token]] {
     if String::from_utf8(in name) == Option::None {
         return Option::None;
     }
@@ -36,7 +38,6 @@ pub fn boolean_field(
         max_work: budget.max_work,
         max_index_bytes: budget.max_index_bytes,
     };
-    let mut doc = doc_new();
     if !parsed(inout doc, in input, limits) {
         return Option::None;
     }
@@ -49,9 +50,26 @@ pub fn boolean_field(
         return Option::None;
     }
     match index {
+        Option::None => Option::Some(Option::None),
+        Option::Some(at) => Option::Some(Option::Some(tok(in doc.tokens, at))),
+    }
+}
+
+// Read a nullable boolean member of a JSON object. This is a bounded
+// primitive for PATCH decoding, not a generated schema validator.
+pub fn boolean_field(
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+) -> Option[PatchField[bool]] {
+    let mut doc = doc_new();
+    let found = match member(inout doc, in input, in name, budget) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    match found {
         Option::None => Option::Some(PatchField::Omitted),
-        Option::Some(value_index) => {
-            let value = tok(in doc.tokens, value_index);
+        Option::Some(value) => {
             match value.kind {
                 Kind::Null => Option::Some(PatchField::ClearNull),
                 Kind::Bool => if input[value.start..value.end].eq(in "true".as_bytes()) {
@@ -75,34 +93,14 @@ pub fn string_field(
     in name: Slice[u8],
     budget: JsonBudget,
 ) -> Option[PatchField[SourceRange]] {
-    if String::from_utf8(in name) == Option::None {
-        return Option::None;
-    }
-    let limits = Limits {
-        max_input_bytes: budget.max_input_bytes,
-        max_depth: budget.max_depth,
-        max_tokens: budget.max_tokens,
-        max_string_bytes: budget.max_string_bytes,
-        max_total_string_bytes: budget.max_total_string_bytes,
-        max_work: budget.max_work,
-        max_index_bytes: budget.max_index_bytes,
-    };
     let mut doc = doc_new();
-    if !parsed(inout doc, in input, limits) {
-        return Option::None;
-    }
-    match tok(in doc.tokens, ROOT_INDEX).kind {
-        Kind::Object => {},
-        _ => return Option::None,
-    }
-    let (checked, index) = lookup_checked(in doc, in input, ROOT_INDEX, in name, budget.max_work);
-    if !checked {
-        return Option::None;
-    }
-    match index {
+    let found = match member(inout doc, in input, in name, budget) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    match found {
         Option::None => Option::Some(PatchField::Omitted),
-        Option::Some(value_index) => {
-            let value = tok(in doc.tokens, value_index);
+        Option::Some(value) => {
             match value.kind {
                 Kind::Null => Option::Some(PatchField::ClearNull),
                 Kind::String => Option::Some(PatchField::Set(SourceRange {
