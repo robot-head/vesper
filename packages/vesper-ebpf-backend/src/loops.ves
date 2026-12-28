@@ -316,9 +316,44 @@ fn loop_local(in names: Names, symbol: u32, in suffix: Str) -> bool {
     true
 }
 
+// The instruction of `func` that defines `value`.
+fn definition(in program: Program, func: FnRow, value: u64) -> Option[InstRow] {
+    for b in 0..func.bc {
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if widen_u64(inst.dest) == value {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+// The non-negative integer literal `value` holds, directly or widened: a
+// suffixed bound such as `8u32` is widened after it is taken.
+fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) -> Option[u64] {
+    let inst = definition(in program, func, value)?;
+    let inst = if inst.op == Op::Unary && widening(in names, wrapping_u32(program.op(inst.a))) {
+        definition(in program, func, program.op(inc(inst.a)))?
+    } else {
+        inst
+    };
+    if inst.op == Op::Const && program.op(inst.a) == Lit::Int && program.op(add(inst.a, 2)) == 0 {
+        Option::Some(program.op(inc(inst.a)))
+    } else {
+        Option::None
+    }
+}
+
+// Whether `op` is an unsigned widening, which keeps the value.
+fn widening(in names: Names, op: u32) -> bool {
+    names.spells(op, in "widen_u32".as_bytes()) || names.spells(op, in "widen_u64".as_bytes())
+}
+
 // The constant a `for`'s local `name` starts with, when the instruction
 // that binds it takes an integer literal.
-fn bound_constant(in program: Program, func: FnRow, name: u32) -> Option[u64] {
+fn bound_constant(in program: Program, in names: Names, func: FnRow, name: u32) -> Option[u64] {
     let mut value: u64 = NO_BLOCK;
     for b in 0..func.bc {
         let block = program.block(add(func.b0, b));
@@ -332,20 +367,7 @@ fn bound_constant(in program: Program, func: FnRow, name: u32) -> Option[u64] {
             }
         }
     }
-    for b in 0..func.bc {
-        let block = program.block(add(func.b0, b));
-        for k in 0..block.ic {
-            let inst = inst_of(in program, block, k);
-            if widen_u64(inst.dest) == value
-                && inst.op == Op::Const
-                && program.op(inst.a) == Lit::Int
-                && program.op(add(inst.a, 2)) == 0
-            {
-                return Option::Some(program.op(inc(inst.a)));
-            }
-        }
-    }
-    Option::None
+    literal_value(in program, in names, func, value)
 }
 
 // A `for` loop over a range with constant bounds.
@@ -380,8 +402,8 @@ fn for_range(in program: Program, in names: Names, func: FnRow, block: BlockRow)
     if block.term != Term::Branch || index == 0 || bound == 0 {
         return Option::None;
     }
-    match bound_constant(in program, func, index) {
-        Option::Some(start) => match bound_constant(in program, func, bound) {
+    match bound_constant(in program, in names, func, index) {
+        Option::Some(start) => match bound_constant(in program, in names, func, bound) {
             Option::Some(end) => {
                 let below = if end > start { end -% start } else { 0 };
                 let trips = if inclusive && end >= start {
