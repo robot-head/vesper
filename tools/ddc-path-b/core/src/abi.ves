@@ -1,0 +1,244 @@
+// The C11 target has no precompiled runtime. Emit ABI declarations from
+// the same source catalogue as the application. Guest functions enter the
+// normal specialization queue and appear in symbols.tsv like other calls.
+use self::gen::Gen;
+use @vesper-std/fmt::text::push_u64;
+use self::catalog::empty;
+use self::platform::platform;
+use self::storage::storage;
+use self::text::{copy_text, digits};
+use self::types::named;
+
+pub copy struct Binding {
+    pub call: u64,
+    pub result: u64,
+    pub ty: u64,
+}
+
+pub fn line(inout g.{runtime}: Gen, in text: Str) {
+    g.runtime.push_str(in text);
+    g.runtime.push_str(in "\n");
+}
+
+pub fn declare(inout g.{header}: Gen, in signature: Str) {
+    g.header.push_str(in signature);
+    g.header.push_str(in ";\n");
+}
+
+pub fn open_fn(inout g.{header, runtime}: Gen, in signature: Str) {
+    declare(inout g, in signature);
+    g.runtime.push_str(in signature);
+    line(inout g, in "{");
+}
+
+pub fn primitive(inout g.{header, runtime}: Gen, in signature: Str, in body: Str) {
+    open_fn(inout g, in signature);
+    line(inout g, in body);
+    line(inout g, in "}");
+}
+
+fn guest_key(inout g.{db.lex.n}: Gen, in name: Str) -> u64 {
+    let leaf = g.lit(in name);
+    g.one(in "@vesper/ddc-guest::$", leaf)
+}
+
+pub fn hook(inout g: Gen, in name: Str) -> Binding {
+    let full = guest_key(inout g, in name);
+    let call = g.request(full, empty());
+    if let Option::Some(decl) = g.db.funcs.get(full) {
+        let ty = named(inout g.db, decl.owner, decl.result, empty());
+        let result = g.ctype(ty);
+        return Binding { call, result, ty };
+    }
+    g.fail(in "missing guest operation", full);
+    Binding { call: 0, result: 0, ty: 0 }
+}
+
+pub fn delegate(inout g: Gen, in signature: Str, in name: Str, in args: Str) {
+    let binding = hook(inout g, in name);
+    open_fn(inout g, in signature);
+    g.db.lex.n.template(inout g.runtime, in "return $(0,", binding.call, 0, 0, 0);
+    g.runtime.push_str(in args);
+    line(inout g, in ");}");
+}
+
+// Read only single, decimal integer tokens. Guest names, declarations and
+// bodies are never copied into target syntax.
+pub fn define(inout g.{db.lex, header, db.constants}: Gen, in macro_name: Str, in source: Str) {
+    let full = guest_key(inout g, in source);
+    if let Option::Some(c) = g.db.constants.get(full) {
+        let s = g.db.lex.n.text(g.db.lex.peek(c.value));
+        if let Option::Some(n) = digits(in s.as_str()) {
+            if c.value.end == c.value.pos +% 1 {
+                g.header.push_str(in "#define ");
+                g.header.push_str(in macro_name);
+                g.header.push_str(in " ");
+                push_u64(inout g.header, n);
+                g.header.push_str(in "ULL\n");
+                return;
+            }
+        }
+    }
+    g.fail(in "missing integer ABI constant", full);
+}
+
+fn definitions(inout g.{db.constants, db.lex, header, runtime}: Gen) {
+    declare(inout g, in "typedef unsigned char v_u8");
+    declare(inout g, in "typedef signed char v_i8");
+    declare(inout g, in "typedef unsigned short v_u16");
+    declare(inout g, in "typedef signed short v_i16");
+    declare(inout g, in "typedef unsigned int v_u32");
+    declare(inout g, in "typedef signed int v_i32");
+    declare(inout g, in "typedef unsigned long long v_u64");
+    declare(inout g, in "typedef signed long long v_i64");
+    declare(inout g, in "typedef v_u8 v_unit");
+    declare(inout g, in "typedef struct {v_u64 lo,hi;} v_wide");
+    declare(inout g, in "typedef struct {void *data;v_u64 len,cap;} v_seq");
+    declare(inout g, in "extern v_u32 v_fault,v_io_kind,v_io_os");
+    declare(inout g, in "extern v_u64 v_argc");
+    define(inout g, in "V_NO_LIMIT", in "WORD_MASK");
+    define(inout g, in "V_SIGN", in "SIGN_BIT");
+    define(inout g, in "V_IO", in "V_IO");
+    define(inout g, in "V_OVERFLOW", in "V_OVERFLOW");
+    define(inout g, in "V_RUNTIME", in "V_RUNTIME");
+    define(inout g, in "V_USER", in "V_USER");
+    define(inout g, in "V_WRAP", in "V_WRAP");
+    define(inout g, in "V_SATURATE", in "V_SATURATE");
+    define(inout g, in "V_CHECK", in "V_CHECK");
+    define(inout g, in "V_ADD", in "V_ADD");
+    define(inout g, in "V_SUB", in "V_SUB");
+    define(inout g, in "V_MUL", in "V_MUL");
+    define(inout g, in "V_DIV", in "V_DIV");
+    define(inout g, in "V_REM", in "V_REM");
+    define(inout g, in "V_SHL", in "V_SHL");
+    define(inout g, in "V_SHR", in "V_SHR");
+    define(inout g, in "V_AND", in "V_AND");
+    define(inout g, in "V_OR", in "V_OR");
+    define(inout g, in "V_XOR", in "V_XOR");
+    define(inout g, in "V_UNHANDLED", in "V_UNHANDLED");
+    define(inout g, in "V_REFUSED", in "V_REFUSED");
+    line(inout g, in "#define _GNU_SOURCE");
+    line(inout g, in "#include \"program.h\"");
+    line(inout g, in "#include <stdio.h>");
+    line(inout g, in "#include <stdlib.h>");
+    line(inout g, in "#include <string.h>");
+    line(inout g, in "#include <errno.h>");
+    line(inout g, in "v_u32 v_fault,v_io_kind,v_io_os;");
+    line(inout g, in "v_u64 v_argc; static char **v_argv;");
+    primitive(
+        inout g,
+        in "void v_panic(const char *why)",
+        in "fprintf(stderr,\"reference guest refused execution: %s\\n\",why); exit(V_REFUSED);",
+    );
+}
+
+fn pair(inout g: Gen, in signature: Str, in name: Str, in args: Str) {
+    let b = hook(inout g, in name);
+    open_fn(inout g, in signature);
+    g.db.lex.n.template(inout g.runtime, in "$ pair=$(0,", b.result, b.call, 0, 0);
+    g.runtime.push_str(in args);
+    line(inout g, in ");return v_pair(pair.f0,pair.f1);}");
+}
+
+fn integers(inout g: Gen) {
+    delegate(inout g, in "v_u64 v_hash(v_u64 x)", in "word::hash_word", in "x");
+    delegate(inout g, in "v_u32 v_leading_zeros_u64(v_u64 x)", in "word::leading", in "x");
+    delegate(inout g, in "v_u32 v_trailing_zeros_u64(v_u64 x)", in "word::trailing", in "x");
+    delegate(inout g, in "v_u32 v_count_ones_u64(v_u64 x)", in "word::ones", in "x");
+    delegate(
+        inout g,
+        in "v_u64 v_rotate(v_u64 x,v_u64 n,v_u64 bits,v_u8 left)",
+        in "word::rotate",
+        in "x,n,bits,left",
+    );
+    delegate(
+        inout g,
+        in "v_u8 v_extract(v_u64 v,v_u64 i,v_u64 n,v_u64 *x)",
+        in "word::extract",
+        in "v,i,n,x",
+    );
+    delegate(
+        inout g,
+        in "v_u64 v_int(v_u32 op,v_u32 mode,v_u64 bits,v_u8 sign,v_u64 a,v_u64 b)",
+        in "word::word",
+        in "op,mode,bits,sign,a,b,&v_fault",
+    );
+    primitive(inout g, in "v_wide v_pair(v_u64 lo,v_u64 hi)", in "v_wide x={lo,hi};return x;");
+    primitive(
+        inout g,
+        in "v_wide v_widen(v_u64 x,int sign)",
+        in "return v_pair(x,sign&&(x&V_SIGN)?V_NO_LIMIT:0);",
+    );
+    primitive(inout g, in "v_wide v_not128(v_wide x)", in "return v_pair(~x.lo,~x.hi);");
+    delegate(
+        inout g,
+        in "v_i32 v_wcmp(v_wide a,v_wide b,v_u8 sign)",
+        in "wide::compare",
+        in "a.lo,a.hi,b.lo,b.hi,sign",
+    );
+    pair(
+        inout g,
+        in "v_wide v_rotate128(v_wide a,v_u64 n,v_u8 left)",
+        in "wide::rotate",
+        in "a.lo,a.hi,n,left",
+    );
+    pair(
+        inout g,
+        in "v_wide v_wop(v_u32 op,v_u32 mode,v_u8 sign,v_wide a,v_wide b)",
+        in "wide::wide",
+        in "op,mode,sign,a.lo,a.hi,b.lo,b.hi,&v_fault",
+    );
+    let mul = hook(inout g, in "wide::multiply");
+    open_fn(inout g, in "void v_mul64(v_u64 a,v_u64 b,v_u64 *lo,v_u64 *hi)");
+    g.db.lex.n.template(
+        inout g.runtime,
+        in "$ x=$(0,a,b);*lo=x.f0;*hi=x.f1;}\n",
+        mul.result,
+        mul.call,
+        0,
+        0,
+    );
+}
+
+fn bitcast(inout g.{header, runtime}: Gen, in dest: Str, in name: Str, in source: Str) {
+    let mut signature = copy_text(in dest);
+    signature.push_str(in " v_");
+    signature.push_str(in name);
+    signature.push_str(in "(");
+    signature.push_str(in source);
+    signature.push_str(in " x)");
+    open_fn(inout g, in signature.as_str());
+    g.runtime.push_str(in dest);
+    line(inout g, in " y;memcpy(&y,&x,sizeof(y));return y;}");
+}
+
+fn floats(inout g.{header, runtime}: Gen) {
+    line(inout g, in "extern double fmod(double,double); extern float fmodf(float,float);");
+    primitive(inout g, in "double v_remainder_f64(double a,double b)", in "return fmod(a,b);");
+    primitive(inout g, in "float v_remainder_f32(float a,float b)", in "return fmodf(a,b);");
+    bitcast(inout g, in "double", in "from_bits_f64", in "v_u64");
+    bitcast(inout g, in "v_u64", in "to_bits_f64", in "double");
+    bitcast(inout g, in "float", in "from_bits_f32", in "v_u32");
+    bitcast(inout g, in "v_u32", in "to_bits_f32", in "float");
+    primitive(
+        inout g,
+        in "v_u64 v_saturating_u64(double x)",
+        in "if(!(x>0))return 0;return x>=(double)V_NO_LIMIT?V_NO_LIMIT:(v_u64)x;",
+    );
+    primitive(
+        inout g,
+        in "v_i64 v_saturating_i64(double x)",
+        in "if(x!=x)return 0;if(x>=(double)V_SIGN)return (v_i64)(V_SIGN-1);return x<=-(double)V_SIGN?(v_i64)V_SIGN:(v_i64)x;",
+    );
+    g.header.push_str(
+        in "#define v_nearest_f32(x) ((float)(x))\n#define v_nearest_f64(x) ((double)(x))\n"
+    );
+}
+
+pub fn target(inout g: Gen) {
+    definitions(inout g);
+    integers(inout g);
+    floats(inout g);
+    storage(inout g);
+    platform(inout g);
+}

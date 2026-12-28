@@ -1,0 +1,383 @@
+// Scan UTF-8 source directly. A token span carries its own end, so a
+// subparser cannot consume the expression after a closing delimiter.
+use self::text::{Names, names, char_at, blank, copy_text};
+use @vesper-std/bytes::ascii::{
+    APOSTROPHE,
+    ASTERISK,
+    BACKSLASH,
+    CLOSE_BRACE,
+    CLOSE_BRACKET,
+    CLOSE_PAREN,
+    DIGIT_NINE,
+    DIGIT_ZERO,
+    DOT,
+    FORM_FEED,
+    HASH,
+    LOWER_A,
+    LOWER_B,
+    LOWER_R,
+    LOWER_Z,
+    NEWLINE,
+    OPEN_BRACE,
+    OPEN_BRACKET,
+    OPEN_PAREN,
+    QUOTE,
+    SLASH,
+    UNDERSCORE,
+    UPPER_A,
+    UPPER_Z,
+    VERTICAL_TAB,
+};
+use @vesper-std/fmt::text::push_u64;
+
+pub copy struct Span {
+    pub file: u64,
+    pub pos: u64,
+    pub end: u64,
+}
+
+pub fn empty_span() -> Span {
+    Span { file: 0, pos: 0, end: 0 }
+}
+
+copy struct Word {
+    text: u64,
+    line: u64,
+    close: u64,
+}
+
+pub struct Lex {
+    pub n: Names,
+    words: ChunkSeq[Word],
+    pub error: String,
+}
+
+pub fn lexer() -> Lex {
+    Lex { n: names(), words: ChunkSeq::new[Word](), error: String::new() }
+}
+
+const NON_ASCII: u8 = 128;
+const MAX_NESTING: u64 = 512;
+const PAIRS: Str = "+| -| *| :> -> => :: == != <= >= .. +% -% *% && || << >> += -= *= /= |= ^= &=";
+const DOUBLE: u64 = 2;
+const TRIPLE: u64 = 3;
+
+pub fn digit(c: u8) -> bool {
+    c >= DIGIT_ZERO && c <= DIGIT_NINE
+}
+
+fn ident(c: u8) -> bool {
+    (c >= LOWER_A && c <= LOWER_Z)
+        || (c >= UPPER_A && c <= UPPER_Z)
+        || c == UNDERSCORE
+        || c >= NON_ASCII
+        || digit(c)
+}
+
+fn delimiter(c: u8) -> u8 {
+    match c {
+        OPEN_BRACE => CLOSE_BRACE,
+        OPEN_BRACKET => CLOSE_BRACKET,
+        OPEN_PAREN => CLOSE_PAREN,
+        _ => 0,
+    }
+}
+
+fn operator(in s: Str, i: u64) -> u64 {
+    if i +% TRIPLE <= s.len() {
+        let three = s.as_bytes()[i..(i +% TRIPLE)];
+        if three.eq(in ">>%".as_bytes())
+            || three.eq(in "<<%".as_bytes())
+            || three.eq(in "..=".as_bytes())
+        {
+            return TRIPLE;
+        }
+    }
+    if i +% DOUBLE <= s.len() {
+        let x = char_at(in s, i);
+        let y = char_at(in s, i +% 1);
+        let mut at: u64 = 0;
+        loop {
+            if at >= PAIRS.len() {
+                break;
+            }
+            if char_at(in PAIRS, at) == x && char_at(in PAIRS, at +% 1) == y {
+                return DOUBLE;
+            }
+            at = at +% DOUBLE +% 1;
+        }
+    }
+    1
+}
+
+fn diagnostic(in n: Names, file: u64, row: u64, in reason: Str) -> String {
+    let mut msg = n.text(file);
+    msg.push_str(in ":");
+    push_u64(inout msg, row);
+    msg.push_str(in ": ");
+    msg.push_str(in reason);
+    msg
+}
+
+impl Lex {
+    pub fn good(in self) -> bool {
+        self.error.is_empty()
+    }
+
+    pub fn scan(inout self, file: u64, in source: Str) -> Span {
+        let first = self.words.len();
+        let mut stack = ChunkSeq::new[u64]();
+        let mut closes = ChunkSeq::new[u8]();
+        let mut row: u64 = 1;
+        let mut i: u64 = 0;
+        loop {
+            if i >= source.len() || !self.good() {
+                break;
+            }
+            let a = i;
+            let line = row;
+            let c = char_at(in source, i);
+            let next = char_at(in source, i +% 1);
+            if blank(c) || c == NEWLINE || c == FORM_FEED || c == VERTICAL_TAB {
+                if c == NEWLINE {
+                    row = row +% 1;
+                }
+                i = i +% 1;
+                continue;
+            }
+            if c == SLASH && next == SLASH {
+                i = i +% DOUBLE;
+                loop {
+                    if i >= source.len() || char_at(in source, i) == NEWLINE {
+                        break;
+                    }
+                    i = i +% 1;
+                }
+                continue;
+            }
+            if c == SLASH && next == ASTERISK {
+                i = i +% DOUBLE;
+                let mut depth: u64 = 1;
+                loop {
+                    if depth == 0 {
+                        break;
+                    }
+                    if i >= source.len() {
+                        self.error = diagnostic(
+                            in self.n,
+                            file,
+                            line,
+                            in "unterminated block comment",
+                        );
+                        return empty_span();
+                    }
+                    let x = char_at(in source, i);
+                    let y = char_at(in source, i +% 1);
+                    if x == NEWLINE {
+                        row = row +% 1;
+                    }
+                    if x == SLASH && y == ASTERISK {
+                        depth = depth +% 1;
+                        i = i +% DOUBLE;
+                    } else if x == ASTERISK && y == SLASH {
+                        depth = depth -% 1;
+                        i = i +% DOUBLE;
+                    } else {
+                        i = i +% 1;
+                    }
+                }
+                continue;
+            }
+            if c == QUOTE
+                || c == APOSTROPHE
+                || (c == LOWER_B && (next == QUOTE || next == APOSTROPHE))
+            {
+                if c == LOWER_B {
+                    i = i +% 1;
+                }
+                let quote = char_at(in source, i);
+                i = i +% 1;
+                loop {
+                    if i >= source.len() {
+                        self.error = diagnostic(in self.n, file, line, in "unterminated literal");
+                        return empty_span();
+                    }
+                    let x = char_at(in source, i);
+                    i = i +% 1;
+                    if x == quote {
+                        break;
+                    }
+                    if x == NEWLINE {
+                        row = row +% 1;
+                    }
+                    if x == BACKSLASH {
+                        i = i +% 1;
+                    }
+                }
+            } else if ident(c) {
+                if c == LOWER_R && next == HASH {
+                    i = i +% DOUBLE;
+                }
+                loop {
+                    if !ident(char_at(in source, i)) {
+                        break;
+                    }
+                    i = i +% 1;
+                }
+                if digit(c) && char_at(in source, i) == DOT && digit(char_at(in source, i +% 1)) {
+                    i = i +% 1;
+                    loop {
+                        if !ident(char_at(in source, i)) {
+                            break;
+                        }
+                        i = i +% 1;
+                    }
+                }
+            } else {
+                let end = delimiter(c);
+                if end != 0 {
+                    if stack.len() >= MAX_NESTING {
+                        self.error = diagnostic(in self.n, file, line, in "nesting limit exceeded");
+                        return empty_span();
+                    }
+                    stack.push(self.words.len());
+                    closes.push(end);
+                } else if c == CLOSE_BRACE || c == CLOSE_BRACKET || c == CLOSE_PAREN {
+                    if closes.pop().unwrap_or(0) != c {
+                        self.error = diagnostic(in self.n, file, line, in "unbalanced group");
+                        return empty_span();
+                    }
+                    let at = stack.pop().unwrap_or(0);
+                    let mut opening = self.token(at);
+                    opening.close = self.words.len();
+                    self.words.try_set(at, opening);
+                }
+                i = i +% operator(in source, i);
+            }
+            let text = self.n.sym(in source[a..i]);
+            self.words.push(Word { text, line, close: 0 });
+        }
+        if !stack.is_empty() && self.good() {
+            self.error = diagnostic(in self.n, file, row, in "unterminated group");
+        }
+        Span { file, pos: first, end: self.words.len() }
+    }
+
+    fn token(in self, i: u64) -> Word {
+        self.words.try_get(i).unwrap_or(Word { text: 0, line: 1, close: 0 })
+    }
+
+    pub fn more(in self, c: Span) -> bool {
+        c.pos < c.end && self.good()
+    }
+
+    pub fn peek(in self, c: Span) -> u64 {
+        if c.pos < c.end {
+            self.token(c.pos).text
+        } else {
+            0
+        }
+    }
+
+    pub fn follows(in self, c: Span, in token: Str) -> bool {
+        c.pos > 0 && self.n.eq(self.token(c.pos -% 1).text, in token)
+    }
+
+    pub fn line(in self, pos: u64) -> u64 {
+        self.token(pos).line
+    }
+
+    pub fn at(in self, c: Span, offset: u64, in s: Str) -> bool {
+        let i = c.pos +% offset;
+        i < c.end && self.n.eq(self.token(i).text, in s)
+    }
+
+    pub fn head(in self, c: Span, in s: Str) -> bool {
+        self.at(c, 0, in s)
+    }
+
+    pub fn reject(inout self, c: Span, in why: Str) {
+        if !self.good() {
+            return;
+        }
+        let i = if c.pos >= c.end && c.end > 0 {
+            c.end -% 1
+        } else {
+            c.pos
+        };
+        let mut msg = diagnostic(in self.n, c.file, self.token(i).line, in why);
+        if c.pos < c.end {
+            msg.push_str(in " near ");
+            self.n.append_name(inout msg, self.peek(c));
+        }
+        self.error = msg;
+    }
+
+    pub fn eat(in self, inout c: Span, in s: Str) -> bool {
+        if !self.more(c) || !self.head(c, in s) {
+            return false;
+        }
+        c.pos = c.pos +% 1;
+        true
+    }
+
+    pub fn expect(inout self, inout c: Span, in s: Str) {
+        if !self.eat(inout c, in s) {
+            let mut msg = copy_text(in "expected ");
+            msg.push_str(in s);
+            self.reject(c, in msg.as_str());
+        }
+    }
+
+    pub fn word(inout self, inout c: Span) -> u64 {
+        if !self.more(c) {
+            self.reject(c, in "unexpected end of input");
+            return 0;
+        }
+        let key = self.peek(c);
+        c.pos = c.pos +% 1;
+        key
+    }
+
+    pub fn name(inout self, inout c: Span) -> u64 {
+        let id = self.peek(c);
+        let s = self.n.text(id);
+        let initial = char_at(in s.as_str(), 0);
+        if !ident(initial) {
+            self.reject(c, in "expected a name");
+            return 0;
+        }
+        c.pos = c.pos +% 1;
+        if initial == LOWER_R && char_at(in s.as_str(), 1) == HASH {
+            return self.n.sym(in s[(DOUBLE)..s.len()]);
+        }
+        id
+    }
+
+    pub fn group(inout self, inout c: Span) -> Span {
+        let end = self.token(c.pos).close;
+        if end <= c.pos || end >= c.end {
+            self.reject(c, in "expected a delimited group");
+            return empty_span();
+        }
+        let pos = c.pos +% 1;
+        c.pos = end +% 1;
+        Span { file: c.file, pos, end }
+    }
+
+    pub fn skip(in self, inout c: Span, in first: Str, in second: Str) {
+        loop {
+            if !self.more(c) || self.head(c, in first) || self.head(c, in second) {
+                break;
+            }
+            let end = self.token(c.pos).close;
+            c.pos = if end > c.pos { end +% 1 } else { c.pos +% 1 };
+        }
+    }
+
+    pub fn comma(inout self, inout c: Span) {
+        if self.more(c) {
+            self.expect(inout c, in ",");
+        }
+    }
+}

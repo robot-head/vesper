@@ -27,6 +27,7 @@ The compiled controls have these `ConstantInfo` records:
 | Declaration | Form and safety metadata |
 | --- | --- |
 | `ResourceSnapshotTotal.total`, `.leaves` | Safe definitions, `unsafe=false`, `partial=false`; each has a compiler-generated helper with `partial=true`. |
+| `ResourceSnapshotTotal.Tree.ctorIdx` | Safe definition that Lean implements with `ctorIdx._impl`, `unsafe=true`. |
 | `ResourceSnapshotPartial.sourcePartial` | Opaque facade, `unsafe=false`, `partial=false`; its generated helper has `partial=true`. |
 | `ResourceSnapshotUnsafe.explicitUnsafe` | Definition, `unsafe=true`, `partial=false`. |
 | `ResourceSnapshotFakeHelper.user._unsafe_rec` | Safe definition, `unsafe=false`, `partial=false`, with the safe `user : Nat` parent. |

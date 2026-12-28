@@ -1,5 +1,6 @@
-// The lowering of data/switch.vasm, a fiber switch for x86-64 and AArch64,
-// is data/switch.golden, and what the object of data/symbols.vasm defines is
+// The library data/switch.vasm, a fiber switch for x86-64 and AArch64, lowers
+// to for each target is data/switch.golden: the fields of its canonical
+// descriptor, one per line. What the object of data/symbols.vasm defines is
 // data/symbols.golden. Each refused file answers the line and message of its
 // first error.
 
@@ -17,6 +18,19 @@ test {
         wire_modules,
     };
     use self::symbols::FrameRule;
+    use @vesper/vsys::mounted_descriptor;
+    use @vesper/vsys::facts::mounted_facts;
+
+    const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+    const ARM_MACOS: Str = "aarch64-apple-darwin";
+    const X86_WINDOWS: Str = "x86_64-pc-windows-msvc";
+    // A descriptor field is a little-endian length and that many bytes.
+    const LENGTH_BYTES: u64 = 4;
+    const BYTE_BITS: u32 = 8;
+    // The longest field that is read as a number.
+    const NUMBER_BYTES: u64 = 8;
+    const PRINTABLE_FIRST: u8 = 32;
+    const PRINTABLE_LAST: u8 = 126;
 
     fn switch_source() -> Str {
         include_str("data/switch.vasm")
@@ -124,13 +138,77 @@ test {
         }
     }
 
+    fn little_endian(in bytes: Slice[u8]) -> u64 {
+        let mut value: u64 = 0;
+        for i in 0..bytes.len() {
+            let byte = widen_u64(bytes.try_get(i).unwrap_or(0));
+            value = value | wrapping_shl_u64(byte, wrapping_u32(i) *% BYTE_BITS);
+        }
+        value
+    }
+
+    fn is_printable(in bytes: Slice[u8]) -> bool {
+        for i in 0..bytes.len() {
+            let byte = bytes.try_get(i).unwrap_or(0);
+            if byte < PRINTABLE_FIRST || byte > PRINTABLE_LAST {
+                return false;
+            }
+        }
+        true
+    }
+
+    // A field as text, else as a number, else in hexadecimal.
+    fn put_descriptor_field(inout r#out: ChunkSeq[u8], in field: Slice[u8]) {
+        if is_printable(in field) {
+            r#out.extend(in field);
+        } else if field.len() <= NUMBER_BYTES {
+            put_digits(inout r#out, little_endian(in field));
+        } else {
+            for i in 0..field.len() {
+                put_hex(inout r#out, field.try_get(i).unwrap_or(0));
+            }
+        }
+        r#out.extend(in "\n".as_bytes());
+    }
+
+    // The canonical descriptor of a mounted library, one field per line.
+    fn descriptor_listing(in mounted: Slice[u8]) -> ChunkSeq[u8] {
+        let bytes = mounted_descriptor(in mounted, in "".as_bytes(), in "".as_bytes());
+        let mut r#out = ChunkSeq::new[u8]();
+        let mut at: u64 = 0;
+        loop {
+            if at +% LENGTH_BYTES > bytes.len() {
+                break;
+            }
+            let start = at +% LENGTH_BYTES;
+            let end = start +% little_endian(in bytes[at..start]);
+            if end > bytes.len() {
+                break;
+            }
+            put_descriptor_field(inout r#out, in bytes[start..end]);
+            at = end;
+        }
+        r#out
+    }
+
+    fn contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for at in 0..((text.len() -% part.len()) +% 1) {
+            if text[at..(at +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn test_symbols_library_declares_addresses() -> bool {
-        let lowered = lower(in symbols_source().as_bytes());
-        let want = "    @cfg(arch = \"aarch64\")\n    fn landed_address() -> ForeignVal[u64];\n}\n"
-            .as_bytes();
+        let lowered = lower(in symbols_source().as_bytes(), in ARM_MACOS.as_bytes());
+        let listed = descriptor_listing(in lowered.library.as_slice());
+        // No parameters, and a `u64` result.
         lowered.ok
-            && lowered.text.len() > want.len()
-            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+            && contains(in listed.as_slice(), in "\nlanded_address\n0\nscalar\nu64\n".as_bytes())
     }
 
     // One line per stretch of code with an unwind record, `symbol begin end
@@ -232,7 +310,7 @@ test {
 
     // Whether `source` is refused at `line` with `message`.
     fn refuses(in source: Str, line: u64, in message: Str) -> bool {
-        let lowered = lower(in source.as_bytes());
+        let lowered = lower(in source.as_bytes(), in X86_LINUX.as_bytes());
         !lowered.ok && lowered.line == line && lowered.message.as_slice().eq(in message.as_bytes())
     }
 
@@ -243,7 +321,7 @@ test {
     }
 
     fn test_const_time_routines_are_accepted() -> bool {
-        lower(in const_time_source().as_bytes()).ok
+        lower(in const_time_source().as_bytes(), in X86_LINUX.as_bytes()).ok
     }
 
     // A layout pinned to a struct of another module.
@@ -332,16 +410,31 @@ test {
 
     // A pinned layout that no C struct has is declared only by its offsets.
     fn test_wire_layout_without_a_c_struct() -> bool {
-        let lowered = lower(in pinned_source().as_bytes());
-        let want = "link = \"asm\") {\n}\n".as_bytes();
+        let lowered = lower(in pinned_source().as_bytes(), in X86_LINUX.as_bytes());
+        let Option::Some(facts) = mounted_facts(in lowered.library.as_slice()) else {
+            return false;
+        };
         lowered.ok
-            && lowered.text.len() > want.len()
-            && lowered.text[(lowered.text.len() -% want.len())..lowered.text.len()].eq(in want)
+            && facts.link.as_slice().eq(in "asm".as_bytes())
+            && facts.types.is_empty()
+            && facts.functions.is_empty()
+    }
+
+    fn put_target(inout listed: ChunkSeq[u8], in triple: Str) -> bool {
+        let lowered = lower(in switch_source().as_bytes(), in triple.as_bytes());
+        listed.extend(in "target ".as_bytes());
+        listed.extend(in triple.as_bytes());
+        listed.extend(in "\n".as_bytes());
+        listed.extend(in descriptor_listing(in lowered.library.as_slice()).as_slice());
+        lowered.ok
     }
 
     fn test_switch_matches_golden() -> bool {
-        let lowered = lower(in switch_source().as_bytes());
-        lowered.ok && lowered.text.as_slice().eq(in switch_library().as_bytes())
+        let mut listed = ChunkSeq::new[u8]();
+        let ok = put_target(inout listed, in X86_LINUX)
+            && put_target(inout listed, in ARM_MACOS)
+            && put_target(inout listed, in X86_WINDOWS);
+        ok && listed.as_slice().eq(in switch_library().as_bytes())
     }
 
     fn round_trip(in src: Str) -> bool {

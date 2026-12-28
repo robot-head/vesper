@@ -116,6 +116,16 @@ def sameTrustedInfo (left right : ConstantInfo) : Bool :=
   | .thmInfo a, .thmInfo b => a.toConstantVal == b.toConstantVal && a.all == b.all
   | _, _ => sameInfo left right
 
+/-- Lean declares a matcher's congruence equations on demand, in whichever
+module first asks, so an artifact can carry its own copy of one that the
+toolchain already has. Accept that copy only when it states the same theorem;
+replay uses the toolchain's declaration. -/
+def matcherEquationCopy (trusted raw : ConstantInfo) : Bool :=
+  match trusted, raw, raw.name with
+  | .thmInfo _, .thmInfo _, .str _ suffix =>
+    Meta.Match.isCongrEqnReservedNameSuffix suffix && sameTrustedInfo trusted raw
+  | _, _, _ => false
+
 def modulePath (name : Name) : IO System.FilePath := do
   unless validName name.toString do fail s!"unsupported imported module name: {name}"
   IO.FS.realPath (← findOLean name)
@@ -344,6 +354,22 @@ def compilerRecursionCompanion (env : Environment) (info : ConstantInfo) : Bool 
       return false
   return true
 
+/-- Lean implements each `T.ctorIdx` with an unsafe tag read, `T.ctorIdx._impl`.
+Exclude only that companion of a safe `ctorIdx` of an inductive type in the same
+imported module. The replay environment never receives it. -/
+def compilerCtorIndexCompanion (env : Environment) (info : ConstantInfo) : Bool := Id.run do
+  let .defnInfo implementation := info | return false
+  unless implementation.safety == .unsafe && implementation.hints == .opaque do return false
+  let .str owner "_impl" := implementation.name | return false
+  let .str inductiveName "ctorIdx" := owner | return false
+  let some module := env.getModuleIdxFor? implementation.name | return false
+  unless env.getModuleIdxFor? owner == some module &&
+      env.getModuleIdxFor? inductiveName == some module do return false
+  let some (.inductInfo _) := env.find? inductiveName | return false
+  let some (.defnInfo logical) := env.find? owner | return false
+  return logical.safety == .safe && implementation.all == [implementation.name] &&
+    implementation.type == logical.type && implementation.levelParams == logical.levelParams
+
 /-- Inspect only after exact comparison with the checked kernel environment.
 Use this hook for CI audits of all declarations, including unnamed dependencies. -/
 def auditWithInspection (request : Request)
@@ -373,7 +399,7 @@ def auditWithInspection (request : Request)
   -- base, loaded independently with the artifact root absent from the search path.
   -- Import the package's direct toolchain dependencies. Promoting every
   -- transitive module to a direct import duplicates private realizations and
-  -- wastes memory in Lean 4.35; the normal loader supplies the full closure.
+  -- wastes memory in Lean 4.37.1; the normal loader supplies the full closure.
   let mut trustedImports : NameSet := {}
   for name in imported.header.moduleNames, data in imported.header.moduleData do
     if targetModules.contains name then
@@ -391,8 +417,9 @@ def auditWithInspection (request : Request)
   for name in imported.header.moduleNames, data in imported.header.moduleData do
     if targetModules.contains name then
       for constant in data.constants do
-        if base.contains constant.name then
-          fail s!"artifact shadows a trusted declaration: {constant.name}"
+        if let some trusted := base.find? constant.name then
+          unless matcherEquationCopy trusted constant do
+            fail s!"artifact shadows a trusted declaration: {constant.name}"
 
   let mut additions : Std.HashMap Name ConstantInfo := {}
   for (name, info) in imported.constants.toList do
@@ -401,7 +428,8 @@ def auditWithInspection (request : Request)
         fail s!"trusted declaration changed in imported environment: {name}"
     else
       if info.isUnsafe || info.isPartial then
-        unless compilerRecursionCompanion imported info do
+        unless compilerRecursionCompanion imported info ||
+            compilerCtorIndexCompanion imported info do
           fail s!"unsupported unsafe or partial artifact declaration: {name}"
         continue
       additions := additions.insert name info

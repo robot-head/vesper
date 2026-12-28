@@ -547,9 +547,9 @@ private unsafe def withClosure (target : Nat) (action : Lean.Environment → Mac
     catch _ => pure (.error ⟨"import", "native target import failed"⟩)
 
 private unsafe def machine (out : Output) (args : Arguments) : MachineM Unit := do
-  if Lean.versionString != "4.35.0" then fail "internal" "unsupported Lean version"
+  if Lean.versionString != "4.37.1" then fail "internal" "unsupported Lean version"
   send out (frame 0 #[.str args.token, jn args.mode, jn args.target,
-    .str "4.35.0", .str "vesper.logos42/2"])
+    .str "4.37.1", .str "vesper.logos42/2"])
   let input ← IO.getStdin
   let unexpected ← input.read 1
   if !unexpected.isEmpty then fail "io" "machine mode accepts no stdin language"

@@ -1,0 +1,198 @@
+// The store replies with a payload followed by its status byte. Keep all
+// status handling here so a failed lookup never turns into a cache miss.
+use @vesper-codegen/planning::derivation::{OBJECT_ID_BYTES, SOURCE_DOMAIN};
+use @vesper-codegen/planning::paths::normalized_relative;
+use @vesper-std/fs::{IoError, canonicalize_path, error_text, not_found};
+use @vesper/cas-store::{
+    is_ok,
+    store_ingest_dir,
+    store_lookup_derivation,
+    store_materialize,
+    store_open,
+    store_publish_derivation,
+    store_put_blob,
+};
+use @vesper/cas-store::report::error_text_of;
+use @vesper/loom-host::InputMount;
+use @vesper/loom-host::bytes::copy_bytes;
+use self::request::SLASH;
+use self::run::bytes_of;
+
+const DURABLE: bool = true;
+const REFLINK_OR_COPY: u8 = 0;
+const VERIFY_REFLINKS: bool = true;
+const INVALID_REPLY: Str = "invalid schema cache reply";
+const CHANGED_INPUT: Str = "schema input changed during snapshot";
+const INVALID_STORE: Str = "invalid schema cache path";
+const OVERLAP: Str = "schema input or workspace overlaps the cache";
+
+pub struct BuildFailure {
+    pub message: ChunkSeq[u8],
+}
+
+pub fn failure(in detail: Slice[u8]) -> BuildFailure {
+    BuildFailure { message: copy_bytes(in detail) }
+}
+
+// Construct the owned error text only when a check fails.
+pub fn require(valid: bool, in detail: Str) eff [Fail[BuildFailure]] {
+    if valid {
+        return;
+    }
+    Fail::raise(failure(in detail.as_bytes()));
+}
+
+pub fn io_failure(in operation: Str, in path: Slice[u8], error: IoError) -> BuildFailure
+    eff [Ffi[StdFs]] {
+    let mut message = bytes_of(operation);
+    message.extend(in " ".as_bytes());
+    message.extend(in path);
+    message.extend(in ": ".as_bytes());
+    let reason = error_text(error);
+    message.extend(in reason.as_slice());
+    BuildFailure { message }
+}
+
+fn checked(sink reply: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[BuildFailure]] {
+    let mut payload = reply;
+    if is_ok(in payload.as_slice()) {
+        payload.truncate(payload.len() -% 1);
+        return payload;
+    }
+    Fail::raise(BuildFailure { message: error_text_of(in payload.as_slice()) })
+}
+
+fn first_id(sink reply: ChunkSeq[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[BuildFailure]] {
+    let mut bytes = checked(sink reply);
+    if bytes.len() < OBJECT_ID_BYTES {
+        Fail::raise(failure(in INVALID_REPLY.as_bytes()));
+    }
+    bytes.truncate(OBJECT_ID_BYTES);
+    bytes
+}
+
+// Opening a store creates its layout. Check the canonical location before
+// that write, even when several trailing directories do not exist yet.
+fn store_location(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[BuildFailure]] {
+    let mut end = path.len();
+    loop {
+        let prefix = if end == 0 {
+            ".".as_bytes()
+        } else {
+            path[0..end]
+        };
+        let mut root = handle Fail[IoError] in {
+            canonicalize_path(in prefix)
+        } with {
+            return value => value,
+            raise(e, _) => if e.kind == not_found() && end > 0 {
+                ChunkSeq::new[u8]()
+            } else {
+                Fail::raise(io_failure(in "resolve cache", in prefix, e))
+            },
+        };
+        if !root.is_empty() {
+            if end < path.len() {
+                let start = if path.try_get(end) == Option::Some(SLASH) {
+                    end +% 1
+                } else {
+                    end
+                };
+                let relative = path[start..path.len()];
+                require(normalized_relative(in relative), in INVALID_STORE);
+                if root.len() > 1 {
+                    root.push(SLASH);
+                }
+                root.extend(in relative);
+            }
+            return root;
+        }
+        let old = end;
+        while end > 0 && path.try_get(end -% 1) != Option::Some(SLASH) {
+            end = end -% 1;
+        }
+        if end > 1 {
+            end = end -% 1;
+        }
+        require(end < old, in INVALID_STORE);
+    }
+}
+
+pub fn open_store(
+    in path: Slice[u8],
+    in work: Slice[u8],
+    in inputs: Slice[InputMount],
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[CasSys], Fail[BuildFailure]] {
+    let resolved = store_location(in path);
+    disjoint(in work, in resolved.as_slice());
+    for mount in inputs {
+        disjoint(in mount.host_path.as_slice(), in resolved.as_slice());
+    }
+    let store = checked(sink store_open(in resolved.as_slice(), DURABLE));
+    require(store.as_slice().eq(in resolved.as_slice()), in INVALID_STORE);
+    store
+}
+
+pub fn put_blob(in store: Slice[u8], domain: u8, in bytes: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    first_id(sink store_put_blob(in store, DURABLE, domain, in bytes))
+}
+
+pub fn ingest_dir(in store: Slice[u8], domain: u8, in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    first_id(sink store_ingest_dir(in store, DURABLE, domain, in path))
+}
+
+fn within(in path: Slice[u8], in parent: Slice[u8]) -> bool {
+    path.len() >= parent.len()
+        && path[0..parent.len()].eq(in parent)
+        && (parent.eq(in "/".as_bytes())
+            || path.len() == parent.len()
+            || path.try_get(parent.len()) == Option::Some(SLASH))
+}
+
+fn disjoint(in path: Slice[u8], in store: Slice[u8]) eff [Fail[BuildFailure]] {
+    if within(in path, in store) || within(in store, in path) {
+        Fail::raise(failure(in OVERLAP.as_bytes()));
+    }
+}
+
+pub fn snapshot_stable(in store: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    let first = ingest_dir(in store, SOURCE_DOMAIN, in path);
+    let second = ingest_dir(in store, SOURCE_DOMAIN, in path);
+    require(first.as_slice().eq(in second.as_slice()), in CHANGED_INPUT);
+    first
+}
+
+pub fn lookup(in store: Slice[u8], in enc: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[Blake3], Fail[BuildFailure]] {
+    let body = checked(sink store_lookup_derivation(in store, in enc));
+    if body.len() == 1 && body.try_get(0) == Option::Some(0) {
+        return ChunkSeq::new[u8]();
+    }
+    if body.len() != 1 +% OBJECT_ID_BYTES || body.try_get(0) != Option::Some(1) {
+        Fail::raise(failure(in INVALID_REPLY.as_bytes()));
+    }
+    copy_bytes(in body[1..body.len()])
+}
+
+pub fn publish(in store: Slice[u8], in enc: Slice[u8], in tree: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    let _ = checked(sink store_publish_derivation(in store, DURABLE, in enc, in tree));
+}
+
+pub fn materialize(in store: Slice[u8], in id: Slice[u8], in path: Slice[u8], in parent: Slice[u8])
+    eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[BuildFailure]] {
+    let _ = checked(
+        sink store_materialize(
+            in store,
+            DURABLE,
+            in id,
+            in path,
+            in parent,
+            REFLINK_OR_COPY,
+            VERIFY_REFLINKS,
+        )
+    );
+}
