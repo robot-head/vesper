@@ -4,8 +4,9 @@
 // them, drives a `PackageReferences` over every module.
 use @vesper/lsp::NO_TOKEN;
 use @vesper/lsp-features::MAX_OUTPUT_BYTES;
-use @vesper/lsp-features::json::{CLOSE_BRACKET, OPEN_BRACKET};
+use @vesper/lsp-features::json::{CLOSE_BRACKET, OPEN_BRACKET, put};
 use @vesper/lsp-features::refs::{
+    Origin,
     Providers,
     SYMBOL_ITEM,
     SYMBOL_LOCAL,
@@ -15,6 +16,7 @@ use @vesper/lsp-features::refs::{
     refs_imported_from,
     refs_item_uses,
     refs_local_uses,
+    refs_mentions,
     refs_offset,
     refs_put_locations,
     refs_reexports,
@@ -30,6 +32,8 @@ const U32_MAX: u64 = 4294967295;
 // The first byte of `true`.
 const LOWER_T: u8 = 116;
 const SLASH: u8 = 47;
+// The directory of a package's modules.
+const SOURCE_DIR: Str = "src";
 const BACKSLASH: u8 = 92;
 const SOURCE_EXTENSION: Str = ".ves";
 // A larger module is left out of the search.
@@ -44,15 +48,22 @@ pub struct ReferencesSelection {
     pub include_declaration: bool,
 }
 
-// The name `use` paths call the module at `path` by: its file name, or
-// nothing for the root module.
+// The module's path in its package, as `a::b` for `src/a/b.ves`: what follows
+// the last `src` directory, or the file's name. The root module is empty.
 pub fn module_name(in path: Slice[u8]) -> ChunkSeq[u8] {
+    // Where the file's name starts, and what follows the last `src`.
     let mut from: u64 = 0;
+    let mut under: u64 = 0;
     for i in 0..path.len() {
-        let byte = path.try_get(i).unwrap_or(0);
-        if byte == SLASH || byte == BACKSLASH {
+        if separates(path.try_get(i).unwrap_or(0)) {
+            if path[from..i].eq(in SOURCE_DIR.as_bytes()) {
+                under = i +% 1;
+            }
             from = i +% 1;
         }
+    }
+    if under != 0 {
+        from = under;
     }
     let suffix = SOURCE_EXTENSION.as_bytes();
     let mut to = path.len();
@@ -60,11 +71,23 @@ pub fn module_name(in path: Slice[u8]) -> ChunkSeq[u8] {
         to = to -% suffix.len();
     }
     let mut name = ChunkSeq::new[u8]();
-    let stem = path[from..to];
-    if !stem.eq(in "lib".as_bytes()) && !stem.eq(in "main".as_bytes()) {
-        name.extend(in stem);
+    let file = path[from..to];
+    if file.eq(in "lib".as_bytes()) || file.eq(in "main".as_bytes()) {
+        return name;
+    }
+    for i in from..to {
+        let byte = path.try_get(i).unwrap_or(0);
+        if separates(byte) {
+            put(inout name, in "::");
+        } else {
+            name.push(byte);
+        }
     }
     name
+}
+
+fn separates(byte: u8) -> bool {
+    byte == SLASH || byte == BACKSLASH
 }
 
 // The text as a source to read, when it is not too large. The parser bounds
@@ -161,14 +184,17 @@ pub fn references_in_document(
     open_list(inout result);
     let text = selection.text.as_slice();
     if let Option::Some(source) = source_of(in text) {
-        let scan = refs_scan(in source.as_str());
         let module = module_name(in selection.uri.as_slice());
+        let scan = refs_scan(in source.as_str(), in module.as_slice());
         if let Option::Some(symbol) = symbol_at(in scan, in selection, in module.as_slice()) {
             let mut spans = spans_new();
             if symbol.kind == SYMBOL_LOCAL {
                 refs_local_uses(in scan, in text, in symbol, inout spans);
             } else {
-                let providers = providers_new(in symbol.module.as_slice());
+                let providers = providers_new(
+                    in symbol.module.as_slice(),
+                    in symbol.name.as_slice(),
+                );
                 refs_item_uses(
                     in scan,
                     in text,
@@ -205,13 +231,13 @@ pub struct PackageReferences {
 pub fn package_references_new(in selection: ReferencesSelection) -> Option[PackageReferences] {
     let text = selection.text.as_slice();
     let source = source_of(in text)?;
-    let scan = refs_scan(in source.as_str());
     let module = module_name(in selection.uri.as_slice());
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
     let symbol = symbol_at(in scan, in selection, in module.as_slice())?;
     if symbol.kind != SYMBOL_ITEM || symbol.external {
         return Option::None;
     }
-    let providers = providers_new(in symbol.module.as_slice());
+    let providers = providers_new(in symbol.module.as_slice(), in symbol.name.as_slice());
     let mut found = ChunkSeq::new[u8]();
     open_list(inout found);
     Option::Some(
@@ -224,74 +250,65 @@ pub fn package_references_new(in selection: ReferencesSelection) -> Option[Packa
     )
 }
 
-// The module the item is declared in, when `path` is the module it is named by
-// and only imports it too. Every module is offered here, and again until none
-// is followed.
+// Where the item is declared or re-exported from, when `path` is the module it
+// is named by and only imports it too. Every module is offered here, and again
+// until none is followed.
 pub fn package_references_origin(
     in job: PackageReferences,
     in path: Slice[u8],
     in text: Slice[u8],
-) -> Option[ChunkSeq[u8]] {
+) -> Option[Origin] {
     symbol_origin(in job.symbol, in path, in text)
 }
 
-// The module `symbol` is imported from, when `path` is the module it is named
-// by.
-pub fn symbol_origin(
-    in symbol: Symbol,
-    in path: Slice[u8],
-    in text: Slice[u8],
-) -> Option[ChunkSeq[u8]] {
+// The module and name `symbol` is imported from, when `path` is the module it
+// is named by.
+pub fn symbol_origin(in symbol: Symbol, in path: Slice[u8], in text: Slice[u8]) -> Option[Origin] {
     let module = module_name(in path);
     if !module.as_slice().eq(in symbol.module.as_slice()) {
         return Option::None;
     }
     let source = source_of(in text)?;
-    let scan = refs_scan(in source.as_str());
-    let from = refs_imported_from(in scan, in text, in symbol.name.as_slice())?;
-    if from.as_slice().eq(in module.as_slice()) {
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let origin = refs_imported_from(in scan, in text, in symbol.name.as_slice())?;
+    if origin.module.as_slice().eq(in module.as_slice())
+        && origin.name.as_slice().eq(in symbol.name.as_slice())
+    {
         return Option::None;
     }
-    Option::Some(from)
+    Option::Some(origin)
 }
 
 pub fn package_references_follow(
-    inout job.{symbol.module, providers}: PackageReferences,
-    sink module: ChunkSeq[u8],
+    inout job.{symbol.module, symbol.name, providers}: PackageReferences,
+    in origin: Origin,
 ) {
-    job.providers = providers_new(in module.as_slice());
-    job.symbol.module = module;
+    job.providers = providers_new(in origin.module.as_slice(), in origin.name.as_slice());
+    job.symbol.module.truncate(0);
+    job.symbol.module.extend(in origin.module.as_slice());
+    job.symbol.name.truncate(0);
+    job.symbol.name.extend(in origin.name.as_slice());
 }
 
-// Whether `text` holds the item's name at all.
+// Whether `text` holds a name the item is imported by.
 fn mentions(in job: PackageReferences, in text: Slice[u8]) -> bool {
-    let name = job.symbol.name.as_slice();
-    if name.is_empty() || text.len() < name.len() {
-        return false;
-    }
-    let first = name.try_get(0).unwrap_or(0);
-    for i in 0..(text.len() -% name.len() +% 1) {
-        if text.try_get(i) == Option::Some(first) && text[i..(i +% name.len())].eq(in name) {
-            return true;
-        }
-    }
-    false
+    refs_mentions(in job.providers, in text)
 }
 
 // Records the module when it re-exports the item, and says whether it is new.
 // Every module is offered here, and again until none is, before any is
 // searched.
 pub fn package_references_reexport(
-    inout job.{symbol, providers}: PackageReferences,
+    inout job.{providers}: PackageReferences,
     in path: Slice[u8],
     in text: Slice[u8],
 ) -> bool {
     let Option::Some(source) = source_of(in text) else {
         return false;
     };
-    let scan = refs_scan(in source.as_str());
     let module = module_name(in path);
-    refs_reexports(in scan, in text, in job.symbol, in module.as_slice(), inout job.providers)
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    refs_reexports(in scan, in text, in module.as_slice(), inout job.providers)
 }
 
 // Adds the uses in one module, whose document is `uri`.
@@ -307,8 +324,8 @@ pub fn package_references_module(
     let Option::Some(source) = source_of(in text) else {
         return;
     };
-    let scan = refs_scan(in source.as_str());
     let module = module_name(in path);
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
     let mut spans = spans_new();
     refs_item_uses(
         in scan,

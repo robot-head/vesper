@@ -29,6 +29,7 @@ use @vesper-std/fs::walk::{
     list_dir_path,
     walk_path,
 };
+use @vesper-std/toml::parse;
 use @vesper/cli-commands::{
     PrintFailed,
     blake3_hex,
@@ -103,6 +104,7 @@ use @vesper/lsp-session::{
     package_rename_public,
     package_rename_reexport,
     package_rename_request,
+    package_rename_unnamed,
     package_rename_unread,
     parent_uri_len,
     publish_diagnostics,
@@ -2588,8 +2590,8 @@ fn load_modules(
 // Follows an imported item towards the module that declares it.
 fn follow_origin(inout job: PackageReferences, in path: Slice[u8], in text: Slice[u8]) -> bool {
     match package_references_origin(in job, in path, in text) {
-        Option::Some(module) => {
-            package_references_follow(inout job, sink module);
+        Option::Some(origin) => {
+            package_references_follow(inout job, in origin);
             true
         },
         Option::None => false,
@@ -2644,29 +2646,34 @@ const REPOSITORY_MARK: Str = ".git";
 // The most directories one search of a repository lists.
 const MAX_REPOSITORY_DIRECTORIES: u64 = 32768;
 
-const NEWLINE: u8 = 10;
-const QUOTE: u8 = 34;
+const KEY_PACKAGE: Str = "package";
+const KEY_NAME: Str = "name";
 
-// The name a package's manifest declares, followed by `::`.
+// The name a package's manifest declares.
+fn declared_name(in manifest: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let d = parse(in manifest);
+    let root = d.root_id()?;
+    let package = d.field(root, KEY_PACKAGE)?;
+    let name = d.field(package, KEY_NAME)?;
+    d.string_bytes(name)
+}
+
+// The last part of the package's name followed by `::`, which every path into
+// the package holds, however its scope is written. Empty when the manifest
+// gives no name.
 fn import_prefix(in manifest: Slice[u8]) -> ChunkSeq[u8] {
-    let key = "name = \"".as_bytes();
     let mut r#out = ChunkSeq::new[u8]();
-    if manifest.len() < key.len() {
+    let Option::Some(name) = declared_name(in manifest) else {
         return r#out;
-    }
-    for at in 0..(manifest.len() -% key.len() +% 1) {
-        let line_start = at == 0 || manifest.try_get(at -% 1) == Option::Some(NEWLINE);
-        if !line_start || !same(in manifest[at..(at +% key.len())], in key) {
-            continue;
+    };
+    let mut from: u64 = 0;
+    for i in 0..name.len() {
+        if name.try_get(i) == Option::Some(SLASH) {
+            from = i +% 1;
         }
-        let mut i = at +% key.len();
-        while i < manifest.len() && manifest.try_get(i) != Option::Some(QUOTE) {
-            r#out.push(manifest.try_get(i).unwrap_or(0));
-            i = i +% 1;
-        }
-        r#out.extend(in "::".as_bytes());
-        break;
     }
+    r#out.extend(in name.as_slice()[from..name.len()]);
+    r#out.extend(in "::".as_bytes());
     r#out
 }
 
@@ -2779,6 +2786,13 @@ fn search_repository(
     }
 }
 
+// Refuses a package rename because `path` cannot be searched.
+fn unsearchable(in path: Slice[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut found = rename_found_new();
+    package_rename_unread(inout found, in path);
+    package_rename_answer(in found, inout r#out)
+}
+
 // Follows an imported item towards the module that declares it, for a rename.
 fn follow_renamed_origin(inout job: PackageRename, in path: Slice[u8], in text: Slice[u8]) -> bool {
     match package_rename_origin(in job, in path, in text) {
@@ -2792,14 +2806,10 @@ fn follow_renamed_origin(inout job: PackageRename, in path: Slice[u8], in text: 
 
 // Offers every module to the rename in the order a search takes them, and
 // gathers each one's edits.
-fn offer_rename_modules(
-    inout job: PackageRename,
-    inout providers: Providers,
-    inout found: RenameFound,
-    in modules: Modules,
-) {
+fn offer_rename_modules(inout job: PackageRename, inout found: RenameFound, in modules: Modules) {
     let count = module_count(in modules);
     let pool = modules.pool.as_slice();
+    let mut providers = package_rename_providers(in job);
     for pass in 0..2 {
         if pass == 1 {
             providers = package_rename_providers(in job);
@@ -2813,7 +2823,6 @@ fn offer_rename_modules(
                     follow_renamed_origin(inout job, in pool[path_from..path_to], in pool[from..to])
                 } else {
                     package_rename_reexport(
-                        in job,
                         inout providers,
                         in pool[path_from..path_to],
                         in pool[from..to],
@@ -2866,10 +2875,14 @@ fn package_rename(
         return v => v,
         raise(_, _) => ChunkSeq::new[u8](),
     };
+    // An item is renamed everywhere or not at all.
     if file.is_empty() || package.is_empty() {
-        return Option::None;
+        return Option::Some(unsearchable(in path, inout r#out));
     }
     let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    if !is_dir_path(in sources.as_slice()) {
+        return Option::None;
+    }
     let loaded = load_modules(
         in sources.as_slice(),
         windows,
@@ -2877,7 +2890,9 @@ fn package_rename(
         in selection.at,
         in docs,
     );
-    let modules = loaded?;
+    let Option::Some(modules) = loaded else {
+        return Option::Some(unsearchable(in sources.as_slice(), inout r#out));
+    };
     if !modules.held {
         return Option::None;
     }
@@ -2885,12 +2900,13 @@ fn package_rename(
     if !modules.unread.is_empty() {
         package_rename_unread(inout found, in modules.unread.as_slice());
     }
-    let mut providers = package_rename_providers(in job);
-    offer_rename_modules(inout job, inout providers, inout found, in modules);
+    offer_rename_modules(inout job, inout found, in modules);
     if package_rename_public(in found) {
         let top = repository_root(in package.as_slice(), windows);
         let import = import_prefix(in manifest);
-        if !top.is_empty() && !import.is_empty() {
+        if import.is_empty() {
+            package_rename_unnamed(inout found);
+        } else if !top.is_empty() {
             search_repository(
                 in job,
                 inout found,
@@ -3000,18 +3016,22 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
                 if !manifest.is_empty() {
                     let mut no_parent = false;
                     let root = parent(in manifest.as_slice(), windows, inout no_parent);
-                    if let Result::Ok(config) = read_lint_file(in manifest.as_slice(), true) {
-                        if let Option::Some(outcome) = package_rename(
-                            in root.as_slice(),
-                            in config.bytes.as_slice(),
-                            in path.as_slice(),
-                            windows,
-                            in selection,
-                            in docs,
-                            inout result,
-                        ) {
-                            return (outcome, result);
-                        }
+                    // Without the manifest the rename cannot name the package
+                    // and refuses a public item.
+                    let mut config = ChunkSeq::new[u8]();
+                    if let Result::Ok(read) = read_lint_file(in manifest.as_slice(), true) {
+                        config.extend(in read.bytes.as_slice());
+                    }
+                    if let Option::Some(outcome) = package_rename(
+                        in root.as_slice(),
+                        in config.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (outcome, result);
                     }
                 }
             }
