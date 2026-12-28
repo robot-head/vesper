@@ -11,6 +11,7 @@ use @vesper/ast::{
     TYPE_NAMED,
     TypeAliasNode,
     ast_clone_in_heap,
+    lower_wire_fields,
     type_at,
 };
 use @vesper/ast::lower::lower_source_tests;
@@ -45,7 +46,7 @@ use @vesper/forge-engine::policy::checked_regions;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, has_pattern_rest, read_ast};
 use @vesper/place-ir-lower::lower::{L, expand_pattern_rests, l_new, lower_all};
-use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput};
+use @vesper/run::{OUT_OF_FUEL, RUN_DECLINED, RUN_OK, RunOutput};
 use @vesper/run-host::{HostState, loads_assembly};
 use @vesper/run-input::{FOREIGN_PREFIX, calls_prefixed, checked_ir_bytes, run_checked};
 use @vesper/run-input::bindings::empty_bindings;
@@ -455,6 +456,24 @@ fn lowered_from_words(
     Option::Some(l)
 }
 
+// The program of a standalone file the plain front end could not lower. A
+// property that draws also takes the plain conformance module and element
+// views, which its `Arbitrary` conformances use.
+pub fn lowered_fallback(
+    in text: Str,
+    in negatives: Slice[u64],
+    drawing: bool,
+) -> Option[(L, String)] {
+    let mut parsed = parse_without(in text, in negatives, ITEM_NONE);
+    // These passes read no module through the tensor lowering.
+    lower_wire_fields(inout parsed);
+    if drawing {
+        lowered_package_pass(in text, in parsed)
+    } else {
+        lowered_pass_two(in text, in parsed)
+    }
+}
+
 // How one test ended.
 pub enum Outcome {
     // `evaluate_outcome`'s (passed, result, message).
@@ -581,6 +600,10 @@ fn foreign_effects(in l: L) -> ChunkSeq[u32] {
     effects
 }
 
+// What follows the report of a test that ran out of fuel: the default suits
+// small tests only.
+const FUEL_HINT: Str = "; `--fuel N` gives each test more";
+
 // How a `bool` test that returned false says so.
 pub const RETURNED_FALSE_MESSAGE: Str = "assertion failed: test returned false";
 
@@ -589,7 +612,11 @@ fn outcome_of(sink answer: RunOutput) -> Outcome {
         return Outcome::TestDeclined(answer.message);
     }
     if answer.status != RUN_OK {
-        return Outcome::TestEnded(false, Option::None, answer.message);
+        let mut message = answer.message;
+        if same_text(in message.as_slice(), in OUT_OF_FUEL.as_bytes()) {
+            message.extend(in FUEL_HINT.as_bytes());
+        }
+        return Outcome::TestEnded(false, Option::None, message);
     }
     let shown = answer.message;
     if starts_with(in shown.as_slice(), in "true") && shown.len() == 4 {

@@ -3,7 +3,8 @@
 // error messages and positions, and its compact string writer.
 //
 // A parsed document is a node table. Node kinds: NULL, BOOL (`a` is 0 or
-// 1), NUMBER (`a` is the numeric form and `b` the integer magnitude),
+// 1), NUMBER (`a` is the numeric form and `b` the integer magnitude, or for
+// a non-integer the offset and length of its text in `pool`),
 // STRING (`a`, `b` are the offset and length in `pool`), ARRAY (`a`, `b`:
 // offset and count of its element ids in `kids`) and OBJECT (`a`, `b`:
 // offset and count of its key and value id pairs in `kids`; keys are
@@ -55,6 +56,9 @@ pub const OBJECT: u8 = 5;
 const NON_INTEGER: u64 = 0;
 const UNSIGNED_INTEGER: u64 = 1;
 const NEGATIVE_INTEGER: u64 = 2;
+// A non-integer's `b`: the pool offset above this many bits, the length below.
+const TEXT_LENGTH_BITS: u32 = 32;
+const TEXT_LENGTH_MASK: u64 = 4294967295;
 const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 
 // A value of a document. None is a missing member or item, which reads as
@@ -200,7 +204,7 @@ fn is_digit(c: u8) -> bool {
 
 // `parse_any_number` after an optional `-` (already eaten).
 fn number(
-    inout doc.{a, b, error_at, error_code, kind}: Doc,
+    inout doc.{a, b, error_at, error_code, kind, pool}: Doc,
     in text: Slice[u8],
     inout cursor: P,
     positive: bool,
@@ -281,15 +285,23 @@ fn number(
     if float && number_out_of_range(in text[start..cursor.pos]) {
         return fail(inout doc, OUT_OF_RANGE, cursor.pos);
     }
-    // Like serde_json, represent -0 as a float. Its sign would be lost as an integer.
-    let form = if float || (!positive && significand == 0) {
+    // Like serde_json, represent -0 and a negative integer past `i64` as floats. An integer
+    // form would lose the sign of the first and has no value for the second.
+    let form = if float || (!positive && (significand == 0 || significand > I64_MIN_MAGNITUDE)) {
         NON_INTEGER
     } else if positive {
         UNSIGNED_INTEGER
     } else {
         NEGATIVE_INTEGER
     };
-    node(inout doc, NUMBER, form, significand)
+    if form != NON_INTEGER {
+        return node(inout doc, NUMBER, form, significand);
+    }
+    let at = doc.pool.len();
+    for i in start..cursor.pos {
+        doc.pool.push(byte(in text, i));
+    }
+    node(inout doc, NUMBER, form, (at << TEXT_LENGTH_BITS) | (cursor.pos -% start))
 }
 
 fn hex_digit(c: u8) -> Option[u64] {
@@ -778,6 +790,23 @@ pub fn i64_value(in doc: Doc, node: Node) -> Option[i64] {
     }
 }
 
+// The text of a number that is not an integer (a fraction, an exponent, `-0`
+// or an integer past `i64` or `u64`), appended to `out`.
+pub fn non_integer_text(in doc: Doc, node: Node, inout r#out: ChunkSeq[u8]) -> bool {
+    let Option::Some(number) = words(in doc, node, NUMBER) else {
+        return false;
+    };
+    let (form, range) = number;
+    if form != NON_INTEGER {
+        return false;
+    }
+    let at = range >> TEXT_LENGTH_BITS;
+    for i in 0..(range & TEXT_LENGTH_MASK) {
+        r#out.push(byte(in doc.pool.as_slice(), at +% i));
+    }
+    true
+}
+
 // `as_u64`, or 0.
 pub fn u64_or_zero(in doc: Doc, node: Node) -> u64 {
     u64_value(in doc, node).unwrap_or(0)
@@ -989,6 +1018,27 @@ test {
             && i64_value(in d, item(in d, id, 5)).is_none()
             && u64_value(in d, item(in d, id, 1)).is_none()
             && u64_value(in d, item(in d, id, 5)).unwrap_or(0) == 18446744073709551615
+    }
+
+    fn text_is(in d: Doc, node: Node, in expected: Str) -> bool {
+        let mut written = ChunkSeq::new[u8]();
+        non_integer_text(in d, node, inout written) && written.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_non_integer_text() -> bool {
+        let text = "[-2.5,1e3, -0,7,-7,18446744073709551616,-9223372036854775809,-9223372036854775808]";
+        let d = parse(in text.as_bytes());
+        let id = root(in d);
+        let mut none = ChunkSeq::new[u8]();
+        !failed(in d)
+            && text_is(in d, item(in d, id, 0), in "-2.5")
+            && text_is(in d, item(in d, id, 1), in "1e3")
+            && text_is(in d, item(in d, id, 2), in "-0")
+            && !non_integer_text(in d, item(in d, id, 3), inout none)
+            && !non_integer_text(in d, item(in d, id, 4), inout none)
+            && text_is(in d, item(in d, id, 5), in "18446744073709551616")
+            && text_is(in d, item(in d, id, 6), in "-9223372036854775809")
+            && !non_integer_text(in d, item(in d, id, 7), inout none)
     }
 
     fn test_exact_integers_exclude_floats_and_overflow() -> bool {
