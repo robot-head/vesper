@@ -45,6 +45,7 @@ use @vesper/lint-engine::{
     PolicyOrigin,
     SOURCE_LIMIT,
     anonymous_policy,
+    extend_located,
     generated_snapshot,
     generated_snapshot_matches,
     lint_document,
@@ -400,7 +401,7 @@ pub fn lint_run(
     // A standalone source the preflight, the parser or the checker refuses ends
     // with the error the shipped compiler reports for it.
     if in_package || isolated {
-        let refusal = lint_preflight_refusal(in source.bytes.as_slice());
+        let refusal = lint_preflight_refusal(in source.bytes.as_slice(), in path);
         if refusal.found {
             return lint_invalid_bytes(
                 json,
@@ -410,9 +411,9 @@ pub fn lint_run(
             );
         }
     } else {
-        let refusal = lint_refusal(in source.bytes.as_slice());
+        let refusal = lint_refusal(in source.bytes.as_slice(), in path);
         if refusal.found {
-            if !fix && !lint_preflight_refusal(in source.bytes.as_slice()).found {
+            if !fix && !lint_preflight_refusal(in source.bytes.as_slice(), in path).found {
                 let verdict = preflight_verdict(in source.bytes.as_slice());
                 if standalone_graph_budget(verdict) {
                     if let Option::Some(run) = standalone_compiler_report(
@@ -431,7 +432,7 @@ pub fn lint_run(
                             );
                         }
                         if !run.declined {
-                            return lint_output(in run.stdout.as_slice(), run.denied);
+                            return lint_file_output(in path, in run.stdout.as_slice(), run.denied);
                         }
                     }
                 }
@@ -446,7 +447,7 @@ pub fn lint_run(
                         in generated.as_slice(),
                     );
                     if !proof.declined && proof.error.as_bytes().is_empty() {
-                        return lint_output(in proof.stdout.as_slice(), proof.denied);
+                        return lint_file_output(in path, in proof.stdout.as_slice(), proof.denied);
                     }
                 }
             }
@@ -625,7 +626,7 @@ pub fn lint_run(
                 ),
         }
     }
-    lint_output(in run.stdout.as_slice(), run.denied)
+    lint_file_output(in path, in run.stdout.as_slice(), run.denied)
 }
 
 // Whether `path`, a canonical working directory, uses Windows path syntax.
@@ -679,6 +680,14 @@ fn write_lint_report(in output: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     };
 }
 
+// The report of one file, with the file named at each finding's position.
+fn lint_file_output(in path: Slice[u8], in report: Slice[u8], denied: bool) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let mut output = ChunkSeq::new[u8]();
+    extend_located(inout output, in report, in path, in "".as_bytes());
+    lint_output(in output.as_slice(), denied)
+}
+
 fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     write_lint_report(in output);
     let mut error = ChunkSeq::new[u8]();
@@ -722,7 +731,7 @@ fn read_batch_report(
         Result::Err(message) => return Result::Err(message),
     };
     let source = original.bytes.as_slice();
-    let refusal = lint_preflight_refusal(in source);
+    let refusal = lint_preflight_refusal(in source, in path);
     if refusal.found {
         return Result::Err(refusal.error);
     }
@@ -825,13 +834,12 @@ fn append_batch_report(
         let label = lossy(in path);
         json_string(inout details, in label.as_slice());
         details.extend(in ",\"report\":".as_bytes());
+        details.extend(in report);
+        details.extend(in "}".as_bytes());
     } else {
         details.extend(in path);
         details.extend(in ":\n".as_bytes());
-    }
-    details.extend(in report);
-    if json {
-        details.extend(in "}".as_bytes());
+        extend_located(inout details, in report, in path, in "".as_bytes());
     }
 }
 
@@ -1007,7 +1015,7 @@ fn lint_compiler_fix_file(
     // outside the per-module scratch arena. No AST or token stream
     // needs to survive planning the next file.
     let scratch = stage2_heap_mark();
-    let refusal = lint_preflight_refusal(in original.bytes.as_slice());
+    let refusal = lint_preflight_refusal(in original.bytes.as_slice(), in path);
     if refusal.found {
         return lint_bytes(in refusal.error.as_slice());
     }
@@ -1049,7 +1057,7 @@ fn lint_compiler_fix_file(
     if plan.declined || size > retained.len() || bytes > repaired.len() || (json && size == 0) {
         return lint_message(in "compiler plan exceeds the report or candidate budget");
     }
-    if bytes != 0 && lint_preflight_refusal(in formatted.as_slice()).found {
+    if bytes != 0 && lint_preflight_refusal(in formatted.as_slice(), in path).found {
         return lint_message(in "compiler candidate failed preflight or formatter verification");
     }
     for j in 0..size {
@@ -1124,7 +1132,7 @@ fn lint_fix_file(
         Option::Some(value) => value,
         Option::None => return lint_message(in LINT_MAP_INVALID),
     };
-    let refusal = lint_preflight_refusal(in original.bytes.as_slice());
+    let refusal = lint_preflight_refusal(in original.bytes.as_slice(), in path);
     if refusal.found {
         return lint_bytes(in refusal.error.as_slice());
     }
@@ -1565,7 +1573,7 @@ fn lint_batch(
                 at = at +% COMPILER_RANGE_BYTES;
             }
             if !selected.is_empty() {
-                return lint_output(in retained[0..report.bytes], report.denied);
+                return lint_file_output(in path, in retained[0..report.bytes], report.denied);
             }
             denied = denied || report.denied;
             if report.partial {
