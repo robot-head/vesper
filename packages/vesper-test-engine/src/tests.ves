@@ -57,7 +57,7 @@ pub enum Discovery {
     FoundUnit(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[u8]),
     // `discover`'s error message (a test that is generic, bodyless, ...).
     DiscoverFailed(ChunkSeq[u8]),
-    // A test of another mode, or a `@test_case` pin: not run by this engine.
+    // The discovery wire format named a mode this engine cannot decode.
     FoundOtherMode,
 }
 
@@ -79,11 +79,11 @@ fn flagged_word(inout c: Cursor) -> u64 {
 
 // What kind of test a discovered plan is, plus its `ROW_EXTRA` payload.
 enum PlanKind {
-    // A plain unit test, budget-gated unit test, or property test.
+    // An executable unit, budget check, property or simulation.
     PlanUnit,
     // An `expect_error` test: its spec was written to `specs`.
     PlanNegative,
-    // Any other mode, or a pin: not run by this engine.
+    // An unknown mode.
     PlanOther,
 }
 
@@ -426,15 +426,18 @@ pub fn discover_unit(in input: Slice[u8], in a: Ast) -> Discovery {
             PlanKind::PlanNegative => {},
             PlanKind::PlanOther => return Discovery::FoundOtherMode,
         };
-        if plan_meta.pins == 0 {
+        // Always consume every raw pin before decoding the next test.
+        // Invalid bindings belong to this case, even when its siblings
+        // are selected by a filter or a mutation replay.
+        let invalid_pins = if plan_meta.pins == 0 {
             if !skip_raw_cases(inout c) {
                 return Discovery::FoundOtherMode;
             }
-        } else if plan_meta.row_kind != KIND_PROPERTY
-            || !read_pins(inout c, in a, index, inout specs)
-        {
-            return Discovery::FoundOtherMode;
-        }
+            false
+        } else {
+            let valid = read_pins(inout c, in a, index, inout specs);
+            !valid || plan_meta.row_kind != KIND_PROPERTY
+        };
         let entry = function_name(in a, index);
         let name_start = names.len();
         names.extend(in name.as_slice());
@@ -454,14 +457,16 @@ pub fn discover_unit(in input: Slice[u8], in a: Ast) -> Discovery {
         rows.push(plan_meta.max_stack);
         rows.push(plan_meta.max_cycles);
         rows.push(plan_meta.bits);
+        rows.push(if invalid_pins { 1 } else { 0 });
     }
     Discovery::FoundUnit(names, rows, specs)
 }
 
 // Words of `rows` per test: the name start, the entry start and end in
 // `names`, the span start, the module item index, the row kind (`KIND_*`),
-// the start and end of its spec in `specs`, and its mode payload (`ROW_EXTRA`).
-pub const ROW_WORDS: u64 = 14;
+// the start and end of its spec in `specs`, its mode payload (`ROW_EXTRA`),
+// the ambient I/O flag, budget parameters and pin validity.
+pub const ROW_WORDS: u64 = 15;
 pub const ROW_NAME: u64 = 0;
 pub const ROW_ENTRY_START: u64 = 1;
 pub const ROW_ENTRY_END: u64 = 2;
@@ -476,3 +481,4 @@ pub const ROW_TIMEOUT: u64 = 10;
 pub const ROW_MAX_STACK: u64 = 11;
 pub const ROW_MAX_CYCLES: u64 = 12;
 pub const ROW_BUDGET: u64 = 13;
+pub const ROW_INVALID_PINS: u64 = 14;
