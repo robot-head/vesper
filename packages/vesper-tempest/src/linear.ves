@@ -201,4 +201,90 @@ test {
             _ => false,
         }
     }
+
+    // A register: op 0 reads it, any other op writes that value and returns 0.
+    fn register_step(state: u64, op: u64) -> (u64, u64) {
+        if op == 0 { (state, state) } else { (op, 0) }
+    }
+
+    fn verdict(in ops: Slice[Operation[u64, u64]], budget: u64) -> LinearVerdict {
+        check(in ops, 0, register_step, budget)
+    }
+
+    fn write_then_read(read_at: u64) -> ChunkSeq[Operation[u64, u64]] {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Ok(1, 0) });
+        ops.push(Operation { invoke_ns: read_at, op: 0, completion: Completion::Ok(3, 0) });
+        ops
+    }
+
+    // A read invoked at the time the write completes is concurrent with it, and one
+    // invoked later is not.
+    fn test_tied_timestamps_are_concurrent() -> bool {
+        let tied = write_then_read(1);
+        let later = write_then_read(2);
+        let concurrent = match verdict(in tied.as_slice(), 100) {
+            LinearVerdict::Linearizable => true,
+            _ => false,
+        };
+        let ordered = match verdict(in later.as_slice(), 100) {
+            LinearVerdict::NotLinearizable(1) => true,
+            _ => false,
+        };
+        concurrent && ordered
+    }
+
+    fn one_operation(invoke_ns: u64, completion: Completion[u64]) -> ChunkSeq[Operation[u64, u64]] {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.push(Operation { invoke_ns, op: 5, completion });
+        ops
+    }
+
+    fn is_invalid(in ops: Slice[Operation[u64, u64]]) -> bool {
+        match verdict(in ops, 100) {
+            LinearVerdict::InvalidInterval(0) => true,
+            _ => false,
+        }
+    }
+
+    fn test_an_interval_may_be_empty_but_not_reversed() -> bool {
+        let empty = one_operation(2, Completion::Ok(2, 0));
+        let reversed = one_operation(2, Completion::Ok(1, 0));
+        let rejected_empty = one_operation(2, Completion::Rejected(2));
+        let rejected_reversed = one_operation(2, Completion::Rejected(1));
+        !is_invalid(in empty.as_slice())
+            && is_invalid(in reversed.as_slice())
+            && !is_invalid(in rejected_empty.as_slice())
+            && is_invalid(in rejected_reversed.as_slice())
+    }
+
+    fn test_one_step_of_budget_places_one_operation() -> bool {
+        let ops = one_operation(0, Completion::Ok(1, 0));
+        match verdict(in ops.as_slice(), 1) {
+            LinearVerdict::Linearizable => true,
+            _ => false,
+        }
+    }
+
+    fn open_operations(count: u64) -> ChunkSeq[Operation[u64, u64]] {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        for _ in 0..count {
+            ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Open });
+        }
+        ops
+    }
+
+    fn test_operation_count_limit() -> bool {
+        let most = open_operations(MAX_WGL_INLINE_OPS);
+        let too_many = open_operations(MAX_WGL_INLINE_OPS +% 1);
+        let within = match verdict(in most.as_slice(), 100) {
+            LinearVerdict::Linearizable => true,
+            _ => false,
+        };
+        let refused = match verdict(in too_many.as_slice(), 100) {
+            LinearVerdict::TooManyOperations => true,
+            _ => false,
+        };
+        within && refused
+    }
 }
