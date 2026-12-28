@@ -1328,8 +1328,15 @@ fn list_has_u64(in xs: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
+// Whether `item` releases the whole of a value of type `kept`, not a field of
+// another value that happens to have that type.
+fn keeps(in program: Program, in item: HandleDrop, kept: u32) -> bool {
+    item.ty == kept && (item.kind != DropKind::Place || program.path(item.path).n == 0)
+}
+
 // Adds the calls the drop plan of function `fi` names, except those releasing a
-// value of type `kept`. The pair says whether every release has a place and
+// whole value of type `kept`. The types of the sequences those calls release
+// are added to `uses`. The pair says whether every release has a place and
 // whether any call was added.
 fn place_drops(
     inout ctx: Ctx,
@@ -1339,6 +1346,7 @@ fn place_drops(
     in handles: Handles,
     in sequences: Sequences,
     in functions: Functions,
+    inout uses: ChunkSeq[u32],
     inout sites: ChunkSeq[DropSite],
     inout err: ChunkSeq[u8],
 ) -> (bool, bool) {
@@ -1364,7 +1372,10 @@ fn place_drops(
     }
     let mut wanted = ChunkSeq::new[HandleDrop]();
     for item in plan.as_slice() {
-        if item.ty != kept {
+        if !keeps(in program, in item, kept) {
+            if list_find_u32(in sequences.types, item.ty) != NONE64 {
+                uses.push(item.ty);
+            }
             wanted.push(item);
         }
     }
@@ -1387,8 +1398,9 @@ fn place_drops(
 }
 
 // Places the element releases in the sequence functions, inner sequences first.
-// A sequence whose functions cannot place theirs is left without a release, so
-// that only a program that drops one is refused. Whether a call was added.
+// A sequence whose functions cannot place theirs, or release a sequence that is
+// left without one, is left without a release, so that only a program that
+// drops one is refused. Whether a call was added.
 fn place_sequence_drops(
     inout ctx: Ctx,
     inout program: Program,
@@ -1397,8 +1409,13 @@ fn place_sequence_drops(
     in functions: Functions,
 ) -> bool {
     let mut emitted = false;
+    // Each pair is a sequence's index and the type of a sequence its functions
+    // release.
+    let mut dependents = ChunkSeq::new[u64]();
+    let mut needed = ChunkSeq::new[u32]();
     for k in 0..sequences.types.len() {
         let ty = u32_at(in sequences.types, k);
+        let mut uses = ChunkSeq::new[u32]();
         let release = find_fn_by_name(in program, u32_at(in sequences.releases, k));
         let drain = find_fn_by_name(in program, u32_at(in sequences.drains, k));
         // These functions are not the program's own, so their rows and
@@ -1416,6 +1433,7 @@ fn place_sequence_drops(
                 in handles,
                 in sequences,
                 in functions,
+                inout uses,
                 inout sites,
                 inout err,
             );
@@ -1431,6 +1449,7 @@ fn place_sequence_drops(
                 in handles,
                 in sequences,
                 in functions,
+                inout uses,
                 inout sites,
                 inout err,
             );
@@ -1439,6 +1458,23 @@ fn place_sequence_drops(
         }
         if !placed {
             let _ = sequences.types.try_set(k, NONE32);
+        }
+        for used in uses.as_slice() {
+            dependents.push(k);
+            needed.push(used);
+        }
+    }
+    let mut removed = true;
+    while removed {
+        removed = false;
+        for d in 0..dependents.len() {
+            let k = u64_at(in dependents, d);
+            if u32_at(in sequences.types, k) != NONE32
+                && list_find_u32(in sequences.types, u32_at(in needed, d)) == NONE64
+            {
+                let _ = sequences.types.try_set(k, NONE32);
+                removed = true;
+            }
         }
     }
     emitted
@@ -1504,6 +1540,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
         if !kept {
             return Insertion::Unplaced(err);
         }
+        let mut uses = ChunkSeq::new[u32]();
         let (placed, any) = place_drops(
             inout ctx,
             inout program,
@@ -1512,6 +1549,7 @@ pub fn insert(inout ctx: Ctx, inout program: Program, in functions: Functions) -
             in handles,
             in sequences,
             in functions,
+            inout uses,
             inout sites,
             inout err,
         );

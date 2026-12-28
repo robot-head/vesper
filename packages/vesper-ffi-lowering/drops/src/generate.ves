@@ -11,6 +11,7 @@ use @vesper/ast::{
     EffectsNode,
     ExprNode,
     FnNode,
+    GenericNode,
     ItemNode,
     PROJECTION_BRANCH_PATH,
     PROJECTION_BRANCH_WORDS,
@@ -526,6 +527,8 @@ pub struct SequenceTypes {
     scratch: Ast,
     adts: ChunkSeq[AdtShape],
     elements: ChunkSeq[Element],
+    // The names declared as generic parameters.
+    params: ChunkSeq[String],
 }
 
 pub fn sequence_types_new() -> SequenceTypes {
@@ -534,6 +537,7 @@ pub fn sequence_types_new() -> SequenceTypes {
         scratch: parsed.ast,
         adts: ChunkSeq::new[AdtShape](),
         elements: ChunkSeq::new[Element](),
+        params: ChunkSeq::new[String](),
     }
 }
 
@@ -659,6 +663,16 @@ fn add_element(inout found.{elements, scratch}: SequenceTypes, in ast: Ast, elem
 // Records the declarations of `ast` and the element types of the sequences it
 // spells, as a type or as a constructor's type argument.
 pub fn collect_sequence_types(inout found: SequenceTypes, in ast: Ast) {
+    for i in 0..ast.generics.len() {
+        if let Option::Some(generic) = ast.generics
+            .get(idx_from_raw[GenericNode](wrapping_u32(i)))
+        {
+            let name = sym_text(in ast, generic.name);
+            if !has_text(in found.params.as_slice(), name.as_str()) {
+                found.params.push(sink name);
+            }
+        }
+    }
     for i in 0..ast.adts.len() {
         found.adts.push(adt_shape(in ast, adt_at(in ast, wrapping_u32(i))));
     }
@@ -761,7 +775,8 @@ fn add_spellings(inout names: ChunkSeq[String], in state: S, sym: u32) {
 }
 
 // Records `adt` as linear or as holding handles, where the types it mentions
-// make it so. Whether that was news.
+// make it so. Whether that was news: a type that holds handles is news again
+// when it reaches another library.
 fn add_adt(inout held: Holding, in adt: AdtShape) -> bool {
     let name = adt.name.as_str();
     let mut linear = adt.linear;
@@ -780,11 +795,15 @@ fn add_adt(inout held: Holding, in adt: AdtShape) -> bool {
         held.linear.push(owned_text(in name));
         return true;
     }
-    if has_text(in held.holding.as_slice(), name) {
-        return false;
-    }
     let libraries = libraries_of(in held, in adt.mentions);
-    if libraries.is_empty() {
+    let mut itself = ChunkSeq::new[String]();
+    itself.push(owned_text(in name));
+    let known = libraries_of(in held, in itself);
+    let mut grew = false;
+    for library in libraries.as_slice() {
+        grew = grew || !has_text(in known.as_slice(), library.as_str());
+    }
+    if !grew {
         return false;
     }
     held.holding.push(owned_text(in name));
@@ -842,9 +861,26 @@ fn is_generic(in found: SequenceTypes, in name: Str) -> bool {
     false
 }
 
+// Whether `name` is a generic parameter rather than a declared type.
+fn is_parameter(in found: SequenceTypes, in name: Str) -> bool {
+    if !has_text(in found.params.as_slice(), name) {
+        return false;
+    }
+    for i in 0..found.adts.len() {
+        match found.adts.try_get(i) {
+            Option::Some(adt) => if adt.name.as_str() == name {
+                return false;
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
 // The libraries whose effects releasing a sequence of `element` performs, or
 // none when the sequence needs no release that can be written: its elements
-// hold no handle, or are linear, or are a generic type.
+// hold no handle, or are linear, or are a generic type or mention a generic
+// parameter.
 fn release_effects(
     in found: SequenceTypes,
     in held: Holding,
@@ -853,7 +889,10 @@ fn release_effects(
     let mut releasable = !is_generic(in found, element.head.as_str());
     for i in 0..element.mentions.len() {
         match element.mentions.try_get(i) {
-            Option::Some(name) => if has_text(in held.linear.as_slice(), name.as_str()) {
+            Option::Some(name) =>
+                if has_text(in held.linear.as_slice(), name.as_str())
+                    || is_parameter(in found, name.as_str())
+            {
                 releasable = false;
             },
             Option::None => {},
