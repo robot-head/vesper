@@ -69,12 +69,14 @@ use self::kinds::{
     finish_diag,
     fnn,
     fns_mention,
+    fns_mention_dim_adt,
     function_mentions,
     genericn,
     impln,
     is_block,
     item_at,
     mark_blocks,
+    mentions_dim_adt,
     nm,
     paramn,
     push_diag,
@@ -174,6 +176,7 @@ use self::codes::{
     KD_DIM,
     KD_DTYPE,
     KD_NONE,
+    KD_TYPE,
     KV_ARGS,
     LIT_BOOL,
     LIT_FLOAT,
@@ -481,10 +484,39 @@ fn set_scope_from(
     }
 }
 
+// The separator of `Effect::op`.
+const PATH_SEPARATOR: Str = "::";
+const DIM_IN_IMPL: Str = "impl blocks may not take a type with dimension parameters; use top-level functions";
+
 // `signature`: adds the function's signature, or pushes its diagnostic.
 fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
+    let name = nm(in state, fnn(in ast, fn_id).name);
+    let row = signature_as(inout state, inout ctx, in ast, fn_id, name, 0);
+    if row != NONE {
+        set32(inout ctx.sig_rows, name, row);
+    }
+}
+
+// The signature row of the function `fn_id` under `name`, whose generics
+// follow those of `outer` (an effect's, for its operation), or NONE after its
+// diagnostic.
+fn signature_as(
+    inout state: St,
+    inout ctx: Cx,
+    in ast: Ast,
+    fn_id: u32,
+    name: u32,
+    outer: u32,
+) -> u32 {
     let func = fnn(in ast, fn_id);
     let mut names = take_vector[u32](inout state.vectors.ids);
+    for i in 0..list_len(in ast, outer) {
+        let generic = genericn(in ast, list_at(in ast, outer, i));
+        if !generic.row {
+            names.push(nm(in state, generic.name));
+        }
+    }
+    let outer_count = names.len();
     for i in 0..list_len(in ast, func.generics) {
         let generic = genericn(in ast, list_at(in ast, func.generics, i));
         if !generic.row {
@@ -509,10 +541,21 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
     let end = widen_u64(func.end);
     if !resolve_kinds(inout state, in ctx, in names, inout kinds) {
         err_last(inout state, C_KIND, start, end);
-        return;
+        return NONE;
+    }
+    for i in 0..outer_count {
+        if u8_at(in kinds, i) != KD_TYPE {
+            err_s(
+                inout state,
+                C_UNSUPPORTED,
+                start,
+                end,
+                in "an effect may not take a dimension parameter; give it to the operation",
+            );
+            return NONE;
+        }
     }
     set_scope_from(inout ctx, in names, in kinds);
-    let name = nm(in state, func.name);
     let mut param_tys = take_vector[u32](inout state.vectors.ids);
     let mut param_passes = take_vector[u8](inout state.vectors.bytes);
     for i in 0..list_len(in ast, func.params) {
@@ -532,7 +575,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 (widen_u64(param.end)),
                 message_start,
             );
-            return;
+            return NONE;
         }
         param_tys.push(param_ty);
         param_passes.push(param.pass);
@@ -546,7 +589,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
         put(inout state.diag_text, in "': ");
         state.diag_text.extend(in state.err.as_slice());
         finish_diag(inout state, code, start, end, message_start);
-        return;
+        return NONE;
     }
     let mut pool: u8 = 0;
     let mut pool_kv_heads: u32 = 0;
@@ -566,7 +609,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                         end,
                         in "KvCachePool takes two dimensions: KvCachePool[KvHeads, HeadDim]",
                     );
-                    return;
+                    return NONE;
                 }
                 let kv_heads = scope_dim(
                     inout state,
@@ -576,7 +619,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 );
                 if kv_heads == NONE {
                     err_last(inout state, C_KIND, start, end);
-                    return;
+                    return NONE;
                 }
                 let head_dim = scope_dim(
                     inout state,
@@ -586,7 +629,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
                 );
                 if head_dim == NONE {
                     err_last(inout state, C_KIND, start, end);
-                    return;
+                    return NONE;
                 }
                 pool = 1;
                 pool_kv_heads = kv_heads;
@@ -616,7 +659,7 @@ fn signature(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32) {
         start,
         end,
     );
-    set32(inout ctx.sig_rows, name, row);
+    row
 }
 
 // ----- ADT infos --------------------------------------------------------------------------
@@ -1934,6 +1977,10 @@ fn apply(
         } else {
             require(inout state, inout ctx, ob, start, end);
         }
+    }
+    // An operation's dimensions are erased: it takes no hidden parameter.
+    if at32(in ctx.op_rows, name) != NONE {
+        dims.clear();
     }
     elab_insert(inout ctx, start, end, ELAB_DIMS, in dims);
     return_vector[u32](inout state.vectors.ids, sink dims);
@@ -3389,10 +3436,18 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         for i in 0..list_len(in ast, node.e) {
             let clause = clausen(in ast, list_at(in ast, node.e, i));
             ctx.env_marks.push(ctx.env_names.len());
+            // Clause 0 is the `return` clause, which binds the body's value.
+            let mut op_name = NONE;
+            if i != 0 {
+                op_name = operation_name(inout state, effect_name, nm(in state, clause.name));
+            }
+            let declared = clause_types(inout state, in ctx, op_name);
             for j in 0..list_len(in ast, clause.pats) {
                 let mut pat_ty = state.unknown;
                 if i == 0 {
                     pat_ty = body_ty;
+                } else if j < declared.len() {
+                    pat_ty = u32_at(in declared, j);
                 }
                 pattern(inout state, inout ctx, in ast, list_at(in ast, clause.pats, j), pat_ty);
             }
@@ -3482,6 +3537,83 @@ fn sig_obs_equal(in ctx: Cx, row: u32) -> bool {
 
 // ----- analyze -----------------------------------------------------------------------------
 
+// The name `Effect::op` a call of the operation `op` of `effect` spells.
+fn operation_name(inout state.{names}: St, effect: u32, op: u32) -> u32 {
+    let mut text = ChunkSeq::new[u8]();
+    state.names.write(effect, inout text);
+    put(inout text, in PATH_SEPARATOR);
+    state.names.write(op, inout text);
+    state.names.intern(in text.as_slice())
+}
+
+// An effect whose operations take types with dimension parameters has its
+// calls and handler clauses checked against them.
+fn operation_signatures(inout state: St, inout ctx: Cx, in ast: Ast, effect_id: u32) {
+    let effect = effdecln(in ast, effect_id);
+    if !fns_mention_dim_adt(in state, in ctx, in ast, effect.ops) {
+        return;
+    }
+    let effect_name = nm(in state, effect.name);
+    for i in 0..list_len(in ast, effect.ops) {
+        let fn_id = list_at(in ast, effect.ops, i);
+        let op = nm(in state, fnn(in ast, fn_id).name);
+        let name = operation_name(inout state, effect_name, op);
+        let row = signature_as(inout state, inout ctx, in ast, fn_id, name, effect.generics);
+        if row != NONE {
+            set32(inout ctx.sig_rows, name, row);
+            set32(inout ctx.op_rows, name, row);
+            set32(inout ctx.op_fn_rows, fn_id, row);
+        }
+    }
+}
+
+fn single_item(item: u32) -> ChunkSeq[u32] {
+    let mut items = ChunkSeq::new[u32]();
+    items.push(item);
+    items
+}
+
+// The types a clause of operation `op_name` binds: its parameters, then the
+// continuation, which takes the operation's result. The operation's generics
+// stand for themselves, apart from the caller's. Empty for a clause without a
+// declared signature.
+fn clause_types(inout state: St, in ctx: Cx, op_name: u32) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    let mut row = NONE;
+    if op_name != NONE {
+        row = at32(in ctx.op_rows, op_name);
+    }
+    if row == NONE {
+        return r#out;
+    }
+    let mut subst = subst_new();
+    let starts = widen_u64(u32_at(in ctx.sig_generic_starts, widen_u64(row)));
+    for i in 0..widen_u64(u32_at(in ctx.sig_generic_counts, widen_u64(row))) {
+        let generic = u32_at(in ctx.sig_generic_names, starts +% i);
+        let kind = u8_at(in ctx.sig_generic_kinds, starts +% i);
+        let rigid = operation_name(inout state, u32_at(in ctx.sig_names, widen_u64(row)), generic);
+        if kind == KD_DIM {
+            let dim = dim_var(inout state, rigid);
+            set_dim(inout subst, generic, dim);
+        } else if kind == KD_DTYPE {
+            set_dtype(inout subst, generic, DT_VAR +% (rigid *% DT_NAME_STRIDE));
+        } else {
+            let var_ty = ty_named(inout state, T_VAR, rigid);
+            set_ty(inout subst, generic, var_ty);
+        }
+    }
+    let params = widen_u64(u32_at(in ctx.sig_param_starts, widen_u64(row)));
+    for i in 0..widen_u64(u32_at(in ctx.sig_param_counts, widen_u64(row))) {
+        let declared = u32_at(in ctx.sig_param_tys, params +% i);
+        r#out.push(sub_ty_or(inout state, in subst, declared, state.unknown));
+    }
+    let declared = u32_at(in ctx.sig_results, widen_u64(row));
+    let result = sub_ty_or(inout state, in subst, declared, state.unknown);
+    let taken = single_item(result);
+    r#out.push(mk_ty(inout state, T_FN, 0, state.unknown, in taken));
+    r#out
+}
+
 // `infer::analyze` up to the elaboration: the tensor diagnostics in `state`,
 // kinds, ADT infos and signatures in `ctx`. Wire diagnostics and wires are
 // already in place.
@@ -3541,10 +3673,31 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     span_end,
                     in "impl blocks may not mention tensor types; use top-level functions (this slice)",
                 );
+            } else if mentions_dim_adt(in state, in ctx, in ast, impl_node.ty)
+                || fns_mention_dim_adt(in state, in ctx, in ast, impl_node.methods)
+            {
+                let mut span_start: u64 = 0;
+                let mut span_end: u64 = 0;
+                if list_len(in ast, impl_node.methods) > 0 {
+                    let first_method = fnn(in ast, list_at(in ast, impl_node.methods, 0));
+                    span_start = widen_u64(first_method.start);
+                    span_end = widen_u64(first_method.end);
+                }
+                err_s(inout state, C_UNSUPPORTED, span_start, span_end, in DIM_IN_IMPL);
             }
         } else if item.kind == ITEM_CONFORMANCE {
             let conf = confn(in ast, item.node);
-            if fns_mention(inout state, in ast, conf.methods)
+            if mentions_dim_adt(in state, in ctx, in ast, conf.self_ty)
+                || fns_mention_dim_adt(in state, in ctx, in ast, conf.methods)
+            {
+                err_s(
+                    inout state,
+                    C_UNSUPPORTED,
+                    widen_u64(conf.start),
+                    widen_u64(conf.end),
+                    in DIM_IN_IMPL,
+                );
+            } else if fns_mention(inout state, in ast, conf.methods)
                 || type_mentions(in state, in ast, conf.self_ty)
             {
                 err_s(
@@ -3565,6 +3718,14 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
                     widen_u64(trait_node.end),
                     in "traits may not mention tensor types (this slice)",
                 );
+            } else if fns_mention_dim_adt(in state, in ctx, in ast, trait_node.methods) {
+                err_s(
+                    inout state,
+                    C_UNSUPPORTED,
+                    widen_u64(trait_node.start),
+                    widen_u64(trait_node.end),
+                    in "traits may not take a type with dimension parameters; use top-level functions",
+                );
             }
         }
     }
@@ -3573,6 +3734,8 @@ pub fn analyze(inout state: St, inout ctx: Cx, in ast: Ast) {
         let item = item_at(in ast, i);
         if item.kind == ITEM_FN {
             signature(inout state, inout ctx, in ast, item.node);
+        } else if item.kind == ITEM_EFFECT {
+            operation_signatures(inout state, inout ctx, in ast, item.node);
         }
     }
     // Functions with signatures, in item order.
