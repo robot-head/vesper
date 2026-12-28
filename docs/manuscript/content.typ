@@ -2130,6 +2130,9 @@ pub sugar pipe_try: infix(`|?>`, pipeline, left) emits eff [Fail] {
     }
 }
 
+// The most rows one `append` stages.
+const MAX_APPEND_ROWS: u64 = 4;
+
 pub copy enum QuarryErr {
     EmptyFrame,
     Full,
@@ -2156,7 +2159,7 @@ fn discard(sink tx: Txn) {
 }
 
 fn append(inout tx: Txn, len: u64) eff [Fail[QuarryErr]] {
-    if len > 4 {
+    if len > MAX_APPEND_ROWS {
         Fail::raise(QuarryErr::Full);
     }
     tx.staged = tx.staged +% len;
@@ -2195,7 +2198,11 @@ fn frame_len(frame: Option[u64]) -> Result[u64, QuarryErr] {
 }
 
 fn clamp(len: u64) -> u64 {
-    if len > 4 { 4 } else { len }
+    if len > MAX_APPEND_ROWS {
+        MAX_APPEND_ROWS
+    } else {
+        len
+    }
 }
 
 // Call site: `vesper fmt` formats it before import resolution, and writing
