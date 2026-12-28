@@ -1,5 +1,5 @@
 // Default `Ffi[PulseSys]` handler for `@vesper-std/io::Storage` (Linux).
-use @vesper/ffi::{OsError, c_str};
+use @vesper/ffi::{CStr, OsError, c_str};
 use @vesper-std/io::{
     IoError,
     Storage,
@@ -52,14 +52,22 @@ use self::sys::pulse_sys::{
     c_unlink,
     fdatasync,
     flock,
+    free,
     fsync,
     ftruncate,
+    get_bytes,
     lseek,
+    memalign,
     pread,
+    pread_address,
+    put_bytes,
     pwrite,
+    pwrite_address,
 };
 
 const CLOSED_FD: i32 = -1;
+// What `O_DIRECT` asks of a transfer's memory: a page covers every block size.
+const DIRECT_ALIGNMENT: u64 = 4096;
 const DEFAULT_FILE_MODE: i64 = 438;
 const DEFAULT_DIR_MODE: u32 = 511;
 
@@ -118,6 +126,8 @@ pub fn map_linux_errno(code: u32) -> IoError {
 
 struct PulseStorageTable {
     fds: ChunkSeq[i32],
+    // Whether each file was opened with `O_DIRECT`.
+    direct: ChunkSeq[bool],
 }
 
 fn close_fd_quiet(fd: i32) eff [HostPulse] {
@@ -126,8 +136,19 @@ fn close_fd_quiet(fd: i32) eff [HostPulse] {
     }
 }
 
+// Whether `name` is a directory, one that may not be read included.
+fn directory_stands(in name: CStr) -> bool eff [HostPulse] {
+    match c_open(in name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) {
+        Result::Ok(fd) => {
+            close_fd_quiet(fd);
+            true
+        },
+        Result::Err(e) => os_err_code(e) == ERRNO_EACCES,
+    }
+}
+
 fn storage_table_close_all(sink table: PulseStorageTable) eff [HostPulse] {
-    let PulseStorageTable { fds } = table;
+    let PulseStorageTable { fds, direct: _direct } = table;
     for i in 0..fds.len() {
         close_fd_quiet(fds.try_get(i).unwrap_or(CLOSED_FD));
     }
@@ -140,6 +161,9 @@ fn pulse_storage_open(
 ) -> Result[StorageFile, IoError] eff [HostPulse] {
     if (!flags.read && !flags.write) || path.is_empty() {
         return Result::Err(io_error(invalid_input(), 0));
+    }
+    if flags.truncate && !flags.write {
+        return Result::Err(io_error(permission_denied(), 0));
     }
     let Option::Some(name) = c_str(in path) else {
         return Result::Err(io_error(invalid_input(), 0));
@@ -167,6 +191,7 @@ fn pulse_storage_open(
         Result::Ok(fd) => {
             let token = table.fds.len();
             table.fds.push(fd);
+            table.direct.push(flags.direct);
             Result::Ok(storage_file_from_token(token))
         },
         Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
@@ -184,6 +209,7 @@ fn pulse_storage_open_dir(
         Result::Ok(fd) => {
             let token = table.fds.len();
             table.fds.push(fd);
+            table.direct.push(false);
             Result::Ok(storage_file_from_token(token))
         },
         Result::Err(e) => Result::Err(map_linux_errno(os_err_code(e))),
@@ -206,6 +232,64 @@ fn pulse_storage_close(
     }
 }
 
+// `O_DIRECT` takes only aligned memory, so a direct file transfers through an
+// aligned buffer of the same length. The offset and length are the caller's.
+fn direct_read(fd: i32, offset: u64, inout dst: Slice[u8]) -> Result[u64, IoError] eff [HostPulse] {
+    let length = dst.len();
+    let buffer = memalign(DIRECT_ALIGNMENT, length);
+    if buffer == 0 {
+        return Result::Err(io_error(out_of_memory(), 0));
+    }
+    let res = pread_into(fd, buffer, length, offset);
+    if let Result::Ok(n) = res {
+        get_bytes(buffer, inout dst[0..n]);
+    }
+    free(buffer);
+    res
+}
+
+fn pread_into(fd: i32, address: u64, length: u64, offset: u64) -> Result[u64, IoError]
+    eff [HostPulse] {
+    loop {
+        match pread_address(fd, address, length, wrapping_i64(offset)) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_linux_errno(code));
+                }
+            },
+        }
+    }
+}
+
+fn direct_write(fd: i32, offset: u64, in src: Slice[u8]) -> Result[u64, IoError] eff [HostPulse] {
+    let length = src.len();
+    let buffer = memalign(DIRECT_ALIGNMENT, length);
+    if buffer == 0 {
+        return Result::Err(io_error(out_of_memory(), 0));
+    }
+    let _ = put_bytes(buffer, in src);
+    let res = pwrite_from(fd, buffer, length, offset);
+    free(buffer);
+    res
+}
+
+fn pwrite_from(fd: i32, address: u64, length: u64, offset: u64) -> Result[u64, IoError]
+    eff [HostPulse] {
+    loop {
+        match pwrite_address(fd, address, length, wrapping_i64(offset)) {
+            Result::Ok(n) => return Result::Ok(wrapping_u64(n)),
+            Result::Err(e) => {
+                let code = os_err_code(e);
+                if code != EINTR_ERR {
+                    return Result::Err(map_linux_errno(code));
+                }
+            },
+        }
+    }
+}
+
 fn pulse_storage_read_at(
     in table: PulseStorageTable,
     file: u64,
@@ -218,6 +302,9 @@ fn pulse_storage_read_at(
     }
     if dst.is_empty() {
         return Result::Ok(0);
+    }
+    if table.direct.try_get(file).unwrap_or(false) {
+        return direct_read(fd, offset, inout dst);
     }
     loop {
         match pread(fd, inout dst, wrapping_i64(offset)) {
@@ -244,6 +331,9 @@ fn pulse_storage_write_at(
     }
     if src.is_empty() {
         return Result::Ok(0);
+    }
+    if table.direct.try_get(file).unwrap_or(false) {
+        return direct_write(fd, offset, in src);
     }
     loop {
         match pwrite(fd, in src, wrapping_i64(offset)) {
@@ -284,7 +374,7 @@ fn pulse_storage_sync(
 pub fn with_pulse_storage[T: mod affine, e: eff](
     inout task: fn() -> T eff [Storage, e],
 ) -> T eff [HostPulse, e] {
-    let initial = PulseStorageTable { fds: ChunkSeq::new[i32]() };
+    let initial = PulseStorageTable { fds: ChunkSeq::new[i32](), direct: ChunkSeq::new[bool]() };
     handle Storage state table = initial in {
         task()
     } with {
@@ -373,7 +463,9 @@ pub fn with_pulse_storage[T: mod affine, e: eff](
                     Result::Ok(_) => Result::Ok(()),
                     Result::Err(e) => {
                         let code = os_err_code(e);
-                        if code == ERRNO_EEXIST || code == ERRNO_EISDIR {
+                        if (code == ERRNO_EEXIST || code == ERRNO_EISDIR)
+                            && directory_stands(in name)
+                        {
                             Result::Ok(())
                         } else {
                             Result::Err(map_linux_errno(code))

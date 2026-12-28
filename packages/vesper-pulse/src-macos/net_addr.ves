@@ -156,25 +156,49 @@ fn read_le_u64(in bytes: Slice[u8], start: u64) -> u64 {
     word
 }
 
-fn decode_addr_at(ptr: u64, port_override: u16) -> Option[SocketAddr] eff [HostPulse] {
+// Where `sockaddr_in` and `sockaddr_in6` keep their addresses.
+const SA_V4_ADDR_AT: u64 = 4;
+const SA_V6_ADDR_AT: u64 = 8;
+const SA_V6_ADDR_END: u64 = 24;
+// `sockaddr_in6`: the flow information and the interface's scope id, on either
+// side of the address.
+const SA_FLOWINFO_AT: u64 = 4;
+const SA_SCOPE_ID_AT: u64 = 24;
+// `ai_addrlen` of `struct addrinfo`, a `socklen_t`.
+const AI_ADDRLEN_AT: u64 = 16;
+const SOCKLEN_MASK: u64 = 4294967295;
+
+fn decode_addr_at(ptr: u64, addr_len: u64, port_override: u16) -> Option[SocketAddr]
+    eff [HostPulse] {
     if ptr == 0 {
         return Option::None;
     }
     let mut buf = ChunkSeq::new[u8]();
     buf.resize(widen_u64(SOCKADDR_V6_LEN), 0);
-    get_bytes(ptr, inout buf.as_slice_mut());
+    // The resolver allocates only `addr_len` bytes: a `sockaddr_in` is shorter.
+    let taken = if addr_len < widen_u64(SOCKADDR_V6_LEN) {
+        addr_len
+    } else {
+        widen_u64(SOCKADDR_V6_LEN)
+    };
+    get_bytes(ptr, inout buf[(0)..(taken)]);
     let fam = widen_i32(buf.try_get(1).unwrap_or(0));
     if fam == AF_INET {
         return Option::Some(socket_addr_v4(
-            buf.try_get(4).unwrap_or(0),
-            buf.try_get(5).unwrap_or(0),
-            buf.try_get(6).unwrap_or(0),
-            buf.try_get(7).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 1).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 2).unwrap_or(0),
+            buf.try_get(SA_V4_ADDR_AT +% 3).unwrap_or(0),
             port_override,
         ));
     }
     if fam == AF_INET6 {
-        return socket_addr_from_v6_slice(in buf[8..24], port_override, 0, 0);
+        return socket_addr_from_v6_slice(
+            in buf[(SA_V6_ADDR_AT)..(SA_V6_ADDR_END)],
+            port_override,
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_FLOWINFO_AT)),
+            wrapping_u32(read_le_u64(in buf.as_slice(), SA_SCOPE_ID_AT)),
+        );
     }
     Option::None
 }
@@ -188,8 +212,9 @@ pub fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoE
         return Result::Err(io_error(invalid_input(), 0));
     };
     let hints = PulseAddrHints {
-        w0: wrapping_shl_u64(widen_u64(wrapping_u32(SOCK_STREAM)), 32),
-        w1: 0,
+        w0: 0,
+        // `ai_socktype`, in the low half: `ai_flags` and `ai_family` stay 0.
+        w1: widen_u64(wrapping_u32(SOCK_STREAM)),
         w2: 0,
         w3: 0,
         w4: 0,
@@ -207,7 +232,8 @@ pub fn host_resolve(in host: Str, port: u16) -> Result[ChunkSeq[SocketAddr], IoE
     while cur != 0 {
         get_bytes(cur, inout node_bytes.as_slice_mut());
         let addr_ptr = read_le_u64(in node_bytes.as_slice(), AI_ADDR_AT);
-        if let Option::Some(decoded) = decode_addr_at(addr_ptr, port) {
+        let addr_len = read_le_u64(in node_bytes.as_slice(), AI_ADDRLEN_AT) & SOCKLEN_MASK;
+        if let Option::Some(decoded) = decode_addr_at(addr_ptr, addr_len, port) {
             out_addrs.push(decoded);
         }
         cur = read_le_u64(in node_bytes.as_slice(), AI_NEXT_AT);

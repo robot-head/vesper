@@ -8,6 +8,7 @@ use @vesper/ffi::{CStr, OsError, c_str};
 use self::sys::quarry_os::{
     Aligned,
     AlignedView,
+    EACCES,
     EEXIST,
     EINTR,
     EISDIR,
@@ -51,6 +52,8 @@ const FILE_MODE: i64 = 438;
 const DIRECTORY_MODE: u32 = 511;
 // `EINVAL`, for a path with a NUL byte.
 const NAME_REFUSED: u32 = 22;
+// `ENOMEM`: no aligned buffer could be mapped.
+const NO_ALIGNED_BUFFER: u32 = 12;
 
 // What a direct transfer did.
 pub copy enum DirectOutcome {
@@ -133,7 +136,16 @@ pub fn os_make_directory(in path: Slice[u8]) -> Result[bool, u32] eff [Ffi[Quarr
     }
     // macOS answers `EISDIR` for `/`.
     if code == EEXIST || code == EISDIR {
-        return Result::Ok(false);
+        // The name may be taken by something other than a directory.
+        return match open_path(in path, O_DIRECTORY) {
+            Result::Ok(fd) => {
+                os_close(fd);
+                Result::Ok(false)
+            },
+            // A directory that may not be read.
+            Result::Err(EACCES) => Result::Ok(false),
+            Result::Err(_) => Result::Err(code),
+        };
     }
     Result::Err(code)
 }
@@ -342,6 +354,55 @@ fn read_through(
     }
     release(sink view.unview());
     outcome
+}
+
+// As much of `buf` as the file holds from `offset`, by one read of a direct
+// handle: how many bytes it got, none at the end of the file.
+pub fn os_read_direct_up_to(file: i64, offset: u64, inout buf: ChunkSeq[u8]) -> Result[u64, u32]
+    eff [Ffi[QuarryOs]] {
+    match aligned(buf.len()) {
+        Option::Some(scratch) => handle Fail[RuntimeError] in {
+            read_once(file, offset, inout buf, sink scratch)
+        } with {
+            return got => got,
+            raise(_, _) => Result::Err(NO_ALIGNED_BUFFER),
+        },
+        Option::None => Result::Err(NO_ALIGNED_BUFFER),
+    }
+}
+
+// One `pread` into `buffer[0..length]`, made again while a signal interrupts it.
+fn pread_once(file: i64, offset: u64, inout buffer: AlignedView, length: u64) -> (i64, u32)
+    eff [Ffi[QuarryOs]] {
+    loop {
+        let (n, code) = word_outcome(
+            pread(fd_of(file), inout buffer.data[0..length], wrapping_i64(offset)),
+        );
+        if n >= 0 || code != EINTR {
+            return (n, code);
+        }
+    }
+}
+
+fn read_once(
+    file: i64,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+    sink scratch: Aligned,
+) -> Result[u64, u32] eff [Ffi[QuarryOs], Fail[RuntimeError]] {
+    let count = buf.len();
+    let mut view = scratch.view();
+    let (n, code) = pread_once(file, offset, inout view, count);
+    let got = if n < 0 { 0 } else { wrapping_u64(n) };
+    for i in 0..got {
+        let _ = buf.try_set(i, view.data.try_get(i).unwrap_or(0));
+    }
+    release(sink view.unview());
+    if n < 0 {
+        Result::Err(code)
+    } else {
+        Result::Ok(got)
+    }
 }
 
 // Writes `data` to a direct handle at `offset`, through aligned memory.
