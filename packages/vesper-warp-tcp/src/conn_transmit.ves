@@ -2,6 +2,28 @@
 // Transmission
 // ----------------------------------------------------------------
 
+use self::checksum::fill_checksum_n;
+use self::conn::{
+    MAX_PERSIST_BACKOFF_SHIFT,
+    State,
+    Tcb,
+    TcpFail,
+    Tx,
+    is_some,
+    no_seg,
+    sq_get,
+    sq_push,
+    sq_set,
+};
+use self::conn_emit::{emit_ack, emit_entry, emit_new};
+use self::conn_helpers::pipe;
+use self::conn_input::wire_err;
+use self::int::{max64, min32, min64, sat_add32, sat_add64, sat_sub32, sat_sub64, shl64};
+use self::options::opts_default;
+use self::rtt::rtt_rto_ns;
+use self::segment::write_header;
+use self::wire::{Hdr, MAX_HEADER_LEN, ack_bit, rst_bit};
+
 fn some_tx(r: Result[Tx, TcpFail]) -> Result[Option[Tx], TcpFail] {
     match r {
         Result::Ok(tx) => Result::Ok(Option::Some(tx)),
@@ -23,7 +45,7 @@ pub fn tcb_poll_transmit(
     t.edt_entry = Option::None;
     t.edt_armed_rto = false;
     if r#out.len() < MAX_HEADER_LEN {
-        return Result::Err(TcpFail::BufferTooSmall);
+        return Result::Err(TcpFail::OutputTooSmall);
     }
     match t.pending_rst {
         Option::Some(rst) => {
@@ -109,7 +131,7 @@ pub fn tcb_poll_transmit(
     Result::Ok(Option::None)
 }
 
-// The wrapper's controller scheduled the segment `tcb_poll_transmit` just
+// The caller's controller scheduled the segment `tcb_poll_transmit` just
 // wrote for `edt_ns` (later than `now`): record it as the send time.
 pub fn tcb_commit_edt(inout t: Tcb, edt_ns: u64) {
     match t.edt_entry {
@@ -172,7 +194,7 @@ fn try_new_data(
     let s = t.st;
     if !(s == State::Established
         || s == State::FinWait1
-        || s == State::Closing
+        || s == State::SimultaneousClose
         || s == State::CloseWait
         || s == State::LastAck)
     {

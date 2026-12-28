@@ -345,6 +345,7 @@ use self::linear::{
     FINDING_BORROWED_MOVE,
     FINDING_BRANCH,
     FINDING_CLAUSE_MOVE,
+    FINDING_CLAUSE_REPLACED,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -416,6 +417,7 @@ use self::ownership::{
     method_range,
     one_function,
     receiver_match,
+    receiver_written,
     shared_builtin_read,
     sorted_by_start,
     view_sources_only,
@@ -595,6 +597,10 @@ const CLAUSE_MOVE_SHARED: Str = "' is moved by a handler clause and used by a cl
 const CLAUSE_MOVE_BINDING: Str = "binding introduced here, outside the handler";
 const CLAUSE_MOVE_USE: Str = "used here after a resume can return";
 const CLAUSE_MOVE_HELP: Str = "A clause that names its continuation can run once for each operation. Borrow the value there, and move it only in a clause that never resumes.";
+const CLAUSE_REPLACED_START: Str = "cannot replace '";
+const CLAUSE_REPLACED_END: Str = "' while a clause of its handler uses it";
+const CLAUSE_REPLACED_USE: Str = "the clause uses the value from before the `handle` here";
+const CLAUSE_REPLACED_HELP: Str = "Build the new value in a binding of the handled body and return it, or assign it after the `handle`.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -653,6 +659,7 @@ const MISMATCH_CODE: Str = "E0308";
 const PROJECTION_MISMATCH: Str = "argument projection paths and modes must match the parameter";
 const PROJECTION_OUTSIDE_CODE: Str = "E0304";
 const PROJECTION_OUTSIDE: Str = "' is outside the parameter's declared projections";
+const SELECTOR_OUTSIDE: Str = "access outside the parameter's selected interval";
 const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
@@ -3167,6 +3174,34 @@ fn called_function(in ck: Ck, e: u32) -> u32 {
     fn_index(in ck, callee.x)
 }
 
+// Whether the method call `ex` changes its receiver for certain, so that a
+// frozen receiver is E0313. An argument the call also lends keeps the guard of
+// `call_borrows_frozen`.
+fn certain_receiver_write(inout ck: Ck, ex: Ex, callee: Ex, in binders: FrozenBinders) -> bool {
+    if string_method_mutates(in ck, callee) {
+        return true;
+    }
+    let fact = frozen_fact(in ck, ex.x);
+    if fact == FROZEN_OWNED_CALLEE
+        || fact == FROZEN_UNTYPED_CALLEE
+        || fact == FROZEN_CAPABILITY_CALLEE
+        || answered_diagnostic(in ck, ex.start, ex.end)
+        || !receiver_written(in ck, ex, callee)
+    {
+        return false;
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, widen_u64(ex.a) +% i);
+        if possibly_frozen(in ck, in binders, arg.expr)
+            && (arg.pass == PASS_INOUT
+                || method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool {
@@ -3360,8 +3395,8 @@ fn borrows_frozen(
             // A `String` method that updates its receiver lends it `inout`;
             // its other operands are reads.
             if callee.kind == E_FIELD
-                && string_method_mutates(in ck, callee)
                 && possibly_frozen(in ck, in binders, callee.x)
+                && certain_receiver_write(inout ck, ex, callee, in binders)
             {
                 let receiver = ck.ex(callee.x);
                 match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
@@ -3654,6 +3689,31 @@ fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
         row.rel_n = 2;
     }
     let (help_a, help_b) = add_text(inout d, in CLAUSE_MOVE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
+// A replacement of a binding that a clause of the handler around it uses.
+fn report_clause_replaced(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in CLAUSE_REPLACED_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in CLAUSE_REPLACED_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    let (use_a, use_b) = add_text(inout d, in CLAUSE_REPLACED_USE.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
+    row.rel_n = 2;
+    let (help_a, help_b) = add_text(inout d, in CLAUSE_REPLACED_HELP.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -4246,6 +4306,11 @@ fn assemble_rows(
                     continue;
                 }
                 if row.end > unwind.end && !opens_scope(in d, row) {
+                    // A write under an argument loan is reported as it is
+                    // reached: before the rows of the expressions around it.
+                    if unwind.kind == FINDING_NESTED_LOAN && row.start <= unwind.start {
+                        break;
+                    }
                     return false;
                 }
                 at = i +% 1;
@@ -4405,6 +4470,10 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     }
     if unwind.kind == FINDING_CLAUSE_MOVE {
         report_clause_move(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_REPLACED {
+        report_clause_replaced(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
@@ -5721,6 +5790,18 @@ fn checked_gated(
                 in message.as_slice(),
                 start,
                 end,
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutSelector(site) => {
+            let e = expr_at(in a, site);
+            let row = new_diag(
+                inout d,
+                in PROJECTION_OUTSIDE_CODE.as_bytes(),
+                in SELECTOR_OUTSIDE.as_bytes(),
+                widen_u64(e.start),
+                widen_u64(e.end),
             );
             d.rows.push(row);
             return ChunkSeq::new[u8]();
@@ -8794,7 +8875,10 @@ fn typed_checks(
         }
     }
     let rewrite = rewrite_reason(in ck);
-    if !rewrite.is_empty() {
+    // With the view arguments as the only pending rewrite, a diagnostic of the
+    // run stands: it typed each view as the slice it is lent as.
+    let reported = ck.view_rewrite && view_rewrite_alone(in ck) && !d.rows.is_empty();
+    if !rewrite.is_empty() && !reported {
         return reason_text(in rewrite);
     }
     // A world with no diagnostics yet is clean only once the guards below
@@ -8891,6 +8975,7 @@ fn typed_checks(
         in proj,
         generated_from,
         loop_after,
+        in source.as_bytes(),
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
@@ -9260,6 +9345,7 @@ fn pass1_ownership_rows(
         in proj,
         widen_u64(source.len()),
         loop_after,
+        in source.as_bytes(),
     );
     if !ownership.is_empty() || unwinds.is_empty() {
         return false;

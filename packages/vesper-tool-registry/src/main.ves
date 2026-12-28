@@ -1,0 +1,371 @@
+// `vesper-registry`: the registry commands `vesper` hands to it.
+//
+//     add @scope/name[@REQUIREMENT]   write a dependency into Loom.toml
+//     login                           say which account this job signs in as
+//     yank @scope/name@VERSION        withdraw a release from new resolutions
+//     owner list|add|remove @scope/name [OWNER/REPOSITORY]
+//                                     who may publish and yank a package
+//
+// A registry signs in GitHub Actions workflows, so `login`, `yank` and `owner`
+// run in a job with `permissions: id-token: write`. Nothing is stored.
+use self::add::{AddOptions, add};
+use @vesper/loom-client::{holders, whoami, yanks_at};
+use @vesper/loom-registry::package_name_ok;
+use @vesper/tool-kit::{
+    Arguments,
+    EXIT_FAILED,
+    EXIT_OK,
+    argument,
+    argument_count,
+    arguments,
+    print,
+    report_error,
+    same,
+    starts_with_byte,
+};
+use self::site::{Target, registry_url};
+
+const HELP: Str = "Usage: vesper add @scope/name[@REQUIREMENT] [--effects E,..] [--features F,..] [--registry NAME] [--manifest Loom.toml] [--state DIR]\n       vesper login [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper yank @scope/name@VERSION --reason TEXT [--registry NAME | --url URL] [--manifest Loom.toml]\n       vesper owner list|add|remove @scope/name [OWNER/REPOSITORY] [--registry NAME | --url URL] [--manifest Loom.toml]\n\nadd verifies what the package's registry serves, takes the newest release that meets the requirement and writes it into Loom.toml. It refuses a release that asks for a capability --effects does not grant.\nlogin, yank and owner speak to the registry's api_url, from --url or the [registries] table of Loom.toml. A registry signs in GitHub Actions workflows: run them in a job with `permissions: id-token: write`, or set VESPER_ID_TOKEN to an identity token at hand. Nothing is stored.\n";
+
+const COMMAND_ADD: Str = "add";
+const COMMAND_LOGIN: Str = "login";
+const COMMAND_YANK: Str = "yank";
+const COMMAND_OWNER: Str = "owner";
+const OWNER_LIST: Str = "list";
+const OWNER_ADD: Str = "add";
+const OWNER_REMOVE: Str = "remove";
+const HELP_LONG: Str = "--help";
+const HELP_SHORT: Str = "-h";
+const OPTION_EFFECTS: Str = "--effects";
+const OPTION_FEATURES: Str = "--features";
+const OPTION_REGISTRY: Str = "--registry";
+const OPTION_MANIFEST: Str = "--manifest";
+const OPTION_STATE: Str = "--state";
+const OPTION_URL: Str = "--url";
+const OPTION_REASON: Str = "--reason";
+const DEFAULT_MANIFEST: Str = "Loom.toml";
+const OPTION_START: u8 = 45;
+const COMMA: u8 = 44;
+const LINE_FEED: u8 = 10;
+const AT_SIGN: u8 = 64;
+// How many words, the command first, each command takes.
+const ADD_WORDS: u64 = 2;
+const LOGIN_WORDS: u64 = 1;
+const YANK_WORDS: u64 = 2;
+const OWNER_LIST_WORDS: u64 = 3;
+const OWNER_CHANGE_WORDS: u64 = 4;
+
+struct Options {
+    // The words that are not options, one a line, the command first.
+    words: ChunkSeq[ChunkSeq[u8]],
+    effects: ChunkSeq[u8],
+    features: ChunkSeq[u8],
+    registry: ChunkSeq[u8],
+    manifest: ChunkSeq[u8],
+    state_dir: ChunkSeq[u8],
+    url: ChunkSeq[u8],
+    reason: ChunkSeq[u8],
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+fn is(in word: Slice[u8], in option: Str) -> bool {
+    same(in word, in option.as_bytes())
+}
+
+fn say(inout message: ChunkSeq[u8], in text: Str) {
+    message.clear();
+    message.extend(in text.as_bytes());
+}
+
+// A comma-separated list as one item a line.
+fn listed(in text: Slice[u8], inout r#out: ChunkSeq[u8]) {
+    let mut start: u64 = 0;
+    for i in 0..text.len() +% 1 {
+        if i == text.len() || text.try_get(i) == Option::Some(COMMA) {
+            if i > start {
+                r#out.extend(in text[start..i]);
+                r#out.push(LINE_FEED);
+            }
+            start = i +% 1;
+        }
+    }
+}
+
+fn parse_options(in args: Arguments, inout o: Options, inout message: ChunkSeq[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < argument_count(in args) {
+        let word = argument(in args, i);
+        i = i +% 1;
+        let held = word.as_slice();
+        if !starts_with_byte(in held, OPTION_START) {
+            o.words.push(copy_of(in held));
+            continue;
+        }
+        let known = is(in held, in OPTION_EFFECTS)
+            || is(in held, in OPTION_FEATURES)
+            || is(in held, in OPTION_REGISTRY)
+            || is(in held, in OPTION_MANIFEST)
+            || is(in held, in OPTION_STATE)
+            || is(in held, in OPTION_URL)
+            || is(in held, in OPTION_REASON);
+        if !known {
+            say(inout message, in "unexpected argument: ");
+            message.extend(in held);
+            return false;
+        }
+        if i >= argument_count(in args) {
+            say(inout message, in "");
+            message.extend(in held);
+            message.extend(in " needs a value".as_bytes());
+            return false;
+        }
+        let value = argument(in args, i);
+        i = i +% 1;
+        if is(in held, in OPTION_EFFECTS) {
+            listed(in value.as_slice(), inout o.effects);
+        } else if is(in held, in OPTION_FEATURES) {
+            listed(in value.as_slice(), inout o.features);
+        } else if is(in held, in OPTION_REGISTRY) {
+            o.registry = value;
+        } else if is(in held, in OPTION_MANIFEST) {
+            o.manifest = value;
+        } else if is(in held, in OPTION_STATE) {
+            o.state_dir = value;
+        } else if is(in held, in OPTION_URL) {
+            o.url = value;
+        } else {
+            o.reason = value;
+        }
+    }
+    true
+}
+
+fn word(in o: Options, i: u64) -> ChunkSeq[u8] {
+    match o.words.try_get(i) {
+        Option::Some(found) => copy_of(in found.as_slice()),
+        Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+// `text` split at its last `@` that is not the scope's: the name, and what
+// follows.
+fn split_at_sign(in text: Slice[u8], inout name: ChunkSeq[u8], inout rest: ChunkSeq[u8]) {
+    let mut cut = text.len();
+    for i in 1..text.len() {
+        if text.try_get(i) == Option::Some(AT_SIGN) {
+            cut = i;
+        }
+    }
+    name.extend(in text[0..cut]);
+    if cut < text.len() {
+        rest.extend(in text[(cut +% 1)..text.len()]);
+    }
+}
+
+fn manifest_path(in o: Options) -> ChunkSeq[u8] {
+    if o.manifest.is_empty() {
+        copy_of(in DEFAULT_MANIFEST.as_bytes())
+    } else {
+        copy_of(in o.manifest.as_slice())
+    }
+}
+
+// The URL of the write endpoints of the registry that serves `name`, or of the
+// default one when `name` is empty.
+fn endpoint(in o: Options, in name: Slice[u8], inout message: ChunkSeq[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let manifest = manifest_path(in o);
+    let target = Target {
+        url: copy_of(in o.url.as_slice()),
+        registry: copy_of(in o.registry.as_slice()),
+        manifest,
+        name: copy_of(in name),
+    };
+    registry_url(in target, inout message)
+}
+
+fn adds(in o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[TufSys], Ffi[FetchSys], Ffi[Crypto]] {
+    if o.words.len() != ADD_WORDS {
+        say(inout message, in "add takes one package: vesper add @scope/name[@REQUIREMENT]");
+        return false;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    let mut requirement = ChunkSeq::new[u8]();
+    let given = word(in o, 1);
+    split_at_sign(in given.as_slice(), inout name, inout requirement);
+    let wanted = AddOptions {
+        name,
+        requirement,
+        features: copy_of(in o.features.as_slice()),
+        effects: copy_of(in o.effects.as_slice()),
+        registry: copy_of(in o.registry.as_slice()),
+        manifest: manifest_path(in o),
+        state_dir: copy_of(in o.state_dir.as_slice()),
+    };
+    add(in wanted, inout message)
+}
+
+fn logs_in(in o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    if o.words.len() != LOGIN_WORDS {
+        say(inout message, in "login takes no argument");
+        return false;
+    }
+    let none = "".as_bytes();
+    let url = endpoint(in o, in none, inout message);
+    if url.is_empty() {
+        return false;
+    }
+    let account = whoami(in url.as_slice(), inout message);
+    if account.is_empty() {
+        return false;
+    }
+    let mut said = copy_of(in "signed in to ".as_bytes());
+    said.extend(in url.as_slice());
+    said.extend(in " as ".as_bytes());
+    said.extend(in account.as_slice());
+    said.extend(in ". Nothing is stored; yank and owner sign in each time they run.\n".as_bytes());
+    print(in said.as_slice())
+}
+
+fn yanks(in o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let mut name = ChunkSeq::new[u8]();
+    let mut version = ChunkSeq::new[u8]();
+    let given = word(in o, 1);
+    split_at_sign(in given.as_slice(), inout name, inout version);
+    if o.words.len() != YANK_WORDS || version.is_empty() || !package_name_ok(in name.as_slice()) {
+        say(
+            inout message,
+            in "yank takes one release: vesper yank @scope/name@VERSION --reason TEXT",
+        );
+        return false;
+    }
+    if o.reason.is_empty() {
+        say(inout message, in "say why the release is withdrawn with --reason");
+        return false;
+    }
+    let url = endpoint(in o, in name.as_slice(), inout message);
+    if url.is_empty() {
+        return false;
+    }
+    if !yanks_at(
+        in url.as_slice(),
+        in name.as_slice(),
+        in version.as_slice(),
+        in o.reason.as_slice(),
+        inout message,
+    ) {
+        return false;
+    }
+    let mut said = copy_of(in "yanked ".as_bytes());
+    said.extend(in name.as_slice());
+    said.extend(in " ".as_bytes());
+    said.extend(in version.as_slice());
+    said.extend(in "\n".as_bytes());
+    print(in said.as_slice())
+}
+
+fn owners(in o: Options, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let action = word(in o, 1);
+    let name = word(in o, 2);
+    let account = word(in o, 3);
+    let lists = is(in action.as_slice(), in OWNER_LIST) && o.words.len() == OWNER_LIST_WORDS;
+    let adds = is(in action.as_slice(), in OWNER_ADD) && o.words.len() == OWNER_CHANGE_WORDS;
+    let removes = is(in action.as_slice(), in OWNER_REMOVE) && o.words.len() == OWNER_CHANGE_WORDS;
+    if !(lists || adds || removes) || !package_name_ok(in name.as_slice()) {
+        say(
+            inout message,
+            in "use: vesper owner list @scope/name, or vesper owner add|remove @scope/name OWNER/REPOSITORY",
+        );
+        return false;
+    }
+    let url = endpoint(in o, in name.as_slice(), inout message);
+    if url.is_empty() {
+        return false;
+    }
+    let none = "".as_bytes();
+    let mut found = ChunkSeq::new[u8]();
+    let done = if adds {
+        holders(
+            in url.as_slice(),
+            in name.as_slice(),
+            in account.as_slice(),
+            in none,
+            inout found,
+            inout message,
+        )
+    } else if removes {
+        holders(
+            in url.as_slice(),
+            in name.as_slice(),
+            in none,
+            in account.as_slice(),
+            inout found,
+            inout message,
+        )
+    } else {
+        holders(in url.as_slice(), in name.as_slice(), in none, in none, inout found, inout message)
+    };
+    done && print(in found.as_slice())
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[TufSys],
+        Ffi[FetchSys],
+        Ffi[Crypto],
+    ] {
+    let args = arguments();
+    let mut o = Options {
+        words: ChunkSeq::new[ChunkSeq[u8]](),
+        effects: ChunkSeq::new[u8](),
+        features: ChunkSeq::new[u8](),
+        registry: ChunkSeq::new[u8](),
+        manifest: ChunkSeq::new[u8](),
+        state_dir: ChunkSeq::new[u8](),
+        url: ChunkSeq::new[u8](),
+        reason: ChunkSeq::new[u8](),
+    };
+    for i in 0..argument_count(in args) {
+        let held = argument(in args, i);
+        if is(in held.as_slice(), in HELP_LONG) || is(in held.as_slice(), in HELP_SHORT) {
+            return if print(in HELP.as_bytes()) {
+                EXIT_OK
+            } else {
+                EXIT_FAILED
+            };
+        }
+    }
+    let mut message = ChunkSeq::new[u8]();
+    let mut done = false;
+    if parse_options(in args, inout o, inout message) {
+        let command = word(in o, 0);
+        if is(in command.as_slice(), in COMMAND_ADD) {
+            done = adds(in o, inout message);
+        } else if is(in command.as_slice(), in COMMAND_LOGIN) {
+            done = logs_in(in o, inout message);
+        } else if is(in command.as_slice(), in COMMAND_YANK) {
+            done = yanks(in o, inout message);
+        } else if is(in command.as_slice(), in COMMAND_OWNER) {
+            done = owners(in o, inout message);
+        } else {
+            say(inout message, in "expected add, login, yank or owner; see --help");
+        }
+    }
+    if done {
+        return EXIT_OK;
+    }
+    report_error(in message.as_slice());
+    EXIT_FAILED
+}

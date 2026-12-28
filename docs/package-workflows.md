@@ -110,10 +110,12 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 | Endpoint | Does |
 | --- | --- |
 | `POST /v1/auth/oidc/exchange` | Gives a capability token for an identity token |
+| `POST /v1/auth/oidc/whoami` | Names the account of an identity token |
 | `POST /v1/publish/begin` | Opens an upload |
 | `PUT /v1/publish/upload/:id` | Takes the archive |
 | `POST /v1/publish/commit` | Publishes it: 201, 409 for a taken version, 422 for a refused release |
 | `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
+| `POST /v1/packages/@scope/name/owners` | Lists the accounts that hold a package, after adding or removing one |
 
 The server refuses a proof it has taken before. It remembers each for as long as the proof could be taken, and forgets them when it stops.
 
@@ -128,11 +130,32 @@ loom-local serve /tmp/registry --github-keys github-keys.json
 
 `--github-keys` names a file or a URL that holds GitHub's key set. A public registry reads the one GitHub publishes, at `https://token.actions.githubusercontent.com/.well-known/jwks`, unless the option names another. The server reads the set at start, and does not start without a usable key. It reads the set again after an hour, and when no key of it signed a token, at most once a minute. A set that no read has replaced for a day is not trusted: exchanges answer 503.
 
-The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the registry's audience, and passes it to `upload` or `yank` in `VESPER_ID_TOKEN`. The audience is a public registry's URL, such as `https://registry.example.org`, and `vesper-local-registry` on a test registry.
+The account a token signs in is the repository its workflow runs in, written `owner/repository`, so `grant` names that. The workflow needs the `id-token: write` permission, asks GitHub for a token with the registry's audience, and passes it to `loom-local upload` or `yank` in `VESPER_ID_TOKEN`. The [registry commands](#registry-commands) ask for the token themselves. The audience is a public registry's URL, such as `https://registry.example.org`, and `vesper-local-registry` on a test registry.
 
 A token is taken when its RS256 signature verifies under a key in the set, its issuer and audience match and it is within its lifetime.
 
 A grant is not enough on its own. A workflow may act on `@scope/name` only if the scope is its repository owner's GitHub name, ignoring case, so only workflows of GitHub's `acme` reach `@acme/...`. The first time it gives a capability token for a scope, the server writes the owner's numeric id to the `scopes` file in the directory, and from then on refuses an account of that name with another id. It also refuses a new scope that differs from a recorded one, or from `std`, only by case, `-`, `_` or the lookalikes `0 1 3 4 5 7` for `o l e a s t`. Names without a scope are refused. A GitHub name that starts with a digit has no scope it can use, because a scope starts with a letter.
+
+## Registry commands
+
+`vesper add`, `vesper login`, `vesper yank` and `vesper owner` are what a package's users and authors run against a registry. `vesper-registry`, built from `packages/vesper-tool-registry` with the same libraries as `loom-local`, serves them from beside `vesper` or from `PATH`. It runs on Linux and macOS.
+
+```sh
+vesper add @scope/name --effects Alloc
+vesper login
+vesper yank @scope/name@1.0.0 --reason "a bad build"
+vesper owner add @scope/name owner/repository
+```
+
+`add @scope/name[@REQUIREMENT]` takes the registry from the `[registries]` table of `Loom.toml`, verifies what it serves as `vesper fetch` does, picks the newest release that meets the requirement and writes it into `[dependencies]`. Without a requirement it writes `^` and that version. `--effects` lists the capabilities granted to the dependency and `--features` the features requested. A release that asks for a capability that was not granted is refused and nothing is written, as is a grant outside the package's own `capability_ceiling`. A package forbids unsafe FFI unless its manifest says `forbid_unsafe_ffi = false`, and one that does takes neither a release that asks for foreign code nor one that turns the ban off. `--registry` names a registry, `--manifest` the file to edit and `--state` the registry state directory, `~/.vesper/registry` otherwise.
+
+`login`, `yank` and `owner` send requests to the registry's `api_url`, taken from `--url` or from `Loom.toml`:
+
+- `login` checks that the registry accepts this job's identity and prints the account.
+- `yank` withdraws a release. It requires a reason.
+- `owner list`, `owner add` and `owner remove` show and change the accounts that may publish and yank a package. A package keeps at least one owner, and where the registry takes GitHub's tokens, an owner is a repository of the account that has the scope.
+
+A registry signs in GitHub Actions workflows. In a job with `permissions: id-token: write` the commands ask the runner for an identity token for the registry's audience; `VESPER_ID_TOKEN` gives a token that is already at hand, such as one from a test registry. Nothing is stored. Anywhere else the commands say that they cannot sign in, and why.
 
 ## A public registry
 
@@ -163,13 +186,13 @@ loom-local init /var/lib/registry --kms RING --root root.json --public-url https
 vesper-confine [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...
 ```
 
-`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
+`vesper-confine` (`@vesper/tool-confine`) runs a program on input that a stranger wrote. The program and every process it starts can read and run only what is under the `--read` paths, change only what is under the `--write` paths, open no socket, reach into no other process and see only the environment variables that `--env` names. They change no file's mode, owner, times or extended attributes, not even under a `--write` path. Of the files and sockets that `vesper-confine` was started with, they inherit only standard input, output and error. `--cpu` bounds the processor time of each process. `PROGRAM` is a path. If the program cannot be confined or started, the command exits with 125 and runs nothing.
 
 It needs Linux with Landlock on x86-64 or AArch64. It does not bound memory or the number of processes, the program shares the host's kernel, and signals stay inside the confinement only on Linux 6.12 and later.
 
 ### Under gVisor
 
-`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
+`vesper-gvisor` (`@vesper/tool-gvisor`) takes the same command line and runs the program inside [gVisor](https://gvisor.dev/), whose kernel, not the host's, answers its system calls. The program sees an empty file system holding only the `--read` and `--write` paths, has no network but a loopback of its own and gets only the `--env` variables. `runsc` inherits standard input, output and error and no other open file or socket. Paths under `/proc`, `/sys` and `/dev` are the sandbox's own. It does not bound memory or the number of processes.
 
 ```sh
 vesper build packages/vesper-tool-gvisor -o vesper-gvisor
