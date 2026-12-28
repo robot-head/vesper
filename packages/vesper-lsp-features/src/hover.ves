@@ -27,6 +27,7 @@ use @vesper/ast::{
     lit_at,
 };
 use @vesper/check-data::input::Ctx;
+use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use @vesper/front::lex::token_end;
@@ -77,6 +78,7 @@ const NON_USAGE_MODE_MASK: u64 = MODE_PORTABLE_BIT
 const ALL_MODE_MASK: u64 = MODE_USAGE_MASK | NON_USAGE_MODE_MASK;
 
 const NONE: u32 = 4294967295;
+const NO_DECLARATION: u64 = 18446744073709551615;
 // The hover text starts with "type: ".
 const TYPE_PREFIX_BYTES: u64 = 6;
 // Between a callout's type and its mode.
@@ -1075,7 +1077,76 @@ fn declaration_at_target(in index: Ix, s: u64, e: u64) -> u64 {
             return i;
         }
     }
-    18446744073709551615
+    NO_DECLARATION
+}
+
+// The binding whose name holds the byte `at`, as its index + 1, or 0.
+fn binding_at(in index: Ix, at: u64) -> u64 {
+    for i in 0..index.bind_start.len() {
+        if w(u32_at(in index.bind_start, i)) <= at && at < w(u32_at(in index.bind_end, i)) {
+            return i +% 1;
+        }
+    }
+    0
+}
+
+// The type the checker's function table gives the parameter node `param` - 1
+// of the function `fnode`, or NONE.
+fn param_type(in index: Ix, in facts: Facts, fnode: u32, param: u32) -> u32 {
+    let param_node = param_at(in index.ast, param -% 1);
+    let row = world_function(in index, in facts, fnode);
+    if row == 0 {
+        return NONE;
+    }
+    let fn_row = row -% 1;
+    let first_param = u64_at(in facts.fn_param_start.as_slice(), fn_row);
+    let param_sym = check_symbol(in index, in facts, param_node.name);
+    for j in 0..u64_at(in facts.fn_param_count.as_slice(), fn_row) {
+        let param_row = first_param +% j;
+        if u64_at(in facts.param_start.as_slice(), param_row) == w(param_node.start)
+            && u64_at(in facts.param_end.as_slice(), param_row) == w(param_node.end)
+            && u32_at(in facts.param_name, param_row) == param_sym
+        {
+            let param_ty = u32_at(in facts.param_ty, param_row);
+            return if facts.ctx.types.node(param_ty).kind != TyKind::Infer {
+                param_ty
+            } else {
+                NONE
+            };
+        }
+    }
+    NONE
+}
+
+// The type of the binding `b`: its parameter's, the value's a `let` gives it,
+// or the one the checker gave a use of it. NONE when none is recorded.
+fn binding_type(in index: Ix, in facts: Facts, b: u64) -> u32 {
+    let param = u32_at(in index.bind_param, b);
+    if param != 0 {
+        let ty = param_type(in index, in facts, u32_at(in index.bind_fn, b), param);
+        if ty != NONE {
+            return ty;
+        }
+    }
+    let value_end = u32_at(in index.bind_value_end, b);
+    if value_end != 0 {
+        let ty = facts.ctx.world.expr_type(w(u32_at(in index.bind_value_start, b)), w(value_end));
+        if ty != NONE {
+            return ty;
+        }
+    }
+    let target = u32_at(in index.bind_start, b) +% 1;
+    for i in 0..index.node_target_start.len() {
+        if u32_at(in index.node_target_start, i) == target {
+            let ty = facts.ctx
+                .world
+                .expr_type(w(u32_at(in index.node_start, i)), w(u32_at(in index.node_end, i)));
+            if ty != NONE {
+                return ty;
+            }
+        }
+    }
+    NONE
 }
 
 // The answer to one hover request on `index` with facts `facts`, appended to
@@ -1128,36 +1199,58 @@ fn hover_at(
     let mut hover = Out { text: ChunkSeq::new[u8](), left: MAX_TYPE_WORK, err: ERR_NONE };
     let mut sel_start: u64 = 0;
     let mut sel_end: u64 = 0;
-    let best = node_at(in index, at);
-    if best != 0 {
+    // What the cursor is on: the name of a binding, or else the smallest
+    // expression. A callout asks about expressions alone.
+    let bound = if callout { 0 } else { binding_at(in index, at) };
+    let best = if bound != 0 { 0 } else { node_at(in index, at) };
+    let mut node_start: u64 = 0;
+    let mut node_end: u64 = 0;
+    let mut fnode = NONE;
+    let mut param: u32 = 0;
+    let mut ty = NONE;
+    // The declaration it refers to: its name's span + 1, or 0.
+    let mut target_tag: u32 = 0;
+    let mut target_end_tag: u32 = 0;
+    // A function named where no expression has a type, such as a callee.
+    let mut named: u64 = NO_DECLARATION;
+    if bound != 0 {
+        let b = bound -% 1;
+        node_start = w(u32_at(in index.bind_start, b));
+        node_end = w(u32_at(in index.bind_end, b));
+        fnode = u32_at(in index.bind_fn, b);
+        param = u32_at(in index.bind_param, b);
+        ty = binding_type(in index, in facts, b);
+        target_tag = u32_at(in index.bind_start, b) +% 1;
+        target_end_tag = u32_at(in index.bind_end, b) +% 1;
+    } else if best != 0 {
         let i = best -% 1;
-        let node_start = w(u32_at(in index.node_start, i));
-        let node_end = w(u32_at(in index.node_end, i));
-        let fnode = u32_at(in index.node_fn, i);
-        let param = u32_at(in index.node_param, i);
-        let mut ty = facts.ctx.world.expr_type(node_start, node_end);
+        node_start = w(u32_at(in index.node_start, i));
+        node_end = w(u32_at(in index.node_end, i));
+        fnode = u32_at(in index.node_fn, i);
+        param = u32_at(in index.node_param, i);
+        target_tag = u32_at(in index.node_target_start, i);
+        target_end_tag = u32_at(in index.node_target_end, i);
+        ty = facts.ctx.world.expr_type(node_start, node_end);
         if ty == NONE && param != 0 {
-            let param_node = param_at(in index.ast, param -% 1);
-            let row = world_function(in index, in facts, fnode);
-            if row != 0 {
-                let fn_row = row -% 1;
-                let first_param = u64_at(in facts.fn_param_start.as_slice(), fn_row);
-                let param_sym = check_symbol(in index, in facts, param_node.name);
-                for j in 0..u64_at(in facts.fn_param_count.as_slice(), fn_row) {
-                    let param_row = first_param +% j;
-                    if u64_at(in facts.param_start.as_slice(), param_row) == w(param_node.start)
-                        && u64_at(in facts.param_end.as_slice(), param_row) == w(param_node.end)
-                        && u32_at(in facts.param_name, param_row) == param_sym
-                    {
-                        let param_ty = u32_at(in facts.param_ty, param_row);
-                        if facts.ctx.types.node(param_ty).kind != 5 {
-                            ty = param_ty;
-                        }
-                        break;
-                    }
+            ty = param_type(in index, in facts, fnode, param);
+        }
+        if ty == NONE && target_tag != 0 {
+            let b = binding_at(in index, w(target_tag -% 1));
+            if b != 0 {
+                ty = binding_type(in index, in facts, b -% 1);
+            } else {
+                let decl = declaration_at_target(
+                    in index,
+                    w(target_tag -% 1),
+                    w(target_end_tag -% 1),
+                );
+                if decl != NO_DECLARATION && u32_at(in index.decl_fn, decl) != NONE {
+                    named = decl;
                 }
             }
         }
+    }
+    if (bound != 0 || best != 0) && named == NO_DECLARATION {
         if ty == NONE {
             put(inout r#out, in "Rnull");
             return ERR_NONE;
@@ -1202,12 +1295,11 @@ fn hover_at(
                 return hover.err;
             }
         }
-        let target_tag = u32_at(in index.node_target_start, i);
         if target_tag != 0 {
             let target_start = w(target_tag -% 1);
-            let target_end = w(u32_at(in index.node_target_end, i) -% 1);
+            let target_end = w(target_end_tag -% 1);
             let decl = declaration_at_target(in index, target_start, target_end);
-            if decl != 18446744073709551615 {
+            if decl != NO_DECLARATION {
                 let decl_fn = u32_at(in index.decl_fn, decl);
                 if decl_fn != NONE {
                     if !t(inout hover, in "\n")
@@ -1229,16 +1321,18 @@ fn hover_at(
         sel_start = node_start;
         sel_end = node_end;
     } else {
-        let mut found: u64 = 18446744073709551615;
-        for i in 0..index.decl_name.len() {
-            let start = w(u32_at(in index.decl_sel_start, i));
-            let end = w(u32_at(in index.decl_sel_end, i));
-            if start <= at && at < end {
-                found = i;
-                break;
+        let mut found = named;
+        if found == NO_DECLARATION {
+            for i in 0..index.decl_name.len() {
+                let start = w(u32_at(in index.decl_sel_start, i));
+                let end = w(u32_at(in index.decl_sel_end, i));
+                if start <= at && at < end {
+                    found = i;
+                    break;
+                }
             }
         }
-        if found == 18446744073709551615 || callout {
+        if found == NO_DECLARATION || callout {
             put(inout r#out, in "Rnull");
             return ERR_NONE;
         }
@@ -1276,8 +1370,13 @@ fn hover_at(
         if !docs(inout facts, inout hover, in index, w(u32_at(in index.decl_start, found))) {
             return hover.err;
         }
-        sel_start = w(u32_at(in index.decl_sel_start, found));
-        sel_end = w(u32_at(in index.decl_sel_end, found));
+        if named == NO_DECLARATION {
+            sel_start = w(u32_at(in index.decl_sel_start, found));
+            sel_end = w(u32_at(in index.decl_sel_end, found));
+        } else {
+            sel_start = node_start;
+            sel_end = node_end;
+        }
     }
     let before = r#out.len();
     r#out.push(82);
