@@ -1206,6 +1206,8 @@ type AlignedLen64 = {
 ghost linear struct DmaSlotPerm {}
 linear + lifo struct IrqGuard { saved_psr: usize }
 
+const FRAMES_PER_SHARD: usize = 16;
+
 copy struct RawFrame {
     len: u64,
     tag: u64,
@@ -1222,8 +1224,9 @@ fn hash64(in f: RawFrame) -> u64 {
     wrapping_mul(wrapping_add(f.len, f.tag), HASH_MIX)
 }
 
-// A scratch region with an exact budget, freed when the closure returns:
-fn summarize(in frames: [RawFrame; 16]) -> u64 {
+// A scratch region with an exact budget, freed when the closure returns.
+// The budget is a literal:
+fn summarize(in frames: [RawFrame; FRAMES_PER_SHARD]) -> u64 {
     Region::scoped_exact(64, |cap scratch| {
         let acc = scratch.box(0u64);
         for f in frames {
@@ -1239,7 +1242,7 @@ fn write_dma_header(out hdr: Slice[u8], crc: u64) {
     hdr.fill(fill);
 }
 
-fn pack_frames(out body: Slice[u8], in frames: [RawFrame; 16]) {
+fn pack_frames(out body: Slice[u8], in frames: [RawFrame; FRAMES_PER_SHARD]) {
     let fill: u8 = if frames[0].len == 0 { 0 } else { 2 };
     body.fill(fill);
 }
@@ -1256,8 +1259,8 @@ fn record_staged_packet(
 // 3. Parallel summaries and disjoint `out` slices:
 pub fn stage_parallel_dma_batch(
     out dst_pkt: [u8; 4096],
-    in low_frames: [RawFrame; 16],
-    in high_frames: [RawFrame; 16],
+    in low_frames: [RawFrame; FRAMES_PER_SHARD],
+    in high_frames: [RawFrame; FRAMES_PER_SHARD],
     ghost sink perm: DmaSlotPerm,
 ) {
     let (low, high) = Pulse::scope(|| summarize(in low_frames), || summarize(in high_frames));
