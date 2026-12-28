@@ -287,9 +287,12 @@ struct FrameCosts {
     peak: ChunkSeq[u64],
 }
 
+const TEST_BLOCK_HEAD: Str = "test";
+const TEST_BLOCK_FRAMES: u64 = 2; // The module and its test block.
+
 // `source_preflight_with` over the token table, its lexical bounds scaled by
 // the AST profile (`preflight_limits`).
-fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
+fn preflight(in t: Tokens, in limits: GuardLimits, in text: Str, split_tests: bool) -> u64 {
     let max_segment = clamp(
         limits.ast_nodes / PREFLIGHT_SEGMENT_DIVISOR,
         PREFLIGHT_SEGMENT_FLOOR,
@@ -313,6 +316,7 @@ fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
     let mut depth: u64 = 0;
     let mut functions: u64 = 0;
     let mut conditionals: u64 = 0;
+    let mut test_block = false;
     // Each frame: the unfinished cost and the peak of completed statements.
     let mut costs = FrameCosts {
         current: ChunkSeq::with_capacity[u64](max_nesting +% 1),
@@ -346,6 +350,17 @@ fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
             }
         }
         let frames = costs.current.len();
+        // Chroma checks the ordinary module, which skips test bodies.
+        // Recognize only the contextual `test {` at an item boundary.
+        // lex_raw has no interned words, so compare the original spelling.
+        if split_tests && frames == 1 && k != k_l_brace() {
+            test_block = false;
+            if k == k_lower() && costs.current.try_get(0) == Option::Some(0) {
+                let start = widen_u64(t.start.try_get(i).unwrap_or(0));
+                test_block = text.as_bytes()[start..token_end(in t, i)]
+                    .eq(in TEST_BLOCK_HEAD.as_bytes());
+            }
+        }
         if opens(k) {
             costs.current.push(0);
             costs.peak.push(0);
@@ -365,6 +380,10 @@ fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
             if k == k_r_brace() && costs.current.len() == 1 {
                 let reset_current = costs.current.try_set(0, 0);
                 let reset_peak = costs.peak.try_set(0, 0);
+            } else if test_block && k == k_r_brace() && costs.current.len() == TEST_BLOCK_FRAMES {
+                // The next test starts a new segment. Keep the peak so
+                // an oversized individual declaration still trips the guard.
+                let reset = costs.current.try_set(TEST_BLOCK_FRAMES -% 1, 0);
             }
         } else if k == k_semi() {
             let top = frames -% 1;
@@ -388,6 +407,10 @@ fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
 // the preflight. A source with lexical errors passes (its errors are the
 // parse failure).
 pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
+    lexical_guard(in text, in limits, false)
+}
+
+fn lexical_guard(in text: Str, in limits: GuardLimits, split_tests: bool) -> u64 {
     let mut d: Diags = diags_new();
     let t = lex_raw(in text.as_bytes(), inout d);
     if !d.code.is_empty() {
@@ -407,7 +430,7 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
             }
         }
     }
-    preflight(in t, in limits)
+    preflight(in t, in limits, in text, split_tests)
 }
 
 // ------------------------------------------------------- printed types
@@ -1606,7 +1629,7 @@ pub fn ast_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
 // phrase expands. Apply the lexical bound before building its AST.
 pub fn admits_highlight(in source: Str) -> bool {
     let limits = editor_limits();
-    lexical_trip(in source, in limits) == 0 && chroma_trip(in source, in limits) == 0
+    lexical_guard(in source, in limits, true) == 0 && chroma_trip(in source, in limits) == 0
 }
 
 // Use the same checked admission for a shot's runnable module. The
