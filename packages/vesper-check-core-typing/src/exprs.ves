@@ -9840,21 +9840,7 @@ fn nested_array_steps(
                 step_ex.y,
                 false,
             );
-            if ck.skip {
-                return NONE32;
-            }
-            if next_ty == NONE32 {
-                let follows = untyped(in ck, cur_ty) || lost(in ck, root_ex.x);
-                fail_if(
-                    inout ck,
-                    follows,
-                    "E0202 unknown field in '$x'",
-                    w(step_id),
-                    0,
-                    0,
-                    step_ex.start,
-                    step_ex.end,
-                );
+            if ck.skip || next_ty == NONE32 {
                 return NONE32;
             }
             cur_ty = next_ty;
@@ -9922,6 +9908,67 @@ fn unknown_field_write(
     }
 }
 
+// Whether the place `target` goes through an element to a field its type does
+// not have, which is reported here. Only the types along the path are read, so
+// that a path naming real fields is left to whatever types the write.
+fn unknown_element_field(inout ck: Ck, target: u32) -> bool {
+    let mut steps = take_vector[u32](inout ck.work.ids);
+    let mut cur = target;
+    let mut has_index = false;
+    loop {
+        let cur_ex = ck.ex(cur);
+        if cur_ex.kind == E_FIELD {
+            steps.push(cur);
+        } else if cur_ex.kind == E_INDEX && cur_ex.y == 0 {
+            has_index = true;
+            steps.push(cur);
+        } else {
+            break;
+        }
+        cur = cur_ex.x;
+    }
+    let root_ex = ck.ex(cur);
+    let bind_index = if has_index && root_ex.kind == E_NAME {
+        lookup(in ck, root_ex.x)
+    } else {
+        NONE32
+    };
+    let mut unknown = false;
+    if bind_index != NONE32 {
+        let mut ty = binding(in ck, bind_index).ty;
+        let mut si = steps.len();
+        while si != 0 && ty != NONE32 {
+            si = si -% 1;
+            let step_id = u32_at(in steps, si);
+            let step_ex = ck.ex(step_id);
+            if step_ex.kind == E_INDEX {
+                ty = if is_seq_or_slice(in ck, ty) {
+                    seq_elem(in ck, ty)
+                } else {
+                    array_element(in ck, ty)
+                };
+                continue;
+            }
+            let next = field_step(
+                inout ck.ctx.types,
+                in ck.ctx.names,
+                in ck.ctx.world,
+                ty,
+                step_ex.y,
+                false,
+            );
+            if next == NONE32 && ck.ctx.types.kind(ty) == TyKind::Named {
+                let follows = lost(in ck, root_ex.x);
+                error_if(inout ck, follows, "E0202 unknown field", step_ex.start, step_ex.end);
+                unknown = true;
+            }
+            ty = next;
+        }
+    }
+    return_vector[u32](inout ck.work.ids, sink steps);
+    unknown
+}
+
 // `Checker::expr_expected`'s assignment arm for a binding, field, or nested
 // array place: the place's type is recorded for the target, and the value is
 // checked against it.
@@ -9929,19 +9976,20 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, ex.x, inout path);
+    if root == NONE32 && unknown_element_field(inout ck, ex.x) {
+        if !ck.skip {
+            let _ = expr(inout ck, ex.z);
+        }
+        return hole;
+    }
     if root == NONE32 && ck.element_scout && element_chain(in ck, ex.x) {
         return element_assign(inout ck, ex);
     }
     if root == NONE32 {
         let mut nested_bind = NONE32;
-        let reported = ck.r#out.len();
         let nested_ty = nested_array_place(inout ck, ex.x, inout nested_bind);
         if ck.skip || nested_ty == NONE32 {
-            if ck.r#out.len() == reported {
-                ck.skip = true;
-            } else if !ck.skip {
-                let _ = expr(inout ck, ex.z);
-            }
+            ck.skip = true;
             return hole;
         }
         let target_ex = ck.ex(ex.x);
@@ -10143,12 +10191,11 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         }
         ty
     } else {
-        let reported = ck.r#out.len();
-        let nested_ty = nested_array_place(inout ck, ex.x, inout bind_index);
-        if ck.skip {
+        if unknown_element_field(inout ck, ex.x) {
             return hole;
         }
-        if nested_ty == NONE32 && ck.r#out.len() != reported {
+        let nested_ty = nested_array_place(inout ck, ex.x, inout bind_index);
+        if ck.skip {
             return hole;
         }
         if nested_ty == NONE32 {
