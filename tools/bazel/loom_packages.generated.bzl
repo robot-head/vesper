@@ -274,6 +274,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-loom-quorum",
     "packages/vesper-loom-registry",
     "packages/vesper-loom-replay",
+    "packages/vesper-loom-root",
     "packages/vesper-loom-solver",
     "packages/vesper-loom-sources",
     "packages/vesper-loom-step",

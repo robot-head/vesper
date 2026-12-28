@@ -1,0 +1,341 @@
+// Checked operations branch on the fault before the next evaluation.
+// Wrapping arithmetic works on unsigned patterns and narrows at the
+// source width, avoiding signed overflow in the target language.
+use self::catalog::{RECORD, ALIAS};
+use @vesper-std/bytes::ascii::LOWER_U;
+use self::expr::expr;
+use self::frame::{Frame, Val, reject, unit, val};
+use self::gen::Gen;
+use self::lex::digit;
+use self::literal::numeric;
+use self::text::{char_at, find};
+use self::tree::{ATOM, Node};
+use self::types::{element, layout, result, scalar, sequence, signed, unknown, wide, width};
+
+const LOWER_I: u8 = 105;
+const WRAPPING: Str = "V_WRAP";
+const SATURATING: Str = "V_SATURATE";
+const CHECKED: Str = "V_CHECK";
+
+fn floating(in g: Gen, ty: u64) -> bool {
+    g.eq(ty, in "f32") || g.eq(ty, in "f64")
+}
+
+fn shift(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "<<") || g.eq(op, in ">>") || g.eq(op, in "<<%") || g.eq(op, in ">>%")
+}
+
+fn comparison(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "==")
+        || g.eq(op, in "!=")
+        || g.eq(op, in "<")
+        || g.eq(op, in ">")
+        || g.eq(op, in "<=")
+        || g.eq(op, in ">=")
+}
+
+fn assignment(in g: Gen, op: u64) -> bool {
+    g.eq(op, in "=")
+        || g.eq(op, in "+=")
+        || g.eq(op, in "-=")
+        || g.eq(op, in "*=")
+        || g.eq(op, in "/=")
+        || g.eq(op, in "&=")
+        || g.eq(op, in "|=")
+        || g.eq(op, in "^=")
+}
+
+fn operation(inout g: Gen, op: u64) -> u64 {
+    if g.eq(op, in "+") || g.eq(op, in "+%") || g.eq(op, in "+|") {
+        return g.lit(in "V_ADD");
+    }
+    if g.eq(op, in "-") || g.eq(op, in "-%") || g.eq(op, in "-|") {
+        return g.lit(in "V_SUB");
+    }
+    if g.eq(op, in "*") || g.eq(op, in "*%") || g.eq(op, in "*|") {
+        return g.lit(in "V_MUL");
+    }
+    if g.eq(op, in "/") {
+        return g.lit(in "V_DIV");
+    }
+    if g.eq(op, in "%") {
+        return g.lit(in "V_REM");
+    }
+    if g.eq(op, in "<<") || g.eq(op, in "<<%") {
+        return g.lit(in "V_SHL");
+    }
+    if g.eq(op, in ">>") || g.eq(op, in ">>%") {
+        return g.lit(in "V_SHR");
+    }
+    if g.eq(op, in "&") {
+        return g.lit(in "V_AND");
+    }
+    if g.eq(op, in "|") {
+        return g.lit(in "V_OR");
+    }
+    if g.eq(op, in "^") {
+        return g.lit(in "V_XOR");
+    }
+    g.fail(in "unsupported operator", op)
+}
+
+fn behavior(inout g: Gen, op: u64) -> u64 {
+    if g.eq(op, in "&")
+        || g.eq(op, in "|")
+        || g.eq(op, in "^")
+        || g.eq(op, in "+%")
+        || g.eq(op, in "-%")
+        || g.eq(op, in "*%")
+        || g.eq(op, in "<<%")
+        || g.eq(op, in ">>%")
+    {
+        return g.lit(in WRAPPING);
+    }
+    if g.eq(op, in "+|") || g.eq(op, in "-|") || g.eq(op, in "*|") {
+        return g.lit(in SATURATING);
+    }
+    g.lit(in CHECKED)
+}
+
+fn first(inout g.{db.lex}: Gen, op: u64) -> u64 {
+    let text = g.db.lex.n.text(op);
+    if text.is_empty() {
+        return g.fail(in "missing operator", 0);
+    }
+    g.lit(in text[0..1])
+}
+
+pub fn arithmetic(inout g: Gen, inout f: Frame, op: u64, left: Val, right: Val, ty: u64) -> Val {
+    let core = operation(inout g, op);
+    let mode = behavior(inout g, op);
+    if floating(in g, ty) {
+        if g.eq(op, in "%") {
+            let code = g.three(in "v_remainder_$($,$)", ty, left.c, right.c);
+            return f.temp(inout g, ty, code);
+        }
+        if !g.eq(op, in "+") && !g.eq(op, in "-") && !g.eq(op, in "*") && !g.eq(op, in "/") {
+            return reject(inout g, in "invalid floating-point operator", op);
+        }
+        let code = g.three(in "($)$($)", left.c, op, right.c);
+        return f.temp(inout g, ty, code);
+    }
+    let sign = g.flag(signed(in g.db, ty));
+    let code = if wide(in g.db, ty) {
+        let a = f.value(inout g, left, ty);
+        let b = f.value(inout g, right, ty);
+        let args = g.two(in "$,$", a, b);
+        g.four(in "v_wop($,$,$,$)", core, mode, sign, args)
+    } else {
+        let width_bits = if g.eq(ty, in "bool") {
+            1
+        } else {
+            width(in g.db, ty)
+        };
+        if width_bits == 0 {
+            return reject(inout g, in "invalid arithmetic type", ty);
+        }
+        // These two unsigned primitives implement the operations used by
+        // the guest's own arithmetic library. Masking precedes a shift,
+        // and division is reachable only with a nonzero divisor.
+        if g.eq(mode, in WRAPPING) && shift(in g, op) && !signed(in g.db, ty) {
+            let direction = if g.eq(op, in "<<%") {
+                g.lit(in "<<")
+            } else {
+                g.lit(in ">>")
+            };
+            let mask = g.num(width_bits -% 1);
+            g.four(in "((v_u64)($))$((v_u64)($)&$ULL)", left.c, direction, right.c, mask)
+        } else if (g.eq(op, in "/") || g.eq(op, in "%")) && g.eq(ty, in "u64") {
+            f.line(g.one(in "if(!(v_u64)($))v_fault=V_RUNTIME;", right.c));
+            f.fault(inout g);
+            g.three(in "((v_u64)($))$((v_u64)($))", left.c, op, right.c)
+        } else if g.eq(mode, in WRAPPING) && !shift(in g, op) {
+            let signless = first(inout g, op);
+            g.three(in "((v_u64)($))$((v_u64)($))", left.c, signless, right.c)
+        } else {
+            let bits = g.num(width_bits);
+            let spec = g.four(in "$,$,$,$", core, mode, bits, sign);
+            g.three(in "v_int($,$,$)", spec, left.c, right.c)
+        }
+    };
+    let r = f.temp(inout g, ty, code);
+    if g.eq(mode, in CHECKED) {
+        f.fault(inout g);
+    }
+    r
+}
+
+pub fn unary(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let a = g.t.node(x.a);
+    let neg = g.eq(x.key, in "-");
+    if neg && a.kind == ATOM {
+        let s = g.db.lex.n.text(a.key);
+        if digit(char_at(in s.as_str(), 0)) {
+            return numeric(inout g, in s.as_str(), want, true);
+        }
+    }
+    let v = expr(inout g, inout f, x.a, want);
+    let t = if neg && g.eq(v.ty, in "u64") && unknown(in g.db, want) {
+        g.lit(in "i64")
+    } else {
+        v.ty
+    };
+    if neg && !floating(in g, t) {
+        let word = g.lit(in "u64");
+        let zero = val(word, g.num(0));
+        return arithmetic(inout g, inout f, x.key, zero, v, t);
+    }
+    let code = if g.eq(x.key, in "!") && g.eq(v.ty, in "bool") {
+        g.one(in "!($)", v.c)
+    } else if g.eq(x.key, in "!") || g.eq(x.key, in "~") {
+        if wide(in g.db, t) {
+            g.one(in "v_not128($)", v.c)
+        } else {
+            g.one(in "~($)", v.c)
+        }
+    } else if neg {
+        g.one(in "-($)", v.c)
+    } else {
+        return reject(inout g, in "unknown unary operator", x.key);
+    };
+    f.temp(inout g, t, code)
+}
+
+// Equality skips padding and the inactive payloads of tagged unions.
+fn equal(inout g: Gen, a: u64, b: u64, t: u64) -> u64 {
+    if !g.db.lex.good() {
+        return 0;
+    }
+    if wide(in g.db, t) {
+        return g.four(in "($.lo==$.lo&&$.hi==$.hi)", a, b, a, b);
+    }
+    if scalar(in g.db, t) {
+        return g.two(in "($==$)", a, b);
+    }
+    if sequence(in g.db, t) {
+        let item = element(inout g.db, t);
+        let ct = g.ctype(item);
+        return g.three(in "(v_compare($,$,sizeof($))==0)", a, b, ct);
+    }
+    let decl = layout(inout g.db, t);
+    if decl.kind == ALIAS {
+        return equal(inout g, a, b, decl.target);
+    }
+    let mut code = if decl.kind == RECORD {
+        g.lit(in "1")
+    } else {
+        g.two(in "$.tag==$.tag", a, b)
+    };
+    for i in 0..decl.fields.len {
+        let ty = g.db.field(decl.fields, i).ty;
+        let tag = g.num(i);
+        if decl.kind == RECORD {
+            let l = g.two(in "$.f$", a, tag);
+            let r = g.two(in "$.f$", b, tag);
+            let same = equal(inout g, l, r, ty);
+            code = g.two(in "$&&$", code, same);
+        } else {
+            let fields = g.db.args(ty);
+            for j in 0..fields.len {
+                let index = g.num(j);
+                let l = g.three(in "$.value.c$.f$", a, tag, index);
+                let r = g.three(in "$.value.c$.f$", b, tag, index);
+                let item = g.db.get(fields, j);
+                let same = equal(inout g, l, r, item);
+                code = g.four(in "$&&($.tag!=$||$)", code, a, tag, same);
+            }
+        }
+    }
+    g.one(in "($)", code)
+}
+
+pub fn compare(inout g: Gen, inout f: Frame, op: u64, a: Val, b: Val, ty: u64) -> Val {
+    let code = if result(in g.db, ty) && (a.c == 0 || b.c == 0) {
+        let v = if a.c == 0 { b } else { a };
+        g.two(in "($.tag$0)", v.c, op)
+    } else if sequence(in g.db, ty) {
+        let t = element(inout g.db, ty);
+        let elem = g.ctype(t);
+        g.four(in "(v_compare($,$,sizeof($))$0)", a.c, b.c, elem, op)
+    } else if wide(in g.db, ty) {
+        let l = f.value(inout g, a, ty);
+        let r = f.value(inout g, b, ty);
+        let sign = g.flag(signed(in g.db, ty));
+        g.four(in "(v_wcmp($,$,$)$0)", l, r, sign, op)
+    } else if scalar(in g.db, ty) {
+        let ct = g.ctype(ty);
+        let left = g.two(in "(($)($))", ct, a.c);
+        g.four(in "($$(($)($)))", left, op, ct, b.c)
+    } else {
+        let same = equal(inout g, a.c, b.c, ty);
+        if g.eq(op, in "==") {
+            same
+        } else if g.eq(op, in "!=") {
+            g.one(in "!($)", same)
+        } else {
+            return reject(inout g, in "missing ordering for", ty);
+        }
+    };
+    let boolean = g.lit(in "bool");
+    f.temp(inout g, boolean, code)
+}
+
+pub fn binary(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let op = x.key;
+    let a = g.t.node(x.a);
+    if g.eq(op, in "=") && a.kind == ATOM && g.eq(a.key, in "_") {
+        expr(inout g, inout f, x.b, 0);
+        return unit(inout g);
+    }
+    let cmp = comparison(in g, op);
+    let assign = assignment(in g, op);
+    let hint = if cmp || assign { 0 } else { want };
+    let left = expr(inout g, inout f, x.a, hint);
+    if g.eq(op, in "&&") || g.eq(op, in "||") {
+        let t = g.lit(in "bool");
+        let r = f.temp(inout g, t, left.c);
+        if g.eq(op, in "&&") {
+            f.line(g.one(in "if($){", r.c));
+        } else {
+            f.line(g.one(in "if(!$){", r.c));
+        }
+        let right = expr(inout g, inout f, x.b, t);
+        f.assign(inout g, r, right);
+        f.line(g.lit(in "}"));
+        return r;
+    }
+    let shifting = shift(in g, op);
+    let hint_b = if shifting { g.lit(in "u64") } else { left.ty };
+    let right = expr(inout g, inout f, x.b, hint_b);
+    if assign {
+        let v = if g.eq(op, in "=") {
+            right
+        } else {
+            let arithmetic_op = first(inout g, op);
+            arithmetic(inout g, inout f, arithmetic_op, left, right, left.ty)
+        };
+        f.assign(inout g, left, v);
+        return unit(inout g);
+    }
+    let raw = g.db.lex.n.text(a.key);
+    let literal = a.kind == ATOM && digit(char_at(in raw.as_str(), 0));
+    if cmp {
+        let t = if unknown(in g.db, left.ty) || literal {
+            right.ty
+        } else {
+            left.ty
+        };
+        return compare(inout g, inout f, op, left, right, t);
+    }
+    let unsuffixed = literal
+        && find(in raw.as_str(), 0, LOWER_U) == raw.len()
+        && find(in raw.as_str(), 0, LOWER_I) == raw.len();
+    let use_right = wide(in g.db, right.ty)
+        || (unsuffixed && unknown(in g.db, hint) && width(in g.db, right.ty) != 0);
+    let ty = if !shifting && use_right {
+        right.ty
+    } else {
+        left.ty
+    };
+    arithmetic(inout g, inout f, op, left, right, ty)
+}

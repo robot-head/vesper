@@ -1,14 +1,13 @@
 // The little of HTTP/1.1 the local registry and its client speak: one request
 // per connection, a body of the declared length, on the loopback address.
 use @vesper-std/fs::sys::os_close;
-use @vesper/loom-fetch::{dial, recv_some, send_all};
+use @vesper/loom-fetch::recv_some;
 use @vesper/tool-kit::push_decimal;
 
 pub const LOOPBACK: Str = "127.0.0.1";
 const BUFFER_BYTES: u64 = 4096;
 // The most of a head that is read before it is refused.
 const MAX_HEAD: u64 = 16384;
-const CONNECT_MS: u64 = 5000;
 const HEAD_END: Str = "\r\n\r\n";
 const VERSION: Str = "HTTP/1.1";
 const CONTENT_LENGTH: Str = "content-length:";
@@ -23,7 +22,6 @@ const DECIMAL: u64 = 10;
 const UPPER_A: u8 = 65;
 const UPPER_Z: u8 = 90;
 const CASE_OFFSET: u8 = 32;
-const STATUS_DIGITS: u64 = 3;
 
 pub const STATUS_OK: u64 = 200;
 pub const STATUS_CREATED: u64 = 201;
@@ -239,14 +237,9 @@ pub fn response(in reply: Reply) -> ChunkSeq[u8] {
     r#out
 }
 
-// Sends `request` to the server on port `port` of this machine and reads its
-// answer into `reply`, waiting at most `io_ms` for each part of it.
-pub fn call(port: u64, in request: HttpRequest, io_ms: u64, inout reply: Reply) -> bool
-    eff [Ffi[StdFs], Ffi[FetchSys]] {
-    let fd = match dial(in LOOPBACK.as_bytes(), port, CONNECT_MS) {
-        Result::Ok(fd) => fd,
-        Result::Err(_) => return false,
-    };
+// The bytes of `request` to the server named `host`, on a connection of its
+// own.
+pub fn request_bytes(in request: HttpRequest, in host: Slice[u8]) -> ChunkSeq[u8] {
     let mut text = ChunkSeq::new[u8]();
     text.extend(in request.method.as_slice());
     put(inout text, " ");
@@ -254,7 +247,7 @@ pub fn call(port: u64, in request: HttpRequest, io_ms: u64, inout reply: Reply) 
     put(inout text, " ");
     put(inout text, in VERSION);
     put(inout text, "\r\nHost: ");
-    put(inout text, in LOOPBACK);
+    text.extend(in host);
     put(inout text, "\r\nConnection: close");
     if !request.authorization.is_empty() {
         put(inout text, "\r\nAuthorization: ");
@@ -268,20 +261,5 @@ pub fn call(port: u64, in request: HttpRequest, io_ms: u64, inout reply: Reply) 
     push_decimal(inout text, request.body.len());
     put(inout text, in HEAD_END);
     text.extend(in request.body.as_slice());
-    let sent = match send_all(fd, in text.as_slice(), io_ms, in LOOPBACK.as_bytes()) {
-        Result::Ok(_) => true,
-        Result::Err(_) => false,
-    };
-    let mut data = ChunkSeq::new[u8]();
-    while sent && read_more(fd, inout data, io_ms) {}
-    os_close(fd);
-    let start = body_start(in data.as_slice());
-    let from = VERSION.as_bytes().len() +% 1;
-    if start == 0 || data.len() < from +% STATUS_DIGITS {
-        return false;
-    }
-    reply.status = number_of(in data[from..from +% STATUS_DIGITS], STATUS_FAILED);
-    reply.body.clear();
-    reply.body.extend(in data[start..data.len()]);
-    true
+    text
 }

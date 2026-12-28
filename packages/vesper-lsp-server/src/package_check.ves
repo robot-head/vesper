@@ -65,6 +65,7 @@ use @vesper/lsp-proof-run::source_documents::{Documents, doc_at, doc_count, doc_
 use @vesper/lsp-publish::checked_params;
 use @vesper/lsp::commands::{PUBLICATION_HELP_DATA, PUBLICATION_RELATED};
 use @vesper/lsp::uri::{local_uri_path, push_local_uri};
+use @vesper/vasm::is_assembly_path;
 use @vesper/vsys::module_parse::{SYS_EXTENSION, reads_as_sys_module};
 use self::mirrors::{book_has, book_next, mirror_forget, mirror_set, put_word_le};
 
@@ -232,10 +233,16 @@ fn hidden(in path: Slice[u8]) -> bool {
     false
 }
 
+// Whether the document `uri` names a library file a manifest lists. A check
+// reads its buffer, wherever in the file system it lies.
+fn library_file(in uri: Slice[u8]) -> bool {
+    ends_in(in uri, in SYS_EXTENSION) || is_assembly_path(in uri)
+}
+
 // The directory of the package whose sources hold the document `uri`.
-fn package_root(in uri: Slice[u8], in text: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn package_root(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let path = local_uri_path(in uri)?;
-    if !ends_in(in path.as_slice(), in SOURCE_EXTENSION) || reads_as_sys_module(in uri, in text) {
+    if !ends_in(in path.as_slice(), in SOURCE_EXTENSION) || reads_as_sys_module(in uri) {
         return Option::None;
     }
     let mut end = path.len();
@@ -280,7 +287,7 @@ fn open_members(in docs: Documents, in loose: Slice[u8]) -> ChunkSeq[u8] eff [Ff
         let mut uri = ChunkSeq::new[u8]();
         let mut text = ChunkSeq::new[u8]();
         doc_at(in docs, i, inout uri, inout text);
-        if let Option::Some(found) = package_root(in uri.as_slice(), in text.as_slice()) {
+        if let Option::Some(found) = package_root(in uri.as_slice()) {
             if on_disk(in uri.as_slice()) {
                 mirror_set(inout members, in uri.as_slice(), in found.as_slice());
             }
@@ -309,11 +316,11 @@ fn any_value(in book: Slice[u8], in value: Slice[u8]) -> bool {
 
 // The file of the loose document `uri` that its own check answers for: a source
 // file on disk, outside every package.
-fn loose_file(in uri: Slice[u8], in text: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+fn loose_file(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let path = local_uri_path(in uri)?;
     if !ends_in(in path.as_slice(), in SOURCE_EXTENSION)
-        || reads_as_sys_module(in uri, in text)
-        || package_root(in uri, in text).is_some()
+        || reads_as_sys_module(in uri)
+        || package_root(in uri).is_some()
         || !is_file_path(in path.as_slice())
     {
         return Option::None;
@@ -369,7 +376,7 @@ fn note_loose(
     if unavailable(in checks.noted_params.as_slice())
         && open_document(in docs, in uri, inout text).is_some()
     {
-        if let Option::Some(file) = loose_file(in uri, in text.as_slice()) {
+        if let Option::Some(file) = loose_file(in uri) {
             mirror_set(inout checks.loose, in uri, in file.as_slice());
             return;
         }
@@ -514,7 +521,7 @@ pub fn route_change(
     if !member_root(in members.as_slice(), in uri.as_slice(), inout found) {
         // A foreign library is read by the checks of the packages that
         // declare it.
-        if ends_in(in uri.as_slice(), in SYS_EXTENSION) {
+        if library_file(in uri.as_slice()) {
             recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
         }
         // A document no check answers for keeps no report of one.
@@ -870,10 +877,10 @@ pub fn route_close(
     let root_dir = if alone {
         Option::Some(file)
     } else {
-        package_root(in uri.as_slice(), in none.as_slice())
+        package_root(in uri.as_slice())
     };
     let Option::Some(closed_root) = root_dir else {
-        if ends_in(in uri.as_slice(), in SYS_EXTENSION) {
+        if library_file(in uri.as_slice()) {
             recheck_open(inout checks, in docs, in members.as_slice(), in checks.loose.as_slice());
         }
         return;
@@ -1130,7 +1137,6 @@ fn unanswered(
     retire(inout checks, in root_dir, in answered.as_slice(), inout outbox);
 }
 
-// The path of the file a report names, from the package's directory.
 // Whether `name` starts at a root: a separator, or a Windows drive.
 fn rooted(in name: Slice[u8]) -> bool {
     let first = name.try_get(0);
@@ -1141,14 +1147,56 @@ fn rooted(in name: Slice[u8]) -> bool {
             && (third == Option::Some(SLASH) || third == Option::Some(BACKSLASH)))
 }
 
-fn reported_path(in root_dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
-    let mut joined = ChunkSeq::new[u8]();
-    if !rooted(in name) {
-        joined.extend(in root_dir);
-        joined.push(SLASH);
+// `path` with its symbolic links resolved, where that gives a path from `/`.
+// A Windows canonical path does not, and there `..` is read from the path as
+// written.
+fn physical(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let file = canonical(in path)?;
+    if file.try_get(0) != Option::Some(SLASH) {
+        return Option::None;
     }
+    Option::Some(file)
+}
+
+// The directory a check run in `root_dir` reads `..` from.
+fn physical_root(in root_dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    match physical(in root_dir) {
+        Option::Some(found) => found,
+        Option::None => copy_of(in root_dir),
+    }
+}
+
+// `name` from `directory`, without `.` and `..` parts.
+fn under(in directory: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut joined = copy_of(in directory);
+    joined.push(SLASH);
     joined.extend(in name);
     normalized(in joined.as_slice())
+}
+
+// The path of the file a report names. It is spelled from `root_dir`, as the
+// client spells the package, unless `..` leaves a linked package directory and
+// that spelling names another file or none: then it is read from
+// `checked_from`, the directory the check ran in with its links resolved.
+fn reported_path(
+    in root_dir: Slice[u8],
+    in checked_from: Slice[u8],
+    in name: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if rooted(in name) {
+        return normalized(in name);
+    }
+    let written = under(in root_dir, in name);
+    let read = under(in checked_from, in name);
+    let Option::Some(file) = canonical(in read.as_slice()) else {
+        return written;
+    };
+    if let Option::Some(found) = canonical(in written.as_slice()) {
+        if found.as_slice().eq(in file.as_slice()) {
+            return written;
+        }
+    }
+    read
 }
 
 // `path` without empty, `.` and `..` parts, with `/` between parts.
@@ -1505,6 +1553,7 @@ fn finish(
     };
     // Each diagnostic's file, as a record under its number.
     let mut paths = ChunkSeq::new[u8]();
+    let checked_from = physical_root(in base.as_slice());
     for i in 0..items(in doc, list) {
         let file = field(in doc, item(in doc, list, i), in "file");
         let mut name = ChunkSeq::new[u8]();
@@ -1512,7 +1561,7 @@ fn finish(
         let path = if alone && name.is_empty() {
             copy_of(in root_dir)
         } else {
-            reported_path(in base.as_slice(), in name.as_slice())
+            reported_path(in base.as_slice(), in checked_from.as_slice(), in name.as_slice())
         };
         let mut number = ChunkSeq::new[u8]();
         put_u64(inout number, i);
@@ -1531,6 +1580,10 @@ fn finish(
         };
         let path = normalized(in local.as_slice());
         mirror_set(inout seen, in path.as_slice(), in uri.as_slice());
+        // A report may name a file outside the package by its physical path.
+        if let Option::Some(file) = physical(in local.as_slice()) {
+            mirror_set(inout seen, in file.as_slice(), in uri.as_slice());
+        }
         let mut owner = ChunkSeq::new[u8]();
         if !member_root(in members.as_slice(), in uri.as_slice(), inout owner)
             || !owner.as_slice().eq(in root_dir)
@@ -1623,4 +1676,12 @@ fn finish(
         mirror_set(inout listed, in uri.as_slice(), in root_dir);
     }
     retire(inout checks, in root_dir, in listed.as_slice(), inout outbox);
+}
+
+test {
+    fn test_library_files() -> bool {
+        library_file(in "file:///a/host.vsys".as_bytes())
+            && library_file(in "file:///a/kernels.vasm".as_bytes())
+            && !library_file(in "file:///a/main.ves".as_bytes())
+    }
 }

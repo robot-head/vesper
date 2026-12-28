@@ -1,0 +1,411 @@
+// One judgement per proof row. Term and proof numbers are local to a site.
+// Index the tables directly. Expanding two references to the same child at
+// each level would make even a small, valid input expensive to replay.
+use self::{ArithOp, CertReason, IntRule, IntWidth, eval_checked, eval_wrapping, fits, rule_byte};
+
+pub const MAX_TERMS: u64 = 4096;
+pub const MAX_PROOFS: u64 = 8192;
+pub const MAX_DAG_DEPTH: u16 = 128;
+
+// Rules through WSelfSubTotal keep their v1 numbers. Each fold in v2
+// fixes the operation as well as the checked or wrapping mode.
+pub const FOLD_ADD: u8 = 19;
+pub const FOLD_SUB: u8 = 20;
+pub const FOLD_MUL: u8 = 21;
+pub const FOLD_W_ADD: u8 = 22;
+pub const FOLD_W_SUB: u8 = 23;
+pub const FOLD_W_MUL: u8 = 24;
+
+pub copy enum TermWire {
+    WireConst(i128),
+    WireInput(u32),
+    WireChecked(ArithOp, u16, u16),
+    WireWrapping(ArithOp, u16, u16),
+}
+
+pub copy enum Substitution {
+    WireOne(u16),
+    WireTwo(u16, u16),
+    WireThree(u16, u16, u16),
+}
+
+pub copy enum ProofKind {
+    WireRefl,
+    WireApply(u8, Substitution, Option[u16]),
+    WireCongruence(u16, u16),
+    WireSymmetry(u16),
+    WireTransitivity(u16, u16),
+}
+
+pub copy struct Proof {
+    pub from: u16,
+    pub to: u16,
+    pub kind: ProofKind,
+}
+
+pub struct IntegerProof {
+    pub width: IntWidth,
+    pub input: u16,
+    pub output: u16,
+    pub conclusion: u16,
+    pub terms: ChunkSeq[TermWire],
+    pub proofs: ChunkSeq[Proof],
+}
+
+pub fn integer_proof(width: IntWidth, input: u16, output: u16, conclusion: u16) -> IntegerProof {
+    IntegerProof {
+        width,
+        input,
+        output,
+        conclusion,
+        terms: ChunkSeq::new[TermWire](),
+        proofs: ChunkSeq::new[Proof](),
+    }
+}
+
+fn height(in depths: Slice[u16], x: u16, y: u16) -> u16 {
+    let a = depths.try_get(widen_u64(x)).unwrap_or(0);
+    let b = depths.try_get(widen_u64(y)).unwrap_or(0);
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a > b { a +% 1 } else { b +% 1 }
+}
+
+fn check_terms(in p: IntegerProof) -> Option[CertReason] {
+    let mut depths = ChunkSeq::with_capacity[u16](p.terms.len());
+    for t in p.terms.as_slice() {
+        let d = match t {
+            TermWire::WireInput(_) => 1,
+            TermWire::WireConst(n) => {
+                if !fits(p.width, n) {
+                    return Option::Some(CertReason::CertConstRange);
+                }
+                1
+            },
+            TermWire::WireChecked(_, x, y) => height(in depths.as_slice(), x, y),
+            TermWire::WireWrapping(_, x, y) => height(in depths.as_slice(), x, y),
+        };
+        if d == 0 {
+            return Option::Some(CertReason::CertDagIndex);
+        }
+        if d > MAX_DAG_DEPTH {
+            return Option::Some(CertReason::CertDagDepth);
+        }
+        depths.push(d);
+    }
+    Option::None
+}
+
+fn term(in p: IntegerProof, id: u16) -> Option[TermWire] {
+    p.terms.try_get(widen_u64(id))
+}
+
+fn leaf(in p: IntegerProof, id: u16) -> bool {
+    match term(in p, id) {
+        Option::Some(t) => match t {
+            TermWire::WireConst(_) | TermWire::WireInput(_) => true,
+            _ => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn literal(in p: IntegerProof, id: u16) -> Option[i128] {
+    match term(in p, id)? {
+        TermWire::WireConst(n) => Option::Some(n),
+        _ => Option::None,
+    }
+}
+
+// A non-leaf expression is erasable only when an earlier row relates it
+// to a total leaf. An equality may be used in either direction.
+fn guarded(in p: IntegerProof, in earlier: Slice[Proof], x: u16, premise: Option[u16]) -> bool {
+    match premise {
+        Option::None => leaf(in p, x),
+        Option::Some(id) => match earlier.try_get(widen_u64(id)) {
+            Option::None => false,
+            Option::Some(r) =>
+                (r.from == x && leaf(in p, r.to)) || (r.to == x && leaf(in p, r.from)),
+        },
+    }
+}
+
+fn one(in p: IntegerProof, r: Proof, rule: u8, x: u16) -> bool {
+    let zero = literal(in p, r.to) == Option::Some(0);
+    let keep = r.to == x;
+    match term(in p, r.from) {
+        Option::Some(TermWire::WireChecked(op, a, b)) => {
+            if op == ArithOp::CertAdd {
+                return keep
+                    && ((rule == rule_byte(IntRule::AddZero)
+                        && a == x
+                        && literal(in p, b) == Option::Some(0))
+                        || (rule == rule_byte(IntRule::ZeroAdd)
+                            && b == x
+                            && literal(in p, a) == Option::Some(0)));
+            }
+            if op == ArithOp::CertSub {
+                return a == x
+                    && ((rule == rule_byte(IntRule::SubZero)
+                        && keep
+                        && literal(in p, b) == Option::Some(0))
+                        || (rule == rule_byte(IntRule::SelfSubTotal) && zero && b == x));
+            }
+            (a == x
+                && ((rule == rule_byte(IntRule::MulOne)
+                    && keep
+                    && literal(in p, b) == Option::Some(1))
+                    || (rule == rule_byte(IntRule::MulZeroTotal)
+                        && zero
+                        && literal(in p, b) == Option::Some(0))))
+                || (b == x
+                    && ((rule == rule_byte(IntRule::OneMul)
+                        && keep
+                        && literal(in p, a) == Option::Some(1))
+                        || (rule == rule_byte(IntRule::ZeroMulTotal)
+                            && zero
+                            && literal(in p, a) == Option::Some(0))))
+        },
+        Option::Some(TermWire::WireWrapping(op, a, b)) => {
+            if a != x {
+                return false;
+            }
+            if op == ArithOp::CertAdd {
+                return rule == rule_byte(IntRule::WAddZero)
+                    && keep
+                    && literal(in p, b) == Option::Some(0);
+            }
+            if op == ArithOp::CertSub {
+                return (rule == rule_byte(IntRule::WSubZero)
+                    && keep
+                    && literal(in p, b) == Option::Some(0))
+                    || (rule == rule_byte(IntRule::WSelfSubTotal) && zero && b == x);
+            }
+            (rule == rule_byte(IntRule::WMulOne) && keep && literal(in p, b) == Option::Some(1))
+                || (rule == rule_byte(IntRule::WMulZeroTotal)
+                    && zero
+                    && literal(in p, b) == Option::Some(0))
+        },
+        _ => false,
+    }
+}
+
+fn two(in p: IntegerProof, r: Proof, rule: u8, x: u16, y: u16) -> Option[bool] {
+    let lhs = term(in p, r.from)?;
+    let rhs = term(in p, r.to)?;
+    if rule == rule_byte(IntRule::WAddComm) || rule == rule_byte(IntRule::WMulComm) {
+        let op = if rule == rule_byte(IntRule::WAddComm) {
+            ArithOp::CertAdd
+        } else {
+            ArithOp::CertMul
+        };
+        return Option::Some(
+            lhs == TermWire::WireWrapping(op, x, y) && rhs == TermWire::WireWrapping(op, y, x)
+        );
+    }
+    if rule == rule_byte(IntRule::WAddCancelTotal) {
+        return match lhs {
+            TermWire::WireWrapping(op, a, b) => Option::Some(
+                op == ArithOp::CertSub
+                    && b == y
+                    && r.to == x
+                    && term(in p, a)? == TermWire::WireWrapping(ArithOp::CertAdd, x, y)
+            ),
+            _ => Option::None,
+        };
+    }
+    let op = if rule == FOLD_ADD || rule == FOLD_W_ADD {
+        ArithOp::CertAdd
+    } else if rule == FOLD_SUB || rule == FOLD_W_SUB {
+        ArithOp::CertSub
+    } else if rule == FOLD_MUL || rule == FOLD_W_MUL {
+        ArithOp::CertMul
+    } else {
+        return Option::None;
+    };
+    let a = literal(in p, x)?;
+    let b = literal(in p, y)?;
+    let n = literal(in p, r.to)?;
+    if rule >= FOLD_W_ADD {
+        return Option::Some(
+            lhs == TermWire::WireWrapping(op, x, y)
+                && eval_wrapping(p.width, op, a, b) == Option::Some(n)
+        );
+    }
+    Option::Some(
+        lhs == TermWire::WireChecked(op, x, y) && eval_checked(p.width, op, a, b) == Option::Some(n)
+    )
+}
+
+fn three(in p: IntegerProof, r: Proof, rule: u8, x: u16, y: u16, z: u16) -> Option[bool] {
+    let op = if rule == rule_byte(IntRule::WAddAssoc) {
+        ArithOp::CertAdd
+    } else if rule == rule_byte(IntRule::WMulAssoc) {
+        ArithOp::CertMul
+    } else {
+        return Option::None;
+    };
+    let xy = match term(in p, r.from)? {
+        TermWire::WireWrapping(left, a, b) => {
+            if op != left || b != z {
+                return Option::None;
+            }
+            a
+        },
+        _ => return Option::None,
+    };
+    let yz = match term(in p, r.to)? {
+        TermWire::WireWrapping(right, a, b) => {
+            if op != right || a != x {
+                return Option::None;
+            }
+            b
+        },
+        _ => return Option::None,
+    };
+    Option::Some(
+        term(in p, xy)? == TermWire::WireWrapping(op, x, y)
+            && term(in p, yz)? == TermWire::WireWrapping(op, y, z)
+    )
+}
+
+fn check_rule(
+    in p: IntegerProof,
+    in prior: Slice[Proof],
+    r: Proof,
+    rule: u8,
+    subst: Substitution,
+    guard: Option[u16],
+) -> Option[CertReason] {
+    if rule == 0 || rule > FOLD_W_MUL {
+        return Option::Some(CertReason::CertRule);
+    }
+    let unary = rule <= rule_byte(IntRule::WMulOne)
+        || rule == rule_byte(IntRule::WMulZeroTotal)
+        || rule == rule_byte(IntRule::WSelfSubTotal);
+    let assoc = rule == rule_byte(IntRule::WAddAssoc) || rule == rule_byte(IntRule::WMulAssoc);
+    let erases = (rule >= rule_byte(IntRule::MulZeroTotal)
+        && rule <= rule_byte(IntRule::SelfSubTotal))
+        || rule == rule_byte(IntRule::WMulZeroTotal)
+        || rule == rule_byte(IntRule::WSelfSubTotal);
+    let cancel = rule == rule_byte(IntRule::WAddCancelTotal);
+    if guard.is_some() && !erases && !cancel {
+        return Option::Some(CertReason::CertGuard);
+    }
+    let valid = match subst {
+        Substitution::WireOne(x) => {
+            if !unary || term(in p, x).is_none() {
+                return Option::Some(CertReason::CertSubstitution);
+            }
+            if erases && !guarded(in p, in prior, x, guard) {
+                return Option::Some(CertReason::CertGuard);
+            }
+            one(in p, r, rule, x)
+        },
+        Substitution::WireTwo(x, y) => {
+            if unary || assoc || term(in p, x).is_none() || term(in p, y).is_none() {
+                return Option::Some(CertReason::CertSubstitution);
+            }
+            if cancel && !guarded(in p, in prior, y, guard) {
+                return Option::Some(CertReason::CertGuard);
+            }
+            two(in p, r, rule, x, y).unwrap_or(false)
+        },
+        Substitution::WireThree(x, y, z) => {
+            if !assoc
+                || term(in p, x).is_none()
+                || term(in p, y).is_none()
+                || term(in p, z).is_none()
+            {
+                return Option::Some(CertReason::CertSubstitution);
+            }
+            three(in p, r, rule, x, y, z).unwrap_or(false)
+        },
+    };
+    if valid {
+        Option::None
+    } else {
+        Option::Some(CertReason::CertRuleMismatch)
+    }
+}
+
+fn congruent(lhs: TermWire, rhs: TermWire, left: Proof, right: Proof) -> bool {
+    match lhs {
+        TermWire::WireChecked(op, x, y) =>
+            x == left.from
+                && y == right.from
+                && rhs == TermWire::WireChecked(op, left.to, right.to),
+        TermWire::WireWrapping(op, x, y) =>
+            x == left.from
+                && y == right.from
+                && rhs == TermWire::WireWrapping(op, left.to, right.to),
+        _ => false,
+    }
+}
+
+fn prior(in rows: Slice[Proof], id: u16) -> Result[Proof, CertReason] {
+    match rows.try_get(widen_u64(id)) {
+        Option::Some(r) => Result::Ok(r),
+        Option::None => Result::Err(CertReason::CertPremise),
+    }
+}
+
+fn endpoint(in p: IntegerProof, id: u16) -> Result[TermWire, CertReason] {
+    match term(in p, id) {
+        Option::Some(t) => Result::Ok(t),
+        Option::None => Result::Err(CertReason::CertDagIndex),
+    }
+}
+
+fn check_row(in p: IntegerProof, in earlier: Slice[Proof], r: Proof) -> Result[(), CertReason] {
+    let lhs = endpoint(in p, r.from)?;
+    let rhs = endpoint(in p, r.to)?;
+    let valid = match r.kind {
+        ProofKind::WireRefl => lhs == rhs,
+        ProofKind::WireApply(rule, subst, guard) => {
+            if let Option::Some(fault) = check_rule(in p, in earlier, r, rule, subst, guard) {
+                return Result::Err(fault);
+            }
+            true
+        },
+        ProofKind::WireCongruence(i, j) =>
+            congruent(lhs, rhs, prior(in earlier, i)?, prior(in earlier, j)?),
+        ProofKind::WireSymmetry(i) => {
+            let s = prior(in earlier, i)?;
+            s.from == r.to && s.to == r.from
+        },
+        ProofKind::WireTransitivity(i, j) => {
+            let a = prior(in earlier, i)?;
+            let b = prior(in earlier, j)?;
+            r.from == a.from && a.to == b.from && b.to == r.to
+        },
+    };
+    if valid {
+        Result::Ok(())
+    } else {
+        Result::Err(CertReason::CertContext)
+    }
+}
+
+pub fn check_integer(in p: IntegerProof) -> Result[(), CertReason] {
+    if p.terms.is_empty()
+        || p.terms.len() > MAX_TERMS
+        || p.proofs.is_empty()
+        || p.proofs.len() > MAX_PROOFS
+    {
+        return Result::Err(CertReason::CertDagLimit);
+    }
+    if let Option::Some(fault) = check_terms(in p) {
+        return Result::Err(fault);
+    }
+    for i in 0..p.proofs.len() {
+        let row = prior(in p.proofs.as_slice(), wrapping_u16(i))?;
+        check_row(in p, in p.proofs[0..i], row)?;
+    }
+    let root = prior(in p.proofs.as_slice(), p.conclusion)?;
+    if root.from != p.input || root.to != p.output {
+        return Result::Err(CertReason::CertConclusion);
+    }
+    Result::Ok(())
+}

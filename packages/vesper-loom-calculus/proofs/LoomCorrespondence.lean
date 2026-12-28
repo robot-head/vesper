@@ -4819,6 +4819,7 @@ theorem picked_length (bits : Array Bool) (names : Words) (base i : UInt64) (n :
   | zero => simp [picked]
   | succ n ih =>
     rw [picked]
+    dsimp only
     specialize ih (i + 1)
     split
     · rw [List.length_cons]; omega
