@@ -1,29 +1,262 @@
-// Package doctests currently use the CLI's explicit #1996 refusal. Check
-// each input separately so added support cannot be mistaken for a refusal.
-use @vesper-std/fs::{IoError, create_dir_all, write};
-use @vesper-test/blackbox::Completion;
-use self::lint::{MANIFEST, MANIFEST_FIXTURE, ledger_package};
-use self::support::{Context, copy_fixture, folder, invoke, join};
+// These checks exercise discovery, entry provenance, real execution,
+// journal replay, and the location and code of a checker diagnostic.
+use @vesper-std/fs::{IoError, create_dir_all, read_string, write};
+use @vesper/json-doc::json::{Doc, Node, field, is_true, item, items, root, str_is};
+use self::json::equals;
+use self::lint::{LEDGER, LEDGER_FIXTURE, MANIFEST, MANIFEST_FIXTURE, ledger_package};
+use self::support::{Context, copy_fixture, folder, has, join, named, output, report, status};
 use self::views::package_sources;
 
 const AS_JSON: Str = "test\t--doc\t--json";
 const AS_TEXT: Str = "test\t--doc";
-const REFUSAL: Str = "vesper: `vesper test` is not available yet\n";
 const PLAIN: Str = "src/plain.ves";
 const NO_EXAMPLES: Str = "fn plain() -> u64 {\n    1\n}\n";
+const EXAMPLES: Str = "examples";
+const FILES: Str = "files";
+const PASSED: Str = "passed";
+const DOC_ENTRY: Str = "entry";
+const RESULT: Str = "result";
+const FENCE_LIMIT: u64 = 64;
+const FENCE: Str = "/// ```vesper\n/// assert_eq(double(21), 42);\n/// ```\n";
+const DOUBLE: Str = "fn double(x: u64) -> u64 { x +% x }\n";
+const NESTED: Str = "/// ```vesper\n/// let value = run_seeded(0x5EED_CAFE, 0, || -> u64 {\n///     let t = Ticket { n: 41 };\n///     assert_eq(t.n, 41);\n///     let Ticket { n } = t;\n///     n +% 1\n/// });\n/// assert_eq(value, 42);\n/// ```\nfn run_seeded(seed: u64, clock: u64, run: fn() -> u64) -> u64 { run() }\nlinear struct Ticket { n: u64 }\n";
+const CLOSURE: Str = "/// ```vesper\n/// let apply = |n: u64| { assert(n == 2); n };\n/// let n = apply(3);\n/// assert_eq(n, 3);\n/// ```\nfn f() -> u64 { 1 }\n";
+const TYPED_CLOSURE: Str = "/// ```vesper\n/// let apply: fn(u64) -> u64 = |n: u64| { assert(n == 3); n };\n/// let n = apply(3);\n/// assert_eq(n, 3);\n/// ```\nfn f() -> u64 { 1 }\n";
+const COLLISION: Str = "/// ```vesper\n/// let __vesper_doctest_0_failed = 4;\n/// assert_eq(__vesper_doctest_0_failed, 4);\n/// ```\n/// ```vesper\n/// fn main() -> bool { assert_eq(lookup(), 5); false }\n/// ```\nfn lookup() -> u64 { 5 }\nfn __vesper_doctest_1_failed() {}\n";
+const WITH_TICKET: Str = "/// ```vesper\n/// let t = Ticket { n: 1 };\n/// assert_eq(t.n, 1);\n/// let Ticket { n } = t;\n/// assert_eq(n, 1);\n/// ```\nlinear struct Ticket { n: u64 }\n";
+const WITH_RESULT: Str = "/// ```vesper\n/// fn main() -> u64 eff [] { let n = f(); assert_eq(n, 1); n }\n/// ```\nfn f() -> u64 { 1 }\n";
+const IN_HELPER: Str = "/// ```vesper\n/// fn main() -> u64 { helper(3) }\n/// fn helper(n: u64) -> u64 { assert_ne(n, 3); n }\n/// ```\nfn f() {}\n";
+const ISOLATED: Str = "/// ```vesper,entry=example\n/// fn helper() -> u64 { 1 }\n/// fn example() -> u64 { let helper = helper(); helper }\n/// ```\n/// ```vesper,entry=example\n/// fn helper() -> u64 { 2 }\n/// fn example() -> u64 { helper() }\n/// ```\n/// ```vesper\n/// fn main() -> u64 { let main = 7; main }\n/// ```\n/// ```vesper\n/// fn main() { assert_eq(base(), 33); }\n/// ```\nfn base() -> u64 { 33 }\n";
+const EXPLICIT_FAILURE: Str = "/// ```vesper\n/// fn main() { assert_eq(base(), 34); }\n/// ```\nfn base() -> u64 { 33 }\n";
+const EXPLICIT_LOCATION: Str = "/// ```vesper,entry=explicit\n/// fn explicit() {\n///     assert_eq(missing(), 42);\n/// }\n/// ```\nfn base() -> u64 { 33 }\n";
+const ASSERTIONS: Str = "/// ```vesper\n/// let n = double(21);\n/// assert(n == 42);\n/// assert_eq(n, double(21));\n/// assert_ne(n, 9);\n/// ```\nfn double(x: u64) -> u64 { x +% x }\n";
+const BAD_ASSERTION: Str = "/// ```vesper\n/// assert_eq(double(21), 41);\n/// ```\nfn double(x: u64) -> u64 { x +% x }\n";
+const GENERIC: Str = "/// ```vesper,entry=sample\n/// fn sample() -> u64 { identity[u64](42) }\n/// ```\nfn identity[T](sink value: T) -> T { value }\n";
+const MAINS: Str = "//! ```vesper\n//! fn main() -> u64 { 11 }\n//! ```\n/// ```vesper\n/// fn main() -> u64 { 22 }\n/// ```\nfn main() -> u64 { 33 }\n";
+const DISCARD: Str = "/// ```vesper\n/// make()\n/// ```\nlinear struct Tx {}\nfn make() -> Tx { Tx {} }\n";
+const NEGATIVE: Str = "/// ```vesper,compile_fail(E0301)\n/// fn leaky() { let tx = Tx {}; }\n/// ```\nlinear struct Tx {}\n";
+const INHERITED: Str = "/// ```vesper,entry=base\n/// fn other() -> u64 { 0 }\n/// ```\nfn base() -> u64 { 7 }\n";
+const DEVICE_DENIED: Str = "/// ```vesper,sim(seed=1,clock),entry=illegal\n/// fn illegal() -> u64 eff [Disk] { Disk::read(0) }\n/// ```\nlinear effect Disk { fn read(key: u64) -> u64; }\n";
+const BAD_CLOCK: Str = "/// ```vesper,sim(seed=1,clock),entry=wrong\n/// fn wrong() -> bool eff [Clock] { Clock::now() }\n/// ```\nlinear effect Clock { fn now() -> bool; }\n";
+const CHECKPOINT: Str = "//! ```vesper,compile_fail(E0402)\n//! fn bad(sink tx: Tx) eff [Fail[i64]] {\n//!     validate()?;\n//!     let Tx {} = tx;\n//! }\n//! ```\nlinear struct Tx {}\nfn validate() -> Result[(), i64] { Result::Ok(()) }\n";
+const MIXED_DIAGNOSTICS: Str = "/// ```vesper,compile_fail(E0402)\n/// fn bad(sink tx: Tx) eff [Fail[i64]] { Fail::raise(1); let Tx {} = tx; }\n/// ```\nlinear struct Tx {}\n";
 
-fn declined(in cx: Context, in dir: Str, in args: Str) -> bool
+fn checkpoint(in cx: Context, in dir: Str) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let Option::Some(observed) = invoke(in cx, in cx.cli.as_str(), in dir, in args, false) else {
+    write(in join(in dir, in "check.ves").as_str(), in CHECKPOINT.as_bytes());
+    let d = report(in cx, in dir, in "test\t--doc\tcheck.ves\t--json", true);
+    let r = field(in d, root(in d), in "report");
+    let e = item(in d, field(in d, r, in EXAMPLES), 0);
+    let ds = field(in d, e, in "diagnostics");
+    let found = item(in d, ds, 0);
+    equals(in d, field(in d, r, in "batch"), in "null")
+        && is_true(in d, field(in d, e, in PASSED))
+        && items(in d, ds) == 1
+        && str_is(in d, field(in d, found, in "code"), in "E0402".as_bytes())
+        && equals(in d, field(in d, found, in "line"), in "3")
+        && equals(in d, field(in d, found, in "column"), in "9")
+}
+
+fn batch(in d: Doc, in entries: Str, in runs: Str) -> bool {
+    let b = field(in d, root(in d), in "batch");
+    is_true(in d, field(in d, root(in d), in PASSED))
+        && equals(in d, field(in d, b, in "module_count"), in "1")
+        && equals(in d, field(in d, b, in "compilation_count"), in "1")
+        && equals(in d, field(in d, b, in "entry_count"), in entries)
+        && equals(in d, field(in d, b, in "runs"), in runs)
+}
+
+// The assertion helper is common to every entry in the file. Even at the
+// documented fence limit the harness must fit under its declaration limit.
+fn fence_limit(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "limits");
+    let file = join(in dir.as_str(), in "limit.ves");
+    let mut source = String::new();
+    for _ in 0..FENCE_LIMIT {
+        source.push_str(in FENCE);
+    }
+    source.push_str(in DOUBLE);
+    write(in file.as_str(), in source.as_bytes());
+    let d = report(in cx, in dir.as_str(), in AS_JSON, true);
+    let summary = field(in d, root(in d), in "batch");
+    if !batch(in d, in "64", in "128")
+        || !equals(in d, field(in d, summary, in "defined_functions"), in "66")
+    {
         return false;
-    };
-    let status = match observed.completion {
-        Completion::Exited(code) => code.code == 1,
-        _ => false,
-    };
-    status
-        && observed.stdout_bytes.is_empty()
-        && observed.stderr_bytes.as_slice().eq(in REFUSAL.as_bytes())
+    }
+    let mut extra = String::new();
+    extra.push_str(in FENCE);
+    extra.push_str(in source.as_str());
+    write(in file.as_str(), in extra.as_bytes());
+    has(in output(in cx, in dir.as_str(), in AS_JSON, false).as_str(), in "doctest example limit")
+}
+
+fn examples(in d: Doc, in file: Str) -> Node {
+    let files = field(in d, root(in d), in FILES);
+    field(in d, named(in d, files, in "file", in file), in EXAMPLES)
+}
+
+fn result(in d: Doc, in file: Str, in name: Str, in expected: Str) -> bool {
+    let e = named(in d, examples(in d, in file), in DOC_ENTRY, in name);
+    is_true(in d, field(in d, e, in PASSED))
+        && str_is(in d, field(in d, e, in RESULT), in expected.as_bytes())
+}
+
+fn ledger_report(in d: Doc) -> bool {
+    let rows = examples(in d, in LEDGER);
+    let rejection = item(in d, rows, 0);
+    let ds = field(in d, rejection, in "diagnostics");
+    let replay = named(in d, rows, in DOC_ENTRY, in "replicate");
+    let sim = field(in d, replay, in "sim");
+    batch(in d, in "2", in "4")
+        && equals(in d, field(in d, root(in d), in "total"), in "3")
+        && is_true(in d, field(in d, rejection, in PASSED))
+        && str_is(in d, field(in d, rejection, in "expected_code"), in "E0302".as_bytes())
+        && str_is(in d, field(in d, item(in d, ds, 0), in "code"), in "E0302".as_bytes())
+        && result(in d, in LEDGER, in "doubled", in "42")
+        && result(in d, in LEDGER, in "replicate", in "43")
+        && is_true(in d, field(in d, sim, in "replayed"))
+        && !equals(in d, field(in d, sim, in "events"), in "0")
+}
+
+fn failed_example(in cx: Context, in dir: Str, in source: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    write(in join(in dir, in "fail.ves").as_str(), in source.as_bytes());
+    let d = report(in cx, in dir, in "test\t--doc\tfail.ves\t--json", false);
+    let r = field(in d, root(in d), in "report");
+    let e = item(in d, field(in d, r, in EXAMPLES), 0);
+    equals(in d, field(in d, root(in d), in PASSED), in "false")
+        && equals(in d, field(in d, e, in PASSED), in "false")
+}
+
+fn value_at(in d: Doc, rows: Node, index: u64, in expected: Str) -> bool {
+    str_is(in d, field(in d, item(in d, rows, index), in RESULT), in expected.as_bytes())
+}
+
+fn isolated_entries(in cx: Context, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in dir, in "standalone.ves");
+    let args = "test\t--doc\tstandalone.ves\t--json";
+    write(in path.as_str(), in ISOLATED.as_bytes());
+    let d = report(in cx, in dir, in args, true);
+    let r = field(in d, root(in d), in "report");
+    let rows = field(in d, r, in EXAMPLES);
+    if items(in d, rows) != 4
+        || !value_at(in d, rows, 0, in "1")
+        || !value_at(in d, rows, 1, in "2")
+        || !value_at(in d, rows, 2, in "7")
+        || !value_at(in d, rows, 3, in "()")
+    {
+        return false;
+    }
+    write(in path.as_str(), in EXPLICIT_LOCATION.as_bytes());
+    let bad = report(in cx, in dir, in args, false);
+    let doc = field(in bad, root(in bad), in "report");
+    let e = item(in bad, field(in bad, doc, in EXAMPLES), 0);
+    let problem = item(in bad, field(in bad, e, in "diagnostics"), 0);
+    str_is(in bad, field(in bad, problem, in "code"), in "E0201".as_bytes())
+        && equals(in bad, field(in bad, problem, in "line"), in "3")
+        && equals(in bad, field(in bad, problem, in "column"), in "19")
+        && failed_example(in cx, in dir, in EXPLICIT_FAILURE)
+}
+
+fn shot_verdicts(in cx: Context, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let success = "tool-facts\tshot\t--out\tpassed.json\t--source\tplain.ves\t--doctest\tledger.ves";
+    let failure = "tool-facts\tshot\t--out\tfailed.json\t--source\tplain.ves\t--doctest\tbad.ves";
+    write(in join(in dir, in "plain.ves").as_str(), in NO_EXAMPLES.as_bytes());
+    write(in join(in dir, in "bad.ves").as_str(), in BAD_ASSERTION.as_bytes());
+    copy_fixture(in cx, in dir, in LEDGER_FIXTURE, in "ledger.ves");
+    if !status(in cx, in dir, in success, true) || !status(in cx, in dir, in failure, true) {
+        return false;
+    }
+    let positive = read_string(in join(in dir, in "passed.json").as_str());
+    let negative = read_string(in join(in dir, in "failed.json").as_str());
+    has(in positive.as_str(), in "\"doctest\":{\"passed\":true,\"reasons\":[]}")
+        && has(
+            in negative.as_str(),
+            in "\"passed\":false,\"reasons\":[\"doctest assertion failed\"]",
+        )
+}
+
+fn inline_examples(in cx: Context, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let path = join(in dir, in "inline.ves");
+    let args = "test\t--doc\tinline.ves\t--json";
+    write(in path.as_str(), in ASSERTIONS.as_bytes());
+    let assertions = report(in cx, in dir, in args, true);
+    let a = field(in assertions, root(in assertions), in "report");
+    let first = item(in assertions, field(in assertions, a, in EXAMPLES), 0);
+    if !str_is(in assertions, field(in assertions, first, in RESULT), in "()".as_bytes()) {
+        return false;
+    }
+    write(in path.as_str(), in WITH_TICKET.as_bytes());
+    if !status(in cx, in dir, in args, true) {
+        return false;
+    }
+    write(in path.as_str(), in NESTED.as_bytes());
+    if !status(in cx, in dir, in args, true) {
+        return false;
+    }
+    write(in path.as_str(), in WITH_RESULT.as_bytes());
+    let explicit = report(in cx, in dir, in args, true);
+    let entry = field(in explicit, root(in explicit), in "report");
+    if !value_at(in explicit, field(in explicit, entry, in EXAMPLES), 0, in "1") {
+        return false;
+    }
+    write(in path.as_str(), in IN_HELPER.as_bytes());
+    let negative = output(in cx, in dir, in args, false);
+    if !has(in negative.as_str(), in "doctest assertion failed") {
+        return false;
+    }
+    write(in path.as_str(), in CLOSURE.as_bytes());
+    if !has(in output(in cx, in dir, in args, false).as_str(), in "doctest assertion failed") {
+        return false;
+    }
+    write(in path.as_str(), in TYPED_CLOSURE.as_bytes());
+    if !status(in cx, in dir, in args, true) {
+        return false;
+    }
+    write(in path.as_str(), in COLLISION.as_bytes());
+    let collisions = report(in cx, in dir, in args, true);
+    let report_id = field(in collisions, root(in collisions), in "report");
+    if !value_at(in collisions, field(in collisions, report_id, in EXAMPLES), 1, in "false") {
+        return false;
+    }
+    write(in path.as_str(), in BAD_ASSERTION.as_bytes());
+    let rejected = report(in cx, in dir, in args, false);
+    let r = field(in rejected, root(in rejected), in "report");
+    let bad = item(in rejected, field(in rejected, r, in EXAMPLES), 0);
+    if !str_is(
+        in rejected,
+        field(in rejected, bad, in "message"),
+        in "doctest assertion failed".as_bytes(),
+    ) {
+        return false;
+    }
+    write(in path.as_str(), in GENERIC.as_bytes());
+    let generic = report(in cx, in dir, in args, true);
+    let g = field(in generic, root(in generic), in "report");
+    let sample = item(in generic, field(in generic, g, in EXAMPLES), 0);
+    if !str_is(in generic, field(in generic, sample, in RESULT), in "42".as_bytes()) {
+        return false;
+    }
+    write(in path.as_str(), in MAINS.as_bytes());
+    let mains = report(in cx, in dir, in args, true);
+    let m = field(in mains, root(in mains), in "report");
+    let examples = field(in mains, m, in EXAMPLES);
+    let one = item(in mains, examples, 0);
+    let two = item(in mains, examples, 1);
+    write(in path.as_str(), in DISCARD.as_bytes());
+    let discard = report(in cx, in dir, in args, false);
+    let d = field(in discard, root(in discard), in "report");
+    let dropped = item(in discard, field(in discard, d, in EXAMPLES), 0);
+    let diag = item(in discard, field(in discard, dropped, in "diagnostics"), 0);
+    str_is(in mains, field(in mains, one, in RESULT), in "11".as_bytes())
+        && str_is(in mains, field(in mains, two, in RESULT), in "22".as_bytes())
+        && str_is(in discard, field(in discard, diag, in "code"), in "E0302".as_bytes())
+        && equals(in discard, field(in discard, diag, in "line"), in "2")
+        && equals(in discard, field(in discard, diag, in "column"), in "5")
 }
 
 fn helper(in name: Str) -> String {
@@ -33,7 +266,7 @@ fn helper(in name: Str) -> String {
     source.push_str(in "\n/// fn ");
     source.push_str(in name);
     source.push_str(
-        in "() -> u64 {\n///     helper()\n/// }\n/// ```\nfn helper() -> u64 {\n    7\n}\n"
+        in "() -> u64 {\n///     assert_eq(helper(), 7);\n///     helper()\n/// }\n/// ```\nfn helper() -> u64 {\n    7\n}\n"
     );
     source
 }
@@ -42,9 +275,9 @@ pub fn doctests(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[I
     let ledger = folder(in cx, in "examples");
     ledger_package(in cx, in ledger.as_str());
     let src = join(in ledger.as_str(), in "src");
-    if !declined(in cx, in src.as_str(), in AS_JSON)
-        || !declined(in cx, in ledger.as_str(), in AS_JSON)
-        || !declined(in cx, in ledger.as_str(), in AS_TEXT)
+    if !ledger_report(in report(in cx, in src.as_str(), in AS_JSON, true))
+        || !ledger_report(in report(in cx, in ledger.as_str(), in AS_JSON, true))
+        || !has(in output(in cx, in ledger.as_str(), in AS_TEXT, true).as_str(), in "SimPulse")
     {
         return false;
     }
@@ -68,10 +301,30 @@ pub fn doctests(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[I
         in join(in collision.as_str(), in "src/b.ves").as_str(),
         in helper(in "second").as_bytes(),
     );
-    declined(in cx, in ledger.as_str(), in AS_JSON)
-        && declined(in cx, in bare.as_str(), in AS_JSON)
-        && declined(in cx, in empty.as_str(), in AS_JSON)
-        && declined(in cx, in package.as_str(), in AS_JSON)
-        && declined(in cx, in package.as_str(), in AS_TEXT)
-        && declined(in cx, in collision.as_str(), in AS_JSON)
+    let mixed = report(in cx, in ledger.as_str(), in AS_JSON, true);
+    let module = report(in cx, in package.as_str(), in AS_JSON, true);
+    let duplicate = report(in cx, in collision.as_str(), in AS_JSON, true);
+    ledger_report(in mixed)
+        && items(in mixed, examples(in mixed, in PLAIN)) == 0
+        && status(in cx, in bare.as_str(), in AS_JSON, false)
+        && status(in cx, in empty.as_str(), in AS_JSON, false)
+        && batch(in module, in "3", in "6")
+        && result(in module, in "src/audit.ves", in "doubled", in "42")
+        && result(in module, in LEDGER, in "posted", in "3")
+        && result(in module, in LEDGER, in "charged", in "6")
+        && status(in cx, in package.as_str(), in AS_TEXT, true)
+        && batch(in duplicate, in "2", in "4")
+        && result(in duplicate, in "src/a.ves", in "first", in "7")
+        && result(in duplicate, in "src/b.ves", in "second", in "7")
+        && failed_example(in cx, in empty.as_str(), in NEGATIVE)
+        && failed_example(in cx, in empty.as_str(), in INHERITED)
+        && failed_example(in cx, in empty.as_str(), in DEVICE_DENIED)
+        && failed_example(in cx, in empty.as_str(), in BAD_CLOCK)
+        && failed_example(in cx, in empty.as_str(), in MIXED_DIAGNOSTICS)
+        && checkpoint(in cx, in empty.as_str())
+        && isolated_entries(in cx, in empty.as_str())
+        && inline_examples(in cx, in empty.as_str())
+        && self::seeded::scopes(in cx, in empty.as_str())
+        && fence_limit(in cx)
+        && shot_verdicts(in cx, in empty.as_str())
 }

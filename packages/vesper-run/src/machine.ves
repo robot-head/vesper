@@ -563,6 +563,8 @@ pub struct M {
     program: Program,
     fuel: u64,
     entry: u64,
+    // Optional, task-local function reached only by a failed assertion.
+    assertion_failure: u64,
     fns: ChunkSeq[Fi],
     params: ChunkSeq[Pm],
     // symbol -> function index + 1
@@ -792,6 +794,7 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         program,
         fuel,
         entry: NONE64,
+        assertion_failure: NONE64,
         fns: ChunkSeq::new[Fi](),
         params: ChunkSeq::new[Pm](),
         fn_of: ChunkSeq::new[u32](),
@@ -3179,6 +3182,24 @@ fn fn_index(in machine: M, sym: u32) -> u64 {
     if slot == 0 { NONE64 } else { w(slot -% 1) }
 }
 
+pub const ASSERTION_FAILED: Str = "assertion failed";
+
+// The caller names a checked, private failure function. No symbol has
+// special meaning in an ordinary evaluation. An absent marker is an error
+// for the harness, never permission to ignore an assertion.
+pub fn task_assertion(
+    inout machine.{assertion_failure, ctx.names, fn_of}: M,
+    in marker: Slice[u8],
+) -> bool {
+    let sym = machine.ctx.names.lookup(in marker);
+    let slot = machine.fn_of.try_get(w(sym)).unwrap_or(0);
+    if slot == 0 {
+        return false;
+    }
+    machine.assertion_failure = w(slot -% 1);
+    true
+}
+
 // The end of the pattern at operand `at`.
 fn pat_end(in machine: M, at: u64) -> u64 {
     pattern_end(in machine.program, at)
@@ -3202,7 +3223,7 @@ fn scan_literal(inout machine.{ctx.names, declined, message, program}: M, at: u6
 }
 
 // Declines a range whose end at `at` is no integer literal.
-fn scan_range_end(inout machine: M, at: u64) {
+fn scan_range_end(inout machine.{ctx.names, declined, message, program}: M, at: u64) {
     let literal = machine.program.op(add(at, PATTERN_HEAD_WORDS));
     if machine.program.op(at) != widen_u64(Pat::Literal)
         || (literal != widen_u64(Lit::Int) && literal != widen_u64(Lit::WideInt))
@@ -5871,6 +5892,10 @@ fn constant_call(inout machine: M, callee_index: u64) -> bool {
 }
 
 fn invoke(inout machine: M, func_index: u64) {
+    if machine.assertion_failure != NONE64 && func_index == machine.assertion_failure {
+        fail(inout machine, in ASSERTION_FAILED);
+        return;
+    }
     let code = atomic_code(in machine, func_index);
     if code != 0 {
         atomic_call(inout machine, code);

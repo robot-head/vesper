@@ -1,0 +1,319 @@
+// Positive example elaboration. Only edit calls identified by the AST,
+// never strings or comments. Retain a byte map for the diagnostic verdict.
+// Negative examples must reach the checker exactly as originally written.
+use @vesper/ast::{
+    Ast,
+    EX_BLOCK,
+    EX_CALL,
+    EX_NAME,
+    FnNode,
+    arg_at,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+};
+use @vesper/ast::lower::lower_source;
+use self::isolate::{bound, declared, edits};
+use self::source::{function_of, name_bytes};
+
+const EXPECT: Str = "assert";
+const EXPECT_EQ: Str = "assert_eq";
+const EXPECT_NE: Str = "assert_ne";
+const TWO_ARGS: u64 = 2;
+const ASSERT_OPEN: Str = "if !((";
+const ASSERT_THEN: Str = ")) { ";
+const ASSERT_CLOSE: Str = "(); }";
+const FAILURE_SUFFIX: Str = "_failed";
+const MARKER: Str = "\nfn ";
+const EMPTY_BODY: Str = "() eff [] {}\n";
+const EQUAL: Str = ") == (";
+const DIFFERENT: Str = ") != (";
+const BLOCK: Str = "let _ = {\n";
+const END_BLOCK: Str = "\n};\n";
+
+pub struct Expansion {
+    source: ChunkSeq[u8],
+    offsets: ChunkSeq[u64],
+    start: u64,
+    assertions: bool,
+    marker_at: u64,
+    renamed: bool,
+}
+
+pub fn original(in e: Expansion, at: u64) -> u64 {
+    if at < e.start || e.offsets.is_empty() {
+        return at;
+    }
+    e.offsets
+        .try_get(at -% e.start)
+        .unwrap_or(e.offsets.try_get(e.offsets.len() -% 1).unwrap_or(at))
+}
+
+fn copy_range(inout e.{offsets, source, start}: Expansion, in src: Slice[u8], from: u64, to: u64) {
+    e.source.extend(in src[from..to]);
+    for i in from..to {
+        e.offsets.push(e.start +% i);
+    }
+}
+
+fn emit(inout e.{offsets, source, start}: Expansion, in text: Slice[u8], at: u64) {
+    e.source.extend(in text);
+    e.offsets.resize(e.offsets.len() +% text.len(), e.start +% at);
+}
+
+fn empty(start: u64) -> Expansion {
+    Expansion {
+        source: ChunkSeq::new[u8](),
+        offsets: ChunkSeq::new[u64](),
+        start,
+        assertions: false,
+        marker_at: 0,
+        renamed: false,
+    }
+}
+
+// Compose the isolation map with the assertion map, so every reported
+// span is expressed in bytes of the original example.
+fn isolate(
+    sink e: Expansion,
+    in a: Ast,
+    in base: Ast,
+    in entry: Slice[u8],
+    in wrapper: Slice[u8],
+) -> Expansion {
+    let src = e.source.as_slice()[e.start..e.source.len()];
+    let changes = edits(in a, in base, in src, in entry, in wrapper);
+    if changes.is_empty() {
+        return e;
+    }
+    let mut isolated = empty(e.start);
+    isolated.assertions = e.assertions;
+    isolated.renamed = true;
+    isolated.source.extend(in e.source[0..e.start]);
+    let mut from = 0u64;
+    for i in 0..changes.len() {
+        if let Option::Some(change) = changes.try_get(i) {
+            copy_range(inout isolated, in src, from, change.start);
+            emit(inout isolated, in change.name.as_slice(), change.start);
+            from = change.end;
+        }
+    }
+    copy_range(inout isolated, in src, from, src.len());
+    isolated.offsets.push(e.source.len());
+    if !e.offsets.is_empty() {
+        for i in 0..isolated.offsets.len() {
+            let at = isolated.offsets.try_get(i).unwrap_or(0);
+            let _ = isolated.offsets.try_set(i, original(in e, at));
+        }
+    }
+    isolated
+}
+
+copy struct Check {
+    start: u64,
+    end: u64,
+    lhs: u64,
+    lhs_end: u64,
+    rhs: u64,
+    rhs_end: u64,
+    equality: bool,
+}
+
+// An authored binding always wins over the implicit test assertions.
+fn checks(in a: Ast, in base: Ast) -> ChunkSeq[Check] {
+    let mut items = ChunkSeq::new[Check]();
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, wrapping_u32(i));
+        if call.kind != EX_CALL || list_len(in a, call.b) != 0 {
+            continue;
+        }
+        let f = expr_at(in a, call.a);
+        if f.kind != EX_NAME {
+            continue;
+        }
+        let name = name_bytes(in a, f.a);
+        let equality = name.as_slice().eq(in EXPECT_EQ.as_bytes());
+        let single = name.as_slice().eq(in EXPECT.as_bytes());
+        if (!single && !equality && !name.as_slice().eq(in EXPECT_NE.as_bytes()))
+            || base.names.lookup_view(in name.as_slice()).is_some()
+            || declared(in a, f.a)
+            || bound(in a, f.a, call.start)
+            || list_len(in a, call.c) != (if single { 1u64 } else { TWO_ARGS })
+        {
+            continue;
+        }
+        let left = arg_at(in a, list_at(in a, call.c, 0));
+        let right = if single {
+            left
+        } else {
+            arg_at(in a, list_at(in a, call.c, 1))
+        };
+        if left.explicit || right.explicit {
+            continue;
+        }
+        let x = expr_at(in a, left.expr);
+        let y = expr_at(in a, right.expr);
+        items.push(Check {
+            start: widen_u64(call.start),
+            end: widen_u64(call.end),
+            lhs: widen_u64(x.start),
+            lhs_end: widen_u64(x.end),
+            rhs: widen_u64(y.start),
+            rhs_end: widen_u64(y.end),
+            equality,
+        });
+    }
+    items
+}
+
+// A failed assertion calls a fresh unit function. The evaluator stops at
+// this call, including in helpers or closures. An early return here would
+// change the entry's result type and introduce spurious linear drops.
+pub fn assertion_name(in wrapper: Slice[u8]) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in wrapper);
+    name.extend(in FAILURE_SUFFIX.as_bytes());
+    name
+}
+
+fn entry_function(in a: Ast, in entry: Slice[u8]) -> Option[FnNode] {
+    let symbol = a.names.lookup_view(in entry)?;
+    for i in 0..a.m_items.len() {
+        if let Option::Some(f) = function_of(in a, i) {
+            if f.name == symbol.id() {
+                return Option::Some(f);
+            }
+        }
+    }
+    Option::None
+}
+
+fn inline_body(
+    inout e.{assertions, offsets, source, start}: Expansion,
+    in src: Slice[u8],
+    generated: bool,
+    in a: Ast,
+    in base: Ast,
+    in entry: Slice[u8],
+    in marker: Slice[u8],
+) {
+    let Option::Some(f) = entry_function(in a, in entry) else {
+        return;
+    };
+    if f.body == none() || list_len(in a, f.params) != 0 || list_len(in a, f.generics) != 0 {
+        return;
+    }
+    let block = expr_at(in a, f.body);
+    if block.kind != EX_BLOCK || block.end <= block.start || widen_u64(block.end) > src.len() {
+        return;
+    }
+    let items = checks(in a, in base);
+    // Only a generated statement wrapper may discard a trailing value.
+    // The checker still forbids discarding an outstanding linear value.
+    let discard = generated && block.b != none();
+    if items.is_empty() && !discard {
+        return;
+    }
+    let mut from = 0u64;
+    let mut end = src.len();
+    if discard {
+        from = widen_u64(block.start) +% 1;
+        end = widen_u64(block.end) -% 1;
+        copy_range(inout e, in src, 0, from);
+        emit(inout e, in BLOCK.as_bytes(), from);
+    }
+    for c in items.as_slice() {
+        if c.start < from || c.end > end {
+            continue;
+        }
+        copy_range(inout e, in src, from, c.start);
+        emit(inout e, in ASSERT_OPEN.as_bytes(), c.start);
+        copy_range(inout e, in src, c.lhs, c.lhs_end);
+        if c.rhs != c.lhs {
+            emit(
+                inout e,
+                in if c.equality {
+                    EQUAL.as_bytes()
+                } else {
+                    DIFFERENT.as_bytes()
+                },
+                c.lhs_end,
+            );
+            copy_range(inout e, in src, c.rhs, c.rhs_end);
+        }
+        emit(inout e, in ASSERT_THEN.as_bytes(), c.end);
+        emit(inout e, in marker, c.end);
+        emit(inout e, in ASSERT_CLOSE.as_bytes(), c.end);
+        e.assertions = true;
+        from = c.end;
+    }
+    copy_range(inout e, in src, from, end);
+    if discard {
+        emit(inout e, in END_BLOCK.as_bytes(), end);
+        copy_range(inout e, in src, end, src.len());
+    }
+}
+
+pub fn expand(
+    sink generated: ChunkSeq[u8],
+    start: u64,
+    code: u64,
+    in entry: Slice[u8],
+    in wrapper: Slice[u8],
+    in marker: Slice[u8],
+) -> Expansion {
+    let mut e = empty(start);
+    if entry.is_empty() || start > code || code > generated.len() {
+        e.source = generated;
+        return e;
+    }
+    let src = generated.as_slice()[start..generated.len()];
+    let Option::Some(snippet) = String::from_utf8(in src) else {
+        e.source = generated;
+        return e;
+    };
+    let lowered = lower_source(in snippet.as_str());
+    if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        e.source = generated;
+        return e;
+    }
+    let Option::Some(base) = String::from_utf8(in generated[0..start]) else {
+        e.source = generated;
+        return e;
+    };
+    let original = lower_source(in base.as_str());
+    e.source.extend(in generated[0..start]);
+    inline_body(
+        inout e,
+        in src,
+        start != code,
+        in lowered.ast,
+        in original.ast,
+        in entry,
+        in marker,
+    );
+    if e.offsets.is_empty() {
+        e.source = generated;
+        if !entry.eq(in wrapper) {
+            return isolate(sink e, in lowered.ast, in original.ast, in entry, in wrapper);
+        }
+    } else {
+        e.offsets.push(generated.len());
+        if !entry.eq(in wrapper) {
+            if let Option::Some(text) = String::from_utf8(in e.source[start..e.source.len()]) {
+                let checked = lower_source(in text.as_str());
+                if checked.p.d.code.is_empty() && checked.desync == 0 {
+                    e = isolate(sink e, in checked.ast, in original.ast, in entry, in wrapper);
+                }
+            }
+        }
+    }
+    if e.assertions {
+        e.marker_at = e.source.len();
+        e.source.extend(in MARKER.as_bytes());
+        e.source.extend(in marker);
+        e.source.extend(in EMPTY_BODY.as_bytes());
+    }
+    e
+}

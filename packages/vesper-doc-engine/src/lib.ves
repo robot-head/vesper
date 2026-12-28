@@ -14,9 +14,11 @@ use @vesper/ast::lower::lower_source;
 use @vesper/check-data::util::push_decimal;
 use @vesper/check-diagnostics::CheckedFields;
 use @vesper/check-lower-input::checked_all;
+use @vesper/cli-commands::doc_store::{DEFAULT_STORE, default_path};
+use @vesper/cli-platform::native_effect;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::lex_raw;
-use @vesper/proof-audit::strs::{Strs, push, strs_new};
+use @vesper/proof-audit::strs::{Strs, count, push, strs_new};
 use self::bundle::{package_run, write_output};
 use self::context::{Job, job_new};
 use self::preflight::{budget_error, extend_range, lexing_error};
@@ -42,7 +44,13 @@ const UTF8_CONT_TAG: u8 = 128;
 const FLAG_JSON: Str = "--json";
 const FLAG_WCSD_STACK: Str = "--wcsd-stack";
 const FLAG_BASELINE: Str = "--baseline";
+native_effect NativeCasSys {
+    Ffi[CasSys]
+}
+
 const FLAG_WIRE: Str = "--wire";
+const FLAG_DOC_STORE: Str = "--doc-store";
+const DOC_TARGET: Str = "target/doc";
 const FLAG_PROOF_AUDIT: Str = "--proof-audit";
 const FLAG_OLEAN_STORE: Str = "--olean-store";
 const FLAG_OLEAN_ROOT: Str = "--olean-root";
@@ -124,6 +132,8 @@ fn cut_message(in message: Slice[u8]) -> ChunkSeq[u8] {
 pub struct Request {
     output: ChunkSeq[u8],
     bundle: ChunkSeq[u8],
+    default_bundle: bool,
+    doc_store: ChunkSeq[u8],
     audits: Strs,
     store: ChunkSeq[u8],
     root: ChunkSeq[u8],
@@ -158,6 +168,7 @@ fn takes_value(in packed: Slice[u8], start: u64, end: u64) -> bool {
     arg_is(in packed, start, end, in FLAG_TARGET)
         || arg_is(in packed, start, end, in FLAG_OUTPUT)
         || arg_is(in packed, start, end, in FLAG_BUNDLE)
+        || arg_is(in packed, start, end, in FLAG_DOC_STORE)
         || arg_is(in packed, start, end, in FLAG_QUERY)
         || arg_is(in packed, start, end, in FLAG_SEARCH)
         || arg_is(in packed, start, end, in FLAG_BASELINE)
@@ -169,10 +180,12 @@ fn takes_value(in packed: Slice[u8], start: u64, end: u64) -> bool {
         || arg_is(in packed, start, end, in FLAG_PROOF_AUDIT)
 }
 
-fn request_of(in packed: Slice[u8]) -> Request {
+pub fn request_of(in packed: Slice[u8]) -> Request {
     let mut r = Request {
         output: ChunkSeq::new[u8](),
         bundle: ChunkSeq::new[u8](),
+        default_bundle: false,
+        doc_store: ChunkSeq::new[u8](),
         audits: strs_new(),
         store: ChunkSeq::new[u8](),
         root: ChunkSeq::new[u8](),
@@ -203,6 +216,8 @@ fn request_of(in packed: Slice[u8]) -> Request {
                 r.output.extend(in value);
             } else if arg_is(in packed, flag, flag_end, in FLAG_BUNDLE) {
                 r.bundle.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_DOC_STORE) {
+                r.doc_store.extend(in value);
             } else if arg_is(in packed, flag, flag_end, in FLAG_PROOF_AUDIT) {
                 push(inout r.audits, in value);
             } else if arg_is(in packed, flag, flag_end, in FLAG_OLEAN_STORE)
@@ -288,8 +303,8 @@ fn word_at(in b: Slice[u8], at: u64) -> u64 {
     b.try_read_u64_le(at).unwrap_or(0)
 }
 
-// The first diagnostic of `push_diag_fields`' bytes as `<code>: <message>`.
-pub fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
+// The first diagnostic's source offset and its `<code>: <message>` text.
+pub fn first_diagnostic(in fields: Slice[u8]) -> (u64, ChunkSeq[u8]) {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let code_len = word_at(in fields, WORD_BYTES);
     let code_at = WORD_BYTES +% WORD_BYTES;
@@ -300,7 +315,7 @@ pub fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
     buf.push(58);
     buf.push(32);
     buf.extend(in fields[msg_at..(msg_at +% msg_len)]);
-    buf
+    (word_at(in fields, msg_at +% msg_len), buf)
 }
 
 // The check's diagnostics of `text`: the count and fields, or a decline.
@@ -317,8 +332,9 @@ fn checked_diagnostics_of(in text: Str) -> Checked {
 }
 
 // `vesper doc FILE` for the packed arguments after `doc`.
-pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenProgress]] {
-    let request = request_of(in packed);
+pub fn doc_packed(in packed: Slice[u8]) -> DocRun
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CodegenProgress], NativeCasSys] {
+    let mut request = request_of(in packed);
     if !request.has_input {
         return declined_run(request.json);
     }
@@ -331,6 +347,18 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
         raise(_e, _) => false,
     };
     let mut job = job_new();
+    if !dir && !request.doc_store.is_empty() {
+        return failed_text(in "--doc-store requires a package directory", request.json);
+    }
+    if dir && !request.json && request.output.is_empty() && request.bundle.is_empty() {
+        request.default_bundle = true;
+        request.bundle = @vesper/cli-commands::join(in path, in DOC_TARGET.as_bytes(), false);
+        if request.doc_store.is_empty() {
+            if let Option::Some(store) = default_path() {
+                request.doc_store = store;
+            }
+        }
+    }
     if request.wcsd {
         if request.target.is_empty() {
             return failed_text(
@@ -383,9 +411,15 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
         }
         job.search.query.extend(in request.search.as_slice());
     }
-    if arg_is(in request.store.as_slice(), 0, request.store.len(), in "default") {
+    if arg_is(in request.store.as_slice(), 0, request.store.len(), in DEFAULT_STORE) {
         return declined_run(request.json);
     }
+    if request.store.is_empty() && count(in request.audits) == 0 {
+        if let Option::Some(store) = default_path() {
+            request.store = store;
+        }
+    }
+    job.bundle = !request.bundle.is_empty();
     let error = self::proofs::load(in request, inout job.proofs);
     if !error.is_empty() {
         return failed_text(in error, request.json);
@@ -415,6 +449,15 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[CodegenPr
     let source = read_source(in path);
     if source.failed {
         return failed_run(in source.error.as_slice(), request.json);
+    }
+    let proof_error = self::proofs::extracted(
+        in request,
+        in source.bytes.as_slice(),
+        0,
+        inout job.proofs,
+    );
+    if !proof_error.is_empty() {
+        return failed_text(in proof_error, request.json);
     }
     let run = checked_source(in source.bytes.as_slice(), request.json, inout job);
     if run.declined || !run.error.is_empty() {
@@ -489,7 +532,7 @@ pub fn checked_source(in bytes: Slice[u8], json: bool, inout job: Job) -> DocRun
         match checked_diagnostics_of(in text.as_str()) {
             Checked::DocDiagnostics(count, fields) => {
                 if count != 0 {
-                    let first = first_diagnostic(in fields.as_slice());
+                    let (_, first) = first_diagnostic(in fields.as_slice());
                     let mut err = ChunkSeq::new[u8]();
                     err.extend(in TEXT_CHECK_FAILED.as_bytes());
                     err.extend(in first.as_slice());

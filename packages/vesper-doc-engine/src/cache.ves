@@ -1,0 +1,157 @@
+// An immutable cache entry is a set of Loom derivations over a checked
+// package snapshot. A cache record never supplies an output path. Only
+// the current inventory and the renderer choose those paths.
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper/cli-commands::join;
+use @vesper/cli-commands::doc_store::{
+    Cached,
+    cached_page,
+    page_object,
+    page_record,
+    store_object,
+    store_page,
+};
+use @vesper/doc::codex::search_script;
+use @vesper/proof-audit::strs::{Strs, count, get, push, strs_new};
+use self::Request;
+use self::context::Job;
+use self::emit::{push_word, put};
+
+const RENDERER: Str = "vesper-codex-v2";
+pub const MAX_TREE_BYTES: u64 = 67108864;
+pub const MAX_TREE_FILES: u64 = 16384;
+pub const CACHE_ERROR: Str = "invalid or inconsistent Loom documentation cache";
+
+pub struct Tree {
+    paths: Strs,
+    contents: Strs,
+    objects: Strs,
+    packages: u64,
+}
+
+pub fn tree() -> Tree {
+    Tree { paths: strs_new(), contents: strs_new(), objects: strs_new(), packages: 0 }
+}
+
+fn component(inout buf: ChunkSeq[u8], in bytes: Slice[u8]) {
+    digest_bytes(blake3(in bytes), inout buf);
+}
+
+// No timestamps, machine-specific absolute paths or generated HTML feed
+// this key. External audits, machine-dependent WCSD and API comparisons
+// are always recomputed. Their final bytes can still share CAS objects.
+pub fn snapshot(in req: Request, in job: Job, in sources: Strs) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    if req.doc_store.is_empty()
+        || req.wcsd
+        || !req.baseline.is_empty()
+        || count(in req.audits) != 0
+        || !job.proofs.modules.is_empty()
+    {
+        return buf;
+    }
+    put(inout buf, in RENDERER);
+    component(inout buf, in search_script().as_slice());
+    component(inout buf, in job.manifest.as_slice());
+    component(inout buf, in job.funs.as_slice());
+    component(inout buf, in job.specs.as_slice());
+    component(inout buf, in job.dependencies.as_slice());
+    component(inout buf, in job.assembly_key.as_slice());
+    push_word(inout buf, count(in sources));
+    for i in 0..count(in sources) {
+        component(inout buf, in get(in job.files, i).as_slice());
+        component(inout buf, in get(in sources, i).as_slice());
+    }
+    buf
+}
+
+fn append(
+    inout result.{paths, contents, objects}: Tree,
+    in prefix: Slice[u8],
+    in path: Slice[u8],
+    in data: Slice[u8],
+    in object: Slice[u8],
+) -> bool {
+    if result.contents.bytes.len() +% data.len() > MAX_TREE_BYTES
+        || count(in result.paths) >= MAX_TREE_FILES
+    {
+        return false;
+    }
+    let relative = join(in prefix, in path, false);
+    push(inout result.paths, in relative.as_slice());
+    push(inout result.contents, in data);
+    push(inout result.objects, in object);
+    true
+}
+
+pub fn add(
+    inout result.{paths, contents, objects}: Tree,
+    in store: Slice[u8],
+    in job: Job,
+    in path: Slice[u8],
+    in data: Slice[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let mut object = ChunkSeq::new[u8]();
+    if !store.is_empty() {
+        if job.snapshot.is_empty() {
+            if !store_object(in store, in data) {
+                return false;
+            }
+        } else {
+            let enc = page_record(in job.snapshot.as_slice(), in path);
+            if !store_page(in store, in enc.as_slice(), in data) {
+                return false;
+            }
+        }
+        object = page_object(in store, in data);
+    }
+    append(inout result, in job.prefix.as_slice(), in path, in data, in object.as_slice())
+}
+
+pub copy enum Lookup {
+    Hit,
+    BundleMiss,
+    Damaged,
+}
+
+pub fn lookup(
+    inout result.{paths, contents, objects}: Tree,
+    in store: Slice[u8],
+    in job: Job,
+    in names: Strs,
+) -> Lookup eff [Ffi[StdFs]] {
+    if store.is_empty() || job.snapshot.is_empty() {
+        return Lookup::BundleMiss;
+    }
+    if !store_object(in store, in job.snapshot.as_slice()) {
+        return Lookup::Damaged;
+    }
+    // A partial hit never mixes rendered and cached pages. Publishing
+    // the overview last makes an interrupted first build a cache miss.
+    let mut cache = strs_new();
+    for i in 0..count(in names) {
+        let path = get(in names, i);
+        let enc = page_record(in job.snapshot.as_slice(), in path.as_slice());
+        let remaining = MAX_TREE_BYTES -% result.contents.bytes.len() -% cache.bytes.len();
+        match cached_page(in store, in enc.as_slice(), remaining) {
+            Cached::Miss => return Lookup::BundleMiss,
+            Cached::Corrupt => return Lookup::Damaged,
+            Cached::Page(data) => push(inout cache, in data.as_slice()),
+        }
+    }
+    for i in 0..count(in names) {
+        let path = get(in names, i);
+        let data = get(in cache, i);
+        let object = page_object(in store, in data.as_slice());
+        if !append(
+            inout result,
+            in job.prefix.as_slice(),
+            in path.as_slice(),
+            in data.as_slice(),
+            in object.as_slice(),
+        ) {
+            return Lookup::Damaged;
+        }
+    }
+    Lookup::Hit
+}
