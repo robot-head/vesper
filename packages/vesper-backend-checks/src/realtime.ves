@@ -1,7 +1,8 @@
 // Module realtime of @vesper/backend-checks (see lib.ves): the realtime
 // verifier half of `verify_emitted` (src/native_verifiers.rs): the call
 // graph of the Cranelift adapter (`call_graph_from_clif`)
-// over the emitted CLIF tables, and Resonance's confinement verifier,
+// over the emitted CLIF tables, its loop bounds (loops.ves or the policy),
+// and Resonance's confinement verifier,
 // which @vesper/resonance already ports (`verify_realtime`, confine.ves),
 // with the Rust wrapper's effect numbering and finding text.
 
@@ -21,6 +22,7 @@ use self::input::{
     F_KEY,
     F_NBLOCKS,
     F_NINSTS,
+    F_OPTIMIZED,
     F_SLOTS,
     IS_CALL,
     I_CALL,
@@ -50,8 +52,9 @@ use self::input::{
     iw,
     pw,
 };
+use self::loops::{loop_bound, loop_site};
 use self::ops::{CALL_DIRECT, CALL_INDIRECT};
-use self::report::raw_finding;
+use self::report::{raw_finding, raw_site};
 use self::util::{NONE, contains, filled, find_row, g, intern_str, put, putn, puts, st};
 
 // Whether instruction row `row` is code expanded from a `Realtime` function.
@@ -158,13 +161,14 @@ struct Rg {
 }
 
 // Graph nodes (NW): name, known, frame, loops, bound, effects (at, n),
-// call sites (at, n).
-const NW: u64 = 9;
+// call sites (at, n), loop site (`loop_site`, 0 for none).
+const NW: u64 = 10;
 const N_KNOWN: u64 = 1;
 const N_FRAME: u64 = 2;
 const N_LOOPS: u64 = 3;
 const N_BOUND: u64 = 4;
 const N_EFFECTS: u64 = 5;
+const N_LOOP_SITE: u64 = 9;
 
 // Call sites gathered per call (SITE_WORDS): caller, callee, instruction.
 const SITE_WORDS: u64 = 3;
@@ -263,6 +267,7 @@ fn add_node(
     graph.nodes.push(effects.len());
     graph.nodes.push(0);
     graph.nodes.push(0);
+    graph.nodes.push(0);
     graph.pool.extend(in effects.as_slice());
     i
 }
@@ -332,7 +337,7 @@ pub fn verify(
             }
             frame = frame +% slot_size;
         }
-        let (loops, bound) = loop_facts(inout ctx, i, name, false);
+        let facts = loop_facts(inout ctx, i, name, false);
         let mut effects = take_vector[u64](inout ctx.work.words);
         policy_effects(in ctx, name, inout effects);
         // Effects of inlined functions (#959).
@@ -340,7 +345,8 @@ pub fn verify(
         for k in 0..fw(in ctx, i, F_INLINED +% 1) {
             policy_effects(in ctx, pw(in ctx, inlined_at +% k), inout effects);
         }
-        let node = add_node(inout graph, name, 1, frame, loops, bound, in effects);
+        let node = add_node(inout graph, name, 1, frame, facts.loops, facts.bound, in effects);
+        st(inout graph.nodes, (node *% NW) +% N_LOOP_SITE, facts.site);
         return_vector[u64](inout ctx.work.words, sink effects);
     }
     // Calls, with call-site positions in layout order.
@@ -565,7 +571,8 @@ pub fn verify(
         let has_inst = g(in result, cursor +% FindingWord::HasInstruction) == 1;
         let inst = g(in result, cursor +% FindingWord::Instruction);
         let rule = g(in result, cursor +% FindingWord::Rule);
-        let subject = node_name(in graph, g(in result, cursor +% FindingWord::Subject));
+        let subject_node = g(in result, cursor +% FindingWord::Subject);
+        let subject = node_name(in graph, subject_node);
         let detail1 = g(in result, cursor +% FindingWord::Detail1);
         let detail2 = g(in result, cursor +% FindingWord::Detail2);
         let path_len = g(in result, cursor +% FindingWord::PathLength);
@@ -596,6 +603,10 @@ pub fn verify(
             put(inout ctx.report.text, "a loop with no known bound in `");
             puts(inout ctx.report.text, in ctx.names, subject);
             put(inout ctx.report.text, "`");
+            let function = find_node(in graph, subject);
+            if function < ctx.fn_count && fw(in ctx, function, F_OPTIMIZED) == 0 {
+                put(inout ctx.report.text, " (unoptimized code has no derived bounds)");
+            }
         } else if rule == Rule::LoopBound {
             put(inout ctx.report.text, "a loop bounded by ");
             putn(inout ctx.report.text, detail1);
@@ -642,8 +653,10 @@ pub fn verify(
             );
         } else if rule == Rule::UnboundedLoop {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-unbounded-loop", message_at);
+            raw_site(inout ctx, g(in graph.nodes, (subject_node *% NW) +% N_LOOP_SITE));
         } else if rule == Rule::LoopBound {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-loop-bound", message_at);
+            raw_site(inout ctx, g(in graph.nodes, (subject_node *% NW) +% N_LOOP_SITE));
         } else if rule == Rule::Recursion {
             raw_finding(inout ctx, root_name, has_inst, inst, "rt-recursion", message_at);
         } else {
@@ -658,16 +671,53 @@ pub fn verify(
     return_vector[u64](inout ctx.work.words, sink sites);
 }
 
-// How node `name`, the code of function `func`, loops, and its policy bound.
-fn loop_facts(inout ctx: Cx, func: u64, name: u64, expanded_only: bool) -> (u64, u64) {
+// How a function loops: `Loops`, its bound and its loop site.
+struct LoopFacts {
+    loops: u64,
+    bound: u64,
+    site: u64,
+}
+
+// The blocks of `func` that need their loops bounded: every block, or with
+// `expanded_only` those that end in code expanded from a `Realtime` function.
+fn marked_blocks(in ctx: Cx, func: u64, expanded_only: bool) -> ChunkSeq[u64] {
+    let block_count = fw(in ctx, func, F_NBLOCKS);
+    let mut marked = filled(block_count, if expanded_only { 0 } else { 1 });
+    if expanded_only {
+        for blk in 0..block_count {
+            if ends_expanded(in ctx, func, blk) {
+                st(inout marked, blk, 1);
+            }
+        }
+    }
+    marked
+}
+
+// How node `name`, the code of function `func`, loops. A policy bound for
+// `name` stands for all of its loops; without one they are bounded from the
+// code.
+fn loop_facts(inout ctx: Cx, func: u64, name: u64, expanded_only: bool) -> LoopFacts {
     if !has_loops(inout ctx, func, expanded_only) {
-        return (Loops::None, 0);
+        return LoopFacts { loops: Loops::None, bound: 0, site: 0 };
     }
     let policy_row = find_row(in ctx.policy.rt_loop_bounds, KV_ROW_WORDS, name);
-    if policy_row == NONE {
-        return (Loops::Unbounded, 0);
+    if policy_row != NONE {
+        let bound = g(in ctx.policy.rt_loop_bounds, (policy_row *% KV_ROW_WORDS) +% KV_VALUE);
+        return LoopFacts { loops: Loops::Bounded, bound, site: 0 };
     }
-    (Loops::Bounded, g(in ctx.policy.rt_loop_bounds, (policy_row *% KV_ROW_WORDS) +% KV_VALUE))
+    let marked = marked_blocks(in ctx, func, expanded_only);
+    let found = loop_bound(inout ctx, func, in marked);
+    let site = if found.header == NONE {
+        0
+    } else {
+        loop_site(in ctx, func, found.header)
+    };
+    let loops = if found.bounded {
+        Loops::Bounded
+    } else {
+        Loops::Unbounded
+    };
+    LoopFacts { loops, bound: found.iterations, site }
 }
 
 // A second node for function node `id`, checked in its place: the calls and
@@ -678,9 +728,10 @@ fn add_expanded_node(inout ctx: Cx, inout graph: Rg, inout sites: ChunkSeq[u64],
     let node = graph.nodes.len() / NW;
     let name = node_name(in graph, id);
     let frame = g(in graph.nodes, (id *% NW) +% N_FRAME);
-    let (loops, bound) = loop_facts(inout ctx, id, name, true);
+    let facts = loop_facts(inout ctx, id, name, true);
     let effects: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let _ = add_node(inout graph, name, 1, frame, loops, bound, in effects);
+    let _ = add_node(inout graph, name, 1, frame, facts.loops, facts.bound, in effects);
+    st(inout graph.nodes, (node *% NW) +% N_LOOP_SITE, facts.site);
     let first = fw(in ctx, id, F_INSTS);
     for site in 0..sites.len() / SITE_WORDS {
         let site_at = site *% SITE_WORDS;
