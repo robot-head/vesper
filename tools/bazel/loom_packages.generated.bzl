@@ -240,6 +240,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-gpu-compute",
     "packages/vesper-grammar",
     "packages/vesper-grammar-check",
+    "packages/vesper-grammar-secret",
     "packages/vesper-highlight",
     "packages/vesper-host-files",
     "packages/vesper-host-memory",
