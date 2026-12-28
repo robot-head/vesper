@@ -5030,7 +5030,7 @@ fn check_fn_call_with_buffers(
                 check_argument_projection(inout tc, in a, e, ai, pm);
                 let at = check_projected_argument(inout tc, in a, av, pm.ty, pm);
                 record_stream_argument(inout tc, pm.ty, at, a.ex(av));
-                check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
+                check_parameter_mode(inout tc, in a, e, ai, pm, at);
                 if check_projections {
                     arg_types.push(at);
                 }
@@ -5214,7 +5214,7 @@ fn check_fn_call_with_buffers(
                     tc.pulse_child = parent;
                     tc.timer_scope = previous_timer;
                     tc.sugar_handler_row = handlers;
-                    check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
+                    check_parameter_mode(inout tc, in a, e, ai, pm, at);
                     if check_projections {
                         arg_types.push(at);
                     }
@@ -5551,15 +5551,27 @@ fn check_argument_projection(
     }
 }
 
-pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
-    let written = call_arg_mode(in a, call, ai);
-    if tc.passing_mode_fault.is_some() || call_arg_is_receiver(written) {
+// A named task can be copy even when the callee borrows a non-copy
+// callback. Check the declared mode of that parameter. A fresh literal
+// supplies the loan directly, with no place to mark inout.
+fn check_parameter_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pm: Pm, actual: u32) {
+    if pm.lent_inout
+        && !call_arg_mode_explicit(call_arg_mode(in a, call, ai))
+        && !call_argument_is_place(in tc, in a, call_arg_expr(in a, call, ai))
+    {
         return;
     }
-    let value = call_arg_expr(in a, call, ai);
-    let site = a.ex(value);
-    // A callback lent `inout` is passed like one lent `in` (§4.2), and a
-    // call may still write `inout` before the argument.
+    let pass = if pm.lent_inout {
+        TyPass::Inout
+    } else {
+        pm.pass
+    };
+    check_written_mode(inout tc, in a, call, ai, pass, actual);
+}
+
+pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
+    let written = call_arg_mode(in a, call, ai);
+    // An indirect call has only the lowered signature (§4.2).
     if pass == TyPass::In
         && wrapping_u8(written) == TyPass::Inout
         && ty != NONE32
@@ -5567,6 +5579,16 @@ pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8,
     {
         return;
     }
+    check_written_mode(inout tc, in a, call, ai, pass, ty);
+}
+
+fn check_written_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
+    let written = call_arg_mode(in a, call, ai);
+    if tc.passing_mode_fault.is_some() || call_arg_is_receiver(written) {
+        return;
+    }
+    let value = call_arg_expr(in a, call, ai);
+    let site = a.ex(value);
     if call_arg_mode_explicit(written) {
         if wrapping_u8(written) != pass {
             tc.passing_mode_fault = Option::Some((site, PassingFault::Argument, NONE32));
