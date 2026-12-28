@@ -7934,6 +7934,31 @@ fn callee_effects(inout ck: Ck, sig: FnSig, in vars: Vars) {
     }
 }
 
+// The row of `sig` with `vars` bound, required where `call` calls it.
+fn charge_callee_row(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
+    if !ck.frames.is_empty() || handler_observing(in ck) {
+        ck.effect_start = call.start;
+        ck.effect_end = call.end;
+        callee_effects(inout ck, sig, in vars);
+        ck.effect_start = NONE64;
+        ck.effect_end = NONE64;
+    } else {
+        let mut capability: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
+        for i in 0..w(sig.inst_count) {
+            let inst = ck.inst(add(w(sig.inst_start), i));
+            capability.push(
+                if is_capability_effect(in ck, inst.name) {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        callee_rows_unported(inout ck, sig, call, in capability, in vars);
+        return_vector[u8](inout ck.work.bytes, sink capability);
+    }
+}
+
 // `capability_effects::is_capability_effect`: `ConstTime`, `Realtime`,
 // `DetFloat`, `ConstDenorm` and `Isa`.
 pub fn is_capability_effect(in ck: Ck, name: u32) -> bool {
@@ -9418,7 +9443,17 @@ fn for_constant_array(inout ck: Ck, ex: Ex) -> u32 {
 // (`loop_start`, offset `slot`). NONE32 when there is none, the resolver
 // reports on the call (silently, as the reference checker drops it) or the parameter is not
 // the one expected; an unanswered query skips the function until it is.
-fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, slot: u64) -> u32 {
+// The result type of the stream method `method` of `ty`, or NONE32. A loop
+// that runs it passes `call`, where the method's row is required.
+fn stream_method(
+    inout ck: Ck,
+    ty: u32,
+    method: u32,
+    pass: u8,
+    loop_start: u64,
+    slot: u64,
+    call: Option[Ex],
+) -> u32 {
     if ty == NONE32 || ck.ctx.types.kind(ty) != TyKind::Named {
         return NONE32;
     }
@@ -9459,6 +9494,10 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
         return NONE32;
     }
     if sig.generic_count == 0 {
+        if let Option::Some(at) = call {
+            let vars = vars_new();
+            charge_stream_method(inout ck, sig, at, in vars);
+        }
         return sig.result;
     }
     let generics = fn_generics(in ck, sig);
@@ -9481,7 +9520,21 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
             return NONE32;
         }
     }
+    if let Option::Some(at) = call {
+        charge_stream_method(inout ck, sig, at, in vars);
+    }
     substitute(inout ck.ctx.types, sig.result, in vars)
+}
+
+// What a written call of the stream method `sig` at `call` requires of the
+// function that makes it: its row, and its heap growth.
+fn charge_stream_method(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
+    set_request(inout ck, call);
+    if !lists_alloc(in ck, sig) {
+        let callee = fn_index(in ck, sig.name);
+        alloc_edge(inout ck, callee, call.start, call.end);
+    }
+    charge_callee_row(inout ck, sig, call, in vars);
 }
 
 // The item type of a stream type: it has the method
@@ -9489,7 +9542,7 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
 // NONE32.
 fn next_item(inout ck: Ck, ty: u32, loop_start: u64, slot: u64) -> u32 {
     let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
-    let result = stream_method(inout ck, ty, next, P_INOUT, loop_start, slot);
+    let result = stream_method(inout ck, ty, next, P_INOUT, loop_start, slot, Option::None);
     if result == NONE32 {
         return NONE32;
     }
@@ -9505,7 +9558,15 @@ fn next_item(inout ck: Ck, ty: u32, loop_start: u64, slot: u64) -> u32 {
 // conversion).
 fn stream_conversion(inout ck: Ck, ty: u32, loop_start: u64) -> u32 {
     let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
-    let result = stream_method(inout ck, ty, into, P_SINK, loop_start, QUERY_INTO_SLOT);
+    let result = stream_method(
+        inout ck,
+        ty,
+        into,
+        P_SINK,
+        loop_start,
+        QUERY_INTO_SLOT,
+        Option::None,
+    );
     if result == NONE32 || ck.ctx.types.kind(result) != TyKind::Named {
         return NONE32;
     }
@@ -9591,6 +9652,7 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     if ck.skip {
         return ck.ctx.types.infer;
     }
+    charge_stream(inout ck, ex, actual);
     ck.stream_iters.push(StreamIteration { start, item });
     let form = if mode(in ck, actual) == TyMode::Linear {
         LoopForm::LinearStreamLoop
@@ -9598,6 +9660,30 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
         LoopForm::StreamLoop
     };
     for_body_text(inout ck, ex, item, form)
+}
+
+// A `for` over the stream `actual` calls `next` for each item, and
+// `into_stream` first when `actual` has no `next` of its own.
+fn charge_stream(inout ck: Ck, ex: Ex, actual: u32) {
+    let iter = ck.ex(ex.x);
+    let next = ck.ctx.names.intern(in STREAM_NEXT.as_bytes());
+    let mut stream = actual;
+    let mut slot = QUERY_NEXT_SLOT;
+    if next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32 {
+        let into = ck.ctx.names.intern(in STREAM_INTO.as_bytes());
+        let _ = stream_method(
+            inout ck,
+            actual,
+            into,
+            P_SINK,
+            ex.start,
+            QUERY_INTO_SLOT,
+            Option::Some(iter),
+        );
+        stream = stream_conversion(inout ck, actual, ex.start);
+        slot = QUERY_CONVERTED_SLOT;
+    }
+    let _ = stream_method(inout ck, stream, next, P_INOUT, ex.start, slot, Option::Some(iter));
 }
 
 // The bounds of a range join to the loop variable's kind.
@@ -12123,27 +12209,7 @@ fn apply_specialized(
         alloc_edge(inout ck, callee, ex.start, ex.end);
     }
     enter_regions(inout ck, sig, ex, false);
-    if !ck.frames.is_empty() || handler_observing(in ck) {
-        ck.effect_start = ex.start;
-        ck.effect_end = ex.end;
-        callee_effects(inout ck, sig, in vars);
-        ck.effect_start = NONE64;
-        ck.effect_end = NONE64;
-    } else {
-        let mut capability: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
-        for i in 0..w(sig.inst_count) {
-            let inst = ck.inst(add(w(sig.inst_start), i));
-            capability.push(
-                if is_capability_effect(in ck, inst.name) {
-                    1
-                } else {
-                    0
-                }
-            );
-        }
-        callee_rows_unported(inout ck, sig, ex, in capability, in vars);
-        return_vector[u8](inout ck.work.bytes, sink capability);
-    }
+    charge_callee_row(inout ck, sig, ex, in vars);
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
         leave_regions(inout ck);
