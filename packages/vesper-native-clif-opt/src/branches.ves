@@ -1391,12 +1391,26 @@ fn val_of(in f: Func, in env: Env, v0: u32) -> Konst {
     constant(in f, v, PARAM_CONST_DEPTH)
 }
 
-// `eval_const_int_op`: the value of `i`'s first result under `env`.
+// `x` as a value of type `ty`: the low bits of a narrow integer, the whole
+// word of a 64-bit one, and nothing for a type one word does not hold.
+fn cut_to(ty: u64, x: u64) -> Konst {
+    let bits = type_bits(ty);
+    if bits == BITS_64 {
+        return some(x);
+    }
+    if bits == BITS_8 || bits == BITS_16 || bits == BITS_32 {
+        return some(low_bits(x, bits));
+    }
+    none()
+}
+
+// `eval_const_int_op`: the value of `i`'s first result under `env`, cut to
+// the result's width.
 fn eval_const_int_op(in f: Func, i: u32, in env: Env) -> Konst {
     let op = f.op(i);
     let row = f.inst(w(i));
     if op == OP_ICONST {
-        return some(row.imm);
+        return cut_to(f.value_type(f.result(i, 0)), row.imm);
     }
     if op == OP_UEXTEND || op == OP_SEXTEND || op == OP_IREDUCE {
         let arg = f.arg(i, 0);
@@ -1404,46 +1418,30 @@ fn eval_const_int_op(in f: Func, i: u32, in env: Env) -> Konst {
         if !a.some {
             return a;
         }
-        let arg_ty = f.value_type(arg);
         let res_ty = f.value_type(f.result(i, 0));
         if op == OP_IREDUCE {
-            if res_ty == TY_I8 {
-                return some(sext(a.v, BITS_8));
-            }
-            if res_ty == TY_I16 {
-                return some(sext(a.v, BITS_16));
-            }
-            if res_ty == TY_I32 {
-                return some(sext(a.v, BITS_32));
-            }
-            return none();
+            return cut_to(res_ty, a.v);
         }
-        let bits = if arg_ty == TY_I8 {
-            BITS_8
-        } else if arg_ty == TY_I16 {
-            BITS_16
-        } else if arg_ty == TY_I32 {
-            BITS_32
-        } else {
-            0
-        };
-        if bits == 0 {
+        let bits = type_bits(f.value_type(arg));
+        if bits != BITS_8 && bits != BITS_16 && bits != BITS_32 {
             return none();
         }
         if op == OP_UEXTEND {
-            return some(low_bits(a.v, bits));
+            return cut_to(res_ty, low_bits(a.v, bits));
         }
-        return some(sext(a.v, bits));
+        return cut_to(res_ty, sext(a.v, bits));
     }
     if op == OP_ICMP_IMM {
-        let a = val_of(in f, in env, f.arg(i, 0));
+        let arg = f.arg(i, 0);
+        let a = val_of(in f, in env, arg);
         if !a.some {
             return a;
         }
-        return int_cond(row.cond, a.v, row.imm, a.v, row.imm);
+        return eval_icmp(row.cond, f.value_type(arg), a.v, row.imm);
     }
     if op == OP_ICMP {
-        let a = val_of(in f, in env, f.arg(i, 0));
+        let arg = f.arg(i, 0);
+        let a = val_of(in f, in env, arg);
         if !a.some {
             return a;
         }
@@ -1451,7 +1449,7 @@ fn eval_const_int_op(in f: Func, i: u32, in env: Env) -> Konst {
         if !b.some {
             return b;
         }
-        return int_cond(row.cond, a.v, b.v, a.v, b.v);
+        return eval_icmp(row.cond, f.value_type(arg), a.v, b.v);
     }
     if op == OP_BAND || op == OP_BOR || op == OP_BXOR || op == OP_IADD || op == OP_ISUB {
         let a = val_of(in f, in env, f.arg(i, 0));
@@ -1462,7 +1460,8 @@ fn eval_const_int_op(in f: Func, i: u32, in env: Env) -> Konst {
         if !b.some {
             return b;
         }
-        return some(
+        return cut_to(
+            f.value_type(f.result(i, 0)),
             if op == OP_BAND {
                 a.v & b.v
             } else if op == OP_BOR {
