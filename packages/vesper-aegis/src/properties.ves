@@ -55,6 +55,8 @@ test {
     // The offset words of `parse_raw_cert`: a (start, end) pair per part.
     const CERT_WORDS: u64 = 14;
     const SPKI_WORDS: u64 = 2;
+    // Where `parse_raw_cert` puts the start of the SubjectPublicKeyInfo span.
+    const SPKI_SPAN: u64 = 10;
     // Room for the certificates of a drawn PEM and their (start, end) pairs.
     const DER_ROOM: u64 = 8192;
     const SPAN_WORDS: u64 = 16;
@@ -112,7 +114,6 @@ test {
         Pck,
         AmdMilan,
         AmdTurin,
-        Spki,
         Crl,
     }
 
@@ -165,7 +166,7 @@ test {
     // How many values each sample enum has, for `modulo` of a drawn byte.
     const PEM_SAMPLES: u64 = 3;
     const CERT_SAMPLES: u64 = 4;
-    const CERT_READERS: u64 = 5;
+    const CERT_READERS: u64 = 4;
     const REPORT_SAMPLES: u64 = 4;
     const COLLATERALS: u64 = 3;
     const LAYOUTS: u64 = 4;
@@ -348,8 +349,6 @@ test {
             CertReader::AmdMilan
         } else if pick == 2 {
             CertReader::AmdTurin
-        } else if pick == 3 {
-            CertReader::Spki
         } else {
             CertReader::Crl
         }
@@ -465,9 +464,6 @@ test {
                 CertReader::AmdTurin => {
                     let _ = parse_amd_cert_extensions(in der, AmdProduct::ProductTurin);
                 },
-                CertReader::Spki => {
-                    let _ = parse_spki_ec(in der);
-                },
                 CertReader::Crl => {
                     let _ = crl_this_update(in der);
                 },
@@ -504,14 +500,78 @@ test {
                 sound = sound && inside(start, end, total);
             }
         }
-        let mut bits = ChunkSeq::new[u64]();
-        bits.resize(SPKI_WORDS, 0);
-        if parse_spki_key_bits(in der.as_slice(), inout bits.as_slice_mut()) == 0 {
-            let start = bits.try_get(0).unwrap_or(0);
-            sound = sound && inside(start, bits.try_get(1).unwrap_or(0), total);
-        }
         let _ = parse_crl_this_update(in der.as_slice());
         sound && certificate_reader(cert_reader(reader), in der.as_slice())
+    }
+
+    // The SubjectPublicKeyInfo of a sample certificate, which is what the
+    // key parsers read; empty when the certificate is refused.
+    fn public_key(sample: CertSample) -> ChunkSeq[u8] {
+        let der = certificate(sample);
+        let mut parts = ChunkSeq::new[u64]();
+        parts.resize(CERT_WORDS, 0);
+        if parse_raw_cert(in der.as_slice(), inout parts.as_slice_mut()) != 0 {
+            return ChunkSeq::new[u8]();
+        }
+        let start = parts.try_get(SPKI_SPAN).unwrap_or(0);
+        let end = parts.try_get(SPKI_SPAN +% 1).unwrap_or(0);
+        copied(in der.as_slice()[start..end])
+    }
+
+    // Whether the sample holds an elliptic curve key; the AMD roots are RSA.
+    fn elliptic(sample: CertSample) -> bool {
+        match sample {
+            CertSample::Vcek => true,
+            CertSample::FromPem(pem) => match pem {
+                PemSample::IntelRoot => true,
+                PemSample::MilanChain => false,
+                PemSample::TurinRoot => false,
+            },
+        }
+    }
+
+    // Whether the key was accepted; `refused` is what a refusal reports.
+    fn ec_key_parses(in spki: Slice[u8], refused: bool) -> bool {
+        handle Fail[AttestError] in {
+            let _ = parse_spki_ec(in spki);
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => refused,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_whole_public_keys_are_accepted(sample: u8) -> bool {
+        let picked = cert_sample(sample);
+        let spki = public_key(picked);
+        let mut bits = ChunkSeq::new[u64]();
+        bits.resize(SPKI_WORDS, 0);
+        let framed = parse_spki_key_bits(in spki.as_slice(), inout bits.as_slice_mut()) == 0;
+        framed && (!elliptic(picked) || ec_key_parses(in spki.as_slice(), false))
+    }
+
+    @fuzz_prop
+    fn prop_damaged_public_keys_are_parsed_or_refused(
+        sample: u8,
+        count: u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+    ) -> bool {
+        let edits = drawn_edits(count, in drawn_words(a, b, c, d));
+        let mut spki = public_key(cert_sample(sample));
+        damage(inout spki, in edits);
+        let total = spki.len();
+        let mut bits = ChunkSeq::new[u64]();
+        bits.resize(SPKI_WORDS, 0);
+        let mut sound = true;
+        if parse_spki_key_bits(in spki.as_slice(), inout bits.as_slice_mut()) == 0 {
+            let start = bits.try_get(0).unwrap_or(0);
+            sound = inside(start, bits.try_get(1).unwrap_or(0), total);
+        }
+        sound && ec_key_parses(in spki.as_slice(), true)
     }
 
     @fuzz_prop
