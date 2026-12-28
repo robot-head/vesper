@@ -12264,14 +12264,16 @@ fn step_and_render_portable[B: GpuBackend, P: IsaProfile](
 }
 ```
 
-Lean checks that the DirectX 12, Vulkan 1.4, and Metal 4 barrier lowerings preserve the required happens-before edges for every render-graph configuration represented in the model.
+Lean checks that the DirectX 12 and Metal 4 barrier lowerings preserve the required happens-before edges for every render-graph configuration represented in the model, and that the Vulkan 1.4 lowering preserves them for every configuration it translates.
+The Vulkan backend refuses ray tracing sync scopes, so the two modeled configurations that trace rays have no Vulkan lowering.
 
 ```lean
 -- lean/IgnisTriBackendEquiv.lean
 theorem tri_backend_barriers_preserve_hazards (cfg : RenderFeatureFlags) :
     let dag := compileIgnisRenderGraph cfg
     HappensBeforeSound dag (lowerBarriers .d3d12 dag) ∧
-    HappensBeforeSound dag (lowerBarriers .vulkan14 dag) ∧
+    (lowersDag .vulkan14 dag = true →
+      HappensBeforeSound dag (lowerBarriers .vulkan14 dag)) ∧
     HappensBeforeSound dag (lowerBarriers .metal4 dag) := by
   cases cfg <;> decide
 ```
