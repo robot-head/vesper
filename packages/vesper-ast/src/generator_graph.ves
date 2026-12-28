@@ -412,7 +412,7 @@ struct BranchRead {
 // it. The local is not carried into its step, so the step declares it again.
 copy struct BranchOverwrite {
     statement: u32,
-    declaration: u32,
+    ty: u32,
     pat: u32,
     value: u32,
 }
@@ -3071,8 +3071,12 @@ pub fn plan_branch_locals(
         };
         let binding = pat_at(in l.ast, local.pat);
         let name = binding.a;
+        // The redeclaration needs the binding's type: the assigned value alone
+        // may not give it.
         let movable = local.mutable
             && local.statement_id != none()
+            && local.ty != none()
+            && type_at(in l.ast, local.ty).kind != INFERRED_TYPE
             && !local.nested
             && branch_moves_name(in l, name, context, in steps.as_slice());
         let mut uses = take_vector[u32](inout l.scratch.ids);
@@ -3084,26 +3088,27 @@ pub fn plan_branch_locals(
                 for k in 0..step.statements.len() {
                     let id = u32_at(in step.statements, k);
                     let stmt = generator_statement(in l, id);
-                    if movable
-                        && !assigned
-                        && uses.len() == before
-                        && branch_overwrites(inout l, stmt, i, name, in locals.as_slice())
-                    {
-                        overwrites.push(BranchOverwrite {
-                            statement: id,
-                            declaration: local.statement_id,
-                            pat: local.pat,
-                            value: ex(in l, stmt.value).c,
-                        });
-                        assigned = true;
-                        continue;
-                    }
                     let in_scope = local.scope_end != 0
                         || local.statement_id == none()
                         || assigned
                         || (j != local.step
                             && local.outer
                             && ex(in l, stmt.value).start >= local.scope_start);
+                    if movable
+                        && in_scope
+                        && !assigned
+                        && uses.len() == before
+                        && branch_overwrites(inout l, stmt, i, name, in locals.as_slice())
+                    {
+                        overwrites.push(BranchOverwrite {
+                            statement: id,
+                            ty: local.ty,
+                            pat: local.pat,
+                            value: ex(in l, stmt.value).c,
+                        });
+                        assigned = true;
+                        continue;
+                    }
                     if !branch_scoped_reads(
                         in l,
                         stmt.value,
@@ -3310,13 +3315,18 @@ pub fn plan_branch_locals(
     }
     for i in 0..overwrites.len() {
         let overwrite = overwrites.try_get(i)?;
-        let ty = generator_statement(in l, overwrite.declaration).ty;
         // Each declaration has its own pattern, as for a copied one.
         let pattern = pat_at(in l.ast, overwrite.pat);
         let pat = l.ast.pats.alloc(pattern).raw();
         l.ast.stmts.set(
             idx_from_raw[StmtNode](overwrite.statement),
-            StmtNode { kind: STMT_LET, pat, ty, value: overwrite.value, mutable: true },
+            StmtNode {
+                kind: STMT_LET,
+                pat,
+                ty: overwrite.ty,
+                value: overwrite.value,
+                mutable: true,
+            },
         );
     }
     return_vector[u32](inout l.scratch.ids, sink names);
