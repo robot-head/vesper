@@ -11154,6 +11154,134 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
     }
 }
 
+// The arena rows one item with type parameters added.
+copy struct ItemRows {
+    generics_from: u64,
+    generics_to: u64,
+    types_from: u64,
+    types_to: u64,
+    bounds_from: u64,
+    bounds_to: u64,
+    exprs_from: u64,
+    exprs_to: u64,
+}
+
+// What follows a type parameter's name to make it a name of its own. No
+// source name holds it.
+const SHADOWING_PARAM_MARK: Str = "'";
+const PATH_SEPARATOR: Str = "::";
+
+fn item_noting_params(inout l: L, inout noted: ChunkSeq[ItemRows]) {
+    let generics_from = l.ast.generics.len();
+    let types_from = l.ast.types.len();
+    let bounds_from = l.ast.bounds.len();
+    let exprs_from = l.ast.exprs.len();
+    item(inout l);
+    if l.ast.generics.len() != generics_from {
+        noted.push(ItemRows {
+            generics_from,
+            generics_to: l.ast.generics.len(),
+            types_from,
+            types_to: l.ast.types.len(),
+            bounds_from,
+            bounds_to: l.ast.bounds.len(),
+            exprs_from,
+            exprs_to: l.ast.exprs.len(),
+        });
+    }
+}
+
+// A type parameter named like a struct or enum of the module shadows it
+// inside its item. Types are told apart by name, so the parameter and each
+// use of it take a name of their own.
+fn shadow_declared_types(inout l: L, in noted: Slice[ItemRows]) {
+    for i in 0..noted.len() {
+        let Option::Some(rows) = noted.try_get(i) else {
+            continue;
+        };
+        for g in rows.generics_from..rows.generics_to {
+            let Option::Some(generic) = l.ast.generics.get(idx_from_raw[GenericNode](n32(g))) else {
+                continue;
+            };
+            if generic.row || !declares_type(in l, generic.name) {
+                continue;
+            }
+            let mark = l.ast.names.intern(in SHADOWING_PARAM_MARK).id();
+            let alias = join_names(inout l, generic.name, in "", mark);
+            rename_type_param(inout l, rows, generic.name, alias);
+        }
+    }
+}
+
+fn declares_type(in l: L, name: u32) -> bool {
+    for i in 0..l.ast.adts.len() {
+        if let Option::Some(adt) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) {
+            if adt.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rename_type_param(inout l: L, rows: ItemRows, name: u32, alias: u32) {
+    for g in rows.generics_from..rows.generics_to {
+        let id = idx_from_raw[GenericNode](n32(g));
+        if let Option::Some(generic) = l.ast.generics.get(id) {
+            if generic.name == name {
+                l.ast.generics
+                    .set(id, GenericNode { name: alias, bound: generic.bound, row: generic.row });
+            }
+        }
+    }
+    for t in rows.types_from..rows.types_to {
+        let id = idx_from_raw[TypeNode](n32(t));
+        if let Option::Some(node) = l.ast.types.get(id) {
+            if node.kind == TYPE_NAMED && node.a == name {
+                let mut renamed = node;
+                renamed.a = alias;
+                l.ast.types.set(id, renamed);
+            }
+        }
+    }
+    for b in rows.bounds_from..rows.bounds_to {
+        let id = idx_from_raw[BoundNode](n32(b));
+        if let Option::Some(bound) = l.ast.bounds.get(id) {
+            if bound.param == name {
+                let mut renamed = bound;
+                renamed.param = alias;
+                l.ast.bounds.set(id, renamed);
+            }
+        }
+    }
+    // `T::item` names the parameter at the head of the path.
+    let mut head = String::new();
+    l.ast.names.resolve_into(symbol_from_id(name), inout head);
+    head.push_str(in PATH_SEPARATOR);
+    let mut path = String::new();
+    for e in rows.exprs_from..rows.exprs_to {
+        let id = idx_from_raw[ExprNode](n32(e));
+        let Option::Some(node) = l.ast.exprs.get(id) else {
+            continue;
+        };
+        if node.kind != EX_CALL && node.kind != EX_NAME {
+            continue;
+        }
+        if !branch_name_has_prefix(in l, node.a, in head.as_str()) {
+            continue;
+        }
+        path.clear();
+        l.ast.names.resolve_into(symbol_from_id(node.a), inout path);
+        l.buf.clear();
+        push_name(inout l, alias);
+        l.buf.push_str(in PATH_SEPARATOR);
+        l.buf.push_str(in path.as_str()[head.len()..path.len()]);
+        let mut renamed = node;
+        renamed.a = intern_buf(inout l);
+        l.ast.exprs.set(id, renamed);
+    }
+}
+
 fn run(inout l: L) {
     // Intern every identifier symbol once.
     let nsyms = l.p.t.sym_start.len();
@@ -11217,6 +11345,7 @@ fn run(inout l: L) {
     if !l.p.surface {
         scan_lazy_enums(inout l);
     }
+    let mut generic_items: ChunkSeq[ItemRows] = ChunkSeq::new[ItemRows]();
     loop {
         if at(in l, k_eof()) {
             break;
@@ -11231,7 +11360,7 @@ fn run(inout l: L) {
                 let before = l.pos;
                 let first_fn = l.ast.fns.len();
                 let first_expr = l.ast.exprs.len();
-                item(inout l);
+                item_noting_params(inout l, inout generic_items);
                 mark_ghost_tests(inout l, first_fn, first_expr);
                 if l.pos == before {
                     bump(inout l);
@@ -11241,12 +11370,13 @@ fn run(inout l: L) {
             continue;
         }
         let before = l.pos;
-        item(inout l);
+        item_noting_params(inout l, inout generic_items);
         if l.pos == before {
             bump(inout l);
         }
     }
     if !l.p.surface {
+        shadow_declared_types(inout l, in generic_items.as_slice());
         lower_simd_views(inout l);
         expand(inout l);
         // Package resolution binds a value enum's name itself (`bind_group`):
