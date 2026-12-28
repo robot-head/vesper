@@ -144,6 +144,11 @@ inductive RwLockStep : RwLockState → RwLockState → Prop where
       RwLockStep
         { writerActive := false, readers := 0, writersWaiting := ww, readersWaiting := rw }
         { writerActive := true, readers := 0, writersWaiting := ww || queued, readersWaiting := rw }
+  -- The last reader clears a writers mark that no sleeping writer holds up.
+  | clearMark {rw} :
+      RwLockStep
+        { writerActive := false, readers := 0, writersWaiting := true, readersWaiting := rw }
+        { writerActive := false, readers := 0, writersWaiting := false, readersWaiting := rw }
   | unlockWrite {ww rw} :
       RwLockStep
         { writerActive := true, readers := 0, writersWaiting := ww, readersWaiting := rw }
