@@ -7,21 +7,23 @@ use @vesper/prism-response::{
     ResponseContext,
     ResponseError,
     ResponseLimits,
+    ResponsePlan,
     response_plan_finish,
+    response_plan_finish_chunked,
     response_plan_header,
     response_plan_new,
 };
 
 pub struct Response {
-    status: u64,
+    pub status: u64,
     // Field `i` is `[ends[i - 1], ends[i])` of its buffer.
-    names: ChunkSeq[u8],
-    name_ends: ChunkSeq[u64],
-    values: ChunkSeq[u8],
-    value_ends: ChunkSeq[u64],
-    body: ChunkSeq[u8],
+    pub names: ChunkSeq[u8],
+    pub name_ends: ChunkSeq[u64],
+    pub values: ChunkSeq[u8],
+    pub value_ends: ChunkSeq[u64],
+    pub body: ChunkSeq[u8],
     // Close the connection after this response.
-    close: bool,
+    pub close: bool,
 }
 
 pub enum Encoded {
@@ -66,12 +68,13 @@ fn field_start(in ends: Slice[u64], i: u64) -> u64 {
     }
 }
 
-fn plan_and_finish(
+// `r` as a validated plan, or why it cannot be framed.
+fn planned(
     in r: Response,
     context: ResponseContext,
     policy: ConnectionPolicy,
     limits: ResponseLimits,
-) -> Encoded eff [Fail[ResponseError]] {
+) -> Result[ResponsePlan, ResponseError] eff [Fail[ResponseError]] {
     let mut plan = response_plan_new(r.status, context, policy, r.body.len(), limits);
     for i in 0..r.name_ends.len() {
         let name_lo = field_start(in r.name_ends.as_slice(), i);
@@ -83,11 +86,11 @@ fn plan_and_finish(
             in r.names[name_lo..name_hi],
             in r.values[value_lo..value_hi],
         ) {
-            Option::Some(refused) => return Encoded::EncodeRefused(refused),
+            Option::Some(refused) => return Result::Err(refused),
             Option::None => (),
         }
     }
-    Encoded::EncodedBytes(response_plan_finish(in plan, in r.body.as_slice()))
+    Result::Ok(plan)
 }
 
 // The exact wire bytes of `r`, or why it cannot be framed. `close` adds
@@ -104,9 +107,55 @@ pub fn response_encode(
         ConnectionPolicy::KeepAlive
     };
     handle Fail[ResponseError] in {
-        plan_and_finish(in r, context, policy, limits)
+        match planned(in r, context, policy, limits) {
+            Result::Ok(plan) =>
+                Encoded::EncodedBytes(response_plan_finish(in plan, in r.body.as_slice())),
+            Result::Err(refused) => Encoded::EncodeRefused(refused),
+        }
     } with {
         return value => value,
         raise(refused, _) => Encoded::EncodeRefused(refused),
+    }
+}
+
+// The head of `r` as a response whose body follows in chunks, or why it cannot
+// be one. `r` holds no body.
+pub fn response_encode_chunked(
+    in r: Response,
+    context: ResponseContext,
+    close: bool,
+    limits: ResponseLimits,
+) -> Encoded {
+    let policy = if close || r.close {
+        ConnectionPolicy::Close
+    } else {
+        ConnectionPolicy::KeepAlive
+    };
+    handle Fail[ResponseError] in {
+        match planned(in r, context, policy, limits) {
+            Result::Ok(plan) => Encoded::EncodedBytes(response_plan_finish_chunked(in plan)),
+            Result::Err(refused) => Encoded::EncodeRefused(refused),
+        }
+    } with {
+        return value => value,
+        raise(refused, _) => Encoded::EncodeRefused(refused),
+    }
+}
+
+// Why `r` cannot be framed, or nothing: the checks of `response_encode`, for
+// a protocol that frames a response itself.
+pub fn response_check(
+    in r: Response,
+    context: ResponseContext,
+    limits: ResponseLimits,
+) -> Option[ResponseError] {
+    handle Fail[ResponseError] in {
+        match planned(in r, context, ConnectionPolicy::KeepAlive, limits) {
+            Result::Ok(_) => Option::None,
+            Result::Err(refused) => Option::Some(refused),
+        }
+    } with {
+        return value => value,
+        raise(refused, _) => Option::Some(refused),
     }
 }

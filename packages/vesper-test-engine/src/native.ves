@@ -2,8 +2,8 @@
 // own. The package is copied to a scratch directory (a source file is written
 // as the one module of a package there), the test block holding the test is
 // opened into its module, and a `main` that runs the one test is added. A
-// test that calls a statically linked library is built by `vesper build`,
-// which links it. A test of a module with `dyn` objects runs under `vesper
+// test that calls a statically linked library or a `.vasm` routine is built
+// by `vesper build`, which links it. A test of a module with `dyn` objects runs under `vesper
 // run`, whose Stage 2 lowering has the objects' vtables, with its failures
 // handled; one that performs another effect is built. Both run under a time limit.
 
@@ -42,6 +42,7 @@ use @vesper-std/process::{
 use @vesper/cli-commands::SINGLE_PACKAGE_MANIFEST;
 use @vesper/driver-front::host::{NOT_YET, RUN_DECLINED_PREFIX};
 use self::evaluate::{Outcome, RETURNED_FALSE_MESSAGE};
+use self::negative::{NegativeFile, blanked_text};
 
 const SCRATCH_VARIABLE: Str = "TMPDIR";
 const SCRATCH_VARIABLE_WINDOWS: Str = "TEMP";
@@ -83,8 +84,6 @@ const RETURN_ARROW: Str = "->";
 const BOOL_RESULT: Str = "bool";
 const RESULT_PREFIX: Str = "Result[";
 const DIAGNOSTIC_MARK: Str = "[E";
-// What `vesper build` says of a package it builds without a check.
-const UNCHECKED_MARK: Str = "building it unchecked";
 
 const BUILD_LIMIT_MS: u64 = 900000;
 const RUN_LIMIT_MS: u64 = 60000;
@@ -128,7 +127,6 @@ const PASSED: Str = "ok";
 const UNIT_VALUE: Str = "()";
 const TRUE_VALUE: Str = "true";
 const FALSE_VALUE: Str = "false";
-const UNCHECKED_NOTE: Str = "built unchecked: the check declines this package";
 
 fn text_of(in s: Str) -> ChunkSeq[u8] {
     let mut bytes = ChunkSeq::new[u8]();
@@ -544,7 +542,7 @@ enum Harness {
     // the test returns.
     HarnessWritten(bool, EntryReturn),
     // Why the test cannot run as a program.
-    HarnessRefused(Str),
+    HarnessRefused(ChunkSeq[u8]),
 }
 
 // Write the program that runs test `name` of the source `display` into the
@@ -560,10 +558,10 @@ fn write_harness(
     let source = read_path(in module_file.as_slice());
     let declared = declaration_of(in name);
     let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
-        return Harness::HarnessRefused(NO_TEST);
+        return Harness::HarnessRefused(text_of(in NO_TEST));
     };
     let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
-        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessRefused(text_of(in UNSUPPORTED_SIGNATURE));
     };
     let opened = block_opened(in source.as_slice(), at);
     let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
@@ -588,7 +586,7 @@ fn write_harness(
     function_header(inout module, in ENTRY, in effects.as_slice());
     module.extend(in opening.as_slice());
     if !entry_body(inout module, in name, in signature.returned.as_slice()) {
-        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessRefused(text_of(in UNSUPPORTED_SIGNATURE));
     }
     for _ in 0..handles {
         module.extend(in HANDLER_CLOSING.as_bytes());
@@ -687,19 +685,15 @@ fn not_run(in why: Str) -> Outcome {
     Outcome::TestNotRun(text_of(in why))
 }
 
-// How a built test ended: `said`, and that the build was unchecked when it was.
-fn ended(passed: bool, in said: Str, checked: bool) -> Outcome {
-    let mut message = text_of(in said);
-    if !checked {
-        message.extend(in "; ".as_bytes());
-        message.extend(in UNCHECKED_NOTE.as_bytes());
-    }
-    Outcome::TestEnded(passed, Option::None, message)
+// How a built test ended: `said`.
+fn ended(passed: bool, in said: Str) -> Outcome {
+    Outcome::TestEnded(passed, Option::None, text_of(in said))
 }
 
 fn build_and_run(
     in scratch: Slice[u8],
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
@@ -711,6 +705,14 @@ fn build_and_run(
     let text = read_path(in manifest.as_slice());
     let rooted = rooted_manifest(in text.as_slice(), in from.as_slice());
     write_path(in manifest.as_slice(), in rooted.as_slice());
+    // The `expect_error` functions would fail the build.
+    for i in 0..negative_sources.len() {
+        if let Option::Some(file) = negative_sources.try_get(i) {
+            let blanked = blanked_text(in file, in "".as_bytes());
+            let module = join(in copy.as_slice(), in file.display.as_slice());
+            write_path(in module.as_slice(), in blanked.as_slice());
+        }
+    }
     harness_and_run(in scratch, in copy.as_slice(), in display, in name, run_fuel)
 }
 
@@ -726,7 +728,7 @@ fn harness_and_run(
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let handled = run_fuel.is_some();
     let (effectful, returned) = match write_harness(in copy, in display, in name, handled) {
-        Harness::HarnessRefused(why) => return not_run(in why),
+        Harness::HarnessRefused(why) => return Outcome::TestNotRun(why),
         Harness::HarnessWritten(effectful, returned) => (effectful, returned),
     };
     if let Option::Some(fuel) = run_fuel {
@@ -752,8 +754,7 @@ fn harness_and_run(
 fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
     match outcome {
         Outcome::TestEnded(passed, value, message) => {
-            let said = message.as_slice();
-            let false_answer = !passed && starts_with(in said, in RETURNED_FALSE);
+            let false_answer = !passed && starts_with(in message.as_slice(), in RETURNED_FALSE);
             match returned {
                 EntryReturn::EntryUnit if passed =>
                     Outcome::TestEnded(passed, Option::Some(text_of(in UNIT_VALUE)), message),
@@ -763,7 +764,7 @@ fn as_evaluated(sink outcome: Outcome, sink returned: EntryReturn) -> Outcome {
                     // The evaluator's words, keeping the note that follows.
                     let mut reworded = text_of(in RETURNED_FALSE_MESSAGE);
                     let from = RETURNED_FALSE.as_bytes().len();
-                    reworded.extend(in said[from..said.len()]);
+                    reworded.extend(in message.as_slice()[from..message.len()]);
                     Outcome::TestEnded(passed, Option::Some(text_of(in FALSE_VALUE)), reworded)
                 },
                 _ => Outcome::TestEnded(passed, value, message),
@@ -795,14 +796,14 @@ fn report_line(in said: Slice[u8]) -> ChunkSeq[u8] {
     reason
 }
 
-// The last line of `said` that is not empty.
-fn last_line(in said: Slice[u8]) -> Slice[u8] {
+// The bounds of the last line of `said` that is not empty.
+fn last_line(in said: Slice[u8]) -> (u64, u64) {
     let (from, to) = trimmed_bounds(in said);
     let mut start = to;
     while start > from && byte(in said, start -% 1) != NEWLINE {
         start = start -% 1;
     }
-    said[start..to]
+    (start, to)
 }
 
 // `vesper run` of the package at `copy`; None when it declines the program.
@@ -817,13 +818,13 @@ fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
     arg_bytes(inout run, in digits.as_slice());
     let ran = run_limited(sink run, RUN_LIMIT_MS);
     if !ran.started {
-        return Option::Some(ended(false, in NO_START, true));
+        return Option::Some(ended(false, in NO_START));
     }
     if !ran.finished {
-        return Option::Some(ended(false, in TIMED_OUT, true));
+        return Option::Some(ended(false, in TIMED_OUT));
     }
     if !ran.exited {
-        return Option::Some(ended(false, in CRASHED, true));
+        return Option::Some(ended(false, in CRASHED));
     }
     let said = ran.said.as_slice();
     if ran.code != 0 {
@@ -835,13 +836,14 @@ fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
         let reason = report_line(in said);
         return Option::Some(Outcome::TestEnded(false, Option::None, reason));
     }
-    let answer = last_line(in said);
+    let (from, to) = last_line(in said);
+    let answer = said[from..to];
     if same_bytes(in answer, in PASSED_ANSWER.as_bytes()) {
-        Option::Some(ended(true, in PASSED, true))
+        Option::Some(ended(true, in PASSED))
     } else if same_bytes(in answer, in FAILED_ANSWER.as_bytes()) {
-        Option::Some(ended(false, in RETURNED_FALSE, true))
+        Option::Some(ended(false, in RETURNED_FALSE))
     } else {
-        Option::Some(ended(false, in CRASHED, true))
+        Option::Some(ended(false, in CRASHED))
     }
 }
 
@@ -859,46 +861,51 @@ fn build_program(in scratch: Slice[u8], in copy: Slice[u8]) -> Outcome
     if !built.finished || !built.exited || built.code != 0 {
         return Outcome::TestNotRun(build_reason(in built.said.as_slice()));
     }
-    let checked = find(in built.said.as_slice(), 0, in UNCHECKED_MARK.as_bytes()).is_none();
     let ran = run_limited(command_path(in program.as_slice()), RUN_LIMIT_MS);
     if !ran.started {
-        return ended(false, in NO_START, checked);
+        return ended(false, in NO_START);
     }
     if !ran.finished {
-        return ended(false, in TIMED_OUT, checked);
+        return ended(false, in TIMED_OUT);
     }
     if !ran.exited {
-        return ended(false, in CRASHED, checked);
+        return ended(false, in CRASHED);
     }
     if ran.code == 0 {
-        ended(true, in PASSED, checked)
+        ended(true, in PASSED)
     } else if ran.code == FAILED_EXIT {
-        ended(false, in RETURNED_FALSE, checked)
+        ended(false, in RETURNED_FALSE)
     } else {
-        ended(false, in CRASHED, checked)
+        ended(false, in CRASHED)
     }
 }
 
 // Run test `name`, declared in the source `display` of the package at
 // `root`, as a natively built program.
-pub fn run_native(in root: Slice[u8], in display: Slice[u8], in name: Slice[u8]) -> Outcome
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::None)
+pub fn run_native(
+    in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
+    in display: Slice[u8],
+    in name: Slice[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    test_of_package(in root, in negative_sources, in display, in name, Option::None)
 }
 
 // Run test `name` of the source `display` of the package at `root`, whose
 // module writes `dyn` objects, with `fuel`.
 pub fn run_objects_test(
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     fuel: u64,
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in display, in name, Option::Some(fuel))
+    test_of_package(in root, in negative_sources, in display, in name, Option::Some(fuel))
 }
 
 fn test_of_package(
     in root: Slice[u8],
+    in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],
     in name: Slice[u8],
     run_fuel: Option[u64],
@@ -907,7 +914,14 @@ fn test_of_package(
         return not_run(in NO_SCRATCH);
     };
     let outcome = handle Fail[IoError] in {
-        build_and_run(in scratch.as_slice(), in root, in display, in name, run_fuel)
+        build_and_run(
+            in scratch.as_slice(),
+            in root,
+            in negative_sources,
+            in display,
+            in name,
+            run_fuel,
+        )
     } with {
         return v => v,
         raise(_e, _k) => not_run(in NO_COPY),

@@ -1,0 +1,184 @@
+// A returning client resumes whatever signature schemes it lists: a resumption signs nothing.
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp-crypto::Cipher;
+use @vesper/warp-tls::{HandshakeError, quic_tls_resume_client, quic_tls_resume_server};
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::schedule::binder;
+use @vesper/warp-tls::wire::WireError;
+
+const HOST: Str = "example.test";
+const ALPN: Str = "h3";
+const CID: Str = "client01";
+// initial_source_connection_id, and a server's original_destination_connection_id.
+const CLIENT_PARAMS: Str = "\x0f\x08client01";
+const SERVER_PARAMS: Str = "\x00\x08original";
+const NOW_MS: u64 = 5000;
+const LIFETIME_MS: u64 = 3600000;
+const SECRET_LEN: u64 = 32;
+const PSK_BYTE: u8 = 7;
+const IDENTITY_BYTE: u8 = 9;
+// The signature schemes a Vesper client writes first: Ed25519 (0x0807), then three ECDSA ones.
+const SCHEMES: Str = "\x08\x07\x04\x03\x05\x03";
+// A reserved GREASE code point, 0x0a0a, that stands for no scheme.
+const GREASE: u8 = 10;
+// The binders list is the last thing in the hello: two length bytes, one length byte, the MAC.
+const BINDERS_PREFIX: u64 = 3;
+
+const RESUMED: u64 = 0;
+const OWN_HELLO_REFUSED: u64 = 1;
+const NO_COMMON_ALGORITHM: u64 = 2;
+const NOT_RESUMED: u64 = 3;
+const NO_SCHEME_TO_REPLACE: u64 = 4;
+const SETUP_FAILED: u64 = 5;
+
+fn bytes(in s: Str) -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.extend(in s.as_bytes());
+    buffer
+}
+
+fn filled(value: u8) -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(SECRET_LEN, value);
+    buffer
+}
+
+fn server_params() -> ChunkSeq[u8] {
+    let mut buffer = bytes(in CLIENT_PARAMS);
+    buffer.extend(in SERVER_PARAMS.as_bytes());
+    buffer
+}
+
+fn ticket(server: bool) -> Ticket {
+    Ticket {
+        server,
+        cipher: Cipher::Aes128Gcm,
+        name: bytes(in HOST),
+        alpn: bytes(in ALPN),
+        server_params: server_params(),
+        peer_chain: ChunkSeq::new[u8](),
+        peer_spans: ChunkSeq::new[u64](),
+        identity: filled(IDENTITY_BYTE),
+        psk: filled(PSK_BYTE),
+        issued_ms: 0,
+        lifetime_ms: LIFETIME_MS,
+        age_add: 0,
+        early: false,
+    }
+}
+
+// How a server holding the ticket answers `hello`.
+fn answer(in hello: Slice[u8]) -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[HandshakeError]
+    ] {
+    let mut held = ticket(true);
+    let params = server_params();
+    let mut initial = ChunkSeq::new[u8]();
+    let mut flight = ChunkSeq::new[u8]();
+    handle Fail[WireError] in {
+        let tls = quic_tls_resume_server(
+            inout held,
+            in hello,
+            in ALPN.as_bytes(),
+            in params.as_slice(),
+            in CID.as_bytes(),
+            NOW_MS,
+            false,
+            inout initial,
+            inout flight,
+        );
+        if tls.session.resumed {
+            RESUMED
+        } else {
+            NOT_RESUMED
+        }
+    } with {
+        return value => value,
+        raise(error, _) => if error == WireError::NoCommonAlgorithm {
+            NO_COMMON_ALGORITHM
+        } else {
+            NOT_RESUMED
+        },
+    }
+}
+
+// The client's own hello resumes, and so does the same hello without Ed25519.
+fn without_ed25519() -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[HandshakeError]
+    ] {
+    let mut mine = ticket(false);
+    let params = bytes(in CLIENT_PARAMS);
+    let mut hello = ChunkSeq::new[u8]();
+    let _client = quic_tls_resume_client(
+        inout mine,
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in params.as_slice(),
+        NOW_MS,
+        false,
+        inout hello,
+    );
+    if answer(in hello.as_slice()) != RESUMED {
+        return OWN_HELLO_REFUSED;
+    }
+    let needle = SCHEMES.as_bytes();
+    let mut found = false;
+    for i in 0..hello.len() -% needle.len() {
+        if hello[i..i +% needle.len()].eq(in needle) {
+            let _ = hello.try_set(i, GREASE);
+            let _ = hello.try_set(i +% 1, GREASE);
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return NO_SCHEME_TO_REPLACE;
+    }
+    // The binder covers the changed bytes.
+    let at = hello.len() -% SECRET_LEN;
+    let psk = filled(PSK_BYTE);
+    let mac = binder(in psk.as_slice(), in hello[0..at -% BINDERS_PREFIX]);
+    let _ = hello.try_copy_from(at, in mac.as_slice());
+    answer(in hello.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WireError] in {
+            handle Fail[TransportParameterError] in {
+                handle Fail[TicketError] in {
+                    handle Fail[HandshakeError] in {
+                        without_ed25519()
+                    } with {
+                        return failed => failed,
+                        raise(_, _) => SETUP_FAILED,
+                    }
+                } with {
+                    return failed => failed,
+                    raise(_, _) => SETUP_FAILED,
+                }
+            } with {
+                return failed => failed,
+                raise(_, _) => SETUP_FAILED,
+            }
+        } with {
+            return failed => failed,
+            raise(_, _) => SETUP_FAILED,
+        }
+    } with {
+        return failed => failed,
+        raise(_, _) => SETUP_FAILED,
+    }
+}

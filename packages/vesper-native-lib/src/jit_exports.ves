@@ -1,0 +1,134 @@
+// Collect the closed native call graph rooted at functions named by
+// `extern`. The evaluator continues to own the program entry. Every code
+// address here is an offset, including calls between exported functions.
+use @vesper/asm::{FIXUP_ARM64_BRANCH, FIXUP_X86_BRANCH, FIXUP_X86_PCREL, apply_fixup};
+use @vesper/cranelift-native::api::{
+    Module,
+    func_of_word,
+    func_word,
+    module_definition,
+    module_function_count,
+    module_get_function,
+    reloc_target_function,
+};
+use @vesper/cranelift-native::codes::RelocKind;
+use @vesper/cranelift-native::reloc::{REL32_ADDEND, Reloc, WORDS, read};
+use @vesper/vasm::bindings::{NativeText, empty_text};
+use self::declare::Exports;
+
+const NO_OFFSET: u64 = 18446744073709551615;
+const FUNCTION_ALIGNMENT: u64 = 16;
+// The first export of an executable is the Vesper entry.
+const FIRST_BINDING: u64 = 1;
+
+copy struct Patch {
+    at: u64,
+    target: u64,
+    kind: u64,
+}
+
+struct Work {
+    pending: ChunkSeq[u64],
+    seen: ChunkSeq[bool],
+    positions: ChunkSeq[u64],
+    patches: ChunkSeq[Patch],
+}
+
+fn enqueue(inout work.{pending, seen}: Work, id: u64) -> bool {
+    if id >= work.seen.len() {
+        return false;
+    }
+    if work.seen.try_get(id) == Option::Some(false) {
+        let _ = work.seen.try_set(id, true);
+        work.pending.push(id);
+    }
+    true
+}
+
+fn edge(inout work.{patches, pending, seen}: Work, start: u64, length: u64, rel: Reloc) -> bool {
+    if !rel.fits(length) || rel.space != wrapping_u32(reloc_target_function()) {
+        return false;
+    }
+    let kind = if rel.kind == RelocKind::Arm64Call && rel.addend == 0 {
+        FIXUP_ARM64_BRANCH
+    } else if rel.kind == RelocKind::X86PcRel4 && rel.addend == REL32_ADDEND {
+        FIXUP_X86_PCREL
+    } else if (rel.kind == RelocKind::X86CallPcRel4 || rel.kind == RelocKind::X86CallPltRel4)
+        && rel.addend == REL32_ADDEND
+    {
+        FIXUP_X86_BRANCH
+    } else {
+        return false;
+    };
+    if !enqueue(inout work, rel.target) {
+        return false;
+    }
+    work.patches.push(Patch { at: start +% rel.offset, target: rel.target, kind });
+    true
+}
+
+pub fn linked_text(in m: Module, in exports: Exports, executable: bool) -> Option[NativeText] {
+    let mut result = empty_text();
+    let mut work = Work {
+        pending: ChunkSeq::new[u64](),
+        seen: ChunkSeq::new[bool](),
+        positions: ChunkSeq::new[u64](),
+        patches: ChunkSeq::new[Patch](),
+    };
+    let count = widen_u64(module_function_count(in m));
+    work.seen.resize(count, false);
+    work.positions.resize(count, NO_OFFSET);
+    let mut symbol = ChunkSeq::new[u8]();
+    let first = if executable { FIRST_BINDING } else { 0 };
+    for i in first..exports.count() {
+        symbol.clear();
+        exports.push_symbol(i, inout symbol);
+        let Option::Some(entry) = module_get_function(in m, in symbol.as_slice()) else {
+            return Option::None;
+        };
+        let id = func_word(entry);
+        if !enqueue(inout work, id) {
+            return Option::None;
+        }
+        result.offsets.push(id);
+    }
+    let mut i: u64 = 0;
+    while i < work.pending.len() {
+        let id = work.pending.try_get(i).unwrap_or(NO_OFFSET);
+        while result.bytes.len() % FUNCTION_ALIGNMENT != 0 {
+            result.bytes.push(0);
+        }
+        let start = result.bytes.len();
+        let _ = work.positions.try_set(id, start);
+        let Option::Some(records) = module_definition(
+            in m,
+            func_of_word(id),
+            inout result.bytes,
+        ) else {
+            return Option::None;
+        };
+        let length = result.bytes.len() -% start;
+        for j in 0..(records.len() / WORDS) {
+            let rel = read(in records.as_slice(), j *% WORDS);
+            if !edge(inout work, start, length, rel) {
+                return Option::None;
+            }
+        }
+        i = i +% 1;
+    }
+    for patch in work.patches.as_slice() {
+        let destination = work.positions.try_get(patch.target).unwrap_or(NO_OFFSET);
+        if !apply_fixup(inout result.bytes, patch.kind, patch.at, destination) {
+            return Option::None;
+        }
+    }
+    for i in 0..result.offsets.len() {
+        let id = result.offsets.try_get(i).unwrap_or(NO_OFFSET);
+        let at = work.positions.try_get(id).unwrap_or(NO_OFFSET);
+        if at >= result.bytes.len() {
+            return Option::None;
+        }
+        let _ = result.offsets.try_set(i, at);
+    }
+    Option::Some(result)
+}

@@ -1,0 +1,1743 @@
+// Exercise the shipped compiler, companion and version gate in a fresh
+// workspace. No caller or compiled library needs to run.
+use @vesper-std/fs::{IoError, create_dir_all, read, write};
+use @vesper/json-doc::json::{
+    Doc,
+    Node,
+    STRING,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put_str_of,
+    root,
+    u64_value,
+    unique_field,
+};
+use self::package::{BLANKET, GROWN, ONCE};
+use self::project::{Project, complains, exited, join, manifest_at, matches, put, report, run};
+
+const NESTED_OPTION: Str = "pub struct Entries[K, V] { key: Option[K], value: Result[V, K] }\npub fn retain[T](sink x: Option[T]) -> Option[T] { x }\n";
+const ALPHA_OPTION: Str = "pub struct Entries[A, B] { key: Option[A], value: Result[B, A] }\npub fn retain[Z](sink x: Option[Z]) -> Option[Z] { x }\n";
+const WORKER: Str = "fn step(in value: u64, i: u64) {}\npub fn work(n: u64) { parallel_for(in n, 4, step); }\n";
+const PRELUDE_BODY: Str = "pub fn inspect(in input: Option[u64]) -> bool {\n    let item = Box::new(1u64);\n    let counter = Atomic::new[u64](0);\n    let n = counter.load(MemoryOrder::Relaxed);\n    let bits = wrapping_shl_u64(n, 1);\n    input.is_some()\n}\n";
+const PLAIN_BODY: Str = "pub fn inspect(in input: Option[u64]) -> bool { true }\n";
+const SERIAL_WORK: Str = "fn step(in value: u64, i: u64) {}\npub fn work(n: u64) {}\n";
+const OWN_OPTION_METHOD: Str = "impl[T] Option[T] { fn is_something(in self) -> bool { true } }\n";
+const OWN_REGION: Str = "effect Region { fn peek() -> u64; }\n";
+const BOXED_INTEGER: Str = "pub fn keep(sink x: Box[u64]) -> Box[u64] { x }\n";
+const BOXED_SHORT: Str = "pub fn keep(sink x: Box[u32]) -> Box[u32] { x }\n";
+const WIRE_HEADER: Str = "pub wire struct Header { kind: u32be, id: u32be }\npub fn code() -> u64 { 1 }\n";
+const FIXED_HEADER: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32le = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_LITERAL: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32le = 64206,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_ENDIAN: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32be = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_BYTES: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VEN\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = -2,\n    const tag: u32le = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_SIGN: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    const pad: ZeroPad[2] = ZeroPad::ZERO,\n    const marker: i16be = 2,\n    const tag: u32le = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_PAD: Str = "pub wire struct Frame {\n    const magic: ByteArray[3] = *b\"VES\",\n    pad: ZeroPad[2],\n    const marker: i16be = -2,\n    const tag: u32le = 0xFACE,\n    size: u16be,\n}\npub fn code() -> u64 { 1 }\n";
+const FIXED_INSIDE: Str = "wire struct Head { const tag: u16be = 1 }\npub wire struct Frame { head: Head }\n";
+const FIXED_EDITED: Str = "wire struct Head { const tag: u16be = 2 }\npub wire struct Frame { head: Head }\n";
+const OPEN_SHAPE: Str = "pub open copy enum Shape { Square { side: u64, style: u8 }, Dot, Radius(u64) }\n";
+const MORE_SHAPES: Str = "pub open copy enum Shape { Square { side: u64, style: u8 }, Round { x: u32, y: u32 }, Dot, Radius(u64) }\n";
+const REORDERED_PAYLOAD: Str = "pub open copy enum Shape { Square { style: u8, side: u64 }, Dot, Radius(u64) }\n";
+const RENAMED_PAYLOAD: Str = "pub open copy enum Shape { Square { size: u64, style: u8 }, Dot, Radius(u64) }\n";
+const CLOSED_SHAPE: Str = "pub copy enum Shape { Square { side: u64, style: u8 }, Dot, Radius(u64) }\n";
+const CLOSED_ADDED: Str = "pub copy enum Shape { Square { side: u64, style: u8 }, Dot, Circle, Radius(u64) }\n";
+const BOUND_SHAPE: Str = "pub trait Mark { fn read(in self) -> u64; }\npub open enum Shape[T: Mark] { Next { val: T }, Dot }\n";
+const CLOSED_BOUND: Str = "pub trait Mark { fn read(in self) -> u64; }\npub enum Shape[T: Mark] { Next { val: T }, Dot }\n";
+const PARAM_SHAPE: Str = "pub open enum Shape[T: mod copy] { Point { x: T, y: T }, Dot }\n";
+const PARAM_EXTENDED: Str = "pub open enum Shape[T: mod copy] { Point { x: T, y: T }, Dot, Other { val: T } }\n";
+const SAMPLE_SHAPE: Str = "use @test/package::Shape;\nfn size(in s: Shape) -> u64 { match s { Shape::Dot => 0, _ => 1, } }\n";
+const MATCH_ALL: Str = "use @test/package::Shape;\nfn size(in s: Shape) -> u64 { match s { Shape::Dot => 0, Shape::Square { side, style } => 1, Shape::Radius(x) => 2, } }\n";
+const SHAPE_RULE: Str = "SV-Enum-Open";
+const PATTERN: Str = "E0211";
+const COST_RATE: Str = "const RATE: u64 = 1 + 2;\npub fn count(n: u32) -> u64 eff [Fuel @ == RATE * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }\n";
+const COST_UNFOLDED: Str = "pub fn count(n: u32) -> u64 eff [Fuel @ == 3 * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }\n";
+const WIRE_SWAP: Str = "pub wire struct Header { id: u32be, kind: u32be }\npub fn code() -> u64 { 1 }\n";
+const WIRE_LE: Str = "pub wire struct Header { kind: u32le, id: u32le }\npub fn code() -> u64 { 1 }\n";
+const WIRE_WORDS: Str = "pub wire struct Header { kind: u32, id: u32 }\npub fn code() -> u64 { 1 }\n";
+const WIRE_ORDER: Str = "pub wire struct Header { id: u32, kind: u32 }\npub fn code() -> u64 { 1 }\n";
+const WIRE_PACKET: Str = "pub wire struct Header { marker: u8, reserved: ZeroPad[3], id: u32le }\npub wire struct Packet { header: Header, body: ByteArray[24] }\npub fn code() -> u64 { 1 }\n";
+const WIRE_LONG: Str = "pub wire struct Header { marker: u8, reserved: ZeroPad[3], id: u32le }\npub wire struct Packet { header: Header, body: ByteArray[25] }\npub fn code() -> u64 { 1 }\n";
+const CONST_SIZE: Str = "pub const SIZE: u64 = 3;\npub fn count() -> u64 { SIZE }\n";
+const CONST_FOLDED: Str = "pub const SIZE: u64 = 1 + 2;\npub fn count() -> u64 { SIZE }\n";
+const CONST_NEW: Str = "pub const SIZE: u64 = 4;\npub fn count() -> u64 { SIZE }\n";
+const CONST_PRIVATE: Str = "const SIZE: u64 = 3;\npub fn count() -> u64 { SIZE }\n";
+const CONST_REMOVED: Str = "pub fn count() -> u64 { 3 }\n";
+const CONST_YES: Str = "pub const GOOD: bool = true;\n";
+const CONST_NO: Str = "pub const GOOD: bool = false;\n";
+const VALUE_ENUM: Str = "pub enum State: u8 { First = 0, Second = 1 }\n";
+const LOCAL_STATE: Str = "use self::meta::State;\npub fn initial() -> u8 { State::First }\n";
+const VALUE_CHANGED: Str = "pub enum State: u8 { First = 0, Second = 2 }\n";
+const ALIAS: Str = "pub type Uid = u64;\n";
+const REDEFINED: Str = "pub type Uid = u32;\n";
+const ALIAS_CHAIN: Str = "type PrivateId = u64;\npub type Uid = PrivateId;\n";
+const ALIAS_PAIR: Str = "pub type Pair[T] = (T, T);\npub fn code() -> u64 { 0 }\n";
+const ALIAS_RENAME: Str = "pub type Pair[V] = (V, V);\npub fn code() -> u64 { 0 }\n";
+const ALIAS_MIXED: Str = "pub type Pair[V] = (V, u32);\npub fn code() -> u64 { 0 }\n";
+const BASE: Str = "old.ves";
+const NEXT: Str = "new.ves";
+const CLIENT: Str = "client.ves";
+const TOKEN_PACKAGE: Str = "[package]\nname = \"@test/tokens\"\nversion = \"1.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\n";
+const USE_MIDDLE: Str = "[dependencies]\n\"@test/middle\" = {version = \"^1\", path = \"../middle\"}\n";
+const MIDDLE_PACKAGE: Str = "[package]\nname = \"@test/middle\"\nversion = \"1.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\n[dependencies]\n\"@test/tokens\" = {version = \"^1\", path = \"../tokens\"}\n";
+const USE_CHANGED: Str = "[dependencies]\n\"@test/tokens\" = {version = \"^1\", path = \"../changed\"}\n";
+const TOKEN: Str = "pub copy struct Token { number: u64 }\n";
+const RENAMED_FIELD: Str = "pub copy struct Token { id: u64 }\n";
+const TOKEN_CLIENT: Str = "use @test/package::receipt;\nuse @test::tokens /* type */ ::Token;\nfn probe(in token: Token) -> u64 { receipt(token.number) }\n";
+const MISSING_FIELD: Str = "E0202";
+const COMPARE: Str = "semver\0old.ves\0new.ves\0--json\0";
+const COMPARE_ABI: Str = "semver\0old.ves\0new.ves\0--abi\0--json\0";
+const CHECK: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0";
+const RELEASE: Str = "semver\0old.ves\0new.ves\0--caller\0client.ves\0--json\0--old-version\01.1.0\0--new-version\02.0.0\0";
+const EMIT: Str = "emit\0old.ves\0--emit\0interface\0--package\0@test/lib\0-o\0old.vhir\0";
+const BASE_INTERFACE: Str = "old.vhir";
+const EXTERNAL_TYPES: Str = "external_types";
+const BOX_TYPE: Str = "std/core::type::Box";
+const ARITY: Str = "arity";
+const MODE: Str = "mode";
+const AFFINE: Str = "affine";
+const COPY: Str = "copy";
+const CANONICAL_TYPE: Str = "@test/lib::type::Canonical$Ord";
+const NAMED_TYPE: Str = "@test/lib::type::ReverseOrd";
+const CANONICAL_BODY: Str = "pub fn read(n: u64) -> u64 { let tmp: Option[Canonical[Ord, u64]] = Option::None; n }\n";
+const NO_BRAND_BODY: Str = "pub fn read(n: u64) -> u64 { n }\n";
+const NAMED_BODY: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub fn read(n: u64) -> u64 { let tmp: Option[ReverseOrd] = Option::None; n }\n";
+const UNUSED_MODEL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub fn read(n: u64) -> u64 { n }\n";
+const UNPINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0";
+const PINNED: Str = "semver\0old.vhir\0old.vhir\0--caller\0client.ves\0--package\0@test/lib\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0";
+const BUILD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0old.ves\0-o\0old.o\0";
+const EMBED_OLD: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0old.ves\0-o\0old.o\0";
+const EMBED_NEW: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0new.ves\0-o\0new.o\0";
+const NAMED: Str = "build\0--simple\0--lib\0--lib-name\0receipts\0--embed-abi\0--package\0@test/lib\0old.ves\0-o\0named.lib\0";
+const BOUND: Str = "semver\0old.vhir\0old.vhir\0--abi-baseline\0named.lib\0--abi-candidate\0named.lib\0--json\0";
+const OBJECTS: Str = "semver\0old.o\0new.o\0--abi\0--json\0";
+const WIRE_RELEASE: Str = "semver\0--schema-candidate\0new.proto\0old.o\0--abi\0new.o\0--schema-baseline\0old.proto\0--json\0--old-version\01.1.0\0--new-version\02.0.0\0";
+const OLD_PROTO: Str = "old.proto";
+const NEW_PROTO: Str = "new.proto";
+const PROTO_ERROR: Str = "E0720 Protobuf";
+const PROTO_ORIGINAL: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { uint64 id = 2; }\n";
+const PROTO_MOVED: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { uint64 id = 5; }\n";
+const PROTO_RESERVED: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; reserved \"id\"; }\n";
+const PROTO_NUMBER_ONLY: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; }\n";
+const PROTO_NAME_ONLY: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved \"id\"; }\n";
+const PROTO_REUSED_NAME: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved 2; uint64 id = 8; }\n";
+const PROTO_REUSED_NUMBER: Str = "syntax = \"proto3\";\npackage receipts;\nmessage Receipt { reserved \"id\"; uint64 other = 2; }\n";
+const LIBRARY: Str = "libreceipts.a";
+const BARE: Str = "receipts";
+const LIBRARIES: Str = "semver\0libreceipts.a\0receipts\0--abi\0--json\0";
+const PIN_LIBRARIES: Str = "semver\0libreceipts.a\0receipts\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
+const NEW_OBJECT: Str = "new.o";
+const COMPARE_PACKAGE: Str = "semver\0before\0after\0--json\0";
+const CHECK_PACKAGE: Str = "semver\0before\0after\0--caller\0client.ves\0--json\0";
+const PRIVATE_SYS: Str = "\n[vsys.limits]\npath = \"limits.vsys\"\n";
+const PUBLIC_SYS: Str = "\n[vsys.limits]\npath = \"limits.vsys\"\nvisibility = \"pub\"\n";
+const LIMITS_SRC: Str = "use self::sys::limits::LIMIT;\npub fn read_limit() -> u32 { LIMIT }\n";
+const LIMIT_SEVEN: Str = "sys module limits;\nconst LIMIT: u32 = 7;\n";
+const LIMIT_EIGHT: Str = "sys module limits;\nconst LIMIT: u32 = 8;\n";
+const READ_LIMIT: Str = "use @test/package::read_limit;\nfn semver_witness() -> u32 { read_limit() }\n";
+const PRIVATE_MODULE: Str = "E0112";
+const MISSING_IMPORT: Str = "E0111";
+const KEYWORD_PACKAGE: Str = "[package]\nname = \"@test/match-struct\"\nversion = \"1.0.0\"\nedition = \"2026\"\ncapability_ceiling = []\n";
+const HIDDEN_ARGUMENT: Str = "copy struct Counter { n: u64 }\npub fn reset(inout item: Counter) { item.n = 0; }\n";
+const TARGET_LINUX: Str = "semver\0before\0after\0--abi\0--target\0x86_64-unknown-linux-gnu\0--caller\0client.ves\0--json\0";
+const TARGET_WINDOWS: Str = "semver\0before\0after\0--abi\0--target\0x86_64-pc-windows-msvc\0--caller\0client.ves\0--json\0";
+const TARGET_SOURCE: Str = "semver\0before\0after\0--target\0x86_64-pc-windows-msvc\0--caller\0client.ves\0--json\0";
+const TARGET_INTEL_MAC: Str = "semver\0before\0after\0--target\0x86_64-apple-darwin\0--caller\0client.ves\0--json\0";
+const INVALID_TARGET: Str = "semver\0before\0after\0--target\0mistyped-system\0--json\0";
+const IMPORTING: Str = "use @test/package::receipt;\nfn main() -> u64 { receipt(42) }\n";
+const REBUILD: Str = "semver\0old.o\0old.o\0--abi\0--lib-name\0receipts\0--source-baseline\0old.ves\0--source-candidate\0new.ves\0--json\0";
+const DEFAULT_EFFECT_PINNED: Str = "pub linear effect Swap[T: mod pinned = u64] { fn swap(sink value: T) -> T; }\n";
+const DEFAULT_EFFECT_PORTABLE: Str = "pub linear effect Swap[T: mod portable = u64] { fn swap(sink value: T) -> T; }\n";
+const OPERATION_ARGUMENT_PINNED: Str = "pub linear effect Swap { fn swap(sink value: u64 @ pinned) -> u64; }\n";
+const OPERATION_ARGUMENT_PORTABLE: Str = "pub linear effect Swap { fn swap(sink value: u64 @ portable) -> u64; }\n";
+const OPERATION_RESULT_PINNED: Str = "pub linear effect Swap { fn swap(sink value:u64) -> u64 @ pinned; }\n";
+const OPERATION_RESULT_PORTABLE: Str = "pub linear effect Swap { fn swap(sink value:u64) -> u64 @ portable; }\n";
+const ANNOTATED_ALIAS_PINNED: Str = "pub type Stage = u64 @ pinned;\n";
+const ANNOTATED_ALIAS_PORTABLE: Str = "pub type Stage = u64 @ portable;\n";
+const CALLBACK_PINNED: Str = "pub fn read(in item: copy fn(u64 @ pinned) -> u64) -> u64 {0}\n";
+const CALLBACK_PORTABLE: Str = "pub fn read(in item: copy fn(u64 @ portable) -> u64) -> u64 {0}\n";
+const TRAIT_CALLBACK_PINNED: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ pinned) -> u64) -> u64; }\n";
+const TRAIT_CALLBACK_PORTABLE: Str = "pub trait Stage { fn read(in self, item: copy fn(u64 @ portable) -> u64) -> u64; }\n";
+const SLOT_PINNED: Str = "pub struct Slot[T] { prior: u64 @ pinned, next: T @ pinned }\n";
+const SLOT_PORTABLE: Str = "pub struct Slot[T] { prior: u64 @ pinned, next: T @ portable }\n";
+const SLOT_CALLBACK_PINNED: Str = "pub struct Slot { prior: u64, next: copy fn(u64 @ pinned) -> u64 }\n";
+const SLOT_CALLBACK_PORTABLE: Str = "pub struct Slot { prior: u64, next: copy fn(u64 @ portable) -> u64 }\n";
+const SLOT_ENUM_PINNED: Str = "pub enum Slot[T] { First(u64 @ pinned), Next(T @ pinned) }\n";
+const SLOT_ENUM_PORTABLE: Str = "pub enum Slot[T] { First(u64 @ pinned), Next(T @ portable) }\n";
+const READ_PROJECTION_PINNED: Str = "pub trait Read {type Item; fn read(in self) -> u64; } pub struct Slot {n: u64} impl Read for Slot { type Item = u64 @ pinned; fn read(in self) -> u64 { self.n } }\n";
+const READ_PROJECTION_PORTABLE: Str = "pub trait Read {type Item; fn read(in self) -> u64; } pub struct Slot {n: u64} impl Read for Slot { type Item = u64 @ portable; fn read(in self) -> u64 { self.n } }\n";
+const READ_IMPL_PINNED: Str = "pub trait Read { fn read(in self, n: u64) -> u64; } pub struct Slot { n: u64 } impl Read for Slot { fn read(in self, n: u64 @ pinned) -> u64 { self.n } }\n";
+const READ_IMPL_PORTABLE: Str = "pub trait Read { fn read(in self, n: u64) -> u64; } pub struct Slot { n: u64 } impl Read for Slot { fn read(in self, n: u64 @ portable) -> u64 { self.n } }\n";
+const ITEM_ONLY_PINNED: Str = "pub struct Slot { next: u64 @ pinned }\n";
+const ITEM_ONLY_PORTABLE: Str = "pub struct Slot { next: u64 @ portable }\n";
+const NESTED_SLOT_PINNED: Str = "pub struct Slot { prior: u64 @ pinned, next: Option[u64 @ pinned] }\n";
+const NESTED_SLOT_PORTABLE: Str = "pub struct Slot { prior: u64 @ pinned, next: Option[u64 @ portable] }\n";
+const SLOT_RENAMED: Str = "pub struct Slot[U] { next: U @ pinned, prior: u64 @ pinned }\n";
+const SLOT_CLIENT: Str = "use @test/package::Slot;\npinned struct Local { n: u64 }\nfn client(in item: Slot[Local]) {}\n";
+const INITIAL_PINNED: Str = "pub const INITIAL: u64 @ pinned = 42;\n";
+const INITIAL_PORTABLE: Str = "pub const INITIAL: u64 @ portable = 42;\n";
+const SLOT_DIFFERENT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header[u32] }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header[u32] @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_DEFAULT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_EXPLICIT: Str = "pub struct Header[T = u64] { n: T }\npub struct Slot { prior: u64 @ pinned, next: Header[u64] }\npub trait Read { type Item; fn read(in self) -> u64; }\nimpl Read for Slot { type Item = Header[u64] @ pinned; fn read(in self) -> u64 { self.prior } }\n";
+const SLOT_CONTENDED: Str = "pub struct Slot[T: mod contended] { next: T @ contended }\n";
+const SLOT_UNCONTENDED: Str = "pub struct Slot[T: mod contended] { next: T @ uncontended }\n";
+const FIELD_MODE_CONFLICT: Str = "E0105";
+const PINNED_STAGE: Str = "pub trait Stage[T: mod pinned] { fn read(in self) -> u64; }\n";
+const RENAMED_STAGE: Str = "pub trait Stage[U: mod pinned] { fn read(in self) -> u64; }\nfn read[U: mod portable](in value: U) {}\n";
+const PORTABLE_STAGE: Str = "pub trait Stage[T: mod portable] { fn read(in self) -> u64; }\n";
+const STAGE_CLIENT: Str = "use @test/package::Stage;\npinned struct Local { n: u64 }\nstruct Example { n: u64 }\nimpl Stage[Local] for Example { fn read(in self) -> u64 { self.n } }\n";
+const STAGE_AXES: Str = "pub trait Stage[T: mod pinned + contended] { fn read(in self) -> T; }\n";
+const REORDERED_AXES: Str = "pub trait Stage[X: mod contended + pinned] { fn read(in self) -> X; }\n";
+const PINNED_PARAMETER: Str = "pub trait Stage { fn read(in self, item: u64 @ pinned) -> u64; }\n";
+const PORTABLE_PARAMETER: Str = "pub trait Stage { fn read(in self, item: u64 @ portable) -> u64; }\n";
+const PINNED_RETURN: Str = "pub trait Stage { fn read(in self) -> u64 @ pinned; }\n";
+const PORTABLE_RETURN: Str = "pub trait Stage { fn read(in self) -> u64 @ portable; }\n";
+const FALLIBLE_ROW: Str = "pub trait Source[r: eff = [Fail[u32]]] { fn get(in self) -> u64 eff [r]; }\n";
+const EMPTY_ROW: Str = "pub trait Source[r: eff = []] { fn get(in self) -> u64 eff [r]; }\n";
+const TWO_EFFECTS: Str = "pub trait Source[r: eff = [Fail[u32], Alloc]] { fn get(in self) -> u64 eff [r]; }\n";
+const REORDERED_EFFECTS: Str = "pub trait Source[q: eff = [Alloc, Fail[u32]]] { fn get(in self) -> u64 eff [q]; }\n";
+const DEFAULT_PURE: Str = "pub fn count[r: eff = []]() -> u64 eff [r] { 1 }\n";
+const DEFAULT_FAIL: Str = "pub fn count[r: eff = [Fail[u32]]]() -> u64 eff [r] { 1 }\n";
+const NO_DEFAULT: Str = "pub fn count[r: eff]() -> u64 eff [r] { 1 }\n";
+const EMPTY_U64: Str = "pub fn empty[T = u64]() -> Option[T] { Option::None }\n";
+const EMPTY_U32: Str = "pub fn empty[T = u32]() -> Option[T] { Option::None }\n";
+const AS_OPTION_SAME: Str = "pub fn as_option[T, U = T](in n: T) -> Option[U] { Option::None }\n";
+const AS_OPTION_U32: Str = "pub fn as_option[T, U = u32](in n: T) -> Option[U] { Option::None }\n";
+const TAGGED_DEPENDENT: Str = "pub fn tagged[T: mod copy, r: eff = [Fail[T]]](n: T) -> T eff [r] { n }\n";
+const TAGGED_U32: Str = "pub fn tagged[T: mod copy, r: eff = [Fail[u32]]](n: T) -> T eff [r] { n }\n";
+const READ_NESTED: Str = "pub fn read[T = u64, U = Option[T]]() -> Option[U] { Option::None }\n";
+const READ_U32: Str = "pub fn read[T = u32, U = Option[T]]() -> Option[U] { Option::None }\n";
+const READ_ALIAS: Str = "pub type Maybe[A] = Option[A];\npub fn read[T = u64, U = Maybe[T]]() -> Option[U] { Option::None }\n";
+const READ_NO_WRAPPER: Str = "pub type Maybe[A] = Option[A];\npub fn read[T = u64, U = T]() -> Option[U] { Option::None }\n";
+const READ_TYPED: Str = "pub type Maybe[A] = Option[A];\npub fn read[T = u64, U = Option[T]]() -> Option[U] { Option::None }\n";
+const PAGE_ALIAS: Str = "pub type Maybe[A] = Option[A];\npub struct Page[T = u64, U = Maybe[T]] { row: U, data: T }\n";
+const PAGE_NO_WRAPPER: Str = "pub type Maybe[A] = Option[A];\npub struct Page[T = u64, U = T] { row: U, data: T }\n";
+const TAG_ALIAS: Str = "pub type Maybe[A] = Option[A];\npub fn tag[T: mod copy, r: eff = [Fail[Maybe[T]]]](n: T) -> T eff [r] { n }\n";
+const TAG_NO_WRAPPER: Str = "pub type Maybe[A] = Option[A];\npub fn tag[T: mod copy, r: eff = [Fail[T]]](n: T) -> T eff [r] { n }\n";
+const OVERRIDABLE: Str = "pub fn count[r: eff = [Fail[u32]]]() -> u64 eff [r] { 1 }\npub fn empty[T = u32]() -> Option[T] { Option::None }\npub fn id[T: mod copy = u64](x: T) -> T { x }\npub fn run[r: eff = [Fail[u32]]](f: copy fn() -> u64 eff [r]) -> u64 eff [r] { f() }\n";
+const OVERRIDES: Str = "fn check_explicit() -> u64 eff [] { count[eff []]() }\nfn check_explicit_type() -> Option[u64] { let v = empty[u64](); v }\nfn check_context() -> Option[u64] { empty() }\nfn check_inferred() -> u32 { let v = id(8u32); v }\nfn pure() -> u64 eff [] { 3 }\nfn check_fun_row() -> u64 eff [] { run(pure) }\n";
+const UNBOUND_ROW: Str = "E0406";
+const PAGE_U32: Str = "pub struct Page[T = u32, U = Option[T]] { key: T, value: U }\n";
+const PAGE_U8: Str = "pub struct Page[T = u8, U = Option[T]] { key: T, value: U }\n";
+const ENTRY_OPTION: Str = "pub struct Entry[T = u32, U = Option[T]] { key: T, value: U }\n";
+const ENTRY_SAME: Str = "pub struct Entry[T = u32, U = T] { key: T, value: U }\n";
+const SLOT_NESTED: Str = "pub struct Slot[K, T = Option[K], U = Option[T]] { key: K, value: T, more: U }\n";
+const SLOT_PLAIN: Str = "pub struct Slot[K, T = K, U = Option[T]] { key: K, value: T, more: U }\n";
+const STEP_U32: Str = "pub enum Step[T = u32, U = Option[T]] { Next(T), More(U) }\n";
+const STEP_U64: Str = "pub enum Step[T = u64, U = Option[T]] { Next(T), More(U) }\n";
+const GROUP_PAIR: Str = "pub struct Group[T = (u64, u32)] { data: T }\n";
+const GROUP_WIDER: Str = "pub struct Group[T = (u64, u64)] { data: T }\n";
+const TASK_PURE: Str = "pub struct Task[r: eff = []] { n: u64 }\n";
+const TASK_FAIL: Str = "pub struct Task[r: eff = [Fail[u32]]] { n: u64 }\n";
+const TASK_TYPED: Str = "pub struct Task[T = u32, r: eff = [Fail[T]]] { n: T }\n";
+const TASK_WIDE: Str = "pub struct Task[T = u64, r: eff = [Fail[T]]] { n: T }\n";
+const TASK_FIXED: Str = "pub struct Task[T = u32, r: eff = [Fail[u8]]] { n: T }\n";
+const WRITE_OUT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, out n: u64) { n = 1; }\n";
+const WRITE_INOUT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, inout n: u64) { n = 1; }\n";
+const WRITE_WORK: Str = "pub copy struct Budget { work: u64, cap: u64 }\npub fn advance(budget.{inout work, cap}: Budget) -> u64 { budget.work +% budget.cap }\n";
+const CAP_FIRST: Str = "pub copy struct Budget { work: u64, cap: u64 }\npub fn advance(budget.{cap, inout work}: Budget) -> u64 { budget.work +% budget.cap }\n";
+const WRITE_CAP: Str = "pub copy struct Budget { work: u64, cap: u64 }\npub fn advance(budget.{work, inout cap}: Budget) -> u64 { budget.work +% budget.cap }\n";
+const LOCAL_MODEL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\npub fn compare(x: u64, y: u64) -> Ordering { use model ReverseOrd; x.cmp(in y) }\n";
+const EXPLICIT_MODEL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\npub fn compare(x: u64, y: u64) -> Ordering { ReverseOrd::cmp(in x, in y) }\n";
+const DOUBLED: Str = "pub fn same[D: dim](x: Tensor[F32, [1, D * 2]]) -> Tensor[F32, [1, D * 2]] { x }\n";
+const ALPHA_DIM: Str = "pub fn same[N: dim](x: Tensor[F32, [1, N * 2]]) -> Tensor[F32, [1, N * 2]] { x }\n";
+const TRIPLED: Str = "pub fn same[D: dim](x: Tensor[F32, [1, D * 3]]) -> Tensor[F32, [1, D * 3]] { x }\n";
+const CLASS: Str = "classification";
+const PATCH: Str = "patch";
+const MINOR: Str = "minor";
+const MAJOR: Str = "major";
+const YIELDS_U64: Str = "pub gen fn one() -> u64 { yield 1; }\n";
+const YIELDS_TWICE: Str = "pub gen fn one() -> u64 { let n = 1u64; yield n; yield n; }\n";
+const INLINE_GEN: Str = "pub fn first() -> Option[u64] { let mut values = gen -> u64 { yield 1; }; (inout values).next() }\n";
+const MOVED_INLINE: Str = "// More space for the same declaration.\npub fn first() -> Option[u64] { let mut values = gen -> u64 { yield 1; }; (inout values).next() }\n";
+const METHOD: Str = "pub struct Reader { pub n: u64 }\nimpl Reader { pub fn size(in self) -> u64 { self.n } }\n";
+const NEW_METHOD: Str = "pub struct Reader { pub n: u64 }\nimpl Reader { pub fn size(in self) -> u32 { 0 } }\n";
+const RAW_SOURCE: Str = "pub fn r#sink(n: u64) -> u64 { n }\n";
+const RAW_CHANGE: Str = "pub fn r#sink(n: u64) -> u32 { 0 }\n";
+const YIELDS_U32: Str = "pub gen fn one() -> u32 { yield 1; }\n";
+const INFERRED_SQUARES: Str = "copy struct Span { lo: u64, hi: u64 }\nimpl Span {\n    gen fn each(self) -> u64 { for i in self.lo..self.hi { yield i; } }\n    gen fn squares(self) { for x in self.each() { yield x *% x; } }\n}\n";
+const EXPLICIT_SQUARES: Str = "copy struct Span { lo: u64, hi: u64 }\nimpl Span {\n    gen fn each(self) -> u64 { for i in self.lo..self.hi { yield i; } }\n    gen fn squares(self) -> u64 { for x in self.each() { yield x *% x; } }\n}\n";
+const BOOLEAN_SQUARES: Str = "copy struct Span { lo: u64, hi: u64 }\nimpl Span {\n    gen fn each(self) -> u64 { for i in self.lo..self.hi { yield i; } }\n    gen fn squares(self) { for x in self.each() { yield x == 0; } }\n}\n";
+const TICKET_ONCE: Str = "linear struct Ticket { amount: u64 }\nlinear gen fn tickets(sink last: Ticket) -> Ticket { yield last; }\n";
+const TICKET_TWICE: Str = "linear struct Ticket { amount: u64 }\nlinear gen fn tickets(sink last: Ticket) -> Ticket { yield Ticket { amount: 20 }; yield last; }\n";
+const TICKET_NUMBER: Str = "linear struct Ticket { amount: u64 }\nlinear gen fn tickets(sink last: Ticket) -> u64 { let Ticket { amount } = last; yield amount; }\n";
+const ROW_STREAM: Str = "gen fn ones[r: eff]() -> u64 eff [r] { yield 1; }\n";
+const ROW_STREAM_CHANGED: Str = "gen fn ones[r: eff]() -> u32 eff [r] { yield 1; }\n";
+const CALLBACK_STREAM: Str = "gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [r] { yield source(); }\n";
+const CALLBACK_STREAM_TWICE: Str = "gen fn readings[r: eff](source: copy fn() -> i64 eff [r]) -> i64 eff [r] { yield source(); yield source(); }\n";
+const SIGNED_SCORE: Str = "impl i64 { fn score(in self) -> i64 { self } }\n";
+const UNSIGNED_SCORE: Str = "impl i64 { fn score(in self) -> u64 { 0 } }\n";
+const HOLDER_ITEM: Str = "copy struct Holder[T: copy] { item: T }\nimpl [T: copy] Holder[T] {\n    gen fn again(self) -> T { yield self.item; }\n}\n";
+const HOLDER_RENAMED: Str = "copy struct Holder[U: copy] { item: U }\nimpl [U: copy] Holder[U] {\n    gen fn again(self) -> U { yield self.item; }\n}\n";
+const HOLDER_NUMBER: Str = "copy struct Holder[T: copy] { item: T }\nimpl [T: copy] Holder[T] {\n    gen fn again(self) -> u64 { yield 4; }\n}\n";
+const INHERITED_ARGUMENT: Str = "fn client[T: mod copy](in item: Holder[T]) -> Option[T] {\n    let observed = item.pick();\n    observed\n}\n";
+const ONLY_METHOD_PORTABLE: Str = "fn client[T: mod copy](in item: Holder[T]) -> Option[u64] {\n    let observed = Holder::pick[T, u64](in item);\n    observed\n}\n";
+const ONLY_IMPL_PORTABLE: Str = "fn client[T: mod copy](in item: Holder[u64]) -> Option[T] {\n    let observed = item.pick[u64, T]();\n    observed\n}\n";
+const METHOD_INHERITED: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy] Holder[T] {\n    pub fn pick[U: mod copy = T](in self) -> Option[U] { Option::None }\n}\n";
+const METHOD_FIXED: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy] Holder[T] {\n    pub fn pick[U: mod copy = u32](in self) -> Option[U] { Option::None }\n}\n";
+const METHOD_PORTABLE: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy] Holder[T] {\n    pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None }\n}\n";
+const IMPL_PORTABLE: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy + portable] Holder[T] {\n    pub fn pick[U: mod copy = T](in self) -> Option[U] { Option::None }\n}\n";
+const IMPL_WIDE: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy = u64] Holder[T] {\n    pub fn pick[U: mod copy = T](in self) -> Option[U] { Option::None }\n}\n";
+const IMPL_NARROW: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy = u32] Holder[T] {\n    pub fn pick[U: mod copy = T](in self) -> Option[U] { Option::None }\n}\n";
+const METHOD_CHAIN: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy] Holder[T] {\n    pub fn pick[U: mod copy = T, r: eff = [Fail[U]]](in self) -> Option[U] eff [r] { Option::None }\n}\n";
+const METHOD_CHAIN_RENAMED: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [W: mod copy] Holder[W] {\n    pub fn pick[V: mod copy = W, r: eff = [Fail[V]]](in self) -> Option[V] eff [r] { Option::None }\n}\n";
+const METHOD_CHAIN_FIXED_ROW: Str = "pub copy struct Holder[A: mod copy] { item: A }\nimpl [T: mod copy] Holder[T] {\n    pub fn pick[U: mod copy = T, r: eff = [Fail[u32]]](in self) -> Option[U] eff [r] { Option::None }\n}\n";
+const HOLDER_METHOD: Str = "copy struct Holder[T: copy] { item: T }\nimpl [T: copy] Holder[T] {\n    fn right[U: mod copy](in self, y: U) -> U where U: Ord { y }\n}\n";
+const METHOD_RENAMED: Str = "copy struct Holder[W: copy] { item: W }\nimpl [W: copy] Holder[W] {\n    fn right[V: mod copy](in self, y: V) -> V where V: Ord { y }\n}\n";
+const DISPLAY_IMPL: Str = "pub trait Display { fn label(in self) -> u64; }\npub struct Secret { payload: u64 }\nimpl Display for Secret { fn label(in self) -> u64 { 0 } }\n";
+const INTERNAL_IMPL: Str = "pub trait Display { fn label(in self) -> u64; }\nstruct Secret { payload: u64 }\nimpl Display for Secret { fn label(in self) -> u64 { 0 } }\n";
+const NO_INTERNAL_IMPL: Str = "pub trait Display { fn label(in self) -> u64; }\nstruct Secret { payload: u64 }\n";
+const DISPLAY_MODEL: Str = "pub trait Display { fn label(in self) -> u64; }\npub struct Secret { payload: u64 }\npub model Public: Display for Secret { fn label(in self) -> u64 { 0 } }\n";
+const NO_DISPLAY_MODEL: Str = "pub trait Display { fn label(in self) -> u64; }\npub struct Secret { payload: u64 }\n";
+const MESSAGE_EFFECT: Str = "effect Message { fn read() -> u64; }\n";
+const OTHER_EFFECT: Str = "effect Another { fn read() -> u64; }\n";
+const BORROWED_CALLBACK: Str = "pub fn apply[r: eff](in x: copy fn() -> u64 eff [r]) -> u64 eff [r] { x() }\n";
+const SCOPED_KEY: Str = "linear struct Key { code: u64 }\n";
+const TENSOR_LAYER: Str = "copy struct Layer[I: dim, O: dim] { weight: Tensor[F32, [I, O]] }\n";
+const INTERVAL: Str = "copy struct Interval[K: Ord] { lo: K, hi: K }\n";
+const ANSWER_CONSTANT: Str = "pub const ANSWER: u64 = 42;\n";
+const LOCAL_STREAM: Str = "trait Stream[T] { fn next(inout self) -> Option[T]; }\n";
+const STREAM_CLIENT: Str = "fn accepts[T: Stream[u64]](in value: T) {}\n";
+const REUSE_MOVED: Str = "E0303";
+const LOCAL_SECRET: Str = "pub copy struct Secret[T: mod copy] { value: T }\n";
+const LOCAL_BOX: Str = "pub copy struct Box[T: mod copy] { value: T }\n";
+const NO_PUBLIC_NAME: Str = "pub fn fallback() -> u64 { 0 }\n";
+const MISSING_MODEL: Str = "E0613";
+const REAP_BUDGET: Str = "E0407";
+const MISSING_IMPL: Str = "E0608";
+const MISSING_CAPABILITY: Str = "E0002";
+const REAP_RECEIPT: Str = "linear struct Receipt {\n    id: u64,\n    reap(sink self) eff [IoReap @<= 1] {\n        let Receipt { id } = self;\n    }\n}\n\nfn submit(id: u64) -> Receipt {\n    Receipt { id }\n}\n";
+const UNREAPED_RECEIPT: Str = "linear struct Receipt {\n    id: u64,\n}\n\nfn submit(id: u64) -> Receipt {\n    Receipt { id }\n}\n";
+const EXPENSIVE_RECEIPT: Str = "linear struct Receipt {\n    id: u64,\n    reap(sink self) eff [IoReap @<= 2] {\n        let Receipt { id } = self;\n    }\n}\n\nfn submit(id: u64) -> Receipt {\n    Receipt { id }\n}\n";
+const REAP_TICKET: Str = "linear struct Ticket {\n    id: u64,\n    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {\n        let Ticket { id } = self;\n    }\n}\n\nfn submit(escrow page: u64) -> Ticket {\n    Ticket { id: 7 }\n}\n";
+const REAP_REMOVED: Str = "linear struct Ticket {\n    id: u64,\n}\n\nfn submit(escrow page: u64) -> Ticket {\n    Ticket { id: 7 }\n}\n";
+const REAP_COST: Str = "linear struct Ticket {\n    id: u64,\n    reap(sink self, escrow page: u64) eff [IoReap @<= 2] {\n        let Ticket { id } = self;\n    }\n}\n\nfn submit(escrow page: u64) -> Ticket {\n    Ticket { id: 7 }\n}\n";
+const REAP_MIXED: Str = "linear struct Delivery {\n    id: u64,\n    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {\n        let Delivery { id } = self;\n    }\n}\n\nfn submit(id: u64, escrow page: u64) -> Delivery {\n    Delivery { id }\n}\n";
+const EXPENSIVE_MIXED: Str = "linear struct Delivery {\n    id: u64,\n    reap(sink self, escrow page: u64) eff [IoReap @<= 2] {\n        let Delivery { id } = self;\n    }\n}\n\nfn submit(id: u64, escrow page: u64) -> Delivery {\n    Delivery { id }\n}\n";
+const UNREAPED_MIXED: Str = "linear struct Delivery {\n    id: u64,\n}\n\nfn submit(id: u64, escrow page: u64) -> Delivery {\n    Delivery { id }\n}\n";
+const CAPABILITY_ALIAS: Str = "pub capability Fs = Ffi[os];\n";
+const ORDERED_PAIR: Str = "copy struct Pair[T: mod copy] {\n    a: T,\n    b: T,\n}\n\nimpl [T] Ord for Pair[T] {}\n";
+const UNORDERED_PAIR: Str = "copy struct Pair[T: mod copy] {\n    a: T,\n    b: T,\n}\n";
+const UNKNOWN_EFFECT: Str = "E0400";
+const UNKNOWN_VALUE: Str = "E0201";
+const UNKNOWN_TYPE: Str = "E0101";
+const RECEIPT: Str = "pub fn receipt(id: u64) -> u64 { id }\n";
+const RENAMED: Str = "pub fn receipt(value: u64) -> u64 { value }\n";
+const NARROWED: Str = "pub fn receipt(value: u32) -> u64 { 42 }\n";
+const FALLIBLE: Str = "pub fn receipt(id: u64) -> u64 eff [Fail[u32]] { id }\n";
+const CALL: Str = "fn main() -> u64 { receipt(42) }\n";
+const UNBOUND: Str = "fn main() -> u64 { missing(42) }\n";
+const CALLER_CHECK: Str = "caller_check";
+const CALLER_SOURCE: Str = "caller_source";
+const ABORT: Str = "E0402";
+const BASELINE_ACCEPTED: Str = "baseline_accepted";
+const CANDIDATE_ACCEPTED: Str = "candidate_accepted";
+const CODE: Str = "code";
+const EFFECT: Str = "E0401";
+const START: Str = "start";
+const END: Str = "end";
+const COMPARISON: Str = "comparison";
+const ACCEPTED: Str = "accepted";
+const ORIGINAL: Str = "copy struct Receipt { id: u64, total: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\n";
+const SWAPPED: Str = "copy struct Receipt { total: u64, id: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\n";
+const ADDED: Str = "copy struct Receipt { id: u64, total: u64 }\npub fn receipt_id(in r: Receipt) -> u64 { r.id }\npub fn amount(in r: Receipt) -> u64 { r.total }\n";
+const ISSUES: Str = "issues";
+const RULE: Str = "rule";
+const PATH: Str = "path";
+const ABI_BREAK: Str = "E0720";
+const ABI_TYPE: Str = "abi::Receipt";
+const ABI_CHECK: Str = "abi_check";
+const EVIDENCE: Str = "evidence";
+const EMBEDDED: Str = "embedded";
+const REPRODUCED: Str = "objects";
+const REBUILT: Str = "rebuilt";
+const BEFORE: Str = "baseline_symbols";
+const AFTER: Str = "candidate_symbols";
+const PRE: Str = "SV-Refine-Pre";
+const POST: Str = "SV-Refine-Post";
+const GRADE: Str = "SV-Grade";
+const FUNCTION: Str = "SV-Fn";
+const REJECT_TEN: Str = "Pass 10: u64; the old parameter admits this value but the new parameter rejects it.";
+const SIGNATURE: Str = "SV-Signature";
+const BOUNDED_TRAIT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, n: u64) -> u64 eff [Fuel @ <= 5] { n +% 1 }\n";
+const RAISED_TRAIT: Str = "pub trait Named { fn id(in self) -> u64; }\npub fn named[T: Named](x: T, n: u64) -> u64 eff [Fuel @ <= 6] { n +% 1 }\n";
+const EFFECT_ROW: Str = "SV-EffRow";
+const MODEL_BRAND: Str = "SV-ModelBrand";
+const WITNESS: Str = "caller_witness";
+const CEILING: Str = "pub fn answer() -> u64 eff [Stack @<= 384] {\n    42\n}\n";
+const RAISED: Str = "pub fn answer() -> u64 eff [Stack @<= 512] {\n    42\n}\n";
+const REDUCED: Str = "pub fn answer() -> u64 eff [Stack @<= 256] {\n    42\n}\n";
+const TOO_SMALL: Str = "pub fn answer() -> u64 eff [Stack @<= 1] {\n    42\n}\n";
+const REGION: Str = "pub fn answer() -> u64 eff [Region @ <= 384] { 42 }\n";
+const BIGGER_REGION: Str = "pub fn answer() -> u64 eff [Region @ <= 512] { 42 }\n";
+const TICK: Str = "pub fn bill(n: u64) -> u64 eff [ConstTime @ == 1] { n +% 1 }\n";
+const TWO_TICKS: Str = "pub fn bill(n: u64) -> u64 eff [ConstTime @ == 2] { (n +% 1) +% 1 }\n";
+const METERED: Str = "pub fn bill(n: u64) -> u64 eff [Fuel @ == 1] { n +% 1 }\n";
+const BOUNDED: Str = "pub fn bill(n: u64) -> u64 eff [Fuel @ <= 1] { n +% 1 }\n";
+const AFFINE_FUEL: Str = "pub fn bill(n: u8) -> u8 eff [Fuel @ <= 2 * n + 1] { n }\n";
+const AFFINE_RENAMED: Str = "pub fn bill(other: u8) -> u8 eff [Fuel @ <= 1 + other * 2] { other }\n";
+const AFFINE_SMALL: Str = "pub fn bill(n: u8) -> u8 eff [Fuel @ <= n + 1] { n }\n";
+const FUEL_LIMIT: Str = "pub fn bill(n: u8) -> u8 eff [Fuel @ <= 511] { n }\n";
+const FUEL_SHORT: Str = "pub fn bill(n: u8) -> u8 eff [Fuel @ <= 510] { n }\n";
+const COUNT_STEPS: Str = "pub fn count(n: u32) -> u64 eff [Fuel @ == 3 * n + 1] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }\n";
+const INFERRED_STEPS: Str = "pub fn count(n: u32) -> u64 eff [Fuel @ exact] { if n == 0 { 0 } else { count(n -% 1) +% 1 } }\n";
+const FEWER_STEPS: Str = "pub fn count(n: u32) -> u64 eff [Fuel @ exact] { if n == 0 { 0 } else { count(n -% 1) } }\n";
+const LENGTH_FUEL: Str = "pub fn bill(in xs: Slice[u8]) -> u64 eff [Fuel @ <= xs.len() + 2] { 0 }\n";
+const LONGER_FUEL: Str = "pub fn bill(in xs: Slice[u8]) -> u64 eff [Fuel @ <= xs.len() + 3] { 0 }\n";
+const FIXED_FUEL: Str = "pub fn bill(in xs: Slice[u8]) -> u64 eff [Fuel @ <= 15] { 0 }\n";
+const LINEAR_PULSE: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= (5 * n, 3 * n)] { n }\n";
+const WORK_SPAN: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= (5, 3)] { n }\n";
+const TOTAL_WORK: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= 5] { n }\n";
+const TALLER: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= (4, 4)] { n }\n";
+const WIDER: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= (6, 2)] { n }\n";
+const COMBINED: Str = "pub fn bill(n: u8) -> u8 eff [Pulse @ <= (5 * n, 3 * n), Fail[u32], Fuel @ <= 2 * n + 1] { n }\n";
+const REORDERED: Str = "pub fn bill(n: u8) -> u8 eff [Fuel @ <= 2 * n + 1, Fail[u32], Pulse @ <= (5 * n, 3 * n)] { n }\n";
+const EVEN_FUEL: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= n] where (n & 1) == 0 { n }\n";
+const FOUR_FUEL: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= n] where (n & 3) == 0 { n }\n";
+const EIGHT_FUEL: Str = "pub fn choose(n: u8) -> u8 eff [Fuel @ <= 2 * n] where n <= 8 { n }\n";
+const FIVE_FUEL: Str = "pub fn choose(n: u8) -> u8 eff [Fuel @ <= 2 * n] where n <= 5 { n }\n";
+const STEPS_FUEL: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= n] where n >= 5 { n }\n";
+const SEVEN_STEPS: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= n] where n >= 7 { n }\n";
+const FREE_EVEN: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= 0] where (n & 1) == 0 { n }\n";
+const SMALL_EVEN: Str = "pub fn choose(n: u8) -> u8 eff [Fuel @ <= n] where (n & 1) == 0 { n }\n";
+const BIG_EVEN: Str = "pub fn choose(n: u8) -> u8 eff [Fuel @ <= 2 * n] where (n & 1) == 0 { n }\n";
+const MORE_EIGHT: Str = "pub fn choose(n: u8) -> u8 eff [Fuel @ <= 3 * n] where n <= 8 { n }\n";
+const FREE_STEPS: Str = "pub fn choose(n: u64) -> u64 eff [Fuel @ <= 0] where n >= 5 { n }\n";
+const BOUND_INPUT: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, n: u32) -> u32 eff [Fuel @ <= n + 1] { n }\n";
+const BOUND_RAISED: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, n: u32) -> u32 eff [Fuel @ <= n + 2] { n }\n";
+const BOUND_EXACT: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, n: u32) -> u32 eff [Fuel @ exact] { n +% 1 }\n";
+const BOUND_CHARGED: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, n: u32) -> u32 eff [Fuel @ == 2] { n +% 1 +% 1 }\n";
+const BOUND_SPAN: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, in xs: Slice[u8]) -> u32 eff [Pulse @ <= (xs.len() + 3, xs.len() + 1)] { 0 }\n";
+const BOUND_PATH: Str = "pub trait Shape { fn area(in self) -> u64; }\npub fn bill[T: Shape](in x: T, in xs: Slice[u8]) -> u32 eff [Pulse @ <= (xs.len() + 3, xs.len() + 2)] { 0 }\n";
+const CHUNK_BUDGET: Str = "use @vesper-std/core::pulse::Pulse;\nuse @vesper-std/collections::sek::SeqSnap;\npub fn bill(in xs: SeqSnap[u8]) -> u64 eff [Pulse @ <= (xs.len() + 1, 2)] { 0 }\n";
+const CHUNK_MORE: Str = "use @vesper-std/core::pulse::Pulse;\nuse @vesper-std/collections::sek::SeqSnap;\npub fn bill(in xs: SeqSnap[u8]) -> u64 eff [Pulse @ <= (xs.len() + 2, 2)] { 0 }\n";
+const COLLECTIONS_DEP: Str = "[dependencies]\n\"@vesper-std/collections\" = { version = \"^0.1\", path = \"";
+const COLLECTIONS_PATH: Str = "/packages/vesper-std/collections\" }\n";
+const CORE_DEP: Str = "\"@vesper-std/core\" = { version = \"^0.1\", path = \"";
+const CORE_PATH: Str = "/packages/vesper-std/core\" }\n";
+const COLLECTIONS_EFFECTS: Str = "\"Fail\", \"Alloc\"";
+const NO_METER: Str = "pub fn bill(n: u64) -> u64 eff [] { n +% 1 }\n";
+const CANONICAL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn receipt(id: u64) -> u64 { id }\n";
+const REBRANDED: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = ReverseOrd] {\n    key: K,\n    val: V,\n}\n\npub fn receipt(id: u64) -> u64 { id }\n";
+const PURE: Str = "pub fn answer() -> u64 eff [] {\n    42\n}\n";
+const IMPLICIT: Str = "pub fn answer() -> u64 {\n    42\n}\n";
+const PAGE: Str = "pub fn page(n: u64) -> u64\n    requires n >= 1\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const RESTRICT: Str = "pub fn page(n: u64) -> u64\n    requires n >= 10\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const RELAX: Str = "pub fn page(n: u64) -> u64\n    requires n <= 100\n    ensures result <= n\n{\n    n\n}\n";
+const CAP: Str = "pub fn page(n: u64) -> u64\n    requires n >= 1\n    requires n <= 100\n    ensures result <= 80\n{ 1 }\n";
+const POSITIVE: Str = "pub fn choose(n: u64) -> u64\n    requires n >= 1\n    ensures result <= n\n{ 1 }\n";
+const OR_ZERO: Str = "pub fn choose(n: u64) -> u64\n    ensures result <= n || n == 0\n{ 1 }\n";
+const LE_TEN: Str = "pub fn choose(n: u64) -> u64 where n <= 10 { n }\n";
+const OFFSET: Str = "pub fn choose(n: u64) -> u64 where n + 1 <= 10 { n }\n";
+const GUARDED: Str = "pub fn choose(n: u64) -> u64 where n == 0 || n - 1 <= 10 { n }\n";
+const EVEN: Str = "pub fn choose(n: u64) -> u64 where (n & 1) == 0 { n }\n";
+const DIVISIBLE_BY_FOUR: Str = "pub fn choose(n: u64) -> u64 where (n & 3) == 0 { n }\n";
+const REMAINDER: Str = "pub fn choose(n: u64) -> u64 where n % 2 == 0 { n }\n";
+const EVEN_RESULT: Str = "pub fn choose(n: u64) -> {v: u64 | (v & 1) == 0} { n & 0 }\n";
+const ANY_RESULT: Str = "pub fn choose(n: u64) -> u64 { n }\n";
+const EVEN_UPDATE: Str = "pub fn write(inout x: {n:u64 | (n & 1) == 0} ~> {n:u64 | (n & 1) == 0}) { x = 2; }\n";
+const ANY_UPDATE: Str = "pub fn write(inout x: {n:u64 | (n & 1) == 0} ~> u64) { x = 3; }\n";
+const MULTIPLY: Str = "pub fn choose(n: u64) -> u64 where 2 * n <= 20 { n }\n";
+const WRAPPING: Str = "pub fn choose(n: u8) -> u8 where n +% 1 < 10 { n }\n";
+const BELOW_NINE: Str = "pub fn choose(n: u8) -> u8 where n < 9 { n }\n";
+const UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 40 } ~> { n: u64 | n <= 50 }) { x = 42; }\n";
+const SAFE_UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 50 } ~> { n: u64 | n <= 45 }) { x = 42; }\n";
+const LOSE_UPDATE: Str = "pub fn write(inout x: { n: u64 | n <= 50 } ~> { n: u64 | n <= 60 }) { x = 42; }\n";
+const OUT: Str = "pub fn write(out x: u64) { x = 42; }\n";
+const TIGHT_OUT: Str = "pub fn write(out x: { n: u64 | n <= 40 }) { x = 35; }\n";
+const PORTABLE: Str = "pub copy struct Payload { id: u64 }\npub fn make() -> Payload { Payload { id: 0 } }\n";
+const PINNED_MODE: Str = "pub copy + pinned struct Payload { id: u64 }\npub fn make() -> Payload { Payload { id: 0 } }\n";
+const MODEL: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64]) -> u64 {\n    t.val\n}\n";
+const EXPLICIT: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64, Canonical[Ord, u64]]) -> u64 {\n    t.val\n}\n";
+const REVERSE: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = Canonical[Ord, K]] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64, ReverseOrd]) -> u64 {\n    t.val\n}\n";
+const NEW_DEFAULT: Str = "pub model ReverseOrd: Ord for u64 {\n    fn cmp(in self, in other: u64) -> Ordering {\n        other.cmp(in self)\n    }\n}\n\npub struct MiniTree[K, V, M = ReverseOrd] {\n    key: K,\n    val: V,\n}\n\npub fn read_tree(in t: MiniTree[u64, u64]) -> u64 {\n    t.val\n}\n";
+
+const SWAP_PORTABLE: Str = "pub linear effect Swap[T: mod portable] { fn swap(sink value: T) -> T; }\n";
+const SWAP_PINNED: Str = "pub linear effect Swap[T: mod pinned] { fn swap(sink value: T) -> T; }\n";
+const QUESTION: Str = "pub effect Ask { fn ask() -> u64; }\n";
+const RESUME_ONCE: Str = "pub linear effect Ask { fn ask() -> u64; }\n";
+const MORE_OPS: Str = "pub effect Ask { fn ask() -> u64; fn next(x: u64) -> i64; }\n";
+const WIDE_RESULT: Str = "pub effect Ask { fn ask() -> i64; }\n";
+const CHOICE: Str = "pub enum Color { Red, Green(u64) }\n";
+const MORE_CHOICES: Str = "pub enum Color { Red, Green(u64), Blue }\n";
+const CONSUME: Str = "pub linear struct Job { id: u64 }\npub fn done(sink value: Job) -> u64 { let Job { id } = value; id }\n";
+const BORROW: Str = "pub linear struct Job { id: u64 }\npub fn done(in value: Job) -> u64 { value.id }\n";
+const LOCAL_BOUND: Str = "pub fn keep[T: mod linear + portable + uncontended + unordered](sink value: T) -> T { value }\n";
+const LOCAL_COPY: Str = "pub fn keep[T: mod copy + portable + uncontended](sink value: T) -> T { value }\n";
+const ORDERED_BOUND: Str = "pub fn keep[T: mod linear + lifo](sink value: T) -> T { value }\n";
+const ANY_BOUND: Str = "pub fn keep[T: mod linear](sink value: T) -> T { value }\n";
+const COPY_BOUND: Str = "pub fn keep[T: mod copy](sink value: T) -> T { value }\n";
+const ONE_FIELD: Str = "pub struct State { n: u64, m: u64 }\npub fn update(inout s.n: State) { s.n = 2; }\n";
+const BRANCH_FIELDS: Str = "pub struct State { n: u64, m: u64 }\npub fn update(s.{inout m, inout n}: State) { s.n = 2; }\n";
+const WHOLE_CALL: Str = "fn probe(inout s: State) { update(inout s); }\n";
+const TREE_CALL: Str = "fn probe(inout s: State) { update(inout s.{n, m}); }\n";
+const CALLER_RULE: Str = "SV-Caller";
+const BOTH_FIELDS: Str = "pub struct State { n: u64, m: u64 }\npub fn update(inout s.{n, m}: State) { s.n = 2; }\n";
+const CALLBACK: Str = "pub fn apply(f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const OWN_CALLBACK: Str = "pub fn apply(sink f: fn(u64) -> u64 eff [], x: u64) -> u64 { f(x) }\n";
+const OPEN_ROW: Str = "pub fn run[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [r] { f() }\n";
+const CLOSED_ROW: Str = "pub fn run(sink f: fn() -> i64 eff []) -> i64 eff [] { f() }\n";
+const ROW_BOUND: Str = "pub fn run[T: mod affine, r: eff](sink f: fn() -> T eff [r]) -> T eff [r] { f() }\n";
+const ROW_COPY: Str = "pub fn run[T: mod copy, r: eff](sink f: fn() -> T eff [r]) -> T eff [r] { f() }\n";
+const LINEAR: Str = "E0302";
+const CLAUSES: Str = "E0405";
+const RESULT_TYPE: Str = "E0200";
+const EXHAUSTIVE: Str = "E0212";
+const GENERIC: Str = "E0205";
+const MODE_REQUIREMENT: Str = "E1596";
+const RELEASE_ORDER: Str = "E0315";
+const ARGUMENT: Str = "E0308";
+const DIMENSION: Str = "E0763";
+const TRAIT_ROW: Str = "E0604";
+const GRADE_ERROR: Str = "E1594";
+const COLLISION: Str = "E0605";
+const DESTRUCTURE: Str = "E0210";
+const PROJECTION: Str = "E0410";
+const REFINEMENT: Str = "E1599";
+
+fn passes(in p: Project, in command: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match run(in p, in command) {
+        Option::Some(output) => exited(in output, true),
+        Option::None => false,
+    }
+}
+
+fn classified(in p: Project, in command: Str, in expected: Str, ok: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    match report(in p, in command, ok) {
+        Option::Some(doc) => matches(in doc, root(in doc), in CLASS, in expected),
+        Option::None => false,
+    }
+}
+
+fn rejected_at_call(in doc: Doc, top: Node) -> bool {
+    let check = unique_field(in doc, top, in CALLER_CHECK);
+    matches(in doc, top, in CLASS, in MAJOR)
+        && is_true(in doc, unique_field(in doc, check, in BASELINE_ACCEPTED))
+        && !is_true(in doc, unique_field(in doc, check, in CANDIDATE_ACCEPTED))
+        && matches(in doc, check, in CODE, in EFFECT)
+        && u64_value(in doc, unique_field(in doc, check, in START)) == Option::Some(19)
+        && u64_value(in doc, unique_field(in doc, check, in END)) == Option::Some(30)
+}
+
+// Check the generated source verbatim. It must be accepted by the old
+// library and rejected at the call by the candidate.
+fn replay(in p: Project, in doc: Doc, index: u64, in command: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let issues = unique_field(in doc, root(in doc), in ISSUES);
+    let source = unique_field(in doc, item(in doc, issues, index), in CALLER_SOURCE);
+    if kind(in doc, source) != STRING {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, source);
+    let path = join(in p.work.as_str(), in CLIENT);
+    write(in path.as_str(), in text.as_slice());
+    rejected_caller(in p, in command, in expected)
+}
+
+fn rejected_caller(in p: Project, in command: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(result) = report(in p, in command, false) else {
+        return false;
+    };
+    let check = unique_field(in result, root(in result), in CALLER_CHECK);
+    is_true(in result, unique_field(in result, check, in BASELINE_ACCEPTED))
+        && !is_true(in result, unique_field(in result, check, in CANDIDATE_ACCEPTED))
+        && matches(in result, check, in CODE, in expected)
+}
+
+pub fn caller(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in RECEIPT);
+    put(in p, in NEXT, in RECEIPT);
+    put(in p, in CLIENT, in CALL);
+    let Option::Some(kept) = report(in p, in CHECK, true) else {
+        return false;
+    };
+    let check = unique_field(in kept, root(in kept), in CALLER_CHECK);
+    if !is_true(in kept, unique_field(in kept, check, in CANDIDATE_ACCEPTED)) {
+        return false;
+    }
+    put(in p, in NEXT, in FALLIBLE);
+    let Option::Some(broken) = report(in p, in CHECK, false) else {
+        return false;
+    };
+    let Option::Some(release) = report(in p, in RELEASE, true) else {
+        return false;
+    };
+    if !rejected_at_call(in broken, root(in broken))
+        || !rejected_at_call(in release, unique_field(in release, root(in release), in COMPARISON))
+        || !is_true(in release, unique_field(in release, root(in release), in ACCEPTED))
+        || !passes(in p, in EMIT)
+        || !complains(in p, in UNPINNED, in "requires --source-baseline and --source-candidate")
+        || !complains(in p, in PINNED, in "source does not match the supplied interface")
+    {
+        return false;
+    }
+    if !replay(in p, in broken, 0, in CHECK, in EFFECT)
+        || !replay(in p, in broken, 1, in CHECK, in ABORT)
+    {
+        return false;
+    }
+    put(in p, in CLIENT, in UNBOUND);
+    if !complains(in p, in CHECK, in "caller does not check against the baseline") {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "\"Fail\"", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "\"Fail\"", in "");
+    put(in p, in "before/src/lib.ves", in RECEIPT);
+    put(in p, in "after/src/lib.ves", in RECEIPT);
+    put(in p, in CLIENT, in IMPORTING);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in FALLIBLE);
+    let Option::Some(rejected) = report(in p, in CHECK_PACKAGE, false) else {
+        return false;
+    };
+    let call = unique_field(in rejected, root(in rejected), in CALLER_CHECK);
+    if !(matches(in rejected, root(in rejected), in CLASS, in MAJOR)
+        && matches(in rejected, call, in CODE, in EFFECT)
+        && is_true(in rejected, unique_field(in rejected, call, in BASELINE_ACCEPTED))
+        && !is_true(in rejected, unique_field(in rejected, call, in CANDIDATE_ACCEPTED))
+        && replay(in p, in rejected, 0, in CHECK_PACKAGE, in EFFECT))
+    {
+        return false;
+    }
+    put(in p, in "before/src/lib.ves", in YIELDS_U64);
+    put(in p, in "after/src/lib.ves", in YIELDS_U32);
+    let Option::Some(generator) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    replay(in p, in generator, 0, in CHECK_PACKAGE, in RESULT_TYPE)
+}
+
+fn includes_rule(in doc: Doc, in rule: Str) -> bool {
+    let issues = unique_field(in doc, root(in doc), in ISSUES);
+    for i in 0..items(in doc, issues) {
+        if matches(in doc, item(in doc, issues, i), in RULE, in rule) {
+            return true;
+        }
+    }
+    false
+}
+
+// The client names a transitive dependency. It keeps that import when the
+// candidate drops its dependency, and sees any replacement the candidate uses.
+pub fn imports(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    for dir in ["before/src", "after/src", "tokens/src", "changed/src", "middle/src"] {
+        create_dir_all(in join(in p.work.as_str(), in dir).as_str());
+    }
+    put(in p, in "tokens/Loom.toml", in TOKEN_PACKAGE);
+    put(in p, in "tokens/src/lib.ves", in TOKEN);
+    put(in p, in "changed/Loom.toml", in TOKEN_PACKAGE);
+    put(in p, in "changed/src/lib.ves", in RENAMED_FIELD);
+    put(in p, in "middle/Loom.toml", in MIDDLE_PACKAGE);
+    put(in p, in "middle/src/lib.ves", in RECEIPT);
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in USE_MIDDLE);
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in "");
+    put(in p, in "before/src/lib.ves", in RECEIPT);
+    put(in p, in "after/src/lib.ves", in RECEIPT);
+    put(in p, in CLIENT, in TOKEN_CLIENT);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in USE_CHANGED);
+    let Option::Some(changed) = report(in p, in CHECK_PACKAGE, false) else {
+        return false;
+    };
+    let check = unique_field(in changed, root(in changed), in CALLER_CHECK);
+    matches(in changed, root(in changed), in CLASS, in MAJOR)
+        && includes_rule(in changed, in CALLER_RULE)
+        && is_true(in changed, unique_field(in changed, check, in BASELINE_ACCEPTED))
+        && !is_true(in changed, unique_field(in changed, check, in CANDIDATE_ACCEPTED))
+        && matches(in changed, check, in CODE, in MISSING_FIELD)
+}
+
+pub fn variants(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.1.0", in "", in "");
+    put(in p, in "before/src/lib.ves", in OPEN_SHAPE);
+    put(in p, in "after/src/lib.ves", in MORE_SHAPES);
+    put(in p, in CLIENT, in SAMPLE_SHAPE);
+    if !classified(in p, in CHECK_PACKAGE, in MINOR, true) {
+        return false;
+    }
+    put(in p, in CLIENT, in MATCH_ALL);
+    if !complains(in p, in CHECK_PACKAGE, in "caller does not check against the baseline") {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in REORDERED_PAYLOAD);
+    if !classified(in p, in COMPARE_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in RENAMED_PAYLOAD);
+    let Option::Some(renamed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !includes_rule(in renamed, in SHAPE_RULE)
+        || !replay(in p, in renamed, 0, in CHECK_PACKAGE, in PATTERN)
+    {
+        return false;
+    }
+    put(in p, in "before/src/lib.ves", in CLOSED_SHAPE);
+    put(in p, in "after/src/lib.ves", in CLOSED_ADDED);
+    let Option::Some(added) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !replay(in p, in added, 0, in CHECK_PACKAGE, in EXHAUSTIVE) {
+        return false;
+    }
+    put(in p, in BASE, in PARAM_SHAPE);
+    if !change(in p, in PARAM_EXTENDED, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in BOUND_SHAPE);
+    change(in p, in CLOSED_BOUND, in MAJOR, false)
+}
+
+// Two modules each export Display and Secret. Only views loses an
+// implementation. The example must identify both declarations there.
+pub fn scoped_models(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.1.0", in "", in "");
+    put(in p, in "before/src/lib.ves", in NO_PUBLIC_NAME);
+    put(in p, in "after/src/lib.ves", in NO_PUBLIC_NAME);
+    put(in p, in "before/src/other.ves", in NO_DISPLAY_MODEL);
+    put(in p, in "after/src/other.ves", in NO_DISPLAY_MODEL);
+    put(in p, in "before/src/views.ves", in DISPLAY_IMPL);
+    put(in p, in "after/src/views.ves", in NO_DISPLAY_MODEL);
+    let Option::Some(missing) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !replay(in p, in missing, 0, in CHECK_PACKAGE, in MISSING_IMPL) {
+        return false;
+    }
+    put(in p, in "before/src/views.ves", in DISPLAY_MODEL);
+    let Option::Some(named) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !replay(in p, in named, 0, in CHECK_PACKAGE, in MISSING_IMPORT) {
+        return false;
+    }
+    // The conformance remains observable through type inference, but the
+    // client cannot write the name of a private type in a parameter.
+    put(in p, in "before/src/views.ves", in INTERNAL_IMPL);
+    put(in p, in "after/src/views.ves", in NO_INTERNAL_IMPL);
+    let Option::Some(hidden) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !described_only(in hidden) {
+        return false;
+    }
+    put(in p, in "before/src/views.ves", in NO_PUBLIC_NAME);
+    put(in p, in "after/src/views.ves", in NO_PUBLIC_NAME);
+    put(in p, in "before/src/lib.ves", in INTERNAL_IMPL);
+    put(in p, in "after/src/lib.ves", in NO_INTERNAL_IMPL);
+    let Option::Some(local) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    described_only(in local)
+}
+
+fn described_only(in doc: Doc) -> bool {
+    let issues = unique_field(in doc, root(in doc), in ISSUES);
+    let issue = item(in doc, issues, 0);
+    matches(in doc, root(in doc), in CLASS, in MAJOR)
+        && kind(in doc, unique_field(in doc, issue, in CALLER_SOURCE)) != STRING
+}
+
+// A wrapper can export reset even when it cannot name Counter. The
+// two keywords in the package name must still resolve to its Loom ID.
+pub fn opaque_arguments(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    put(in p, in "before/Loom.toml", in KEYWORD_PACKAGE);
+    put(in p, in "after/Loom.toml", in KEYWORD_PACKAGE);
+    put(in p, in "before/src/lib.ves", in HIDDEN_ARGUMENT);
+    put(in p, in "after/src/lib.ves", in NO_PUBLIC_NAME);
+    let Option::Some(removed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    matches(in removed, root(in removed), in CLASS, in MAJOR)
+        && replay(in p, in removed, 0, in CHECK_PACKAGE, in MISSING_IMPORT)
+}
+
+// Changing a private sys constant changes the implementation of read_limit.
+// Once the module is public a client can import the constant directly.
+pub fn module_visibility(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in PRIVATE_SYS);
+    manifest_at(in p, in "after/Loom.toml", in "1.1.0", in "", in PRIVATE_SYS);
+    put(in p, in "before/src/lib.ves", in LIMITS_SRC);
+    put(in p, in "after/src/lib.ves", in LIMITS_SRC);
+    put(in p, in "before/limits.vsys", in LIMIT_SEVEN);
+    put(in p, in "after/limits.vsys", in LIMIT_EIGHT);
+    put(in p, in CLIENT, in READ_LIMIT);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    manifest_at(in p, in "after/Loom.toml", in "1.1.0", in "", in PUBLIC_SYS);
+    if !classified(in p, in COMPARE_PACKAGE, in MINOR, true) {
+        return false;
+    }
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in PUBLIC_SYS);
+    if !classified(in p, in COMPARE_PACKAGE, in MAJOR, false) {
+        return false;
+    }
+    manifest_at(in p, in "after/Loom.toml", in "1.1.0", in "", in PRIVATE_SYS);
+    put(in p, in "after/limits.vsys", in LIMIT_SEVEN);
+    let Option::Some(removed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    matches(in removed, root(in removed), in CLASS, in MAJOR)
+        && replay(in p, in removed, 0, in CHECK_PACKAGE, in PRIVATE_MODULE)
+}
+
+// Select each directory explicitly so the test covers non-host sources
+// regardless of the machine running it.
+pub fn cross_target(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src-windows").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src-macos").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "\"Fail\"", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "\"Fail\"", in "");
+    put(in p, in "before/src/lib.ves", in RECEIPT);
+    put(in p, in "after/src/lib.ves", in RENAMED);
+    put(in p, in "after/src-windows/lib.ves", in FALLIBLE);
+    put(in p, in "after/src-macos/lib.ves", in FALLIBLE);
+    put(in p, in CLIENT, in IMPORTING);
+    let Option::Some(windows) = report(in p, in TARGET_WINDOWS, false) else {
+        return false;
+    };
+    let caller = unique_field(in windows, root(in windows), in CALLER_CHECK);
+    matches(in windows, root(in windows), in CLASS, in MAJOR)
+        && includes_rule(in windows, in EFFECT_ROW)
+        && includes_rule(in windows, in ABI_BREAK)
+        && matches(in windows, caller, in CODE, in EFFECT)
+        && is_true(in windows, unique_field(in windows, caller, in BASELINE_ACCEPTED))
+        && !is_true(in windows, unique_field(in windows, caller, in CANDIDATE_ACCEPTED))
+        && classified(in p, in TARGET_SOURCE, in MAJOR, false)
+        && classified(in p, in TARGET_INTEL_MAC, in MAJOR, false)
+        && complains(in p, in INVALID_TARGET, in "unsupported source target")
+        && classified(in p, in TARGET_LINUX, in PATCH, true)
+}
+
+fn demonstrates(in p: Project, in old: Str, in new: Str, in expected: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    put(in p, in NEXT, in new);
+    let Option::Some(broken) = report(in p, in COMPARE, false) else {
+        return false;
+    };
+    matches(in broken, root(in broken), in CLASS, in MAJOR)
+        && replay(in p, in broken, 0, in CHECK, in expected)
+}
+
+// Constants can be used as patterns and array lengths. A type alias
+// can replace its target in an old signature at any instantiation.
+pub fn declarations(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in CONST_SIZE);
+    if !change(in p, in CONST_FOLDED, in PATCH, true)
+        || !change(in p, in CONST_PRIVATE, in MAJOR, false)
+        || !change(in p, in CONST_REMOVED, in MAJOR, false)
+        || !demonstrates(in p, in CONST_SIZE, in CONST_NEW, in REFINEMENT)
+        || !demonstrates(in p, in CONST_YES, in CONST_NO, in EXHAUSTIVE)
+        || !demonstrates(in p, in VALUE_ENUM, in VALUE_CHANGED, in REFINEMENT)
+    {
+        return false;
+    }
+    put(in p, in BASE, in ALIAS);
+    if !change(in p, in ALIAS_CHAIN, in PATCH, true)
+        || !demonstrates(in p, in ALIAS, in REDEFINED, in RESULT_TYPE)
+    {
+        return false;
+    }
+    put(in p, in BASE, in ALIAS_PAIR);
+    if !change(in p, in ALIAS_RENAME, in PATCH, true)
+        || !demonstrates(in p, in ALIAS_PAIR, in ALIAS_MIXED, in RESULT_TYPE)
+    {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "", in "");
+    put(in p, in "before/src/lib.ves", in CONST_SIZE);
+    put(in p, in "after/src/lib.ves", in CONST_NEW);
+    let Option::Some(edited) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !replay(in p, in edited, 0, in CHECK_PACKAGE, in REFINEMENT) {
+        return false;
+    }
+    put(in p, in "before/src/lib.ves", in VALUE_ENUM);
+    put(in p, in "after/src/lib.ves", in VALUE_CHANGED);
+    let Option::Some(members) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !replay(in p, in members, 0, in CHECK_PACKAGE, in REFINEMENT) {
+        return false;
+    }
+    // Without a root re-export the same caller must import meta::State.
+    put(in p, in "before/src/lib.ves", in LOCAL_STATE);
+    put(in p, in "after/src/lib.ves", in LOCAL_STATE);
+    put(in p, in "before/src/meta.ves", in VALUE_ENUM);
+    put(in p, in "after/src/meta.ves", in VALUE_CHANGED);
+    let Option::Some(nested) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    replay(in p, in nested, 0, in CHECK_PACKAGE, in REFINEMENT)
+}
+
+pub fn examples(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in BOTH_FIELDS);
+    if !change(in p, in BRANCH_FIELDS, in PATCH, true)
+        || !change(in p, in ONE_FIELD, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in CLIENT, in WHOLE_CALL);
+    if !classified(in p, in CHECK, in MINOR, true) {
+        return false;
+    }
+    put(in p, in CLIENT, in TREE_CALL);
+    let Option::Some(projected) = report(in p, in CHECK, false) else {
+        return false;
+    };
+    let check = unique_field(in projected, root(in projected), in CALLER_CHECK);
+    matches(in projected, root(in projected), in CLASS, in MAJOR)
+        && includes_rule(in projected, in CALLER_RULE)
+        && matches(in projected, check, in CODE, in ARGUMENT)
+        && demonstrates(in p, in ONE_FIELD, in BOTH_FIELDS, in PROJECTION)
+        && demonstrates(in p, in QUESTION, in RESUME_ONCE, in LINEAR)
+        && demonstrates(in p, in RESUME_ONCE, in QUESTION, in ABORT)
+        && demonstrates(in p, in QUESTION, in MORE_OPS, in CLAUSES)
+        && demonstrates(in p, in QUESTION, in WIDE_RESULT, in RESULT_TYPE)
+        && demonstrates(in p, in CHOICE, in MORE_CHOICES, in EXHAUSTIVE)
+        && demonstrates(in p, in ANY_BOUND, in COPY_BOUND, in GENERIC)
+        && demonstrates(in p, in LOCAL_BOUND, in LOCAL_COPY, in GENERIC)
+        && demonstrates(in p, in ORDERED_BOUND, in ANY_BOUND, in RELEASE_ORDER)
+        && demonstrates(in p, in CALLBACK, in OWN_CALLBACK, in ARGUMENT)
+        && demonstrates(in p, in OPEN_ROW, in CLOSED_ROW, in GENERIC)
+        && demonstrates(in p, in ROW_BOUND, in ROW_COPY, in GENERIC)
+        && demonstrates(in p, in CONSUME, in BORROW, in ARGUMENT)
+        && demonstrates(in p, in LE_TEN, in OFFSET, in REFINEMENT)
+        && demonstrates(in p, in EVEN, in DIVISIBLE_BY_FOUR, in REFINEMENT)
+        && demonstrates(in p, in EVEN_RESULT, in ANY_RESULT, in REFINEMENT)
+        && demonstrates(in p, in EVEN_UPDATE, in ANY_UPDATE, in REFINEMENT)
+        && demonstrates(in p, in WRAPPING, in BELOW_NINE, in REFINEMENT)
+        && demonstrates(in p, in UPDATE, in LOSE_UPDATE, in REFINEMENT)
+        && demonstrates(in p, in MODEL, in NEW_DEFAULT, in RESULT_TYPE)
+        && demonstrates(in p, in BOUNDED_TRAIT, in RAISED_TRAIT, in GRADE_ERROR)
+        && demonstrates(in p, in ONCE, in BLANKET, in COLLISION)
+        && demonstrates(in p, in ONCE, in GROWN, in DESTRUCTURE)
+}
+
+fn evidence(in doc: Doc, in kind: Str) -> bool {
+    let check = unique_field(in doc, root(in doc), in ABI_CHECK);
+    matches(in doc, check, in EVIDENCE, in kind)
+        && u64_value(in doc, unique_field(in doc, check, in BEFORE)) == Option::Some(1)
+        && u64_value(in doc, unique_field(in doc, check, in AFTER)) == Option::Some(1)
+}
+
+fn object_pair(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    if !passes(in p, in EMBED_NEW)
+        || !complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
+        || !passes(in p, in EMBED_OLD)
+        || !classified(in p, in REBUILD, in PATCH, true)
+    {
+        return false;
+    }
+    let Option::Some(same) = report(in p, in OBJECTS, true) else {
+        return false;
+    };
+    if !matches(in same, root(in same), in CLASS, in PATCH) || !evidence(in same, in EMBEDDED) {
+        return false;
+    }
+    let original = read(in join(in p.work.as_str(), in NEW_OBJECT).as_str());
+    write(in join(in p.work.as_str(), in LIBRARY).as_str(), in original.as_slice());
+    write(in join(in p.work.as_str(), in BARE).as_str(), in original.as_slice());
+    if !classified(in p, in LIBRARIES, in PATCH, true)
+        || !classified(in p, in PIN_LIBRARIES, in PATCH, true)
+    {
+        return false;
+    }
+    put(in p, in NEXT, in SWAPPED);
+    if !passes(in p, in EMBED_NEW) || !classified(in p, in OBJECTS, in MAJOR, false) {
+        return false;
+    }
+    let path = join(in p.work.as_str(), in NEW_OBJECT);
+    let mut bytes = read(in path.as_str());
+    write(in join(in p.work.as_str(), in BARE).as_str(), in bytes.as_slice());
+    if !classified(in p, in LIBRARIES, in MAJOR, false) {
+        return false;
+    }
+    bytes.push(0);
+    write(in path.as_str(), in bytes.as_slice());
+    complains(in p, in OBJECTS, in "E0720 missing or invalid embedded ABI")
+}
+
+fn schema_rejected(in p: Project, in candidate: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEW_PROTO, in candidate);
+    complains(in p, in WIRE_RELEASE, in PROTO_ERROR)
+}
+
+// A major version can cover the change to Header in the embedded
+// interface. It cannot allow a peer to misinterpret a field on the wire.
+fn schema_gate(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in OLD_PROTO, in PROTO_ORIGINAL);
+    if !schema_rejected(in p, in PROTO_MOVED)
+        || !schema_rejected(in p, in PROTO_NUMBER_ONLY)
+        || !schema_rejected(in p, in PROTO_NAME_ONLY)
+    {
+        return false;
+    }
+    put(in p, in NEW_PROTO, in PROTO_RESERVED);
+    let Option::Some(release) = report(in p, in WIRE_RELEASE, true) else {
+        return false;
+    };
+    let top = root(in release);
+    let comparison = unique_field(in release, top, in COMPARISON);
+    let check = unique_field(in release, comparison, in ABI_CHECK);
+    if !is_true(in release, unique_field(in release, top, in ACCEPTED))
+        || !matches(in release, comparison, in CLASS, in MAJOR)
+        || !matches(in release, check, in EVIDENCE, in EMBEDDED)
+    {
+        return false;
+    }
+    put(in p, in OLD_PROTO, in PROTO_RESERVED);
+    schema_rejected(in p, in PROTO_REUSED_NAME) && schema_rejected(in p, in PROTO_REUSED_NUMBER)
+}
+
+// None of the functions exposes Header to C. The native symbol
+// and its machine signature alone cannot reveal a changed wire format.
+pub fn wire(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in FIXED_HEADER);
+    if !change(in p, in FIXED_LITERAL, in PATCH, true) {
+        return false;
+    }
+    if !violation(in p, in FIXED_ENDIAN, in ABI_BREAK, in "")
+        || !violation(in p, in FIXED_BYTES, in ABI_BREAK, in "")
+        || !violation(in p, in FIXED_SIGN, in ABI_BREAK, in "")
+        || !violation(in p, in FIXED_PAD, in ABI_BREAK, in "")
+    {
+        return false;
+    }
+    put(in p, in BASE, in FIXED_INSIDE);
+    if !violation(in p, in FIXED_EDITED, in ABI_BREAK, in "") {
+        return false;
+    }
+    put(in p, in BASE, in WIRE_WORDS);
+    if !violation(in p, in WIRE_ORDER, in ABI_BREAK, in "") {
+        return false;
+    }
+    put(in p, in BASE, in WIRE_PACKET);
+    if !change(in p, in WIRE_PACKET, in PATCH, true)
+        || !violation(in p, in WIRE_LONG, in ABI_BREAK, in "")
+    {
+        return false;
+    }
+    put(in p, in BASE, in WIRE_HEADER);
+    if !violation(in p, in WIRE_LE, in ABI_BREAK, in "")
+        || !violation(in p, in WIRE_SWAP, in ABI_BREAK, in "")
+        || !passes(in p, in EMBED_OLD)
+        || !passes(in p, in EMBED_NEW)
+    {
+        return false;
+    }
+    let Option::Some(objects) = report(in p, in OBJECTS, false) else {
+        return false;
+    };
+    evidence(in objects, in EMBEDDED)
+        && matches(in objects, root(in objects), in CLASS, in MAJOR)
+        && includes_rule(in objects, in ABI_BREAK)
+        && schema_gate(in p)
+}
+
+pub fn native(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in RECEIPT);
+    put(in p, in NEXT, in RENAMED);
+    if !classified(in p, in COMPARE_ABI, in PATCH, true) {
+        return false;
+    }
+    put(in p, in NEXT, in NARROWED);
+    let Option::Some(narrow) = report(in p, in COMPARE_ABI, false) else {
+        return false;
+    };
+    if !includes_rule(in narrow, in ABI_BREAK) {
+        return false;
+    }
+    put(in p, in BASE, in ORIGINAL);
+    put(in p, in NEXT, in ORIGINAL);
+    if !passes(in p, in BUILD) {
+        return false;
+    }
+    let Option::Some(pinned) = report(in p, in REBUILD, true) else {
+        return false;
+    };
+    if !matches(in pinned, root(in pinned), in CLASS, in PATCH)
+        || !evidence(in pinned, in REPRODUCED)
+        || !object_pair(in p)
+    {
+        return false;
+    }
+    put(in p, in NEXT, in SWAPPED);
+    if !classified(in p, in COMPARE, in PATCH, true)
+        || !complains(in p, in REBUILD, in "E0720 native build does not reproduce")
+    {
+        return false;
+    }
+    let Option::Some(result) = report(in p, in COMPARE_ABI, false) else {
+        return false;
+    };
+    let issues = unique_field(in result, root(in result), in ISSUES);
+    if !matches(in result, root(in result), in CLASS, in MAJOR)
+        || !evidence(in result, in REBUILT)
+        || items(in result, issues) != 1
+    {
+        return false;
+    }
+    let change = item(in result, issues, 0);
+    put(in p, in NEXT, in ADDED);
+    matches(in result, change, in RULE, in ABI_BREAK)
+        && matches(in result, change, in PATH, in ABI_TYPE)
+        && classified(in p, in COMPARE_ABI, in MINOR, true)
+}
+
+fn change(in p: Project, in candidate: Str, in expected: Str, ok: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEXT, in candidate);
+    classified(in p, in COMPARE, in expected, ok)
+}
+
+fn violation(in p: Project, in candidate: Str, in rule: Str, in witness: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in NEXT, in candidate);
+    let Option::Some(result) = report(in p, in COMPARE, false) else {
+        return false;
+    };
+    if !matches(in result, root(in result), in CLASS, in MAJOR) {
+        return false;
+    }
+    let issues = unique_field(in result, root(in result), in ISSUES);
+    for i in 0..items(in result, issues) {
+        let issue = item(in result, issues, i);
+        if matches(in result, issue, in RULE, in rule)
+            && (witness.is_empty() || matches(in result, issue, in WITNESS, in witness))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn grade_violation(in p: Project, in old: Str, in new: Str, in witness: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    violation(in p, in new, in GRADE, in witness)
+        && passes(in p, in EMBED_OLD)
+        && passes(in p, in EMBED_NEW)
+        && classified(in p, in OBJECTS, in MAJOR, false)
+}
+
+fn graded_change(in p: Project, in old: Str, in new: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    grade_violation(in p, in old, in new, in "")
+}
+
+pub fn resources(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in BOUNDED_TRAIT);
+    if !violation(in p, in RAISED_TRAIT, in SIGNATURE, in "")
+        || !graded_change(in p, in REGION, in BIGGER_REGION)
+        || !graded_change(in p, in TICK, in TWO_TICKS)
+        || !grade_violation(
+            in p,
+            in METERED,
+            in BOUNDED,
+            in "The caller relies on an exact charge. The new contract guarantees only an upper bound.",
+        )
+        || !grade_violation(
+            in p,
+            in BOUNDED,
+            in METERED,
+            in "The caller specifies an upper bound. The new contract specifies an exact charge.",
+        )
+        || !graded_change(in p, in METERED, in NO_METER)
+    {
+        return false;
+    }
+    put(in p, in BASE, in CEILING);
+    if !violation(in p, in RAISED, in GRADE, in "") || !change(in p, in REDUCED, in MINOR, true) {
+        return false;
+    }
+    if !passes(in p, in EMBED_OLD)
+        || !passes(in p, in EMBED_NEW)
+        || !classified(in p, in OBJECTS, in MINOR, true)
+        || !passes(in p, in NAMED)
+        || !passes(in p, in EMIT)
+        || !classified(in p, in BOUND, in PATCH, true)
+    {
+        return false;
+    }
+    put(in p, in NEXT, in RAISED);
+    if !passes(in p, in EMBED_NEW) || !classified(in p, in OBJECTS, in MAJOR, false) {
+        return false;
+    }
+    put(in p, in NEXT, in TOO_SMALL);
+    if !complains(in p, in EMBED_NEW, in "source verification failed") {
+        return false;
+    }
+    put(in p, in BASE, in PURE);
+    violation(in p, in IMPLICIT, in EFFECT_ROW, in "")
+        && passes(in p, in EMIT)
+        && complains(in p, in BOUND, in "E0720 embedded source contract does not match")
+        && passes(in p, in EMBED_OLD)
+        && passes(in p, in EMBED_NEW)
+        && classified(in p, in OBJECTS, in MAJOR, false)
+}
+
+// Exercise the source exporter, versioned object and the actual caller
+// on the same bounds, including the endpoint n = 255.
+pub fn costs(in p: Project) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in AFFINE_FUEL);
+    if !change(in p, in AFFINE_RENAMED, in PATCH, true)
+        || !change(in p, in AFFINE_SMALL, in MINOR, true)
+        || !demonstrates(in p, in AFFINE_SMALL, in AFFINE_FUEL, in GRADE_ERROR)
+        || !demonstrates(in p, in AFFINE_FUEL, in FUEL_LIMIT, in GRADE_ERROR)
+        || !graded_change(in p, in FUEL_SHORT, in AFFINE_FUEL)
+    {
+        return false;
+    }
+    put(in p, in BASE, in FUEL_LIMIT);
+    if !change(in p, in AFFINE_FUEL, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in COST_RATE);
+    if !change(in p, in COST_UNFOLDED, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in INFERRED_STEPS);
+    if !change(in p, in COUNT_STEPS, in PATCH, true)
+        || !graded_change(in p, in INFERRED_STEPS, in FEWER_STEPS)
+        || !demonstrates(in p, in COUNT_STEPS, in FEWER_STEPS, in GRADE_ERROR)
+        || !demonstrates(in p, in FEWER_STEPS, in INFERRED_STEPS, in GRADE_ERROR)
+        || !demonstrates(in p, in LENGTH_FUEL, in LONGER_FUEL, in GRADE_ERROR)
+        || !demonstrates(in p, in LENGTH_FUEL, in FIXED_FUEL, in GRADE_ERROR)
+        || !demonstrates(in p, in FIXED_FUEL, in LENGTH_FUEL, in GRADE_ERROR)
+    {
+        return false;
+    }
+    put(in p, in BASE, in TOTAL_WORK);
+    if !change(in p, in WORK_SPAN, in MINOR, true)
+        || !demonstrates(in p, in WORK_SPAN, in TOTAL_WORK, in GRADE_ERROR)
+        || !demonstrates(in p, in LINEAR_PULSE, in WORK_SPAN, in GRADE_ERROR)
+        || !demonstrates(in p, in WORK_SPAN, in LINEAR_PULSE, in GRADE_ERROR)
+        || !graded_change(in p, in WORK_SPAN, in TALLER)
+        || !violation(in p, in WIDER, in GRADE, in "")
+    {
+        return false;
+    }
+    put(in p, in BASE, in COMBINED);
+    if !change(in p, in REORDERED, in PATCH, true)
+        || !demonstrates(in p, in BOUND_INPUT, in BOUND_RAISED, in GRADE_ERROR)
+        || !demonstrates(in p, in BOUND_EXACT, in BOUND_CHARGED, in GRADE_ERROR)
+        || !demonstrates(in p, in BOUND_SPAN, in BOUND_PATH, in GRADE_ERROR)
+        || !demonstrates(in p, in EVEN_FUEL, in FOUR_FUEL, in REFINEMENT)
+        || !demonstrates(in p, in EIGHT_FUEL, in FIVE_FUEL, in REFINEMENT)
+        || !demonstrates(in p, in STEPS_FUEL, in SEVEN_STEPS, in REFINEMENT)
+        || !demonstrates(in p, in FREE_EVEN, in EVEN_FUEL, in GRADE_ERROR)
+        || !demonstrates(in p, in SMALL_EVEN, in BIG_EVEN, in GRADE_ERROR)
+        || !demonstrates(in p, in EIGHT_FUEL, in MORE_EIGHT, in GRADE_ERROR)
+        || !demonstrates(in p, in FREE_STEPS, in STEPS_FUEL, in GRADE_ERROR)
+    {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in "", in "");
+    put(in p, in "before/src/lib.ves", in AFFINE_FUEL);
+    put(in p, in "after/src/lib.ves", in AFFINE_RENAMED);
+    if !classified(in p, in COMPARE_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in FUEL_LIMIT);
+    let Option::Some(increase) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    if !includes_rule(in increase, in GRADE)
+        || !replay(in p, in increase, 0, in CHECK_PACKAGE, in GRADE_ERROR)
+    {
+        return false;
+    }
+
+    // The receiver and the snapshot come from different packages.
+    // The caller needs both source paths in its imports.
+    let mut deps = String::new();
+    deps.push_str(in COLLECTIONS_DEP);
+    deps.push_str(in p.root_dir.as_str());
+    deps.push_str(in COLLECTIONS_PATH);
+    deps.push_str(in CORE_DEP);
+    deps.push_str(in p.root_dir.as_str());
+    deps.push_str(in CORE_PATH);
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in COLLECTIONS_EFFECTS, in deps.as_str());
+    manifest_at(in p, in "after/Loom.toml", in "2.0.0", in COLLECTIONS_EFFECTS, in deps.as_str());
+    put(in p, in "before/src/lib.ves", in CHUNK_BUDGET);
+    put(in p, in "after/src/lib.ves", in CHUNK_MORE);
+    let Option::Some(measured) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    includes_rule(in measured, in GRADE)
+        && replay(in p, in measured, 0, in CHECK_PACKAGE, in GRADE_ERROR)
+}
+
+pub fn refinements(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in PAGE);
+    if !violation(in p, in RESTRICT, in PRE, in "input[0] = 1")
+        || !violation(in p, in CAP, in POST, in "result = 2, input[0] = 1")
+        || !change(in p, in RELAX, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in POSITIVE);
+    if !change(in p, in OR_ZERO, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in LE_TEN);
+    if !violation(in p, in OFFSET, in FUNCTION, in REJECT_TEN)
+        || !change(in p, in GUARDED, in MINOR, true)
+        || !change(in p, in MULTIPLY, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in EVEN);
+    if !violation(in p, in DIVISIBLE_BY_FOUR, in PRE, in "input[0] = 2")
+        || !change(in p, in REMAINDER, in MINOR, true)
+    {
+        return false;
+    }
+    put(in p, in BASE, in UPDATE);
+    if !change(in p, in SAFE_UPDATE, in MINOR, true)
+        || !change(in p, in LOSE_UPDATE, in MAJOR, false)
+    {
+        return false;
+    }
+    put(in p, in BASE, in OUT);
+    change(in p, in TIGHT_OUT, in MINOR, true) && change(in p, in UPDATE, in MAJOR, false)
+}
+
+// A generator's contract belongs to the caller, including the enclosing
+// impl's parameters. Changing its body can also change its private frame.
+pub fn generator_contracts(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in INFERRED_SQUARES);
+    if !change(in p, in EXPLICIT_SQUARES, in PATCH, true)
+        || !demonstrates(in p, in INFERRED_SQUARES, in BOOLEAN_SQUARES, in RESULT_TYPE)
+    {
+        return false;
+    }
+    put(in p, in BASE, in TICKET_ONCE);
+    if !change(in p, in TICKET_TWICE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in CALLBACK_STREAM);
+    if !change(in p, in CALLBACK_STREAM_TWICE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in HOLDER_METHOD);
+    if !change(in p, in METHOD_RENAMED, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in HOLDER_ITEM);
+    change(in p, in HOLDER_RENAMED, in PATCH, true)
+        && demonstrates(in p, in HOLDER_ITEM, in HOLDER_NUMBER, in RESULT_TYPE)
+        && demonstrates(in p, in TICKET_ONCE, in TICKET_NUMBER, in RESULT_TYPE)
+        && demonstrates(in p, in ROW_STREAM, in ROW_STREAM_CHANGED, in RESULT_TYPE)
+        && demonstrates(in p, in SIGNED_SCORE, in UNSIGNED_SCORE, in RESULT_TYPE)
+}
+
+// Reference a removed name without imposing any additional requirements
+// on a borrowed callback, a handler, a scoped value or a constant.
+pub fn removed_declarations(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    demonstrates(in p, in DISPLAY_MODEL, in NO_DISPLAY_MODEL, in MISSING_MODEL)
+        && demonstrates(in p, in MESSAGE_EFFECT, in OTHER_EFFECT, in UNKNOWN_EFFECT)
+        && demonstrates(in p, in BORROWED_CALLBACK, in NO_PUBLIC_NAME, in UNKNOWN_VALUE)
+        && demonstrates(in p, in LOCAL_BOX, in NO_PUBLIC_NAME, in REUSE_MOVED)
+        && demonstrates(in p, in LOCAL_SECRET, in NO_PUBLIC_NAME, in UNKNOWN_TYPE)
+        && demonstrates(in p, in SCOPED_KEY, in NO_PUBLIC_NAME, in UNKNOWN_TYPE)
+        && demonstrates(in p, in TENSOR_LAYER, in NO_PUBLIC_NAME, in UNKNOWN_TYPE)
+        && demonstrates(in p, in INTERVAL, in NO_PUBLIC_NAME, in UNKNOWN_TYPE)
+        && demonstrates(in p, in ANSWER_CONSTANT, in NO_PUBLIC_NAME, in UNKNOWN_VALUE)
+        && demonstrates(in p, in ORDERED_PAIR, in UNORDERED_PAIR, in MISSING_IMPL)
+        && demonstrates(in p, in CAPABILITY_ALIAS, in NO_PUBLIC_NAME, in MISSING_CAPABILITY)
+}
+
+// Each caller exits with a live ticket. The reaper receives only escrow
+// places, even when the constructor takes an ordinary ID as well.
+pub fn reapers(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    demonstrates(in p, in REAP_RECEIPT, in UNREAPED_RECEIPT, in LINEAR)
+        && demonstrates(in p, in REAP_RECEIPT, in EXPENSIVE_RECEIPT, in REAP_BUDGET)
+        && demonstrates(in p, in REAP_TICKET, in REAP_REMOVED, in LINEAR)
+        && demonstrates(in p, in REAP_TICKET, in REAP_COST, in REAP_BUDGET)
+        && demonstrates(in p, in REAP_MIXED, in UNREAPED_MIXED, in LINEAR)
+        && demonstrates(in p, in REAP_MIXED, in EXPENSIVE_MIXED, in REAP_BUDGET)
+}
+
+// The exporter must retain the arity and mode of a type referenced
+// by a public signature without promoting it to a declaration.
+fn external_signature(in p: Project, in source: Str, in path: Str, arity: u64, in mode: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in source);
+    if !passes(in p, in EMIT) {
+        return false;
+    }
+    let bytes = read(in join(in p.work.as_str(), in BASE_INTERFACE).as_str());
+    let doc = parse(in bytes.as_slice());
+    let names = unique_field(in doc, root(in doc), in EXTERNAL_TYPES);
+    let entry = unique_field(in doc, names, in path);
+    u64_value(in doc, unique_field(in doc, entry, in ARITY)) == Option::Some(arity)
+        && matches(in doc, entry, in MODE, in mode)
+}
+
+// The same source operation can pull several built-in declarations into
+// the checked world. None becomes a public name of its caller. Conversely
+// a user method on a built-in type still belongs to the source module.
+pub fn prelude_uses(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in WORKER);
+    if !change(in p, in SERIAL_WORK, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in PRELUDE_BODY);
+    if !change(in p, in PLAIN_BODY, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in PLAIN_BODY);
+    if !change(in p, in PRELUDE_BODY, in PATCH, true) {
+        return false;
+    }
+    // A prelude trait can keep one caller valid even though the
+    // library no longer exports its own declaration.
+    put(in p, in BASE, in LOCAL_STREAM);
+    put(in p, in NEXT, in NO_PUBLIC_NAME);
+    put(in p, in CLIENT, in STREAM_CLIENT);
+    let Option::Some(missing) = report(in p, in CHECK, false) else {
+        return false;
+    };
+    let top = root(in missing);
+    let check = unique_field(in missing, top, in CALLER_CHECK);
+    put(in p, in BASE, in OWN_REGION);
+    matches(in missing, top, in CLASS, in MAJOR)
+        && is_true(in missing, unique_field(in missing, check, in BASELINE_ACCEPTED))
+        && is_true(in missing, unique_field(in missing, check, in CANDIDATE_ACCEPTED))
+        && change(in p, in NO_PUBLIC_NAME, in MAJOR, false)
+        && demonstrates(in p, in OWN_OPTION_METHOD, in NO_PUBLIC_NAME, in UNKNOWN_VALUE)
+        && external_signature(in p, in BOXED_INTEGER, in BOX_TYPE, 1, in AFFINE)
+        && demonstrates(in p, in BOXED_INTEGER, in BOXED_SHORT, in RESULT_TYPE)
+}
+
+// An explicit or inferred argument wins. Otherwise the old caller
+// relies on the declaration's choice, including earlier parameters
+// substituted into later defaults.
+pub fn defaults(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in READ_ALIAS);
+    if !change(in p, in READ_TYPED, in PATCH, true)
+        || !demonstrates(in p, in READ_ALIAS, in READ_NO_WRAPPER, in RESULT_TYPE)
+        || !demonstrates(in p, in PAGE_ALIAS, in PAGE_NO_WRAPPER, in RESULT_TYPE)
+        || !demonstrates(in p, in TAG_ALIAS, in TAG_NO_WRAPPER, in UNKNOWN_EFFECT)
+    {
+        return false;
+    }
+    put(in p, in BASE, in OVERRIDABLE);
+    put(in p, in NEXT, in OVERRIDABLE);
+    put(in p, in CLIENT, in OVERRIDES);
+    classified(in p, in CHECK, in PATCH, true)
+        && demonstrates(in p, in DEFAULT_PURE, in DEFAULT_FAIL, in EFFECT)
+        && demonstrates(in p, in DEFAULT_PURE, in NO_DEFAULT, in UNBOUND_ROW)
+        && demonstrates(in p, in EMPTY_U64, in EMPTY_U32, in RESULT_TYPE)
+        && demonstrates(in p, in AS_OPTION_SAME, in AS_OPTION_U32, in RESULT_TYPE)
+        && demonstrates(in p, in READ_NESTED, in READ_U32, in RESULT_TYPE)
+        && demonstrates(in p, in TAGGED_DEPENDENT, in TAGGED_U32, in UNKNOWN_EFFECT)
+        && demonstrates(in p, in PAGE_U32, in PAGE_U8, in RESULT_TYPE)
+        && demonstrates(in p, in ENTRY_OPTION, in ENTRY_SAME, in RESULT_TYPE)
+        && demonstrates(in p, in SLOT_NESTED, in SLOT_PLAIN, in RESULT_TYPE)
+        && demonstrates(in p, in STEP_U32, in STEP_U64, in RESULT_TYPE)
+        && demonstrates(in p, in GROUP_PAIR, in GROUP_WIDER, in RESULT_TYPE)
+        && demonstrates(in p, in TASK_PURE, in TASK_FAIL, in RESULT_TYPE)
+        && demonstrates(in p, in TASK_TYPED, in TASK_WIDE, in RESULT_TYPE)
+        && demonstrates(in p, in TASK_TYPED, in TASK_FIXED, in RESULT_TYPE)
+}
+
+// The exported parameters of Holder::pick are T from the impl,
+// followed by U and the effect row. Exercise both default references
+// and distinguish a restriction on T from the same restriction on U.
+pub fn method_defaults(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in METHOD_CHAIN);
+    if !change(in p, in METHOD_CHAIN_RENAMED, in PATCH, true)
+        || !violation(in p, in METHOD_CHAIN_FIXED_ROW, in EFFECT_ROW, in "")
+        || !demonstrates(in p, in METHOD_INHERITED, in METHOD_FIXED, in RESULT_TYPE)
+        || !demonstrates(in p, in METHOD_INHERITED, in METHOD_PORTABLE, in MODE_REQUIREMENT)
+        || !demonstrates(in p, in METHOD_INHERITED, in IMPL_PORTABLE, in MODE_REQUIREMENT)
+    {
+        return false;
+    }
+    put(in p, in BASE, in METHOD_INHERITED);
+    put(in p, in NEXT, in METHOD_PORTABLE);
+    put(in p, in CLIENT, in INHERITED_ARGUMENT);
+    if !rejected_caller(in p, in CHECK, in MODE_REQUIREMENT) {
+        return false;
+    }
+    // Only one argument is portable. The valid call becomes invalid
+    // precisely when the portable bound moves to the other position.
+    put(in p, in BASE, in METHOD_PORTABLE);
+    put(in p, in CLIENT, in ONLY_METHOD_PORTABLE);
+    if !violation(in p, in IMPL_PORTABLE, in FUNCTION, in "")
+        || !rejected_caller(in p, in CHECK, in MODE_REQUIREMENT)
+    {
+        return false;
+    }
+    put(in p, in BASE, in IMPL_PORTABLE);
+    put(in p, in CLIENT, in ONLY_IMPL_PORTABLE);
+    put(in p, in NEXT, in METHOD_PORTABLE);
+    if !rejected_caller(in p, in CHECK, in MODE_REQUIREMENT) {
+        return false;
+    }
+    put(in p, in BASE, in IMPL_WIDE);
+    if !violation(in p, in IMPL_NARROW, in MODEL_BRAND, in "") {
+        return false;
+    }
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "\"Fail\"", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "\"Fail\"", in "");
+    put(in p, in "before/src/lib.ves", in METHOD_CHAIN);
+    put(in p, in "after/src/lib.ves", in METHOD_CHAIN_RENAMED);
+    if !classified(in p, in COMPARE_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in METHOD_CHAIN_FIXED_ROW);
+    let Option::Some(changed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    includes_rule(in changed, in EFFECT_ROW)
+        && replay(in p, in changed, 0, in CHECK_PACKAGE, in UNKNOWN_EFFECT)
+}
+
+fn signature_breaks(in p: Project, in old: Str, in new: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in old);
+    violation(in p, in new, in SIGNATURE, in "")
+}
+
+// Renaming a binder preserves both the export and a downstream client.
+// Tightening a mode must reject that client and the generated one.
+fn package_signature(
+    in p: Project,
+    in old: Str,
+    in renamed: Str,
+    in new: Str,
+    in client: Str,
+    in diagnostic: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in join(in p.work.as_str(), in "before/src").as_str());
+    create_dir_all(in join(in p.work.as_str(), in "after/src").as_str());
+    manifest_at(in p, in "before/Loom.toml", in "1.0.0", in "", in "");
+    manifest_at(in p, in "after/Loom.toml", in "1.0.1", in "", in "");
+    put(in p, in "before/src/lib.ves", in old);
+    put(in p, in "after/src/lib.ves", in renamed);
+    put(in p, in CLIENT, in client);
+    if !classified(in p, in CHECK_PACKAGE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in "after/src/lib.ves", in new);
+    let Option::Some(changed) = report(in p, in COMPARE_PACKAGE, false) else {
+        return false;
+    };
+    matches(in changed, root(in changed), in CLASS, in MAJOR)
+        && includes_rule(in changed, in SIGNATURE)
+        && rejected_caller(in p, in CHECK_PACKAGE, in diagnostic)
+        && replay(in p, in changed, 0, in CHECK_PACKAGE, in diagnostic)
+}
+
+// Trait signatures keep binder positions and method annotations through
+// projection. Check a real implementation against the two package versions.
+pub fn trait_bounds(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in STAGE_AXES);
+    if !change(in p, in REORDERED_AXES, in PATCH, true)
+        || !signature_breaks(in p, in DEFAULT_EFFECT_PINNED, in DEFAULT_EFFECT_PORTABLE)
+        || !signature_breaks(in p, in OPERATION_ARGUMENT_PINNED, in OPERATION_ARGUMENT_PORTABLE)
+        || !signature_breaks(in p, in OPERATION_RESULT_PINNED, in OPERATION_RESULT_PORTABLE)
+        || !signature_breaks(in p, in ANNOTATED_ALIAS_PINNED, in ANNOTATED_ALIAS_PORTABLE)
+        || !signature_breaks(in p, in CALLBACK_PINNED, in CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in TRAIT_CALLBACK_PINNED, in TRAIT_CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in PINNED_PARAMETER, in PORTABLE_PARAMETER)
+        || !signature_breaks(in p, in PORTABLE_RETURN, in PINNED_RETURN)
+        || !demonstrates(in p, in PINNED_STAGE, in PORTABLE_STAGE, in MODE_REQUIREMENT)
+    {
+        return false;
+    }
+    package_signature(
+        in p,
+        in PINNED_STAGE,
+        in RENAMED_STAGE,
+        in PORTABLE_STAGE,
+        in STAGE_CLIENT,
+        in MODE_REQUIREMENT,
+    )
+}
+
+// Both versions keep a pinned aggregate. Each field must still accept
+// the values an old downstream constructor can supply at that position.
+pub fn field_modes(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in SLOT_DEFAULT);
+    if !change(in p, in SLOT_EXPLICIT, in PATCH, true)
+        || !violation(in p, in SLOT_DIFFERENT, in SIGNATURE, in "")
+    {
+        return false;
+    }
+    put(in p, in BASE, in SLOT_PINNED);
+    if !change(in p, in SLOT_RENAMED, in PATCH, true)
+        || !demonstrates(in p, in SLOT_PINNED, in SLOT_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in ITEM_ONLY_PINNED, in ITEM_ONLY_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in SLOT_ENUM_PINNED, in SLOT_ENUM_PORTABLE, in FIELD_MODE_CONFLICT)
+        || !demonstrates(in p, in SLOT_CONTENDED, in SLOT_UNCONTENDED, in FIELD_MODE_CONFLICT)
+        || !signature_breaks(in p, in SLOT_CALLBACK_PINNED, in SLOT_CALLBACK_PORTABLE)
+        || !signature_breaks(in p, in NESTED_SLOT_PINNED, in NESTED_SLOT_PORTABLE)
+        || !signature_breaks(in p, in READ_IMPL_PINNED, in READ_IMPL_PORTABLE)
+        || !signature_breaks(in p, in READ_PROJECTION_PINNED, in READ_PROJECTION_PORTABLE)
+        || !signature_breaks(in p, in INITIAL_PINNED, in INITIAL_PORTABLE)
+    {
+        return false;
+    }
+    package_signature(
+        in p,
+        in SLOT_PINNED,
+        in SLOT_RENAMED,
+        in SLOT_PORTABLE,
+        in SLOT_CLIENT,
+        in FIELD_MODE_CONFLICT,
+    )
+}
+
+// Compare complete written declarations. Local spelling and ordering are
+// immaterial. Retain the passing mode of each path and all omitted arguments.
+pub fn signatures(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in INLINE_GEN);
+    if !change(in p, in MOVED_INLINE, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in YIELDS_U64);
+    if !change(in p, in YIELDS_TWICE, in PATCH, true)
+        || !demonstrates(in p, in YIELDS_U64, in YIELDS_U32, in RESULT_TYPE)
+        || !demonstrates(in p, in METHOD, in NEW_METHOD, in RESULT_TYPE)
+        || !demonstrates(in p, in RAW_SOURCE, in RAW_CHANGE, in RESULT_TYPE)
+    {
+        return false;
+    }
+    put(in p, in BASE, in NESTED_OPTION);
+    if !change(in p, in ALPHA_OPTION, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in DEFAULT_PURE);
+    if !violation(in p, in DEFAULT_FAIL, in EFFECT_ROW, in "")
+        || !violation(in p, in NO_DEFAULT, in EFFECT_ROW, in "")
+    {
+        return false;
+    }
+    put(in p, in BASE, in TWO_EFFECTS);
+    if !change(in p, in REORDERED_EFFECTS, in PATCH, true)
+        || !demonstrates(in p, in FALLIBLE_ROW, in EMPTY_ROW, in TRAIT_ROW)
+    {
+        return false;
+    }
+    put(in p, in BASE, in WRITE_OUT);
+    if !violation(in p, in WRITE_INOUT, in SIGNATURE, in "") {
+        return false;
+    }
+    put(in p, in BASE, in WRITE_WORK);
+    if !change(in p, in CAP_FIRST, in PATCH, true)
+        || !demonstrates(in p, in WRITE_WORK, in WRITE_CAP, in ARGUMENT)
+    {
+        return false;
+    }
+    put(in p, in BASE, in LOCAL_MODEL);
+    if !change(in p, in EXPLICIT_MODEL, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in DOUBLED);
+    change(in p, in ALPHA_DIM, in PATCH, true)
+        && demonstrates(in p, in DOUBLED, in TRIPLED, in DIMENSION)
+}
+
+pub fn identities(in p: Project) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    put(in p, in BASE, in CANONICAL_BODY);
+    if !change(in p, in NO_BRAND_BODY, in PATCH, true) {
+        return false;
+    }
+    put(in p, in BASE, in UNUSED_MODEL);
+    if !change(in p, in NAMED_BODY, in PATCH, true)
+        || !external_signature(in p, in MODEL, in CANONICAL_TYPE, 1, in COPY)
+        || !external_signature(in p, in NEW_DEFAULT, in NAMED_TYPE, 0, in COPY)
+    {
+        return false;
+    }
+    put(in p, in BASE, in COPY_BOUND);
+    if !change(in p, in ANY_BOUND, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in SWAP_PORTABLE);
+    if !change(in p, in SWAP_PINNED, in MINOR, true) {
+        return false;
+    }
+    put(in p, in BASE, in SWAP_PINNED);
+    if !change(in p, in SWAP_PORTABLE, in MAJOR, false) {
+        return false;
+    }
+    put(in p, in BASE, in PORTABLE);
+    if !change(in p, in PINNED_MODE, in MAJOR, false) {
+        return false;
+    }
+    put(in p, in BASE, in CANONICAL);
+    put(in p, in NEXT, in REBRANDED);
+    if !passes(in p, in EMBED_OLD)
+        || !passes(in p, in EMBED_NEW)
+        || !classified(in p, in OBJECTS, in MAJOR, false)
+    {
+        return false;
+    }
+    put(in p, in BASE, in MODEL);
+    change(in p, in EXPLICIT, in PATCH, true)
+        && change(in p, in REVERSE, in MAJOR, false)
+        && violation(in p, in NEW_DEFAULT, in MODEL_BRAND, in "")
+}

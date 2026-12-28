@@ -2,7 +2,8 @@
 // [--cpu SECONDS] -- PROGRAM [ARG]...`: runs PROGRAM inside gVisor with no
 // network, the files under the `--read` paths to read and run, the files under
 // the `--write` paths to change as well, and of the environment only the
-// `--env` names that are set. A `--read` path that does not exist is passed
+// `--env` names that are set. `runsc` inherits standard input, output and
+// error and no other open file or socket. A `--read` path that does not exist is passed
 // over, as are paths under `/proc`, `/sys` and `/dev`, which the sandbox has
 // its own of. PROGRAM is a path; it is not looked up on PATH.
 //
@@ -38,12 +39,14 @@ use @vesper/tool-kit::{
     report_error,
     same,
 };
+use self::sys::gvisor_sys::syscall;
 
 const OPTION_ENVIRONMENT: Str = "--env";
 const USAGE: Str = "usage: vesper-gvisor [--read PATH]... [--write PATH]... [--env NAME]... [--cpu SECONDS] -- PROGRAM [ARG]...";
 const NO_RUNSC: Str = "vesper-gvisor: cannot find runsc; set VESPER_RUNSC";
 const BAD_PATH: Str = "vesper-gvisor: cannot give access to ";
 const NO_DIRECTORY: Str = "vesper-gvisor: cannot make a directory for the sandbox";
+const NO_CLOSE: Str = "vesper-gvisor: cannot close the files this process inherited";
 const NOT_STARTED: Str = "vesper-gvisor: cannot run in the sandbox: ";
 const RUNSC_VARIABLE: Str = "VESPER_RUNSC";
 const RUNSC_INSTALLED: Str = "/usr/local/bin/runsc";
@@ -69,6 +72,11 @@ const BUNDLE_OPTION: Str = "--bundle=";
 const RUNSC_NOT_STARTED: i64 = 128;
 // A process that a signal ended is told as this plus the signal.
 const SIGNALLED: u64 = 128;
+// `close_range`, the same on x86-64 and AArch64, and the descriptors after
+// standard input, output and error, up to the largest.
+const CLOSE_RANGE: i64 = 436;
+const FIRST_OTHER_DESCRIPTOR: u64 = 3;
+const LAST_DESCRIPTOR: u64 = 0xffffffff;
 const SLASH: u8 = 47;
 const ASSIGN: u8 = 61;
 const DASH: u8 = 45;
@@ -275,6 +283,15 @@ fn writes(in directory: Slice[u8], in bundle: Bundle) -> bool eff [Ffi[StdFs]] {
     }
 }
 
+// Closes every descriptor but standard input, output and error, so that none
+// this process was started with reaches the sandbox.
+fn close_others() -> bool eff [Ffi[gvisor_sys]] {
+    match syscall(CLOSE_RANGE, FIRST_OTHER_DESCRIPTOR, LAST_DESCRIPTOR, 0) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
 fn option(inout c.{args, nul}: ProcCommand, in name: Str, in value: Slice[u8]) {
     let mut argument = text(in name);
     argument.extend(in value);
@@ -321,9 +338,12 @@ fn runs(in program: Slice[u8], in directory: Slice[u8]) -> u64 eff [Ffi[StdFs], 
     }
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[gvisor_sys]] {
     let args = arguments();
     let none = "".as_bytes();
+    if !close_others() {
+        return refuse(in NO_CLOSE, in none);
+    }
     let mut current = ChunkSeq::new[u8]();
     handle Fail[IoError] in {
         current = current_dir_bytes();
