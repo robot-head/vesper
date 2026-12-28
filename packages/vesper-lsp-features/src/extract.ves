@@ -1,0 +1,2344 @@
+// Extract function: moving the selected statements or expression of one
+// function into a new function beside it.
+//
+// `extract_plan` reads the lexical facts from the syntax tree alone: the
+// values the selection reads from the function around it and how it uses
+// each one (which gives the parameter's passing mode and field
+// projections), the bindings the code after it still reads (the results),
+// and the effect rows and generic parameters in scope. `extract_render`
+// writes the edit, given the type texts the caller's checker answers for
+// the spans in `Plan.wants` and the effect entries to declare.
+//
+// The plan is a candidate, not a proof: the caller checks the edited
+// document before offering it (`render.text`), and may ask for a plainer
+// shape (`SHAPE_*`) or another effect row.
+
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{Ast, ExprNode, expr_at, list_at, list_len, pat_at, type_at};
+use @vesper/ast::lower::lower_source;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{
+    k_arrow,
+    k_colon,
+    k_comma,
+    k_eq,
+    k_fn,
+    k_handle,
+    k_impl,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_let,
+    k_pipe,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_string,
+    k_with,
+};
+use @vesper/front::lex::{token_end, trivia_kind};
+use self::json::{put, put_u64};
+use self::nav::{
+    E_ASSIGN,
+    E_BINARY,
+    E_BLOCK,
+    E_BREAK,
+    E_CALL,
+    E_CLOSURE,
+    E_FIELD,
+    E_FOR,
+    E_HANDLE,
+    E_IF,
+    E_INDEX,
+    E_LOOP,
+    E_MATCH,
+    E_NAME,
+    E_RANGE,
+    E_RETURN,
+    E_STRUCT,
+    E_TRY,
+    E_TUPLE,
+    E_UNARY,
+    ITEM_FUNCTION,
+    P_BIND,
+    P_CONSTRUCTOR,
+    P_TUPLE,
+    S_LET,
+    arg_at,
+    clause_at,
+    conf_at,
+    fn_at,
+    impl_at,
+    item_at,
+    param_at,
+    stmt_at,
+};
+
+const NONE: u32 = 4294967295;
+const NOWHERE: u64 = 18446744073709551615;
+// The kinds of @vesper/ast `nav.ves` does not name.
+const E_CONTINUE: u8 = 22;
+const E_LITERAL: u8 = 1;
+const ITEM_IMPL_KIND: u8 = 4;
+const ITEM_CONFORMANCE_KIND: u8 = 6;
+const MATCH_WRITES: u32 = 4294967294;
+
+// Passing modes of the tree (`ParamNode.pass`, `ArgNode.pass`).
+const PASS_IN: u8 = 0;
+const PASS_INOUT: u8 = 1;
+const PASS_SINK: u8 = 2;
+
+// How an expression is used where it stands.
+const CTX_READ: u8 = 0;
+// The value is taken: it may move.
+const CTX_VALUE: u8 = 1;
+const CTX_WRITE: u8 = 2;
+const CTX_SINK: u8 = 3;
+const CTX_IN: u8 = 4;
+// The receiver of a method whose passing mode the file does not say.
+const CTX_RECEIVER: u8 = 5;
+
+// How the selection uses a binding.
+const USED_INSIDE: u32 = 1;
+const USED_AFTER: u32 = 2;
+const USED_WRITE: u32 = 4;
+const USED_SINK: u32 = 8;
+const USED_MOVE: u32 = 16;
+const USED_RECEIVER: u32 = 32;
+const USED_WHOLE: u32 = 64;
+
+const BIND_PARAM: u8 = 1;
+const BIND_LOCAL: u8 = 2;
+const BIND_CAPABILITY: u8 = 3;
+const BIND_SELF: u8 = 4;
+
+// Shapes of the signature, from the most precise to the plainest.
+pub const SHAPE_PROJECTED: u64 = 0;
+pub const SHAPE_WHOLE: u64 = 1;
+// As `SHAPE_WHOLE`, passing every value the selection takes as `sink`.
+pub const SHAPE_MOVED: u64 = 2;
+pub const SHAPES: u64 = 3;
+
+// `vesper fmt`'s line width and indent.
+const LINE_WIDTH: u64 = 100;
+const INDENT: u64 = 4;
+
+const SPACE: u8 = 32;
+const NEWLINE: u8 = 10;
+const SELF_WORD: Str = "self";
+const SELF_TYPE_WORD: Str = "Self";
+const RECEIVER_NAME: Str = "this";
+const FUNCTION_NAME: Str = "extracted";
+const UNIT_TYPE: Str = "()";
+
+// A span of the source in bytes, empty when absent.
+pub copy struct Text {
+    start: u64,
+    end: u64,
+}
+
+fn absent() -> Text {
+    Text { start: 0, end: 0 }
+}
+
+fn present(in t: Text) -> bool {
+    t.end > t.start
+}
+
+// A name the selection shares with the function around it.
+pub copy struct Binding {
+    name: u32,
+    kind: u8,
+    mutable: bool,
+    // The type as the source writes it.
+    written: Text,
+    // The block and statement that declare a `let`, else NONE.
+    block: u32,
+    statement: u32,
+    used: u32,
+    // A use of the whole name inside the selection, and one after it.
+    inside: Text,
+    after: Text,
+    declared: u64,
+}
+
+// A field path the selection reads or writes under a binding.
+pub copy struct FieldUse {
+    binding: u64,
+    // The path's text (`a.b`), in `Plan.pool`.
+    path: Text,
+    used: u32,
+}
+
+pub struct Plan {
+    bindings: ChunkSeq[Binding],
+    fields: ChunkSeq[FieldUse],
+    pool: ChunkSeq[u8],
+    // The spans whose checker types `extract_render` needs, in the order of
+    // `types`.
+    wants: ChunkSeq[Text],
+    // For each binding, its index in `wants`, or NOWHERE.
+    binding_want: ChunkSeq[u64],
+    // Parameters, then results, as binding indexes.
+    params: ChunkSeq[u64],
+    results: ChunkSeq[u64],
+    // The value the selection leaves, when it has one: its written type or
+    // its index in `wants`.
+    has_value: bool,
+    value_written: Text,
+    value_want: u64,
+    // The bytes the call replaces, the moved bytes and where the function
+    // goes.
+    replace: Text,
+    insert_at: u64,
+    // Indents of the enclosing function and of the first moved line.
+    outer_indent: u64,
+    moved_indent: u64,
+    // The selection is statements, and the last one ends in `;` or is the
+    // block's value.
+    statements: bool,
+    tail: bool,
+    // The effect entries in scope (source spans) and their effect names.
+    effects: ChunkSeq[Text],
+    effect_names: ChunkSeq[Text],
+    row_written: bool,
+    // The generic parameters in scope, one span each, and their names.
+    generics: ChunkSeq[Text],
+    generic_names: ChunkSeq[Text],
+    // The type `self` has, when the selection uses it.
+    self_type: Text,
+    // Uses of `self` and `Self` inside the selection.
+    self_uses: ChunkSeq[Text],
+    self_types: ChunkSeq[Text],
+    // Lines of these string literals keep their indent.
+    strings: ChunkSeq[Text],
+}
+
+fn plan_new() -> Plan {
+    Plan {
+        bindings: ChunkSeq::new[Binding](),
+        fields: ChunkSeq::new[FieldUse](),
+        pool: ChunkSeq::new[u8](),
+        wants: ChunkSeq::new[Text](),
+        binding_want: ChunkSeq::new[u64](),
+        params: ChunkSeq::new[u64](),
+        results: ChunkSeq::new[u64](),
+        has_value: false,
+        value_written: absent(),
+        value_want: NOWHERE,
+        replace: absent(),
+        insert_at: 0,
+        outer_indent: 0,
+        moved_indent: 0,
+        statements: true,
+        tail: false,
+        effects: ChunkSeq::new[Text](),
+        effect_names: ChunkSeq::new[Text](),
+        row_written: false,
+        generics: ChunkSeq::new[Text](),
+        generic_names: ChunkSeq::new[Text](),
+        self_type: absent(),
+        self_uses: ChunkSeq::new[Text](),
+        self_types: ChunkSeq::new[Text](),
+        strings: ChunkSeq::new[Text](),
+    }
+}
+
+// The walk over the enclosing function.
+struct Walk {
+    ast: Ast,
+    tokens: Tokens,
+    text: ChunkSeq[u8],
+    // The bytes of the selection's first to last token.
+    first: u64,
+    last: u64,
+    // The names in scope, innermost last: symbol and binding index.
+    env_name: ChunkSeq[u32],
+    env_binding: ChunkSeq[u64],
+    // The start of the innermost loop and closure, or NOWHERE.
+    loop_start: u64,
+    closure_start: u64,
+    // The matched statement run: its block expression and first and last
+    // statement (the tail counts as the statement after the last).
+    block: u32,
+    from: u64,
+    to: u64,
+    run: Text,
+    ends_block: bool,
+    // The matched expression, when no statement run matches.
+    expression: u32,
+    // The effect entries of the handlers around the selection.
+    handled: ChunkSeq[Text],
+    // The selection returns, breaks out or propagates with `?`.
+    escapes: bool,
+    refused: bool,
+    left: u64,
+}
+
+// The most nodes the walk visits.
+const MAX_WALK: u64 = 65536;
+const MAX_WALK_DEPTH: u64 = 128;
+
+fn byte_at(in text: Slice[u8], i: u64) -> u8 {
+    text.try_get(i).unwrap_or(0)
+}
+
+fn text_at(in items: Slice[Text], i: u64) -> Text {
+    items.try_get(i).unwrap_or(absent())
+}
+
+fn kind_of(in t: Tokens, i: u64) -> u8 {
+    t.kind.try_get(i).unwrap_or(0)
+}
+
+fn start_of(in t: Tokens, i: u64) -> u64 {
+    widen_u64(t.start.try_get(i).unwrap_or(0))
+}
+
+// The first token at or after `at` that is not trivia, or the token count.
+fn next_token(in t: Tokens, at: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = t.kind.len();
+    loop {
+        if lo >= hi {
+            break;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        if start_of(in t, mid) < at {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    loop {
+        if lo >= t.kind.len() || !trivia_kind(kind_of(in t, lo)) {
+            return lo;
+        }
+        lo = lo +% 1;
+    }
+}
+
+// The last non-trivia token before token `i`, or NOWHERE.
+fn prev_token(in t: Tokens, i: u64) -> u64 {
+    let mut j = i;
+    loop {
+        if j == 0 {
+            return NOWHERE;
+        }
+        j = j -% 1;
+        if !trivia_kind(kind_of(in t, j)) {
+            return j;
+        }
+    }
+}
+
+fn opens(kind: u8) -> bool {
+    kind == k_l_paren() || kind == k_l_brace() || kind == k_l_bracket()
+}
+
+fn closes(kind: u8) -> bool {
+    kind == k_r_paren() || kind == k_r_brace() || kind == k_r_bracket()
+}
+
+// The bytes `span`, widened until its brackets balance (an expression's span
+// leaves out the parentheses around it).
+fn balanced(in t: Tokens, span: Text) -> Text {
+    let mut i = next_token(in t, span.start);
+    let mut depth: i64 = 0;
+    let mut low: i64 = 0;
+    loop {
+        if i >= t.kind.len() || start_of(in t, i) >= span.end {
+            break;
+        }
+        if opens(kind_of(in t, i)) {
+            depth = depth +% 1;
+        } else if closes(kind_of(in t, i)) {
+            depth = depth -% 1;
+            if depth < low {
+                low = depth;
+            }
+        }
+        i = i +% 1;
+    }
+    let mut r#out = span;
+    let mut open_missing = 0 -% low;
+    let mut back = next_token(in t, span.start);
+    loop {
+        if open_missing <= 0 {
+            break;
+        }
+        back = prev_token(in t, back);
+        if back == NOWHERE || !opens(kind_of(in t, back)) {
+            return span;
+        }
+        r#out.start = start_of(in t, back);
+        open_missing = open_missing -% 1;
+    }
+    let mut close_missing = depth -% low;
+    let mut forward = next_token(in t, r#out.end);
+    loop {
+        if close_missing <= 0 {
+            break;
+        }
+        if forward >= t.kind.len() || !closes(kind_of(in t, forward)) {
+            return span;
+        }
+        r#out.end = token_end(in t, forward);
+        forward = next_token(in t, r#out.end);
+        close_missing = close_missing -% 1;
+    }
+    r#out
+}
+
+// `span` with a following `;`.
+fn with_semi(in t: Tokens, span: Text) -> Text {
+    let next = next_token(in t, span.end);
+    if next < t.kind.len() && kind_of(in t, next) == k_semi() {
+        Text { start: span.start, end: token_end(in t, next) }
+    } else {
+        span
+    }
+}
+
+// The extent of statement `id` without its `;`.
+fn statement_extent(in ast: Ast, in t: Tokens, id: u32) -> Text {
+    let stmt = stmt_at(in ast, id);
+    let value = expr_at(in ast, stmt.value);
+    let mut span = Text { start: widen_u64(value.start), end: widen_u64(value.end) };
+    if stmt.kind == S_LET {
+        let pat = pat_at(in ast, stmt.pat);
+        let mut i = next_token(in t, widen_u64(pat.start));
+        loop {
+            i = prev_token(in t, i);
+            if i == NOWHERE {
+                break;
+            }
+            if kind_of(in t, i) == k_let() {
+                span.start = start_of(in t, i);
+                break;
+            }
+        }
+    }
+    balanced(in t, span)
+}
+
+// ------------------------------------------------------------ the walk
+
+fn inside(in w: Walk, start: u64, end: u64) -> bool {
+    start >= w.first && end <= w.last
+}
+
+fn lookup(in w: Walk, name: u32) -> u64 {
+    let mut i = w.env_name.len();
+    loop {
+        if i == 0 {
+            return NOWHERE;
+        }
+        i = i -% 1;
+        if w.env_name.try_get(i).unwrap_or(NONE) == name {
+            return w.env_binding.try_get(i).unwrap_or(NOWHERE);
+        }
+    }
+}
+
+fn declare(inout w.{env_binding, env_name}: Walk, inout plan.{bindings}: Plan, binding: Binding) {
+    w.env_name.push(binding.name);
+    w.env_binding.push(plan.bindings.len());
+    plan.bindings.push(binding);
+}
+
+fn pop_to(inout w.{env_binding, env_name}: Walk, n: u64) {
+    w.env_name.truncate(n);
+    w.env_binding.truncate(n);
+}
+
+fn plain_binding(name: u32, kind: u8, mutable: bool, declared: u64) -> Binding {
+    Binding {
+        name,
+        kind,
+        mutable,
+        written: absent(),
+        block: NONE,
+        statement: NONE,
+        used: 0,
+        inside: absent(),
+        after: absent(),
+        declared,
+    }
+}
+
+// Declares the names a pattern binds.
+fn pattern(inout w: Walk, inout plan: Plan, id: u32, template: Binding, depth: u64) {
+    if depth > MAX_WALK_DEPTH {
+        w.refused = true;
+        return;
+    }
+    let node = pat_at(in w.ast, id);
+    if node.kind == P_BIND {
+        let mut binding = template;
+        binding.name = node.a;
+        binding.declared = widen_u64(node.start);
+        declare(inout w, inout plan, binding);
+    } else if node.kind == P_TUPLE {
+        for i in 0..list_len(in w.ast, node.a) {
+            let child = list_at(in w.ast, node.a, i);
+            pattern(inout w, inout plan, child, template, depth +% 1);
+        }
+    } else if node.kind == P_CONSTRUCTOR {
+        for i in 0..(list_len(in w.ast, node.b) >> 1) {
+            let child = list_at(in w.ast, node.b, (i +% i) +% 1);
+            pattern(inout w, inout plan, child, template, depth +% 1);
+        }
+    }
+}
+
+fn use_flags(ctx: u8) -> u32 {
+    if ctx == CTX_WRITE {
+        USED_WRITE
+    } else if ctx == CTX_SINK {
+        USED_SINK
+    } else if ctx == CTX_VALUE {
+        USED_MOVE
+    } else if ctx == CTX_RECEIVER {
+        USED_RECEIVER
+    } else {
+        0
+    }
+}
+
+// A use of the name at `name_node`, through the fields `path` (empty for
+// the whole name).
+fn used(
+    in w: Walk,
+    inout plan.{bindings, fields, pool, self_uses}: Plan,
+    name_node: ExprNode,
+    span: Text,
+    ctx: u8,
+    in path: Slice[u8],
+) {
+    let id = lookup(in w, name_node.a);
+    if id == NOWHERE {
+        return;
+    }
+    let Option::Some(found) = plan.bindings.try_get(id) else {
+        return;
+    };
+    let mut binding = found;
+    let name = Text { start: widen_u64(name_node.start), end: widen_u64(name_node.end) };
+    if inside(in w, span.start, span.end) {
+        binding.used = binding.used | USED_INSIDE;
+        if path.is_empty() {
+            binding.used = binding.used | use_flags(ctx) | USED_WHOLE;
+            binding.inside = name;
+        } else {
+            if !present(in binding.inside) {
+                binding.inside = name;
+            }
+            field_used(inout plan, id, path, use_flags(ctx));
+        }
+        if binding.kind == BIND_SELF {
+            plan.self_uses.push(name);
+        }
+    } else if span.start >= w.last {
+        binding.used = binding.used | USED_AFTER;
+        if !present(in binding.after) {
+            binding.after = name;
+        }
+    }
+    let _ = plan.bindings.try_set(id, binding);
+}
+
+fn field_used(inout plan.{fields, pool}: Plan, binding: u64, in path: Slice[u8], flags: u32) {
+    for i in 0..plan.fields.len() {
+        let Option::Some(field) = plan.fields.try_get(i) else {
+            continue;
+        };
+        if field.binding == binding
+            && plan.pool.as_slice()[field.path.start..field.path.end].eq(in path)
+        {
+            let mut next = field;
+            next.used = next.used | flags;
+            let _ = plan.fields.try_set(i, next);
+            return;
+        }
+    }
+    let start = plan.pool.len();
+    plan.pool.extend(in path);
+    plan.fields.push(FieldUse { binding, path: Text { start, end: plan.pool.len() }, used: flags });
+}
+
+fn put_symbol(inout r#out: ChunkSeq[u8], in ast: Ast, sym: u32) {
+    let (start, end) = ast.names.span(symbol_from_id(sym));
+    for i in start..end {
+        if let Option::Some(c) = ast.names.text_byte(i) {
+            r#out.push(c);
+        }
+    }
+}
+
+fn symbol_is(in ast: Ast, sym: u32, in want: Str) -> bool {
+    ast.names.symbol_eq(symbol_from_id(sym), in want)
+}
+
+// The name a field chain `a.b.c` starts at, with its path `b.c` in `path`,
+// or NONE when the chain starts at another expression.
+fn place_root(in ast: Ast, id: u32, inout path: ChunkSeq[u8], depth: u64) -> u32 {
+    let node = expr_at(in ast, id);
+    if node.kind == E_NAME {
+        return id;
+    }
+    if node.kind != E_FIELD || depth > MAX_WALK_DEPTH {
+        return NONE;
+    }
+    let root = place_root(in ast, node.a, inout path, depth +% 1);
+    if root == NONE {
+        return NONE;
+    }
+    if !path.is_empty() {
+        path.push(46);
+    }
+    put_symbol(inout path, in ast, node.b);
+    root
+}
+
+// The methods of every `impl` and conformance named `name`: the passing
+// mode of `self`, or NONE when there is none or they differ.
+fn receiver_pass(in ast: Ast, name: u32) -> u32 {
+    let mut found = NONE;
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(NONE));
+        let methods = if item.kind == ITEM_IMPL_KIND {
+            impl_at(in ast, item.node).methods
+        } else if item.kind == ITEM_CONFORMANCE_KIND {
+            conf_at(in ast, item.node).methods
+        } else {
+            continue;
+        };
+        for m in 0..list_len(in ast, methods) {
+            let method = fn_at(in ast, list_at(in ast, methods, m));
+            if method.name != name || list_len(in ast, method.params) == 0 {
+                continue;
+            }
+            let receiver = param_at(in ast, list_at(in ast, method.params, 0));
+            if !symbol_is(in ast, receiver.name, in SELF_WORD) {
+                continue;
+            }
+            let pass = widen_u32(receiver.pass);
+            if found != NONE && found != pass {
+                return NONE;
+            }
+            found = pass;
+        }
+    }
+    found
+}
+
+// Builtin methods that only read their receiver.
+const READ_METHODS: Str = "len is_empty try_get get as_slice as_bytes eq starts_with capacity";
+
+fn reads_receiver(in ast: Ast, name: u32) -> bool {
+    let mut spelled = ChunkSeq::new[u8]();
+    put_symbol(inout spelled, in ast, name);
+    has_word(in READ_METHODS.as_bytes(), in spelled.as_slice())
+}
+
+fn pass_context(pass: u8) -> u8 {
+    if pass == PASS_INOUT {
+        CTX_WRITE
+    } else if pass == PASS_SINK {
+        CTX_SINK
+    } else {
+        CTX_IN
+    }
+}
+
+fn exprs(inout w: Walk, inout plan: Plan, list: u32, ctx: u8, depth: u64) {
+    for i in 0..list_len(in w.ast, list) {
+        let child = list_at(in w.ast, list, i);
+        expr(inout w, inout plan, child, ctx, depth);
+    }
+}
+
+fn optional(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
+    if id != NONE {
+        expr(inout w, inout plan, id, ctx, depth);
+    }
+}
+
+// A run of statements of a block: the first and last, its bytes, and whether
+// it ends the block.
+copy struct Run {
+    from: u64,
+    to: u64,
+    span: Text,
+    ends_block: bool,
+}
+
+// The statement run of block `id` whose bytes are the selection.
+fn run_of(in w: Walk, id: u32) -> Option[Run] {
+    let node = expr_at(in w.ast, id);
+    let count = list_len(in w.ast, node.a);
+    let total = if node.b == NONE { count } else { count +% 1 };
+    let mut from = NOWHERE;
+    for i in 0..total {
+        let extent = if i < count {
+            statement_extent(in w.ast, in w.tokens, list_at(in w.ast, node.a, i))
+        } else {
+            let tail = expr_at(in w.ast, node.b);
+            balanced(in w.tokens, Text { start: widen_u64(tail.start), end: widen_u64(tail.end) })
+        };
+        if extent.start == w.first {
+            from = i;
+        }
+        let whole = with_semi(in w.tokens, extent);
+        if from != NOWHERE && (extent.end == w.last || whole.end == w.last) {
+            return Option::Some(Run {
+                from,
+                to: i,
+                span: Text { start: w.first, end: whole.end },
+                ends_block: i >= count,
+            });
+        }
+    }
+    Option::None
+}
+
+fn block(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
+    let node = expr_at(in w.ast, id);
+    if widen_u64(node.start) <= w.first && widen_u64(node.end) >= w.last {
+        if let Option::Some(found) = run_of(in w, id) {
+            w.block = id;
+            w.from = found.from;
+            w.to = found.to;
+            w.run = found.span;
+            w.ends_block = found.ends_block;
+        }
+    }
+    let mark = w.env_name.len();
+    for i in 0..list_len(in w.ast, node.a) {
+        let stmt = stmt_at(in w.ast, list_at(in w.ast, node.a, i));
+        if stmt.kind == S_LET {
+            expr(inout w, inout plan, stmt.value, CTX_VALUE, depth);
+            let pat = pat_at(in w.ast, stmt.pat);
+            let mut template = plain_binding(NONE, BIND_LOCAL, stmt.mutable, 0);
+            template.block = id;
+            template.statement = wrapping_u32(i);
+            if pat.kind == P_BIND && stmt.ty != NONE {
+                template.written = written_after(
+                    in w.tokens,
+                    widen_u64(pat.end),
+                    widen_u64(expr_at(in w.ast, stmt.value).start),
+                );
+            }
+            pattern(inout w, inout plan, stmt.pat, template, 0);
+        } else {
+            expr(inout w, inout plan, stmt.value, CTX_READ, depth);
+        }
+    }
+    optional(inout w, inout plan, node.b, ctx, depth);
+    pop_to(inout w, mark);
+}
+
+// The type written after the first `:` in `from..to`, up to an `=`, a `,`
+// or the end at the outer depth.
+fn written_after(in t: Tokens, from: u64, to: u64) -> Text {
+    let mut i = next_token(in t, from);
+    if i >= t.kind.len() || kind_of(in t, i) != k_colon() {
+        return absent();
+    }
+    i = next_token(in t, token_end(in t, i));
+    let mut r#out = absent();
+    let mut depth: u64 = 0;
+    loop {
+        if i >= t.kind.len() || start_of(in t, i) >= to {
+            return r#out;
+        }
+        let kind = kind_of(in t, i);
+        if opens(kind) {
+            depth = depth +% 1;
+        } else if closes(kind) {
+            if depth == 0 {
+                return r#out;
+            }
+            depth = depth -% 1;
+        } else if depth == 0 && (kind == k_eq() || kind == k_comma()) {
+            return r#out;
+        }
+        if !present(in r#out) {
+            r#out.start = start_of(in t, i);
+        }
+        r#out.end = token_end(in t, i);
+        i = next_token(in t, r#out.end);
+    }
+}
+
+fn parameter_binding(in w: Walk, id: u32) -> Binding {
+    let node = param_at(in w.ast, id);
+    let kind = if symbol_is(in w.ast, node.name, in SELF_WORD) {
+        BIND_SELF
+    } else {
+        BIND_PARAM
+    };
+    let mut binding = plain_binding(
+        node.name,
+        kind,
+        node.pass == PASS_INOUT,
+        widen_u64(node.start),
+    );
+    if kind != BIND_SELF {
+        // The name comes before the `:`, after any passing mode.
+        let mut i = next_token(in w.tokens, widen_u64(node.start));
+        loop {
+            if i >= w.tokens.kind.len() || start_of(in w.tokens, i) >= widen_u64(node.end) {
+                break;
+            }
+            if kind_of(in w.tokens, i) == k_colon() {
+                binding.written = written_after(
+                    in w.tokens,
+                    start_of(in w.tokens, i),
+                    widen_u64(node.end),
+                );
+                break;
+            }
+            i = next_token(in w.tokens, token_end(in w.tokens, i));
+        }
+    }
+    binding
+}
+
+fn call(inout w: Walk, inout plan: Plan, id: u32, depth: u64) {
+    let node = expr_at(in w.ast, id);
+    let callee = expr_at(in w.ast, node.a);
+    if callee.kind == E_FIELD {
+        let receiver = expr_at(in w.ast, callee.a);
+        let mut ctx = CTX_RECEIVER;
+        if callee.c != NONE {
+            ctx = pass_context(wrapping_u8(callee.c));
+        } else {
+            let pass = receiver_pass(in w.ast, callee.b);
+            if pass != NONE {
+                ctx = pass_context(wrapping_u8(pass));
+            } else if reads_receiver(in w.ast, callee.b) {
+                ctx = CTX_READ;
+            }
+        }
+        place(inout w, inout plan, callee.a, widen_u64(receiver.start), ctx, depth);
+    } else {
+        expr(inout w, inout plan, node.a, CTX_READ, depth);
+    }
+    for i in 0..list_len(in w.ast, node.c) {
+        let arg = arg_at(in w.ast, list_at(in w.ast, node.c, i));
+        let ctx = if arg.explicit {
+            pass_context(arg.pass)
+        } else {
+            CTX_VALUE
+        };
+        if arg.projections == 0 {
+            expr(inout w, inout plan, arg.expr, ctx, depth);
+            continue;
+        }
+        // `inout s.{a, b.c}`: one use per branch.
+        let value = expr_at(in w.ast, arg.expr);
+        for branch in 0..(list_len(in w.ast, arg.projections) >> 1) {
+            let pass = list_at(in w.ast, arg.projections, branch +% branch);
+            let names = list_at(in w.ast, arg.projections, (branch +% branch) +% 1);
+            let mut path = ChunkSeq::new[u8]();
+            let root = place_root(in w.ast, arg.expr, inout path, 0);
+            if root == NONE {
+                expr(inout w, inout plan, arg.expr, ctx, depth);
+                break;
+            }
+            for n in 0..list_len(in w.ast, names) {
+                if !path.is_empty() {
+                    path.push(46);
+                }
+                put_symbol(inout path, in w.ast, list_at(in w.ast, names, n));
+            }
+            let branch_ctx = if pass == 0 {
+                ctx
+            } else {
+                pass_context(wrapping_u8(pass))
+            };
+            used(
+                in w,
+                inout plan,
+                expr_at(in w.ast, root),
+                Text { start: widen_u64(value.start), end: widen_u64(value.end) },
+                branch_ctx,
+                in path.as_slice(),
+            );
+        }
+    }
+}
+
+// A use of a place: a name, fields under a name, or an element of either.
+fn place(inout w: Walk, inout plan: Plan, id: u32, start: u64, ctx: u8, depth: u64) {
+    let node = expr_at(in w.ast, id);
+    if node.kind == E_FIELD {
+        let mut path = ChunkSeq::new[u8]();
+        let root = place_root(in w.ast, id, inout path, 0);
+        if root != NONE {
+            used(
+                in w,
+                inout plan,
+                expr_at(in w.ast, root),
+                Text { start, end: widen_u64(node.end) },
+                ctx,
+                in path.as_slice(),
+            );
+            return;
+        }
+        place(inout w, inout plan, node.a, start, ctx, depth +% 1);
+        return;
+    }
+    expr(inout w, inout plan, id, ctx, depth);
+}
+
+fn handle_entry(in w: Walk, start: u64, end: u64) -> Text {
+    // `handle [label:] Effect[..] ... in`: from after `handle` to before
+    // `state`, `with`, `in` or the body.
+    let mut i = next_token(in w.tokens, start);
+    if i >= w.tokens.kind.len() || kind_of(in w.tokens, i) != k_handle() {
+        return absent();
+    }
+    i = next_token(in w.tokens, token_end(in w.tokens, i));
+    let mut r#out = absent();
+    let mut depth: u64 = 0;
+    loop {
+        if i >= w.tokens.kind.len() || start_of(in w.tokens, i) >= end {
+            return absent();
+        }
+        let kind = kind_of(in w.tokens, i);
+        if depth == 0 && (kind == k_l_brace() || kind == k_with()) {
+            return r#out;
+        }
+        if depth == 0 && handle_stops(in w, i) {
+            return r#out;
+        }
+        if opens(kind) {
+            depth = depth +% 1;
+        } else if closes(kind) && depth > 0 {
+            depth = depth -% 1;
+        }
+        if !present(in r#out) {
+            r#out.start = start_of(in w.tokens, i);
+        }
+        r#out.end = token_end(in w.tokens, i);
+        i = next_token(in w.tokens, r#out.end);
+    }
+}
+
+fn handle_stops(in w: Walk, i: u64) -> bool {
+    let start = start_of(in w.tokens, i);
+    let end = token_end(in w.tokens, i);
+    let word = Text { start, end };
+    word_is(in w, word, in "in") || word_is(in w, word, in "state")
+}
+
+fn handler(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
+    let node = expr_at(in w.ast, id);
+    let start = widen_u64(node.start);
+    let end = widen_u64(node.end);
+    let body = expr_at(in w.ast, node.d);
+    if widen_u64(body.start) <= w.first && widen_u64(body.end) >= w.last {
+        let entry = handle_entry(in w, start, end);
+        if present(in entry) {
+            w.handled.push(entry);
+        }
+    }
+    let mark = w.env_name.len();
+    if node.b != NONE {
+        expr(inout w, inout plan, node.c, CTX_VALUE, depth);
+        pattern(inout w, inout plan, node.b, plain_binding(NONE, BIND_CAPABILITY, true, 0), 0);
+    }
+    expr(inout w, inout plan, node.d, ctx, depth);
+    for i in 0..list_len(in w.ast, node.e) {
+        let clause = clause_at(in w.ast, list_at(in w.ast, node.e, i));
+        let clause_mark = w.env_name.len();
+        for p in 0..list_len(in w.ast, clause.pats) {
+            let pat = list_at(in w.ast, clause.pats, p);
+            pattern(inout w, inout plan, pat, plain_binding(NONE, BIND_LOCAL, false, 0), 0);
+        }
+        expr(inout w, inout plan, clause.body, ctx, depth);
+        pop_to(inout w, clause_mark);
+    }
+    pop_to(inout w, mark);
+}
+
+fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
+    if w.left == 0 || depth > MAX_WALK_DEPTH {
+        w.refused = true;
+        return;
+    }
+    w.left = w.left -% 1;
+    let node = expr_at(in w.ast, id);
+    let start = widen_u64(node.start);
+    let end = widen_u64(node.end);
+    let selected = inside(in w, start, end);
+    if start == w.first
+        && end == w.last
+        && w.expression == NONE
+        && (ctx == CTX_READ || ctx == CTX_VALUE || ctx == CTX_IN)
+    {
+        w.expression = id;
+    }
+    if selected {
+        let outside_loop = w.loop_start == NOWHERE || w.loop_start < w.first;
+        let outside_closure = w.closure_start == NOWHERE || w.closure_start < w.first;
+        if outside_closure
+            && (node.kind == E_RETURN
+                || node.kind == E_TRY
+                || ((node.kind == E_BREAK || node.kind == E_CONTINUE) && outside_loop))
+        {
+            w.escapes = true;
+        }
+    }
+    let next = depth +% 1;
+    let kind = node.kind;
+    if kind == E_NAME {
+        let none = ChunkSeq::new[u8]();
+        used(in w, inout plan, node, Text { start, end }, ctx, in none.as_slice());
+    } else if kind == E_BLOCK {
+        block(inout w, inout plan, id, ctx, next);
+    } else if kind == E_TUPLE {
+        exprs(inout w, inout plan, node.a, CTX_VALUE, next);
+    } else if kind == E_STRUCT {
+        for i in 0..(list_len(in w.ast, node.b) >> 1) {
+            let value = list_at(in w.ast, node.b, (i +% i) +% 1);
+            expr(inout w, inout plan, value, CTX_VALUE, next);
+        }
+    } else if kind == E_CALL {
+        call(inout w, inout plan, id, next);
+    } else if kind == E_FIELD {
+        place(inout w, inout plan, id, start, ctx, next);
+    } else if kind == E_INDEX {
+        let base = expr_at(in w.ast, node.a);
+        let outer = if ctx == CTX_WRITE {
+            CTX_WRITE
+        } else {
+            CTX_READ
+        };
+        place(inout w, inout plan, node.a, widen_u64(base.start), outer, next);
+        expr(inout w, inout plan, node.b, CTX_READ, next);
+    } else if kind == E_TRY {
+        expr(inout w, inout plan, node.a, CTX_VALUE, next);
+    } else if kind == E_UNARY {
+        expr(inout w, inout plan, node.b, CTX_READ, next);
+    } else if kind == E_BINARY {
+        expr(inout w, inout plan, node.b, CTX_READ, next);
+        expr(inout w, inout plan, node.c, CTX_READ, next);
+    } else if kind == E_ASSIGN {
+        expr(inout w, inout plan, node.b, CTX_WRITE, next);
+        expr(inout w, inout plan, node.c, CTX_VALUE, next);
+    } else if kind == E_IF {
+        expr(inout w, inout plan, node.a, CTX_READ, next);
+        expr(inout w, inout plan, node.b, ctx, next);
+        optional(inout w, inout plan, node.c, ctx, next);
+    } else if kind == E_MATCH {
+        let writes = node.c == MATCH_WRITES;
+        let scrutinee = if writes { CTX_WRITE } else { CTX_VALUE };
+        expr(inout w, inout plan, node.a, scrutinee, next);
+        for i in 0..(list_len(in w.ast, node.b) >> 1) {
+            let mark = w.env_name.len();
+            let pat = list_at(in w.ast, node.b, i +% i);
+            pattern(inout w, inout plan, pat, plain_binding(NONE, BIND_LOCAL, writes, 0), 0);
+            let arm = list_at(in w.ast, node.b, (i +% i) +% 1);
+            expr(inout w, inout plan, arm, ctx, next);
+            pop_to(inout w, mark);
+        }
+    } else if kind == E_FOR {
+        // The loop may write its elements or take the sequence.
+        let iter = expr_at(in w.ast, node.b);
+        place(inout w, inout plan, node.b, widen_u64(iter.start), CTX_RECEIVER, next);
+        let mark = w.env_name.len();
+        pattern(inout w, inout plan, node.a, plain_binding(NONE, BIND_LOCAL, false, 0), 0);
+        let outer = w.loop_start;
+        w.loop_start = start;
+        expr(inout w, inout plan, node.c, CTX_READ, next);
+        w.loop_start = outer;
+        pop_to(inout w, mark);
+    } else if kind == E_LOOP {
+        let outer = w.loop_start;
+        w.loop_start = start;
+        expr(inout w, inout plan, node.a, CTX_READ, next);
+        w.loop_start = outer;
+    } else if kind == E_RANGE {
+        expr(inout w, inout plan, node.a, CTX_READ, next);
+        expr(inout w, inout plan, node.b, CTX_READ, next);
+    } else if kind == E_BREAK || kind == E_RETURN {
+        optional(inout w, inout plan, node.a, CTX_VALUE, next);
+    } else if kind == E_CLOSURE {
+        let mark = w.env_name.len();
+        for i in 0..list_len(in w.ast, node.a) {
+            let param = list_at(in w.ast, node.a, i);
+            let binding = parameter_binding(in w, param);
+            declare(inout w, inout plan, binding);
+        }
+        let outer = w.closure_start;
+        w.closure_start = start;
+        expr(inout w, inout plan, node.e, CTX_VALUE, next);
+        w.closure_start = outer;
+        pop_to(inout w, mark);
+    } else if kind == E_HANDLE {
+        handler(inout w, inout plan, id, ctx, next);
+    }
+}
+
+// ------------------------------------------------------------ the frame
+
+// The function whose body holds the selection, and the item around it.
+copy struct Frame {
+    function: u32,
+    // The `impl` or conformance item, or NONE for a free function.
+    owner: u32,
+}
+
+fn holds(in ast: Ast, f: u32, first: u64, last: u64) -> bool {
+    let node = fn_at(in ast, f);
+    if node.body == NONE {
+        return false;
+    }
+    let body = expr_at(in ast, node.body);
+    widen_u64(body.start) <= first && widen_u64(body.end) >= last
+}
+
+fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
+    for i in 0..ast.m_items.len() {
+        let id = ast.m_items.try_get(i).unwrap_or(NONE);
+        let item = item_at(in ast, id);
+        if item.kind == ITEM_FUNCTION {
+            if holds(in ast, item.node, first, last) {
+                return Option::Some(Frame { function: item.node, owner: NONE });
+            }
+            continue;
+        }
+        let methods = if item.kind == ITEM_IMPL_KIND {
+            impl_at(in ast, item.node).methods
+        } else if item.kind == ITEM_CONFORMANCE_KIND {
+            conf_at(in ast, item.node).methods
+        } else {
+            continue;
+        };
+        for m in 0..list_len(in ast, methods) {
+            let f = list_at(in ast, methods, m);
+            if holds(in ast, f, first, last) {
+                return Option::Some(Frame { function: f, owner: id });
+            }
+        }
+    }
+    Option::None
+}
+
+fn word_is(in w: Walk, word: Text, in want: Str) -> bool {
+    w.text.as_slice()[word.start..word.end].eq(in want.as_bytes())
+}
+
+fn line_start(in src: Slice[u8], at: u64) -> u64 {
+    let mut i = at;
+    loop {
+        if i == 0 || byte_at(in src, i -% 1) == NEWLINE {
+            return i;
+        }
+        i = i -% 1;
+    }
+}
+
+// The leading spaces of the line holding `at`.
+fn indent_at(in src: Slice[u8], at: u64) -> u64 {
+    let start = line_start(in src, at);
+    let mut i = start;
+    loop {
+        if byte_at(in src, i) != SPACE {
+            return i -% start;
+        }
+        i = i +% 1;
+    }
+}
+
+// The entries of a bracketed list whose `[` is token `open`, split at the
+// outer commas and `|`: each entry's span, pushed to `r#out`. Returns the
+// token after the `]`.
+fn list_entries(in t: Tokens, open: u64, inout r#out: ChunkSeq[Text]) -> u64 {
+    let mut depth: u64 = 0;
+    let mut entry = absent();
+    let mut i = next_token(in t, token_end(in t, open));
+    loop {
+        if i >= t.kind.len() {
+            return i;
+        }
+        let kind = kind_of(in t, i);
+        let end = token_end(in t, i);
+        if depth == 0 && (kind == k_r_bracket() || kind == k_comma() || kind == k_pipe()) {
+            if present(in entry) {
+                r#out.push(entry);
+            }
+            entry = absent();
+            if kind == k_r_bracket() {
+                return next_token(in t, end);
+            }
+        } else {
+            if opens(kind) {
+                depth = depth +% 1;
+            } else if closes(kind) && depth > 0 {
+                depth = depth -% 1;
+            }
+            if !present(in entry) {
+                entry.start = start_of(in t, i);
+            }
+            entry.end = end;
+        }
+        i = next_token(in t, end);
+    }
+}
+
+// The name of an effect or generic entry: its last path name before any
+// `[`, `:` label excluded.
+fn entry_name(in src: Slice[u8], in t: Tokens, entry: Text) -> Text {
+    let mut name = absent();
+    let mut i = next_token(in t, entry.start);
+    loop {
+        if i >= t.kind.len() || start_of(in t, i) >= entry.end {
+            return name;
+        }
+        let kind = kind_of(in t, i);
+        if kind == k_l_bracket() || kind == k_eq() {
+            return name;
+        }
+        if kind == k_colon() {
+            // `label: Effect` names the effect; `T: Bound` names `T`.
+            if present(in name) && byte_at(in src, name.start) >= 97 {
+                name = absent();
+            } else {
+                return name;
+            }
+        } else if kind != k_comma() {
+            name = Text { start: start_of(in t, i), end: token_end(in t, i) };
+        }
+        i = next_token(in t, token_end(in t, i));
+    }
+}
+
+// The generic parameters and effect row of the function `node`, and the
+// generics and `self` type of the item around it.
+fn signature(
+    in src: Slice[u8],
+    in w: Walk,
+    frame: Frame,
+    inout plan.{
+        effects,
+        generic_names,
+        generics,
+        insert_at,
+        outer_indent,
+        row_written,
+        self_type
+    }: Plan,
+) {
+    let node = fn_at(in w.ast, frame.function);
+    let body = expr_at(in w.ast, node.body);
+    let limit = widen_u64(body.start);
+    let mut i = next_token(in w.tokens, widen_u64(node.start));
+    loop {
+        if i >= w.tokens.kind.len() || kind_of(in w.tokens, i) == k_fn() {
+            break;
+        }
+        i = next_token(in w.tokens, token_end(in w.tokens, i));
+    }
+    // `fn name[generics]`
+    i = next_token(in w.tokens, token_end(in w.tokens, i));
+    i = next_token(in w.tokens, token_end(in w.tokens, i));
+    if i < w.tokens.kind.len() && kind_of(in w.tokens, i) == k_l_bracket() {
+        i = list_entries(in w.tokens, i, inout plan.generics);
+    }
+    let mut depth: u64 = 0;
+    loop {
+        if i >= w.tokens.kind.len() || start_of(in w.tokens, i) >= limit {
+            break;
+        }
+        let kind = kind_of(in w.tokens, i);
+        let end = token_end(in w.tokens, i);
+        if depth == 0 && src[start_of(in w.tokens, i)..end].eq(in "eff".as_bytes()) {
+            let open = next_token(in w.tokens, end);
+            if open < w.tokens.kind.len() && kind_of(in w.tokens, open) == k_l_bracket() {
+                plan.row_written = true;
+                let _ = list_entries(in w.tokens, open, inout plan.effects);
+                break;
+            }
+        }
+        if opens(kind) {
+            depth = depth +% 1;
+        } else if closes(kind) && depth > 0 {
+            depth = depth -% 1;
+        }
+        i = next_token(in w.tokens, end);
+    }
+    if frame.owner != NONE {
+        owner(in src, in w, frame, inout plan);
+    }
+}
+
+// The header of the `impl` or conformance around `frame`: its generics, its
+// `Self` type and the end of its closing brace.
+fn owner(
+    in src: Slice[u8],
+    in w: Walk,
+    frame: Frame,
+    inout plan.{generic_names, generics, insert_at, outer_indent, self_type}: Plan,
+) {
+    let node = fn_at(in w.ast, frame.function);
+    // The header's `impl` or `model` keyword is the last one at the start of
+    // a line before the method.
+    let mut i = next_token(in w.tokens, widen_u64(node.start));
+    loop {
+        i = prev_token(in w.tokens, i);
+        if i == NOWHERE {
+            return;
+        }
+        let start = start_of(in w.tokens, i);
+        let at_margin = indent_at(in src, start) == start -% line_start(in src, start);
+        if at_margin && indent_at(in src, start) < indent_at(in src, widen_u64(node.start)) {
+            let kind = kind_of(in w.tokens, i);
+            if kind == k_impl()
+                || src[start..token_end(in w.tokens, i)].eq(in "model".as_bytes())
+                || src[start..token_end(in w.tokens, i)].eq(in "pub".as_bytes())
+            {
+                break;
+            }
+        }
+    }
+    let header = i;
+    let mut j = header;
+    let mut self_type = absent();
+    let mut depth: u64 = 0;
+    loop {
+        if j >= w.tokens.kind.len() {
+            return;
+        }
+        let kind = kind_of(in w.tokens, j);
+        let start = start_of(in w.tokens, j);
+        let end = token_end(in w.tokens, j);
+        if depth == 0 && kind == k_l_brace() {
+            break;
+        }
+        if depth == 0 && kind == k_impl() {
+            let open = next_token(in w.tokens, end);
+            self_type = absent();
+            if open < w.tokens.kind.len() && kind_of(in w.tokens, open) == k_l_bracket() {
+                j = list_entries(in w.tokens, open, inout plan.generics);
+                continue;
+            }
+            j = open;
+            continue;
+        }
+        if depth == 0 && src[start..end].eq(in "for".as_bytes()) {
+            self_type = absent();
+            j = next_token(in w.tokens, end);
+            continue;
+        }
+        if depth == 0 && src[start..end].eq(in "where".as_bytes()) {
+            // Bounds in a `where` clause are not copied.
+            plan.generic_names.truncate(0);
+            break;
+        }
+        if opens(kind) {
+            depth = depth +% 1;
+        } else if closes(kind) && depth > 0 {
+            depth = depth -% 1;
+        }
+        if !present(in self_type) {
+            self_type.start = start;
+        }
+        self_type.end = end;
+        j = next_token(in w.tokens, end);
+    }
+    plan.self_type = self_type;
+    // The closing brace.
+    let mut braces: u64 = 0;
+    loop {
+        if j >= w.tokens.kind.len() {
+            return;
+        }
+        let kind = kind_of(in w.tokens, j);
+        if kind == k_l_brace() {
+            braces = braces +% 1;
+        } else if kind == k_r_brace() {
+            braces = braces -% 1;
+            if braces == 0 {
+                plan.insert_at = token_end(in w.tokens, j);
+                plan.outer_indent = indent_at(in src, start_of(in w.tokens, header));
+                return;
+            }
+        }
+        j = next_token(in w.tokens, token_end(in w.tokens, j));
+    }
+}
+
+// The string literals, whose inner lines keep their indent, and the `Self`
+// tokens, inside `span`.
+fn literals(in src: Slice[u8], in t: Tokens, span: Text, inout plan.{self_types, strings}: Plan) {
+    let mut i = next_token(in t, span.start);
+    loop {
+        if i >= t.kind.len() || start_of(in t, i) >= span.end {
+            return;
+        }
+        let start = start_of(in t, i);
+        let end = token_end(in t, i);
+        if kind_of(in t, i) == k_string() {
+            plan.strings.push(Text { start, end });
+        } else if src[start..end].eq(in SELF_TYPE_WORD.as_bytes()) {
+            plan.self_types.push(Text { start, end });
+        }
+        i = next_token(in t, end);
+    }
+}
+
+// Sorts the bindings into parameters and results and lists the types the
+// render needs.
+fn interface(
+    in w: Walk,
+    in bindings: Slice[Binding],
+    inout plan.{binding_want, params, results, wants}: Plan,
+) -> bool {
+    for id in 0..bindings.len() {
+        let Option::Some(binding) = bindings.try_get(id) else {
+            return false;
+        };
+        let declared_inside = binding.declared >= w.first && binding.declared < w.last;
+        let is_param = !declared_inside && (binding.used & USED_INSIDE) != 0;
+        let is_result = declared_inside
+            && w.expression == NONE
+            && binding.block == w.block
+            && widen_u64(binding.statement) >= w.from
+            && widen_u64(binding.statement) <= w.to
+            && (binding.used & USED_AFTER) != 0;
+        let mut want = NOWHERE;
+        if is_param {
+            if binding.kind == BIND_CAPABILITY {
+                return false;
+            }
+            plan.params.push(id);
+        }
+        if is_result {
+            plan.results.push(id);
+        }
+        if (is_param || is_result) && binding.kind != BIND_SELF && !present(in binding.written) {
+            want = plan.wants.len();
+            plan.wants.push(
+                if is_param {
+                    binding.inside
+                } else {
+                    binding.after
+                }
+            );
+        }
+        plan.binding_want.push(want);
+    }
+    true
+}
+
+// The plan for extracting the bytes `first..last` of `text`, or None when
+// they are not statements or a value of one function that can move.
+pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
+    let src = text.as_bytes();
+    let lowered = lower_source(in text);
+    if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return Option::None;
+    }
+    let ast = lowered.ast;
+    let tokens = lowered.p.t;
+    // The selection, without the blank space and comments at its ends.
+    let from = next_token(in tokens, first);
+    if from >= tokens.kind.len() || start_of(in tokens, from) >= last {
+        return Option::None;
+    }
+    let mut to = prev_token(in tokens, next_token(in tokens, last));
+    if to == NOWHERE || to < from || token_end(in tokens, to) > last {
+        return Option::None;
+    }
+    let begin = start_of(in tokens, from);
+    let mut finish = token_end(in tokens, to);
+    let semi = kind_of(in tokens, to) == k_semi();
+    if semi {
+        to = prev_token(in tokens, to);
+        if to == NOWHERE || to < from {
+            return Option::None;
+        }
+        finish = token_end(in tokens, to);
+    }
+    let frame = frame_of(in ast, begin, finish)?;
+    let node = fn_at(in ast, frame.function);
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in src);
+    let mut w = Walk {
+        ast,
+        tokens,
+        text: bytes,
+        first: begin,
+        last: finish,
+        env_name: ChunkSeq::new[u32](),
+        env_binding: ChunkSeq::new[u64](),
+        loop_start: NOWHERE,
+        closure_start: NOWHERE,
+        block: NONE,
+        from: 0,
+        to: 0,
+        run: absent(),
+        ends_block: false,
+        expression: NONE,
+        handled: ChunkSeq::new[Text](),
+        escapes: false,
+        refused: false,
+        left: MAX_WALK,
+    };
+    let mut plan = plan_new();
+    for i in 0..list_len(in w.ast, node.params) {
+        let param = list_at(in w.ast, node.params, i);
+        let binding = parameter_binding(in w, param);
+        declare(inout w, inout plan, binding);
+    }
+    expr(inout w, inout plan, node.body, CTX_VALUE, 0);
+    if w.refused || w.escapes {
+        return Option::None;
+    }
+    plan.insert_at = widen_u64(node.end);
+    plan.outer_indent = indent_at(in src, widen_u64(node.start));
+    signature(in src, in w, frame, inout plan);
+    for i in 0..w.handled.len() {
+        plan.effects.push(text_at(in w.handled.as_slice(), i));
+    }
+    for i in 0..plan.effects.len() {
+        let name = entry_name(in src, in w.tokens, text_at(in plan.effects.as_slice(), i));
+        plan.effect_names.push(name);
+    }
+    for i in 0..plan.generics.len() {
+        let name = entry_name(in src, in w.tokens, text_at(in plan.generics.as_slice(), i));
+        plan.generic_names.push(name);
+    }
+
+    let body_tail = expr_at(in w.ast, node.body).b;
+    if w.block != NONE && !(semi && w.ends_block) {
+        w.expression = NONE;
+        plan.replace = w.run;
+        let block = expr_at(in w.ast, w.block);
+        if w.ends_block {
+            plan.tail = true;
+            plan.has_value = true;
+            let tail = expr_at(in w.ast, block.b);
+            plan.value_want = plan.wants.len();
+            plan.wants.push(Text { start: widen_u64(tail.start), end: widen_u64(tail.end) });
+            if block.b == body_tail && node.result != NONE {
+                plan.value_written = result_type(in w, frame, limit_of(in w, node.body));
+            }
+        }
+    } else if w.expression != NONE {
+        let value = expr_at(in w.ast, w.expression);
+        // A place or a literal on its own has nothing to move, and moving
+        // a place would copy what the code around it writes.
+        if value.kind == E_NAME
+            || value.kind == E_FIELD
+            || value.kind == E_INDEX
+            || value.kind == E_LITERAL
+        {
+            return Option::None;
+        }
+        plan.statements = false;
+        plan.replace = Text { start: begin, end: finish };
+        plan.has_value = true;
+        plan.value_want = plan.wants.len();
+        plan.wants.push(Text { start: begin, end: finish });
+    } else {
+        return Option::None;
+    }
+    if !interface(in w, in plan.bindings.as_slice(), inout plan) {
+        return Option::None;
+    }
+    plan.moved_indent = indent_at(in src, plan.replace.start);
+    let replace = plan.replace;
+    literals(in src, in w.tokens, replace, inout plan);
+    Option::Some(plan)
+}
+
+fn limit_of(in w: Walk, body: u32) -> u64 {
+    widen_u64(expr_at(in w.ast, body).start)
+}
+
+// The result type as written: after the signature's `->`, up to `eff`,
+// `where` or the body.
+fn result_type(in w: Walk, frame: Frame, limit: u64) -> Text {
+    let node = fn_at(in w.ast, frame.function);
+    let mut i = next_token(in w.tokens, widen_u64(node.start));
+    let mut depth: u64 = 0;
+    let mut r#out = absent();
+    let mut after = false;
+    loop {
+        if i >= w.tokens.kind.len() || start_of(in w.tokens, i) >= limit {
+            return r#out;
+        }
+        let kind = kind_of(in w.tokens, i);
+        let start = start_of(in w.tokens, i);
+        let end = token_end(in w.tokens, i);
+        if after {
+            if depth == 0
+                && (
+                    word_is(in w, Text { start, end }, in "eff")
+                        || word_is(in w, Text { start, end }, in "where")
+                        || kind == k_l_brace()
+                )
+            {
+                return r#out;
+            }
+            if !present(in r#out) {
+                r#out.start = start;
+            }
+            r#out.end = end;
+        } else if depth == 0 && kind == k_arrow() {
+            after = true;
+        }
+        if opens(kind) {
+            depth = depth +% 1;
+        } else if closes(kind) && depth > 0 {
+            depth = depth -% 1;
+        }
+        i = next_token(in w.tokens, end);
+    }
+}
+
+// ------------------------------------------------------------ the render
+
+// The checker's answers for `Plan.wants`: each type's text in `pool`.
+pub struct Types {
+    pool: ChunkSeq[u8],
+    spans: ChunkSeq[Text],
+}
+
+pub fn types_new() -> Types {
+    Types { pool: ChunkSeq::new[u8](), spans: ChunkSeq::new[Text]() }
+}
+
+pub fn types_push(inout types: Types, in text: Slice[u8]) {
+    let start = types.pool.len();
+    types.pool.extend(in text);
+    types.spans.push(Text { start, end: types.pool.len() });
+}
+
+// The edit of one candidate: `call` replaces `replace`, and `function` is
+// inserted at `insert_at`. `text` is the edited source.
+pub struct Render {
+    text: ChunkSeq[u8],
+    call: ChunkSeq[u8],
+    function: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+    replace: Text,
+    insert_at: u64,
+}
+
+pub fn extract_wants(in plan: Plan) -> u64 {
+    plan.wants.len()
+}
+
+pub fn extract_want(in plan: Plan, i: u64) -> Text {
+    text_at(in plan.wants.as_slice(), i)
+}
+
+pub fn extract_effects(in plan: Plan) -> u64 {
+    plan.effects.len()
+}
+
+// The effect name of entry `i`, as a diagnostic spells it.
+pub fn extract_effect_name(in plan: Plan, i: u64) -> Text {
+    text_at(in plan.effect_names.as_slice(), i)
+}
+
+pub fn extract_row_written(in plan: Plan) -> bool {
+    plan.row_written
+}
+
+// The shapes differ: some parameter is projected, or some value moves.
+pub fn extract_shape_matters(in plan: Plan, shape: u64) -> bool {
+    if shape == SHAPE_PROJECTED {
+        return !plan.fields.is_empty();
+    }
+    if shape == SHAPE_WHOLE {
+        return true;
+    }
+    for i in 0..plan.params.len() {
+        let id = plan.params.try_get(i).unwrap_or(NOWHERE);
+        if let Option::Some(binding) = plan.bindings.try_get(id) {
+            if (binding.used & USED_MOVE) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+
+// Whether `needle` stands in `hay` as a whole word.
+fn has_word(in hay: Slice[u8], in needle: Slice[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    for at in 0..((hay.len() -% needle.len()) +% 1) {
+        let end = at +% needle.len();
+        if hay[at..end].eq(in needle)
+            && (at == 0 || !is_word_byte(byte_at(in hay, at -% 1)))
+            && !is_word_byte(byte_at(in hay, end))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// `base`, or `base_2`, `base_3`, ... : the first the source never spells.
+fn fresh_name(in src: Slice[u8], in base: Str) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    put(inout name, in base);
+    let mut n: u64 = 2;
+    loop {
+        if !has_word(in src, in name.as_slice()) || n > 64 {
+            return name;
+        }
+        name.truncate(0);
+        put(inout name, in base);
+        name.push(95);
+        put_u64(inout name, n);
+        n = n +% 1;
+    }
+}
+
+// The types passed by value, with no passing mode.
+const SCALAR_TYPES: Str = "bool u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64";
+
+fn scalar_type(in ty: Slice[u8]) -> bool {
+    has_word(in SCALAR_TYPES.as_bytes(), in ty)
+}
+
+// The mode a signature writes for `pass`, empty for a value.
+const BY_VALUE: u8 = 0;
+const BY_IN: u8 = 1;
+const BY_INOUT: u8 = 2;
+const BY_SINK: u8 = 3;
+
+fn mode_word(mode: u8) -> Str {
+    if mode == BY_IN {
+        "in"
+    } else if mode == BY_INOUT {
+        "inout"
+    } else if mode == BY_SINK {
+        "sink"
+    } else {
+        ""
+    }
+}
+
+// The type of binding `id`, appended to `r#out`: false when unknown.
+fn put_type(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in plan: Plan,
+    in types: Types,
+    written: Text,
+    want: u64,
+) -> bool {
+    if present(in written) {
+        r#out.extend(in src[written.start..written.end]);
+        return true;
+    }
+    let span = text_at(in types.spans.as_slice(), want);
+    if !present(in span) {
+        return false;
+    }
+    r#out.extend(in types.pool.as_slice()[span.start..span.end]);
+    true
+}
+
+// Whether field path `outer` holds `inner` (`a` holds `a.b`).
+fn path_holds(in outer: Slice[u8], in inner: Slice[u8]) -> bool {
+    outer.len() < inner.len()
+        && inner[0..outer.len()].eq(in outer)
+        && byte_at(in inner, outer.len()) == 46
+}
+
+fn path_text(in plan: Plan, i: u64) -> Text {
+    match plan.fields.try_get(i) {
+        Option::Some(field) => field.path,
+        Option::None => absent(),
+    }
+}
+
+// The uses of the fields of `binding` below path `i`, its own included, or
+// NONE when another of its paths holds it.
+fn path_uses(in plan: Plan, binding: u64, i: u64) -> u32 {
+    let own = path_text(in plan, i);
+    let pool = plan.pool.as_slice();
+    let mut flags: u32 = 0;
+    for j in 0..plan.fields.len() {
+        let Option::Some(other) = plan.fields.try_get(j) else {
+            continue;
+        };
+        if other.binding != binding {
+            continue;
+        }
+        if path_holds(in pool[other.path.start..other.path.end], in pool[own.start..own.end]) {
+            return NONE;
+        }
+        if j == i
+            || path_holds(in pool[own.start..own.end], in pool[other.path.start..other.path.end])
+        {
+            flags = flags | other.used;
+        }
+    }
+    flags
+}
+
+fn writes(flags: u32, mutable: bool) -> bool {
+    (flags & USED_WRITE) != 0 || (mutable && (flags & USED_RECEIVER) != 0)
+}
+
+// One parameter and its argument, appended to `param` and `arg`: false when
+// its type is unknown.
+@allow(demote_alloc_to_region)
+fn put_parameter(
+    inout param: ChunkSeq[u8],
+    inout arg: ChunkSeq[u8],
+    in src: Slice[u8],
+    in plan: Plan,
+    in types: Types,
+    in this_name: Slice[u8],
+    shape: u64,
+    id: u64,
+) -> bool {
+    let Option::Some(binding) = plan.bindings.try_get(id) else {
+        return false;
+    };
+    let receiver = binding.kind == BIND_SELF;
+    let mut ty = ChunkSeq::new[u8]();
+    if receiver {
+        if !present(in plan.self_type) {
+            return false;
+        }
+        ty.extend(in src[plan.self_type.start..plan.self_type.end]);
+    } else if !put_type(
+        inout ty,
+        in src,
+        in plan,
+        in types,
+        binding.written,
+        plan.binding_want.try_get(id).unwrap_or(NOWHERE),
+    ) {
+        return false;
+    }
+    let mut all = binding.used;
+    let mut fields: u64 = 0;
+    for i in 0..plan.fields.len() {
+        if let Option::Some(field) = plan.fields.try_get(i) {
+            if field.binding == id {
+                all = all | field.used;
+                fields = fields +% 1;
+            }
+        }
+    }
+    let scalar = scalar_type(in ty.as_slice());
+    let mode = if (all & USED_SINK) != 0 && !scalar {
+        BY_SINK
+    } else if writes(all, binding.mutable) && !(scalar && (all & USED_WRITE) == 0) {
+        BY_INOUT
+    } else if scalar {
+        BY_VALUE
+    } else if shape == SHAPE_MOVED && (all & USED_MOVE) != 0 {
+        BY_SINK
+    } else {
+        BY_IN
+    };
+    let projected = shape == SHAPE_PROJECTED
+        && !scalar
+        && fields > 0
+        && (binding.used & USED_WHOLE) == 0
+        && mode != BY_SINK;
+    // Paths that differ in mode each carry their own, and the parameter none.
+    let mut mixed = false;
+    if projected && mode == BY_INOUT {
+        for i in 0..plan.fields.len() {
+            let Option::Some(field) = plan.fields.try_get(i) else {
+                continue;
+            };
+            if field.binding != id {
+                continue;
+            }
+            let flags = path_uses(in plan, id, i);
+            if flags != NONE && !writes(flags, binding.mutable) {
+                mixed = true;
+            }
+        }
+    }
+    let mut paths = ChunkSeq::new[u8]();
+    if projected {
+        put(inout paths, in ".{");
+        let mut first = true;
+        for i in 0..plan.fields.len() {
+            let Option::Some(field) = plan.fields.try_get(i) else {
+                continue;
+            };
+            if field.binding != id {
+                continue;
+            }
+            let flags = path_uses(in plan, id, i);
+            if flags == NONE {
+                continue;
+            }
+            if !first {
+                put(inout paths, in ", ");
+            }
+            first = false;
+            if mixed {
+                let own = if writes(flags, binding.mutable) {
+                    BY_INOUT
+                } else {
+                    BY_IN
+                };
+                put(inout paths, in mode_word(own));
+                paths.push(SPACE);
+            }
+            paths.extend(in plan.pool.as_slice()[field.path.start..field.path.end]);
+        }
+        put(inout paths, in "}");
+    }
+    let outer = if mixed { BY_VALUE } else { mode };
+    let mut name = ChunkSeq::new[u8]();
+    if receiver {
+        name.extend(in this_name);
+    } else {
+        let written = binding.inside;
+        name.extend(in src[written.start..written.end]);
+        if !present(in written) {
+            return false;
+        }
+    }
+    put(inout param, in mode_word(outer));
+    if outer != BY_VALUE {
+        param.push(SPACE);
+    }
+    param.extend(in name.as_slice());
+    param.extend(in paths.as_slice());
+    put(inout param, in ": ");
+    param.extend(in ty.as_slice());
+    put(inout arg, in mode_word(outer));
+    if outer != BY_VALUE {
+        arg.push(SPACE);
+    }
+    if receiver {
+        put(inout arg, in SELF_WORD);
+    } else {
+        arg.extend(in name.as_slice());
+    }
+    arg.extend(in paths.as_slice());
+    true
+}
+
+fn put_indent(inout r#out: ChunkSeq[u8], n: u64) {
+    for _ in 0..n {
+        r#out.push(SPACE);
+    }
+}
+
+// The columns of `text`: its bytes that start a character.
+fn columns(in text: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..text.len() {
+        if (byte_at(in text, i) & 192) != 128 {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+// `head(items)tail` on one line when it fits, else one item a line.
+fn put_list(
+    inout r#out: ChunkSeq[u8],
+    indent: u64,
+    in head: Slice[u8],
+    in items: ChunkSeq[u8],
+    in ends: Slice[u64],
+    in tail: Slice[u8],
+) {
+    let mut width = indent +% columns(in head) +% columns(in tail) +% 2;
+    width = width +% columns(in items.as_slice());
+    if ends.len() > 1 {
+        width = width +% ((ends.len() -% 1) *% 2);
+    }
+    r#out.extend(in head);
+    r#out.push(40);
+    let split = width > LINE_WIDTH && !ends.is_empty();
+    let mut start: u64 = 0;
+    for i in 0..ends.len() {
+        let end = ends.try_get(i).unwrap_or(start);
+        if split {
+            r#out.push(NEWLINE);
+            put_indent(inout r#out, indent +% INDENT);
+        } else if i > 0 {
+            put(inout r#out, in ", ");
+        }
+        r#out.extend(in items.as_slice()[start..end]);
+        if split {
+            r#out.push(44);
+        }
+        start = end;
+    }
+    if split {
+        r#out.push(NEWLINE);
+        put_indent(inout r#out, indent);
+    }
+    r#out.push(41);
+    r#out.extend(in tail);
+}
+
+fn inside_string(in plan: Plan, at: u64) -> bool {
+    for i in 0..plan.strings.len() {
+        let span = text_at(in plan.strings.as_slice(), i);
+        if span.start < at && at < span.end {
+            return true;
+        }
+    }
+    false
+}
+
+// The moved bytes at `indent`, with `self` and `Self` renamed.
+fn put_moved(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in plan: Plan,
+    in this_name: Slice[u8],
+    indent: u64,
+) {
+    put_indent(inout r#out, indent);
+    let mut i = plan.replace.start;
+    loop {
+        if i >= plan.replace.end {
+            return;
+        }
+        let mut renamed = false;
+        for k in 0..plan.self_uses.len() {
+            let span = text_at(in plan.self_uses.as_slice(), k);
+            if span.start == i {
+                r#out.extend(in this_name);
+                i = span.end;
+                renamed = true;
+                break;
+            }
+        }
+        if renamed {
+            continue;
+        }
+        if present(in plan.self_type) {
+            for k in 0..plan.self_types.len() {
+                let span = text_at(in plan.self_types.as_slice(), k);
+                if span.start == i {
+                    r#out.extend(in src[plan.self_type.start..plan.self_type.end]);
+                    i = span.end;
+                    renamed = true;
+                    break;
+                }
+            }
+        }
+        if renamed {
+            continue;
+        }
+        let c = byte_at(in src, i);
+        r#out.push(c);
+        i = i +% 1;
+        if c == NEWLINE && i < plan.replace.end && !inside_string(in plan, i) {
+            let mut spaces: u64 = 0;
+            loop {
+                if spaces >= plan.moved_indent || byte_at(in src, i) != SPACE {
+                    break;
+                }
+                spaces = spaces +% 1;
+                i = i +% 1;
+            }
+            // A blank line stays empty.
+            if byte_at(in src, i) != NEWLINE {
+                put_indent(inout r#out, indent);
+            }
+        }
+    }
+}
+
+fn holds_view(in ty: Slice[u8]) -> bool {
+    has_word(in ty, in "Slice".as_bytes())
+}
+
+// The effect row clause with the entries `keep` selects.
+@allow(demote_alloc_to_region)
+fn put_row(inout r#out: ChunkSeq[u8], in src: Slice[u8], in plan: Plan, in keep: Slice[bool]) {
+    let mut row = ChunkSeq::new[u8]();
+    for i in 0..plan.effects.len() {
+        if !keep.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let entry = text_at(in plan.effects.as_slice(), i);
+        let mut repeated = false;
+        for j in 0..i {
+            let other = text_at(in plan.effects.as_slice(), j);
+            if keep.try_get(j).unwrap_or(false)
+                && src[other.start..other.end].eq(in src[entry.start..entry.end])
+            {
+                repeated = true;
+            }
+        }
+        if repeated {
+            continue;
+        }
+        if !row.is_empty() {
+            put(inout row, in ", ");
+        }
+        row.extend(in src[entry.start..entry.end]);
+    }
+    put(inout r#out, in " eff [");
+    r#out.extend(in row.as_slice());
+    put(inout r#out, in "]");
+}
+
+// The candidate edit of `shape`. With `row`, the new function declares the
+// entries of `keep`; without it, it declares no row. None when a type the
+// signature needs is unknown.
+@allow(demote_alloc_to_region)
+pub fn extract_render(
+    in text: Str,
+    in plan: Plan,
+    in types: Types,
+    shape: u64,
+    row: bool,
+    in keep: ChunkSeq[bool],
+) -> Option[Render] {
+    let src = text.as_bytes();
+    let name = fresh_name(in src, in FUNCTION_NAME);
+    let this_name = fresh_name(in src, in RECEIVER_NAME);
+    let mut params = ChunkSeq::new[u8]();
+    let mut param_ends = ChunkSeq::new[u64]();
+    let mut args = ChunkSeq::new[u8]();
+    let mut arg_ends = ChunkSeq::new[u64]();
+    for i in 0..plan.params.len() {
+        let id = plan.params.try_get(i).unwrap_or(NOWHERE);
+        if !put_parameter(
+            inout params,
+            inout args,
+            in src,
+            in plan,
+            in types,
+            in this_name.as_slice(),
+            shape,
+            id,
+        ) {
+            return Option::None;
+        }
+        param_ends.push(params.len());
+        arg_ends.push(args.len());
+    }
+    // The result type and the names that receive it.
+    let mut result = ChunkSeq::new[u8]();
+    let mut receive = ChunkSeq::new[u8]();
+    let mut rebind = ChunkSeq::new[u8]();
+    let mut returned = ChunkSeq::new[u8]();
+    let count = plan.results.len();
+    let indent = indent_at(in src, plan.replace.start);
+    for i in 0..count {
+        let id = plan.results.try_get(i).unwrap_or(NOWHERE);
+        let Option::Some(binding) = plan.bindings.try_get(id) else {
+            return Option::None;
+        };
+        if i > 0 {
+            put(inout result, in ", ");
+            put(inout receive, in ", ");
+            put(inout returned, in ", ");
+        }
+        let want = plan.binding_want.try_get(id).unwrap_or(NOWHERE);
+        if !put_type(inout result, in src, in plan, in types, binding.written, want) {
+            return Option::None;
+        }
+        let spelled = binding.after;
+        if !present(in spelled) {
+            return Option::None;
+        }
+        let word = src[spelled.start..spelled.end];
+        returned.extend(in word);
+        if binding.mutable && count > 1 {
+            // A tuple pattern binds no `mut` name.
+            let mut temporary = ChunkSeq::new[u8]();
+            temporary.extend(in word);
+            put(inout temporary, in "_value");
+            receive.extend(in temporary.as_slice());
+            rebind.push(NEWLINE);
+            put_indent(inout rebind, indent);
+            put(inout rebind, in "let mut ");
+            rebind.extend(in word);
+            put(inout rebind, in " = ");
+            rebind.extend(in temporary.as_slice());
+            rebind.push(59);
+        } else {
+            if binding.mutable {
+                put(inout receive, in "mut ");
+            }
+            receive.extend(in word);
+        }
+    }
+    if plan.has_value {
+        let mut ty = ChunkSeq::new[u8]();
+        if !put_type(inout ty, in src, in plan, in types, plan.value_written, plan.value_want) {
+            return Option::None;
+        }
+        if !ty.as_slice().eq(in UNIT_TYPE.as_bytes()) {
+            result.extend(in ty.as_slice());
+        }
+    }
+    if holds_view(in result.as_slice()) {
+        return Option::None;
+    }
+
+    let mut head = ChunkSeq::new[u8]();
+    if count == 1 {
+        put(inout head, in "let ");
+        head.extend(in receive.as_slice());
+        put(inout head, in " = ");
+    } else if count > 1 {
+        put(inout head, in "let (");
+        head.extend(in receive.as_slice());
+        put(inout head, in ") = ");
+    }
+    head.extend(in name.as_slice());
+    let mut tail = ChunkSeq::new[u8]();
+    if count > 0 || (plan.statements && !plan.tail) {
+        put(inout tail, in ";");
+    }
+    let mut call = ChunkSeq::new[u8]();
+    put_list(
+        inout call,
+        indent,
+        in head.as_slice(),
+        in args,
+        in arg_ends.as_slice(),
+        in tail.as_slice(),
+    );
+    call.extend(in rebind.as_slice());
+
+    let outer = plan.outer_indent;
+    let mut function = ChunkSeq::new[u8]();
+    put(inout function, in "\n\n");
+    put_indent(inout function, outer);
+    let mut after = ChunkSeq::new[u8]();
+    if !result.is_empty() {
+        put(inout after, in " -> ");
+        if count > 1 {
+            after.push(40);
+            after.extend(in result.as_slice());
+            after.push(41);
+        } else {
+            after.extend(in result.as_slice());
+        }
+    }
+    if row {
+        put_row(inout after, in src, in plan, in keep.as_slice());
+    }
+    put(inout after, in " {");
+    let mut body = ChunkSeq::new[u8]();
+    put_moved(inout body, in src, in plan, in this_name.as_slice(), outer +% INDENT);
+    if count > 0 {
+        if byte_at(in body.as_slice(), body.len() -% 1) != 59 {
+            body.push(59);
+        }
+        body.push(NEWLINE);
+        put_indent(inout body, outer +% INDENT);
+        if count > 1 {
+            body.push(40);
+            body.extend(in returned.as_slice());
+            body.push(41);
+        } else {
+            body.extend(in returned.as_slice());
+        }
+    }
+    let mut generics = ChunkSeq::new[u8]();
+    for i in 0..plan.generic_names.len() {
+        let word = text_at(in plan.generic_names.as_slice(), i);
+        if !present(in word) {
+            continue;
+        }
+        let spelled = src[word.start..word.end];
+        if has_word(in params.as_slice(), in spelled)
+            || has_word(in after.as_slice(), in spelled)
+            || has_word(in body.as_slice(), in spelled)
+        {
+            let whole = text_at(in plan.generics.as_slice(), i);
+            put(inout generics, in if generics.is_empty() { "[" } else { ", " });
+            generics.extend(in src[whole.start..whole.end]);
+        }
+    }
+    if !generics.is_empty() {
+        put(inout generics, in "]");
+    }
+    let mut declared = ChunkSeq::new[u8]();
+    put(inout declared, in "fn ");
+    declared.extend(in name.as_slice());
+    declared.extend(in generics.as_slice());
+    put_list(
+        inout function,
+        outer,
+        in declared.as_slice(),
+        in params,
+        in param_ends,
+        in after.as_slice(),
+    );
+    function.push(NEWLINE);
+    function.extend(in body.as_slice());
+    function.push(NEWLINE);
+    put_indent(inout function, outer);
+    put(inout function, in "}");
+
+    let mut edited = ChunkSeq::new[u8]();
+    edited.extend(in src[0..plan.replace.start]);
+    edited.extend(in call.as_slice());
+    edited.extend(in src[plan.replace.end..plan.insert_at]);
+    edited.extend(in function.as_slice());
+    edited.extend(in src[plan.insert_at..src.len()]);
+    Option::Some(Render {
+        text: edited,
+        call,
+        function,
+        name,
+        replace: plan.replace,
+        insert_at: plan.insert_at,
+    })
+}
+
+test {
+    fn renders(in text: Str, first: u64, last: u64, shape: u64, in want: Str) -> bool {
+        match extract_plan(in text, first, last) {
+            Option::Some(plan) => {
+                let types = types_new();
+                let keep = ChunkSeq::new[bool]();
+                match extract_render(in text, in plan, in types, shape, false, in keep) {
+                    Option::Some(found) => found.text.as_slice().eq(in want.as_bytes()),
+                    Option::None => false,
+                }
+            },
+            Option::None => false,
+        }
+    }
+
+    fn test_statements_take_field_projections() -> bool {
+        let text = "struct S { a: u64, b: u64, c: u64 }\nfn f(inout s: S) {\n    s.a = s.b;\n}\n";
+        let want = "struct S { a: u64, b: u64, c: u64 }\nfn f(inout s: S) {\n    extracted(s.{inout a, in b});\n}\n\nfn extracted(s.{inout a, in b}: S) {\n    s.a = s.b;\n}\n";
+        renders(in text, 59, 69, SHAPE_PROJECTED, in want)
+    }
+
+    fn test_selection_that_returns_has_no_plan() -> bool {
+        let text = "fn f(a: u64) -> u64 {\n    return a;\n}\n";
+        match extract_plan(in text, 26, 35) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}
