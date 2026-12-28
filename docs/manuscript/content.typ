@@ -1599,7 +1599,7 @@ For standard `Fail[E]` handlers, `raise(err, s, k) => { k.reap(); Err(err) }` di
 === 6.4 Ordered Pomonoid Quarantine Grades (`EscrowMem` and `IoReap`)
 <ch-fission-4>
 
-Unbounded background cleanup under a timeout storm can exhaust memory in completion-I/O runtimes. Continuation Fission bounds zombie quarantine memory statically by adding `EscrowMem` and `IoReap` to #link(<ch-5-3>)[Section 5.3]'s ordered resource-grade algebra.
+Unbounded background cleanup under a timeout storm can exhaust memory in completion-I/O runtimes. Continuation Fission bounds zombie quarantine memory statically by adding `EscrowMem` and `IoReap` to #link(<ch-5-3>)[Section 5.3]'s ordered resource-grade algebra. `RdmaReap` is a second reaper grade. An effect that declares operations is an ordinary effect, not a reaper grade, whatever its name.
 
 Across sequential statements `e_1; e_2` where `e_1`'s `escrow` tickets are claimed before `e_2`, detached quarantine memory composes via $max(g_1, g_2)$. Simultaneously live nested `escrow` tickets sum additively ($g_1 + g_2$):
 $ upright("EscrowMem")(upright("let ") h_1 = upright("prep")(upright("escrow ") b_1) upright(" in let ") h_2 = upright("prep")(upright("escrow ") b_2) upright(" in ") e_(upright("abort"))) = upright("sizeof")(b_1) + upright("sizeof")(b_2) $
