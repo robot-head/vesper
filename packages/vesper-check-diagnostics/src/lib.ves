@@ -8155,7 +8155,8 @@ fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
 
 // The module the reference checker checks in place of `a` where its first typing run answers no
 // row but goes through elements (`element_path_module`), with the first span
-// past it; none otherwise. The run's heap is freed again, as
+// past it; none otherwise. `refused` rewrites a module whose scout run has
+// rows too (`skips_element_path`). The run's heap is freed again, as
 // `struct_update_scout` does.
 fn element_path_scout(
     in source: Str,
@@ -8163,9 +8164,17 @@ fn element_path_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    refused: bool,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_element_paths(in source, in a, plain, in original, resolving);
+    let (found, after) = scout_element_paths(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        refused,
+    );
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8191,6 +8200,7 @@ fn scout_element_paths(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    refused: bool,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
     match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
@@ -8206,7 +8216,7 @@ fn scout_element_paths(
             if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
                 return (Option::None, 0);
             }
-            if !scratch.rows.is_empty() {
+            if !refused && !scratch.rows.is_empty() {
                 return (Option::None, 0);
             }
             let after = option_try_after(in a, in ck);
@@ -8591,7 +8601,14 @@ fn rewritten_module(
     // typed in every run); a module with one it rewrites is checked again
     // until none is left, the rewritten module's rows being the answer.
     if has_element_chain(in a) && !skips_again(in a, skipped) {
-        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        let (found, after) = element_path_scout(
+            in source,
+            in a,
+            plain,
+            in original,
+            resolving,
+            false,
+        );
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -8664,8 +8681,30 @@ fn first_step(
     if let Option::Some((rewritten, loops)) = found {
         return FirstStep::Rewritten(rewritten, loops);
     }
-    match kept {
-        Option::Some((ck, input_types)) => FirstStep::Typed(ck, input_types),
+    let from = stage2_heap_mark();
+    if let Option::Some(step) = typed_step(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        second,
+        sink kept,
+        inout d,
+    ) {
+        return step;
+    }
+    // The run's heap is freed before the scout runs: both would not fit the
+    // heap of a large package.
+    if from != NO_HEAP_MARK {
+        stage2_heap_reset(from);
+    }
+    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving, true);
+    match found {
+        Option::Some(rewritten) => {
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
+            FirstStep::Rewritten(rewritten, recorded_span(loops_after, after))
+        },
         Option::None => {
             match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
                 FirstRun::Built(ck, input_types) => FirstStep::Typed(ck, input_types),
@@ -8673,6 +8712,46 @@ fn first_step(
             }
         },
     }
+}
+
+// The step from the first typing run of `a`, `kept` when one is, or None
+// when that run skipped an element path (`skips_element_path`): the run is
+// then dropped, for the caller to rewrite the module.
+fn typed_step(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    second: bool,
+    sink kept: Option[(Ck, u64)],
+    inout d.{capped, rels, rows, text}: Diags,
+) -> Option[FirstStep] {
+    let (ck, input_types) = match kept {
+        Option::Some(run) => run,
+        Option::None => {
+            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+                FirstRun::Built(ck, input_types) => (ck, input_types),
+                FirstRun::Finished(reason) => {
+                    return Option::Some(FirstStep::Finished(reason));
+                },
+            }
+        },
+    };
+    if !second && skips_element_path(in source, in a, in ck) {
+        return Option::None;
+    }
+    Option::Some(FirstStep::Typed(ck, input_types))
+}
+
+// Whether the run `ck` of `a` skipped a function with a path through a
+// sequence element. Core typing types one only in the rewritten module, and
+// the scout leaves a module with rows as it is, so such a module is rewritten
+// with its rows: its run reports them.
+fn skips_element_path(in source: Str, in a: Ast, in ck: Ck) -> bool {
+    let mut rows = diags_new();
+    let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
+    skipped != NONE64 && has_element_chain(in a) && !skips_again(in a, skipped)
 }
 
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
