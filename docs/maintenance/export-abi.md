@@ -1,13 +1,18 @@
 # The export ABI
 
-`vesper build --lib` compiles a Loom package, or one `.ves` file, to a static
-library with a C ABI. Vesper and Rust programs call it. The language rule is
+`vesper build --lib` compiles a Loom package, or one `.ves` file, to one
+relocatable object with a C ABI. Vesper and Rust programs call it. The language rule is
 manuscript §16.6; this page describes the boundary and the tools around it.
 
 ```
 vesper build --lib --lib-name <name> <package dir or file.ves> [--target <triple>] \
-    -o lib<name>.a [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+    -o <name>.o [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+ar rcs lib<name>.a <name>.o
 ```
+
+The output is an object whatever its name is. `ar rcs` puts it in a static
+library, which `--link-search` and a Rust `-l static=<name>` find by the name
+`lib<name>.a`.
 
 A Vesper program declares the symbols in a `.vsys` file and links the library
 with `vesper build <package> --link-search <dir>`.
@@ -211,7 +216,7 @@ root module are an error.
 
 What is exportable:
 
-- Scalars: every integer kind (`u8 u16 u32 u64 usize i8 i16 i32 i64 isize`), `f64`, `bool` and `Unit`.
+- Scalars: every integer kind (`u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize`), `f32`, `f64`, `bool` and `Unit`.
 - Tuples, and non-generic `copy` structs and enums built from exportable types.
 - `Option[T]`, `Result[T, E]`, `ArithOverflow` and `RuntimeError`.
 - Effect rows that hold only unlabeled `Fail[E]` and imported `Ffi[Lib]`.
@@ -224,7 +229,8 @@ What is exportable:
   buffer of the library, which the callee owns and may keep in a returned
   handle), and `String` fields of handles.
 - Handle types (non-`copy` structs and enums, affine or linear), with
-  sequence, box, `Option` and nested handle fields.
+  sequence, box, `Option` and nested handle fields. A by-value handle
+  (`sink`) belongs to the callee, which frees what it holds.
 - With `abi 4`: `in` parameters of the library's `.vsys` extern types,
   lent by Rust.
 - Instances of generic functions.
@@ -232,9 +238,6 @@ What is exportable:
 Everything else is refused, with a message that names the function:
 
 - generic functions without an instance
-- a handle that owns a sequence or string, taken by value (`sink`): native
-  code does not free the sequences inside a dropped handle, so take it
-  `in` or `inout`
 - strings as sequence or slice elements, and `String` errors
 - a `Box[T]` as a parameter or result of its own (wrap it in a handle type)
 - any other effect, including capability effects and unlabeled rows
