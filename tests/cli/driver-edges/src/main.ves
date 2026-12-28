@@ -57,6 +57,15 @@ const JIT_ARGUMENTS: Str = "vesper: JIT entry must take no arguments\n";
 // callbacks on the entry lowering path.
 const SHADOWED_CALLBACK: Str = "tests/run/closure_params/locals_shadow_functions.ves";
 const SHADOWED_OBJECT: Str = "shadowed-callback.o";
+const AARCH64: Str = "aarch64-unknown-linux-gnu";
+// 33,000 words are 264,000 bytes of stack, over AArch64's 262,144.
+const FRAME_SOURCE: Str = "frame.ves";
+const FRAME_PROGRAM: Str = "fn main() -> u64 { let mut a: [u64; 33000] = [0; 33000]; for i in 0..33000 { a[i] = i; } a[32954] & 63 }";
+const FRAME_REFUSAL: Str = "an AArch64 frame holds at most 262144";
+// The effect declaration sends `emit` to the entry lowerer, which refuses
+// the checked addition over an array.
+const EFFECT_SOURCE: Str = "effect.ves";
+const EFFECT_PROGRAM: Str = "effect Unused { fn ask(x: u64) -> u64; }\nfn main() -> u64 { let a: [u64; 3] = [1, 2, 3]; let mut s: u64 = 0; for x in a { s = s +% x; } s }";
 pub const BUILD: Str = "build";
 pub const TARGET: Str = "--target";
 pub const WASM: Str = "wasm32-wasip2";
@@ -265,6 +274,45 @@ fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool
         && is_dir_path(in dir.as_bytes())
 }
 
+fn refused_entry_object(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in EFFECT_SOURCE);
+    write(in source.as_str(), in EFFECT_PROGRAM.as_bytes());
+    let object = join(in dir, in OBJECT);
+    emit_object(in compiler, in dir, in source.as_str(), in object.as_str(), true)
+}
+
+// An AArch64 object for a function whose locals pass the frame limit is
+// refused with that limit.
+fn over_frame_limit(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let source = join(in dir, in FRAME_SOURCE);
+    write(in source.as_str(), in FRAME_PROGRAM.as_bytes());
+    let object = join(in dir, in OBJECT);
+    let mut spec = match command(in compiler, in dir) {
+        Option::Some(spec) => spec,
+        Option::None => return false,
+    };
+    if !arg(inout spec, in EMIT)
+        || !arg(inout spec, in EMIT_FLAG)
+        || !arg(inout spec, in KIND_OBJECT)
+        || !arg(inout spec, in TARGET)
+        || !arg(inout spec, in AARCH64)
+        || !arg(inout spec, in OUTPUT)
+        || !arg(inout spec, in object.as_str())
+        || !arg(inout spec, in source.as_str())
+    {
+        discard(sink spec);
+        return false;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return false,
+    };
+    exited(in output, REFUSED)
+        && find(in output.stderr_bytes.as_slice(), in FRAME_REFUSAL.as_bytes()).is_some()
+}
+
 fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool
     eff [Ffi[StdProcess]] {
     let mut spec = match command(in compiler, in dir) {
@@ -320,6 +368,8 @@ fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
     objects(in compiler, in dir, in source.as_str())
         && elf_object(in compiler, in repo, in REGISTER_CALLBACK, in register.as_str())
         && elf_object(in compiler, in repo, in SHADOWED_CALLBACK, in shadowed.as_str())
+        && refused_entry_object(in compiler, in dir)
+        && over_frame_limit(in compiler, in dir)
         && full_stdout(in compiler, in repo, in "", true)
         && full_stdout(in compiler, in dir, in "", false)
         && full_stdout(in compiler, in dir, in HELP, false)

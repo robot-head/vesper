@@ -1244,6 +1244,7 @@ const EX_ASSIGN: u8 = 12;
 const EX_MATCH: u8 = 14;
 const EX_CLOSURE: u8 = 15;
 const EX_FOR: u8 = 18;
+const EX_BREAK: u8 = 20;
 const PAT_BIND: u8 = 2;
 const PAT_TUPLE: u8 = 4;
 const ITEM_FN: u8 = 2;
@@ -1294,6 +1295,44 @@ fn closure_raises(
     false
 }
 
+// The expressions among `order` that a `let` there binds, so that they are not
+// part of the value around it, apart from what a `break` carries out.
+fn bound_inside(
+    in ast: Ast,
+    in order: Slice[u32],
+    inout words: ChunkSeq[ChunkSeq[u64]],
+) -> ChunkSeq[u32] {
+    let mut bound = ChunkSeq::new[u32]();
+    let mut carried = ChunkSeq::new[u32]();
+    for i in 0..order.len() {
+        let node = expr_at(in ast, order.try_get(i).unwrap_or(none()));
+        if node.kind == EX_BREAK && node.a != none() {
+            let value = post_order(in ast, node.a, inout words);
+            carried.extend(in value.as_slice());
+        }
+    }
+    for i in 0..order.len() {
+        let node = expr_at(in ast, order.try_get(i).unwrap_or(none()));
+        if node.kind != EX_BLOCK {
+            continue;
+        }
+        for s in 0..list_len(in ast, node.a) {
+            let stmt = stmt_of(in ast, list_at(in ast, node.a, s));
+            if stmt.pat == none() || stmt.value == none() {
+                continue;
+            }
+            let value = post_order(in ast, stmt.value, inout words);
+            for v in 0..value.len() {
+                let expr = value.try_get(v).unwrap_or(none());
+                if !sym_in(in carried.as_slice(), expr) {
+                    bound.push(expr);
+                }
+            }
+        }
+    }
+    bound
+}
+
 // Whether the value of `root` may hold a function that raises: a closure that
 // can, or a name in `held` or `loud` other than as the callee of a call.
 fn holds_raising(
@@ -1305,6 +1344,7 @@ fn holds_raising(
     inout words: ChunkSeq[ChunkSeq[u64]],
 ) -> bool {
     let order = post_order(in ast, root, inout words);
+    let bound = bound_inside(in ast, in order.as_slice(), inout words);
     let mut callees = ChunkSeq::new[u32]();
     for i in 0..order.len() {
         let node = expr_at(in ast, order.try_get(i).unwrap_or(none()));
@@ -1314,6 +1354,9 @@ fn holds_raising(
     }
     for i in 0..order.len() {
         let expr = order.try_get(i).unwrap_or(none());
+        if sym_in(in bound.as_slice(), expr) {
+            continue;
+        }
         let node = expr_at(in ast, expr);
         if node.kind == EX_CLOSURE && closure_raises(in ast, expr, in quiet, inout words) {
             return true;
@@ -2626,55 +2669,6 @@ pub fn lower(
     return_vector[u8](inout rendered.scratch.bytes, sink head);
     let mut hash = take_vector[u8](inout rendered.scratch.bytes);
     hash.push(35);
-    for j in 0..j_n(in ctl) {
-        let exit = j_at(in ctl, j, JUMP_EXIT);
-        let mut left = take_vector[u8](inout rendered.scratch.bytes);
-        let mut right = take_vector[u8](inout rendered.scratch.bytes);
-        if relay_return && exit == X_RETURN {
-            cat_seq(inout left, in label);
-            cat(inout left, in ".leave(");
-            cat(inout right, in ")");
-        } else {
-            let index = exit_known(in kinds, exit);
-            let encoded = encode(index, kind_count, in hash);
-            cat(inout left, in "break ");
-            // Split at the first '#'.
-            let mut seen = false;
-            for byte_index in 0..encoded.len() {
-                let byte = b8(in encoded, byte_index);
-                if !seen && byte == 35 {
-                    seen = true;
-                } else if seen {
-                    right.push(byte);
-                } else {
-                    left.push(byte);
-                }
-            }
-        }
-        let jump_start = add(body_start, j_at(in ctl, j, JUMP_START));
-        let jump_end = add(body_start, j_at(in ctl, j, JUMP_END));
-        let jump_value = j_at(in ctl, j, JUMP_VALUE);
-        if jump_value != NONE {
-            push_change(
-                inout edits,
-                inout pool,
-                jump_start,
-                add(body_start, jump_value),
-                in left,
-                false,
-            );
-            push_change(inout edits, inout pool, jump_end, jump_end, in right, false);
-        } else {
-            let mut text = ChunkSeq::new[u8]();
-            cat_seq(inout text, in left);
-            cat(inout text, in "()");
-            cat_seq(inout text, in right);
-            push_change(inout edits, inout pool, jump_start, jump_end, in text, false);
-        }
-        return_vector[u8](inout rendered.scratch.bytes, sink left);
-        return_vector[u8](inout rendered.scratch.bytes, sink right);
-    }
-    return_vector[u8](inout rendered.scratch.bytes, sink hash);
     // How a `?` leaves: the text before and after the value it returns with.
     let mut leave = ChunkSeq::new[u8]();
     let mut left_off = ChunkSeq::new[u8]();
@@ -2758,6 +2752,57 @@ pub fn lower(
             push_change(inout edits, inout pool, sub(whole_end, 1), whole_end, in close, true);
         }
     }
+    // The edits are sorted stably, so where a jump and the `?` that ends its
+    // value close at the same place, the `?` closes first by coming first.
+    for j in 0..j_n(in ctl) {
+        let exit = j_at(in ctl, j, JUMP_EXIT);
+        let mut left = take_vector[u8](inout rendered.scratch.bytes);
+        let mut right = take_vector[u8](inout rendered.scratch.bytes);
+        if relay_return && exit == X_RETURN {
+            cat_seq(inout left, in label);
+            cat(inout left, in ".leave(");
+            cat(inout right, in ")");
+        } else {
+            let index = exit_known(in kinds, exit);
+            let encoded = encode(index, kind_count, in hash);
+            cat(inout left, in "break ");
+            // Split at the first '#'.
+            let mut seen = false;
+            for byte_index in 0..encoded.len() {
+                let byte = b8(in encoded, byte_index);
+                if !seen && byte == 35 {
+                    seen = true;
+                } else if seen {
+                    right.push(byte);
+                } else {
+                    left.push(byte);
+                }
+            }
+        }
+        let jump_start = add(body_start, j_at(in ctl, j, JUMP_START));
+        let jump_end = add(body_start, j_at(in ctl, j, JUMP_END));
+        let jump_value = j_at(in ctl, j, JUMP_VALUE);
+        if jump_value != NONE {
+            push_change(
+                inout edits,
+                inout pool,
+                jump_start,
+                add(body_start, jump_value),
+                in left,
+                false,
+            );
+            push_change(inout edits, inout pool, jump_end, jump_end, in right, false);
+        } else {
+            let mut text = ChunkSeq::new[u8]();
+            cat_seq(inout text, in left);
+            cat(inout text, in "()");
+            cat_seq(inout text, in right);
+            push_change(inout edits, inout pool, jump_start, jump_end, in text, false);
+        }
+        return_vector[u8](inout rendered.scratch.bytes, sink left);
+        return_vector[u8](inout rendered.scratch.bytes, sink right);
+    }
+    return_vector[u8](inout rendered.scratch.bytes, sink hash);
     push_change(inout edits, inout pool, body_end, body_end, in foot, false);
     let mut valued_break = false;
     for j in 0..j_n(in ctl) {

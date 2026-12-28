@@ -138,6 +138,7 @@ use super::build::{
     build_single,
     build_ui,
     declined_emit,
+    host_triple,
     lib_no_exports,
     lib_tensor,
     park_build_frame,
@@ -321,7 +322,7 @@ fn emit_native_from_root(
         }
         return write_output(inout s, in o, in built.error.as_slice());
     }
-    // `--target-features`, and the host CPU for no `--target`.
+    // `--target-features`.
     if !apply_target_features(in o, in triple, in request_path) {
         remove_file_quietly(in request_path);
         return error(in BACKEND_NOT_YET.as_bytes());
@@ -342,10 +343,10 @@ fn emit_native_from_root(
     0
 }
 
-// The module emitter's verified object for the checked source file
-// `source`, written at `request_path`: the exit status of its verification,
-// or none when that emitter cannot lower the program.
-fn emit_verified_module(
+// The module emitter's object for the checked source file `source`, written
+// at `request_path`: the exit status of its verification, or none when that
+// emitter cannot lower the program.
+fn emit_module_object(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
@@ -440,7 +441,7 @@ fn emit_native_checked(
         // emitter runs, so the hosted lowering takes no program that names one:
         // what the module emitter refuses is refused below.
         if names_verified_effect(in source) {
-            if let Option::Some(status) = emit_verified_module(
+            if let Option::Some(status) = emit_module_object(
                 inout s,
                 in o,
                 in source,
@@ -451,16 +452,36 @@ fn emit_native_checked(
             ) {
                 return status;
             }
-        } else if let Option::Some(status) = emit_hosted_entry(
-            inout s,
-            in o,
-            in source,
-            in triple.as_slice(),
-            in scratch.as_slice(),
-            in BUILD_ENTRY,
-            in MAIN_MISSING,
-        ) {
-            return status;
+        } else {
+            let mut refusal = ChunkSeq::new[u8]();
+            if let Option::Some(status) = emit_hosted_entry(
+                inout s,
+                in o,
+                in source,
+                in triple.as_slice(),
+                in scratch.as_slice(),
+                in BUILD_ENTRY,
+                in MAIN_MISSING,
+                inout refusal,
+            ) {
+                return status;
+            }
+            // What the entry lowerer refuses, the module emitter still
+            // lowers where it can, as for a package.
+            if !refusal.is_empty() {
+                if let Option::Some(status) = emit_module_object(
+                    inout s,
+                    in o,
+                    in source,
+                    in triple.as_slice(),
+                    in scratch.as_slice(),
+                    in request_path.as_slice(),
+                    inout ui,
+                ) {
+                    return status;
+                }
+                return error(in refusal.as_slice());
+            }
         }
     }
     let main_status = check_main(inout s, in o, in source, held, false, inout ui);
@@ -830,10 +851,17 @@ fn stage2_front(
     libraries: bool,
 ) -> Stage2Front eff [Ffi[StdFs]] {
     let mut graph: Option[PackageGraph] = Option::None;
+    // Without `--target`, `.vsys` files are read for the host's architecture.
+    let mut triple = ChunkSeq::new[u8]();
+    if target.is_empty() {
+        triple = host_triple();
+    } else {
+        triple.extend(in target);
+    }
     guard let Option::Some(sources) = foreign_inputs_with_discovery(
         in path,
         in os,
-        in target,
+        in triple.as_slice(),
         inout graph,
     ) else {
         return Stage2Front::Stage2Declined;
