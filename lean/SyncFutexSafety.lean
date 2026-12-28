@@ -1,13 +1,13 @@
 /-
   SyncFutexSafety.lean
 
-  Formal state-machine safety proofs for `@vesper-std/sync`:
-  1. 3-state futex `RawMutex`: mutual exclusion and no lost wakeup under the
-     epoch-guarded parking protocol.
-  2. Sequence-counter `Condvar`: no lost wakeup when `notify` interleaves with
-     `wait`.
-  3. Writer-preferring `RawRwLock`: mutual exclusion (never both active writer
-     and active reader, nor two active writers) and safety of atomic `downgrade`.
+  State-machine proofs about `@vesper-std/sync`. They are safety properties of
+  each model; none says that a parked thread is woken.
+  1. 3-state futex `RawMutex`: mutual exclusion, and that a contended unlock
+     raises the wake epoch.
+  2. Sequence-counter `Condvar`: a notify raises the sequence and the epoch.
+  3. Writer-preferring `RawRwLock`: never an active writer with an active
+     reader, and a lock that nothing holds can still admit a reader.
   4. `Once`: monotonicity once `Complete`, and safe retry after `Fail`.
 -/
 
@@ -83,10 +83,9 @@ theorem rawMutex_mutual_exclusion {s : RawMutexState} (hinv : RawMutexInv s) :
     s.holders ≤ 1 :=
   hinv.2.2
 
-/-- If a waiter snapshots `seenEpoch` while the lock is `contended`, any
-    `unlockContended` step strictly advances `epoch`, guaranteeing `Park::wait`
-    either returns `ValueMismatch` or receives a wake. -/
-theorem rawMutex_no_lost_wakeup {w e : Nat} :
+/-- A step from a `contended` lock that unlocks it raises `epoch`, so a waiter
+    that read the epoch before it does not park on it. -/
+theorem rawMutex_contended_unlock_raises_epoch {w e : Nat} :
     ∀ s', RawMutexStep
       { word := .contended, holders := 1, waiters := w, epoch := e } s' →
       s'.word = .unlocked → s'.epoch > e := by
@@ -109,8 +108,8 @@ inductive CondvarNotify : CondvarState → CondvarState → Prop where
       CondvarNotify { seq := s, epoch := e } { seq := s + 1, epoch := e + 1 }
 
 /-- Any `notify_one` or `notify_all` after a waiter snapshots `(seenSeq, seenEpoch)`
-    advances both `seq` and `epoch`, so `wait` cannot park indefinitely on stale state. -/
-theorem condvar_notify_prevents_lost_wakeup {c c' : CondvarState}
+    advances both `seq` and `epoch`. -/
+theorem condvar_notify_advances {c c' : CondvarState}
     (hn : CondvarNotify c c') :
     c'.seq > c.seq ∧ c'.epoch > c.epoch := by
   cases hn with
@@ -166,6 +165,18 @@ theorem rwLock_init_inv :
 theorem rwLock_step_preserves_inv {s s' : RwLockState} (hstep : RwLockStep s s') :
     RwLockInv s' := by
   cases hstep <;> intro h <;> first | rfl | cases h
+
+/-- A lock that no writer and no reader holds is not stuck against readers: a
+    reader gets in at once, or after the writers mark is cleared. -/
+theorem rwLock_free_lock_admits_reader (ww rw : Bool) :
+    ∃ s s' : RwLockState,
+      (s = { writerActive := false, readers := 0, writersWaiting := ww, readersWaiting := rw } ∨
+        RwLockStep
+          { writerActive := false, readers := 0, writersWaiting := ww, readersWaiting := rw } s) ∧
+      RwLockStep s s' ∧ s'.readers = 1 := by
+  cases ww with
+  | false => exact ⟨_, _, Or.inl rfl, RwLockStep.acquireRead, rfl⟩
+  | true => exact ⟨_, _, Or.inr RwLockStep.clearMark, RwLockStep.acquireRead, rfl⟩
 
 /-! ## 4. Poison-Free `Once` -/
 
