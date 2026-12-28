@@ -11,8 +11,11 @@ use @vesper-std/fs::{
     create_dir_all_path,
     create_staged,
     exists,
+    is_file_path,
     read_path,
+    remove_dir_all,
     remove_file,
+    replace_path,
     write_path,
 };
 use @vesper-std/process::unix_seconds;
@@ -69,6 +72,17 @@ const PUBLISHER_SUFFIX: Str = ".publisher";
 const LINE_FEED: u8 = 10;
 // What a client reads first: it is written last.
 const TIMESTAMP_FILE: Str = "tuf/timestamp.json";
+const METADATA_PREFIX: Str = "tuf/";
+const INDEX_PREFIX: Str = "index/";
+const CHECKPOINT_FILE: Str = "tlog/checkpoint";
+// The order what is served is written in, so that a copy stopped part way can
+// still be read: what the checkpoint and the indexes name, then the
+// checkpoint, the indexes, the metadata, and the timestamp last.
+const STAGE_NAMED: u64 = 0;
+const STAGE_CHECKPOINT: u64 = 1;
+const STAGE_INDEX: u64 = 2;
+const STAGE_METADATA: u64 = 3;
+const STAGE_TIMESTAMP: u64 = 4;
 const SLASH: u8 = 47;
 const DIGIT_0: u8 = 48;
 const DIGIT_9: u8 = 57;
@@ -98,7 +112,13 @@ fn number_of(in text: Slice[u8]) -> u64 {
     value
 }
 
-// The path of part `suffix` of journal entry `number`.
+// Whether either file that makes journal entry `number` count is there.
+fn entry_there(in directory: Slice[u8], number: u64) -> bool eff [Ffi[StdFs]] {
+    let archive = entry(in directory, number, in ARCHIVE_SUFFIX);
+    let yank = entry(in directory, number, in YANK_SUFFIX);
+    is_file_path(in archive.as_slice()) || is_file_path(in yank.as_slice())
+}
+
 fn entry(in directory: Slice[u8], number: u64, in suffix: Str) -> ChunkSeq[u8] {
     let mut path = joined(in directory, in JOURNAL);
     path.push(SLASH);
@@ -204,6 +224,21 @@ fn keeps_witness(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Crypto]] 
     written
 }
 
+// Removes the directory `name` of `directory`: what a change that was stopped
+// part way left there.
+pub fn discards(in directory: Slice[u8], in name: Str) eff [Ffi[StdFs]] {
+    let path = joined(in directory, in name);
+    let Option::Some(text) = String::from_utf8(in path.as_slice()) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in text.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
 // Writes `DIR/root.request` for a registry on the daily keys of the Cloud KMS
 // key ring `ring`: the public half of the key its metadata is signed with.
 pub fn root_request(
@@ -236,17 +271,43 @@ pub fn root_request(
     true
 }
 
-// Writes what `registry` serves, the timestamp after all it names.
+fn under(in path: Slice[u8], in prefix: Str) -> bool {
+    let start = prefix.as_bytes();
+    path.len() >= start.len() && same(in path[0..start.len()], in start)
+}
+
+fn stage_of(in path: Slice[u8]) -> u64 {
+    if same(in path, in TIMESTAMP_FILE.as_bytes()) {
+        STAGE_TIMESTAMP
+    } else if under(in path, in METADATA_PREFIX) {
+        STAGE_METADATA
+    } else if under(in path, in INDEX_PREFIX) {
+        STAGE_INDEX
+    } else if same(in path, in CHECKPOINT_FILE.as_bytes()) {
+        STAGE_CHECKPOINT
+    } else {
+        STAGE_NAMED
+    }
+}
+
+// Whether the file at `path` already holds `data`.
+fn unchanged(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut old = ChunkSeq::new[u8]();
+    reads(in path, inout old) && same(in old.as_slice(), in data)
+}
+
+// Writes the files of `registry` that are not yet as they are served, in the
+// order above.
 pub fn write_public(
     in directory: Slice[u8],
     in registry: TestRegistry,
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let paths = served_paths(in registry);
-    for last in 0..2u64 {
+    for stage in STAGE_NAMED..STAGE_TIMESTAMP +% 1 {
         for i in 0..paths.len() {
             if let Option::Some(path) = paths.try_get(i) {
-                if same(in path.as_slice(), in TIMESTAMP_FILE.as_bytes()) != (last == 1) {
+                if stage_of(in path.as_slice()) != stage {
                     continue;
                 }
                 let mut full = joined(in directory, in PUBLIC);
@@ -262,6 +323,9 @@ pub fn write_public(
                     return false;
                 }
                 let bytes = file(in registry, in path.as_slice());
+                if unchanged(in full.as_slice(), in bytes.as_slice()) {
+                    continue;
+                }
                 if !atomic_write(in full.as_slice(), in bytes.as_slice(), inout message) {
                     return false;
                 }
@@ -303,6 +367,8 @@ fn republishes(
     let mut at = ChunkSeq::new[u8]();
     if !reads(in interface_path.as_slice(), inout interface)
         || !reads(in time_path.as_slice(), inout at)
+        || interface.is_empty()
+        || at.is_empty()
     {
         say(inout message, in "the journal is missing part of an entry");
         return false;
@@ -437,6 +503,12 @@ pub fn load(
                 return false;
             }
         } else {
+            // Stopping short of an entry would let the next change write over
+            // it.
+            if entry_there(in directory, count) || entry_there(in directory, count +% 1) {
+                say(inout message, in "an entry of the journal cannot be read, or is missing");
+                return false;
+            }
             break;
         }
         settle(inout registry);
@@ -572,6 +644,19 @@ pub fn initialize(
     served
 }
 
+// Writes a part of the journal and waits until it is on the disk.
+fn keeps(in path: Slice[u8], in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut kept = false;
+    handle Fail[IoError] in {
+        replace_path(in path, in data);
+        kept = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    kept
+}
+
 // Writes who made the journal's entry `number`, and removes what an entry
 // that was not finished left there.
 fn keeps_publisher(in directory: Slice[u8], number: u64, in publisher: Slice[u8]) -> bool
@@ -581,7 +666,7 @@ fn keeps_publisher(in directory: Slice[u8], number: u64, in publisher: Slice[u8]
         removes(in path.as_slice());
         return true;
     }
-    writes(in path.as_slice(), in publisher)
+    keeps(in path.as_slice(), in publisher)
 }
 
 // Adds a published release to the journal as entry `number`. The archive is
@@ -604,13 +689,14 @@ pub fn record(
     let archive_path = entry(in directory, number, in ARCHIVE_SUFFIX);
     let mut text = ChunkSeq::new[u8]();
     push_decimal(inout text, time);
-    if !writes(in interface_path.as_slice(), in interface)
-        || !writes(in time_path.as_slice(), in text.as_slice())
+    if !keeps(in interface_path.as_slice(), in interface)
+        || !keeps(in time_path.as_slice(), in text.as_slice())
+        || !keeps(in archive_path.as_slice(), in archive)
     {
         say(inout message, in "cannot write the journal");
         return false;
     }
-    atomic_write(in archive_path.as_slice(), in archive, inout message)
+    true
 }
 
 // Adds a yank to the journal as entry `number`. What it yanks is written
@@ -631,14 +717,14 @@ pub fn record_yank(
     }
     let time_path = entry(in directory, number, in TIME_SUFFIX);
     let reason_path = entry(in directory, number, in REASON_SUFFIX);
-    if !statement.is_empty() && !writes(in reason_path.as_slice(), in statement) {
+    if !statement.is_empty() && !keeps(in reason_path.as_slice(), in statement) {
         say(inout message, in "cannot write the journal");
         return false;
     }
     let yank_path = entry(in directory, number, in YANK_SUFFIX);
     let mut text = ChunkSeq::new[u8]();
     push_decimal(inout text, time);
-    if !writes(in time_path.as_slice(), in text.as_slice()) {
+    if !keeps(in time_path.as_slice(), in text.as_slice()) {
         say(inout message, in "cannot write the journal");
         return false;
     }
@@ -646,5 +732,9 @@ pub fn record_yank(
     named.extend(in name);
     named.push(LINE_FEED);
     named.extend(in version);
-    atomic_write(in yank_path.as_slice(), in named.as_slice(), inout message)
+    if !keeps(in yank_path.as_slice(), in named.as_slice()) {
+        say(inout message, in "cannot write the journal");
+        return false;
+    }
+    true
 }

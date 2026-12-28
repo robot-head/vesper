@@ -80,7 +80,11 @@ file is copied there by hand:
 terraform -chdir=deploy/registry apply "-replace=google_compute_instance.server"
 ```
 
-The data disk stays and is attached to the new machine.
+The data disk stays and is attached to the new machine, with the registry and
+the standard library catalog on it. The programs are on the boot disk, so copy
+them to the new machine's `/opt/loom` again as under
+[Starting the registry](#starting-the-registry), leave out `init`, and start the
+service with `sudo systemctl start loom-local`.
 
 ## SSH
 

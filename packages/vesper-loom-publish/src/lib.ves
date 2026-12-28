@@ -110,6 +110,9 @@ pub copy enum PublishError {
     InterfaceUnreadable,
     // The version's number does not allow the changes to the interface.
     VersionTooLow,
+    // A higher release is published, and none of this version's minor version
+    // comes before it.
+    VersionSkipped,
     // The record the registry would write is not one a client reads.
     RecordRefused,
     SigningKeyUnusable,
@@ -963,14 +966,18 @@ fn same_version(in a: Slice[u8], in first: SVer, in b: Slice[u8], in second: SVe
         && same_bytes(in a[first.pre_a..first.pre_b], in b[second.pre_a..second.pre_b])
 }
 
-// The release a new version of `name` is gated against: the highest one with
-// its major number. Refuses a version already taken.
+// The release a new version of `name` is gated against: the highest stable one
+// below it with its major number. A prerelease is gated against none, and a
+// patch of an older minor version must follow that version's own releases.
+// Refuses a version already taken.
 fn baseline(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8]) -> Option[u64]
     eff [Fail[PublishError]] {
     let wanted = parsed_version(in version);
+    let prerelease = wanted.pre_a != wanted.pre_b;
     let mut found: Option[u64] = Option::None;
     let mut minor: u64 = 0;
     let mut patch: u64 = 0;
+    let mut behind = false;
     for i in 0..releases.len() {
         if let Option::Some(release) = releases.try_get(i) {
             if !same_bytes(in release.name.as_slice(), in name) {
@@ -980,13 +987,26 @@ fn baseline(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8])
             if same_version(in release.version.as_slice(), in held, in version, in wanted) {
                 Fail::raise(PublishError::AlreadyPublished);
             }
+            if held.major != wanted.major || held.pre_a != held.pre_b {
+                continue;
+            }
+            let below = held.minor < wanted.minor
+                || (held.minor == wanted.minor && held.patch < wanted.patch);
             let higher = held.minor > minor || (held.minor == minor && held.patch >= patch);
-            if held.major == wanted.major && (found == Option::None || higher) {
+            if !below {
+                behind = true;
+            } else if found == Option::None || higher {
                 found = Option::Some(i);
                 minor = held.minor;
                 patch = held.patch;
             }
         }
+    }
+    if prerelease {
+        return Option::None;
+    }
+    if behind && (found == Option::None || minor != wanted.minor) {
+        Fail::raise(PublishError::VersionSkipped);
     }
     found
 }
