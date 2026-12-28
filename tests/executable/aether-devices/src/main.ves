@@ -85,8 +85,11 @@ use @vesper/aether-virtio::{QueueError, QueueLimits};
 use @vesper/aether-vsock::{
     VSOCK_OP_REQUEST,
     VSOCK_OP_RW,
+    VSOCK_OP_SHUTDOWN,
     VSOCK_SEQ_EOM,
+    VSOCK_SHUTDOWN_BOTH,
     VSOCK_TYPE_SEQPACKET,
+    VSOCK_TYPE_STREAM,
     VsockStats,
 };
 
@@ -121,6 +124,11 @@ const BAD_SETUP: u64 = 2;
 const BAD_REFUSALS: u64 = 3;
 const BAD_BACKLOG: u64 = 4;
 const BAD_MESSAGES: u64 = 5;
+const BAD_GUEST_CLOSE: u64 = 6;
+// The byte `guest_close` sends before it closes, and the packets each of its
+// connections takes: the request, the byte and the shutdown.
+const CLOSING_BYTE: u8 = 77;
+const CLOSE_PACKETS: u64 = 3;
 const REG_QUEUE_SEL: u64 = 0x30;
 // The vsock transmit queue, and `VIRTIO_VSOCK_F_SEQPACKET`.
 const TX_QUEUE: u32 = 1;
@@ -1178,6 +1186,95 @@ fn message_order() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
         && receives(inout transport.device, 4)
 }
 
+// A guest's `connect(); write(); close()` on the port and of the type given,
+// as the packets `first..first + CLOSE_PACKETS`, one notification each.
+fn send_and_close(
+    inout transport: MmioTransport[VsockDevice],
+    inout machine: Machine,
+    first: u64,
+    port: u32,
+    kind: u16,
+) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    for step in 0..CLOSE_PACKETS {
+        let number = first +% step;
+        let payload = if step == 1 {
+            Option::Some(CLOSING_BYTE)
+        } else {
+            Option::None
+        };
+        send_packet(inout machine, number, payload);
+        let buffer = BUFFER_AT +% (number % HOLDER_SLOTS) *% HEADER_BYTES *% 2;
+        let mut memory = machine.memory.as_slice_mut();
+        let _ = memory.try_write_u32_le(buffer +% DST_PORT_AT, port);
+        let _ = memory.try_write_u16_le(buffer +% TYPE_AT, kind);
+        if step +% 1 == CLOSE_PACKETS {
+            let _ = memory.try_write_u16_le(buffer +% OP_AT, VSOCK_OP_SHUTDOWN);
+            let _ = memory.try_write_u32_le(buffer +% FLAGS_AT, VSOCK_SHUTDOWN_BOTH);
+        }
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+            return false;
+        }
+    }
+    true
+}
+
+// What a guest sent before it closed is still there for the host, and the
+// connection ends once the host has read it.
+fn guest_close() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    let mut device = match vsock_device(GUEST_CID) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    match vsock_device_listen(inout device, STREAM_PORT, false) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    match vsock_device_listen(inout device, SEQPACKET_PORT, true) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return false,
+    }
+    let mut transport = mmio_transport(sink device, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, SEQPACKET_FEATURE)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && register(inout transport, inout machine, REG_QUEUE_SEL, TX_QUEUE)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(DESC_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(AVAIL_AT))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(USED_AT))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready
+        || !send_and_close(inout transport, inout machine, 0, STREAM_PORT, VSOCK_TYPE_STREAM)
+    {
+        return false;
+    }
+    let stream = VsockConnKey { guest_port: GUEST_PORT, host_port: STREAM_PORT };
+    let read = match vsock_device_recv(inout transport.device, stream) {
+        Result::Ok(data) => data.len() == 1 && data.try_get(0) == Option::Some(CLOSING_BYTE),
+        Result::Err(_) => false,
+    };
+    if !read || vsock_device_connection(in transport.device, stream) != Option::None {
+        return false;
+    }
+    let messages = VsockConnKey { guest_port: GUEST_PORT, host_port: SEQPACKET_PORT };
+    send_and_close(
+        inout transport,
+        inout machine,
+        CLOSE_PACKETS,
+        SEQPACKET_PORT,
+        VSOCK_TYPE_SEQPACKET,
+    )
+        && receives(inout transport.device, CLOSING_BYTE)
+        && vsock_device_connection(in transport.device, messages) == Option::None
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     let repo = match var(in REPO_VARIABLE) {
         Option::Some(repo) => repo,
@@ -1208,6 +1305,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     }
     if !message_order() {
         return BAD_MESSAGES;
+    }
+    if !guest_close() {
+        return BAD_GUEST_CLOSE;
     }
     0
 }

@@ -2,6 +2,7 @@
 // received until the host takes them, and the queue loops.
 use @vesper/aether-transport::{DeviceFault, MmioError, QueueIo, VirtioDevice};
 use @vesper/aether-vsock::{
+    VSOCK_ACT_CLOSING,
     VSOCK_ACT_FULL,
     VSOCK_ACT_MESSAGE,
     VSOCK_ACT_MESSAGE_EOR,
@@ -10,6 +11,7 @@ use @vesper/aether-vsock::{
     VSOCK_ACT_STREAM,
     VSOCK_CONN_CONNECTED,
     VSOCK_CONN_CONNECTING,
+    VSOCK_CONN_NONE,
     VSOCK_E_NOT_CONNECTED,
     VSOCK_E_NO_SUCH_CONNECTION,
     VSOCK_E_OK,
@@ -295,7 +297,25 @@ fn typed_slot(in state: VsockState, key: VsockConnKey, kind: u16) -> Result[u64,
     Result::Ok(found & VSOCK_HALF_MASK)
 }
 
-// Takes everything the guest sent on stream `key` and returns its credit.
+// Forgets the bytes of a slot whose connection ended with the host's last read
+// of it.
+fn drop_if_ended(
+    in state: VsockState,
+    inout slots: ChunkSeq[SlotBytes],
+    key: VsockConnKey,
+    slot: u64,
+) {
+    if vsock_connection_state(in state, key.guest_port, key.host_port) != VSOCK_CONN_NONE {
+        return;
+    }
+    match slots.try_get_mut(slot) {
+        Option::Some(bytes) => bytes.clear(),
+        Option::None => {},
+    }
+}
+
+// Takes everything the guest sent on stream `key` and returns its credit. A
+// connection the guest closed ends with this.
 pub fn vsock_device_recv(
     inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
@@ -310,11 +330,12 @@ pub fn vsock_device_recv(
         Option::None => ChunkSeq::new[u8](),
     };
     vsock_forwarded(inout d.state, key.guest_port, key.host_port, slot, data.len(), false);
+    drop_if_ended(in d.state, inout d.slots, key, slot);
     Result::Ok(data)
 }
 
 // The oldest complete message the guest sent on seqpacket `key`, returning
-// its bytes as credit.
+// its bytes as credit. A connection the guest closed ends with its last one.
 pub fn vsock_device_recv_message(
     inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
@@ -338,6 +359,7 @@ pub fn vsock_device_recv_message(
                 message.data.len(),
                 true,
             );
+            drop_if_ended(in d.state, inout d.slots, key, slot);
             Result::Ok(Option::Some(message))
         },
         Option::None => Result::Ok(Option::None),
@@ -369,12 +391,18 @@ pub fn vsock_device_send(
     }
 }
 
-// Shuts both directions down; the guest answers with a reset.
+// Shuts both directions down; the guest answers with a reset. A connection the
+// guest has already closed ends at once, and what it sent is dropped.
 pub fn vsock_device_shutdown(
-    inout d.{state}: VsockDevice,
+    inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
 ) -> Result[(), VsockError] {
-    result_of(vsock_shutdown(inout d.state, key.guest_port, key.host_port))
+    let found = vsock_lookup(in d.state, key.guest_port, key.host_port);
+    let code = vsock_shutdown(inout d.state, key.guest_port, key.host_port);
+    if let Option::Some(connection) = found {
+        drop_if_ended(in d.state, inout d.slots, key, connection & VSOCK_HALF_MASK);
+    }
+    result_of(code)
 }
 
 // After a snapshot restore or fork: drops every connection and waiting packet
@@ -421,6 +449,8 @@ fn guest_packet(
             } else if action == VSOCK_ACT_MESSAGE || action == VSOCK_ACT_MESSAGE_EOR {
                 kept.partial.extend(in bytes[header..bytes.len()]);
                 kept.finish_message(action == VSOCK_ACT_MESSAGE_EOR);
+            } else if action == VSOCK_ACT_CLOSING {
+                kept.partial.truncate(0);
             } else {
                 kept.clear();
             }
