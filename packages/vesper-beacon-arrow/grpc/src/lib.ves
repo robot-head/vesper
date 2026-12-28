@@ -76,6 +76,7 @@ use self::reason::{GRPC_MESSAGE, encode_reason_literal, reason_limit};
 use self::receive::receive;
 use self::streams::Stream;
 pub use self::streams::{
+    call_buffered,
     call_close_stream,
     call_select,
     call_stream_count,
@@ -1810,15 +1811,44 @@ pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: 
     if queue_state == FULL && elapsed_ns < timeout_ns {
         return WAIT_ADMISSION;
     }
-    if queue_state != RESERVED && queue_state != CLOSED && queue_state != FULL {
-        return BAD_STATE;
+    if queue_state != RESERVED {
+        return call_refuse(inout c, queue_state);
     }
     let result = call_reply(inout c);
     if result != OK {
         return result;
     }
-    if queue_state == RESERVED {
-        return call_send(inout c, in EMPTY.as_bytes(), false);
+    call_send(inout c, in EMPTY.as_bytes(), false)
+}
+
+// Refuse a unary export because the queue is `FULL` or `CLOSED`. The request
+// need not have been read, so a compressed one is never expanded.
+pub fn call_refuse(
+    inout c.{
+        can_index,
+        control,
+        error,
+        half_closed,
+        indexed,
+        max_payload,
+        offset,
+        outbound,
+        reader.stream_id,
+        reply_started,
+        reset_table,
+        response,
+        server,
+        status,
+        unsent
+    }: Call,
+    queue_state: u64,
+) -> u64 {
+    if queue_state != CLOSED && queue_state != FULL {
+        return BAD_STATE;
+    }
+    let result = call_reply(inout c);
+    if result != OK {
+        return result;
     }
     if queue_state == CLOSED {
         return finish(inout c, wrapping_u64(UNAVAILABLE), in CLOSED_MESSAGE.as_bytes());

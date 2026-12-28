@@ -7,7 +7,7 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/front::diag::diags_new;
-use @vesper/front::kinds::{k_block_comment, k_comment, k_enum, k_struct, k_whitespace};
+use @vesper/front::kinds::{k_block_comment, k_comment, k_enum, k_struct, k_upper, k_whitespace};
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
 use self::{
     AdtNode,
@@ -41,6 +41,14 @@ const SIZE_METHOD: Str = "view_wire_size";
 const MISMATCH_METHOD: Str = "view_wire_mismatch";
 const READ_METHOD: Str = "view_wire_read";
 const METHOD_SEPARATOR: Str = "::";
+
+// The context of an XDP program, its method that views the start of the packet
+// as a wire struct, and the declarations a module gets by naming the context.
+// The method's body is what it answers off the eBPF target, which has no
+// packet: the eBPF backend replaces the call with a bounds check.
+pub const XDP_CONTEXT_NAME: Str = "XdpPacketCtx";
+pub const XDP_VIEW_METHOD: Str = "XdpPacketCtx::view_wire_prefix";
+const XDP_CONTEXT_DECL: Str = "pub struct XdpPacketCtx {}\nimpl XdpPacketCtx {\n    pub fn view_wire_prefix[W](in self) -> Option[W] {\n        Option::None\n    }\n}\n";
 
 // The error a projection returns, and its declaration.
 const ERROR_NAME: Str = "WireLayoutError";
@@ -237,6 +245,39 @@ fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
         }
     }
     true
+}
+
+// The declarations of the XDP context for a `source` that names it, or nothing
+// when it declares a type of that name itself.
+pub fn xdp_context_items(in source: Slice[u8], in a: Ast) -> String {
+    let mut items = String::new();
+    if names_xdp_context(in source) && !declares_type(in a, XDP_CONTEXT_NAME) {
+        items.push_str(in XDP_CONTEXT_DECL);
+    }
+    items
+}
+
+// Whether a name of `source` is the XDP context's. Tokens are read, so a
+// comment or a string that spells it does not count.
+pub fn names_xdp_context(in source: Slice[u8]) -> bool {
+    if !contains(in source, in XDP_CONTEXT_NAME.as_bytes()) {
+        return false;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in source, inout diagnostics);
+    for i in 0..token_count(in tokens) {
+        if token_kind(in tokens, i) == k_upper()
+            && spells(
+                in source,
+                token_start(in tokens, i),
+                token_end(in tokens, i),
+                in XDP_CONTEXT_NAME,
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // The error and the decoders the projections `source` asks for need, written
@@ -724,7 +765,7 @@ fn is_nested(in a: Ast, sym: u32) -> bool {
 }
 
 // The bytes of the integer type `value`, or 0 when it is not one.
-fn integer_width(in value: Str) -> u64 {
+pub fn integer_width(in value: Str) -> u64 {
     if value == "u8" || value == "i8" {
         ONE_BYTE
     } else if value == "u16" || value == "i16" {
@@ -774,7 +815,7 @@ fn push_byte(inout text: String, in at: Offset, more: u64) {
 }
 
 // The `N` of `ByteArray[N]` and `ZeroPad[N]`.
-fn byte_length(in a: Ast, args: u32) -> Option[u64] {
+pub fn byte_length(in a: Ast, args: u32) -> Option[u64] {
     if list_len(in a, args) != 1 {
         return Option::None;
     }
