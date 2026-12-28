@@ -110,6 +110,7 @@ use @vesper/cranelift-native::api::{
     ext_none,
     ext_sext,
     ext_uext,
+    fma_needs_libm,
     import_data,
     import_fork_mark,
     import_function,
@@ -1191,6 +1192,8 @@ const FBIN_REM: u64 = 13;
 // The C library's float remainders, imported like Rust's `fmod` call.
 const FMOD_SYMBOL: Str = "fmod";
 const FMODF_SYMBOL: Str = "fmodf";
+const FMA_SYMBOL: Str = "fma";
+const FMAF_SYMBOL: Str = "fmaf";
 
 // Sub-operations of `INST_INT_EXTRA`.
 const IEX_WIDEN_U64: u64 = 1;
@@ -2650,6 +2653,36 @@ fn float_cast_overflow(inout b.{raw}: Builder, src: Value, to: u64) -> Value {
     let below = ins_fcmp(inout b, FloatCc::Lt, truncated, hi);
     let fits = ins_band(inout b, above, below);
     ins_icmp_imm(inout b, cc_eq(), fits, 0)
+}
+
+// `x * y + z` rounded once, by the C library's `fma` or `fmaf`.
+fn emit_libm_fma(
+    inout args: ChunkSeq[u32],
+    inout b.{raw}: Builder,
+    inout m: Module,
+    x: Value,
+    y: Value,
+    z: Value,
+) -> Value {
+    let ty = value_type(inout b, x);
+    let name = if ty.code == TyCode::F32 {
+        FMAF_SYMBOL
+    } else {
+        FMA_SYMBOL
+    };
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty);
+    sig_param(inout m, sig, ty);
+    sig_param(inout m, sig, ty);
+    sig_return(inout m, sig, ty);
+    let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
+    let reference = m.import_function(inout b, id);
+    args.clear();
+    args.push(x.id);
+    args.push(y.id);
+    args.push(z.id);
+    let _ = ins_call(inout b, reference, in args.as_slice());
+    inst_result(inout b, 0)
 }
 
 fn emit_float_binary(
@@ -11263,7 +11296,11 @@ impl Body {
                 let x0 = flush_marked(inout b, sub, a0);
                 let x1 = flush_marked(inout b, sub, a1);
                 let x2 = flush_marked(inout b, sub, a2);
-                let raw = ins_fma(inout b, x0, x1, x2);
+                let raw = if fma_needs_libm(in m) {
+                    emit_libm_fma(inout self.call_args, inout b, inout m, x0, x1, x2)
+                } else {
+                    ins_fma(inout b, x0, x1, x2)
+                };
                 flush_marked(inout b, sub, raw)
             } else if cb == CB_FMIN || cb == CB_FMAX {
                 let x0 = flush_marked(inout b, sub, a0);
