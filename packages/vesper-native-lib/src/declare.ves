@@ -18,7 +18,7 @@ use @vesper/codegen-calls::abi::{
     push_symbol_key,
     signature,
 };
-use @vesper/codegen-calls::data::read_calls;
+use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc,
     Syms,
@@ -373,6 +373,33 @@ fn has_wide(in sig: Sig) -> bool {
     false
 }
 
+// The index of the task a build compiles: an executable's entry task, else
+// the first library task. `calls.tasks.len()` when there is none.
+pub fn first_task(in calls: Calls, executable: bool) -> u64 {
+    for ti in 0..calls.tasks.len() {
+        let t = calls.task(ti);
+        let wanted = if executable {
+            !t.library && !t.more_roots
+        } else {
+            t.library
+        };
+        if wanted {
+            return ti;
+        }
+    }
+    calls.tasks.len()
+}
+
+// The entry of the task `first` and of the tasks that give it more roots.
+pub fn push_roots(in calls: Calls, first: u64, inout roots: ChunkSeq[u32]) {
+    roots.push(calls.task(first).entry);
+    let mut ti = first +% 1;
+    while ti < calls.tasks.len() && calls.task(ti).more_roots {
+        roots.push(calls.task(ti).entry);
+        ti = ti +% 1;
+    }
+}
+
 // Declares the instances of the first library task of `input` (a calls
 // input: @vesper/check-data's context, @vesper/place-ir's program, the
 // calls section) in `m`, in instance order, into `d`. Empty on success,
@@ -486,18 +513,7 @@ fn declare_task(
     let facts = program_facts(in c.names, in calls, in p);
     let mut ls = layouts_new();
     let executable = kind != TaskKind::Library;
-    let mut first = calls.tasks.len();
-    for ti in 0..calls.tasks.len() {
-        let t = calls.task(ti);
-        let mut wanted = t.library;
-        if executable {
-            wanted = !t.library && !t.more_roots;
-        }
-        if wanted {
-            first = ti;
-            break;
-        }
-    }
+    let first = first_task(in calls, executable);
     if first == calls.tasks.len() {
         err.extend(in (if executable { NO_ENTRY } else { NO_LIBRARY }).as_bytes());
         return err;
@@ -505,7 +521,7 @@ fn declare_task(
     let task = calls.task(first);
     d.optimize = task.optimize;
     let mut roots: ChunkSeq[u32] = take_vector[u32](inout m.raw.work.ids);
-    roots.push(task.entry);
+    push_roots(in calls, first, inout roots);
     if executable {
         // `vesper build`'s check of `main` (not `emit`'s), then `compile_entry`'s.
         let func_index = calls.function(task.entry);
@@ -592,14 +608,6 @@ fn declare_task(
                 return err;
             }
         }
-    }
-    let mut tj = (first +% 1);
-    loop {
-        if tj >= calls.tasks.len() || !calls.task(tj).more_roots {
-            break;
-        }
-        roots.push(calls.task(tj).entry);
-        tj = (tj +% 1);
     }
     let found = discover_roots(
         inout c.types,
