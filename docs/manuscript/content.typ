@@ -9319,7 +9319,7 @@ linear effect BpfMaps {
 }
 ```
 
-`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
+`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
 
 === 28.3 Line-Rate XDP SYN-Flood Mitigator and Zero-Copy User-Space Consumer
 <ch-25-3>
