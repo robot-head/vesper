@@ -113,37 +113,24 @@ time instead of embedding it: `tests/cli/sim-scenarios` holds the 1,892 `vesper 
 scenario decode, validation and fiber suites that way, and the `sim-record*` and `sim-replay*` packages
 its 706 record and replay session rows.
 
-## Libraries joined from fragments
-
-The Warp connection-shard, TCP and timing-wheel libraries under
-`packages/vesper-warp-{shard,tcp,wheel}/src` are each written as several files
-that are joined as one text (`vesper fmt` formats a bounded number of tokens
-per file), so the files are no package a replay can depend on. A replay of such
-a library holds:
-
-- `join.txt`, the files to join in order, one repository path a line;
-- `glue/main.ves`, the replay glue, which calls the library's functions and
-  types by name, as if they were in its own file;
-- `mutants.json`, as for any library replay.
-
-`aspect acceptance test-goldens` writes the files of `join.txt` and then
-`glue/main.ves` to `src/main.ves` (a file Git ignores) before each run of the
-package, and again after it restores a mutated file. A change to a listed
-file selects the replay on a pull request.
+## The Warp replays
 
 The Warp replays, `tests/executable/warp-*`, are written by hand instead of
-recorded. Each is built into an executable whose exit status is the number of
-the first check that fails, carries a `data/<name>.live` marker, and lists in
-`mutants.json` edits that must make the program exit non-zero. A file that
-several of them share is named in each `join.txt`
-(`tests/executable/warp-common/splitmix.ves`,
-`tests/executable/warp-tcp-common/peer.ves`).
+recorded. Each depends on `@vesper/warp-shard`, `@vesper/warp-tcp` or
+`@vesper/warp-wheel`, is built into an executable whose exit status is the
+number of the first check that fails, carries a `data/<name>.live` marker, and
+lists in `mutants.json` edits that must make the program exit non-zero. What
+several of them share is a package of its own:
+`tests/executable/warp-common` (the random generator) and
+`tests/executable/warp-tcp-common` (the TCP connection driver).
+`tests/executable/warp-packages` imports several of the Warp packages into one
+program, which builds only while their enum variant names stay distinct.
 
 `aspect acceptance test-warp-alloc` checks that the three warmed libraries
-allocate nothing. It joins each `tests/native/warp-alloc/<name>` the same way,
-builds it as a library with `--alloc-stats`, and links it into the driver
-package beside them, which compares the allocations of a run that only warms up
-with those of a run with many more rounds.
+allocate nothing. It builds each `tests/native/warp-alloc/<name>` as a library
+with `--alloc-stats` and links it into the driver package beside them, which
+compares the allocations of a run that only warms up with those of a run with
+many more rounds.
 
 ## Re-recording the Ignis replay
 
