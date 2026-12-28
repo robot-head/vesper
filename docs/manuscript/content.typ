@@ -4385,7 +4385,9 @@ Check the schemas and the exported Vesper interfaces together.
 vesper semver old.vhir new.vhir --schema-baseline old.proto --schema-candidate new.proto
 ```
 
-The command checks the schemas first. On success it passes the interface arguments to the ordinary comparison of #link(<ch-11>)[Chapter 12]. The accepted pairs are Protobuf source files, binary `FileDescriptorSet` files (`.pb` or `.binpb`), and OpenAPI 3.1 JSON documents within the scalar release profile. The two sides must have the same format. There is no corresponding AsyncAPI comparison in this command. A refused comparison can indicate an input outside the supported profile.
+The command checks the schemas first. On success it passes the interface arguments to the ordinary comparison of #link(<ch-11>)[Chapter 12]. The accepted pairs are Protobuf source files, binary `FileDescriptorSet` files (`.pb` or `.binpb`), OpenAPI 3.1 JSON documents within the scalar release profile, and AsyncAPI JSON documents. The two sides must have the same format. A refused comparison can indicate an input outside the supported profile.
+
+An AsyncAPI candidate must keep everything its baseline declares. It may add channels, operations and components. It may not remove or change one that exists, apart from summaries, descriptions, titles, tags and external documentation, and `info` may differ. Messages and payload schemas are compared as written, so an equivalent rewrite is refused too. Each existing channel keeps its address and its Kafka binding.
 
 For the Protobuf source comparison, a retained field number must keep its name, type spelling, cardinality and compatible presence. Removing a field requires reserving both its old number and its name. Existing reservations must remain covered. A message that retires `account_id` can record
 
