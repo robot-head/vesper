@@ -218,7 +218,10 @@ theorem attested_obligations (hash : B → D) (lock : Lock D) (ev : Evidence B)
       cases ok
       obtain ⟨_,_,_,_,locked,_,quorum⟩ := gate_accepts_only_fixed_point hash lock ev d result
       obtain ⟨replay,signed,reported,image,policy⟩ := h
-      exact ⟨rfl,replay,signed,reported,image.trans locked,by omega⟩
+      -- `omega` would bring in `Classical.choice`, which the axiom policy leaves out.
+      obtain ⟨floor,minimum⟩ := Nat.max_le.mp policy
+      exact ⟨rfl,replay,signed,reported,image.trans locked,
+        Nat.max_le.mpr ⟨floor, Nat.max_le.mpr ⟨minimum, quorum⟩⟩⟩
   · contradiction
 
 /-- When the caller compares the actual outputs, the correspondence
