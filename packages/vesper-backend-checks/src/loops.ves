@@ -129,6 +129,9 @@ struct Flow {
     state: ChunkSeq[u64],
     low: ChunkSeq[u64],
     high: ChunkSeq[u64],
+    // per value: Visit, and the constant of a known one
+    constant_state: ChunkSeq[u64],
+    constants: ChunkSeq[u64],
 }
 
 fn flow_new(in ctx: Cx, func: u64) -> Flow {
@@ -193,6 +196,8 @@ fn flow_new(in ctx: Cx, func: u64) -> Flow {
         state: filled(values, Visit::New),
         low: filled(values, 0),
         high: filled(values, 0),
+        constant_state: filled(values, Visit::New),
+        constants: filled(values, 0),
     }
 }
 
@@ -263,22 +268,37 @@ fn edge_to(in flow: Flow, e: u64) -> u64 {
     g(in flow.edges, (e *% EDGE_WORDS) +% EDGE_TO)
 }
 
-// The constant `v` always holds, in the low bits of its type. `open` is the
-// parameters being resolved.
-fn constant(
-    in ctx: Cx,
-    in flow: Flow,
-    in ops: Ops,
-    v: u64,
-    inout open: ChunkSeq[u64],
-) -> Option[u64] {
+// The constant `v` always holds, in the low bits of its type. Each value is
+// resolved once: values share operands, and a value met again while it is
+// being resolved is on a cycle and holds no constant.
+fn constant(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
+    let state = g(in flow.constant_state, v);
+    if state == Visit::Known {
+        return Option::Some(g(in flow.constants, v));
+    }
+    if state != Visit::New {
+        return Option::None;
+    }
+    st(inout flow.constant_state, v, Visit::Open);
+    let found = constant_of(in ctx, inout flow, in ops, v);
+    match found {
+        Option::Some(x) => {
+            st(inout flow.constant_state, v, Visit::Known);
+            st(inout flow.constants, v, x);
+        },
+        Option::None => st(inout flow.constant_state, v, Visit::Failed),
+    }
+    found
+}
+
+fn constant_of(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
     let bits = width(in ctx, in flow, v);
     if bits == 0 {
         return Option::None;
     }
     let row = definition(in ctx, in flow, v);
     if row == NONE {
-        return param_constant(in ctx, in flow, in ops, v, inout open);
+        return param_constant(in ctx, inout flow, in ops, v);
     }
     let op = iw(in ctx, row, I_OPNAME);
     if op == ops.iconst {
@@ -288,7 +308,7 @@ fn constant(
         return Option::None;
     }
     let a = canonical(in ctx, in flow, arg(in ctx, row, 0));
-    let x = constant(in ctx, in flow, in ops, a, inout open)?;
+    let x = constant(in ctx, inout flow, in ops, a)?;
     if op == ops.uextend || op == ops.ireduce {
         return Option::Some(x & mask(bits));
     }
@@ -300,7 +320,7 @@ fn constant(
     }
     if (op == ops.iadd || op == ops.isub) && nargs(in ctx, row) > 1 {
         let b = canonical(in ctx, in flow, arg(in ctx, row, 1));
-        let y = constant(in ctx, in flow, in ops, b, inout open)?;
+        let y = constant(in ctx, inout flow, in ops, b)?;
         let sum = if op == ops.iadd { x +% y } else { x -% y };
         return Option::Some(sum & mask(bits));
     }
@@ -308,23 +328,11 @@ fn constant(
 }
 
 // The constant every branch into `v`'s block passes for the parameter `v`.
-fn param_constant(
-    in ctx: Cx,
-    in flow: Flow,
-    in ops: Ops,
-    v: u64,
-    inout open: ChunkSeq[u64],
-) -> Option[u64] {
+fn param_constant(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
     let owner = g(in flow.owner, v);
     if owner == 0 {
         return Option::None;
     }
-    for i in 0..open.len() {
-        if g(in open, i) == v {
-            return Option::None;
-        }
-    }
-    open.push(v);
     let k = g(in flow.position, v);
     let mut found: Option[u64] = Option::None;
     let mut ok = true;
@@ -340,7 +348,7 @@ fn param_constant(
             ok = false;
             break;
         }
-        match constant(in ctx, in flow, in ops, passed, inout open) {
+        match constant(in ctx, inout flow, in ops, passed) {
             Option::Some(x) => {
                 if found != Option::None && found != Option::Some(x) {
                     ok = false;
@@ -354,13 +362,7 @@ fn param_constant(
             },
         }
     }
-    let _ = open.pop();
     if ok { found } else { Option::None }
-}
-
-fn known_constant(in ctx: Cx, in flow: Flow, in ops: Ops, v: u64) -> Option[u64] {
-    let mut open: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    constant(in ctx, in flow, in ops, v, inout open)
 }
 
 // ----- steps ------------------------------------------------------------------
@@ -456,13 +458,13 @@ fn steps_of(in ctx: Cx, inout flow: Flow, in ops: Ops, v: u64, base: u64, bits: 
     }
     if (op == ops.iadd || op == ops.isub) && nargs(in ctx, row) > 1 {
         let b = canonical(in ctx, in flow, arg(in ctx, row, 1));
-        if let Option::Some(y) = known_constant(in ctx, in flow, in ops, b) {
+        if let Option::Some(y) = constant(in ctx, inout flow, in ops, b) {
             let inner = steps(in ctx, inout flow, in ops, a, base, bits);
             let by = if op == ops.iadd { y } else { 0 -% y };
             return shifted(inner, by, bits);
         }
         if op == ops.iadd {
-            if let Option::Some(x) = known_constant(in ctx, in flow, in ops, a) {
+            if let Option::Some(x) = constant(in ctx, inout flow, in ops, a) {
                 let inner = steps(in ctx, inout flow, in ops, b, base, bits);
                 return shifted(inner, x, bits);
             }
@@ -716,8 +718,8 @@ fn exit_test(in ctx: Cx, inout flow: Flow, in ops: Ops, header: u64, blk: u64) -
         cc = iw(in ctx, def, I_COND);
         left = canonical(in ctx, in flow, arg(in ctx, def, 0));
         let other = canonical(in ctx, in flow, arg(in ctx, def, 1));
-        right = known_constant(in ctx, in flow, in ops, other);
-        if let Option::Some(k) = known_constant(in ctx, in flow, in ops, left) {
+        right = constant(in ctx, inout flow, in ops, other);
+        if let Option::Some(k) = constant(in ctx, inout flow, in ops, left) {
             flipped = Option::Some((other, k));
         }
     }
@@ -804,7 +806,7 @@ fn passes(in ctx: Cx, inout flow: Flow, in ops: Ops, header: u64, test: Test) ->
                 return Option::None;
             }
         } else {
-            match known_constant(in ctx, in flow, in ops, passed) {
+            match constant(in ctx, inout flow, in ops, passed) {
                 Option::Some(x) => inits.push(((x +% test.offset) & top) ^ test.bias),
                 Option::None => {
                     any_unknown = true;

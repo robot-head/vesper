@@ -5,19 +5,20 @@ test {
     use @vesper/backend-checks::loops::{LoopBound, loop_bound};
     use @vesper/cranelift-native::builder::{Builder, new_builder};
     use @vesper/cranelift-native::codes::{Bin, BinImm, Cv};
-    use @vesper/cranelift-native::func::{AbiParam, Func, SigData};
-    use @vesper/cranelift-native::machine::{CC_SYSTEM_V, Decls};
+    use @vesper/cranelift-native::func::{AbiParam, Func, SigData, n32};
+    use @vesper/cranelift-native::machine::{
+        CC_EQ,
+        CC_NE,
+        CC_SLT,
+        CC_SYSTEM_V,
+        CC_UGT,
+        CC_ULE,
+        CC_ULT,
+        Decls,
+    };
     use @vesper/cranelift-native::machine_cfg::{TARGET_X86, target_flags};
     use @vesper/cranelift-native::types::{TY_I8, TY_I32, TY_I64};
     use self::build::{Emitted, begin, emit};
-
-    // Cranelift's `IntCC` codes.
-    const EQ: u32 = 0;
-    const NE: u32 = 1;
-    const SLT: u32 = 2;
-    const ULT: u32 = 6;
-    const UGT: u32 = 8;
-    const ULE: u32 = 9;
 
     // What `loop_bound` answers for a function none of whose loops has a bound.
     const UNBOUNDED: u64 = 18446744073709551615;
@@ -141,36 +142,52 @@ test {
     }
 
     fn test_a_counter_below_a_constant_is_bounded() -> bool {
-        counted(TY_I64, 0, 4, 1, ULT) == 4
-            && counted(TY_I64, 1, 6, 1, ULE) == 6
-            && counted(TY_I64, 0, 10, 3, ULT) == 4
-            && counted(TY_I64, 4, 4, 1, ULT) == 0
-            && counted(TY_I64, 0, 8, 2, NE) == 4
-            && counted(TY_I32, 4294967294, 3, 1, SLT) == 5
+        counted(TY_I64, 0, 4, 1, n32(CC_ULT)) == 4
+            && counted(TY_I64, 1, 6, 1, n32(CC_ULE)) == 6
+            && counted(TY_I64, 0, 10, 3, n32(CC_ULT)) == 4
+            && counted(TY_I64, 4, 4, 1, n32(CC_ULT)) == 0
+            && counted(TY_I64, 0, 8, 2, n32(CC_NE)) == 4
+            && counted(TY_I32, 4294967294, 3, 1, n32(CC_SLT)) == 5
     }
 
     fn test_a_counter_that_can_wrap_is_unbounded() -> bool {
         // Never false, steps over its limit, or wraps past it.
-        counted(TY_I64, 0, MAX, 1, ULE) == UNBOUNDED
-            && counted(TY_I64, 0, 7, 2, NE) == UNBOUNDED
-            && counted(TY_I8, 0, 250, 10, ULT) == UNBOUNDED
-            && counted(TY_I64, 0, 4, 0, ULT) == UNBOUNDED
-            && counted(TY_I64, 5, 8, MAX, ULT) == UNBOUNDED
-            && counted(TY_I8, 0, 246, 10, ULT) == 25
+        counted(TY_I64, 0, MAX, 1, n32(CC_ULE)) == UNBOUNDED
+            && counted(TY_I64, 0, 7, 2, n32(CC_NE)) == UNBOUNDED
+            && counted(TY_I8, 0, 250, 10, n32(CC_ULT)) == UNBOUNDED
+            && counted(TY_I64, 0, 4, 0, n32(CC_ULT)) == UNBOUNDED
+            && counted(TY_I64, 5, 8, MAX, n32(CC_ULT)) == UNBOUNDED
+            && counted(TY_I8, 0, 246, 10, n32(CC_ULT)) == 25
     }
 
     fn test_a_counter_down_to_a_constant_is_bounded() -> bool {
-        counted(TY_I64, 8, 0, MAX, UGT) == 8 && counted(TY_I64, 8, 0, MAX, NE) == 8
+        counted(TY_I64, 8, 0, MAX, n32(CC_UGT)) == 8 && counted(TY_I64, 8, 0, MAX, n32(CC_NE)) == 8
     }
 
     fn test_a_variable_limit_is_unbounded() -> bool {
         let mut b = start();
         let shape = open(inout b, TY_I64, 0);
-        let cond = b.icmp(ULT, shape.counter, shape.input);
+        let cond = b.icmp(n32(CC_ULT), shape.counter, shape.input);
         test_header(inout b, shape, cond);
         let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
         close(inout b, shape, next);
         bound_of(sink b) == UNBOUNDED
+    }
+
+    // A limit built by adding a value to itself again and again. Resolving it
+    // operand by operand, without remembering each value, takes 2^40 steps.
+    fn test_a_limit_shared_between_operands_is_resolved_once() -> bool {
+        let mut b = start();
+        let shape = open(inout b, TY_I64, 0);
+        let mut limit = b.iconst(TY_I64, 1);
+        for _ in 0..40 {
+            limit = b.binary(Bin::Iadd, limit, limit);
+        }
+        let cond = b.icmp(n32(CC_ULT), shape.counter, limit);
+        test_header(inout b, shape, cond);
+        let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
+        close(inout b, shape, next);
+        bound_of(sink b) == 1099511627776
     }
 
     // A 32-bit counter carried in 64 bits, as `for i in -2i32..3i32` lowers.
@@ -179,7 +196,7 @@ test {
         let shape = open(inout b, TY_I64, MAX -% 1);
         let narrow = b.convert(Cv::Ireduce, TY_I32, shape.counter);
         let wide = b.convert(Cv::Sextend, TY_I64, narrow);
-        let cond = b.icmp_imm(SLT, wide, 3);
+        let cond = b.icmp_imm(n32(CC_SLT), wide, 3);
         test_header(inout b, shape, cond);
         let stepped = b.binary_imm(BinImm::IaddImm, narrow, 1);
         let next = b.convert(Cv::Sextend, TY_I64, stepped);
@@ -195,14 +212,14 @@ test {
         let test = b.create_block();
         let latch = b.create_block();
         let empty = none();
-        let choose = b.icmp_imm(ULT, shape.input, 1);
+        let choose = b.icmp_imm(n32(CC_ULT), shape.input, 1);
         if on_every_path {
             b.jump(shape.body, in empty.as_slice());
         } else {
             b.brif(choose, shape.body, in empty.as_slice(), latch, in empty.as_slice());
         }
         b.switch_to_block(shape.body);
-        let done = b.icmp_imm(EQ, shape.counter, at);
+        let done = b.icmp_imm(n32(CC_EQ), shape.counter, at);
         b.brif(done, shape.exit, in empty.as_slice(), latch, in empty.as_slice());
         b.switch_to_block(latch);
         let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
@@ -225,12 +242,12 @@ test {
     fn two_latches(other: u64) -> u64 {
         let mut b = start();
         let shape = open(inout b, TY_I64, 0);
-        let cond = b.icmp_imm(ULT, shape.counter, 12);
+        let cond = b.icmp_imm(n32(CC_ULT), shape.counter, 12);
         test_header(inout b, shape, cond);
         let left = b.create_block();
         let right = b.create_block();
         let empty = none();
-        let choose = b.icmp_imm(ULT, shape.input, 1);
+        let choose = b.icmp_imm(n32(CC_ULT), shape.input, 1);
         b.brif(choose, left, in empty.as_slice(), right, in empty.as_slice());
         b.switch_to_block(left);
         let short = b.binary_imm(BinImm::IaddImm, shape.counter, 2);
@@ -251,7 +268,7 @@ test {
     fn nest(outer: u64, within: u64, bounded_inner: bool) -> Builder {
         let mut b = start();
         let shape = open(inout b, TY_I64, 0);
-        let cond = b.icmp_imm(ULT, shape.counter, outer);
+        let cond = b.icmp_imm(n32(CC_ULT), shape.counter, outer);
         test_header(inout b, shape, cond);
         let inner = b.create_block();
         let body = b.create_block();
@@ -263,9 +280,9 @@ test {
         b.switch_to_block(inner);
         let limit = b.iconst(TY_I64, within);
         let more = if bounded_inner {
-            b.icmp(ULT, j, limit)
+            b.icmp(n32(CC_ULT), j, limit)
         } else {
-            b.icmp(ULT, j, shape.input)
+            b.icmp(n32(CC_ULT), j, shape.input)
         };
         let empty = none();
         b.brif(more, body, in empty.as_slice(), latch, in empty.as_slice());
@@ -301,7 +318,7 @@ test {
         let second = b.create_block();
         let exit = b.create_block();
         b.switch_to_block(entry);
-        let choose = b.icmp_imm(ULT, input, 1);
+        let choose = b.icmp_imm(n32(CC_ULT), input, 1);
         let empty = none();
         b.brif(choose, first, in empty.as_slice(), second, in empty.as_slice());
         b.switch_to_block(first);
