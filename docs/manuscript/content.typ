@@ -4549,6 +4549,8 @@ affine struct RbNode[K, V] {
 }
 ```
 
+A `@fip` function drops no value that owns a `Box`, a `ChunkSeq` or a `String` (`E0806`): it may not leave one unused, discard it with `_`, leave it out of a pattern with `..`, or write over it, also through an `inout` parameter. The clauses of its handlers follow the same rules. An operation clause may run any number of times, so it reuses only the cells it unpacks itself, and an operation takes no value that owns memory (`E0801`).
+
 *First-order lazy constructors (`lazy` enum variants).* Amortized functional queues, streams, and persistent catenable lists avoid heap-allocated closure thunks and tracing GC by declaring defunctionalized `lazy` variants directly inside an algebraic datatype (#link("https://antonlorenzen.de/papers/lazycons.pdf")[Lorenzen, Leijen, Swierstra, and Lindley]):
 
 ```vesper
