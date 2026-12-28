@@ -1,13 +1,14 @@
 // The registry's write endpoints (manuscript section 11.5): exchanging an
 // identity token for a capability token, uploading a release in three steps,
-// and yanking one. The identity provider is a stand-in whose key is public, so
-// nothing here authenticates anybody.
+// and yanking one. A test registry's identity provider is a stand-in whose key
+// is public; a public registry takes GitHub Actions tokens alone.
 use self::disk::joined;
 use @vesper-std/fs::{IoError, create_dir_all_path, read_path, write_path};
 use @vesper/loom-auth::{
     AuthError,
     CAPABILITY_SECONDS,
     Capability,
+    PROOF_SECONDS,
     Proof,
     Request,
     Withdrawal,
@@ -28,7 +29,6 @@ use @vesper/loom-registry::package_name_ok;
 use @vesper/tool-kit::{atomic_write, push_decimal, same};
 use self::http::{
     HttpRequest,
-    LOOPBACK,
     Reply,
     STATUS_BAD_REQUEST,
     STATUS_CONFLICT,
@@ -41,9 +41,10 @@ use self::http::{
     STATUS_UNAVAILABLE,
     STATUS_UNPROCESSABLE,
 };
-use self::keys::{AUDIENCE, IDENTITY_ISSUER, TOKEN_ISSUER, identity_seed, token_seed};
+use self::keys::{AUDIENCE, IDENTITY_ISSUER, TOKEN_ISSUER, identity_seed};
 use self::release::{Outcome, Tools, now, release, retract};
 use self::scopes::{claim_scope, why_scope};
+use self::signers::{Signers, freshen, rotated, stale};
 
 const EXCHANGE_PATH: Str = "/v1/auth/oidc/exchange";
 const BEGIN_PATH: Str = "/v1/publish/begin";
@@ -60,7 +61,9 @@ pub const YANK_ACTION: Str = "yank:";
 const ACCOUNTS: Str = "/accounts";
 const STAGING: Str = "/staging";
 const STAGED_SUFFIX: Str = ".vpkg";
-const URL_PREFIX: Str = "http://";
+// A proof is taken up to `PROOF_SECONDS` either side of its time, so its
+// identifier is kept for twice that.
+const SEEN_SECONDS: u64 = 2 * PROOF_SECONDS;
 const SLASH: u8 = 47;
 const SPACE: u8 = 32;
 const LINE_FEED: u8 = 10;
@@ -81,33 +84,73 @@ struct Staged {
     subject: ChunkSeq[u8],
 }
 
+// A proof that was taken, and when.
+struct Seen {
+    id: ChunkSeq[u8],
+    at: u64,
+}
+
 pub struct Service {
-    pub port: u64,
+    // The URL a proof's request begins with: the registry's public URL, or the
+    // address a test registry listens on.
+    pub base: ChunkSeq[u8],
+    // Whether `base` is a public URL, which names the audience of identity
+    // tokens and the issuer of capability tokens.
+    pub public: bool,
     pub tools: Tools,
     // Why nothing can be published; empty when it can.
     pub unavailable: ChunkSeq[u8],
-    // GitHub's key set. When it holds one, accounts sign in with GitHub Actions
-    // tokens; when empty, with the test provider's.
-    github_keys: ChunkSeq[u8],
-    // The identifiers of the proofs taken so far.
-    seen: ChunkSeq[ChunkSeq[u8]],
+    // GitHub's key set. With a place to read one from, accounts sign in with
+    // GitHub Actions tokens; without, with the test provider's, which a public
+    // registry never takes.
+    signers: Signers,
+    // What capability tokens are signed with.
+    token_seed: ChunkSeq[u8],
+    // The proofs taken lately.
+    seen: ChunkSeq[Seen],
     // An upload's number is its place here.
     staged: ChunkSeq[Staged],
 }
 
 pub fn new_service(
-    port: u64,
+    sink base: ChunkSeq[u8],
+    public: bool,
     sink tools: Tools,
     sink unavailable: ChunkSeq[u8],
-    sink github_keys: ChunkSeq[u8],
+    sink signers: Signers,
+    sink token_seed: ChunkSeq[u8],
 ) -> Service {
     Service {
-        port,
+        base,
+        public,
         tools,
         unavailable,
-        github_keys,
-        seen: ChunkSeq::new[ChunkSeq[u8]](),
+        signers,
+        token_seed,
+        seen: ChunkSeq::new[Seen](),
         staged: ChunkSeq::new[Staged](),
+    }
+}
+
+// Whether accounts sign in with GitHub Actions tokens.
+fn takes_github(in service: Service) -> bool {
+    service.public || !service.signers.place.is_empty()
+}
+
+// Whom identity tokens are for, and who capability tokens are from.
+fn audience_of(in service: Service) -> ChunkSeq[u8] {
+    if service.public {
+        copy_of(in service.base.as_slice())
+    } else {
+        copy_of(in AUDIENCE.as_bytes())
+    }
+}
+
+fn issuer_of(in service: Service) -> ChunkSeq[u8] {
+    if service.public {
+        copy_of(in service.base.as_slice())
+    } else {
+        copy_of(in TOKEN_ISSUER.as_bytes())
     }
 }
 
@@ -167,13 +210,10 @@ fn body_id(in request: HttpRequest, limit: u64) -> u64 {
     }
 }
 
-// The URL a proof for `path` on port `port` names.
-pub fn url_of(port: u64, in path: Slice[u8]) -> ChunkSeq[u8] {
+// The URL a proof for `path` of the server at `base` names.
+pub fn url_of(in base: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
-    r#out.extend(in URL_PREFIX.as_bytes());
-    r#out.extend(in LOOPBACK.as_bytes());
-    r#out.extend(in ":".as_bytes());
-    push_decimal(inout r#out, port);
+    r#out.extend(in base);
     r#out.extend(in path);
     r#out
 }
@@ -192,17 +232,29 @@ fn why_auth(e: AuthError) -> Str {
     }
 }
 
-// Takes the proof identifier `id`; false when it was taken before.
-fn fresh(inout service.{seen}: Service, in id: Slice[u8]) -> bool {
-    for i in 0..service.seen.len() {
-        if let Option::Some(held) = service.seen.try_get(i) {
-            if same(in held.as_slice(), in id) {
-                return false;
-            }
+// Takes the proof identifier `id` at `time`; false when it was taken before.
+// Those too old to be taken again are forgotten.
+fn fresh(inout service.{seen}: Service, in id: Slice[u8], time: u64) -> bool {
+    let mut kept = ChunkSeq::new[Seen]();
+    let mut known = false;
+    loop {
+        match service.seen.pop() {
+            Option::Some(held) => {
+                if same(in held.id.as_slice(), in id) {
+                    known = true;
+                }
+                if held.at +% SEEN_SECONDS >= time {
+                    kept.push(sink held);
+                }
+            },
+            Option::None => break,
         }
     }
-    service.seen.push(copy_of(in id));
-    true
+    if !known {
+        kept.push(Seen { id: copy_of(in id), at: time });
+    }
+    service.seen = kept;
+    !known
 }
 
 // The proof of `request`, bound to `token` when that is not empty.
@@ -215,7 +267,7 @@ fn proven(
 ) -> Option[AuthError] eff [Ffi[Crypto]] {
     let wanted = Request {
         method: copy_of(in request.method.as_slice()),
-        url: url_of(service.port, in request.path.as_slice()),
+        url: url_of(in service.base.as_slice(), in request.path.as_slice()),
         token: copy_of(in token),
     };
     handle Fail[AuthError] in {
@@ -302,13 +354,15 @@ fn scoped_name(in scope: Slice[u8]) -> ChunkSeq[u8] {
     }
 }
 
-// Puts in `subject` the account the identity token `token` names: with
-// GitHub's key set, the repository its workflow runs in, as `owner/name`, with
-// that repository's owner and the owner's numeric id in `owner` and `owner_id`;
-// without one, the test provider's subject. `Option::Some` is why it is
-// refused.
+// Puts in `subject` the account the identity token `token` names for
+// `audience`: with `github`, the repository its workflow runs in, as
+// `owner/name`, with that repository's owner and the owner's numeric id in
+// `owner` and `owner_id`; without, the test provider's subject. `Option::Some`
+// is why it is refused.
 fn identified(
+    github: bool,
     in github_keys: Slice[u8],
+    in audience: Slice[u8],
     in token: Slice[u8],
     time: u64,
     inout subject: ChunkSeq[u8],
@@ -316,17 +370,17 @@ fn identified(
     inout owner_id: ChunkSeq[u8],
 ) -> Option[AuthError] eff [Ffi[Crypto]] {
     handle Fail[AuthError] in {
-        if github_keys.is_empty() {
+        if !github {
             let provider = public_key(in identity_seed().as_slice());
             subject = verify_identity(
                 in token,
                 in provider.as_slice(),
                 in IDENTITY_ISSUER.as_bytes(),
-                in AUDIENCE.as_bytes(),
+                in audience,
                 time,
             );
         } else {
-            let run = verify_github(in token, in github_keys, in AUDIENCE.as_bytes(), time);
+            let run = verify_github(in token, in github_keys, in audience, time);
             subject = copy_of(in run.repository.as_slice());
             owner = copy_of(in run.owner.as_slice());
             owner_id = copy_of(in run.owner_id.as_slice());
@@ -339,13 +393,66 @@ fn identified(
     }
 }
 
+// Verifies the identity token `token` as `identified` does, with GitHub's key
+// set read again when it has aged, and once more when no key of it signed the
+// token.
+fn signed_in(
+    inout service: Service,
+    in token: Slice[u8],
+    time: u64,
+    inout subject: ChunkSeq[u8],
+    inout owner: ChunkSeq[u8],
+    inout owner_id: ChunkSeq[u8],
+) -> Option[Reply] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let github = takes_github(in service);
+    if github {
+        freshen(inout service.signers, time);
+        if stale(in service.signers, time) {
+            return Option::Some(refused(
+                STATUS_UNAVAILABLE,
+                in "GitHub's signing keys are out of date",
+            ));
+        }
+    }
+    let audience = audience_of(in service);
+    let mut rejected = identified(
+        github,
+        in service.signers.keys.as_slice(),
+        in audience.as_slice(),
+        in token,
+        time,
+        inout subject,
+        inout owner,
+        inout owner_id,
+    );
+    if github
+        && rejected == Option::Some(AuthError::TokenSignature)
+        && rotated(inout service.signers, time)
+    {
+        rejected = identified(
+            github,
+            in service.signers.keys.as_slice(),
+            in audience.as_slice(),
+            in token,
+            time,
+            inout subject,
+            inout owner,
+            inout owner_id,
+        );
+    }
+    match rejected {
+        Option::Some(e) => Option::Some(refused(STATUS_UNAUTHORIZED, in why_auth(e))),
+        Option::None => Option::None,
+    }
+}
+
 // Gives the holder of an identity token a capability token for one action.
 fn exchanges(
     in directory: Slice[u8],
     inout service: Service,
     in request: HttpRequest,
     time: u64,
-) -> Reply eff [Ffi[StdFs], Ffi[Crypto]] {
+) -> Reply eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
     let mut found = ChunkSeq::new[Proof]();
     let none = "".as_bytes();
     if let Option::Some(e) = proven(in service, in request, in none, time, inout found) {
@@ -354,23 +461,23 @@ fn exchanges(
     let Option::Some(proof) = found.pop() else {
         return refused(STATUS_UNAUTHORIZED, in "no proof");
     };
-    if !fresh(inout service, in proof.id.as_slice()) {
+    if !fresh(inout service, in proof.id.as_slice(), time) {
         return refused(STATUS_UNAUTHORIZED, in "this proof was used already");
     }
     let identity = body_text(in request, in ID_TOKEN);
     let mut subject = ChunkSeq::new[u8]();
     let mut owner = ChunkSeq::new[u8]();
     let mut owner_id = ChunkSeq::new[u8]();
-    let rejected = identified(
-        in service.github_keys.as_slice(),
+    let rejected = signed_in(
+        inout service,
         in identity.as_slice(),
         time,
         inout subject,
         inout owner,
         inout owner_id,
     );
-    if let Option::Some(e) = rejected {
-        return refused(STATUS_UNAUTHORIZED, in why_auth(e));
+    if let Option::Some(reply) = rejected {
+        return reply;
     }
     let scope = body_text(in request, in SCOPE);
     let name = scoped_name(in scope.as_slice());
@@ -380,7 +487,7 @@ fn exchanges(
     if !granted(in directory, in subject.as_slice(), in name.as_slice()) {
         return refused(STATUS_FORBIDDEN, in "the account may not act on this package");
     }
-    if !service.github_keys.is_empty() {
+    if takes_github(in service) {
         let refusal = claim_scope(
             in directory,
             in name.as_slice(),
@@ -396,11 +503,12 @@ fn exchanges(
         scope,
         thumbprint: copy_of(in proof.thumbprint.as_slice()),
     };
+    let issuer = issuer_of(in service);
     let token = mint_capability(
-        in TOKEN_ISSUER.as_bytes(),
+        in issuer.as_slice(),
         in capability,
         time,
-        in token_seed().as_slice(),
+        in service.token_seed.as_slice(),
     );
     let mut body = ChunkSeq::new[u8]();
     body.extend(in "{".as_bytes());
@@ -430,16 +538,17 @@ fn authorized(
     let Option::Some(proof) = proofs.pop() else {
         return Option::Some(refused(STATUS_UNAUTHORIZED, in "no proof"));
     };
-    if !fresh(inout service, in proof.id.as_slice()) {
+    if !fresh(inout service, in proof.id.as_slice(), time) {
         return Option::Some(refused(STATUS_UNAUTHORIZED, in "this proof was used already"));
     }
-    let registry = public_key(in token_seed().as_slice());
+    let registry = public_key(in service.token_seed.as_slice());
+    let issuer = issuer_of(in service);
     let rejected: Option[AuthError] = handle Fail[AuthError] in {
         allowed.push(
             verify_capability(
                 in token.as_slice(),
                 in registry.as_slice(),
-                in TOKEN_ISSUER.as_bytes(),
+                in issuer.as_slice(),
                 in proof,
                 time,
             ),
@@ -721,7 +830,7 @@ fn yanks(
 
 // The answer to a `POST` or `PUT` request.
 pub fn answer_api(in directory: Slice[u8], inout service: Service, in request: HttpRequest) -> Reply
-    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Ffi[StdEnv]] {
+    eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Ffi[StdEnv], Ffi[FetchSys]] {
     let mut message = ChunkSeq::new[u8]();
     let time = now(inout message);
     if time == 0 {

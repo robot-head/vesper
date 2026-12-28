@@ -1050,8 +1050,9 @@ def samples : List M :=
     [Cond.eq, .ne, .lt, .le, .gt, .ge].map .fcmp,
     [.jmp 9, .jmp firstFree, .bz 9, .call 9, .enter 4, .enter 300, .leave, .trap .overflow, .trap .divZero,
      .trap .unreachable, .trap .region],
-    -- Milestone 8: heap words.
-    [.ldh 3, .sth 3, .ldh 300, .sth 300,
+    -- Inline and materialized displacements, including the first byte
+    -- displacement beyond 32 bits and the largest admitted word offset.
+    [.ldh 3, .sth 3, .ldh 300, .sth 300, .ldh (2^29), .sth (2^32 - 1),
      .imm .r0 0xfffffffffffff800, .imm .r1 2047, .imm .r2 2048, .imm .r0 0xfffffffffffff7ff]
   ] : List (List M))
 

@@ -857,6 +857,9 @@ struct Diags {
     // carries the rows before them and `world_pending` names the reason the
     // chain would otherwise decline.
     defer_world: bool,
+    // Only a caller that runs the native ownership pass on this same graph
+    // can defer an unsupported ownership walk after core typing.
+    native_ownership: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -888,6 +891,7 @@ fn diags_new() -> Diags {
         unhandled: false,
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
+        native_ownership: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -2871,13 +2875,9 @@ fn checker_name(inout ck.{ctx.names}: Ck, in a: Ast, sym: u32) -> u32 {
 }
 
 fn bare_parameters(in ck: Ck) -> ChunkSeq[u32] {
-    let mut declared = ChunkSeq::new[u32]();
-    for i in 0..ck.ctx.world.adts.len() {
-        declared.push(ck.ctx.world.adt(wrapping_u32(i)).name);
-    }
     let mut r#out = ChunkSeq::new[u32]();
     for name in generic_names(in ck) {
-        if !contains_name(in declared, name) {
+        if ck.ctx.world.lookup(name) == NONE32 {
             r#out.push(name);
         }
     }
@@ -2912,7 +2912,7 @@ fn lending_pact_methods(inout ck.{ctx.names}: Ck, in a: Ast) -> ChunkSeq[u32] {
     r#out
 }
 
-fn contains_name(in names: ChunkSeq[u32], name: u32) -> bool {
+fn contains_name(in names: Slice[u32], name: u32) -> bool {
     for i in 0..names.len() {
         if names.try_get(i).unwrap_or(NONE32) == name {
             return true;
@@ -2934,9 +2934,9 @@ fn method_lends_receiver(
         let node = ck.ctx.types.node(receiver);
         if node.kind == TyKind::Named
             && node.n == 0
-            && contains_name(in binders.parameters, node.name)
+            && contains_name(in binders.parameters.as_slice(), node.name)
         {
-            return contains_name(in binders.lending, method);
+            return contains_name(in binders.lending.as_slice(), method);
         }
     }
     method_param_inout(inout ck, method, 0, receiver)
@@ -6028,7 +6028,7 @@ fn checked_projection(
                     inout d,
                 );
             }
-            report_held(inout d, in a, in adapted.findings);
+            report_held(inout d, in a, in adapted.findings.as_slice());
             return ChunkSeq::new[u8]();
         }
     }
@@ -6119,7 +6119,7 @@ fn relocate_rows(inout d: Diags, in ctx: D) {
 }
 
 // An adapter's use that would let the lent callback it holds leave the call.
-fn report_held(inout d.{rels, rows, text}: Diags, in a: Ast, in findings: ChunkSeq[u64]) {
+fn report_held(inout d.{rels, rows, text}: Diags, in a: Ast, in findings: Slice[u64]) {
     for i in 0..findings.len() / FINDING_WORDS {
         let at = i *% FINDING_WORDS;
         let start = findings.try_get(at).unwrap_or(0);
@@ -8210,7 +8210,7 @@ fn rewritten_module(
     second: bool,
     loops_after: u64,
     sink answers: FirstAnswers,
-    inout d: Diags,
+    inout d.{synthetic_from}: Diags,
 ) -> Option[(Ast, u64)] {
     let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
     // Method calls of profile vectors and masks are path calls. A scout run
@@ -8322,7 +8322,7 @@ fn first_step(
     resolving: bool,
     second: bool,
     loops_after: u64,
-    inout d: Diags,
+    inout d.{capped, rels, rows, synthetic_from, text}: Diags,
 ) -> FirstStep {
     let asks = may_call_vector_methods(in a)
         || (!second && (has_try(in a) || has_struct_update(in a)));
@@ -8582,6 +8582,7 @@ fn typed_answer(
                 };
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
+                next.native_ownership = d.native_ownership;
                 next.tensor_lowered = d.tensor_lowered;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
@@ -8773,7 +8774,13 @@ fn typed_answer(
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
-    if !ownership.is_empty() && unwinds.is_empty() {
+    // A dependency may require Stage 2's ownership checker. Defer only
+    // an unsupported ownership walk after full typing. Keep the remaining
+    // checks and any typing or allocation diagnostics on this graph.
+    let defer_ownership = d.native_ownership
+        && !d.unported
+        && (!ck.ceiling_refused || !d.rows.is_empty());
+    if !ownership.is_empty() && unwinds.is_empty() && !defer_ownership {
         let mut why = reason_text(in ownership);
         if d.defer_world && declined_expr != NONE32 {
             let ex = ck.ex(declined_expr);
@@ -8981,7 +8988,7 @@ fn typed_answer(
     let unported = world_check_reason(in source, in a, in ck);
     // Errors already found are reported: a part of the module the checker
     // cannot vet must not let them through.
-    if !unported.is_empty() && !owning_finding(in ck, in unwinds) {
+    if !unported.is_empty() && !owning_finding(in ck, in unwinds.as_slice()) {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -9004,7 +9011,7 @@ fn typed_answer(
 // Whether the ownership walk found an error that stands whatever the unvetted
 // part of the module holds: any finding but a move of a `Str` or `Slice`
 // view, which owns nothing and which `str-slice` leaves to the world check.
-fn owning_finding(in ck: Ck, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+fn owning_finding(in ck: Ck, in unwinds: Slice[FailUnwind]) -> bool {
     for i in 0..unwinds.len() {
         if let Option::Some(u) = unwinds.try_get(i) {
             if u.kind != FINDING_BORROWED_MOVE || !spans_view(in ck, u.start, u.end) {
@@ -9464,9 +9471,20 @@ pub fn checked_markers_for_graph(
     in capped: Slice[u64],
     inout retry: bool,
 ) -> (DeferredFields, ChunkSeq[u64]) {
+    checked_graph_markers(in source, in a, in capped, false, inout retry)
+}
+
+pub fn checked_graph_markers(
+    in source: Str,
+    in a: Ast,
+    in capped: Slice[u64],
+    native_ownership: bool,
+    inout retry: bool,
+) -> (DeferredFields, ChunkSeq[u64]) {
     let base = stage2_heap_mark();
     let mut d = diags_new();
     d.defer_world = true;
+    d.native_ownership = native_ownership;
     d.capped.extend(in capped);
     let reason = checked_package(in source, in a, inout d);
     retry = !reason.is_empty()

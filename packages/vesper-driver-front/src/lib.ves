@@ -48,8 +48,6 @@ use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
     HostSession,
-    dh_adopt_inline_imports,
-    dh_adopt_standalone_imports,
     dh_build_needs_typer,
     dh_check_libraries,
     dh_close,
@@ -73,11 +71,13 @@ use self::includes::NOT_UTF8;
 use @vesper/driver::{package_diagnostics_json};
 // `--package` validation for `vesper emit --emit interface`.
 use @vesper/loom-calculus::{lock_graph_focus_error};
+use @vesper/check-names-packages::assembly_parse_errors;
+use @vesper/loom-sources::manifest::declares_codegen;
 use @vesper/loom-verify::changed_release;
 // A package directory's manifest name for `vesper emit --format interface`.
 use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
-use self::assemble::{assembled_words, assembled_words_from};
+use self::assemble::{assembled_words, assembled_words_from, parse_diagnostic_words};
 // The package graph read of the package load.
 use self::load::{
     GraphRead,
@@ -406,9 +406,6 @@ fn load_with_proofs(
         // `fs::read_to_string` of the file, which the driver has read: its
         // bytes must be UTF-8.
         if utf8(in source.as_slice()) {
-            let target = value(in o, slot_target());
-            let selected = standalone_vsys_target(has(in o, slot_target()), in target.as_slice());
-            dh_adopt_standalone_imports(inout s, in source, selected);
             0
         } else {
             let mut message = input;
@@ -510,7 +507,7 @@ fn load_package_graph(
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             let r = s.assembled(in words.as_slice(), in bytes.as_slice());
-            return finish_graph(inout s, r);
+            return finish_load(inout s, r);
         },
         // `package_diagnostics` of the manifest errors.
         GraphRead::GraphManifestErrors(n, stream, lines) => {
@@ -563,16 +560,7 @@ fn load_package_graph(
     // The host read this graph itself: it holds no bytes of the driver's.
     let no_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = s.assembled(in words.as_slice(), in no_bytes.as_slice());
-    finish_graph(inout s, r)
-}
-
-// `finish_load` for the assembled graph, whose root source can then be read.
-fn finish_graph(inout s.{graph, inline_vsys, vsys, vsys_target}: HostSession, r: i64) -> i64 {
-    let r = finish_load(inout s, r);
-    if r == 0 {
-        dh_adopt_inline_imports(inout s);
-    }
-    r
+    finish_load(inout s, r)
 }
 
 // `packages::is_package`: `path.is_dir() && path.join("Loom.toml").is_file()`.
@@ -1011,6 +999,9 @@ const TARGET_BPF: Str = "bpf";
 pub enum BuildCheck {
     // The command goes on: the package is clean, or is not for this check.
     BuildProceeds,
+    // The graph is valid. Check its sources together with the locked steps
+    // before producing an object.
+    BuildWithSchema,
     // The check reported errors or declined the package: the exit code.
     BuildFails(i64),
     // The only rules the check left open are the push-style generators', which
@@ -1049,6 +1040,13 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     if o.command != cmd_build() {
         return BuildCheck::BuildProceeds;
     }
+    if schema_package(in o) {
+        let status = check_schema_inputs(in o);
+        if status != 0 {
+            return BuildCheck::BuildFails(status);
+        }
+        return BuildCheck::BuildWithSchema;
+    }
     let refused = changed_sources(in o);
     if let Option::Some(code) = refused {
         return BuildCheck::BuildFails(code);
@@ -1086,6 +1084,10 @@ pub fn check_package_run(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEn
     if o.command != cmd_run() && o.command != cmd_jit() {
         return BuildCheck::BuildProceeds;
     }
+    // The front refuses these commands for a package with schema steps.
+    if schema_package(in o) {
+        return BuildCheck::BuildProceeds;
+    }
     let input = value(in o, slot_input());
     if o.include_tests || exclusive(in o) || !is_package(in input.as_slice()) {
         return BuildCheck::BuildProceeds;
@@ -1094,6 +1096,99 @@ pub fn check_package_run(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEn
     let found = package_check_code(in o);
     stage2_heap_reset(mark);
     found
+}
+
+const SCHEMA_COMMAND: Str = "E0115: schema generation requires a package check or a native executable build";
+const SCHEMA_GRAPH: Str = "E0115: could not validate the schema package graph";
+
+pub fn schema_package(in o: Options) -> bool eff [Ffi[StdFs]] {
+    let root = value(in o, slot_input());
+    if !is_package(in root.as_slice()) {
+        return false;
+    }
+    let path = join(in root.as_slice(), in "Loom.toml".as_bytes(), os() == os_windows());
+    handle Fail[IoError] in {
+        let bytes = read_path(in path.as_slice());
+        declares_codegen(in bytes.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Check all ordinary package and dependency inputs before running a guest.
+// Resolving imports here would diagnose self::gen before it is mounted.
+// Stage 2 assembles and checks the complete graph with the generated text.
+pub fn check_schema_inputs(in o: Options) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let target = value(in o, slot_target());
+    if (o.command != cmd_check() && o.command != cmd_build())
+        || lib_mode(in o)
+        || o.include_tests
+        || o.as_published
+        || has(in o, slot_codegen())
+        || is_freestanding(in target.as_slice())
+        || is(in o, slot_target(), in TARGET_BPF)
+        || is_wasi_target(has(in o, slot_target()), in target.as_slice())
+    {
+        return error(in SCHEMA_COMMAND.as_bytes());
+    }
+    if let Option::Some(code) = changed_sources(in o) {
+        return code;
+    }
+    let mark = stage2_heap_mark();
+    let code = schema_graph(in o, in target.as_slice());
+    stage2_heap_reset(mark);
+    code
+}
+
+fn schema_graph(in o: Options, in target: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut s = host_session_new();
+    let rec = record(in o);
+    if !s.open(in rec.as_slice()) {
+        return panicked();
+    }
+    let input = value(in o, slot_input());
+    let graph = read_graph(
+        inout s,
+        in input.as_slice(),
+        has(in o, slot_target()),
+        in target,
+        os() == os_windows(),
+        false,
+    );
+    let mut failure = ChunkSeq::new[u8]();
+    let status = match graph {
+        GraphRead::GraphReadDone(_, assembly, _, files) => {
+            if assembly_parse_errors(in assembly) == 0 {
+                0
+            } else {
+                let words = parse_diagnostic_words(sink assembly);
+                let n = s.assembled(in words.as_slice(), in files.as_slice());
+                if n > 0 {
+                    count_error(n, in "syntax error(s)")
+                } else {
+                    error(in SCHEMA_GRAPH.as_bytes())
+                }
+            }
+        },
+        GraphRead::GraphHandedBack | GraphRead::GraphSourceLimit =>
+            error(in SCHEMA_GRAPH.as_bytes()),
+        other => {
+            let r = load_package_graph(inout s, sink other, o.json, inout failure);
+            if r > 0 {
+                count_error(r, in "package error(s)")
+            } else if failure.is_empty() {
+                error(in SCHEMA_GRAPH.as_bytes())
+            } else {
+                r
+            }
+        },
+    };
+    dh_close(in s);
+    if !failure.is_empty() {
+        return error(in failure.as_slice());
+    }
+    status
 }
 
 // What a build's refusal of a changed registry source begins with.

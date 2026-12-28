@@ -205,7 +205,7 @@ use self::bridge_inspect::inspect_archive;
 use self::embedded::{bridge_linux_script, bridge_linux_source};
 use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use self::root_directives::root_directives;
-use self::schema_build::{has_schema_steps, park_schema_request};
+use self::schema_build::park_schema_request;
 use self::single::{package_new, package_new_lib, package_remove};
 use self::wasm::build_wasm_package;
 
@@ -811,13 +811,13 @@ fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8
 
 // Every archive that `plan` names must be in a `--link-search` directory, where
 // the linker takes it from, with the digest that Loom.lock records for it.
-fn verify_archives(
+fn archive_error(
     in plan: Slice[u8],
     in o: Options,
     in input: Slice[u8],
     in triple: Slice[u8],
-    inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
     let mut loaded = false;
     let mut at: u64 = 0;
@@ -830,7 +830,7 @@ fn verify_archives(
         }
         if !loaded {
             if !lock_rows(in input, inout rows, inout message) {
-                return false;
+                return Option::Some(message);
             }
             loaded = true;
         }
@@ -841,14 +841,14 @@ fn verify_archives(
             Option::None => {
                 message.extend(in ARCHIVE_NOT_FOUND.as_bytes());
                 message.extend(in archive.as_slice());
-                return false;
+                return Option::Some(message);
             },
         };
         let (read, bytes) = read_whole(in path.as_slice());
         if !read {
             message.extend(in path.as_slice());
             message.extend(in ARCHIVE_UNREADABLE.as_bytes());
-            return false;
+            return Option::Some(message);
         }
         if !check_vsys_artifact(
             in rows.as_slice(),
@@ -860,10 +860,10 @@ fn verify_archives(
             in bytes.as_slice(),
             inout message,
         ) {
-            return false;
+            return Option::Some(message);
         }
     }
-    true
+    Option::None
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -2231,7 +2231,7 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 }
 
 // `vesper build` with `args` (the command first). The exit status.
-pub fn run_build(in args: Args) -> u64
+pub fn run_build(in args: Args, schema: bool) -> u64
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -2256,7 +2256,7 @@ pub fn run_build(in args: Args) -> u64
     build_progress(inout ui, Event::BuildVizStart);
     build_progress(inout ui, Event::BuildVizGraph);
     let (status, failed_io, kind, os) = handle Fail[IoError] in {
-        build_package(in o, inout ui)
+        build_package(in o, schema, inout ui)
     } with {
         return v => (v, false, 0u32, 0u32),
         raise(error, _) => (EXIT_FAILED, true, error.kind, error.os),
@@ -2276,7 +2276,7 @@ pub fn run_build(in args: Args) -> u64
     status
 }
 
-fn build_package(in o: Options, inout ui: BuildUi) -> u64
+fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
     eff [
         Ffi[StdFs],
         NativeTerminal,
@@ -2316,14 +2316,7 @@ fn build_package(in o: Options, inout ui: BuildUi) -> u64
         return not_yet_str(in NOT_YET_FILE);
     }
     build_progress(inout ui, Event::BuildVizCheck);
-    build_executable(
-        in o,
-        in input.as_slice(),
-        has_schema_steps(in input.as_slice()),
-        true,
-        in "".as_bytes(),
-        inout ui,
-    )
+    build_executable(in o, in input.as_slice(), schema, true, in "".as_bytes(), inout ui)
 }
 
 // A verified package needs the checked session's merged module just as
@@ -2510,14 +2503,12 @@ fn build_executable(
     }
     let plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
-    let mut refused: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let input = value(in o, slot_input());
-    if !verify_archives(
+    if let Option::Some(refused) = archive_error(
         in plan.as_slice(),
         in o,
         in input.as_slice(),
         in triple.as_slice(),
-        inout refused,
     ) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());

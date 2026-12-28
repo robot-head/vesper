@@ -1,0 +1,359 @@
+// Monomorphic layouts for the source dialect. An environment is a list of
+// bindings from type parameters to interned types. Each inferred type is
+// local to one call. Opening a record substitutes its defining parameters.
+use self::catalog::{
+    Catalog,
+    List,
+    Slot,
+    TypeDecl,
+    RECORD,
+    VARIANTS,
+    ALIAS,
+    INPUT,
+    INOUT,
+    TUPLE,
+    UNKNOWN,
+    VALUE,
+    empty,
+    slot,
+};
+use self::text::begins;
+
+pub const ARRAY_TYPE: Str = "array";
+pub const WIDE_BITS: u64 = 128;
+const BYTE_BITS: u64 = 8;
+const SHORT_BITS: u64 = 16;
+const INT_BITS: u64 = 32;
+pub const WORD_BITS: u64 = 64;
+const MAX_TYPE_DEPTH: u64 = 128;
+
+pub fn unknown(in db: Catalog, t: u64) -> bool {
+    t == 0 || db.is(t, in UNKNOWN)
+}
+
+pub fn text(in db: Catalog, t: u64) -> bool {
+    db.is(t, in "Str") || db.is(t, in "String")
+}
+
+pub fn sequence(in db: Catalog, t: u64) -> bool {
+    text(in db, t) || db.is(t, in "ChunkSeq") || db.is(t, in "Slice")
+}
+
+pub fn result(in db: Catalog, t: u64) -> bool {
+    db.is(t, in "Result") || db.is(t, in "Option")
+}
+
+pub fn array(in db: Catalog, t: u64) -> bool {
+    let head = db.lex.n.text(db.head(t));
+    begins(in head.as_str(), in ARRAY_TYPE)
+}
+
+pub fn width(in db: Catalog, t: u64) -> u64 {
+    if db.is(t, in "u8") || db.is(t, in "i8") {
+        return BYTE_BITS;
+    }
+    if db.is(t, in "u16") || db.is(t, in "i16") {
+        return SHORT_BITS;
+    }
+    if db.is(t, in "u32") || db.is(t, in "i32") {
+        return INT_BITS;
+    }
+    if db.is(t, in "u64") || db.is(t, in "i64") || db.is(t, in "usize") || db.is(t, in "isize") {
+        return WORD_BITS;
+    }
+    if db.is(t, in "u128") || db.is(t, in "i128") {
+        return WIDE_BITS;
+    }
+    0
+}
+
+pub fn wide(in db: Catalog, t: u64) -> bool {
+    db.is(t, in "u128") || db.is(t, in "i128")
+}
+
+pub fn signed(in db: Catalog, t: u64) -> bool {
+    db.is(t, in "i8")
+        || db.is(t, in "i16")
+        || db.is(t, in "i32")
+        || db.is(t, in "i64")
+        || db.is(t, in "i128")
+        || db.is(t, in "isize")
+}
+
+pub fn scalar(in db: Catalog, t: u64) -> bool {
+    width(in db, t) != 0
+        || db.is(t, in "f64")
+        || db.is(t, in "f32")
+        || db.is(t, in "bool")
+        || db.is(t, in "char")
+        || db.is(t, in "Ordering")
+}
+
+pub fn by_ref(in db: Catalog, t: u64, mode: u8) -> bool {
+    mode == INOUT
+        || (mode == INPUT && !scalar(in db, t) && !sequence(in db, t) && !db.is(t, in "fn"))
+}
+
+pub fn element(inout db: Catalog, t: u64) -> u64 {
+    if text(in db, t) {
+        return db.lex.n.sym(in "u8");
+    }
+    if db.args(t).len == 0 {
+        db.fail(in "expected a container", t);
+    }
+    db.arg(t, 0)
+}
+
+pub fn compatible(in db: Catalog, t: u64, other: u64) -> bool {
+    if t == other || unknown(in db, t) || unknown(in db, other) {
+        return true;
+    }
+    if text(in db, t) && text(in db, other) {
+        return true;
+    }
+    if db.head(t) != db.head(other) && !(sequence(in db, t) && sequence(in db, other)) {
+        return false;
+    }
+    let a = db.args(t);
+    let b = db.args(other);
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if !compatible(in db, db.get(a, i), db.get(b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn prefer(inout db: Catalog, t: u64, other: u64) -> u64 {
+    if unknown(in db, t) {
+        return other;
+    }
+    let a = db.lookup(t);
+    let b = db.lookup(other);
+    if t == other || a.head != b.head || a.args.len != b.args.len {
+        return t;
+    }
+    let mut args = ChunkSeq::new[u64]();
+    for i in 0..a.args.len {
+        let x = db.get(a.args, i);
+        let y = db.get(b.args, i);
+        args.push(prefer(inout db, x, y));
+    }
+    let ids = db.list(in args);
+    db.apply(a.head, ids)
+}
+
+fn intrinsic(in db: Catalog, t: u64) -> bool {
+    scalar(in db, t)
+        || sequence(in db, t)
+        || result(in db, t)
+        || unknown(in db, t)
+        || db.is(t, in TUPLE)
+        || db.is(t, in "in")
+        || db.is(t, in "inout")
+        || db.is(t, in "fn")
+        || db.is(t, in "MemoryOrder")
+        || db.is(t, in "Atomic")
+        || db.is(t, in "ArithOverflow")
+        || db.is(t, in "RuntimeError")
+        || db.is(t, in "Never")
+        || db.is(t, in "Fail")
+}
+
+fn named_at(inout db: Catalog, scope: u64, raw: u64, vars: List, depth: u64) -> u64 {
+    if depth > MAX_TYPE_DEPTH {
+        db.fail(in "type nesting limit exceeded", raw);
+        return 0;
+    }
+    let source = db.lookup(raw);
+    for i in 0..vars.len {
+        let binding = db.field(vars, i);
+        if binding.name == source.head {
+            return binding.ty;
+        }
+    }
+    let mut t = raw;
+    if source.args.len != 0 {
+        let mut args = ChunkSeq::new[u64]();
+        for i in 0..source.args.len {
+            let child = db.get(source.args, i);
+            args.push(named_at(inout db, scope, child, vars, depth +% 1));
+        }
+        let ids = db.list(in args);
+        t = db.apply(source.head, ids);
+    }
+    if db.is(t, in "Unit") {
+        return db.tuple(empty());
+    }
+    if intrinsic(in db, t) && !(db.is(t, in "Result") && source.args.len == 0) {
+        return t;
+    }
+    let args = db.args(t);
+    if array(in db, t) {
+        let name = db.lex.n.text(source.head);
+        let bound = db.lex.n.sym(in name[(ARRAY_TYPE.len())..name.len()]);
+        let key = db.resolve(scope, bound);
+        if let Option::Some(c) = db.constants.get(key) {
+            let size = db.lex.peek(c.value);
+            let prefix = db.lex.n.one(in "array$", size);
+            return db.apply(prefix, args);
+        }
+        return t;
+    }
+    let full = db.resolve(scope, source.head);
+    if let Option::Some(decl) = db.types.get(full) {
+        if decl.kind == ALIAS {
+            return decl.target;
+        }
+        return db.apply(full, args);
+    }
+    t
+}
+
+pub fn named(inout db: Catalog, scope: u64, raw: u64, vars: List) -> u64 {
+    named_at(inout db, scope, raw, vars, 0)
+}
+
+pub fn specialize(inout db: Catalog, scope: u64, params: List, vars: List) -> List {
+    if params.len == 0 {
+        return empty();
+    }
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..params.len {
+        let t = db.get(params, i);
+        values.push(named(inout db, scope, t, vars));
+    }
+    db.list(in values)
+}
+
+pub fn bindings(inout db: Catalog, params: List, args: List) -> List {
+    if params.len == 0 {
+        return empty();
+    }
+    let mut env = ChunkSeq::new[Slot]();
+    for i in 0..params.len {
+        env.push(slot(db.get(params, i), db.get(args, i)));
+    }
+    db.fields(in env)
+}
+
+fn build_layout(inout db: Catalog, t: u64) -> TypeDecl {
+    let a = db.lookup(t);
+    let mut fields = ChunkSeq::new[Slot]();
+    let mut kind = RECORD;
+    if db.is(t, in TUPLE) {
+        for i in 0..a.args.len {
+            fields.push(slot(db.lex.n.num(i), db.get(a.args, i)));
+        }
+    } else if db.is(t, in "Option") && a.args.len == 1 {
+        kind = VARIANTS;
+        let none = db.lex.n.sym(in "None");
+        let some = db.lex.n.sym(in "Some");
+        fields.push(slot(none, db.tuple(empty())));
+        fields.push(slot(some, db.tuple(a.args)));
+    } else if db.is(t, in "Result") && a.args.len == 2 {
+        kind = VARIANTS;
+        for i in 0..a.args.len {
+            let tag = if i == 0 {
+                db.lex.n.sym(in "Ok")
+            } else {
+                db.lex.n.sym(in "Err")
+            };
+            let item = db.get(a.args, i);
+            let args = db.single(item);
+            fields.push(slot(tag, db.tuple(args)));
+        }
+    } else {
+        let decl = match db.types.get(a.head) {
+            Option::Some(d) => d,
+            Option::None => {
+                db.fail(in "unknown layout", t);
+                return TypeDecl { params: empty(), kind: RECORD, fields: empty(), target: 0 };
+            },
+        };
+        if decl.params.len != a.args.len {
+            db.fail(in "wrong type argument count", t);
+            return decl;
+        }
+        let vars = bindings(inout db, decl.params, a.args);
+        let scope = db.lex.n.scope(a.head);
+        if decl.kind == ALIAS {
+            let value = named(inout db, scope, decl.target, vars);
+            return TypeDecl { params: empty(), kind: ALIAS, fields: empty(), target: value };
+        }
+        kind = decl.kind;
+        for i in 0..decl.fields.len {
+            let f = db.field(decl.fields, i);
+            fields.push(slot(f.name, named(inout db, scope, f.ty, vars)));
+        }
+    }
+    let rows = db.fields(in fields);
+    TypeDecl { params: empty(), kind, fields: rows, target: 0 }
+}
+
+pub fn layout(inout db: Catalog, t: u64) -> TypeDecl {
+    if let Option::Some(cached) = db.layouts.get(t) {
+        return cached;
+    }
+    let entry = build_layout(inout db, t);
+    db.layouts.insert(t, entry);
+    entry
+}
+
+// The pair is the numeric position and the instantiated field type. A
+// variant's payload is a tuple, including the empty tuple for a nullary tag.
+pub fn member(inout db: Catalog, t: u64, key: u64, kind: u8) -> (u64, u64) {
+    let info = layout(inout db, t);
+    if info.kind == kind {
+        for i in 0..info.fields.len {
+            let f = db.field(info.fields, i);
+            if key == f.name {
+                return (i, f.ty);
+            }
+        }
+    }
+    let display = db.lex.n.two(in "$.$", t, key);
+    db.fail(in "missing field or constructor", display);
+    (0, 0)
+}
+
+pub fn infer(
+    inout db: Catalog,
+    pattern: u64,
+    actual: u64,
+    params: List,
+    inout values: ChunkSeq[u64],
+) {
+    if unknown(in db, actual) {
+        return;
+    }
+    let a = db.lookup(pattern);
+    let index = db.locate(params, a.head);
+    if index < params.len {
+        let current = values.try_get(index).unwrap_or(0);
+        let merged = prefer(inout db, current, actual);
+        values.try_set(index, merged);
+    } else {
+        let b = db.args(actual);
+        if a.args.len == b.len {
+            for i in 0..b.len {
+                let x = db.get(a.args, i);
+                let y = db.get(b, i);
+                infer(inout db, x, y, params, inout values);
+            }
+        }
+    }
+}
+
+pub fn callback_param(in db: Catalog, t: u64) -> Slot {
+    if db.is(t, in "in") {
+        return Slot { name: 0, ty: db.arg(t, 0), mode: INPUT };
+    }
+    if db.is(t, in "inout") {
+        return Slot { name: 0, ty: db.arg(t, 0), mode: INOUT };
+    }
+    slot(0, t)
+}
