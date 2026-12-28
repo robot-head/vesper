@@ -719,6 +719,7 @@ test('debugger scopes, types and fails like the compiler', () => {
   const displays = [
     ['struct P { z: i64, a: i64 } fn main() -> (P, Box[i64]) { (P { z: 1, a: 2 }, Box::new(4)) }', '(P { a: 2, z: 1 }, Box(4))'],
     ['fn main() -> ChunkSeq[i64] { ChunkSeq::new[i64]() }', '<ChunkSeq len=0>'],
+    ['fn main() -> Str { "a\\0b\\u{1}\\u{a0}é\\x27\\"" }', '"a\\0b\\u{1}\\u{a0}é\'\\""'],
   ];
   for (const [program, printed] of displays) {
     assert(sameResult(traceProgram(program).comparable, printed), program);
