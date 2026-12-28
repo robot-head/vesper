@@ -12,6 +12,9 @@ _HOST_MODULE = "tests/ffi/callbacks/sys/host.vsys"
 _HOST_TABLE = '[vsys.host]\npath = "host.vsys"\nworkspace_archive = true\n'
 _WIRE_FUNCTION_LIMIT = 256
 _WIRE_STRUCT_FIELDS = 128
+# Modules and comment lines that put a package past lint's 1 MiB report budget.
+_PADDED_MODULES = 6
+_PADDING_LINES = 6000
 # The mapping fixture reads through this module.
 _SNAPSHOT_MODULE = "packages/vesper-anvil/snapshot/sys/snapshot.vsys"
 _MODULE_PROBES = """
@@ -240,6 +243,44 @@ pub fn submit(in request: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
         fail("WASI module or descriptor was not resolved: %s" % report)
     if any([d["code"] == "L0102" and d["function"] in ["exchange_frame", "submit"] for d in report["files"][0]["report"]["diagnostics"]]):
         fail("WASI foreign call lost its RunHost capability: %s" % report)
+
+def _target_types(ctx, cli, work, package):
+    fs = ctx.std.fs
+    folder = work + "/targets"
+    fs.create_dir_all(folder + "/src")
+    fs.create_dir_all(folder + "/src-wasip2")
+    fs.write(folder + "/Loom.toml", package)
+    fs.write(folder + "/src/lib.ves", "pub fn value() -> u64 { 0 }\n")
+    args = ["targets", "--target", "wasm32-wasip2", "--json"]
+
+    # Past its report budget, lint's own type check does not run.
+    names = ["pad" + str(index) for index in range(_PADDED_MODULES)]
+    for name in names:
+        fs.write(folder + "/src-wasip2/" + name + ".ves", "// padding padding padding padding\n" * _PADDING_LINES + "pub fn " + name + "() -> u64 { 0 }\n")
+    uses = "".join(["use self::%s::{%s};\n" % (name, name) for name in names])
+    fs.write(folder + "/src-wasip2/lib.ves", uses + """
+pub fn value() -> u64 {
+    let a: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let _b = a;
+    a.len() +% """ + " +% ".join([name + "()" for name in names]) + "\n}\n")
+    report = _run(ctx, cli, work, args, 1)
+    if report["status"] != "invalid" or "vesper check --target" not in report["error"]:
+        fail("lint passed a target variant that check refuses: %s" % report)
+
+    # The checker cannot type a `Self` literal yet.
+    for name in names:
+        fs.remove_file(folder + "/src-wasip2/" + name + ".ves")
+    fs.write(folder + "/src-wasip2/lib.ves", """
+pub struct Holder { inner: u64 }
+impl Holder {
+    pub fn new() -> Self { Self { inner: 1 } }
+}
+pub fn value() -> u64 { Holder::new().inner }
+""")
+    for path in ["targets", "targets/src-wasip2/lib.ves"]:
+        report = _run(ctx, cli, work, [path] + args[1:], 0)
+        if report["status"] != "partial":
+            fail("lint passed a target variant that check cannot type: %s" % report)
 
 def _retained_callbacks(ctx, cli, work, package):
     fs = ctx.std.fs
@@ -525,6 +566,7 @@ impl [K: mod copy + Eq] Holder[K] {
     _effect_spans(ctx, cli, work, package)
     _foreign_continuation(ctx, cli, work, package)
     _wasi_module(ctx, cli, work, package)
+    _target_types(ctx, cli, work, package)
     _native_effects(ctx, cli, work, package)
     _pruned_generic_scope(ctx, cli, work, package)
     _retained_callbacks(ctx, cli, work, package)
