@@ -2,7 +2,10 @@
 
 The task runs packages that read `data/*.calls` or `data/*.golden` answers
 and command-line drivers under `tests/cli` that check live behavior, including those with `data/*.live` markers. It
-builds executable replays and uses `vesper test` for unit replays. For
+builds executable replays and uses `vesper test` for unit replays. It also
+runs `vesper test` on every package under `packages/` that declares a
+`@fuzz_prop` property, so those properties and that package's unit tests run.
+For
 each entry in `mutants.json` it edits one source, checks that the named
 tests fail and restores the original. An entry with an `arch` edits a source that only that
 architecture builds, and is skipped elsewhere.
@@ -38,6 +41,13 @@ _MUTANT_ARCH = "arch"
 _TEST_FUEL = "400000000"
 # Replays that need more than `_TEST_FUEL`.
 _PACKAGE_FUEL = {"tests/goldens/aura": "2000000000", "tests/goldens/warp-streams": "2000000000"}
+# The packages that declare a property run their own tests here. A generated
+# case costs far more than a recorded call, and a property whose cases all run
+# out of fuel fails without checking anything.
+_PROPERTY_ROOT = "packages/"
+_PROPERTY_PATTERN = "^[[:space:]]*@fuzz_prop"
+_PROPERTY_SOURCES = ":(glob)" + _PROPERTY_ROOT + "**/*.ves"
+_PROPERTY_FUEL = "2000000000"
 # The compiler under test, when it is not the one Bazel ships.
 _BINARY_VARIABLE = "VESPER_GOLDEN_BINARY"
 # The tools `vesper <tool>` starts, which the command-line replays call: `_VESPER_TOOLS` of
@@ -212,6 +222,24 @@ def _replay_packages(ctx: TaskContext, root: str) -> list[str]:
             packages[package] = True
     return sorted(packages.keys())
 
+# The packages with a `@fuzz_prop` declaration: the nearest directory with a
+# manifest above each source that has one.
+def _property_packages(ctx: TaskContext, root: str) -> list[str]:
+    listed = capture(ctx, "git", ["grep", "-z", "-l", "-E", _PROPERTY_PATTERN, "--", _PROPERTY_SOURCES], root)
+    packages = {}
+    for source in listed.split("\x00"):
+        directory = source.rpartition("/")[0]
+        for _ in range(source.count("/")):
+            if ctx.std.fs.exists(_join(_join(root, directory), _MANIFEST)):
+                packages[directory] = True
+                break
+            directory = directory.rpartition("/")[0]
+    return sorted(packages.keys())
+
+def _fuel(package: str) -> str:
+    default = _PROPERTY_FUEL if package.startswith(_PROPERTY_ROOT) else _TEST_FUEL
+    return _PACKAGE_FUEL.get(package, default)
+
 def _joined_fragments(ctx: TaskContext, root: str, package: str) -> list[str]:
     path = root + "/" + package + _JOIN_LIST
     if not ctx.std.fs.exists(path):
@@ -283,7 +311,7 @@ def _affected(ctx: TaskContext, root: str, packages: list[str], base: str) -> li
     return selected
 
 def _test_command(ctx: TaskContext, vesper: str, root: str, package: str, json_report: bool, native_dir: str, only: str = ""):
-    argv = ["test", package, "--fuel", _PACKAGE_FUEL.get(package, _TEST_FUEL)] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
+    argv = ["test", package, "--fuel", _fuel(package)] + (["--filter", only] if only else []) + (["--json"] if json_report else [])
     environment = {_COMPILER_VARIABLE: vesper}
     if native_dir:
         environment[_LOADER_PATH_VARIABLE] = native_dir
@@ -553,6 +581,7 @@ def _test_goldens(ctx: TaskContext) -> int:
     packages = _replay_packages(ctx, root)
     if not packages:
         ctx.std.process.exit(1, "no golden replay package is tracked")
+    packages = sorted(packages + [p for p in _property_packages(ctx, root) if p not in packages])
     base = ctx.std.env.var(_BASE_VARIABLE)
     tracked = len(packages)
     selected = ctx.args.tool_args
