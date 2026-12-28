@@ -15,7 +15,14 @@ use @vesper/codegen-aggregates::homes::{HOMES_ELSEWHERE, HOMES_LISTED, HOMES_UNP
 use @vesper/codegen-calls::data::{Calls, calls_input_round_trip, read_calls};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar-emit::HANDLED;
-use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
+use @vesper/codegen-scalar-emit::body::{
+    DECLINE_BOX_FREESTANDING,
+    DECLINE_EMPTY_HEADER_FREESTANDING,
+    DECLINE_FREES_FREESTANDING,
+    DECLINE_GROWS_FREESTANDING,
+    NESTED_CALLS_SHIFT,
+    emit_body_words_why,
+};
 use @vesper/codegen-scalar::box_drops::has_box_schedule;
 use @vesper/codegen-scalar::refusals::{WHY_HEADER_HOIST, WHY_NO_GRAPH, push_why, why_of};
 use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
@@ -132,6 +139,7 @@ use self::declare::{
     param_load_ty,
 };
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
+pub use self::freestanding::{FreestandingEntry, freestanding_entry};
 use self::generic::{
     HOMES_ENTRY,
     HOME_HEADER_WORDS,
@@ -251,6 +259,9 @@ const DECLINED_BODY: Str = "the body hook declined a definition: ";
 // Follows the name: which `DECLINE_*` check of the emitter declined (0: the
 // body error or none).
 const DECLINED_WHY: Str = ": emit check ";
+// Precedes the definition the emitter declined for reaching a runtime a
+// freestanding image lacks.
+const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
 const DEFINE_FAILED: Str = "defining a function failed";
 const PASS_FAILED: Str = "a CLIF pass failed on a definition: ";
 const STEP_NOT_PORTED: Str = "a native_clif_opt step is not ported";
@@ -275,6 +286,13 @@ const WHY_SEPARATOR: Str = ": ";
 const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
+
+fn needs_heap(why: u64) -> bool {
+    why == DECLINE_EMPTY_HEADER_FREESTANDING
+        || why == DECLINE_BOX_FREESTANDING
+        || why == DECLINE_GROWS_FREESTANDING
+        || why == DECLINE_FREES_FREESTANDING
+}
 
 pub struct Reader {
     pub pos: u64,
@@ -656,11 +674,14 @@ fn define_one(
 
     if answer != HANDLED {
         builder_free(sink b);
-        err.extend(in DECLINED_BODY.as_bytes());
+        let heap = needs_heap(why);
+        err.extend(in (if heap { NEEDS_HEAP } else { DECLINED_BODY }).as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
-        err.extend(in DECLINED_WHY.as_bytes());
-        push_dec(inout err, why);
+        if !heap {
+            err.extend(in DECLINED_WHY.as_bytes());
+            push_dec(inout err, why);
+        }
         return err;
     }
     // On a native heap the lane that optimizes a definition seals and
@@ -760,9 +781,9 @@ fn define_one(
 
 // The deferred definition of instance `index`, up to its machine code: its
 // cold paths outlined by `cold` (the outliner's script; none for a
-// constant-time definition) and its scopes split. Its helpers are declared in
-// outline order. Answers how many cold helpers it has. Empty on success,
-// else the error.
+// constant-time definition) when `outline` is set, and its scopes split. Its
+// helpers are declared in outline order. Answers how many cold helpers it
+// has. Empty on success, else the error.
 fn prepare_deferred(
     inout m.{config.cc, raw}: Module,
     index: u64,
@@ -770,13 +791,16 @@ fn prepare_deferred(
     in cold: Option[ChunkSeq[u64]],
     in d: Declared,
     split: bool,
+    outline: bool,
 ) -> (u64, ChunkSeq[u8]) {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut helpers: u32 = 0;
     let mut has_cold = false;
     if let Option::Some(script) = cold {
-        has_cold = true;
-        helpers = outline_cold(inout b, inout m, in script.as_slice());
+        if outline {
+            has_cold = true;
+            helpers = outline_cold(inout b, inout m, in script.as_slice());
+        }
     }
     if helpers == invalid() || !fork_scopes(inout b, inout m, split && has_cold) {
         err.extend(in PASS_FAILED.as_bytes());
@@ -887,6 +911,9 @@ fn define_pending(
                     in script,
                     in d,
                     plain,
+                    // A freestanding image's traps and frames are read per
+                    // instance, so its cold paths stay where they are.
+                    !fs_log.keep,
                 );
                 helpers.push(made);
                 refusal = why;
