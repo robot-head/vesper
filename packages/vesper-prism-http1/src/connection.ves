@@ -53,7 +53,7 @@ use self::records::{
     records_push,
     records_without,
 };
-use self::response::{Encoded, Response, response_encode, response_new};
+use self::response::{Encoded, Response, response_encode, response_encode_chunked, response_new};
 
 // The written prefix of the wire queue is dropped once it holds at least this
 // many responses and outnumbers the queued ones.
@@ -332,6 +332,26 @@ pub fn connection_submit(
     id: RequestId,
     in response: Response,
 ) -> Option[SubmitError] {
+    submit(inout c, id, in response, false)
+}
+
+// Answer request `id` with the head of a response whose body follows in
+// chunks. The caller sends the chunks after the pending output, and issues no
+// further request until the last one has left.
+pub fn connection_submit_head(
+    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    id: RequestId,
+    in response: Response,
+) -> Option[SubmitError] {
+    submit(inout c, id, in response, true)
+}
+
+fn submit(
+    inout c.{abandoned, core, limits.response, ready, wire}: Connection,
+    id: RequestId,
+    in response: Response,
+    chunked: bool,
+) -> Option[SubmitError] {
     match connection_core_check(in c.core, id.connection, id.sequence) {
         Check::Refuse(refusal) => Option::Some(SubmitError::SubmitRefused(refusal)),
         Check::Accept { head, close } => {
@@ -341,7 +361,12 @@ pub fn connection_submit(
                 ResponseContext::Ordinary
             };
             let closing = response.close || close;
-            match response_encode(in response, context, closing, c.limits.response) {
+            let encoded = if chunked {
+                response_encode_chunked(in response, context, closing, c.limits.response)
+            } else {
+                response_encode(in response, context, closing, c.limits.response)
+            };
+            match encoded {
                 Encoded::EncodeRefused(refused) =>
                     Option::Some(SubmitError::SubmitUnencodable(refused)),
                 Encoded::EncodedBytes(bytes) => {

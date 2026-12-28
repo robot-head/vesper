@@ -27,6 +27,13 @@ const NIBBLE_MASK: u8 = 15;
 // The typestate of a responder that has sent nothing.
 pub copy struct HeadersPending {}
 
+// The typestate of a responder whose head is sent and whose body is not.
+pub copy struct StreamingBody {}
+
+// A stream's id holds its connection's above its request's.
+const STREAM_ID_SHIFT: u32 = 32;
+const REQUEST_BITS: u64 = 0xffffffff;
+
 struct Field {
     name: ChunkSeq[u8],
     value: ChunkSeq[u8],
@@ -36,6 +43,8 @@ pub linear struct Responder[S] {
     id: RequestId,
     fields: ChunkSeq[Field],
     close: bool,
+    // The part of a streamed body that one call writes.
+    chunk: ChunkSeq[u8],
 }
 
 // What a `Responder` turns into: the response of one request.
@@ -44,18 +53,30 @@ pub linear struct ResponseSent {
     response: Response,
     // The `101` of an upgrade, which replaces `response`, or nothing.
     upgrade: ChunkSeq[u8],
+    // `response` is the head of a body that follows.
+    streamed: bool,
 }
 
 // The server makes one responder for each request it hands to a handler.
 pub fn responder_new(id: RequestId) -> Responder[HeadersPending] {
-    Responder { id, fields: ChunkSeq::new[Field](), close: false }
+    Responder { id, fields: ChunkSeq::new[Field](), close: false, chunk: ChunkSeq::new[u8]() }
 }
 
-// The request the receipt answers, its response, and the `101` that replaces
-// the response when the handler upgraded.
-pub fn response_sent_take(sink sent: ResponseSent) -> (RequestId, Response, ChunkSeq[u8]) {
-    let ResponseSent { id, response, upgrade } = sent;
-    (id, response, upgrade)
+// The server makes one of these for each call of a body handler.
+pub fn streaming_responder_new(id: RequestId) -> Responder[StreamingBody] {
+    Responder { id, fields: ChunkSeq::new[Field](), close: false, chunk: ChunkSeq::new[u8]() }
+}
+
+// Names the streamed response to request `id`.
+pub fn stream_id_of(id: RequestId) -> u64 {
+    (id.connection << STREAM_ID_SHIFT) | (id.sequence & REQUEST_BITS)
+}
+
+// The request the receipt answers, its response, the `101` that replaces the
+// response when the handler upgraded, and whether the body follows.
+pub fn response_sent_take(sink sent: ResponseSent) -> (RequestId, Response, ChunkSeq[u8], bool) {
+    let ResponseSent { id, response, upgrade, streamed } = sent;
+    (id, response, upgrade, streamed)
 }
 
 fn owned(in bytes: Slice[u8]) -> ChunkSeq[u8] {
@@ -76,9 +97,24 @@ impl Responder[HeadersPending] {
         self.close = true;
     }
 
+    // Names the response to the body handler, if it is streamed.
+    pub fn stream_id(in self) -> u64 {
+        stream_id_of(self.id)
+    }
+
+    // Send the head now, and the body in later calls of the body handler of
+    // `serve_streaming`; a server that has none answers 501. An empty
+    // `content_type` sends no `Content-Type`.
+    pub fn stream(sink self, status: u64, in content_type: Str) -> ResponseSent {
+        let none = ChunkSeq::new[u8]();
+        let sent = self.send(status, in content_type, in none.as_slice());
+        let ResponseSent { id, response, upgrade, streamed: _ } = sent;
+        ResponseSent { id, response, upgrade, streamed: true }
+    }
+
     // Answer with `body`. An empty `content_type` sends no `Content-Type`.
     pub fn send(sink self, status: u64, in content_type: Str, in body: Slice[u8]) -> ResponseSent {
-        let Responder { id, fields, close } = self;
+        let Responder { id, fields, close, chunk: _ } = self;
         let mut response = response_new(status, in body);
         if !content_type.as_bytes().is_empty() {
             response_header(
@@ -99,7 +135,7 @@ impl Responder[HeadersPending] {
         if close {
             response_close(inout response);
         }
-        ResponseSent { id, response, upgrade: ChunkSeq::new[u8]() }
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8](), streamed: false }
     }
 
     // Accept a WebSocket handshake, with any fields already added, such as
@@ -111,7 +147,7 @@ impl Responder[HeadersPending] {
     pub fn upgrade_websocket(sink self, in request: ParsedRequest) -> ResponseSent {
         match handshake_check(in request) {
             Handshake::HandshakeAccepted(accept) => {
-                let Responder { id, fields, close: _ } = self;
+                let Responder { id, fields, close: _, chunk: _ } = self;
                 let mut upgrade = ChunkSeq::new[u8]();
                 handshake_response(inout upgrade, in accept.as_slice());
                 // The server checks the added fields by framing this
@@ -132,7 +168,7 @@ impl Responder[HeadersPending] {
                     }
                 }
                 upgrade.extend(in "\r\n".as_bytes());
-                ResponseSent { id, response, upgrade }
+                ResponseSent { id, response, upgrade, streamed: false }
             },
             // RFC 6455 asks for 426 here, which the response encoder does
             // not frame.
