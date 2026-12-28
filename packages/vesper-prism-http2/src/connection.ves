@@ -62,6 +62,7 @@ use self::{
 // Error codes (RFC 9113 section 7).
 pub const HTTP2_NO_ERROR: u64 = 0;
 pub const HTTP2_PROTOCOL_ERROR: u64 = 1;
+pub const HTTP2_INTERNAL_ERROR: u64 = 2;
 pub const HTTP2_FLOW_CONTROL_ERROR: u64 = 3;
 pub const HTTP2_STREAM_CLOSED: u64 = 5;
 pub const HTTP2_FRAME_SIZE_ERROR: u64 = 6;
@@ -132,6 +133,8 @@ struct Stream {
     issued: bool,
     // The response head is queued.
     answered: bool,
+    // More of the response body is still to come.
+    unfinished: bool,
     // The response body, `framed` bytes of which are in frames.
     pending: ChunkSeq[u8],
     framed: u64,
@@ -478,6 +481,7 @@ fn open(
             ended: ends,
             issued: false,
             answered: false,
+            unfinished: false,
             pending: ChunkSeq::new[u8](),
             framed: 0,
             credit,
@@ -1025,6 +1029,95 @@ pub fn http2_respond(
     true
 }
 
+// Answer stream `id` with `block`, the HPACK fields of a response whose body
+// follows by `http2_send` and ends with `http2_end`. False if the stream is
+// gone or already answered.
+pub fn http2_start(
+    inout c.{failed, output, peer_frame, streams, table_dropped}: Http2Connection,
+    id: u32,
+    in block: Slice[u8],
+) -> bool {
+    let Option::Some(i) = find(in c.streams.as_slice(), id) else {
+        return false;
+    };
+    let answered = match c.streams.try_get(i) {
+        Option::Some(stream) => stream.answered,
+        Option::None => return false,
+    };
+    if answered || c.failed {
+        return false;
+    }
+    queue_headers(inout c, id, in block, false);
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        open.answered = true;
+        open.unfinished = true;
+    }
+    true
+}
+
+// The bytes of an unfinished body that the peer's windows have not let
+// through, or nothing once the stream is gone or its body has ended.
+pub fn http2_unframed(in c.{failed, streams}: Http2Connection, id: u32) -> Option[u64] {
+    let Option::Some(i) = find(in c.streams.as_slice(), id) else {
+        return Option::None;
+    };
+    match c.streams.try_get(i) {
+        Option::Some(stream) => if stream.unfinished && !c.failed {
+            Option::Some(stream.pending.len() -% stream.framed)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Add to the body of a stream `http2_start` answered. False once it is gone.
+pub fn http2_send(
+    inout c.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
+    id: u32,
+    in body: Slice[u8],
+) -> bool {
+    if http2_unframed(in c, id) == Option::None {
+        return false;
+    }
+    let Option::Some(i) = find(in c.streams.as_slice(), id) else {
+        return false;
+    };
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        // What has been framed is not kept.
+        if open.framed == open.pending.len() {
+            open.pending.clear();
+            open.framed = 0;
+        }
+        open.pending.extend(in body);
+    }
+    http2_flush(inout c);
+    true
+}
+
+// End the body of a stream `http2_start` answered.
+pub fn http2_end(
+    inout c.{buffered, credit, failed, output, peer_frame, sent, streams}: Http2Connection,
+    id: u32,
+) {
+    let Option::Some(unframed) = http2_unframed(in c, id) else {
+        return;
+    };
+    let Option::Some(i) = find(in c.streams.as_slice(), id) else {
+        return;
+    };
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        open.unfinished = false;
+    }
+    // An empty frame takes nothing from the windows.
+    if unframed == 0 {
+        append_http2_frame_header(inout c.output, id, 0, HTTP2_DATA_FRAME, HTTP2_END_STREAM);
+        remove(inout c, i);
+    } else {
+        http2_flush(inout c);
+    }
+}
+
 // Give up on stream `id` with `code`.
 pub fn http2_reset(
     inout c.{buffered, failed, output, streams}: Http2Connection,
@@ -1043,7 +1136,8 @@ fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i:
             (stream.answered, stream.credit, stream.pending.len(), stream.framed, stream.id),
         Option::None => return false,
     };
-    if !answered || c.credit <= 0 || allowed <= 0 {
+    // An unfinished body with nothing to frame waits for more of it.
+    if !answered || from == length || c.credit <= 0 || allowed <= 0 {
         return false;
     }
     let mut n = length -% from;
@@ -1057,7 +1151,12 @@ fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i:
         n = wrapping_u64(allowed);
     }
     let to = from +% n;
-    let flags: u8 = if to == length { HTTP2_END_STREAM } else { 0 };
+    let mut flags: u8 = 0;
+    if let Option::Some(open) = c.streams.try_get_mut(i) {
+        if to == length && !open.unfinished {
+            flags = HTTP2_END_STREAM;
+        }
+    }
     append_http2_frame_header(inout c.output, id, n, HTTP2_DATA_FRAME, flags);
     if let Option::Some(open) = c.streams.try_get_mut(i) {
         c.output.extend(in open.pending[from..to]);
@@ -1069,7 +1168,7 @@ fn frame_body(inout c.{credit, output, peer_frame, streams}: Http2Connection, i:
 }
 
 fn sent_whole(in stream: Stream) -> bool {
-    stream.answered && stream.framed == stream.pending.len()
+    stream.answered && !stream.unfinished && stream.framed == stream.pending.len()
 }
 
 // Frame response bodies, a frame a stream in turn, as far as the peer's

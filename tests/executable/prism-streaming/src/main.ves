@@ -1,0 +1,957 @@
+// A @vesper/prism server streaming response bodies to clients over loopback, in
+// one thread: neither side blocks, so each helper turns the server while it
+// sends or waits.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent, StreamingBody};
+use @vesper/prism-hpack::{
+    HpackHeaderBlock,
+    HpackLimits,
+    HpackZeroDecoder,
+    decode_hpack_zero,
+    hpack_zero_decoder,
+};
+use @vesper/prism-hpack::encoder::hpack_write_field;
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-http2::{
+    HTTP2_ACK,
+    HTTP2_CLIENT_PREFACE,
+    HTTP2_DATA_FRAME,
+    HTTP2_END_HEADERS,
+    HTTP2_END_STREAM,
+    HTTP2_HEADERS_FRAME,
+    HTTP2_INITIAL_WINDOW,
+    HTTP2_INITIAL_WINDOW_SIZE,
+    HTTP2_MAX_WINDOW,
+    HTTP2_RESET_FRAME,
+    HTTP2_SETTINGS_FRAME,
+    HTTP2_SETTING_BYTES,
+    HTTP2_SETTING_ID_BYTES,
+    HTTP2_WINDOW_UPDATE_FRAME,
+    append_http2_frame_header,
+    append_http2_number,
+    append_http2_window_update,
+    http2_number,
+    read_http2_frame,
+};
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    ServerError,
+    server_close,
+    server_config,
+    server_listen,
+    server_port,
+    server_step,
+    server_step_streaming,
+};
+use @vesper/prism::stream::{BodyEvent, BodyReply};
+use @vesper/tcp::{
+    NetError,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a helper waits for what it expects.
+const PATIENCE_MS: u64 = 20000;
+const READ_BYTES: u64 = 65536;
+const MAX_FRAME: u64 = 16384;
+const SHORT_MS: u64 = 100;
+// Turns enough for the server to do all it can with what it was sent.
+const SETTLE_TURNS: u64 = 200;
+// A flooded body, more than the socket buffers hold.
+const PART_BYTES: u64 = 65536;
+const PARTS: u64 = 512;
+const FILL: u8 = 120;
+// A stream window smaller than one part.
+const STREAM_WINDOW: u64 = 1000;
+
+const BLOCK_BYTES: u64 = 65536;
+const BLOCK_FIELDS: u64 = 64;
+// A dynamic table size update to zero, which starts a client's first block
+// once the server has advertised no table.
+const EMPTY_TABLE_UPDATE: u8 = 0x20;
+const DECIMAL_BASE: u64 = 10;
+const DIGIT_ZERO: u8 = 48;
+const INTERNAL_ERROR: u64 = 2;
+const CANCEL: u64 = 8;
+const ERROR_CODE_BYTES: u64 = 4;
+
+// The first byte of the path picks what the handlers do.
+const AT_ABORT: u8 = 97;
+const AT_COUNT: u8 = 99;
+const AT_ENDLESS: u8 = 101;
+const AT_FLOOD: u8 = 102;
+const AT_NO_BODY: u8 = 110;
+const AT_PLAIN: u8 = 112;
+const AT_RELEASE: u8 = 114;
+const AT_WAIT: u8 = 119;
+const COUNT_PARTS: u64 = 3;
+
+// A streamed response the program still knows.
+copy struct Run {
+    id: u64,
+    kind: u8,
+    step: u64,
+}
+
+struct App {
+    runs: ChunkSeq[Run],
+    released: bool,
+    // Calls for more of a body, and responses that ended unfinished.
+    calls: u64,
+    closed: u64,
+}
+
+fn app_new() -> App {
+    App { runs: ChunkSeq::new[Run](), released: false, calls: 0, closed: 0 }
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == AT_PLAIN {
+        return res.text(200, in "hi");
+    }
+    if kind == AT_RELEASE {
+        app.released = true;
+        return res.text(200, in "ok");
+    }
+    app.runs.push(Run { id: res.stream_id(), kind, step: 0 });
+    let status: u64 = if kind == AT_NO_BODY { 204 } else { 200 };
+    res.stream(status, in "text/plain")
+}
+
+fn run_at(in runs: ChunkSeq[Run], id: u64) -> Option[u64] {
+    for i in 0..runs.len() {
+        if let Option::Some(run) = runs.try_get(i) {
+            if run.id == id {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn produce(inout app: App, event: BodyEvent, sink body: Responder[StreamingBody]) -> BodyReply {
+    let Option::Some(i) = run_at(in app.runs, body.id()) else {
+        return body.abort();
+    };
+    if event == BodyEvent::BodyClosed {
+        app.closed = app.closed +% 1;
+        return body.keep();
+    }
+    let Option::Some(run) = app.runs.try_get(i) else {
+        return body.abort();
+    };
+    app.calls = app.calls +% 1;
+    let _ = app.runs.try_set(i, Run { id: run.id, kind: run.kind, step: run.step +% 1 });
+    let mut out_body = body;
+    if run.kind == AT_COUNT {
+        out_body.write(in "part".as_bytes());
+        let mut line = ChunkSeq::new[u8]();
+        line.push(DIGIT_ZERO +% wrapping_u8(run.step +% 1));
+        line.push(10);
+        out_body.write(in line.as_slice());
+        if run.step +% 1 == COUNT_PARTS {
+            out_body.finish()
+        } else {
+            out_body.keep()
+        }
+    } else if run.kind == AT_WAIT {
+        if app.released {
+            out_body.write(in "late".as_bytes());
+            out_body.finish()
+        } else {
+            out_body.keep()
+        }
+    } else if run.kind == AT_FLOOD {
+        let mut part = ChunkSeq::new[u8]();
+        part.resize(PART_BYTES, FILL);
+        out_body.write(in part.as_slice());
+        if run.step +% 1 == PARTS {
+            out_body.finish()
+        } else {
+            out_body.keep()
+        }
+    } else if run.kind == AT_ABORT {
+        if run.step == 0 {
+            out_body.write(in "x".as_bytes());
+            out_body.keep()
+        } else {
+            out_body.abort()
+        }
+    } else {
+        out_body.keep()
+    }
+}
+
+struct Peer {
+    fd: i32,
+    got: ChunkSeq[u8],
+    closed: bool,
+    decoder: HpackZeroDecoder,
+    // Whether a block of ours has emptied the server's table.
+    emptied: bool,
+}
+
+// One frame from the server. `kind` is 255 when none came.
+struct Frame {
+    kind: u8,
+    flags: u8,
+    stream: u32,
+    payload: ChunkSeq[u8],
+}
+
+const NO_FRAME: u8 = 255;
+
+fn connect(port: u16) -> Peer eff [Ffi[TcpNet]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => -1,
+    };
+    Peer {
+        fd,
+        got: ChunkSeq::new[u8](),
+        closed: fd < 0,
+        decoder: hpack_zero_decoder(),
+        emptied: false,
+    }
+}
+
+fn turn(inout server: Server, inout app: App) eff [Ffi[TcpNet]] {
+    let _ = server_step_streaming(inout server, inout app, answer, produce, STEP_MS);
+}
+
+fn settle(inout server: Server, inout app: App) eff [Ffi[TcpNet]] {
+    for _ in 0..SETTLE_TURNS {
+        turn(inout server, inout app);
+    }
+}
+
+fn listen(config: ServerConfig) -> Result[Server, ServerError] eff [Ffi[TcpNet]] {
+    server_listen(in loopback(ANY_PORT), config)
+}
+
+fn receive(inout peer.{closed, fd, got}: Peer) eff [Ffi[TcpNet]] {
+    if peer.closed {
+        return;
+    }
+    match socket_receive(peer.fd, inout peer.got, READ_BYTES) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+}
+
+fn send(inout server: Server, inout app: App, in peer: Peer, in bytes: Slice[u8]) -> bool
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    while sent < bytes.len() {
+        if socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        match socket_transmit(peer.fd, in bytes, inout sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        turn(inout server, inout app);
+    }
+    true
+}
+
+// Wait for `count` bytes, or for the server to close.
+fn wait_for(inout server: Server, inout app: App, inout peer.{closed, fd, got}: Peer, count: u64)
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while peer.got.len() < count && !peer.closed && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+        receive(inout peer);
+    }
+}
+
+// The next bytes from the server are exactly `expected`; they are consumed.
+fn expect(inout server: Server, inout app: App, inout peer: Peer, in expected: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let want = expected.as_bytes();
+    let count = want.len();
+    wait_for(inout server, inout app, inout peer, count);
+    if peer.got.len() < count {
+        return false;
+    }
+    let same = peer.got[0..count].eq(in want);
+    let mut rest = ChunkSeq::new[u8]();
+    let end = peer.got.len();
+    rest.extend(in peer.got[count..end]);
+    peer.got = rest;
+    same
+}
+
+// The server closes with nothing more sent.
+fn expect_closed(inout server: Server, inout app: App, inout peer: Peer) -> bool eff [Ffi[TcpNet]] {
+    wait_for(inout server, inout app, inout peer, 1);
+    peer.closed && peer.got.is_empty()
+}
+
+fn ask(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    in request: Str,
+    in reply: Str,
+) -> bool eff [Ffi[TcpNet]] {
+    send(inout server, inout app, in peer, in request.as_bytes())
+        && expect(inout server, inout app, inout peer, in reply)
+}
+
+// Turn the server until `count` responses have ended unfinished.
+fn closes(inout server: Server, inout app: App, count: u64) -> bool eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while app.closed < count && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+    }
+    app.closed == count
+}
+
+const HEAD: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n";
+const CLOSING_HEAD: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+const COUNTED: Str = "6\r\npart1\n\r\n6\r\npart2\n\r\n6\r\npart3\n\r\n0\r\n\r\n";
+const PLAIN: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nhi";
+const RELEASED: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+
+// Bodies on a connection that goes on.
+fn http1_bodies(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
+    if !(ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /count HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD
+    )
+        && expect(inout server, inout app, inout peer, in COUNTED))
+    {
+        return 1;
+    }
+    // The request behind a streamed response waits for its end.
+    if !(ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /count HTTP/1.1\r\nHost: a\r\n\r\nGET /plain HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD,
+    )
+        && expect(inout server, inout app, inout peer, in COUNTED)
+        && expect(inout server, inout app, inout peer, in PLAIN))
+    {
+        return 2;
+    }
+    let calls = app.calls;
+    if !(ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "HEAD /count HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD
+    )
+        && ask(
+            inout server,
+            inout app,
+            inout peer,
+            in "GET /plain HTTP/1.1\r\nHost: a\r\n\r\n",
+            in PLAIN
+        )
+        && closes(inout server, inout app, 1)
+        && app.calls == calls)
+    {
+        return 3;
+    }
+    // A body with nothing to send yet is asked again.
+    if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /wait HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD,
+    ) {
+        return 4;
+    }
+    settle(inout server, inout app);
+    receive(inout peer);
+    if !peer.got.is_empty() {
+        return 5;
+    }
+    let mut other = connect(server_port(in server));
+    let released = ask(
+        inout server,
+        inout app,
+        inout other,
+        in "GET /release HTTP/1.1\r\nHost: a\r\n\r\n",
+        in RELEASED,
+    );
+    socket_close_fd(other.fd);
+    if !(released && expect(inout server, inout app, inout peer, in "4\r\nlate\r\n0\r\n\r\n")) {
+        return 6;
+    }
+    app.released = false;
+    if !(ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /count HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+        in CLOSING_HEAD,
+    )
+        && expect(inout server, inout app, inout peer, in COUNTED)
+        && expect_closed(inout server, inout app, inout peer))
+    {
+        return 7;
+    }
+    0
+}
+
+// Bodies that end their connection.
+fn http1_endings(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let port = server_port(in server);
+    let mut leaving = connect(port);
+    let asked = ask(
+        inout server,
+        inout app,
+        inout leaving,
+        in "GET /endless HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD,
+    );
+    socket_close_fd(leaving.fd);
+    if !(asked && closes(inout server, inout app, 2)) {
+        return 10;
+    }
+    let mut cut = connect(port);
+    let short = ask(
+        inout server,
+        inout app,
+        inout cut,
+        in "GET /abort HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD,
+    )
+        && expect(inout server, inout app, inout cut, in "1\r\nx\r\n")
+        && expect_closed(inout server, inout app, inout cut);
+    socket_close_fd(cut.fd);
+    // The program gave this one up itself.
+    if !(short && app.closed == 2) {
+        return 11;
+    }
+    let mut wrong = connect(port);
+    let refused = ask(
+        inout server,
+        inout app,
+        inout wrong,
+        in "GET /nobody HTTP/1.1\r\nHost: a\r\n\r\n",
+        in "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+        && expect_closed(inout server, inout app, inout wrong);
+    socket_close_fd(wrong.fd);
+    if !(refused && closes(inout server, inout app, 3)) {
+        return 12;
+    }
+    0
+}
+
+// A client that does not read holds the program back.
+fn http1_flood(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
+    let request = "GET /flood HTTP/1.1\r\nHost: a\r\n\r\n";
+    let before = app.calls;
+    if !send(inout server, inout app, in peer, in request.as_bytes()) {
+        return 20;
+    }
+    // The socket buffers fill, and then the program is asked no more.
+    let mut stalled = before;
+    loop {
+        settle(inout server, inout app);
+        if app.calls == stalled {
+            break;
+        }
+        stalled = app.calls;
+    }
+    if stalled == before || stalled -% before >= PARTS {
+        return 21;
+    }
+    if !expect(inout server, inout app, inout peer, in HEAD) {
+        return 22;
+    }
+    // Each part is `10000`, its bytes and two line ends; then the last chunk.
+    let chunk: u64 = 7 +% PART_BYTES +% 2;
+    let total = chunk *% PARTS +% 5;
+    let mut seen: u64 = 0;
+    let start = socket_now_ms();
+    while seen +% peer.got.len() < total
+        && !peer.closed
+        && socket_now_ms() -% start <= PATIENCE_MS
+    {
+        turn(inout server, inout app);
+        receive(inout peer);
+        if peer.got.len() > PART_BYTES {
+            seen = seen +% peer.got.len();
+            peer.got.clear();
+        }
+    }
+    if seen +% peer.got.len() < total {
+        return if peer.closed { 25 } else { 26 };
+    }
+    if seen +% peer.got.len() > total {
+        return 27;
+    }
+    if app.calls -% before != PARTS {
+        return 23;
+    }
+    peer.got.clear();
+    if !ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /plain HTTP/1.1\r\nHost: a\r\n\r\n",
+        in PLAIN,
+    ) {
+        return 24;
+    }
+    0
+}
+
+fn push_frame(inout wire: ChunkSeq[u8], stream: u32, kind: u8, flags: u8, in payload: Slice[u8]) {
+    append_http2_frame_header(inout wire, stream, payload.len(), kind, flags);
+    wire.extend(in payload);
+}
+
+fn push_setting(inout settings: ChunkSeq[u8], id: u64, value: u64) {
+    append_http2_number(inout settings, id, HTTP2_SETTING_ID_BYTES);
+    append_http2_number(inout settings, value, HTTP2_SETTING_BYTES -% HTTP2_SETTING_ID_BYTES);
+}
+
+// The header block of a request for `path`, with `cookies` cookie fields.
+fn request_block(
+    inout peer.{emptied}: Peer,
+    in method: Str,
+    in path: Str,
+    cookies: u64,
+) -> ChunkSeq[u8] {
+    let mut block = ChunkSeq::new[u8]();
+    if !peer.emptied {
+        block.push(EMPTY_TABLE_UPDATE);
+        peer.emptied = true;
+    }
+    hpack_write_field(inout block, in ":method".as_bytes(), in method.as_bytes());
+    hpack_write_field(inout block, in ":scheme".as_bytes(), in "http".as_bytes());
+    hpack_write_field(inout block, in ":authority".as_bytes(), in "a.test".as_bytes());
+    hpack_write_field(inout block, in ":path".as_bytes(), in path.as_bytes());
+    for i in 0..cookies {
+        let crumb = if i == 0 { "x=1" } else { "y=2" };
+        hpack_write_field(inout block, in "cookie".as_bytes(), in crumb.as_bytes());
+    }
+    block
+}
+
+fn push_headers(inout wire: ChunkSeq[u8], stream: u32, in block: Slice[u8], ends: bool) {
+    let flags = if ends {
+        HTTP2_END_HEADERS | HTTP2_END_STREAM
+    } else {
+        HTTP2_END_HEADERS
+    };
+    push_frame(inout wire, stream, HTTP2_HEADERS_FRAME, flags, in block);
+}
+
+fn push_request(inout wire: ChunkSeq[u8], inout peer.{emptied}: Peer, stream: u32, in path: Str) {
+    let block = request_block(inout peer, in "GET", in path, 0);
+    push_headers(inout wire, stream, in block.as_slice(), true);
+}
+
+fn request(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    stream: u32,
+    in method: Str,
+    in path: Str,
+) -> bool eff [Ffi[TcpNet]] {
+    let block = request_block(inout peer, in method, in path, 0);
+    let mut wire = ChunkSeq::new[u8]();
+    push_headers(inout wire, stream, in block.as_slice(), true);
+    send(inout server, inout app, in peer, in wire.as_slice())
+}
+
+fn no_frame() -> Frame {
+    Frame { kind: NO_FRAME, flags: 0, stream: 0, payload: ChunkSeq::new[u8]() }
+}
+
+// The next frame, waiting for the server unless it has closed.
+fn next_frame(inout server: Server, inout app: App, inout peer.{closed, fd, got}: Peer) -> Frame
+    eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    loop {
+        let parsed = read_http2_frame(in peer.got.as_slice(), MAX_FRAME);
+        match parsed {
+            Result::Ok(Option::Some(f)) => {
+                let mut payload = ChunkSeq::new[u8]();
+                let body = 9;
+                let next = f.next;
+                payload.extend(in peer.got[body..next]);
+                let mut rest = ChunkSeq::new[u8]();
+                let end = peer.got.len();
+                rest.extend(in peer.got[next..end]);
+                peer.got = rest;
+                return Frame { kind: f.kind, flags: f.flags, stream: f.stream_id, payload };
+            },
+            Result::Ok(Option::None) => {},
+            Result::Err(_) => return no_frame(),
+        }
+        if peer.closed || socket_now_ms() -% start > PATIENCE_MS {
+            return no_frame();
+        }
+        turn(inout server, inout app);
+        receive(inout peer);
+    }
+}
+
+// The next frame that is not a WINDOW_UPDATE.
+fn next_answer(inout server: Server, inout app: App, inout peer.{closed, fd, got}: Peer) -> Frame
+    eff [Ffi[TcpNet]] {
+    loop {
+        let frame = next_frame(inout server, inout app, inout peer);
+        if frame.kind != HTTP2_WINDOW_UPDATE_FRAME {
+            return frame;
+        }
+    }
+}
+
+// The server closes with nothing more sent.
+fn expect_closed(inout server: Server, inout app: App, inout peer.{closed, fd, got}: Peer) -> bool
+    eff [Ffi[TcpNet]] {
+    let frame = next_frame(inout server, inout app, inout peer);
+    frame.kind == NO_FRAME && peer.closed && peer.got.is_empty()
+}
+
+// The connection's opening: the preface, our SETTINGS with `window` as each
+// stream's, and the acknowledgment of the server's.
+fn greet(inout server: Server, inout app: App, inout peer: Peer, window: u64) -> bool
+    eff [Ffi[TcpNet]] {
+    let mut wire = ChunkSeq::new[u8]();
+    wire.extend(in HTTP2_CLIENT_PREFACE.as_bytes());
+    let mut settings = ChunkSeq::new[u8]();
+    push_setting(inout settings, HTTP2_INITIAL_WINDOW_SIZE, window);
+    push_frame(inout wire, 0, HTTP2_SETTINGS_FRAME, 0, in settings.as_slice());
+    let none = ChunkSeq::new[u8]();
+    push_frame(inout wire, 0, HTTP2_SETTINGS_FRAME, HTTP2_ACK, in none.as_slice());
+    if !send(inout server, inout app, in peer, in wire.as_slice()) {
+        return false;
+    }
+    let theirs = next_frame(inout server, inout app, inout peer);
+    let ack = next_frame(inout server, inout app, inout peer);
+    theirs.kind == HTTP2_SETTINGS_FRAME
+        && theirs.flags == 0
+        && ack.kind == HTTP2_SETTINGS_FRAME
+        && ack.flags == HTTP2_ACK
+}
+
+// The `:status` of a response's block, or 0.
+fn status_of(inout peer.{decoder}: Peer, in block: Slice[u8]) -> u64 {
+    let limits = HpackLimits {
+        max_block_bytes: BLOCK_BYTES,
+        max_fields: BLOCK_FIELDS,
+        max_header_list_bytes: BLOCK_BYTES,
+    };
+    let Result::Ok(decoded) = decode_hpack_zero(inout peer.decoder, in block, limits) else {
+        return 0;
+    };
+    let mut status: u64 = 0;
+    for i in 0..decoded.fields.len() {
+        if let Option::Some(found) = decoded.fields.try_get(i) {
+            let name = found.name_start;
+            let value = found.value_start;
+            let end = found.value_end;
+            if decoded.bytes[name..value].eq(in ":status".as_bytes()) {
+                for k in value..end {
+                    let digit = decoded.bytes.try_get(k).unwrap_or(0) -% DIGIT_ZERO;
+                    status = status *% DECIMAL_BASE +% widen_u64(digit);
+                }
+            }
+        }
+    }
+    status
+}
+
+// The next frame is DATA of `stream` holding `body`, ending it if `ends`.
+fn data(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    stream: u32,
+    in body: Str,
+    ends: bool,
+) -> bool eff [Ffi[TcpNet]] {
+    let frame = next_answer(inout server, inout app, inout peer);
+    let flags: u8 = if ends { HTTP2_END_STREAM } else { 0 };
+    frame.kind == HTTP2_DATA_FRAME
+        && frame.stream == stream
+        && frame.flags == flags
+        && frame.payload.as_slice().eq(in body.as_bytes())
+}
+
+// The next frame is the head of `stream`'s response.
+fn headers(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    stream: u32,
+    status: u64,
+    ends: bool,
+) -> bool eff [Ffi[TcpNet]] {
+    let frame = next_answer(inout server, inout app, inout peer);
+    let flags = if ends {
+        HTTP2_END_HEADERS | HTTP2_END_STREAM
+    } else {
+        HTTP2_END_HEADERS
+    };
+    frame.kind == HTTP2_HEADERS_FRAME
+        && frame.stream == stream
+        && frame.flags == flags
+        && status_of(inout peer, in frame.payload.as_slice()) == status
+}
+
+fn reset_with(
+    inout server: Server,
+    inout app: App,
+    inout peer: Peer,
+    stream: u32,
+    code: u64,
+) -> bool eff [Ffi[TcpNet]] {
+    let frame = next_answer(inout server, inout app, inout peer);
+    frame.kind == HTTP2_RESET_FRAME
+        && frame.stream == stream
+        && http2_number(in frame.payload.as_slice()) == code
+}
+
+fn http2_bodies(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
+    if !greet(inout server, inout app, inout peer, HTTP2_INITIAL_WINDOW) {
+        return 30;
+    }
+    if !(request(inout server, inout app, inout peer, 1, in "GET", in "/count")
+        && headers(inout server, inout app, inout peer, 1, 200, false)
+        && data(inout server, inout app, inout peer, 1, in "part1\n", false)
+        && data(inout server, inout app, inout peer, 1, in "part2\n", false)
+        && data(inout server, inout app, inout peer, 1, in "part3\n", false)
+        && data(inout server, inout app, inout peer, 1, in "", true))
+    {
+        return 31;
+    }
+    let closed = app.closed;
+    let calls = app.calls;
+    if !(request(inout server, inout app, inout peer, 3, in "HEAD", in "/count")
+        && headers(inout server, inout app, inout peer, 3, 200, true)
+        && closes(inout server, inout app, closed +% 1)
+        && app.calls == calls)
+    {
+        return 32;
+    }
+    // Other streams go on beside an open body.
+    if !(request(inout server, inout app, inout peer, 5, in "GET", in "/wait")
+        && headers(inout server, inout app, inout peer, 5, 200, false)
+        && request(inout server, inout app, inout peer, 7, in "GET", in "/plain")
+        && headers(inout server, inout app, inout peer, 7, 200, false)
+        && data(inout server, inout app, inout peer, 7, in "hi", true)
+        && request(inout server, inout app, inout peer, 9, in "GET", in "/release")
+        && headers(inout server, inout app, inout peer, 9, 200, false)
+        && data(inout server, inout app, inout peer, 9, in "ok", true)
+        && data(inout server, inout app, inout peer, 5, in "late", false)
+        && data(inout server, inout app, inout peer, 5, in "", true))
+    {
+        return 33;
+    }
+    app.released = false;
+    if !(request(inout server, inout app, inout peer, 11, in "GET", in "/endless")
+        && headers(inout server, inout app, inout peer, 11, 200, false))
+    {
+        return 34;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    let mut code = ChunkSeq::new[u8]();
+    append_http2_number(inout code, CANCEL, ERROR_CODE_BYTES);
+    push_frame(inout wire, 11, HTTP2_RESET_FRAME, 0, in code.as_slice());
+    if !(send(inout server, inout app, in peer, in wire.as_slice())
+        && closes(inout server, inout app, closed +% 2))
+    {
+        return 35;
+    }
+    if !(request(inout server, inout app, inout peer, 13, in "GET", in "/abort")
+        && headers(inout server, inout app, inout peer, 13, 200, false)
+        && data(inout server, inout app, inout peer, 13, in "x", false)
+        && reset_with(inout server, inout app, inout peer, 13, INTERNAL_ERROR)
+        && app.closed == closed +% 2)
+    {
+        return 36;
+    }
+    if !(request(inout server, inout app, inout peer, 15, in "GET", in "/nobody")
+        && headers(inout server, inout app, inout peer, 15, 500, true)
+        && closes(inout server, inout app, closed +% 3))
+    {
+        return 37;
+    }
+    // A body the client leaves with its connection.
+    if !(request(inout server, inout app, inout peer, 17, in "GET", in "/endless")
+        && headers(inout server, inout app, inout peer, 17, 200, false))
+    {
+        return 38;
+    }
+    socket_close_fd(peer.fd);
+    peer.fd = -1;
+    if !closes(inout server, inout app, closed +% 4) {
+        return 39;
+    }
+    0
+}
+
+// The windows hold the program back.
+fn http2_flood(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
+    if !greet(inout server, inout app, inout peer, STREAM_WINDOW) {
+        return 40;
+    }
+    let before = app.calls;
+    if !(request(inout server, inout app, inout peer, 1, in "GET", in "/flood")
+        && headers(inout server, inout app, inout peer, 1, 200, false))
+    {
+        return 41;
+    }
+    let first = next_answer(inout server, inout app, inout peer);
+    if first.kind != HTTP2_DATA_FRAME || first.payload.len() != STREAM_WINDOW {
+        return 42;
+    }
+    settle(inout server, inout app);
+    if app.calls -% before != 1 {
+        return 43;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    append_http2_window_update(inout wire, 1, HTTP2_MAX_WINDOW -% STREAM_WINDOW);
+    append_http2_window_update(inout wire, 0, HTTP2_MAX_WINDOW -% HTTP2_INITIAL_WINDOW);
+    if !send(inout server, inout app, in peer, in wire.as_slice()) {
+        return 44;
+    }
+    let mut seen = STREAM_WINDOW;
+    loop {
+        let frame = next_answer(inout server, inout app, inout peer);
+        if frame.kind != HTTP2_DATA_FRAME {
+            return 45;
+        }
+        seen = seen +% frame.payload.len();
+        if frame.flags == HTTP2_END_STREAM {
+            break;
+        }
+    }
+    if seen != PART_BYTES *% PARTS || app.calls -% before != PARTS {
+        return 46;
+    }
+    0
+}
+
+// A server with no body handler refuses to stream.
+fn unstreamed() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match listen(server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 50,
+    };
+    let mut app = app_new();
+    let mut peer = connect(server_port(in server));
+    let request = "GET /count HTTP/1.1\r\nHost: a\r\n\r\n".as_bytes();
+    let mut sent: u64 = 0;
+    let _ = socket_transmit(peer.fd, in request, inout sent);
+    let start = socket_now_ms();
+    while !peer.closed && socket_now_ms() -% start <= PATIENCE_MS {
+        let _ = server_step(inout server, inout app, answer, STEP_MS);
+        receive(inout peer);
+    }
+    let wanted = "HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let code: i32 = if peer.got.as_slice().eq(in wanted.as_bytes()) && app.calls == 0 {
+        0
+    } else {
+        51
+    };
+    socket_close_fd(peer.fd);
+    server_close(inout server);
+    code
+}
+
+// A body that moves nothing for too long is cut off.
+fn idle() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.idle_ms = SHORT_MS;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 52,
+    };
+    let mut app = app_new();
+    let mut peer = connect(server_port(in server));
+    let code: i32 = if ask(
+        inout server,
+        inout app,
+        inout peer,
+        in "GET /endless HTTP/1.1\r\nHost: a\r\n\r\n",
+        in HEAD,
+    )
+        && expect_closed(inout server, inout app, inout peer)
+        && closes(inout server, inout app, 1)
+    {
+        0
+    } else {
+        53
+    };
+    socket_close_fd(peer.fd);
+    server_close(inout server);
+    code
+}
+
+fn each_on_a_connection(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let port = server_port(in server);
+    let mut peer = connect(port);
+    let mut code = http1_bodies(inout server, inout app, inout peer);
+    socket_close_fd(peer.fd);
+    if code == 0 {
+        code = http1_endings(inout server, inout app);
+    }
+    if code == 0 {
+        let mut slow = connect(port);
+        code = http1_flood(inout server, inout app, inout slow);
+        socket_close_fd(slow.fd);
+    }
+    if code == 0 {
+        let mut framed = connect(port);
+        code = http2_bodies(inout server, inout app, inout framed);
+        socket_close_fd(framed.fd);
+    }
+    if code == 0 {
+        let mut narrow = connect(port);
+        code = http2_flood(inout server, inout app, inout narrow);
+        socket_close_fd(narrow.fd);
+    }
+    code
+}
+
+pub fn main() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match listen(server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 60,
+    };
+    let mut app = app_new();
+    let mut code = each_on_a_connection(inout server, inout app);
+    server_close(inout server);
+    if code == 0 {
+        code = unstreamed();
+    }
+    if code == 0 {
+        code = idle();
+    }
+    code
+}

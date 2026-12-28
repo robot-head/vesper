@@ -9,7 +9,7 @@ use @vesper/prism-http1::decoder::{
     request_head_field,
     request_head_new,
 };
-use @vesper/prism-http1::response::{Response, response_check};
+use @vesper/prism-http1::response::{Encoded, Response, response_check, response_encode_chunked};
 use @vesper/prism-http2::connection::{
     Http2Connection,
     Http2Limits,
@@ -17,6 +17,7 @@ use @vesper/prism-http2::connection::{
     http2_field,
     http2_field_count,
     http2_respond,
+    http2_start,
 };
 use @vesper/prism-response::{ResponseContext, ResponseLimits};
 use @vesper/prism-response-wire::{carries_length, push_decimal};
@@ -117,6 +118,61 @@ fn length_field(inout block: ChunkSeq[u8], length: u64) {
     hpack_write_field(inout block, in LENGTH_FIELD.as_bytes(), in digits.as_slice());
 }
 
+// The status and fields of `response`, as an HPACK block.
+fn response_fields(in response: Response) -> ChunkSeq[u8] {
+    let mut block = ChunkSeq::new[u8]();
+    hpack_write_status(inout block, response.status);
+    for i in 0..response.name_ends.len() {
+        let name_lo = start_of(in response.name_ends.as_slice(), i);
+        let name_hi = response.name_ends.try_get(i).unwrap_or(0);
+        let value_lo = start_of(in response.value_ends.as_slice(), i);
+        let value_hi = response.value_ends.try_get(i).unwrap_or(0);
+        let name = lowercase(in response.names[name_lo..name_hi]);
+        if !of_connection(in name.as_slice()) {
+            hpack_write_field(
+                inout block,
+                in name.as_slice(),
+                in response.values[value_lo..value_hi],
+            );
+        }
+    }
+    block
+}
+
+// Answer `stream` with the head of `response`, whose body follows unless the
+// request was a `HEAD` one. False, with nothing queued, if HTTP does not allow
+// a response with this head and a body.
+pub fn h2_start(
+    inout connection
+        .{
+            buffered,
+            credit,
+            failed,
+            output,
+            peer_frame,
+            sent,
+            streams,
+            table_dropped
+        }: Http2Connection,
+    stream: u32,
+    in response: Response,
+    head: bool,
+    limits: ResponseLimits,
+) -> bool {
+    // The HTTP/1.1 head is made only for its checks.
+    match response_encode_chunked(in response, ResponseContext::Ordinary, false, limits) {
+        Encoded::EncodedBytes(_) => {},
+        Encoded::EncodeRefused(_) => return false,
+    }
+    let block = response_fields(in response);
+    if head {
+        let none = ChunkSeq::new[u8]();
+        http2_respond(inout connection, stream, in block.as_slice(), in none.as_slice())
+    } else {
+        http2_start(inout connection, stream, in block.as_slice())
+    }
+}
+
 // Answer `stream` with `response`, whose request was a `HEAD` one if `head`.
 // False, with nothing queued, if HTTP does not allow the response.
 pub fn h2_reply(
@@ -144,22 +200,7 @@ pub fn h2_reply(
     if response_check(in response, context, limits).is_some() {
         return false;
     }
-    let mut block = ChunkSeq::new[u8]();
-    hpack_write_status(inout block, response.status);
-    for i in 0..response.name_ends.len() {
-        let name_lo = start_of(in response.name_ends.as_slice(), i);
-        let name_hi = response.name_ends.try_get(i).unwrap_or(0);
-        let value_lo = start_of(in response.value_ends.as_slice(), i);
-        let value_hi = response.value_ends.try_get(i).unwrap_or(0);
-        let name = lowercase(in response.names[name_lo..name_hi]);
-        if !of_connection(in name.as_slice()) {
-            hpack_write_field(
-                inout block,
-                in name.as_slice(),
-                in response.values[value_lo..value_hi],
-            );
-        }
-    }
+    let mut block = response_fields(in response);
     let sized = carries_length(response.status);
     if sized {
         length_field(inout block, response.body.len());
