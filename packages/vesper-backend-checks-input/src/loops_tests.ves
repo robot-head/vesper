@@ -2,7 +2,7 @@
 // over CLIF built here.
 
 test {
-    use @vesper/backend-checks::loops::{loop_bound};
+    use @vesper/backend-checks::loops::{LoopBound, loop_bound};
     use @vesper/cranelift-native::builder::{Builder, new_builder};
     use @vesper/cranelift-native::codes::{Bin, BinImm, Cv};
     use @vesper/cranelift-native::func::{AbiParam, Func, SigData};
@@ -82,11 +82,14 @@ test {
     }
 
     // The iterations `loop_bound` derives for `b`, or UNBOUNDED.
-    fn bound_of(sink b: Builder) -> u64 {
+    // What `loop_bound` finds in the function `b` built; unbounded if it does
+    // not build.
+    fn found_in(sink b: Builder) -> LoopBound {
+        let failed = LoopBound { bounded: false, iterations: 0, header: 0 };
         let mut b = b;
         b.seal_all_blocks();
         if !b.finalize() {
-            return 0;
+            return failed;
         }
         let f = b.into_func();
         let target = target_flags(TARGET_X86);
@@ -108,13 +111,17 @@ test {
         };
         let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
         if !emit(inout ctx, in meta, in f, target, in decls) {
-            return 0;
+            return failed;
         }
         let mut marked = ChunkSeq::new[u64]();
         for blk in 0..f.nblocks() {
             marked.push(1);
         }
-        let found = loop_bound(inout ctx, 0, in marked);
+        loop_bound(inout ctx, 0, in marked)
+    }
+
+    fn bound_of(sink b: Builder) -> u64 {
+        let found = found_in(sink b);
         if found.bounded {
             found.iterations
         } else {
@@ -233,10 +240,11 @@ test {
     }
 
     // `for i in 0..4 { for j in 0..limit {} }`.
-    fn nested(bounded_inner: bool) -> u64 {
+    // A loop of `outer` trips around one of `within`, or of the parameter.
+    fn nest(outer: u64, within: u64, bounded_inner: bool) -> Builder {
         let mut b = start();
         let shape = open(inout b, TY_I64, 0);
-        let cond = b.icmp_imm(ULT, shape.counter, 4);
+        let cond = b.icmp_imm(ULT, shape.counter, outer);
         test_header(inout b, shape, cond);
         let inner = b.create_block();
         let body = b.create_block();
@@ -246,7 +254,7 @@ test {
         let first = one(zero);
         b.jump(inner, in first.as_slice());
         b.switch_to_block(inner);
-        let limit = b.iconst(TY_I64, 3);
+        let limit = b.iconst(TY_I64, within);
         let more = if bounded_inner {
             b.icmp(ULT, j, limit)
         } else {
@@ -262,11 +270,19 @@ test {
         b.switch_to_block(latch);
         let next = b.binary_imm(BinImm::IaddImm, shape.counter, 1);
         close(inout b, shape, next);
-        bound_of(sink b)
+        b
     }
 
     fn test_nested_loops_multiply() -> bool {
-        nested(true) == 12 && nested(false) == UNBOUNDED
+        bound_of(nest(4, 3, true)) == 12 && bound_of(nest(4, 3, false)) == UNBOUNDED
+    }
+
+    fn test_a_nest_too_long_to_count_is_unbounded() -> bool {
+        // 2^32 times 2^32 is one past `u64::MAX`.
+        let half: u64 = 4294967296;
+        let fits = bound_of(nest(half, half -% 1, true));
+        let past = found_in(nest(half, half, true));
+        fits == MAX -% half +% 1 && !past.bounded
     }
 
     // A cycle entered in two places.
