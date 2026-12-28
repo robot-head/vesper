@@ -4,7 +4,10 @@ Vesper packages replay library and command-line tests from golden files.
 Most recordings use the Rust tests at the `rust-compiler-final` tag.
 The provenance header in a recording identifies its source.
 `aspect acceptance test-goldens` runs every replay and checks that each one
-can fail.
+can fail. It also runs `vesper test` on each package under `packages/` that
+declares a `@fuzz_prop` property, so those properties run beside the replays.
+A property's cases cost more fuel than a recorded call, so these packages run
+with the larger limit that `.aspect/goldens.axl` sets for them.
 
 | Kind | Golden | Replayed by |
 | --- | --- | --- |

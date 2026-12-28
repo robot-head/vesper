@@ -1,0 +1,467 @@
+// Properties of the archive's pure parts: a tar header gives back the path and
+// size it was built from, and ignore rules agree with a second reading of
+// gitignore(5) that keeps every way a pattern can match instead of
+// backtracking.
+test {
+    use self::fault::{VpkgError};
+    use self::files::{SEPARATOR};
+    use self::ignore::{Rules, add_rules, ignored, new_rules};
+    use self::tar::{
+        BLOCK_BYTES,
+        NAME_BYTES,
+        PREFIX_BYTES,
+        header_of,
+        path_of,
+        prefix_length,
+        size_of,
+    };
+
+    // The longest name a drawn path component takes.
+    const COMPONENT: u64 = 64;
+    const COMPONENTS: u64 = 6;
+    // One more than the largest size the header's eleven octal digits hold.
+    const SIZE_LIMIT: u64 = 8589934592;
+    const LETTER_A: u8 = 97;
+    const LETTERS: u64 = 26;
+
+    // The most names in a drawn path, and rules in a drawn file.
+    const DEPTH: u64 = 4;
+    const RULES: u64 = 4;
+
+    const NEGATED: u8 = 1;
+    const DIRECTORY_ONLY: u8 = 2;
+    const ROOTED: u8 = 4;
+
+    const BANG: u8 = 33;
+    const STAR: u8 = 42;
+    const QUESTION: u8 = 63;
+    const LINE_FEED: u8 = 10;
+    const LETTER_B: u8 = 98;
+    const LETTER_C: u8 = 99;
+    const CLASS_OPEN: u8 = 91;
+    const CLASS_CLOSE: u8 = 93;
+
+    // One element of a name pattern.
+    @derive(Arbitrary)
+    copy enum Tok {
+        A,
+        B,
+        One,
+        Many,
+        AOrC,
+        NotA,
+    }
+
+    // One `/`-separated part of a pattern.
+    @derive(Arbitrary)
+    copy enum Seg {
+        Globstar,
+        Name1(Tok),
+        Name2(Tok, Tok),
+        Name3(Tok, Tok, Tok),
+    }
+
+    // One line of an ignore file: its flags and parts.
+    @derive(Arbitrary)
+    copy enum Line {
+        One(u8, Seg),
+        Two(u8, Seg, Seg),
+        Three(u8, Seg, Seg, Seg),
+    }
+
+    // One name of a path, over the letters `abc`.
+    @derive(Arbitrary)
+    copy enum Name {
+        N1(u8),
+        N2(u8, u8),
+        N3(u8, u8, u8),
+    }
+
+    fn letter(at: u8) -> u8 {
+        match at % 3 {
+            0 => LETTER_A,
+            1 => LETTER_B,
+            _ => LETTER_C,
+        }
+    }
+
+    fn name_text(name: Name) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        match name {
+            Name::N1(a) => r#out.push(letter(a)),
+            Name::N2(a, b) => {
+                r#out.push(letter(a));
+                r#out.push(letter(b));
+            },
+            Name::N3(a, b, c) => {
+                r#out.push(letter(a));
+                r#out.push(letter(b));
+                r#out.push(letter(c));
+            },
+        }
+        r#out
+    }
+
+    fn tok_count(seg: Seg) -> u64 {
+        match seg {
+            Seg::Globstar => 0,
+            Seg::Name1(_) => 1,
+            Seg::Name2(_, _) => 2,
+            Seg::Name3(_, _, _) => 3,
+        }
+    }
+
+    fn tok_at(seg: Seg, i: u64) -> Tok {
+        match seg {
+            Seg::Globstar => Tok::Many,
+            Seg::Name1(a) => a,
+            Seg::Name2(a, b) => if i == 0 { a } else { b },
+            Seg::Name3(a, b, c) => if i == 0 {
+                a
+            } else if i == 1 {
+                b
+            } else {
+                c
+            },
+        }
+    }
+
+    fn is_many(t: Tok) -> bool {
+        match t {
+            Tok::Many => true,
+            _ => false,
+        }
+    }
+
+    // Two or more stars alone span any number of directories.
+    fn spans(seg: Seg) -> bool {
+        let n = tok_count(seg);
+        if n == 0 {
+            return true;
+        }
+        for i in 0..n {
+            if !is_many(tok_at(seg, i)) {
+                return false;
+            }
+        }
+        n >= 2
+    }
+
+    fn accepts(t: Tok, c: u8) -> bool {
+        match t {
+            Tok::A => c == LETTER_A,
+            Tok::B => c == LETTER_B,
+            Tok::One => true,
+            Tok::Many => true,
+            Tok::AOrC => c == LETTER_A || c == LETTER_C,
+            Tok::NotA => c != LETTER_A,
+        }
+    }
+
+    fn bit(i: u64) -> u64 {
+        wrapping_shl_u64(1, wrapping_u32(i))
+    }
+
+    fn has(set: u64, i: u64) -> bool {
+        (set & bit(i)) != 0
+    }
+
+    // The positions of `seg` reachable from `set` without consuming a byte.
+    fn close(seg: Seg, set: u64) -> u64 {
+        let mut r#out = set;
+        for i in 0..tok_count(seg) {
+            if has(r#out, i) && is_many(tok_at(seg, i)) {
+                r#out = r#out | bit(i +% 1);
+            }
+        }
+        r#out
+    }
+
+    fn name_matches(seg: Seg, in name: ChunkSeq[u8]) -> bool {
+        let n = tok_count(seg);
+        let mut set = close(seg, 1);
+        for k in 0..name.len() {
+            let c = name.try_get(k).unwrap_or(0);
+            let mut next: u64 = 0;
+            for i in 0..n {
+                let t = tok_at(seg, i);
+                if has(set, i) && accepts(t, c) {
+                    next = next | bit(if is_many(t) { i } else { i +% 1 });
+                }
+            }
+            set = close(seg, next);
+        }
+        has(set, n)
+    }
+
+    fn line_flags(line: Line) -> u8 {
+        match line {
+            Line::One(f, _) => f,
+            Line::Two(f, _, _) => f,
+            Line::Three(f, _, _, _) => f,
+        }
+    }
+
+    fn parts(line: Line) -> u64 {
+        match line {
+            Line::One(_, _) => 1,
+            Line::Two(_, _, _) => 2,
+            Line::Three(_, _, _, _) => 3,
+        }
+    }
+
+    fn part(line: Line, i: u64) -> Seg {
+        match line {
+            Line::One(_, a) => a,
+            Line::Two(_, a, b) => if i == 0 { a } else { b },
+            Line::Three(_, a, b, c) => if i == 0 {
+                a
+            } else if i == 1 {
+                b
+            } else {
+                c
+            },
+        }
+    }
+
+    // Part `i` of the pattern as it is matched: a trailing `**` after other
+    // parts takes at least one name, as if a `*` followed it.
+    fn matched_part(line: Line, i: u64) -> Seg {
+        if i == parts(line) {
+            Seg::Name1(Tok::Many)
+        } else {
+            part(line, i)
+        }
+    }
+
+    fn matched_parts(line: Line) -> u64 {
+        let n = parts(line);
+        if n > 1 && spans(part(line, n -% 1)) {
+            n +% 1
+        } else {
+            n
+        }
+    }
+
+    fn close_parts(line: Line, set: u64) -> u64 {
+        let mut r#out = set;
+        for i in 0..matched_parts(line) {
+            if has(r#out, i) && spans(matched_part(line, i)) {
+                r#out = r#out | bit(i +% 1);
+            }
+        }
+        r#out
+    }
+
+    // Whether the names `from..path.len()` match the pattern of `line`.
+    fn path_matches(line: Line, in path: ChunkSeq[Name], from: u64, depth: u64) -> bool {
+        let n = matched_parts(line);
+        let mut set = close_parts(line, 1);
+        for k in from..depth {
+            let name = name_text(path.try_get(k).unwrap_or(Name::N1(0)));
+            let mut next: u64 = 0;
+            for i in 0..n {
+                if !has(set, i) {
+                    continue;
+                }
+                let seg = matched_part(line, i);
+                if spans(seg) {
+                    next = next | bit(i);
+                } else if name_matches(seg, in name) {
+                    next = next | bit(i +% 1);
+                }
+            }
+            set = close_parts(line, next);
+        }
+        has(set, n)
+    }
+
+    fn model(
+        in lines: ChunkSeq[Line],
+        in path: ChunkSeq[Name],
+        depth: u64,
+        directory: bool,
+    ) -> bool {
+        let count = if lines.len() < RULES {
+            lines.len()
+        } else {
+            RULES
+        };
+        let mut r = count;
+        while r > 0 {
+            r = r -% 1;
+            let line = lines.try_get(r).unwrap_or(Line::One(0, Seg::Globstar));
+            let flags = line_flags(line);
+            if (flags & DIRECTORY_ONLY) != 0 && !directory {
+                continue;
+            }
+            let anchored = (flags & ROOTED) != 0 || parts(line) > 1;
+            let from = if anchored { 0 } else { depth -% 1 };
+            if path_matches(line, in path, from, depth) {
+                return (flags & NEGATED) == 0;
+            }
+        }
+        false
+    }
+
+    fn add_tok(inout r#out: ChunkSeq[u8], t: Tok) {
+        match t {
+            Tok::A => r#out.push(LETTER_A),
+            Tok::B => r#out.push(LETTER_B),
+            Tok::One => r#out.push(QUESTION),
+            Tok::Many => r#out.push(STAR),
+            Tok::AOrC => {
+                r#out.push(CLASS_OPEN);
+                r#out.push(LETTER_A);
+                r#out.push(LETTER_C);
+                r#out.push(CLASS_CLOSE);
+            },
+            Tok::NotA => {
+                r#out.push(CLASS_OPEN);
+                r#out.push(BANG);
+                r#out.push(LETTER_A);
+                r#out.push(CLASS_CLOSE);
+            },
+        }
+    }
+
+    fn source_of(in lines: ChunkSeq[Line]) -> ChunkSeq[u8] {
+        let mut r#out = ChunkSeq::new[u8]();
+        let count = if lines.len() < RULES {
+            lines.len()
+        } else {
+            RULES
+        };
+        for r in 0..count {
+            let line = lines.try_get(r).unwrap_or(Line::One(0, Seg::Globstar));
+            let flags = line_flags(line);
+            if (flags & NEGATED) != 0 {
+                r#out.push(BANG);
+            }
+            if (flags & ROOTED) != 0 {
+                r#out.push(SEPARATOR);
+            }
+            for i in 0..parts(line) {
+                if i > 0 {
+                    r#out.push(SEPARATOR);
+                }
+                let seg = part(line, i);
+                if tok_count(seg) == 0 {
+                    r#out.push(STAR);
+                    r#out.push(STAR);
+                } else {
+                    for k in 0..tok_count(seg) {
+                        add_tok(inout r#out, tok_at(seg, k));
+                    }
+                }
+            }
+            if (flags & DIRECTORY_ONLY) != 0 {
+                r#out.push(SEPARATOR);
+            }
+            r#out.push(LINE_FEED);
+        }
+        r#out
+    }
+
+    fn equal(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // What the rules of `source` say of `path`, false also when the source is
+    // refused.
+    fn ignores(in source: ChunkSeq[u8], in path: ChunkSeq[u8], directory: bool) -> Option[bool] {
+        handle Fail[VpkgError] in {
+            let mut rules = new_rules();
+            let base = ChunkSeq::new[u8]();
+            add_rules(inout rules, in base.as_slice(), in source.as_slice());
+            Option::Some(ignored(in rules, in path.as_slice(), directory))
+        } with {
+            return v => v,
+            raise(_e, _) => Option::None,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_ignore_rules_agree_with_the_model(
+        in lines: ChunkSeq[Line],
+        in names: ChunkSeq[Name],
+        directory: bool,
+    ) -> bool {
+        let depth = if names.len() == 0 {
+            return true;
+        } else if names.len() < DEPTH {
+            names.len()
+        } else {
+            DEPTH
+        };
+        let mut path = ChunkSeq::new[u8]();
+        for k in 0..depth {
+            if k > 0 {
+                path.push(SEPARATOR);
+            }
+            let name = name_text(names.try_get(k).unwrap_or(Name::N1(0)));
+            path.extend(in name.as_slice());
+        }
+        let source = source_of(in lines);
+        match ignores(in source, in path, directory) {
+            Option::Some(found) => found == model(in lines, in names, depth, directory),
+            Option::None => false,
+        }
+    }
+
+    @fuzz_prop
+    fn prop_a_header_names_the_file_it_was_built_for(in lengths: ChunkSeq[u8], size: u64) -> bool {
+        if lengths.is_empty() {
+            return true;
+        }
+        let size = size % SIZE_LIMIT;
+        let count = if lengths.len() < COMPONENTS {
+            lengths.len()
+        } else {
+            COMPONENTS
+        };
+        let mut path = ChunkSeq::new[u8]();
+        for i in 0..count {
+            if i > 0 {
+                path.push(SEPARATOR);
+            }
+            let length = 1 +% (widen_u64(lengths.try_get(i).unwrap_or(0)) % COMPONENT);
+            for k in 0..length {
+                path.push(LETTER_A +% wrapping_u8((i +% k) % LETTERS));
+            }
+        }
+        // A path fits when it fits the name field, or some separator leaves a
+        // prefix and a name that each fit theirs.
+        let n = path.len();
+        let mut fits = n <= NAME_BYTES;
+        for i in 0..n {
+            if path.try_get(i).unwrap_or(0) == SEPARATOR
+                && i <= PREFIX_BYTES
+                && n -% i -% 1 <= NAME_BYTES
+                && i +% 1 < n
+            {
+                fits = true;
+            }
+        }
+        let header = header_of(in path.as_slice(), size);
+        match prefix_length(in path.as_slice()) {
+            Option::None => !fits && header.is_empty(),
+            Option::Some(_) => {
+                if !fits || header.len() != BLOCK_BYTES {
+                    return false;
+                }
+                let named = path_of(in header.as_slice());
+                equal(in named, in path)
+                    && size_of(in header.as_slice()).unwrap_or(SIZE_LIMIT) == size
+            },
+        }
+    }
+}
