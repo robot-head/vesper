@@ -1487,9 +1487,73 @@ fn argument_with(
     Arg { pass, value, root: 0, path: 0 }
 }
 
+// Where the receiver's words of a `SubSlice` instruction are: after the pool
+// entry and the argument count.
+const SLICE_PASS_WORD: u64 = 2;
+const SLICE_ROOT_WORD: u64 = 4;
+const SLICE_PATH_WORD: u64 = 5;
+
+fn same_path(in l: L, a: u64, b: u64) -> bool {
+    let left = l.program.path(a);
+    let right = l.program.path(b);
+    if left.n != right.n {
+        return false;
+    }
+    for k in 0..left.n {
+        if l.program.path_name(a, k) != l.program.path_name(b, k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn value_used_after(in l: L, at: u64, value: u32) -> bool {
+    for i in (at +% 1)..l.insts.len() {
+        if let Option::Some(inst) = l.insts.try_get(i) {
+            for k in inst.a..(inst.a +% inst.n) {
+                if l.operand_tags.try_get(k) == Option::Some(Tag::Value)
+                    && sop(in l, k) == widen_u64(value)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether an `inout` slice of the place `whole` names is still to be passed on,
+// as when a call takes several slices of one array.
+fn holds_inout_slice(in l: L, label: u32, whole: Arg) -> bool {
+    for i in 0..l.insts.len() {
+        if let Option::Some(inst) = l.insts.try_get(i) {
+            if inst.op == Op::Seq
+                && l.program.pool_row(sop(in l, inst.a)).label == label
+                && sop(in l, inst.a +% SLICE_PASS_WORD) == widen_u64(TyPass::Inout)
+                && sop(in l, inst.a +% SLICE_ROOT_WORD) == widen_u64(whole.root)
+                && same_path(in l, sop(in l, inst.a +% SLICE_PATH_WORD), whole.path)
+                && !value_used_after(in l, i, inst.dest)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
-    args.push(argument(inout l, ex.a, base_pass, 0, 0));
+    let mut whole = argument(inout l, ex.a, base_pass, 0, 0);
+    // Wasm shares an array's block between its copies, so an `inout` slice
+    // copies the array first. The slices one call takes must share that copy.
+    if !l.native_scalar_handlers
+        && base_pass == TyPass::Inout
+        && whole.root != 0
+        && holds_inout_slice(in l, l.seq_subslice_sym, whole)
+    {
+        whole.pass = TyPass::In;
+    }
+    args.push(whole);
     args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
     args.push(argument(inout l, index_ex.c, TyPass::Sink, 0, 0));
     emit_pool_args(inout l, Op::Seq, PoolKind::MakeSeq, l.seq_subslice_sym, in args, ex.s0, ex.s1)
@@ -4956,6 +5020,13 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
     let result = fresh(inout l);
     set_val(inout l, result, unit_ty);
     set_param(inout l, exit, result);
+    // Wasm copies the array for the view, so one view serves every step.
+    let shared_view = if array && !l.native_scalar_handlers {
+        let len = l.ctx.types.arity(each.source_ty);
+        Option::Some(array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty))
+    } else {
+        Option::None
+    };
     jump(inout l, l.cur_block, header, NONE32);
     l.cur_block = header;
     let loop_start = l.operands.len();
@@ -4963,7 +5034,10 @@ fn lower_element_loop(inout l: L, loop_: Ex, each: ElementStep) -> u32 {
     let at = read_slot(inout l, index, pos, u64_ty);
     let receiver = if array {
         let len = l.ctx.types.arity(each.source_ty);
-        let view = array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty);
+        let view = match shared_view {
+            Option::Some(view) => view,
+            Option::None => array_loop_view(inout l, each.source, len, elem_ty, pos, u64_ty),
+        };
         Arg { pass: TyPass::In, value: view, root: 0, path: 0 }
     } else {
         argument(inout l, each.source, TyPass::In, 0, 0)
