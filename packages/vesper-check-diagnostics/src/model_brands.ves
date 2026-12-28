@@ -154,6 +154,8 @@ struct Flow {
     // By a closure's value: the value itself. Values older than it are the ones
     // it can capture; a named function has none.
     marks: ChunkSeq[u32],
+    // Every value that has a signature.
+    callables: ChunkSeq[u32],
     // By function node: where its parameters' values and then its result's
     // start in `signature_values`, plus one.
     signatures: ChunkSeq[u32],
@@ -188,6 +190,7 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         closures: ChunkSeq::new[u32](),
         arities: ChunkSeq::new[u32](),
         marks: ChunkSeq::new[u32](),
+        callables: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
         signature_values: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u32](),
@@ -799,6 +802,7 @@ fn function_value(inout flow: Flow, in a: Ast, name: u32) -> u32 {
     record(inout flow.closures, value, wrapping_u32(first) +% 1);
     let count = list_len(in a, fn_node_at(in a, node).params);
     record(inout flow.arities, value, wrapping_u32(count));
+    flow.callables.push(value);
     value
 }
 
@@ -926,6 +930,7 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     record(inout flow.closures, result, first +% 1);
     record(inout flow.arities, result, wrapping_u32(count));
     record(inout flow.marks, result, result);
+    flow.callables.push(result);
     for i in 0..count {
         let p = param_at(in a, list_at(in a, n.a, i));
         let brands = if collection_kind_of_type(in a, p.ty) != 0 {
@@ -949,21 +954,21 @@ fn walk_closure(inout flow: Flow, in a: Ast, e: u32) -> u32 {
 }
 
 // A call of a local value: a closure or function value relates the values of
-// each call apart from every other, as its body relates its own.
+// each call apart from every other, as its body relates its own. A local that
+// may hold one of several relates them as each of those does.
 fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
     let n = expr_at(in a, e);
-    let known = recorded(in flow.closures.as_slice(), value);
-    let count = widen_u64(recorded(in flow.arities.as_slice(), value));
+    let count = list_len(in a, n.c);
     let mut values = ChunkSeq::new[u32]();
     values.resize(count, NO_SLOT);
     let mut starts = ChunkSeq::new[u32]();
     starts.resize(count, n.start);
     let mut ends = ChunkSeq::new[u32]();
     ends.resize(count, n.end);
-    for i in 0..list_len(in a, n.c) {
+    for i in 0..count {
         let argument = arg_at(in a, list_at(in a, n.c, i));
         let found = walk(inout flow, in a, argument.expr);
-        if i >= count || list_len(in a, argument.projections) != 0 {
+        if list_len(in a, argument.projections) != 0 {
             continue;
         }
         let at = expr_at(in a, argument.expr);
@@ -971,23 +976,31 @@ fn walk_local_call(inout flow: Flow, in a: Ast, e: u32, value: u32) -> u32 {
         let _ = starts.try_set(i, at.start);
         let _ = ends.try_set(i, at.end);
     }
-    if known == 0 {
-        return NO_SLOT;
-    }
-    let first = widen_u64(known -% 1);
-    let result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
-    values.push(result);
-    starts.push(n.start);
-    ends.push(n.end);
-    relate(inout flow, first, values.as_slice(), starts.as_slice(), ends.as_slice());
-    // What the closure captures stays one value across its calls.
-    for i in 0..values.len() {
-        let slot = signature_value(in flow, first +% i);
-        if captures(inout flow, slot, recorded(in flow.marks.as_slice(), value)) {
-            let start = starts.try_get(i).unwrap_or(n.start);
-            let end = ends.try_get(i).unwrap_or(n.end);
-            let found = values.try_get(i).unwrap_or(NO_SLOT);
-            let _ = join(inout flow, slot, found, start, end);
+    let mut result = NO_SLOT;
+    for c in 0..flow.callables.len() {
+        let callable = flow.callables.try_get(c).unwrap_or(NO_SLOT);
+        let arity = widen_u64(recorded(in flow.arities.as_slice(), callable));
+        if arity != count || root(inout flow, callable) != root(inout flow, value) {
+            continue;
+        }
+        if result == NO_SLOT {
+            result = new_slot(inout flow, Brands { first: UNBRANDED, second: UNBRANDED });
+            values.push(result);
+            starts.push(n.start);
+            ends.push(n.end);
+        }
+        let first = widen_u64(recorded(in flow.closures.as_slice(), callable) -% 1);
+        relate(inout flow, first, values.as_slice(), starts.as_slice(), ends.as_slice());
+        // What a closure captures stays one value across its calls.
+        let mark = recorded(in flow.marks.as_slice(), callable);
+        for i in 0..values.len() {
+            let slot = signature_value(in flow, first +% i);
+            if captures(inout flow, slot, mark) {
+                let start = starts.try_get(i).unwrap_or(n.start);
+                let end = ends.try_get(i).unwrap_or(n.end);
+                let found = values.try_get(i).unwrap_or(NO_SLOT);
+                let _ = join(inout flow, slot, found, start, end);
+            }
         }
     }
     result
