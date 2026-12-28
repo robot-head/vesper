@@ -78,6 +78,7 @@ use @vesper/ast::{
     WhereNode,
     ast_clone_in_heap,
     effects_at,
+    elaborate_model_brands,
     expr_at,
     find_local_trait_node,
     fn_node_at,
@@ -157,6 +158,7 @@ use @vesper/check-diagnostics::{
     option_try_plain_module,
     plain_move_fields,
     recheck_pact_bodies,
+    skip_diag_tail,
     source_params,
     struct_update_lowering_module,
     telemetry_injected_module,
@@ -1837,9 +1839,28 @@ fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -
                 return Option::None;
             },
         };
-        return typed_of_prepared(in source, in prepared, generators, inout code);
+        return typed_of_defaulted(in source, sink prepared, generators, inout code);
+    }
+    if !a.generic_type_defaults.is_empty() {
+        let prepared = ast_clone_in_heap(in a);
+        return typed_of_defaulted(in source, sink prepared, generators, inout code);
     }
     typed_of_prepared(in source, in a, generators, inout code)
+}
+
+// Types `a` with the arguments its types leave to their parameters' defaults
+// written out, as the front end does.
+fn typed_of_defaulted(
+    in source: Str,
+    sink a: Ast,
+    generators: bool,
+    inout code: u64,
+) -> Option[Typed] {
+    let mut filled = a;
+    if !filled.generic_type_defaults.is_empty() {
+        elaborate_model_brands(inout filled);
+    }
+    typed_of_prepared(in source, in filled, generators, inout code)
 }
 
 fn typed_of_prepared(
@@ -3207,7 +3228,7 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     match direct {
         CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
         CheckedFields::Declined(reason) => match checked_fields_deferred(in source) {
-            DeferredFields::CleanModule(m) => post_checks_module(sink m),
+            DeferredFields::CleanModule(m) => post_checks_module(sink m, source.len()),
             _ => CheckedFields::Declined(reason),
         },
     }
@@ -4077,7 +4098,7 @@ fn post_module_of_source(
     inout retry: bool,
 ) -> CheckedFields {
     let tensor = m.tensor;
-    let fields = post_module_for_graph(sink m, inout retry);
+    let fields = post_module_for_graph(sink m, source.len(), inout retry);
     match fields {
         CheckedFields::Declined(reason) => {
             if tensor {
@@ -4098,12 +4119,15 @@ fn post_module_of_source(
     }
 }
 
-// The post-checks over the module a clean front end typed. A row of a module
-// whose spans are not the source's (pass 2's instances, the tensor lowering)
-// is not relocated here: only a clean answer is carried over.
-pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
+// The post-checks over the module a clean front end typed. `source_len` is
+// that of the source the module's text begins with, or `NO_SOURCE`. A row of
+// a module whose spans are not the source's (the tensor lowering) is not
+// relocated here: only a clean answer is carried over. Of pass 2's module,
+// whose text is the source and then each instance's copy of its origin, the
+// rows inside the source are carried over too.
+pub fn post_checks_module(sink module: InjectedModule, source_len: u64) -> CheckedFields {
     let mut retry = false;
-    post_module_for_graph(sink module, inout retry)
+    post_module_for_graph(sink module, source_len, inout retry)
 }
 
 // The post-checks of `source`'s module. A generator frame's own slot found
@@ -4158,7 +4182,45 @@ fn moves_frame_slot(in rows: Slice[u8]) -> bool {
     false
 }
 
-fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> CheckedFields {
+// The `source_len` of a caller that keeps no row of pass 2's module.
+pub const NO_SOURCE: u64 = 0;
+
+// The rows of `fields` (a count, then each diagnostic) whose spans all lie in
+// the first `source_len` bytes, in the same layout.
+fn rows_in_source(in fields: Slice[u8], source_len: u64) -> (u64, ChunkSeq[u8]) {
+    let rows = fields.try_read_u64_le(0).unwrap_or(0);
+    let mut kept = ChunkSeq::new[u8]();
+    let mut count: u64 = 0;
+    let mut at = WORD_BYTES;
+    for _ in 0..rows {
+        let first = at;
+        // The code and the message, each a length then its bytes.
+        at = at +% WORD_BYTES +% fields.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES +% fields.try_read_u64_le(at).unwrap_or(0);
+        let mut inside = fields.try_read_u64_le(at +% WORD_BYTES).unwrap_or(0) <= source_len;
+        at = at +% WORD_BYTES +% WORD_BYTES;
+        let related = fields.try_read_u64_le(at).unwrap_or(0);
+        let mut label = at +% WORD_BYTES;
+        for _ in 0..related {
+            inside = inside
+                && fields.try_read_u64_le(label +% WORD_BYTES).unwrap_or(0) <= source_len;
+            label = label +% WORD_BYTES +% WORD_BYTES;
+            label = label +% WORD_BYTES +% fields.try_read_u64_le(label).unwrap_or(0);
+        }
+        skip_diag_tail(in fields, inout at);
+        if inside && at <= fields.len() {
+            kept.extend(in fields[first..at]);
+            count = count +% 1;
+        }
+    }
+    (count, kept)
+}
+
+fn post_module_for_graph(
+    sink module: InjectedModule,
+    source_len: u64,
+    inout retry: bool,
+) -> CheckedFields {
     let mut m = module;
     let lowered_generators = without_generated_bodies(inout m.module);
     let mut code = PRODUCED;
@@ -4176,6 +4238,13 @@ fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> Chec
     ) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 && m.second {
+                let (found, rows) = rows_in_source(in bytes.as_slice(), source_len);
+                if found != 0 {
+                    let mut kept = ChunkSeq::new[u8]();
+                    put_count(inout kept, found);
+                    kept.extend(in rows.as_slice());
+                    return CheckedFields::Fields(found, kept);
+                }
                 // The first rows' text says what the instances' checks found.
                 let mut why = ChunkSeq::new[u8]();
                 why.extend(in REASON_MONOMORPHIZED.as_bytes());
