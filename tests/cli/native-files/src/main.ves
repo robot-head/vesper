@@ -1,15 +1,16 @@
 // A manifest's `vasm`, `objects` and `c_sources` put native code into a program
 // whether or not a call reaches it, so the package's `capability_ceiling` needs
-// an `Ffi[...]` entry for them and `forbid_unsafe_ffi` refuses them (§5.4). Their
-// names cannot start like a compiler's options. The build reads a manifest as
-// `check` does: a table inside a string is text. `build --lib` and
-// `emit --emit object` refuse a package that `check` refuses. An effect row that
-// names a foreign capability past the package's ceiling, or past the `effects`
-// of a dependency on it, is refused too (§11.2). A name for a foreign capability
-// means what the row's module declares or imports, also through an effect-row
-// alias or in a function that a sugar writes, a test block of a dependency is not
-// part of the program, and an optional dependency that is off grants nothing and
-// takes nothing. `forbid_unsafe_ffi` refuses one that the ceiling lists.
+// an `Ffi[...]` entry for them and `forbid_unsafe_ffi` refuses them (§5.4).
+// Their names cannot start like a compiler's options. The build reads a
+// manifest as `check` does: a table inside a string is text. `build --lib` and
+// `emit --emit object` refuse a package that `check` refuses. An effect row
+// that names a foreign capability past the package's ceiling, or past the
+// `effects` of a dependency on it or on a package above it, is refused too
+// (§11.2). A name for a foreign capability means what the row's module declares
+// or imports, also through an effect-row alias or in a function that a sugar
+// writes, a test block of a dependency is not part of the program, and an
+// optional dependency that is off grants nothing and takes nothing.
+// `forbid_unsafe_ffi` refuses one that the ceiling lists.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-std/sugar::guard;
@@ -21,6 +22,7 @@ const ARG_VESPER: Str = "VESPER";
 // The host's program path, which the linker needs.
 const ARG_PATH: Str = "PATH";
 const CHECK: Str = "check app";
+const TEST: Str = "test app";
 const BUILD: Str = "build app -o program";
 const BUILD_LIBRARY: Str = "build --lib dep -o library.o --simple";
 const EMIT_OBJECT: Str = "emit app --emit object -o app.o";
@@ -73,9 +75,13 @@ const SUGAR_TEMPLATE: Str = "use @probe/dep::{inherit, one};\n\ninherit unused {
 const FORBIDS_ITS_CEILING: Str = "forbid_unsafe_ffi = true\ncapability_ceiling = [\"Ffi[Nat]\"]\n";
 const OWN_PATH: Str = "use @probe/dep::one;\n\npub capability Fs = Ffi[Os];\n\nfn unused() eff [self::Fs] {}";
 const DEP_PATH: Str = "use @probe/dep::one;\n\nfn unused() eff [@probe/dep::Fs] {}";
+const TESTED_ROW: Str = "use @probe/dep::one;\n\ntest {\n    use @probe/dep::Fs;\n\n    fn helper() eff [Fs] {}\n\n    @test\n    fn passes() -> bool {\n        one() == 1\n    }\n}";
 const TEST_HELPER: Str = "pub fn one() -> i32 {\n    1\n}\n\ntest {\n    fn helper() eff [Ffi[nat]] {}\n}\n";
 // The application reaches the dependency through `mid`.
 const APP_WITH_OPTION: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\", effects = [], optional = true }\n\"@probe/mid\" = { version = \"^0.1\", path = \"../mid\" }\n";
+const GRANTS_MID: Str = "[package]\nname = \"@probe/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/mid\" = { version = \"^0.1\", path = \"../mid\", effects = [";
+const NOTHING: Str = "] }\n";
+const FOREIGN_NAT: Str = "\"Ffi[nat]\"] }\n";
 const APP_OF_MID: Str = "use @probe/mid::two;\n\npub fn main() -> u64 {\n    if two() == 2 { 0 } else { 1 }\n}\n";
 const MID_MANIFEST: Str = "[package]\nname = \"@probe/mid\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@probe/dep\" = { version = \"^0.1\", path = \"../dep\" }\n";
 const MID: Str = "use @probe/dep::one;\n\npub fn two() -> i32 {\n    one() +% 1\n}\n";
@@ -230,6 +236,11 @@ fn rows(in compiler: Str, in dir: Str) -> bool
     ok = exits(in compiler, in dir, in BUILD, true) && ok;
     application(in dir, in APP_CAPABILITY, in "", in theirs.as_str());
     ok = exits(in compiler, in dir, in BUILD, false) && ok;
+    let tested = both(in TESTED_ROW, in APP_TAIL);
+    application(in dir, in APP_CAPABILITY, in "", in tested.as_str());
+    ok = exits(in compiler, in dir, in TEST, false) && ok;
+    application(in dir, in DEP_CAPABILITY, in "", in tested.as_str());
+    ok = exits(in compiler, in dir, in TEST, true) && ok;
     ok = indirect_rows(in compiler, in dir) && ok;
 
     write(in join(in dir, in "dep/sys/nat.vsys").as_str(), in MODULE.as_bytes());
@@ -244,6 +255,25 @@ fn rows(in compiler: Str, in dir: Str) -> bool
     write(in join(in dir, in "app/Loom.toml").as_str(), in APP_WITH_OPTION.as_bytes());
     write(in join(in dir, in "app/src/main.ves").as_str(), in APP_OF_MID.as_bytes());
     dependency(in dir, in "", in LIBRARY, in DECLARED_CALL);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    below(in compiler, in dir) && ok
+}
+
+// What the application grants `mid` bounds what `mid`'s dependency brings: a row
+// or a source file.
+fn below(in compiler: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let manifest = join(in dir, in "app/Loom.toml");
+    write(in manifest.as_str(), in both(in GRANTS_MID, in NOTHING).as_bytes());
+    let mut ok = exits(in compiler, in dir, in CHECK, false);
+    write(in manifest.as_str(), in both(in GRANTS_MID, in FOREIGN_NAT).as_bytes());
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    dependency(in dir, in "", in both(in BARE_LIBRARY, in C_SOURCES).as_str(), in DEP);
+    ok = exits(in compiler, in dir, in CHECK, true) && ok;
+    write(in manifest.as_str(), in both(in GRANTS_MID, in NOTHING).as_bytes());
+    ok = exits(in compiler, in dir, in CHECK, false) && ok;
+    ok = exits(in compiler, in dir, in BUILD, false) && ok;
+    dependency(in dir, in "", in "", in DEP);
     exits(in compiler, in dir, in CHECK, true) && ok
 }
 

@@ -56,6 +56,10 @@ const COLON: u8 = 58;
 const OPEN_BYTE: u8 = 91;
 const CLOSE_BYTE: u8 = 93;
 const MODALITY: Str = "@";
+const DYNAMIC_WORD: Str = "dyn";
+const CALLED: Str = "Fn";
+const CALLED_MUT: Str = "FnMut";
+const CALLED_ONCE: Str = "FnOnce";
 
 // A list of capabilities that bounds a package's rows.
 pub struct Bound {
@@ -752,10 +756,18 @@ pub fn import_items(
     };
     let spans = spans.as_slice();
     let mut depth: u64 = 0;
+    // The depth of the module's items, which a test block can hold too.
+    let mut items_at: u64 = 0;
     // Where the item starts, in an item.
     let mut start: Option[u64] = Option::None;
     for i in 0..spans.len() / SPAN {
-        if depth == 0 && is_token(in text, in spans, i, in USE_WORD) {
+        if depth == 0 {
+            let test = is_token(in text, in spans, i, in TEST_WORD)
+                && is_token(in text, in spans, i +% 1, in BLOCK);
+            let in_test = test || items_at != 0 && is_token(in text, in spans, i, in BLOCK);
+            items_at = if in_test { 1 } else { 0 };
+        }
+        if depth == items_at && is_token(in text, in spans, i, in USE_WORD) {
             let public = i != 0 && is_token(in text, in spans, i -% 1, in PUBLIC_WORD);
             start = spans.try_get((if public { i -% 1 } else { i }) *% SPAN);
         }
@@ -859,12 +871,15 @@ fn listed(
             continue;
         }
         let own = entry[leaf(in entry)..entry.len()];
-        if own.eq(in name) {
-            return true;
-        }
-        if !module.eq(in AMBIGUOUS.as_bytes())
-            && entry_stands_for(in names, in packages, in own).as_slice().eq(in module)
-        {
+        let meaning = entry_stands_for(in names, in packages, in own);
+        let meaning = meaning.as_slice();
+        // An entry of unknown meaning lists the rows that write its name.
+        let unknown = meaning.is_empty() || meaning.eq(in AMBIGUOUS.as_bytes());
+        if unknown || module.eq(in AMBIGUOUS.as_bytes()) {
+            if own.eq(in name) {
+                return true;
+            }
+        } else if meaning.eq(in module) {
             return true;
         }
     }
@@ -907,11 +922,28 @@ fn closes(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
 }
 
 // Whether token `index` starts a function type, which has a list or a modality
-// where a declaration has its name.
+// where a declaration has its name, or is the trait of a function object's type.
 fn starts_type(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
-    is_token(in text, in spans, index, in FUNCTION_WORD)
-        && (is_token(in text, in spans, index +% 1, in "(")
-            || is_token(in text, in spans, index +% 1, in MODALITY))
+    let list = is_token(in text, in spans, index +% 1, in "(");
+    if is_token(in text, in spans, index, in FUNCTION_WORD) {
+        return list || is_token(in text, in spans, index +% 1, in MODALITY);
+    }
+    list
+        && index != 0
+        && (is_token(in text, in spans, index -% 1, in DYNAMIC_WORD)
+            || is_token(in text, in spans, index -% 1, in PATH))
+        && (is_token(in text, in spans, index, in CALLED)
+            || is_token(in text, in spans, index, in CALLED_MUT)
+            || is_token(in text, in spans, index, in CALLED_ONCE))
+}
+
+// Whether the row at token `index` is an argument of a type or what a row
+// parameter stands for when it has none.
+fn is_argument(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
+    index != 0
+        && (is_token(in text, in spans, index -% 1, in OPEN)
+            || is_token(in text, in spans, index -% 1, in COMMA)
+            || is_token(in text, in spans, index -% 1, in ASSIGN))
 }
 
 // Whether a function type written before token `index` cannot go on past it.
@@ -983,8 +1015,8 @@ fn beyond_row(
 // The first capability that the effect row of a function in `text`, module
 // `scope`, names and `entries` do not list, as a manifest lists it; empty when
 // there is none. The names in `entries` are those of `packages`. The row of a
-// function type does not count: calling such a value takes the capability in the
-// caller's own row. Test blocks count when `tests`. Templates wrote the parts
+// function type or a type's argument does not count: calling such a value takes
+// the capability in the caller's own row. Test blocks count when `tests`. Templates wrote the parts
 // `written` of `text`.
 pub fn beyond(
     in text: Slice[u8],
@@ -1024,6 +1056,9 @@ pub fn beyond(
         {
             if types.try_get(types.len() -% 1) == Option::Some(depth) {
                 types.truncate(types.len() -% 1);
+                continue;
+            }
+            if is_argument(in text, in spans, i) {
                 continue;
             }
             let row = expanded_entries(in text, in spans, i +% 2, in aliases.as_slice());
@@ -1109,6 +1144,7 @@ test {
         reported(in renamed, in "").as_slice().eq(in "Pure".as_bytes())
             && !allowed(in twice, in "Ffi[os]")
             && allowed(in twice, in "Fs")
+            && !allowed(in "fn a() eff [Ffi] {}", in "Alloc")
     }
 
     // Packages 0 and 1 give `Fs` different meanings, and module 2 of package 0
@@ -1296,8 +1332,13 @@ test {
 
     // Whether module 7 with `text` imports `expected`.
     fn imports_are(in text: Str, in expected: Str) -> bool {
+        imports_with(in text, false, in expected)
+    }
+
+    // The same, with the module's test blocks when `tests`.
+    fn imports_with(in text: Str, tests: bool, in expected: Str) -> bool {
         let mut found = ChunkSeq::new[ImportItems]();
-        import_items(in text.as_bytes(), false, 7, in no_templates().as_slice(), inout found);
+        import_items(in text.as_bytes(), tests, 7, in no_templates().as_slice(), inout found);
         let mut all = ChunkSeq::new[u8]();
         for items in found {
             all.extend(in items.text.as_slice());
@@ -1307,7 +1348,10 @@ test {
 
     fn test_import_items() -> bool {
         let text = "// use a::b;\npub use self::{A as B};\nfn f() { use }\nuse @x/y::c;\n";
+        let tested = "test { use a::b; fn f() { use } }\nuse c::d;\nfn g() { use }\n";
         imports_are(in text, in "pub use self::{A as B};\nuse @x/y::c;\n")
+            && imports_with(in tested, true, in "use a::b;\nuse c::d;\n")
+            && imports_with(in tested, false, in "use c::d;\n")
             && imports_are(
                 in "fn f() eff [x: @a/b-c::Fs, Fs, self::m::Fs@exact] {}",
                 in "use @a/b-c::Fs as Row__path_7_15;\nuse self::m::Fs as Row__path_7_31;\n",
@@ -1355,6 +1399,15 @@ test {
             && allowed(in "fn a(f: fn @copy + portable(u64) eff [Ffi[os]]) {}", in "")
             && !allowed(in "fn a(f: fn @copy() -> u64) -> u64 eff [Ffi[os]] { 0 }", in "")
             && !allowed(in "fn a(f: fn() -> u64) -> u64 eff [Ffi[os]] { 0 }", in "")
+            && allowed(in "fn a(in f: dyn Fn() eff [Ffi]) {}", in "")
+            && allowed(in "fn a(f: Box[dyn FnMut(u64) -> u64 eff [Ffi]]) {}", in "")
+            && allowed(in "fn a(f: Box[dyn self::m::FnOnce() eff [Ffi]]) {}", in "")
+            && !allowed(in "fn a(in f: dyn Fn()) eff [Ffi] {}", in "")
+            && allowed(
+                in "fn a[e: eff = eff [Ffi]](t: Task[u64, eff [Ffi]], u: Own[eff [Ffi]]) {}",
+                in "",
+            )
+            && !allowed(in "fn a(t: Task[u64, eff [Fail]]) eff [Ffi] {}", in "")
             && !allowed(in "fn a() { let g: fn() = b; }\nfn b() eff [Ffi[os]] {}", in "")
     }
 
