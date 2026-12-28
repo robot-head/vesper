@@ -2928,8 +2928,10 @@ fn match_value(
     let mut no_arm = nothing;
     let mut have_yes = false;
     let mut have_no = false;
-    // The condition of `Some(x) if c => ..`, which only `_` or a name may follow.
+    // The condition of a guarded first arm, which only `_` or a name may follow, and
+    // whether that arm takes the first variant (`Some`, `Ok`) or the second.
     let mut guard = none();
+    let mut guarded_first = true;
     for i in 0..MATCH_ARMS {
         let at = i *% MATCH_ARM_WORDS;
         let pat = list_at(in a, e.b, at);
@@ -2957,6 +2959,9 @@ fn match_value(
                 }
             },
         };
+        if i == 0 && guard != none() {
+            guarded_first = arm.first;
+        }
         if arm.first && !have_yes {
             yes_arm = arm;
             have_yes = true;
@@ -2992,19 +2997,24 @@ fn match_value(
     {
         return unknown();
     }
-    let some_body = yes_arm.body;
-    let none_body = no_arm.body;
+    // The arm tried first runs where its variant holds and its guard passes; the other
+    // runs everywhere else.
+    let tried = if guarded_first { yes_arm } else { no_arm };
+    let other = if guarded_first { no_arm } else { yes_arm };
+    let tried_item = if guarded_first { item } else { failure };
+    let other_item = if guarded_first { failure } else { item };
+    let variant = if guarded_first { wire } else { opposite(wire) };
     let outer = fr.reach;
     let before_locals = copy_locals(in fr.locals);
-    fr.reach = match lit_and(inout p.ctx, outer, wire) {
+    fr.reach = match lit_and(inout p.ctx, outer, variant) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if yes_arm.bound != none() {
-        disown(inout p, yes_arm.bound);
-        fr.locals.push(Local { name: yes_arm.bound, val: item });
+    if tried.bound != none() {
+        disown(inout p, tried.bound);
+        fr.locals.push(Local { name: tried.bound, val: tried_item });
     }
-    let mut full = wire;
+    let mut full = variant;
     if guard != none() {
         let held = copy_locals(in fr.locals);
         let test = evaluate(in a, inout p, inout fr, in entry, guard, shape(KIND_BOOL, 1), depth);
@@ -3014,7 +3024,7 @@ fn match_value(
         }
         full = match term_of(in p, test) {
             Option::Some(t) => match t.bits.try_get(0) {
-                Option::Some(w) => match lit_and(inout p.ctx, wire, w) {
+                Option::Some(w) => match lit_and(inout p.ctx, variant, w) {
                     Option::Some(v) => v,
                     Option::None => return unknown(),
                 },
@@ -3027,22 +3037,22 @@ fn match_value(
             Option::None => return unknown(),
         };
     }
-    let yes = evaluate(in a, inout p, inout fr, in entry, some_body, want, depth);
+    let taken = evaluate(in a, inout p, inout fr, in entry, tried.body, want, depth);
     fr.locals.truncate(before_locals.len());
-    let reach_yes = fr.reach;
-    let locals_yes = copy_locals(in fr.locals);
+    let reach_taken = fr.reach;
+    let locals_taken = copy_locals(in fr.locals);
     restore(inout fr.locals, in before_locals);
     fr.reach = match lit_and(inout p.ctx, outer, opposite(full)) {
         Option::Some(v) => v,
         Option::None => return unknown(),
     };
-    if no_arm.bound != none() {
-        disown(inout p, no_arm.bound);
-        fr.locals.push(Local { name: no_arm.bound, val: failure });
+    if other.bound != none() {
+        disown(inout p, other.bound);
+        fr.locals.push(Local { name: other.bound, val: other_item });
     }
-    let no = evaluate(in a, inout p, inout fr, in entry, none_body, want, depth);
+    let fallen = evaluate(in a, inout p, inout fr, in entry, other.body, want, depth);
     fr.locals.truncate(before_locals.len());
-    join_paths(inout p, inout fr, in locals_yes, reach_yes, full, yes, no)
+    join_paths(inout p, inout fr, in locals_taken, reach_taken, full, taken, fallen)
 }
 
 // `match` over an integer: literal arms tried in order, then `_` or a name. `value` is the
