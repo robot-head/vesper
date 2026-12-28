@@ -300,6 +300,7 @@ use self::gate_diagnostic::{
     gate_message,
     needs_contract_check,
 };
+use self::generator_plain::plain_generators;
 use self::generators::{
     BorrowedCapture,
     ConstructorRefusal,
@@ -869,6 +870,10 @@ struct Diags {
     // Only a caller that runs the native ownership pass on this same graph
     // can defer an unsupported ownership walk after core typing.
     native_ownership: bool,
+    // Leave the moves in generator frames to the check of their plain form.
+    skip_generator_moves: bool,
+    // The ownership proof declined at a move in a generator frame.
+    generator_move: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -901,6 +906,8 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         native_ownership: false,
+        skip_generator_moves: false,
+        generator_move: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -4705,6 +4712,74 @@ pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8
         }
     }
     Option::None
+}
+
+// `checked` of a caller's source. The proof cannot follow every move through the
+// state machine a generator lowers to: such a generator is proven on its plain
+// form (`plain_generators`), and everything else on the lowered module.
+fn checked_source(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let deferred = d.defer_world;
+    let reason = checked(in source, inout d);
+    if !d.generator_move || reason.is_empty() {
+        return reason;
+    }
+    let Option::Some(plain) = plain_generators(in source) else {
+        return reason;
+    };
+    let mut rest = diags_new();
+    rest.defer_world = deferred;
+    rest.skip_generator_moves = true;
+    let rest_reason = checked(in source, inout rest);
+    if !found_nothing(in rest_reason, in rest) {
+        return reason;
+    }
+    let mut bodies = diags_new();
+    bodies.defer_world = deferred;
+    let bodies_reason = checked(in plain.as_str(), inout bodies);
+    if found_nothing(in bodies_reason, in bodies) {
+        d = rest;
+        return rest_reason;
+    }
+    if bodies_reason.is_empty() && only_move_rows(in bodies) {
+        d = bodies;
+        return bodies_reason;
+    }
+    reason
+}
+
+// The diagnostics of the moves that the plain form of `source`'s generators
+// reports, when it reports moves and nothing else.
+pub fn plain_move_fields(in source: Str) -> Option[CheckedFields] {
+    let plain = plain_generators(in source)?;
+    let mut d = diags_new();
+    let reason = checked(in plain.as_str(), inout d);
+    if !reason.is_empty() || !only_move_rows(in d) {
+        return Option::None;
+    }
+    Option::Some(fields_of(sink reason, in d))
+}
+
+// Whether a check ran to the end and reported no diagnostic.
+fn found_nothing(in reason: ChunkSeq[u8], in d: Diags) -> bool {
+    d.rows.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && (reason.is_empty() || is_clean_decline(in reason.as_slice()))
+}
+
+// Whether every diagnostic is one of a move: a use of a moved value, or a move
+// a loop repeats.
+fn only_move_rows(in d: Diags) -> bool {
+    if d.rows.is_empty() || d.unported || d.unhandled {
+        return false;
+    }
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if !code_is(in d, row, MOVED_CODE) && !code_is(in d, row, LOOP_MOVE_CODE) {
+            return false;
+        }
+    }
+    true
 }
 
 // `check::check(source).diagnostics` into `d`, or the reason the chain
@@ -8784,6 +8859,7 @@ fn typed_checks(
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
                 next.native_ownership = d.native_ownership;
+                next.skip_generator_moves = d.skip_generator_moves;
                 next.tensor_lowered = d.tensor_lowered;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
@@ -8822,6 +8898,7 @@ fn typed_checks(
                     )
                 };
                 let first_round = replace(inout d, sink next);
+                d.generator_move = d.generator_move || first_round.generator_move;
                 return answer;
             },
             Option::None => (),
@@ -8976,6 +9053,8 @@ fn typed_checks(
         generated_from,
         loop_after,
         in source.as_bytes(),
+        d.skip_generator_moves,
+        inout d.generator_move,
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
@@ -9336,6 +9415,7 @@ fn pass1_ownership_rows(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, NONE64);
+    let mut generator_move = false;
     let mut declined_expr = NONE32;
     let ownership = maybe_ownership_error(
         inout ck,
@@ -9346,6 +9426,8 @@ fn pass1_ownership_rows(
         widen_u64(source.len()),
         loop_after,
         in source.as_bytes(),
+        false,
+        inout generator_move,
     );
     if !ownership.is_empty() || unwinds.is_empty() {
         return false;
@@ -9400,7 +9482,7 @@ fn put_line_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64)
 // `declined <reason>`.
 pub fn checked_diagnostics(in source: Str) -> ChunkSeq[u64] {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     diagnostics_answer(in reason, in d)
 }
 
@@ -9509,7 +9591,7 @@ fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
 // the front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     fields_of(sink reason, in d)
 }
 
@@ -9532,7 +9614,7 @@ pub enum DeferredFields {
 pub fn checked_fields_deferred(in source: Str) -> DeferredFields {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     deferred_of(sink reason, sink d)
 }
 
@@ -9650,7 +9732,7 @@ fn resolved_markers(in d: Diags, length: u64) -> ChunkSeq[u64] {
 pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64]) {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     let markers = resolved_markers(in d, source.len());
     (deferred_of(sink reason, sink d), markers)
 }

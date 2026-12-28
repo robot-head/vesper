@@ -182,6 +182,8 @@ const SOURCE_SLASH: u8 = 47;
 const SOURCE_EQUALS: u8 = 61;
 const SOURCE_ARROW_HEAD: u8 = 62;
 const SOURCE_STAR: u8 = 42;
+// How the lowering names a generator's frame and its `next`.
+const FRAME_FUNCTION_PREFIX: Str = "_generator_frame_";
 // What stands before the name a `let` binds.
 const BINDS_AFTER_LET: Str = "let ";
 const BINDS_AFTER_MUT: Str = "mut ";
@@ -8629,6 +8631,46 @@ fn generator_move_finding(
     true
 }
 
+// Whether a place rooted at the binding `name` is assigned in `start..end`.
+fn assigned_between(in ck: Ck, name: u32, start: u64, end: u64) -> bool {
+    let mut inside = ck.inside(start, end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
+        let one = ck.ex(wrapping_u32(i));
+        if (one.kind == E_ASSIGN || one.kind == E_ARRAY_WRITE)
+            && one.start >= start
+            && one.end <= end
+            && place_root(in ck, one.x) == name
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether expression `e` lies in the `next` of a generator's frame, the state
+// machine a generator body lowers to.
+fn in_generator_frame(inout ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    let prefix = FRAME_FUNCTION_PREFIX.as_bytes();
+    let mut name = take_vector[u8](inout ck.work.bytes);
+    let mut framed = false;
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if f.start <= ex.start && ex.end <= f.end && f.signature != NONE32 {
+                name.clear();
+                ck.ctx.names.write(ck.fsig(f.signature).name, inout name);
+                let mut same = name.len() >= prefix.len();
+                for k in 0..prefix.len() {
+                    same = same && name.try_get(k) == prefix.try_get(k);
+                }
+                framed = framed || same;
+            }
+        }
+    }
+    return_vector[u8](inout ck.work.bytes, sink name);
+    framed
+}
+
 // Whether a checked body may hold an ownership error core typing does
 // not write. `user[i]` marks `params[i]` as a parameter of the source. A
 // function from `generated` on is a generated stub (a bound stub of the
@@ -8642,6 +8684,8 @@ pub fn maybe_ownership_error(
     generated: u64,
     after: u64,
     in source: Slice[u8],
+    skip_generator_moves: bool,
+    inout generator_move: bool,
 ) -> Str {
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
@@ -9165,9 +9209,19 @@ pub fn maybe_ownership_error(
             if borrowed_move_out(inout ck, in user, in spans, e, root, matched, inout found) {
                 continue;
             }
+            let framed = in_generator_frame(inout ck, e);
+            // `checked_source` proves these moves on the generator's plain form. A
+            // frame cannot yet hold a place that is moved and given a new value.
+            if framed && skip_generator_moves {
+                let (lo, hi) = function_at(in spans, ck.ex(e).start);
+                if !assigned_between(in ck, root, lo, hi) {
+                    continue;
+                }
+            }
             if generator_move_finding(inout ck, in source, e, root, inout found) {
                 continue;
             }
+            generator_move = framed;
             declined_expr = e;
             return OWNERSHIP_MOVE;
         }
