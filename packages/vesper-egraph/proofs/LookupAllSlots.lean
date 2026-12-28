@@ -165,6 +165,7 @@ theorem managed_row (r : LexerRun) (reader : SymbolReader) (calls : SymbolCalls)
       rw [symbol_write]
       cases r.classify <;> cases named_kind k <;> rfl
   rw [committed]
+  dsimp only
   split
   · have post : Managed tag.2 (t.kind.size+1) :=
       managed_symbol reader calls base written _ r.src p pair.2 word k saved bound

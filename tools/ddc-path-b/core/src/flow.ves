@@ -1,0 +1,266 @@
+// Direct control flow for lexical blocks, pattern matches, propagation and
+// Fail handlers. A call tests the fault flag before reading its result.
+// An unmatched fault continues at the next outer handler in the same frame.
+use self::catalog::TUPLE;
+use self::branch::{Branch, capture, common, finish, hint, mark};
+use self::expr::expr;
+use self::frame::{Frame, Handler, Val, diverges, never, reject, unit, val};
+use self::gen::{Gen, IO_FAULT, USER_FAULT};
+use self::pattern::pattern;
+use self::text::begins;
+use self::tree::{BIND, CONSTRUCTOR, DEFER, EITHER, GUARD, Node};
+use self::types::{element, unknown};
+
+const HANDLER_ARMS: u64 = 2;
+const RAISE_ARGS: u64 = 2;
+
+fn fallback(inout g: Gen, inout f: Frame, test: u64, id: u64) {
+    f.line(g.one(in "if(!($)){", test));
+    let ty = g.lit(in TUPLE);
+    expr(inout g, inout f, id, ty);
+    f.line(g.lit(in "}"));
+}
+
+pub fn block(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let pos = f.locals.len();
+    let mut last = unit(inout g);
+    for i in 0..x.items.len {
+        if !g.db.lex.good() {
+            break;
+        }
+        let id = g.db.get(x.items, i);
+        let s = g.t.node(id);
+        last = unit(inout g);
+        if s.kind == BIND {
+            let t = if s.key == 0 {
+                0
+            } else {
+                f.named(inout g, s.key)
+            };
+            let mut v = expr(inout g, inout f, s.b, t);
+            if !unknown(in g.db, t) && t != v.ty {
+                let cast = f.value(inout g, v, t);
+                v = f.temp(inout g, t, cast);
+            }
+            if s.c != 0 {
+                let test = pattern(inout g, inout f, s.a, v, false);
+                fallback(inout g, inout f, test, s.c);
+            }
+            pattern(inout g, inout f, s.a, v, true);
+        } else if s.kind == GUARD {
+            let boolean = g.lit(in "bool");
+            let test = expr(inout g, inout f, s.a, boolean);
+            fallback(inout g, inout f, test.c, s.b);
+        } else if s.kind == DEFER {
+            g.fail(in "defer is outside the bootstrap subset", 0);
+        } else {
+            let v = expr(inout g, inout f, id, 0);
+            if diverges(in g, v) {
+                last = v;
+            }
+        }
+    }
+    if x.a != 0 {
+        last = expr(inout g, inout f, x.a, want);
+    }
+    f.leave(pos);
+    last
+}
+
+pub fn choose(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let c = g.t.node(x.a);
+    let ty = if c.a == 0 { g.lit(in "bool") } else { 0 };
+    let v = expr(inout g, inout f, c.b, ty);
+    let test = if c.a == 0 {
+        v.c
+    } else {
+        pattern(inout g, inout f, c.a, v, false)
+    };
+    let start = mark(in f);
+    if c.a != 0 {
+        pattern(inout g, inout f, c.a, v, true);
+    }
+    let then_value = expr(inout g, inout f, x.b, want);
+    let yes = capture(inout g, inout f, start, then_value, false);
+    let mut result_place = unit(inout g);
+    if x.c != 0 {
+        let t = hint(inout g, want, then_value);
+        let other = expr(inout g, inout f, x.c, t);
+        let no = capture(inout g, inout f, start, other, false);
+        result_place = common(inout g, inout f, want, then_value, other);
+        f.line(g.one(in "if($){", test));
+        finish(inout g, inout f, yes, result_place);
+        f.line(g.lit(in "}else{"));
+        finish(inout g, inout f, no, result_place);
+    } else {
+        f.line(g.one(in "if($){", test));
+        finish(inout g, inout f, yes, result_place);
+    }
+    f.line(g.lit(in "}"));
+    result_place
+}
+
+fn match_case(inout g: Gen, inout f: Frame, v: Val, p: u64, arm: Node, want: u64) -> Branch {
+    let start = mark(in f);
+    let check = pattern(inout g, inout f, p, v, false);
+    f.line(g.one(in "if($){", check));
+    pattern(inout g, inout f, p, v, true);
+    if arm.b != 0 {
+        let ty = g.lit(in "bool");
+        let test = expr(inout g, inout f, arm.b, ty);
+        f.line(g.one(in "if($){", test.c));
+    }
+    let value = expr(inout g, inout f, arm.c, want);
+    capture(inout g, inout f, start, value, arm.b != 0)
+}
+
+pub fn matching(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    let v = expr(inout g, inout f, x.a, 0);
+    let mut cases = ChunkSeq::new[Branch]();
+    let mut t = want;
+    let mut live = false;
+    for i in 0..x.items.len {
+        let arm = g.t.node(g.db.get(x.items, i));
+        let pat = g.t.node(arm.a);
+        let count = if pat.kind == EITHER { pat.items.len } else { 1 };
+        for j in 0..count {
+            let p = if pat.kind == EITHER {
+                g.db.get(pat.items, j)
+            } else {
+                arm.a
+            };
+            let b = match_case(inout g, inout f, v, p, arm, t);
+            t = hint(inout g, t, b.value);
+            if !diverges(in g, b.value) {
+                live = true;
+            }
+            cases.push(b);
+        }
+    }
+    let result_place = if live {
+        f.zero(inout g, t)
+    } else {
+        never(inout g)
+    };
+    let done = f.fresh(inout g);
+    for i in 0..cases.len() {
+        if let Option::Some(b) = cases.try_get(i) {
+            finish(inout g, inout f, b, result_place);
+            f.line(g.one(in "goto $;", done));
+            if b.guarded {
+                f.line(g.lit(in "}"));
+            }
+            f.line(g.lit(in "}"));
+        }
+    }
+    f.line(g.one(in "v_panic(\"unmatched value\");\n$:;", done));
+    result_place
+}
+
+pub fn propagate(inout g: Gen, inout f: Frame, id: u64) -> Val {
+    let v = expr(inout g, inout f, id, 0);
+    let ret = f.ret;
+    let ct = g.ctype(ret);
+    let inner = element(inout g.db, v.ty);
+    if g.db.is(v.ty, in "Option") && g.db.is(ret, in "Option") {
+        f.line(g.two(in "if(!$.tag)return ($){0};", v.c, ct));
+        return val(inner, g.one(in "$.value.c1.f0", v.c));
+    }
+    if g.db.is(v.ty, in "Result") && g.db.is(ret, in "Result") {
+        let err = f.zero(inout g, ret);
+        f.line(g.two(in "if($.tag){$.tag=1;", v.c, err.c));
+        f.line(g.three(in "$.value.c1.f0=$.value.c1.f0;return $;}", err.c, v.c, err.c));
+        return val(inner, g.one(in "$.value.c0.f0", v.c));
+    }
+    if g.db.is(v.ty, in "Result") {
+        let error = g.db.arg(v.ty, 1);
+        let fault = g.fault_id(error);
+        let mut handled = g.db.locate(f.failures, error) < f.failures.len;
+        for h in f.handlers.as_slice() {
+            if h.fault == fault {
+                handled = true;
+            }
+        }
+        if handled {
+            f.line(g.one(in "if($.tag){", v.c));
+            let place = g.one(in "$.value.c1.f0", v.c);
+            if g.eq(fault, in IO_FAULT) {
+                f.line(g.two(in "v_io_kind=$.f0;v_io_os=$.f1;v_fault=V_IO;", place, place));
+            } else {
+                f.line(g.three(in "v_raise($,&$,sizeof($));", fault, place, place));
+            }
+            f.fault(inout g);
+            f.line(g.lit(in "}"));
+            return val(inner, g.one(in "$.value.c0.f0", v.c));
+        }
+    }
+    reject(inout g, in "cannot propagate from current function", v.ty)
+}
+
+fn failure(inout g: Gen, inout f: Frame, arm: Node, ty: u64, fault: u64, want: u64) -> Branch {
+    let start = mark(in f);
+    let caught = f.zero(inout g, ty);
+    if g.eq(fault, in IO_FAULT) {
+        f.line(g.two(in "$.f0=v_io_kind;$.f1=v_io_os;", caught.c, caught.c));
+    }
+    let code = g.db.lex.n.text(fault);
+    if begins(in code.as_str(), in USER_FAULT) {
+        f.line(g.two(in "v_recover(&$,sizeof($));", caught.c, caught.c));
+    }
+    f.line(g.lit(in "v_fault=0;"));
+    let p = g.db.get(g.t.node(arm.a).items, 0);
+    pattern(inout g, inout f, p, caught, true);
+    let v = expr(inout g, inout f, arm.c, want);
+    capture(inout g, inout f, start, v, false)
+}
+
+pub fn handler(inout g: Gen, inout f: Frame, x: Node, want: u64) -> Val {
+    if !g.db.is(x.key, in "Fail") || x.items.len > HANDLER_ARMS {
+        return reject(inout g, in "unsupported handler", x.key);
+    }
+    let raw = g.db.arg(x.key, 0);
+    let error = f.named(inout g, raw);
+    let fault = g.fault_id(error);
+    let mut ok = g.t.node(0);
+    let mut fail = g.t.node(0);
+    for i in 0..x.items.len {
+        let arm = g.t.node(g.db.get(x.items, i));
+        let p = g.t.node(arm.a);
+        if arm.b != 0 || p.kind != CONSTRUCTOR {
+            return reject(inout g, in "invalid handler arm", p.key);
+        }
+        if g.eq(p.key, in "return") && p.items.len == 1 && ok.c == 0 {
+            ok = arm;
+        } else if g.eq(p.key, in "raise") && p.items.len == RAISE_ARGS && fail.c == 0 {
+            fail = arm;
+        } else {
+            return reject(inout g, in "invalid handler arm", p.key);
+        }
+    }
+    if fail.c == 0 {
+        return reject(inout g, in "missing raise arm", x.key);
+    }
+    let label = f.fresh(inout g);
+    let start = mark(in f);
+    f.handlers.push(Handler { fault, label });
+    let t = if ok.c != 0 { 0 } else { want };
+    let mut value = expr(inout g, inout f, x.a, t);
+    f.handlers.pop();
+    if ok.c != 0 {
+        let p = g.db.get(g.t.node(ok.a).items, 0);
+        pattern(inout g, inout f, p, value, true);
+        value = expr(inout g, inout f, ok.c, want);
+    }
+    let normal = capture(inout g, inout f, start, value, false);
+    let raised = failure(inout g, inout f, fail, error, fault, want);
+    let result_place = common(inout g, inout f, want, normal.value, raised.value);
+    let end = f.fresh(inout g);
+    f.line(g.lit(in "{"));
+    finish(inout g, inout f, normal, result_place);
+    f.line(g.three(in "goto $;\n}\n$:;\nif(v_fault!=$){", end, label, fault));
+    f.fault(inout g);
+    f.line(g.lit(in "}\n{"));
+    finish(inout g, inout f, raised, result_place);
+    f.line(g.one(in "}\n$:;", end));
+    result_place
+}

@@ -1,0 +1,194 @@
+// These execute in the host test runner. The CompCert examples exercise
+// the same guest functions through the translated ABI.
+use self::{
+    MAX_FILES,
+    OUTPUT,
+    OUTPUT_BYTES,
+    SOURCE_IMAGE,
+    WORD_BITS,
+    WORD_MASK,
+    SIGN_BIT,
+    V_ADD,
+    V_SUB,
+    V_MUL,
+    V_DIV,
+    V_SHR,
+    V_CHECK,
+    V_WRAP,
+    V_SATURATE,
+    V_OVERFLOW,
+    V_RUNTIME,
+};
+use self::bytes::{append_char, boundary, grow, read_num, valid, write_num};
+use self::mount::{ARTIFACT, MISSING, REJECT, mount, read, resolve, select_output};
+use self::wide::{multiply, wide};
+use self::word::word;
+
+test {
+    fn number(inout seq: ChunkSeq[u8], n: u64) {
+        let pos = seq.len();
+        seq.resize(pos +% 8, 0);
+        seq.try_write_u64_le(pos, n);
+    }
+
+    fn image(count: u64) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in SOURCE_IMAGE.as_bytes());
+        number(inout bytes, count);
+        bytes
+    }
+
+    fn member(inout bytes: ChunkSeq[u8], in path: Str, in text: Str) {
+        number(inout bytes, path.len());
+        bytes.extend(in path.as_bytes());
+        number(inout bytes, text.len());
+        bytes.extend(in text.as_bytes());
+    }
+
+    fn invalid(sink bytes: ChunkSeq[u8]) -> bool {
+        match mount(sink bytes) {
+            Option::None => true,
+            Option::Some(_) => false
+        }
+    }
+
+    fn test_exact_image_and_read_only_inputs() -> bool {
+        let mut bytes = image(2);
+        member(inout bytes, in "/source/Loom.toml", in "manifest");
+        member(inout bytes, in "/source/src/lib.ves", in "program");
+        let mut fs = match mount(sink bytes) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let mut result = ChunkSeq::new[u8]();
+        if read(in fs, in "./src/../src/lib.ves".as_bytes(), 7, inout result) != 0
+            || !result.as_slice().eq(in "program".as_bytes())
+            || read(in fs, in "absent".as_bytes(), 1, inout result) != MISSING
+        {
+            return false;
+        }
+        select_output(inout fs, in "/source/Loom.toml".as_bytes(), 1) == REJECT
+            && select_output(inout fs, in OUTPUT.as_bytes(), 0) == REJECT
+            && select_output(inout fs, in OUTPUT.as_bytes(), OUTPUT_BYTES +% 1) == REJECT
+            && select_output(inout fs, in OUTPUT.as_bytes(), OUTPUT_BYTES) == ARTIFACT
+            && select_output(inout fs, in OUTPUT.as_bytes(), 1) == REJECT
+    }
+
+    fn test_refuse_noncanonical_paths() -> bool {
+        let mut a = image(1);
+        member(inout a, in "/source/../file", in "");
+        let mut b = image(2);
+        member(inout b, in "/source/x", in "one");
+        member(inout b, in "/source/x", in "two");
+        let mut c = image(3);
+        member(inout c, in "/source/x", in "");
+        member(inout c, in "/source/x-other", in "");
+        member(inout c, in "/source/x/file", in "");
+        let mut d = image(2);
+        member(inout d, in "/source/b", in "");
+        member(inout d, in "/source/a", in "");
+        invalid(sink a) && invalid(sink b) && invalid(sink c) && invalid(sink d)
+    }
+
+    fn test_refuse_unmounted_paths() -> bool {
+        match resolve(in "../source/file".as_bytes()) {
+            Option::Some(_) => return false,
+            Option::None => {}
+        }
+        match resolve(in "/source2/file".as_bytes()) {
+            Option::Some(_) => return false,
+            Option::None => {}
+        }
+        match resolve(in "/out/other".as_bytes()) {
+            Option::Some(_) => return false,
+            Option::None => {}
+        }
+        match resolve(in "x/../../x".as_bytes()) {
+            Option::Some(_) => false,
+            Option::None => true
+        }
+    }
+
+    fn test_refuse_invalid_image_lengths() -> bool {
+        let mut a = image(1);
+        number(inout a, u64::MAX);
+        let mut b = image(1);
+        member(inout b, in "/source/file", in "test");
+        b.push(0);
+        let mut c = image(1);
+        member(inout c, in "/source/file", in "test");
+        c.pop();
+        invalid(image(0))
+            && invalid(image(MAX_FILES +% 1))
+            && invalid(sink a)
+            && invalid(sink b)
+            && invalid(sink c)
+    }
+
+    fn test_utf8_scalar_boundary_and_failure() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        if !append_char(inout bytes, 0x7f)
+            || !append_char(inout bytes, 0x80)
+            || !append_char(inout bytes, 0x800)
+            || !append_char(inout bytes, 0x10ffff)
+            || append_char(inout bytes, 0xd800)
+            || append_char(inout bytes, 0x110000)
+        {
+            return false;
+        }
+        if bytes.len() != 10
+            || !valid(in bytes.as_slice())
+            || !boundary(in bytes.as_slice(), 6)
+            || boundary(in bytes.as_slice(), 7)
+            || valid(in bytes[0..9])
+        {
+            return false;
+        }
+        bytes.try_set(1, 0xc0);
+        !valid(in bytes.as_slice())
+    }
+
+    fn test_byte_order_and_failed_read() -> bool {
+        let mut data = ChunkSeq::new[u8]();
+        data.extend(in "ABCD".as_bytes());
+        if read_num(in "xy".as_bytes(), 0, false, inout data.as_slice_mut())
+            || write_num(inout data.as_slice_mut(), u64::MAX, true, in "x".as_bytes())
+            || !data.as_slice().eq(in "ABCD".as_bytes())
+        {
+            return false;
+        }
+        write_num(inout data.as_slice_mut(), 1, false, in "xy".as_bytes())
+            && data.as_slice().eq(in "AyxD".as_bytes())
+            && read_num(in "1abcd".as_bytes(), 1, false, inout data.as_slice_mut())
+            && data.as_slice().eq(in "dcba".as_bytes())
+            && grow(u64::MAX, u64::MAX, 1) == 0
+    }
+
+    fn test_word_faults_and_wide_products() -> bool {
+        let mut fault: u32 = 0;
+        word(V_ADD, V_CHECK, WORD_BITS, false, WORD_MASK, 1, inout fault);
+        if fault != V_OVERFLOW {
+            return false;
+        }
+        fault = 0;
+        if word(V_SUB, V_SATURATE, WORD_BITS, true, SIGN_BIT, 1, inout fault) != SIGN_BIT
+            || word(V_SHR, V_WRAP, WORD_BITS, true, SIGN_BIT, WORD_BITS -% 1, inout fault)
+                != WORD_MASK
+            || fault != 0
+        {
+            return false;
+        }
+        word(V_DIV, V_CHECK, WORD_BITS, false, WORD_MASK, 0, inout fault);
+        if fault != V_RUNTIME {
+            return false;
+        }
+        fault = 0;
+        let p = multiply(WORD_MASK, WORD_MASK);
+        let q = wide(V_MUL, V_WRAP, false, WORD_MASK, WORD_MASK, WORD_MASK, WORD_MASK, inout fault);
+        if p.lo != 1 || p.hi != WORD_MASK -% 1 || q.lo != 1 || q.hi != 0 || fault != 0 {
+            return false;
+        }
+        wide(V_MUL, V_CHECK, true, 0, SIGN_BIT, WORD_MASK, WORD_MASK, inout fault);
+        fault == V_OVERFLOW
+    }
+}

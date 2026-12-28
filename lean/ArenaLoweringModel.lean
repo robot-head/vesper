@@ -82,14 +82,15 @@ theorem resolveRec_fuel_mono (cfg : Nat → SsaBlock) (sentinel : Nat) :
   | succ n ih =>
     intro blk var val h
     rw [resolveRec] at h ⊢
+    dsimp only at h ⊢
     split at h
     · exact h
     · split at h
       · rename_i unsealed
-        rw [if_pos unsealed]
+        rw [ite_eq_left unsealed]
         exact h
       · rename_i isSealed
-        rw [if_neg isSealed]
+        rw [ite_eq_right isSealed]
         split at h
         · simp at h
         · rename_i vals hvals

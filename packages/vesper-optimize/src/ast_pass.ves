@@ -2,6 +2,7 @@
 // source capacities stay attached to their original spans and nodes.
 use @vesper-std/fmt::fmt;
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/sugar::guard;
 use @vesper/ast::{
     ArgNode,
     Ast,
@@ -23,6 +24,14 @@ use self::budget::Budget;
 use self::input::{Cert, Tree, TypeRow, cap_at};
 use self::search::{O_BARRIER, O_CANDIDATE, builder_new, proposal_new, propose};
 use self::vrwc::{VrwcChain, emit_and_verify_cert, vrwc_chain_finish, vrwc_chain_new};
+use self::vrwc_v2::{
+    SiteChain,
+    commit_step,
+    decode_step,
+    encode_step,
+    site_chain_finish,
+    site_chain_new,
+};
 use self::witness::{Ops, Scratch, ops_new, scratch_new, verify};
 
 const ITEM_FUNCTION: u8 = 2;
@@ -70,6 +79,7 @@ struct Pass {
     checked: u64,
     changed: bool,
     vrwc: VrwcChain,
+    sites: SiteChain,
 }
 
 fn inferred_at(in types: Slice[InferredType], start: u32, end: u32) -> u32 {
@@ -226,18 +236,29 @@ fn visit(inout p: Pass, id: u32) {
             proofs: builder.proofs,
         };
         let candidate = proposal.candidate;
+        guard let Option::Some(step) = encode_step(in p.sites, id, in proof) else {
+            return;
+        };
+        guard let Option::Some(decoded) = decode_step(
+            in step.as_slice(),
+            id,
+            proof.terms_cap,
+            proof.proofs_cap,
+        ) else {
+            return;
+        };
         if verify(
             in p.tree,
             in p.ops,
             in p.types,
             id,
             candidate,
-            in proof,
+            in decoded,
             inout budget,
             inout p.scratch,
         )
             == 0
-            && emit_and_verify_cert(in proof, inout p.vrwc)
+            && emit_and_verify_cert(in decoded, inout p.vrwc)
         {
             let replacement = expr_at(in p.tree.ast, candidate);
             let primary_cap = cap_at(in p.tree.primary_cap, candidate);
@@ -245,7 +266,10 @@ fn visit(inout p: Pass, id: u32) {
             let installed = p.tree.ast.exprs.set(idx_from_raw[ExprNode](id), replacement);
             let primary_set = p.tree.primary_cap.try_set(widen_u64(id), primary_cap);
             let args_set = p.tree.args_cap.try_set(widen_u64(id), args_cap);
-            p.changed = p.changed || installed;
+            if installed {
+                commit_step(inout p.sites, in step.as_slice());
+                p.changed = true;
+            }
         }
     }
 }
@@ -286,6 +310,29 @@ pub fn optimize_module_with_vrwc(
     sink args_cap: ChunkSeq[u64],
     limits: Budget,
 ) -> (Ast, bool, u64, u64, ChunkSeq[u8]) {
+    let (ast, changed, proposed, checked, prefix, _) = optimize_module_chains(
+        sink ast,
+        sink types,
+        sink inferred,
+        sink primary_cap,
+        sink args_cap,
+        limits,
+        sink site_chain_new(),
+    );
+    (ast, changed, proposed, checked, prefix)
+}
+
+// Both projections come from a single pass. The prefix reader checks the
+// representable rules. The site records retain the full decoded proof.
+pub fn optimize_module_chains(
+    sink ast: Ast,
+    sink types: ChunkSeq[TypeRow],
+    sink inferred: ChunkSeq[InferredType],
+    sink primary_cap: ChunkSeq[u64],
+    sink args_cap: ChunkSeq[u64],
+    limits: Budget,
+    sink sites: SiteChain,
+) -> (Ast, bool, u64, u64, ChunkSeq[u8], ChunkSeq[u8]) {
     let mut tree = Tree { ast, primary_cap, args_cap, symbols: ChunkSeq::new[u32]() };
     let ops = ops_new(inout tree);
     let mut p = Pass {
@@ -300,6 +347,7 @@ pub fn optimize_module_with_vrwc(
         checked: 0,
         changed: false,
         vrwc: vrwc_chain_new(),
+        sites,
     };
     for i in 0..p.tree.ast.m_items.len() {
         let id = p.tree.ast.m_items.try_get(i).unwrap_or(none());
@@ -319,6 +367,7 @@ pub fn optimize_module_with_vrwc(
     let changed = p.changed;
     let proposed = p.proposed;
     let checked = p.checked;
-    let vrwc = vrwc_chain_finish(in p.vrwc);
-    (p.tree.ast, changed, proposed, checked, vrwc)
+    let prefix = vrwc_chain_finish(in p.vrwc);
+    let sites = site_chain_finish(sink p.sites);
+    (p.tree.ast, changed, proposed, checked, prefix, sites)
 }
