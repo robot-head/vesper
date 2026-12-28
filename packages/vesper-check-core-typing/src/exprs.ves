@@ -216,6 +216,7 @@ const NONE32: u32 = 4294967295;
 const HOLDS_FN_DEPTH_LIMIT: u64 = 64;
 const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable place";
 const E0300_ASSIGNMENT_PLACE: Str = "E0300 assignment requires a place";
+const E0300_INOUT_PLACE: Str = "E0300 inout argument requires a place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
 const MUTABLE_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: bind it with 'let', not 'let mut'";
 const STR_UPDATE: Str = "E1532 '$n' needs a 'String': a 'Str' is a read-only view";
@@ -9237,6 +9238,22 @@ fn constant_named(in ck: Ck, name: u32) -> bool {
     index != NONE32 && ck.fsig(index).constant
 }
 
+// Whether the place or view `e` is rooted at a module constant, which is a
+// value, not a place (`lower_consts`).
+fn constant_rooted(in ck: Ck, e: u32) -> bool {
+    let place = if view_place(in ck, e) {
+        view_base(in ck, e)
+    } else {
+        e
+    };
+    let at = place_base(in ck, place, true);
+    if at == NONE32 {
+        return false;
+    }
+    let ex = ck.ex(at);
+    ex.y == 0 && lookup(in ck, ex.x) == NONE32 && constant_named(in ck, ex.x)
+}
+
 // A `for` over a shared whole view of a place: the view's copy elements
 // are read by index (`Plan::View`); the place is lent for the loop.
 fn for_view(inout ck: Ck, ex: Ex) -> u32 {
@@ -13513,7 +13530,11 @@ fn apply_args_loaned(
         if lent_value {
             place = NONE32;
         }
-        if place != NONE32 && param.pass == P_INOUT {
+        if param.pass == P_INOUT && constant_rooted(in ck, arg.expr) {
+            error(inout ck, E0300_INOUT_PLACE, arg_ex.start, arg_ex.end);
+            // Reported: none of the ways below of making a place of it runs.
+            place = 0;
+        } else if place != NONE32 && param.pass == P_INOUT {
             let bind = lookup(in ck, place);
             check_payload_write(inout ck, bind, arg.expr);
             mark_mutable_place(inout ck, arg.expr, bind);
@@ -13556,7 +13577,7 @@ fn apply_args_loaned(
         }
         let lent_literal = lent_inout && arg_ex.kind == E_CLOSURE;
         if param.pass == P_INOUT && place == NONE32 && !lent_literal && !lent_value {
-            error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
+            error(inout ck, E0300_INOUT_PLACE, arg_ex.start, arg_ex.end);
         }
         let context = with_infer(in ck, in vars, in generics);
         enter_regions(inout ck, sig, ex, false);
