@@ -3256,7 +3256,6 @@ impl Gen {
         let handler_inline = handler_inline_row(
             in self.ctx.types,
             in self.ctx.names,
-            in self.ctx.world,
             syms,
             effects,
         );
@@ -3494,7 +3493,6 @@ impl Gen {
         let handler_inline = handler_inline_row(
             in self.ctx.types,
             in self.ctx.names,
-            in self.ctx.world,
             syms,
             effects,
         );
@@ -11751,6 +11749,7 @@ impl Gen {
                 && !self.body_borrowed_param(in h, name)
                 && !(self.body_moved_out(f, name) && self.body_taken_by_closure(f, name))
                 && !self.body_static_string_local(f, name)
+                && !self.body_handler_aliased(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
@@ -11836,9 +11835,7 @@ impl Gen {
         if slots.is_empty() {
             return true;
         }
-        // Names bound from a borrow are owned elsewhere. A handler's graphs
-        // share the slots of the locals they move, so a move there leaves its
-        // slot empty.
+        // Names bound from a borrow or moved into a handler are owned elsewhere.
         let mut refused = self.take_words();
         // value id -> its defining instruction + 1
         let mut defs = self.take_words();
@@ -11873,6 +11870,9 @@ impl Gen {
                         }
                     }
                     self.recycle_words(sink taken);
+                }
+                if i.op == Op::Handle {
+                    self.handler_moved_names(i, inout refused);
                 }
                 if i.op == Op::Write {
                     let root = widen_u64(self.body_place_root(n32(self.program.op(i.a))));
@@ -12219,15 +12219,14 @@ impl Gen {
     }
 
     // Whether instruction `x` makes a value nothing else owns: a call,
-    // constructor, tuple, `handle`, `ChunkSeq::with_capacity`, `pop` or
-    // `replace` result, or a local moved out of its drop slot.
+    // constructor, tuple or `ChunkSeq::with_capacity` result, or a local
+    // moved out of its drop slot.
     fn body_makes_owned(inout self, in h: Header, f: FnRow, x: u64) -> bool {
         let op = self.program.inst(x).op;
         op == Op::Call
             || op == Op::Data
             || op == Op::Tuple
-            || op == Op::Handle
-            || self.body_gives_owned(x)
+            || self.body_allocates(x)
             || self.body_moved_read(in h, f, x)
     }
 
@@ -12288,18 +12287,14 @@ impl Gen {
         jumps != 0
     }
 
-    // Whether `x` is a sequence operation whose result the program owns: a
-    // `ChunkSeq::with_capacity`, or the value `pop` or `replace` takes out.
-    fn body_gives_owned(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
+    // Whether `x` is a `ChunkSeq::with_capacity`, whose result owns storage.
+    fn body_allocates(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
         let inst = self.program.inst(x);
         if inst.op != Op::Seq {
             return false;
         }
         let row = self.program.pool_row(self.program.op(inst.a));
-        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
-        label == self.ops.seq_with_capacity
-            || self.ctx.names.spells(label, in POP_LABEL.as_bytes())
-            || self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
+        seq_pool_label(inout self.ctx.names, row.kind, row.label) == self.ops.seq_with_capacity
     }
 
     // Whether `x` moves a whole local out of its drop slot, which leaves
@@ -12764,11 +12759,10 @@ impl Gen {
         false
     }
 
-    // Whether `value` is a temporary nothing else owns: a call, constructor,
-    // tuple or `handle` makes it, or `pop` or `replace` takes it out, or it
-    // is a block parameter every jump passes such a temporary, as an inlined
-    // callee's returns do.
-    fn body_owned_temporary(inout self, f: FnRow, value: u64, depth: u64) -> bool {
+    // Whether `value` is a temporary nothing else owns: a call, constructor
+    // or tuple makes it, or it is a block parameter every jump passes such a
+    // temporary, as an inlined callee's returns do.
+    fn body_owned_temporary(in self, f: FnRow, value: u64, depth: u64) -> bool {
         if depth > MAX_FORWARD_DEPTH {
             return false;
         }
@@ -12779,12 +12773,7 @@ impl Gen {
                 let inst = self.program.inst(add(row.i0, j));
                 if widen_u64(inst.dest) == value {
                     let op = inst.op;
-                    if op != Op::Call
-                        && op != Op::Data
-                        && op != Op::Tuple
-                        && op != Op::Handle
-                        && !self.body_gives_owned(add(row.i0, j))
-                    {
+                    if op != Op::Call && op != Op::Data && op != Op::Tuple {
                         return false;
                     }
                     made = true;
@@ -12910,7 +12899,7 @@ impl Gen {
     }
 
     // A temporary may be consumed by its selected arm.
-    fn body_fresh_match(inout self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
+    fn body_fresh_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
         self.body_owned_temporary(f, value, 0)
             && self.body_match_only(f, value, false, inout targets)
     }
@@ -13068,7 +13057,7 @@ impl Gen {
 
     // Whether `value` is a temporary that one destructuring bind, and
     // nothing else, takes apart.
-    fn body_fresh_bind(inout self, f: FnRow, value: u64) -> bool {
+    fn body_fresh_bind(in self, f: FnRow, value: u64) -> bool {
         if self.body_operand_uses(f, value) != 1 || !self.body_owned_temporary(f, value, 0) {
             return false;
         }
@@ -13338,6 +13327,29 @@ impl Gen {
             }
         }
         bound
+    }
+
+    // Whether an `Op::Handle` of `f` names local `name` through an alias:
+    // `fip::seq_drop_plan` plans no `String` slot for one (the handler's
+    // graphs name it, and a string they name is not tracked).
+    fn body_handler_aliased(in self, f: FnRow, name: u64) -> bool {
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            for ii in 0..block.ic {
+                let inst = self.program.inst(add(block.i0, ii));
+                if inst.op != Op::Handle {
+                    continue;
+                }
+                let aliases = self.program.op(add(inst.a, HANDLE_ALIAS_COUNT));
+                for k in 0..aliases {
+                    let at = add(add(inst.a, inc(HANDLE_ALIAS_COUNT)), k *% HANDLE_ALIAS_WORDS);
+                    if self.program.op(inc(at)) == name {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
@@ -16216,7 +16228,7 @@ fn inline_effect_row(
     generators: bool,
 ) -> bool {
     let effects = function_effects(in program, in ctx, f);
-    if handler_inline_row(in ctx.types, in ctx.names, in ctx.world, syms, effects)
+    if handler_inline_row(in ctx.types, in ctx.names, syms, effects)
         && !(generators && labelled_row(in ctx.types, effects))
     {
         return true;

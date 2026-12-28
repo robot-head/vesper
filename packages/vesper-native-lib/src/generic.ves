@@ -55,7 +55,6 @@ use @vesper/codegen-calls::instances::{
     concrete,
     discover_roots,
     fail_only,
-    handler_inline_row,
     inline_expanded,
     instance_key,
     ivars_new,
@@ -80,7 +79,6 @@ use @vesper/codegen-scalar::refusals::{
 use @vesper/codegen-scalar::views::graph_views;
 use @vesper/lanes::map as lanes_map;
 use @vesper/place-ir::{Op, Program, Tag, put_names, put_names_after, put_types, read_program_sized};
-use self::entry::called_name;
 use super::OK;
 use super::facts::{
     Abis,
@@ -1082,7 +1080,7 @@ fn callees(
                 }
                 continue;
             }
-            let callee = graph_index(in rows_by_name, called_name(in names, name));
+            let callee = graph_index(in rows_by_name, name);
             if callee == NO_INSTANCE_PLAN {
                 continue;
             }
@@ -1132,56 +1130,6 @@ fn instance_nested(in p: Program, in names: Names, fi: u64) -> ChunkSeq[u64] {
         next = inc(next);
     }
     r#out
-}
-
-// Adds to `all` what the closure and handler graphs `nested` of an instance
-// call. A callee that performs is expanded where it is called, so its own
-// calls join `all` too, and its graphs join `nested`.
-fn push_nested_callees(
-    inout all: ChunkSeq[u64],
-    inout nested: ChunkSeq[u64],
-    in c: Ctx,
-    in p: Program,
-    in calls: Calls,
-    k: Syms,
-    in rows_by_name: ChunkSeq[u32],
-) {
-    let mut graphs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for q in 0..nested.len() {
-        graphs.push(u64_of(in nested.as_slice(), q));
-    }
-    let mut next: u64 = 0;
-    loop {
-        if next >= graphs.len() {
-            break;
-        }
-        let found = callees(in p, in c.names, in rows_by_name, u64_of(in graphs.as_slice(), next));
-        next = inc(next);
-        for j in 0..found.len() {
-            let x = u64_of(in found.as_slice(), j);
-            if holds(in all, x) {
-                continue;
-            }
-            all.push(x);
-            let source = calls.function(p.function(x).name);
-            if source == NONE32 {
-                continue;
-            }
-            let row = calls.fn_info(source).row;
-            if !handler_inline_row(in c.types, in c.names, in c.world, k, row) {
-                continue;
-            }
-            graphs.push(x);
-            let own = instance_nested(in p, in c.names, x);
-            for q in 0..own.len() {
-                let graph = u64_of(in own.as_slice(), q);
-                if !holds(in nested, graph) {
-                    nested.push(graph);
-                    graphs.push(graph);
-                }
-            }
-        }
-    }
 }
 
 // The prefix of a handled body's or a clause's graph name (place-ir-lower
@@ -1550,8 +1498,6 @@ fn instance_input(
             all.push(graph);
         }
     }
-    let mut nested = instance_nested(in p, in c.names, fi);
-    push_nested_callees(inout all, inout nested, in c, in p, in calls, k, in rows_by_name);
     // The callees by name, with the instance at its place among them.
     let mut rows: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     for j in 0..all.len() {
@@ -1584,6 +1530,7 @@ fn instance_input(
     }
     let mut section: ChunkSeq[u64] = take_vector[u64](inout scratch.words);
     let no_renames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let nested = instance_nested(in p, in c.names, fi);
     section.push(add(inc(rows.len()), nested.len()));
     for q in 0..rows.len() {
         if q == row {
@@ -2407,13 +2354,7 @@ fn mini_scan(
 
 // The direct callees of the graphs of `m` that it has not, as they are,
 // including the functions they name as values (`inline_instance_program`).
-fn mini_callees(
-    inout m: Mini,
-    in p: Program,
-    in names: Names,
-    in calls: Calls,
-    in rows_by_name: ChunkSeq[u32],
-) {
+fn mini_callees(inout m: Mini, in p: Program, in calls: Calls, in rows_by_name: ChunkSeq[u32]) {
     let graphs = m.src.len();
     for g in 0..graphs {
         let f = p.function(u64_at(in m.src, g));
@@ -2423,7 +2364,7 @@ fn mini_callees(
                 let inst = p.inst(ii);
                 let mut callee = NO_NAME;
                 if inst.op == Op::Call {
-                    callee = called_name(in names, n32(p.op(inst.a)));
+                    callee = n32(p.op(inst.a));
                 } else if inst.op == Op::Read && p.path(p.op(inc(inst.a))).n == 0 {
                     let root = n32(p.op(inst.a));
                     if calls.function(root) != NONE32 {
@@ -2471,7 +2412,7 @@ fn mini_build(
     if m.failed || !m.changed {
         return m;
     }
-    mini_callees(inout m, in p, in c.names, in calls, in rows_by_name);
+    mini_callees(inout m, in p, in calls, in rows_by_name);
     m
 }
 
