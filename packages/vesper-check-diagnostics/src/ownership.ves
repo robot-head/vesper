@@ -206,6 +206,7 @@ const B_EQ: u32 = 6;
 const B_GE: u32 = 11;
 
 // Pattern kinds (`P_*` of check-core-typing's patterns.ves).
+const PAT_WILD: u8 = 0;
 const PAT_BIND: u8 = 1;
 
 // Passes.
@@ -1922,6 +1923,118 @@ fn lent_receiver_write(in ck: Ck, root: u32) -> bool {
     false
 }
 
+// The place rooted at the name `e` that is assigned or passed by a written
+// `inout` (`p = v`, `p.a += v`, `set(inout p.a)`), or NONE32.
+fn assigned_place(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        let mut next = NONE32;
+        for j in widen_u64(at) +% 1..ck.holders_end(at) {
+            let parent = wrapping_u32(j);
+            let p = ck.ex(parent);
+            if (p.kind == E_ASSIGN || p.kind == E_ARRAY_WRITE) && p.x == at {
+                return at;
+            }
+            if p.kind == E_CALL {
+                for k in 0..widen_u64(p.n) {
+                    let arg = arg_at(in ck, widen_u64(p.a) +% k);
+                    if arg.expr == at && arg.pass == P_INOUT {
+                        return at;
+                    }
+                }
+            }
+            if (p.kind == E_FIELD || p.kind == E_INDEX)
+                && p.x == at
+                && call_of_callee(in ck, parent).is_none()
+            {
+                next = parent;
+                break;
+            }
+        }
+        if next == NONE32 {
+            break;
+        }
+        at = next;
+    }
+    NONE32
+}
+
+// Whether the value `e`, which is not `copy`, is taken where it stands:
+// assigned, made part of a struct or tuple, returned or broken with, directly
+// or as the result of a branch or block, or bound by `let` as such a result.
+fn taken_by_value(in ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 || mode_at(in ck, ty, ck.ex(e).start) == TyMode::Copy {
+        return false;
+    }
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        let mut next = NONE32;
+        for j in widen_u64(at) +% 1..ck.holders_end(at) {
+            let parent = wrapping_u32(j);
+            let p = ck.ex(parent);
+            if (p.kind == E_ASSIGN || p.kind == E_ARRAY_WRITE) && p.z == at {
+                return true;
+            }
+            if p.kind == E_STRUCT || p.kind == E_TUPLE {
+                for k in 0..widen_u64(p.n) {
+                    if ck.kid(widen_u64(p.a) +% k) == at {
+                        return true;
+                    }
+                }
+            }
+            if (p.kind == E_RETURN || p.kind == E_BREAK) && p.y != 0 && p.x == at {
+                return true;
+            }
+            if (p.kind == E_IF && (p.y == at || p.z == at))
+                || (p.kind == E_BLOCK && p.x == at)
+                || (p.kind == E_MATCH && arm_result(in ck, p, at))
+            {
+                next = parent;
+                break;
+            }
+        }
+        if next == NONE32 {
+            break;
+        }
+        at = next;
+    }
+    at != e && let_bound(in ck, at)
+}
+
+fn arm_result(in ck: Ck, m: Ex, e: u32) -> bool {
+    for i in 0..widen_u64(m.n) {
+        if ck.arm(widen_u64(m.a) +% i).body == e {
+            return true;
+        }
+    }
+    false
+}
+
+fn let_bound(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.stmts.len() {
+        if let Option::Some(stmt) = ck.stmts.try_get(i) {
+            if stmt.is_let && stmt.value == e && ck.pats.pat(stmt.pat).kind != PAT_WILD {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a `let` takes the value `e` apart (`let (s, n) = p;`).
+fn destructured(in ck: Ck, e: u32) -> bool {
+    for i in 0..ck.stmts.len() {
+        if let Option::Some(stmt) = ck.stmts.try_get(i) {
+            let kind = ck.pats.pat(stmt.pat).kind;
+            if stmt.is_let && stmt.value == e && kind != PAT_BIND && kind != PAT_WILD {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // A lent element is an implicit shared parameter. Its declaration
 // span is the loop pattern for both moves (E0305) and writes (E0307).
 fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
@@ -1972,15 +2085,39 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
                 write.kind = FINDING_SHARED_WRITE;
                 found.push(write);
             } else {
+                if destructured(in ck, index) {
+                    found.push(
+                        borrowed_move_finding(occurrence, name, binding.start, binding.end),
+                    );
+                    moved = true;
+                    continue;
+                }
                 let mut place = lent_initializer(in ck, index);
                 if place == NONE32 {
                     // A non-`copy` field of the element in any other position
                     // that does not borrow it is moved.
                     place = owned_field_of(in ck, index);
                 }
+                if place == NONE32 && taken_by_value(in ck, index) {
+                    place = index;
+                }
                 let mut path = take_vector[u32](inout ck.work.ids);
                 if place == NONE32 || place_of(in ck, place, inout path) != name {
-                    return false;
+                    let written = assigned_place(in ck, index);
+                    if written == NONE32 {
+                        return false;
+                    }
+                    // A write that moves nothing: each one is its own E0307.
+                    let mut write = borrowed_move_finding(
+                        ck.ex(written),
+                        name,
+                        binding.start,
+                        binding.end,
+                    );
+                    write.kind = FINDING_SHARED_WRITE;
+                    found.push(write);
+                    return_vector[u32](inout ck.work.ids, sink path);
+                    continue;
                 }
                 let full = place_name(inout ck, name, in path);
                 found.push(borrowed_move_finding(ck.ex(place), full, binding.start, binding.end));
@@ -4368,10 +4505,38 @@ fn written_in_loop_over(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
     false
 }
 
-// Some unclassified builtin calls are conservatively treated as writes
-// while computing loans. Only a known mutable operation or mutable
-// element view is evidence for E0307. Keep the original receiver span,
-// including for the try_get_mut introduced by element desugaring.
+// Whether the method call `call` is known to change its receiver: a method or
+// object method that takes it `inout`, or a builtin that writes it. The
+// conservative pass of an unclassified builtin is no evidence.
+pub fn receiver_written(in ck: Ck, call: Ex, callee: Ex) -> bool {
+    let ty = ex_type(in ck, callee.x);
+    // A boxed object's own trait says whether the method writes it.
+    let object = object_trait(in ck, ty);
+    if object != NONE32 {
+        return object_method_writes(in ck, object, callee.y);
+    }
+    if ty == NONE32 {
+        return false;
+    }
+    let mut method = answered_function(in ck, call.start, call.end);
+    if method == NONE32 {
+        method = method_fn(in ck, ty, callee.y);
+    }
+    if method != NONE32 {
+        return param_pass(in ck, method, 0) == P_INOUT;
+    }
+    if !is_seq_or_slice(in ck, ty) && ck.ctx.types.node(ty).kind != TyKind::Tuple {
+        return false;
+    }
+    let mutable_view = (is_method(in ck, callee.y, TRY_GET_MUT)
+        || is_method(in ck, callee.y, CHECKED_INDEX_MUT))
+        && element_view_call(in ck, call);
+    mutable_view || builtin_receiver_pass(in ck, ty, callee.y, call.n) == P_INOUT
+}
+
+// The E0307 of a method call that writes a shared parameter. Keep the original
+// receiver span, including for the try_get_mut introduced by element
+// desugaring.
 fn shared_receiver_write(
     in ck: Ck,
     in user: ChunkSeq[u8],
@@ -4383,34 +4548,10 @@ fn shared_receiver_write(
     }
     let call = ck.ex(write.receiver_call);
     let callee = ck.ex(call.x);
-    if callee.kind != E_FIELD || answered_function(in ck, call.start, call.end) != NONE32 {
-        return false;
-    }
-    let ty = ex_type(in ck, callee.x);
-    // A boxed object's own trait says whether the method writes it.
-    let object = object_trait(in ck, ty);
-    if object != NONE32 {
-        return object_method_writes(in ck, object, callee.y)
-            && shared_write(in ck, in user, callee.x, false, inout found);
-    }
-    if ty == NONE32 {
-        return false;
-    }
-    let method = method_fn(in ck, ty, callee.y);
-    if method != NONE32 {
-        return param_pass(in ck, method, 0) == P_INOUT
-            && shared_write(in ck, in user, callee.x, false, inout found);
-    }
-    if !is_seq_or_slice(in ck, ty) && ck.ctx.types.node(ty).kind != TyKind::Tuple {
-        return false;
-    }
-    let mutable_view = (is_method(in ck, callee.y, TRY_GET_MUT)
-        || is_method(in ck, callee.y, CHECKED_INDEX_MUT))
-        && element_view_call(in ck, call);
-    if !mutable_view && builtin_receiver_pass(in ck, ty, callee.y, call.n) != P_INOUT {
-        return false;
-    }
-    shared_write(in ck, in user, callee.x, false, inout found)
+    callee.kind == E_FIELD
+        && answered_function(in ck, call.start, call.end) == NONE32
+        && receiver_written(in ck, call, callee)
+        && shared_write(in ck, in user, callee.x, false, inout found)
 }
 
 // A call `f(inout x, inout x)` of a user function whose two parameters are
