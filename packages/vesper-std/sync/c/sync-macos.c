@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <time.h>
 #include <stdatomic.h>
 #include <stdint.h>
 
@@ -30,6 +31,11 @@ uint32_t vesper_sync_park_epoch(uint64_t key) {
 uint32_t vesper_sync_park_wait(uint64_t key, uint32_t expected_epoch, uint64_t timeout_ns) {
     struct vesper_sync_bucket *bucket = &g_vesper_sync_buckets[vesper_sync_bucket_index(key)];
     uint64_t ulock_timeout = (timeout_ns == VESPER_SYNC_NO_TIMEOUT) ? 0u : timeout_ns;
+    uint64_t deadline = 0u;
+    if (timeout_ns != VESPER_SYNC_NO_TIMEOUT) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        deadline = timeout_ns > UINT64_MAX - now ? UINT64_MAX : now + timeout_ns;
+    }
 
     if (timeout_ns == 0u) {
         uint32_t current = atomic_load_explicit(&bucket->epoch, memory_order_seq_cst);
@@ -52,6 +58,14 @@ uint32_t vesper_sync_park_wait(uint64_t key, uint32_t expected_epoch, uint64_t t
             return VESPER_SYNC_WAIT_TIMED_OUT;
         }
         if (err == EINTR) {
+            /* After a signal, wait for what is left of the timeout. */
+            if (timeout_ns != VESPER_SYNC_NO_TIMEOUT) {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (now >= deadline) {
+                    return VESPER_SYNC_WAIT_TIMED_OUT;
+                }
+                ulock_timeout = deadline - now;
+            }
             continue;
         }
         return VESPER_SYNC_WAIT_WOKEN;
