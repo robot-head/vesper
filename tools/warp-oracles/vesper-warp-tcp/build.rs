@@ -1,20 +1,9 @@
-//! Under `vesper-port`, compile the Vesper library `tcp` (the files of
-//! packages/vesper-warp-tcp/src/, concatenated in the order of [`PARTS`]) into a static library
-//! and check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
+//! Under `vesper-port`, compile the Vesper library `tcp`, the package `packages/vesper-warp-tcp`,
+//! into a static library and check the committed binding (see
+//! tools/warp-oracles/port-harness/src/lib.rs).
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let mut source = String::new();
-    for part in PARTS {
-        let path = format!("../../../packages/vesper-warp-tcp/src/{part}.ves");
-        println!("cargo:rerun-if-changed={path}");
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        source.push_str(&text);
-        source.push('\n');
-    }
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let tcp = out.join("tcp.ves");
-    std::fs::write(&tcp, source).expect("write tcp.ves");
-    let port = vesper_port_harness::Port::new("tcp", &tcp)
+    let port = vesper_port_harness::Port::new("tcp", "../../../packages/vesper-warp-tcp")
         .binding("port/binding.rs")
         .rust_types("crate::ported::types");
     #[cfg(feature = "vesper-port-divergent")]
@@ -29,28 +18,6 @@ fn main() {
     };
     port.build();
 }
-
-/// The library's files in order: one per Rust module, the larger ones split by topic so that each stays
-/// under the formatter's 8192-token cap.
-const PARTS: &[&str] = &[
-    "int",
-    "seq",
-    "rtt",
-    "cc",
-    "wire",
-    "options",
-    "segment",
-    "checksum",
-    "conn",
-    "conn_user",
-    "conn_helpers",
-    "conn_input",
-    "conn_ack",
-    "conn_text",
-    "conn_timers",
-    "conn_transmit",
-    "conn_emit",
-];
 
 /// The divergence check: one wrong line per ported module. Each must make the tests that cover its module fail.
 #[cfg(feature = "vesper-port-divergent")]

@@ -257,7 +257,7 @@ impl<S: BuildHasher> ConnTable<S> {
         match self.core.insert(hash, key(local_cid), core_state(state)) {
             Ok(h) => Ok(handle(h)),
             Err(CoreFault::DuplicateCid) => Err(InsertError::DuplicateCid),
-            Err(CoreFault::Full) => Err(InsertError::Full),
+            Err(CoreFault::TableFull) => Err(InsertError::Full),
             Err(e) => Err(InsertError::PacketNumberRange { pn: pn_of(e) }),
         }
     }
@@ -286,7 +286,7 @@ impl<S: BuildHasher> ConnTable<S> {
             core_state(state),
         ) {
             None => Ok(()),
-            Some(CoreFault::Stale) => Err(SetError::Stale),
+            Some(CoreFault::StaleSlot) => Err(SetError::Stale),
             Some(e) => Err(SetError::PacketNumberRange { pn: pn_of(e) }),
         }
     }
