@@ -74,12 +74,14 @@ export const RUNTIME_ERROR = 'RuntimeError';
 const DIVISION_BY_ZERO = 'DivisionByZero';
 const ARITH_OVERFLOW = 'ArithOverflow';
 const OVERFLOW = 'Overflow';
+const SHIFT_OPS = new Set(['<<', '>>', '<<%']);
 
 const failure = (enumName, variant) =>
   new EffectSignal('Fail', 'raise', [{ tag: 'enum', enumName, variant, shape: 'unit', fields: {} }]);
 
 export function evalIntBinOp(op, a, b) {
-  const ty = inferIntType(a, b);
+  // A shift has the type of its left operand, whatever the count's type.
+  const ty = SHIFT_OPS.has(op) ? inferIntType(a) : inferIntType(a, b);
   const lv = BigInt(a.val);
   const rv = BigInt(b.val);
   const { min, max, bits } = intBounds(ty);
