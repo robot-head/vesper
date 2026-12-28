@@ -17,6 +17,7 @@ use @vesper/prism-http2::{
     HTTP2_DATA_FRAME,
     HTTP2_END_HEADERS,
     HTTP2_END_STREAM,
+    HTTP2_FRAME_HEADER_BYTES,
     HTTP2_GOAWAY_FRAME,
     HTTP2_HEADERS_FRAME,
     HTTP2_INITIAL_WINDOW,
@@ -64,6 +65,10 @@ const MAX_FRAME: u64 = 16384;
 const SHORT_MS: u64 = 100;
 // Turns enough for the server to do all it can with what it was sent.
 const SETTLE_TURNS: u64 = 50;
+// Far more requests than fit the server's queue answered at once.
+const HELD_LIMIT: u64 = 20;
+// How many request times a connection is kept busy to see it closed all the same.
+const OUTLIVE: u64 = 20;
 const BIG_BYTES: u64 = 1048576;
 // More 1 MiB responses than the server's queue and the socket buffers hold.
 const BIG_REQUESTS: u64 = 40;
@@ -303,7 +308,7 @@ fn next_frame(inout server: Server, inout app: App, inout peer.{closed, fd, got}
         match parsed {
             Result::Ok(Option::Some(f)) => {
                 let mut payload = ChunkSeq::new[u8]();
-                let body = 9;
+                let body = HTTP2_FRAME_HEADER_BYTES;
                 let next = f.next;
                 payload.extend(in peer.got[body..next]);
                 let mut rest = ChunkSeq::new[u8]();
@@ -635,6 +640,107 @@ fn backpressure(inout server: Server, inout app: App, inout peer: Peer) -> i32 e
     0
 }
 
+// A body one byte longer than its stream's window stays held whole, and
+// counts against the queue.
+fn held_bodies(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
+    if !greet(inout server, inout app, inout peer, BIG_BYTES -% 1) {
+        return 25;
+    }
+    let mut wire = ChunkSeq::new[u8]();
+    append_http2_window_update(inout wire, 0, HTTP2_MAX_WINDOW -% HTTP2_INITIAL_WINDOW);
+    for i in 0..BIG_REQUESTS {
+        push_request(inout wire, inout peer, wrapping_u32(i +% i +% 1), in "/big");
+    }
+    let before = app.requests;
+    if !send(inout server, inout app, in peer, in wire.as_slice()) {
+        return 26;
+    }
+    let mut quiet: u64 = 0;
+    let mut seen: u64 = 0;
+    while quiet < SETTLE_TURNS {
+        turn(inout server, inout app);
+        receive(inout peer);
+        if peer.got.len() == seen {
+            quiet = quiet +% 1;
+        } else {
+            quiet = 0;
+            seen = peer.got.len();
+        }
+    }
+    if app.requests == before || app.requests -% before >= HELD_LIMIT {
+        return 27;
+    }
+    0
+}
+
+// A request that stays unfinished ends the connection, however many others
+// finish beside it.
+fn slow_beside_quick() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.request_ms = SHORT_MS;
+    config.idle_ms = 0;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 60,
+    };
+    let mut app = App { requests: 0 };
+    let mut peer = connect(server_port(in server));
+    let mut code: i32 = 0;
+    if !greet(inout server, inout app, inout peer, HTTP2_INITIAL_WINDOW) {
+        code = 61;
+    } else {
+        let mut wire = ChunkSeq::new[u8]();
+        let first = request_block(inout peer, in "POST", in "/", 0);
+        push_headers(inout wire, 1, in first.as_slice(), false);
+        if !send(inout server, inout app, in peer, in wire.as_slice()) {
+            code = 62;
+        } else {
+            let start = socket_now_ms();
+            let window = SHORT_MS *% OUTLIVE;
+            let mut stream: u32 = 3;
+            while !peer.closed && socket_now_ms() -% start < window {
+                if !request(inout server, inout app, inout peer, stream, in "GET", in "/") {
+                    break;
+                }
+                if reply(inout server, inout app, inout peer, stream).status != 200 {
+                    break;
+                }
+                stream = stream +% 2;
+            }
+            if socket_now_ms() -% start >= window {
+                code = 63;
+            }
+        }
+    }
+    socket_close_fd(peer.fd);
+    server_close(inout server);
+    code
+}
+
+// Bytes that could still begin either protocol are a request arriving.
+fn stalled_preface() -> i32 eff [Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.request_ms = SHORT_MS;
+    config.idle_ms = 0;
+    let mut server = match listen(config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 64,
+    };
+    let mut app = App { requests: 0 };
+    let mut peer = connect(server_port(in server));
+    let mut code: i32 = 0;
+    let preface = HTTP2_CLIENT_PREFACE.as_bytes();
+    let first = 1;
+    if !send(inout server, inout app, in peer, in preface[0..first]) {
+        code = 65;
+    } else if !expect_closed(inout server, inout app, inout peer) {
+        code = 66;
+    }
+    socket_close_fd(peer.fd);
+    server_close(inout server);
+    code
+}
+
 // A frame the protocol does not allow ends the connection.
 fn violation(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
     if !greet(inout server, inout app, inout peer, HTTP2_INITIAL_WINDOW) {
@@ -687,6 +793,11 @@ fn each_on_a_connection(inout server: Server, inout app: App) -> i32 eff [Ffi[Tc
         let mut slow = connect(port);
         code = backpressure(inout server, inout app, inout slow);
         socket_close_fd(slow.fd);
+    }
+    if code == 0 {
+        let mut narrow = connect(port);
+        code = held_bodies(inout server, inout app, inout narrow);
+        socket_close_fd(narrow.fd);
     }
     if code == 0 {
         let mut wrong = connect(port);
@@ -776,6 +887,12 @@ pub fn main() -> i32 eff [Ffi[TcpNet]] {
     server_close(inout server);
     if code == 0 {
         code = limits();
+    }
+    if code == 0 {
+        code = slow_beside_quick();
+    }
+    if code == 0 {
+        code = stalled_preface();
     }
     code
 }
