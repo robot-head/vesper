@@ -104,6 +104,11 @@ vesper build packages/vesper-tool-gvisor -o vesper-gvisor
 Copy them to the machine with `gcloud compute scp --tunnel-through-iap`, and
 install them in `/opt/loom` as root, readable and executable by all.
 
+A release may depend on `@vesper-std` packages, which the compiler finds above
+the registry. Copy `packages/vesper-std` to `/var/lib/loom/share/vesper/std` and
+`packages/vesper-ffi` to `/var/lib/loom/share/vesper/vesper-ffi`, both from the
+commit the compiler is built from and owned by root.
+
 Then make the registry, as the service's account. `<ring>` is the `key_ring`
 output:
 

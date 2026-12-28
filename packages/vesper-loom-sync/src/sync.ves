@@ -505,6 +505,50 @@ fn check_record(
     Result::Ok(true)
 }
 
+// Refuses a package's index when it leaves out a version the registry signed,
+// or gives an older record of one than the newest: a release, or a yank, that
+// whoever serves the index holds back.
+fn check_current(
+    in records: Slice[Record],
+    in chosen: Slice[u64],
+    in package: Served,
+    in vouches: Vouches,
+) -> Result[bool, ChunkSeq[u8]] {
+    for v in 0..vouches.versions.len() {
+        if let Option::Some(vouch) = vouches.versions.try_get(v) {
+            if !vouch.listed {
+                continue;
+            }
+            let mut current = false;
+            for c in 0..chosen.len() {
+                let at = chosen.try_get(c).unwrap_or(records.len());
+                if at < package.first || at >= package.end {
+                    continue;
+                }
+                if let Option::Some(record) = records.try_get(at) {
+                    if same_bytes(in record.vers.as_slice(), in vouch.vers.as_slice())
+                        && record.tlog_seq == vouch.tlog_seq
+                    {
+                        current = true;
+                    }
+                }
+            }
+            if !current {
+                let mut subject = copy_of(in package.name.as_slice());
+                put(inout subject, " ");
+                subject.extend(in vouch.vers.as_slice());
+                return Result::Err(
+                    about(
+                        in subject.as_slice(),
+                        in "the index is not the one the registry signed; it may be out of date",
+                    ),
+                );
+            }
+        }
+    }
+    Result::Ok(true)
+}
+
 fn is_pinned(in pins: Slice[Pinned], in record: Record) -> bool {
     for i in 0..pins.len() {
         if let Option::Some(pin) = pins.try_get(i) {
@@ -636,6 +680,12 @@ pub fn sync(in request: SyncRequest) -> Result[Synced, ChunkSeq[u8]]
             if let Option::Some(registry) = trusted.try_get(held) {
                 let found = config(in manifest, package.registry)?;
                 let signed = vouches_for(in manifest, in package, in registry, in roots)?;
+                let _ = check_current(
+                    in records.as_slice(),
+                    in chosen.as_slice(),
+                    in package,
+                    in signed.vouches,
+                )?;
                 for c in 0..chosen.len() {
                     let at = chosen.try_get(c).unwrap_or(records.len());
                     if at < package.first || at >= package.end {

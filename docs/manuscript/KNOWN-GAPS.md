@@ -465,8 +465,9 @@ dependency. The following limitations apply.
   provider and no WebAuthn, has no way to move or release a scope, compares a new
   scope only with the scopes it has recorded and with `std`, and limits no
   account's requests. Its accounts and grants are lines in a file, and it
-  remembers the proofs it has taken only while it runs. A yank's reason is kept
-  beside the journal and is not in the log or the index. The server is the only
+  remembers the proofs it has taken only while it runs. A yank's reason, and who
+  published or yanked, are kept beside the journal and are not in the log or the
+  index. The server is the only
   witness of its log. The directory commands `publish` and `yank` ask for no
   token.
 

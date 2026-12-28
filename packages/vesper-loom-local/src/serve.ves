@@ -2,7 +2,7 @@
 // `GET` is answered from `public/` as it stands, so that a publication shows
 // without a restart; `POST` and `PUT` are the write endpoints.
 use self::api::{Service, answer_api};
-use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/fs::{IoError, read_path, remove_dir_all};
 use @vesper-std/fs::sys::os_close;
 use @vesper-std/process::unix_seconds;
 use @vesper/loom-client::{HttpRequest, LOOPBACK, Reply, STATUS_NOT_FOUND, STATUS_OK};
@@ -15,12 +15,15 @@ use self::http::{read_request, response};
 use self::keys::TIMESTAMP_PERIOD;
 use self::sys::serve::{
     AF_INET,
+    FD_CLOEXEC,
+    F_SETFD,
     SHUT_WR,
     SOCK_STREAM,
     SOL_SOCKET,
     SO_REUSEADDR,
     accept,
     bind,
+    fcntl,
     listen,
     setsockopt,
     shutdown,
@@ -28,6 +31,9 @@ use self::sys::serve::{
 };
 
 const PUBLIC: Str = "/public/";
+// Where uploads wait and where one is unpacked, under the registry's directory.
+const STAGING: Str = "/staging";
+const REPLAY: Str = "/replay";
 const LISTEN_BACKLOG: i32 = 16;
 const REQUEST_BUFFER: u64 = 4096;
 // The largest body taken: the largest source archive the registry holds.
@@ -51,6 +57,27 @@ const HEX_BITS: u8 = 4;
 // `%` and the two hexadecimal digits of the byte it stands for.
 const ESCAPE_BYTES: u64 = 3;
 
+// Keeps `fd` out of the programs the server starts: the compiler reads what a
+// stranger wrote and must not reach other clients' connections.
+fn kept_private(fd: i32) -> bool eff [Ffi[ServeSys]] {
+    fcntl(fd, F_SETFD, FD_CLOEXEC) >= 0
+}
+
+// Removes what a server that was stopped part way left in the directory
+// `name` of `directory`.
+fn discards(in directory: Slice[u8], in name: Str) eff [Ffi[StdFs]] {
+    let path = joined(in directory, in name);
+    let Option::Some(text) = String::from_utf8(in path.as_slice()) else {
+        return;
+    };
+    handle Fail[IoError] in {
+        remove_dir_all(in text.as_str());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
 // A socket listening on the loopback address at `port`; negative when there
 // is none.
 pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeSys]] {
@@ -59,7 +86,7 @@ pub fn listen_local(port: u64) -> i32 eff [Ffi[StdFs], Ffi[FetchSys], Ffi[ServeS
         Result::Err(_) => return -1,
     };
     let fd = socket(AF_INET, SOCK_STREAM, 0);
-    if fd < 0 {
+    if fd < 0 || !kept_private(fd) {
         return -1;
     }
     let mut enable = ChunkSeq::new[u8]();
@@ -246,6 +273,10 @@ pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
         Ffi[ServeSys],
         Ffi[StdEnv]
     ] {
+    // An upload that was not committed is lost with the server that took it,
+    // and a `replay` left behind would stop every publication.
+    discards(in directory, in STAGING);
+    discards(in directory, in REPLAY);
     let mut signed: u64 = 0;
     loop {
         if service.public {
@@ -255,7 +286,11 @@ pub fn serve(listener: i32, in directory: Slice[u8], inout service: Service)
         if socket_wait(listener, false, IDLE_MS, inout err) > 0 {
             let fd = accept(listener, 0, 0);
             if fd >= 0 {
-                answer(fd, in directory, inout service);
+                if kept_private(fd) {
+                    answer(fd, in directory, inout service);
+                } else {
+                    os_close(fd);
+                }
             }
         }
     }

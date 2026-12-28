@@ -117,7 +117,9 @@ Both `upload` and `yank` make a key for the one run. They exchange the identity 
 | `POST /v1/packages/@scope/name/version/yank` | Yanks a release |
 | `POST /v1/packages/@scope/name/owners` | Lists the accounts that hold a package, after adding or removing one |
 
-The server refuses a proof it has taken before. It remembers each for as long as the proof could be taken, and forgets them when it stops.
+The server refuses a proof it has taken before. It remembers each proof that came with a good token for as long as the proof could be taken, and forgets them when it stops.
+
+An account keeps four uploads open: beginning a fifth gives up the oldest. A `Loom.toml` may be 64 KiB and the archives of one package 512 MiB together, and an upload may not hold files under `.vesper/`, `packages/vesper-std/` or `share/vesper/std/`. The journal keeps who published or yanked each release as their identity token named them: for GitHub, the repository and owner ids, the workflow, the commit and the run.
 
 ### Signing in from GitHub Actions
 

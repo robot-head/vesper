@@ -6,6 +6,7 @@ use @vesper-std/fs::{
     IoError,
     create_dir,
     create_dir_all_path,
+    read_path,
     remove_dir_all,
     write_path,
     write_stderr,
@@ -109,6 +110,10 @@ fn test_seeds() -> Seeds {
         cache: ChunkSeq::new[u8](),
     }
 }
+
+// Comment lines that take a manifest past the size a registry reads.
+const PADDING_LINE: Str = "# padding padding padding padding padding padding padding\n";
+const PADDING_LINES: u64 = 2048;
 
 fn test_registry() -> TestRegistry
     eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
@@ -363,6 +368,59 @@ fn cases(inout registry: TestRegistry, in compiler: Slice[u8], in work: Slice[u8
     expect(
         refused(outcome, ReplayError::BuildRefused),
         in "a release that does not check",
+        in report.as_slice(),
+        inout all,
+    );
+
+    // The compiler would take an upload's own standard library for the
+    // installed one.
+    let dir = under(in work, in "/shadow");
+    let catalog = under(in dir.as_slice(), in "/packages/vesper-std");
+    create_dir_all_path(in catalog.as_slice());
+    let planted = under(in catalog.as_slice(), in "/planted.ves");
+    write_path(in planted.as_slice(), in "".as_bytes());
+    let shadow = archive(
+        in dir.as_slice(),
+        in "@acme/shadow",
+        in "1.0.0",
+        in NO_DEPENDENCIES,
+        in STR_SOURCE,
+    );
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in shadow.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::ReservedEntry),
+        in "an upload with its own standard library",
+        in report.as_slice(),
+        inout all,
+    );
+
+    let dir = under(in work, in "/long");
+    let _ = archive(
+        in dir.as_slice(),
+        in "@acme/long",
+        in "1.0.0",
+        in NO_DEPENDENCIES,
+        in STR_SOURCE,
+    );
+    let file = under(in dir.as_slice(), in "/Loom.toml");
+    let mut manifest = read_path(in file.as_slice());
+    for _line in 0..PADDING_LINES {
+        manifest.extend(in PADDING_LINE.as_bytes());
+    }
+    write_path(in file.as_slice(), in manifest.as_slice());
+    let mut long = ChunkSeq::new[u8]();
+    handle Fail[VpkgError] in {
+        long = pack_dir(in dir.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    report.clear();
+    let outcome = upload(inout registry, in compiler, in work, in long.as_slice(), inout report);
+    expect(
+        refused(outcome, ReplayError::UploadRefused(PublishError::ManifestTooLarge)),
+        in "a manifest too long to read",
         in report.as_slice(),
         inout all,
     );
