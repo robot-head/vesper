@@ -8,7 +8,10 @@ const TENANT_AT: u64 = 0;
 const TRAP_AT: u64 = 1;
 const CAPACITY_AT: u64 = 2;
 const REJECTED_AT: u64 = 3;
-const TABLES_AT: u64 = 4;
+// How many slots of each table, from the first, have ever held anything.
+const RESOURCES_USED_AT: u64 = 4;
+const LENDS_USED_AT: u64 = 5;
+const TABLES_AT: u64 = 6;
 const REJECTION_WORDS: u64 = 5;
 // The rejections kept until they are taken; later ones are only counted.
 pub const MAX_REJECTIONS: u64 = 4096;
@@ -63,8 +66,14 @@ pub fn record_trap(state: u64, status: u64) eff [Ffi[WasmtimeMemory]] {
     write(state, TRAP_AT, status);
 }
 
-fn copy_table(state: u64, start: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    let count = table_words(state);
+// The words of the used slots and of one unused slot, if any is left. The
+// table rules answer for that prefix as for the whole table, so a host call
+// costs by how much of its table has been used, not by its capacity.
+fn copy_table(state: u64, start: u64, used_at: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
+    let used = read(state, used_at);
+    let capacity = read(state, CAPACITY_AT);
+    let slots = if used < capacity { used +% 1 } else { capacity };
+    let count = slots *% BLOB_SLOT_WORDS;
     let mut words = ChunkSeq::with_capacity[u64](count);
     for i in 0..count {
         words.push(read(state, start +% i));
@@ -72,8 +81,16 @@ fn copy_table(state: u64, start: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]]
     words
 }
 
-// Writes the words of `table` that differ from the ones in memory.
-fn put_table(state: u64, start: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+// Writes the words of `table` that differ from the ones in memory, and counts
+// the unused slot as used once an operation has taken it.
+fn put_table(state: u64, start: u64, used_at: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+    let used = read(state, used_at);
+    let spare = used *% BLOB_SLOT_WORDS;
+    for i in spare..table.len() {
+        if table.try_get(i).unwrap_or(0) != 0 {
+            write(state, used_at, used +% 1);
+        }
+    }
     for i in 0..table.len() {
         if let Option::Some(word) = table.try_get(i) {
             if word != read(state, start +% i) {
@@ -84,19 +101,19 @@ fn put_table(state: u64, start: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemo
 }
 
 pub fn resources(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    copy_table(state, TABLES_AT)
+    copy_table(state, TABLES_AT, RESOURCES_USED_AT)
 }
 
 pub fn lends(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    copy_table(state, TABLES_AT +% table_words(state))
+    copy_table(state, TABLES_AT +% table_words(state), LENDS_USED_AT)
 }
 
 pub fn put_resources(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
-    put_table(state, TABLES_AT, in table);
+    put_table(state, TABLES_AT, RESOURCES_USED_AT, in table);
 }
 
 pub fn put_lends(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
-    put_table(state, TABLES_AT +% table_words(state), in table);
+    put_table(state, TABLES_AT +% table_words(state), LENDS_USED_AT, in table);
 }
 
 pub fn record_rejection(state: u64, in found: PluginRejection) eff [Ffi[WasmtimeMemory]] {
