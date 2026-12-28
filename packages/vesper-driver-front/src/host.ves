@@ -52,7 +52,11 @@ use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
-use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
+use @vesper/check-diagnostics::type_alias::{
+    AliasExpansion,
+    expand_erased_type_aliases,
+    expand_type_aliases,
+};
 use @vesper/check-lower-input::{
     RunLowering,
     TensorModule,
@@ -138,7 +142,12 @@ use @vesper/ast::merge::ast_merge;
 use @vesper/ast::wire_views::{names_wire_view, wire_view_items};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/check-data::util::copy_seq;
-use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
+use @vesper/driver::{
+    demangle_text,
+    format_unlocated_error,
+    localize_diagnostics_stream,
+    package_diagnostics_json,
+};
 use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declaration};
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
@@ -320,6 +329,8 @@ pub struct HostSession {
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
     quiet: bool,
+    // A check that succeeds prints nothing: the one `lint --target` runs.
+    silent_success: bool,
     // The first package diagnostic, as `code: message`, of a quiet load.
     first: ChunkSeq[u8],
     // Decline messages say why (`VESPER_DECLINE_WHY`).
@@ -369,6 +380,7 @@ pub fn host_session_new() -> HostSession {
         native: false,
         exclusive: false,
         quiet: false,
+        silent_success: false,
         first: ChunkSeq::new[u8](),
         explain: false,
         observed: ChunkSeq::new[u8](),
@@ -403,6 +415,15 @@ pub fn dh_set_explain(inout s.{explain}: HostSession) {
 // Leave reporting of the package's load and check diagnostics to the caller.
 pub fn dh_set_quiet(inout s.{quiet}: HostSession) {
     s.quiet = true;
+}
+
+// Print nothing for a check that succeeds.
+pub fn dh_set_silent_success(inout s.{silent_success}: HostSession) {
+    s.silent_success = true;
+}
+
+pub fn dh_reports_success(in s: HostSession) -> bool {
+    !s.silent_success
 }
 
 // The first diagnostic of a quiet load, as `code: message`.
@@ -583,6 +604,15 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
         Option::Some(named) => !named.is_empty(),
         Option::None => false,
     }
+}
+
+// The count and the fields of the check of the session's loaded source, or
+// None when the checker declines it. Nothing is printed.
+pub fn dh_checked_fields(inout s: HostSession) -> Option[(u64, ChunkSeq[u8])] {
+    if check_frontend(inout s) != PASS_DONE {
+        return Option::None;
+    }
+    Option::Some((s.count, dh_check_fields(in s)))
 }
 
 // The check's diagnostics of the session's standalone source, from the
@@ -1253,9 +1283,8 @@ pub fn dh_verified_package(in s: HostSession) -> Option[(String, Option[Ast])] {
 
 // The session's parse for lowering: the module as `session_ast` parses it
 // and whether it holds generators. A module with generators is answered when
-// `generators` and the source is one file, lowered by `lower_shells` (its
-// deferred shells become frames and `next` bodies); otherwise it is None,
-// which the lowering passes decline.
+// `generators`, lowered by `lower_shells` (its deferred shells become frames
+// and `next` bodies); otherwise it is None, which the lowering passes decline.
 fn lowering_parse(
     in s: HostSession,
     in text: Str,
@@ -1273,7 +1302,8 @@ fn lowering_parse(
         return Option::None;
     }
     // The checker has proved the source contracts; lowering reads plain types.
-    let parsed = if has_source_contracts(in parsed) {
+    let erased = has_source_contracts(in parsed);
+    let parsed = if erased {
         match contract_free_module(in parsed) {
             Option::Some(erased) => erased,
             Option::None => return Option::None,
@@ -1283,7 +1313,12 @@ fn lowering_parse(
     };
     // Lowering reads alias-free types; the checker has already accepted the uses.
     let parsed = if parsed.type_aliases.len() != 0 {
-        match expand_type_aliases(in parsed) {
+        let expansion = if erased {
+            expand_erased_type_aliases(in parsed)
+        } else {
+            expand_type_aliases(in parsed)
+        };
+        match expansion {
             AliasExpansion::AliasExpanded(expanded) => expanded,
             _ => return Option::None,
         }
@@ -1293,7 +1328,7 @@ fn lowering_parse(
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
     }
-    if !generators || s.packaged {
+    if !generators {
         return Option::None;
     }
     match lower_shells(in text, sink parsed) {
@@ -1363,8 +1398,8 @@ fn lowering_as_written(
     }
 }
 
-// `lowering_module`, answering a single-file module with generators when
-// `generators` (the Lean extraction's world holds their frames).
+// `lowering_module`, answering a module with generators when `generators`
+// (the Lean extraction's world holds their frames).
 fn lowering_module_of(
     in s: HostSession,
     generators: bool,
@@ -1772,6 +1807,11 @@ pub fn dh_declined_generator(in s: HostSession) -> bool {
         && !s.packaged
         && is_declined(in s.text.as_slice())
         && session_has_generator(in s)
+}
+
+// Whether the last failed pass declined the program instead of refusing it.
+pub fn dh_is_declined(in s: HostSession) -> bool {
+    is_declined(in s.text.as_slice())
 }
 
 // Whether the session's text is a decline, not the program's own error.
@@ -2526,7 +2566,9 @@ pub fn dh_graph_files(in s: HostSession) -> ChunkSeq[u8] {
 }
 
 // The semantic check's primary diagnostics and labels, before rendering.
-// The script launcher includes their raw spans in its error summary.
+// The script launcher includes their raw spans in its error summary. After a
+// quiet load that found package errors, their `package_diagnostics_json`
+// stream: the count, then each one's file, code, message and span.
 pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
     let mut fields = ChunkSeq::new[u8]();
     fields.extend(in s.fields.as_slice());
@@ -2538,6 +2580,12 @@ pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
 pub fn dh_localize_fields(in s: HostSession, in fields: Slice[u8]) -> ChunkSeq[u8] {
     let files = dh_graph_files(in s);
     localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in fields)
+}
+
+// `text` with the names of the session's merged module spelled as their
+// authors write them.
+pub fn dh_shown_names(in s: HostSession, in text: Slice[u8]) -> ChunkSeq[u8] {
+    demangle_text(in text, in s.pairs.as_slice())
 }
 
 // The displays of the files whose local sugar the loader expanded: their
@@ -3592,6 +3640,7 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
     let mut kept = host_session_new();
     kept.text.extend(in s.text.as_slice());
     kept.json = s.json;
+    kept.silent_success = s.silent_success;
     kept.vsys = s.vsys;
     if !s.package_name.is_empty() {
         kept.package_name.extend(in s.package_name.as_slice());
@@ -4137,6 +4186,7 @@ fn vsys_run(
         merged,
         packaged,
         quiet,
+        silent_success,
         vsys_target,
         pairs
     }: HostSession,
@@ -4151,7 +4201,7 @@ fn vsys_run(
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
     let result = check_libraries(inout s, extract);
-    if result == PASS_DONE && !extract {
+    if result == PASS_DONE && !extract && !s.silent_success {
         report_checked_package(in name.as_slice(), s.json);
     }
     result
@@ -4310,6 +4360,9 @@ pub fn dh_check_libraries(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
 }
 
 pub fn dh_report_checked_package(in s: HostSession, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if s.silent_success {
+        return true;
+    }
     if s.vsys {
         let name = if s.package_name.is_empty() {
             match graph_root_name(in s.graph.as_slice()) {
@@ -4483,6 +4536,7 @@ impl HostSession {
     pub fn assembled(
         inout self.{
             explain,
+            fields,
             first,
             graph,
             merged,
@@ -4611,7 +4665,8 @@ impl HostSession {
                 has_help,
                 in help.as_slice(),
             );
-            if self.json {
+            // A quiet load keeps the diagnostics for its caller.
+            if self.json || self.quiet {
                 put_len_bytes(inout stream, in located.display.as_slice());
                 put_len_bytes(inout stream, in code.as_slice());
                 put_len_bytes(inout stream, in message.as_slice());
@@ -4639,6 +4694,7 @@ impl HostSession {
             }
         }
         if self.quiet {
+            self.fields = stream;
             return wrapping_i64(count);
         }
         if self.json {
