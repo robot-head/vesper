@@ -80,6 +80,9 @@ const NOT_RUN: i64 = 125;
 const SERVE_SECONDS: Str = "20";
 const SERVE: Str = "serve";
 const DENIED: Str = "Permission denied";
+const NOT_PERMITTED: Str = "Operation not permitted";
+const OWNER_ONLY: Str = "600";
+const OPEN_FILES: Str = "/proc/self/fd";
 const CANNOT_LISTEN: Str = "cannot listen on the port";
 const SECRET_NAME: Str = "VESPER_TEST_SECRET";
 const SECRET: Str = "not-for-the-compiler";
@@ -401,15 +404,21 @@ fn option(inout c.{args, nul}: ProcCommand, in flag: Str, in value: Slice[u8]) {
     }
 }
 
-// `confine` told to let a program read the system and `readable`.
-fn confining(in confine: Slice[u8], in readable: Slice[u8]) -> ProcCommand {
-    let mut c = command_path(in confine);
+// Tells the confining program `c` ends with to let its program read the system
+// and `readable`.
+fn readable_system(inout c.{args, nul}: ProcCommand, in readable: Slice[u8]) {
     option(inout c, in READ_FLAG, in "/usr".as_bytes());
     option(inout c, in READ_FLAG, in "/bin".as_bytes());
     option(inout c, in READ_FLAG, in "/lib".as_bytes());
     option(inout c, in READ_FLAG, in "/lib64".as_bytes());
     option(inout c, in READ_FLAG, in "/etc/ld.so.cache".as_bytes());
     option(inout c, in READ_FLAG, in readable);
+}
+
+// `confine` told to let a program read the system and `readable`.
+fn confining(in confine: Slice[u8], in readable: Slice[u8]) -> ProcCommand {
+    let mut c = command_path(in confine);
+    readable_system(inout c, in readable);
     c
 }
 
@@ -477,10 +486,39 @@ fn confinement(
 
     let mut c = confining(in confine, in open.as_slice());
     option(inout c, in WRITE_FLAG, in open.as_slice());
-    option(inout c, in END_FLAG, in "/bin/touch".as_bytes());
+    option(inout c, in END_FLAG, in "/bin/cp".as_bytes());
+    arg_bytes(inout c, in note.as_slice());
     arg_bytes(inout c, in made.as_slice());
     let status = finish(sink c, inout said);
     expect(success(status), in "confined: writing where it may", in said.as_slice(), inout all);
+
+    let mut c = confining(in confine, in open.as_slice());
+    option(inout c, in END_FLAG, in "/bin/chmod".as_bytes());
+    arg_bytes(inout c, in OWNER_ONLY.as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    let status = finish(sink c, inout said);
+    expect(
+        !success(status) && holds(in said.as_slice(), in NOT_PERMITTED),
+        in "confined: changing a file's mode",
+        in said.as_slice(),
+        inout all,
+    );
+
+    // `flock` leaves its open lock file to the command it runs.
+    let mut c = command_path(in "/usr/bin/flock".as_bytes());
+    arg_bytes(inout c, in secret.as_slice());
+    arg_bytes(inout c, in confine);
+    readable_system(inout c, in "/proc".as_bytes());
+    option(inout c, in END_FLAG, in "/bin/ls".as_bytes());
+    arg_bytes(inout c, in "-l".as_bytes());
+    arg_bytes(inout c, in OPEN_FILES.as_bytes());
+    let status = finish(sink c, inout said);
+    expect(
+        success(status) && !holds(in said.as_slice(), in "/secret"),
+        in "confined: no inherited file",
+        in said.as_slice(),
+        inout all,
+    );
 
     let mut c = confining(in confine, in open.as_slice());
     option(inout c, in END_FLAG, in "/usr/bin/env".as_bytes());
