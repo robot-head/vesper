@@ -333,6 +333,12 @@ fn shard_path(inout p: ChunkSeq[u8], in digest: Slice[u8]) {
     join(inout p, in hex.as_slice());
 }
 
+// The directories from a stored file up to its `v1`: for an object the
+// two-character directory, its kind, its domain and `v1`; for a record the
+// two-character directory and `v1`.
+const OBJECT_SYNC_LEVELS: u64 = 4;
+const RECORD_SYNC_LEVELS: u64 = 2;
+
 // `Store::object_path`.
 pub fn object_path(in root: Slice[u8], in id: Slice[u8]) -> ChunkSeq[u8] {
     let mut p = under2(in root, in "objects".as_bytes(), in "v1".as_bytes());
@@ -444,6 +450,76 @@ fn sync_dir(inout r: ChunkSeq[u8], durable: bool, in dir: Slice[u8], op: u8)
     let s = cfs_sync_dir(in dir, inout err);
     if err != 0 {
         fail_io(inout r, op, in dir, err);
+    }
+}
+
+// Syncs the directory that holds `path`.
+fn sync_parent(inout r: ChunkSeq[u8], in path: Slice[u8], op: u8)
+    eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    let mut end = path.len();
+    while end > 1 && byte(in path, end -% 1) == cfs_sep() {
+        end = end -% 1;
+    }
+    let cut = parent_len(in path[0..end]);
+    if cut > 0 {
+        sync_dir(inout r, true, in path[0..cut], op);
+    } else if byte(in path, 0) == cfs_sep() {
+        sync_dir(inout r, true, in path[0..1], op);
+    } else {
+        sync_dir(inout r, true, in ".".as_bytes(), op);
+    }
+}
+
+// Creates `dir` and what is missing above it. A durable store syncs the parent
+// of each directory it makes, so that a power cut keeps the directory.
+fn make_dirs(inout r: ChunkSeq[u8], durable: bool, in dir: Slice[u8], op: u8)
+    eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    if !durable {
+        create_dir_all(inout r, in dir, op);
+        return;
+    }
+    let mut err: u64 = 0;
+    let first = cfs_create_dir(in dir, inout err);
+    if not_found(err) {
+        let mut end = dir.len();
+        while end > 1 && byte(in dir, end -% 1) == cfs_sep() {
+            end = end -% 1;
+        }
+        let cut = parent_len(in dir[0..end]);
+        if cut > 0 {
+            make_dirs(inout r, durable, in dir[0..cut], op);
+            let again = cfs_create_dir(in dir, inout err);
+        }
+    }
+    if err == 0 {
+        sync_parent(inout r, in dir, op);
+    } else {
+        // It is there already, or the error is reported as for any store.
+        create_dir_all(inout r, in dir, op);
+    }
+}
+
+// Makes durable what another writer put at `dest`: the file, its shard
+// directory and the directories above it inside the store. A writer that was
+// killed, or one that did not ask for durability, may have synced none.
+fn sync_present(inout r: ChunkSeq[u8], in dest: Slice[u8], levels: u64)
+    eff [Ffi[StdFs], Fail[CasStoreErr]] {
+    let mut err: u64 = 0;
+    match cfs_open_regular(in dest, inout err) {
+        Option::Some(f) => {
+            let mut f = f;
+            let s = cfs_sync(in f, inout err);
+            cfs_close(f);
+        },
+        Option::None => {},
+    }
+    if err != 0 {
+        fail_io(inout r, OP_SYNC_SHARD, in dest, err);
+    }
+    let mut end = dest.len();
+    for i in 0..levels {
+        end = parent_len(in dest[0..end]);
+        sync_dir(inout r, true, in dest[0..end], OP_SYNC_SHARD);
     }
 }
 
@@ -825,7 +901,7 @@ fn publish_object_at(
     in dest: Slice[u8],
     cut: u64,
 ) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Fail[CasStoreErr]] {
-    create_dir_all(inout r, in dest[0..cut], OP_CREATE_SHARD);
+    make_dirs(inout r, durable, in dest[0..cut], OP_CREATE_SHARD);
     let mut attempt: u64 = 0;
     loop {
         if attempt >= PUBLISH_ATTEMPTS {
@@ -845,6 +921,9 @@ fn publish_object_at(
         }
         let existing = check_existing(inout r, in id, in dest, size);
         if existing == 0 {
+            if durable {
+                sync_present(inout r, in dest, OBJECT_SYNC_LEVELS);
+            }
             discard(in staged);
             return false;
         }
@@ -983,7 +1062,7 @@ fn blob_id_of(domain: u8, in bytes: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Blake3]]
 }
 
 // `Store::put_blob`. An identical object that is already stored and
-// verifies needs no staging.
+// verifies needs no staging, but a durable put syncs it.
 pub fn put_blob(
     inout r: ChunkSeq[u8],
     in root: Slice[u8],
@@ -994,6 +1073,9 @@ pub fn put_blob(
     let id = blob_id_of(domain, in bytes);
     let dest = object_path(in root, in id.as_slice());
     if check_existing(inout r, in id.as_slice(), in dest.as_slice(), bytes.len()) == 0 {
+        if durable {
+            sync_present(inout r, in dest.as_slice(), OBJECT_SYNC_LEVELS);
+        }
         ingested(inout r, in id.as_slice(), bytes.len(), false);
         return;
     }
@@ -1417,7 +1499,7 @@ pub fn publish_derivation(
     record.extend(in enc);
     let dest = record_path(in root, in key.as_slice());
     let cut = parent_len(in dest.as_slice());
-    create_dir_all(inout r, in dest[0..cut], OP_CREATE_SHARD);
+    make_dirs(inout r, durable, in dest[0..cut], OP_CREATE_SHARD);
     let mut attempt: u64 = 0;
     loop {
         if attempt >= PUBLISH_ATTEMPTS {
@@ -1452,6 +1534,9 @@ pub fn publish_derivation(
         );
         if got == 1 {
             if same(in existing.as_slice(), in output) {
+                if durable {
+                    sync_present(inout r, in dest.as_slice(), RECORD_SYNC_LEVELS);
+                }
                 begin(inout r);
                 r.extend(in key.as_slice());
                 r.push(0);
@@ -1577,7 +1662,7 @@ fn ensure_marker(inout r: ChunkSeq[u8], in root: Slice[u8], durable: bool)
 // `Store::open_with`: answers the canonical root.
 pub fn open(inout r: ChunkSeq[u8], in root: Slice[u8], durable: bool)
     eff [Ffi[StdFs], Ffi[CasSys], Fail[CasStoreErr]] {
-    create_dir_all(inout r, in root, OP_CREATE_ROOT);
+    make_dirs(inout r, durable, in root, OP_CREATE_ROOT);
     let mut err: u64 = 0;
     let canon = cfs_canonicalize(in root, inout err);
     if err != 0 {
@@ -1598,6 +1683,11 @@ pub fn open(inout r: ChunkSeq[u8], in root: Slice[u8], durable: bool)
     let d_locks = under(in canon.as_slice(), in "locks".as_bytes());
     ensure_plain_dir(inout r, in d_locks.as_slice());
     ensure_marker(inout r, in canon.as_slice(), durable);
+    // The entries made here: `v1` in `objects` and `derivations`, and the
+    // names in the root.
+    sync_dir(inout r, durable, in d_objects.as_slice(), OP_CREATE_STORE_DIR);
+    sync_dir(inout r, durable, in d_drvs.as_slice(), OP_CREATE_STORE_DIR);
+    sync_dir(inout r, durable, in canon.as_slice(), OP_CREATE_STORE_DIR);
     begin(inout r);
     r.extend(in canon.as_slice());
     r.push(0);
