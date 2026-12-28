@@ -2,11 +2,16 @@
 
 load("./lib/binary-fixture.axl", "write_bytes")
 load("./lib/process.axl", "check", "root_path")
+load("./lib/stage2_seed.axl", "SEED")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
 _ARCHIVE = "8c811009ab8a6eb455848db88de26b4f907fda6369327eb8f836e2c1c05f48f8"
 _MODE = "TEST_STAGE2_MODE"
 _VERSION = "TEST_WASMTIME_VERSION"
+
+# A checkout with a seed to check, and the modes that check it.
+_PROPOSED = "/proposed"
+_SEED_MODES = ["seed-kept", "seed-overwritten"]
 
 def mock_wasmtime(ctx, cwd, tool, argv):
     variant = ctx.std.env.var("VESPER_FIXTURE_CASE")
@@ -28,6 +33,9 @@ def mock_wasmtime(ctx, cwd, tool, argv):
             ctx.std.fs.copy(ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), path)
             ctx.std.fs.set_permissions(path, 0o755)
             return 0
+    if tool == "sha256sum":
+        ctx.std.io.stdout.write("%d %s\n" % (hash(ctx.std.fs.read_to_string(argv[0])), argv[0]))
+        return 0
     if tool == "bazelisk":
         equal(argv[-1], "@wasmtime//:wasmtime")
         equal(ctx.std.fs.exists(cwd + "/.aspect"), True)
@@ -87,11 +95,12 @@ def mock_wasmtime(ctx, cwd, tool, argv):
         return 0
     equal(argv[0], "run")
     preopens = [argv[index + 1] for index, value in enumerate(argv) if value == "--dir"]
-    equal(preopens[0], cwd.rpartition("/")[0] + "::.")
+    mode = ctx.std.env.var(_MODE)
+    tree = cwd.rpartition("/")[0] + (_PROPOSED if mode in _SEED_MODES else "")
+    equal(preopens[0], tree + "::.")
     filename = argv[-2].removeprefix("/out/")
     output = preopens[1].removesuffix("::/out") + "/" + filename
     equal(any([ctx.std.fs.exists(output + suffix) for suffix in ["", ".err.txt", ".stage", ".syms"]]), False)
-    mode = ctx.std.env.var(_MODE)
     if mode == "diagnostic":
         ctx.std.fs.write(output + ".err.txt", "compiler diagnostic")
     elif mode == "empty":
@@ -103,6 +112,8 @@ def mock_wasmtime(ctx, cwd, tool, argv):
         changed = mode == "different"
         data = bytes("changed") if changed else ctx.std.fs.open(root_path(cwd, argv[-4])).read()
         write_bytes(ctx, output, data)
+        if mode == "seed-overwritten":
+            write_bytes(ctx, tree + "/" + SEED, data)
         if "VESPER_STAGE2_SYMS=1" in argv:
             ctx.std.fs.write(output + ".syms", "symbols")
     return 0
@@ -192,6 +203,16 @@ def _modes(ctx, workspace, launcher, run, native = False):
         for mode in ["worker-bad-symbols", "worker-final-symbols"]:
             contains("symbol mismatch", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = mode)).stderr)
         contains("building serially", run(worker_args, 0, dict(env, VESPER_STAGE2_RUNNER = "../missing")).stderr)
+        # Main's seed rebuilds the one a checkout proposes. A compiler built
+        # from that checkout can write there, which changes nothing.
+        seed, proposed = "seed bytes" * 200, root + _PROPOSED + "/" + SEED
+        for text, mode, status in [
+            (seed, "seed-kept", 0), ("tampered " + seed, "seed-kept", 1), ("tampered " + seed, "seed-overwritten", 1),
+        ]:
+            write_fixture(ctx, root + "/" + SEED, seed)
+            write_fixture(ctx, proposed, text)
+            result = run(["check-seed", root + _PROPOSED, "seed scratch"], status, dict(env, TEST_STAGE2_MODE = mode))
+            contains("is not what this checkout's seed builds" if status else "seed builds the seed in", result.stderr if status else result.stdout)
     # The core modes: the seed builds stage A (and stage B), which builds the
     # package; each run names its source and package as the last arguments.
     write_fixture(ctx, root + "/bootstrap/stage2-seed/stage2.wasm", "seed bytes")
