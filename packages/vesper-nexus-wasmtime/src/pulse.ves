@@ -1,0 +1,180 @@
+// A worker owns its Wasmtime stores and lends each ready guest one
+// dispatch. Pulse retains only job numbers. Wasmtime retains the pending
+// asynchronous calls, including their stacks, between polls.
+use @vesper/nexus::{
+    ALL_HOST_IMPORTS,
+    BATCH_ACTIVE,
+    CONFIG,
+    FINISHED,
+    MAX_JOBS,
+    OUT_OF_FUEL,
+    PREEMPTED,
+    PluginEvent,
+    PluginRequest,
+    PluginState,
+};
+use @vesper/nexus::stream::PluginError;
+use @vesper/pulse::{
+    SchedulerState,
+    StepKind,
+    scheduler_apply_step,
+    scheduler_new,
+    scheduler_pop_ready,
+    scheduler_ready_count,
+    scheduler_spawn,
+};
+use self::{
+    NexusHost,
+    close_nexus_host,
+    nexus_admit,
+    nexus_cancel,
+    nexus_cooperative_host_with_grants,
+    nexus_destroy,
+    nexus_dispatch,
+    nexus_instantiate,
+    nexus_register,
+    nexus_retire_completed,
+    nexus_tick,
+};
+
+pub linear struct PulseWorkerShard {
+    host: NexusHost,
+    queue: SchedulerState,
+    requests: ChunkSeq[PluginRequest],
+}
+
+pub copy struct TenantInvocation {
+    pub component: u64,
+    pub tenant: u64,
+    pub fuel: u64,
+    pub quantum: u64,
+    pub deadline: u64,
+    pub scenario: u32,
+    pub arg: u64,
+}
+
+pub copy struct PulseDispatch {
+    pub event: PluginEvent,
+    // None means the stack is suspended and has rejoined the ready queue.
+    pub destroyed: Option[PluginState],
+}
+
+pub fn pulse_worker(capacity: u64, ticks: u64) -> PulseWorkerShard
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    pulse_worker_with_grants(capacity, ticks, ALL_HOST_IMPORTS)
+}
+
+pub fn pulse_worker_with_grants(capacity: u64, ticks: u64, grants: u64) -> PulseWorkerShard
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    PulseWorkerShard {
+        host: nexus_cooperative_host_with_grants(capacity, ticks, grants),
+        queue: scheduler_new(),
+        requests: ChunkSeq::new[PluginRequest](),
+    }
+}
+
+pub fn pulse_register(inout shard: PulseWorkerShard, in bytes: Slice[u8]) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    nexus_register(inout shard.host, in bytes)
+}
+
+pub fn pulse_ready(in shard: PulseWorkerShard) -> u64 {
+    scheduler_ready_count(in shard.queue)
+}
+
+pub fn pulse_tick(in shard: PulseWorkerShard) eff [Ffi[Wasmtime]] {
+    nexus_tick(in shard.host)
+}
+
+fn prepare(inout shard: PulseWorkerShard, in calls: Slice[TenantInvocation]) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    for call in calls {
+        let id = nexus_instantiate(inout shard.host, call.component, call.tenant, call.fuel);
+        shard.requests.push(PluginRequest {
+            id,
+            scenario: widen_u64(call.scenario),
+            arg: call.arg,
+            quantum: call.quantum,
+            deadline: call.deadline,
+        });
+    }
+    nexus_admit(inout shard.host, in shard.requests.as_slice())
+}
+
+// Admit the entire batch before publishing its first job. Roll back
+// earlier instantiations if a later guest fails to link or start.
+pub fn pulse_admit(inout shard: PulseWorkerShard, in calls: Slice[TenantInvocation]) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    if pulse_ready(in shard) != 0 {
+        return Fail::raise(BATCH_ACTIVE);
+    }
+    if calls.len() > MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    shard.requests.truncate(0);
+    let result: Result[u64, u64] = handle Fail[u64] in {
+        prepare(inout shard, in calls)
+    } with {
+        return count => Result::Ok(count),
+        raise(status, _) => Result::Err(status),
+    };
+    match result {
+        Result::Ok(count) => {
+            for job in 0..count {
+                scheduler_spawn(inout shard.queue, job);
+            }
+            count
+        },
+        Result::Err(status) => {
+            while let Option::Some(request) = shard.requests.pop() {
+                let _ = nexus_destroy(inout shard.host, request.id);
+            }
+            Fail::raise(status)
+        },
+    }
+}
+
+pub fn pulse_dispatch(inout shard: PulseWorkerShard) -> PulseDispatch
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let Option::Some(ready) = scheduler_pop_ready(inout shard.queue) else {
+        return Fail::raise(FINISHED);
+    };
+    let job = ready.fiber_id;
+    let Option::Some(request) = shard.requests.try_get(job) else {
+        return Fail::raise(CONFIG);
+    };
+    let event = nexus_dispatch(inout shard.host, job);
+    if event.status == PREEMPTED {
+        scheduler_apply_step(inout shard.queue, StepKind::Yield(job));
+        return PulseDispatch { event, destroyed: Option::None };
+    }
+    let state = nexus_retire_completed(inout shard.host, request.id);
+    PulseDispatch { event, destroyed: Option::Some(state) }
+}
+
+pub fn pulse_result(in dispatch: PulseDispatch) -> Result[Option[u64], PluginError] {
+    match dispatch.event.status {
+        PREEMPTED => Result::Ok(Option::None),
+        OUT_OF_FUEL => Result::Err(PluginError::FuelExhausted),
+        0 => Result::Ok(Option::Some(dispatch.event.value)),
+        status => Result::Err(PluginError::Guest(status)),
+    }
+}
+
+pub fn pulse_cancel(inout shard: PulseWorkerShard) -> u64
+    eff [Fail[u64], Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let unfinished = nexus_cancel(inout shard.host);
+    while let Option::Some(ready) = scheduler_pop_ready(inout shard.queue) {
+        if let Option::Some(request) = shard.requests.try_get(ready.fiber_id) {
+            let _ = nexus_destroy(inout shard.host, request.id);
+        }
+    }
+    shard.requests.truncate(0);
+    unfinished
+}
+
+pub fn close_worker(sink shard: PulseWorkerShard) eff [Ffi[Wasmtime], Ffi[WasmtimeMemory]] {
+    let PulseWorkerShard { host: owned, queue: _, requests: _ } = shard;
+    let mut host = owned;
+    close_nexus_host(inout host);
+}

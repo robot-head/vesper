@@ -1,6 +1,11 @@
 // The allowlist, the `ioctl` requests of each architecture's run loop and the
 // program `@vesper/aether-core` compiles from them.
-use @vesper/aether-core::seccomp::{SeccompFault, seccomp_compile};
+use @vesper/aether-core::seccomp::{
+    SECCOMP_FIXED_INSNS,
+    SECCOMP_PROT_INSNS,
+    SeccompFault,
+    seccomp_compile_filtered,
+};
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000003e;
 pub const AUDIT_ARCH_AARCH64: u32 = 0xc00000b7;
@@ -23,10 +28,6 @@ pub const UFFDIO_WAKE: u32 = 0x8010aa02;
 pub const UFFDIO_COPY: u32 = 0xc028aa03;
 pub const UFFDIO_ZEROPAGE: u32 = 0xc020aa04;
 pub const UFFDIO_CONTINUE: u32 = 0xc020aa07;
-
-// The instructions a compiled program has besides one compare per allowed
-// call and per `ioctl` request.
-const FIXED_INSTRUCTIONS: u64 = 9;
 
 pub copy enum SeccompArch {
     SeccompX86_64,
@@ -86,7 +87,7 @@ pub copy enum SeccompProfileError {
 
 pub struct SeccompProfile {
     pub arch: SeccompArch,
-    // The numbers, on `arch`, of the calls that pass.
+    // Listed mmap and mprotect calls also require a non-executable protection mask.
     pub allowed: ChunkSeq[u32],
     pub ioctl_requests: ChunkSeq[u32],
     pub default_action: SeccompAction,
@@ -185,6 +186,7 @@ pub fn vmm_ioctls(arch: SeccompArch) -> ChunkSeq[u32] {
 
 // The calls the VMM's threads need after setup: memory, I/O on descriptors
 // that are already open, polling, futexes, signals, clocks and exit.
+// The compiler filters PROT_EXEC on both memory protection calls.
 pub fn vmm_profile(arch: SeccompArch, default_action: SeccompAction) -> SeccompProfile {
     let mut allowed = ChunkSeq::new[u32]();
     allowed.push(seccomp_call_number(SeccompCall::SysRead, arch));
@@ -224,15 +226,21 @@ pub fn compile_profile(in profile: SeccompProfile) -> Result[ChunkSeq[u64], Secc
             return Result::Err(SeccompProfileError::SeccompIoctlInPlainAllowlist);
         }
     }
-    let room = profile.allowed.len() +% profile.ioctl_requests.len() +% FIXED_INSTRUCTIONS;
+    let mmap = seccomp_call_number(SeccompCall::SysMmap, profile.arch);
+    let mprotect = seccomp_call_number(SeccompCall::SysMprotect, profile.arch);
+    let room = profile.allowed.len()
+        +% profile.ioctl_requests.len()
+        +% SECCOMP_FIXED_INSNS
+        +% SECCOMP_PROT_INSNS;
     let mut program = ChunkSeq::new[u64]();
     program.resize(room, 0);
-    let compiled = seccomp_compile(
+    let compiled = seccomp_compile_filtered(
         seccomp_audit_arch(profile.arch),
         ioctl,
         action_word(profile.default_action),
         in profile.allowed.as_slice(),
         in profile.ioctl_requests.as_slice(),
+        Option::Some((mmap, mprotect)),
         inout program.as_slice_mut(),
     );
     match compiled {
