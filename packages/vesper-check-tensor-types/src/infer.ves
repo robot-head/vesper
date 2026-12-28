@@ -530,6 +530,7 @@ const PROJECTION_ARGS: u64 = 3;
 const PROJECTION_ASSOC: u64 = 2;
 const DIM_THROUGH_BOUND: Str = "a trait method whose result has dimensions cannot be called through a generic bound; call it on the concrete type";
 const DIM_FROM_TRAIT_METHOD: Str = "a trait method has no value for its type's dimensions, so it cannot call a function that takes them; use an `impl` method or a top-level function";
+const SPECIALIZED_TARGET: Str = "a trait implementation gives each dimension and dtype argument of its target a parameter of its own, because a generic bound does not carry them; use an `impl` block for particular dimensions";
 
 // The type written for a parameter; a method's bare `self` has its block's
 // target.
@@ -4639,9 +4640,85 @@ fn same_dimensions(
         && !mentions_dim_adt(in state, in ctx, in ast, our_ty)
 }
 
+// Whether a dimension or dtype argument anywhere in `ty`, a part of `conf`'s
+// target, is something other than a parameter of `conf` that no other argument
+// names. `taken` holds the parameters already named.
+fn specializes(
+    in state: St,
+    in ctx: Cx,
+    in ast: Ast,
+    conf: ConfNode,
+    ty: u32,
+    inout taken: ChunkSeq[u32],
+) -> bool {
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, node.a) {
+            if specializes(
+                in state,
+                in ctx,
+                in ast,
+                conf,
+                list_at(in ast, node.a, i),
+                inout taken,
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TYPE_NAMED {
+        return false;
+    }
+    let row = at32(in ctx.adt_kind_rows, nm(in state, node.a));
+    for i in 0..list_len(in ast, node.b) {
+        let arg = list_at(in ast, node.b, i);
+        let mut kind = KD_TYPE;
+        if row != NONE && i < widen_u64(u32_at(in ctx.adt_kind_counts, widen_u64(row))) {
+            kind = u8_at(
+                in ctx.adt_kind_values,
+                widen_u64(u32_at(in ctx.adt_kind_starts, widen_u64(row))) +% i,
+            );
+        }
+        if kind == KD_TYPE {
+            if specializes(in state, in ctx, in ast, conf, arg, inout taken) {
+                return true;
+            }
+            continue;
+        }
+        let written = type_at(in ast, arg);
+        let mut own = false;
+        for k in 0..list_len(in ast, conf.generics) {
+            if genericn(in ast, list_at(in ast, conf.generics, k)).name == written.a {
+                own = written.kind == TYPE_NAMED && list_len(in ast, written.b) == 0;
+            }
+        }
+        for k in 0..taken.len() {
+            if u32_at(in taken, k) == written.a {
+                own = false;
+            }
+        }
+        if !own {
+            return true;
+        }
+        taken.push(written.a);
+    }
+    false
+}
+
 // Each method of a conformance takes and returns the dimensions its trait
 // declares: erasure removes them before the two are otherwise compared.
 fn check_conformance_dims(inout state: St, inout ctx: Cx, in ast: Ast, conf: ConfNode) {
+    let mut taken = ChunkSeq::new[u32]();
+    if specializes(in state, in ctx, in ast, conf, conf.self_ty, inout taken) {
+        err_s(
+            inout state,
+            C_UNSUPPORTED,
+            widen_u64(conf.start),
+            widen_u64(conf.end),
+            in SPECIALIZED_TARGET,
+        );
+    }
     let named = trait_ref_of(in ast, conf).name;
     let mut found = NONE;
     for i in 0..ast.m_items.len() {
