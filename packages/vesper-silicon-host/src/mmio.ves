@@ -45,17 +45,22 @@ pub copy struct BusAccess {
 }
 
 struct RegCell {
-    model: RegisterModel,
+    address: u64,
     value: u64,
+    // Whether `value` started as the reset value of a view that can be read.
+    readable: bool,
 }
 
 struct PathEntry {
     path: String,
     cell: u64,
+    model: RegisterModel,
 }
 
 // The software register file of one device. Registers that share an address
-// share a cell, which the last of them describes.
+// share a value. Each path keeps its own model, so alternate views of an
+// address have their own class and fields. The value starts as the reset value
+// of the last view that can be read.
 pub struct SimBus {
     paths: ChunkSeq[PathEntry],
     cells: ChunkSeq[RegCell],
@@ -84,13 +89,18 @@ impl SimBus {
             for r in p.registers {
                 let cell = cell_at(in cells.as_slice(), r.address);
                 let value = r.reset_value & r.width_mask();
-                let replacement = RegCell { model: r.duplicate(), value };
-                if cell < cells.len() {
-                    let _ = cells.try_set(cell, sink replacement);
-                } else {
+                let readable = class_code(r.class()) != class_code(RegisterClass::ClassWriteOnly);
+                let replacement = RegCell { address: r.address, value, readable };
+                let keeps = match cells.try_get(cell) {
+                    Option::Some(old) => old.readable && !readable,
+                    Option::None => false,
+                };
+                if cell >= cells.len() {
                     cells.push(sink replacement);
+                } else if !keeps {
+                    let _ = cells.try_set(cell, sink replacement);
                 }
-                set_path(inout paths, in r.path, cell);
+                set_path(inout paths, r, cell);
             }
         }
         SimBus { paths, cells, taken: ChunkSeq::new(), log: ChunkSeq::new() }
@@ -104,6 +114,16 @@ impl SimBus {
             }
         }
         Fail::raise(BusError::BusUnknownRegister(str_text(in path)))
+    }
+
+    // The bits the register `path` has.
+    fn width_of(in self, path: Str) -> u64 {
+        for entry in self.paths {
+            if is_text(in entry.path, in path) {
+                return entry.model.width_mask();
+            }
+        }
+        0
     }
 
     fn value_at(in self, cell: u64) -> u64 {
@@ -128,11 +148,7 @@ impl SimBus {
     // The device hardware sets bits (a pending interrupt or a status).
     pub fn hw_set(inout self, path: Str, bits: u64) -> () eff [Fail[BusError]] {
         let cell = self.find(path);
-        let width = match self.cells.try_get(cell) {
-            Option::Some(c) => c.model.width_mask(),
-            Option::None => 0,
-        };
-        if (bits & ~width) != 0 {
+        if (bits & ~self.width_of(path)) != 0 {
             Fail::raise(BusError::BusValueOutOfRange { register: str_text(in path), value: bits });
         }
         self.set_value(cell, self.value_at(cell) | bits);
@@ -151,24 +167,20 @@ impl SimBus {
         all
     }
 
-    fn cpu_read(inout self, address: u64) -> u64 {
+    // A read at `address` through the view `model`.
+    fn cpu_read(inout self, address: u64, in model: RegisterModel) -> u64 {
         let cell = cell_at(in self.cells.as_slice(), address);
-        let pairs: ChunkSeq[u64] = match self.cells.try_get(cell) {
-            Option::Some(c) => pairs_of(in c.model),
-            Option::None => ChunkSeq::new(),
-        };
+        let pairs = pairs_of(in model);
         let result: MmioReadResult = mmio_cpu_read(self.value_at(cell), in pairs.as_slice());
         self.set_value(cell, result.next_val);
         self.log.push(BusAccess { address, value: result.read_val, write: false });
         result.read_val
     }
 
-    fn cpu_write(inout self, address: u64, value: u64) {
+    // A write at `address` through the view `model`.
+    fn cpu_write(inout self, address: u64, value: u64, in model: RegisterModel) {
         let cell = cell_at(in self.cells.as_slice(), address);
-        let pairs: ChunkSeq[u64] = match self.cells.try_get(cell) {
-            Option::Some(c) => pairs_of(in c.model),
-            Option::None => ChunkSeq::new(),
-        };
+        let pairs = pairs_of(in model);
         let next = mmio_cpu_write(self.value_at(cell), value, in pairs.as_slice());
         self.set_value(cell, next);
         self.log.push(BusAccess { address, value, write: true });
@@ -196,7 +208,7 @@ impl SimBus {
 fn cell_at(in cells: Slice[RegCell], address: u64) -> u64 {
     let mut i: u64 = 0;
     for c in cells {
-        if c.model.address == address {
+        if c.address == address {
             return i;
         }
         i = i +% 1;
@@ -204,16 +216,16 @@ fn cell_at(in cells: Slice[RegCell], address: u64) -> u64 {
     i
 }
 
-fn set_path(inout paths: ChunkSeq[PathEntry], in path: String, cell: u64) {
+fn set_path(inout paths: ChunkSeq[PathEntry], in model: RegisterModel, cell: u64) {
     let mut i: u64 = 0;
     let mut found = paths.len();
     for entry in paths {
-        if entry.path.as_bytes().eq(in path.as_bytes()) {
+        if entry.path.as_bytes().eq(in model.path.as_bytes()) {
             found = i;
         }
         i = i +% 1;
     }
-    let replacement = PathEntry { path: text_copy(in path), cell };
+    let replacement = PathEntry { path: text_copy(in model.path), cell, model: model.duplicate() };
     if found < paths.len() {
         let _ = paths.try_set(found, sink replacement);
     } else {
@@ -228,10 +240,9 @@ struct Handle {
 }
 
 fn bind(in bus: SimBus, path: Str, requested: RegisterClass) -> Handle eff [Fail[BusError]] {
-    let cell = bus.find(path);
-    match bus.cells.try_get(cell) {
-        Option::Some(c) => {
-            let actual = c.model.class();
+    for entry in bus.paths {
+        if is_text(in entry.path, in path) {
+            let actual = entry.model.class();
             if class_code(actual) != class_code(requested) {
                 Fail::raise(
                     BusError::BusClassMismatch {
@@ -241,10 +252,10 @@ fn bind(in bus: SimBus, path: Str, requested: RegisterClass) -> Handle eff [Fail
                     },
                 );
             }
-            Handle { address: c.model.address, model: c.model.duplicate() }
-        },
-        Option::None => Fail::raise(BusError::BusUnknownRegister(str_text(in path))),
+            return Handle { address: entry.model.address, model: entry.model.duplicate() };
+        }
     }
+    Fail::raise(BusError::BusUnknownRegister(str_text(in path)))
 }
 
 // Whether two models describe one register: the same path, width and fields.
@@ -271,10 +282,12 @@ impl Handle {
     // The access class was checked at `bind`, and it holds only for a bus
     // that has the same register at the address.
     fn is_on(in self, in bus: SimBus) -> bool {
-        match bus.cells.try_get(cell_at(in bus.cells.as_slice(), self.address)) {
-            Option::Some(c) => same_register(in c.model, in self.model),
-            Option::None => false,
+        for entry in bus.paths {
+            if entry.model.address == self.address && same_register(in entry.model, in self.model) {
+                return true;
+            }
         }
+        false
     }
 
     fn foreign(in self) -> BusError {
@@ -290,7 +303,7 @@ impl Handle {
 
     fn load(in self, inout bus: SimBus) -> u64 eff [Fail[BusError]] {
         self.check(in bus);
-        bus.cpu_read(self.address)
+        bus.cpu_read(self.address, in self.model)
     }
 
     fn field(in self, name: Str) -> u64 eff [Fail[BusError]] {
@@ -312,7 +325,7 @@ impl Handle {
                 BusError::BusValueOutOfRange { register: text_copy(in self.model.path), value },
             );
         }
-        bus.cpu_write(self.address, value);
+        bus.cpu_write(self.address, value, in self.model);
     }
 
     // `reg = (reg & !clear) | set`, within the register's width.
@@ -323,8 +336,8 @@ impl Handle {
 
     // `modify` on a bus already checked.
     fn apply(in self, inout bus: SimBus, clear: u64, set: u64) {
-        let value = (bus.cpu_read(self.address) & ~clear) | set;
-        bus.cpu_write(self.address, value & self.model.width_mask());
+        let value = (bus.cpu_read(self.address, in self.model) & ~clear) | set;
+        bus.cpu_write(self.address, value & self.model.width_mask(), in self.model);
     }
 }
 
