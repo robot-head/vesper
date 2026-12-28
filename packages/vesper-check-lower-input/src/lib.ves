@@ -222,6 +222,7 @@ use @vesper/check-diagnostics::trace::{
 use @vesper/check-effects::check_effects_bytes;
 use @vesper/check-fip::check_fip_bytes;
 use @vesper/check-loops-atomics::{AtomicsSplit, check_atomics_bytes, check_atomics_split_bytes};
+use @vesper/check-loops-atomics::stack::sort_u64;
 use @vesper/check-regions-seqs::{PostWorld, post_world_bytes, regions_seqs_world_bytes};
 use @vesper/check-regions-seqs::isa::isa_text_of;
 use @vesper/check-regions-seqs::strings::{StrBodies, str_bodies_new};
@@ -4772,16 +4773,31 @@ const EMPTY_LIST: u32 = 0;
 // The words of one query span in `spans`: its start and its end.
 const QUERY_SPAN_WORDS: u64 = 2;
 
-// Whether some query span starts in [`start`, `end`).
-fn span_queried(in spans: Slice[u64], start: u64, end: u64) -> bool {
+// The query spans' starts, ascending.
+fn query_starts(in spans: Slice[u64]) -> ChunkSeq[u64] {
+    let mut starts = ChunkSeq::new[u64]();
     let queries = spans.len() / QUERY_SPAN_WORDS;
     for q in 0..queries {
-        let at = spans.try_get(q *% QUERY_SPAN_WORDS).unwrap_or(0);
-        if at >= start && at < end {
-            return true;
+        starts.push(spans.try_get(q *% QUERY_SPAN_WORDS).unwrap_or(0));
+    }
+    sort_u64(inout starts);
+    starts
+}
+
+// Whether some query span starts in [`start`, `end`), given the spans'
+// `starts` in ascending order.
+fn span_queried(in starts: Slice[u64], start: u64, end: u64) -> bool {
+    let mut low: u64 = 0;
+    let mut high = starts.len();
+    while low < high {
+        let middle = low +% ((high -% low) / 2);
+        if starts.try_get(middle).unwrap_or(0) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
         }
     }
-    false
+    low < starts.len() && starts.try_get(low).unwrap_or(0) < end
 }
 
 // Replaces the body of each function of `a` that holds none of `spans` by
@@ -4790,7 +4806,7 @@ fn span_queried(in spans: Slice[u64], start: u64, end: u64) -> bool {
 // of its own (generated glue) keeps its body.
 fn stub_unqueried_bodies(inout a: Ast, in spans: ChunkSeq[u64]) {
     let count = a.fns.len();
-    let queries = spans.as_slice();
+    let queries = query_starts(in spans.as_slice());
     let mut block = ExprNode {
         kind: EX_BLOCK_KIND,
         start: 0,
@@ -4806,7 +4822,7 @@ fn stub_unqueried_bodies(inout a: Ast, in spans: ChunkSeq[u64]) {
         if f.body == none() || f.start >= f.end {
             continue;
         }
-        if span_queried(in queries, widen_u64(f.start), widen_u64(f.end)) {
+        if span_queried(in queries.as_slice(), widen_u64(f.start), widen_u64(f.end)) {
             continue;
         }
         let body = expr_at(in a, f.body);
