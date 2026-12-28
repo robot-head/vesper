@@ -17,6 +17,19 @@ when the session declines: a document it cannot analyze publishes a
 `-32003`, "Checked source analysis is unavailable". Notifications for a
 `Loom.toml` manifest are ignored.
 
+A reply echoes the request's id as the client wrote it, a string or a number.
+
+The server follows at most 32 open documents of at most 128 KiB each, and takes
+messages of at most 2 MiB. It does not go on answering from text that is behind
+the editor's:
+
+- A document it refuses to open gets a `window/showMessage` that says why.
+- A change it cannot apply closes the document, clears its diagnostics and
+  shows a `window/showMessage` that asks the user to reopen the file. The
+  formatting copy of a larger file stays if it took the change.
+- A message over 2 MiB, up to the framing limit of 8 MiB, is skipped. It may
+  have changed any document, so the server drops them all and says so.
+
 `src/package_check.ves` runs `vesper check` as a child process over the open
 buffers, for documents whose diagnostics the session cannot answer alone: those
 of a package, and a file outside every package that is past the session's
@@ -46,7 +59,7 @@ Hosts can register generated schema previews with `schema::register_view`
 and pass the views to `serve_native_with_views` or `serve_stdio_with_views`.
 The server returns empty lists for formatting, range formatting and code
 actions on registered preview URIs. The input schema remains editable.
-Definition requests preserve string and integer request IDs. A registered
+For a definition request, a registered
 preview returns `null` if the requested version, preview text or open input
 does not match the snapshot, or if no mapping covers the cursor. The editor
 controls whether the virtual document accepts typing.
