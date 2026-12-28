@@ -119,6 +119,16 @@ impl Schedule {
     }
 }
 
+// Whether `word` is among the first `count` of `words`.
+fn leading_word(in words: ChunkSeq[u64], count: u64, word: u64) -> bool {
+    for k in 0..count {
+        if u64_at(in words, k) == word {
+            return true;
+        }
+    }
+    false
+}
+
 // The graph gate checks the same structural subset the planner decodes.
 // The planner then proves each named place or value is a box it can release.
 pub fn has_box_schedule(in p: Program, fi: u64) -> bool {
@@ -319,8 +329,29 @@ impl Gen {
 
     // How the closure literal whose graph is being planned holds what it
     // captures, as its call tells: a `sink` function parameter owns it, an
-    // `in` one borrows it. `Unknown` for every other graph.
+    // `in` one borrows it, and the record of one C keeps frees it, so its code
+    // borrows it too. `Unknown` for every other graph.
     fn capture_lending(inout self) -> u8 {
+        let Option::Some((owner, made, _)) = self.closure_of_graph() else {
+            return Lending::Unknown;
+        };
+        let f = self.program.function(owner);
+        if self.body_keeps(owner, made, 0) {
+            return Lending::Lent;
+        }
+        if self.body_sunk_value(f, made) {
+            Lending::Owned
+        } else if self.body_lent_value(f, made) {
+            Lending::Lent
+        } else {
+            Lending::Unknown
+        }
+    }
+
+    // The graph that makes the closure whose graph is being planned, the value
+    // it makes and the number of parameters of its own that the closure takes,
+    // or None for every other graph.
+    fn closure_of_graph(inout self) -> Option[(u64, u64, u64)] {
         for owner in 0..self.program.fn_count() {
             let f = self.program.function(owner);
             for bi in 0..f.bc {
@@ -328,23 +359,56 @@ impl Gen {
                 for ii in 0..row.ic {
                     let x = add(row.i0, ii);
                     let i = self.program.inst(x);
-                    if i.op != Op::Closure
-                        || closure_graph_of(in self.program, in self.ctx.names, x) != self.fi
+                    if i.op == Op::Closure
+                        && closure_graph_of(in self.program, in self.ctx.names, x) == self.fi
                     {
-                        continue;
+                        let ty = default_type(inout self.ctx.types, i.ty);
+                        let taken = widen_u64(self.ctx.types.node(ty).n);
+                        return Option::Some((owner, widen_u64(i.dest), taken));
                     }
-                    let made = widen_u64(i.dest);
-                    if self.body_sunk_value(f, made) {
-                        return Lending::Owned;
-                    }
-                    if self.body_lent_value(f, made) {
-                        return Lending::Lent;
-                    }
-                    return Lending::Unknown;
                 }
             }
         }
-        Lending::Unknown
+        Option::None
+    }
+
+    // Leaves out the releases of what a closure C keeps captures: its record
+    // frees them, once.
+    fn leave_kept_captures(inout self, in h: Header, f: FnRow, inout schedule: Schedule) {
+        let Option::Some((owner, made, taken)) = self.closure_of_graph() else {
+            return;
+        };
+        if taken > h.params.len() || !self.body_keeps(owner, made, 0) {
+            return;
+        }
+        // A closure's graph takes its captures first.
+        let captured = h.params.len() -% taken;
+        let mut left = ChunkSeq::new[Release]();
+        for release in schedule.releases.as_slice() {
+            if !self.releases_capture(in h, f, release, captured) {
+                left.push(release);
+            }
+        }
+        schedule.releases = left;
+    }
+
+    // Whether `release` frees one of the `captured` captures of graph `f`, by
+    // its name or through a value read from it.
+    fn releases_capture(in self, in h: Header, f: FnRow, release: Release, captured: u64) -> bool {
+        if release.kind == Source::Place {
+            return leading_word(in h.params, captured, release.id);
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let i = self.program.inst(add(row.i0, ii));
+                if widen_u64(i.dest) == release.id {
+                    return i.op == Op::Read
+                        && leading_word(in h.params, captured, self.program.op(i.a));
+                }
+            }
+        }
+        false
     }
 
     fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: Schedule) -> bool {
@@ -355,6 +419,7 @@ impl Gen {
             }
             schedule.releases = decoded.releases;
             schedule.names = decoded.names;
+            self.leave_kept_captures(in h, f, inout schedule);
             self.instance_releases(inout schedule);
         }
         let leaf = self.ctx.world.boxes_active()
