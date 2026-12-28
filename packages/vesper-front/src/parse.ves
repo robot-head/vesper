@@ -1647,6 +1647,7 @@ fn import_root(in p: P, n: u64) -> bool {
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
+        || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || at_quotient(in p, 1)
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
@@ -3328,6 +3329,11 @@ fn ty_inner(inout p: P) -> u8 {
 
 fn dimension(inout p: P) {
     dimension_factor(inout p);
+    dimension_product(inout p);
+}
+
+// The further `* factor`s of a dimension product.
+fn dimension_product(inout p: P) {
     loop {
         if !eat(inout p, k_star()) {
             return;
@@ -3668,8 +3674,10 @@ fn type_args_inner(inout p: P) {
             eat(inout p, k_at());
             bump(inout p);
             finish_node(inout p);
+            dimension_product(inout p);
         } else {
             let shape = ty(inout p);
+            dimension_product(inout p);
             if eat(inout p, k_pipe()) {
                 lower(inout p);
                 row_var_pipe_tail(inout p);
@@ -3865,7 +3873,26 @@ fn block_inner(inout p: P) -> Ex {
             }
             let mark = p.binds.len();
             let named = at(in p, k_lower()) && nth(in p, 1) == k_colon();
-            pattern(inout p);
+            let split = at(in p, k_l_paren()) && nth(in p, 1) == k_inout();
+            if split {
+                // A wire split lends the header and the disjoint remainder.
+                // These modes are specific to this binding, not general
+                // modifiers on a pattern (in particular, not on a match).
+                start_node(inout p, NodeKind::Pattern);
+                bump(inout p);
+                bump(inout p);
+                pattern(inout p);
+                expect(inout p, k_comma());
+                expect(inout p, k_in());
+                pattern(inout p);
+                expect(inout p, k_r_paren());
+                finish_node(inout p);
+                if mutable || ghost_binding {
+                    err(inout p, in "a wire split declares its own binding modes");
+                }
+            } else {
+                pattern(inout p);
+            }
             let annotated = if eat(inout p, k_colon()) {
                 ty(inout p) != t_infer()
             } else {
@@ -3881,7 +3908,12 @@ fn block_inner(inout p: P) -> Ex {
                 (1u32 +% 1)
             } else {
                 expect(inout p, k_eq());
-                expr(inout p).h
+                let start = p.pos;
+                let height = expr(inout p).h;
+                if split && !wire_split_initializer(in p, start) {
+                    err(inout p, in "expected a split_wire_mut[W]()? initializer");
+                }
+                height
             };
             if ghost_binding {
                 value_h = value_h +% 1;
@@ -5557,6 +5589,32 @@ fn struct_literal(inout p: P, start: u64) -> Ex {
 }
 
 // ---------------------------------------------------------------- patterns
+
+fn wire_split_initializer(in p: P, start: u64) -> bool {
+    // Only the outer call can introduce the loan. Walk backwards over
+    // its type path, skipping trivia via the significant-token table.
+    let first = w32(in p.rank, start);
+    let mut i = w32(in p.rank, p.pos);
+    for expected in [k_question(), k_r_paren(), k_l_paren(), k_r_bracket()] {
+        if i <= first || tk(in p, w32(in p.sig, i -% 1)) != expected {
+            return false;
+        }
+        i = i -% 1;
+    }
+    while i > first && tk(in p, w32(in p.sig, i -% 1)) != k_l_bracket() {
+        i = i -% 1;
+    }
+    let method_offset: u64 = 2;
+    let dot_offset = inc(method_offset);
+    i > first +% dot_offset
+        && tk(in p, w32(in p.sig, i -% dot_offset)) == k_dot()
+        && token_is(
+            in p.src.as_slice(),
+            in p.t,
+            w32(in p.sig, i -% method_offset),
+            in "split_wire_mut",
+        )
+}
 
 fn pattern_list(inout p: P, end: u8) {
     loop {

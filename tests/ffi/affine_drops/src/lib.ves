@@ -229,6 +229,139 @@ pub fn guard_accepted() -> u64 eff [Ffi[Res]] {
     }
 }
 
+// A sequence releases the handles still in it when it is dropped.
+pub fn sequence() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(1));
+    items.push(open(2));
+    items.push(open(3));
+    items.len()
+}
+
+// The elements may be structs that hold handles.
+pub fn sequence_of_structs() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Holder]();
+    items.push(Holder { p: open(1), n: 1 });
+    items.push(Holder { p: open(2), n: 2 });
+    items.len()
+}
+
+// A popped handle belongs to its new owner; the rest go with the sequence.
+pub fn sequence_popped() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(1));
+    items.push(open(2));
+    items.push(open(3));
+    match items.pop() {
+        Some(p) => res_close(sink p),
+        None => 0,
+    }
+}
+
+affine struct Shelf {
+    items: ChunkSeq[Probe],
+    n: u64,
+}
+
+// A sequence in a field is released with its struct.
+pub fn sequence_field() -> u64 eff [Ffi[Res]] {
+    let mut shelf = Shelf { items: ChunkSeq::new[Probe](), n: 4 };
+    shelf.items.push(open(1));
+    shelf.items.push(open(2));
+    shelf.n +% shelf.items.len()
+}
+
+fn finish_all(sink items: ChunkSeq[Probe]) eff [Ffi[Res], Fail[RuntimeError]] {
+    ChunkSeq::finish(sink items);
+}
+
+// `finish` releases what is left before it frees the sequence.
+pub fn sequence_finished() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(1));
+    items.push(open(2));
+    handle Fail[RuntimeError] in {
+        finish_all(sink items);
+        stat(2)
+    } with {
+        return value => value,
+        raise(_, _) => 99,
+    }
+}
+
+// Overwriting a sequence releases the old one's handles.
+pub fn sequence_reassigned() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(1));
+    items.push(open(2));
+    items = ChunkSeq::new[Probe]();
+    let released = stat(2);
+    items.push(open(3));
+    released
+}
+
+pub fn sequence_of_sequences() -> u64 eff [Ffi[Res]] {
+    let mut inner = ChunkSeq::new[Probe]();
+    inner.push(open(1));
+    inner.push(open(2));
+    let mut outer = ChunkSeq::new[ChunkSeq[Probe]]();
+    outer.push(sink inner);
+    outer.len()
+}
+
+pub fn sequence_of_options() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Option[Probe]]();
+    items.push(res_maybe(1));
+    items.push(res_maybe(0));
+    items.push(res_maybe(2));
+    items.len()
+}
+
+// Reading an element in place borrows it.
+pub fn sequence_borrowed() -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(5));
+    let read = match items.try_get(0) {
+        Some(p) => res_read(in p),
+        None => 0,
+    };
+    read +% stat(2)
+}
+
+fn count(sink items: ChunkSeq[Probe]) -> u64 eff [Ffi[Res]] {
+    items.len()
+}
+
+// A sink parameter's sequence is released in the callee, and an early return
+// releases one too.
+fn sequence_early(n: u64) -> u64 eff [Ffi[Res]] {
+    let mut items = ChunkSeq::new[Probe]();
+    items.push(open(n));
+    if n == 0 {
+        return 7;
+    }
+    count(sink items)
+}
+
+pub fn sequence_exits() -> u64 eff [Ffi[Res]] {
+    sequence_early(0) +% sequence_early(1)
+}
+
+affine struct Tree {
+    p: Probe,
+    children: ChunkSeq[Tree],
+}
+
+// A sequence of a recursive type releases the handles at every depth.
+pub fn sequence_of_trees() -> u64 eff [Ffi[Res]] {
+    let mut leaves = ChunkSeq::new[Tree]();
+    leaves.push(Tree { p: open(2), children: ChunkSeq::new[Tree]() });
+    let root = Tree { p: open(1), children: leaves };
+    let mut trees = ChunkSeq::new[Tree]();
+    trees.push(sink root);
+    trees.len()
+}
+
 fn stat(which: u64) -> u64 eff [Ffi[Res]] {
     res_stat(which)
 }
@@ -355,5 +488,71 @@ test {
     fn an_accepted_guard_releases_the_handle_once() -> bool eff [Ffi[Res]] {
         res_reset();
         ends_once(guard_accepted(), 102, 1)
+    }
+
+    @test
+    fn a_sequence_releases_its_handles() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence(), 3, 3)
+    }
+
+    @test
+    fn a_sequence_releases_the_handles_in_its_structs() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_of_structs(), 2, 2)
+    }
+
+    @test
+    fn a_popped_handle_leaves_the_sequence() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_popped(), 3, 2)
+    }
+
+    @test
+    fn a_struct_releases_its_sequence_of_handles() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_field(), 6, 2)
+    }
+
+    @test
+    fn finish_releases_the_handles_left() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_finished(), 2, 2)
+    }
+
+    @test
+    fn overwriting_a_sequence_releases_its_handles() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_reassigned(), 2, 3)
+    }
+
+    @test
+    fn a_sequence_of_sequences_releases_every_handle() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_of_sequences(), 1, 2)
+    }
+
+    @test
+    fn a_sequence_of_options_releases_the_present_handles() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_of_options(), 3, 2)
+    }
+
+    @test
+    fn an_element_read_in_place_is_released_once() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_borrowed(), 105, 1)
+    }
+
+    @test
+    fn a_sequence_is_released_on_each_exit() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_exits(), 8, 2)
+    }
+
+    @test
+    fn a_sequence_of_trees_releases_every_depth() -> bool eff [Ffi[Res]] {
+        res_reset();
+        ends_once(sequence_of_trees(), 1, 2)
     }
 }

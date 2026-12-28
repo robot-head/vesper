@@ -64,6 +64,7 @@ use self::generators::{
     EX_INDEX,
     EX_MATCH,
     EX_RANGE,
+    EX_RETURN,
     EX_STRUCT,
     PAT_BIND,
     STMT_LET,
@@ -77,6 +78,7 @@ use self::grade_terms::{
     add,
     at_zero,
     constant,
+    declared_term,
     effect_binding,
     excess,
     fits,
@@ -92,10 +94,20 @@ use self::grade_terms::{
     same_cost,
     slope,
     snapshot,
-    term,
     term_binding,
     term_in_scope,
     variable,
+};
+use self::simd::{ISA, SUPPORTED};
+use self::simd_stack::{
+    Profile,
+    frame_cost,
+    guarded_profile,
+    register_op,
+    stack_parameters,
+    stack_profile,
+    valid_bound,
+    value_bits,
 };
 
 const STACK: Str = "Stack";
@@ -134,7 +146,7 @@ const TIME: Str = "ConstTime";
 const PULSE: Str = "Pulse";
 // A package build spells an imported name with its module's path, so the meter
 // beside `use @vesper-std/core::pulse::Pulse` ends like this.
-const MODULE_PULSE: Str = "__Pulse";
+pub const MODULE_PULSE: Str = "__Pulse";
 const WORK_SPAN_WORDS: u64 = 2;
 const WORK_BOUND: u64 = 0;
 const SPAN_BOUND: u64 = 1;
@@ -166,6 +178,7 @@ copy struct Scope {
     params: u32,
     first_binding: u64,
     meter: Grade,
+    profile: Profile,
     decreasing: u32,
     resume: u32,
 }
@@ -222,9 +235,21 @@ fn bind(in a: Ast, inout p.{bindings}: Proof, scope: Scope, pat: u32) -> bool {
 
 fn bind_let(in a: Ast, inout p: Proof, scope: Scope, pat: u32, value: u32, mutable: bool) -> bool {
     let node = pat_at(in a, pat);
-    if !mutable && node.kind == PAT_BIND {
+    if node.kind == PAT_BIND {
         if node.a == scope.resume || parameter(in a, scope.params, node.a).is_some() {
             return false;
+        }
+        if scope.meter.peak && scope.profile.bits != 0 {
+            let bits = value_bits(in a, in p, scope.profile, value, 0);
+            if bits != 0 {
+                let mut binding = local_binding(node.a);
+                binding.vector_bits = bits;
+                p.bindings.push(binding);
+                return true;
+            }
+        }
+        if mutable {
+            return bind(in a, inout p, scope, pat);
         }
         if let Option::Some(affine_term) = term_in_scope(
             in a,
@@ -303,7 +328,7 @@ fn predecessor(in a: Ast, scope: Scope, args: u32) -> bool {
     true
 }
 
-fn annotation(in a: Ast, entry: EffectNode) -> Option[TypeNode] {
+pub fn annotation(in a: Ast, entry: EffectNode) -> Option[TypeNode] {
     let n = list_len(in a, entry.args);
     // Fission needs the original bounds to check peak usage and reapers.
     if n == 0 || quarantine(in a, entry.name) {
@@ -318,6 +343,20 @@ fn annotation(in a: Ast, entry: EffectNode) -> Option[TypeNode] {
         return Option::Some(t);
     }
     Option::None
+}
+
+pub fn has_stack_grade(in a: Ast, f: FnNode) -> bool {
+    let Option::Some(row) = a.effects.at(w(f.effects)) else {
+        return false;
+    };
+    for j in 0..list_len(in a, row.instances) {
+        if let Option::Some(entry) = a.effect_nodes.at(w(list_at(in a, row.instances, j))) {
+            if spells(in a, entry.name, in STACK) && annotation(in a, entry).is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // EscrowMem and the reaper grades bound detached custody, not a frame.
@@ -342,7 +381,7 @@ fn pulse_meter(in a: Ast, name: u32) -> bool {
     ends(in text.as_str(), in MODULE_PULSE)
 }
 
-fn bound_expr(in a: Ast, t: TypeNode) -> Option[u32] {
+pub fn bound_expr(in a: Ast, t: TypeNode) -> Option[u32] {
     let operand = type_at(in a, list_at(in a, t.b, 0));
     if operand.kind != TYPE_PART_I_EXPR {
         return Option::None;
@@ -369,10 +408,10 @@ fn ceiling(in a: Ast, inout p: Proof, params: u32, t: TypeNode, span: bool) -> O
         let part = if span { SPAN_BOUND } else { WORK_BOUND };
         id = list_at(in a, expr_at(in a, id).a, part);
     }
-    term(in a, inout p, params, id, 0)
+    declared_term(in a, inout p, params, id)
 }
 
-fn starts(in text: Str, in prefix: Str) -> bool {
+pub fn starts(in text: Str, in prefix: Str) -> bool {
     if text.len() < prefix.len() {
         return false;
     }
@@ -384,7 +423,7 @@ fn starts(in text: Str, in prefix: Str) -> bool {
     true
 }
 
-fn ends(in text: Str, in suffix: Str) -> bool {
+pub fn ends(in text: Str, in suffix: Str) -> bool {
     if text.len() < suffix.len() {
         return false;
     }
@@ -564,7 +603,12 @@ fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> 
     if depth >= MAX_DEPTH || f.body == none() || a.effects.at(w(f.effects))?.tail != none() {
         return Option::None;
     }
+    let profile = stack_profile(in a, f, g.peak, p.bindings.len());
+    let caller_spills = p.spills;
+    p.spills = 0;
+    stack_parameters(in a, f, profile, inout p);
     let mut scope = Scope {
+        profile,
         name: f.name,
         params: f.params,
         first_binding: p.bindings.len(),
@@ -603,7 +647,9 @@ fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> 
                 }
                 let either = join(inout p, start, step)?;
                 let highest = join(inout p, either, test)?;
-                total = add(inout p, highest, times)?;
+                let bytes = frame_cost(p.spills);
+                let frames = multiply(inout p, times, constant(bytes))?;
+                total = add(inout p, highest, frames)?;
             } else if g.exact {
                 if edges != 1 || slope(in p, base, w(index)) != 0 {
                     p.bindings.truncate(scope.first_binding);
@@ -629,8 +675,10 @@ fn cost_function(in a: Ast, inout p: Proof, f: FnNode, g: Grade, depth: u64) -> 
         total = cost(in a, inout p, scope, f.body, depth)?;
     }
     if g.peak {
-        total = add(inout p, total, constant(1))?;
+        let bytes = frame_cost(p.spills);
+        total = add(inout p, total, constant(bytes))?;
     }
+    p.spills = caller_spills;
     if !fits(in a, inout p, f.params, total) {
         return Option::None;
     }
@@ -907,6 +955,12 @@ fn cost_call(
     }
     let mut path = String::new();
     let _ = a.names.resolve_into(symbol_from_id(name), inout path);
+    if g.peak
+        && (spells(in a, name, in SUPPORTED)
+            || register_op(in a, inout p, scope.profile, in path.as_str(), type_args, args, none()))
+    {
+        return Option::Some(constant(0));
+    }
     let mut prefix = String::new();
     let _ = a.names.resolve_into(symbol_from_id(g.effect), inout prefix);
     prefix.push_str(in PATH_SEPARATOR);
@@ -1202,6 +1256,11 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     if e.kind == EX_LITERAL || e.kind == EX_NAME {
         return Option::Some(constant(0));
     }
+    if g.peak && e.kind == EX_RETURN {
+        // A guarded kernel may return directly from the supported arm.
+        // Charging the following code as well is a safe upper bound.
+        return cost(in a, inout p, scope, e.a, next);
+    }
     if e.kind == EX_HANDLE {
         return handle_cost(in a, inout p, scope, e, next);
     }
@@ -1237,18 +1296,37 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
                 cap_cost
             } else {
                 let recv_cost = cost(in a, inout p, scope, callee.a, next)?;
-                let method = find_unique_receiver_method(in a, callee.b, list_len(in a, e.c))?;
-                let call_cost = instantiate_summary(
-                    in a,
-                    inout p,
-                    scope,
-                    method,
-                    e.b,
-                    callee.a,
-                    e.c,
-                    next,
-                )?;
-                seq(inout p, g, recv_cost, call_cost)?
+                let declared = find_unique_receiver_method(in a, callee.b, list_len(in a, e.c));
+                if let Option::Some(method) = declared {
+                    let call_cost = instantiate_summary(
+                        in a,
+                        inout p,
+                        scope,
+                        method,
+                        e.b,
+                        callee.a,
+                        e.c,
+                        next,
+                    )?;
+                    seq(inout p, g, recv_cost, call_cost)?
+                } else {
+                    let mut name = String::new();
+                    let _ = a.names.resolve_into(symbol_from_id(callee.b), inout name);
+                    if !g.peak
+                        || !register_op(
+                            in a,
+                            inout p,
+                            scope.profile,
+                            in name.as_str(),
+                            e.b,
+                            e.c,
+                            callee.a,
+                        )
+                    {
+                        return Option::None;
+                    }
+                    recv_cost
+                }
             }
         } else {
             return Option::None;
@@ -1263,7 +1341,11 @@ fn cost(in a: Ast, inout p: Proof, scope: Scope, id: u32, depth: u64) -> Option[
     if e.kind == EX_IF {
         let test = cost(in a, inout p, scope, e.a, next)?;
         let before = p.edges;
-        let yes = cost(in a, inout p, scope, e.b, next)?;
+        let mut active = scope;
+        if g.peak {
+            active.profile = guarded_profile(in a, scope.profile, e.a);
+        }
+        let yes = cost(in a, inout p, active, e.b, next)?;
         let no = cost(in a, inout p, scope, e.c, next)?;
         if conditional_edge(g, before, p.edges) {
             return Option::None;
@@ -1456,6 +1538,12 @@ fn drop_on_erase(in a: Ast, entry: EffectNode) -> bool {
 }
 
 fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Problem] {
+    if spells(in a, entry.name, in ISA) {
+        if !valid_bound(in a, entry, t) {
+            return failure(Reason::MaxVlen, f.start, f.end);
+        }
+        return Option::None;
+    }
     let peak = spells(in a, entry.name, in STACK);
     let time = spells(in a, entry.name, in TIME);
     let exact = !spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME);
@@ -1471,7 +1559,17 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
     if pair && (!pulse_meter(in a, entry.name) || exact) {
         return failure(Reason::InvalidGrade, f.start, f.end);
     }
-    let mut g = Grade {
+    let mut g = measure(in a, entry, peak, time, exact);
+    let problem = admit(in a, f, g, t);
+    if problem.is_some() || !pair {
+        return problem;
+    }
+    g.span = true;
+    admit(in a, f, g, t)
+}
+
+fn measure(in a: Ast, entry: EffectNode, peak: bool, time: bool, exact: bool) -> Grade {
+    Grade {
         effect: entry.name,
         label: entry.label,
         peak,
@@ -1485,13 +1583,56 @@ fn validate(in a: Ast, f: FnNode, entry: EffectNode, t: TypeNode) -> Option[Prob
             0
         },
         span: false
-    };
-    let problem = admit(in a, f, g, t);
-    if problem.is_some() || !pair {
-        return problem;
     }
-    g.span = true;
-    admit(in a, f, g, t)
+}
+
+// Export the same affine function the resource checker admits. Each
+// vector starts with its value at zero and then has a coefficient per
+// parameter, omitting trailing zeroes. A second vector bounds span.
+pub struct PublishedGrade {
+    pub exact: bool,
+    pub work: ChunkSeq[u64],
+    pub span: ChunkSeq[u64],
+}
+
+fn coordinates(in p: Proof, value: Cost) -> ChunkSeq[u64] {
+    let mut terms = ChunkSeq::new[u64]();
+    terms.push(value.base);
+    let mut used: u64 = 1;
+    for i in 0..value.len {
+        let coefficient = slope(in p, value, i);
+        terms.push(coefficient);
+        if coefficient != 0 {
+            used = terms.len();
+        }
+    }
+    terms.truncate(used);
+    terms
+}
+
+// The inferred exact annotation is a promise about the body. Use the
+// same meter and primitive costs as admission, never the spelling alone.
+pub fn published_grade(in a: Ast, f: FnNode, entry: EffectNode) -> Option[PublishedGrade] {
+    let t = annotation(in a, entry)?;
+    let exact = !spells(in a, t.a, in BOUNDED_EFFECT_GRADE_NAME);
+    let mut p = proof();
+    let first = if spells(in a, t.a, in EXACT_EFFECT_GRADE_NAME) {
+        if f.body == none() {
+            return Option::None;
+        }
+        let peak = spells(in a, entry.name, in STACK);
+        let time = spells(in a, entry.name, in TIME);
+        cost_function(in a, inout p, f, measure(in a, entry, peak, time, exact), 0)?
+    } else {
+        ceiling(in a, inout p, f.params, t, false)?
+    };
+    let work = coordinates(in p, first);
+    let mut span = ChunkSeq::new[u64]();
+    if work_span_bound(in a, t) {
+        let second = ceiling(in a, inout p, f.params, t, true)?;
+        span = coordinates(in p, second);
+    }
+    Option::Some(PublishedGrade { exact, work, span })
 }
 
 // Infer one measure of `f` under `g` and hold it to the declared bound.
@@ -1506,7 +1647,11 @@ fn admit(in a: Ast, f: FnNode, g: Grade, t: TypeNode) -> Option[Problem] {
             Option::None => return failure(Reason::Bound, f.start, f.end),
         }
     };
-    let observed = match cost_function(in a, inout p, f, g, 0) {
+    let measured = cost_function(in a, inout p, f, g, 0);
+    if p.missing_vlen {
+        return failure(Reason::MaxVlen, f.start, f.end);
+    }
+    let observed = match measured {
         Option::Some(x) => x,
         Option::None => return failure(Reason::Cost, f.start, f.end),
     };
