@@ -211,6 +211,7 @@ use self::ffi::{
 use self::loader::{
     PackageGraph,
     WASM_IMPORT_ON_NATIVE,
+    codegen_package_budgets,
     copy_package_graph,
     discover_package_graph,
     encode_checked_graph,
@@ -229,6 +230,7 @@ pub use self::loader::{
     load_lint_overlay,
 };
 use @vesper/ast::try_option::desugar_packed_unpacks;
+use self::codegen_check::{check_codegen_graph, codegen_source};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy,
@@ -275,10 +277,10 @@ const MODULE_SPAN_SHIFT: u32 = 32;
 const MODULE_SPAN_MASK: u64 = 4294967295;
 const AST_OPTIMIZER_TYPES: Str = "E0000 the AST optimizer cannot read a type the checker inferred";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
-const INVALID_GENERATED_MODULE: Str = "invalid generated module or conflicting mount";
-const INVALID_CODEGEN_BOUNDS: Str = "invalid generated module authority bounds";
-const MERGED_CODEGEN_BOUNDS: Str = "generated module authority bounds cannot apply to function objects that cross modules";
-const CODEGEN_EFFECT_MESSAGE: Str = "generated module uses effects outside its authority bounds";
+const INVALID_GENERATED_MODULE: Str = "E0115: invalid generated module or conflicting mount";
+const INVALID_CODEGEN_BOUNDS: Str = "E0115: invalid generated module authority bounds";
+const MERGED_CODEGEN_BOUNDS: Str = "E0115: generated module authority bounds cannot apply to function objects that cross modules";
+const CODEGEN_EFFECT_MESSAGE: Str = "E0700: generated module uses effects outside its authority bounds";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field ownership in a Stage 2 pattern";
@@ -1155,8 +1157,10 @@ fn load_codegen_graph(
     in root_extra: Slice[u8],
     in generated: ChunkSeq[GeneratedModule],
     inout first_generated: u64,
+    inout capped: ChunkSeq[bool],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let graph = discover_package_graph(in root_dir)?;
+    capped = codegen_package_budgets(in graph)?;
     encode_discovered_graph_generated(
         in graph,
         in os,
@@ -1267,6 +1271,7 @@ fn lower_dir_with_modules(
         Option::None
     };
     let mut first_generated = NONE64;
+    let mut capped = ChunkSeq::new[bool]();
     profile_heap(profile, in "encode_package_graph");
     let graph = if generated.is_empty() {
         load_graph_compact_with(
@@ -1279,7 +1284,14 @@ fn lower_dir_with_modules(
             inout err,
         )
     } else {
-        load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout first_generated)
+        load_codegen_graph(
+            in root_dir,
+            in os,
+            in root_extra,
+            in generated,
+            inout first_generated,
+            inout capped,
+        )
     };
     let encoded = match graph {
         Option::Some(b) => b,
@@ -1345,6 +1357,7 @@ fn lower_dir_with_modules(
         sink front,
         in generated,
         first_generated,
+        in capped,
         profile,
         false,
         scalar_handlers,
@@ -1827,6 +1840,7 @@ fn lower_library_front(
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         false,
         scalar_handlers,
@@ -1847,6 +1861,7 @@ fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         true,
         true,
@@ -2119,6 +2134,7 @@ pub fn stage2_lower_lint_front(
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         false,
         false,
@@ -2285,6 +2301,7 @@ fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
     first_generated: u64,
+    in capped: ChunkSeq[bool],
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
@@ -2296,6 +2313,7 @@ fn lower_assembled_dir(
         sink front,
         in generated,
         first_generated,
+        in capped,
         profile,
         check_only,
         scalar_handlers,
@@ -2310,6 +2328,7 @@ fn lower_assembled_with_modules(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
     first_generated: u64,
+    in capped: ChunkSeq[bool],
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
@@ -2346,6 +2365,20 @@ fn lower_assembled_with_modules(
     if let Option::Some(detail) = ghost_error {
         return (Option::None, detail);
     }
+    let original = if generated.is_empty() {
+        Option::None
+    } else {
+        match codegen_source(
+            in a,
+            in mods.as_slice(),
+            first_generated,
+            generated.len(),
+            inout err,
+        ) {
+            Option::Some(module) => Option::Some(module),
+            Option::None => return (Option::None, err),
+        }
+    };
     profile_heap(profile, in "read_module_policies");
     let mut policy_problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in a, in mods, inout policy_problem) {
@@ -2421,6 +2454,21 @@ fn lower_assembled_with_modules(
         inout err,
     ) {
         return (Option::None, err);
+    }
+    if let Option::Some(source) = original {
+        if !check_codegen_graph(
+            in source,
+            in a,
+            in verifier_graph.as_slice(),
+            in mods.as_slice(),
+            in names0,
+            in types0,
+            in sugar.generated.as_slice(),
+            in capped.as_slice(),
+            inout err,
+        ) {
+            return (Option::None, err);
+        }
     }
     // The IR now owns its nodes and span information. Release the
     // source ASTs on native hosts before allocating the checked world.
@@ -2544,12 +2592,11 @@ fn lower_checked_library(
         in call_rows,
         in call_pairs,
     );
-    // Pass 2 of the foreign check: one operation per slice-length vector.
     let mut names = names;
     let mut types = types;
     let effect_calls = call_words(in call_rows, in call_pairs);
     record_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
-    close_foreign_ops(inout ir_ast, inout names, inout types, in world, in foreign);
+    close_foreign_ops(inout ir_ast, inout names, in foreign);
     lower_constants(inout ir_ast, inout names, in types, in world, constant_access);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
@@ -4140,22 +4187,25 @@ fn compile_package(
     let mut world_wit = ChunkSeq::new[u8]();
     let mut imports_wit = ChunkSeq::new[u8]();
     let mut interface = ChunkSeq::new[u8]();
-    let exported = if world {
-        let Option::Some(functions) = read_world(
+    let mut exported = String::new();
+    if world {
+        let functions = match read_world(
             in world_path,
             in imports_path,
             inout world_wit,
             inout imports_wit,
             inout interface,
-        ) else {
-            stage_log.clear();
-            stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
-            write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
-            return (6, 0);
+        ) {
+            Option::Some(functions) => functions,
+            Option::None => {
+                stage_log.clear();
+                stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
+                write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
+                return (6, 0);
+            },
         };
-        match String::from_utf8(in functions.as_slice()) {
-            Option::Some(names) => names,
-            Option::None => String::new(),
+        if let Option::Some(names) = String::from_utf8(in functions.as_slice()) {
+            exported = names;
         }
     } else {
         let mut name = String::new();

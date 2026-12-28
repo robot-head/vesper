@@ -1,0 +1,79 @@
+// The reference guest has a small host interface. Source lookups and
+// writes pass through the guest's mounts. Independent jobs run serially
+// in index order, preserving the order of results required by lanes.map.
+use self::gen::Gen;
+use self::calls::argument;
+use self::frame::{Frame, Val, absent};
+use self::types::{callback_param, element};
+
+const LANE_FUNCTION: u64 = 2;
+
+fn lanes(inout g: Gen, inout f: Frame, data: Val, count: Val, cb: Val, ret: u64) -> Val {
+    let result = f.zero(inout g, ret);
+    let t = element(inout g.db, ret);
+    let ct = g.ctype(t);
+    let i = f.fresh(inout g);
+    let param = callback_param(in g.db, g.db.arg(cb.ty, 0));
+    let arg = argument(inout g, inout f, data, param.ty, param.mode);
+    f.line(g.four(in "for(v_u64 $=0;$<$;++$){", i, i, count.c, i));
+    f.tick(inout g);
+    let call = g.four(in "$.call($.env,$,$)", cb.c, cb.c, arg, i);
+    let v = f.temp(inout g, t, call);
+    f.fault(inout g);
+    f.line(g.three(in "v_push(&$,&$,sizeof($));}", result.c, v.c, ct));
+    result
+}
+
+pub fn host(
+    inout g: Gen,
+    inout f: Frame,
+    full: u64,
+    in args: ChunkSeq[Val],
+    ret: u64,
+) -> Option[Val] {
+    let a = args.try_get(0).unwrap_or(absent());
+    let b = args.try_get(1).unwrap_or(absent());
+    let arg = g.eq(full, in "@vesper-std/env::arg") || g.eq(full, in "@vesper-std/env::arg_bytes");
+    if arg || g.eq(full, in "@vesper-std/env::var") || g.eq(full, in "@vesper-std/env::var_bytes") {
+        let v = f.zero(inout g, ret);
+        let name = if arg {
+            g.lit(in "v_arg")
+        } else {
+            g.lit(in "v_var")
+        };
+        f.line(g.four(in "$.tag=$($,&$.value.c1.f0);", v.c, name, a.c, v.c));
+        return Option::Some(v);
+    }
+    if g.eq(full, in "@vesper-std/fs::walk::list_dir_path") {
+        let v = f.zero(inout g, ret);
+        f.line(g.four(in "v_list($,&$.f0,&$.f1,&$.f2);", a.c, v.c, v.c, v.c));
+        f.fault(inout g);
+        return Option::Some(v);
+    }
+    if g.eq(full, in "@vesper/lanes::map") {
+        let cb = args.try_get(LANE_FUNCTION).unwrap_or(absent());
+        return Option::Some(lanes(inout g, inout f, a, b, cb, ret));
+    }
+    let code = if g.eq(full, in "@vesper-std/env::arg_count") {
+        g.lit(in "v_argc")
+    } else if g.eq(full, in "@vesper-std/fs::read_path") {
+        g.one(in "v_read($,V_NO_LIMIT)", a.c)
+    } else if g.eq(full, in "@vesper-std/fs::read_path_limit") {
+        g.two(in "v_read($,$)", a.c, b.c)
+    } else if g.eq(full, in "@vesper-std/fs::write_path") {
+        g.two(in "v_write($,$)", a.c, b.c)
+    } else if g.eq(full, in "@vesper-std/fs::write_stderr") {
+        g.one(in "v_stderr($)", a.c)
+    } else if g.eq(full, in "@vesper-std/fs::canonicalize_path") {
+        g.one(in "v_canonical($)", a.c)
+    } else if g.eq(full, in "@vesper-std/fs::is_dir_path") {
+        g.one(in "v_is_dir($)", a.c)
+    } else if g.eq(full, in "@vesper-std/fs::error_text") {
+        g.one(in "v_error($.f1)", a.c)
+    } else {
+        return Option::None;
+    };
+    let v = f.temp(inout g, ret, code);
+    f.fault(inout g);
+    Option::Some(v)
+}

@@ -6,8 +6,9 @@ import CodegenImageExit
 When a certified data row fails, identify the first failing abstract
 operation after reload elimination. Locate its emitted branch, decode
 the actual instruction in the accepted image and prove its taken target.
-This connects abstract arithmetic and concrete control edges. It does
-not simulate all preceding register or flag updates of either ISA.
+The selected arithmetic prefix computes fresh AArch64 NZCV or x86-64
+OF, CF and ZF before a conditional branch. Register-only branches read
+the indicated operands. The model starts from the abstract input registers.
 -/
 namespace Vesper.CodegenCallEncoding.FailureEdges
 open Vesper.VerifiedCodegen Vesper.CodegenFlowValidation.CallSummaries
@@ -305,78 +306,309 @@ private theorem trigger_bytes {reason : Failure}
     omega
 
 
-/-- Evaluate a decoded AArch64 failure condition on the abstract inputs
-to the expansion. In the signed multiply case the high word is compared
-with the sign extension of the low word. Division's internal skip guard
-is included, so an equal divisor alone is insufficient. -/
-private def armGuard (op : M) (m : Mach) (cc : Nat) : Bool :=
-  let a := m.reg .r0
-  let b := m.reg .r1
-  match op with
-  | .addchk .s => cc == A64.VS && neg? a == neg? b && neg? ((a + b) % W) != neg? a
-  | .addchk .u => cc == A64.HS && decide (W ≤ a + b)
-  | .subchk .s => cc == A64.VS && neg? a != neg? b && neg? ((a - b) % W) != neg? a
-  | .subchk .u => cc == A64.LO && decide (a < b)
-  | .mulchk .s =>
+/-- Live AArch64 flags after the last flag-setting instruction. The result
+is reduced to a 64-bit word before the sign and zero tests. -/
+structure NZCV where
+  n : Bool
+  z : Bool
+  c : Bool
+  v : Bool
+
+def adds (a b : Int) : NZCV :=
+  let result := (a + b) % W
+  ⟨neg? result, result == 0, decide (W ≤ a + b),
+    neg? a == neg? b && neg? result != neg? a⟩
+
+def subs (a b : Int) : NZCV :=
+  let result := (a - b) % W
+  ⟨neg? result, a == b, decide (b ≤ a),
+    neg? a != neg? b && neg? result != neg? a⟩
+
+def NZCV.test (f : NZCV) (cc : Nat) : Bool :=
+  if cc = A64.VS then f.v
+  else if cc = A64.HS then f.c
+  else if cc = A64.LO then !f.c
+  else if cc = A64.HI then f.c && !f.z
+  else if cc = A64.EQ then f.z
+  else if cc = A64.NE then !f.z
+  else false
+
+/-- Only OF and CF are defined by the multiply instructions. No branch may
+consume an undefined zero flag. -/
+structure XFlags where
+  overflow : Bool
+  carry : Bool
+  zero : Option Bool
+
+def XFlags.test (f : XFlags) (cc : Nat) : Bool :=
+  if cc = X64.JO then f.overflow
+  else if cc = X64.JB then f.carry
+  else if cc = X64.JA then !f.carry && f.zero == some false
+  else if cc = X64.JE then f.zero == some true
+  else if cc = X64.JNE then f.zero == some false
+  else false
+
+def xAdd (a b : Int) : XFlags :=
+  let result := (a + b) % W
+  ⟨neg? a == neg? b && neg? result != neg? a, decide (a + b ≥ W), some (result == 0)⟩
+
+def xSub (a b : Int) : XFlags :=
+  let result := (a - b) % W
+  ⟨neg? a != neg? b && neg? result != neg? a, decide (a < b), some (a == b)⟩
+
+def xMul (overflow : Bool) : XFlags := ⟨overflow,overflow,none⟩
+
+/-- The two subtraction carry conventions are opposite. Signed overflow
+agrees even at the asymmetric minimum signed value. -/
+theorem sub_flags (a b : Int) :
+    (subs a b).c = (!(xSub a b).carry) ∧ (subs a b).v = (xSub a b).overflow ∧
+    ((subs a b).z = true ↔ a = b) := by
+  refine ⟨Bool.eq_iff_iff.mpr ?_, rfl, ?_⟩
+  · simp [subs, xSub]
+  · simp [subs]
+
+theorem add_flags (a b : Int) :
+    (adds a b).c = (xAdd a b).carry ∧ (adds a b).v = (xAdd a b).overflow ∧
+    (adds a b).n = neg? ((a+b) % W) ∧ (xAdd a b).zero = some (adds a b).z :=
+  ⟨rfl,rfl,rfl,rfl⟩
+
+/-- Both signed branches detect exactly the two cases in which the
+mathematical answer lies outside the signed word interval. -/
+theorem add_overflow (a b : Int) (ha : 0 ≤ a ∧ a < W) (hb : 0 ≤ b ∧ b < W) :
+    ((adds a b).v = true ↔ toS a + toS b < -H ∨ H ≤ toS a + toS b) ∧
+    (xAdd a b).overflow = (adds a b).v := by
+  refine ⟨?_, rfl⟩
+  by_cases ha' : H ≤ a <;> by_cases hb' : H ≤ b <;>
+    by_cases hr : H ≤ (a + b) % W <;>
+    simp [adds, neg?, ha', hb', hr, toS] <;> unfold H W at * <;> split <;> split <;> omega
+
+theorem sub_overflow (a b : Int) (ha : 0 ≤ a ∧ a < W) (hb : 0 ≤ b ∧ b < W) :
+    ((subs a b).v = true ↔ toS a - toS b < -H ∨ H ≤ toS a - toS b) ∧
+    (xSub a b).overflow = (subs a b).v := by
+  refine ⟨?_, rfl⟩
+  by_cases ha' : H ≤ a <;> by_cases hb' : H ≤ b <;>
+    by_cases hr : H ≤ (a - b) % W <;>
+    simp [subs, neg?, ha', hb', hr, toS] <;> unfold H W at * <;> split <;> split <;> omega
+
+/-- SMULH and the ASR #63 operand are signed words. For a comparison
+keep the high halves as signed integers for equality, and take the carry
+and sign tests on their word encodings. -/
+def compareSigned (a b : Int) : NZCV :=
+  ⟨neg? ((a - b) % W), a == b, decide (enc b ≤ enc a),
+    neg? (enc a) != neg? (enc b) && neg? ((a - b) % W) != neg? (enc a)⟩
+
+theorem compare_signed_words (a b : Int) (ha : -H ≤ a ∧ a < H) (hb : -H ≤ b ∧ b < H) :
+    compareSigned a b = subs (enc a) (enc b) := by
+  have same : (a - b) % W = (enc a - enc b) % W := Int.sub_emod a b W
+  have eq : (a == b) = (enc a == enc b) := by
+    apply Bool.eq_iff_iff.mpr
+    simp only [beq_iff_eq]
+    unfold enc
+    unfold W H at *
+    omega
+  simp only [compareSigned, subs, same, eq]
+
+theorem high_signed_word (a b : Int) (ha : 0 ≤ a ∧ a < W) (hb : 0 ≤ b ∧ b < W) :
     let p := toS a * toS b
-    cc == A64.NE && p / W != (if neg? (p % W) then -1 else 0)
-  | .trapgtu => cc == A64.HI && decide (a > m.reg .r2)
-  | .trapdivovf => cc == A64.EQ && a == H && (b + 1) % W == 0
-  | .negchk .s => cc == A64.VS && a == H
+    compareSigned (p / W) (if neg? (p % W) then -1 else 0) =
+      subs (enc (p / W)) (if neg? (p % W) then W - 1 else 0) := by
+  have bound := Rv64.Sem.mulS_bound a b ha hb
+  have hi : -H ≤ toS a * toS b / W ∧ toS a * toS b / W < H := by
+    unfold H W at *
+    omega
+  dsimp only
+  split
+  · simpa only [show enc (-1) = W - 1 by decide] using compare_signed_words _ (-1) hi (by decide)
+  · simpa only [show enc 0 = 0 by decide] using compare_signed_words _ 0 hi (by decide)
+
+/-- The machine prefixes are selected by the emitter. Pattern matching the
+instructions here makes the simulation depend on the selected opcodes,
+operands and internal skip branches as well as on the final branch. -/
+def armPrefix (m : Mach) : List A64.Item → Option NZCV
+  | [.ins (.sreg .adds .lsl 0 0 1 0)] => some (adds (m.reg .r0) (m.reg .r1))
+  | [.ins (.sreg .subs .lsl 0 0 1 0)] => some (subs (m.reg .r0) (m.reg .r1))
+  | [.ins (.sreg .subs .lsl 0 31 0 0)] => some (subs 0 (m.reg .r0))
+  | [.ins (.sreg .subs .lsl 31 0 2 0)] => some (subs (m.reg .r0) (m.reg .r2))
+  | [.ins (.dp3 .smulh 2 0 1 31), .ins (.dp3 .madd 0 0 1 31),
+      .ins (.sreg .subs .asr 31 2 0 63)] =>
+    let p := toS (m.reg .r0) * toS (m.reg .r1)
+    some (compareSigned (p / W) (if neg? (p % W) then -1 else 0))
+  | [.ins (.movz 2 3 0x8000), .ins (.sreg .subs .lsl 31 0 2 0), .ins (.bcond cc 3),
+      .ins (.aimm .adds 31 1 1 0)] =>
+    if cc = A64.NE ∧ (subs (m.reg .r0) H).z then some (adds (m.reg .r1) 1) else none
+  | _ => none
+
+def xPrefix (m : Mach) : List X64.Item → Option XFlags
+  | [.ins (.alu .add 0 1)] => some (xAdd (m.reg .r0) (m.reg .r1))
+  | [.ins (.alu .sub 0 1)] => some (xSub (m.reg .r0) (m.reg .r1))
+  | [.ins (.alu .cmp 0 2)] => some (xSub (m.reg .r0) (m.reg .r2))
+  | [.ins (.imul 0 1)] =>
+    let p := toS (m.reg .r0) * toS (m.reg .r1)
+    some (xMul (p / W != (if neg? (p % W) then -1 else 0)))
+  | [.ins (.grp3 .mul 1)] => some (xMul (m.reg .r0 * m.reg .r1 / W != 0))
+  | [.ins (.grp3 .neg 0)] => some (xSub 0 (m.reg .r0))
+  | [.ins (.alu .test 0 0)] => some ⟨false,false,some (m.reg .r0 == 0)⟩
+  | [.ins (.alu .test 1 1)] => some ⟨false,false,some (m.reg .r1 == 0)⟩
+  | [.ins (.movabs 2 n), .ins (.alu .cmp 0 2), .ins (.jcc8 cc 10),
+      .ins (.grpI8 .cmp 1 0xff)] =>
+    if n = 2^63 ∧ cc = X64.JNE ∧ (xSub (m.reg .r0) H).zero = some true then
+      some (xSub (m.reg .r1) (W-1)) else none
+  | _ => none
+
+def armGuard (op : M) (m : Mach) (cc : Nat) : Bool :=
+  match armPrefix m (A64.emit op).dropLast with
+  | some flags => flags.test cc
+  | none => false
+
+def xGuard (win : Bool) (op : M) (m : Mach) (cc : Nat) : Bool :=
+  match xPrefix m (X64.emit win 0 op).dropLast with
+  | some flags => flags.test cc
+  | none => false
+
+/-- Both encodings branch on exactly the indicated mathematical failure.
+In particular an in-range signed result falls through even when the same
+bit operation overflows in the unsigned interpretation. -/
+theorem add_branches (win : Bool) (m : Mach)
+    (ha : 0 ≤ m.reg .r0 ∧ m.reg .r0 < W) (hb : 0 ≤ m.reg .r1 ∧ m.reg .r1 < W) :
+    let a := m.reg .r0
+    let b := m.reg .r1
+    armGuard (.addchk .u) m A64.HS = decide (W ≤ a + b) ∧
+    xGuard win (.addchk .u) m X64.JB = decide (W ≤ a + b) ∧
+    (armGuard (.addchk .s) m A64.VS = true ↔ toS a + toS b < -H ∨ H ≤ toS a + toS b) ∧
+    xGuard win (.addchk .s) m X64.JO = armGuard (.addchk .s) m A64.VS :=
+  ⟨rfl, rfl, (add_overflow _ _ ha hb).1, rfl⟩
+
+theorem sub_branches (win : Bool) (m : Mach)
+    (ha : 0 ≤ m.reg .r0 ∧ m.reg .r0 < W) (hb : 0 ≤ m.reg .r1 ∧ m.reg .r1 < W) :
+    let a := m.reg .r0
+    let b := m.reg .r1
+    armGuard (.subchk .u) m A64.LO = decide (a < b) ∧
+    xGuard win (.subchk .u) m X64.JB = decide (a < b) ∧
+    (armGuard (.subchk .s) m A64.VS = true ↔ toS a - toS b < -H ∨ H ≤ toS a - toS b) ∧
+    xGuard win (.subchk .s) m X64.JO = armGuard (.subchk .s) m A64.VS := by
+  refine ⟨?_, rfl, (sub_overflow _ _ ha hb).1, rfl⟩
+  change (! (subs _ _).c) = _
+  rw [(sub_flags _ _).1, Bool.not_not]
+  rfl
+
+/-- The signed multiply compares the top word with the sign extension
+of the low word. Prove the test for both outcomes. -/
+theorem mul_branches (win : Bool) (m : Mach) :
+    let p := toS (m.reg .r0) * toS (m.reg .r1)
+    (armGuard (.mulchk .s) m A64.NE = true ↔ p < -H ∨ H ≤ p) ∧
+    xGuard win (.mulchk .s) m X64.JO = armGuard (.mulchk .s) m A64.NE := by
+  have test (p : Int) :
+      ((p / W != (if neg? (p % W) then -1 else 0)) = true ↔ p < -H ∨ H ≤ p) := by
+    simp only [bne_iff_ne]
+    unfold neg? H W
+    simp only [decide_eq_true_eq]
+    split <;> omega
+  exact ⟨test _, rfl⟩
+
+/-- UMULH leaves the upper 64 bits in X2. The following low-word
+multiply writes X0 only. CBNZ reads X2 directly without reading NZCV. -/
+def highNonzero (m : Mach) : List A64.Item → Bool
+  | [.ins (.dp3 .umulh 2 0 1 31), .ins (.dp3 .madd 0 0 1 31)] =>
+    m.reg .r0 * m.reg .r1 / W != 0
   | _ => false
 
-private def xGuard (op : M) (m : Mach) (cc : Nat) : Bool :=
-  let a := m.reg .r0
-  let b := m.reg .r1
-  match op with
-  | .addchk .s => cc == X64.JO && neg? a == neg? b && neg? ((a + b) % W) != neg? a
-  | .addchk .u => cc == X64.JB && decide (a + b ≥ W)
-  | .subchk .s => cc == X64.JO && neg? a != neg? b && neg? ((a - b) % W) != neg? a
-  | .subchk .u => cc == X64.JB && decide (a < b)
-  | .mulchk .s =>
-    let p := toS a * toS b
-    cc == X64.JO && decide (p < -H ∨ H ≤ p)
-  | .mulchk .u => cc == X64.JO && a * b / W != 0
-  | .trapgtu => cc == X64.JA && decide (a > m.reg .r2)
-  | .trapzero => cc == X64.JE && b == 0
-  | .trapdivovf => cc == X64.JE && a == H && b == W - 1
-  | .negchk .s => cc == X64.JO && a == H
-  | .negchk .u => cc == X64.JNE && a != 0
-  | _ => false
-
-private def armTaken (op : M) (m : Mach) : A64.Inst → Bool
+def armTaken (op : M) (m : Mach) : A64.Inst → Bool
   | .b _ => true
   | .bcond cc _ => armGuard op m cc
   | .cbz 1 _ => m.reg .r1 == 0
   | .cbnz 0 _ => m.reg .r0 != 0
-  | .cbnz 2 _ => m.reg .r0 * m.reg .r1 / W != 0
+  | .cbnz 2 _ => highNonzero m (A64.emit op).dropLast
   | _ => false
 
-private def xTaken (op : M) (m : Mach) : X64.Inst → Bool
+private def xTaken (win : Bool) (op : M) (m : Mach) : X64.Inst → Bool
   | .jmp _ => true
-  | .jcc cc _ => xGuard op m cc
+  | .jcc cc _ => xGuard win op m cc
   | _ => false
+
+theorem unsigned_mul_branches (win : Bool) (m : Mach)
+    (ha : 0 ≤ m.reg .r0) (hb : 0 ≤ m.reg .r1) (delta : Int) :
+    (armTaken (.mulchk .u) m (.cbnz 2 delta) = true ↔ W ≤ m.reg .r0 * m.reg .r1) ∧
+    xGuard win (.mulchk .u) m X64.JO = armTaken (.mulchk .u) m (.cbnz 2 delta) := by
+  refine ⟨?_, rfl⟩
+  change (m.reg .r0 * m.reg .r1 / W != 0) = true ↔ _
+  have := Int.mul_nonneg ha hb
+  simp only [bne_iff_ne]
+  unfold W
+  omega
+
+theorem neg_branches (win : Bool) (m : Mach) (ha : 0 ≤ m.reg .r0 ∧ m.reg .r0 < W) (delta : Int) :
+    (armGuard (.negchk .s) m A64.VS = true ↔ m.reg .r0 = H) ∧
+    xGuard win (.negchk .s) m X64.JO = armGuard (.negchk .s) m A64.VS ∧
+    (armTaken (.negchk .u) m (.cbnz 0 delta) = true ↔ m.reg .r0 ≠ 0) ∧
+    xGuard win (.negchk .u) m X64.JNE = armTaken (.negchk .u) m (.cbnz 0 delta) := by
+  refine ⟨?_, rfl, bne_iff_ne, ?_⟩
+  · change (subs 0 (m.reg .r0)).v = true ↔ _
+    rw [(sub_overflow 0 _ (by decide) ha).1]
+    unfold toS H W at *
+    split <;> split <;> omega
+  · change ((some (m.reg .r0 == 0) : Option Bool) == some false) = (!(m.reg .r0 == 0))
+    cases (m.reg .r0 == 0) <;> rfl
+
+/-- The first comparison skips the division-overflow test unless the
+dividend is the signed minimum. Only the divisor -1 traps in that case. -/
+theorem division_branches (win : Bool) (m : Mach) (hb : 0 ≤ m.reg .r1 ∧ m.reg .r1 < W) :
+    (armGuard .trapdivovf m A64.EQ = true ↔ m.reg .r0 = H ∧ m.reg .r1 = W - 1) ∧
+    (xGuard win .trapdivovf m X64.JE = true ↔ m.reg .r0 = H ∧ m.reg .r1 = W - 1) := by
+  by_cases low : m.reg .r0 = H <;>
+    simp [armGuard, xGuard, A64.emit, X64.emit, armPrefix, xPrefix, A64.cmpR, A64.xzr,
+      NZCV.test, XFlags.test, A64.VS, A64.HS, A64.LO, A64.HI, A64.EQ, X64.JO, X64.JB, X64.JA,
+      X64.JE, subs, adds, xSub, low]
+  unfold W at *
+  omega
+
+/-- JA needs both CF and ZF. HI has the opposite carry convention.
+Equality with the upper bound falls through on both targets. -/
+theorem narrow_branches (win : Bool) (m : Mach) :
+    (armGuard .trapgtu m A64.HI = true ↔ m.reg .r2 < m.reg .r0) ∧
+    (xGuard win .trapgtu m X64.JA = true ↔ m.reg .r2 < m.reg .r0) := by
+  change ((subs (m.reg .r0) (m.reg .r2)).test A64.HI = true ↔ _) ∧
+    ((xSub (m.reg .r0) (m.reg .r2)).test X64.JA = true ↔ _)
+  simp [NZCV.test, XFlags.test, A64.VS, A64.HS, A64.LO, A64.HI, X64.JO, X64.JB,
+    X64.JA, subs, xSub]
+  omega
+
+theorem zero_branches (win : Bool) (m : Mach) (delta : Int) :
+    (armTaken .trapzero m (.cbz 1 delta) = true ↔ m.reg .r1 = 0) ∧
+    xGuard win .trapzero m X64.JE = armTaken .trapzero m (.cbz 1 delta) := by
+  refine ⟨beq_iff_eq, ?_⟩
+  change ((some (m.reg .r1 == 0) : Option Bool) == some true) = (m.reg .r1 == 0)
+  cases (m.reg .r1 == 0) <;> rfl
 
 private theorem multiply_overflow (p : Int) (overflow : toS (p % W) ≠ p) :
-    p / W ≠ (if neg? (p % W) then -1 else 0) ∧ (p < -H ∨ H ≤ p) := by
+    p / W ≠ (if neg? (p % W) then -1 else 0) := by
   unfold toS W H at overflow
   unfold neg? W H
   simp only [decide_eq_true_eq]
   split at overflow <;> split <;> omega
 
 private theorem Trigger.taken {reason : Failure} (trigger : Trigger m op reason arm x)
-    (delta : Int) (field : Nat) :
-    armTaken op m (arm.inst delta) = true ∧ xTaken op m (x.inst field) = true := by
+    (win : Bool) (delta : Int) (field : Nat) :
+    armTaken op m (arm.inst delta) = true ∧ xTaken win op m (x.inst field) = true := by
   cases trigger
-  case addSigned over =>
-    simpa [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard] using over
   case mulSigned over =>
-    obtain ⟨high, signedOverflow⟩ := multiply_overflow _ over
-    simp [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard, high, signedOverflow]
+    have high := multiply_overflow _ over
+    simp [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard, A64.emit, X64.emit,
+      armPrefix, xPrefix, A64.xzr, NZCV.test, XFlags.test, A64.VS, A64.HS, A64.LO, A64.HI,
+      A64.EQ, A64.NE, compareSigned, xMul, high]
   case division over =>
     rcases over with ⟨a, b⟩
-    simp [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard, a, b]
-  all_goals simp_all [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard]
+    simp [A64.Br.inst, X64.Br.inst, armTaken, xTaken, armGuard, xGuard, A64.emit, X64.emit,
+      armPrefix, xPrefix, A64.cmpR, A64.xzr, NZCV.test, XFlags.test, A64.VS, A64.HS, A64.LO,
+      A64.HI, A64.EQ, X64.JO, X64.JB, X64.JA, X64.JE, subs, adds, xSub, a, b]
+  all_goals
+    simp_all [A64.Br.inst, X64.Br.inst, highNonzero, armTaken, xTaken, armGuard, xGuard, A64.emit, X64.emit,
+      armPrefix, xPrefix, A64.cmpR, A64.xzr, NZCV.test, XFlags.test, A64.VS, A64.HS, A64.LO,
+      A64.HI, X64.JO, X64.JB, X64.JA, X64.JE, X64.JNE, adds, subs, xAdd, xSub, xMul]
+    try omega
+    try decide
+  case addSigned over =>
+    rw [← over.1]
+    exact over.2
 
 /-- Decode the physical branch and evaluate its projected condition.
 The input state comes from the selected abstract prefix. The instruction
@@ -398,7 +630,7 @@ def takenTarget (target : Target) (before : List M) (op : M) (m : Mach) (bytes :
     let head := before.flatMap (X64.emit win 0) ++ (X64.emit win 0 op).dropLast
     let offset := (head.map X64.Item.size).sum
     let (instr, _) ← X64.decode (bytes.drop offset)
-    if xTaken op m instr then
+    if xTaken win op m instr then
       match instr with
       | .jmp field => some (site + offset + X64.Br.jmp.size + signed field)
       | .jcc cc field => some (site + offset + (X64.Br.jcc cc).size + signed field)
@@ -412,12 +644,12 @@ private theorem Trigger.follows {reason : Failure}
   cases target with
   | arm =>
     obtain ⟨delta, read, destination⟩ := decoded
-    have fires := (trigger.taken delta 0).1
+    have fires := (trigger.taken false delta 0).1
     simp only [takenTarget, read, Option.bind_eq_bind, Option.bind_some, fires, ite_true]
     cases arm <;> first | exact congrArg some destination | contradiction
   | x86 win =>
     obtain ⟨field, rest, read, destination⟩ := decoded
-    have fires := (trigger.taken 0 field).2
+    have fires := (trigger.taken win 0 field).2
     simp only [takenTarget, read, Option.bind_eq_bind, Option.bind_some, fires, ite_true]
     cases x <;> first | exact congrArg some destination | contradiction
 
@@ -740,3 +972,18 @@ end Vesper.CodegenCallEncoding.FailureEdges
 #print axioms Vesper.CodegenCallEncoding.FailureEdges.compatible_state
 #print axioms Vesper.CodegenCallEncoding.FailureEdges.OpenPath.simulates_image
 #print axioms Vesper.CodegenCallEncoding.FailureEdges.OpenPath.then_abort
+
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.add_flags
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.sub_flags
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.add_overflow
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.sub_overflow
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.compare_signed_words
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.high_signed_word
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.add_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.sub_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.mul_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.unsigned_mul_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.neg_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.division_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.narrow_branches
+#print axioms Vesper.CodegenCallEncoding.FailureEdges.zero_branches

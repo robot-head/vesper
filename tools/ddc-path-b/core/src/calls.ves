@@ -1,0 +1,241 @@
+// Direct and indirect calls pass evaluated operands in source order.
+// Borrowed aggregates and inout places travel by address. A callback has
+// an explicit environment pointer in addition to the source parameters.
+use @vesper-std/sugar::guard;
+use self::builtins::builtin;
+use self::catalog::{INPUT, List};
+use self::construct::{construct, constructor};
+use self::expr::expr;
+use self::frame::{Frame, Val, absent, frame, reject, val};
+use self::gen::Gen;
+use self::host::host;
+use self::methods::method;
+use self::tree::{ATOM, FIELD, Node};
+use self::types::{bindings, by_ref, callback_param, infer, named, specialize, unknown};
+
+pub fn call(inout g: Gen, inout f: Frame, x: Node, want: u64, prefix: Val) -> Val {
+    let explicit = specialize(inout g.db, f.scope, List { at: x.b, len: x.c }, f.vars);
+    let callee = g.t.node(x.a);
+    let name = callee.key;
+    if callee.kind == FIELD {
+        let recv = expr(inout g, inout f, callee.a, 0);
+        let head = g.db.head(recv.ty);
+        let full = g.db.lex.n.join(head, name);
+        if g.db.funcs.contains_key(full) {
+            return direct(inout g, inout f, full, recv, explicit, x.items, want);
+        }
+        return method(inout g, inout f, recv, name, explicit, x.items, want);
+    }
+    if callee.kind == ATOM {
+        let v = f.lookup(name);
+        if g.db.is(v.ty, in "fn") {
+            return indirect(inout g, inout f, v, x.items);
+        }
+        let full = g.db.resolve(f.scope, name);
+        if g.db.funcs.contains_key(full) {
+            return direct(inout g, inout f, full, prefix, explicit, x.items, want);
+        }
+        let ty = constructor(inout g, f.scope, name, want);
+        if ty != 0 {
+            return construct(inout g, inout f, name, x.items, ty);
+        }
+        return builtin(inout g, inout f, name, explicit, x.items, want);
+    }
+    let cb = expr(inout g, inout f, x.a, 0);
+    indirect(inout g, inout f, cb, x.items)
+}
+
+pub fn argument(inout g: Gen, inout f: Frame, v: Val, ty: u64, mode: u8) -> u64 {
+    let code = f.value(inout g, v, ty);
+    if !by_ref(in g.db, ty, mode) {
+        return code;
+    }
+    if code != v.c && mode == INPUT {
+        let tmp = f.temp(inout g, ty, code);
+        return g.one(in "&$", tmp.c);
+    }
+    g.one(in "&($)", code)
+}
+
+fn environment(inout g.{db}: Gen, params: List, in guesses: ChunkSeq[u64]) -> List {
+    let types = g.db.list(in guesses);
+    bindings(inout g.db, params, types)
+}
+
+fn invoke(
+    inout g: Gen,
+    inout f.{handlers, lines, next}: Frame,
+    inout text: String,
+    ret: u64,
+) -> Val {
+    text.push_str(in ")");
+    let code = g.lit(in text.as_str());
+    let value = f.temp(inout g, ret, code);
+    f.fault(inout g);
+    value
+}
+
+fn direct(
+    inout g: Gen,
+    inout f: Frame,
+    full: u64,
+    recv: Val,
+    explicit: List,
+    args: List,
+    want: u64,
+) -> Val {
+    guard let Option::Some(decl) = g.db.funcs.get(full) else {
+        return reject(inout g, in "unknown function", full);
+    };
+    let skip: u64 = if recv.ty == 0 { 0 } else { 1 };
+    if decl.args.len != args.len +% skip {
+        return reject(inout g, in "incorrect argument count", full);
+    }
+    let mut guesses = ChunkSeq::new[u64]();
+    guesses.resize(decl.params.len, 0);
+    if skip != 0 {
+        let raw = g.db.field(decl.args, 0).ty;
+        infer(inout g.db, raw, recv.ty, decl.params, inout guesses);
+    }
+    let mut next: u64 = 0;
+    for i in 0..decl.params.len {
+        if next >= explicit.len {
+            break;
+        }
+        if unknown(in g.db, guesses.try_get(i).unwrap_or(0)) {
+            guesses.try_set(i, g.db.get(explicit, next));
+            next = next +% 1;
+        }
+    }
+    infer(inout g.db, decl.result, want, decl.params, inout guesses);
+    let mut actual = ChunkSeq::new[Val]();
+    for i in 0..decl.args.len {
+        let a = g.db.field(decl.args, i);
+        let v = if i < skip {
+            recv
+        } else {
+            let vars = environment(inout g, decl.params, in guesses);
+            let t = named(inout g.db, decl.owner, a.ty, vars);
+            let id = g.db.field(args, i -% skip).name;
+            expr(inout g, inout f, id, t)
+        };
+        infer(inout g.db, a.ty, v.ty, decl.params, inout guesses);
+        actual.push(v);
+    }
+    let env = environment(inout g, decl.params, in guesses);
+    let ret = named(inout g.db, decl.owner, decl.result, env);
+    if let Option::Some(v) = host(inout g, inout f, full, in actual, ret) {
+        return v;
+    }
+    let symbol = g.request(full, env);
+    let mut text = g.db.lex.n.text(symbol);
+    text.push_str(in "(0");
+    for i in 0..decl.args.len {
+        let a = g.db.field(decl.args, i);
+        let t = named(inout g.db, decl.owner, a.ty, env);
+        let v = actual.try_get(i).unwrap_or(absent());
+        let code = argument(inout g, inout f, v, t, a.mode);
+        text.push_str(in ",");
+        g.db.lex.n.append_name(inout text, code);
+    }
+    invoke(inout g, inout f, inout text, ret)
+}
+
+pub fn function_value(inout g: Gen, inout f.{lines, next}: Frame, full: u64, want: u64) -> Val {
+    guard let Option::Some(decl) = g.db.funcs.get(full) else {
+        return reject(inout g, in "unknown function", full);
+    };
+    let params = g.db.args(want);
+    if decl.args.len +% 1 != params.len {
+        return reject(inout g, in "callback arity mismatch", full);
+    }
+    let mut guesses = ChunkSeq::new[u64]();
+    guesses.resize(decl.params.len, 0);
+    for i in 0..decl.args.len {
+        let a = g.db.field(decl.args, i);
+        let t = callback_param(in g.db, g.db.get(params, i));
+        infer(inout g.db, a.ty, t.ty, decl.params, inout guesses);
+    }
+    let ret = g.db.get(params, decl.args.len);
+    infer(inout g.db, decl.result, ret, decl.params, inout guesses);
+    let env = environment(inout g, decl.params, in guesses);
+    let name = g.request(full, env);
+    let code = g.one(in "{$,0}", name);
+    f.temp(inout g, want, code)
+}
+
+fn indirect(inout g: Gen, inout f: Frame, v: Val, args: List) -> Val {
+    let params = g.db.args(v.ty);
+    if !g.db.is(v.ty, in "fn") || params.len != args.len +% 1 {
+        return reject(inout g, in "invalid callback invocation", v.ty);
+    }
+    let mut text = String::new();
+    g.db.lex.n.template(inout text, in "$.call($.env", v.c, v.c, 0, 0);
+    for i in 0..args.len {
+        let a = callback_param(in g.db, g.db.get(params, i));
+        let id = g.db.field(args, i).name;
+        let actual = expr(inout g, inout f, id, a.ty);
+        let code = argument(inout g, inout f, actual, a.ty, a.mode);
+        text.push_str(in ",");
+        g.db.lex.n.append_name(inout text, code);
+    }
+    let ret = g.db.get(params, args.len);
+    invoke(inout g, inout f, inout text, ret)
+}
+
+// The bootstrap subset has stack-borrowing callbacks. Save addresses, not
+// a snapshot of the values, so a mutable capture updates the caller.
+pub fn closure(
+    inout g: Gen,
+    inout f.{lines, next, floor, locals, scope, vars}: Frame,
+    x: Node,
+    want: u64,
+) -> Val {
+    let params = g.db.args(want);
+    if !g.db.is(want, in "fn") || params.len != x.items.len +% 1 {
+        return reject(inout g, in "invalid closure type", want);
+    }
+    let ret = g.db.get(params, x.items.len);
+    let id = g.num(g.lambdas);
+    g.lambdas = g.lambdas +% 1;
+    let mut child = frame(inout g, f.scope, f.vars, ret);
+    let mut captured = String::new();
+    for i in f.floor..f.locals.len() {
+        if let Option::Some(entry) = f.locals.try_get(i) {
+            if entry.v.c == 0 {
+                continue;
+            }
+            let ct = g.ctype(entry.v.ty);
+            let index = g.num(child.locals.len());
+            if !child.locals.is_empty() {
+                captured.push_str(in ",");
+            }
+            g.db.lex.n.template(inout captured, in "&($)", entry.v.c, 0, 0, 0);
+            let access = g.two(in "(*($*)((void**)env)[$])", ct, index);
+            child.local(entry.key, val(entry.v.ty, access));
+        }
+    }
+    let mut signature = String::new();
+    let result = g.ctype(ret);
+    g.db.lex.n.template(inout signature, in "$ v_lambda$(void *env", result, id, 0, 0);
+    for i in 0..x.items.len {
+        let p = g.db.field(x.items, i);
+        let a = callback_param(in g.db, g.db.get(params, i));
+        child.parameter(inout g, inout signature, p.name, a.ty, a.mode, i);
+    }
+    signature.push_str(in ")");
+    g.header.push_str(in signature.as_str());
+    g.header.push_str(in ";\n");
+    let v = expr(inout g, inout child, x.a, ret);
+    child.finish(inout g, v, in signature.as_str());
+    let env = if captured.is_empty() {
+        g.num(0)
+    } else {
+        let tmp = f.fresh(inout g);
+        let values = g.lit(in captured.as_str());
+        f.line(g.two(in "void *$[]={ $ };", tmp, values));
+        tmp
+    };
+    let code = g.two(in "{v_lambda$,$}", id, env);
+    f.temp(inout g, want, code)
+}

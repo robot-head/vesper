@@ -1,0 +1,374 @@
+// VRWC version 2. A step records the entire proof DAG for one AST site.
+// Replay decodes the exact bytes the pass retains, then witness::verify
+// binds the decoded endpoints to the checked source and the replacement.
+use @vesper-std/bytes::{push_u16_le, push_u32_le, push_u64_le};
+use @vesper/egraph::arena_cert::RegionCharge;
+use @vesper/rewrite-cert::{MAX_CERT_BYTES, MAX_STEPS, verify_rewrite_certificate_chain};
+use @vesper/rewrite-cert::dag::{MAX_PROOFS, MAX_TERMS};
+use self::input::{Cert, ProofRow, T_CHECKED, T_CONST, T_INPUT, T_WRAPPING, TermRow, cert_new};
+use self::search::{P_CONGRUENCE, P_REFL, P_RULE, P_SYMMETRY, P_TRANSITIVITY};
+
+const MAGIC: Str = "VRWC";
+const VERSION: u8 = 2;
+const COUNT_OFFSET: u64 = 5;
+const STEP_INTEGER: u8 = 1;
+const MAX_BINDINGS: u32 = 3;
+const MAX_RULE: u32 = 24;
+const MAX_WIDTH: u8 = 3;
+const MAX_OP: u8 = 2;
+const NO_GUARD: u32 = 65535;
+const NO_SITE: u32 = 4294967295;
+const WORD_BITS: u32 = 64;
+const SHORT_BYTES: u64 = 2;
+const INDEX_BYTES: u64 = 4;
+const WORD_BYTES: u64 = 8;
+// Wire term tags are one-based, unlike TermRow.tag.
+const FIRST_TERM: u8 = 1;
+
+pub struct SiteChain {
+    bytes: ChunkSeq[u8],
+    steps: u16,
+}
+
+pub fn site_chain_new() -> SiteChain {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in MAGIC.as_bytes());
+    bytes.push(VERSION);
+    push_u16_le(inout bytes, 0);
+    SiteChain { bytes, steps: 0 }
+}
+
+// An empty byte vector denotes no evidence. A zero-step header is invalid.
+pub fn site_chain_finish(sink chain: SiteChain) -> ChunkSeq[u8] {
+    if chain.steps == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    // Replay the complete, framed output independently of the AST checker.
+    match verify_rewrite_certificate_chain(in chain.bytes.as_slice()) {
+        Result::Ok(()) => chain.bytes,
+        Result::Err(_) => ChunkSeq::new[u8](),
+    }
+}
+
+pub fn commit_step(inout chain: SiteChain, in step: Slice[u8]) {
+    chain.bytes.extend(in step);
+    chain.steps = chain.steps +% 1;
+    chain.bytes.try_write_u16_le(COUNT_OFFSET, chain.steps);
+}
+
+fn put_id(inout bytes: ChunkSeq[u8], id: u32) -> bool {
+    if id >= NO_GUARD {
+        return false;
+    }
+    push_u16_le(inout bytes, wrapping_u16(id));
+    true
+}
+
+fn put_term_row(inout bytes: ChunkSeq[u8], term: TermRow, width: u8) -> bool {
+    if term.kind != width || term.tag > T_WRAPPING {
+        return false;
+    }
+    bytes.push(term.tag +% FIRST_TERM);
+    if term.tag == T_CONST {
+        let bits = wrapping_u128(term.value);
+        push_u64_le(inout bytes, wrapping_u64(bits));
+        push_u64_le(inout bytes, wrapping_u64(wrapping_shr_u128(bits, WORD_BITS)));
+    } else if term.tag == T_INPUT {
+        push_u32_le(inout bytes, term.a);
+    } else {
+        bytes.push(term.op);
+        return term.op <= MAX_OP && put_id(inout bytes, term.a) && put_id(inout bytes, term.b);
+    }
+    true
+}
+
+fn put_proof_row(inout bytes: ChunkSeq[u8], row: ProofRow) -> bool {
+    bytes.push(row.tag);
+    if !put_id(inout bytes, row.from) || !put_id(inout bytes, row.to) {
+        return false;
+    }
+    if row.tag == P_RULE {
+        if row.rule == 0
+            || row.rule > MAX_RULE
+            || row.len == 0
+            || row.len > MAX_BINDINGS
+            || (row.len < 2 && row.b1 != 0)
+            || (row.len < MAX_BINDINGS && row.b2 != 0)
+        {
+            return false;
+        }
+        bytes.push(wrapping_u8(row.rule));
+        bytes.push(wrapping_u8(row.len));
+        if !put_id(inout bytes, row.b0)
+            || (row.len >= 2 && !put_id(inout bytes, row.b1))
+            || (row.len == MAX_BINDINGS && !put_id(inout bytes, row.b2))
+        {
+            return false;
+        }
+        if row.has_guard {
+            return put_id(inout bytes, row.guard);
+        }
+        push_u16_le(inout bytes, wrapping_u16(NO_GUARD));
+        return true;
+    }
+    if row.tag == P_SYMMETRY {
+        return put_id(inout bytes, row.p0);
+    }
+    if row.tag == P_CONGRUENCE || row.tag == P_TRANSITIVITY {
+        return put_id(inout bytes, row.p0) && put_id(inout bytes, row.p1);
+    }
+    row.tag == P_REFL
+}
+
+// Only the temporary step is modified on refusal. No prefix can enter the
+// published chain, even when the module exhausts its byte budget.
+pub fn encode_step(in chain: SiteChain, site: u32, in cert: Cert) -> Option[ChunkSeq[u8]] {
+    if chain.steps >= MAX_STEPS
+        || site == NO_SITE
+        || cert.schema_version != 1
+        || cert.arithmetic_version != 1
+        || cert.terms.len() > MAX_TERMS
+        || cert.proofs.len() > MAX_PROOFS
+        || cert.proofs.is_empty()
+    {
+        return Option::None;
+    }
+    let first = cert.terms.try_get(0)?;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(STEP_INTEGER);
+    push_u32_le(inout bytes, site);
+    bytes.push(first.kind);
+    push_u16_le(inout bytes, wrapping_u16(cert.terms.len()));
+    push_u16_le(inout bytes, wrapping_u16(cert.proofs.len()));
+    if !put_id(inout bytes, cert.input)
+        || !put_id(inout bytes, cert.output)
+        || !put_id(inout bytes, cert.conclusion)
+    {
+        return Option::None;
+    }
+    for term in cert.terms {
+        if !put_term_row(inout bytes, term, first.kind) {
+            return Option::None;
+        }
+    }
+    for proof in cert.proofs {
+        if !put_proof_row(inout bytes, proof) {
+            return Option::None;
+        }
+    }
+    if chain.bytes.len() +% bytes.len() > MAX_CERT_BYTES {
+        return Option::None;
+    }
+    Option::Some(sink bytes)
+}
+
+copy struct Position {
+    at: u64,
+}
+
+impl Position {
+    fn byte(inout self, in bytes: Slice[u8]) -> Option[u8] {
+        let n = bytes.try_get(self.at)?;
+        self.at = self.at +% 1;
+        Option::Some(n)
+    }
+
+    fn index(inout self, in bytes: Slice[u8]) -> Option[u32] {
+        let n = bytes.try_read_u16_le(self.at)?;
+        self.at = self.at +% SHORT_BYTES;
+        Option::Some(widen_u32(n))
+    }
+
+    fn site(inout self, in bytes: Slice[u8]) -> Option[u32] {
+        let n = bytes.try_read_u32_le(self.at)?;
+        self.at = self.at +% INDEX_BYTES;
+        Option::Some(n)
+    }
+
+    fn word(inout self, in bytes: Slice[u8]) -> Option[u64] {
+        let n = bytes.try_read_u64_le(self.at)?;
+        self.at = self.at +% WORD_BYTES;
+        Option::Some(n)
+    }
+}
+
+fn get_term(inout p: Position, in bytes: Slice[u8], kind: u8) -> Option[TermRow] {
+    let tag = p.byte(in bytes)? -% FIRST_TERM;
+    let mut row = TermRow { tag, kind, value: 0, op: 0, a: 0, b: 0 };
+    if tag == T_CONST {
+        let lo = p.word(in bytes)?;
+        let hi = p.word(in bytes)?;
+        row.value = wrapping_i128(widen_u128(lo) | wrapping_shl_u128(widen_u128(hi), WORD_BITS));
+    } else if tag == T_INPUT {
+        row.a = p.site(in bytes)?;
+    } else if tag == T_CHECKED || tag == T_WRAPPING {
+        row.op = p.byte(in bytes)?;
+        if row.op > MAX_OP {
+            return Option::None;
+        }
+        row.a = p.index(in bytes)?;
+        row.b = p.index(in bytes)?;
+    } else {
+        return Option::None;
+    }
+    Option::Some(row)
+}
+
+fn get_proof(inout p: Position, in bytes: Slice[u8]) -> Option[ProofRow] {
+    let tag = p.byte(in bytes)?;
+    let from = p.index(in bytes)?;
+    let to = p.index(in bytes)?;
+    let mut row = ProofRow {
+        tag,
+        from,
+        to,
+        rule: 0,
+        len: 0,
+        b0: 0,
+        b1: 0,
+        b2: 0,
+        has_guard: false,
+        guard: 0,
+        p0: 0,
+        p1: 0,
+    };
+    if tag == P_RULE {
+        row.rule = widen_u32(p.byte(in bytes)?);
+        row.len = widen_u32(p.byte(in bytes)?);
+        if row.len == 0 || row.len > MAX_BINDINGS {
+            return Option::None;
+        }
+        row.b0 = p.index(in bytes)?;
+        if row.len >= 2 {
+            row.b1 = p.index(in bytes)?;
+        }
+        if row.len == MAX_BINDINGS {
+            row.b2 = p.index(in bytes)?;
+        }
+        let premise = p.index(in bytes)?;
+        if premise != NO_GUARD {
+            row.has_guard = true;
+            row.guard = premise;
+        }
+    } else if tag == P_CONGRUENCE || tag == P_TRANSITIVITY {
+        row.p0 = p.index(in bytes)?;
+        row.p1 = p.index(in bytes)?;
+    } else if tag == P_SYMMETRY {
+        row.p0 = p.index(in bytes)?;
+    } else if tag != P_REFL {
+        return Option::None;
+    }
+    Option::Some(row)
+}
+
+// Decoding only establishes shape. The caller must run witness::verify on
+// the result with the original metadata charges and typed AST.
+pub fn decode_step(
+    in bytes: Slice[u8],
+    site: u32,
+    terms_cap: u64,
+    proofs_cap: u64,
+) -> Option[Cert] {
+    if bytes.len() > MAX_CERT_BYTES || site == NO_SITE {
+        return Option::None;
+    }
+    let mut p = Position { at: 0 };
+    if p.byte(in bytes)? != STEP_INTEGER || p.site(in bytes)? != site {
+        return Option::None;
+    }
+    let width = p.byte(in bytes)?;
+    let n = widen_u64(p.index(in bytes)?);
+    let m = widen_u64(p.index(in bytes)?);
+    if width > MAX_WIDTH
+        || n == 0
+        || n > MAX_TERMS
+        || m == 0
+        || m > MAX_PROOFS
+        || n > terms_cap
+        || m > proofs_cap
+    {
+        return Option::None;
+    }
+    let mut proof = cert_new();
+    proof.schema_version = 1;
+    proof.arithmetic_version = 1;
+    proof.terms_cap = terms_cap;
+    proof.proofs_cap = proofs_cap;
+    proof.input = p.index(in bytes)?;
+    proof.output = p.index(in bytes)?;
+    proof.conclusion = p.index(in bytes)?;
+    for i in 0..n {
+        let term = get_term(inout p, in bytes, width)?;
+        proof.terms.push(term);
+    }
+    for i in 0..m {
+        let row = get_proof(inout p, in bytes)?;
+        proof.proofs.push(row);
+    }
+    if p.at != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(sink proof)
+}
+
+// The arena pass installs one tail-linear handler with a single cursor
+// and one request at the same site. Publish the two records together.
+const STEP_HANDLER: u8 = 3;
+const STEP_REGION: u8 = 4;
+const TAIL_LINEAR_FUSE: u8 = 1;
+const LINEAR: u8 = 1;
+const CURSOR_WORDS: u16 = 1;
+const INITIAL_USAGE: u64 = 0;
+const SINGLE_REQUEST: u16 = 1;
+const ARENA_STEPS: u16 = 2;
+
+fn matches_arena(in bytes: Slice[u8], in charge: RegionCharge) -> Option[bool] {
+    let mut p = Position { at: 0 };
+    if p.byte(in bytes)? != STEP_HANDLER
+        || p.site(in bytes)? != charge.site
+        || p.byte(in bytes)? != TAIL_LINEAR_FUSE
+        || p.byte(in bytes)? != LINEAR
+        || p.index(in bytes)? != widen_u32(CURSOR_WORDS)
+        || p.byte(in bytes)? != STEP_REGION
+        || p.site(in bytes)? != charge.site
+        || p.word(in bytes)? != charge.base
+        || p.word(in bytes)? != INITIAL_USAGE
+        || p.word(in bytes)? != charge.capacity
+        || p.word(in bytes)? != charge.grade
+        || p.index(in bytes)? != widen_u32(SINGLE_REQUEST)
+        || p.word(in bytes)? != charge.bytes
+        || p.word(in bytes)? != charge.alignment
+    {
+        return Option::None;
+    }
+    Option::Some(p.at == bytes.len())
+}
+
+pub fn commit_arena(inout chain: SiteChain, in charge: RegionCharge) -> bool {
+    if charge.site == NO_SITE || chain.steps > MAX_STEPS -% ARENA_STEPS {
+        return false;
+    }
+    let mut pair = ChunkSeq::new[u8]();
+    pair.push(STEP_HANDLER);
+    push_u32_le(inout pair, charge.site);
+    pair.push(TAIL_LINEAR_FUSE);
+    pair.push(LINEAR);
+    push_u16_le(inout pair, CURSOR_WORDS);
+    pair.push(STEP_REGION);
+    push_u32_le(inout pair, charge.site);
+    push_u64_le(inout pair, charge.base);
+    push_u64_le(inout pair, INITIAL_USAGE);
+    push_u64_le(inout pair, charge.capacity);
+    push_u64_le(inout pair, charge.grade);
+    push_u16_le(inout pair, SINGLE_REQUEST);
+    push_u64_le(inout pair, charge.bytes);
+    push_u64_le(inout pair, charge.alignment);
+    if chain.bytes.len() +% pair.len() > MAX_CERT_BYTES
+        || !matches_arena(in pair.as_slice(), in charge).unwrap_or(false)
+    {
+        return false;
+    }
+    chain.bytes.extend(in pair.as_slice());
+    chain.steps = chain.steps +% ARENA_STEPS;
+    chain.bytes.try_write_u16_le(COUNT_OFFSET, chain.steps)
+}

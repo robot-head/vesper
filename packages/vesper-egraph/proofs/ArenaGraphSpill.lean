@@ -105,7 +105,9 @@ theorem clear_report (k : Nat) (b : SessionBuilder) (offset size : UInt64)
     «$block_zero_bytes_7$fuel» (m := Option) (k+3) offset b ptr size =
       (clearFuel k b ptr offset).bind fun next =>
         «$block_zero_bytes_7$fuel» k (offset+zeroStep) next ptr size := by
-  rw [«$block_zero_bytes_7$fuel»,decide_eq_false (before_end more),
+  rw [«$block_zero_bytes_7$fuel»]
+  dsimp only
+  rw [decide_eq_false (before_end more),
     ite_eq_right Bool.false_ne_true,«$block_zero_bytes_10$fuel»,«$block_zero_bytes_12$fuel»]
   have kind : tag_type spillWordBytes = ty_i64 := rfl
   unfold clearFuel commitRaw
@@ -124,7 +126,9 @@ theorem clear_report (k : Nat) (b : SessionBuilder) (offset size : UInt64)
 theorem clear_stop (k : Nat) (b : SessionBuilder) (offset size : UInt64)
     (ptr : Value) (done : offset ≥ size) :
     «$block_zero_bytes_7$fuel» (m := Option) (k+3) offset b ptr size = some ((),b) := by
-  rw [«$block_zero_bytes_7$fuel»,decide_eq_true done,ite_eq_left rfl,
+  rw [«$block_zero_bytes_7$fuel»]
+  dsimp only
+  rw [decide_eq_true done,ite_eq_left rfl,
     «$block_zero_bytes_9$fuel»,«$block_zero_bytes_8$fuel»]
   rfl
 
