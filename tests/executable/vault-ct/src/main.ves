@@ -1,0 +1,596 @@
+// The constant-time layer of @vesper/vault, run natively. Each scenario gives 1 when every check holds;
+// data/ct.golden lists the value each must give.
+use @vesper/crypto::aead_free;
+use @vesper/vault::{
+    AeadKind,
+    AeadSealer,
+    CiphertextFrame,
+    ConstTime,
+    DataTiming,
+    LockPolicy,
+    NonceTicket,
+    SecMask64,
+    SecU32,
+    SecU64,
+    SecU8,
+    SecretSlot,
+    Vault,
+    VaultErr,
+    ct_select,
+    open_in_place,
+    opener_open_frame,
+    sealer_new,
+    slot_aead,
+    slot_from_bytes,
+    slot_load_sec_u64le,
+    verify_tag_16_ct,
+    verify_tag_words_ct,
+};
+use @vesper/vault-cpu::{dit_enter, dit_is_set, dit_restore, dit_supported};
+
+const SCENARIOS: u64 = 6;
+const WORDS: u64 = 8;
+const TAG: u64 = 16;
+const KEY_BYTES: u64 = 32;
+const KEY_BYTE: u8 = 66;
+const AAD_LEN: u64 = 16;
+const HEADER: u64 = 28;
+const PAYLOAD: u64 = 40;
+const NONCE: u64 = 12;
+const EPOCH: u32 = 7;
+const LIMIT: u64 = 3;
+const NEWLINE: u8 = 10;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const SPACE: u8 = 32;
+const NO_SCENARIO: u64 = 99;
+// The largest associated data and plaintext of one AES-256-GCM record.
+const AES_RECORD_BYTES: u64 = 16384;
+
+fn golden() -> Str {
+    include_str("data/ct.golden")
+}
+
+// The words the operations are tried on: the ends, and a few in between.
+fn word(i: u64) -> u64 {
+    if i == 0 {
+        0
+    } else if i == 1 {
+        1
+    } else if i == 2 {
+        18446744073709551615
+    } else if i == 3 {
+        18446744073709551614
+    } else if i == 4 {
+        9223372036854775808
+    } else if i == 5 {
+        9223372036854775807
+    } else if i == 6 {
+        81985529216486895
+    } else {
+        4294967296
+    }
+}
+
+fn same(a: SecU64, b: u64) -> bool {
+    a.ct_eq(SecU64::new(b)).declassify_bool()
+}
+
+fn same32(a: SecU32, b: u32) -> bool {
+    a.ct_eq(SecU32::new(b)).declassify_bool()
+}
+
+fn same8(a: SecU8, b: u8) -> bool {
+    a.ct_eq(SecU8::new(b)).declassify_bool()
+}
+
+fn words_agree(x: u64, y: u64) -> bool {
+    let a = SecU64::new(x);
+    let b = SecU64::new(y);
+    let mut ok = same(a.bit_and(b), x & y) && same(a.bit_or(b), x | y);
+    ok = same(a.bit_xor(b), x ^ y) && same(a.bit_not(), ~x) && ok;
+    ok = same(a.wrapping_add(b), wrapping_add(x, y)) && ok;
+    ok = same(a.wrapping_sub(b), wrapping_sub(x, y)) && ok;
+    ok = same(a.wrapping_mul(b), wrapping_mul(x, y)) && ok;
+    ok = a.ct_eq(b).declassify_bool() == (x == y) && ok;
+    ok = a.ct_lt(b).declassify_bool() == (x < y) && ok;
+    ok = a.ct_is_zero().declassify_bool() == (x == 0) && ok;
+    let mask = a.ct_lt(b);
+    let smaller = if x < y { x } else { y };
+    ok = same(mask.ct_select(a, b), smaller) && ok;
+    ok = same(ct_select(mask, a, b), smaller) && ok;
+    ok = same(SecU64::ct_select(mask, a, b), smaller) && ok;
+    ok = mask.ct_not().declassify_bool() == !(x < y) && ok;
+    let is_x = a.ct_eq(a);
+    let is_y = b.ct_is_zero();
+    ok = is_x.bit_and(is_y).declassify_bool() == (y == 0) && ok;
+    ok = is_x.bit_or(is_y).declassify_bool() && ok;
+    ok = is_x.bit_xor(is_y).declassify_bool() == (y != 0) && ok;
+    ok
+}
+
+fn halves_agree(x: u64, y: u64) -> bool {
+    let p = wrapping_u32(x);
+    let q = wrapping_u32(y);
+    let a = SecU32::new(p);
+    let b = SecU32::new(q);
+    let mut ok = same32(a.bit_and(b), p & q) && same32(a.bit_or(b), p | q);
+    ok = same32(a.bit_xor(b), p ^ q) && same32(a.bit_not(), ~p) && ok;
+    ok = same32(a.wrapping_add(b), wrapping_add(p, q)) && ok;
+    ok = same32(a.wrapping_sub(b), wrapping_sub(p, q)) && ok;
+    ok = same32(a.wrapping_mul(b), wrapping_mul(p, q)) && ok;
+    ok = a.ct_lt(b).declassify_bool() == (p < q) && ok;
+    ok = a.ct_is_zero().declassify_bool() == (p == 0) && ok;
+    ok = same32(SecU32::ct_select(a.ct_lt(b), a, b), if p < q { p } else { q }) && ok;
+    let m = wrapping_u8(x);
+    let n = wrapping_u8(y);
+    let c = SecU8::new(m);
+    let d = SecU8::new(n);
+    ok = same8(c.bit_and(d), m & n) && same8(c.bit_or(d), m | n) && ok;
+    ok = same8(c.bit_xor(d), m ^ n) && same8(c.bit_not(), ~m) && ok;
+    ok = same8(c.wrapping_add(d), wrapping_add(m, n)) && ok;
+    ok = same8(c.wrapping_sub(d), wrapping_sub(m, n)) && ok;
+    ok = same8(c.wrapping_mul(d), wrapping_mul(m, n)) && ok;
+    ok = c.ct_lt(d).declassify_bool() == (m < n) && ok;
+    ok = c.ct_is_zero().declassify_bool() == (m == 0) && ok;
+    ok = same8(SecU8::ct_select(c.ct_lt(d), c, d), if m < n { m } else { n }) && ok;
+    ok
+}
+
+fn scenario_1() -> bool {
+    let mut ok = true;
+    for i in 0..WORDS {
+        for j in 0..WORDS {
+            ok = words_agree(word(i), word(j)) && halves_agree(word(i), word(j)) && ok;
+        }
+    }
+    ok
+}
+
+fn bytes_from(start: u8, len: u64) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    for i in 0..len {
+        b.push(wrapping_add(start, wrapping_u8(i)));
+    }
+    b
+}
+
+fn scenario_2() -> bool {
+    let tag = bytes_from(1, TAG);
+    let copy = bytes_from(1, TAG);
+    let mut ok = verify_tag_16_ct(in tag.as_slice(), in copy.as_slice());
+    for i in 0..TAG {
+        let mut other = bytes_from(1, TAG);
+        other.try_set(i, other.try_get(i).unwrap_or(0) ^ 128);
+        ok = !verify_tag_16_ct(in tag.as_slice(), in other.as_slice()) && ok;
+    }
+    let short = bytes_from(1, TAG -% 1);
+    let long = bytes_from(1, TAG +% 1);
+    ok = !verify_tag_16_ct(in short.as_slice(), in short.as_slice()) && ok;
+    ok = !verify_tag_16_ct(in long.as_slice(), in long.as_slice()) && ok;
+    let zero = SecU64::new(0);
+    let one = SecU64::new(1);
+    ok = verify_tag_words_ct(zero, one, zero, one) && ok;
+    ok = !verify_tag_words_ct(zero, one, one, one) && ok;
+    ok = !verify_tag_words_ct(zero, one, zero, zero) && ok;
+    ok
+}
+
+// A computation on secrets, run inside the scope.
+fn double(in x: SecU64) -> SecU64 eff [ConstTime] {
+    x.wrapping_add(x)
+}
+
+// The words of a pair, mixed.
+copy struct Pair {
+    left: SecU64,
+    right: SecU64,
+}
+
+fn mix(in pair: Pair) -> SecU64 eff [ConstTime] {
+    let Pair { left, right } = pair;
+    left.bit_xor(right)
+}
+
+// PSTATE.DIT, driven directly where the processor has it.
+fn mode_switches() -> bool eff [Ffi[Cpu], Ffi[HwCap]] {
+    if !dit_supported() {
+        return true;
+    }
+    let was = dit_is_set();
+    let previous = dit_enter();
+    let inside = dit_is_set();
+    dit_restore(previous);
+    inside && dit_is_set() == was
+}
+
+fn scenario_3() -> bool eff [Ffi[Cpu], Ffi[HwCap]] {
+    let before = ConstTime::timing();
+    let twice = ConstTime::scope(in SecU64::new(21), double);
+    let mixed = ConstTime::scope(in Pair { left: SecU64::new(12), right: SecU64::new(10) }, mix);
+    let after = ConstTime::timing();
+    let unchanged = match before {
+        DataTiming::DataIndependent => after == DataTiming::DataIndependent,
+        DataTiming::NotControlled => after == DataTiming::NotControlled,
+    };
+    same(twice, 42) && same(mixed, 6) && unchanged && mode_switches()
+}
+
+fn keyed_slot() -> Option[SecretSlot] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(KEY_BYTES, KEY_BYTE);
+    match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The word `KEY_BYTE` repeated gives.
+const KEY_WORD: u64 = 4774451407313060418;
+
+fn loads(in slot: SecretSlot, offset: u64) -> bool eff [Ffi[Crypto]] {
+    match slot_load_sec_u64le(in slot, offset) {
+        Option::Some(w) => same(w, KEY_WORD),
+        Option::None => false,
+    }
+}
+
+fn refuses(in slot: SecretSlot, offset: u64) -> bool eff [Ffi[Crypto]] {
+    match slot_load_sec_u64le(in slot, offset) {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+fn scenario_4() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let slot = match keyed_slot() {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut ok = loads(in slot, 0) && loads(in slot, KEY_BYTES -% 8);
+    ok = refuses(in slot, KEY_BYTES -% 7) && ok;
+    ok = refuses(in slot, KEY_BYTES) && ok;
+    ok = refuses(in slot, 18446744073709551615) && ok;
+    let receipt = Vault::shred(sink slot);
+    receipt.verified_zero && ok
+}
+
+fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    b.resize(len, byte);
+    b
+}
+
+// Seals `frame` with the next ticket; the error otherwise.
+fn seal_next(
+    inout sealer: AeadSealer,
+    in aad: Slice[u8],
+    inout frame: Slice[u8],
+) -> Option[VaultErr] eff [Ffi[Crypto]] {
+    let mut nonce = filled(NONCE, 0);
+    let mut work = filled(AAD_LEN +% frame.len() +% TAG, 0);
+    handle Fail[VaultErr] in {
+        let ticket = sealer.mint_nonce();
+        sealer.seal_in_place(
+            sink ticket,
+            in aad,
+            inout frame,
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        Option::None
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Seals `frame` under `sealer` with a ticket `minter` made.
+fn seal_foreign(
+    in sealer: AeadSealer,
+    inout minter: AeadSealer,
+    inout frame: Slice[u8],
+) -> Option[VaultErr] eff [Ffi[Crypto]] {
+    let aad = filled(AAD_LEN, 1);
+    let mut nonce = filled(NONCE, 0);
+    let mut work = filled(AAD_LEN +% frame.len() +% TAG, 0);
+    handle Fail[VaultErr] in {
+        let ticket = minter.mint_nonce();
+        sealer.seal_in_place(
+            sink ticket,
+            in aad.as_slice(),
+            inout frame,
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        Option::None
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// Mints a ticket and gives it up.
+fn burn_next(inout sealer: AeadSealer) -> bool {
+    handle Fail[VaultErr] in {
+        let ticket = sealer.mint_nonce();
+        ticket.burn();
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    }
+}
+
+fn all_zero(in b: Slice[u8]) -> bool {
+    let mut ok = true;
+    for i in 0..b.len() {
+        ok = b.try_get(i).unwrap_or(1) == 0 && ok;
+    }
+    ok
+}
+
+fn opens(in slot: SecretSlot, alg: AeadKind, inout frame: Slice[u8], seq: u64) -> bool
+    eff [Ffi[Crypto], Ffi[Cpu]] {
+    let aead = match slot_aead(in slot, alg) {
+        Option::Some(a) => a,
+        Option::None => return false,
+    };
+    let aad = filled(AAD_LEN, 1);
+    let mut nonce = filled(NONCE, 0);
+    let mut work = filled(AAD_LEN +% frame.len() +% TAG, 0);
+    let ok = handle Fail[VaultErr] in {
+        let header = opener_open_frame(
+            EPOCH,
+            in aead,
+            in aad.as_slice(),
+            inout frame,
+            inout nonce.as_slice_mut(),
+            inout work.as_slice_mut(),
+        );
+        header.nonce_seq == seq
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    };
+    aead_free(sink aead);
+    ok
+}
+
+fn sealer_of(alg: AeadKind) -> Option[AeadSealer] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let slot = match keyed_slot() {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    match sealer_new(sink slot, alg, EPOCH, LIMIT) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn tickets(alg: AeadKind) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut sealer = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let mut other = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => {
+            let _receipt = sealer.retire();
+            return false;
+        },
+    };
+    let mut ok = sealer.epoch() == EPOCH && sealer.next_seq() == 0 && sealer.remaining() == LIMIT;
+    let next_epoch = handle Fail[VaultErr] in {
+        sealer.next_epoch()
+    } with {
+        return v => v,
+        raise(_e, _) => 0,
+    };
+    ok = next_epoch == EPOCH +% 1 && ok;
+    let aad = filled(AAD_LEN, 1);
+    let mut frame = filled(HEADER +% PAYLOAD, 5);
+    ok = seal_next(inout sealer, in aad.as_slice(), inout frame.as_slice_mut()) == Option::None
+        && ok;
+    ok = sealer.next_seq() == 1 && ok;
+    // The ciphertext opens under the same key and gives the plaintext back.
+    let slot = match keyed_slot() {
+        Option::Some(s) => s,
+        Option::None => {
+            let _r1 = sealer.retire();
+            let _r2 = other.retire();
+            return false;
+        },
+    };
+    ok = frame.try_get(HEADER) != Option::Some(5) && ok;
+    ok = opens(in slot, alg, inout frame.as_slice_mut(), 0) && ok;
+    ok = frame.try_get(HEADER) == Option::Some(5) && ok;
+    let _receipt = Vault::shred(sink slot);
+    // A burned ticket uses up its sequence number.
+    ok = burn_next(inout sealer) && sealer.next_seq() == 2 && ok;
+    // A ticket of another sealer is refused, and the frame wiped.
+    let mut foreign = filled(HEADER +% PAYLOAD, 5);
+    ok = seal_foreign(in sealer, inout other, inout foreign.as_slice_mut())
+        == Option::Some(VaultErr::ForeignTicket)
+        && ok;
+    ok = all_zero(in foreign.as_slice()) && ok;
+    // The limit is the number of tickets.
+    let mut last = filled(HEADER +% PAYLOAD, 5);
+    ok = seal_next(inout sealer, in aad.as_slice(), inout last.as_slice_mut()) == Option::None
+        && ok;
+    ok = sealer.remaining() == 0 && ok;
+    ok = seal_next(inout sealer, in aad.as_slice(), inout last.as_slice_mut())
+        == Option::Some(VaultErr::EpochExhaustedRekeyRequired)
+        && ok;
+    ok = !burn_next(inout sealer) && ok;
+    let first = sealer.retire();
+    let second = other.retire();
+    first.verified_zero && second.verified_zero && ok
+}
+
+fn scenario_5() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let aes = tickets(AeadKind::VaultAes256Gcm);
+    let chacha = tickets(AeadKind::VaultChaCha20Poly1305);
+    aes && chacha
+}
+
+// The longest AES-256-GCM record is sealed. One byte more is refused by AES,
+// with the frame wiped, and sealed by ChaCha20-Poly1305.
+fn records(alg: AeadKind, bounded: bool) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut sealer = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let aad = filled(AAD_LEN, 1);
+    let mut full = filled(HEADER +% AES_RECORD_BYTES -% AAD_LEN, 5);
+    let mut ok = seal_next(inout sealer, in aad.as_slice(), inout full.as_slice_mut())
+        == Option::None;
+    let mut over = filled(HEADER +% AES_RECORD_BYTES -% AAD_LEN +% 1, 5);
+    let verdict = seal_next(inout sealer, in aad.as_slice(), inout over.as_slice_mut());
+    if bounded {
+        ok = verdict == Option::Some(VaultErr::VaultRecordTooLarge)
+            && all_zero(in over.as_slice())
+            && ok;
+    } else {
+        ok = verdict == Option::None && ok;
+    }
+    let receipt = sealer.retire();
+    receipt.verified_zero && ok
+}
+
+// A sealed frame of PAYLOAD bytes, as a receiver gets it.
+fn sealed(alg: AeadKind) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let mut sealer = match sealer_of(alg) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    let aad = filled(AAD_LEN, 1);
+    let mut frame = filled(HEADER +% PAYLOAD, 5);
+    let verdict = seal_next(inout sealer, in aad.as_slice(), inout frame.as_slice_mut());
+    let _receipt = sealer.retire();
+    if verdict == Option::None {
+        Option::Some(frame)
+    } else {
+        Option::None
+    }
+}
+
+// Whether `open_in_place` gives the plaintext of an intact frame, and only an
+// error for a changed one.
+fn arrives(alg: AeadKind) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let frame = match sealed(alg) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let mut changed = match sealed(alg) {
+        Option::Some(f) => f,
+        Option::None => return false,
+    };
+    let _flipped = changed.try_set(HEADER, changed.try_get(HEADER).unwrap_or(0) ^ 1);
+    let slot = match keyed_slot() {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let aead = match slot_aead(in slot, alg) {
+        Option::Some(a) => a,
+        Option::None => {
+            let _receipt = Vault::shred(sink slot);
+            return false;
+        },
+    };
+    let aad = filled(AAD_LEN, 1);
+    let intact = CiphertextFrame::received(sink frame);
+    let mut ok = match open_in_place(sink intact, EPOCH, in aead, in aad.as_slice()) {
+        Result::Ok(plain) => {
+            let mut short = filled(PAYLOAD -% 1, 0);
+            let mut dest = filled(PAYLOAD, 0);
+            let header = plain.header();
+            let mut right = header.nonce_seq == 0 && plain.len() == PAYLOAD;
+            right = !plain.copy_into(inout short.as_slice_mut()) && right;
+            right = plain.copy_into(inout dest.as_slice_mut()) && right;
+            right = dest.try_get(0) == Option::Some(5) && right;
+            right = dest.try_get(PAYLOAD -% 1) == Option::Some(5) && right;
+            plain.release();
+            right
+        },
+        Result::Err(_) => false,
+    };
+    let forged = CiphertextFrame::received(sink changed);
+    let refused = match open_in_place(sink forged, EPOCH, in aead, in aad.as_slice()) {
+        Result::Ok(plain) => {
+            plain.release();
+            false
+        },
+        Result::Err(e) => e == VaultErr::AuthenticationTagMismatch,
+    };
+    ok = refused && ok;
+    aead_free(sink aead);
+    let receipt = Vault::shred(sink slot);
+    receipt.verified_zero && ok
+}
+
+fn scenario_6() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let aes = records(AeadKind::VaultAes256Gcm, true) && arrives(AeadKind::VaultAes256Gcm);
+    let chacha = records(AeadKind::VaultChaCha20Poly1305, false)
+        && arrives(AeadKind::VaultChaCha20Poly1305);
+    aes && chacha
+}
+
+fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
+    let passed = if n == 1 {
+        scenario_1()
+    } else if n == 2 {
+        scenario_2()
+    } else if n == 3 {
+        scenario_3()
+    } else if n == 4 {
+        scenario_4()
+    } else if n == 5 {
+        scenario_5()
+    } else {
+        scenario_6()
+    };
+    if passed { 1 } else { 0 }
+}
+
+// The value the golden lists for scenario `n`, or 99 when it lists none. A line is the scenario's
+// number, a space and the value.
+fn wanted(n: u64) -> u64 {
+    let text = golden().as_bytes();
+    let mut found: u64 = NO_SCENARIO;
+    let mut line_start: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i).unwrap_or(NEWLINE) == NEWLINE {
+            let first = text.try_get(line_start).unwrap_or(NEWLINE);
+            if first >= DIGIT_0 && first <= DIGIT_9 {
+                let mut num: u64 = 0;
+                let mut at = line_start;
+                loop {
+                    let c = text.try_get(at).unwrap_or(SPACE);
+                    if c < DIGIT_0 || c > DIGIT_9 {
+                        break;
+                    }
+                    num = num *% 10 +% wrapping_u64(c -% DIGIT_0);
+                    at = at +% 1;
+                }
+                let value = text.try_get(i -% 1).unwrap_or(NEWLINE);
+                if num == n {
+                    found = wrapping_u64(value -% DIGIT_0);
+                }
+            }
+            line_start = i +% 1;
+        }
+    }
+    found
+}
+
+// The bits of the failed scenarios, so 0 when every scenario gives its golden value.
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[Cpu], Ffi[HwCap]] {
+    let mut failed: u64 = 0;
+    for n in 1..(SCENARIOS +% 1) {
+        if scenario(n) != wanted(n) {
+            failed = failed | wrapping_shl_u64(1, wrapping_u32(n -% 1));
+        }
+    }
+    failed
+}
