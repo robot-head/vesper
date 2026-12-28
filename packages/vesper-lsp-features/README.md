@@ -8,6 +8,7 @@ compact writer (`json.ves`) rather than `@vesper/serde`.
 | Feature | Entry | Modules |
 | --- | --- | --- |
 | `textDocument/documentSymbol` (hierarchical and `SymbolInformation` shapes), `workspace/symbol`, `textDocument/definition` by lexical resolution | `lsp_document_symbols`, `lsp_workspace_symbols`, `lsp_definition`, `lsp_definitions` | `nav.ves` |
+| What the lexical index leaves open for `textDocument/definition`: a name at its own declaration, a type, a variant of `Enum::Variant`, and a field of a struct literal or pattern | `definition_target` | `declared.ves` |
 | Documentation links: a cursor inside a `///` or `//!` comment with no lexical target resolves the comment's link | (through `lsp_definitions`) | `doc_links.ves`, `links.ves`, `markdown.ves` |
 | `textDocument/hover` over the checker's facts | `lsp_hovers` | `hover.ves` |
 | Proof-lens models | `lsp_proof_models` | `proof.ves`, `proof_types.ves`, `lean.ves` |
