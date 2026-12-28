@@ -1,0 +1,224 @@
+// Source conditions for a caller that has no concrete counterexample
+// inputs. Emit only typed terms and resolved operators. The original
+// text of an interface predicate is never pasted into a Vesper program.
+use @vesper-std/verify::{Int, compare, decimal_bytes, from_i64, subtract, zero};
+use self::check::{
+    Param,
+    Pass,
+    Ty,
+    TypeTag,
+    at,
+    cap_at,
+    cap_count,
+    cap_form,
+    fn_effects,
+    fn_param,
+    fn_param_count,
+    has_clauses,
+    passing,
+    source_inputs,
+    u64_counterexample,
+};
+use self::contract::{ARG_COLUMNS, CostForm, ORIGIN, input_column};
+use self::util::{put, put_u64};
+use self::witness::{MAX_SOURCE, arg};
+use self::word_term::{BIT, Node, Op, Sort, spelling, unary, untyped};
+
+fn affine(in w: ChunkSeq[u64], f: u64) -> bool {
+    let row = fn_effects(in w, f);
+    for i in 0..cap_count(in w, row) {
+        if cap_form(in w, cap_at(in w, row, i)) >= CostForm::Affine {
+            return true;
+        }
+    }
+    false
+}
+
+// An interval normally supplies a concrete endpoint. Keep the argument
+// symbolic if the change is to a charge that may coincide at that endpoint.
+pub fn guarded(in w: ChunkSeq[u64], f: u64, g: u64) -> bool {
+    if has_clauses(in w, f, false) {
+        return true;
+    }
+    if !affine(in w, f) && !affine(in w, g) {
+        return false;
+    }
+    for k in 0..fn_param_count(in w, f) {
+        let p = fn_param(in w, f, k);
+        let pass = passing(in w, p);
+        if pass != Pass::In && pass != Pass::Sink {
+            continue;
+        }
+        let a = at(in w, p, Param::Type);
+        if at(in w, a, Ty::Tag) == TypeTag::U64Range {
+            if k < fn_param_count(in w, g) {
+                let b = at(in w, fn_param(in w, g, k), Param::Type);
+                let (narrower, _) = u64_counterexample(in w, a, b);
+                if narrower {
+                    continue;
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+fn parameter(inout code: ChunkSeq[u8], column: u64) {
+    arg(inout code, (column -% input_column(0)) / ARG_COLUMNS);
+}
+
+// The parser bounds the depth and number of nodes and checks each sort.
+fn expression(inout code: ChunkSeq[u8], in nodes: Slice[Node], index: u64) -> bool {
+    if code.len() > MAX_SOURCE {
+        return false;
+    }
+    let Option::Some(n) = nodes.try_get(index) else {
+        return false;
+    };
+    if n.op == Op::Column {
+        parameter(inout code, n.left);
+    } else if n.op == Op::Literal {
+        if n.sort.width == BIT {
+            put(inout code, if n.left == 0 { "false" } else { "true" });
+        } else {
+            if n.right != 0 {
+                code.push(b'-');
+            }
+            put_u64(inout code, n.left);
+        }
+    } else {
+        code.push(b'(');
+        if unary(n.op) {
+            if n.op == Op::Negate {
+                code.push(b'-');
+            } else {
+                put(inout code, in spelling(n.op));
+            }
+        } else {
+            if !expression(inout code, in nodes, n.left) {
+                return false;
+            }
+            code.push(b' ');
+            put(inout code, in spelling(n.op));
+            code.push(b' ');
+        }
+        if !expression(inout code, in nodes, n.right) {
+            return false;
+        }
+        code.push(b')');
+    }
+    true
+}
+
+fn bound(
+    inout code: ChunkSeq[u8],
+    in columns: Slice[Sort],
+    column: u64,
+    in value: Int,
+    lower: bool,
+) {
+    if columns.try_get(column).unwrap_or(untyped()).width == BIT {
+        let low = compare(in value, in zero());
+        let high = compare(in value, in from_i64(1));
+        if (lower && low <= 0) || (!lower && high >= 0) {
+            put(inout code, in "true");
+        } else if (lower && high > 0) || (!lower && low < 0) {
+            put(inout code, in "false");
+        } else {
+            if !lower {
+                code.push(b'!');
+            }
+            parameter(inout code, column);
+        }
+        return;
+    }
+    parameter(inout code, column);
+    put(inout code, if lower { " >= " } else { " <= " });
+    code.extend(in decimal_bytes(in value).as_slice());
+}
+
+// Avoid computing x - y in the caller. A mathematical difference is
+// defined at every endpoint even when subtraction in that type would fail.
+fn difference(
+    inout code: ChunkSeq[u8],
+    in columns: Slice[Sort],
+    left: u64,
+    right: u64,
+    in limit: Int,
+) -> bool {
+    if left == right {
+        put(
+            inout code,
+            if compare(in limit, in zero()) >= 0 {
+                "true"
+            } else {
+                "false"
+            },
+        );
+    } else if right == ORIGIN {
+        bound(inout code, in columns, left, in limit, false);
+    } else if left == ORIGIN {
+        bound(inout code, in columns, right, in subtract(in zero(), in limit), true);
+    } else {
+        parameter(inout code, left);
+        if compare(in limit, in zero()) == 0 {
+            put(inout code, in " <= ");
+        } else if compare(in limit, in from_i64(-1)) == 0 {
+            put(inout code, in " < ");
+        } else {
+            return false;
+        }
+        parameter(inout code, right);
+    }
+    true
+}
+
+fn conjunction(inout code: ChunkSeq[u8], first: bool) {
+    put(inout code, if first { " where " } else { " && " });
+}
+
+pub fn assumptions(
+    inout code: ChunkSeq[u8],
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    f: u64,
+) -> bool {
+    let c = source_inputs(in w, in t, f);
+    if !c.valid {
+        return false;
+    }
+    let mut first = true;
+    for group in c.inputs {
+        conjunction(inout code, first);
+        first = false;
+        let mut seen = false;
+        code.push(b'(');
+        for edge in group.alternatives {
+            if seen {
+                put(inout code, in " || ");
+            }
+            if code.len() > MAX_SOURCE
+                || !difference(
+                    inout code,
+                    in c.columns.as_slice(),
+                    edge.lhs,
+                    edge.rhs,
+                    in edge.bound,
+                )
+            {
+                return false;
+            }
+            seen = true;
+        }
+        code.push(b')');
+    }
+    for test in c.pre_words {
+        conjunction(inout code, first);
+        first = false;
+        if !expression(inout code, in test.nodes.as_slice(), test.nodes.len() -% 1) {
+            return false;
+        }
+    }
+    !first
+}

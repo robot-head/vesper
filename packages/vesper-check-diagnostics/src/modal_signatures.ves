@@ -130,7 +130,7 @@ test {
     const ACCEPTED: Str = "";
     const CROSSING_ERROR: Str = "E1596";
     const PARAMETER_ERROR: Str = "E0206";
-    const ORDER_ERROR: Str = "E0306";
+    const ORDER_ERROR: Str = "E0315";
 
     fn modal_outcome(in src: Str, in expected: Str) -> bool {
         let a = lower_source(in src).ast;
@@ -151,6 +151,66 @@ test {
             && modal_outcome(
                 in "struct A { v: u64 } struct B { v: u64 } impl A { fn use_it(in self, n: u64 @ pinned) {} } impl B { fn use_it(in self, n: u64) {} } fn bad(in b: B, n: u64 @ pinned) { b.use_it(n); }",
                 in CROSSING_ERROR,
+            )
+    }
+
+    fn test_method_type_arguments_after_impl_prefix() -> bool {
+        modal_outcome(
+            in "pub copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None } } fn client[T: mod copy](in item: Holder[T]) -> Option[u64] { let observed = Holder::pick[T, u64](in item); observed }",
+            in ACCEPTED,
+        )
+            && modal_outcome(
+                in "pub copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None } } fn client[T: mod copy](in item: Holder[u64]) -> Option[T] { let observed = item.pick[u64, T](); observed }",
+                in CROSSING_ERROR,
+            )
+    }
+
+    fn test_inferred_result_precedes_method_default() -> bool {
+        modal_outcome(
+            in "pub copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None } } fn client[T: mod copy](in item: Holder[T]) -> Option[T] { let observed = item.pick(); observed }",
+            in CROSSING_ERROR,
+        )
+            && modal_outcome(
+                in "pub copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None } } fn client[T: mod copy](in item: Holder[T]) -> Option[u64] { let observed: Option[u64] = item.pick(); observed }",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "pub copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { pub fn pick[U: mod copy + portable = T](in self) -> Option[U] { Option::None } } fn client[T: mod copy](in item: Holder[u64]) -> Option[T] { item.pick() }",
+                in CROSSING_ERROR,
+            )
+    }
+
+    fn test_later_defaults_use_the_selected_argument() -> bool {
+        modal_outcome(
+            in "copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { fn select[U: mod copy = T, V: mod copy + portable = Option[U]](in self) -> Option[V] { Option::None } } fn client[T: mod copy](in item: Holder[T]) -> Option[Option[T]] { let value = item.select(); value }",
+            in CROSSING_ERROR,
+        )
+            && modal_outcome(
+                in "copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { fn select[U: mod copy = T, V: mod copy + portable = Option[U]](in self) -> Option[V] { Option::None } } fn client[T: mod copy](in item: Holder[T]) -> Option[Option[u32]] { let value = item.select[T, u32](); value }",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { fn select[U: mod copy = T, V: mod copy + portable = Option[U]](in self) -> Option[V] { Option::None } } fn client[T: mod copy + portable](in item: Holder[T]) -> Option[Option[T]] { let value = item.select(); value }",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "copy struct Holder[A: mod copy] { item: A } impl [T: mod copy] Holder[T] { fn select[U: mod copy = T, V: mod copy + portable = Option[U]](in self) -> Option[V] { Option::None } } fn client[T: mod copy](in item: Holder[u32]) -> Option[Option[T]] { let value = item.select[u32, T](); value }",
+                in CROSSING_ERROR,
+            )
+    }
+
+    fn test_ordinary_call_defaults_respect_portability() -> bool {
+        modal_outcome(
+            in "fn pick[T: mod copy, U: mod copy + portable = T](in item: T) -> Option[U] { Option::None } fn client[T: mod copy](in item: T) -> Option[T] { let value = pick(in item); value }",
+            in CROSSING_ERROR,
+        )
+            && modal_outcome(
+                in "fn pick[T: mod copy, U: mod copy + portable = T](in item: T) -> Option[U] { Option::None } fn client[T: mod copy](in item: T) -> Option[u32] { let value = pick[T, u32](in item); value }",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "fn pick[T: mod copy, U: mod copy + portable = T](in item: T) -> Option[U] { Option::None } fn client[T: mod copy](in item: T) -> Option[u32] { let value: Option[u32] = pick(in item); value }",
+                in ACCEPTED,
             )
     }
 
@@ -201,6 +261,63 @@ test {
             && modal_outcome(
                 in "fn take[T: mod portable](n: T) {} fn ok(n: u64) { take(n); }",
                 in ACCEPTED,
+            )
+    }
+
+    fn test_scalars_cross_contention() -> bool {
+        modal_outcome(in "fn ok(c: u64 @ contended) -> u64 { c }", in ACCEPTED)
+            && modal_outcome(
+                in "fn take(n: u64) {} fn ok(c: u64 @ contended) { take(c); }",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "fn take(inout n: u64) {} fn bad(c: u64 @ contended) { take(inout c); }",
+                in CROSSING_ERROR,
+            )
+    }
+
+    fn test_unqualified_call_does_not_inherit_free_function_bounds() -> bool {
+        modal_outcome(
+            in "struct A { v:u64 } fn use_it[U: mod portable](in v: U) {} impl A { fn use_it[U: affine](in self, in v: U) {} } fn check(in item: A, in x: u64 @ pinned) {item.use_it(in x);}",
+            in ACCEPTED,
+        )
+            && modal_outcome(
+                in "struct A { v:u64 } fn use_it[U: mod portable](in v: U) {} impl A { fn use_it[U: mod portable](in self, in v: U) {} } fn check(in item: A, in x: u64 @ pinned) {item.use_it(in x);}",
+                in CROSSING_ERROR,
+            )
+    }
+
+    fn test_trait_implementations_respect_each_mode_argument() -> bool {
+        modal_outcome(
+            in "pub trait Stage[T: mod pinned] { fn read(in self) -> u64; } pinned struct Local { n: u64 } struct Example { n: u64 } impl Stage[Local] for Example { fn read(in self) -> u64 { self.n } }",
+            in ACCEPTED,
+        )
+            && modal_outcome(
+                in "pub trait Stage[T: mod portable] { fn read(in self) -> u64; } pinned struct Local { n: u64 } struct Example { n: u64 } impl Stage[Local] for Example { fn read(in self) -> u64 { self.n } }",
+                in CROSSING_ERROR,
+            )
+            && modal_outcome(
+                in "pub trait Stage[T, U: mod portable = T] {fn read(in self) -> u64; } pinned struct Local { n:u64 } struct Example { n:u64 } impl Stage[Local] for Example { fn read(in self) -> u64 {self.n} }",
+                in CROSSING_ERROR,
+            )
+            && modal_outcome(
+                in "pub trait Stage[T: mod portable] {fn read(in self) -> u64; } struct Example { n:u64 } impl Stage[u64] for Example { fn read(in self) -> u64 {self.n} }",
+                in ACCEPTED,
+            )
+    }
+
+    fn test_trait_arguments_use_local_binders() -> bool {
+        modal_outcome(
+            in "pub trait Stage[T: mod portable] {fn read(in self) -> u64; } fn test[T, A: Stage[T]](in a:A) {}",
+            in CROSSING_ERROR,
+        )
+            && modal_outcome(
+                in "pub trait Stage[T: mod portable] {fn read(in self) -> u64; } pinned struct T { value:u64 } fn test[T: mod portable, A: Stage[T]](in a:A) {}",
+                in ACCEPTED,
+            )
+            && modal_outcome(
+                in "pub trait Stage[T: mod portable] {fn read(in self) -> u64; } copy + pinned struct Local { n:u64 } fn accept[A: Stage[Option[Local]]](in a:A) {}",
+                in CROSSING_ERROR,
             )
     }
 

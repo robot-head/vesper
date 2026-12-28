@@ -12,6 +12,7 @@ use @vesper-std/fs::{
     error_text,
     file_readonly,
     is_dir_path,
+    kind_dir,
     kind_file,
     process_id,
     read_nofollow_limit,
@@ -20,7 +21,15 @@ use @vesper-std/fs::{
     same_file,
     symlink_metadata_path,
 };
-use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
+use @vesper-std/fs::walk::{
+    entry_count,
+    entry_end,
+    entry_kind,
+    entry_start,
+    list_dir_path,
+    walk_path,
+};
+use @vesper-std/toml::parse as parse_toml;
 use @vesper/cli-commands::{
     PrintFailed,
     blake3_hex,
@@ -64,24 +73,66 @@ use @vesper/lint-engine::preflight::{preflight_verdict, standalone_graph_budget}
 use @vesper/lint-engine::sources::lint_path;
 use @vesper/lsp-session::{
     Answer,
+    CEILING_END,
+    Ceiling,
+    MAX_MODULE_BYTES,
+    PROJECT_FOUND,
+    PROJECT_NEEDS,
+    PackageReferences,
+    PackageRename,
+    Project,
+    ReferencesSelection,
+    RenameFound,
+    RenameSelection,
+    append_action,
+    ceiling_completion,
     checked_package_params,
+    completion_uri,
+    definition_site,
     joined_uri,
     manifest_dependency_path,
     manifest_sys_path,
     open_text,
     package_action_request,
     package_notification,
+    package_references_answer,
+    package_references_follow,
+    package_references_module,
+    package_references_new,
+    package_references_origin,
+    package_references_reexport,
+    package_references_request,
+    package_rename_answer,
+    package_rename_follow,
+    package_rename_module,
+    package_rename_new,
+    package_rename_origin,
+    package_rename_outside,
+    package_rename_providers,
+    package_rename_public,
+    package_rename_reexport,
+    package_rename_request,
+    package_rename_unnamed,
+    package_rename_unread,
     parent_uri_len,
+    project_add,
+    project_definition,
+    project_missing,
+    project_need_dependency,
+    project_need_directory,
+    project_need_module,
+    project_new,
     publish_diagnostics,
     publish_sys_module,
     publish_unanalyzed,
     recovery_mirror,
+    rename_found_new,
     session_request,
     sys_declaration_answer,
     sys_import_site,
     sys_module_request,
 };
-use @vesper/lsp::uri::{LOCAL_URI, local_uri_path};
+use @vesper/lsp::uri::{LOCAL_URI, local_uri_path, push_local_uri};
 use @vesper/stage2::{lint_override_dir, lint_override_fragment};
 use @vesper/test-engine::run_unit_tests;
 use @vesper/vsys::module_parse::reads_as_sys_module;
@@ -109,6 +160,7 @@ use self::lint_package::{
     lint_package_paths,
     lint_recheck_batch,
     native_regions_for_target,
+    package_extract,
     package_lens,
     package_retry,
     recheck_compiler_edits,
@@ -120,7 +172,7 @@ use self::lint_transaction::{PackageEdit, publish_lint_batch};
 // (@vesper/test-engine); what that engine does not run is refused.
 // A report that cannot be written ends the engine with its error text.
 pub fn test_run(in packed: Slice[u8]) -> ChunkSeq[u8]
-    eff [Ffi[StdFs], Ffi[RunHost], Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let run = run_unit_tests(in packed);
     if run.declined {
         let mut err = refused(in "test");
@@ -157,7 +209,8 @@ fn failed_print() -> ChunkSeq[u8] {
 // A read-only package walk checks each source. Single-file runs can also
 // use the checked package graph. Package autofix goes through the checked
 // package transaction, which rechecks each edited file in the graph and
-// never enters the standalone replacement path.
+// never enters the standalone replacement path. `types_unchecked` reports a
+// package's files as partial.
 pub fn lint_run(
     has_path: bool,
     in path: Slice[u8],
@@ -168,6 +221,7 @@ pub fn lint_run(
     json: bool,
     has_config: bool,
     in config: Slice[u8],
+    types_unchecked: bool,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
@@ -376,6 +430,7 @@ pub fn lint_run(
             json,
             fix,
             semver_safe,
+            types_unchecked,
         );
     }
     let report_only = !fix;
@@ -483,6 +538,7 @@ pub fn lint_run(
             json,
             false,
             false,
+            types_unchecked,
         );
     }
     let provenance = if fix {
@@ -1301,6 +1357,7 @@ fn lint_batch(
     json: bool,
     fix: bool,
     semver_safe: bool,
+    types_unchecked: bool,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     let mut no_parent = false;
     let mut directory = parent(in manifest, windows, inout no_parent);
@@ -1565,7 +1622,21 @@ fn lint_batch(
                 at = at +% COMPILER_RANGE_BYTES;
             }
             if !selected.is_empty() {
-                return lint_output(in retained[0..report.bytes], report.denied);
+                if !types_unchecked {
+                    return lint_output(in retained[0..report.bytes], report.denied);
+                }
+                // A single file's report has no partial status of its own.
+                append_batch_report(inout details, in path, in retained[0..report.bytes], json, 0);
+                return lint_batch_output(
+                    json,
+                    inout details,
+                    1,
+                    1,
+                    0,
+                    report.denied,
+                    in root,
+                    in manifest,
+                );
             }
             denied = denied || report.denied;
             if report.partial {
@@ -1742,7 +1813,11 @@ fn lint_batch(
     lint_batch_output(
         json,
         inout details,
-        partial_files,
+        if types_unchecked {
+            count
+        } else {
+            partial_files
+        },
         count,
         edits.len(),
         denied,
@@ -1844,6 +1919,10 @@ const BACKSLASH: u8 = 92;
 const COLON: u8 = 58;
 const DASH: u8 = 45;
 const DOT: u8 = 46;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
 const MAX_LINT_PATH_BYTES: u64 = 1048576;
@@ -2415,6 +2494,651 @@ fn sys_import_definition(
     )
 }
 
+// The directory of a package's modules.
+const MODULE_DIR: Str = "src";
+// The most modules one search for references reads.
+const MAX_REFERENCE_MODULES: u64 = 4096;
+const VES_SUFFIX: Str = ".ves";
+
+// Whether the file `name` holds Vesper source.
+fn is_source(in name: Slice[u8]) -> bool {
+    let suffix = VES_SUFFIX.as_bytes();
+    name.len() > suffix.len() && same(in name[name.len() -% suffix.len()..name.len()], in suffix)
+}
+
+// The text of module `path`: what the editor holds when it is open, else the
+// file. None when it cannot be read or is too large to search.
+fn module_text(in path: Slice[u8], in uri: Slice[u8], in docs: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    if let Option::Some(open) = open_text(in docs, in uri) {
+        return Option::Some(open);
+    }
+    let opened = handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(in path, MAX_MODULE_BYTES +% 1))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(file) = opened else {
+        return Option::None;
+    };
+    if !file.id.regular || file.id.size > MAX_MODULE_BYTES {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in file.bytes.as_slice());
+    Option::Some(text)
+}
+
+// What a module keeps in `Modules.pool`, in order.
+const PATH_PART: u64 = 0;
+const URI_PART: u64 = 1;
+const TEXT_PART: u64 = 2;
+const MODULE_PARTS: u64 = 3;
+
+// The modules of a package as a search reads them, packed one after another.
+struct Modules {
+    pool: ChunkSeq[u8],
+    // Where each part ends.
+    ends: ChunkSeq[u64],
+    // The request's document is one of them.
+    held: bool,
+    // The first module that could not be read, or is one too many.
+    unread: ChunkSeq[u8],
+}
+
+fn module_count(in modules: Modules) -> u64 {
+    modules.ends.len() / MODULE_PARTS
+}
+
+// Where part `part` of module `i` lies in the pool.
+fn module_part(in modules: Modules, i: u64, part: u64) -> (u64, u64) {
+    let k = i *% MODULE_PARTS +% part;
+    let from = if k == 0 {
+        0
+    } else {
+        modules.ends.try_get(k -% 1).unwrap_or(0)
+    };
+    (from, modules.ends.try_get(k).unwrap_or(from))
+}
+
+fn add_part(inout modules.{pool, ends}: Modules, in bytes: Slice[u8]) {
+    modules.pool.extend(in bytes);
+    modules.ends.push(modules.pool.len());
+}
+
+// Every module under `sources`, the request's own document as the request
+// holds it. None when the directory cannot be listed.
+@allow(demote_alloc_to_region)
+fn load_modules(
+    in sources: Slice[u8],
+    windows: bool,
+    in current: Slice[u8],
+    in selection: ReferencesSelection,
+    in docs: Slice[u8],
+) -> Option[Modules] eff [Ffi[StdFs]] {
+    let listed = handle Fail[IoError] in {
+        Option::Some(walk_path(in sources))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let entries = listed?;
+    let mut modules = Modules {
+        pool: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        held: false,
+        unread: ChunkSeq::new[u8](),
+    };
+    for i in 0..entry_count(in entries) {
+        let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        if entry_kind(in entries, i) != kind_file() || !is_source(in name) {
+            continue;
+        }
+        let path = join(in sources, in name, windows);
+        let current_one = path.as_slice().eq(in current);
+        let mut uri = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        if current_one {
+            uri.extend(in selection.uri.as_slice());
+            text.extend(in selection.text.as_slice());
+        } else {
+            push_local_uri(inout uri, in path.as_slice());
+            let read_text = module_text(in path.as_slice(), in uri.as_slice(), in docs);
+            match read_text {
+                Option::Some(found) => text.extend(in found.as_slice()),
+                Option::None => {
+                    if modules.unread.is_empty() {
+                        modules.unread.extend(in path.as_slice());
+                    }
+                    continue;
+                },
+            }
+        }
+        if module_count(in modules) >= MAX_REFERENCE_MODULES {
+            if modules.unread.is_empty() {
+                modules.unread.extend(in path.as_slice());
+            }
+            break;
+        }
+        modules.held = modules.held || current_one;
+        add_part(inout modules, in path.as_slice());
+        add_part(inout modules, in uri.as_slice());
+        add_part(inout modules, in text.as_slice());
+    }
+    Option::Some(modules)
+}
+
+// Follows an imported item towards the module that declares it.
+fn follow_origin(inout job: PackageReferences, in path: Slice[u8], in text: Slice[u8]) -> bool {
+    match package_references_origin(in job, in path, in text) {
+        Option::Some(origin) => {
+            package_references_follow(inout job, in origin);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Offers every module to the search: to find the declaring module, then the
+// re-exports, each until nothing changes, and then for uses.
+fn search_modules(inout job: PackageReferences, in modules: Modules) {
+    let count = module_count(in modules);
+    let pool = modules.pool.as_slice();
+    for pass in 0..2 {
+        for _ in 0..count {
+            let mut changed = false;
+            for i in 0..count {
+                let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+                let (from, to) = module_part(in modules, i, TEXT_PART);
+                let moved = if pass == 0 {
+                    follow_origin(inout job, in pool[path_from..path_to], in pool[from..to])
+                } else {
+                    package_references_reexport(
+                        inout job,
+                        in pool[path_from..path_to],
+                        in pool[from..to],
+                    )
+                };
+                changed = changed || moved;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    for i in 0..count {
+        let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+        let (uri_from, uri_to) = module_part(in modules, i, URI_PART);
+        let (from, to) = module_part(in modules, i, TEXT_PART);
+        package_references_module(
+            inout job,
+            in pool[uri_from..uri_to],
+            in pool[path_from..path_to],
+            in pool[from..to],
+        );
+    }
+}
+
+// Skipped when a repository is searched for uses of a public item.
+const BUILD_OUTPUT_DIR: Str = "target";
+const VENDORED_DIR: Str = "node_modules";
+// The directory that marks the root of a repository.
+const REPOSITORY_MARK: Str = ".git";
+// The most directories one search of a repository lists.
+const MAX_REPOSITORY_DIRECTORIES: u64 = 32768;
+
+const KEY_PACKAGE: Str = "package";
+const KEY_NAME: Str = "name";
+
+// The name a package's manifest declares.
+fn declared_name(in manifest: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let d = parse_toml(in manifest);
+    let root = d.root_id()?;
+    let package = d.field(root, KEY_PACKAGE)?;
+    let name = d.field(package, KEY_NAME)?;
+    d.string_bytes(name)
+}
+
+// The last part of the package's name followed by `::`, which every path into
+// the package holds, however its scope is written. Empty when the manifest
+// gives no name.
+fn import_prefix(in manifest: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let Option::Some(name) = declared_name(in manifest) else {
+        return r#out;
+    };
+    let mut from: u64 = 0;
+    for i in 0..name.len() {
+        if name.try_get(i) == Option::Some(SLASH) {
+            from = i +% 1;
+        }
+    }
+    r#out.extend(in name.as_slice()[from..name.len()]);
+    r#out.extend(in "::".as_bytes());
+    r#out
+}
+
+// Whether `mark` is there: a directory in a clone, a file in a worktree.
+fn marks_repository(in mark: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if is_dir_path(in mark) {
+        return true;
+    }
+    handle Fail[IoError] in {
+        symlink_metadata_path(in mark).kind == kind_file()
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// The nearest directory at or above `from` that holds a repository, else
+// nothing.
+fn repository_root(in from: Slice[u8], windows: bool) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut at = ChunkSeq::new[u8]();
+    at.extend(in from);
+    loop {
+        let mark = join(in at.as_slice(), in REPOSITORY_MARK.as_bytes(), windows);
+        if marks_repository(in mark.as_slice()) {
+            return at;
+        }
+        let mut top = false;
+        let up = parent(in at.as_slice(), windows, inout top);
+        if top || up.is_empty() || up.len() >= at.len() {
+            break;
+        }
+        at = up;
+    }
+    ChunkSeq::new[u8]()
+}
+
+// Offers the `.ves` files of the repository that are not the package's modules
+// to the rename, which refuses when one uses the item or cannot be searched.
+fn search_repository(
+    in job: PackageRename,
+    inout found: RenameFound,
+    in top: Slice[u8],
+    in sources: Slice[u8],
+    in import: Slice[u8],
+    windows: bool,
+    in docs: Slice[u8],
+) eff [Ffi[StdFs]] {
+    let mut pending = ChunkSeq::new[u8]();
+    pending.extend(in top);
+    let mut ends = ChunkSeq::new[u64]();
+    ends.push(pending.len());
+    let mut next: u64 = 0;
+    let mut from: u64 = 0;
+    while next < ends.len() {
+        if next >= MAX_REPOSITORY_DIRECTORIES {
+            package_rename_unread(inout found, in top);
+            return;
+        }
+        let to = ends.try_get(next).unwrap_or(from);
+        let mut directory = ChunkSeq::new[u8]();
+        directory.extend(in pending.as_slice()[from..to]);
+        from = to;
+        next = next +% 1;
+        if same(in directory.as_slice(), in sources) {
+            continue;
+        }
+        let listed = handle Fail[IoError] in {
+            Option::Some(list_dir_path(in directory.as_slice()))
+        } with {
+            return v => v,
+            raise(_, _) => Option::None,
+        };
+        let Option::Some(entries) = listed else {
+            package_rename_unread(inout found, in directory.as_slice());
+            return;
+        };
+        for i in 0..entry_count(in entries) {
+            let name = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+            if entry_kind(in entries, i) == kind_dir() {
+                if same(in name, in REPOSITORY_MARK.as_bytes())
+                    || same(in name, in BUILD_OUTPUT_DIR.as_bytes())
+                    || same(in name, in VENDORED_DIR.as_bytes())
+                {
+                    continue;
+                }
+                let path = join(in directory.as_slice(), in name, windows);
+                pending.extend(in path.as_slice());
+                ends.push(pending.len());
+            } else if entry_kind(in entries, i) == kind_file() && is_source(in name) {
+                let path = join(in directory.as_slice(), in name, windows);
+                let mut uri = ChunkSeq::new[u8]();
+                push_local_uri(inout uri, in path.as_slice());
+                let Option::Some(text) = module_text(
+                    in path.as_slice(),
+                    in uri.as_slice(),
+                    in docs,
+                ) else {
+                    package_rename_unread(inout found, in path.as_slice());
+                    return;
+                };
+                package_rename_outside(
+                    in job,
+                    inout found,
+                    in path.as_slice(),
+                    in text.as_slice(),
+                    in import,
+                );
+            }
+        }
+    }
+}
+
+// Refuses a package rename because `path` cannot be searched.
+fn unsearchable(in path: Slice[u8], inout r#out: ChunkSeq[u8]) -> u64 {
+    let mut found = rename_found_new();
+    package_rename_unread(inout found, in path);
+    package_rename_answer(in found, inout r#out)
+}
+
+// Follows an imported item towards the module that declares it, for a rename.
+fn follow_renamed_origin(inout job: PackageRename, in path: Slice[u8], in text: Slice[u8]) -> bool {
+    match package_rename_origin(in job, in path, in text) {
+        Option::Some(module) => {
+            package_rename_follow(inout job, sink module);
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Offers every module to the rename in the order a search takes them, and
+// gathers each one's edits.
+fn offer_rename_modules(inout job: PackageRename, inout found: RenameFound, in modules: Modules) {
+    let count = module_count(in modules);
+    let pool = modules.pool.as_slice();
+    let mut providers = package_rename_providers(in job);
+    for pass in 0..2 {
+        if pass == 1 {
+            providers = package_rename_providers(in job);
+        }
+        for _ in 0..count {
+            let mut changed = false;
+            for i in 0..count {
+                let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+                let (from, to) = module_part(in modules, i, TEXT_PART);
+                let moved = if pass == 0 {
+                    follow_renamed_origin(inout job, in pool[path_from..path_to], in pool[from..to])
+                } else {
+                    package_rename_reexport(
+                        inout providers,
+                        in pool[path_from..path_to],
+                        in pool[from..to],
+                    )
+                };
+                changed = changed || moved;
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    for i in 0..count {
+        let (path_from, path_to) = module_part(in modules, i, PATH_PART);
+        let (uri_from, uri_to) = module_part(in modules, i, URI_PART);
+        let (from, to) = module_part(in modules, i, TEXT_PART);
+        package_rename_module(
+            in job,
+            in providers,
+            inout found,
+            in pool[uri_from..uri_to],
+            in pool[path_from..path_to],
+            in pool[from..to],
+        );
+    }
+}
+
+// An item's rename across the modules under the package's `src`, answered in
+// `r#out`. None leaves the request to the session, which answers from the
+// document alone: a local, or a document that is none of them.
+fn package_rename(
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: RenameSelection,
+    in docs: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let mut job = package_rename_new(in selection)?;
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let package = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    // An item is renamed everywhere or not at all.
+    if file.is_empty() || package.is_empty() {
+        return Option::Some(unsearchable(in path, inout r#out));
+    }
+    let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    if !is_dir_path(in sources.as_slice()) {
+        return Option::None;
+    }
+    let loaded = load_modules(
+        in sources.as_slice(),
+        windows,
+        in file.as_slice(),
+        in selection.at,
+        in docs,
+    );
+    let Option::Some(modules) = loaded else {
+        return Option::Some(unsearchable(in sources.as_slice(), inout r#out));
+    };
+    if !modules.held {
+        return Option::None;
+    }
+    let mut found = rename_found_new();
+    if !modules.unread.is_empty() {
+        package_rename_unread(inout found, in modules.unread.as_slice());
+    }
+    offer_rename_modules(inout job, inout found, in modules);
+    if package_rename_public(in found) {
+        let top = repository_root(in package.as_slice(), windows);
+        let import = import_prefix(in manifest);
+        if import.is_empty() {
+            package_rename_unnamed(inout found);
+        } else if !top.is_empty() {
+            search_repository(
+                in job,
+                inout found,
+                in top.as_slice(),
+                in sources.as_slice(),
+                in import.as_slice(),
+                windows,
+                in docs,
+            );
+        }
+    }
+    Option::Some(package_rename_answer(in found, inout r#out))
+}
+
+// The uses of a package item across the modules under the package's `src`,
+// written to `r#out`. False leaves the request to the session, which answers
+// from the document alone: a local, or a document that is none of them.
+fn package_references(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: ReferencesSelection,
+    in docs: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(found) = package_references_new(in selection) else {
+        return false;
+    };
+    let mut job = found;
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let package = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if file.is_empty() || package.is_empty() {
+        return false;
+    }
+    let sources = join(in package.as_slice(), in MODULE_DIR.as_bytes(), windows);
+    let loaded = load_modules(
+        in sources.as_slice(),
+        windows,
+        in file.as_slice(),
+        in selection,
+        in docs,
+    );
+    let Option::Some(modules) = loaded else {
+        return false;
+    };
+    if !modules.held {
+        return false;
+    }
+    search_modules(inout job, in modules);
+    package_references_answer(in job, inout r#out);
+    true
+}
+
+// The most modules one definition request loads.
+const MAX_PROJECT_MODULES: u64 = 64;
+// Where a package keeps its modules, and the files of its root module.
+const MODULE_PREFIX: Str = "src/";
+const DIRECTORY_FILE: Str = "/mod.ves";
+// The session's answer to a definition it has no location for.
+const NO_LOCATION: Str = "null";
+const LIBRARY_ROOT: Str = "src/lib.ves";
+const PROGRAM_ROOT: Str = "src/main.ves";
+
+// A module read for a definition request.
+struct ProjectModule {
+    uri: ChunkSeq[u8],
+    directory: ChunkSeq[u8],
+    text: ChunkSeq[u8],
+}
+
+// The module in `file`, relative to the package in `directory`, as the editor
+// holds it or else as the file is.
+fn project_file(
+    in directory: Slice[u8],
+    in file: Slice[u8],
+    in docs: Slice[u8],
+) -> Option[ProjectModule] eff [Ffi[StdFs]] {
+    let uri = joined_uri(in directory, in file)?;
+    let text = match open_text(in docs, in uri.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => {
+            let path = local_uri_path(in uri.as_slice())?;
+            let Result::Ok(opened) = read_lint_file(in path.as_slice(), false) else {
+                return Option::None;
+            };
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in opened.bytes.as_slice());
+            text
+        },
+    };
+    let mut held = ChunkSeq::new[u8]();
+    held.extend(in directory);
+    Option::Some(ProjectModule { uri, directory: held, text })
+}
+
+// The module `project` stopped at: of the asking module's package, or of one
+// of its path dependencies.
+fn needed_module(in project: Project, in docs: Slice[u8]) -> Option[ProjectModule]
+    eff [Ffi[StdFs]] {
+    let mut directory = project_need_directory(in project);
+    let dependency = project_need_dependency(in project);
+    if !dependency.is_empty() {
+        let package = editor_package(in directory.as_slice())?;
+        let path = manifest_dependency_path(
+            in package.manifest.as_slice(),
+            in dependency.as_slice(),
+        )?;
+        directory = joined_uri(in directory.as_slice(), in path.as_slice())?;
+    }
+    let module = project_need_module(in project);
+    if module.is_empty() {
+        let library = project_file(in directory.as_slice(), in LIBRARY_ROOT.as_bytes(), in docs);
+        if let Option::Some(found) = library {
+            return Option::Some(found);
+        }
+        return project_file(in directory.as_slice(), in PROGRAM_ROOT.as_bytes(), in docs);
+    }
+    // `a::b` is `src/a/b.ves` or `src/a/b/mod.ves`.
+    let mut file = ChunkSeq::new[u8]();
+    file.extend(in MODULE_PREFIX.as_bytes());
+    for i in 0..module.len() {
+        let byte = module.try_get(i).unwrap_or(0);
+        if byte != COLON {
+            file.push(byte);
+        } else if module.try_get(i +% 1) == Option::Some(COLON) {
+            file.push(SLASH);
+        }
+    }
+    let stem = file.len();
+    file.extend(in VES_SUFFIX.as_bytes());
+    let found = project_file(in directory.as_slice(), in file.as_slice(), in docs);
+    if let Option::Some(module) = found {
+        return Option::Some(module);
+    }
+    file.truncate(narrow_usize(stem));
+    file.extend(in DIRECTORY_FILE.as_bytes());
+    project_file(in directory.as_slice(), in file.as_slice(), in docs)
+}
+
+// `textDocument/definition` in a document of a package, of a name the sources
+// of the package and of its path dependencies declare: an imported name,
+// `Type::member`, a field or a method. False leaves the request to the session,
+// as every document outside a package is.
+fn sys_project_definition(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(site) = definition_site(in body, in docs) else {
+        return false;
+    };
+    let Option::Some(package) = package_holding(in site.uri.as_slice()) else {
+        return false;
+    };
+    let mut project = project_new(
+        in site.uri.as_slice(),
+        in package.directory.as_slice(),
+        in site.text.as_slice(),
+    );
+    for _ in 0..MAX_PROJECT_MODULES {
+        let outcome = project_definition(inout project, site.position, inout result);
+        if outcome == PROJECT_FOUND {
+            return true;
+        }
+        if outcome != PROJECT_NEEDS {
+            return false;
+        }
+        match needed_module(in project, in docs) {
+            Option::Some(module) => project_add(
+                inout project,
+                in module.uri.as_slice(),
+                in module.directory.as_slice(),
+                in module.text.as_slice(),
+            ),
+            Option::None => project_missing(inout project),
+        }
+    }
+    false
+}
+
 pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (u64, ChunkSeq[u8])
     eff [Ffi[StdFs]] {
     let mut result = ChunkSeq::new[u8]();
@@ -2433,6 +3157,55 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
         );
         return (Answer::AnsResult, result);
     }
+    if let Option::Some(selection) = package_references_request(in body, in docs) {
+        if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
+            let windows = path.try_get(1) == Option::Some(COLON);
+            if let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) {
+                if !manifest.is_empty() {
+                    let mut no_parent = false;
+                    let root = parent(in manifest.as_slice(), windows, inout no_parent);
+                    if package_references(
+                        in root.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (Answer::AnsResult, result);
+                    }
+                }
+            }
+        }
+    }
+    if let Option::Some(selection) = package_rename_request(in body, in docs) {
+        if let Option::Some(path) = local_uri_path(in selection.at.uri.as_slice()) {
+            let windows = path.try_get(1) == Option::Some(COLON);
+            if let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) {
+                if !manifest.is_empty() {
+                    let mut no_parent = false;
+                    let root = parent(in manifest.as_slice(), windows, inout no_parent);
+                    // Without the manifest the rename cannot name the package
+                    // and refuses a public item.
+                    let mut config = ChunkSeq::new[u8]();
+                    if let Result::Ok(read) = read_lint_file(in manifest.as_slice(), true) {
+                        config.extend(in read.bytes.as_slice());
+                    }
+                    if let Option::Some(outcome) = package_rename(
+                        in root.as_slice(),
+                        in config.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in docs,
+                        inout result,
+                    ) {
+                        return (outcome, result);
+                    }
+                }
+            }
+        }
+    }
     if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
         let prefix = LOCAL_URI.as_bytes();
         if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
@@ -2446,16 +3219,30 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
                         result.extend(in "[]".as_bytes());
                         return (Answer::AnsResult, result);
                     };
-                    if !package_lens(
-                        in root.as_slice(),
-                        in path.as_slice(),
-                        windows,
-                        in selection,
-                        in config.bytes.as_slice(),
-                        inout result,
-                    ) {
+                    let mut refactoring = ChunkSeq::new[u8]();
+                    if selection.extract {
+                        package_extract(
+                            in root.as_slice(),
+                            in path.as_slice(),
+                            windows,
+                            in selection,
+                            inout refactoring,
+                        );
+                    }
+                    if !selection.quickfix
+                        || !package_lens(
+                            in root.as_slice(),
+                            in path.as_slice(),
+                            windows,
+                            in selection,
+                            in config.bytes.as_slice(),
+                            inout result,
+                        )
+                    {
+                        result.clear();
                         result.extend(in "[]".as_bytes());
                     }
+                    append_action(inout result, in refactoring.as_slice());
                     return (Answer::AnsResult, result);
                 }
             } else {
@@ -2482,6 +3269,14 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
     if sys != Answer::AnsDeclined {
         return (sys, result);
     }
+    // A completion in a package flags what its capability ceiling rules out.
+    if let Option::Some(uri) = completion_uri(in body) {
+        let ceiling = package_ceiling(in uri.as_slice());
+        if ceiling.set {
+            let answer = ceiling_completion(in body, in docs, in ceiling, inout result);
+            return (answer, result);
+        }
+    }
     let mut record = ChunkSeq::new[u8]();
     let answer = session_request(
         in body,
@@ -2492,7 +3287,70 @@ pub fn lsp_live_request(in body: Slice[u8], in docs: Slice[u8], flags: u64) -> (
         inout result,
         inout record,
     );
+    // The sources answer only where the session has no location, as in a module
+    // that imports from another: the single-file checker does not judge it.
+    if answer == Answer::AnsError || result.as_slice().eq(in NO_LOCATION.as_bytes()) {
+        let mut found = ChunkSeq::new[u8]();
+        if sys_project_definition(in body, in docs, inout found) {
+            return (Answer::AnsResult, found);
+        }
+    }
     (answer, result)
+}
+
+// The `capability_ceiling` of the package that holds the document `uri`, unset
+// when no manifest above it has a readable one.
+fn package_ceiling(in uri: Slice[u8]) -> Ceiling eff [Ffi[StdFs]] {
+    let mut ceiling = Ceiling { set: false, entries: ChunkSeq::new[u8]() };
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return ceiling;
+    };
+    let windows = path.as_slice().try_get(1) == Option::Some(COLON);
+    let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) else {
+        return ceiling;
+    };
+    if manifest.is_empty() {
+        return ceiling;
+    }
+    let Result::Ok(source) = read_lint_file(in manifest.as_slice(), true) else {
+        return ceiling;
+    };
+    add_ceiling(inout ceiling, in source.bytes.as_slice());
+    ceiling
+}
+
+// Read `package.capability_ceiling` of the manifest text `source`.
+fn add_ceiling(inout ceiling: Ceiling, in source: Slice[u8]) {
+    if String::from_utf8(in source).is_none() {
+        return;
+    }
+    let doc = parse_toml(in source);
+    let Option::Some(root) = doc.root_id() else {
+        return;
+    };
+    let Option::Some(package) = doc.field(root, in "package") else {
+        return;
+    };
+    let Option::Some(listed) = doc.field(package, in "capability_ceiling") else {
+        return;
+    };
+    let Option::Some(entries) = doc.array_values(listed) else {
+        return;
+    };
+    ceiling.set = true;
+    for id in entries.as_slice() {
+        if let Option::Some(name) = doc.string_bytes(id) {
+            // The ranking compares entries with effects rendered without
+            // white space.
+            for i in 0..name.len() {
+                let byte = name.as_slice().try_get(i).unwrap_or(CEILING_END);
+                if byte != SPACE && byte != TAB && byte != LINE_FEED && byte != CARRIAGE_RETURN {
+                    ceiling.entries.push(byte);
+                }
+            }
+            ceiling.entries.push(CEILING_END);
+        }
+    }
 }
 
 // The Vesper session's request seam: the answer to the

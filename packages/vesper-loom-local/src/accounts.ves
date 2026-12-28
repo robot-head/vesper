@@ -1,0 +1,147 @@
+// Who may act on which package: the `accounts` file holds a line of account and
+// package name for each grant.
+use self::disk::joined;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper/loom-registry::package_name_ok;
+use @vesper/tool-kit::{atomic_write, same};
+
+const ACCOUNTS: Str = "/accounts";
+const SPACE: u8 = 32;
+const LINE_FEED: u8 = 10;
+
+fn lines_in(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = joined(in directory, in ACCOUNTS);
+    let mut lines = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        lines = read_path(in path.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    lines
+}
+
+// Where the space between the account and the name is in `line`, or its length.
+fn gap_of(in line: Slice[u8]) -> u64 {
+    for i in 0..line.len() {
+        if line.try_get(i) == Option::Some(SPACE) {
+            return i;
+        }
+    }
+    line.len()
+}
+
+// The accounts that hold `name`, one a line, in the order they were granted it.
+pub fn holders_of(in directory: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let lines = lines_in(in directory);
+    let mut found = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            let line = lines[start..i];
+            let gap = gap_of(in line);
+            if gap < line.len() && same(in line[gap +% 1..line.len()], in name) {
+                found.extend(in line[0..gap]);
+                found.push(LINE_FEED);
+            }
+            start = i +% 1;
+        }
+    }
+    found
+}
+
+// How many lines `text` has.
+pub fn line_count(in text: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(LINE_FEED) {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn line_of(in account: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in account);
+    line.push(SPACE);
+    line.extend(in name);
+    line.push(LINE_FEED);
+    line
+}
+
+// Whether `account` is allowed `name`.
+pub fn granted(in directory: Slice[u8], in account: Slice[u8], in name: Slice[u8]) -> bool
+    eff [Ffi[StdFs]] {
+    let lines = lines_in(in directory);
+    let line = line_of(in account, in name);
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            if same(in lines[start..i +% 1], in line.as_slice()) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+// Whether `account` can stand in a line of the file.
+pub fn account_ok(in account: Slice[u8]) -> bool {
+    if account.is_empty() {
+        return false;
+    }
+    for i in 0..account.len() {
+        if account.try_get(i).unwrap_or(0) <= SPACE {
+            return false;
+        }
+    }
+    true
+}
+
+// Allows `account` to act on `name`.
+pub fn grant(
+    in directory: Slice[u8],
+    in account: Slice[u8],
+    in name: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if !account_ok(in account) || !package_name_ok(in name) {
+        message.extend(in "not an account and a package name".as_bytes());
+        return false;
+    }
+    if granted(in directory, in account, in name) {
+        return true;
+    }
+    let path = joined(in directory, in ACCOUNTS);
+    let mut lines = lines_in(in directory);
+    lines.extend(in account);
+    lines.push(SPACE);
+    lines.extend(in name);
+    lines.push(LINE_FEED);
+    atomic_write(in path.as_slice(), in lines.as_slice(), inout message)
+}
+
+// Takes `name` away from `account`.
+pub fn revoke(
+    in directory: Slice[u8],
+    in account: Slice[u8],
+    in name: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    let lines = lines_in(in directory);
+    let line = line_of(in account, in name);
+    let mut kept = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            if !same(in lines[start..i +% 1], in line.as_slice()) {
+                kept.extend(in lines[start..i +% 1]);
+            }
+            start = i +% 1;
+        }
+    }
+    let path = joined(in directory, in ACCOUNTS);
+    atomic_write(in path.as_slice(), in kept.as_slice(), inout message)
+}

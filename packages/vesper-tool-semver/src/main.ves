@@ -1,11 +1,8 @@
-// `vesper-semver OLD NEW [--json] [--old-version X --new-version Y]`: compare
-// two versioned interface files and, with versions, check the release bump
-// (crates/vesper-tools/src/semver.rs). The files are read by module stream
-// (serde_json's text and positions for a malformed one), encoded as the word
-// stream `@vesper/semver` takes, and its results are written here in the
-// Rust tool's text and `serde_json::to_string_pretty` forms.
-use @vesper/semver::{Q, compare, release};
-use @vesper-std/fs::{IoError, error_text, read_path};
+// Compare saved source interfaces, checked sources or native artifacts.
+// Keep producer-supplied export lists separate from the release policy.
+use @vesper/codegen-export::record::Contracts;
+use @vesper-std/fs::{IoError, error_text, is_dir_path, read_path};
+use @vesper/semver::{NativeEvidence, Q, compare, release};
 use @vesper/semver-core::{
     Enc,
     RELEASE_HEADER_WORDS,
@@ -28,6 +25,7 @@ use @vesper/semver-core::{
     word_at,
 };
 use @vesper/semver::abi::{Layout, export_compatible};
+use @vesper/semver::check::new_q;
 use @vesper/serde::{
     Doc,
     Error,
@@ -54,12 +52,29 @@ use @vesper/tool-kit::{
     same,
     starts_with_byte,
 };
+use self::artifact::{
+    ABI,
+    ABI_BASELINE,
+    ABI_CANDIDATE,
+    LIB_NAME,
+    PACKAGE_OPTION,
+    TARGET,
+    ends_with,
+    object_path,
+    source_path,
+};
+use self::caller::{Sources, attach, evidence, load_sources, sources};
+use self::native::{NATIVE_TAG, compare_native, has_export_list};
+use self::object::embedded;
 
-const USAGE: Str = "Usage: vesper semver <old.vhir> <new.vhir> [--json] [--old-version X --new-version Y]\n";
+const USAGE: Str = "Usage: vesper semver OLD NEW [--json] [--old-version X --new-version Y]\n       [--caller CLIENT.ves] [--package NAME]\n       [--source-baseline OLD_SOURCE --source-candidate NEW_SOURCE]\n       [--abi] [--target TRIPLE] [--lib-name NAME]\n       [--abi-baseline OLD_ARTIFACT --abi-candidate NEW_ARTIFACT]\n";
+const INTERFACE_EXT: Str = ".vhir";
+const CALLER: Str = "--caller";
+const SOURCE_BASELINE: Str = "--source-baseline";
+const SOURCE_CANDIDATE: Str = "--source-candidate";
 const HELP_LONG: Str = "--help";
 const HELP_SHORT: Str = "-h";
 const JSON_FLAG: Str = "--json";
-const ABI_FLAG: Str = "--abi";
 const OLD_VERSION_FLAG: Str = "--old-version";
 const NEW_VERSION_FLAG: Str = "--new-version";
 // The files a run compares.
@@ -98,8 +113,8 @@ struct Parsed {
     rejected: bool,
     message: ChunkSeq[u8],
     json: bool,
-    abi: bool,
     paths: ChunkSeq[u64],
+    sources: Sources,
     have_old: bool,
     old_at: u64,
     have_new: bool,
@@ -138,9 +153,22 @@ fn reject(inout p.{message, rejected}: Parsed, in text: Str) {
     p.message = copy_of(in text);
 }
 
-// The loop of the Rust tool's `run`: the first thing wrong, or `--help`,
-// ends it.
-fn parse_arguments(in args: Arguments, inout p: Parsed) {
+// The first invalid argument or help flag ends parsing.
+fn parse_arguments(
+    in args: Arguments,
+    inout p.{
+        have_new,
+        have_old,
+        help,
+        json,
+        message,
+        new_at,
+        old_at,
+        paths,
+        rejected,
+        sources
+    }: Parsed,
+) {
     let count = argument_count(in args);
     let mut i: u64 = 0;
     while i < count {
@@ -149,8 +177,59 @@ fn parse_arguments(in args: Arguments, inout p: Parsed) {
         i = i +% 1;
         if same(in text, in JSON_FLAG.as_bytes()) {
             p.json = true;
-        } else if same(in text, in ABI_FLAG.as_bytes()) {
-            p.abi = true;
+        } else if same(in text, in ABI.as_bytes()) {
+            if p.sources.native.enabled {
+                reject(inout p, in "--abi may only be specified once");
+                return;
+            }
+            p.sources.native.enabled = true;
+        } else if same(in text, in CALLER.as_bytes())
+            || same(in text, in LIB_NAME.as_bytes())
+            || same(in text, in TARGET.as_bytes())
+            || same(in text, in ABI_BASELINE.as_bytes())
+            || same(in text, in ABI_CANDIDATE.as_bytes())
+            || same(in text, in PACKAGE_OPTION.as_bytes())
+            || same(in text, in SOURCE_BASELINE.as_bytes())
+            || same(in text, in SOURCE_CANDIDATE.as_bytes())
+        {
+            if i >= count {
+                reject(inout p, in "source, caller and ABI options require a value");
+                return;
+            }
+            let value = argument(in args, i);
+            if value.is_empty() || starts_with_byte(in value.as_slice(), OPTION_START) {
+                reject(inout p, in "source, caller and ABI options require a value");
+                return;
+            }
+            i = i +% 1;
+            if same(in text, in CALLER.as_bytes()) && p.sources.caller.is_empty() {
+                p.sources.caller = value;
+            } else if same(in text, in LIB_NAME.as_bytes()) && p.sources.native.name.is_empty() {
+                p.sources.native.name = value;
+            } else if same(in text, in TARGET.as_bytes()) && p.sources.native.target.is_empty() {
+                p.sources.native.target = value;
+            } else if same(in text, in ABI_BASELINE.as_bytes())
+                && p.sources.native.baseline.is_empty()
+            {
+                p.sources.native.baseline = value;
+            } else if same(in text, in ABI_CANDIDATE.as_bytes())
+                && p.sources.native.candidate.is_empty()
+            {
+                p.sources.native.candidate = value;
+            } else if same(in text, in PACKAGE_OPTION.as_bytes()) && p.sources.package.is_empty() {
+                p.sources.package = value;
+            } else if same(in text, in SOURCE_BASELINE.as_bytes())
+                && p.sources.baseline.is_empty()
+            {
+                p.sources.baseline = value;
+            } else if same(in text, in SOURCE_CANDIDATE.as_bytes())
+                && p.sources.candidate.is_empty()
+            {
+                p.sources.candidate = value;
+            } else {
+                reject(inout p, in "source, caller and ABI options may only be specified once");
+                return;
+            }
         } else if same(in text, in OLD_VERSION_FLAG.as_bytes()) {
             if p.have_old {
                 reject(inout p, in "--old-version may only be specified once");
@@ -196,12 +275,24 @@ fn parse_arguments(in args: Arguments, inout p: Parsed) {
         reject(inout p, in "semver requires baseline and candidate interface files");
         return;
     }
+    if p.sources.baseline.is_empty() != p.sources.candidate.is_empty() {
+        reject(inout p, in "--source-baseline and --source-candidate must be specified together");
+        return;
+    }
+    if p.sources.native.baseline.is_empty() != p.sources.native.candidate.is_empty() {
+        reject(inout p, in "--abi-baseline and --abi-candidate must be specified together");
+        return;
+    }
+    if !p.sources.native.baseline.is_empty() {
+        p.sources.native.enabled = true;
+    }
+    if !p.sources.native.enabled && !p.sources.native.name.is_empty() {
+        reject(inout p, in "--lib-name requires --abi");
+        return;
+    }
     if p.have_old != p.have_new {
         reject(inout p, in "--old-version and --new-version must be specified together");
         return;
-    }
-    if p.abi && p.have_old {
-        reject(inout p, in "--abi cannot be combined with --old-version or --new-version");
     }
 }
 
@@ -216,8 +307,7 @@ fn read_bytes(in path: Slice[u8], inout data: ChunkSeq[u8]) -> Option[IoError] e
     }
 }
 
-// `read` of the Rust tool: the interface in `path`, encoded into `e` (its
-// node is `e.result`); false with the message otherwise.
+// Encode the interface in `path` at `e.result`, or return false with a diagnostic.
 fn load(in path: Slice[u8], inout e: Enc, inout message: ChunkSeq[u8]) -> bool eff [Ffi[StdFs]] {
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match read_bytes(in path, inout data) {
@@ -354,7 +444,9 @@ fn parse_abi_exports(in input: Slice[u8]) -> Option[ChunkSeq[AbiExport]] {
     if !ok {
         return Option::None;
     }
-    if tok(in doc.tokens, JSON_ROOT).kind != Kind::Object {
+    if tok(in doc.tokens, JSON_ROOT).kind != Kind::Object
+        || abi_field(in doc, in input, JSON_ROOT, in NATIVE_TAG).is_some()
+    {
         return Option::None;
     }
     let list_idx = abi_field(in doc, in input, JSON_ROOT, in KEY_EXPORTS)?;
@@ -532,34 +624,17 @@ fn format_abi_report(
     }
 }
 
-fn run_abi(in old_path: Slice[u8], in new_path: Slice[u8], json: bool) -> u64 eff [Ffi[StdFs]] {
-    let mut old_data = ChunkSeq::new[u8]();
-    let mut message = ChunkSeq::new[u8]();
-    match read_bytes(in old_path, inout old_data) {
-        Option::Some(failure) => {
-            message.extend(in old_path);
-            message.extend(in ": ".as_bytes());
-            let detail = error_text(failure);
-            message.extend(in detail.as_slice());
-            return fail(in message.as_slice());
-        },
-        Option::None => (),
-    }
-    let mut new_data = ChunkSeq::new[u8]();
-    match read_bytes(in new_path, inout new_data) {
-        Option::Some(failure) => {
-            message.extend(in new_path);
-            message.extend(in ": ".as_bytes());
-            let detail = error_text(failure);
-            message.extend(in detail.as_slice());
-            return fail(in message.as_slice());
-        },
-        Option::None => (),
-    }
-    let mut diags = ChunkSeq::new[AbiDiagnostic]();
-    let ok = compare_abi_exports(in old_data.as_slice(), in new_data.as_slice(), inout diags);
+// The export-list format carries canonical identities and costs supplied
+// by the producer. It has its own report and does not decide a release bump.
+enum Comparison {
+    Interfaces(Q),
+    Exports(ChunkSeq[AbiDiagnostic]),
+}
+
+fn run_abi(in diags: Slice[AbiDiagnostic], json: bool) -> u64 eff [Ffi[StdFs]] {
+    let ok = diags.is_empty();
     let mut o = ChunkSeq::new[u8]();
-    format_abi_report(inout o, json, ok, in diags.as_slice());
+    format_abi_report(inout o, json, ok, in diags);
     if !printed(in o.as_slice()) {
         return EXIT_PANIC;
     }
@@ -656,14 +731,227 @@ fn run_release(in q: Q, json: bool, in old: Slice[u8], in new: Slice[u8]) -> u64
     }
 }
 
-fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
+fn read_artifact(
+    in path: Slice[u8],
+    object: bool,
+    inout data: ChunkSeq[u8],
+    inout binding: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    match read_bytes(in path, inout data) {
+        Option::None => {
+            if object {
+                let Option::Some(note) = embedded(in data.as_slice()) else {
+                    message.extend(
+                        in "E0720 missing or invalid embedded ABI or export symbol in ".as_bytes()
+                    );
+                    message.extend(in path);
+                    message.extend(
+                        in ". Supply matching sources or build with --embed-abi".as_bytes()
+                    );
+                    return false;
+                };
+                let Contracts { native, source } = note;
+                data = native;
+                binding = source;
+            }
+            true
+        },
+        Option::Some(err) => {
+            message.extend(in path);
+            message.extend(in ": ".as_bytes());
+            message.extend(in error_text(err).as_slice());
+            false
+        },
+    }
+}
+
+// When an object accompanies a saved interface, the two must describe
+// the same release. With only the objects, compare the bound interfaces.
+fn load_bound(
+    in path: Slice[u8],
+    saved: bool,
+    in binding: Slice[u8],
+    inout e: Enc,
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if saved && !load(in path, inout e, inout message) {
+        return false;
+    }
+    if binding.is_empty() {
+        return saved;
+    }
+    let expected = e.result;
+    if !read_interface(in binding, inout e, inout message) {
+        return false;
+    }
+    if saved && e.result != expected {
+        message.extend(in "E0720 embedded source contract does not match ".as_bytes());
+        message.extend(in path);
+        return false;
+    }
+    true
+}
+
+fn comparison(
+    in request: Sources,
+    in old: Slice[u8],
+    in new: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> Option[Comparison] eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut e = new_enc();
+    let mut report = evidence(in request);
+    let paired = !request.native.baseline.is_empty();
+    let old_object = object_path(in old, request.native.enabled);
+    let new_object = object_path(in new, request.native.enabled);
+    let objects = old_object || new_object;
+    let pinned_objects = object_path(in request.native.baseline.as_slice(), true);
+    if pinned_objects != object_path(in request.native.candidate.as_slice(), true) {
+        message.extend(in "E0720 use two objects or two native manifests".as_bytes());
+        return Option::None;
+    }
+    if objects
+        && (!old_object
+            || !new_object
+            || !request.native.enabled
+            || (request.baseline.is_empty()
+                && (!request.package.is_empty() || !request.caller.is_empty()))
+            || paired)
+    {
+        message.extend(
+            in "E0720 two objects require --abi and any caller check requires matching sources"
+                .as_bytes()
+        );
+        return Option::None;
+    }
+    if request.baseline.is_empty()
+        && !request.caller.is_empty()
+        && ((ends_with(in old, in INTERFACE_EXT) && !is_dir_path(in old))
+            || (ends_with(in new, in INTERFACE_EXT) && !is_dir_path(in new)))
+    {
+        message.extend(
+            in "checking a caller with saved interfaces requires --source-baseline and --source-candidate"
+                .as_bytes()
+        );
+        return Option::None;
+    }
+    let compile = !request.baseline.is_empty()
+        || !request.caller.is_empty()
+        || !request.package.is_empty()
+        || (!objects && (source_path(in old) || source_path(in new)))
+        || is_dir_path(in old)
+        || is_dir_path(in new);
+    let mut q = if compile {
+        let (first, second) = load_sources(
+            in request,
+            in old,
+            in new,
+            inout e,
+            inout report,
+            inout message,
+        )?;
+        message.clear();
+        let words = finish(inout e, first, second, inout message);
+        compare(in words.as_slice(), in message.as_slice())
+    } else {
+        if !request.native.name.is_empty() || !request.native.target.is_empty() {
+            message.extend(in "--lib-name and --target require a source pair".as_bytes());
+            return Option::None;
+        }
+        let mut bound_old = ChunkSeq::new[u8]();
+        let mut bound_new = ChunkSeq::new[u8]();
+        if request.native.enabled {
+            let before = if paired {
+                request.native.baseline.as_slice()
+            } else {
+                old[0..old.len()]
+            };
+            let after = if paired {
+                request.native.candidate.as_slice()
+            } else {
+                new[0..new.len()]
+            };
+            let binary = objects || pinned_objects;
+            if !read_artifact(
+                in before,
+                binary,
+                inout report.old_abi,
+                inout bound_old,
+                inout message,
+            )
+                || !read_artifact(
+                    in after,
+                    binary,
+                    inout report.new_abi,
+                    inout bound_new,
+                    inout message,
+                )
+            {
+                return Option::None;
+            }
+        }
+        if request.native.enabled && !paired && !objects {
+            if has_export_list(in report.old_abi.as_slice())
+                || has_export_list(in report.new_abi.as_slice())
+            {
+                let mut diags = ChunkSeq::new[AbiDiagnostic]();
+                let _ = compare_abi_exports(
+                    in report.old_abi.as_slice(),
+                    in report.new_abi.as_slice(),
+                    inout diags,
+                );
+                return Option::Some(Comparison::Exports(sink diags));
+            }
+            new_q()
+        } else {
+            if !load_bound(in old, !objects, in bound_old.as_slice(), inout e, inout message) {
+                return Option::None;
+            }
+            let first = e.result;
+            if !load_bound(in new, !objects, in bound_new.as_slice(), inout e, inout message) {
+                return Option::None;
+            }
+            message.clear();
+            let second = e.result;
+            let words = finish(inout e, first, second, inout message);
+            compare(in words.as_slice(), in message.as_slice())
+        }
+    };
+    message.clear();
+    let basis = if objects || pinned_objects {
+        if compile {
+            NativeEvidence::Objects
+        } else {
+            NativeEvidence::Embedded
+        }
+    } else if compile {
+        NativeEvidence::Rebuilt
+    } else {
+        NativeEvidence::Manifests
+    };
+    if request.native.enabled
+        && !compare_native(
+            inout q,
+            basis,
+            in report.old_abi.as_slice(),
+            in report.new_abi.as_slice(),
+            inout message,
+        )
+    {
+        return Option::None;
+    }
+    attach(inout q, sink report.caller);
+    Option::Some(Comparison::Interfaces(sink q))
+}
+
+fn run(in args: Arguments) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut p = Parsed {
         help: false,
         rejected: false,
         message: ChunkSeq::new[u8](),
         json: false,
-        abi: false,
         paths: ChunkSeq::new[u64](),
+        sources: sources(),
         have_old: false,
         old_at: 0,
         have_new: false,
@@ -679,24 +967,28 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
         }
         return EXIT_PANIC;
     }
+    let mut message = ChunkSeq::new[u8]();
     let old_path = argument(in args, word_at(in p.paths, 0));
     let new_path = argument(in args, word_at(in p.paths, 1));
-    if p.abi {
-        return run_abi(in old_path.as_slice(), in new_path.as_slice(), p.json);
-    }
-    let mut e = new_enc();
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !load(in old_path.as_slice(), inout e, inout message) {
+    let Option::Some(result) = comparison(
+        in p.sources,
+        in old_path.as_slice(),
+        in new_path.as_slice(),
+        inout message,
+    ) else {
         return fail(in message.as_slice());
-    }
-    let first = e.result;
-    if !load(in new_path.as_slice(), inout e, inout message) {
-        return fail(in message.as_slice());
-    }
-    let second = e.result;
-    message.clear();
-    let words = finish(inout e, first, second, inout message);
-    let q = compare(in words.as_slice(), in message.as_slice());
+    };
+    let q = match result {
+        Comparison::Interfaces(q) => q,
+        Comparison::Exports(diags) => {
+            if p.have_old {
+                return fail(
+                    in "--abi cannot be combined with --old-version or --new-version".as_bytes()
+                );
+            }
+            return run_abi(in diags.as_slice(), p.json);
+        },
+    };
     if p.have_old {
         let old_version = argument(in args, p.old_at);
         let new_version = argument(in args, p.new_at);
@@ -705,7 +997,7 @@ fn run(in args: Arguments) -> u64 eff [Ffi[StdFs]] {
     run_compare(in q, p.json)
 }
 
-pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let args = arguments();
     run(in args)
 }

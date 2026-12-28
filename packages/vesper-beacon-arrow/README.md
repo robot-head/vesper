@@ -266,7 +266,12 @@ about the Vesper code.
   `receiver_step` in a loop and `receiver_take` for what arrived, a decoded
   batch for each OTAP stream message and the request bytes for each OTLP
   export. Its `ReceiverConfig` sets the message limit, the queue depth, the
-  admission timeout, the bearer tokens and the response compression.
+  admission timeout, the bearer tokens and the response compression. It also
+  bounds what clients can make the receiver hold: the bytes queued for the
+  caller, the bytes of unread messages over all connections, the time a
+  connection has to make its first admitted call, and the time it may stay
+  idle. The receiver stops reading from a client that does not read its
+  answers.
   `receiver_secure` makes it serve TLS with `tls`, and
   `receiver_require_clients` makes it demand a client certificate. It serves
   the streams a client opens side by side on one connection; a batch that

@@ -55,7 +55,7 @@ use @vesper/check-lower-input::{
     TypeRows,
     expression_type_rows_sites,
 };
-use @vesper/ffi-drops::generate::append_drops;
+use @vesper/ffi-drops::generate::{append_drops, collect_sequence_types, sequence_types_new};
 use @vesper/ffi-lowering::{
     Err,
     H_DIRECT,
@@ -197,10 +197,10 @@ pub struct R {
     // The first error by span (`Rewriter::finish`).
     has_err: bool,
     err: Err,
-    // Where the first callback C keeps is passed: what E0832 points at.
-    kept: bool,
-    kept_start: u32,
-    kept_end: u32,
+    // Where C is handed each of `callback_roots` and `callback_closures`:
+    // what E0832 points at.
+    root_spans: ChunkSeq[u64],
+    closure_spans: ChunkSeq[u64],
     // Resolve callback names after visiting the entire function, so even
     // a later local binder disqualifies a trampoline (`expr_binders`).
     locals: ChunkSeq[u32],
@@ -258,9 +258,8 @@ fn r_new(sink state: S, sink ast: Ast) -> R {
         ast,
         has_err: false,
         err: no_err(),
-        kept: false,
-        kept_start: 0,
-        kept_end: 0,
+        root_spans: ChunkSeq::new[u64](),
+        closure_spans: ChunkSeq::new[u64](),
         locals: ChunkSeq::new[u32](),
         callbacks: ChunkSeq::new[CallbackUse](),
         prove_callbacks: false,
@@ -439,15 +438,6 @@ fn raise(inout r.{err, has_err}: R, kind: u8, msg: u32, start: u32, end: u32) {
     r.err = Err { kind, msg, has_span: true, start: span_start, end: span_end };
 }
 
-// Remember where C is first handed a callback it keeps.
-fn note_kept(inout r.{kept, kept_start, kept_end}: R, start: u32, end: u32) {
-    if !r.kept {
-        r.kept = true;
-        r.kept_start = start;
-        r.kept_end = end;
-    }
-}
-
 // The S symbol of the output text from `mark`, which it then drops.
 fn message(inout r.{r#state}: R, mark: u64) -> u32 {
     r.state.intern_tail(mark)
@@ -585,14 +575,14 @@ fn function(inout r: R, fi: u32, top: bool) {
         let arg = expr_at(in r.ast, use_site.arg);
         if context && arg.kind == E_CLOSURE {
             if r.prove_callbacks {
-                note_kept(inout r, arg.start, arg.end);
+                r.closure_spans.push(packed_span(arg.start, arg.end));
                 r.callback_closures.push(arg.e);
             }
             continue;
         }
         if arg.kind == E_NAME && plain_function(in r, arg.a) {
             if r.prove_callbacks && r.state.par(use_site.param).retained {
-                note_kept(inout r, arg.start, arg.end);
+                r.root_spans.push(packed_span(arg.start, arg.end));
                 r.callback_roots.push(arg.a);
             }
             continue;
@@ -864,15 +854,14 @@ fn settle_forwards(
         bytes,
         callback_closures,
         callback_roots,
+        closure_spans,
         err,
         escaped,
         forwards,
         handed,
         has_err,
-        kept,
-        kept_end,
-        kept_start,
         prove_callbacks,
+        root_spans,
         r#state
     }: R
 ) {
@@ -896,12 +885,12 @@ fn settle_forwards(
             }
             if site.plain != NONE {
                 if r.prove_callbacks && forward.retained {
-                    note_kept(inout r, site.start, site.end);
+                    r.root_spans.push(packed_span(site.start, site.end));
                     r.callback_roots.push(site.plain);
                 }
             } else if forward.context && site.closure != NONE {
                 if r.prove_callbacks {
-                    note_kept(inout r, site.start, site.end);
+                    r.closure_spans.push(packed_span(site.start, site.end));
                     r.callback_closures.push(site.closure);
                 }
             } else if site.own != NONE64 {
@@ -1709,6 +1698,29 @@ test {
         }
     }
 
+    // The source text a thread-check refusal points at, empty for any other
+    // answer.
+    fn refused_argument(in source: Str, in library: Slice[u8]) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in library);
+        let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+        texts.push(sink bytes);
+        let lowered = lower_source(in source);
+        let mut text = ChunkSeq::new[u8]();
+        if let BridgeLowered::BridgeRejected(error) = bridge_lower(
+            in texts,
+            in source,
+            sink lowered.ast,
+        ) {
+            if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+                for i in error.start..error.end {
+                    text.push(source.as_bytes().try_get(i).unwrap_or(0));
+                }
+            }
+        }
+        text
+    }
+
     // Keep each full descriptor parse and rewrite within the evaluator's
     // per-test fuel allowance. A failure identifies the exact source.
     fn test_bridge_worker_wire_loop() -> bool {
@@ -1849,6 +1861,11 @@ test {
             in worker_abi().as_slice(),
         )
             == WORKER_E0832
+    }
+
+    fn test_bridge_thread_error_names_the_refused_callback() -> bool {
+        let source = "fn safe(ctx: u64) -> u64 { ctx } fn tiled(ctx: u64) -> u64 { let b = TiledSeq::new[u64](); ctx } pub fn main() -> i32 eff [Ffi[Host]] { let _ = Host::start(safe); Host::start(tiled) }";
+        refused_argument(in source, in worker_abi().as_slice()).eq(in "tiled".as_bytes())
     }
 
     fn test_bridge_worker_rejects_closure_in_body() -> bool {
@@ -2187,6 +2204,48 @@ fn foreign_memory(inout ast: Ast, in state: S, in source: Str) -> Memory {
     }
 }
 
+// Where C is handed the first callback that the thread check refuses on its
+// own. The roots and closures are refused together only when one of them is,
+// so an empty span is for a list that passes.
+fn unsupported_callback(
+    in ast: Ast,
+    in state: S,
+    in roots: ChunkSeq[u32],
+    in root_spans: ChunkSeq[u64],
+    in closures: ChunkSeq[u32],
+    in closure_spans: ChunkSeq[u64],
+    in direct_calls: ChunkSeq[u32],
+) -> u64 {
+    let none = ChunkSeq::new[u32]();
+    for i in 0..roots.len() {
+        let mut one = ChunkSeq::new[u32]();
+        if let Option::Some(root) = roots.try_get(i) {
+            one.push(root);
+        }
+        if !callbacks_supported(in ast, in state, in one, in none, in direct_calls) {
+            return root_spans.try_get(i).unwrap_or(0);
+        }
+    }
+    for i in 0..closures.len() {
+        let mut one = ChunkSeq::new[u32]();
+        if let Option::Some(closure) = closures.try_get(i) {
+            one.push(closure);
+        }
+        if !callbacks_supported(in ast, in state, in none, in one, in direct_calls) {
+            return closure_spans.try_get(i).unwrap_or(0);
+        }
+    }
+    0
+}
+
+// A source span in one word, its start in the high half.
+fn packed_span(start: u32, end: u32) -> u64 {
+    (w(start) << SPAN_HALF_BITS) | w(end)
+}
+
+const SPAN_HALF_BITS: u64 = 32;
+const SPAN_END_MASK: u64 = 4294967295;
+
 // The module the checker gets for a package that imports the libraries of
 // `texts` (each a canonical descriptor for the target), or the reason
 // the rewrite cannot give it: a library that does not parse, a
@@ -2213,7 +2272,9 @@ pub fn bridge_lower(
     }
     // The handles' drop functions, whose foreign calls the rewrite lowers.
     let mut ast = ast;
-    append_drops(inout ast, in state);
+    let mut sequences = sequence_types_new();
+    collect_sequence_types(inout sequences, in ast);
+    append_drops(inout ast, in state, in sequences);
     let mut r = r_new(sink state, sink ast);
     r.prove_callbacks = unported_check(in r.state) == UNPORTED_CALLBACK;
     module(inout r);
@@ -2234,13 +2295,22 @@ pub fn bridge_lower(
     ) {
         let mut message = ChunkSeq::new[u8]();
         message.extend(in CALLBACK_THREAD_MESSAGE.as_bytes());
+        let span = unsupported_callback(
+            in r.ast,
+            in r.state,
+            in r.callback_roots,
+            in r.root_spans,
+            in r.callback_closures,
+            in r.closure_spans,
+            in r.direct_calls,
+        );
         return BridgeLowered::BridgeRejected(
             BridgeError {
                 code: CODE_CALLBACK_THREAD,
                 kind: "",
                 message,
-                start: w(r.kept_start),
-                end: w(r.kept_end),
+                start: span >> SPAN_HALF_BITS,
+                end: span & SPAN_END_MASK,
             },
         );
     }

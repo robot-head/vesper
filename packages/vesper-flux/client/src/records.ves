@@ -68,6 +68,7 @@ const CURSOR_WORDS: u64 = 3;
 const HEADERS_FULL: u64 = 7;
 const INITIAL_HEADERS: u64 = 4;
 const HEADER_WORDS_PER_BYTE: u64 = 2;
+const WORD_BYTES: u64 = 8;
 const BAD_HEADERS: u64 = 2;
 const BAD_CONTROL: u64 = 5;
 
@@ -75,32 +76,39 @@ fn at(in words: Slice[i64], index: u64) -> i64 {
     words.try_get(index).unwrap_or(0)
 }
 
-fn unpack(codec: i64, in data: Slice[u8], limit: u64, in dictionary: Slice[u8]) -> ChunkSeq[u8]
-    eff [Fail[KwErr]] {
+// The records of a batch, or `None` if a compressed one expands past `limit`.
+fn unpack(
+    codec: i64,
+    in data: Slice[u8],
+    limit: u64,
+    in dictionary: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Fail[KwErr]] {
     if codec == 0 {
         let mut bytes = ChunkSeq::new[u8]();
         bytes.extend(in data);
-        return bytes;
+        return Option::Some(bytes);
     }
     if codec > ZSTD {
         Fail::raise(KwErr::WireProtocol(UNKNOWN_CODEC));
     }
     handle Fail[CompressionError] in {
-        if codec == GZIP {
-            kw_gzip_decode(in data, limit)
-        } else if codec == SNAPPY {
-            kw_snappy_decode(in data, limit)
-        } else if codec == LZ4 {
-            kw_lz4_decode(in data, limit)
-        } else {
-            zstd_decode_dictionary(in data, in dictionary, limit)
-        }
+        Option::Some(
+            if codec == GZIP {
+                kw_gzip_decode(in data, limit)
+            } else if codec == SNAPPY {
+                kw_snappy_decode(in data, limit)
+            } else if codec == LZ4 {
+                kw_lz4_decode(in data, limit)
+            } else {
+                zstd_decode_dictionary(in data, in dictionary, limit)
+            }
+        )
     } with {
         return value => value,
         raise(error, _) => match error {
             CompressionError::CorruptBatch => Fail::raise(KwErr::WireProtocol(BAD_COMPRESSION)),
             CompressionError::TruncatedXerial => Fail::raise(KwErr::InvalidFrame),
-            CompressionError::ExpansionLimit => Fail::raise(KwErr::WireProtocol(EXPANSION_LIMIT)),
+            CompressionError::ExpansionLimit => Option::None,
         },
     }
 }
@@ -194,6 +202,15 @@ fn records(
     -1
 }
 
+// The bytes `result` holds: record bytes, and the tables that index them.
+fn held(in result.{headers, payload, records}: Fetched) -> u64 {
+    result.payload.len() +% (result.records.len() +% result.headers.len()) *% WORD_BYTES
+}
+
+// Decode whole batches until the reply ends or `result` holds `max_decoded`
+// bytes. `end` is then the offset after the last batch read, where the next
+// fetch goes on. The first batch that shows anything may take `max_decoded`
+// bytes of its own, plus its tables.
 fn batches(
     inout result.{end, has_end, headers, payload, records}: Fetched,
     in bytes: Slice[u8],
@@ -206,6 +223,10 @@ fn batches(
     state.resize(aborted.len() / ABORT_WORDS, ABORT_PENDING);
     let mut pos: u64 = 0;
     while pos < bytes.len() {
+        let used = held(in result);
+        if used != 0 && used >= max_decoded {
+            break;
+        }
         let info = kw_batch_head(in bytes, pos);
         let head = info.as_slice();
         let kind = at(in head, 0);
@@ -257,12 +278,20 @@ fn batches(
         }
         let start = wrapping_u64(at(in head, START)) +% BODY_HEADER;
         pos = wrapping_u64(at(in head, END));
-        let data = unpack(
+        let data = match unpack(
             attributes & CODEC_MASK,
             in bytes[start..pos],
-            max_decoded,
+            max_decoded -% used,
             in dictionary,
-        );
+        ) {
+            Option::Some(data) => data,
+            Option::None => {
+                if used == 0 {
+                    Fail::raise(KwErr::WireProtocol(EXPANSION_LIMIT));
+                }
+                break;
+            },
+        };
         let marker = records(inout result, in data.as_slice(), in head, control, visible);
         if marker == 0 {
             for i in 0.. state.len() {
