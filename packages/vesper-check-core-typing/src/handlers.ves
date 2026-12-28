@@ -61,7 +61,6 @@ const PATH_COLON: u8 = 58;
 // Pattern kinds.
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
-const E_NAME: u8 = 5;
 // Argument passing.
 const P_SINK: u8 = 2;
 
@@ -407,15 +406,6 @@ fn drop_observed_cap(inout ck.{handler_observed, handler_obs}: Ck, cap_label: u3
     }
 }
 
-// Whether a handler's return clause is `return v => v`.
-fn returns_value(inout ck: Ck, ex: Ex) -> bool {
-    let ret = clause_at(in ck, w(ex.a));
-    let ret_pat = u32_at(in ck.clause_pats, w(ret.pat_start));
-    let pat = ck.pats.pat(ret_pat);
-    let body = ck.ex(ret.body);
-    pat.kind == P_BIND && body.kind == E_NAME && body.y == 0 && body.x == ck.patx(ret_pat).name
-}
-
 fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -519,14 +509,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if region {
         ck.barriers.push(BARRIER_REGION);
     }
-    // Where the handler returns the body's value unchanged, the body takes
-    // the type the handle expression must have, which may be all that
-    // names a `Result`'s error type.
-    let body_ty = if ex.z == NONE32 && returns_value(inout ck, ex) {
-        expr_expected(inout ck, ex.x, expected)
-    } else {
-        expr(inout ck, ex.x)
-    };
+    let body_ty = expr(inout ck, ex.x);
     if region {
         ck.barriers.truncate(ck.barriers.len() -% 1);
     }
@@ -553,10 +536,17 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             );
         }
     }
-    let return_ty = if ex.z != NONE32 {
-        ck.ctx.types.tuple2(body_ty, state_ty)
+    // The `return` clause of a body that never returns is never run. What it
+    // binds takes the handle's type, which native code can hold.
+    let passed_ty = if is_named(in ck, body_ty, known.never) && expected != hole {
+        expected
     } else {
         body_ty
+    };
+    let return_ty = if ex.z != NONE32 {
+        ck.ctx.types.tuple2(passed_ty, state_ty)
+    } else {
+        passed_ty
     };
     let ret = clause_at(in ck, w(ex.a));
     let ret_pat = u32_at(in ck.clause_pats, w(ret.pat_start));
@@ -586,6 +576,11 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         returned
     };
+    // The body has no expected type, so a constructor there can leave a
+    // type argument open that only the context names (`Result::Ok(x)`).
+    if expected != hole && unresolved(in ck.ctx.types, r#out) {
+        r#out = join(inout ck, r#out, expected, ex.start, ex.end);
+    }
     let mut vars = vars_new();
     let mut zip_len = w(decl.generic_count);
     if w(ex.m) < zip_len {
