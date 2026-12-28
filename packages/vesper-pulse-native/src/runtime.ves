@@ -24,6 +24,7 @@
 //! whose park has moved to another handler since rejects the answer, which
 //! faults its task. A cancellation names no handler.
 
+use @vesper-std/sugar::guard;
 use @vesper/fiber-abi::{
     Fibers,
     KIND_EXITED,
@@ -52,6 +53,7 @@ use @vesper/fiber-abi::{
     fibers_close,
     fibers_new,
 };
+use @vesper/pulse-shard::{Boundary, PulseWorkerShard, ShardError};
 use @vesper/pulse::select::is_regular_file;
 use self::escrow::{
     EscrowPool,
@@ -497,7 +499,10 @@ fn take_held(inout rt.{held}: NativeRuntime, task: u64) -> Option[Held] {
     taken
 }
 
-fn detach_lease(inout rt.{held, pool}: NativeRuntime, task: u64) eff [Fail[RuntimeError]] {
+fn detach_lease(
+    inout rt.{held, pool.id, pool.ring, pool.ring_head, pool.ring_len}: NativeRuntime,
+    task: u64,
+) eff [Fail[RuntimeError]] {
     match take_held(inout rt, task) {
         Option::Some(entry) => escrow_detach(inout rt.pool, sink entry.lease),
         Option::None => {}
@@ -1039,12 +1044,7 @@ pub fn runtime_take_retained(inout rt: NativeRuntime) -> ChunkSeq[Retained] {
 /// Take a retained task's fiber out of the runtime, with its file. A task with
 /// a lease cannot leave.
 pub fn runtime_into_owner(inout rt: NativeRuntime, fiber_id: u64) -> Option[(u64, Option[u64])] {
-    let task = match task_of(in rt, fiber_id) {
-        Option::Some(task) => task,
-        Option::None => {
-            return Option::None;
-        }
-    };
+    let task = task_of(in rt, fiber_id)?;
     let mut owner = task_at(in rt, task);
     if owner.phase != TASK_RETAINED || owner.leased {
         return Option::None;
@@ -1063,11 +1063,8 @@ pub fn runtime_into_owner(inout rt: NativeRuntime, fiber_id: u64) -> Option[(u64
 /// a lease goes to the reaper, and a task still in the scope is reported lost.
 pub fn runtime_discard(inout rt: NativeRuntime, fiber_id: u64) -> bool
     eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch]] {
-    let task = match task_of(in rt, fiber_id) {
-        Option::Some(task) => task,
-        Option::None => {
-            return false;
-        }
+    guard let Option::Some(task) = task_of(in rt, fiber_id) else {
+        return false;
     };
     let mut owner = task_at(in rt, task);
     if owner.phase != TASK_RETAINED {
@@ -1162,4 +1159,192 @@ pub fn runtime_shutdown[D: Driver, R: Reaper](
         return incomplete(INCOMPLETE_DRIVER, errno, sink ChunkSeq::new[u64]());
     }
     runtime_drain(inout rt, inout driver, inout reaper, budget, wait)
+}
+
+// Profiling is opt-in. The ordinary tick does not read a clock, allocate
+// profile state, or walk the task table. A driver can supply either a
+// hardware monotone clock or SimPulse's time.
+pub trait ShardClock[r: eff] {
+    fn now(inout self) -> Option[u64] eff [r];
+}
+
+pub copy enum ProfileError {
+    Driver(u32),
+    ClockUnavailable,
+    Shard(ShardError),
+}
+
+pub copy struct ProfileTick {
+    pub ran: bool,
+    pub resumed: Option[u64],
+    pub next_deadline_ns: Option[u64],
+}
+
+// Keep deferred entries and the byte spans of their pending reads in
+// arrival order. Taking a later event cannot re-submit the earlier I/O or
+// enqueue an unbounded series of retries.
+fn take_profiled(inout rt.{ready, ready_head}: NativeRuntime, position: u64) -> Option[Event] {
+    let event = rt.ready.try_get(position)?;
+    let mut cursor = position;
+    while cursor > rt.ready_head {
+        let prev = rt.ready.try_get(cursor -% 1)?;
+        let _ = rt.ready.try_set(cursor, prev);
+        cursor = cursor -% 1;
+    }
+    rt.ready_head = rt.ready_head +% 1;
+    Option::Some(event)
+}
+
+// Reverse exactly one take_profiled rotation on a failed opening read.
+// The ready queue and any pending read spans stay in their original order.
+fn restore_profiled(inout rt.{ready, ready_head}: NativeRuntime, position: u64, event: Event) {
+    rt.ready_head = rt.ready_head -% 1;
+    for i in rt.ready_head..position {
+        if let Option::Some(next) = rt.ready.try_get(i +% 1) {
+            let _ = rt.ready.try_set(i, next);
+        }
+    }
+    let _ = rt.ready.try_set(position, event);
+}
+
+fn register_fibers(
+    in rt: NativeRuntime,
+    inout shard: PulseWorkerShard,
+) -> Result[Unit, ProfileError] {
+    for i in 0..rt.tasks.len() {
+        let task = task_at(in rt, i);
+        let participant = shard.participant(task.fiber_id);
+        // An ordinary tick can finish a task between profiled ticks.
+        // Release any debt with that task before considering new work.
+        if task.phase != TASK_LIVE {
+            if let Option::Some(fiber) = participant {
+                let _ = shard.retire(fiber);
+            }
+        } else if participant.is_none() {
+            if let Result::Err(fault) = shard.activate(task.fiber_id) {
+                return Result::Err(ProfileError::Shard(fault));
+            }
+        }
+    }
+    Result::Ok(())
+}
+
+fn next_profiled(
+    in rt: NativeRuntime,
+    inout shard: PulseWorkerShard,
+    now: u64,
+    inout deadline: Option[u64],
+) -> Result[Option[u64], ProfileError] {
+    for i in rt.ready_head..rt.ready.len() {
+        let event = match rt.ready.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        let owner = task_at(in rt, event.task);
+        // Cancellation and fault delivery cannot be held up by an experiment.
+        if event.cancelled || (rt.cancelled && owner.bound) || owner.phase != TASK_LIVE {
+            return Result::Ok(Option::Some(i));
+        }
+        let boundary = match shard.participant(owner.fiber_id) {
+            Option::Some(f) => shard.effect_boundary(f, now),
+            Option::None => Result::Err(ShardError::StaleFiber),
+        };
+        match boundary {
+            Result::Ok(Boundary::Runnable) => return Result::Ok(Option::Some(i)),
+            Result::Ok(Boundary::Deferred(until)) => {
+                if deadline.is_none() || until < deadline.unwrap_or(MAX_U64) {
+                    deadline = Option::Some(until);
+                }
+            },
+            Result::Err(fault) => return Result::Err(ProfileError::Shard(fault)),
+        }
+    }
+    Result::Ok(Option::None)
+}
+
+// One continuation, delimited by its previous and next lexical effects,
+// is the unit of a virtual speedup. A worker receiving only deferred
+// continuations may poll I/O until the first deadline, without sleeping
+// unrelated worker threads or blocking completions on this shard.
+pub fn runtime_tick_profiled[D: Driver, R: Reaper, r: eff, C: ShardClock[r]](
+    inout rt: NativeRuntime,
+    inout driver: D,
+    inout reaper: R,
+    inout shard: PulseWorkerShard,
+    target_fiber: u64,
+    inout clock: C,
+) -> Result[ProfileTick, ProfileError]
+    eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys] | r] {
+    if !rt.driver_cancelled && rt.cancelled {
+        let errno = runtime_cancel(inout rt, inout driver);
+        if errno != 0 {
+            return Result::Err(ProfileError::Driver(errno));
+        }
+    }
+    compact(inout rt.ready, inout rt.ready_head, inout rt.inbox);
+    let mut done = Completions { items: ChunkSeq::new[Completion](), data: ChunkSeq::new[u8]() };
+    let errno = driver.poll(false, inout done);
+    enqueue(inout rt, in done);
+    if errno != 0 {
+        let _ = reap_one(inout rt, inout reaper);
+        return Result::Err(ProfileError::Driver(errno));
+    }
+    register_fibers(in rt, inout shard)?;
+    guard let Option::Some(now) = clock.now() else {
+        return Result::Err(ProfileError::ClockUnavailable);
+    };
+    let mut deadline: Option[u64] = Option::None;
+    let selected = next_profiled(in rt, inout shard, now, inout deadline)?;
+    let mut resumed: Option[u64] = Option::None;
+    if let Option::Some(position) = selected {
+        guard let Option::Some(event) = take_profiled(inout rt, position) else {
+            return Result::Err(ProfileError::Shard(ShardError::StaleFiber));
+        };
+        let owner = task_at(in rt, event.task);
+        let id = owner.fiber_id;
+        let measure = id == target_fiber
+            && owner.phase == TASK_LIVE
+            && !event.cancelled
+            && !(rt.cancelled && owner.bound);
+        // Keep the ready event intact if the opening clock read fails.
+        let mut start = now;
+        if measure {
+            guard let Option::Some(at) = clock.now() else {
+                restore_profiled(inout rt, position, event);
+                return Result::Err(ProfileError::ClockUnavailable);
+            };
+            if at < now {
+                restore_profiled(inout rt, position, event);
+                return Result::Err(ProfileError::Shard(ShardError::ClockRegression));
+            }
+            start = at;
+        }
+        resume_task(inout rt, inout driver, event);
+        let stop = if measure { clock.now() } else { Option::None };
+        resumed = Option::Some(id);
+        if let Option::Some(fiber) = shard.participant(id) {
+            let mut fault: Option[ProfileError] = Option::None;
+            if measure {
+                if let Option::Some(b) = stop {
+                    if let Result::Err(e) = shard.measured_target(fiber, start, b) {
+                        fault = Option::Some(ProfileError::Shard(e));
+                    }
+                } else {
+                    fault = Option::Some(ProfileError::ClockUnavailable);
+                }
+            }
+            if task_at(in rt, event.task).phase != TASK_LIVE {
+                let _ = shard.retire(fiber);
+            }
+            if let Option::Some(e) = fault {
+                return Result::Err(e);
+            }
+        }
+    }
+    let reaped = reap_one(inout rt, inout reaper);
+    Result::Ok(ProfileTick {
+        ran: resumed.is_some() || reaped,
+        resumed,
+        next_deadline_ns: deadline,
+    })
 }

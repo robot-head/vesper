@@ -1,4 +1,5 @@
 use @vesper-std/sugar::guard;
+use @vesper/bench-abi::CLIF_COUNTS_PREFIX;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
 use @vesper/check-data::util::{
@@ -84,6 +85,7 @@ use @vesper/cranelift-native::api::{
     invalid,
     isa_triple_arch,
     keep_packets,
+    module_counted_clif,
     module_encoder,
     module_error_text,
     module_finish,
@@ -1405,6 +1407,8 @@ fn kept_stats(in stats: BuildStats) -> BuildStats {
         instrument: stats.instrument,
         probes: ChunkSeq::new[Plan](),
         verdict: kept_bytes(in stats.verdict),
+        inspect_entry: kept_bytes(in stats.inspect_entry),
+        entry_clif: kept_bytes(in stats.entry_clif),
         finding_count: stats.finding_count,
         reporting: stats.reporting,
         emitted_functions: stats.emitted_functions,
@@ -2190,6 +2194,10 @@ pub fn library_object_bytes(in req: Slice[u8]) -> (bool, ChunkSeq[u8]) eff [Ffi[
 // excludes generated adapters and counts their cold helpers separately.
 pub struct BuildStats {
     pub abi_record: ChunkSeq[u8],
+    // An opt-in library listing, produced by the same definitions as the
+    // object. The export symbol selects its reachable function bodies.
+    pub inspect_entry: ChunkSeq[u8],
+    pub entry_clif: ChunkSeq[u8],
     pub coverage_arity: Option[u64],
     // The request is copyable while the resulting code buffer is affine.
     pub native_requested: bool,
@@ -2208,6 +2216,8 @@ pub struct BuildStats {
 pub fn build_stats() -> BuildStats {
     BuildStats {
         abi_record: ChunkSeq::new[u8](),
+        inspect_entry: ChunkSeq::new[u8](),
+        entry_clif: ChunkSeq::new[u8](),
         coverage_arity: Option::None,
         native_requested: false,
         native_bindings: Option::None,
@@ -3169,7 +3179,8 @@ fn object_of_measured(
         flags.extend(in SPLIT_FUNCTION_SECTIONS.as_bytes());
     }
     let name = r.bytes(in req);
-    let keep = r.word(in req) == SET && read_clif;
+    let keep = (r.word(in req) == SET && read_clif)
+        || (!executable && !stats.inspect_entry.is_empty());
     let options = r.word(in req);
     let verified = (options & VERIFY_SOURCE) != 0;
     let locations = options & SET;
@@ -3195,7 +3206,11 @@ fn object_of_measured(
             return failure(sink message);
         }
     };
-    module_keep_clif(inout m, keep);
+    if !executable && !stats.inspect_entry.is_empty() {
+        module_counted_clif(inout m, in CLIF_COUNTS_PREFIX);
+    } else {
+        module_keep_clif(inout m, keep);
+    }
     let ne = r.word(in req);
     let mut exports = exports_new();
     for _ in 0..ne {
@@ -3527,6 +3542,10 @@ fn define_walked(
         let mut why = ChunkSeq::new[u8]();
         why.extend(in "cannot define the local ABI record".as_bytes());
         return failure(sink why);
+    }
+    if !executable && !self::exports::add_layouts(inout m, in req) {
+        module_free(sink m);
+        return failure(new_error_text());
     }
     match module_finish(sink m) {
         Option::Some(product) => {
@@ -4069,6 +4088,14 @@ pub fn define_into(
         if !problem.is_empty() {
             return failure(sink problem);
         }
+    }
+    if !executable && !stats.inspect_entry.is_empty() {
+        stats.entry_clif = self::clif_log::entry_text(
+            in log,
+            in m,
+            in stats.inspect_entry.as_slice(),
+        );
+        return (true, ChunkSeq::new[u8](), ChunkSeq::new[u8]());
     }
     (true, ChunkSeq::new[u8](), clif_log_text(sink log))
 }

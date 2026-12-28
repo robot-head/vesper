@@ -1,340 +1,15 @@
-// Module contract of @vesper/bench (see lib.ves): the bounded `@bench(...)`
-// attribute parser and the contract gate's exact limit arithmetic.
-use self::{ContractOut, ErrorKind, GateError, GateIn, GateOut, ParseError};
-use self::util::{add, gb, inc, mul, sub};
+// Exact comparison of counter totals and decimal limits.
+use @vesper/bench-attribute::{ContractOut, DECIMAL_BASE, Flag, MAX_DECIMAL_SCALE, empty_contract};
+use self::{GateError, GateIn, GateOut};
+use self::util::mul;
 use self::wide::{w_mul_u64, w_ult};
-
-// The bytes the attribute grammar names.
-enum Ascii: _ {
-    Tab = 9,
-    Lf = 10,
-    FormFeed = 12,
-    Cr = 13,
-    Space = 32,
-    LParen = 40,
-    RParen = 41,
-    Comma = 44,
-    Dot = 46,
-    Zero = 48,
-    Nine = 57,
-    Equals = 61,
-    At = 64,
-    Underscore = 95,
-    LowerA = 97,
-    LowerZ = 122,
-}
-
-// The longest attribute parsed (Error AttributeTooLong past it).
-const MAX_ATTRIBUTE_BYTES: u64 = 4096;
-// The most fractional digits a decimal keeps (u64 holds 10^19).
-const MAX_DECIMAL_SCALE: u64 = 18;
-const DECIMAL_BASE: u64 = 10;
-// The largest value that still takes another digit: u64::MAX / 10.
-const MAX_BEFORE_DIGIT: u64 = 1844674407370955161;
-
-// The `@bench` fields, in the order of the parser's checks.
-enum Field: _ {
-    ZeroAlloc,
-    ExpectVectorized,
-    InstructionsPerByte,
-    StabilizerPages,
-    L1dMissesPerOp,
-}
-
-// `zero_alloc` and `expect_vectorized` (ContractOut).
-enum Flag: _ {
-    Unset,
-    False,
-    True,
-}
-
-fn perr(kind: ErrorKind, offset: u64) eff [Fail[ParseError]] {
-    Fail::raise(ParseError { kind, offset: widen_usize(offset) });
-}
-
-// `u8::is_ascii_whitespace`: space, tab, line feed, form feed, return.
-fn is_space(b: Option[u64]) -> bool {
-    match b {
-        Option::Some(b) => {
-            b == Ascii::Space
-                || b == Ascii::Tab
-                || b == Ascii::Lf
-                || b == Ascii::FormFeed
-                || b == Ascii::Cr
-        },
-        Option::None => false,
-    }
-}
-
-fn is_name_byte(b: Option[u64]) -> bool {
-    match b {
-        Option::Some(b) => {
-            (b >= Ascii::LowerA && b <= Ascii::LowerZ) || is_digit(b) || b == Ascii::Underscore
-        },
-        Option::None => false,
-    }
-}
-
-fn is_digit(b: u64) -> bool {
-    b >= Ascii::Zero && b <= Ascii::Nine
-}
-
-fn space(in input: Slice[u8], pos: u64) -> u64 {
-    let mut p = pos;
-    loop {
-        if !is_space(gb(in input, p)) {
-            break;
-        }
-        p = inc(p);
-    }
-    p
-}
-
-// Skips space and one expected byte; AttributeSyntax at the first other byte.
-fn expect(in input: Slice[u8], pos: u64, byte: u64) -> u64 eff [Fail[ParseError]] {
-    let p = space(in input, pos);
-    if gb(in input, p) != Option::Some(byte) {
-        perr(ErrorKind::AttributeSyntax, p);
-    }
-    inc(p)
-}
-
-// The end of the name that starts at `start` (after space).
-fn name_end(in input: Slice[u8], start: u64) -> u64 {
-    let mut p = start;
-    loop {
-        if !is_name_byte(gb(in input, p)) {
-            break;
-        }
-        p = inc(p);
-    }
-    p
-}
-
-fn name_is(in input: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
-    if sub(end, start) != word.len() {
-        return false;
-    }
-    for i in 0..word.len() {
-        match (word.try_byte_at(i), gb(in input, add(start, i))) {
-            (Option::Some(want), Option::Some(b)) => {
-                if widen_u64(want) != b {
-                    return false;
-                }
-            },
-            _ => return false,
-        }
-    }
-    true
-}
-
-// A boolean literal; returns the position after it and the value.
-fn boolean(in input: Slice[u8], pos: u64) -> (u64, bool) eff [Fail[ParseError]] {
-    let start = space(in input, pos);
-    let end = name_end(in input, start);
-    if name_is(in input, start, end, "true") {
-        return (end, true);
-    }
-    if name_is(in input, start, end, "false") {
-        return (end, false);
-    }
-    perr(ErrorKind::AttributeSyntax, end);
-    (end, false)
-}
-
-// value * 10 + digit, or None where it does not fit 64 bits.
-fn push_digit(value: u64, digit: u64) -> Option[u64] {
-    if value > MAX_BEFORE_DIGIT {
-        return Option::None;
-    }
-    let ten = mul(value, DECIMAL_BASE);
-    let next = ten +% digit;
-    if next < ten {
-        Option::None
-    } else {
-        Option::Some(next)
-    }
-}
-
-// A decimal; returns (position, coefficient, scale).
-fn number(in input: Slice[u8], pos: u64, fractional: bool) -> (u64, u64, u64)
-    eff [Fail[ParseError]] {
-    let start = space(in input, pos);
-    let mut p = start;
-    let mut value: u64 = 0;
-    loop {
-        let b = match gb(in input, p) {
-            Option::Some(b) => b,
-            Option::None => break,
-        };
-        if !is_digit(b) {
-            break;
-        }
-        match push_digit(value, sub(b, Ascii::Zero)) {
-            Option::Some(v) => value = v,
-            Option::None => perr(ErrorKind::NumberOverflow, p),
-        }
-        p = inc(p);
-    }
-    if p == start {
-        perr(ErrorKind::AttributeSyntax, p);
-    }
-    let mut scale: u64 = 0;
-    if fractional && gb(in input, p) == Option::Some(Ascii::Dot) {
-        p = inc(p);
-        let fraction_start = p;
-        loop {
-            let b = match gb(in input, p) {
-                Option::Some(b) => b,
-                Option::None => break,
-            };
-            if !is_digit(b) {
-                break;
-            }
-            scale = inc(scale);
-            if scale > MAX_DECIMAL_SCALE {
-                perr(ErrorKind::NumberOverflow, p);
-            }
-            match push_digit(value, sub(b, Ascii::Zero)) {
-                Option::Some(v) => value = v,
-                Option::None => perr(ErrorKind::NumberOverflow, p),
-            }
-            p = inc(p);
-        }
-        if p == fraction_start {
-            perr(ErrorKind::AttributeSyntax, p);
-        }
-    }
-    (p, value, scale)
-}
-
-fn empty_contract() -> ContractOut {
-    ContractOut {
-        zero_alloc: 0,
-        expect_vectorized: 0,
-        has_instructions_per_byte: false,
-        instructions_coefficient: 0,
-        instructions_scale: 0,
-        has_stabilizer_pages: false,
-        stabilizer_pages: 0,
-        has_l1d_misses_per_op: false,
-        l1d_misses_per_op: 0,
-    }
-}
-
-fn duplicate(start: u64) eff [Fail[ParseError]] {
-    perr(ErrorKind::DuplicateField, start);
-}
-
-// `zero_alloc` and `expect_vectorized` are Flag codes.
-pub fn do_parse_attribute(in input: Slice[u8]) -> ContractOut eff [Fail[ParseError]] {
-    let len = input.len();
-    if len > MAX_ATTRIBUTE_BYTES {
-        perr(ErrorKind::AttributeTooLong, MAX_ATTRIBUTE_BYTES);
-    }
-    let mut p = expect(in input, 0, Ascii::At);
-    let name_start = space(in input, p);
-    p = name_end(in input, name_start);
-    if !name_is(in input, name_start, p, "bench") {
-        perr(ErrorKind::AttributeSyntax, p);
-    }
-    p = space(in input, p);
-    let mut r = empty_contract();
-    if p == len {
-        return r;
-    }
-    p = expect(in input, p, Ascii::LParen);
-    loop {
-        p = space(in input, p);
-        if gb(in input, p) == Option::Some(Ascii::RParen) {
-            p = inc(p);
-            break;
-        }
-        let start = p;
-        p = name_end(in input, start);
-        let id: u64 = if name_is(in input, start, p, "zero_alloc") {
-            Field::ZeroAlloc
-        } else if name_is(in input, start, p, "expect_vectorized") {
-            Field::ExpectVectorized
-        } else if name_is(in input, start, p, "max_instructions_per_byte") {
-            Field::InstructionsPerByte
-        } else if name_is(in input, start, p, "stabilizer_pages") {
-            Field::StabilizerPages
-        } else if name_is(in input, start, p, "max_l1d_misses_per_op") {
-            Field::L1dMissesPerOp
-        } else if p == start {
-            perr(ErrorKind::AttributeSyntax, p);
-            Field::ZeroAlloc
-        } else {
-            perr(ErrorKind::UnknownField, start);
-            Field::ZeroAlloc
-        };
-        p = expect(in input, p, Ascii::Equals);
-        if id == Field::ZeroAlloc {
-            if r.zero_alloc != Flag::Unset {
-                duplicate(start);
-            }
-            let (q, v) = boolean(in input, p);
-            p = q;
-            r.zero_alloc = if v { Flag::True } else { Flag::False };
-        } else if id == Field::ExpectVectorized {
-            if r.expect_vectorized != Flag::Unset {
-                duplicate(start);
-            }
-            let (q, v) = boolean(in input, p);
-            p = q;
-            r.expect_vectorized = if v { Flag::True } else { Flag::False };
-        } else if id == Field::InstructionsPerByte {
-            if r.has_instructions_per_byte {
-                duplicate(start);
-            }
-            let (q, c, s) = number(in input, p, true);
-            p = q;
-            r.has_instructions_per_byte = true;
-            r.instructions_coefficient = c;
-            r.instructions_scale = wrapping_u32(s);
-        } else if id == Field::StabilizerPages {
-            if r.has_stabilizer_pages {
-                duplicate(start);
-            }
-            let (q, c, s) = number(in input, p, false);
-            p = q;
-            r.has_stabilizer_pages = true;
-            r.stabilizer_pages = c;
-        } else {
-            if r.has_l1d_misses_per_op {
-                duplicate(start);
-            }
-            let (q, c, s) = number(in input, p, false);
-            p = q;
-            r.has_l1d_misses_per_op = true;
-            r.l1d_misses_per_op = c;
-        }
-        p = space(in input, p);
-        let b = gb(in input, p);
-        if b == Option::Some(Ascii::Comma) {
-            p = inc(p);
-        } else {
-            if b == Option::Some(Ascii::RParen) {
-                p = inc(p);
-                break;
-            }
-            perr(ErrorKind::AttributeSyntax, p);
-        }
-    }
-    p = space(in input, p);
-    if p != len {
-        perr(ErrorKind::AttributeSyntax, p);
-    }
-    r
-}
 
 // ---------------------------------------------------------------------------
 // The contract gate
 //
 // GateOut status codes: every status from
 // MissingInstructions on is Inconclusive with that reason.
-enum Status: _ {
+pub enum GateStatus: _ {
     NotRequested,
     Pass,
     Fail,
@@ -348,10 +23,11 @@ enum Status: _ {
     AllocationEvidence,
     VectorizationEvidence,
     LayoutEvidence,
+    MissingCycles,
 }
 
 // GateReport's overall decision.
-enum Overall: _ {
+pub enum GateOverall: _ {
     NotRequested,
     Pass,
     Fail,
@@ -389,82 +65,294 @@ fn ratio_gate(
     let left = w_mul_u64(counter, pow10(scale));
     let right = w_mul_u64(coefficient, denominator);
     if w_ult(right, left) {
-        Status::Fail
+        GateStatus::Fail
     } else {
-        Status::Pass
+        GateStatus::Pass
     }
 }
 
-pub fn do_gate_evaluate(g: GateIn) -> GateOut eff [Fail[GateError]] {
-    let scale = widen_u64(g.instructions_scale);
-    if g.has_instructions_per_byte && scale > MAX_DECIMAL_SCALE {
+// Counts span the same measured calls. None always means unobserved, even
+// for allocation and layout, where substituting a zero could pass a gate.
+pub copy struct ContractSample {
+    pub instructions: Option[u64],
+    pub input_bytes: Option[u64],
+    pub l1d_misses: Option[u64],
+    pub cycles: Option[u64],
+    pub operations: Option[u64],
+    pub heap_free: Option[bool],
+    pub allocated_bytes: Option[u64],
+    pub vectorized: Option[bool],
+    pub layout_pages: Option[u64],
+}
+
+pub fn no_evidence() -> ContractSample {
+    ContractSample {
+        instructions: Option::None,
+        input_bytes: Option::None,
+        l1d_misses: Option::None,
+        cycles: Option::None,
+        operations: Option::None,
+        heap_free: Option::None,
+        allocated_bytes: Option::None,
+        vectorized: Option::None,
+        layout_pages: Option::None,
+    }
+}
+
+fn assertion(observed: Option[bool], missing: u64) -> u64 {
+    match observed {
+        Option::None => missing,
+        Option::Some(ok) => if ok {
+            GateStatus::Pass
+        } else {
+            GateStatus::Fail
+        },
+    }
+}
+
+// Across windows a violation is decisive. Otherwise keep the first gap
+// in coverage. A warmup or a successful window cannot erase either.
+fn combine(a: u64, b: u64) -> u64 {
+    if a == GateStatus::Fail || b == GateStatus::Fail {
+        GateStatus::Fail
+    } else if a >= GateStatus::MissingInstructions {
+        a
+    } else if b == GateStatus::NotRequested {
+        a
+    } else {
+        b
+    }
+}
+
+fn decide(mut_report: GateOut) -> GateOut {
+    let mut g = mut_report;
+    let counters = combine(g.instructions_per_byte, combine(g.l1d_misses_per_op, g.cycles_per_op));
+    let evidence = combine(g.zero_alloc, combine(g.expect_vectorized, g.stabilizer_pages));
+    let status = combine(counters, evidence);
+    g.overall = if status == GateStatus::Fail {
+        GateOverall::Fail
+    } else if status >= GateStatus::MissingInstructions {
+        GateOverall::Inconclusive
+    } else if status == GateStatus::Pass {
+        GateOverall::Pass
+    } else {
+        GateOverall::NotRequested
+    };
+    g
+}
+
+pub fn combine_gates(a: GateOut, b: GateOut) -> GateOut {
+    decide(GateOut {
+        instructions_per_byte: combine(a.instructions_per_byte, b.instructions_per_byte),
+        l1d_misses_per_op: combine(a.l1d_misses_per_op, b.l1d_misses_per_op),
+        cycles_per_op: combine(a.cycles_per_op, b.cycles_per_op),
+        zero_alloc: combine(a.zero_alloc, b.zero_alloc),
+        expect_vectorized: combine(a.expect_vectorized, b.expect_vectorized),
+        stabilizer_pages: combine(a.stabilizer_pages, b.stabilizer_pages),
+        overall: GateOverall::NotRequested,
+    })
+}
+
+fn per_op(count: Option[u64], ops: Option[u64], limit: u64, missing: u64) -> u64 {
+    ratio_gate(
+        count.is_some(),
+        count.unwrap_or(0),
+        ops.is_some(),
+        ops.unwrap_or(0),
+        limit,
+        0,
+        missing,
+        GateStatus::MissingOperations,
+        GateStatus::ZeroOperations,
+    )
+}
+
+pub fn audit_contract(c: ContractOut, s: ContractSample) -> GateOut eff [Fail[GateError]] {
+    let scale = widen_u64(c.instructions_scale);
+    if c.has_instructions_per_byte && scale > MAX_DECIMAL_SCALE {
         Fail::raise(GateError::InvalidDecimalScale);
     }
-    let ipb = if g.has_instructions_per_byte {
-        ratio_gate(
-            g.has_instructions,
-            g.instructions,
-            g.has_input_bytes,
-            g.input_bytes,
-            g.instructions_coefficient,
+    let mut report = GateOut {
+        instructions_per_byte: GateStatus::NotRequested,
+        l1d_misses_per_op: GateStatus::NotRequested,
+        cycles_per_op: GateStatus::NotRequested,
+        zero_alloc: GateStatus::NotRequested,
+        expect_vectorized: GateStatus::NotRequested,
+        stabilizer_pages: GateStatus::NotRequested,
+        overall: GateOverall::NotRequested,
+    };
+    if c.has_instructions_per_byte {
+        report.instructions_per_byte = ratio_gate(
+            s.instructions.is_some(),
+            s.instructions.unwrap_or(0),
+            s.input_bytes.is_some(),
+            s.input_bytes.unwrap_or(0),
+            c.instructions_coefficient,
             scale,
-            Status::MissingInstructions,
-            Status::MissingInputBytes,
-            Status::ZeroInputBytes,
-        )
-    } else {
-        Status::NotRequested
-    };
-    let l1d = if g.has_l1d_misses_per_op {
-        ratio_gate(
-            g.has_l1d_misses,
-            g.l1d_misses,
-            g.has_operations,
-            g.operations,
-            g.l1d_misses_per_op,
-            0,
-            Status::MissingL1dMisses,
-            Status::MissingOperations,
-            Status::ZeroOperations,
-        )
-    } else {
-        Status::NotRequested
-    };
-    let zero_alloc: u64 = if g.zero_alloc {
-        Status::AllocationEvidence
-    } else {
-        Status::NotRequested
-    };
-    let vectorized: u64 = if g.expect_vectorized {
-        Status::VectorizationEvidence
-    } else {
-        Status::NotRequested
-    };
-    let pages: u64 = if g.has_stabilizer_pages {
-        Status::LayoutEvidence
-    } else {
-        Status::NotRequested
-    };
-    let any_fail = ipb == Status::Fail || l1d == Status::Fail;
-    let counters = ipb >= Status::MissingInstructions || l1d >= Status::MissingInstructions;
-    let evidence = zero_alloc != Status::NotRequested || vectorized != Status::NotRequested;
-    let any_inconclusive = counters || evidence || pages != Status::NotRequested;
-    let any_pass = ipb == Status::Pass || l1d == Status::Pass;
-    let overall: u64 = if any_fail {
-        Overall::Fail
-    } else if any_inconclusive {
-        Overall::Inconclusive
-    } else if any_pass {
-        Overall::Pass
-    } else {
-        Overall::NotRequested
-    };
-    GateOut {
-        instructions_per_byte: ipb,
-        l1d_misses_per_op: l1d,
-        zero_alloc,
-        expect_vectorized: vectorized,
-        stabilizer_pages: pages,
-        overall,
+            GateStatus::MissingInstructions,
+            GateStatus::MissingInputBytes,
+            GateStatus::ZeroInputBytes,
+        );
+    }
+    if c.has_l1d_misses_per_op {
+        report.l1d_misses_per_op = per_op(
+            s.l1d_misses,
+            s.operations,
+            c.l1d_misses_per_op,
+            GateStatus::MissingL1dMisses,
+        );
+    }
+    if c.has_max_cycles {
+        report.cycles_per_op = per_op(
+            s.cycles,
+            s.operations,
+            c.max_cycles,
+            GateStatus::MissingCycles,
+        );
+    }
+    if c.zero_alloc == Flag::True {
+        let dynamic = match s.allocated_bytes {
+            Option::Some(bytes) => Option::Some(bytes == 0),
+            Option::None => Option::None,
+        };
+        report.zero_alloc = combine(
+            assertion(s.heap_free, GateStatus::AllocationEvidence),
+            assertion(dynamic, GateStatus::AllocationEvidence),
+        );
+    }
+    if c.expect_vectorized == Flag::True {
+        report.expect_vectorized = assertion(s.vectorized, GateStatus::VectorizationEvidence);
+    }
+    if c.has_stabilizer_pages {
+        report.stabilizer_pages = match s.layout_pages {
+            Option::Some(pages) => if pages > 0 && pages >= c.stabilizer_pages {
+                GateStatus::Pass
+            } else {
+                GateStatus::Fail
+            },
+            Option::None => GateStatus::LayoutEvidence,
+        };
+    }
+    decide(report)
+}
+
+// The counter-only API cannot certify static, allocation or layout claims.
+pub fn do_gate_evaluate(g: GateIn) -> GateOut eff [Fail[GateError]] {
+    let mut c = empty_contract();
+    c.has_instructions_per_byte = g.has_instructions_per_byte;
+    c.instructions_coefficient = g.instructions_coefficient;
+    c.instructions_scale = g.instructions_scale;
+    c.has_l1d_misses_per_op = g.has_l1d_misses_per_op;
+    c.l1d_misses_per_op = g.l1d_misses_per_op;
+    c.has_stabilizer_pages = g.has_stabilizer_pages;
+    if g.zero_alloc {
+        c.zero_alloc = Flag::True;
+    }
+    if g.expect_vectorized {
+        c.expect_vectorized = Flag::True;
+    }
+    let mut s = no_evidence();
+    if g.has_instructions {
+        s.instructions = Option::Some(g.instructions);
+    }
+    if g.has_input_bytes {
+        s.input_bytes = Option::Some(g.input_bytes);
+    }
+    if g.has_l1d_misses {
+        s.l1d_misses = Option::Some(g.l1d_misses);
+    }
+    if g.has_operations {
+        s.operations = Option::Some(g.operations);
+    }
+    audit_contract(c, s)
+}
+
+test {
+    fn all_gates() -> ContractOut {
+        let mut c = empty_contract();
+        c.zero_alloc = Flag::True;
+        c.expect_vectorized = Flag::True;
+        c.has_max_cycles = true;
+        c.max_cycles = 20;
+        c.has_instructions_per_byte = true;
+        c.instructions_coefficient = 22;
+        c.instructions_scale = 1;
+        c.has_l1d_misses_per_op = true;
+        c.l1d_misses_per_op = 4;
+        c.has_stabilizer_pages = true;
+        c.stabilizer_pages = 16;
+        c
+    }
+
+    fn at_limits() -> ContractSample {
+        ContractSample {
+            instructions: Option::Some(220),
+            input_bytes: Option::Some(100),
+            l1d_misses: Option::Some(8),
+            cycles: Option::Some(40),
+            operations: Option::Some(2),
+            heap_free: Option::Some(true),
+            allocated_bytes: Option::Some(0),
+            vectorized: Option::Some(true),
+            layout_pages: Option::Some(16),
+        }
+    }
+
+    fn test_complete_contract() -> bool eff [Fail[GateError]] {
+        let c = all_gates();
+        let ok = audit_contract(c, at_limits());
+        let missing = audit_contract(c, no_evidence());
+        let mut sample = at_limits();
+        sample.cycles = Option::Some(41);
+        sample.instructions = Option::Some(221);
+        sample.l1d_misses = Option::Some(9);
+        sample.allocated_bytes = Option::Some(1);
+        sample.vectorized = Option::Some(false);
+        sample.layout_pages = Option::Some(15);
+        let bad = audit_contract(c, sample);
+        ok.overall == GateOverall::Pass
+            && missing.overall == GateOverall::Inconclusive
+            && missing.cycles_per_op == GateStatus::MissingCycles
+            && bad.cycles_per_op == GateStatus::Fail
+            && bad.instructions_per_byte == GateStatus::Fail
+            && bad.l1d_misses_per_op == GateStatus::Fail
+            && bad.zero_alloc == GateStatus::Fail
+            && bad.expect_vectorized == GateStatus::Fail
+            && bad.stabilizer_pages == GateStatus::Fail
+            && combine_gates(ok, missing).overall == GateOverall::Inconclusive
+            && combine_gates(missing, ok).overall == GateOverall::Inconclusive
+            && combine_gates(missing, bad).overall == GateOverall::Fail
+            && combine_gates(bad, ok).overall == GateOverall::Fail
+    }
+
+    fn test_allocation_needs_both_checks() -> bool eff [Fail[GateError]] {
+        let mut c = empty_contract();
+        c.zero_alloc = Flag::True;
+        let mut s = no_evidence();
+        s.allocated_bytes = Option::Some(0);
+        let missing = audit_contract(c, s);
+        s.heap_free = Option::Some(false);
+        let rejected = audit_contract(c, s);
+        s.heap_free = Option::Some(true);
+        s.allocated_bytes = Option::None;
+        let static_only = audit_contract(c, s);
+        missing.overall == GateOverall::Inconclusive
+            && rejected.overall == GateOverall::Fail
+            && static_only.overall == GateOverall::Inconclusive
+    }
+
+    fn test_wide_products() -> bool eff [Fail[GateError]] {
+        let mut c = all_gates();
+        c.max_cycles = 18446744073709551615;
+        c.instructions_coefficient = 1000000000000000000;
+        c.instructions_scale = 18;
+        let mut s = at_limits();
+        s.instructions = Option::Some(18446744073709551615);
+        s.input_bytes = s.instructions;
+        s.cycles = s.instructions;
+        let eq = audit_contract(c, s);
+        s.input_bytes = Option::Some(18446744073709551614);
+        let over = audit_contract(c, s);
+        eq.overall == GateOverall::Pass && over.instructions_per_byte == GateStatus::Fail
     }
 }

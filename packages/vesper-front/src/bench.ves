@@ -1,0 +1,183 @@
+// Chapter 24. Keep annotation spelling and function selection on lexer
+// boundaries. In particular a comment, a string, or a nested test declaration
+// cannot arm a contract on an unrelated entry.
+pub use @vesper/bench-attribute::BENCH_ATTRIBUTE;
+use @vesper/bench-attribute::{
+    ContractOut,
+    ErrorKind,
+    MAX_ATTRIBUTE_BYTES,
+    ParseError,
+    parse_attribute,
+};
+use self::Tokens;
+use self::diag::diags_new;
+use self::kinds::{
+    k_at,
+    k_eof,
+    k_fn,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_slash,
+};
+use self::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use self::parse::{significant, token_is};
+
+const SPACE: u8 = 32;
+
+pub fn attribute_message(kind: ErrorKind) -> Str {
+    match kind {
+        ErrorKind::AttributeTooLong => "@bench attribute exceeds 4096 bytes",
+        ErrorKind::AttributeSyntax => "expected @bench(name = value, ...)",
+        ErrorKind::UnknownField => "unknown @bench argument",
+        ErrorKind::DuplicateField => "duplicate @bench argument",
+        ErrorKind::NumberOverflow => "@bench limit exceeds decimal precision or range",
+    }
+}
+
+// Keep the original byte offsets for diagnostics, even through block comments.
+pub fn contract_tokens(
+    in source: Slice[u8],
+    in tokens: Tokens,
+    first: u64,
+    end: u64,
+) -> Result[ContractOut, ParseError] {
+    let start = token_start(in tokens, first);
+    let stop = token_end(in tokens, end -% 1);
+    if stop -% start > MAX_ATTRIBUTE_BYTES {
+        return Result::Err(ParseError {
+            kind: ErrorKind::AttributeTooLong,
+            offset: wrapping_usize(MAX_ATTRIBUTE_BYTES),
+        });
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in first..end {
+        let lo = token_start(in tokens, i);
+        let hi = token_end(in tokens, i);
+        if trivia_kind(token_kind(in tokens, i)) {
+            for _ in lo..hi {
+                text.push(SPACE);
+            }
+        } else {
+            text.extend(in source[lo..hi]);
+        }
+    }
+    handle Fail[ParseError] in {
+        Result::Ok[ContractOut, ParseError](parse_attribute(in text.as_slice()))
+    } with {
+        return value => value,
+        raise(e, _) => Result::Err[ContractOut, ParseError](e),
+    }
+}
+
+pub copy struct Benchmark {
+    name_start: u64,
+    name_end: u64,
+    contract: ContractOut,
+}
+
+// A declaration may have several attributes, in either order around 'pub'.
+// The parser diagnoses malformed token sequences before compiling the entry.
+pub fn benchmarks(in source: Slice[u8]) -> Result[ChunkSeq[Benchmark], ErrorKind] {
+    let mut diags = diags_new();
+    let t = lex_raw(in source, inout diags);
+    let mut found = ChunkSeq::new[Benchmark]();
+    let mut pending: Option[ContractOut] = Option::None;
+    let mut depth: u64 = 0;
+    let mut i: u64 = 0;
+    while i < token_count(in t) {
+        let k = token_kind(in t, i);
+        if depth == 0 && k == k_at() {
+            let name = significant(in t, i +% 1);
+            let open = significant(in t, name +% 1);
+            if token_kind(in t, name) == k_lower()
+                && token_kind(in t, open) != k_slash()
+                && token_is(in source, in t, name, in BENCH_ATTRIBUTE)
+            {
+                if let Option::Some(_) = pending {
+                    return Result::Err(ErrorKind::DuplicateField);
+                }
+                let mut end = name +% 1;
+                if token_kind(in t, open) == k_l_paren() {
+                    end = open +% 1;
+                    while token_kind(in t, end) != k_r_paren() {
+                        if end >= token_count(in t) || token_kind(in t, end) == k_eof() {
+                            return Result::Err(ErrorKind::AttributeSyntax);
+                        }
+                        end = end +% 1;
+                    }
+                    end = end +% 1;
+                }
+                match contract_tokens(in source, in t, i, end) {
+                    Result::Ok(spec) => pending = Option::Some(spec),
+                    Result::Err(e) => return Result::Err(e.kind),
+                }
+                i = end;
+                continue;
+            }
+        }
+        if depth == 0 && k == k_fn() {
+            if let Option::Some(contract) = pending {
+                let name = significant(in t, i +% 1);
+                found.push(Benchmark {
+                    name_start: token_start(in t, name),
+                    name_end: token_end(in t, name),
+                    contract,
+                });
+                pending = Option::None;
+            }
+        }
+        if depth == 0 && (k == k_semi() || k == k_l_brace()) {
+            pending = Option::None;
+        }
+        if k == k_l_brace() || k == k_l_bracket() || k == k_l_paren() {
+            depth = depth +% 1;
+        } else if depth > 0 && (k == k_r_brace() || k == k_r_bracket() || k == k_r_paren()) {
+            depth = depth -% 1;
+        }
+        i = i +% 1;
+    }
+    Result::Ok(found)
+}
+
+test {
+    use self::parse_tables;
+
+    // @case all(in "@bench(zero_alloc=true, expect_vectorized=false, max_instructions_per_byte=2.2, stabilizer_pages=16, max_l1d_misses_per_op=4, max_cycles=10,) pub fn f() {}", 0)
+    // @case bare(in "pub @bench fn f() {}", 0)
+    // @case non_function(in "@bench struct S {}", 1)
+    // @case repeated(in "@bench @bench fn f() {}", 1)
+    // @case duplicate(in "@bench(max_cycles=0,max_cycles=1) fn f() {}", 1)
+    // @case type_error(in "@bench(zero_alloc=0) fn f() {}", 1)
+    // @case unknown(in "@bench(cycles=4) fn f() {}", 1)
+    // @case overflow(in "@bench(max_cycles=18446744073709551616) fn f() {}", 1)
+    fn test_bench_syntax(in source: Str, errors: u64) -> bool {
+        parse_tables(in source).try_get(2) == Option::Some(errors)
+    }
+
+    fn test_bench_function_selection() -> bool {
+        let text = "// @bench fn fake(){}\nuse @bench/pkg::a; fn a() { \"@bench()\"; } test { @bench fn t() {} } @bench(/* tag */ max_cycles = 0) pub fn first() {} fn other() {} pub @bench(max_instructions_per_byte = 2.20) fn last() {}";
+        let source = text.as_bytes();
+        let found = match benchmarks(in source) {
+            Result::Ok(v) => v,
+            Result::Err(_) => return false,
+        };
+        match (found.try_get(0), found.try_get(1)) {
+            (Option::Some(first), Option::Some(last)) =>
+                found.len() == 2
+                    && first.name_end -% first.name_start == 5
+                    && first.contract.has_max_cycles
+                    && first.contract.max_cycles == 0
+                    && last.name_end -% last.name_start == 4
+                    && !last.contract.has_max_cycles
+                    && last.contract.instructions_coefficient == 220
+                    && last.contract.instructions_scale == 2,
+            _ => false,
+        }
+    }
+}

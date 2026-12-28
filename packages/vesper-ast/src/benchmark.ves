@@ -1,0 +1,678 @@
+// Shared discovery rules for the editor and the native benchmark planner.
+// The external ABI is a word. Vector temporaries and ISA helpers never
+// cross it. The checker validates each capability at its dispatch site.
+use @vesper/check-data::types::TyPass;
+use @vesper-std/arena::idx_from_raw;
+use @vesper/front::bench::benchmarks;
+use self::{
+    Ast,
+    EXPLICIT_PASS_BASE,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    FnNode,
+    LIT_INT,
+    LIT_STRING,
+    PatNode,
+    StmtNode,
+    TYPE_NAMED,
+    TYPE_ROW,
+    TYPE_TUPLE,
+    TypeNode,
+    adt_at,
+    arg_at,
+    effect_decl_at,
+    effect_node_at,
+    effects_at,
+    expr_at,
+    fn_node_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    param_at,
+    stmt_at,
+    symbol_eq,
+    type_at,
+};
+use self::contracts::{finish_list, singleton};
+use self::generators::{
+    EX_CLOSURE,
+    EX_INDEX,
+    EX_RETURN,
+    EX_TRY,
+    LINEAR_AST_MODE,
+    PAT_WILD,
+    STMT_EXPR,
+    STMT_LET,
+};
+use self::lower::{HANDLER_EXPR_KIND, L, lit, mk};
+use self::region_calls::formals;
+
+pub const ISA_SUPPORTED: Str = "Isa::supported";
+const ISA_EFFECT: Str = "Isa";
+
+pub fn scalar_type(in ast: Ast, ty: u32) -> bool {
+    let t = type_at(in ast, ty);
+    if t.kind == TYPE_TUPLE {
+        return list_len(in ast, t.a) == 0;
+    }
+    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+        return false;
+    }
+    symbol_eq(in ast, t.a, in "i64")
+        || symbol_eq(in ast, t.a, in "u8")
+        || symbol_eq(in ast, t.a, in "u32")
+        || symbol_eq(in ast, t.a, in "u64")
+        || symbol_eq(in ast, t.a, in "usize")
+        || symbol_eq(in ast, t.a, in "f64")
+        || symbol_eq(in ast, t.a, in "bool")
+        || symbol_eq(in ast, t.a, in "Unit")
+}
+
+pub fn vector_type(in ast: Ast, ty: u32) -> bool {
+    let t = type_at(in ast, ty);
+    t.kind == TYPE_NAMED
+        && (symbol_eq(in ast, t.a, in "Vec")
+            || symbol_eq(in ast, t.a, in "Mask")
+            || symbol_eq(in ast, t.a, in "VVec")
+            || symbol_eq(in ast, t.a, in "VMask"))
+}
+
+const BYTE_TYPE: Str = "u8";
+const SLICE_TYPE: Str = "Slice";
+const ALIGNED_TYPE: Str = "AlignedSlice";
+const CACHE_LINE_ARGUMENT: Str = "64";
+const ALIGNED_ARGUMENTS: u64 = 2;
+
+fn byte_element(in ast: Ast, ty: TypeNode) -> bool {
+    let element = type_at(in ast, list_at(in ast, ty.b, 0));
+    element.kind == TYPE_NAMED
+        && symbol_eq(in ast, element.a, in BYTE_TYPE)
+        && list_len(in ast, element.b) == 0
+}
+
+pub fn byte_slice(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    ty.kind == TYPE_NAMED
+        && symbol_eq(in ast, ty.a, in SLICE_TYPE)
+        && list_len(in ast, ty.b) == 1
+        && byte_element(in ast, ty)
+}
+
+pub fn byte_input(in ast: Ast, f: FnNode) -> bool {
+    if f.body == none() || list_len(in ast, f.params) != 1 || !scalar_type(in ast, f.result) {
+        return false;
+    }
+    let p = param_at(in ast, list_at(in ast, f.params, 0));
+    p.pass % EXPLICIT_PASS_BASE == TyPass::In && byte_slice(in ast, p.ty)
+}
+
+// For a benchmark entry the runner is the caller that guarantees
+// alignment. Inside it, keep the ordinary second-class slice semantics.
+// In particular as_bytes() makes a reborrow rather than moving a slice
+// out of its argument, including through a barrier.
+pub fn lower_aligned_input(inout l: L, id: u32, first: u64) {
+    let f = fn_node_at(in l.ast, id);
+    if list_len(in l.ast, f.params) != 1 {
+        return;
+    }
+    let param = param_at(in l.ast, list_at(in l.ast, f.params, 0));
+    let mut ty = type_at(in l.ast, param.ty);
+    if param.pass % EXPLICIT_PASS_BASE != TyPass::In
+        || ty.kind != TYPE_NAMED
+        || !symbol_eq(in l.ast, ty.a, in ALIGNED_TYPE)
+        || list_len(in l.ast, ty.b) != ALIGNED_ARGUMENTS
+        || !byte_element(in l.ast, ty)
+    {
+        return;
+    }
+    let alignment = type_at(in l.ast, list_at(in l.ast, ty.b, 1));
+    if alignment.kind != TYPE_NAMED
+        || !symbol_eq(in l.ast, alignment.a, in CACHE_LINE_ARGUMENT)
+        || list_len(in l.ast, alignment.b) != 0
+    {
+        return;
+    }
+    let element = list_at(in l.ast, ty.b, 0);
+    ty.a = l.ast.names.intern(in SLICE_TYPE).id();
+    ty.b = singleton(inout l.ast, element);
+    l.ast.types.set(idx_from_raw[TypeNode](param.ty), ty);
+    let end = l.ast.exprs.len();
+    for i in first..end {
+        let mut call = expr_at(in l.ast, wrapping_u32(i));
+        if call.kind != EX_CALL
+            || list_len(in l.ast, call.c) != 0
+            || list_len(in l.ast, call.b) != 0
+        {
+            continue;
+        }
+        let field = expr_at(in l.ast, call.a);
+        if field.kind != EX_FIELD || !symbol_eq(in l.ast, field.b, in "as_bytes") {
+            continue;
+        }
+        let base = expr_at(in l.ast, field.a);
+        if base.kind != EX_NAME || base.a != param.name {
+            continue;
+        }
+        // Expression types are keyed by span. Give the reborrow, its
+        // range, the two lengths and the receiver distinct subspans of
+        // the original call, even in a monomorphized helper.
+        let start = widen_u64(base.end);
+        let finish = widen_u64(call.end);
+        let method = start +% 1;
+        if method >= finish || widen_u64(field.end) <= method {
+            continue;
+        }
+        let z = lit(inout l, LIT_INT, false, 0);
+        let lo = mk(inout l, EX_LITERAL, start, method, z, none(), none());
+        let copy = mk(inout l, EX_NAME, method, method, param.name, none(), none());
+        let length = l.ast.names.intern(in "len").id();
+        let len = mk(inout l, EX_FIELD, method, widen_u64(field.end), copy, length, none());
+        let hi = mk(inout l, EX_CALL, method, finish, len, 0, 0);
+        let range = l.ast.names.intern(in "..").id();
+        call.kind = EX_INDEX;
+        call.a = field.a;
+        call.b = mk(inout l, EX_BINARY, start, finish, range, lo, hi);
+        call.c = none();
+        l.ast.exprs.set(idx_from_raw[ExprNode](wrapping_u32(i)), call);
+    }
+}
+
+// A scoped byte benchmark can spell the region both in a helper's
+// arguments and in its type list. Translate f[P, r](in r, ...) to the
+// ordinary region argument f[P, r: Region](...). Only an explicit loan
+// of a live lexical capability qualifies. Preserve arbitrary value
+// expressions and calls to functions with real parameters at that slot.
+fn scope_for(in ast: Ast, site: ExprNode, label: u32) -> u32 {
+    for i in 0..ast.exprs.len() {
+        let h = expr_at(in ast, wrapping_u32(i));
+        if h.kind != HANDLER_EXPR_KIND || h.b != none() || h.c != none() {
+            continue;
+        }
+        let eff = effect_node_at(in ast, h.a);
+        let body = expr_at(in ast, h.d);
+        if eff.label == label
+            && symbol_eq(in ast, eff.name, in "Region")
+            && body.start <= site.start
+            && site.end <= body.end
+        {
+            return h.a;
+        }
+    }
+    none()
+}
+
+fn region_helper(in ast: Ast, site: ExprNode, in source: Slice[u8]) -> bool {
+    let target = expr_at(in ast, site.a);
+    if target.kind != EX_NAME {
+        return false;
+    }
+    let mut caller = false;
+    let mut helper = false;
+    for i in 0..ast.fns.len() {
+        let f = fn_node_at(in ast, wrapping_u32(i));
+        if f.start <= site.start
+            && site.end <= f.end
+            && byte_input(in ast, f)
+            && annotated(in ast, f, in source)
+        {
+            caller = true;
+        }
+        if f.name == target.a
+            && f.body != none()
+            && list_len(in ast, f.generics) +% 1 == list_len(in ast, site.b)
+            && list_len(in ast, f.params) +% 1 == list_len(in ast, site.c)
+            && formals(in ast, f).len() == 1
+        {
+            helper = true;
+        }
+    }
+    caller && helper
+}
+
+pub fn region_loans(inout ast: Ast, in source: Slice[u8]) {
+    if ast.names.lookup(in BENCH_MARK).is_none() {
+        return;
+    }
+    for i in 0..ast.exprs.len() {
+        let mut call = expr_at(in ast, wrapping_u32(i));
+        if call.kind != EX_CALL || call.b == 0 || call.c == 0 {
+            continue;
+        }
+        let n = list_len(in ast, call.b);
+        let ty = type_at(in ast, list_at(in ast, call.b, n -% 1));
+        if ty.kind != TYPE_ROW || ty.a == none() {
+            continue;
+        }
+        let row = effects_at(in ast, ty.a);
+        let arg = arg_at(in ast, list_at(in ast, call.c, 0));
+        let cap = expr_at(in ast, arg.expr);
+        if row.tail == none()
+            || row.instances != 0
+            || !arg.explicit
+            || arg.pass != TyPass::In
+            || arg.projections != 0
+            || cap.kind != EX_NAME
+            || cap.a != row.tail
+        {
+            continue;
+        }
+        let effect = scope_for(in ast, call, row.tail);
+        if effect == none() || !region_helper(in ast, call, in source) {
+            continue;
+        }
+        let instances = singleton(inout ast, effect);
+        ast.effects.set(idx_from_raw[EffectsNode](ty.a), EffectsNode { instances, tail: none() });
+        let first = ast.pool.len();
+        for j in 1..list_len(in ast, call.c) {
+            let id = list_at(in ast, call.c, j);
+            ast.pool.push(id);
+        }
+        call.c = finish_list(inout ast, first);
+        ast.exprs.set(idx_from_raw[ExprNode](wrapping_u32(i)), call);
+    }
+}
+
+pub fn benchmark_signature(in ast: Ast, f: FnNode) -> bool {
+    if f.body == none() || list_len(in ast, f.generics) != 0 || !scalar_type(in ast, f.result) {
+        return false;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        if !scalar_type(in ast, param_at(in ast, list_at(in ast, f.params, i)).ty) {
+            return false;
+        }
+    }
+    if f.effects == none() {
+        return true;
+    }
+    let effects = effects_at(in ast, f.effects);
+    if effects.tail != none() {
+        return false;
+    }
+    for i in 0..list_len(in ast, effects.instances) {
+        let e = effect_node_at(in ast, list_at(in ast, effects.instances, i));
+        if e.label != none()
+            || list_len(in ast, e.args) != 1
+            || !symbol_eq(in ast, e.name, in ISA_EFFECT)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// An ISA helper must be called through a checked dispatch. A lens must
+// never manufacture the capability by invoking it directly.
+pub fn benchmark_entry_point(in ast: Ast, f: FnNode) -> bool {
+    list_len(in ast, f.params) == 0
+        && (f.effects == none() || list_len(in ast, effects_at(in ast, f.effects).instances) == 0)
+}
+
+// The closures are lexical. Only a complete harness operation in tail
+// position can be split into separately timed exports. Dropping a leading
+// statement or guessing a sink type would change the program.
+pub const BENCH_MARK: Str = "$metronome_contract";
+
+// Attributes are part of the declaration span. Inspect only that
+// declaration so another annotation cannot opt a helper into a suite.
+pub fn annotated(in ast: Ast, f: FnNode, in source: Slice[u8]) -> bool {
+    let lo = widen_u64(f.start);
+    let hi = widen_u64(f.end);
+    if lo >= hi || hi > source.len() || ast.names.lookup(in BENCH_MARK).is_none() {
+        return false;
+    }
+    match benchmarks(in source[lo..hi]) {
+        Result::Ok(rows) => rows.len() == 1,
+        Result::Err(_) => false,
+    }
+}
+
+pub const BATCH_OPERATION: Str = "BenchHarness::iter_linear_batched";
+pub const PROGRESS_OPERATION: Str = "BenchHarness::causal_progress_point";
+pub const HARNESS: Str = "BenchHarness";
+pub const SAMPLE_TYPE: Str = "PmuSampleWire";
+pub const CAP_TYPE: Str = "RegionCap";
+const BATCH_ARGUMENTS: u64 = 2;
+const WITH_TEARDOWN: u64 = 3;
+const SETUP_PARAMETERS: u64 = 2;
+
+pub copy struct LinearBatch {
+    pub item: u32,
+    pub setup: u32,
+    pub body: u32,
+    pub teardown: u32,
+}
+
+fn batch_closure(in ast: Ast, args: u32, index: u64, arity: u64) -> Option[u32] {
+    let expr = arg_at(in ast, list_at(in ast, args, index)).expr;
+    let closure = expr_at(in ast, expr);
+    if closure.kind != EX_CLOSURE || list_len(in ast, closure.a) != arity {
+        return Option::None;
+    }
+    Option::Some(expr)
+}
+
+fn sink_type(in ast: Ast, expr: u32) -> Option[u32] {
+    let closure = expr_at(in ast, expr);
+    let param = param_at(in ast, list_at(in ast, closure.a, 0));
+    if param.pass % EXPLICIT_PASS_BASE != TyPass::Sink || param.ty == none() {
+        return Option::None;
+    }
+    let ty = type_at(in ast, param.ty);
+    if ty.kind != TYPE_NAMED || list_len(in ast, ty.b) != 0 {
+        return Option::None;
+    }
+    Option::Some(ty.a)
+}
+
+pub fn harness_entry(in ast: Ast, f: FnNode) -> bool {
+    if f.body == none()
+        || f.effects == none()
+        || (!byte_input(in ast, f)
+            && (list_len(in ast, f.params) != 0 || list_len(in ast, f.generics) != 0))
+    {
+        return false;
+    }
+    let row = effects_at(in ast, f.effects);
+    for i in 0..list_len(in ast, row.instances) {
+        let e = effect_node_at(in ast, list_at(in ast, row.instances, i));
+        if symbol_eq(in ast, e.name, in HARNESS) {
+            return true;
+        }
+    }
+    false
+}
+
+pub copy struct ProgressMarker {
+    pub start: u32,
+    pub end: u32,
+    pub name: u32,
+}
+
+pub copy enum ProgressPoint {
+    OnReturn,
+    AtMarker(ProgressMarker),
+}
+
+// The default point is completion of the request. A written marker must
+// be a single unconditional call just before returning the result. Do
+// not silently substitute the default for a conditional or invalid one.
+pub fn completion_point(in ast: Ast, f: FnNode) -> Option[ProgressPoint] {
+    let sampled = byte_input(in ast, f);
+    if !harness_entry(in ast, f) {
+        return if sampled {
+            Option::Some(ProgressPoint::OnReturn)
+        } else {
+            Option::None
+        };
+    }
+    let row = effects_at(in ast, f.effects);
+    let block = expr_at(in ast, f.body);
+    if !scalar_type(in ast, f.result)
+        || row.tail != none()
+        || (!sampled && list_len(in ast, row.instances) != 1)
+        || block.kind != EX_BLOCK
+    {
+        return Option::None;
+    }
+    if ast.names.lookup(in PROGRESS_OPERATION).is_some() {
+        for i in 0..ast.exprs.len() {
+            let e = expr_at(in ast, wrapping_u32(i));
+            if e.start >= block.start
+                && e.end <= block.end
+                && e.kind == EX_NAME
+                && symbol_eq(in ast, e.a, in PROGRESS_OPERATION)
+            {
+                let marker = named_point(in ast, block)?;
+                return Option::Some(ProgressPoint::AtMarker(marker));
+            }
+        }
+    }
+    Option::Some(ProgressPoint::OnReturn)
+}
+
+fn named_point(in ast: Ast, block: ExprNode) -> Option[ProgressMarker] {
+    let mut id = block.b;
+    let n = list_len(in ast, block.a);
+    if id == none() || expr_at(in ast, id).kind != EX_CALL {
+        if n == 0 {
+            return Option::None;
+        }
+        if id != none() {
+            let ret = expr_at(in ast, id);
+            if ret.kind != EX_NAME
+                && ret.kind != EX_LITERAL
+                && !(ret.kind == EX_TUPLE && list_len(in ast, ret.a) == 0)
+            {
+                return Option::None;
+            }
+        }
+        let last = stmt_at(in ast, list_at(in ast, block.a, n -% 1));
+        if last.kind != STMT_EXPR {
+            return Option::None;
+        }
+        id = last.value;
+    }
+    let call = expr_at(in ast, id);
+    if call.kind != EX_CALL || list_len(in ast, call.c) != 1 {
+        return Option::None;
+    }
+    let callee = expr_at(in ast, call.a);
+    if callee.kind != EX_NAME || !symbol_eq(in ast, callee.a, in PROGRESS_OPERATION) {
+        return Option::None;
+    }
+    let arg = expr_at(in ast, arg_at(in ast, list_at(in ast, call.c, 0)).expr);
+    if arg.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, arg.a);
+    let name = wrapping_u32(lit.bits);
+    if lit.kind != LIT_STRING || symbol_eq(in ast, name, in "") {
+        return Option::None;
+    }
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.start >= block.start
+            && e.end <= block.end
+            && (e.kind == EX_RETURN
+                || e.kind == EX_TRY
+                || (e.kind == EX_NAME && e.a == callee.a && e.start != callee.start))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(ProgressMarker { start: call.start, end: call.end, name })
+}
+
+pub fn linear_batch(in ast: Ast, f: FnNode) -> Option[LinearBatch] {
+    if !harness_entry(in ast, f) {
+        return Option::None;
+    }
+    let result = type_at(in ast, f.result);
+    let block = expr_at(in ast, f.body);
+    if result.kind != TYPE_NAMED
+        || !symbol_eq(in ast, result.a, in SAMPLE_TYPE)
+        || block.kind != EX_BLOCK
+        || list_len(in ast, block.a) != 0
+        || block.b == none()
+    {
+        return Option::None;
+    }
+    let call = expr_at(in ast, block.b);
+    if call.kind != EX_CALL {
+        return Option::None;
+    }
+    let callee = expr_at(in ast, call.a);
+    let arity = list_len(in ast, call.c);
+    if callee.kind != EX_NAME
+        || !symbol_eq(in ast, callee.a, in BATCH_OPERATION)
+        || (arity != BATCH_ARGUMENTS && arity != WITH_TEARDOWN)
+    {
+        return Option::None;
+    }
+    let setup = batch_closure(in ast, call.c, 0, SETUP_PARAMETERS)?;
+    let parameters = expr_at(in ast, setup).a;
+    if param_at(in ast, list_at(in ast, parameters, 0)).pass % EXPLICIT_PASS_BASE != TyPass::In
+        || param_at(in ast, list_at(in ast, parameters, 1)).pass % EXPLICIT_PASS_BASE != TyPass::In
+    {
+        return Option::None;
+    }
+    let body = batch_closure(in ast, call.c, 1, 1)?;
+    let name = sink_type(in ast, body)?;
+    let mut teardown = none();
+    if arity == WITH_TEARDOWN {
+        teardown = batch_closure(in ast, call.c, BATCH_ARGUMENTS, 1)?;
+        if sink_type(in ast, teardown)? != name {
+            return Option::None;
+        }
+    }
+    for i in 0..ast.adts.len() {
+        let item = wrapping_u32(i);
+        let d = adt_at(in ast, item);
+        if d.name == name && d.mode == LINEAR_AST_MODE && list_len(in ast, d.generics) == 0 {
+            return Option::Some(LinearBatch { item, setup, body, teardown });
+        }
+    }
+    Option::None
+}
+
+pub fn needs_harness(in ast: Ast) -> bool {
+    if ast.names.lookup(in BENCH_MARK).is_none() || ast.names.lookup(in HARNESS).is_none() {
+        return false;
+    }
+    for i in 0..ast.effect_decls.len() {
+        if symbol_eq(in ast, effect_decl_at(in ast, wrapping_u32(i)).name, in HARNESS) {
+            return false;
+        }
+    }
+    for i in 0..ast.fns.len() {
+        if harness_entry(in ast, fn_node_at(in ast, wrapping_u32(i))) {
+            return true;
+        }
+    }
+    false
+}
+
+// In a standalone kernel the ambient handler asks for an observation,
+// so discard the affine output at the lexical boundary. A wildcard here
+// is checked like a source wildcard: returning another obligation without
+// discharging it is an error. Keep the spans of both closures intact.
+fn observed_result(inout ast: Ast, id: u32) {
+    let mut closure = expr_at(in ast, id);
+    let body = expr_at(in ast, closure.e);
+    let pat = ast.pats.alloc(PatNode {
+        kind: PAT_WILD,
+        start: body.start,
+        end: body.end,
+        a: none(),
+        b: none(),
+        c: none(),
+    })
+        .raw();
+    let row = ast.stmts
+        .alloc(StmtNode { kind: STMT_LET, pat, ty: none(), value: closure.e, mutable: false })
+        .raw();
+    let statements = singleton(inout ast, row);
+    closure.e = ast.exprs
+        .alloc(ExprNode {
+            kind: EX_BLOCK,
+            start: body.start,
+            end: body.end,
+            a: statements,
+            b: none(),
+            c: none(),
+            d: 0,
+            e: none(),
+        })
+        .raw();
+    ast.exprs.set(idx_from_raw[ExprNode](id), closure);
+}
+
+fn provide_types(inout ast: Ast, f: FnNode, input: u32, output: u32) {
+    let row = effects_at(in ast, f.effects);
+    for i in 0..list_len(in ast, row.instances) {
+        let id = list_at(in ast, row.instances, i);
+        let mut node = effect_node_at(in ast, id);
+        if symbol_eq(in ast, node.name, in HARNESS) && list_len(in ast, node.args) == 0 {
+            let first = ast.pool.len();
+            ast.pool.push(input);
+            ast.pool.push(output);
+            node.args = finish_list(inout ast, first);
+            ast.effect_nodes.set(idx_from_raw[EffectNode](id), node);
+        }
+    }
+}
+
+pub fn defines(in ast: Ast, in name: Str) -> bool {
+    for i in 0..ast.adts.len() {
+        if symbol_eq(in ast, adt_at(in ast, wrapping_u32(i)).name, in name) {
+            return true;
+        }
+    }
+    false
+}
+
+pub const CAP_DECL: Str = "copy struct RegionCap { capacity: u64, used: u64 }\n";
+
+// The standalone prelude has the same signature as the Loom package.
+// An explicitly imported or declared BenchHarness takes precedence.
+pub fn prepare_harness(inout ast: Ast) -> String {
+    let mut declaration = String::new();
+    let unit = ast.types.alloc(TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 }).raw();
+    let mut batched = false;
+    for i in 0..ast.fns.len() {
+        let f = fn_node_at(in ast, wrapping_u32(i));
+        if let Option::Some(spec) = linear_batch(in ast, f) {
+            batched = true;
+            let params = expr_at(in ast, spec.body).a;
+            let ty = param_at(in ast, list_at(in ast, params, 0)).ty;
+            observed_result(inout ast, spec.body);
+            provide_types(inout ast, f, ty, unit);
+            if spec.teardown != none() {
+                let call = expr_at(in ast, expr_at(in ast, f.body).b);
+                let mut name = expr_at(in ast, call.a);
+                name.a = ast.names.intern(in "BenchHarness::iter_linear_with_teardown").id();
+                ast.exprs.set(idx_from_raw[ExprNode](call.a), name);
+            }
+        }
+    }
+    if batched {
+        // The effect declaration is shared by all the entries. A sibling
+        // that only observes progress (or borrows a sample) carries no
+        // linear payload. Leave explicit or already specialized arguments
+        // alone so that each transaction keeps its own ticket type.
+        for i in 0..ast.fns.len() {
+            let f = fn_node_at(in ast, wrapping_u32(i));
+            if harness_entry(in ast, f) {
+                provide_types(inout ast, f, unit, unit);
+            }
+        }
+        if !defines(in ast, in CAP_TYPE) {
+            declaration.push_str(in CAP_DECL);
+        }
+        if !defines(in ast, in SAMPLE_TYPE) {
+            declaration.push_str(
+                in "wire struct PmuSampleWire { ref_cycles: u64le, instructions_retired: u64le, l1d_read_misses: u64le, llc_misses: u64le, branch_mispredicts: u64le, simd_vec_uops_retired: u64le, arena_bump_bytes: u64le, tma_backend_bound_slots_bp: u32le, icache_rand_offset_bytes: u32le }\n"
+            );
+        }
+        declaration.push_str(in "linear effect BenchHarness[In: mod linear, Out: mod affine] {\n");
+        declaration.push_str(
+            in "fn iter_linear_batched(setup: fn(in RegionCap, usize) -> In, body: fn(sink In) -> Out) -> PmuSampleWire;\n"
+        );
+        declaration.push_str(
+            in "fn iter_linear_with_teardown(setup: fn(in RegionCap, usize) -> In, body: fn(sink In) -> Out, teardown: fn(sink In) -> Unit) -> PmuSampleWire;\n"
+        );
+    } else {
+        declaration.push_str(in "linear effect BenchHarness {\n");
+    }
+    declaration.push_str(in "fn causal_progress_point(in point_name: Str) -> Unit;\n}");
+    declaration
+}

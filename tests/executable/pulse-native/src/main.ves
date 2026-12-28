@@ -43,11 +43,14 @@ use @vesper/pulse-native::{
     Incomplete,
     NativeRuntime,
     NoReaper,
+    ProfileError,
     Reap,
     ReapToken,
     Reaper,
     Request,
     Retained,
+    ShardClock,
+    ShardError,
     escrow_admit,
     escrow_reap_read,
     escrow_reap_write,
@@ -76,7 +79,9 @@ use @vesper/pulse-native::{
     runtime_spawn_unscoped,
     runtime_take_retained,
     runtime_tick,
+    runtime_tick_profiled,
     runtime_with_escrow,
+    worker_shard,
 };
 use self::sys::replay_host::{address_of, handle_of, open};
 
@@ -1084,9 +1089,206 @@ fn moved_park_fault(op: u64, file: Option[u64]) -> bool
     ok
 }
 
+struct TickClock {
+    ns: u64,
+    step: u64,
+}
+
+impl ShardClock[[]] for TickClock {
+    fn now(inout self) -> Option[u64] {
+        let t = self.ns;
+        self.ns = t +% self.step;
+        Option::Some(t)
+    }
+}
+
+// Two real continuations on one worker. The target can run through
+// its yield while the older sibling is parked. Polling again just
+// before the deadline must neither consume the event nor charge twice.
+fn profiled_yield(cancel: bool) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let mut shard = match worker_shard(1, 50) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => return false,
+    };
+    let mut driver = Scripted { inject: Option::None, accepted: 0 };
+    let mut reaper = NoReaper {};
+    let first = scripted_fiber(inout rt, YIELDS_ONCE);
+    let target = runtime_spawn(inout rt, first, Option::None);
+    let second = scripted_fiber(inout rt, PROGRAM_COMPLETES);
+    let sibling = runtime_spawn(inout rt, second, Option::None);
+    let mut clock = TickClock { ns: 0, step: 20 };
+    let mut ok = true;
+    for i in 0..2 {
+        if i == 1 {
+            clock.ns = 40;
+            clock.step = 4;
+        }
+        let tick = runtime_tick_profiled(
+            inout rt,
+            inout driver,
+            inout reaper,
+            inout shard,
+            target,
+            inout clock,
+        );
+        ok = ok && match tick {
+            Result::Ok(t) => t.ran && t.resumed == Option::Some(target),
+            Result::Err(_) => false,
+        };
+    }
+    clock.step = 0;
+    for time in 49..52 {
+        clock.ns = time;
+        let tick = runtime_tick_profiled(
+            inout rt,
+            inout driver,
+            inout reaper,
+            inout shard,
+            target,
+            inout clock,
+        );
+        ok = ok && match tick {
+            Result::Ok(t) =>
+                !t.ran && t.resumed.is_none() && t.next_deadline_ns == Option::Some(52),
+            Result::Err(_) => false,
+        };
+    }
+    if cancel {
+        let _ = runtime_cancel(inout rt, inout driver);
+    } else {
+        clock.ns = 52;
+    }
+    let last = runtime_tick_profiled(
+        inout rt,
+        inout driver,
+        inout reaper,
+        inout shard,
+        target,
+        inout clock,
+    );
+    ok = ok && match last {
+        Result::Ok(t) => t.ran && t.resumed == Option::Some(sibling),
+        Result::Err(_) => false,
+    };
+    let counts = shard.counts();
+    ok = ok
+        && counts.active == 0
+        && counts.visits == 2
+        && counts.virtual_delay_ns == 12
+        && counts.sibling_delay_ns == 12
+        && runtime_live(in rt).is_empty();
+    runtime_close(sink rt);
+    ok
+}
+
+struct OpeningClock {
+    next: Option[u64],
+    edge: Option[u64],
+}
+
+impl ShardClock[[]] for OpeningClock {
+    fn now(inout self) -> Option[u64] {
+        let value = self.next;
+        self.next = self.edge;
+        value
+    }
+}
+
+// While the sibling is deferred, the target is second in the ready
+// queue. A missing or regressing start clock must restore that position.
+// An unprofiled tick can then finish the sibling before the target.
+fn failed_opening_edge() -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let mut shard = match worker_shard(2, 50) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return false,
+    };
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => return false,
+    };
+    let mut driver = Scripted { inject: Option::None, accepted: 0 };
+    let mut reaper = NoReaper {};
+    let first = scripted_fiber(inout rt, YIELDS_ONCE);
+    let target = runtime_spawn(inout rt, first, Option::None);
+    let second = scripted_fiber(inout rt, PROGRAM_COMPLETES);
+    let sibling = runtime_spawn(inout rt, second, Option::None);
+    let mut clock = TickClock { ns: 0, step: 20 };
+    let initial = runtime_tick_profiled(
+        inout rt,
+        inout driver,
+        inout reaper,
+        inout shard,
+        target,
+        inout clock,
+    );
+    let mut ok = match initial {
+        Result::Ok(t) => t.resumed == Option::Some(target),
+        _ => false,
+    };
+    let mut bad = OpeningClock { next: Option::Some(40), edge: Option::None };
+    let absent = runtime_tick_profiled(
+        inout rt,
+        inout driver,
+        inout reaper,
+        inout shard,
+        target,
+        inout bad,
+    );
+    ok = ok && match absent {
+        Result::Err(ProfileError::ClockUnavailable) => true,
+        _ => false,
+    };
+    bad.next = Option::Some(41);
+    bad.edge = Option::Some(40);
+    let backwards = runtime_tick_profiled(
+        inout rt,
+        inout driver,
+        inout reaper,
+        inout shard,
+        target,
+        inout bad,
+    );
+    ok = ok && match backwards {
+        Result::Err(ProfileError::Shard(ShardError::ClockRegression)) => true,
+        _ => false,
+    };
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    ok = ok && shard.counts().visits == 1 && runtime_live(in rt).len() == 1;
+    let last = runtime_tick_profiled(
+        inout rt,
+        inout driver,
+        inout reaper,
+        inout shard,
+        target,
+        inout clock,
+    );
+    ok = ok && match last {
+        Result::Ok(t) => t.resumed == Option::Some(target),
+        _ => false,
+    };
+    let counts = shard.counts();
+    ok = ok
+        && counts.active == 0
+        && counts.visits == 2
+        && counts.virtual_delay_ns == 20
+        && shard.participant(sibling).is_none()
+        && runtime_live(in rt).is_empty();
+    runtime_close(sink rt);
+    ok
+}
+
 fn scripted_faults(regular: u64) -> bool
     eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
-    retained_fault()
+    profiled_yield(false)
+        && profiled_yield(true)
+        && failed_opening_edge()
+        && retained_fault()
         && unscoped_fault()
         && foreign_completion()
         && leased_fault()

@@ -4,6 +4,7 @@
 // linear continuation is live, and a host needs both. Callbacks use host error
 // IDs, so error formatting and native resources stay outside the timed interval.
 use @vesper/bench::{PortError, Sample, fold_epoch, layout_offset_bytes, validate_config};
+use @vesper/bench::plan::code_offsets;
 use @vesper/bench::stats::Limit;
 use @vesper/tool-bench-kit::{Arm, Completion, Config, Failure, Invocation, Report};
 
@@ -11,12 +12,20 @@ const WINDOWS: u64 = 4;
 pub const LAST_WINDOW: u64 = 3;
 pub const FIRST_CANDIDATE: u64 = 1;
 pub const SECOND_CANDIDATE: u64 = 2;
+// The windows of one epoch that run the candidate.
+pub const CANDIDATE_WINDOWS: u64 = 2;
 // The arms change places in every second epoch (B/A/A/B), so a cost that
 // belongs to a window's place in the epoch falls on both arms equally.
 const SWAP_PERIOD: u64 = 2;
 
 fn arms_swapped(epoch: u64) -> bool {
     epoch % SWAP_PERIOD == 1
+}
+
+// Whether the window at `position` of `epoch` runs the candidate.
+pub fn candidate_window(epoch: u64, position: u64) -> bool {
+    let outer = position == 0 || position == LAST_WINDOW;
+    outer == arms_swapped(epoch)
 }
 
 // The sample of one epoch's four windows, given in the order they ran.
@@ -103,6 +112,22 @@ pub fn run_abba[H: WindowHost](inout host: H, config: Config) -> Result[Report, 
         Ffi[KpcSys],
         Fail[PortError]
     ] {
+    run_scheduled(inout host, config, 0)
+}
+
+pub fn run_scheduled[H: WindowHost](
+    inout host: H,
+    config: Config,
+    pages: u64,
+) -> Result[Report, Failure]
+    eff [
+        Ffi[StdProcess],
+        Ffi[BenchImage],
+        Ffi[perf_sys],
+        Ffi[pmc_sys],
+        Ffi[KpcSys],
+        Fail[PortError]
+    ] {
     let calls = validate_config(
         config.epochs,
         config.warmup_epochs,
@@ -114,19 +139,29 @@ pub fn run_abba[H: WindowHost](inout host: H, config: Config) -> Result[Report, 
     let epochs = widen_u64(config.epochs);
     let count = widen_u64(config.operations_per_window);
     let total = warmup +% epochs;
-    let mut pairs = ChunkSeq::new[Sample]();
+    let mut pairs = ChunkSeq::with_capacity[Sample](epochs);
+    let offsets = code_offsets(config.layout_seed, pages);
+    let mut next_layout: u64 = 0;
+    let mut windows = ChunkSeq::with_capacity[Completion](total *% WINDOWS);
     let start = host.now();
-    let mut windows = ChunkSeq::new[Completion]();
     for epoch in 0..total {
-        let offset = layout_offset_bytes(config.layout_seed, epoch);
+        let offset = if offsets.is_empty() {
+            layout_offset_bytes(config.layout_seed, epoch)
+        } else {
+            let selected = offsets.try_get(next_layout).unwrap_or(0);
+            next_layout = next_layout +% 1;
+            if next_layout == offsets.len() {
+                next_layout = 0;
+            }
+            selected
+        };
         let mut times: [u64; 4] = [0, 0, 0, 0];
         for position in 0..WINDOWS {
             check_budget(inout host, start, config.max_elapsed_nanos);
-            let outer = position == 0 || position == LAST_WINDOW;
-            let arm = if outer != arms_swapped(epoch) {
-                Arm::Baseline
-            } else {
+            let arm = if candidate_window(epoch, position) {
                 Arm::Candidate
+            } else {
+                Arm::Baseline
             };
             let inv = Invocation {
                 arm,

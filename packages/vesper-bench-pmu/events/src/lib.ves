@@ -5,10 +5,10 @@
 use @vesper-std/unicode::utf8::{byte_len, code_point, decode_at};
 
 const PAGE_USER_RDPMC: u64 = 4;
-const PAGE_ARM_CYCLE_INDEX: u32 = 32;
+pub const PAGE_ARM_CYCLE_INDEX: u32 = 32;
 const PAGE_COUNTER_BITS: u16 = 64;
-const PAGE_NOT_PERMITTED: u32 = 1;
-const PAGE_NOT_SCHEDULED: u32 = 2;
+pub const PAGE_NOT_PERMITTED: u32 = 1;
+pub const PAGE_NOT_SCHEDULED: u32 = 2;
 const PAGE_INVALID: u32 = 3;
 
 // Validate before issuing a hardware instruction. Linux indexes counters from one.
@@ -32,6 +32,108 @@ pub fn pmu_page_count(offset: u64, raw: u64, width: u16) -> u64 {
     let shift = wrapping_u32(widen_u64(PAGE_COUNTER_BITS) -% widen_u64(width));
     let shifted = wrapping_shl_u64(raw, shift);
     offset +% wrapping_u64(wrapping_shr_i64(wrapping_i64(shifted), shift))
+}
+
+// `struct perf_event_mmap_page` offsets and bits (include/uapi/linux/perf_event.h).
+pub const PAGE_LOCK: u64 = 8;
+pub const PAGE_INDEX: u64 = 12;
+pub const PAGE_OFFSET: u64 = 16;
+pub const PAGE_TIME_ENABLED: u64 = 24;
+pub const PAGE_TIME_RUNNING: u64 = 32;
+pub const PAGE_CAPABILITIES: u64 = 40;
+pub const PAGE_WIDTH: u64 = 48;
+pub const PAGE_HEAD_BYTES: u64 = 56;
+// The lock's low bit: set while the kernel is updating the page.
+pub const PAGE_LOCK_WRITING: u32 = 1;
+pub const PAGE_CONTENDED: u32 = 4;
+
+pub copy struct PageReading {
+    // 0 = ok, 1 = RdpmcNotPermitted, 2 = NotScheduled, 3 = InvalidMetadata, 4 = Contended
+    pub status: u32,
+    pub count: u64,
+    pub time_enabled: u64,
+    pub time_running: u64,
+}
+
+pub fn page_failed(status: u32) -> PageReading {
+    PageReading { status, count: 0, time_enabled: 0, time_running: 0 }
+}
+
+// Decode a single perf header with an already sampled counter. Even
+// matching lock words are insufficient when the writer bit is set.
+// The live provider also fences the counter instruction between reads.
+pub fn read_perf_page_once(in page: Slice[u8], raw_pmc: u64, is_aarch64: bool) -> PageReading {
+    if page.len() < PAGE_HEAD_BYTES {
+        return page_failed(PAGE_INVALID);
+    }
+    let first: Option[u32] = page.try_atomic_load_u32(PAGE_LOCK, MemoryOrder::Acquire);
+    let seq = match first {
+        Option::Some(value) => value,
+        Option::None => return page_failed(PAGE_INVALID),
+    };
+    if (seq & PAGE_LOCK_WRITING) != 0 {
+        return page_failed(PAGE_CONTENDED);
+    }
+    let caps = page.try_read_u64_le(PAGE_CAPABILITIES).unwrap_or(0);
+    let index = page.try_read_u32_le(PAGE_INDEX).unwrap_or(0);
+    let width = page.try_read_u16_le(PAGE_WIDTH).unwrap_or(0);
+    let offset = page.try_read_u64_le(PAGE_OFFSET).unwrap_or(0);
+    let enabled = page.try_read_u64_le(PAGE_TIME_ENABLED).unwrap_or(0);
+    let running = page.try_read_u64_le(PAGE_TIME_RUNNING).unwrap_or(0);
+    let last: Option[u32] = page.try_atomic_load_u32(PAGE_LOCK, MemoryOrder::Acquire);
+    let seq2 = match last {
+        Option::Some(value) => value,
+        Option::None => return page_failed(PAGE_INVALID),
+    };
+    if seq != seq2 {
+        return page_failed(PAGE_CONTENDED);
+    }
+    let status = pmu_page_status(caps, index, width, is_aarch64);
+    if status != 0 {
+        return page_failed(status);
+    }
+    let count = pmu_page_count(offset, raw_pmc, width);
+    PageReading { status: 0, count, time_enabled: enabled, time_running: running }
+}
+
+test {
+    fn test_page_requires_a_stable_even_lock() -> bool {
+        let mut page = ChunkSeq::new[u8]();
+        page.resize(PAGE_HEAD_BYTES, 0);
+        let _ = page.try_write_u64_le(PAGE_CAPABILITIES, PAGE_USER_RDPMC);
+        let _ = page.try_write_u32_le(PAGE_INDEX, 1);
+        let _ = page.try_write_u16_le(PAGE_WIDTH, 48);
+        let _ = page.try_write_u64_le(PAGE_OFFSET, 17);
+        let _ = page.try_write_u64_le(PAGE_TIME_ENABLED, 23);
+        let _ = page.try_write_u64_le(PAGE_TIME_RUNNING, 21);
+        let _ = page.try_write_u32_le(PAGE_LOCK, 3);
+        let pending = read_perf_page_once(in page.as_slice(), 2, false);
+        let _ = page.try_write_u32_le(PAGE_LOCK, 4);
+        let ready = read_perf_page_once(in page.as_slice(), 2, false);
+        let short = read_perf_page_once(in page[0..PAGE_HEAD_BYTES -% 1], 2, false);
+        pending.status == PAGE_CONTENDED
+            && pending.count == 0
+            && pending.time_enabled == 0
+            && pending.time_running == 0
+            && ready.status == 0
+            && ready.count == 19
+            && ready.time_enabled == 23
+            && ready.time_running == 21
+            && short.status == PAGE_INVALID
+    }
+
+    fn test_page_requires_an_aligned_lock_address() -> bool {
+        let mut page = ChunkSeq::new[u8]();
+        page.resize(PAGE_HEAD_BYTES +% 1, 0);
+        let _ = page.try_write_u32_le(PAGE_LOCK, 4);
+        let shifted = page[1..page.len()];
+        let reading = read_perf_page_once(in shifted, 1, false);
+        let realigned: Option[u32] = shifted.try_atomic_load_u32(
+            PAGE_LOCK -% 1,
+            MemoryOrder::Acquire,
+        );
+        reading.status == PAGE_INVALID && reading.count == 0 && realigned == Option::Some(4)
+    }
 }
 
 const PERF_TYPE_HARDWARE: u32 = 0;

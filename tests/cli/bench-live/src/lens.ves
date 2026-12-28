@@ -1,6 +1,7 @@
 // The benchmark code lens: `vesper lsp` offers "Run benchmark" on a kernel, runs it with the
 // compiler under test (`VESPER_LENS_COMPILER`) and then shows what it measured in the lens title.
 // The session is driven frame by frame, because the server's answers depend on the ones before.
+use @vesper-std/sugar::guard;
 use @vesper-test/blackbox::{
     BlackBoxProc,
     end_input,
@@ -40,6 +41,10 @@ const LENS_SOURCE: Str = "// \u{1F600}\r\nfn helper(x:u64)->u64{x}\r\nfn kernel(
 const KERNEL_LINE: u64 = 2;
 const UNRUN_TITLE: Str = "Run benchmark";
 const ENVIRONMENT_NAME: Str = "VESPER_LENS_COMPILER=";
+const INPUT_ENVIRONMENT: Str = " VESPER_LENS_BENCH_INPUT=";
+const SAMPLE_FILE: Str = "lens.bin";
+const SAMPLE_DATA: Str = "abacada";
+const SAMPLE_EPOCHS: u64 = 8;
 const SOURCE_FILE: Str = "lens.ves";
 const NOT_FOUND: u64 = 18446744073709551615;
 const NO_INPUT: Str = "";
@@ -61,11 +66,13 @@ fn did_open(in text: Str) -> String {
     message
 }
 
-fn did_change(in text: Str) -> String {
+fn did_change(in text: Str, version: u64) -> String {
     let mut message = String::new();
     message.push_str(
-        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":2},\"contentChanges\":[{\"text\":\""
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"untitled:unsaved benchmark\",\"version\":"
     );
+    message.push_str(in number_text(version).as_str());
+    message.push_str(in "},\"contentChanges\":[{\"text\":\"");
     message.push_str(in text);
     message.push_str(in "\"}]}}");
     message
@@ -198,7 +205,15 @@ fn measured_title(in data: Doc) -> String {
     let mut title = String::new();
     title.push_str(in "Benchmark: ");
     title.push_str(in number_text(per_call).as_str());
-    title.push_str(in " ns/op (rerun)");
+    if is_str(in data, in "result.contract.status", in "pass") {
+        title.push_str(in " ns/op · ");
+        title.push_str(in number_text(SAMPLE_DATA.len()).as_str());
+        title.push_str(in " B · gates passed (rerun)");
+    } else if is_str(in data, in "result.contract.status", in "fail") {
+        title.push_str(in " ns/op · gate failed (rerun)");
+    } else {
+        title.push_str(in " ns/op (rerun)");
+    }
     title
 }
 
@@ -223,7 +238,7 @@ fn session(
     in source_digest: Doc,
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     let escaped = "// \\ud83d\\ude00\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(42)}";
-    let changed = "// \\ud83d\\ude00\\r\\nfn helper(x:u64)->u64{x}\\r\\nfn kernel()->u64{helper(43)}";
+    let changed = "// \\ud83d\\ude00\\r\\nfn helper(x:u64)->u64{x}\\r\\n@bench(expect_vectorized = true) fn kernel()->u64 eff [BenchHarness] {helper(43)}";
     let mut ok = send(inout proc, in INITIALIZE);
     let initialized = next(inout proc);
     ok = ok && check(offers_command(in initialized), in "lens command offered");
@@ -274,7 +289,7 @@ fn session(
             lens_titled(in second, in measured_title(in reply).as_str()),
             in "lens after a run",
         );
-    ok = ok && send(inout proc, in did_change(in changed).as_str());
+    ok = ok && send(inout proc, in did_change(in changed, 2).as_str());
     let edited = next(inout proc);
     ok = ok
         && check(
@@ -285,6 +300,64 @@ fn session(
     ok = ok && send(inout proc, in code_lens(5).as_str());
     let third = next(inout proc);
     ok = ok && check(lens_titled(in third, in UNRUN_TITLE), in "lens after an edit");
+    // A gate failure is a valid result for this exact version. It must
+    // replace the old timing even though the bench process exits nonzero.
+    let selected = benchmark_lens(in third);
+    ok = ok && send(inout proc, in execute_command(in third, selected).as_str());
+    let rejected = next(inout proc);
+    ok = ok
+        && check(is_str(in rejected, in "result.contract.status", in "fail"), in "gate verdict");
+    let refresh_after_edit = next(inout proc);
+    ok = ok
+        && check(
+            is_str(in refresh_after_edit, in "method", in "workspace/codeLens/refresh"),
+            in "gate refresh",
+        );
+    ok = ok && send(inout proc, in code_lens(7).as_str());
+    let updated = next(inout proc);
+    ok = ok
+        && check(
+            lens_titled(in updated, in measured_title(in rejected).as_str()),
+            in "failed gate in lens title",
+        );
+    // This version needs an editor-supplied sample and more than the
+    // ordinary six Lens epochs. The earlier scalar versions use neither.
+    let bytes = "// A\\r\\n// B\\r\\n@bench(zero_alloc=true,stabilizer_pages=8) fn kernel(in sample: AlignedSlice[u8,64])->u64 eff [BenchHarness] { let data = black_box(sample.as_bytes()); data.len() }";
+    ok = ok && send(inout proc, in did_change(in bytes, 3).as_str());
+    let retyped = next(inout proc);
+    ok = ok
+        && check(
+            has(in retyped, in "params.diagnostics")
+                && length(in retyped, in "params.diagnostics") == 0,
+            in "sample kernel checks",
+        );
+    ok = ok && send(inout proc, in code_lens(8).as_str());
+    let fourth = next(inout proc);
+    ok = ok && check(lens_titled(in fourth, in UNRUN_TITLE), in "sample kernel offered");
+    let sample_entry = benchmark_lens(in fourth);
+    ok = ok && send(inout proc, in execute_command(in fourth, sample_entry).as_str());
+    let sampled = next(inout proc);
+    ok = ok
+        && check(
+            is_str(in sampled, in "result.contract.status", in "pass")
+                && is_u64(in sampled, in "result.input.bytes_per_call", SAMPLE_DATA.len())
+                && is_u64(in sampled, in "result.code_layout.distinct_offsets", SAMPLE_EPOCHS)
+                && length(in sampled, in "result.pairs") == SAMPLE_EPOCHS,
+            in "sample and layout coverage",
+        );
+    let sample_refresh = next(inout proc);
+    ok = ok
+        && check(
+            is_str(in sample_refresh, in "method", in "workspace/codeLens/refresh"),
+            in "sample refresh",
+        );
+    ok = ok && send(inout proc, in code_lens(9).as_str());
+    let refreshed = next(inout proc);
+    ok = ok
+        && check(
+            lens_titled(in refreshed, in measured_title(in sampled).as_str()),
+            in "sample size and gate verdict in title",
+        );
     ok = ok && send(inout proc, in SHUTDOWN);
     let closing = next(inout proc);
     ok = ok && check(is_u64(in closing, in "id", 6), in "shutdown answered");
@@ -296,25 +369,34 @@ fn session(
 pub fn lens_measures(in compiler: Str, in dir: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     // The digest of the source the server is shown, from a run of the compiler on the same bytes.
-    let wrote = put(in dir, in SOURCE_FILE, in LENS_SOURCE);
-    let digest = match run_words(
+    let wrote = put(in dir, in SOURCE_FILE, in LENS_SOURCE)
+        && put(in dir, in SAMPLE_FILE, in SAMPLE_DATA);
+    guard let Option::Some(digest) = run_words(
         in compiler,
         in dir,
         in "bench lens.ves --entry kernel --samples 1 --warmup 0 --iterations 1 --json",
         in NO_ENVIRONMENT,
         in NO_INPUT.as_bytes(),
-    ) {
-        Option::Some(output) => output,
-        Option::None => return false,
+    ) else {
+        return false;
     };
     let reference = parse(in digest.stdout_bytes.as_slice());
     let mut environment = String::new();
     environment.push_str(in ENVIRONMENT_NAME);
     environment.push_str(in compiler);
-    let mut proc = match start_words(in compiler, in dir, in "lsp", in environment.as_str()) {
-        Option::Some(proc) => proc,
-        Option::None => return false,
+    environment.push_str(in INPUT_ENVIRONMENT);
+    environment.push_str(in dir);
+    environment.push_str(in "/");
+    environment.push_str(in SAMPLE_FILE);
+    guard let Option::Some(process) = start_words(
+        in compiler,
+        in dir,
+        in "lsp",
+        in environment.as_str(),
+    ) else {
+        return false;
     };
+    let mut proc = process;
     let held = session(inout proc, in reference);
     end_input(inout proc);
     match finish(sink proc) {
