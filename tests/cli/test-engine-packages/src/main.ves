@@ -2,8 +2,11 @@
 // module declares a sugar, another uses it, and the declaring module's test has a `@case` row. The
 // run must pass. The same run with an option the engine does not take must be refused and, with
 // $VESPER_DECLINE_WHY set, say why. A run of tests/fixtures/test_engine_expect, which tests a private
-// item and holds two `expect_error` tests and a `@case` row, must report all four and fail the one
-// whose function checks clean.
+// item and holds three `expect_error` tests, one in a one-line block, and a `@case` row, must report
+// all five and fail the one whose function checks clean. A run of tests/fixtures/test_engine_asm
+// must run the test that reaches no `.vasm` routine in the evaluator and build the one that does.
+// The run of tests/fixtures/test_engine_suites, which `--no-cache` keeps to its unit tests, must say
+// that its suite of `@case` rows did not run.
 use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, write_stderr};
 use @vesper-test/blackbox::{
@@ -27,9 +30,16 @@ const TIMEOUT_MS: u64 = 300000;
 const CAPTURE_BYTES: u64 = 1048576;
 const PACKAGE: Str = "/tests/fixtures/test_engine_sugar";
 const EXPECT_PACKAGE: Str = "/tests/fixtures/test_engine_expect";
+const ASSEMBLY_PACKAGE: Str = "/tests/fixtures/test_engine_asm";
+const SUITES_PACKAGE: Str = "/tests/fixtures/test_engine_suites";
+// What the run of `ASSEMBLY_PACKAGE` must say.
+const EVALUATED_TEST: Str = "PASS test_without_the_routine (ok) [evaluator]";
+const BUILT_TEST: Str = "PASS test_through_the_routine (ok) [native]";
+// What the run of `SUITES_PACKAGE` says of its suite.
+const SKIPPED_SUITES: Str = "the suites in tests/ did not run";
 // What the run of `EXPECT_PACKAGE` must say.
 const EXPECTED_FAILURE: Str = "expected E0101, but the function checks clean";
-const EXPECTED_SUMMARY: Str = "tests: 3 passed, 1 failed";
+const EXPECTED_SUMMARY: Str = "tests: 4 passed, 1 failed";
 const TEST_COMMAND: Str = "test";
 const NO_CACHE_FLAG: Str = "--no-cache";
 const UNSUPPORTED_FLAG: Str = "--link-search";
@@ -38,12 +48,15 @@ const EXPECTED_REASON: Str = "an option or path this engine does not take";
 const EXIT_PASSED: u64 = 0;
 const EXIT_FAILED: u64 = 1;
 
-// What a run answered: its exit code, whether its error output gives the reason for a refusal, and
-// whether its report holds the expected failure and summary.
+// What a run answered: its exit code, whether its error output gives the reason for a refusal or
+// says that the suites did not run, and whether its report holds the expected failure and summary or
+// both tests of the assembly package.
 copy struct Answer {
     code: i64,
     explained: bool,
     reported: bool,
+    skipped: bool,
+    built: bool,
 }
 
 fn say(in text: Str) eff [Ffi[StdFs]] {
@@ -111,10 +124,16 @@ fn answer(in compiler: Str, in package: Str, in extra: Str, in value: Str) -> Op
                 in captured.stderr_bytes.as_slice(),
                 in EXPECTED_REASON.as_bytes(),
             );
+            let skipped = contains(
+                in captured.stderr_bytes.as_slice(),
+                in SKIPPED_SUITES.as_bytes(),
+            );
             let report = captured.stdout_bytes.as_slice();
             let reported = contains(in report, in EXPECTED_FAILURE.as_bytes())
                 && contains(in report, in EXPECTED_SUMMARY.as_bytes());
-            Option::Some(Answer { code: status.code, explained, reported })
+            let built = contains(in report, in EVALUATED_TEST.as_bytes())
+                && contains(in report, in BUILT_TEST.as_bytes());
+            Option::Some(Answer { code: status.code, explained, reported, skipped, built })
         } else {
             Option::None
         },
@@ -169,6 +188,22 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::None => false,
     };
     failures = failures +% expect(reported, in "the report of the `expect_error` package");
+    let mut assembly = String::new();
+    assembly.push_str(in repo.as_str());
+    assembly.push_str(in ASSEMBLY_PACKAGE);
+    let built = match answer(in compiler.as_str(), in assembly.as_str(), in "", in "") {
+        Option::Some(ran) => ran.code == 0 && ran.built,
+        Option::None => false,
+    };
+    failures = failures +% expect(built, in "the tests of the assembly package");
+    let mut suites = String::new();
+    suites.push_str(in repo.as_str());
+    suites.push_str(in SUITES_PACKAGE);
+    let noted = match answer(in compiler.as_str(), in suites.as_str(), in "", in "") {
+        Option::Some(ran) => ran.code == 0 && ran.skipped,
+        Option::None => false,
+    };
+    failures = failures +% expect(noted, in "the note that a suite of `@case` rows did not run");
     if failures == 0 {
         EXIT_PASSED
     } else {
