@@ -1,11 +1,13 @@
 // The Fetch decoder gives each recorded reply its recorded answer: the same
 // records in every codec, the same hidden aborted transactions and the same
 // refusals of damaged batches. The Produce encoder writes the recorded batch
-// in each codec, and its records come back whole.
+// in each codec, and its records come back whole. A batch stamped with the
+// broker's append time gives its records that time.
 
 use @vesper/flux-client::{Fetched, client_fetch};
 use @vesper/flux-client::encode::records_batch;
 use @vesper/flux-codec-text::{digest, next_line, put_word, repeated, same};
+use @vesper/flux-records::batch_frame;
 use @vesper/flux-wire::KwErr;
 
 const WORD_BYTES: u64 = 8;
@@ -35,9 +37,17 @@ const CODECS: i64 = 5;
 // The round trip's records: an index as the key, three batch texts as the
 // value (null every thirteenth) and one header naming the index.
 const RECORDS: u64 = 2048;
+// The batches of the reply that the decoding limit cuts short.
+const COPIES: u64 = 3;
 const NULL_EVERY: u64 = 13;
 const VALUE_TEXTS: u64 = 3;
 const HEADER_NAME: Str = "trace";
+// The attributes of a batch stamped with the broker's append time, and the
+// times of its producer and its broker.
+const LOG_APPEND_TIME: i64 = 8;
+const PRODUCER_TIME: i64 = 1000;
+const APPEND_TIME: i64 = 5000;
+const NO_PRODUCER: i64 = -1;
 
 fn word_at(in bytes: Slice[u8], start: u64) -> u64 {
     let mut value: u64 = 0;
@@ -330,8 +340,105 @@ fn every_codec_round_trips() -> bool {
     at == text.len()
 }
 
+// What `fetched` holds: record bytes and the words that index them.
+fn held(in fetched: Fetched) -> u64 {
+    fetched.payload.len() +% (fetched.records.len() +% fetched.headers.len()) *% WORD_BYTES
+}
+
+// A reply of three copies of a batch, read with a limit that ends before the
+// second one and with one that ends inside it, gives the first batch whole and
+// the offset after it.
+fn stops_at_the_limit(codec: i64, in records: Packed) -> bool {
+    handle Fail[KwErr] in {
+        let batch = records_batch(
+            in records.data.as_slice(),
+            in records.meta.as_slice(),
+            in records.sizes.as_slice(),
+            codec,
+            0,
+            wrapping_i64(RECORDS -% 1),
+        );
+        let mut copies = ChunkSeq::new[u8]();
+        for _ in 0..COPIES {
+            copies.extend(in batch.as_slice());
+        }
+        let single = client_fetch(
+            in reply_of(in batch.as_slice()).as_slice(),
+            0,
+            MAX_DECODED,
+            false,
+        );
+        let reply = reply_of(in copies.as_slice());
+        let unlimited = client_fetch(in reply.as_slice(), 0, COPIES *% MAX_DECODED, false);
+        let batch_bytes = single.payload.len();
+        let before = client_fetch(in reply.as_slice(), 0, batch_bytes, false);
+        let inside = client_fetch(
+            in reply.as_slice(),
+            0,
+            held(in single) +% batch_bytes / 2,
+            false,
+        );
+        unlimited.records.len() == COPIES *% single.records.len()
+            && all_records(in before)
+            && (codec == 0 || all_records(in inside))
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn every_codec_stops_at_the_limit() -> bool {
+    let records = packed_records();
+    let mut all = true;
+    for codec in 0..CODECS {
+        all = stops_at_the_limit(codec, in records) && all;
+    }
+    all
+}
+
+// One record: its length, attributes, timestamp and offset deltas, no key, the
+// value "v" and no headers, the numbers as zigzag varints.
+fn one_record() -> ChunkSeq[u8] {
+    let mut record = ChunkSeq::new[u8]();
+    record.push(14);
+    record.push(0);
+    record.push(0);
+    record.push(0);
+    record.push(1);
+    record.push(2);
+    record.push(b'v');
+    record.push(0);
+    record
+}
+
+// The time of the record of a batch with `attributes`, as a Fetch reads it.
+fn record_time(attributes: i64) -> i64 {
+    let record = one_record();
+    handle Fail[KwErr] in {
+        let batch = batch_frame(
+            in record.as_slice(),
+            attributes,
+            1,
+            PRODUCER_TIME,
+            APPEND_TIME,
+            NO_PRODUCER,
+            NO_PRODUCER,
+            NO_PRODUCER,
+        );
+        let reply = reply_of(in batch.as_slice());
+        let fetched = client_fetch(in reply.as_slice(), 0, MAX_DECODED, false);
+        row(in fetched.records.as_slice(), TIMESTAMP_WORD)
+    } with {
+        return value => value,
+        raise(_, _) => NO_PRODUCER,
+    }
+}
+
 pub fn main() -> u64 {
-    if !every_codec_round_trips() {
+    if record_time(0) != PRODUCER_TIME || record_time(LOG_APPEND_TIME) != APPEND_TIME {
+        return EXIT_ROUND_TRIP;
+    }
+    if !every_codec_round_trips() || !every_codec_stops_at_the_limit() {
         return EXIT_ROUND_TRIP;
     }
     let mismatch = replies_match_their_records();

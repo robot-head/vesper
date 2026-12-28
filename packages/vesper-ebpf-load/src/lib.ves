@@ -847,6 +847,25 @@ fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Fault eff [Ffi[Eb
     }
 }
 
+// Adds `notes` to a kernel refusal: the replaced relocations, one of which
+// the refused instruction may be.
+fn explain(inout fault.{kind, text}: Fault, in notes: Slice[u8]) {
+    if fault.kind == FAULT_REJECTED {
+        fault.text.extend(in notes);
+    }
+}
+
+fn noted(sink loaded: Result[Loaded, Fault], in notes: Slice[u8]) -> Result[Loaded, Fault] {
+    match loaded {
+        Result::Ok(found) => Result::Ok(found),
+        Result::Err(fault) => {
+            let mut refused = fault;
+            explain(inout refused, in notes);
+            Result::Err(refused)
+        },
+    }
+}
+
 // Create the program's maps, apply CO-RE relocations and kfunc ids, load the
 // program, and return owned descriptors without closing them. Call `close`
 // when done.
@@ -864,7 +883,7 @@ pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[S
     }
     let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
     let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    load_prog_raw(
+    let loaded = load_prog_raw(
         in prog,
         in prepared.insns,
         false,
@@ -874,7 +893,8 @@ pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[S
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
-    )
+    );
+    noted(sink loaded, in prepared.notes.as_slice())
 }
 
 // Load `prog` referencing caller-supplied existing map descriptors
@@ -898,7 +918,7 @@ pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Load
         return Result::Err(invalid(in prepared.message.as_slice()));
     }
     let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    load_prog_raw(
+    let loaded = load_prog_raw(
         in prog,
         in prepared.insns,
         true,
@@ -908,7 +928,8 @@ pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Load
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
-    )
+    );
+    noted(sink loaded, in prepared.notes.as_slice())
 }
 
 // Load `prog` with optional caller-supplied BTF (`btf_blob`), `func_info`,
@@ -984,7 +1005,9 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
         fault = if prepared.status == PREPARE_INVALID {
             invalid(in prepared.message.as_slice())
         } else {
-            load_prog(in prog, in prepared.insns)
+            let mut refused = load_prog(in prog, in prepared.insns);
+            explain(inout refused, in prepared.notes.as_slice());
+            refused
         };
     }
     if fault.kind == FAULT_NONE {

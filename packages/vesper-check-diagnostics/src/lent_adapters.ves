@@ -27,6 +27,8 @@ use @vesper/ast::{
     StmtNode,
     TYPE_INFER,
     TYPE_NAMED,
+    TYPE_TUPLE,
+    TypeNode,
     VariantNode,
     ast_clone_in_heap,
     ast_types_equal,
@@ -196,8 +198,7 @@ fn field_type(in a: Ast, adt: AdtNode, name: u32) -> u32 {
 // Whether `ty` is a refinement, which building the struct proves.
 fn refined(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
-    node.kind == TYPE_NAMED
-        && name_text(in a, node.a).as_bytes() == SUBSET_REFINEMENT_TYPE_NAME.as_bytes()
+    node.kind == TYPE_NAMED && name_text(in a, node.a).as_str() == SUBSET_REFINEMENT_TYPE_NAME
 }
 
 fn field_count(in a: Ast, adt: AdtNode) -> u64 {
@@ -271,6 +272,46 @@ fn closed_field(in a: Ast, adt: AdtNode, ty: u32) -> bool {
     true
 }
 
+// The field type `ty` with each parameter of `adt` left to inference, or NONE
+// for a type that is not made of named types and tuples.
+fn inferred_field(inout a: Ast, adt: AdtNode, ty: u32) -> u32 {
+    if closed_field(in a, adt, ty) {
+        return ty;
+    }
+    let node = type_at(in a, ty);
+    // A name without arguments that is not closed is a parameter.
+    if node.kind == TYPE_NAMED && list_len(in a, node.b) == 0 {
+        return a.types.alloc(TypeNode { kind: TYPE_INFER, a: 0, b: 0, c: 0, d: 0 }).raw();
+    }
+    let (list, named) = if node.kind == TYPE_NAMED {
+        (node.b, true)
+    } else if node.kind == TYPE_TUPLE {
+        (node.a, false)
+    } else {
+        return none();
+    };
+    let mut parts = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, list) {
+        let part = inferred_field(inout a, adt, list_at(in a, list, i));
+        if part == none() {
+            return none();
+        }
+        parts.push(part);
+    }
+    let mark = a.list_mark();
+    for part in parts.as_slice() {
+        a.list_word(part);
+    }
+    let filled = a.finish_list(mark);
+    let mut open = node;
+    if named {
+        open.b = filled;
+    } else {
+        open.a = filled;
+    }
+    a.types.alloc(open).raw()
+}
+
 // The literal `value` of `adt`, when it gives each field once and holds a
 // lent callback of `f` in a field of a parameter's type.
 fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Option[Literal] {
@@ -313,7 +354,7 @@ fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Optio
 // where the value alone types one. None when the annotation says something
 // the rewrite cannot keep.
 fn kept_types(
-    in a: Ast,
+    inout a: Ast,
     f: FnNode,
     adt: AdtNode,
     annotation: u32,
@@ -352,6 +393,8 @@ fn kept_types(
             }
         } else if closed_field(in a, adt, declared) {
             ty = declared;
+        } else if position.is_none() {
+            ty = inferred_field(inout a, adt, declared);
         }
         types.push(ty);
     }
@@ -452,7 +495,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
     if block == none() || !bound_times(in a, f, adapter, 1) || method_named(in a, adt, in literal) {
         return false;
     }
-    let Option::Some(types) = kept_types(in a, f, adt, stmt.ty, in literal) else {
+    let Option::Some(types) = kept_types(inout a, f, adt, stmt.ty, in literal) else {
         return false;
     };
     let scope = expr_at(in a, block);

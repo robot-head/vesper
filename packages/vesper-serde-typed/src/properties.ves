@@ -1,0 +1,717 @@
+// Properties of the typed JSON reader: a document written from drawn values,
+// in any field order, spacing and string spelling, reads back as those
+// values, and a damaged document is read or refused.
+test {
+    use self::{
+        FLAG_DEFAULT,
+        FLAG_OPTION,
+        Parsed,
+        Schema,
+        TY_BOOL,
+        TY_I32,
+        TY_STRING,
+        TY_U32,
+        TY_U64,
+        parse_typed,
+        schema_field,
+        schema_new,
+        schema_struct,
+        tape_end,
+        ty_map,
+        ty_seq,
+        ty_struct,
+        ty_vec,
+        word,
+    };
+
+    const FIELDS: u64 = 7;
+    // The most elements a drawn list takes.
+    const ITEMS: u64 = 4;
+    const I32_SPAN: u64 = 4294967296;
+    const I32_HALF: u64 = 2147483648;
+
+    const QUOTE: u8 = 34;
+    const BACKSLASH: u8 = 92;
+    const SPACE: u8 = 32;
+    const LINE_FEED: u8 = 10;
+    const TAB: u8 = 9;
+    const CARRIAGE_RETURN: u8 = 13;
+    const BACKSPACE: u8 = 8;
+    const FORM_FEED: u8 = 12;
+    const SOLIDUS: u8 = 47;
+    const MINUS: u8 = 45;
+    const DIGIT_ZERO: u8 = 48;
+    const LOWER_A: u8 = 97;
+    const UPPER_A: u8 = 65;
+    const DECIMAL: u64 = 10;
+    const HEX: u64 = 16;
+    const HEX_DIGITS: u64 = 4;
+    const LETTERS: u8 = 3;
+    const CONTROLS: u8 = 32;
+    const TEN: u8 = 10;
+    const HEX_BITS: u64 = 4;
+    // The letters of the short escapes and of `\u`.
+    const LETTER_B: u8 = 98;
+    const LETTER_F: u8 = 102;
+    const LETTER_N: u8 = 110;
+    const LETTER_R: u8 = 114;
+    const LETTER_T: u8 = 116;
+    const LETTER_U: u8 = 117;
+    // Raw, short and `\u`.
+    const SOLIDUS_SPELLINGS: u8 = 3;
+    // One draw in this many of each kind of white space.
+    const SPACE_DRAWS: u8 = 8;
+    // The most characters of a drawn string.
+    const CHARACTERS: u64 = 2;
+    // A draw of the field order from here up writes the fields backwards.
+    const REVERSED_FROM: u8 = 128;
+
+    // The words of the tape: a string's two offsets (the value beside a map
+    // key follows them), a present optional string's flag and string, and a
+    // map entry of a string and a number.
+    const STRING_WORDS: u64 = 2;
+    const SOME_STRING_WORDS: u64 = 3;
+    const MAP_ENTRY_WORDS: u64 = 3;
+
+    // One code point of each UTF-8 length past ASCII, and the surrogate pair
+    // of the last.
+    const LATIN_SMALL_E_ACUTE: u64 = 0xe9;
+    const EURO_SIGN: u64 = 0x20ac;
+    const GRINNING_FACE_HIGH: u64 = 0xd83d;
+    const GRINNING_FACE_LOW: u64 = 0xde00;
+
+    // One character of a string, and in the payload how it is spelled.
+    @derive(Arbitrary)
+    copy enum Chr {
+        Letter(u8),
+        Quote(bool),
+        Backslash(bool),
+        Solidus(u8),
+        LineFeed(bool),
+        Tab(bool),
+        Return(bool),
+        Backspace(bool),
+        FormFeed(bool),
+        Control(u8),
+        Latin(bool),
+        Euro(bool),
+        Face(bool),
+    }
+
+    // One element of `e`: `k`, whether `s` is there and its characters.
+    @derive(Arbitrary)
+    copy enum Item {
+        Of(u32, bool, Chr, Chr),
+    }
+
+    // One entry of the map `f`.
+    @derive(Arbitrary)
+    copy enum Entry {
+        Of(Chr, u64),
+    }
+
+    fn hex_digit(value: u64, upper: bool) -> u8 {
+        let v = wrapping_u8(value);
+        if v < TEN {
+            DIGIT_ZERO +% v
+        } else if upper {
+            UPPER_A +% (v -% TEN)
+        } else {
+            LOWER_A +% (v -% TEN)
+        }
+    }
+
+    // Appends the `\u` escape of the UTF-16 unit `unit`.
+    fn escape(inout r#out: ChunkSeq[u8], unit: u64, upper: bool) {
+        r#out.push(BACKSLASH);
+        r#out.push(LETTER_U);
+        for i in 0..HEX_DIGITS {
+            let shift = (HEX_DIGITS -% 1 -% i) *% HEX_BITS;
+            r#out.push(hex_digit(wrapping_shr_u64(unit, wrapping_u32(shift)) % HEX, upper));
+        }
+    }
+
+    fn short(inout r#out: ChunkSeq[u8], letter: u8) {
+        r#out.push(BACKSLASH);
+        r#out.push(letter);
+    }
+
+    // Appends the spelling of `c` to `json` and its bytes to `text`.
+    fn add_chr(inout json: ChunkSeq[u8], inout text: ChunkSeq[u8], c: Chr) {
+        match c {
+            Chr::Letter(n) => {
+                json.push(LOWER_A +% (n % LETTERS));
+                text.push(LOWER_A +% (n % LETTERS));
+            },
+            Chr::Quote(long) => {
+                if long {
+                    escape(inout json, widen_u64(QUOTE), false);
+                } else {
+                    short(inout json, QUOTE);
+                }
+                text.push(QUOTE);
+            },
+            Chr::Backslash(long) => {
+                if long {
+                    escape(inout json, widen_u64(BACKSLASH), true);
+                } else {
+                    short(inout json, BACKSLASH);
+                }
+                text.push(BACKSLASH);
+            },
+            Chr::Solidus(how) => {
+                match how % SOLIDUS_SPELLINGS {
+                    0 => json.push(SOLIDUS),
+                    1 => short(inout json, SOLIDUS),
+                    _ => escape(inout json, widen_u64(SOLIDUS), true),
+                }
+                text.push(SOLIDUS);
+            },
+            Chr::LineFeed(long) => {
+                if long {
+                    escape(inout json, widen_u64(LINE_FEED), false);
+                } else {
+                    short(inout json, LETTER_N);
+                }
+                text.push(LINE_FEED);
+            },
+            Chr::Tab(long) => {
+                if long {
+                    escape(inout json, widen_u64(TAB), false);
+                } else {
+                    short(inout json, LETTER_T);
+                }
+                text.push(TAB);
+            },
+            Chr::Return(long) => {
+                if long {
+                    escape(inout json, widen_u64(CARRIAGE_RETURN), true);
+                } else {
+                    short(inout json, LETTER_R);
+                }
+                text.push(CARRIAGE_RETURN);
+            },
+            Chr::Backspace(long) => {
+                if long {
+                    escape(inout json, widen_u64(BACKSPACE), false);
+                } else {
+                    short(inout json, LETTER_B);
+                }
+                text.push(BACKSPACE);
+            },
+            Chr::FormFeed(long) => {
+                if long {
+                    escape(inout json, widen_u64(FORM_FEED), false);
+                } else {
+                    short(inout json, LETTER_F);
+                }
+                text.push(FORM_FEED);
+            },
+            Chr::Control(n) => {
+                escape(inout json, widen_u64(n % CONTROLS), n >= CONTROLS);
+                text.push(n % CONTROLS);
+            },
+            Chr::Latin(escaped) => {
+                let raw: [u8; 2] = [0xc3, 0xa9];
+                if escaped {
+                    escape(inout json, LATIN_SMALL_E_ACUTE, false);
+                } else {
+                    json.extend(in raw[0..2]);
+                }
+                text.extend(in raw[0..2]);
+            },
+            Chr::Euro(escaped) => {
+                let raw: [u8; 3] = [0xe2, 0x82, 0xac];
+                if escaped {
+                    escape(inout json, EURO_SIGN, true);
+                } else {
+                    json.extend(in raw[0..3]);
+                }
+                text.extend(in raw[0..3]);
+            },
+            Chr::Face(escaped) => {
+                let raw: [u8; 4] = [0xf0, 0x9f, 0x98, 0x80];
+                if escaped {
+                    escape(inout json, GRINNING_FACE_HIGH, false);
+                    escape(inout json, GRINNING_FACE_LOW, false);
+                } else {
+                    json.extend(in raw[0..4]);
+                }
+                text.extend(in raw[0..4]);
+            },
+        }
+    }
+
+    // The document being written and the draws that space it.
+    struct Doc {
+        json: ChunkSeq[u8],
+        spaces: ChunkSeq[u8],
+        turn: u64,
+    }
+
+    // Maybe one byte of white space.
+    fn space(inout d: Doc) {
+        let draw = d.spaces.try_get(d.turn).unwrap_or(0);
+        d.turn = d.turn +% 1;
+        match draw % SPACE_DRAWS {
+            1 => d.json.push(SPACE),
+            2 => d.json.push(LINE_FEED),
+            3 => d.json.push(TAB),
+            4 => d.json.push(CARRIAGE_RETURN),
+            _ => (),
+        }
+    }
+
+    fn punct(inout d: Doc, in s: Str) {
+        space(inout d);
+        d.json.extend(in s.as_bytes());
+        space(inout d);
+    }
+
+    fn name(inout d: Doc, in s: Str) {
+        space(inout d);
+        d.json.push(QUOTE);
+        d.json.extend(in s.as_bytes());
+        d.json.push(QUOTE);
+        punct(inout d, ":");
+    }
+
+    // `a / b`, and 0 for `b` of 0.
+    fn quotient(a: u64, b: u64) -> u64 {
+        if b == 0 { 0 } else { a / b }
+    }
+
+    fn number(inout d: Doc, value: u64) {
+        let mut scale: u64 = 1;
+        while quotient(value, scale) >= DECIMAL {
+            scale = scale *% DECIMAL;
+        }
+        while scale > 0 {
+            d.json.push(DIGIT_ZERO +% wrapping_u8(quotient(value, scale) % DECIMAL));
+            scale = scale / DECIMAL;
+        }
+    }
+
+    // A field whose value is a number.
+    fn numbered(inout d: Doc, in key: Str, value: u64) {
+        name(inout d, key);
+        number(inout d, value);
+    }
+
+    // Writes a string of up to two characters and returns its bytes.
+    fn string(inout d: Doc, count: u64, a: Chr, b: Chr) -> ChunkSeq[u8] {
+        let mut text = ChunkSeq::new[u8]();
+        d.json.push(QUOTE);
+        if count > 0 {
+            add_chr(inout d.json, inout text, a);
+        }
+        if count > 1 {
+            add_chr(inout d.json, inout text, b);
+        }
+        d.json.push(QUOTE);
+        text
+    }
+
+    // The signed value `bits` names and the word the reader holds it as.
+    fn signed(inout d: Doc, bits: u64) -> u64 {
+        let low = bits % I32_SPAN;
+        if low < I32_HALF {
+            number(inout d, low);
+            low
+        } else {
+            let magnitude = I32_SPAN -% low;
+            d.json.push(MINUS);
+            number(inout d, magnitude);
+            0 -% magnitude
+        }
+    }
+
+    fn capped(length: u64) -> u64 {
+        if length < ITEMS { length } else { ITEMS }
+    }
+
+    fn item(in items: ChunkSeq[Item], i: u64) -> Item {
+        items.try_get(i).unwrap_or(Item::Of(0, false, Chr::Letter(0), Chr::Letter(0)))
+    }
+
+    fn entry(in entries: ChunkSeq[Entry], i: u64) -> Entry {
+        entries.try_get(i).unwrap_or(Entry::Of(Chr::Letter(0), 0))
+    }
+
+    // The reader's table for the document: struct `Item` and then `Doc`.
+    fn schema() -> (Schema, u64) {
+        let mut s = schema_new();
+        let item = schema_struct(inout s, "Item");
+        schema_field(inout s, "k", TY_U32, 0);
+        schema_field(inout s, "s", TY_STRING, FLAG_OPTION);
+        let doc = schema_struct(inout s, "Doc");
+        schema_field(inout s, "a", TY_U64, 0);
+        schema_field(inout s, "b", TY_STRING, FLAG_OPTION);
+        schema_field(inout s, "c", TY_I32, FLAG_DEFAULT);
+        schema_field(inout s, "d", TY_BOOL, 0);
+        schema_field(inout s, "e", ty_vec(item), FLAG_DEFAULT);
+        schema_field(inout s, "f", ty_map(TY_U64), FLAG_DEFAULT);
+        schema_field(inout s, "g", ty_seq(TY_STRING), FLAG_DEFAULT);
+        (s, doc)
+    }
+
+    // Whether the two words at `at` name `text` in the pool.
+    fn names(in parsed: Parsed, at: u64, in text: ChunkSeq[u8]) -> bool {
+        let from = word(in parsed.words, at);
+        let to = word(in parsed.words, at +% 1);
+        if to < from || to -% from != text.len() || to > parsed.pool.len() {
+            return false;
+        }
+        for i in 0..text.len() {
+            if parsed.pool.try_get(from +% i).unwrap_or(0) != text.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn equal(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Whether byte string `a` orders before `b`.
+    fn below(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+        let shorter = if a.len() < b.len() { a.len() } else { b.len() };
+        for i in 0..shorter {
+            let x = a.try_get(i).unwrap_or(0);
+            let y = b.try_get(i).unwrap_or(0);
+            if x != y {
+                return x < y;
+            }
+        }
+        a.len() < b.len()
+    }
+
+    fn key_text(c: Chr) -> ChunkSeq[u8] {
+        let mut json = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        add_chr(inout json, inout text, c);
+        text
+    }
+
+    // Whether the map words at `at` hold `entries` as a `BTreeMap` would:
+    // one entry per key, ascending, each with the last value written for it.
+    fn map_holds(in parsed: Parsed, at: u64, in entries: ChunkSeq[Entry]) -> bool {
+        let count = word(in parsed.words, at);
+        let n = capped(entries.len());
+        let mut distinct: u64 = 0;
+        for i in 0..n {
+            let Entry::Of(key, value) = entry(in entries, i);
+            let text = key_text(key);
+            let mut last = true;
+            for k in (i +% 1)..n {
+                let Entry::Of(later, _) = entry(in entries, k);
+                let other = key_text(later);
+                if equal(in text, in other) {
+                    last = false;
+                }
+            }
+            if !last {
+                continue;
+            }
+            distinct = distinct +% 1;
+            let mut rank: u64 = 0;
+            for k in 0..n {
+                let Entry::Of(another, _) = entry(in entries, k);
+                let other = key_text(another);
+                let mut first = true;
+                for j in 0..k {
+                    let Entry::Of(earlier, _) = entry(in entries, j);
+                    let before = key_text(earlier);
+                    if equal(in other, in before) {
+                        first = false;
+                    }
+                }
+                if first && below(in other, in text) {
+                    rank = rank +% 1;
+                }
+            }
+            let slot = at +% 1 +% rank *% MAP_ENTRY_WORDS;
+            if rank >= count
+                || !names(in parsed, slot, in text)
+                || word(in parsed.words, slot +% STRING_WORDS) != value
+            {
+                return false;
+            }
+        }
+        count == distinct
+    }
+
+    @fuzz_prop
+    fn prop_a_written_document_reads_back(
+        a: u64,
+        has_b: bool,
+        b0: Chr,
+        b1: Chr,
+        has_c: bool,
+        c: u64,
+        flag: bool,
+        has_e: bool,
+        in items: ChunkSeq[Item],
+        in entries: ChunkSeq[Entry],
+        in words_g: ChunkSeq[Chr],
+        order: u8,
+        in spaces: ChunkSeq[u8],
+    ) -> bool {
+        let mut d = Doc { json: ChunkSeq::new[u8](), spaces: ChunkSeq::new[u8](), turn: 0 };
+        d.spaces.extend(in spaces.as_slice());
+        let mut b_text = ChunkSeq::new[u8]();
+        let mut c_word: u64 = 0;
+        let mut item_texts = ChunkSeq::new[u8]();
+        let mut item_ends = ChunkSeq::new[u64]();
+        let mut g_texts = ChunkSeq::new[u8]();
+        let mut g_ends = ChunkSeq::new[u64]();
+        let mut written: u64 = 0;
+        punct(inout d, "{");
+        for step in 0..FIELDS {
+            let drawn = (widen_u64(order) +% step) % FIELDS;
+            let field = if order >= REVERSED_FROM {
+                FIELDS -% 1 -% drawn
+            } else {
+                drawn
+            };
+            let present = match field {
+                1 => has_b,
+                2 => has_c,
+                4 => has_e,
+                _ => true,
+            };
+            if !present {
+                continue;
+            }
+            if written > 0 {
+                punct(inout d, ",");
+            }
+            written = written +% 1;
+            match field {
+                0 => numbered(inout d, "a", a),
+                1 => {
+                    name(inout d, "b");
+                    let text = string(inout d, CHARACTERS, b0, b1);
+                    b_text.extend(in text.as_slice());
+                },
+                2 => {
+                    name(inout d, "c");
+                    c_word = signed(inout d, c);
+                },
+                3 => {
+                    name(inout d, "d");
+                    if flag {
+                        d.json.extend(in "true".as_bytes());
+                    } else {
+                        d.json.extend(in "false".as_bytes());
+                    }
+                },
+                4 => {
+                    name(inout d, "e");
+                    punct(inout d, "[");
+                    for i in 0..capped(items.len()) {
+                        let Item::Of(k, has_s, s0, s1) = item(in items, i);
+                        if i > 0 {
+                            punct(inout d, ",");
+                        }
+                        punct(inout d, "{");
+                        name(inout d, "k");
+                        number(inout d, widen_u64(k));
+                        if has_s {
+                            punct(inout d, ",");
+                            name(inout d, "s");
+                            let text = string(inout d, CHARACTERS, s0, s1);
+                            item_texts.extend(in text.as_slice());
+                        }
+                        item_ends.push(item_texts.len());
+                        punct(inout d, "}");
+                    }
+                    punct(inout d, "]");
+                },
+                5 => {
+                    name(inout d, "f");
+                    punct(inout d, "{");
+                    for i in 0..capped(entries.len()) {
+                        let Entry::Of(key, value) = entry(in entries, i);
+                        if i > 0 {
+                            punct(inout d, ",");
+                        }
+                        let _ = string(inout d, 1, key, key);
+                        punct(inout d, ":");
+                        number(inout d, value);
+                    }
+                    punct(inout d, "}");
+                },
+                _ => {
+                    name(inout d, "g");
+                    punct(inout d, "[");
+                    for i in 0..capped(words_g.len()) {
+                        if i > 0 {
+                            punct(inout d, ",");
+                        }
+                        let one = words_g.try_get(i).unwrap_or(Chr::Letter(0));
+                        let text = string(inout d, 1, one, one);
+                        g_texts.extend(in text.as_slice());
+                        g_ends.push(g_texts.len());
+                    }
+                    punct(inout d, "]");
+                },
+            }
+        }
+        punct(inout d, "}");
+
+        let (s, root) = schema();
+        let parsed = parse_typed(in d.json.as_slice(), in s, root);
+        if !parsed.ok
+            || tape_end(in parsed.words, in s, ty_struct(root), 0, 0) != parsed.words.len()
+        {
+            return false;
+        }
+        let mut at: u64 = 0;
+        if word(in parsed.words, at) != a {
+            return false;
+        }
+        at = at +% 1;
+        if has_b {
+            if word(in parsed.words, at) != 1 || !names(in parsed, at +% 1, in b_text) {
+                return false;
+            }
+            at = at +% SOME_STRING_WORDS;
+        } else {
+            if word(in parsed.words, at) != 0 {
+                return false;
+            }
+            at = at +% 1;
+        }
+        let flag_word: u64 = if flag { 1 } else { 0 };
+        if word(in parsed.words, at) != c_word || word(in parsed.words, at +% 1) != flag_word {
+            return false;
+        }
+        at = at +% STRING_WORDS;
+        let item_count = if has_e { capped(items.len()) } else { 0 };
+        if word(in parsed.words, at) != item_count {
+            return false;
+        }
+        at = at +% 1;
+        let mut from: u64 = 0;
+        for i in 0..item_count {
+            let Item::Of(k, has_s, _, _) = item(in items, i);
+            if word(in parsed.words, at) != widen_u64(k) {
+                return false;
+            }
+            at = at +% 1;
+            let to = item_ends.try_get(i).unwrap_or(0);
+            if has_s {
+                let mut text = ChunkSeq::new[u8]();
+                text.extend(in item_texts.as_slice()[from..to]);
+                if word(in parsed.words, at) != 1 || !names(in parsed, at +% 1, in text) {
+                    return false;
+                }
+                at = at +% SOME_STRING_WORDS;
+            } else {
+                if word(in parsed.words, at) != 0 {
+                    return false;
+                }
+                at = at +% 1;
+            }
+            from = to;
+        }
+        if !map_holds(in parsed, at, in entries) {
+            return false;
+        }
+        at = at +% 1 +% word(in parsed.words, at) *% MAP_ENTRY_WORDS;
+        let g_count = capped(words_g.len());
+        if word(in parsed.words, at) != g_count {
+            return false;
+        }
+        at = at +% 1;
+        let mut start: u64 = 0;
+        for i in 0..g_count {
+            let to = g_ends.try_get(i).unwrap_or(0);
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in g_texts.as_slice()[start..to]);
+            if !names(in parsed, at, in text) {
+                return false;
+            }
+            at = at +% STRING_WORDS;
+            start = to;
+        }
+        at == parsed.words.len()
+    }
+
+    // One change to a well-formed document.
+    @derive(Arbitrary)
+    copy enum Damage {
+        Flip(u8, u8),
+        Drop(u8),
+        Insert(u8, u8),
+        Cut(u8),
+    }
+
+    fn damaged(in json: ChunkSeq[u8], damage: Damage) -> ChunkSeq[u8] {
+        let n = json.len();
+        let mut r#out = ChunkSeq::new[u8]();
+        match damage {
+            Damage::Flip(at, bits) => {
+                r#out.extend(in json.as_slice());
+                let k = if n == 0 { 0 } else { widen_u64(at) % n };
+                let _ = r#out.try_set(k, json.try_get(k).unwrap_or(0) ^ bits);
+            },
+            Damage::Drop(at) => {
+                for i in 0..n {
+                    if i != widen_u64(at) {
+                        r#out.push(json.try_get(i).unwrap_or(0));
+                    }
+                }
+            },
+            Damage::Insert(at, byte) => {
+                for i in 0..n {
+                    if i == widen_u64(at) {
+                        r#out.push(byte);
+                    }
+                    r#out.push(json.try_get(i).unwrap_or(0));
+                }
+            },
+            Damage::Cut(at) => {
+                for i in 0..n {
+                    if i < widen_u64(at) {
+                        r#out.push(json.try_get(i).unwrap_or(0));
+                    }
+                }
+            },
+        }
+        r#out
+    }
+
+    @fuzz_prop
+    fn prop_a_damaged_document_is_read_or_refused(damage: Damage, more: Damage) -> bool {
+        let mut base = ChunkSeq::new[u8]();
+        base.extend(in "{\"a\":1,\"b\":\"x\\ud83d\\ude00\",\"c\":-7,\"d\":true,".as_bytes());
+        base.extend(in "\"e\":[{\"k\":2,\"s\":null}],\"f\":{\"y\":3},\"g\":[\"z\"]}".as_bytes());
+        let once = damaged(in base, damage);
+        let text = damaged(in once, more);
+        let (s, root) = schema();
+        let parsed = parse_typed(in text.as_slice(), in s, root);
+        if parsed.ok {
+            tape_end(in parsed.words, in s, ty_struct(root), 0, 0) == parsed.words.len()
+        } else {
+            !parsed.error.is_empty()
+        }
+    }
+
+    @fuzz_prop
+    fn prop_arbitrary_bytes_are_read_or_refused(in text: ChunkSeq[u8]) -> bool {
+        let (s, root) = schema();
+        let parsed = parse_typed(in text.as_slice(), in s, root);
+        parsed.ok || !parsed.error.is_empty()
+    }
+}

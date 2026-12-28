@@ -1,10 +1,17 @@
 """Check required workflow jobs, native entry points and release gates."""
 
+load("./automation-policy.axl", "full_git_commit", "pinned_action")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 load("./lib/stage2_exe_builder.axl", "plan_from_guest")
 
 # The job of each workflow that calls ci-approval.yml.
 _APPROVAL_JOB = "approval"
+_GATE_JOB = "merge-gate"
+_GATE_WORKFLOW = "./.github/workflows/merge-gate.yml"
+_DISPATCH_JOB = "dispatch-platforms"
+_LINUX_CONTROL_JOBS = [_APPROVAL_JOB, _GATE_JOB, _DISPATCH_JOB]
+_PULL_REQUEST = "github.event_name == 'pull_request'"
+_GATE_CONDITION = "github.event_name != 'pull_request' || needs.merge-gate.result == 'success'"
 _APPROVAL_WORKFLOW = "./.github/workflows/ci-approval.yml"
 
 def _require(condition, detail = "Workflow invariant"):
@@ -90,7 +97,7 @@ def _required_check_names_and_events_are_preserved(h):
         first = job["steps"][0]
         _equal(first["if"], "needs.plan.result != 'success'")
         _equal(first["run"], "exit 1")
-        checkout = _first([s for s in job["steps"] if s.get("uses") == "actions/checkout@v7"])
+        checkout = _first([s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")])
         _equal(checkout["with"]["ref"], "${{ needs.plan.outputs.sha }}")
         _require(any([s.get("name") == "Verify exact checkout" for s in job["steps"]]))
     _equal(mac["timeout-minutes"], 120)
@@ -135,7 +142,7 @@ def _required_check_names_and_events_are_preserved(h):
 
 def _linux_checks_run_bazel_via_aspect(h):
     flow = h.workflow("linux-checks.yml")
-    jobs = {key: job for key, job in flow["jobs"].items() if key != _APPROVAL_JOB}
+    jobs = {key: job for key, job in flow["jobs"].items() if key not in _LINUX_CONTROL_JOBS}
     lanes = {
         "Test all targets": "--test_tag_filters=-lean_replay,-self_host,-stage2_builder,-hybrid_tests",
         "Stage 2 gate tests": "",
@@ -154,6 +161,13 @@ def _linux_checks_run_bazel_via_aspect(h):
     _contains("ready_for_review", flow["on"]["pull_request"]["types"])
     _equal(flow["on"]["schedule"], [{"cron": "17 */2 * * *"}])
     _equal(flow["concurrency"]["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}")
+    # A run waiting for approval holds its concurrency group, so scheduled runs
+    # share none, and only the approval job replaces a waiting one.
+    _equal(flow["concurrency"]["group"], "linux-checks-${{ github.event.pull_request.number || github.run_id }}")
+    _equal(flow["jobs"]["approval"]["concurrency"], {
+        "group": "linux-checks-approval-${{ github.event.pull_request.number || github.ref }}",
+        "cancel-in-progress": True,
+    })
     _equal(flow["env"]["GIT_BRANCH"], "${{ github.head_ref || github.ref_name }}")
     _equal(flow["env"]["GIT_BASE_BRANCH"], "${{ github.base_ref }}")
     _equal(flow["permissions"]["contents"], "read")
@@ -176,11 +190,10 @@ def _linux_checks_run_bazel_via_aspect(h):
         _equal(job["runs-on"], "ubuntu-24.04", name)
         # The 6 hours GitHub allows a job.
         _equal(job["timeout-minutes"], 360, name)
-        # Drafts do not run; marking one ready does. The job runs on a schedule too.
-        _equal(job["if"], "${{ !github.event.pull_request.draft }}", name)
-        # The merge gate's checkout into .gate comes first (the merge-gate test
-        # checks it); this one is the workspace's.
-        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses") == "actions/checkout@v7" and "path" not in step["with"]])
+        # The approval job skips drafts and also runs on a schedule.
+        _equal(flow["jobs"][_APPROVAL_JOB]["if"], "${{ !github.event.pull_request.draft }}")
+        _equal(job["needs"], [_APPROVAL_JOB, _GATE_JOB], name)
+        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@") and "path" not in step["with"]])
         _equal(steps[checkout]["with"]["fetch-depth"], 0, name)
         _equal(steps[checkout + 1]["uses"], "./.github/actions/linux-check", name)
         _equal(steps[checkout + 1]["with"]["cache-name"], key, name)
@@ -241,15 +254,42 @@ def _bazel_setup_selects_native_configuration_by_host(h):
 def _bootstrap_workflows_invoke_native_tasks(h):
     stage1 = h.workflow("bootstrap-stage1.yml")["jobs"]
     stage2 = h.workflow("bootstrap-stage2.yml")["jobs"]["bootstrap"]
-    for job in [job for key, job in stage1.items() if key != _APPROVAL_JOB] + [stage2]:
+    for job in [job for key, job in stage1.items() if key not in [_APPROVAL_JOB, _GATE_JOB]] + [stage2]:
         _require(all(["\n" not in step.get("run", "") for step in job["steps"]]))
     _contains("aspect ci stage1-cross-backend", [step.get("run") for step in stage1["stage1"]["steps"]])
     # Bazel builds the recorder (`vesper-bootstrap`); the job installs no Rust toolchain.
     _absent("rustup", "\n".join([step.get("run", "") for step in stage1["stage1"]["steps"]]))
-    _contains("aspect ci install-lean", [step.get("run") for step in stage1["stage0-two-seed"]["steps"]])
+    seed = stage1["stage0-two-seed"]["steps"]
+    current, checkout = [step for step in seed if step.get("uses", "").startswith("actions/checkout@")]
+    _equal(current["with"], {"persist-credentials": False})
+    revision = checkout["with"]["ref"]
+    _require(full_git_commit(revision), "Stage 0 requires an immutable Rust compiler revision")
+    _require('base_commit = "%s"' % revision in h.read("bootstrap/stage0_seed.lock").splitlines(),
+             "Stage 0 evidence and workflow must use the same Rust compiler revision")
+    _equal(checkout["with"]["path"], ".rust-seed")
+    _equal(checkout["with"]["persist-credentials"], False)
+    _equal(seed[-1]["env"]["VESPER_RUST_SEED_ROOT"], "${{ github.workspace }}/.rust-seed")
+    _contains("aspect ci install-lean", [step.get("run") for step in seed])
     _contains("aspect ci install-wasmtime", [step.get("run") for step in stage2["steps"]])
     verified = _first([step for step in stage2["steps"] if step.get("run") == "aspect bootstrap stage2 -- which"])
     _equal(verified["env"]["WASMTIME_BIN"], "${{ runner.temp }}/wasmtime/wasmtime")
+
+_SHA256_HEX_LENGTH = 64
+
+def _bootstrap_archives(h):
+    pins = json.decode(h.read("bootstrap/compiler.json"))
+    hosts = pins["hosts"]
+    _require(pins["version"].isdigit(), "Expected a numeric bootstrap release")
+    _equal(len({pin["source"]: True for pin in hosts.values()}), 1, "Bootstrap source commits differ")
+    for target, pin in hosts.items():
+        _require(full_git_commit(pin["source"]), "Missing source commit for " + target)
+        digest = pin["sha256"]
+        _require(len(digest) == _SHA256_HEX_LENGTH and all([c in "0123456789abcdef" for c in digest.elems()]), "Invalid digest for " + target)
+    # Both SIMD hosts use the digest-checked Bazel repositories.
+    replay = h.workflow("simd-host.yml")["jobs"]["replay"]
+    _equal(sorted([row["os"] for row in replay["strategy"]["matrix"]["include"]]), ["macos-latest", "windows-latest"])
+    _contains("bazel run //:simd_host_replay", [step.get("run") for step in replay["steps"]])
+    _absent("gh release download", _command_steps(replay["steps"]))
 
 def _native_cli_links_staged_sh7_inputs(h):
     action = h.yaml(".github/actions/stage2-cli-object/action.yml")["runs"]["steps"]
@@ -367,41 +407,58 @@ def _main_runs_of_pr_skipped_jobs_are_never_cancelled(h):
     _contains(cancel.removeprefix("${{ ").removesuffix(" }}") + " && github.ref", group)
     _contains("'main'", group)
 
-def _merge_gate_is_the_first_step_of_every_pull_request_job(h):
-    # The gate runs inside the jobs it guards, not as a job of its own
-    # that would queue for a runner ahead of them.
-    _require(not h.ctx.std.fs.exists(h.root + "/.github/workflows/merge-gate.yml"))
+def _merge_gate_guards_pull_request_jobs(h):
     action = h.yaml(".github/actions/merge-gate/action.yml")
-    gate = _unique(action["runs"]["steps"])
-    _absent("uses", gate)
-    _equal(gate["run"], "aspect ci merge-gate-workflow")
-    guarded = []
-    for path in sorted([entry.path.rsplit("/", 1)[-1] for entry in h.ctx.std.fs.read_dir(h.root + "/.github/workflows") if entry.path.endswith(".yml")]):
+    _equal(_unique(action["runs"]["steps"])["run"], "aspect ci merge-gate-workflow")
+    reusable = h.workflow("merge-gate.yml")
+    _equal(sorted(reusable["on"]), ["workflow_call"])
+    gate = _unique(reusable["jobs"].values())
+    _equal(gate["if"], _PULL_REQUEST)
+    permissions = {"contents": "read", "pull-requests": "read", "actions": "write"}
+    _equal(gate["permissions"], permissions)
+    checkout, setup, fetch, check = gate["steps"]
+    _require(checkout["uses"].startswith("actions/checkout@"))
+    _equal(checkout["with"]["ref"], "main")
+    _equal(checkout["with"]["path"], ".gate")
+    _equal(checkout["with"]["fetch-depth"], 0)
+    _contains(".aspect", checkout["with"]["sparse-checkout"].splitlines())
+    _equal(setup["uses"], "./.gate/.github/actions/aspect")
+    _equal(fetch["working-directory"], ".gate")
+    _equal(fetch["run"], "git fetch --no-tags origin ${{ github.event.pull_request.head.sha }}")
+    _equal(check["uses"], "./.gate/.github/actions/merge-gate")
+    _equal(check["with"]["head-sha"], "${{ github.event.pull_request.head.sha }}")
+    for entry in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
+        if not entry.path.endswith(".yml"):
+            continue
+        path = entry.path.rsplit("/", 1)[-1]
         flow = h.workflow(path)
+        _require(flow["permissions"].get("actions") != "write", path)
+        jobs = flow["jobs"]
+        for name, job in jobs.items():
+            if job.get("permissions", {}).get("actions") == "write":
+                _require(job.get("uses") == _GATE_WORKFLOW or
+                         (path, name) in [("merge-gate.yml", "gate"), ("linux-checks.yml", _DISPATCH_JOB)], (path, name))
         if "pull_request" not in flow["on"]:
             continue
-        _equal(flow["permissions"].get("actions"), "write", path)
-        _equal(flow["permissions"].get("pull-requests"), "read", path)
-        for name, job in flow["jobs"].items():
-            if name == _APPROVAL_JOB or job.get("uses") == _APPROVAL_WORKFLOW:
+        caller = jobs[_GATE_JOB]
+        _equal(caller["uses"], _GATE_WORKFLOW, path)
+        _equal(caller["if"], _PULL_REQUEST, path)
+        _equal(caller["needs"], "site-approval" if path == "website.yml" else _APPROVAL_JOB, path)
+        _equal(caller["permissions"], permissions, path)
+        for name, job in jobs.items():
+            if job.get("uses") in [_APPROVAL_WORKFLOW, _GATE_WORKFLOW]:
                 continue
-            if "github.event_name != 'pull_request'" in job.get("if", ""):
+            if (path, name) == ("bootstrap-stage1.yml", "stage0-two-seed"):
+                _equal(job["if"], "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'")
                 continue
-            checkout, setup, gate = job["steps"][:3]
-            _equal(checkout["uses"], "actions/checkout@v7", (path, name))
-            _equal(checkout["with"]["path"], ".gate")
-            _equal(checkout["with"]["ref"], "${{ github.event.pull_request.head.sha }}")
-            _equal(checkout["with"]["fetch-depth"], 0)
-            _contains(".aspect", checkout["with"]["sparse-checkout"].splitlines())
-            _require(setup["uses"].startswith("aspect-build/setup-aspect@"))
-            _equal(setup["with"]["launcher-version"], "2026.52.3")
-            _equal(gate["uses"], "./.gate/.github/actions/merge-gate", (path, name))
-            _equal(gate["with"]["head-sha"], "${{ github.event.pull_request.head.sha }}")
-            for step in (checkout, setup, gate):
-                _equal(step.get("if"), "github.event_name == 'pull_request'", (path, name, step.get("name")))
-            guarded.append(("%s:%s" % (path, name)))
-    _contains("website.yml:build", guarded)
-    _require(len(guarded) >= 10)
+            # Direct dependants check the gate, later jobs need one of them.
+            needs = job["needs"]
+            if type(needs) == "string":
+                _contains(_GATE_JOB, jobs[needs]["needs"], (path, name))
+            else:
+                _contains(_GATE_JOB, needs, (path, name))
+                _contains(_GATE_CONDITION, job["if"], (path, name))
+                _contains("needs.%s.result == 'success'" % needs[0], job["if"], (path, name))
 
 def _every_run_waits_for_manual_approval(h):
     approval = h.workflow("ci-approval.yml")
@@ -413,7 +470,7 @@ def _every_run_waits_for_manual_approval(h):
     _equal(job["steps"][-1]["run"], "aspect ci require-approval-rule")
     # The gate only reports. Release validation is dispatched by hand and
     # asks for approval where it calls Platforms.
-    exempt = ["ci-approval.yml", "ci-gate.yml", "platform-release.yml"]
+    exempt = ["ci-approval.yml", "ci-gate.yml", "platform-release.yml", "merge-gate.yml"]
     for path in h.ctx.std.fs.read_dir(h.root + "/.github/workflows"):
         name = path.path.rpartition("/")[2]
         if name in exempt or not name.endswith(".yml"):
@@ -446,17 +503,17 @@ def _website_push_publishes_without_approval(h):
     jobs = h.workflow("website.yml")["jobs"]
     _equal(jobs["site-approval"]["uses"], _APPROVAL_WORKFLOW)
     _equal(jobs["site-approval"]["if"], "github.event_name != 'push'")
-    _equal(jobs["build"]["needs"], "site-approval")
-    _equal(jobs["build"]["if"], "${{ !cancelled() && (needs.site-approval.result == 'success' || (github.event_name == 'push' && needs.site-approval.result == 'skipped')) }}")
+    _equal(jobs["build"]["needs"], ["site-approval", _GATE_JOB])
+    _contains("github.event_name == 'push' && needs.site-approval.result == 'skipped'", jobs["build"]["if"])
+    _contains("needs.site-approval.result == 'success'", jobs["build"]["if"])
     _equal(jobs["deploy"]["needs"], "build")
     _equal(jobs["deploy"]["if"], "${{ !cancelled() && needs.build.result == 'success' && github.event_name != 'pull_request' }}")
-    _equal(jobs["manuscript"]["needs"], _APPROVAL_JOB)
+    _equal(jobs["manuscript"]["needs"], [_APPROVAL_JOB, _GATE_JOB])
 
 def _linux_check_budgets_fit_a_github_runner(h):
     # On one runner the corpus differentials would push "Test all
     # targets" past the limit of its time, so they run as checks of their own.
-    jobs = {job["name"]: job for job in h.workflow("linux-checks.yml")["jobs"].values()}
-    jobs.pop("Approval")
+    jobs = {job["name"]: job for key, job in h.workflow("linux-checks.yml")["jobs"].items() if key not in _LINUX_CONTROL_JOBS}
     command = lambda name: _unique([step["run"] for step in jobs[name]["steps"] if step.get("run", "").startswith("aspect ci bazel-tests -- ")])
     everything = command("Test all targets")
     # Building everything four actions at a time starves the runner.
@@ -536,26 +593,31 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     _equal(tools["with"]["ref"], "${{ github.workflow_sha }}")
     _equal(post["run"], "aspect ci gate")
     _contains("github.event.workflow_run.head_sha", post["env"]["SHA"])
+    # The seed workflow's evaluation waits its turn with the others.
+    seed = h.workflow("stage2-seed.yml")["jobs"]
+    _equal(seed["gate"]["needs"], "report")
+    _equal(seed["gate"]["concurrency"], {"group": "ci-gate-${{ inputs.sha }}", "cancel-in-progress": False})
+    _contains("|| github.event.workflow_run.head_sha }}", gate["concurrency"]["group"])
+    _equal(seed["gate"]["steps"][-1]["run"], "aspect ci gate")
     _contains('load("./ci-gate.axl", "GATE_CONTEXT")', h.read(".aspect/release-validation.axl"))
 
 def _native_platform_checks_start_from_the_acceptance_job(h):
-    # The dispatcher is the last two steps of the acceptance job, not a
-    # workflow of its own.
-    _require(not h.ctx.std.fs.exists(h.root + "/.github/workflows/native-checks.yml"))
-    flow = h.workflow("linux-checks.yml")
-    _equal(flow["permissions"]["actions"], "write")
-    _equal(flow["permissions"]["pull-requests"], "read")
-    job = flow["jobs"]["native-and-acceptance-scripts"]
-    _equal(job["name"], "Native and acceptance scripts")
+    jobs = h.workflow("linux-checks.yml")["jobs"]
+    acceptance = jobs["native-and-acceptance-scripts"]
+    _equal(acceptance["name"], "Native and acceptance scripts")
+    _equal(acceptance["steps"][-1]["run"], "aspect ci verify-native-source")
+    job = jobs[_DISPATCH_JOB]
+    _equal(job["needs"], "native-and-acceptance-scripts")
+    _equal(job["if"], _PULL_REQUEST + " && github.event.pull_request.head.repo.full_name == github.repository")
+    _equal(job["permissions"], {"actions": "write", "contents": "read", "pull-requests": "read"})
     steps = job["steps"]
+    _equal(steps[0]["with"]["ref"], "main")
+    _equal(steps[0]["with"]["persist-credentials"], False)
+    _equal(steps[1]["uses"], "./.github/actions/aspect")
     find = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci find-native-dispatch"])
     dispatch = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci dispatch-native-checks"])
-    # Last, so acceptance has passed (a failed step skips them); the merge gate
-    # ran first and cancelled the run if the pull request could not merge.
     _equal(dispatch, len(steps) - 1)
     _equal(find, dispatch - 1)
-    last_acceptance = _first([i for i, s in enumerate(steps) if s.get("run") == "aspect ci verify-native-source"])
-    _lower(last_acceptance, find)
     _equal(steps[find]["id"], "pr")
     _equal(steps[find]["if"], "github.event_name == 'pull_request'")
     _equal(steps[find]["env"]["RUN_ID"], "${{ github.run_id }}")
@@ -645,6 +707,9 @@ def _automation_entry_points(h):
         if "runs" in config:
             groups.append(config["runs"])
         for group in groups:
+            for entry in [group] + group.get("steps", []):
+                if "uses" in entry:
+                    _require(pinned_action(entry["uses"]), (path, entry["uses"]))
             for step in group.get("steps", []):
                 location = "%s (%s)" % (path, step.get("name", step.get("id", "unnamed step")))
                 _absent("script", step.get("with", {}), location)
@@ -664,16 +729,18 @@ def _interop_workflows_select_after_merge_gate(h):
         definition = h.workflow(workflow)
         _equal(definition["on"]["pull_request"]["paths-ignore"], ["Cargo.lock"])
         steps = definition["jobs"][job]["steps"]
-        gate = _unique([i for i, step in enumerate(steps) if step.get("uses") == "./.gate/.github/actions/merge-gate"])
+        _contains(_GATE_JOB, definition["jobs"][job]["needs"])
+        checkout = _unique([i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@")])
+        _equal(steps[checkout]["with"]["fetch-depth"], 0)
         captured = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci interop-changes"])
         selected = _unique([i for i, step in enumerate(steps) if step.get("id") == "route"])
-        _lower(gate, captured)
+        _lower(checkout, captured)
         _lower(captured, selected)
-        _equal(steps[captured]["working-directory"], ".gate")
+        _absent("working-directory", steps[captured])
         _equal(steps[selected]["run"], "aspect ci interop-affected -- " + lane)
         _equal(steps[selected]["env"]["INTEROP_CHANGED_PATHS"], steps[captured]["env"]["INTEROP_CHANGED_PATHS"])
         for step in steps[selected + 1:]:
-            if step.get("uses") != "actions/upload-artifact@v7":
+            if not step.get("uses", "").startswith("actions/upload-artifact@"):
                 _equal(step.get("if"), condition)
         if lane == "kafka_kraft":
             install = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-kafka"])
@@ -716,7 +783,7 @@ def _anvil_workflow_requires_live_oci(h):
     _contains("lean-toolchain", pull_paths)
     _contains("packages/vesper-loom-calculus/**", pull_paths)
     steps = workflow["jobs"]["anvil"]["steps"]
-    gate = _unique([i for i, step in enumerate(steps) if step.get("name") == "Merge gate"])
+    _contains(_GATE_JOB, workflow["jobs"]["anvil"]["needs"])
     lean = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci install-lean"])
     loom_proof = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci verify-anvil-loom-test-table"])
     proof = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci verify-anvil-service-gate"])
@@ -725,8 +792,6 @@ def _anvil_workflow_requires_live_oci(h):
     install = _unique([i for i, step in enumerate(steps) if step.get("name") == "Install native OCI fixture tools"])
     namespace = _unique([i for i, step in enumerate(steps) if step.get("run") == "aspect ci prepare-anvil-userns"])
     regression = _unique([i for i, step in enumerate(steps) if step.get("run", "").startswith("aspect ci tests anvil ")])
-    _lower(gate, refresh)
-    _lower(gate, lean)
     _lower(lean, proof)
     _lower(lean, loom_proof)
     _lower(loom_proof, regression)
@@ -740,6 +805,90 @@ def _anvil_workflow_requires_live_oci(h):
     for tool in ["apparmor", "bubblewrap", "busybox-static", "umoci"]:
         _contains(tool, packages)
     _equal(steps[regression]["env"]["ANVIL_BUSYBOX_STATIC"], "/usr/bin/busybox")
+
+def _segment_matches(pattern, segment):
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return pattern == segment
+    if not segment.startswith(parts[0]):
+        return False
+    at = len(parts[0])
+    for part in parts[1:-1]:
+        found = segment.find(part, at)
+        if found < 0:
+            return False
+        at = found + len(part)
+    return segment.endswith(parts[-1]) and len(segment) - len(parts[-1]) >= at
+
+def _path_matches(pattern, path):
+    """Whether a workflow path filter selects `path`: `*` stays in a directory, `**` does not."""
+    segments = path.split("/")
+    reached = {0: True}
+    for part in pattern.split("/"):
+        matched = {}
+        for at in reached:
+            if part == "**":
+                for after in range(at, len(segments) + 1):
+                    matched[after] = True
+            elif at < len(segments) and _segment_matches(part, segments[at]):
+                matched[at + 1] = True
+        reached = matched
+    return len(segments) in reached
+
+def _relative_links(text):
+    """The targets of a Markdown text's links to other files, code left out."""
+    targets = []
+    fenced = False
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        prose = "".join([part for index, part in enumerate(line.split("`")) if index % 2 == 0])
+        for after in prose.split("](")[1:]:
+            target = after.partition(")")[0].strip().partition(" ")[0].lstrip("<").rstrip(">")
+            target = target.partition("#")[0].partition("?")[0]
+            if target and ":" not in target:
+                targets.append(target)
+    return targets
+
+def _resolve_link(source, target):
+    parts = [] if target.startswith("/") else source.split("/")[:-1]
+    for part in target.split("/"):
+        if part == "..":
+            parts = parts[:-1]
+        elif part not in ["", "."]:
+            parts.append(part)
+    return "/".join(parts)
+
+def _workflow_filters_and_links_name_tracked_files(h):
+    tracked = [path for path in capture(h.ctx, "git", ["ls-files", "-z"], h.root).split("\x00") if path]
+    known = {}
+    for path in tracked:
+        parts = path.split("/")
+        for depth in range(len(parts) + 1):
+            known["/".join(parts[:depth])] = True
+    stale = []
+    for path in tracked:
+        if not path.startswith(".github/workflows/"):
+            continue
+        events = h.yaml(path).get("on")
+        if type(events) != "dict":
+            continue
+        for event, filters in events.items():
+            if type(filters) != "dict":
+                continue
+            for pattern in filters.get("paths", []):
+                wanted = pattern.lstrip("!")
+                if wanted not in known and not any([_path_matches(wanted, other) for other in tracked]):
+                    stale.append("%s: the %s filter %s matches no file" % (path, event, pattern))
+    for path in tracked:
+        if path.endswith(".md"):
+            for target in _relative_links(h.read(path)):
+                if _resolve_link(path, target) not in known:
+                    stale.append("%s: broken link %s" % (path, target))
+    _require(not stale, "Stale references:\n" + "\n".join(stale))
 
 def _run(ctx):
     root = ctx.std.env.aspect_root_dir()
@@ -769,19 +918,21 @@ def _run(ctx):
         check(ctx, ctx.std.env.current_exe(), ["ci", "tests", suite], root)
     for test in [
         _catalog,
+        _workflow_filters_and_links_name_tracked_files,
         _automation_entry_points,
         _platform_workflow_checks_identity_and_plans_before_test_lanes,
         _required_check_names_and_events_are_preserved,
         _linux_checks_run_bazel_via_aspect,
         _bazel_setup_selects_native_configuration_by_host,
         _bootstrap_workflows_invoke_native_tasks,
+        _bootstrap_archives,
         _native_cli_links_staged_sh7_inputs,
         _export_abi_checks_run_on_every_host,
         _plan_failure_fails_required_jobs,
         _a_failed_platform_check_does_not_skip_the_rest,
         _completion_rules,
         _main_runs_of_pr_skipped_jobs_are_never_cancelled,
-        _merge_gate_is_the_first_step_of_every_pull_request_job,
+        _merge_gate_guards_pull_request_jobs,
         _anvil_workflow_requires_live_oci,
         _interop_workflows_select_after_merge_gate,
         _linux_check_budgets_fit_a_github_runner,

@@ -58,7 +58,9 @@ use @vesper/ast::{
     expr_at,
     find_local_trait_node,
     generic_default_effects,
+    generic_default_type,
     is_assoc_eq_type,
+    is_private_method,
     list_at,
     list_len,
     lit_at,
@@ -110,17 +112,20 @@ use @vesper/check-data::names::{
 use @vesper/check-data::util::{
     MATCH_INOUT_COUNT_BIT,
     WorkVectors,
+    push_decimal_text,
     put_text_words,
     return_vector,
     take_vector,
     work_vectors,
 };
-use @vesper/check-data::world::mode_word;
+use @vesper/check-data::world::{generic_word, mode_word};
 use self::closures::closure_free;
 
 const NONE64: u64 = 18446744073709551615;
 // Bit flags on a function signature's effectful word in `tail_section`.
 const FN_SIG_CONSTANT: u64 = 2;
+// A method private to its package.
+const FN_SIG_PRIVATE: u64 = 4;
 
 // Expression kinds of the stream (`E_*` of check-core-typing's exprs.ves).
 const E_OTHER: u64 = 0;
@@ -296,8 +301,9 @@ const OPEN_BRACKET: u8 = 91;
 const CLOSE_BRACKET: u8 = 93;
 const WRITE_PREFIX_LEN: u64 = 2;
 const COLON: u8 = 58;
-const DIGIT_ZERO: u64 = 48;
-const DECIMAL: u64 = 10;
+const PACKAGE_SEPARATOR: Str = "__";
+const PACKAGED_FRAME: Str = "_1generator_1frame_1";
+const PACKAGED_METHOD_FRAME: Str = "_1generator_1method_1frame_1";
 
 // ---------------------------------------------------------------- the encoder
 
@@ -363,13 +369,6 @@ fn opt_ast_name(inout e.{names}: Enc, in a: Ast, sym: u32) -> u64 {
     }
 }
 
-fn push_decimal(inout key: String, v: u64) {
-    if v >= DECIMAL {
-        push_decimal(inout key, v / DECIMAL);
-    }
-    let ok = key.push_char(wrapping_u32(DIGIT_ZERO +% (v % DECIMAL)));
-}
-
 // The index of the type whose words are `words` (its parts already
 // interned, so the words identify it).
 // Fold the type words into a hash, then check the original words on a
@@ -421,8 +420,9 @@ fn infer_type(inout e.{type_heads, type_rows, type_words, vectors.words}: Enc) -
     words_result
 }
 
-// An effect row (`Enc::row`): each instance's arguments before its names.
-fn row(inout e: Enc, in a: Ast, effects: u32, inout words: ChunkSeq[u64]) {
+// An effect row (`Enc::row`): each instance's arguments, normalized by `nm`,
+// before its names.
+fn row(inout e: Enc, in a: Ast, effects: u32, in nm: Norm, inout words: ChunkSeq[u64]) {
     if effects == none() {
         words.push(0);
         words.push(0);
@@ -436,7 +436,7 @@ fn row(inout e: Enc, in a: Ast, effects: u32, inout words: ChunkSeq[u64]) {
         let m = list_len(in a, x.args);
         let mut args = take_vector[u64](inout e.vectors.words);
         for j in 0..m {
-            args.push(ty(inout e, in a, list_at(in a, x.args, j), in off()));
+            args.push(ty(inout e, in a, list_at(in a, x.args, j), in nm));
         }
         words.push(opt_ast_name(inout e, in a, x.label));
         words.push(ast_name(inout e, in a, x.name));
@@ -458,7 +458,7 @@ fn capability_row(
     label.push_str(in "$fncap:");
     label.push_str(in nm.key.as_str());
     let ok = label.push_char(widen_u32(COLON));
-    push_decimal(inout label, widen_u64(index));
+    push_decimal_text(inout label, widen_u64(index));
     let mut words = take_vector[u64](inout e.vectors.words);
     words.push(TY_ROW);
     words.push(1);
@@ -538,11 +538,11 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
         words.extend(in ps.as_slice());
         return_vector[u64](inout e.vectors.words, sink ps);
         words.push(r);
-        row(inout e, in a, n.c, inout words);
+        row(inout e, in a, n.c, in nm, inout words);
         words.push(widen_u64(n.d));
     } else if n.kind == T_ROW {
         words.push(TY_ROW);
-        row(inout e, in a, n.a, inout words);
+        row(inout e, in a, n.a, in off(), inout words);
     } else {
         words.push(TY_INFER);
     }
@@ -879,6 +879,31 @@ fn param_words(
     r#out.push(widen_u64(p.end +% shift));
 }
 
+// A function generic can have a default type or a default effect
+// row. Both use the type table used for explicit call arguments.
+fn function_generics(inout e: Enc, in a: Ast, list: u32, in nm: Norm, inout words: ChunkSeq[u64]) {
+    if a.generic_defaults.is_empty() && a.generic_type_defaults.is_empty() {
+        generics(inout e, in a, list, inout words);
+        return;
+    }
+    for i in 0..list_len(in a, list) {
+        let id = list_at(in a, list, i);
+        let g = generic_node(in a, id);
+        let value = generic_default_type(in a, id);
+        let effects = generic_default_effects(in a, id);
+        let fallback = if g.row && effects != none() {
+            Option::Some(declaration_row_type(inout e, in a, effects))
+        } else if !g.row && value != none() {
+            Option::Some(ty(inout e, in a, value, in nm))
+        } else {
+            Option::None
+        };
+        words.push(ast_name(inout e, in a, g.name));
+        words.push(generic_word(g.bound, fallback));
+        words.push(flag(g.row));
+    }
+}
+
 // One function of the table: name, generics (an `impl` block's first),
 // parameters, result, effects, the result again (no inferred results
 // yet).
@@ -903,9 +928,9 @@ fn fn_words(
     }
     r#out.push(count);
     if x.imp != none() {
-        generics(inout e, in a, impl_node(in a, x.imp).generics, inout r#out);
+        function_generics(inout e, in a, impl_node(in a, x.imp).generics, in nm, inout r#out);
     }
-    generics(inout e, in a, n.generics, inout r#out);
+    function_generics(inout e, in a, n.generics, in nm, inout r#out);
     let k = list_len(in a, n.params);
     r#out.push(k);
     for i in 0..k {
@@ -921,14 +946,19 @@ fn fn_words(
     }
     let result = ty(inout e, in a, n.result, in nm);
     r#out.push(result);
+    let private: u64 = if x.imp != none() && is_private_method(in a, x.node) {
+        FN_SIG_PRIVATE
+    } else {
+        0
+    };
     if n.effects == none() {
-        r#out.push(0);
+        r#out.push(private);
         r#out.push(0);
         r#out.push(0);
     } else {
         let effs = effects_node(in a, n.effects);
         let m = list_len(in a, effs.instances);
-        r#out.push(flag(m > 0 || effs.tail != none()));
+        r#out.push(flag(m > 0 || effs.tail != none()) | private);
         r#out.push(m);
         for i in 0..m {
             let inst = effect_node(in a, list_at(in a, effs.instances, i));
@@ -1845,9 +1875,46 @@ fn const_body_entry(inout e: Enc, in s: Srcs, x: Entry, fip: bool, inout r#out: 
 // too, but nothing of the program is in them).
 fn generator_step(in key: Str) -> bool {
     let bytes = key.as_bytes();
-    (has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
-        || has_name_prefix(in bytes, in GENERATOR_OWNED_METHOD_FRAME_PREFIX))
-        && has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX)
+    if !has_name_suffix(in bytes, in GENERATOR_STEP_SUFFIX) {
+        return false;
+    }
+    if has_name_prefix(in bytes, in GENERATOR_FRAME_PREFIX)
+        || has_name_prefix(in bytes, in GENERATOR_OWNED_METHOD_FRAME_PREFIX)
+    {
+        return true;
+    }
+    // The package graph separates path components with __ and escapes
+    // each underscore in a component as _1. Match the final component
+    // only. A generator in a dependency shares its span with its glue
+    // just as a local generator does.
+    let end = bytes.len() -% GENERATOR_STEP_SUFFIX.len();
+    let separator = PACKAGE_SEPARATOR.as_bytes();
+    let mut local = 0;
+    let mut p = 0;
+    while p +% separator.len() <= end {
+        if bytes[p..p +% separator.len()].eq(in separator) {
+            p = p +% separator.len();
+            local = p;
+        } else {
+            p = p +% 1;
+        }
+    }
+    let part = bytes[local..end];
+    local != 0
+        && (has_name_prefix(in part, in PACKAGED_FRAME)
+            || has_name_prefix(in part, in PACKAGED_METHOD_FRAME))
+}
+
+test {
+    fn test_generator_in_dependency() -> bool {
+        generator_step(in "_generator_frame_items::next")
+            && generator_step(in "example__limits___1generator_1frame_1items::next")
+            && generator_step(in "example__limits__data___1generator_1method_1frame_1values::next")
+            && !generator_step(in "ordinary_generator_frame_items::next")
+            && !generator_step(in "example__limits___1generator_1frame_1items::reset")
+            && !generator_step(in "example__limits__items::next")
+            && !generator_step(in "example___1generator_1frame_1items__state::next")
+    }
 }
 
 fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
@@ -2271,7 +2338,7 @@ fn declaration_generics(inout e.{names}: Enc, in a: Ast, list: u32, inout words:
 fn declaration_row_type(inout e: Enc, in a: Ast, effects_id: u32) -> u64 {
     let mut effects = take_vector[u64](inout e.vectors.words);
     effects.push(TY_ROW);
-    row(inout e, in a, effects_id, inout effects);
+    row(inout e, in a, effects_id, in off(), inout effects);
     let interned = intern_type(inout e, in effects);
     return_vector[u64](inout e.vectors.words, sink effects);
     interned
@@ -2357,7 +2424,7 @@ fn declaration_signatures(inout e: Enc, in a: Ast, sigs: u32, inout words: Chunk
         words.push(ty(inout e, in a, f.result, in off()));
         let mut effects = take_vector[u64](inout e.vectors.words);
         effects.push(TY_ROW);
-        row(inout e, in a, f.effects, inout effects);
+        row(inout e, in a, f.effects, in off(), inout effects);
         words.push(intern_type(inout e, in effects));
         return_vector[u64](inout e.vectors.words, sink effects);
     }

@@ -27,12 +27,9 @@ use vesper_warp::handshake::tls::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime,
 };
 
-const TEST_CA: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
-const SERVER_CERT: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
-const SERVER_KEY: &[u8] =
-    include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
+const TEST_CA: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/test-ca.der");
+const SERVER_CERT: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.der");
+const SERVER_KEY: &[u8] = include_bytes!("../../vesper-prism-h3/tests/fixtures/server.key.der");
 const NOW_SECS: u64 = 1_893_456_000;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -1522,7 +1519,7 @@ mod interop {
             }
             let moved = transport.current_path() == PREFERRED_PATH;
             if moved {
-                assert_eq!(transport.destination_sequence(), 1);
+                assert_eq!(transport.destination_sequence(), Some(1));
                 respond(&mut service, &mut QuinnTransport { conn, now: at });
                 if request(&mut client, &mut transport, &mut sent) {
                     return;

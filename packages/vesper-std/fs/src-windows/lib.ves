@@ -1,12 +1,12 @@
 // @vesper-std/fs (Windows): files and directories directly over Win32 `kernel32` (sys/os.vsys).
 
 use @vesper/ffi::{CWStr, OsError, c_wstr};
-use self::sys::os as os;
+pub use self::host::{with_host_fs, with_host_stdio};
 
-pub copy struct IoError {
-    pub kind: u32,
-    pub os: u32,
-}
+pub capability HostFs = Ffi[StdFs];
+use self::sys::{io_chunk_end, os as os};
+
+pub use @vesper-std/io::IoError;
 
 pub fn not_found() -> u32 { 1 }
 
@@ -424,11 +424,7 @@ fn write_all_handle(h: u64, in data: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
             break;
         }
         let mut wrote: u32 = 0;
-        let chunk_end = if (total -% off) > 1073741824 {
-            off +% 1073741824
-        } else {
-            total
-        };
+        let chunk_end = io_chunk_end(off, total);
         let err = error_code(os::write_file(h, in data[off..chunk_end], inout wrote, 0));
         if err != 0 {
             return err;
@@ -515,7 +511,7 @@ pub fn read_path_limit(in path: Slice[u8], limit: u64) -> ChunkSeq[u8]
             let next_cap = if grown < limit { grown } else { limit };
             buf.resize(next_cap, 0);
         }
-        let end = buf.len();
+        let end = io_chunk_end(total, buf.len());
         let mut got: u32 = 0;
         let rerr = error_code(os::read_file(h, inout buf[total..end], inout got, 0));
         if rerr != 0 {
@@ -564,8 +560,9 @@ pub fn read_chunk(inout reader.{open, handle}: Reader, inout buf: ChunkSeq[u8], 
         if total >= max {
             break;
         }
+        let end = io_chunk_end(total, max);
         let mut got: u32 = 0;
-        let rerr = error_code(os::read_file(reader.handle, inout buf[total..max], inout got, 0));
+        let rerr = error_code(os::read_file(reader.handle, inout buf[total..end], inout got, 0));
         if rerr != 0 {
             if rerr == os::ERROR_HANDLE_EOF || rerr == os::ERROR_BROKEN_PIPE {
                 break;
@@ -651,7 +648,11 @@ fn push_hex(inout r#out: ChunkSeq[u8], n: u64) {
     }
 }
 
-fn parent_len(in path: Slice[u8]) -> u64 {
+const ASCII_DRIVE_COLON: u8 = 58;
+
+// The length of the directory part of `path`, its trailing separator or
+// drive prefix (`C:`) included: 0 for a bare name.
+pub fn parent_len(in path: Slice[u8]) -> u64 {
     let mut i = path.len();
     loop {
         if i == 0 {
@@ -662,6 +663,9 @@ fn parent_len(in path: Slice[u8]) -> u64 {
         if b == 47 || b == 92 {
             return i +% 1;
         }
+    }
+    if path.len() >= 2 && u8_at(in path, 1) == ASCII_DRIVE_COLON {
+        return 2;
     }
     0
 }
@@ -1126,22 +1130,32 @@ struct ChildPath {
 }
 
 fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
+    let err = remove_tree_code(in wpath);
+    if err != 0 {
+        return raise_io(widen_u64(err));
+    }
+}
+
+// Delete the tree at `wpath`: 0, or the Win32 error. A failure is a value
+// rather than a `Fail`, so that every level closes its search handle.
+fn remove_tree_code(in wpath: Slice[u16]) -> u32 eff [Ffi[StdFs]] {
     let mut pattern: ChunkSeq[u16] = ChunkSeq::with_capacity[u16](wpath.len() +% 2);
     pattern.extend(in wpath);
     pattern.push(92);
     pattern.push(42);
     let mut data = os::Win32FindData::zeroed();
-    let search = wide_text(in pattern.as_slice());
+    let search = match c_wstr(in pattern.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return ERROR_INVALID_PARAMETER,
+    };
     let fh = match os::find_first_file_w(in search, inout data) {
         Result::Ok(h) => h,
         Result::Err(e) => {
             let err = os_code(e);
             if err == os::ERROR_FILE_NOT_FOUND || err == os::ERROR_NO_MORE_FILES {
-                let folder = wide_text(in wpath);
-                check_win32(os::remove_directory_w(in folder));
-                return ();
+                return remove_entry(in wpath, true);
             }
-            return raise_io(widen_u64(err));
+            return err;
         },
     };
     let mut entry = ChildPath { cname: ChunkSeq::new[u16](), child: ChunkSeq::new[u16]() };
@@ -1157,7 +1171,10 @@ fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
             if (attrs & os::FILE_ATTRIBUTE_DIRECTORY) != 0
                 && (attrs & os::FILE_ATTRIBUTE_REPARSE_POINT) == 0
             {
-                remove_dir_all_w(in entry.child.as_slice());
+                walk_err = remove_tree_code(in entry.child.as_slice());
+                if walk_err != 0 {
+                    break;
+                }
             } else {
                 let is_folder = (attrs & os::FILE_ATTRIBUTE_DIRECTORY) != 0;
                 walk_err = remove_entry(in entry.child.as_slice(), is_folder);
@@ -1176,10 +1193,9 @@ fn remove_dir_all_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
     }
     let _ = os::find_close(fh);
     if walk_err != 0 {
-        return raise_io(widen_u64(walk_err));
+        return walk_err;
     }
-    let folder = wide_text(in wpath);
-    check_win32(os::remove_directory_w(in folder));
+    remove_entry(in wpath, true)
 }
 
 // Remove one entry of a directory: 0, or the Win32 error.
@@ -1196,9 +1212,27 @@ fn remove_entry(in path: Slice[u16], is_folder: bool) -> u32 eff [Ffi[StdFs]] {
 
 // `remove_dir_all` of a path that is bytes: `@vesper/cas-store`'s
 // Windows file system layer.
+// Remove the tree at `wpath`. A path that is itself a link, or another reparse
+// point, is removed as itself: listing it would list what it points to.
+fn remove_tree_w(in wpath: Slice[u16]) eff [Ffi[StdFs], Fail[IoError]] {
+    let path = wide_text(in wpath);
+    // A path whose attributes cannot be read is left to the listing to report.
+    if let Result::Ok(attrs) = os::get_file_attributes_w(in path) {
+        if (attrs & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let is_folder = (attrs & os::FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let err = remove_entry(in wpath, is_folder);
+            if err != 0 {
+                return raise_io(widen_u64(err));
+            }
+            return ();
+        }
+    }
+    remove_dir_all_w(in wpath);
+}
+
 pub fn remove_dir_all_path(in path: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     let wp = utf8_to_utf16(in path);
-    remove_dir_all_w(in wp.as_slice());
+    remove_tree_w(in wp.as_slice());
 }
 
 // The UTF-16 form of a path, as every call of this module makes it (long
@@ -1210,7 +1244,7 @@ pub fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Fail[IoError]] {
 
 pub fn remove_dir_all(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let wp = utf8_to_utf16(in path.as_bytes());
-    remove_dir_all_w(in wp.as_slice());
+    remove_tree_w(in wp.as_slice());
 }
 
 pub fn create_dir(in path: Str) eff [Ffi[StdFs], Fail[IoError]] {
@@ -1382,19 +1416,87 @@ fn meta_path(in path: Slice[u8], follow: bool) -> Metadata eff [Ffi[StdFs], Fail
     if err != 0 {
         return raise_io(widen_u64(err));
     }
-    let size = wrapping_shl_u64(widen_u64(info.nFileSizeHigh), 32) | widen_u64(info.nFileSizeLow);
-    let (ms, mns) = filetime_to_unix(info.ftLastWriteTimeLow, info.ftLastWriteTimeHigh);
-    let kind = if !follow && (info.dwFileAttributes & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    // `GetFileAttributesExW` answers for a link itself. Opening the path
+    // follows it, and fails when what it points to is gone.
+    if follow && (info.dwFileAttributes & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        let h = match os::create_file_w(
+            in file,
+            0,
+            os::FILE_SHARE_ALL,
+            0,
+            os::OPEN_EXISTING,
+            os::FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        ) {
+            Result::Ok(h) => h,
+            Result::Err(e) => {
+                // A reparse point that is not a link, such as an app's
+                // execution alias, cannot be opened: describe it as it is.
+                if os_code(e) != WIN32_ERROR_CANT_ACCESS_FILE {
+                    return raise_io(widen_u64(os_code(e)));
+                }
+                return attributes_metadata(
+                    info.dwFileAttributes,
+                    info.nFileSizeHigh,
+                    info.nFileSizeLow,
+                    info.ftLastWriteTimeLow,
+                    info.ftLastWriteTimeHigh,
+                    false,
+                );
+            },
+        };
+        let mut target = os::Win32HandleInfo::zeroed();
+        let ierr = error_code(os::get_file_information_by_handle(h, inout target));
+        let _ = os::close_handle(h);
+        if ierr != 0 {
+            return raise_io(widen_u64(ierr));
+        }
+        return attributes_metadata(
+            target.dwFileAttributes,
+            target.nFileSizeHigh,
+            target.nFileSizeLow,
+            target.ftLastWriteTimeLow,
+            target.ftLastWriteTimeHigh,
+            false,
+        );
+    }
+    let link = !follow && (info.dwFileAttributes & os::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    attributes_metadata(
+        info.dwFileAttributes,
+        info.nFileSizeHigh,
+        info.nFileSizeLow,
+        info.ftLastWriteTimeLow,
+        info.ftLastWriteTimeHigh,
+        link,
+    )
+}
+
+const WIN32_ERROR_CANT_ACCESS_FILE: u32 = 1920;
+// The permission bits of a read-only file (0o444) and of any other (0o666).
+const MODE_READ_ONLY: u32 = 292;
+const MODE_READ_WRITE: u32 = 438;
+
+fn attributes_metadata(
+    attrs: u32,
+    size_high: u32,
+    size_low: u32,
+    time_low: u32,
+    time_high: u32,
+    link: bool,
+) -> Metadata {
+    let size = wrapping_shl_u64(widen_u64(size_high), 32) | widen_u64(size_low);
+    let (ms, mns) = filetime_to_unix(time_low, time_high);
+    let kind = if link {
         kind_symlink()
-    } else if (info.dwFileAttributes & os::FILE_ATTRIBUTE_DIRECTORY) != 0 {
+    } else if (attrs & os::FILE_ATTRIBUTE_DIRECTORY) != 0 {
         kind_dir()
     } else {
         kind_file()
     };
-    let mode: u32 = if (info.dwFileAttributes & os::FILE_ATTRIBUTE_READONLY) != 0 {
-        292
+    let mode: u32 = if (attrs & os::FILE_ATTRIBUTE_READONLY) != 0 {
+        MODE_READ_ONLY
     } else {
-        438
+        MODE_READ_WRITE
     };
     Metadata { size, mtime_s: ms, mtime_ns: mns, kind, mode }
 }

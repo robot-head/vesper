@@ -3,8 +3,20 @@ use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use @vesper/front::parse::MODE_LIFO_BIT;
 use self::gate_diagnostic::GateReason;
-use self::modal_flow::{EX_BREAK, EX_CONTINUE, EX_FOR, EX_LOOP, EX_RETURN, EX_TRY, visit};
+use self::modal_flow::{
+    EX_BREAK,
+    EX_CONTINUE,
+    EX_FOR,
+    EX_LOOP,
+    EX_RETURN,
+    EX_TRY,
+    visit,
+    visit_expected,
+};
+use self::modal_patterns::pattern;
+use self::modal_projection::element_bits;
 use self::modal_resolve::bound_fn;
+use self::modal_rows::end_locals;
 use self::modal_signatures::typed_contract;
 use self::modal_state::{Flow, Value, fail, plain};
 use self::modal_types::{compatible, conflict};
@@ -19,7 +31,12 @@ pub fn exit_value(
 ) -> Value {
     if e.kind == EX_RETURN || e.kind == EX_BREAK || e.kind == EX_CONTINUE {
         if e.kind != EX_CONTINUE {
-            let v = visit(in a, in g, inout s, e.a, ghost, TyPass::Sink);
+            let expected = if e.kind == EX_RETURN {
+                Option::Some(s.result_type)
+            } else {
+                Option::None
+            };
+            let v = visit_expected(in a, in g, inout s, e.a, ghost, TyPass::Sink, expected);
             if e.kind == EX_RETURN {
                 let ret = s.result_type;
                 typed_contract(in a, in g, inout s, ret, v, expr_at(in a, e.a));
@@ -59,8 +76,9 @@ pub fn exit_value(
         }
         return v;
     } else if e.kind == EX_LOOP || e.kind == EX_FOR {
+        let mut sequence = plain(0);
         if e.kind == EX_FOR {
-            visit(in a, in g, inout s, e.b, ghost, TyPass::In);
+            sequence = visit(in a, in g, inout s, e.b, ghost, TyPass::In);
         }
         let mut stack = ChunkSeq::new[u64]();
         stack.extend(in s.stack.as_slice());
@@ -71,7 +89,16 @@ pub fn exit_value(
         s.loop_depth = n32(stack.len());
         s.breaks = 0;
         let body = if e.kind == EX_FOR { e.c } else { e.a };
+        let mark = s.locals.len();
+        if e.kind == EX_FOR {
+            // The loop variable has the modes of an element. A `lifo` element is
+            // not tracked: it would have to be consumed in the order bound.
+            let mut element = element_bits(in a, in g, sequence);
+            element = element ^ (element & MODE_LIFO_BIT);
+            pattern(in a, in g, inout s, e.a, plain(element), ghost);
+        }
         visit(in a, in g, inout s, body, ghost, TyPass::Sink);
+        end_locals(inout s.locals, mark);
         if !s.returned && stack.len() != s.stack.len() {
             fail(inout s, GateReason::Lifo, e);
         }

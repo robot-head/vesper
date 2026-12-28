@@ -65,7 +65,7 @@ request.
    are argument arrays. Use an object with `argv` and `env` for
    command-specific variables, `cargo_target` and `args` for paths relative to
    Cargo's target directory, or `sequence` for commands that run in order and
-   stop at the first failure. `scripts/ci/flip-gate/bench-pmu-window.json` is a
+   stop at the first failure. `scripts/ci/flip-gate/sh7-backend.json` is a
    worked example.
 2. **ABBA.** Either point `rust` and `vesper` at two commands that run the same
    workload once, and the gate alternates them Rust, Vesper, Vesper, Rust for
@@ -76,7 +76,7 @@ request.
    `--portable` turns this off.
 3. **Differential.** The differential command must exit 0. A harness that
    counts its cases prints `flip-gate differential differences=<D> cases=<C>`;
-   D must be 0.
+   D must be 0 and C must not be 0.
 4. **Run** `VESPER_PORT_COMPILER=<vesper> aspect ci flip-gate -- <crate>`.
    Exit 0 is PASS, 1 is FAIL (a failing test, a difference, or a benchmark that
    could not run), 2 is INCONCLUSIVE (a skipped check, a dry run, or too few
@@ -85,6 +85,3 @@ request.
 5. **Flip.** On PASS, make Vesper the only build and delete the Rust, replace
    the Rust tests, and update the crate's STATUS in
    `.aspect/rust-census.axl`.
-
-How a crate carries its Vesper port and how the Rust tests move is in
-[porting a crate](porting-a-crate.md).

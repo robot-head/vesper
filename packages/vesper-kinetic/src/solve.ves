@@ -20,7 +20,8 @@
 //   velocities, the integrated pose).
 use self::{fastmath_atan2f, fastmath_cosf, fastmath_sinf};
 use self::cells::gu;
-use self::util::{g8, is_zero32, same_value32};
+use self::rigid_world::sqrt32;
+use self::util::{g8, is_zero32, same_value32, u};
 
 pub const BODY: u64 = 22;
 // The orientation and the inverse mass in a body's record.
@@ -134,10 +135,6 @@ fn sq(inout s: Slice[f32], at: u64, q: Q4) {
 
 // ----- binary32 vector and quaternion helpers (src/rigid.rs) ---------------
 
-fn sqrt32(x: f32) -> f32 {
-    nearest_f32(sqrt(widen_f64(x)))
-}
-
 fn abs32(x: f32) -> f32 {
     from_bits_f32(to_bits_f32(x) & F32_ABS)
 }
@@ -146,7 +143,7 @@ fn finite32(x: f32) -> bool {
     (to_bits_f32(x) & F32_EXP) != F32_EXP
 }
 
-fn fmax(a: f32, b: f32) -> f32 {
+pub fn fmax(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
@@ -1065,6 +1062,54 @@ fn clamp_bound(x: f32, bound: f32) -> f32 {
 }
 
 // One XPBD positional part; returns the new λ.
+// How far the impulse `p` at arm `ra` on `a` and `-p` at `rb` on `b` moves
+// the two joint points towards each other: `K p`, with `K` the effective mass
+// matrix's inverse.
+fn point_response(in b: Slice[f32], a: u32, ob: u32, ra: V3, rb: V3, p: V3) -> V3 {
+    let ia = widen_u64(a);
+    let ma = bim(in b, ia);
+    let mut moved = V3 { x: 0.0, y: 0.0, z: 0.0 };
+    if ma > 0.0 {
+        moved = vadd(vscale(p, ma), vcross(inv_inertia_world(in b, ia, vcross(ra, p)), ra));
+    }
+    if ob != NONE {
+        let ib = widen_u64(ob);
+        let mb = bim(in b, ib);
+        if mb > 0.0 {
+            let turned = vcross(inv_inertia_world(in b, ib, vcross(rb, p)), rb);
+            moved = vadd(moved, vadd(vscale(p, mb), turned));
+        }
+    }
+    moved
+}
+
+// `v` without its part along the unit vector `free`, or `v` for a zero `free`.
+fn across(v: V3, free: V3) -> V3 {
+    vsub(v, vscale(free, vdot(free, v)))
+}
+
+// Column `k` of the matrix that solves for an impulse across `free`: `K + αI`
+// across it, and the identity along it.
+fn joint_column(
+    in b: Slice[f32],
+    a: u32,
+    ob: u32,
+    ra: V3,
+    rb: V3,
+    alpha: f32,
+    free: V3,
+    k: u64,
+) -> V3 {
+    let e = unit_e(k, 1.0);
+    let pe = across(e, free);
+    let r = vadd(point_response(in b, a, ob, ra, rb, pe), vscale(pe, alpha));
+    vadd(across(r, free), vscale(free, vdot(free, e)))
+}
+
+// Pulls the two joint points together by `delta`, solving its components at
+// once: an impulse along `delta` alone also turns a light body, which leaves a
+// new error at right angles. `free` is the unit axis the joint lets the points
+// move along, or zero.
 fn positional_part(
     inout b: Slice[f32],
     a: u32,
@@ -1072,6 +1117,7 @@ fn positional_part(
     ra: V3,
     rb: V3,
     delta: V3,
+    free: V3,
     alpha: f32,
     lambda: f32,
 ) -> f32 {
@@ -1080,14 +1126,35 @@ fn positional_part(
         return lambda;
     }
     let n = vscale(delta, 1.0 / c);
-    let w = weight(in b, a, ob, ra, rb, n);
-    let denom = w + alpha;
-    if !(denom > 0.0) {
+    let c0 = joint_column(in b, a, ob, ra, rb, alpha, free, 0);
+    let c1 = joint_column(in b, a, ob, ra, rb, alpha, free, 1);
+    let c2 = joint_column(in b, a, ob, ra, rb, alpha, free, 2);
+    let m = M3 {
+        a00: c0.x,
+        a01: c1.x,
+        a02: c2.x,
+        a10: c0.y,
+        a11: c1.y,
+        a12: c2.y,
+        a20: c0.z,
+        a21: c1.z,
+        a22: c2.z,
+    };
+    let d = det3(m);
+    if !(finite32(d) && d > 0.0) {
         return lambda;
     }
-    let dl = (c - alpha * lambda) / denom;
-    apply_positional_to(inout b, a, ob, ra, rb, vscale(n, dl));
-    lambda + dl
+    let rhs = vsub(delta, vscale(n, alpha * lambda));
+    let p = V3 {
+        x: det3(with_col(m, 0, rhs)) / d,
+        y: det3(with_col(m, 1, rhs)) / d,
+        z: det3(with_col(m, 2, rhs)) / d,
+    };
+    if !(finite32(p.x) && finite32(p.y) && finite32(p.z)) {
+        return lambda;
+    }
+    apply_positional_to(inout b, a, ob, ra, rb, p);
+    lambda + vdot(p, n)
 }
 
 fn rot_weight(in b: Slice[f32], a: u32, ob: u32, n: V3) -> f32 {
@@ -1496,6 +1563,7 @@ fn project_joint(
     if kind == 2 && ob != NONE {
         ra = vadd(ra, d);
     }
+    let mut free = V3 { x: 0.0, y: 0.0, z: 0.0 };
     let delta = if kind == 2 {
         let axis = rotate(bq(in b, ia), gv(in jf, base +% J_AXIS_A));
         let s = vdot(d, axis);
@@ -1509,12 +1577,15 @@ fn project_joint(
         };
         let perp0 = vsub(d, vscale(axis, s));
         let perp = vsub(perp0, vscale(axis, vdot(perp0, axis)));
+        if same_value32(along, 0.0) {
+            free = axis;
+        }
         vadd(perp, vscale(axis, along))
     } else {
         d
     };
     let lp = base +% J_LAMBDA_POS;
-    let lambda = positional_part(inout b, a, ob, ra, pts.rb, delta, alpha, gf(in jf, lp));
+    let lambda = positional_part(inout b, a, ob, ra, pts.rb, delta, free, alpha, gf(in jf, lp));
     sf(inout jf, lp, lambda);
     sf(inout jf, base +% J_LAST_LAMBDA, lambda);
     let friction = gf(in jf, base +% J_FRICTION);
@@ -1526,16 +1597,14 @@ fn project_joint(
             break;
         }
         let p2 = joint_points(in b, in jf, a, ob, k);
+        // Only a hinge gets here, which holds its points on every axis.
+        let apart = vsub(p2.pb, p2.pa);
         sf(
             inout jf,
             lp,
-            positional_part(inout b, a, ob, p2.ra, p2.rb, vsub(p2.pb, p2.pa), alpha, gf(in jf, lp)),
+            positional_part(inout b, a, ob, p2.ra, p2.rb, apart, free, alpha, gf(in jf, lp)),
         );
     }
-}
-
-fn u(n: u64) -> u64 {
-    n
 }
 
 // ----- the tick ------------------------------------------------------------

@@ -12,6 +12,7 @@
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{Ast, ast_clone_in_heap};
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::wire::has_wire;
 use @vesper/ast::wire_consts::{has_wire_consts, stamp_wire_consts};
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::Reader;
@@ -33,8 +34,9 @@ use self::elaborate::elaborate_report;
 use self::elaborate_ast::{Elaborated, elaborate_ast};
 use self::infer::analyze;
 use self::kinds::{Cx, Ob, active, at32, cx_new, mark_blocks, set32};
-use self::wire::{check_layouts, check_wires};
+use self::wire::{WireLayout, check_layouts, check_wires, layouts_new, record_wires};
 pub use self::wire::WireMember;
+use self::wire_views::{no_support, project, support, uses_views};
 
 use self::codes::{
     KD_DIM,
@@ -218,7 +220,8 @@ fn report(in state: St, in ctx: Cx, inout r#out: ChunkSeq[u8]) {
 }
 
 // Interns every AST symbol into the checker's names (`St.ast_names`).
-fn map_names(inout state.{ast_names, names}: St, in ast: Ast) {
+pub fn map_names(inout state.{ast_names, names}: St, in ast: Ast) {
+    state.ast_names.clear();
     for i in 0..ast.names.len() {
         let mut text = String::new();
         let ok = ast.names.resolve_into(symbol_from_id(wrapping_u32(i)), inout text);
@@ -381,6 +384,31 @@ pub struct TensorDiagnostics {
     text: ChunkSeq[u8],
 }
 
+// Layouts for interface export, while the original field types, padding
+// and endianness are still available. Only checked declarations contribute.
+pub fn wire_layouts(in a: Ast, quote: u8) -> ChunkSeq[WireLayout] {
+    if a.adts.len() == 0 {
+        return ChunkSeq::new[WireLayout]();
+    }
+    let mut state = st_new();
+    map_names(inout state, in a);
+    let mut ctx = cx_new(inout state);
+    mark_blocks(in state, inout ctx, in a);
+    let mut layouts = layouts_new();
+    let (complete, rows) = record_wires(
+        inout state,
+        inout ctx,
+        in a,
+        Option::Some(quote),
+        inout layouts,
+    );
+    if complete && state.diag_codes.is_empty() {
+        rows
+    } else {
+        ChunkSeq::new[WireLayout]()
+    }
+}
+
 // Editors obtain the same padding-free offsets as the wire checker.
 // Require a clean result for the entire set of dependent declarations.
 pub fn wire_members(in a: Ast) -> ChunkSeq[WireMember] {
@@ -388,7 +416,7 @@ pub fn wire_members(in a: Ast) -> ChunkSeq[WireMember] {
     map_names(inout state, in a);
     let mut ctx = cx_new(inout state);
     mark_blocks(in state, inout ctx, in a);
-    let (checked, members) = check_layouts(inout state, inout ctx, in a, true);
+    let (checked, members) = check_layouts(inout state, inout ctx, in a);
     if checked && state.diag_codes.is_empty() {
         members
     } else {
@@ -416,17 +444,38 @@ fn elaborate(in a: Ast) -> TensorStage {
     if !active(inout state, in a) {
         return TensorStage::NoTensors;
     }
-    // The parser already lowers constants into const$NAME functions and
-    // rewrites their uses. The constants table is for source lookup only.
-    // The adapters are elaborated with the other function items.
-    if !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
-        return TensorStage::TensorRefused;
-    }
     mark_blocks(in state, inout ctx, in a);
-    if !check_wires(inout state, inout ctx, in a) {
+    let mut layouts = layouts_new();
+    if !check_wires(inout state, inout ctx, in a, inout layouts) {
         return TensorStage::TensorRefused;
     }
-    analyze(inout state, inout ctx, in a);
+    if has_wire(in a) && state.diag_codes.is_empty() {
+        // Ordinary Bridge modules need neither tensor inference nor the
+        // tensor prelude. Preserve imports, aliases and all non-wire syntax.
+        let mut needs = no_support();
+        let mut result = project(inout state, in layouts, in a, inout needs);
+        if state.diag_codes.is_empty() {
+            let mut probe = st_new();
+            map_names(inout probe, in result.ast);
+            if !active(inout probe, in result.ast) {
+                support(inout result.ast, needs, result.prelude_base);
+                return TensorStage::TensorLowered(result);
+            }
+            // Tensor syntax beside wire views is elaborated over the module
+            // they are already lowered in. Without views the module stays
+            // whole, as a wire struct may name a tensor's dtype.
+            if uses_views(in a) {
+                support(inout result.ast, needs, result.prelude_base);
+                return elaborate(in result.ast);
+            }
+        }
+    }
+    if state.diag_codes.is_empty() {
+        if !a.m_uses.is_empty() || a.type_aliases.len() != 0 {
+            return TensorStage::TensorRefused;
+        }
+        analyze(inout state, inout ctx, in a);
+    }
     if !state.diag_codes.is_empty() {
         return TensorStage::TensorDiagnosed(TensorDiagnostics {
             codes: replace(inout state.diag_codes, sink ChunkSeq::new[u32]()),

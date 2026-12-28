@@ -1,4 +1,6 @@
 // Snapshot-epoch timeline index and O(log N) reverse `inout` watchpoints (§31.5).
+use @vesper-std/sort::keyed::sort_by_key;
+
 pub copy struct SnapshotEpoch {
     pub epoch_id: u32,
     pub start_lamport_seq: u64,
@@ -334,9 +336,35 @@ test {
         let query = last_watched_before(in index, in writes.as_slice(), 1);
         !query.found && !query.has_snapshot && query.probes == 0
     }
+
+    // A long log in reverse order, in pairs that share a sequence number:
+    // the pairs come out in order and each keeps the order it came in.
+    fn test_reversed_log_sorts_stably() -> bool {
+        let count: u64 = 500;
+        let mut writes = ChunkSeq::new[InOutWriteEvent]();
+        for i in 0..count {
+            writes.push(InOutWriteEvent {
+                lamport_seq: (count -% 1 -% i) / 2,
+                fiber_id: i,
+                place_hash: 0,
+                span_id: 0,
+            });
+        }
+        if sort_writes_stable(inout writes) != count {
+            return false;
+        }
+        for i in 0..count {
+            let write = write_at(in writes.as_slice(), i);
+            let first = count -% 2 -% (i / 2 *% 2);
+            if write.lamport_seq != i / 2 || write.fiber_id != first +% i % 2 {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-// Stable insertion sort by `lamport_seq`, returning how many input positions moved.
+// Stable sort by `lamport_seq`, returning how many input positions moved.
 pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
     let n = writes.len();
     // The live trace is already ordered. Restrict the repair and rank
@@ -369,46 +397,26 @@ pub fn sort_writes_stable(inout writes: ChunkSeq[InOutWriteEvent]) -> u64 {
             minimum = seq;
         }
     }
-    // A position retains its sequence number iff it lies in that number's
-    // final rank interval, including ties regardless of the event payload.
-    let mut moved: u64 = 0;
+    // Sort the span's indices by sequence number, ties by position.
+    let mut keys = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::new[u32]();
+    let mut span = ChunkSeq::new[InOutWriteEvent]();
     for pos in lo..hi {
-        let seq = write_at(in writes.as_slice(), pos).lamport_seq;
-        let mut first = lo;
-        let mut last = lo;
-        for j in lo..hi {
-            let other = write_at(in writes.as_slice(), j).lamport_seq;
-            if other < seq {
-                first = first +% 1;
-            }
-            if other <= seq {
-                last = last +% 1;
-            }
-        }
-        if pos < first || pos >= last {
+        let write = write_at(in writes.as_slice(), pos);
+        order.push(wrapping_u32(keys.len()));
+        keys.push(write.lamport_seq);
+        span.push(write);
+    }
+    sort_by_key(in keys.as_slice(), inout order.as_slice_mut());
+    // A position counts as moved when its sequence number changes.
+    let mut moved: u64 = 0;
+    for k in 0..order.len() {
+        let from = widen_u64(order.try_get(k).unwrap_or(0));
+        let write = write_at(in span.as_slice(), from);
+        if write.lamport_seq != write_at(in span.as_slice(), k).lamport_seq {
             moved = moved +% 1;
         }
-    }
-    let mut i = lo +% 1;
-    loop {
-        if i >= hi {
-            break;
-        }
-        let key = write_at(in writes.as_slice(), i);
-        let mut j = i;
-        loop {
-            if j == lo {
-                break;
-            }
-            let prev = write_at(in writes.as_slice(), j -% 1);
-            if prev.lamport_seq <= key.lamport_seq {
-                break;
-            }
-            let _ = writes.try_set(j, prev);
-            j = j -% 1;
-        }
-        let _ = writes.try_set(j, key);
-        i = i +% 1;
+        let _ = writes.try_set(lo +% k, write);
     }
     moved
 }
