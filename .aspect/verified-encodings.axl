@@ -1,6 +1,7 @@
 """Compare the three verified emitters with the pinned Lean encoding models."""
 
-load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/lean-modules.axl", "lean_modules", "lean_order")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir", "wasmtime_memory_args")
 
 _ENCODERS = {"X64": "x86_64", "A64": "aarch64", "Rv64": "riscv64"}
 _HEX_DIGITS_PER_BYTE = 2
@@ -105,16 +106,31 @@ def _replay(ctx, lean, root, work, model):
         model + ".lean",
     ], root + "/lean", {"LEAN_PATH": work})
 
-def _run(ctx):
-    root = ctx.std.env.aspect_root_dir()
+def _tools(ctx, root, work):
     fs = ctx.std.fs
-    work = scratch_dir(ctx, "encoder-listings-")
     compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler)
     lean = ctx.std.env.var("LEAN_BIN") or "lean"
     runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
     version = fs.read_to_string(root + "/lean-toolchain").strip().rpartition(":v")[2]
     if not version or capture(ctx, lean, ["--version"], root).partition("version ")[2].partition(",")[0] != version:
         fail("Encoder checks require Lean " + version)
+    # The self-hosted CLI also ships as a WASI component. Give it only the
+    # probe directory and amortize compilation across the target builds.
+    build = [compiler]
+    if compiler.endswith(".wasm"):
+        cached = work + "/cli.cwasm"
+        memory = wasmtime_memory_args(ctx)
+        check(ctx, runtime, ["compile"] + memory + [compiler, "-o", cached], work)
+        build = [runtime, "run"] + memory + [
+            "--allow-precompiled", "--dir", work + "::.", "--argv0", "vesper", cached,
+        ]
+    return lean, runtime, build
+
+def _run(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "encoder-listings-")
+    lean, runtime, build = _tools(ctx, root, work)
     fs.create_dir_all(work + "/probe/src")
     fs.write(work + "/probe/Loom.toml", _MANIFEST)
     for module in ["asm", "machine"] + _ENCODERS.values():
@@ -130,7 +146,7 @@ def _run(ctx):
             fail("Empty " + arch + " listing")
         fs.write(work + "/probe/src/lib.ves", _probe(arch, emitter, lines))
         wasm = arch + ".wasm"
-        check(ctx, compiler, ["build", "--target", "wasm32-wasip2", "probe", "-o", wasm], work)
+        check(ctx, build[0], build[1:] + ["build", "--target", "wasm32-wasip2", "probe", "-o", wasm], work)
         result = int(capture(ctx, runtime, ["run", "--invoke", "main()", wasm], work).strip())
         if result:
             fail("%s encoding mismatch at sample %d, expected %s" % (arch, result, lines[result - 1]))
@@ -142,5 +158,73 @@ test_verified_encodings = task(
     group = ["ci"],
     summary = "Compare verified machine instruction bytes with Lean encoder listings",
     implementation = _run,
-    args = {"compiler": args.string(required = True, description = "Native Vesper CLI")},
+    args = {"compiler": args.string(required = True, description = "Vesper CLI executable or .wasm component")},
+)
+
+_IMAGE_FIXTURES = "tests/fixtures/verified_codegen"
+_IMAGE_PROBE = "frame_image_probe.lean"
+_FRAME_PROGRAM = "frame_image.ves"
+_PROGRAMS = [_FRAME_PROGRAM, "checked_flags.ves", "region_flags.ves"]
+# Argument order of the Lean image reader.
+_LINUX_TARGETS = [
+    ("aarch64", "aarch64-unknown-linux-gnu", "QEMU_AARCH64"),
+    ("x86_64", "x86_64-unknown-linux-gnu", "QEMU_X86_64"),
+    ("riscv64", "riscv64gc-unknown-linux-gnu", "QEMU_RISCV64"),
+]
+_SUCCESS = 42
+_PROGRAM_TIMEOUT = "20s"
+
+def _execute_image(ctx, work, path, arch, variable):
+    if ctx.std.env.os() != "linux":
+        return False
+    runner = []
+    if ctx.std.env.arch() != arch:
+        emulator = ctx.std.env.var(variable) or ctx.std.process.which("qemu-" + arch)
+        if not emulator:
+            return False
+        runner = [emulator]
+    check(ctx, "chmod", ["+x", path], work)
+    status = command(ctx, "timeout", [_PROGRAM_TIMEOUT] + runner + [path], work).status()
+    if status.code != _SUCCESS:
+        fail("%s returned %s, expected %d" % (path, status.code, _SUCCESS))
+    return True
+
+def _images(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "verified-images-")
+    lean, _, build = _tools(ctx, root, work)
+    # Build the byte reader from source, with the same definitions as the
+    # failure-edge and heap proofs. No prebuilt Lean artifacts are used.
+    modules = lean_modules(ctx, root + "/lean")
+    for name in lean_order(modules, ["CodegenFrameImage", "CodegenFailureEdges", "CodegenHeapBounds"]):
+        _replay(ctx, lean, root, work, name)
+    fixtures = root + "/" + _IMAGE_FIXTURES
+    for source in _PROGRAMS:
+        ctx.std.fs.copy(fixtures + "/" + source, work + "/" + source)
+    for mode, flags in [("optimized", []), ("plain", ["--no-opt"])]:
+        images, executed = [], []
+        for source in _PROGRAMS:
+            for arch, target, variable in _LINUX_TARGETS:
+                name = source.removesuffix(".ves") + "-" + arch + "-" + mode
+                path = work + "/" + name
+                check(ctx, build[0], build[1:] + [
+                    "build", "--codegen", "verified", "--target", target, source, "-o", name,
+                ] + flags, work)
+                if source == _FRAME_PROGRAM:
+                    images.append(path)
+                if _execute_image(ctx, work, path, arch, variable):
+                    executed.append(name)
+        # The three complete frame images and their row mutations are checked
+        # even on hosts without a native runner or emulator.
+        check(ctx, lean, ["--run", fixtures + "/" + _IMAGE_PROBE] + images, work, {"LEAN_PATH": work})
+        ctx.std.io.stdout.write("Executed %s images with result %d: %s\n" % (mode, _SUCCESS, ", ".join(executed)))
+
+    return 0
+
+test_verified_images = task(
+    kind = "test-verified-images",
+    group = ["ci"],
+    summary = "Check complete verified ELF bodies and mutated rows against Lean on three targets",
+    implementation = _images,
+    args = {"compiler": args.string(required = True, description = "Vesper CLI executable or .wasm component")},
 )

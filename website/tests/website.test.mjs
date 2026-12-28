@@ -65,6 +65,30 @@ test('all runnable listings give their documented answer with one compilation', 
   assert.deepEqual(listings('index.html'), listings('playground.html'));
 });
 
+test('the compiler guide exercises distinguish the two sides of each boundary', async () => {
+  const chapter = listings(chapterFile(10));
+  const run = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  const edits = [
+    ['preserve-overflow.ves', 'product(255u8)', 'product(254u8)', '0'],
+    ['preserve-overflow.ves', '(value + 1) * 0', '0', '0'],
+    ['compare-builds.ves', 'independent_second = 43', 'independent_second = 42', '2'],
+    ['build-budget.ves', 'fits(48, 16, 64)', 'fits(48, 17, 64)', '0'],
+    ['build-budget.ves', 'fits(48, 16, 64)', 'fits(65, 16, 64)', '0'],
+    ['check-view.ves', 'let offset = 2', 'let offset = 3', '-1'],
+    ['check-view.ves', 'let offset = 2', 'let offset = -1', '-1'],
+    ['count-operators.ves', 'distinct(10, 10, 30)', 'distinct(10, 20, 30)', '3'],
+    ['count-operators.ves', 'distinct(10, 10, 30)', 'distinct(10, 10, 10)', '1'],
+  ];
+  for (const [name, original, replacement, expected] of edits) {
+    const { program } = chapter.find(item => item.name === name);
+    const source = program.replace(original, replacement);
+    assert.notEqual(source, program, name);
+    const result = await run({ source, mode: 'run' });
+    assert.equal(result.output, expected, name + ' ' + replacement);
+    assert.equal(traceProgram(source).output, expected, name + ' trace ' + replacement);
+  }
+});
+
 test('all published Vesper examples already match the editor formatter', async () => {
   const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
   for (const file of pages.keys()) {

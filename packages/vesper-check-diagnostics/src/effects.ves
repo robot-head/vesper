@@ -7,7 +7,14 @@ use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, is_capab
 use @vesper/check-core-typing::methods::is_qualified;
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u8_at};
-use @vesper/check-data::world::{Bounds, Generic, VECTOR_TYPE_ARGS, bounds_new, mode_of};
+use @vesper/check-data::world::{
+    Bounds,
+    Generic,
+    REGION_GENERIC_BOUND,
+    VECTOR_TYPE_ARGS,
+    bounds_new,
+    mode_of,
+};
 use self::adt_bounds::function_bounds;
 
 const TILED_REGION_ARITY: u32 = 2;
@@ -166,15 +173,18 @@ fn inst_at(in ck: Ck, i: u64) -> Inst {
 
 // Whether core typing checked the function `sig_index` (and so wrote its
 // declared row's rows).
-fn function_checked(in ck: Ck, sig_index: u32) -> bool {
+// Which of the signatures have a checked body.
+fn checked_signatures(in ck: Ck) -> ChunkSeq[bool] {
+    let mut checked = ChunkSeq::new[bool]();
+    for _ in 0..ck.fns.len() {
+        checked.push(false);
+    }
     for i in 0..ck.checked_functions.len() {
         if let Option::Some(f) = ck.checked_functions.try_get(i) {
-            if f.signature == sig_index {
-                return true;
-            }
+            let _ = checked.try_set(widen_u64(f.signature), true);
         }
     }
-    false
+    checked
 }
 
 // Whether a function's (or closure's or operation's) declared row may be
@@ -192,9 +202,10 @@ fn sig_rows_with_buffers(
     isa_ok: bool,
     inout args: ChunkSeq[u32],
 ) -> bool {
+    let bodies = checked_signatures(in ck);
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        let checked = function_checked(in ck, wrapping_u32(f));
+        let checked = bodies.try_get(f).unwrap_or(false);
         // `function_body` runs `valid_effects` under the function's own
         // generics.
         let bounds = function_bounds(
@@ -277,8 +288,9 @@ fn row_generic(in ck: Ck, name: u32) -> bool {
     false
 }
 
-// The first argument of each region handle type of the input (its first
-// `input_types` types).
+// The region arguments of the types of the input (its first `input_types`
+// types): a region handle's first, and those of a struct's or enum's region
+// parameters.
 fn region_label_nodes(in ck: Ck, input_types: u64) -> ChunkSeq[u32] {
     let k = ck.ctx.world.k;
     let mut labels: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -291,8 +303,30 @@ fn region_label_nodes(in ck: Ck, input_types: u64) -> ChunkSeq[u32] {
         if node.kind == TyKind::Named && node.name == k.tiled_seq && node.n == TILED_REGION_ARITY {
             labels.push(ck.ctx.types.arg(wrapping_u32(t), TILED_REGION_ARG));
         }
+        push_adt_labels(in ck, wrapping_u32(t), inout labels);
     }
     labels
+}
+
+// The arguments of the instance `ty` for the region parameters of its struct
+// or enum.
+fn push_adt_labels(in ck: Ck, ty: u32, inout labels: ChunkSeq[u32]) {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n == 0 {
+        return;
+    }
+    let adt = ck.ctx.world.lookup(node.name);
+    if adt == NONE32 {
+        return;
+    }
+    let decl = ck.ctx.world.adt(adt);
+    for j in 0..widen_u64(decl.gn) {
+        if j < widen_u64(node.n)
+            && ck.ctx.world.generic(widen_u64(decl.ga) +% j).bound == REGION_GENERIC_BOUND
+        {
+            labels.push(ck.ctx.types.arg(ty, j));
+        }
+    }
 }
 
 fn contains(in s: ChunkSeq[u32], v: u32) -> bool {

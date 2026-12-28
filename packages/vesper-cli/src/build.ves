@@ -27,15 +27,22 @@
 // the request's triple so Cranelift detects the host CPU
 // (@vesper/export-build `request_isa`).
 //
-// `--tee` measures the linked executable (`vesper-tee measure <path>`,
-// @vesper/cli-commands' `measure_tee`), once `built <path>` is
-// printed. A package with `.vsys` imports refuses `--tee` before any
-// check.
+// `--tee` measures the linked executable and the package's `Loom.lock`
+// (`vesper-tee measure`, @vesper/cli-commands' `measure_tee`), once
+// `built <path>` is printed. A package with `.vsys` imports refuses `--tee`
+// before any check.
+//
+// A freestanding triple (`riscv64imac-unknown-none-elf`,
+// `aarch64-unknown-none`) builds a bootable image for that target's QEMU
+// `virt` board (freestanding.ves), which takes no hosted linker flags and
+// no `--tee` or `--target-features`.
+//
+// The verifier flags (`--verify*`) and `--verify-policy` add to the
+// verifiers the program's capabilities pick; the object is written only when
+// they all pass. `--codegen verified` is the front's (verified.ves).
 //
 // Everything else `build` takes says it is not here yet: `--target bpf`,
-// and the freestanding triples
-// (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
-// flags and `--codegen`.
+// and `--lib` for a freestanding triple.
 
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
 use @vesper-std/fmt::parse_u64;
@@ -44,6 +51,7 @@ use @vesper-std/fs::{
     arch_name,
     create_new,
     error_text,
+    is_dir_path,
     is_file_path,
     metadata_path,
     read_path,
@@ -132,7 +140,6 @@ use @vesper/driver::{
     slot_lib_name,
     slot_linker,
     slot_output,
-    slot_policy,
     slot_rust_binding,
     slot_rust_types,
     slot_target,
@@ -158,7 +165,8 @@ use @vesper/exe-builder::object::{
     beside,
     build_stats,
     object_from_request_with_origin,
-    park_request_optimized,
+    park_request_emit,
+    park_request_verified,
     parked_text,
 };
 use @vesper/export-build::{
@@ -199,14 +207,17 @@ use @vesper/port-builder::steps::{
     request_step_shared,
     request_step_tensor,
 };
+use @vesper/stage2::lint_override_dir;
 use @vesper/stage2-native::{entry_object, hosted_target};
 use @vesper/stage2::loader::discovered_vsys_paths;
 use self::bridge_inspect::inspect_archive;
 use self::embedded::{bridge_linux_script, bridge_linux_source};
+use self::freestanding::{freestanding_image, push_address};
 use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use self::root_directives::root_directives;
-use self::schema_build::{has_schema_steps, park_schema_request};
-use self::single::{package_new, package_new_lib, package_remove};
+use self::schema_build::park_schema_request;
+use self::single::{in_source_file, package_new, package_new_lib, package_remove};
+use self::verified_emit::policy_bytes;
 use self::wasm::build_wasm_package;
 
 native_effect NativeTerminal {
@@ -611,6 +622,13 @@ const NO_LINKER_OUTPUT: Str = "";
 const NUL: u8 = 0;
 const INPUT_SEP: Str = ": ";
 const BUILT: Str = "built ";
+// `built <path> (<triple> image for <board>, entry <address>)`, for a
+// freestanding image.
+const IMAGE_OPEN: Str = " (";
+const IMAGE_FOR: Str = " image for ";
+const IMAGE_ENTRY: Str = ", entry ";
+const IMAGE_CLOSE: Str = ")";
+const UNUSED_FLAGS: Str = "--verify, --tee, --target-features, --linker and --link-search do not apply to freestanding targets";
 
 // This build's own messages: why a build stopped here.
 const WHAT_NOT_YET: Str = "build";
@@ -643,7 +661,6 @@ const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
 // `vsys_commands::run`'s refusal of the options `exclusive` names for a
 // package with `.vsys` imports.
 const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
@@ -811,13 +828,13 @@ fn archive_words(in line: Slice[u8]) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8
 
 // Every archive that `plan` names must be in a `--link-search` directory, where
 // the linker takes it from, with the digest that Loom.lock records for it.
-fn verify_archives(
+fn archive_error(
     in plan: Slice[u8],
     in o: Options,
     in input: Slice[u8],
     in triple: Slice[u8],
-    inout message: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
     let mut rows: ChunkSeq[VsysArtifact] = ChunkSeq::new[VsysArtifact]();
     let mut loaded = false;
     let mut at: u64 = 0;
@@ -830,7 +847,7 @@ fn verify_archives(
         }
         if !loaded {
             if !lock_rows(in input, inout rows, inout message) {
-                return false;
+                return Option::Some(message);
             }
             loaded = true;
         }
@@ -841,14 +858,14 @@ fn verify_archives(
             Option::None => {
                 message.extend(in ARCHIVE_NOT_FOUND.as_bytes());
                 message.extend(in archive.as_slice());
-                return false;
+                return Option::Some(message);
             },
         };
         let (read, bytes) = read_whole(in path.as_slice());
         if !read {
             message.extend(in path.as_slice());
             message.extend(in ARCHIVE_UNREADABLE.as_bytes());
-            return false;
+            return Option::Some(message);
         }
         if !check_vsys_artifact(
             in rows.as_slice(),
@@ -860,10 +877,10 @@ fn verify_archives(
             in bytes.as_slice(),
             inout message,
         ) {
-            return false;
+            return Option::Some(message);
         }
     }
-    true
+    Option::None
 }
 
 // Whether `input` is a package: a directory with a `Loom.toml`.
@@ -1099,6 +1116,9 @@ fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
+// No Pulse symbol: the linker's message names none of them.
+const NO_PULSE_SYM: Str = "";
+
 fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let sym = if contains_bytes(in diag, in PULSE_SESSION_RUN_SYM.as_bytes()) {
         PULSE_SESSION_RUN_SYM
@@ -1107,7 +1127,7 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     } else if contains_bytes(in diag, in PULSE_PARK_SYM.as_bytes()) {
         PULSE_PARK_SYM
     } else {
-        ""
+        NO_PULSE_SYM
     };
     let mut m = ChunkSeq::new[u8]();
     if !sym.is_empty() {
@@ -1289,6 +1309,22 @@ fn package_object_path(in object: Slice[u8], index: u64) -> ChunkSeq[u8] {
     path
 }
 
+const OPTION_MARK: u8 = 45;
+const OPTION_FILE_MARK: u8 = 64;
+const CURRENT_DIRECTORY: Str = "./";
+
+// The source `file` as an argument of a compiler, which reads one that starts
+// with `-` or `@` as options: such a path gets a `./` in front.
+fn file_argument(in file: Slice[u8]) -> ChunkSeq[u8] {
+    let first = file.try_get(0);
+    let mut path: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if first == Option::Some(OPTION_MARK) || first == Option::Some(OPTION_FILE_MARK) {
+        path.extend(in CURRENT_DIRECTORY.as_bytes());
+    }
+    path.extend(in file);
+    path
+}
+
 fn run_package_assembler(
     sink command: ProcCommand,
     in assembler: Slice[u8],
@@ -1354,7 +1390,8 @@ fn masm_package_object(
     let mut fo = str_bytes(in MASM_FO);
     fo.extend(in path.as_slice());
     arg_bytes(inout command, in fo.as_slice());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     run_package_assembler(sink command, in assembler.as_slice(), in file, sink path)
 }
 
@@ -1379,7 +1416,8 @@ fn package_object(
         arg_bytes(inout command, in OPTIMIZE_FLAG.as_bytes());
     }
     arg_bytes(inout command, in COMPILE_FLAG.as_bytes());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path.as_slice());
     run_package_assembler(sink command, in linker, in file, sink path)
@@ -1404,7 +1442,8 @@ fn package_object_cl(
     let mut out_flag = str_bytes(in CL_OBJECT_OUT);
     out_flag.extend(in path.as_slice());
     arg_bytes(inout command, in out_flag.as_slice());
-    arg_bytes(inout command, in file);
+    let source = file_argument(in file);
+    arg_bytes(inout command, in source.as_slice());
     let command = if apply_environment {
         apply_compile_environment(sink command, in tools)
     } else {
@@ -2187,13 +2226,6 @@ pub fn apply_target_features(in o: Options, in triple: Slice[u8], in object: Sli
     }
 }
 
-// The options that make `build` not take the command yet: the verifier
-// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
-// without `--tee`, which `build_executable` routes).
-fn untee_exclusive(in o: Options) -> bool {
-    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
-}
-
 // What `build` does not take here yet, or empty. `--no-ast-opt` and
 // `--no-ir-opt` alone are `emit`'s: `build` refuses them while the options
 // are parsed.
@@ -2210,14 +2242,11 @@ pub fn declined_emit(in o: Options) -> ChunkSeq[u8] {
 }
 
 fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
-    if (image && untee_exclusive(in o)) || has(in o, slot_codegen()) {
-        return str_bytes(in NOT_YET_EXCLUSIVE);
-    }
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
         if eq(in target.as_slice(), in TARGET_BPF)
             || is_wasi_target(true, in target.as_slice())
-            || (image && is_freestanding(in target.as_slice()))
+            || (image && lib_mode(in o) && is_freestanding(in target.as_slice()))
         {
             let mut what = str_bytes(in NOT_YET_TARGET);
             what.extend(in target.as_slice());
@@ -2228,7 +2257,7 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 }
 
 // `vesper build` with `args` (the command first). The exit status.
-pub fn run_build(in args: Args) -> u64
+pub fn run_build(in args: Args, schema: bool) -> u64
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -2253,7 +2282,7 @@ pub fn run_build(in args: Args) -> u64
     build_progress(inout ui, Event::BuildVizStart);
     build_progress(inout ui, Event::BuildVizGraph);
     let (status, failed_io, kind, os) = handle Fail[IoError] in {
-        build_package(in o, inout ui)
+        build_package(in o, schema, inout ui)
     } with {
         return v => (v, false, 0u32, 0u32),
         raise(error, _) => (EXIT_FAILED, true, error.kind, error.os),
@@ -2273,7 +2302,21 @@ pub fn run_build(in args: Args) -> u64
     status
 }
 
-fn build_package(in o: Options, inout ui: BuildUi) -> u64
+const OVERRIDES_USED: Str = "vesper: warning: this build replaces modules of dependencies with the files under ";
+const OVERRIDES_UNCHECKED: Str = ", which `vesper check` does not read\n";
+
+// Says so when the package at `input` has files that stand in for modules of
+// its dependencies, because only the build reads them.
+fn warn_overrides(in input: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    let overrides = lint_override_dir(in input);
+    if is_dir_path(in overrides.as_slice()) {
+        write_stderr(in OVERRIDES_USED.as_bytes());
+        write_stderr(in overrides.as_slice());
+        write_stderr(in OVERRIDES_UNCHECKED.as_bytes());
+    }
+}
+
+fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
     eff [
         Ffi[StdFs],
         NativeTerminal,
@@ -2282,11 +2325,12 @@ fn build_package(in o: Options, inout ui: BuildUi) -> u64
         Ffi[CodegenProgress],
         Fail[IoError]
     ] {
+    let input = value(in o, slot_input());
+    warn_overrides(in input.as_slice());
     if lib_mode(in o) {
         build_progress(inout ui, Event::BuildVizExport);
         return build_lib(in o, inout ui);
     }
-    let input = value(in o, slot_input());
     let target = value(in o, slot_target());
     if is_wasi_target(has(in o, slot_target()), in target.as_slice())
         && !has(in o, slot_codegen())
@@ -2313,14 +2357,7 @@ fn build_package(in o: Options, inout ui: BuildUi) -> u64
         return not_yet_str(in NOT_YET_FILE);
     }
     build_progress(inout ui, Event::BuildVizCheck);
-    build_executable(
-        in o,
-        in input.as_slice(),
-        has_schema_steps(in input.as_slice()),
-        true,
-        in "".as_bytes(),
-        inout ui,
-    )
+    build_executable(in o, in input.as_slice(), schema, true, in "".as_bytes(), inout ui)
 }
 
 // A verified package needs the checked session's merged module just as
@@ -2446,6 +2483,14 @@ fn build_executable(
             },
         }
     }
+    // A policy that cannot be read or does not parse is refused before the
+    // check, never replaced by the default.
+    let policy = match policy_bytes(in o) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => {
+            return error(in message.as_slice());
+        },
+    };
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())
     } else {
@@ -2461,6 +2506,16 @@ fn build_executable(
         build_progress(inout ui, Event::BuildVizOptimize);
     } else {
         build_progress(inout ui, Event::BuildVizNoOptimize);
+    }
+    if is_freestanding(in triple.as_slice()) {
+        return build_freestanding(
+            in o,
+            in root,
+            in triple.as_slice(),
+            in path.as_slice(),
+            in object.as_slice(),
+            inout ui,
+        );
     }
     // `--tee` of a package is refused before any check when the
     // package has `.vsys` imports. Check the package
@@ -2479,13 +2534,22 @@ fn build_executable(
     }
     let mut region_entry = false;
     let reason = if schema {
-        park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
-    } else {
-        park_request_optimized(
+        park_schema_request(
             in root,
             in triple.as_slice(),
             in object.as_slice(),
             optimized,
+            o.verifiers,
+            in policy.as_slice(),
+        )
+    } else {
+        park_request_verified(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized,
+            o.verifiers,
+            in policy.as_slice(),
             inout region_entry,
         )
     };
@@ -2507,14 +2571,12 @@ fn build_executable(
     }
     let plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
-    let mut refused: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let input = value(in o, slot_input());
-    if !verify_archives(
+    if let Option::Some(refused) = archive_error(
         in plan.as_slice(),
         in o,
         in input.as_slice(),
         in triple.as_slice(),
-        inout refused,
     ) {
         remove_quietly(in object.as_slice());
         remove_quietly(in plan_path.as_slice());
@@ -2582,6 +2644,10 @@ fn build_executable(
             ) {
                 return EXIT_FAILED;
             }
+        }
+        if !package {
+            let located = in_source_file(in built.error.as_slice(), in root, in input.as_slice());
+            return error(in located.as_slice());
         }
         return error(in built.error.as_slice());
     }
@@ -2668,11 +2734,87 @@ fn build_executable(
     park_build_frame(inout ui);
     write_stdout(in line.as_slice());
     if o.tee {
-        // `build --tee`: the executable's measurement, with this process's
-        // standard streams.
-        return wrapping_u64(measure_tee(in path.as_slice()));
+        // `build --tee`: the measurement of the executable, and of the
+        // lockfile when a package was built, with this process's standard
+        // streams.
+        let mut measured: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if package {
+            measured.extend(in root);
+        }
+        return wrapping_u64(measure_tee(in path.as_slice(), in measured.as_slice()));
     }
     EXIT_OK
+}
+
+// `vesper build` of the package at `root` for a bare-metal `triple`: the
+// image of its executable request (freestanding.ves), written at `path`.
+// `object` is where the request is parked.
+fn build_freestanding(
+    in o: Options,
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in path: Slice[u8],
+    in object: Slice[u8],
+    inout ui: BuildUi,
+) -> u64 eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
+    // `--linker` has a default, so one that names it is not given.
+    let linker = value(in o, slot_linker());
+    // An image is built without a verifier, so asking for one is refused.
+    if o.verifiers != 0
+        || o.tee
+        || has(in o, slot_target_features())
+        || !eq(in linker.as_slice(), in DEFAULT_C_DRIVER)
+        || has_link_search(in o)
+    {
+        return error(in UNUSED_FLAGS.as_bytes());
+    }
+    let optimized = o.optimize && o.ast_optimize;
+    let reason = park_request_emit(in root, in triple, in ENTRY.as_bytes(), in object, optimized);
+    if reason == STEP_IO {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        m.extend(in object);
+        m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
+        return error(in m.as_slice());
+    }
+    // The request, or the front end's error.
+    let parked = parked_text(in object);
+    let plan_path = beside(in object, in LINK_SUFFIX);
+    remove_quietly(in plan_path.as_slice());
+    remove_quietly(in object);
+    if reason != OBJECT_BUILT {
+        return error(in parked.as_slice());
+    }
+    build_progress(inout ui, Event::BuildVizCodegen);
+    let image = freestanding_image(in parked.as_slice(), in triple, optimized);
+    if !image.built {
+        return error(in image.bytes.as_slice());
+    }
+    build_progress(inout ui, Event::BuildVizLink);
+    write_path(in path, in image.bytes.as_slice());
+    build_file_size(inout ui, Event::BuildVizLink, in path, in "artifact bytes");
+    let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    line.extend(in BUILT.as_bytes());
+    line.extend(in path);
+    line.extend(in IMAGE_OPEN.as_bytes());
+    line.extend(in triple);
+    line.extend(in IMAGE_FOR.as_bytes());
+    line.extend(in image.board.as_bytes());
+    line.extend(in IMAGE_ENTRY.as_bytes());
+    push_address(inout line, image.entry);
+    line.extend(in IMAGE_CLOSE.as_bytes());
+    line.push(NEWLINE);
+    park_build_frame(inout ui);
+    write_stdout(in line.as_slice());
+    EXIT_OK
+}
+
+fn has_link_search(in o: Options) -> bool {
+    for i in 0..item_count(in o) {
+        if link_search_item(in o, i).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------

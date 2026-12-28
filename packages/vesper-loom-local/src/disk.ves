@@ -1,26 +1,31 @@
 // A registry on disk. `journal/` holds what was published and yanked, in
 // order, and the registry is rebuilt from it by publishing and yanking the
 // same things at the same times again, which signs the same bytes. `public/`
-// holds the files it serves.
-use self::keys::{local_settings, ring_seeds, root_expires, root_seed};
+// holds the files it serves, and nothing else in the directory is served.
+use self::keys::{ring_seeds, root_expires, root_seed, settings, test_witness};
 use @vesper-std/fs::{
     IoError,
     create_dir,
     create_dir_all_path,
+    create_staged,
     exists,
     read_path,
     remove_file,
     write_path,
 };
+use @vesper/crypto::{CryptoError, random};
+use @vesper/loom-auth::public_key;
 use @vesper/loom-publish::{
     DailyKey,
     PublishError,
+    RootFault,
     Seeds,
     TestRegistry,
     create,
     daily_public,
     file,
     publish,
+    root_fault,
     served_paths,
     sign_root,
     yank,
@@ -34,8 +39,17 @@ const CREATED: Str = "/created";
 // and the directory, not served, of what Cloud KMS has given.
 const RING: Str = "/kms-ring";
 const CACHE: Str = "/kms";
-// The root metadata, signed once by `init`.
+// The root metadata, signed once: by `init` for a test registry, elsewhere for
+// a public one.
 const ROOT: Str = "/root.json";
+// A public registry's URL, empty for a test one.
+const URL: Str = "/url";
+// A public registry's witness key, readable by its owner alone.
+const WITNESS: Str = "/witness-key";
+const WITNESS_BYTES: u64 = 32;
+const PRIVATE_MODE: u32 = 0o600;
+// The daily metadata key's public half, for the offline root to be signed over.
+pub const ROOT_REQUEST: Str = "/root.request";
 const ARCHIVE_SUFFIX: Str = ".vpkg";
 const INTERFACE_SUFFIX: Str = ".interface.json";
 const TIME_SUFFIX: Str = ".time";
@@ -121,17 +135,96 @@ fn made(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     there
 }
 
+// What the file `name` of `directory` holds; empty when it cannot be read.
+fn held(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let path = joined(in directory, in name);
+    let mut data = ChunkSeq::new[u8]();
+    if !reads(in path.as_slice(), inout data) {
+        data = ChunkSeq::new[u8]();
+    }
+    data
+}
+
+// The public URL of the registry in `directory`; empty for a test one.
+pub fn public_url(in directory: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    held(in directory, in URL)
+}
+
 // What the registry in `directory` signs with day to day. A ring file that
 // cannot be read leaves the test keys, which the root of a registry on Cloud
-// KMS keys does not name.
+// KMS keys does not name; a public registry whose witness key cannot be read
+// has none, and signs nothing.
 fn seeds_of(in directory: Slice[u8]) -> Seeds eff [Ffi[StdFs]] {
-    let path = joined(in directory, in RING);
-    let mut ring = ChunkSeq::new[u8]();
-    if !reads(in path.as_slice(), inout ring) {
-        ring = ChunkSeq::new[u8]();
-    }
+    let ring = held(in directory, in RING);
     let cache = joined(in directory, in CACHE);
-    ring_seeds(sink ring, sink cache)
+    let url = public_url(in directory);
+    let witness = if url.is_empty() {
+        test_witness()
+    } else {
+        held(in directory, in WITNESS)
+    };
+    ring_seeds(sink ring, sink cache, sink witness)
+}
+
+// Makes a new witness key in `directory`, unless it has one.
+fn keeps_witness(in directory: Slice[u8]) -> bool eff [Ffi[StdFs], Ffi[Crypto]] {
+    if held(in directory, in WITNESS).len() == WITNESS_BYTES {
+        return true;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    key.resize(WITNESS_BYTES, 0);
+    let path = joined(in directory, in WITNESS);
+    let made = handle Fail[CryptoError] in {
+        random(inout key.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !made {
+        return false;
+    }
+    let mut written = false;
+    handle Fail[IoError] in {
+        create_staged(in path.as_slice(), in key.as_slice(), PRIVATE_MODE);
+        written = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    written
+}
+
+// Writes `DIR/root.request` for a registry on the daily keys of the Cloud KMS
+// key ring `ring`: the public half of the key its metadata is signed with.
+pub fn root_request(
+    in directory: Slice[u8],
+    in ring: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[StdProcess], Ffi[StdEnv]] {
+    let ring_path = joined(in directory, in RING);
+    if !made(in directory) || !writes(in ring_path.as_slice(), in ring) {
+        say(inout message, in "cannot write the directory");
+        return false;
+    }
+    let mut public = ChunkSeq::new[u8]();
+    let found = handle Fail[PublishError] in {
+        public = daily_public(in seeds_of(in directory), DailyKey::DailyMetadata);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !found {
+        say(inout message, in "cannot get the metadata key from Cloud KMS");
+        return false;
+    }
+    let path = joined(in directory, in ROOT_REQUEST);
+    if !writes(in path.as_slice(), in public.as_slice()) {
+        say(inout message, in "cannot write the directory");
+        return false;
+    }
+    true
 }
 
 // Writes what `registry` serves, the timestamp after all it names.
@@ -276,11 +369,12 @@ pub fn load(
         return false;
     }
     handle Fail[PublishError] in {
+        let url = public_url(in directory);
         held.push(
             create(
                 in root.as_slice(),
                 seeds_of(in directory),
-                local_settings(),
+                settings(in url.as_slice()),
                 number_of(in time.as_slice()),
             ),
         );
@@ -329,7 +423,7 @@ pub fn load(
     true
 }
 
-// The offline step: signs a root naming the daily key and writes it to
+// A test registry's offline step: signs a root naming the daily key and writes it to
 // `directory`. False when it cannot.
 fn signs_root(in directory: Slice[u8]) -> bool
     eff [Ffi[StdFs], Ffi[Crypto], Ffi[StdProcess], Ffi[StdEnv]] {
@@ -377,15 +471,41 @@ fn first_served(in directory: Slice[u8], inout message: ChunkSeq[u8]) -> bool
     }
 }
 
+fn why_root(fault: RootFault) -> Str {
+    match fault {
+        RootFault::RootUnsigned => "the root is not signed by its own root key",
+        RootFault::RootExpired => "the root has expired",
+        RootFault::RootNamesKey => "the root trusts the public test key",
+    }
+}
+
+// Whether `root`, signed elsewhere, can be a public registry's at `time`.
+fn root_will_do(in root: Slice[u8], time: u64, inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[Crypto]] {
+    let test = public_key(in root_seed().as_slice());
+    match root_fault(in root, in test.as_slice(), time) {
+        Option::Some(fault) => {
+            say(inout message, in why_root(fault));
+            false
+        },
+        Option::None => true,
+    }
+}
+
 // Makes an empty registry in `directory`, created at `time`, whose daily keys
 // are those of the Cloud KMS key ring `ring`, or the test ones when it is empty.
+// A public registry has a ring, its URL in `url` and in `root` a root signed
+// elsewhere; both are empty for a test one, whose root is signed here.
 // One that cannot be finished leaves no registry, so `init` can be run again.
 pub fn initialize(
     in directory: Slice[u8],
     time: u64,
     in ring: Slice[u8],
+    in url: Slice[u8],
+    in root: Slice[u8],
     inout message: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[Crypto], Ffi[Blake3], Ffi[StdProcess], Ffi[StdEnv]] {
+    let public = !url.is_empty();
     let journal = joined(in directory, in JOURNAL);
     let created = joined(in journal.as_slice(), in CREATED);
     let mut text = ChunkSeq::new[u8]();
@@ -395,10 +515,17 @@ pub fn initialize(
         say(inout message, in "there is a registry here already");
         return false;
     }
+    if public && !root_will_do(in root, time, inout message) {
+        return false;
+    }
     let ring_path = joined(in directory, in RING);
+    let url_path = joined(in directory, in URL);
+    let root_path = joined(in directory, in ROOT);
     if !made(in journal.as_slice())
         || !writes(in ring_path.as_slice(), in ring)
-        || !signs_root(in directory)
+        || !writes(in url_path.as_slice(), in url)
+        || (public && !(keeps_witness(in directory) && writes(in root_path.as_slice(), in root)))
+        || (!public && !signs_root(in directory))
         || !writes(in created.as_slice(), in text.as_slice())
     {
         say(inout message, in "cannot write the directory");

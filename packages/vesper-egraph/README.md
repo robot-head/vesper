@@ -14,6 +14,7 @@ not a general egglog. It also holds the arena fusion rules that
 | `src/run.ves` | Search and apply, the bounded runner, and egglog-style `(run n)` |
 | `src/extract.ves` | `AstSize` extraction and the best expression |
 | `src/arena.ves`, `src/tail_arena.ves` | Arena requests and the tail-arena fusion, one equality class per statically known request |
+| `src/arena_cert.ves` | Checks the site, token, address and final cursor of a specialized allocator and computes its region charge |
 | `src/util.ves` | Total reads of the flat tables |
 | `src/lib.ves` | The math language and its rules, the memory terms and rules, and the entries `egraph_math` and `egraph_memory` |
 

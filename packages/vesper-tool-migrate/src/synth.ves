@@ -13,8 +13,6 @@ use @vesper/migrate::{
     migrate_render_report_refusal,
 };
 use @vesper/tool-kit::{byte_at, push_hex, same};
-use @vesper/vsys::{error_message, parse_library};
-use @vesper/vsys::lexer::{VsysError, default_limits};
 use @vesper/vsys::module_check::read_sys_module;
 use @vesper/vsys::module_error::{ModuleError, refusal_text};
 use @vesper/vsys::module_source::mount_of;
@@ -92,13 +90,6 @@ const TRIPLE_LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
 const TRIPLE_LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
 const TRIPLE_DARWIN_AARCH64: Str = "aarch64-apple-darwin";
 const TRIPLE_WINDOWS_X86_64: Str = "x86_64-pc-windows-msvc";
-const ABI_SYSV64: Str = "sysv64";
-const ABI_AAPCS64: Str = "aapcs64";
-const ABI_DARWIN64: Str = "darwin64";
-const ABI_WIN64: Str = "win64";
-// The marks a mounted library holds where the build's target and ABI go.
-const TARGET_MARK: Str = "@TARGET@";
-const ABI_MARK: Str = "@ABI@";
 const MAX_LAYOUT_DEPTH: u64 = 128;
 const LAYOUT_FIELD_BUDGET: u64 = 65536;
 const BITS_PER_BYTE: u64 = 8;
@@ -615,27 +606,22 @@ fn put_field_type(inout o: ChunkSeq[u8], in st: St, f: LField) {
     }
 }
 
-// The numbers `@vesper/vsys` gives the error kinds (`lexer.ves`).
-
 fn raise_synthesis(inout st.{arena, err_kind, err_line, err_message}: St, message_start: u64)
     eff [Fail[u8]] {
     let _ignored: u8 = self::model::fail_since(inout st, E_SYNTHESIS, 0, message_start);
 }
 
-// Write to `library` the library the module `text` mounts for `target`, or
-// return why `@vesper/vsys` refuses the module.
-fn mounted_library(
-    in text: Slice[u8],
-    target: SysTarget,
-    inout library: ChunkSeq[u8],
-) -> ChunkSeq[u8] {
+// Why `@vesper/vsys` refuses the module `text` for `target` or the library it
+// mounts, or nothing.
+fn module_refusal(in text: Slice[u8], target: SysTarget) -> ChunkSeq[u8] {
     handle Fail[ModuleError] in {
         let ir = read_sys_module(in text, target);
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
         name.extend(in ir.arena[ir.name.start..ir.name.end]);
         let mount = mount_of(in ir, in name.as_slice(), target);
-        library.extend(in mount.library.as_slice());
-        ChunkSeq::new[u8]()
+        let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        why.extend(in mount.refusal.as_slice());
+        why
     } with {
         return v => v,
         raise(error, _) => {
@@ -644,51 +630,6 @@ fn mounted_library(
             why
         },
     }
-}
-
-// Why the compiler cannot read the mounted `library`, or nothing: the limits
-// on a library's declarations are its reader's.
-fn library_refusal(in library: Slice[u8]) -> ChunkSeq[u8] {
-    handle Fail[VsysError] in {
-        let mut names: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-        let mut statically = false;
-        let _ = parse_library(in library, inout names, inout statically);
-        ChunkSeq::new[u8]()
-    } with {
-        return v => v,
-        raise(error, _) => error_message(in library, default_limits(), error),
-    }
-}
-
-// `text` with each `mark` replaced by `value`, as mounting a module does.
-fn fill_mark(in text: Slice[u8], in mark: Slice[u8], in value: Slice[u8]) -> ChunkSeq[u8] {
-    let mut filled: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut at: u64 = 0;
-    while at < text.len() {
-        let end = at +% mark.len();
-        if end <= text.len() && same(in text[at..end], in mark) {
-            filled.extend(in value);
-            at = end;
-        } else {
-            filled.push(byte_at(in text, at));
-            at = at +% 1;
-        }
-    }
-    filled
-}
-
-// The ABI of a triple sources are lifted for.
-fn abi_of(in triple: Slice[u8]) -> Str {
-    if same(in triple, in TRIPLE_LINUX_AARCH64.as_bytes()) {
-        return ABI_AAPCS64;
-    }
-    if same(in triple, in TRIPLE_DARWIN_AARCH64.as_bytes()) {
-        return ABI_DARWIN64;
-    }
-    if same(in triple, in TRIPLE_WINDOWS_X86_64.as_bytes()) {
-        return ABI_WIN64;
-    }
-    ABI_SYSV64
 }
 
 // The reader's target for `triple`, when sources are lifted for it.
@@ -728,21 +669,7 @@ fn check_module(
     let Option::Some(target) = target_named(in spelled.as_slice()) else {
         return;
     };
-    let mut library: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let mut why = mounted_library(in text, target, inout library);
-    if why.is_empty() {
-        let targeted = fill_mark(
-            in library.as_slice(),
-            in TARGET_MARK.as_bytes(),
-            in spelled.as_slice(),
-        );
-        let filled = fill_mark(
-            in targeted.as_slice(),
-            in ABI_MARK.as_bytes(),
-            in abi_of(in spelled.as_slice()).as_bytes(),
-        );
-        why = library_refusal(in filled.as_slice());
-    }
+    let why = module_refusal(in text, target);
     if !why.is_empty() {
         let message_start = st.arena.len();
         put(inout st.arena, in "synthesized .vsys was rejected by @vesper/vsys: ");

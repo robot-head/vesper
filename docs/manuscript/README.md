@@ -64,7 +64,7 @@ fonts.
 
 ## Verify
 
-Verification needs Aspect, Typst 0.15.1, Lean 4.35.0, a Vesper binary with
+Verification needs Aspect, Typst 0.15.1, Lean 4.37.1, a Vesper binary with
 `proof-audit`, Poppler utilities, QPDF and ICU's `uconv`. Run the fixture tests,
 then verify the compiled PDF:
 
@@ -101,6 +101,7 @@ them without arguments to print its usage:
 
 | Task | What it checks |
 | --- | --- |
+| `aspect manuscript check-proofs` | Compiles the cited proofs with fresh extractions. Pass a native CLI or a composed Stage 2 `.wasm` component with `--vesper`. The component runs under `WASMTIME_BIN` or `wasmtime`. |
 | `aspect manuscript check-draft` | A draft PDF, with standalone Stage 2 extraction and kernel replay |
 | `aspect manuscript chapter-one` | Extracts and kernel-replays the Chapter 1 evidence matrix |
 | `aspect manuscript grammar-evidence` | Replays the grammar tables and parser traces with a kernel-audited Lean checker |
@@ -108,5 +109,12 @@ them without arguments to print its usage:
 | `aspect manuscript wal-evidence` | Matches a WAL core Wasm build and replays the corresponding Lean proofs |
 | `aspect manuscript wal-native` | Runs every WAL branch and its negative controls on x86-64 and AArch64 Linux |
 | `aspect manuscript bootstrap-evidence` | Rebuilds Stage 2 to a fixed point and checks a WAL executable against both generations |
+| `aspect ci test-verified-encodings --compiler ./vesper.wasm` | Compares self-hosted encoder probes with Lean for x86-64, AArch64 and RV64 |
+| `aspect ci test-verified-images --compiler ./vesper.wasm` | Checks three complete function bodies and row mutations in both optimization modes. On Linux it runs the binaries and arithmetic and region tests on the host or with QEMU where available. |
+| `aspect bootstrap test-rewrite-chain --compiler ./vesper.wasm` | Checks the compiler's arithmetic and allocator certificates, including overflow and exhaustion controls |
+| `aspect bootstrap test-ddc-reference` | Runs the Vesper reference parser and confined CompCert examples without the bootstrap seed |
+| `aspect bootstrap test-ddc --work target/ddc-test` | Compares the fixed point with the [reference build](../../tools/ddc-path-b/README.md) and records a test quorum and simulated report data |
+| `aspect bootstrap replay-ddc --work target/ddc-test` | Builds the Vesper reader and checks the saved test evidence against the checkout |
+| `aspect bootstrap test-ddc-report-rejection --work target/ddc-test` | Checks that the Aegis hardware verifiers reject both simulated report fields |
 
 Implementation workflows are documented in [the documentation index](../README.md).

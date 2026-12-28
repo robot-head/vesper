@@ -1,7 +1,8 @@
-// Verify the sidecar against the bytes of this host's linked executable.
-// The expected register value is computed independently with OpenSSL.
-use @vesper-std/bytes::views::starts_with;
-use @vesper-std/fs::{IoError, read};
+// Verify the sidecar against the bytes of this host's linked executable, and
+// of the lockfile of a built package. The expected register values are
+// computed independently with OpenSSL.
+use @vesper-std/bytes::views::{find, starts_with};
+use @vesper-std/fs::{IoError, create_dir_all, read, write};
 use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes, digest_hex};
 use @vesper-test/cli::{capture_program, executable_on_path};
 use @vesper/json-doc::json::{
@@ -24,6 +25,18 @@ const EXTENSION: Str = "tdx_rtmr_single_extend_sha384";
 const HARDWARE: Str = "hardware_extend";
 const SOFTWARE: Str = "not performed";
 const EMIT_ERROR: Str = "--tee requires build";
+const LOCK_DIGEST: Str = "loom_lock_blake3";
+const LOCK_EXTENSION: Str = "tdx_rtmr2_single_extend_sha384";
+const PACKAGE_DIR: Str = "locked";
+const PACKAGE_SOURCES: Str = "locked/src";
+const PACKAGE_MANIFEST: Str = "locked/Loom.toml";
+const PACKAGE_MAIN: Str = "locked/src/main.ves";
+const PACKAGE_LOCK: Str = "locked/Loom.lock";
+const PACKAGE_ARTIFACT: Str = "locked-counter";
+const PACKAGE_REPORT: Str = "locked-counter.tee.json";
+const MANIFEST_TEXT: Str = "[package]\nname = \"@vesper-test/locked\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const MAIN_TEXT: Str = "fn main() -> u64 {\n    0\n}\n";
+const LOCK_TEXT: Str = "{\"schema_version\": 1, \"roots\": [], \"packages\": []}\n";
 const OPENSSL: Str = "openssl";
 const LINKER: Str = "cc";
 const REGISTER_BYTES: u64 = 48;
@@ -75,16 +88,10 @@ fn identity(in doc: Doc, in executable: Slice[u8], digest: Digest) -> bool {
         && starts_with(in doc.pool.as_slice()[start..end], in SOFTWARE.as_bytes())
 }
 
-fn check_report(in repo: Str, in dir: Str, in artifact: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
-    let report = join(in dir, in REPORT);
-    let data = read(in report.as_str());
-    let doc = parse(in data.as_slice());
-    let exe = read(in artifact);
-    let digest = blake3(in exe.as_slice());
-    if exe.is_empty() || !identity(in doc, in exe.as_slice(), digest) {
-        return false;
-    }
+// Whether the report's `key` holds the value of a zeroed TDX RTMR after one
+// extend with `digest`, by OpenSSL.
+fn extends(in repo: Str, in dir: Str, in doc: Doc, in key: Str, digest: Digest) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let program = match executable_on_path(in OPENSSL) {
         Option::Some(tool) => tool,
         Option::None => return false,
@@ -105,7 +112,60 @@ fn check_report(in repo: Str, in dir: Str, in artifact: Str) -> bool
     let expected = hex(in output.stdout_bytes.as_slice());
     exited(in output, 0)
         && output.stdout_bytes.len() == REGISTER_BYTES
-        && matches(in doc, in EXTENSION, in expected.as_str())
+        && matches(in doc, in key, in expected.as_str())
+}
+
+fn check_report(in repo: Str, in dir: Str, in artifact: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let report = join(in dir, in REPORT);
+    let data = read(in report.as_str());
+    let doc = parse(in data.as_slice());
+    let exe = read(in artifact);
+    let digest = blake3(in exe.as_slice());
+    !exe.is_empty()
+        && identity(in doc, in exe.as_slice(), digest)
+        // A source file has no lockfile to measure.
+    && find(in data.as_slice(), in LOCK_DIGEST.as_bytes()).is_none()
+        && extends(in repo, in dir, in doc, in EXTENSION, digest)
+}
+
+// Build a package with a lockfile and check the lockfile's measurement.
+fn check_locked(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let sources = join(in dir, in PACKAGE_SOURCES);
+    create_dir_all(in sources.as_str());
+    let manifest = join(in dir, in PACKAGE_MANIFEST);
+    write(in manifest.as_str(), in MANIFEST_TEXT.as_bytes());
+    let entry = join(in dir, in PACKAGE_MAIN);
+    write(in entry.as_str(), in MAIN_TEXT.as_bytes());
+    let lockfile = join(in dir, in PACKAGE_LOCK);
+    write(in lockfile.as_str(), in LOCK_TEXT.as_bytes());
+    let package = join(in dir, in PACKAGE_DIR);
+    let artifact = join(in dir, in PACKAGE_ARTIFACT);
+    let linked = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in package.as_str(),
+        in artifact.as_str(),
+        in "",
+        true,
+    ) {
+        Option::Some(output) => output,
+        Option::None => return false,
+    };
+    if !exited(in linked, 0) {
+        return false;
+    }
+    let report = join(in dir, in PACKAGE_REPORT);
+    let data = read(in report.as_str());
+    let doc = parse(in data.as_slice());
+    let digest = blake3(in LOCK_TEXT.as_bytes());
+    let mut name = String::new();
+    digest_hex(digest, inout name);
+    !failed(in doc)
+        && matches(in doc, in LOCK_DIGEST, in name.as_str())
+        && extends(in repo, in dir, in doc, in LOCK_EXTENSION, digest)
 }
 
 pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
@@ -136,7 +196,9 @@ pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
                 Option::Some(output) => output,
                 Option::None => return false,
             };
-            exited(in linked, 0) && check_report(in repo, in dir, in artifact.as_str())
+            exited(in linked, 0)
+                && check_report(in repo, in dir, in artifact.as_str())
+                && check_locked(in compiler, in dir, in repo)
         },
     }
 }
