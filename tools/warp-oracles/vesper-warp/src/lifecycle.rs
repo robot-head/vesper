@@ -352,21 +352,10 @@ impl Cids {
 
     /// An unused peer ID other than the active one (lowest sequence).
     pub fn spare_peer(&self) -> Option<PeerCid> {
-        let mut seqs = [0u64; MAX_ACTIVE_CIDS];
-        let mut peers = [None; MAX_ACTIVE_CIDS];
-        let mut n = 0usize;
-        for p in self.peer.iter().flatten() {
-            seqs[n] = p.seq;
-            peers[n] = Some(*p);
-            n += 1;
-        }
+        let seqs = self.peer.map(|slot| slot.map(|peer| peer.seq));
         let idx =
-            crate::ported::binding::lifecycle_cids_spare_peer(&seqs[..n], self.active_peer_seq);
-        if idx == u64::MAX {
-            None
-        } else {
-            peers[idx as usize]
-        }
+            crate::ported::binding::lifecycle_cids_spare_peer(&seqs, Some(self.active_peer_seq))?;
+        self.peer[idx as usize]
     }
 
     /// Forgets the peer ID `seq`.
