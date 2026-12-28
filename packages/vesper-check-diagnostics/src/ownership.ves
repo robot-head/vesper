@@ -2659,6 +2659,11 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     if base_a.x != base_b.x || ex_site(in ck, a.x) != ex_site(in ck, b.x) {
         return false;
     }
+    for bound in [a.z, a.b, b.z, b.b] {
+        if writes_bound(in ck, call, bound) {
+            return false;
+        }
+    }
     let a_lo = ck.ex(a.z);
     let a_hi = ck.ex(a.b);
     let b_lo = ck.ex(b.z);
@@ -2681,6 +2686,31 @@ fn disjoint_views(inout ck: Ck, call: Ex, i: u64, j: u64) -> bool {
     // `[T-CallSliceProj]`: prove `a_hi <= b_lo` or `b_hi <= a_lo` from the
     // guards and definitions the bounds depend on (slice_proof.ves).
     disjoint_intervals(in ck, call, a.z, a.b, b.z, b.b)
+}
+
+// Whether an argument of `call` assigns a name that the view bound `bound`
+// reads: the two views may then be taken with different values of it.
+fn writes_bound(in ck: Ck, call: Ex, bound: u32) -> bool {
+    if widen_u64(bound) >= ck.exs.len() {
+        return false;
+    }
+    let read = ck.ex(bound);
+    let mut inside = ck.inside(call.start, call.end);
+    while let Option::Some(k) = ck.step_inside(inout inside) {
+        let write = ck.ex(wrapping_u32(k));
+        if write.kind != E_ASSIGN && write.kind != E_ARRAY_WRITE {
+            continue;
+        }
+        let root = place_root(in ck, write.x);
+        let mut names = ck.inside(read.start, read.end);
+        while let Option::Some(j) = ck.step_inside(inout names) {
+            let name = ck.ex(wrapping_u32(j));
+            if root != NONE32 && name.kind == E_NAME && name.end <= read.end && name.x == root {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Whether a call sits inside the arguments of `call`, which may change a
@@ -5133,19 +5163,39 @@ fn slice_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     true
 }
 
-// The arguments of the call `slice_overlap` answers for: the two views.
-const SLICE_PAIR_ARGUMENTS: u32 = 2;
-
-// Two interval views of one sequence place lent in a two-argument call, at
-// least one `inout`, that `disjoint_views` cannot separate (`[T-CallSliceProj]`
-// is not discharged, so the lent places may overlap): one E0301 row at the
-// later view. Answers whether the call is exactly that.
+// Two interval views of one sequence place lent in one call, at least one
+// `inout`, that `disjoint_views` cannot separate (`[T-CallSliceProj]` is not
+// discharged, so the lent places may overlap): one E0301 row at the later view of
+// the first such pair. Answers whether the call has one.
 fn slice_overlap(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
-    if ex.n != SLICE_PAIR_ARGUMENTS {
-        return false;
+    for j in 1..widen_u64(ex.n) {
+        for i in 0..j {
+            if !views_overlap(inout ck, ex, i, j) {
+                continue;
+            }
+            let a = ck.ex(arg_at(in ck, widen_u64(ex.a) +% i).expr);
+            let b = ck.ex(arg_at(in ck, widen_u64(ex.a) +% j).expr);
+            found.push(FailUnwind {
+                kind: FINDING_SLICE_OVERLAP,
+                effect: NONE32,
+                start: b.start,
+                end: b.end,
+                name: a.x,
+                binding_start: NONE64,
+                binding_end: NONE64,
+                use_start: a.start,
+                use_end: a.end,
+            });
+            return true;
+        }
     }
-    let first = arg_at(in ck, widen_u64(ex.a));
-    let second = arg_at(in ck, widen_u64(ex.a) +% 1);
+    false
+}
+
+// Whether the arguments `i` and `j` of the call `ex` are such a pair.
+fn views_overlap(inout ck: Ck, ex: Ex, i: u64, j: u64) -> bool {
+    let first = arg_at(in ck, widen_u64(ex.a) +% i);
+    let second = arg_at(in ck, widen_u64(ex.a) +% j);
     if widen_u64(first.expr) >= ck.exs.len() || widen_u64(second.expr) >= ck.exs.len() {
         return false;
     }
@@ -5165,28 +5215,14 @@ fn slice_overlap(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> boo
     if ex_site(in ck, a.x) != ex_site(in ck, b.x) {
         return false;
     }
-    if arg_pass(inout ck, ex, 0, first) != P_INOUT && arg_pass(inout ck, ex, 1, second) != P_INOUT {
+    if arg_pass(inout ck, ex, i, first) != P_INOUT && arg_pass(inout ck, ex, j, second) != P_INOUT {
         return false;
     }
     // Equal bounds name the same place twice: the loan check reports that.
     if same_bound(in ck, ck.ex(a.z), ck.ex(b.z)) && same_bound(in ck, ck.ex(a.b), ck.ex(b.b)) {
         return false;
     }
-    if disjoint_views(inout ck, ex, 0, 1) {
-        return false;
-    }
-    found.push(FailUnwind {
-        kind: FINDING_SLICE_OVERLAP,
-        effect: NONE32,
-        start: b.start,
-        end: b.end,
-        name: a.x,
-        binding_start: NONE64,
-        binding_end: NONE64,
-        use_start: a.start,
-        use_end: a.end,
-    });
-    true
+    !disjoint_views(inout ck, ex, i, j)
 }
 
 // Whether `ty` is a `ChunkSeq`.

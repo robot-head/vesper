@@ -6569,6 +6569,20 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             ex.start,
             ex.end,
         );
+    } else if (op == B_EQ || op == B_NE)
+        && !bare_variant(in ck, ex.x)
+        && !bare_variant(in ck, ex.z)
+        && holds_elements(inout ck, common)
+    {
+        fail(
+            inout ck,
+            "E0200 '$o' does not compare the elements of a sequence, and $t holds one; compare bytes with '.eq(in ..)' and other elements one by one",
+            w(op),
+            w(common),
+            0,
+            ex.start,
+            ex.end,
+        );
     }
     // Division by zero and overflow raise `Fail` (the effect checker's rows).
     if logic || op == B_EQ || op == B_NE || ordered {
@@ -9861,6 +9875,79 @@ fn element_assign(inout ck: Ck, ex: Ex) -> u32 {
     ck.ctx.types.unit
 }
 
+// Whether the expression `e` is a variant without a payload (`Option::None`):
+// equality with it compares the variant alone.
+fn bare_variant(in ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    ex.kind == E_NAME && ctor_of(in ck, ex.y, ex.z).is_some()
+}
+
+// Whether a value of `ty` holds the elements of a sequence or a slice behind an
+// address. A string compares by its text.
+fn holds_elements(inout ck: Ck, ty: u32) -> bool {
+    let mut visited = take_vector[u32](inout ck.work.ids);
+    let found = holds_elements_within(inout ck, ty, 0, inout visited);
+    return_vector[u32](inout ck.work.ids, sink visited);
+    found
+}
+
+fn holds_elements_within(inout ck: Ck, ty: u32, depth: u64, inout visited: ChunkSeq[u32]) -> bool {
+    if depth >= HOLDS_FN_DEPTH_LIMIT || ty == NONE32 {
+        return false;
+    }
+    if is_text(in ck, ty) {
+        return false;
+    }
+    if is_seq_or_slice(in ck, ty) {
+        return true;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Tuple
+        || node.kind == TyKind::Named && node.name == ck.ctx.world.k.box_
+    {
+        for i in 0..w(node.n) {
+            if holds_elements_within(
+                inout ck,
+                ck.ctx.types.arg(ty, i),
+                add(depth, 1),
+                inout visited,
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    let adt_idx = ck.ctx.world.lookup(node.name);
+    if adt_idx == NONE32 {
+        return false;
+    }
+    for name in visited.as_slice() {
+        if name == adt_idx {
+            return false;
+        }
+    }
+    visited.push(adt_idx);
+    let adt = ck.ctx.world.adt(adt_idx);
+    let vars = ck.ctx.world.vars_of(in ck.ctx.types, adt, ty);
+    let mut found = false;
+    for vi in 0..w(adt.vn) {
+        let variant = ck.ctx.world.variant(add(w(adt.va), vi));
+        for fi in 0..w(variant.fc) {
+            let field = ck.ctx.world.field(add(w(variant.fa), fi));
+            let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
+            found = found
+                || holds_elements_within(inout ck, field_ty, add(depth, 1), inout visited);
+        }
+    }
+    // Another instance of the type may hold what this one does not.
+    let last = visited.len() -% 1;
+    visited.truncate(last);
+    found
+}
+
 fn holds_function(inout ck: Ck, ty: u32) -> bool {
     let mut visited = take_vector[u32](inout ck.work.ids);
     let found = holds_function_depth(in ck, ty, 0, inout visited);
@@ -10773,6 +10860,11 @@ fn table_function(in ck: Ck, name: u32) -> u32 {
 // (E0206): a foreign library's `Lib::op` when its `.vsys` is not loaded.
 const CONST_CALLEE_PREFIX: Str = "const$";
 
+// The associated functions of `ChunkSeq`.
+const SEQ_NEW_METHOD: Str = "new";
+const SEQ_CAPACITY_METHOD: Str = "with_capacity";
+const SEQ_FINISH_METHOD: Str = "finish";
+
 fn has_prefix(in text: Slice[u8], prefix: Str) -> bool {
     let want = prefix.as_bytes();
     if text.len() < want.len() {
@@ -10886,9 +10978,13 @@ fn unknown_callee(in ck: Ck, name: u32) -> bool {
     if method != NONE32 && trait_method(in ck, method) {
         return false;
     }
+    if text_is(in head, SEQ_HEAD) {
+        return !text_is(in rest, SEQ_NEW_METHOD)
+            && !text_is(in rest, SEQ_CAPACITY_METHOD)
+            && !text_is(in rest, SEQ_FINISH_METHOD);
+    }
     !text_is(in head, REGION_EFFECT)
         && !text_is(in head, TILED_SEQ_HEAD)
-        && !text_is(in head, SEQ_HEAD)
         && !text_is(in head, BOX_HEAD)
 }
 
@@ -11001,7 +11097,7 @@ fn unknown_place_method(inout ck: Ck, ex: Ex) -> bool {
     }
     let root_ty = binding(in ck, bind).ty;
     let root_kind = ck.ctx.types.kind(root_ty);
-    if root_kind != TyKind::Named && root_kind != TyKind::Infer {
+    if root_kind != TyKind::Named && root_kind != TyKind::Infer && root_kind != TyKind::Tuple {
         return false;
     }
     let checked_result = field_path(inout ck, root_ty, in path).is_none();
@@ -11611,6 +11707,13 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
             return drop_call(inout ck, e, ex);
         }
     }
+    // A tuple has no methods but those of a trait.
+    if !ck.skip
+        && ck.ctx.types.kind(receiver_ty) == TyKind::Tuple
+        && unknown_place_method(inout ck, ex)
+    {
+        return untyped_call(inout ck, e, ex);
+    }
     if ck.skip
         || receiver_ty == hole
         || foreign(in ck, receiver_ty)
@@ -11658,8 +11761,9 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         if !ck.skip && root != NONE32 && unknown_place_method(inout ck, ex) {
             return untyped_call(inout ck, e, ex);
         }
+        let receiver_kind = ck.ex(callee.x).kind;
         if root == NONE32
-            && ck.ex(callee.x).kind == E_CALL
+            && (receiver_kind == E_CALL || receiver_kind == E_STRING)
             && !trait_method(in ck, callee.y)
             && !ck.skip
         {
