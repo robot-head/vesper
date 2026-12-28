@@ -14,7 +14,7 @@ impl Abi for crate::AdvanceError {
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::AdvanceError::OutOfRange => {
+            crate::AdvanceError::TimeOutOfRange => {
                 out[0] = 1;
             }
         }
@@ -22,7 +22,7 @@ impl Abi for crate::AdvanceError {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::AdvanceError::Backwards { now_ns: Abi::get(&words[1..]), requested_ns: Abi::get(&words[2..]) },
-            1 => crate::AdvanceError::OutOfRange,
+            1 => crate::AdvanceError::TimeOutOfRange,
             tag => panic!("invalid AdvanceError tag {tag} from Vesper"),
         }
     }
@@ -37,7 +37,7 @@ impl Abi for crate::ClockError {
                 Abi::put(f0, &mut out[1..]);
                 Abi::put(f1, &mut out[2..]);
             }
-            crate::ClockError::OutOfRange => {
+            crate::ClockError::TimeOutOfRange => {
                 out[0] = 1;
             }
         }
@@ -45,7 +45,7 @@ impl Abi for crate::ClockError {
     fn get(words: &[u64]) -> Self {
         match words[0] {
             0 => crate::ClockError::Backwards { now_ns: Abi::get(&words[1..]), requested_ns: Abi::get(&words[2..]) },
-            1 => crate::ClockError::OutOfRange,
+            1 => crate::ClockError::TimeOutOfRange,
             tag => panic!("invalid ClockError tag {tag} from Vesper"),
         }
     }
@@ -118,10 +118,10 @@ impl Abi for crate::PacketNumberSpace {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::PacketNumberSpace::Initial => {
+            crate::PacketNumberSpace::InitialSpace => {
                 out[0] = 0;
             }
-            crate::PacketNumberSpace::Handshake => {
+            crate::PacketNumberSpace::HandshakeSpace => {
                 out[0] = 1;
             }
             crate::PacketNumberSpace::ApplicationData => {
@@ -131,8 +131,8 @@ impl Abi for crate::PacketNumberSpace {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::PacketNumberSpace::Initial,
-            1 => crate::PacketNumberSpace::Handshake,
+            0 => crate::PacketNumberSpace::InitialSpace,
+            1 => crate::PacketNumberSpace::HandshakeSpace,
             2 => crate::PacketNumberSpace::ApplicationData,
             tag => panic!("invalid PacketNumberSpace tag {tag} from Vesper"),
         }
@@ -143,10 +143,10 @@ impl Abi for crate::ParkErrorKind {
     const WORDS: usize = 1;
     fn put(&self, out: &mut [u64]) {
         match self {
-            crate::ParkErrorKind::PacketNumberOutOfRange => {
+            crate::ParkErrorKind::PacketNumberTooLarge => {
                 out[0] = 0;
             }
-            crate::ParkErrorKind::Duplicate => {
+            crate::ParkErrorKind::DuplicatePacket => {
                 out[0] = 1;
             }
             crate::ParkErrorKind::Full => {
@@ -159,8 +159,8 @@ impl Abi for crate::ParkErrorKind {
     }
     fn get(words: &[u64]) -> Self {
         match words[0] {
-            0 => crate::ParkErrorKind::PacketNumberOutOfRange,
-            1 => crate::ParkErrorKind::Duplicate,
+            0 => crate::ParkErrorKind::PacketNumberTooLarge,
+            1 => crate::ParkErrorKind::DuplicatePacket,
             2 => crate::ParkErrorKind::Full,
             3 => crate::ParkErrorKind::DeadlineOutOfRange,
             tag => panic!("invalid ParkErrorKind tag {tag} from Vesper"),
@@ -181,7 +181,7 @@ impl Abi for crate::SubmitErrorKind {
             crate::SubmitErrorKind::ClockBackwards => {
                 out[0] = 2;
             }
-            crate::SubmitErrorKind::OutOfRange => {
+            crate::SubmitErrorKind::TimeOutOfRange => {
                 out[0] = 3;
             }
             crate::SubmitErrorKind::Full => {
@@ -194,7 +194,7 @@ impl Abi for crate::SubmitErrorKind {
             0 => crate::SubmitErrorKind::BeyondHorizon,
             1 => crate::SubmitErrorKind::BehindReleased,
             2 => crate::SubmitErrorKind::ClockBackwards,
-            3 => crate::SubmitErrorKind::OutOfRange,
+            3 => crate::SubmitErrorKind::TimeOutOfRange,
             4 => crate::SubmitErrorKind::Full,
             tag => panic!("invalid SubmitErrorKind tag {tag} from Vesper"),
         }
@@ -553,6 +553,8 @@ unsafe extern "C" {
     fn vesper_wheel_lease_core_park(result: *mut u64, l: *mut u64, space: *mut u64, pn: i64, pto_deadline_ns: i64) -> i64;
     fn vesper_wheel_lease_core_poll_pto(result: *mut u64, l: *mut u64, now_ns: i64) -> i64;
     fn vesper_wheel_lease_core_rearm(result: *mut u64, l: *mut u64, space: *mut u64, pn: i64, pto_deadline_ns: i64) -> i64;
+    fn vesper_wheel_max_packet_number() -> i64;
+    fn vesper_wheel_max_time_ns() -> i64;
     fn vesper_wheel_wheel_core_advance(result: *mut u64, w: *mut u64, now_ns: i64) -> i64;
     fn vesper_wheel_wheel_core_cancel(result: *mut u64, w: *mut u64, index: i64, generation: i64) -> i64;
     fn vesper_wheel_wheel_core_capacity(w: *mut u64) -> i64;
@@ -829,6 +831,24 @@ pub fn lease_core_rearm(l: &mut LeaseCore, space: crate::PacketNumberSpace, pn: 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_wheel_lease_core_rearm(result.as_mut_ptr(), l.words.as_mut_ptr(), arg_space.as_mut_ptr(), pn as i64, pto_deadline_ns as i64) };
     <Result<(u64, u64), crate::LeaseError> as Abi>::get(&result[0..])
+}
+
+/// Calls `max_packet_number` of the Vesper library `wheel` (`vesper_wheel_max_packet_number`).
+pub fn max_packet_number() -> u64 {
+    // SAFETY: `vesper_wheel_max_packet_number` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_wheel_max_packet_number() };
+    raw as u64
+}
+
+/// Calls `max_time_ns` of the Vesper library `wheel` (`vesper_wheel_max_time_ns`).
+pub fn max_time_ns() -> u64 {
+    // SAFETY: `vesper_wheel_max_time_ns` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_wheel_max_time_ns() };
+    raw as u64
 }
 
 /// Calls `wheel_core_advance` of the Vesper library `wheel` (`vesper_wheel_wheel_core_advance`).

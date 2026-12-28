@@ -3,8 +3,11 @@
 // it (its frames decide where an error without a position gets one); the
 // internally tagged enums below it are buffered into content and decoded by
 // module decode.
-use @vesper/tool-kit::{take_vector, return_vector};
-use @vesper/tool-kit::byte_at;
+use @vesper/semver::check::{Decl, FIELD_WORDS, FieldList, Fields, Ty, TypeTag};
+use @vesper/semver::contract::{DeclTag, PRELUDE_FAIL, PRELUDE_OPTION, PRELUDE_RESULT};
+use @vesper/semver::witness::{FUNCTION_PATH, separator};
+use @vesper/semver::written::{BINDING, TRAIT_BODY, take};
+use @vesper/tool-kit::{byte_at, return_vector, take_vector};
 use self::content::{
     de_any,
     enter,
@@ -20,8 +23,8 @@ use self::decode::{
     Rec,
     Tagged,
     U32_MAX,
-    UNIT,
     VARIANT_IDENTIFIER,
+    dec_mode,
     dec_record,
     duplicate_field,
     duplicate_identity,
@@ -79,7 +82,6 @@ const QUOTE: u64 = 34;
 const MINUS: u64 = 45;
 const LEFT_BRACKET: u64 = 91;
 const LEFT_BRACE: u64 = 123;
-const RIGHT_BRACE: u64 = 125;
 const LOWER_N: u64 = 110;
 const LOWER_T: u64 = 116;
 const LOWER_F: u64 = 102;
@@ -303,13 +305,15 @@ fn stream_mode(inout r: Reader, inout e.{result}: Enc) -> bool {
         );
     }
     if b == LEFT_BRACE {
-        if !enter(inout r) {
+        if !de_any(inout r) {
             return false;
         }
-        r.index = r.index +% 1;
-        let ok = stream_mode_entry(inout r, inout e);
-        leave(inout r);
-        return ok;
+        let n = r.node;
+        if !dec_mode(inout r, inout e, n) {
+            fix_position(inout r);
+            return false;
+        }
+        return true;
     }
     if b == NO_BYTE {
         return peek_error(inout r, in EOF_VALUE);
@@ -317,55 +321,29 @@ fn stream_mode(inout r: Reader, inout e.{result}: Enc) -> bool {
     peek_error(inout r, in EXPECTED_VALUE)
 }
 
-// `{"<variant>": null}`: the rest of `deserialize_enum`'s `{` branch.
-fn stream_mode_entry(inout r: Reader, inout e.{result}: Enc) -> bool {
-    let b = parse_whitespace(inout r);
-    if b == RIGHT_BRACE {
-        return peek_error(inout r, in EXPECTED_VALUE);
-    }
-    if b == NO_BYTE {
-        return peek_error(inout r, in EOF_OBJECT);
-    }
-    if b != QUOTE {
-        return peek_error(inout r, in KEY_MUST_BE_A_STRING);
-    }
-    if !stream_identifier(inout r, inout e, in MODE_NAMES, in "variant", in VARIANT_IDENTIFIER) {
-        return false;
-    }
-    let variant = e.result;
-    if !parse_colon(inout r) {
-        return false;
-    }
-    // `unit_variant`: the value is `()`.
-    let v = parse_whitespace(inout r);
-    if v == NO_BYTE {
-        return peek_error(inout r, in EOF_VALUE);
-    }
-    if v != LOWER_N {
-        return peek_invalid_type(inout r, in UNIT);
-    }
-    r.index = r.index +% 1;
-    if !parse_ident(inout r, in "ull") {
-        return false;
-    }
-    let close = parse_whitespace(inout r);
-    if close == RIGHT_BRACE {
-        r.index = r.index +% 1;
-        e.result = variant;
-        return true;
-    }
-    if close == NO_BYTE {
-        return error(inout r, in EOF_OBJECT);
-    }
-    error(inout r, in EXPECTED_VALUE)
-}
-
 // ---------------------------------------------------------------------------
 // Tagged enums read off the bytes (`TaggedContentVisitor`).
 
+const RESULT_ARITY: u64 = 2;
+
+fn prelude_arity(in r: Reader, off: u64, len: u64, variant: u64) -> u64 {
+    if variant == DeclTag::Effect && text_is(in r, off, len, in PRELUDE_FAIL) {
+        return 1;
+    }
+    if variant == DeclTag::Enum {
+        if text_is(in r, off, len, in PRELUDE_OPTION) {
+            return 1;
+        }
+        if text_is(in r, off, len, in PRELUDE_RESULT) {
+            return RESULT_ARITY;
+        }
+    }
+    0
+}
+
 // `deserialize_any` of an internally tagged enum `t`: the tag is read where
 // it stands, the other entries become content; then the variant.
-fn stream_tagged(inout r: Reader, inout e: Enc, t: u64) -> bool {
+fn stream_tagged(inout r: Reader, inout e: Enc, t: u64, off: u64, len: u64) -> bool {
     let b = parse_whitespace(inout r);
     if b == NO_BYTE {
         return peek_error(inout r, in EOF_VALUE);
@@ -399,7 +377,10 @@ fn stream_tagged(inout r: Reader, inout e: Enc, t: u64) -> bool {
         fix_position(inout r);
         return false;
     }
-    finish_variant(inout r, inout e, t, variant, rest)
+    e.prelude_arity = prelude_arity(in r, off, len, variant);
+    let ok = finish_variant(inout r, inout e, t, variant, rest);
+    e.prelude_arity = 0;
+    ok
 }
 
 // `TaggedContentVisitor::visit_map` over the stream.
@@ -596,6 +577,156 @@ fn stream_map(
     result
 }
 
+// Saved file interfaces can include the compiler's private generator
+// state alongside the source signature. Only discard a frame with the
+// reserved state field. A similar source name by itself proves nothing.
+const FRAME_TYPE: Str = "::type::_generator_";
+const CONTINUATION: Str = "::type::_generator_continuation_";
+const INLINE_CONSTRUCTOR: Str = "::fn::$inline_generator_";
+const STATE: Str = "$generator_state";
+const STEP: Str = "::next";
+const DRAIN: Str = "::drain";
+const EXHAUST: Str = "::$generator_exhaust";
+const TYPE_PATH: Str = "::type::";
+
+fn frame_state(in e: Enc, decl: u64) -> Option[u64] {
+    if word_at(in e.words, decl +% Decl::Tag) != DeclTag::Struct {
+        return Option::None;
+    }
+    let fields = word_at(in e.words, decl +% Decl::Fields);
+    if word_at(in e.words, fields +% FieldList::Kind) != Fields::Public {
+        return Option::None;
+    }
+    for j in 0..word_at(in e.words, fields +% FieldList::Count) {
+        let symbol = word_at(in e.words, fields +% FieldList::FirstName +% j *% FIELD_WORDS);
+        let start = word_at(in e.s_off, symbol);
+        let size = word_at(in e.s_len, symbol);
+        if e.pool[start..start +% size].eq(in STATE.as_bytes()) {
+            return Option::Some(word_at(
+                in e.words,
+                fields +% FieldList::FirstType +% j *% FIELD_WORDS,
+            ));
+        }
+    }
+    Option::None
+}
+
+// A frame that captures a callback can have a written declaration.
+// Its reserved state field still distinguishes it from a user struct.
+fn written_frame(in e: Enc, decl: u64) -> bool {
+    if word_at(in e.words, decl +% Decl::Tag) != DeclTag::NominalSignature {
+        return false;
+    }
+    let id = word_at(in e.words, decl +% Decl::NominalText);
+    let off = word_at(in e.s_off, id);
+    let len = word_at(in e.s_len, id);
+    let signature = e.pool[off..off +% len];
+    for pos in 0..len {
+        let mut at = pos;
+        if take(in signature, inout at, in TRAIT_BODY)
+            && take(in signature, inout at, in STATE)
+            && take(in signature, inout at, in BINDING)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Hide a continuation only when this frame stores that exact type in
+// the reserved field. The prefix alone is legal in a source declaration.
+fn continuation(in e: Enc, state: u64, start: u64, split: u64, end: u64) -> Option[u64] {
+    if word_at(in e.words, state +% Ty::Tag) != TypeTag::Named {
+        return Option::None;
+    }
+    let id = word_at(in e.words, state +% Ty::Name);
+    let off = word_at(in e.s_off, id);
+    let len = word_at(in e.s_len, id);
+    let path = e.pool[off..off +% len];
+    let root = split -% start;
+    let tail = root +% CONTINUATION.len();
+    if tail <= len
+        && path[0..root].eq(in e.pool[start..split])
+        && path[root..tail].eq(in CONTINUATION.as_bytes())
+        && path[tail..len].eq(in e.pool[split +% TYPE_PATH.len()..end])
+    {
+        return Option::Some(id);
+    }
+    Option::None
+}
+
+fn private_method(inout e: Enc, inout hidden: Ids, in owner: Slice[u8], in suffix: Str) {
+    let mut method = ChunkSeq::new[u8]();
+    method.extend(in owner);
+    method.extend(in suffix.as_bytes());
+    let _ = ids_insert(inout hidden, intern(inout e, in method.as_slice()));
+}
+
+fn source_exports(inout e: Enc, inout entries: ChunkSeq[u64]) {
+    let mut hidden = ids_new();
+    let mut any = false;
+    let count = wrapping_div_words(entries.len(), EXPORT_WORDS);
+    for i in 0..count {
+        let at = i *% EXPORT_WORDS;
+        let id = word_at(in entries, at);
+        let start = word_at(in e.s_off, id);
+        let len = word_at(in e.s_len, id);
+        let end = start +% len;
+        let split = start +% separator(in e.pool[start..end], 0);
+        let after = split +% INLINE_CONSTRUCTOR.len();
+        if after < end && e.pool[split..after].eq(in INLINE_CONSTRUCTOR.as_bytes()) {
+            let mut digits = true;
+            for j in after..end {
+                if !is_digit(widen_u64(byte_at(in e.pool.as_slice(), j))) {
+                    digits = false;
+                    break;
+                }
+            }
+            if digits {
+                let _ = ids_insert(inout hidden, id);
+                any = true;
+            }
+        } else if split +% FRAME_TYPE.len() < end
+            && e.pool[split..split +% FRAME_TYPE.len()].eq(in FRAME_TYPE.as_bytes())
+        {
+            let decl = word_at(in entries, at +% 1);
+            if let Option::Some(state) = frame_state(in e, decl) {
+                if let Option::Some(saved) = continuation(in e, state, start, split, end) {
+                    let _ = ids_insert(inout hidden, saved);
+                }
+            } else if !written_frame(in e, decl) {
+                continue;
+            }
+            let _ = ids_insert(inout hidden, id);
+            any = true;
+            let mut owner = ChunkSeq::new[u8]();
+            owner.extend(in e.pool[start..split]);
+            owner.extend(in FUNCTION_PATH.as_bytes());
+            owner.extend(in e.pool[split +% TYPE_PATH.len()..end]);
+            private_method(inout e, inout hidden, in owner.as_slice(), in STEP);
+            private_method(inout e, inout hidden, in owner.as_slice(), in DRAIN);
+            private_method(inout e, inout hidden, in owner.as_slice(), in EXHAUST);
+        }
+    }
+    if !any {
+        return;
+    }
+    // map_entries has already rejected duplicate keys, so insertion
+    // fails exactly for a compiler-only name.
+    let mut kept = 0u64;
+    for i in 0..count {
+        let at = i *% EXPORT_WORDS;
+        let id = word_at(in entries, at);
+        if ids_insert(inout hidden, id) {
+            let decl = word_at(in entries, at +% 1);
+            let _ = entries.try_set(kept, id);
+            let _ = entries.try_set(kept +% 1, decl);
+            kept = kept +% EXPORT_WORDS;
+        }
+    }
+    entries.truncate(kept);
+}
+
 fn stream_map_with_buffers(
     inout r: Reader,
     inout e: Enc,
@@ -620,6 +751,7 @@ fn stream_map_with_buffers(
         return false;
     }
     let stride = if kind == Entries::Declarations {
+        source_exports(inout e, inout entries);
         EXPORT_WORDS
     } else {
         EXTERNAL_WORDS
@@ -670,7 +802,7 @@ fn map_entries(inout r: Reader, inout e: Enc, kind: u64, inout entries: ChunkSeq
         let mut a: u64 = 0;
         let mut b: u64 = 0;
         if kind == Entries::Declarations {
-            if !stream_tagged(inout r, inout e, Tagged::Declaration) {
+            if !stream_tagged(inout r, inout e, Tagged::Declaration, off, len) {
                 return false;
             }
             a = e.result;

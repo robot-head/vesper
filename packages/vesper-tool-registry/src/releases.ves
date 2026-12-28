@@ -1,0 +1,174 @@
+// Choosing the release `vesper add` writes, from a catalog whose releases
+// `@vesper/loom-sync` verified: the newest one that meets the requirement, what
+// it asks for and what an older one would ask for.
+use self::json::{add_lines, is_true, named, node, parsed, text};
+use @vesper/loom-calculus::loader::version_matches;
+use @vesper/loom-calculus::seed_json::{SEED_NONE, SeedDoc};
+use @vesper/semver::version::{cmp_precedence, parse};
+use @vesper/tool-kit::same;
+
+const LINE_FEED: u8 = 10;
+
+// One release of the package asked for.
+pub struct Candidate {
+    // Where it is in the catalog's `packages`.
+    pub at: u64,
+    pub version: ChunkSeq[u8],
+}
+
+// What a release asks of whoever depends on it.
+pub struct Demands {
+    // Its capabilities with the requested features, one a line.
+    pub capabilities: ChunkSeq[u8],
+    pub forbids_unsafe_ffi: bool,
+}
+
+fn copy_of(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in bytes);
+    r#out
+}
+
+// Whether `lines`, one item a line, holds `item`.
+pub fn holds_line(in lines: Slice[u8], in item: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..lines.len() {
+        if lines.try_get(i) == Option::Some(LINE_FEED) {
+            if same(in lines[start..i], in item) {
+                return true;
+            }
+            start = i +% 1;
+        }
+    }
+    false
+}
+
+// The items of `wanted` that `lines` does not hold, one a line.
+pub fn missing_lines(in wanted: Slice[u8], in lines: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    let mut start: u64 = 0;
+    for i in 0..wanted.len() {
+        if wanted.try_get(i) == Option::Some(LINE_FEED) {
+            let item = wanted[start..i];
+            if !holds_line(in lines, in item) {
+                r#out.extend(in item);
+                r#out.push(LINE_FEED);
+            }
+            start = i +% 1;
+        }
+    }
+    r#out
+}
+
+fn newer(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let left = copy_of(in a);
+    let right = copy_of(in b);
+    let va = parse(in left);
+    let vb = parse(in right);
+    cmp_precedence(in left, va, in right, vb) > 0
+}
+
+// The releases of `name` in the catalog that meet `requirement`, newest first.
+pub fn candidates(
+    in doc: SeedDoc,
+    in name: Slice[u8],
+    in requirement: Slice[u8],
+) -> ChunkSeq[Candidate] {
+    let mut found = ChunkSeq::new[Candidate]();
+    let list = named(in doc, 0, in "packages");
+    if list == SEED_NONE {
+        return found;
+    }
+    let mut item = node(in doc, list).first;
+    while item != SEED_NONE {
+        let package = named(in doc, item, in "package");
+        let held = text(in doc, named(in doc, package, in "name"));
+        if same(in held.as_slice(), in name) {
+            let version = text(in doc, named(in doc, package, in "version"));
+            if version_matches(in requirement, in version.as_slice()) {
+                found.push(Candidate { at: item, version });
+            }
+        }
+        item = node(in doc, item).next;
+    }
+    // Newest first, so that the first that fits is the one to take.
+    let mut sorted = ChunkSeq::new[Candidate]();
+    while !found.is_empty() {
+        let mut best: u64 = 0;
+        for i in 1..found.len() {
+            if let Option::Some(other) = found.try_get(i) {
+                if let Option::Some(held) = found.try_get(best) {
+                    if newer(in other.version.as_slice(), in held.version.as_slice()) {
+                        best = i;
+                    }
+                }
+            }
+        }
+        let mut rest = ChunkSeq::new[Candidate]();
+        let mut at: u64 = found.len();
+        loop {
+            match found.pop() {
+                Option::Some(candidate) => {
+                    at = at -% 1;
+                    if at == best {
+                        sorted.push(sink candidate);
+                    } else {
+                        rest.push(sink candidate);
+                    }
+                },
+                Option::None => break,
+            }
+        }
+        found = rest;
+    }
+    sorted
+}
+
+// The object member of `features` named `name`.
+fn feature(in doc: SeedDoc, features: u64, in name: Slice[u8]) -> u64 {
+    self::json::member(in doc, features, in name)
+}
+
+// What the release at `at` asks for with `features` (one a line) selected, and
+// with the features those enable. False, with the name in `unknown`, when it
+// declares none of that name.
+pub fn demands(
+    in doc: SeedDoc,
+    at: u64,
+    in features: Slice[u8],
+    inout asked: Demands,
+    inout unknown: ChunkSeq[u8],
+) -> bool {
+    let package = named(in doc, at, in "package");
+    asked.forbids_unsafe_ffi = is_true(in doc, named(in doc, package, in "forbid_unsafe_ffi"));
+    add_lines(in doc, named(in doc, package, in "capability_ceiling"), inout asked.capabilities);
+    let table = named(in doc, at, in "features");
+    let mut queue = copy_of(in features);
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    while i < queue.len() {
+        if queue.try_get(i) == Option::Some(LINE_FEED) {
+            let name = copy_of(in queue[start..i]);
+            start = i +% 1;
+            let found = feature(in doc, table, in name.as_slice());
+            if found == SEED_NONE {
+                unknown.extend(in name.as_slice());
+                return false;
+            }
+            let mut enabled = ChunkSeq::new[u8]();
+            add_lines(in doc, named(in doc, found, in "enables_effects"), inout enabled);
+            let extra = missing_lines(in enabled.as_slice(), in asked.capabilities.as_slice());
+            asked.capabilities.extend(in extra.as_slice());
+            let mut nested = ChunkSeq::new[u8]();
+            add_lines(in doc, named(in doc, found, in "features"), inout nested);
+            let fresh = missing_lines(in nested.as_slice(), in queue.as_slice());
+            queue.extend(in fresh.as_slice());
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+pub fn catalog_of(in json: Slice[u8]) -> SeedDoc {
+    parsed(in json)
+}

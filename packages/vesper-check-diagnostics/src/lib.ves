@@ -47,6 +47,7 @@ use @vesper/ast::{
     EX_BLOCK,
     EX_CALL,
     EX_FIELD,
+    EX_IF,
     EX_LITERAL,
     EX_NAME,
     EX_UNARY,
@@ -82,7 +83,12 @@ use @vesper/ast::contracts::{
     problem_code,
     problem_message,
 };
-use @vesper/ast::generators::{generator_shells, has_push_shells, push_shells_viewable};
+use @vesper/ast::generators::{
+    GENERATOR_BORROW_CODE,
+    generator_shells,
+    has_push_shells,
+    push_shells_viewable,
+};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::region_calls::{
     RegionError,
@@ -92,6 +98,7 @@ use @vesper/ast::region_calls::{
     region_source_shift,
     specialize_regions,
 };
+use @vesper/ast::simd::DISPATCH_ROOT;
 use @vesper/ast::try_option::{
     FACT_ELEMENT,
     FACT_INTERVAL,
@@ -300,10 +307,12 @@ use self::gate_diagnostic::{
     gate_message,
     needs_contract_check,
 };
+use self::generator_plain::plain_generators;
 use self::generators::{
     BorrowedCapture,
     ConstructorRefusal,
     ShellLowering,
+    ShellRefusal,
     constructor_refusal,
     drain_key_surplus,
     lower_package_shells,
@@ -345,6 +354,7 @@ use self::linear::{
     FINDING_BORROWED_MOVE,
     FINDING_BRANCH,
     FINDING_CLAUSE_MOVE,
+    FINDING_CLAUSE_REPLACED,
     FINDING_FROZEN,
     FINDING_KEPT,
     FINDING_KEPT_HANDLE,
@@ -410,12 +420,14 @@ use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kin
 use @vesper/test-runner::attrs::extract_token_attrs;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
+    builtin_method,
     excludes_method,
     impl_method_shares,
     maybe_ownership_error,
     method_range,
     one_function,
     receiver_match,
+    receiver_written,
     shared_builtin_read,
     sorted_by_start,
     view_sources_only,
@@ -446,6 +458,9 @@ use self::pact_mono::{
     mono_plan_traced,
 };
 use self::profiles::{
+    FAULT_ELEMENT,
+    FAULT_LANES,
+    FAULT_VIEW,
     MASK_TYPE,
     ProfileStage,
     authored_text,
@@ -595,6 +610,10 @@ const CLAUSE_MOVE_SHARED: Str = "' is moved by a handler clause and used by a cl
 const CLAUSE_MOVE_BINDING: Str = "binding introduced here, outside the handler";
 const CLAUSE_MOVE_USE: Str = "used here after a resume can return";
 const CLAUSE_MOVE_HELP: Str = "A clause that names its continuation can run once for each operation. Borrow the value there, and move it only in a clause that never resumes.";
+const CLAUSE_REPLACED_START: Str = "cannot replace '";
+const CLAUSE_REPLACED_END: Str = "' while a clause of its handler uses it";
+const CLAUSE_REPLACED_USE: Str = "the clause uses the value from before the `handle` here";
+const CLAUSE_REPLACED_HELP: Str = "Build the new value in a binding of the handled body and return it, or assign it after the `handle`.";
 const SHADOW_MESSAGE_START: Str = "shadowing would discard linear value '";
 const SHADOW_BINDING: Str = "unconsumed linear binding being shadowed";
 const SHADOW_HELP: Str = "A new binding does not consume the linear value with the same name.";
@@ -653,6 +672,7 @@ const MISMATCH_CODE: Str = "E0308";
 const PROJECTION_MISMATCH: Str = "argument projection paths and modes must match the parameter";
 const PROJECTION_OUTSIDE_CODE: Str = "E0304";
 const PROJECTION_OUTSIDE: Str = "' is outside the parameter's declared projections";
+const SELECTOR_OUTSIDE: Str = "access outside the parameter's selected interval";
 const WITNESS_MESSAGE: Str = "an owned linear stream needs an exhaustion witness; iterate it with 'inout'";
 
 // The method separator of world function names (`Type::method`).
@@ -683,7 +703,6 @@ const REASON_PROFILE: Str = "isa-profile";
 // A generator constructor captures a shared borrow of a non-copy parameter
 // (the reference checker's E0320).
 const REASON_GENERATOR_BORROW: Str = "generator-borrow";
-const GENERATOR_BORROW_CODE: Str = "E0320";
 const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borrow of a non-copy parameter";
 // A generator constructor drops a non-copy owned parameter (the reference checker's E0302).
 const REASON_GENERATOR_DROP: Str = "generator-drop";
@@ -750,7 +769,7 @@ const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
 const ISA_ENTRY_MESSAGE: Str = "'Isa' takes one ISA profile argument, found [";
 const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[Sve2] or Isa[Rvv1]";
-const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
+const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, i8, u16, i16, u32, i32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const PROFILE_SHAPE_MESSAGE: Str = " requires a supported profile and lane type";
 const CODE_REGION: Str = "E0797";
@@ -862,6 +881,10 @@ struct Diags {
     // Only a caller that runs the native ownership pass on this same graph
     // can defer an unsupported ownership walk after core typing.
     native_ownership: bool,
+    // Leave the moves in generator frames to the check of their plain form.
+    skip_generator_moves: bool,
+    // The ownership proof declined at a move in a generator frame.
+    generator_move: bool,
     world_pending: ChunkSeq[u8],
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
@@ -894,6 +917,8 @@ fn diags_new() -> Diags {
         dyn_forwards: ChunkSeq::new[u64](),
         defer_world: false,
         native_ownership: false,
+        skip_generator_moves: false,
+        generator_move: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
         clean: ChunkSeq::new[InjectedModule](),
@@ -3167,6 +3192,34 @@ fn called_function(in ck: Ck, e: u32) -> u32 {
     fn_index(in ck, callee.x)
 }
 
+// Whether the method call `ex` changes its receiver for certain, so that a
+// frozen receiver is E0313. An argument the call also lends keeps the guard of
+// `call_borrows_frozen`.
+fn certain_receiver_write(inout ck: Ck, ex: Ex, callee: Ex, in binders: FrozenBinders) -> bool {
+    if string_method_mutates(in ck, callee) {
+        return true;
+    }
+    let fact = frozen_fact(in ck, ex.x);
+    if fact == FROZEN_OWNED_CALLEE
+        || fact == FROZEN_UNTYPED_CALLEE
+        || fact == FROZEN_CAPABILITY_CALLEE
+        || answered_diagnostic(in ck, ex.start, ex.end)
+        || !receiver_written(in ck, ex, callee)
+    {
+        return false;
+    }
+    for i in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, widen_u64(ex.a) +% i);
+        if possibly_frozen(in ck, in binders, arg.expr)
+            && (arg.pass == PASS_INOUT
+                || method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool {
@@ -3224,10 +3277,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             }
         }
     }
+    // A builtin's operands are lent only where the call says so, whatever
+    // functions share its name.
+    let builtin = method && builtin_method(in ck, ex_type(in ck, callee.x), callee.y, ex.n);
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
+        && ((!builtin
+            && method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x)))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -3255,7 +3312,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             continue;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)) {
+            if !builtin
+                && method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x))
+            {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -3360,8 +3419,8 @@ fn borrows_frozen(
             // A `String` method that updates its receiver lends it `inout`;
             // its other operands are reads.
             if callee.kind == E_FIELD
-                && string_method_mutates(in ck, callee)
                 && possibly_frozen(in ck, in binders, callee.x)
+                && certain_receiver_write(inout ck, ex, callee, in binders)
             {
                 let receiver = ck.ex(callee.x);
                 match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
@@ -3654,6 +3713,31 @@ fn report_clause_move(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
         row.rel_n = 2;
     }
     let (help_a, help_b) = add_text(inout d, in CLAUSE_MOVE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
+// A replacement of a binding that a clause of the handler around it uses.
+fn report_clause_replaced(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in CLAUSE_REPLACED_START.as_bytes());
+    ck.ctx.names.write(unwind.name, inout message);
+    message.extend(in CLAUSE_REPLACED_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in message.as_slice(),
+        unwind.start,
+        unwind.end,
+    );
+    let (a, b) = add_text(inout d, in CLAUSE_MOVE_BINDING.as_bytes());
+    d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a, b });
+    let (use_a, use_b) = add_text(inout d, in CLAUSE_REPLACED_USE.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: use_a, b: use_b });
+    row.rel_n = 2;
+    let (help_a, help_b) = add_text(inout d, in CLAUSE_REPLACED_HELP.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -4246,6 +4330,11 @@ fn assemble_rows(
                     continue;
                 }
                 if row.end > unwind.end && !opens_scope(in d, row) {
+                    // A write under an argument loan is reported as it is
+                    // reached: before the rows of the expressions around it.
+                    if unwind.kind == FINDING_NESTED_LOAN && row.start <= unwind.start {
+                        break;
+                    }
                     return false;
                 }
                 at = i +% 1;
@@ -4405,6 +4494,10 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     }
     if unwind.kind == FINDING_CLAUSE_MOVE {
         report_clause_move(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_CLAUSE_REPLACED {
+        report_clause_replaced(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_LOOP_MOVE || unwind.kind == FINDING_SHADOW {
@@ -4638,6 +4731,91 @@ pub fn rejected_contract_detail(in source: Str, in a: Ast) -> Option[ChunkSeq[u8
     Option::None
 }
 
+// `checked` of a caller's source. The proof cannot follow every move through the
+// state machine a generator lowers to: such a generator is proven on its plain
+// form (`plain_generators`), and everything else on the lowered module.
+fn checked_source(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
+    let deferred = d.defer_world;
+    let reason = checked(in source, inout d);
+    if !d.generator_move || reason.is_empty() {
+        return reason;
+    }
+    let Option::Some(plain) = plain_generators(in source) else {
+        return reason;
+    };
+    let mut rest = diags_new();
+    rest.defer_world = deferred;
+    rest.skip_generator_moves = true;
+    let rest_reason = checked(in source, inout rest);
+    if !found_nothing(in rest_reason, in rest) {
+        return reason;
+    }
+    let mut bodies = diags_new();
+    bodies.defer_world = deferred;
+    let bodies_reason = checked(in plain.as_str(), inout bodies);
+    if found_nothing(in bodies_reason, in bodies) {
+        d = rest;
+        return rest_reason;
+    }
+    if bodies_reason.is_empty() && only_move_rows(in bodies) {
+        d = bodies;
+        return bodies_reason;
+    }
+    reason
+}
+
+// The diagnostics of the moves that the plain form of `source`'s generators
+// reports, when it reports moves and nothing else.
+pub fn plain_move_fields(in source: Str) -> Option[CheckedFields] {
+    let plain = plain_generators(in source)?;
+    let mut d = diags_new();
+    let reason = checked(in plain.as_str(), inout d);
+    if !reason.is_empty() || !only_move_rows(in d) {
+        return Option::None;
+    }
+    Option::Some(fields_of(sink reason, in d))
+}
+
+// Whether a check ran to the end and reported no diagnostic.
+fn found_nothing(in reason: ChunkSeq[u8], in d: Diags) -> bool {
+    d.rows.is_empty()
+        && !d.unported
+        && !d.unhandled
+        && (reason.is_empty() || is_clean_decline(in reason.as_slice()))
+}
+
+// Whether every diagnostic is one of a move: a use of a moved value, or a move
+// a loop repeats.
+fn only_move_rows(in d: Diags) -> bool {
+    if d.rows.is_empty() || d.unported || d.unhandled {
+        return false;
+    }
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if !code_is(in d, row, MOVED_CODE) && !code_is(in d, row, LOOP_MOVE_CODE) {
+            return false;
+        }
+    }
+    true
+}
+
+// A deferred generator may acquire a register slot only once its
+// operand types are known. Report that violation at the original span.
+fn shell_failure(in refusal: ShellRefusal, inout d.{rels, rows, text}: Diags) -> ChunkSeq[u8] {
+    if let ShellRefusal::Borrow(start, end, message) = refusal {
+        let row = new_diag(
+            inout d,
+            in GENERATOR_BORROW_CODE.as_bytes(),
+            in message.as_slice(),
+            widen_u64(start),
+            widen_u64(end),
+        );
+        d.rows.push(row);
+        return ChunkSeq::new[u8]();
+    }
+    reason_text(in refusal.reason())
+}
+
 // `check::check(source).diagnostics` into `d`, or the reason the chain
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
@@ -4661,7 +4839,7 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     }
     match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -4889,7 +5067,7 @@ fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -5212,6 +5390,17 @@ fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> Ch
     reason
 }
 
+// The shape pass over `a`, its type aliases expanded first where it has tensor
+// work: the pass reads no alias. A faulty alias is left for the checker.
+pub fn elaborate_aliased(in a: Ast) -> TensorStage {
+    if a.type_aliases.len() != 0 && uses_tensor_types(in a) {
+        if let AliasExpansion::AliasExpanded(expanded) = expand_type_aliases(in a) {
+            return elaborate_module(in expanded);
+        }
+    }
+    elaborate_module(in a)
+}
+
 // A module that uses tensor types is checked as the reference checker checks it: lowered to core
 // syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
 // module, its diagnostics pointed back at the source. A module the lowering does
@@ -5231,7 +5420,7 @@ fn checked_module(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -
         }
     }
     if standalone {
-        match elaborate_module(in a) {
+        match elaborate_aliased(in a) {
             TensorStage::TensorLowered(lowered) => {
                 d.tensor_lowered = true;
                 let reason = checked_core(
@@ -5466,9 +5655,17 @@ fn checked_core(
             for i in 0..faults.len() {
                 if let Option::Some(fault) = faults.try_get(i) {
                     let message = fault_message(in a, fault);
+                    let code = if fault.kind == FAULT_ELEMENT
+                        || fault.kind == FAULT_LANES
+                        || fault.kind == FAULT_VIEW
+                    {
+                        CODE_VECTOR_SHAPE
+                    } else {
+                        CODE_ISA_ENTRY
+                    };
                     let row = new_diag(
                         inout d,
-                        in CODE_ISA_ENTRY.as_bytes(),
+                        in code.as_bytes(),
                         in message.as_bytes(),
                         widen_u64(fault.start),
                         widen_u64(fault.end),
@@ -5502,6 +5699,7 @@ fn checked_core(
                 inout d,
             );
             uninstance_rows(inout d, in lowered.copies);
+            dispatch_spans(in a, inout d);
             unname_copies(inout d);
             let kept = deduplicated(in d);
             d.rows = kept;
@@ -5721,6 +5919,18 @@ fn checked_gated(
                 in message.as_slice(),
                 start,
                 end,
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutSelector(site) => {
+            let e = expr_at(in a, site);
+            let row = new_diag(
+                inout d,
+                in PROJECTION_OUTSIDE_CODE.as_bytes(),
+                in SELECTOR_OUTSIDE.as_bytes(),
+                widen_u64(e.start),
+                widen_u64(e.end),
             );
             d.rows.push(row);
             return ChunkSeq::new[u8]();
@@ -6152,6 +6362,33 @@ fn uninstance_rows(inout d: Diags, in copies: ChunkSeq[u64]) {
         rel.start = original_position(in copies, rel.start);
         rel.end = original_position(in copies, rel.end);
         let ok = d.rels.try_set(i, rel);
+    }
+}
+
+// The synthetic calls and choices need distinct spans in the type tables.
+// Report them at the one written dispatch, so the normal diagnostic key
+// merges equal faults. Arguments have their own spans outside this prefix.
+fn dispatch_spans(in a: Ast, inout d.{rows}: Diags) {
+    if d.rows.is_empty() {
+        return;
+    }
+    for i in 0..a.exprs.len() {
+        let root = expr_at(in a, wrapping_u32(i));
+        if root.kind != EX_IF || root.d != DISPATCH_ROOT {
+            continue;
+        }
+        let last = expr_at(in a, root.b);
+        for j in 0..d.rows.len() {
+            let mut row = diag_at(in d.rows.as_slice(), j);
+            if row.start >= widen_u64(root.start)
+                && row.start <= widen_u64(last.start)
+                && (row.end == widen_u64(root.end) || row.end == widen_u64(last.end))
+            {
+                row.start = widen_u64(root.start);
+                row.end = widen_u64(root.end);
+                let _ = d.rows.try_set(j, row);
+            }
+        }
     }
 }
 
@@ -7977,7 +8214,78 @@ fn scout_element_paths(
     }
 }
 
-// `a` with the method calls of profile vectors and masks that a typing run
+// Lower the very same concrete instances that checked_core typed. Keep
+// their relocated source spans for the type and operand tables of run,
+// emit-ir and the WebAssembly back end. A method rewrite can expose
+// another vector receiver, as in v.simd_eq(w).and(mask).
+pub fn vector_lowering_module(sink source: String, sink a: Ast) -> Option[(String, Ast, bool)] {
+    lower_vector_calls(sink source, sink a, false)
+}
+
+// The executable loader supplies foreign types and elaborates conformances
+// outside the merged source tree. When the general checker needs that
+// environment, retain the vector instantiations and concrete receiver
+// calls for the ISA walk. The builder still checks the original graph.
+fn vector_package_module(in source: Str, in a: Ast, in why: Slice[u8]) -> Option[InjectedModule] {
+    if !why.eq(in REASON_UNRESOLVED_TYPES.as_bytes()) && !why.eq(in REASON_FRONTEND.as_bytes()) {
+        return Option::None;
+    }
+    let module = if a.type_aliases.is_empty() {
+        ast_clone_in_heap(in a)
+    } else {
+        match expand_type_aliases(in a) {
+            AliasExpansion::AliasExpanded(expanded) => expanded,
+            _ => return Option::None,
+        }
+    };
+    let mut input = String::new();
+    input.push_str(in source);
+    let (text, module, _) = lower_vector_calls(sink input, sink module, true)?;
+    Option::Some(InjectedModule {
+        text,
+        module,
+        original: ast_new(),
+        plain: true,
+        resolving: false,
+        injected: false,
+        second: false,
+        tensor: false,
+        answered: Option::None,
+    })
+}
+
+fn lower_vector_calls(
+    sink source: String,
+    sink a: Ast,
+    plain: bool,
+) -> Option[(String, Ast, bool)] {
+    let (text, parsed, specialized) = match specialize_profiles(in a, source.len(), NO_BUILTINS) {
+        ProfileStage::ProfileNone => (source, a, false),
+        ProfileStage::ProfileLowered(lowered) => {
+            let text = instanced_source(in source.as_str(), in lowered.copies)?;
+            (text, lowered.module, true)
+        },
+        _ => return Option::None,
+    };
+    let mut module = parsed;
+    let mut changed = specialized;
+    while may_call_vector_methods(in module) {
+        let Option::Some(rewritten) = vector_method_scout(
+            in text.as_str(),
+            in module,
+            plain,
+            in module,
+            false,
+        ) else {
+            break;
+        };
+        module = rewritten;
+        changed = true;
+    }
+    Option::Some((text, module, changed))
+}
+
+// `a` with the method calls of vectors and masks that a typing run
 // settles written as path calls, or None when there is none.
 fn vector_method_scout(
     in source: Str,
@@ -8035,11 +8343,17 @@ fn vector_method_sites(in ck: Ck) -> ChunkSeq[u64] {
             continue;
         }
         let node = ck.ctx.types.node(ty);
-        if node.kind == TyKind::Named && profile_vector(in ck.ctx.names, node.name) {
+        let profile = profile_vector(in ck.ctx.names, node.name);
+        let known = ck.ctx.world.k;
+        if node.kind == TyKind::Named
+            && (profile || node.name == known.vec || node.name == known.mask)
+        {
             sites.push(widen_u64(ex.start));
             sites.push(widen_u64(ex.end));
-            let mask = ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
+            let mask = node.name == known.mask
+                || ck.ctx.names.spells(node.name, in MASK_TYPE.as_bytes());
             sites.push(if mask { 1 } else { 0 });
+            sites.push(if profile { 1 } else { 0 });
         }
     }
     sites
@@ -8703,6 +9017,7 @@ fn typed_checks(
                 let mut next = diags_new();
                 next.defer_world = d.defer_world;
                 next.native_ownership = d.native_ownership;
+                next.skip_generator_moves = d.skip_generator_moves;
                 next.tensor_lowered = d.tensor_lowered;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
@@ -8741,6 +9056,7 @@ fn typed_checks(
                     )
                 };
                 let first_round = replace(inout d, sink next);
+                d.generator_move = d.generator_move || first_round.generator_move;
                 return answer;
             },
             Option::None => (),
@@ -8794,7 +9110,10 @@ fn typed_checks(
         }
     }
     let rewrite = rewrite_reason(in ck);
-    if !rewrite.is_empty() {
+    // With the view arguments as the only pending rewrite, a diagnostic of the
+    // run stands: it typed each view as the slice it is lent as.
+    let reported = ck.view_rewrite && view_rewrite_alone(in ck) && !d.rows.is_empty();
+    if !rewrite.is_empty() && !reported {
         return reason_text(in rewrite);
     }
     // A world with no diagnostics yet is clean only once the guards below
@@ -8891,6 +9210,9 @@ fn typed_checks(
         in proj,
         generated_from,
         loop_after,
+        in source.as_bytes(),
+        d.skip_generator_moves,
+        inout d.generator_move,
     );
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
@@ -9251,6 +9573,7 @@ fn pass1_ownership_rows(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, NONE64);
+    let mut generator_move = false;
     let mut declined_expr = NONE32;
     let ownership = maybe_ownership_error(
         inout ck,
@@ -9260,6 +9583,9 @@ fn pass1_ownership_rows(
         in proj,
         widen_u64(source.len()),
         loop_after,
+        in source.as_bytes(),
+        false,
+        inout generator_move,
     );
     if !ownership.is_empty() || unwinds.is_empty() {
         return false;
@@ -9314,7 +9640,7 @@ fn put_line_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], a: u64, b: u64)
 // `declined <reason>`.
 pub fn checked_diagnostics(in source: Str) -> ChunkSeq[u64] {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     diagnostics_answer(in reason, in d)
 }
 
@@ -9423,7 +9749,7 @@ fn skip_diag_text(in fields: Slice[u8], inout at: u64) {
 // the front end to hand to @vesper/driver's renderer.
 pub fn checked_fields(in source: Str) -> CheckedFields {
     let mut d = diags_new();
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     fields_of(sink reason, in d)
 }
 
@@ -9446,7 +9772,24 @@ pub enum DeferredFields {
 pub fn checked_fields_deferred(in source: Str) -> DeferredFields {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
+    deferred_of(sink reason, sink d)
+}
+
+// A raw package build has no CLI checker to retry. Preserve diagnostics
+// found before a source-only pass asks for the build's foreign environment.
+pub fn vector_graph_fields(in source: Str, in a: Ast) -> DeferredFields {
+    let mut d = diags_new();
+    d.defer_world = true;
+    let reason = checked_package(in source, in a, inout d);
+    if !reason.is_empty() && !is_clean_decline(in reason.as_slice()) {
+        if !d.rows.is_empty() {
+            return DeferredFields::Complete(fields_of(sink ChunkSeq::new[u8](), in d));
+        }
+        if let Option::Some(module) = vector_package_module(in source, in a, in reason.as_slice()) {
+            return DeferredFields::CleanModule(module);
+        }
+    }
     deferred_of(sink reason, sink d)
 }
 
@@ -9564,7 +9907,7 @@ fn resolved_markers(in d: Diags, length: u64) -> ChunkSeq[u64] {
 pub fn checked_markers_deferred(in source: Str) -> (DeferredFields, ChunkSeq[u64]) {
     let mut d = diags_new();
     d.defer_world = true;
-    let reason = checked(in source, inout d);
+    let reason = checked_source(in source, inout d);
     let markers = resolved_markers(in d, source.len());
     (deferred_of(sink reason, sink d), markers)
 }
@@ -9882,7 +10225,7 @@ fn checked_package(in source: Str, in a: Ast, inout d: Diags) -> ChunkSeq[u8] {
         }
         let reason = match lower_package_shells(in source, sink module) {
             ShellLowering::Lowered(lowered) => checked_package(in source, in lowered, inout d),
-            ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+            ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
         };
         // The view of a push-style generator leaves some of its rules to the
         // Stage 2 typer (`view_push_shells`), so with nothing found, decline
@@ -10096,7 +10439,7 @@ fn checked_package_injected(
             }
             reason
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     }
 }
 
@@ -10116,7 +10459,7 @@ fn checked_core_tensors(
     if !uses_tensor_types(in merged) {
         return checked_core(in text, in merged, true, builtin_from, user_len, inout d);
     }
-    match elaborate_module(in merged) {
+    match elaborate_aliased(in merged) {
         TensorStage::NoTensors => {},
         TensorStage::TensorRefused => return reason_text(in REASON_FRONTEND),
         TensorStage::TensorDiagnosed(found) => {
@@ -10191,7 +10534,7 @@ pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
             },
             Option::None => reason_text(in REASON_MONOMORPHIZE),
         },
-        ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
+        ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
     };
     diagnostics_answer(in reason, in d)
 }

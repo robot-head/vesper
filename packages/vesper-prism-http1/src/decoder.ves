@@ -17,6 +17,8 @@ use @vesper/prism-decoder::{
 // outnumbers the queued bytes.
 const MIN_COMPACT_PREFIX: u64 = 4096;
 
+const HEAD_METHOD: Str = "HEAD";
+
 pub struct Decoder {
     core: DecoderCore,
     buffer: ChunkSeq[u8],
@@ -34,7 +36,7 @@ pub struct RequestHead {
     value_ends: ChunkSeq[u64],
     content_length: u64,
     // Whether the method is `HEAD`.
-    is_head: bool,
+    pub is_head: bool,
     // Whether the request asked for `Connection: close`.
     close: bool,
 }
@@ -44,6 +46,44 @@ pub struct Request {
     body: ChunkSeq[u8],
     // Wire bytes this request took from the queue.
     consumed: u64,
+}
+
+// A request that arrived some other way than through this decoder, such as
+// over HTTP/2, in the form the decoder gives one. Field names are lowercase.
+pub fn request_head_new(in method: Slice[u8], in target: Slice[u8]) -> RequestHead {
+    let mut owned_method = ChunkSeq::new[u8]();
+    owned_method.extend(in method);
+    let mut owned_target = ChunkSeq::new[u8]();
+    owned_target.extend(in target);
+    RequestHead {
+        method: owned_method,
+        target: owned_target,
+        names: ChunkSeq::new[u8](),
+        name_ends: ChunkSeq::new[u64](),
+        values: ChunkSeq::new[u8](),
+        value_ends: ChunkSeq::new[u64](),
+        content_length: 0,
+        is_head: method.eq(in HEAD_METHOD.as_bytes()),
+        close: false,
+    }
+}
+
+pub fn request_head_field(
+    inout head.{name_ends, names, value_ends, values}: RequestHead,
+    in name: Slice[u8],
+    in value: Slice[u8],
+) {
+    head.names.extend(in name);
+    head.name_ends.push(head.names.len());
+    head.values.extend(in value);
+    head.value_ends.push(head.values.len());
+}
+
+// The whole request of `head` and `body`.
+pub fn request_assembled(sink head: RequestHead, sink body: ChunkSeq[u8]) -> Request {
+    let mut complete = head;
+    complete.content_length = body.len();
+    Request { head: complete, body, consumed: 0 }
 }
 
 pub enum NextRequest {
@@ -129,8 +169,8 @@ pub fn decoder_next(inout d: Decoder) -> NextRequest {
     let empty = ChunkSeq::new[u8]();
     let step = decoder_core_next(inout d.core, in d.buffer[start..end], in empty.as_slice());
     match step {
-        Step::Incomplete => NextRequest::RequestPending,
-        Step::Failed(error) => NextRequest::RequestRefused(error),
+        Step::StepIncomplete => NextRequest::RequestPending,
+        Step::StepFailed(error) => NextRequest::RequestRefused(error),
         Step::Ready { head_bytes, consumed } => {
             let head = head_of(in d.core);
             let body_start = start +% head_bytes;

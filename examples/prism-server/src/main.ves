@@ -1,0 +1,173 @@
+// A server a program starts. Run it and ask it something:
+//
+//     vesper build examples/prism-server -o prism-server
+//     ./prism-server
+//     curl -i http://127.0.0.1:8080/greet/Ada
+//     curl -i --http2-prior-knowledge http://127.0.0.1:8080/greet/Ada
+//     curl -i http://127.0.0.1:8080/count
+//
+// `/count` streams its body a line at a time.
+// A WebSocket client of ws://127.0.0.1:8080/ws gets each message back.
+//
+// The exit status is 1 if the port is taken.
+
+use @vesper/prism-http1::defaults::default_router_limits;
+use @vesper/prism-http1::routing::{
+    ParsedRequest,
+    Routed,
+    Router,
+    route_param,
+    router_insert,
+    router_new,
+    router_resolve,
+};
+use @vesper/prism-router::RouteFault;
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent, StreamingBody};
+use @vesper/prism::server::{serve_all, server_config, server_listen};
+use @vesper/prism::stream::{BodyEvent, BodyReply};
+use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
+use @vesper/tcp::loopback;
+
+const PORT: u16 = 8080;
+
+// The route ids, in the order `routes` registers them.
+const GREET: u64 = 0;
+const ECHO: u64 = 1;
+const CHAT: u64 = 2;
+const COUNT: u64 = 3;
+
+// The last line `/count` streams, which is one digit.
+const COUNT_TO: u64 = 5;
+const DIGIT_ZERO: u8 = 48;
+const LINE_FEED: u8 = 10;
+
+// How far one `/count` response has got.
+copy struct Tally {
+    stream: u64,
+    at: u64,
+}
+
+struct App {
+    router: Router,
+    requests: u64,
+    // Calls the WebSocket sessions were owed.
+    messages: u64,
+    tallies: ChunkSeq[Tally],
+}
+
+fn routes() -> Router eff [Fail[RouteFault]] {
+    let mut router = router_new(default_router_limits());
+    let _ = router_insert(inout router, in "GET".as_bytes(), in "/greet/:name".as_bytes());
+    let _ = router_insert(inout router, in "POST".as_bytes(), in "/echo".as_bytes());
+    let _ = router_insert(inout router, in "GET".as_bytes(), in "/ws".as_bytes());
+    let _ = router_insert(inout router, in "GET".as_bytes(), in "/count".as_bytes());
+    router
+}
+
+fn resolve(in router: Router, in request: ParsedRequest) -> Routed {
+    handle Fail[RouteFault] in {
+        router_resolve(in router, in request.request.head.method.as_slice(), in request.target)
+    } with {
+        return routed => routed,
+        raise(_, _) => Routed::RoutedNowhere,
+    }
+}
+
+fn answer(
+    inout app.{requests, router, tallies}: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent {
+    app.requests = app.requests +% 1;
+    match resolve(in app.router, in request) {
+        Routed::RoutedTo(found) => if found.route == GREET {
+            let mut body = ChunkSeq::new[u8]();
+            body.extend(in "hello, ".as_bytes());
+            if let Option::Some(name) = route_param(in found, in "name".as_bytes()) {
+                body.extend(in name.as_slice());
+            }
+            body.extend(in "\n".as_bytes());
+            res.send(200, in "text/plain; charset=utf-8", in body.as_slice())
+        } else if found.route == CHAT {
+            res.upgrade_websocket(in request)
+        } else if found.route == COUNT {
+            app.tallies.push(Tally { stream: res.stream_id(), at: 0 });
+            res.stream(200, in "text/plain; charset=utf-8")
+        } else {
+            res.send(200, in "application/octet-stream", in request.request.body.as_slice())
+        },
+        Routed::RoutedDisallowed(allow) => {
+            let mut reply = res;
+            reply.header(in "Allow", in allow.as_slice());
+            reply.problem(405, "method not allowed")
+        },
+        Routed::RoutedNowhere => res.problem(404, "no such route"),
+    }
+}
+
+fn message(inout app.{messages}: App, in event: WsEvent, sink session: WsSession) -> WsReply {
+    app.messages = app.messages +% 1;
+    let mut ws = session;
+    match event {
+        WsEvent::WsText(body) => ws.send_text(in body.as_slice()),
+        WsEvent::WsBinary(body) => ws.send_binary(in body.as_slice()),
+        WsEvent::WsOpened => {},
+        WsEvent::WsClosed(_) => {},
+    }
+    ws.keep()
+}
+
+// Write the next line of a `/count` response.
+fn count(
+    inout app.{tallies}: App,
+    event: BodyEvent,
+    sink body: Responder[StreamingBody],
+) -> BodyReply {
+    for i in 0..app.tallies.len() {
+        let Option::Some(tally) = app.tallies.try_get(i) else {
+            break;
+        };
+        if tally.stream != body.id() {
+            continue;
+        }
+        let at = tally.at +% 1;
+        let over = event == BodyEvent::BodyClosed || at == COUNT_TO;
+        if !over {
+            let _ = app.tallies.try_set(i, Tally { stream: tally.stream, at });
+        } else if let Option::Some(last) = app.tallies.pop() {
+            // The last one takes the place of the one that is over.
+            let _ = app.tallies.try_set(i, last);
+        }
+        let mut line = ChunkSeq::new[u8]();
+        line.push(DIGIT_ZERO +% wrapping_u8(at));
+        line.push(LINE_FEED);
+        let mut reply = body;
+        reply.write(in line.as_slice());
+        return if over { reply.finish() } else { reply.keep() };
+    }
+    body.abort()
+}
+
+pub fn main() -> i32 eff [Ffi[TcpNet]] {
+    let router = handle Fail[RouteFault] in {
+        Option::Some(routes())
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(router) = router else {
+        return 2;
+    };
+    match server_listen(in loopback(PORT), server_config()) {
+        Result::Ok(listening) => {
+            let mut server = listening;
+            let tallies = ChunkSeq::new[Tally]();
+            let mut app = App { router, requests: 0, messages: 0, tallies };
+            match serve_all(inout server, inout app, answer, message, count) {
+                Result::Ok(_) => 0,
+                Result::Err(_) => 1,
+            }
+        },
+        Result::Err(_) => 1,
+    }
+}

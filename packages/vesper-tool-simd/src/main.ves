@@ -1,6 +1,6 @@
 // `vesper-simd scan FILE --delimiter BYTE [--profile baseline128] [--json]`:
 // count a delimiter byte and XOR every byte of a file, and report the
-// Baseline128 scanner that does it (crates/vesper-tools/src/simd.rs).
+// Baseline128 scanner that does it.
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper-std/fs::{
     IoError,
@@ -44,7 +44,7 @@ const COLON: u8 = 58;
 const SPACE: u8 = 32;
 const QUOTE: u8 = 39;
 const SCHEMA_VERSION: u64 = 1;
-// The read size of a chunk of the file: 64 KiB, the Rust tool's buffer.
+// Bound the reader's working set to 64 KiB.
 const CHUNK_BYTES: u64 = 65536;
 const MAX_DELIMITER: u64 = 255;
 const DECIMAL_BASE: u64 = 10;
@@ -74,6 +74,7 @@ const ABI: Str = "v1:C:(ptr,u64,u8,ptr-to-u8)->u64";
 const CODEGEN_VERSION: Str = "vesper-native-backend/block-program-v1";
 const TAIL_STRATEGY: Str = "scalar-checked-remainder";
 const VECTOR_BITS: u64 = 128;
+const VECTOR_BYTES: u64 = 16;
 const SETTING_BLOCKS: Str = "blocks=scanner-words-v1";
 const SETTING_REGISTERS: Str = "registers=stack-homes";
 const SETTING_RELOCATIONS: Str = "relocations=none";
@@ -86,6 +87,7 @@ const TARGET_X86_64_MACOS: Str = "x86_64-apple-darwin";
 const TARGET_X86_64_WINDOWS: Str = "x86_64-pc-windows-msvc";
 const TARGET_AARCH64_LINUX: Str = "aarch64-unknown-linux-gnu";
 const TARGET_AARCH64_MACOS: Str = "aarch64-apple-darwin";
+const MISSING_BASELINE: Str = "host lacks the Baseline128 CPU features";
 const UNSUPPORTED_HOST: Str = "SIMD JIT requires an x86_64 or AArch64 host with 64-bit pointers";
 
 // What the arguments ask for.
@@ -314,9 +316,25 @@ fn host_target() -> Str {
     TARGET_AARCH64_LINUX
 }
 
-// Count `data`'s delimiters and XOR its bytes into the running totals.
-fn scan(in data: Slice[u8], delimiter: u8, inout matches: u64, inout xor: u8) {
-    for i in 0..data.len() {
+// Reduce each full register at its lane width. Leave fewer than
+// VECTOR_BYTES live bytes for the scalar remainder, so a zero delimiter
+// can never match padding in the final block.
+fn scan(in data: Slice[u8], delimiter: u8, inout matches: u64, inout xor: u8)
+    eff [Isa[Baseline128]] {
+    let needle = Vec::splat[u8, 16](delimiter);
+    let mut parity = Vec::splat[u8, 16](0);
+    let mut count: u64 = 0;
+    let mut at: u64 = 0;
+    let len = data.len();
+    while len -% at >= VECTOR_BYTES {
+        let chunk = Vec::load_masked[u8, 16](in data, at);
+        count = count +% Mask::count(Vec::eq(chunk, needle));
+        parity = Vec::xor(parity, chunk);
+        at = at +% VECTOR_BYTES;
+    }
+    matches = matches +% count;
+    xor = xor ^ Vec::reduce_xor(parity);
+    for i in at..len {
         let b = data.try_get(i).unwrap_or(0);
         if b == delimiter {
             matches = matches +% 1;
@@ -435,7 +453,7 @@ fn scan_file(
     inout bytes: u64,
     inout matches: u64,
     inout xor: u8,
-) -> Option[IoError] eff [Ffi[StdFs]] {
+) -> Option[IoError] eff [Ffi[StdFs], Isa[Baseline128]] {
     handle Fail[IoError] in {
         let mut reader = open_reader(in path);
         let mut chunk: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -479,23 +497,25 @@ fn execute(in request: Scan) -> u64 eff [Ffi[StdFs]] {
     let mut bytes: u64 = 0;
     let mut matches: u64 = 0;
     let mut xor: u8 = 0;
-    match scan_file(
-        in request.input.as_slice(),
-        request.delimiter,
-        inout bytes,
-        inout matches,
-        inout xor,
-    ) {
-        Option::Some(e) => {
-            let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            message.extend(in request.input.as_slice());
-            message.push(COLON);
-            message.push(SPACE);
-            let text = error_text(e);
-            message.extend(in text.as_slice());
-            return failed(in message.as_slice());
-        },
-        Option::None => (),
+    let result = if Isa::supported[Baseline128]() {
+        scan_file(
+            in request.input.as_slice(),
+            request.delimiter,
+            inout bytes,
+            inout matches,
+            inout xor,
+        )
+    } else {
+        return failed(in MISSING_BASELINE.as_bytes());
+    };
+    if let Option::Some(e) = result {
+        let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        message.extend(in request.input.as_slice());
+        message.push(COLON);
+        message.push(SPACE);
+        let text = error_text(e);
+        message.extend(in text.as_slice());
+        return failed(in message.as_slice());
     }
     if request.json {
         let text = report(bytes, request.delimiter, matches, xor);

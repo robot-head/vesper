@@ -1,0 +1,282 @@
+// The one reply a request is owed. A handler takes the request's `Responder`
+// by `sink` and returns the `ResponseSent` it turns into, so a path that does
+// not reply does not compile. An effect that may abort the handler cannot be
+// performed while the responder is live: declare it `linear effect`, or
+// perform it before there is anything to discard.
+
+use @vesper/prism-http1::connection::RequestId;
+use @vesper/prism-http1::response::{Response, response_close, response_header, response_new};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-response-wire::push_decimal;
+use @vesper/tcp::{socket_now_ms, socket_peer_gone};
+use self::handshake::{Handshake, handshake_check, handshake_response};
+
+const JSON_TYPE: Str = "application/json";
+const PROBLEM_TYPE: Str = "application/problem+json";
+const TEXT_TYPE: Str = "text/plain; charset=utf-8";
+
+const OK_STATUS: u64 = 200;
+const BAD_REQUEST: u64 = 400;
+const QUOTE: u8 = 34;
+const BACKSLASH: u8 = 92;
+// The first byte a JSON string holds unescaped.
+const FIRST_PRINTABLE: u8 = 32;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const NIBBLE_BITS: u32 = 4;
+const NIBBLE_MASK: u8 = 15;
+
+// The typestate of a responder that has sent nothing.
+pub copy struct HeadersPending {}
+
+// The typestate of a responder whose head is sent and whose body is not.
+pub copy struct StreamingBody {}
+
+// A stream's id holds its connection's above its request's.
+const STREAM_ID_SHIFT: u32 = 32;
+const REQUEST_BITS: u64 = 0xffffffff;
+
+struct Field {
+    name: ChunkSeq[u8],
+    value: ChunkSeq[u8],
+}
+
+pub linear struct Responder[S] {
+    id: RequestId,
+    fields: ChunkSeq[Field],
+    close: bool,
+    // The part of a streamed body that one call writes.
+    chunk: ChunkSeq[u8],
+    // The connection's socket, and when the request is out of time, or 0.
+    peer: i32,
+    expires_ms: u64,
+}
+
+// What the server is to do with a `ResponseSent`.
+pub copy enum SentKind {
+    // Send the response.
+    SentWhole,
+    // Send its head; the body follows.
+    SentStreamed,
+    // Send nothing and give the request up.
+    SentAborted,
+}
+
+// What a `Responder` turns into: the response of one request.
+pub linear struct ResponseSent {
+    id: RequestId,
+    response: Response,
+    // The `101` of an upgrade, which replaces `response`, or nothing.
+    upgrade: ChunkSeq[u8],
+    kind: SentKind,
+}
+
+// The server makes one responder for each request it hands to a handler.
+pub fn responder_new(id: RequestId, peer: i32, expires_ms: u64) -> Responder[HeadersPending] {
+    Responder {
+        id,
+        fields: ChunkSeq::new[Field](),
+        close: false,
+        chunk: ChunkSeq::new[u8](),
+        peer,
+        expires_ms,
+    }
+}
+
+// The server makes one of these for each call of a body handler.
+pub fn streaming_responder_new(id: RequestId) -> Responder[StreamingBody] {
+    Responder {
+        id,
+        fields: ChunkSeq::new[Field](),
+        close: false,
+        chunk: ChunkSeq::new[u8](),
+        peer: -1,
+        expires_ms: 0,
+    }
+}
+
+// Names the streamed response to request `id`.
+pub fn stream_id_of(id: RequestId) -> u64 {
+    (id.connection << STREAM_ID_SHIFT) | (id.sequence & REQUEST_BITS)
+}
+
+// The request the receipt answers, its response, the `101` that replaces the
+// response when the handler upgraded, and what to do with them.
+pub fn response_sent_take(
+    sink sent: ResponseSent
+) -> (RequestId, Response, ChunkSeq[u8], SentKind) {
+    let ResponseSent { id, response, upgrade, kind } = sent;
+    (id, response, upgrade, kind)
+}
+
+fn owned(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in bytes);
+    copy
+}
+
+impl Responder[HeadersPending] {
+    // Add a field to the response. The server writes `Content-Length` and
+    // `Connection` itself, and answers 500 for a field HTTP does not allow.
+    pub fn header(inout self.{fields}, in name: Str, in value: Slice[u8]) {
+        self.fields.push(Field { name: owned(in name.as_bytes()), value: owned(in value) });
+    }
+
+    // Close the connection once this response has left.
+    pub fn close_connection(inout self.{close}) {
+        self.close = true;
+    }
+
+    // Names the response to the body handler, if it is streamed.
+    pub fn stream_id(in self) -> u64 {
+        stream_id_of(self.id)
+    }
+
+    // Whether the client has closed or reset the connection since it sent the
+    // request, so that a handler can skip work done for no one. False while
+    // bytes the client sent are unread, and for an HTTP/2 stream reset on a
+    // connection that is still open.
+    pub fn peer_stream_reset(in self) -> bool eff [Ffi[TcpNet]] {
+        socket_peer_gone(self.peer)
+    }
+
+    // Whether the request has had longer than `ServerConfig::deadline_ms`,
+    // counted from the start of the turn that called the handler.
+    pub fn deadline_passed(in self) -> bool eff [Ffi[TcpNet]] {
+        self.expires_ms != 0 && socket_now_ms() >= self.expires_ms
+    }
+
+    // Give the request up without an answer: the HTTP/1.1 connection closes,
+    // and the HTTP/2 stream is reset.
+    pub fn abort_on_peer_reset(sink self) -> ResponseSent {
+        let Responder { id, fields: _, close: _, chunk: _, peer: _, expires_ms: _ } = self;
+        let none = ChunkSeq::new[u8]();
+        let response = response_new(OK_STATUS, in none.as_slice());
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8](), kind: SentKind::SentAborted }
+    }
+
+    // Send the head now, and the body in later calls of the body handler of
+    // `serve_streaming`; a server that has none answers 501. An empty
+    // `content_type` sends no `Content-Type`.
+    pub fn stream(sink self, status: u64, in content_type: Str) -> ResponseSent {
+        let none = ChunkSeq::new[u8]();
+        let sent = self.send(status, in content_type, in none.as_slice());
+        let ResponseSent { id, response, upgrade, kind: _ } = sent;
+        ResponseSent { id, response, upgrade, kind: SentKind::SentStreamed }
+    }
+
+    // Answer with `body`. An empty `content_type` sends no `Content-Type`.
+    pub fn send(sink self, status: u64, in content_type: Str, in body: Slice[u8]) -> ResponseSent {
+        let Responder { id, fields, close, chunk: _, peer: _, expires_ms: _ } = self;
+        let mut response = response_new(status, in body);
+        if !content_type.as_bytes().is_empty() {
+            response_header(
+                inout response,
+                in "Content-Type".as_bytes(),
+                in content_type.as_bytes(),
+            );
+        }
+        for i in 0..fields.len() {
+            if let Option::Some(field) = fields.try_get(i) {
+                response_header(
+                    inout response,
+                    in field.name.as_slice(),
+                    in field.value.as_slice(),
+                );
+            }
+        }
+        if close {
+            response_close(inout response);
+        }
+        ResponseSent { id, response, upgrade: ChunkSeq::new[u8](), kind: SentKind::SentWhole }
+    }
+
+    // Accept a WebSocket handshake, with any fields already added, such as
+    // `Sec-WebSocket-Protocol`. The session then goes to the message handler
+    // of `serve_websocket`; a server that has none answers 501. A request
+    // that is not a handshake gets 400, and a field HTTP does not allow gets
+    // 500. A browser lets any site open a session with the user's cookies:
+    // check `Origin` first.
+    pub fn upgrade_websocket(sink self, in request: ParsedRequest) -> ResponseSent {
+        match handshake_check(in request) {
+            Handshake::HandshakeAccepted(accept) => {
+                let Responder { id, fields, close: _, chunk: _, peer: _, expires_ms: _ } = self;
+                let mut upgrade = ChunkSeq::new[u8]();
+                handshake_response(inout upgrade, in accept.as_slice());
+                // The server checks the added fields by framing this
+                // response, which it does not send.
+                let none = ChunkSeq::new[u8]();
+                let mut response = response_new(OK_STATUS, in none.as_slice());
+                for i in 0..fields.len() {
+                    if let Option::Some(field) = fields.try_get(i) {
+                        response_header(
+                            inout response,
+                            in field.name.as_slice(),
+                            in field.value.as_slice(),
+                        );
+                        upgrade.extend(in field.name.as_slice());
+                        upgrade.extend(in ": ".as_bytes());
+                        upgrade.extend(in field.value.as_slice());
+                        upgrade.extend(in "\r\n".as_bytes());
+                    }
+                }
+                upgrade.extend(in "\r\n".as_bytes());
+                ResponseSent { id, response, upgrade, kind: SentKind::SentWhole }
+            },
+            // RFC 6455 asks for 426 here, which the response encoder does
+            // not frame.
+            Handshake::HandshakeOtherVersion => {
+                let mut reply = self;
+                reply.header(in "Sec-WebSocket-Version", in "13".as_bytes());
+                reply.problem(BAD_REQUEST, "unsupported WebSocket version")
+            },
+            Handshake::HandshakeRefused => self.problem(BAD_REQUEST, "not a WebSocket handshake"),
+        }
+    }
+
+    pub fn text(sink self, status: u64, in body: Str) -> ResponseSent {
+        self.send(status, in TEXT_TYPE, in body.as_bytes())
+    }
+
+    // `body` is JSON text.
+    pub fn json(sink self, status: u64, in body: Str) -> ResponseSent {
+        self.send(status, in JSON_TYPE, in body.as_bytes())
+    }
+
+    // An RFC 9457 problem report.
+    pub fn problem(sink self, status: u64, in detail: Str) -> ResponseSent {
+        let body = problem_body(status, in detail.as_bytes());
+        self.send(status, in PROBLEM_TYPE, in body.as_slice())
+    }
+
+    pub fn empty(sink self, status: u64) -> ResponseSent {
+        let none = ChunkSeq::new[u8]();
+        self.send(status, in "", in none.as_slice())
+    }
+}
+
+fn problem_body(status: u64, in detail: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{\"type\":\"about:blank\",\"status\":".as_bytes());
+    push_decimal(inout body, status);
+    body.extend(in ",\"detail\":\"".as_bytes());
+    for i in 0..detail.len() {
+        let byte = detail.try_get(i).unwrap_or(0);
+        if byte == QUOTE || byte == BACKSLASH {
+            body.push(BACKSLASH);
+            body.push(byte);
+        } else if byte < FIRST_PRINTABLE {
+            body.push(BACKSLASH);
+            body.extend(in "u00".as_bytes());
+            push_hex(inout body, byte >> NIBBLE_BITS);
+            push_hex(inout body, byte & NIBBLE_MASK);
+        } else {
+            body.push(byte);
+        }
+    }
+    body.extend(in "\"}".as_bytes());
+    body
+}
+
+fn push_hex(inout r#out: ChunkSeq[u8], nibble: u8) {
+    r#out.push(HEX_DIGITS.as_bytes().try_get(widen_u64(nibble)).unwrap_or(0));
+}

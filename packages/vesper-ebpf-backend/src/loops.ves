@@ -1,0 +1,631 @@
+// Module loops of @vesper/ebpf-backend (see lib.ves): which loops of a
+// Place IR function lower to `bpf_loop`.
+//
+// A `for` loop over a range with constant bounds does: its trip count is
+// known, so one `bpf_loop` call runs it, the kernel checks its body as a
+// callback instead of once per iteration, and the call cannot stop early.
+// Every other loop keeps its back edge, and the verifier has to bound it.
+//
+// A loop with `bpf_loop` is a region of blocks, the natural loop of its
+// header: the blocks that can reach a back edge without passing the
+// header. Regions nest; `of_block` names the innermost one.
+
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
+use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+
+// `BPF_MAX_LOOPS`: the largest `nr_loops` the helper accepts.
+pub const BPF_MAX_LOOPS: u64 = 8388608;
+// The names of the index and bound of a lowered `for`.
+const LOOP_PREFIX: Str = "$loop";
+const INDEX_SUFFIX: Str = "_index";
+const BOUND_SUFFIX: Str = "_bound";
+// The bytes of `<=`, the header test of an inclusive range.
+const INCLUSIVE_TEST: Str = "<=";
+// No block.
+const NO_BLOCK: u64 = 18446744073709551615;
+// The largest count, which one more would wrap.
+const MOST_TRIPS: u64 = 18446744073709551615;
+// The front end's unsigned widenings, which keep the value.
+pub const WIDEN_U16: Str = "widen_u16";
+pub const WIDEN_U32: Str = "widen_u32";
+pub const WIDEN_U64: Str = "widen_u64";
+// Place IR record offsets: the name a `let` binds, from its instruction's
+// operands, and the high word of an integer literal, from its constant.
+const BIND_NAME_WORD: u64 = 4;
+const LITERAL_HIGH_WORD: u64 = 2;
+// Terminator operands: a jump's arguments follow its target and their count,
+// a branch's second target follows the condition and the first, and a match's
+// arms follow the value and their count.
+pub const JUMP_ARGS_WORD: u64 = 2;
+pub const BRANCH_ELSE_WORD: u64 = 2;
+pub const MATCH_ARMS_WORD: u64 = 2;
+
+// The `bpf_loop` regions of one function; loop `l` counts from 1, and
+// every list is indexed by `l - 1`.
+pub struct Loops {
+    // block -> its innermost loop, or 0
+    of_block: ChunkSeq[u64],
+    headers: ChunkSeq[u64],
+    // the `nr_loops` of the call: one more than the trips, for the test
+    // that leaves the loop
+    calls: ChunkSeq[u64],
+    // the first value of the range, and the name of the hidden index local
+    starts: ChunkSeq[u64],
+    indexes: ChunkSeq[u32],
+    // loop -> the loop around it, or 0
+    parents: ChunkSeq[u64],
+    // loop -> 1 when an early `return` leaves through it
+    returns: ChunkSeq[u8],
+    // the edges out: (loop, target block) pairs
+    exit_loops: ChunkSeq[u64],
+    exit_targets: ChunkSeq[u64],
+    // byte (loop - 1) * blocks + block: 1 when the loop holds the block
+    bodies: ChunkSeq[u8],
+    blocks: u64,
+}
+
+pub fn loops_new() -> Loops {
+    Loops {
+        of_block: ChunkSeq::new[u64](),
+        headers: ChunkSeq::new[u64](),
+        calls: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
+        indexes: ChunkSeq::new[u32](),
+        parents: ChunkSeq::new[u64](),
+        returns: ChunkSeq::new[u8](),
+        exit_loops: ChunkSeq::new[u64](),
+        exit_targets: ChunkSeq::new[u64](),
+        bodies: ChunkSeq::new[u8](),
+        blocks: 0,
+    }
+}
+
+impl Loops {
+    pub fn count(in self) -> u64 {
+        self.headers.len()
+    }
+
+    // The innermost loop of `block`, or 0.
+    pub fn around(in self, block: u64) -> u64 {
+        u64_at(in self.of_block, block)
+    }
+
+    // The loop `block` is the header of, or 0.
+    pub fn headed_by(in self, block: u64) -> u64 {
+        for l in 0..self.headers.len() {
+            if u64_at(in self.headers, l) == block {
+                return inc(l);
+            }
+        }
+        0
+    }
+
+    pub fn header(in self, l: u64) -> u64 {
+        u64_at(in self.headers, l -% 1)
+    }
+
+    pub fn parent(in self, l: u64) -> u64 {
+        u64_at(in self.parents, l -% 1)
+    }
+
+    pub fn nr_loops(in self, l: u64) -> u64 {
+        u64_at(in self.calls, l -% 1)
+    }
+
+    pub fn start(in self, l: u64) -> u64 {
+        u64_at(in self.starts, l -% 1)
+    }
+
+    pub fn index(in self, l: u64) -> u32 {
+        self.indexes.try_get(l -% 1).unwrap_or(0)
+    }
+
+    pub fn has_return(in self, l: u64) -> bool {
+        u8_at(in self.returns, l -% 1) != 0
+    }
+
+    pub fn holds(in self, l: u64, block: u64) -> bool {
+        u8_at(in self.bodies, add((l -% 1) *% self.blocks, block)) != 0
+    }
+
+    // How deep the loops nest.
+    pub fn depth(in self) -> u64 {
+        let mut deepest: u64 = 0;
+        for i in 0..self.headers.len() {
+            let mut l = inc(i);
+            let mut depth: u64 = 0;
+            while l != 0 && depth <= self.headers.len() {
+                depth = inc(depth);
+                l = self.parent(l);
+            }
+            if depth > deepest {
+                deepest = depth;
+            }
+        }
+        deepest
+    }
+
+    // The target blocks of the edges out of loop `l`: those that leave early
+    // in block order, then where the finished range goes. The last takes the
+    // code 0 too, which the verifier sees when it explores a call that runs
+    // no iteration.
+    pub fn exits(in self, l: u64) -> ChunkSeq[u64] {
+        let mut targets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        for i in 0..self.exit_loops.len() {
+            if u64_at(in self.exit_loops, i) == l {
+                targets.push(u64_at(in self.exit_targets, i));
+            }
+        }
+        targets
+    }
+
+    // The code an edge out of `l` to `target` records: its position among
+    // the exits, from 1, or 0 when it is not one.
+    pub fn exit_code(in self, l: u64, target: u64) -> u64 {
+        let targets = self.exits(l);
+        for i in 0..targets.len() {
+            if u64_at(in targets, i) == target {
+                return inc(i);
+            }
+        }
+        0
+    }
+}
+
+fn inst_of(in program: Program, block: BlockRow, k: u64) -> InstRow {
+    program.inst(add(block.i0, k))
+}
+
+// Whether `block` holds an early `return` or one of the tail self-calls
+// `tails` (value ids): control does not reach its terminator.
+fn stops(in program: Program, block: BlockRow, in tails: Slice[bool]) -> bool {
+    for k in 0..block.ic {
+        let inst = inst_of(in program, block, k);
+        if inst.op == Op::Exit || (inst.op == Op::Call && is_tail(in tails, inst.dest)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tail(in tails: Slice[bool], value: u32) -> bool {
+    tails.try_get(widen_u64(value)).unwrap_or(false)
+}
+
+// The blocks `block`'s terminator goes to, into `out`.
+fn successors(in program: Program, block: BlockRow, inout r#out: ChunkSeq[u64]) {
+    let term_at = block.ta;
+    if block.term == Term::Jump {
+        r#out.push(program.op(term_at));
+    } else if block.term == Term::Branch {
+        r#out.push(program.op(inc(term_at)));
+        r#out.push(program.op(add(term_at, BRANCH_ELSE_WORD)));
+    } else if block.term == Term::Match {
+        let narms = program.op(inc(term_at));
+        let mut at = add(term_at, MATCH_ARMS_WORD);
+        for k in 0..narms {
+            let kind = program.op(at);
+            let end = pattern_end(in program, at);
+            r#out.push(program.op(end));
+            at = inc(end);
+            // later arms of an irrefutable one are never tested
+            if kind == Pat::Wild || kind == Pat::Bind {
+                break;
+            }
+        }
+    }
+}
+
+// The control-flow edges of a function: successors of block b are
+// to[from[b]..from[b+1]].
+struct Edges {
+    from: ChunkSeq[u64],
+    to: ChunkSeq[u64],
+}
+
+fn edges_of(in program: Program, func: FnRow, in tails: Slice[bool]) -> Edges {
+    let mut edges = Edges { from: ChunkSeq::new[u64](), to: ChunkSeq::new[u64]() };
+    for b in 0..func.bc {
+        edges.from.push(edges.to.len());
+        let block = program.block(add(func.b0, b));
+        if !stops(in program, block, in tails) {
+            successors(in program, block, inout edges.to);
+        }
+    }
+    edges.from.push(edges.to.len());
+    edges
+}
+
+fn goes_to(in edges: Edges, from: u64, to: u64) -> bool {
+    for i in u64_at(in edges.from, from)..u64_at(in edges.from, inc(from)) {
+        if u64_at(in edges.to, i) == to {
+            return true;
+        }
+    }
+    false
+}
+
+// One byte per block: 1 when a path from the entry reaches it without
+// entering `avoid`. Passes repeat until one marks nothing.
+fn reachable(in edges: Edges, blocks: u64, avoid: u64) -> ChunkSeq[u8] {
+    let mut seen: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    seen.resize(blocks, 0);
+    if avoid != 0 && blocks > 0 {
+        let marked = seen.try_set(0, 1);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..blocks {
+            if u8_at(in seen, b) == 0 {
+                continue;
+            }
+            for i in u64_at(in edges.from, b)..u64_at(in edges.from, inc(b)) {
+                let next = u64_at(in edges.to, i);
+                if next != avoid && next < blocks && u8_at(in seen, next) == 0 {
+                    let marked = seen.try_set(next, 1);
+                    changed = true;
+                }
+            }
+        }
+    }
+    seen
+}
+
+// The blocks the emitted code reaches from the entry: one byte per block.
+pub fn live_blocks(in program: Program, func: FnRow, in tails: Slice[bool]) -> ChunkSeq[u8] {
+    let edges = edges_of(in program, func, in tails);
+    reachable(in edges, func.bc, NO_BLOCK)
+}
+
+// The natural loop of header `h`: one byte per block, all zero when
+// nothing branches back to it. A block is in it when it branches back, or
+// leads to a block of the loop other than through the header.
+fn body_of(in edges: Edges, in live: ChunkSeq[u8], blocks: u64, h: u64) -> ChunkSeq[u8] {
+    let without = reachable(in edges, blocks, h);
+    let mut body: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    body.resize(blocks, 0);
+    for p in 0..blocks {
+        if u8_at(in live, p) != 0 && u8_at(in without, p) == 0 && goes_to(in edges, p, h) {
+            let marked = body.try_set(p, 1);
+            let headed = body.try_set(h, 1);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for p in 0..blocks {
+            if u8_at(in live, p) == 0 || u8_at(in body, p) != 0 {
+                continue;
+            }
+            for i in u64_at(in edges.from, p)..u64_at(in edges.from, inc(p)) {
+                let next = u64_at(in edges.to, i);
+                if next != h && u8_at(in body, next) != 0 {
+                    let marked = body.try_set(p, 1);
+                    changed = true;
+                }
+            }
+        }
+    }
+    body
+}
+
+// Whether the name spelled by `symbol` is a lowered `for`'s own local
+// ending in `suffix`.
+fn loop_local(in names: Names, symbol: u32, in suffix: Str) -> bool {
+    let n = names.size(symbol);
+    let prefix = LOOP_PREFIX.as_bytes();
+    let want = suffix.as_bytes();
+    if n < add(prefix.len(), want.len()) {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if names.byte(symbol, i) != prefix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    let start = n -% want.len();
+    for i in 0..want.len() {
+        if names.byte(symbol, add(start, i)) != want.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// The instruction of `func` that defines `value`.
+fn definition(in program: Program, func: FnRow, value: u64) -> Option[InstRow] {
+    for b in 0..func.bc {
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if widen_u64(inst.dest) == value {
+                return Option::Some(inst);
+            }
+        }
+    }
+    Option::None
+}
+
+// The non-negative integer literal `value` holds, directly or widened: a
+// suffixed bound such as `8u32` is widened after it is taken.
+fn literal_value(in program: Program, in names: Names, func: FnRow, value: u64) -> Option[u64] {
+    let inst = definition(in program, func, value)?;
+    let inst = if inst.op == Op::Unary && widening(in names, wrapping_u32(program.op(inst.a))) {
+        definition(in program, func, program.op(inc(inst.a)))?
+    } else {
+        inst
+    };
+    if inst.op == Op::Const
+        && program.op(inst.a) == Lit::Int
+        && program.op(add(inst.a, LITERAL_HIGH_WORD)) == 0
+    {
+        Option::Some(program.op(inc(inst.a)))
+    } else {
+        Option::None
+    }
+}
+
+// Whether `op` is an unsigned widening, which keeps the value.
+fn widening(in names: Names, op: u32) -> bool {
+    names.spells(op, in WIDEN_U16.as_bytes())
+        || names.spells(op, in WIDEN_U32.as_bytes())
+        || names.spells(op, in WIDEN_U64.as_bytes())
+}
+
+// Whether `inst` is a `let` of the one name `name`.
+fn binds(in program: Program, inst: InstRow, name: u32) -> bool {
+    inst.op == Op::Bind
+        && program.op(inc(inst.a)) == Pat::Bind
+        && program.op(add(inst.a, BIND_NAME_WORD)) == widen_u64(name)
+}
+
+// The constant a `for`'s local `name` starts with, when the instruction
+// that binds it takes an integer literal.
+fn bound_constant(in program: Program, in names: Names, func: FnRow, name: u32) -> Option[u64] {
+    let mut value: u64 = NO_BLOCK;
+    for b in 0..func.bc {
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if binds(in program, inst, name) {
+                value = program.op(inst.a);
+            }
+        }
+    }
+    literal_value(in program, in names, func, value)
+}
+
+// A `for` loop over a range with constant bounds.
+copy struct Range {
+    start: u64,
+    trips: u64,
+    // the hidden local that counts
+    index: u32,
+}
+
+// The range of the `for` loop headed by `block`, when it is one with
+// constant bounds. The header reads the index, reads the bound and tests
+// them with `<` or `<=`.
+fn for_range(in program: Program, in names: Names, func: FnRow, block: BlockRow) -> Option[Range] {
+    let mut index: u32 = 0;
+    let mut bound: u32 = 0;
+    let mut inclusive = false;
+    for k in 0..block.ic {
+        let inst = inst_of(in program, block, k);
+        if inst.op == Op::Read {
+            let root = wrapping_u32(program.op(inst.a));
+            if loop_local(in names, root, in INDEX_SUFFIX) {
+                index = root;
+            } else if loop_local(in names, root, in BOUND_SUFFIX) {
+                bound = root;
+            }
+        } else if inst.op == Op::Binary {
+            let test = wrapping_u32(program.op(inst.a));
+            inclusive = names.spells(test, in INCLUSIVE_TEST.as_bytes());
+        }
+    }
+    if block.term != Term::Branch || index == 0 || bound == 0 {
+        return Option::None;
+    }
+    match bound_constant(in program, in names, func, index) {
+        Option::Some(start) => match bound_constant(in program, in names, func, bound) {
+            Option::Some(end) => {
+                let below = if end > start { end -% start } else { 0 };
+                let trips = if inclusive && end >= start && below < MOST_TRIPS {
+                    add(below, 1)
+                } else {
+                    below
+                };
+                Option::Some(Range { start, trips, index })
+            },
+            Option::None => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+// Whether `block` marks a loop head (`Op::Loop`).
+fn heads_loop(in program: Program, block: BlockRow) -> bool {
+    for k in 0..block.ic {
+        if inst_of(in program, block, k).op == Op::Loop {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the loop `body` holds a tail self-call, which jumps to the head
+// of the function and so cannot leave a callback.
+fn holds_tail_call(
+    in program: Program,
+    func: FnRow,
+    in body: ChunkSeq[u8],
+    in tails: Slice[bool],
+) -> bool {
+    for b in 0..func.bc {
+        if u8_at(in body, b) == 0 {
+            continue;
+        }
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if inst.op == Op::Call && is_tail(in tails, inst.dest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn size_of_loop(in loops: Loops, l: u64) -> u64 {
+    let mut n: u64 = 0;
+    for b in 0..loops.blocks {
+        if loops.holds(l, b) {
+            n = inc(n);
+        }
+    }
+    n
+}
+
+// The smallest loop holding `block` other than `skip`, or 0.
+fn innermost(in loops: Loops, block: u64, skip: u64) -> u64 {
+    let mut best: u64 = 0;
+    let mut best_size: u64 = NO_BLOCK;
+    for i in 0..loops.count() {
+        let l = inc(i);
+        if l != skip && loops.holds(l, block) {
+            let size = size_of_loop(in loops, l);
+            if size < best_size {
+                best = l;
+                best_size = size;
+            }
+        }
+    }
+    best
+}
+
+// The locals loop `l` carries from one iteration to the next: those it
+// assigns and does not itself declare.
+pub fn carried(in program: Program, func: FnRow, in loops: Loops, l: u64) -> ChunkSeq[u32] {
+    let mut names: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for b in 0..func.bc {
+        if !loops.holds(l, b) {
+            continue;
+        }
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if inst.op != Op::Write {
+                continue;
+            }
+            let name = wrapping_u32(program.op(inst.a));
+            if !listed(in names.as_slice(), name)
+                && !declares(in program, func, in loops, l, name)
+            {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn declares(in program: Program, func: FnRow, in loops: Loops, l: u64, name: u32) -> bool {
+    for b in 0..func.bc {
+        if !loops.holds(l, b) {
+            continue;
+        }
+        let block = program.block(add(func.b0, b));
+        for k in 0..block.ic {
+            let inst = inst_of(in program, block, k);
+            if binds(in program, inst, name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn listed(in names: Slice[u32], name: u32) -> bool {
+    for i in 0..names.len() {
+        if names.try_get(i).unwrap_or(0) == name {
+            return true;
+        }
+    }
+    false
+}
+
+// The `bpf_loop` regions of `func`, `tails` its tail self-calls. A `for`
+// loop of more than `BPF_MAX_LOOPS - 1` constant trips is not one call, so
+// it is returned in `too_long` (0 when there is none).
+pub fn find_loops(
+    in program: Program,
+    in names: Names,
+    func: FnRow,
+    in tails: Slice[bool],
+    inout too_long: u64,
+) -> Loops {
+    let mut loops = loops_new();
+    loops.blocks = func.bc;
+    let edges = edges_of(in program, func, in tails);
+    let live = reachable(in edges, func.bc, NO_BLOCK);
+    for h in 0..func.bc {
+        let block = program.block(add(func.b0, h));
+        if u8_at(in live, h) == 0 || !heads_loop(in program, block) {
+            continue;
+        }
+        let range = match for_range(in program, in names, func, block) {
+            Option::Some(found) => found,
+            Option::None => continue,
+        };
+        let body = body_of(in edges, in live, func.bc, h);
+        if u8_at(in body, h) == 0 || holds_tail_call(in program, func, in body, in tails) {
+            continue;
+        }
+        if range.trips >= BPF_MAX_LOOPS {
+            too_long = range.trips;
+            continue;
+        }
+        loops.headers.push(h);
+        loops.calls.push(inc(range.trips));
+        loops.starts.push(range.start);
+        loops.indexes.push(range.index);
+        loops.bodies.extend(in body.as_slice());
+    }
+    for b in 0..func.bc {
+        loops.of_block.push(innermost(in loops, b, 0));
+    }
+    for i in 0..loops.count() {
+        let l = inc(i);
+        let h = loops.header(l);
+        loops.parents.push(innermost(in loops, h, l));
+        let mut returns: u8 = 0;
+        // Where the header goes when the range is done.
+        let header = program.block(add(func.b0, h));
+        let done = program.op(add(header.ta, BRANCH_ELSE_WORD));
+        for b in 0..func.bc {
+            if !loops.holds(l, b) {
+                continue;
+            }
+            let block = program.block(add(func.b0, b));
+            for k in 0..block.ic {
+                if inst_of(in program, block, k).op == Op::Exit {
+                    returns = 1;
+                }
+            }
+            for e in u64_at(in edges.from, b)..u64_at(in edges.from, inc(b)) {
+                let target = u64_at(in edges.to, e);
+                if !loops.holds(l, target) && target != done && loops.exit_code(l, target) == 0 {
+                    loops.exit_loops.push(l);
+                    loops.exit_targets.push(target);
+                }
+            }
+        }
+        loops.returns.push(returns);
+        loops.exit_loops.push(l);
+        loops.exit_targets.push(done);
+    }
+    loops
+}
