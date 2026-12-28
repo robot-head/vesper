@@ -1,0 +1,459 @@
+//! Check ownership against the real imported Pulse signatures. Test
+//! the simulator's continuation check and the manifest through package lint too.
+use @vesper-test/live::{check_output, contains, failed, put, run_words, succeeded};
+
+const MANIFEST: Str = "ownership/Loom.toml";
+const SOURCE: Str = "ownership/src/main.ves";
+const CHECK: Str = "check ownership";
+const SIMULATE: Str = "test --sim ownership --entry main --seed 42";
+const LINT: Str = "lint ownership/src/main.ves --json";
+const INVALID: Str = "\"status\":\"invalid\"";
+
+fn refused_by(
+    in compiler: Str,
+    in dir: Str,
+    in command: Str,
+    in body: Str,
+    in code: Str,
+    in detail: Str,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in SOURCE, in body) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in command,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let ok = failed(in result)
+        && contains(in result.stderr_bytes.as_slice(), in code.as_bytes())
+        && contains(in result.stderr_bytes.as_slice(), in detail.as_bytes());
+    check_output(ok, in body, in result)
+}
+
+fn rejected(in compiler: Str, in dir: Str, in body: Str, in code: Str, in detail: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    refused_by(in compiler, in dir, in CHECK, in body, in code, in detail)
+}
+
+fn private_protocol(in compiler: Str, in dir: Str, in body: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    rejected(in compiler, in dir, in body, in "E0112", in "private to @vesper-std/pulse")
+}
+
+fn lint_rejected(in compiler: Str, in dir: Str, in body: Str, in code: Str, in detail: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in SOURCE, in body) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in LINT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    let ok = failed(in result)
+        && contains(in result.stdout_bytes.as_slice(), in INVALID.as_bytes())
+        && contains(in result.stdout_bytes.as_slice(), in code.as_bytes())
+        && contains(in result.stdout_bytes.as_slice(), in detail.as_bytes());
+    check_output(ok, in body, in result)
+}
+
+fn configure(in repo: Str, in dir: Str, pure: bool) -> bool eff [Ffi[StdFs]] {
+    let mut manifest = String::new();
+    manifest.push_str(
+        in "[package]\nname = \"@pulse-test/check\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    );
+    if pure {
+        manifest.push_str(in "effects = []\n");
+    }
+    manifest.push_str(in "[dependencies]\n\"@vesper-std/pulse\" = {version = \"^0.1\", path = \"");
+    manifest.push_str(in repo);
+    manifest.push_str(in "/packages/vesper-std/pulse\"}\n");
+    put(in dir, in MANIFEST, in manifest.as_str())
+}
+
+pub fn write_client(in repo: Str, in dir: Str, in body: Str) -> bool eff [Ffi[StdFs]] {
+    configure(in repo, in dir, false) && put(in dir, in SOURCE, in body)
+}
+
+fn handled(in compiler: Str, in dir: Str) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !put(in dir, in SOURCE, in include_str("data/ceiling_handler.ves.in")) {
+        return false;
+    }
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in LINT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(succeeded(in result), in "locally handled Clock under effects = []", in result)
+}
+
+fn moved(in compiler: Str, in dir: Str, in body: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    rejected(in compiler, in dir, in body, in "E0303", in "use of moved place")
+}
+
+pub fn ownership_checks(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !configure(in repo, in dir, false) {
+        return false;
+    }
+    rejected(in compiler, in dir, in include_str("data/live_join.ves.in"), in "E0402", in "child")
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/missing_scope.ves.in"),
+            in "E0401",
+            in "Scope",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/capture_scope.ves.in"),
+            in "E0403",
+            in "captured lexical capability",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/unrelated_scope.ves.in"),
+            in "E0400",
+            in "Scope",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_read.ves.in"),
+            in "E0402",
+            in "read",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_transaction.ves.in"),
+            in "E0402",
+            in "draft",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_frame.ves.in"),
+            in "E0402",
+            in "frame",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_receive.ves.in"),
+            in "E0402",
+            in "batch",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_sender.ves.in"),
+            in "E0402",
+            in "tx",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_join.ves.in"),
+            in "E0302",
+            in ".join()",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_iteration.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_popped.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_member.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/live_queue.ves.in"),
+            in "E0402",
+            in "session",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_queue.ves.in"),
+            in "E0302",
+            in "session",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_queue.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/escape_queue.ves.in"),
+            in "E0205",
+            in "outlive its nursery",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/escape_nested.ves.in"),
+            in "E0205",
+            in "outlive its nursery",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_assignment.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_sender.ves.in"),
+            in "E0302",
+            in ".abort_with(",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_transaction.ves.in"),
+            in "E0302",
+            in ".commit()",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_frame.ves.in"),
+            in "E0302",
+            in ".finish()",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/lost_read.ves.in"),
+            in "E0302",
+            in ".cancel_and_reap()",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/double_call.ves.in"),
+            in "E0303",
+            in "unavailable",
+        )
+        && moved(in compiler, in dir, in include_str("data/double_receive.ves.in"))
+        && moved(in compiler, in dir, in include_str("data/double_close.ves.in"))
+        && moved(in compiler, in dir, in include_str("data/double_atomic.ves.in"))
+        && moved(in compiler, in dir, in include_str("data/moved_shared.ves.in"))
+        && moved(in compiler, in dir, in include_str("data/double_box.ves.in"))
+        && moved(in compiler, in dir, in include_str("data/moved_append.ves.in"))
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_local.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_later.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_alias.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_parent.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_read.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_element.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_exit.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_tuple.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_branch.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/noncopy_child.ves.in"),
+            in "E0205",
+            in "Copy bound",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/pinned.ves.in"),
+            in "E1596",
+            in "portability",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/partial_child.ves.in"),
+            in "E0401",
+            in "unpermitted effects",
+        )
+        && refused_by(
+            in compiler,
+            in dir,
+            in SIMULATE,
+            in include_str("data/partial_child.ves.in"),
+            in "E0301",
+            in "continuation",
+        )
+        && private_protocol(in compiler, in dir, in include_str("data/private_handle.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_field.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_nursery.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_sender.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_read.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_frame.ves.in"))
+        && private_protocol(in compiler, in dir, in include_str("data/private_txn.ves.in"))
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/escape_handle.ves.in"),
+            in "E0205",
+            in "Affine",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/escape_nursery.ves.in"),
+            in "E0305",
+            in "nursery",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/noncopy_scope.ves.in"),
+            in "E0205",
+            in "Copy bound",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/noncopy_callback.ves.in"),
+            in "E0205",
+            in "Copy bound",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/owned_callback.ves.in"),
+            in "E0205",
+            in "Copy bound",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_siblings.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && rejected(
+            in compiler,
+            in dir,
+            in include_str("data/overlap_helper.ves.in"),
+            in "E0301",
+            in "overlaps a loan",
+        )
+        && configure(in repo, in dir, true)
+        && lint_rejected(
+            in compiler,
+            in dir,
+            in include_str("data/ceiling_clock.ves.in"),
+            in "E0115",
+            in "excludes Clock",
+        )
+        && lint_rejected(
+            in compiler,
+            in dir,
+            in include_str("data/ceiling_net.ves.in"),
+            in "E0115",
+            in "excludes Net",
+        )
+        && lint_rejected(
+            in compiler,
+            in dir,
+            in include_str("data/ceiling_scope.ves.in"),
+            in "E0115",
+            in "excludes Scope",
+        )
+        && handled(in compiler, in dir)
+}

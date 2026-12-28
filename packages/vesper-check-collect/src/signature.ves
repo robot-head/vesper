@@ -19,7 +19,10 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    LIT_INT,
+    MODE_SPEC_TYPE_NAME,
     ParamNode,
+    TYPE_INT_LITERAL,
     TraitNode,
     TraitRefNode,
     TypeNode,
@@ -27,12 +30,13 @@ use @vesper/ast::{
     WhereNode,
     list_at,
     list_len,
+    lit_at,
     none,
     type_at,
 };
 use @vesper/check-data::types::TyPass;
-use super::name_text;
-use super::codes::NO_MODALITY;
+use super::{name_is, name_text};
+use super::codes::{NO_MODALITY, PAIR};
 
 pub const SIGNATURE_NAME_QUOTE: u8 = b'`';
 
@@ -210,6 +214,21 @@ fn put_types(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], list: u3
     true
 }
 
+fn put_modes(inout o: ChunkSeq[u8], in a: Ast, id: u32) -> bool {
+    let flags = type_at(in a, id);
+    if flags.kind != TYPE_INT_LITERAL {
+        return false;
+    }
+    let mask = lit_at(in a, flags.a);
+    if mask.kind != LIT_INT || mask.neg || mask.hi != 0 {
+        return false;
+    }
+    put(inout o, in "@modes(");
+    put_number(inout o, mask.bits);
+    o.push(b')');
+    true
+}
+
 fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -> bool {
     if t == none() {
         put(inout o, in "()");
@@ -217,6 +236,20 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u32) -
     }
     let node: TypeNode = type_at(in a, t);
     if node.kind == TYPE_NAMED {
+        // A qualified callback carries the arrow and the complete mode
+        // mask. The mask is already canonical across permutations of
+        // the axes. Preserve it in the exact signature so a change in
+        // portability remains visible to callers and external handlers.
+        if name_is(in a, node.a, MODE_SPEC_TYPE_NAME) && list_len(in a, node.b) == PAIR {
+            let base = list_at(in a, node.b, 0);
+            if type_at(in a, base).kind != TYPE_FUNCTION
+                || !put_modes(inout o, in a, list_at(in a, node.b, 1))
+            {
+                return false;
+            }
+            o.push(b' ');
+            return put_type(inout o, in a, in scope, base);
+        }
         put_name(inout o, in a, in scope, node.a);
         if list_len(in a, node.b) > 0 {
             o.push(b'[');
@@ -338,6 +371,9 @@ fn put_trait_ref(inout o: ChunkSeq[u8], in a: Ast, in scope: ChunkSeq[u32], t: u
         idx_from_raw[TraitRefNode](t),
         TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
     );
+    if name_is(in a, r.name, MODE_SPEC_TYPE_NAME) && list_len(in a, r.args) == 1 {
+        return put_modes(inout o, in a, list_at(in a, r.args, 0));
+    }
     put_name(inout o, in a, in scope, r.name);
     if list_len(in a, r.args) > 0 {
         o.push(b'[');

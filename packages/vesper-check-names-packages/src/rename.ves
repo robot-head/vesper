@@ -19,6 +19,7 @@ use @vesper/ast::{
     ClauseNode,
     ConfNode,
     DYN_TYPE_NAME,
+    EX_NAME,
     EffectDeclNode,
     EffectNode,
     EffectsNode,
@@ -55,6 +56,7 @@ use @vesper/ast::{
     TypeNode,
     VariantNode,
     WhereNode,
+    ast_types_equal,
     capability_leaf,
     expr_at,
     generic_default_effects,
@@ -103,6 +105,8 @@ use self::state::{
     sym_starts,
     w,
 };
+use @vesper/check-data::names::{PULSE_CHILD, PULSE_SCHEDULER, PULSE_WITH_SCOPE};
+use self::forward::{ForwardRow, ScopeMark};
 use self::load::{adt_at, back, effect_decl_at, fn_at, is_library_mount, tr};
 use self::resolve::{
     UNDERSCORE,
@@ -1304,6 +1308,269 @@ fn name_expr(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
     result
 }
 
+// Resolve direct child requests here, then propagate the rows of named
+// calls when all modules are available. Always use the standard
+// scheduler's identity so an unrelated Scope keeps its own contract.
+fn pulse_scope(in ast: Ast, id: u32) -> bool {
+    let Option::Some(scope) = ast.names.lookup(in PULSE_SCHEDULER) else {
+        return false;
+    };
+    let inst = effect_at(in ast, id);
+    inst.name == scope.id() && inst.label == ast_none()
+}
+
+fn open_scope(in ast: Ast, id: u32) -> u32 {
+    if id == ast_none() {
+        return ast_none();
+    }
+    let row = effects_at(in ast, id);
+    for i in 0..list_len(in ast, row.instances) {
+        let inst = list_at(in ast, row.instances, i);
+        if list_len(in ast, effect_at(in ast, inst).args) == 0 && pulse_scope(in ast, inst) {
+            return inst;
+        }
+    }
+    ast_none()
+}
+
+fn same_result(in ast: Ast, left: u32, right: u32) -> bool {
+    list_len(in ast, left) == 1
+        && list_len(in ast, right) == 1
+        && ast_types_equal(in ast, list_at(in ast, left, 0), list_at(in ast, right, 0))
+}
+
+fn expand_scope(inout ast: Ast, id: u32, open: u32, in args: Slice[u32]) {
+    if args.is_empty() {
+        return;
+    }
+    let mut row = effects_at(in ast, id);
+    let mut scope = effect_at(in ast, open);
+    let mark = ast.list_mark();
+    for i in 0..list_len(in ast, row.instances) {
+        let entry = list_at(in ast, row.instances, i);
+        if entry != open {
+            ast.list_word(entry);
+            continue;
+        }
+        for j in 0..args.len() {
+            let result = args.try_get(j).unwrap_or(0);
+            let mut duplicate = false;
+            for k in 0..j {
+                if same_result(in ast, result, args.try_get(k).unwrap_or(0)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                scope.args = result;
+                let inst = ast.effect_nodes.alloc(scope);
+                ast.list_word(inst.raw());
+            }
+        }
+    }
+    row.instances = ast.finish_list(mark);
+    ast.effects.set(idx_from_raw[EffectsNode](id), row);
+}
+
+// Only concrete names move between modules. An open type or a generic
+// application needs the declaration's own type arguments.
+fn result_name(in ast: Ast, args: u32) -> u32 {
+    if list_len(in ast, args) == 0 {
+        return ast_none();
+    }
+    let ty = type_at(in ast, list_at(in ast, args, 0));
+    if ty.kind == TYPE_NAMED && list_len(in ast, ty.b) == 0 {
+        ty.a
+    } else {
+        ast_none()
+    }
+}
+
+fn remember_results(
+    inout loader.{ast_to_global, interner, scopes_to_expand.results}: St,
+    in ast: Ast,
+    owner: u32,
+    row: u32,
+) {
+    if owner == none() || row == ast_none() || ast.names.lookup(in PULSE_SCHEDULER).is_none() {
+        return;
+    }
+    let instances = effects_at(in ast, row).instances;
+    for i in 0..list_len(in ast, instances) {
+        let id = list_at(in ast, instances, i);
+        if pulse_scope(in ast, id) {
+            let arg = result_name(in ast, effect_at(in ast, id).args);
+            let result = tr(inout loader, in ast, arg);
+            let function = tr(inout loader, in ast, owner);
+            loader.scopes_to_expand.remember(function, result);
+        }
+    }
+}
+
+// Materialize a forwarded result in the caller's own interner and
+// arena. Replace an open marker in place, or extend the existing row.
+pub fn forward_result(inout ast: Ast, row_id: u32, template: u32, name: u32) {
+    let mut row = effects_at(in ast, row_id);
+    let mut open = ast_none();
+    for i in 0..list_len(in ast, row.instances) {
+        let id = list_at(in ast, row.instances, i);
+        if pulse_scope(in ast, id) {
+            let args = effect_at(in ast, id).args;
+            if list_len(in ast, args) == 0 {
+                open = id;
+            } else if result_name(in ast, args) == name {
+                return;
+            }
+        }
+    }
+    let ty = ast.types.alloc(TypeNode { kind: TYPE_NAMED, a: name, b: 0, c: 0, d: 0 });
+    let start = ast.list_mark();
+    ast.list_word(ty.raw());
+    let mut effect = effect_at(in ast, template);
+    effect.args = ast.finish_list(start);
+    if open != ast_none() {
+        ast.effect_nodes.set(idx_from_raw[EffectNode](open), effect);
+        return;
+    }
+    let instance = ast.effect_nodes.alloc(effect);
+    let first = ast.list_mark();
+    for i in 0..list_len(in ast, row.instances) {
+        let current = list_at(in ast, row.instances, i);
+        ast.list_word(current);
+    }
+    ast.list_word(instance.raw());
+    row.instances = ast.finish_list(first);
+    ast.effects.set(idx_from_raw[EffectsNode](row_id), row);
+}
+
+fn scoped_expr(inout loader: St, inout ast: Ast, row: u32, body: u32, owner: u32) {
+    let open = open_scope(in ast, row);
+    if open == ast_none() {
+        expr(inout loader, inout ast, body);
+        return;
+    }
+    let outer = loader.collect_children;
+    let first = loader.scopes_to_expand.mark();
+    let mark = loader.child_args.len();
+    loader.collect_children = true;
+    expr(inout loader, inout ast, body);
+    loader.collect_children = outer;
+    expand_scope(inout ast, row, open, in loader.child_args[mark..loader.child_args.len()]);
+    let last = loader.scopes_to_expand.mark();
+    let symbol = tr(inout loader, in ast, owner);
+    let module = loader.cur_module;
+    loader.scopes_to_expand
+        .forward(ForwardRow { module, row, scope: open, owner: symbol, first, last });
+    if !outer {
+        loader.child_args.truncate(mark);
+    }
+}
+
+// An installation binds exactly one child type. Leave other requests
+// for the enclosing row. An ambiguous installation must be annotated.
+fn handled_expr(inout loader: St, inout ast: Ast, id: u32, body: u32) {
+    if !pulse_scope(in ast, id) {
+        expr(inout loader, inout ast, body);
+        return;
+    }
+    let outer = loader.collect_children;
+    let first_call = loader.scopes_to_expand.mark();
+    let mark = loader.child_args.len();
+    loader.collect_children = true;
+    expr(inout loader, inout ast, body);
+    loader.collect_children = outer;
+    let mut scope = effect_at(in ast, id);
+    let end = loader.child_args.len();
+    if end > mark && list_len(in ast, scope.args) == 0 {
+        let first = at32(in loader.child_args, mark);
+        let mut unique = true;
+        for i in inc(mark)..end {
+            if !same_result(in ast, first, at32(in loader.child_args, i)) {
+                unique = false;
+                break;
+            }
+        }
+        if unique {
+            scope.args = first;
+            ast.effect_nodes.set(idx_from_raw[EffectNode](id), scope);
+        }
+    }
+    if outer {
+        retain_requests(inout loader, in ast, mark, scope.args);
+        mask_calls(inout loader, in ast, first_call, scope.args);
+    } else {
+        loader.child_args.truncate(mark);
+    }
+}
+
+fn mask_calls(
+    inout loader.{ast_to_global, interner, scopes_to_expand.calls, scopes_to_expand.masks}: St,
+    in ast: Ast,
+    first: ScopeMark,
+    args: u32,
+) {
+    let ty = result_name(in ast, args);
+    if ty != ast_none() || list_len(in ast, args) == 0 {
+        let result = tr(inout loader, in ast, ty);
+        loader.scopes_to_expand.install(first, result);
+    }
+}
+
+fn retain_requests(inout loader.{child_args}: St, in ast: Ast, mark: u64, handled: u32) {
+    let mut keep = mark;
+    for i in mark..loader.child_args.len() {
+        let result = at32(in loader.child_args, i);
+        if list_len(in ast, handled) == 0
+            || !ast_types_equal(in ast, list_at(in ast, handled, 0), list_at(in ast, result, 0))
+        {
+            let _ = loader.child_args.try_set(keep, result);
+            keep = inc(keep);
+        }
+    }
+    loader.child_args.truncate(keep);
+}
+
+// A call to with_scope[T] installs just Scope[T]. A differently
+// typed child in its callback still needs the enclosing capability.
+fn collect_child(
+    inout loader.{
+        ast_to_global,
+        child_args,
+        interner,
+        scopes_to_expand.calls,
+        scopes_to_expand.masks
+    }: St,
+    in ast: Ast,
+    call: ExprNode,
+    mark: u64,
+    first: ScopeMark,
+) {
+    let callee = expr_at(in ast, call.a);
+    if callee.kind != EX_NAME {
+        return;
+    }
+    if let Option::Some(install) = ast.names.lookup(in PULSE_WITH_SCOPE) {
+        if callee.a == install.id() {
+            mask_calls(inout loader, in ast, first, call.b);
+            if list_len(in ast, call.b) == 0 {
+                // Inference requires all the direct requests to agree.
+                loader.child_args.truncate(mark);
+            } else {
+                retain_requests(inout loader, in ast, mark, call.b);
+            }
+            return;
+        }
+    }
+    if let Option::Some(spawn) = ast.names.lookup(in PULSE_CHILD) {
+        if callee.a == spawn.id() && list_len(in ast, call.b) == 1 {
+            loader.child_args.push(call.b);
+            return;
+        }
+    }
+    let symbol = tr(inout loader, in ast, callee.a);
+    loader.scopes_to_expand.call(symbol);
+}
+
 fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
     if expr_id == ast_none() {
         return;
@@ -1342,6 +1609,8 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
             let ty_id = list_at(in ast, node.b, i);
             ty(inout loader, inout ast, ty_id, node.start, node.end);
         }
+        let mark = loader.child_args.len();
+        let first = loader.scopes_to_expand.mark();
         for i in 0..list_len(in ast, node.c) {
             let arg_id = list_at(in ast, node.c, i);
             let arg = ast.args.get_or(
@@ -1349,6 +1618,9 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
                 ArgNode { pass: 0, explicit: false, expr: ast_none(), projections: 0 },
             );
             expr(inout loader, inout ast, arg.expr);
+        }
+        if loader.collect_children {
+            collect_child(inout loader, in ast, node, mark, first);
         }
     } else if kind == 7 || kind == 9 {
         expr(inout loader, inout ast, node.a);
@@ -1389,7 +1661,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
         ty(inout loader, inout ast, node.c, node.start, node.end);
         effects(inout loader, inout ast, node.d, node.start, node.end);
         labels(inout loader, in ast, node.d);
-        expr(inout loader, inout ast, node.e);
+        scoped_expr(inout loader, inout ast, node.d, node.e, none());
         loader.values.truncate(mark);
     } else if kind == 16 {
         one_effect(inout loader, inout ast, node.a, node.start, node.end);
@@ -1405,7 +1677,7 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
             pattern(inout loader, inout ast, node.b);
             loader.values.truncate(state_mark);
         }
-        expr(inout loader, inout ast, node.d);
+        handled_expr(inout loader, inout ast, node.a, node.d);
         for i in 0..list_len(in ast, node.e) {
             let clause_id = list_at(in ast, node.e, i);
             clause(inout loader, inout ast, clause_id);
@@ -1432,6 +1704,35 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
 
 // ---------------------------------------------------------------- items
 
+// A discharged handler does not appear in this row. Row parameters
+// receive their authority at the instantiation site. A concrete effect
+// on a function, including a private helper, needs a nonempty ceiling.
+const CEILING_ERROR: u32 = 115;
+
+fn check_ceiling(inout loader: St, in ast: Ast, node: FnNode) {
+    if node.effects == ast_none()
+        || node.body == ast_none()
+        || at8(in loader.mod_pure, w(loader.cur_module)) == 0
+    {
+        return;
+    }
+    let row = effects_at(in ast, node.effects);
+    for i in 0..list_len(in ast, row.instances) {
+        let effect = effect_at(in ast, list_at(in ast, row.instances, i));
+        let name = tr(inout loader, in ast, effect.name);
+        if has(in loader.types, name) {
+            continue;
+        }
+        let mut shown = String::new();
+        push_sym(in loader, name, inout shown);
+        err(inout loader, CEILING_ERROR, node.start, node.end);
+        loader.err_msg.push_str(in "empty package capability_ceiling excludes ");
+        loader.err_msg.push_str(in shown.as_str());
+        emit(inout loader, file(in loader));
+        return;
+    }
+}
+
 // `Renamer::function`; `name` is the new name (or `none()` to keep it).
 fn function(inout loader: St, inout ast: Ast, fn_id: u32, outer: u32, name: u32) {
     let mut node = fn_at(in ast, fn_id);
@@ -1445,9 +1746,16 @@ fn function(inout loader: St, inout ast: Ast, fn_id: u32, outer: u32, name: u32)
         param(inout loader, inout ast, param_id);
     }
     ty(inout loader, inout ast, node.result, node.start, node.end);
+    check_ceiling(inout loader, in ast, node);
     effects(inout loader, inout ast, node.effects, node.start, node.end);
     labels(inout loader, in ast, node.effects);
-    expr(inout loader, inout ast, node.body);
+    let owner = if list_len(in ast, node.generics) == 0 {
+        name
+    } else {
+        none()
+    };
+    scoped_expr(inout loader, inout ast, node.effects, node.body, owner);
+    remember_results(inout loader, in ast, owner, node.effects);
     loader.types.truncate(type_mark);
     loader.values.truncate(value_mark);
     if name != none() {

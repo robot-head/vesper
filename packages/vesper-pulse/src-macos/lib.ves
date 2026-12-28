@@ -14,6 +14,7 @@ use self::sys::pulse_sys::{
     EINVAL_ERR,
     ENODEV_ERR,
     ENOENT_ERR,
+    ENOTSOCK_ERR,
     ENOTSUP_ERR,
     ESPIPE_ERR,
     EV_ADD,
@@ -24,6 +25,7 @@ use self::sys::pulse_sys::{
     F_SETFD,
     F_SETFL,
     Kevent,
+    MSG_NOSIGNAL,
     O_ACCMODE,
     O_NONBLOCK,
     O_RDONLY,
@@ -42,6 +44,7 @@ use self::sys::pulse_sys::{
     pipe,
     pread,
     pwrite,
+    socket_send,
     write,
     write_byte,
 };
@@ -1065,6 +1068,8 @@ pub copy enum TraceEvent {
     TraceYield,
     TraceIo,
     TraceCancelled,
+    TraceTimer,
+    TraceJoin,
 }
 
 pub copy struct TraceEntry {
@@ -1812,6 +1817,32 @@ fn is_read(op: Operation) -> bool {
     }
 }
 
+// Readiness fallback for a nonblocking listener. A short-lived queue
+// isolates this wait from the driver's pending reads and completions.
+const LISTENER_WAIT_FOREVER: i32 = -1;
+
+pub fn retry_accept(fd: i32, code: u32) -> bool eff [Ffi[PulseSys]] {
+    if code != EAGAIN_ERR {
+        return code == EINTR_ERR;
+    }
+    let Option::Some(poller) = kqueue_new() else {
+        return false;
+    };
+    let arm = kqueue_arm(in poller, fd, op_interest(Operation::Read), 0);
+    let mut ready = false;
+    if arm.status == 0 {
+        loop {
+            let event = kqueue_wait_one(in poller, LISTENER_WAIT_FOREVER);
+            if !event.ok || event.fired {
+                ready = event.ok;
+                break;
+            }
+        }
+    }
+    kqueue_close(in poller);
+    ready
+}
+
 // The kqueue interest of `op`, as `kqueue_filter` takes it.
 fn op_interest(op: Operation) -> u32 {
     if is_read(op) { 0 } else { 1 }
@@ -1910,7 +1941,16 @@ fn io_streamed(inout d.{arena}: KqueueDriver, r: IoRequest) -> (bool, u64, u32)
         let (n, e) = if is_read(r.op) {
             word_outcome(c_read(r.fd, inout d.arena[r.start..end]))
         } else {
-            word_outcome(write(r.fd, in d.arena[r.start..end]))
+            let (sent, error) = word_outcome(socket_send(
+                r.fd,
+                in d.arena[r.start..end],
+                MSG_NOSIGNAL,
+            ));
+            if sent < 0 && error == ENOTSOCK_ERR {
+                word_outcome(write(r.fd, in d.arena[r.start..end]))
+            } else {
+                (sent, error)
+            }
         };
         if n >= 0 {
             return (true, wrapping_u64(n), 0);

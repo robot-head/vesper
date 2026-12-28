@@ -1,0 +1,425 @@
+//! The checked-IR side of the JIT's fork and join. The parent is
+//! suspended at a call of the workers prelude. Only the coordinator can
+//! split a loop. Each worker owns its evaluator stacks, allocation tables
+//! and scratch space. Shared cells are keyed by their sequence identities.
+//! The pure evaluator and SimPulse keep their own scheduling rules.
+
+use @vesper/check-data::names::{APPEND_BUFFER_NAME, ATOMIC_NAME};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{n32, u32_at, w};
+use self::arith::{K_I32, K_U64};
+use self::foreign::read_libraries;
+use self::gc::{can_compact, worker_store};
+use self::machine::{
+    COMPACT_STORE_ROWS,
+    C_RET,
+    FR_IR,
+    M,
+    MAX_VALUE_DEPTH,
+    NONE64,
+    Sl,
+    T_BOOL,
+    T_DATA,
+    T_FN,
+    T_SEQ,
+    T_SLICE,
+    T_TUPLE,
+    Val,
+    WorkerMode,
+    agg,
+    atomic_call,
+    begin_entry,
+    clear_entry_arguments,
+    entry_step,
+    finish_entry,
+    fn_index,
+    func,
+    item,
+    kid,
+    param,
+    reclaim_stores,
+    serial_worker_loop,
+    set_item,
+    sq_at,
+    stack_at,
+    unit,
+    val_at,
+    worker_scalar,
+};
+use self::task::push_argument;
+use super::{RUN_DECLINED, RUN_ERROR, RUN_OK, RunOutput, loaded_machine};
+
+const MIN_WORKERS: u64 = 2;
+const MAX_WORKERS: u64 = 4;
+const CHUNKS_PER_WORKER: u64 = 4;
+const MAX_CHUNKS: u64 = MAX_WORKERS *% CHUNKS_PER_WORKER;
+const DATA: u64 = 0;
+const COUNT: u64 = 1;
+const CALLBACK: u64 = 2;
+const SCHEDULE_PARAMS: u64 = 3;
+const WORKER_PARAMS: u64 = 2;
+const ONE_ITEM: u64 = 1;
+const MAX_INPUT_VALUES: u64 = 4194304;
+
+// The value is always one word, including narrow and signed cells. The
+// gate covers exactly one evaluator operation, never a worker invocation.
+struct Slot {
+    id: u64,
+    value: Atomic[u64],
+    held: Atomic[bool],
+}
+
+struct Cells {
+    by_sequence: ChunkSeq[u64],
+    slots: ChunkSeq[Slot],
+}
+
+pub struct Batch {
+    pub workers: u64,
+    chunks: u64,
+    count: u64,
+    entry: u64,
+    data: Val,
+    next: Atomic[u64],
+    cells: Cells,
+}
+
+pub struct Coordinator {
+    machine: M,
+    reclaim: u64,
+}
+
+fn program(in bytes: Slice[u8], in libraries: Slice[u64]) -> M {
+    let mut m = loaded_machine(in bytes);
+    if !libraries.is_empty() {
+        read_libraries(inout m, in libraries);
+    }
+    m
+}
+
+pub fn start(in bytes: Slice[u8], in names: Slice[u32], in libraries: Slice[u64]) -> Coordinator {
+    let mut m = program(in bytes, in libraries);
+    // The checked program assigns fresh symbols while reading the wire
+    // format. Only loader-proven instances of the prelude are schedulers.
+    for name in names {
+        m.ctx.world.worker_functions.push(u32_at(in m.ctx.nmap, w(name)));
+    }
+    m.worker_mode = WorkerMode::Coordinator;
+    if !m.declined {
+        clear_entry_arguments(inout m);
+        begin_entry(inout m);
+    }
+    Coordinator { machine: m, reclaim: COMPACT_STORE_ROWS }
+}
+
+fn cell_view(id: u64) -> Sl {
+    Sl { seq: id, start: 0, len: ONE_ITEM }
+}
+
+fn add_cell(in m: M, inout cells: Cells, value: Val) -> bool {
+    if value.tag != T_SEQ || value.payload >= cells.by_sequence.len() {
+        return false;
+    }
+    let id = value.payload;
+    if cells.by_sequence.try_get(id).unwrap_or(0) != 0 {
+        return true;
+    }
+    let stored = item(in m, cell_view(id), 0);
+    if sq_at(in m, id).len != ONE_ITEM || (stored.tag > K_I32 && stored.tag != T_BOOL) {
+        return false;
+    }
+    cells.slots.push(Slot { id, value: Atomic::new(stored.payload), held: Atomic::new(false) });
+    cells.by_sequence.try_set(id, cells.slots.len())
+}
+
+// Follow only values reachable through the worker's shared argument.
+// A closure, handle, box, tiled sequence or region requires the caller's
+// private runtime state. Its loop uses the sequential schedule.
+fn collect(in m: M, value: Val, inout cells: Cells, depth: u64, inout remaining: u64) -> bool {
+    if depth > MAX_VALUE_DEPTH || remaining == 0 {
+        return false;
+    }
+    remaining = remaining -% 1;
+    if worker_scalar(value) {
+        return true;
+    }
+    if value.tag == T_SEQ || value.tag == T_SLICE {
+        let view = if value.tag == T_SEQ {
+            Sl { seq: value.payload, start: 0, len: sq_at(in m, value.payload).len }
+        } else {
+            let Option::Some(slice) = m.slices.try_get(value.payload) else {
+                return false;
+            };
+            slice
+        };
+        for i in 0..view.len {
+            if !collect(in m, item(in m, view, i), inout cells, depth +% 1, inout remaining) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if value.tag != T_DATA && value.tag != T_TUPLE {
+        return false;
+    }
+    if value.tag == T_TUPLE && value.payload == NONE64 {
+        return true;
+    }
+    let rec = agg(in m, value);
+    if value.tag == T_DATA {
+        if rec.ctor == m.ctx.world.k.box_
+            || m.ctx.names.spells(rec.ctor, in APPEND_BUFFER_NAME.as_bytes())
+            || (m.ctx.world.atomic_box_active && rec.ctor == m.ctx.world.k.atomic_box)
+        {
+            return false;
+        }
+        if m.ctx.names.spells(rec.ctor, in ATOMIC_NAME.as_bytes()) {
+            return rec.kid_count == ONE_ITEM
+                && add_cell(in m, inout cells, kid(in m, rec.kid_start));
+        }
+    }
+    // Shared handles retain their aggregate identities. Every alias of
+    // a cell below them therefore reaches the same slot.
+    for i in 0..rec.kid_count {
+        if !collect(in m, kid(in m, rec.kid_start +% i), inout cells, depth +% 1, inout remaining) {
+            return false;
+        }
+    }
+    true
+}
+
+fn minimum(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+// A serial outer loop is still a worker context. In particular, its
+// only iteration must not start a pool when it reaches a nested loop.
+fn nested(in m: M) -> bool {
+    for i in 0..m.stack.len() {
+        let frame = stack_at(in m, i);
+        if frame.kind == FR_IR
+            && frame.func_index < m.fns.len()
+            && m.ctx.world.is_worker_function(func(in m, frame.func_index).name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepare(in m: M) -> Option[Batch] {
+    if m.arg_vals.len() != SCHEDULE_PARAMS
+        || !can_compact(in m)
+        || !m.tiles.is_empty()
+        || !m.rboxes.is_empty()
+        || nested(in m)
+    {
+        return Option::None;
+    }
+    let n = val_at(in m.arg_vals, COUNT);
+    let callback = val_at(in m.arg_vals, CALLBACK);
+    if n.tag != K_U64 || n.payload < MIN_WORKERS || callback.tag != T_FN {
+        return Option::None;
+    }
+    let entry = fn_index(in m, n32(callback.payload));
+    if entry >= m.fns.len() {
+        return Option::None;
+    }
+    let worker = func(in m, entry);
+    if worker.param_count != WORKER_PARAMS {
+        return Option::None;
+    }
+    for i in 0..worker.param_count {
+        if param(in m, worker.param_start +% i).pass != w(TyPass::In) {
+            return Option::None;
+        }
+    }
+    let data = val_at(in m.arg_vals, DATA);
+    let mut cells = Cells { by_sequence: ChunkSeq::new[u64](), slots: ChunkSeq::new[Slot]() };
+    cells.by_sequence.resize(m.seqs.len(), 0);
+    let mut remaining = MAX_INPUT_VALUES;
+    if !collect(in m, data, inout cells, 0, inout remaining) {
+        return Option::None;
+    }
+    let workers = minimum(n.payload, MAX_WORKERS);
+    let chunks = minimum(n.payload, MAX_CHUNKS);
+    Option::Some(Batch {
+        workers,
+        chunks,
+        count: n.payload,
+        entry,
+        data,
+        next: Atomic::new(workers -% 1),
+        cells,
+    })
+}
+
+// Stop before running a splittable call. There is never more than one
+// outstanding batch per coordinator.
+pub fn next_batch(inout caller: Coordinator) -> Option[Batch] {
+    loop {
+        if entry_step(inout caller.machine) {
+            return Option::None;
+        }
+        if caller.machine.work_request != 0 {
+            if let Option::Some(batch) = prepare(in caller.machine) {
+                return Option::Some(batch);
+            }
+            serial_worker_loop(inout caller.machine);
+        }
+        reclaim_stores(inout caller.machine, inout caller.reclaim);
+    }
+}
+
+pub fn finish(sink caller: Coordinator) -> RunOutput {
+    let Coordinator { machine, reclaim: _ } = caller;
+    let mut m = machine;
+    finish_entry(inout m);
+    result(sink m)
+}
+
+fn result(sink m: M) -> RunOutput {
+    let status = if m.declined {
+        RUN_DECLINED
+    } else if m.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
+    RunOutput { status, message: m.message }
+}
+
+// The evaluator implements the operation itself, including compare_exchange
+// results, narrow wrapping, and the set of operations permitted on bool.
+// The gate supplies one linearization point across the private evaluators.
+fn synchronize(inout m: M, in slot: Slot, code: u64) {
+    loop {
+        match slot.held.compare_exchange(false, true, MemoryOrder::Acquire, MemoryOrder::Relaxed) {
+            Result::Ok(_) => break,
+            Result::Err(_) => {},
+        }
+    }
+    let view = cell_view(slot.id);
+    let mut value = item(in m, view, 0);
+    value.payload = slot.value.load(MemoryOrder::SeqCst);
+    set_item(inout m, view, 0, value);
+    atomic_call(inout m, code);
+    slot.value.store(item(in m, view, 0).payload, MemoryOrder::SeqCst);
+    slot.held.store(false, MemoryOrder::Release);
+}
+
+fn perform_atomic(inout m: M, in cells: Cells) {
+    let code = m.work_request;
+    m.work_request = 0;
+    let receiver = val_at(in m.arg_vals, 0);
+    if receiver.tag == T_DATA {
+        let cell = kid(in m, agg(in m, receiver).kid_start);
+        let key = cells.by_sequence.try_get(cell.payload).unwrap_or(0);
+        if cell.tag == T_SEQ && key != 0 {
+            if let Option::Some(slot) = cells.slots.try_get(key -% 1) {
+                synchronize(inout m, in slot, code);
+                return;
+            }
+        }
+    }
+    // A cell allocated by this worker is private to it.
+    atomic_call(inout m, code);
+}
+
+// Prefix length of a balanced partition. Splitting before multiplying
+// keeps even the last boundary representable for counts near u64::MAX.
+fn boundary(count: u64, prefix: u64) -> u64 {
+    (count / MAX_CHUNKS) *% prefix +% minimum(prefix, count % MAX_CHUNKS)
+}
+
+// A participant retains its evaluator across chunks and host requests.
+// A direct foreign call resumes at the same instruction on the same
+// worker. Only the host owns the native buffers and bound addresses.
+pub struct Worker {
+    machine: M,
+    index: u64,
+    end: u64,
+    active: bool,
+    reclaim: u64,
+}
+
+// One reserved chunk per participant, including the last chunk on the
+// calling thread. Every other chunk is claimed from a common counter.
+pub fn start_worker(
+    in bytes: Slice[u8],
+    in libraries: Slice[u64],
+    in caller: Coordinator,
+    in job: Batch,
+    rank: u64,
+) -> Worker {
+    let mut m = program(in bytes, in libraries);
+    if !m.declined && !m.failed {
+        worker_store(in caller.machine, job.data, inout m);
+        m.entry = job.entry;
+        m.worker_mode = WorkerMode::Worker;
+    }
+    let last = job.chunks -% 1;
+    let chunk = if rank == job.workers -% 1 { last } else { rank };
+    Worker {
+        machine: m,
+        index: boundary(job.count, chunk),
+        end: boundary(job.count, chunk +% 1),
+        active: false,
+        reclaim: COMPACT_STORE_ROWS,
+    }
+}
+
+// Return true only for a pending operation. The host supplies its
+// response before calling again. A finished or failed worker stops.
+pub fn worker_request(inout worker: Worker, in job: Batch) -> bool {
+    loop {
+        if worker.machine.declined || worker.machine.failed {
+            return false;
+        }
+        if !worker.active {
+            if worker.index == worker.end {
+                let chunk = job.next.fetch_add(1, MemoryOrder::Relaxed);
+                if chunk >= job.chunks -% 1 {
+                    return false;
+                }
+                worker.index = boundary(job.count, chunk);
+                worker.end = boundary(job.count, chunk +% 1);
+            }
+            clear_entry_arguments(inout worker.machine);
+            push_argument(inout worker.machine, job.data);
+            push_argument(inout worker.machine, Val { tag: K_U64, payload: worker.index, sym: 0 });
+            worker.index = worker.index +% 1;
+            // The input is a root again before compaction can run.
+            reclaim_stores(inout worker.machine, inout worker.reclaim);
+            begin_entry(inout worker.machine);
+            worker.active = true;
+        }
+        if entry_step(inout worker.machine) {
+            if worker.machine.foreign_wait {
+                return !worker.machine.failed && !worker.machine.declined;
+            }
+            worker.active = false;
+        } else if worker.machine.work_request != 0 {
+            perform_atomic(inout worker.machine, in job.cells);
+        }
+    }
+}
+
+pub fn worker_result(sink worker: Worker) -> RunOutput {
+    let Worker { machine, index: _, end: _, active: _, reclaim: _ } = worker;
+    result(sink machine)
+}
+
+// The parent observes the writes after every worker has joined. Once
+// started, an invocation is never replayed, even if a host call fails.
+pub fn join_batch(inout caller.{machine}: Coordinator, in job: Batch) {
+    for slot in job.cells.slots.as_slice() {
+        let view = cell_view(slot.id);
+        let mut value = item(in caller.machine, view, 0);
+        value.payload = slot.value.load(MemoryOrder::SeqCst);
+        set_item(inout caller.machine, view, 0, value);
+    }
+    caller.machine.ret_value = unit();
+    caller.machine.control = C_RET;
+    caller.machine.work_request = 0;
+}

@@ -32,6 +32,8 @@ pub copy enum SemLinearOp {
     SemBorrowLinear(u32),
     SemUseLinear(u32),
     SemKillLinear(u32),
+    // Read the incoming set at a suspension without changing ownership.
+    SemObserveLinear,
 }
 
 pub copy struct LinearCfgBlock {
@@ -104,6 +106,19 @@ pub fn verify_semantic_linear_cfg(
     in entry: Slice[u32],
     in exit: Slice[u32],
 ) -> LinearIrCheck {
+    let mut observed = ChunkSeq::new[u64]();
+    check_and_observe(in blocks, in succs, in ops, slots, in entry, in exit, inout observed)
+}
+
+fn check_and_observe(
+    in blocks: Slice[LinearCfgBlock],
+    in succs: Slice[u64],
+    in ops: Slice[SemLinearOp],
+    slots: u64,
+    in entry: Slice[u32],
+    in exit: Slice[u32],
+    inout observed: ChunkSeq[u64],
+) -> LinearIrCheck {
     let n = blocks.len();
     if n == 0 {
         return LinearIrCheck::LinIrBalanced;
@@ -124,9 +139,11 @@ pub fn verify_semantic_linear_cfg(
     used.resize(words, 0);
     let _ = visited.try_set(0, true);
     let mut queue: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
-    queue.push(0);
+    // Each block enters the worklist at most once, on its first visit.
+    queue.resize(n, 0);
+    let mut tail: u64 = 1;
     let mut head: u64 = 0;
-    while head < queue.len() {
+    while head < tail {
         let bi = u64_at(in queue, head);
         head = inc(head);
         let blk = match blocks.try_get(bi) {
@@ -143,6 +160,10 @@ pub fn verify_semantic_linear_cfg(
                 Option::None => continue,
             };
             match op {
+                SemLinearOp::SemObserveLinear => {
+                    observed.clear();
+                    observed.extend(in live.as_slice());
+                },
                 SemLinearOp::SemBindLinear(slot) => {
                     if has(in live, slot) {
                         return LinearIrCheck::LinIrBindOverLive(bi, slot);
@@ -189,7 +210,8 @@ pub fn verify_semantic_linear_cfg(
                 for k in 0..words {
                     let _ = incoming.try_set(add(succ *% words, k), word_at(in live.as_slice(), k));
                 }
-                queue.push(succ);
+                let _ = queue.try_set(tail, succ);
+                tail = inc(tail);
             } else {
                 for k in 0..words {
                     if u64_at(in incoming, add(succ *% words, k))
@@ -207,6 +229,7 @@ pub fn verify_semantic_linear_cfg(
 // ----- tokens from Place IR ----------------------------------------------------
 
 const NONE: u32 = 4294967295;
+const NO_OBSERVATION: u64 = 0xffff_ffff_ffff_ffff;
 // `modes` entries: whether a type is linear.
 const MODE_UNKNOWN: u8 = 0;
 const MODE_LINEAR: u8 = 1;
@@ -264,6 +287,9 @@ struct Body {
     // value id -> slot, or `NONE`
     valued: ChunkSeq[u32],
     slots: u32,
+    site: u64,
+    slot_types: ChunkSeq[u32],
+    parts: ChunkSeq[Part],
     entry: ChunkSeq[u32],
     exit: ChunkSeq[u32],
 }
@@ -393,11 +419,18 @@ fn holds_linear(
     false
 }
 
+fn next_slot(inout b.{slot_types, slots}: Body, ty: u32) -> u32 {
+    let slot = b.slots;
+    b.slot_types.push(ty);
+    b.slots = slot +% 1;
+    slot
+}
+
 // Gives every linear local and value of the function a slot, and records
 // what is live at entry and at return.
 fn number(
     inout t.{modes, named}: Tracker,
-    inout b.{entry, exit, slots, valued}: Body,
+    inout b.{entry, exit, slot_types, slots, valued}: Body,
     in p: Program,
     in types: Types,
     in names: Names,
@@ -412,8 +445,7 @@ fn number(
         let name = w(n32(p.op(at)));
         let ty = n32(p.op(inc(at)));
         if linear_type(inout t, in types, in names, in world, ty, in bounds, bounded) {
-            let _ = t.named.try_set(name, b.slots);
-            b.slots = b.slots +% 1;
+            let _ = t.named.try_set(name, next_slot(inout b, ty));
         }
     }
     let mut at = h.params;
@@ -433,9 +465,8 @@ fn number(
             continue;
         }
         if slot == NONE {
-            slot = b.slots;
+            slot = next_slot(inout b, ty);
             let _ = t.named.try_set(name, slot);
-            b.slots = b.slots +% 1;
         }
         if pass == widen_u64(TyPass::In) || pass == widen_u64(TyPass::Inout) {
             b.entry.push(slot);
@@ -458,8 +489,8 @@ fn number(
             if value >= b.valued.len() {
                 b.valued.resize(inc(value), NONE);
             }
-            let _ = b.valued.try_set(value, b.slots);
-            b.slots = b.slots +% 1;
+            let slot = next_slot(inout b, ty);
+            let _ = b.valued.try_set(value, slot);
         }
     }
 }
@@ -484,17 +515,186 @@ fn name_slot(in named: Slice[u32], name: u64) -> u32 {
     named.try_get(name).unwrap_or(NONE)
 }
 
-fn bind(inout b.{ops}: Body, slot: u32) {
-    if slot != NONE {
-        b.ops.push(SemLinearOp::SemBindLinear(slot));
+// A sink read of a linear field moves that part of the local. Give
+// the other linear fields their own slots too, so that forgetting a
+// sibling is still an imbalance. Whole-record operations cover them all.
+copy struct Part {
+    parent: u32,
+    name: u32,
+    slot: u32,
+}
+
+enum Access: u8 {
+    Bind = 0,
+    Borrow = 1,
+    Consume = 2,
+}
+
+fn part_slot(in parts: Slice[Part], parent: u32, name: u32) -> u32 {
+    for part in parts {
+        if part.parent == parent && part.name == name {
+            return part.slot;
+        }
+    }
+    NONE
+}
+
+fn projected_slot(in parts: Slice[Part], in p: Program, root: u32, path: u64, borrow: bool) -> u32 {
+    let mut slot = root;
+    for i in 0..p.path(path).n {
+        let next = part_slot(in parts, slot, p.path_name(path, i));
+        if next == NONE {
+            if !borrow {
+                return NONE;
+            }
+            // A copy field of a split record is independent of its
+            // linear siblings. An unsplit resource stays borrowed.
+            for part in parts {
+                if part.parent == slot {
+                    return NONE;
+                }
+            }
+            return slot;
+        }
+        slot = next;
+    }
+    slot
+}
+
+fn split_record(
+    inout b.{entry, exit, parts, slot_types, slots}: Body,
+    in types: Types,
+    in names: Names,
+    in world: World,
+    in bounds: Bounds,
+    parent: u32,
+) {
+    for slot in b.exit {
+        if slot == parent {
+            return;
+        }
+    }
+    for part in b.parts {
+        if part.parent == parent {
+            return;
+        }
+    }
+    let Option::Some(ty) = b.slot_types.try_get(w(parent)) else {
+        return;
+    };
+    let index = world.lookup(types.name(ty));
+    if index == NONE {
+        return;
+    }
+    let adt = world.adt(index);
+    if adt.is_enum || adt.vn != 1 {
+        return;
+    }
+    let mut fields = bounds_new();
+    let vars = world.vars_of(in types, adt, ty);
+    for i in 0..w(adt.gn) {
+        let generic = world.generic(add(w(adt.ga), i));
+        let arg = vars.get(generic.name);
+        if arg != NONE {
+            fields.set(generic.name, mode_of(in types, in names, in world, arg, in bounds));
+        }
+    }
+    // A sink parameter is live at entry. Replace its entry bit by the
+    // bits of its fields. Ordinary locals are bound by their instruction.
+    let mut entry = b.entry.len();
+    for k in 0..b.entry.len() {
+        if b.entry.try_get(k) == Option::Some(parent) {
+            entry = k;
+            break;
+        }
+    }
+    let mut replace = entry < b.entry.len();
+    let variant = world.variant(w(adt.va));
+    for i in 0..w(variant.fc) {
+        let field = world.field(add(w(variant.fa), i));
+        if field.modality != TyMode::Linear +% 1
+            && !linear_under(in types, in names, in world, field.ty, in fields)
+        {
+            continue;
+        }
+        let actual = vars.get(types.name(field.ty));
+        let slot = next_slot(inout b, if actual == NONE { field.ty } else { actual });
+        b.parts.push(Part { parent, name: field.name, slot });
+        if entry < b.entry.len() {
+            if replace {
+                let _ = b.entry.try_set(entry, slot);
+                replace = false;
+            } else {
+                b.entry.push(slot);
+            }
+        }
     }
 }
 
-fn consume(inout b.{ops}: Body, slot: u32) {
-    if slot != NONE {
-        b.ops.push(SemLinearOp::SemUseLinear(slot));
-        b.ops.push(SemLinearOp::SemKillLinear(slot));
+// Discover projections before emitting any tokens. A read can occur
+// in a different block from the bind or on just one of several paths.
+fn split_places(
+    in t: Tracker,
+    inout b: Body,
+    in p: Program,
+    in types: Types,
+    in names: Names,
+    in world: World,
+    in bounds: Bounds,
+    f: FnRow,
+) {
+    for k in 0..f.bc {
+        let block = p.block(add(f.b0, k));
+        for j in 0..block.ic {
+            let inst = p.inst(add(block.i0, j));
+            if inst.op != Op::Read
+                || p.op(add(inst.a, READ_PASS_AT)) != widen_u64(TyPass::Sink)
+                || value_slot(in b, w(inst.dest)) == NONE
+            {
+                continue;
+            }
+            let path = p.op(add(inst.a, READ_PATH_AT));
+            let mut slot = name_slot(in t.named.as_slice(), p.op(inst.a));
+            for i in 0..p.path(path).n {
+                if slot == NONE {
+                    break;
+                }
+                split_record(inout b, in types, in names, in world, in bounds, slot);
+                slot = part_slot(in b.parts.as_slice(), slot, p.path_name(path, i));
+            }
+        }
     }
+}
+
+fn access(inout ops: ChunkSeq[SemLinearOp], in parts: Slice[Part], slot: u32, action: u8) {
+    if slot == NONE {
+        return;
+    }
+    let mut split = false;
+    for part in parts {
+        if part.parent == slot {
+            split = true;
+            access(inout ops, in parts, part.slot, action);
+        }
+    }
+    if !split {
+        if action == Access::Bind {
+            ops.push(SemLinearOp::SemBindLinear(slot));
+        } else if action == Access::Borrow {
+            ops.push(SemLinearOp::SemBorrowLinear(slot));
+        } else {
+            ops.push(SemLinearOp::SemUseLinear(slot));
+            ops.push(SemLinearOp::SemKillLinear(slot));
+        }
+    }
+}
+
+fn bind(inout b.{ops, parts}: Body, slot: u32) {
+    access(inout b.ops, in b.parts.as_slice(), slot, Access::Bind);
+}
+
+fn consume(inout b.{ops, parts}: Body, slot: u32) {
+    access(inout b.ops, in b.parts.as_slice(), slot, Access::Consume);
 }
 
 // What a walk over a pattern does with each name.
@@ -557,11 +757,15 @@ fn walk_pattern(
     }
 }
 
-// Whether the `read` moves its place: the whole of a tracked local, by `sink`.
-fn moves(in named: ChunkSeq[u32], in p: Program, a: u64) -> bool {
-    name_slot(in named.as_slice(), p.op(a)) != NONE
-        && p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink)
-        && p.path(p.op(add(a, READ_PATH_AT))).n == 0
+// A projected sink read can own its result when the local was split.
+fn read_slot(in named: ChunkSeq[u32], in b: Body, in p: Program, a: u64) -> u32 {
+    let root = name_slot(in named.as_slice(), p.op(a));
+    projected_slot(in b.parts.as_slice(), in p, root, p.op(add(a, READ_PATH_AT)), false)
+}
+
+fn moves(in named: ChunkSeq[u32], in b: Body, in p: Program, a: u64) -> bool {
+    p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink)
+        && read_slot(in named, in b, in p, a) != NONE
 }
 
 // Takes the slots from borrowed values and the names bound from them. A
@@ -581,7 +785,7 @@ fn drop_borrows(inout named: ChunkSeq[u32], inout b: Body, in p: Program, f: FnR
                         changed = true;
                     }
                 } else if i.op == Op::Read {
-                    if value_slot(in b, dest) != NONE && !moves(in named, in p, i.a) {
+                    if value_slot(in b, dest) != NONE && !moves(in named, in b, in p, i.a) {
                         let _ = b.valued.try_set(dest, NONE);
                         changed = true;
                     }
@@ -615,7 +819,7 @@ fn drop_borrows(inout named: ChunkSeq[u32], inout b: Body, in p: Program, f: FnR
 
 // The arguments at `pos`: a `sink` argument is consumed, and an `out`
 // argument fills its place.
-fn argument_tokens(in t: Tracker, inout b: Body, in p: Program, pos: u64) {
+fn argument_tokens(in t: Tracker, inout b: Body, in p: Program, pos: u64, observe: bool) {
     let n = p.op(pos);
     for i in 0..n {
         let at = add(inc(pos), i *% ARG_WORDS);
@@ -623,6 +827,11 @@ fn argument_tokens(in t: Tracker, inout b: Body, in p: Program, pos: u64) {
         if pass == widen_u64(TyPass::Sink) {
             consume(inout b, value_slot(in b, p.op(add(at, ARG_VALUE_AT))));
         }
+    }
+    // At a park, sink arguments are in the callee. Out arguments and the
+    // result only become the caller's obligations when the call returns.
+    if observe {
+        b.ops.push(SemLinearOp::SemObserveLinear);
     }
     for i in 0..n {
         let at = add(inc(pos), i *% ARG_WORDS);
@@ -652,14 +861,14 @@ fn moved_slot(in t: Tracker, in p: Program, pos: u64, root: u64) -> u32 {
 
 // The places a closure or handler moves in: the aliases at `pos`, then the
 // moves (a count, then root and path pairs).
-fn moved_tokens(in t: Tracker, inout b.{ops}: Body, in p: Program, pos: u64) {
+fn moved_tokens(in t: Tracker, inout b.{ops, parts}: Body, in p: Program, pos: u64) {
     let at = add(inc(pos), p.op(pos) *% PAIR_WORDS);
     let n = p.op(at);
     for i in 0..n {
         let place = add(inc(at), i *% PAIR_WORDS);
-        if p.path(p.op(inc(place))).n == 0 {
-            consume(inout b, moved_slot(in t, in p, pos, p.op(place)));
-        }
+        let root = moved_slot(in t, in p, pos, p.op(place));
+        let slot = projected_slot(in b.parts.as_slice(), in p, root, p.op(inc(place)), false);
+        consume(inout b, slot);
     }
 }
 
@@ -673,17 +882,25 @@ fn operand_tokens(inout b: Body, in p: Program, i: InstRow) {
     }
 }
 
-fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow) {
+fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow, observe: bool) {
     let op = i.op;
     let a = i.a;
     let dest = value_slot(in b, widen_u64(i.dest));
     if op == Op::Read {
-        let root = name_slot(in t.named.as_slice(), p.op(a));
-        if moves(in t.named, in p, a) {
-            consume(inout b, root);
+        let slot = read_slot(in t.named, in b, in p, a);
+        if slot != NONE && p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink) {
+            consume(inout b, slot);
             bind(inout b, dest);
-        } else if root != NONE {
-            b.ops.push(SemLinearOp::SemBorrowLinear(root));
+        } else {
+            let root = name_slot(in t.named.as_slice(), p.op(a));
+            let place = projected_slot(
+                in b.parts.as_slice(),
+                in p,
+                root,
+                p.op(add(a, READ_PATH_AT)),
+                true,
+            );
+            access(inout b.ops, in b.parts.as_slice(), place, Access::Borrow);
         }
         return;
     }
@@ -711,16 +928,19 @@ fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow
         return;
     }
     if op == Op::Call || op == Op::Seq || op == Op::Tiled || op == Op::Fip {
-        argument_tokens(in t, inout b, in p, inc(a));
+        argument_tokens(in t, inout b, in p, inc(a), observe);
     } else if op == Op::Indirect {
         consume(inout b, value_slot(in b, p.op(a)));
-        argument_tokens(in t, inout b, in p, inc(a));
+        argument_tokens(in t, inout b, in p, inc(a), observe);
     } else if op == Op::Closure {
         moved_tokens(in t, inout b, in p, add(a, CLOSURE_ALIASES_AT));
     } else if op == Op::Handle {
         moved_tokens(in t, inout b, in p, add(a, HANDLE_ALIASES_AT));
         if p.op(a) != 0 {
             consume(inout b, value_slot(in b, p.op(add(a, HANDLE_VALUE_AT))));
+        }
+        if observe {
+            b.ops.push(SemLinearOp::SemObserveLinear);
         }
     } else {
         operand_tokens(inout b, in p, i);
@@ -749,14 +969,16 @@ fn block_tokens(
         bind(inout b, value_slot(in b, p.op(add(inc(params), k))));
     }
     for k in 0..bk.ic {
-        let i = p.inst(add(bk.i0, k));
+        let site = add(bk.i0, k);
+        let i = p.inst(site);
         if i.op == Op::Exit {
             consume(inout b, value_slot(in b, p.op(i.a)));
             returns = p.op(add(i.a, EXIT_OWNER_AT)) == widen_u64(f.name);
             diverges = true;
             break;
         }
-        instruction_tokens(inout t, inout b, in p, i);
+        let observe = site == b.site;
+        instruction_tokens(inout t, inout b, in p, i, observe);
         if types.node(i.ty).name == world.k.never
             || (i.op == Op::Call && n32(p.op(i.a)) == t.raise)
         {
@@ -788,18 +1010,26 @@ fn block_tokens(
     });
 }
 
-fn function_balanced(
+/// A linear place owned by this frame, with its index in the balance check.
+pub copy struct LinearOwner {
+    slot: u32,
+    ty: u32,
+}
+
+fn function_balance(
     inout t: Tracker,
     in p: Program,
     in types: Types,
     in names: Names,
     in world: World,
     f: FnRow,
-) -> bool {
+    site: u64,
+) -> Option[ChunkSeq[LinearOwner]] {
+    let mut owners = ChunkSeq::new[LinearOwner]();
     let h = header_of(in p, f);
     let bounds = fn_bounds(in p, h);
     if !holds_linear(inout t, in p, in types, in names, in world, h, in bounds) {
-        return true;
+        return Option::Some(owners);
     }
     let mut b = Body {
         blocks: ChunkSeq::new[LinearCfgBlock](),
@@ -807,27 +1037,61 @@ fn function_balanced(
         ops: ChunkSeq::new[SemLinearOp](),
         valued: ChunkSeq::new[u32](),
         slots: 0,
+        site,
+        slot_types: ChunkSeq::new[u32](),
+        parts: ChunkSeq::new[Part](),
         entry: ChunkSeq::new[u32](),
         exit: ChunkSeq::new[u32](),
     };
     let synthetic = names.has_prefix(f.name, in SYNTHETIC_PREFIX.as_bytes());
     number(inout t, inout b, in p, in types, in names, in world, h, in bounds, synthetic);
+    split_places(in t, inout b, in p, in types, in names, in world, in bounds, f);
     drop_borrows(inout t.named, inout b, in p, f);
     for k in 0..f.bc {
         block_tokens(inout t, inout b, in p, in types, in world, f, p.block(add(f.b0, k)));
     }
     forget(inout t, in p, h);
-    match verify_semantic_linear_cfg(
+    let mut observed = ChunkSeq::new[u64]();
+    match check_and_observe(
         in b.blocks.as_slice(),
         in b.succs.as_slice(),
         in b.ops.as_slice(),
         widen_u64(b.slots),
         in b.entry.as_slice(),
         in b.exit.as_slice(),
+        inout observed,
     ) {
-        LinearIrCheck::LinIrBalanced => true,
-        _ => false,
+        LinearIrCheck::LinIrBalanced => {
+            if site == NO_OBSERVATION {
+                return Option::Some(owners);
+            }
+            for j in 0..b.slot_types.len() {
+                if has(in observed, n32(j)) {
+                    owners.push(LinearOwner {
+                        slot: n32(j),
+                        ty: b.slot_types.try_get(j).unwrap_or(0),
+                    });
+                }
+            }
+            Option::Some(owners)
+        },
+        _ => Option::None,
     }
+}
+
+/// Owners retained in a suspended caller. A merge has a unique set
+/// only if all incoming paths agree. Expose an imbalance to the inspector
+/// rather than guessing which branch reached the suspension.
+pub fn linear_owners_at(
+    in p: Program,
+    in names: Names,
+    in types: Types,
+    in world: World,
+    f: FnRow,
+    site: u64,
+) -> Option[ChunkSeq[LinearOwner]] {
+    let mut t = tracker(in names, in types);
+    function_balance(inout t, in p, in types, in names, in world, f, site)
 }
 
 // The names of the bodies the lowering makes for closures and handlers.
@@ -861,22 +1125,34 @@ pub fn linear_balance(in p: Program, in names: Names, in types: Types, in world:
     found
 }
 
-fn balance_of(in p: Program, in names: Names, in types: Types, in world: World) -> u64 {
+fn tracker(in names: Names, in types: Types) -> Tracker {
     let mut modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](types.nodes.len());
     modes.resize(types.nodes.len(), MODE_UNKNOWN);
     let mut named: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](names.len());
     named.resize(names.len(), NONE);
-    let mut t = Tracker {
+    Tracker {
         modes,
         named,
         assign: names.lookup(in ASSIGN_OPERATOR.as_bytes()),
         raise: names.lookup(in RAISE_OPERATION.as_bytes()),
-    };
+    }
+}
+
+fn balance_of(in p: Program, in names: Names, in types: Types, in world: World) -> u64 {
+    let mut t = tracker(in names, in types);
     let mut unbalanced: u64 = 0;
     let mut first: u32 = 0;
     for fi in 0..p.fn_count() {
         let f = p.function(fi);
-        if !function_balanced(inout t, in p, in types, in names, in world, f) {
+        if let Option::None = function_balance(
+            inout t,
+            in p,
+            in types,
+            in names,
+            in world,
+            f,
+            NO_OBSERVATION,
+        ) {
             if unbalanced == 0 {
                 first = f.name;
             }
@@ -887,6 +1163,60 @@ fn balance_of(in p: Program, in names: Names, in types: Types, in world: World) 
 }
 
 test {
+    // Binding the parent owns both fields. A suspension between their
+    // moves exposes only the second, and omitting it is an imbalance.
+    fn test_projected_owner_at_suspension() -> bool {
+        let mut parts = ChunkSeq::new[Part]();
+        parts.push(Part { parent: 0, name: 10, slot: 1 });
+        parts.push(Part { parent: 0, name: 11, slot: 2 });
+        let mut ops = ChunkSeq::new[SemLinearOp]();
+        access(inout ops, in parts.as_slice(), 0, Access::Bind);
+        access(inout ops, in parts.as_slice(), 1, Access::Consume);
+        ops.push(SemLinearOp::SemObserveLinear);
+        let incomplete = ops.len();
+        access(inout ops, in parts.as_slice(), 2, Access::Consume);
+        let mut blocks = ChunkSeq::new[LinearCfgBlock]();
+        let mut block = LinearCfgBlock {
+            op_start: 0,
+            op_count: ops.len(),
+            succ_start: 0,
+            succ_count: 0,
+            returns: true,
+        };
+        blocks.push(block);
+        let succs = ChunkSeq::new[u64]();
+        let empty = ChunkSeq::new[u32]();
+        let mut observed = ChunkSeq::new[u64]();
+        let ok = match check_and_observe(
+            in blocks.as_slice(),
+            in succs.as_slice(),
+            in ops.as_slice(),
+            3,
+            in empty.as_slice(),
+            in empty.as_slice(),
+            inout observed,
+        ) {
+            LinearIrCheck::LinIrBalanced =>
+                !has(in observed, 0) && !has(in observed, 1) && has(in observed, 2),
+            _ => false,
+        };
+        block.op_count = incomplete;
+        let _ = blocks.try_set(0, block);
+        ok
+            && match verify_semantic_linear_cfg(
+                in blocks.as_slice(),
+                in succs.as_slice(),
+                in ops.as_slice(),
+                3,
+                in empty.as_slice(),
+                in empty.as_slice(),
+            )
+        {
+            LinearIrCheck::LinIrUnbalancedAtReturn(_) => true,
+            _ => false,
+        }
+    }
+
     // Two arms that each consume slot 0 and join at a return, the shape
     // case-of-case distribution leaves; then the second arm keeps it.
     fn test_case_distribution_balances_and_a_dropped_use_does_not() -> bool {

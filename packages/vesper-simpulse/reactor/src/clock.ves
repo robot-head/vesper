@@ -1,0 +1,135 @@
+//! A single running task in the same scheduling kernel that serves the
+//! seeded simulator. A sleep parks it. With no runnable work the next
+//! dispatch advances the clock to the deadline without sleeping the host.
+use @vesper-std/pulse::{Async, Clock};
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_replay,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+    kernel_yield_task,
+};
+
+const SUCCESS: u64 = 0;
+const LATEST: u64 = 18_446_744_073_709_551_615;
+
+pub struct Timeline {
+    kernel: Kernel,
+    journal: ChunkSeq[Ev],
+    task: u64,
+    valid: bool,
+}
+
+fn collect(inout time.{kernel, journal, valid}: Timeline, code: u64) {
+    if code != SUCCESS {
+        time.valid = false;
+        return;
+    }
+    for i in 0..kernel_out_len(in time.kernel) {
+        time.journal.push(kernel_out_at(in time.kernel, i));
+    }
+}
+
+fn dispatch(inout time.{journal, kernel, task, valid}: Timeline) {
+    if !time.valid {
+        return;
+    }
+    let next = kernel_next_task(inout time.kernel);
+    collect(inout time, next.code);
+    if next.task != time.task {
+        time.valid = false;
+    }
+}
+
+fn start(sink kernel: Kernel) -> Timeline {
+    let first = kernel_spawn(inout kernel);
+    let mut time = Timeline {
+        kernel,
+        task: first.value,
+        journal: ChunkSeq::new[Ev](),
+        valid: true,
+    };
+    collect(inout time, first.code);
+    dispatch(inout time);
+    time
+}
+
+impl Timeline {
+    pub fn record(seed: u64) -> Timeline {
+        start(kernel_new(seed))
+    }
+
+    pub fn replay(seed: u64, in journal: Slice[Ev]) -> Timeline {
+        start(kernel_replay(seed, in journal))
+    }
+
+    pub fn now_ns(in self) -> u64 {
+        kernel_now_ns(in self.kernel)
+    }
+
+    fn park(inout self, duration: u64) {
+        if !self.valid {
+            return;
+        }
+        let task = self.task;
+        let room = LATEST -% self.now_ns();
+        let result = if duration == 0 {
+            kernel_yield_task(inout self.kernel, task, true)
+        } else {
+            let delay = if duration > room { room } else { duration };
+            kernel_sleep(inout self.kernel, task, true, delay)
+        };
+        collect(inout self, result.code);
+        dispatch(inout self);
+    }
+
+    /// Verify the final dispatch and the entire journal, including its end.
+    pub fn finish(sink self) -> Result[ChunkSeq[Ev], Unit] {
+        let mut time = self;
+        let task = time.task;
+        let done = kernel_finish(inout time.kernel, task, true);
+        collect(inout time, done.code);
+        if !time.valid
+            || !kernel_is_complete(in time.kernel)
+            || kernel_unconsumed(in time.kernel) != 0
+        {
+            return Result::Err(());
+        }
+        let Timeline { kernel: _, journal, task: _, valid: _ } = time;
+        Result::Ok(sink journal)
+    }
+}
+
+pub fn with_clock[T: mod affine, e: eff](
+    sink clock: Timeline,
+    inout work: fn() -> T eff [Async, Clock, e],
+) -> (T, Timeline) eff [e] {
+    handle Clock state time = clock in {
+        handle Async in {
+            work()
+        } with {
+            return value => value,
+            yield_now(k) => {
+                Clock::sleep_ns(0);
+                k(())
+            },
+        }
+    } with {
+        return (value, time) => (value, time),
+        now_ns(time, k) => k(time.now_ns(), sink time),
+        sleep_ns(duration, time, k) => {
+            let mut active = time;
+            active.park(duration);
+            k((), sink active)
+        },
+    }
+}

@@ -87,6 +87,7 @@ struct X {
     adt_len: ChunkSeq[u64],
     adt_generics: ChunkSeq[u64],
     adt_mode: ChunkSeq[u64],
+    adt_exact: ChunkSeq[u8],
     eff_start: ChunkSeq[u64],
     eff_len: ChunkSeq[u64],
     eff_generics: ChunkSeq[u64],
@@ -799,6 +800,11 @@ fn ty(inout j: J, in b: Slice[u8], in x: X, inout p: u64, gp: u64) {
             }
         } else {
             if a != NONE && word(in x.adt_generics.as_slice(), a) == n {
+                // An exact signature has no structural arity/mode record.
+                // Its consumers need exact signatures as well.
+                if x.adt_exact.try_get(a).unwrap_or(0) != 0 {
+                    j.partial = true;
+                }
                 begin_object(inout j);
                 member(inout j, "kind", "named");
                 key(inout j, "name");
@@ -1442,6 +1448,22 @@ pub fn interface_json(in b: Slice[u8]) -> ChunkSeq[u8] {
     interface_render(in b, in "".as_bytes(), in "".as_bytes(), in "".as_bytes(), false)
 }
 
+// Standalone exports retain their own visibility and heap promises.
+// Retain exact signatures for generic bounds as well as the fallbacks
+// for declarations that cannot be represented structurally.
+pub fn source_with_signatures(in b: Slice[u8], in marks: Slice[u8]) -> ChunkSeq[u8] {
+    let mut signatures = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    while at < marks.len() {
+        let mark = mark_at(in marks, at);
+        if mark.fallback || (mark.signature && !mark.added) {
+            signatures.extend(in marks[at..mark.next]);
+        }
+        at = mark.next;
+    }
+    interface_render(in b, in "".as_bytes(), in "".as_bytes(), in signatures.as_slice(), false)
+}
+
 // Keep the same versioned interface and type environment as emit, filtering
 // its declarations to the names the package resolver exports and their methods.
 pub fn public_interface(in b: Slice[u8], in publics: Slice[u8]) -> ChunkSeq[u8] {
@@ -1569,6 +1591,59 @@ fn put_declaration(
     }
 }
 
+// Find exported types whose schema entry is their exact signature.
+// Propagate through fields until stable, including forward references.
+// The declaration stream starts with the ADTs in index order.
+fn exact_types(
+    inout x: X,
+    in b: Slice[u8],
+    in publics: Slice[u8],
+    public_only: bool,
+    in marks: Slice[u8],
+    in pool: Slice[u8],
+    in starts: ChunkSeq[u64],
+    in lens: ChunkSeq[u64],
+    in at: ChunkSeq[u64],
+) {
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for a in 0..x.adt_start.len() {
+            if x.adt_exact.try_get(a).unwrap_or(0) != 0
+                || (public_only
+                    && !is_export(
+                        in publics,
+                        in "".as_bytes(),
+                        in b,
+                        word(in x.adt_start.as_slice(), a),
+                        word(in x.adt_len.as_slice(), a),
+                    ))
+            {
+                continue;
+            }
+            let start = word(in starts.as_slice(), a);
+            let item = start +% x.pkg_len +% PATH_LENGTH;
+            let end = start +% word(in lens.as_slice(), a);
+            if item > end {
+                continue;
+            }
+            let exact = if let Option::Some(mark) = mark_of(in marks, in pool, item, end -% item) {
+                mark.signature
+            } else if let Option::Some(_) = fallback_of(in marks, in pool, item, end -% item) {
+                let mut probe = writer(false);
+                adt(inout probe, in b, in x, word(in at.as_slice(), a), a);
+                probe.partial
+            } else {
+                false
+            };
+            if exact {
+                let _ = x.adt_exact.try_set(a, 1);
+                changed = true;
+            }
+        }
+    }
+}
+
 fn interface_render(
     in b: Slice[u8],
     in publics: Slice[u8],
@@ -1585,6 +1660,7 @@ fn interface_render(
         adt_len: ChunkSeq::new[u64](),
         adt_generics: ChunkSeq::new[u64](),
         adt_mode: ChunkSeq::new[u64](),
+        adt_exact: ChunkSeq::new[u8](),
         eff_start: ChunkSeq::new[u64](),
         eff_len: ChunkSeq::new[u64](),
         eff_generics: ChunkSeq::new[u64](),
@@ -1597,6 +1673,7 @@ fn interface_render(
         x.adt_len.push(l);
         x.adt_generics.push(num(in b, inout p));
         x.adt_mode.push(num(in b, inout p));
+        x.adt_exact.push(0);
     }
     let effs = num(in b, inout p);
     for _ in 0..effs {
@@ -1661,6 +1738,19 @@ fn interface_render(
             rec = prefix_end +% 1;
         }
         return result;
+    }
+    if !marks.is_empty() {
+        exact_types(
+            inout x,
+            in b,
+            in publics,
+            public_only,
+            in marks,
+            in pool.as_slice(),
+            in starts,
+            in lens,
+            in at,
+        );
     }
     let mut j = writer(true);
     begin_object(inout j);
@@ -1809,17 +1899,16 @@ fn external_types(inout j: J, in b: Slice[u8], in x: X, in publics: Slice[u8]) {
             word(in x.adt_start.as_slice(), a),
             word(in x.adt_len.as_slice(), a),
         );
-        // A builtin type is known to every reader.
-        if !occurs(in id.as_slice(), in package)
-            || dependency_declares(
-                in publics,
-                in "".as_bytes(),
-                in package,
-                in id.as_slice(),
-                0,
-                id.len(),
-            )
-        {
+        // The checker resolves nominal types through these entries,
+        // including the builtins that live under std/core.
+        if dependency_declares(
+            in publics,
+            in "".as_bytes(),
+            in package,
+            in id.as_slice(),
+            0,
+            id.len(),
+        ) {
             continue;
         }
         let mut quoted: ChunkSeq[u8] = ChunkSeq::new[u8]();

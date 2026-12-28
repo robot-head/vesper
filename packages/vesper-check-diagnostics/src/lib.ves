@@ -569,7 +569,6 @@ const TYPE_MISMATCH_CODE: Str = "E0200";
 const NOT_CALLABLE_CODE: Str = "E0206";
 const SITE_AND_CALL_ROWS: u64 = 2;
 const UNCONSUMED_MESSAGE_START: Str = "linear value '";
-const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
 const FROZEN_CODE: Str = "E0313";
@@ -4579,7 +4578,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     let ending = if kind == FINDING_FROZEN {
         FROZEN_MESSAGE_END
     } else if kind == FINDING_UNCONSUMED {
-        UNCONSUMED_MESSAGE_END
+        ck.ctx.names.unconsumed_message(unwind.effect)
     } else if kind == FINDING_BRANCH {
         BRANCH_MESSAGE_END
     } else {
@@ -6713,7 +6712,8 @@ const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
 const TILED_PUSH: Str = "TiledSeq::push";
 const PUSH_METHOD: Str = "push";
 const REALTIME_EFFECT: Str = "Realtime";
-const MISSING_ALLOC: Str = "E0401";
+const UNHANDLED_EFFECT_CODE: Str = "E0401";
+const CAPABILITY_ESCAPE_CODE: Str = "E0403";
 const TILED_ALLOCATION: Str = "unhandled effect 'Alloc' while growing a heap-backed TiledSeq";
 
 // Comments, string literals and ordinary variable names can contain
@@ -6915,7 +6915,7 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
             {
                 let row = new_diag(
                     inout d,
-                    in MISSING_ALLOC.as_bytes(),
+                    in UNHANDLED_EFFECT_CODE.as_bytes(),
                     in TILED_ALLOCATION.as_bytes(),
                     w(call.start),
                     w(call.end),
@@ -8954,7 +8954,17 @@ fn typed_checks(
     }
     let isa_ok = type_rows && invalid_isa_entries(in a) != 0;
     let columns = column_names(in a, inout ck);
-    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
+    if d.unhandled {
+        return reason_text(in REASON_EFFECTS);
+    }
+    if maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
+        // As for generic bounds above, an invalid operation or callback
+        // can leave an open argument in a row such as Scope[T]. Preserve
+        // the errors from the typed call even when the later row check
+        // cannot establish validity without that call's local bounds.
+        if d.rows.len() > collect_end && !diagnostic_past_source(in d, source.len()) {
+            return ChunkSeq::new[u8]();
+        }
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
@@ -9193,7 +9203,10 @@ fn typed_checks(
     let unported = world_check_reason(in source, in a, in ck);
     // Errors already found are reported: a part of the module the checker
     // cannot vet must not let them through.
-    if !unported.is_empty() && !owning_finding(in ck, in unwinds.as_slice()) {
+    if !unported.is_empty()
+        && !owning_finding(in ck, in unwinds.as_slice())
+        && !effect_finding(in d)
+    {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -9201,7 +9214,7 @@ fn typed_checks(
         }
         d.world_pending = reason_text(in unported);
     } else if !unported.is_empty() && d.defer_world && !resolving && !second {
-        // An ownership finding stands without the world checks. Their rows
+        // An ownership or effect finding stands without the world checks. Their rows
         // still follow it where they can be produced.
         d.world_pending = reason_text(in unported);
         d.world_optional = true;
@@ -9211,6 +9224,23 @@ fn typed_checks(
     }
     finish_rows(inout d, in ck, in unwinds, in a, placed_unwinds);
     ChunkSeq::new[u8]()
+}
+
+// View placement in a dependency cannot repair an ill-formed effect
+// row, supply a missing capability or justify erasing its identity.
+// A suspension that discards a linear obligation is also definitive.
+fn effect_finding(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if code_is(in d, row, in CODE_EFFECT)
+            || code_is(in d, row, in UNHANDLED_EFFECT_CODE)
+            || code_is(in d, row, in ABORT_CODE)
+            || code_is(in d, row, in CAPABILITY_ESCAPE_CODE)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the ownership walk found an error that stands whatever the unvetted

@@ -22,7 +22,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-collect::widths::width_source;
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, PULSE_SCHEDULER};
 use @vesper/check-diagnostics::{
     CheckedFields,
     InjectedModule,
@@ -48,7 +48,7 @@ use @vesper/check-diagnostics::match_writes::{
     has_writable_match,
     match_writes_source,
 };
-use @vesper/check-diagnostics::modes_4axis::has_modal;
+use @vesper/check-diagnostics::modes_4axis::{has_modal, has_mode_spec};
 use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::profiles::drop_profile_bounds;
 use @vesper/check-diagnostics::source_contracts::{contract_erased, erase_contracts};
@@ -87,6 +87,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/check-names-packages::load::module_package;
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -167,6 +168,7 @@ use self::front::{
     report_of_colored,
     report_of_mapped,
 };
+use self::lean_client::client_module;
 use super::{
     error_word,
     io_error_text,
@@ -177,7 +179,12 @@ use super::{
     value,
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
-use super::interface::{interface_projections, marked_interface};
+use super::interface::{
+    interface_json,
+    interface_projections,
+    marked_interface,
+    source_with_signatures,
+};
 use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
@@ -984,6 +991,27 @@ pub fn dh_packaged(in s: HostSession) -> bool {
     s.packaged
 }
 
+// The declaration stream alone cannot describe extended callback modes
+// or generic bounds. A qualified arrow uses @ and a generic declaration
+// uses brackets. Check the AST for either form before exporting.
+pub fn dh_source_interface(in s: HostSession, in input: Slice[u8]) -> ChunkSeq[u8] {
+    if !s.expansion.is_empty()
+        || s.source.as_slice().find_byte(b'@').is_some()
+        || s.source.as_slice().find_byte(b'[').is_some()
+    {
+        if let Option::Some(text) = session_text(in s) {
+            if let Option::Some(parsed) = session_ast_mode(in s, in text.as_str(), false) {
+                if has_mode_spec(in parsed) {
+                    let bounded = heap_bounded(in text.as_str(), in parsed, false);
+                    let marks = unrepresented_exports(in parsed, in bounded.as_slice());
+                    return source_with_signatures(in input, in marks.as_slice());
+                }
+            }
+        }
+    }
+    interface_json(in input)
+}
+
 // The interface of the loaded package's own modules under the name `package`,
 // left as the session's text.
 pub fn dh_package_interface(inout s: HostSession, in package: Slice[u8]) -> i64 {
@@ -1621,6 +1649,21 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if generators && s.vsys {
         return declined(inout s, WHY_LEAN_LOWERING_DECLINED);
     }
+    let parsed = if s.packaged && !s.vsys && !generators {
+        if let Option::Some(scheduler) = parsed.names.lookup(in PULSE_SCHEDULER) {
+            let ranges = client_ranges(in s.graph.as_slice());
+            client_module(
+                sink parsed,
+                scheduler.id(),
+                in ranges.as_slice(),
+                in s.root_public.as_slice(),
+            )
+        } else {
+            parsed
+        }
+    } else {
+        parsed
+    };
     // A linear generator's frame holds its owned values in `Option` captures
     // that its `next` takes with a one-armed `match`; the extraction writes the
     // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
@@ -2624,7 +2667,7 @@ pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
     let mut count: u64 = 0;
     put_u64(inout names, 0);
     for _ in 0..modules {
-        let package = read_word(in input, inout at);
+        let package = module_package(read_word(in input, inout at));
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
@@ -2917,6 +2960,23 @@ fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph:
     open = sealed;
 }
 
+// The ranges use the same joined-source offsets as each declaration.
+fn client_ranges(in graph: Slice[u8]) -> ChunkSeq[(u64, u64)] {
+    let bytes = graph_text(in graph, GraphText::PackageRanges);
+    let words = bytes.len() / WORD_BYTES;
+    let mut ranges = ChunkSeq::new[(u64, u64)]();
+    let mut file = 0u64;
+    while file +% PACKAGE_RANGE_WORDS <= words {
+        if word_at(in bytes.as_slice(), file) == ROOT_PACKAGE_INDEX {
+            let lo = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD);
+            let hi = word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD);
+            ranges.push((lo, hi));
+        }
+        file = file +% PACKAGE_RANGE_WORDS;
+    }
+    ranges
+}
+
 // Word `index` of the little-endian words `bytes`.
 fn word_at(in bytes: Slice[u8], index: u64) -> u64 {
     let mut at = index *% WORD_BYTES;
@@ -3014,7 +3074,7 @@ fn graph_text_for(
     put_u64(inout compiler, 0);
     let mut count: u64 = 0;
     for module in 0..modules {
-        let package = read_word(in input, inout at);
+        let package = module_package(read_word(in input, inout at));
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
@@ -3481,22 +3541,24 @@ pub fn dh_typer_check(in s: HostSession) -> bool {
     s.typer_check && !s.packaged && !s.include_tests
 }
 
-// The same before an interface is exported, of a source file or a package:
-// the export reads the declarations once the typer has accepted them.
+// Effect-polymorphic package bodies can need the same Stage 2 check as
+// a build. Export only after the typer accepts the whole graph. A real
+// diagnostic or an unresolved import makes the first check final.
 pub fn dh_typer_interface(in s: HostSession) -> bool {
-    s.typer_check && !s.include_tests
+    (s.typer_check && !s.include_tests) || can_retry_package(in s)
+}
+
+fn can_retry_package(in s: HostSession) -> bool {
+    s.retry_package_check
+    // The retry loads the package by its `path` dependencies.
+    && !s.as_published && s.packaged && !s.include_tests && !s.exclusive
 }
 
 pub fn dh_retry_package_check(in s: HostSession) -> bool {
-    s.retry_package_check
-    // The retry loads the package by its `path` dependencies.
-    && !s.as_published
-        && s.packaged
+    can_retry_package(in s)
         && (s.command == cmd_check()
             || s.command == cmd_jit()
             || (s.command == cmd_run() && dh_writes_objects(in s)))
-        && !s.include_tests
-        && !s.exclusive
 }
 
 // The same for the check before `vesper build`, whose CLI runs the full front
@@ -4604,7 +4666,14 @@ test {
         put_u64(inout graph, 3);
         put_u64(inout graph, 4);
         for i in 0..4 {
-            put_u64(inout graph, if i == 0 { 0 } else { 1 });
+            // A pure root and a private override still belong to their
+            // packages when the lint driver selects files to inspect.
+            let owner = @vesper/check-names-packages::load::module_owner(
+                if i == 0 { 0 } else { 1 },
+                i == 3,
+                i == 0,
+            );
+            put_u64(inout graph, owner);
             put_u64(inout graph, 0);
             put_u64(inout graph, i);
             graph_test_bytes(inout graph, in "module");

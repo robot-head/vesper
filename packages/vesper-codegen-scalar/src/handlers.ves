@@ -14,10 +14,11 @@
 
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader};
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{Names, PULSE_CANCEL};
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
+use @vesper/codegen-calls::instances::contains_function;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use super::{
@@ -36,6 +37,7 @@ use super::blocks::layout;
 use super::body::{
     ALIAS_PAIR_WORDS,
     CALL_ARGS,
+    CALL_ARG_ROOT_OFFSET,
     CALL_ARG_WORDS,
     DATA_HEADER_WORDS,
     DATA_PAIR_WORDS,
@@ -51,11 +53,13 @@ use super::body::{
     OWNED_PARAM_SLOT,
     OWNED_SLOT_SIZE,
     PASS_IN,
+    PASS_INOUT,
     PASS_SINK,
     PLACE_DOT,
     READ_PASS,
     STRING_HEADER_BYTES,
     STRING_SLOT_TREE_WORDS,
+    SessionFrame,
     WRITE_VALUE,
     closure_captured_in,
     dyn_methods,
@@ -135,10 +139,11 @@ const BINDING_WORDS: u64 = 3;
 const BINDING_TARGET: u64 = 2;
 
 // The words `closure_scopes` keeps for a literal: its instruction, the handler
-// stack's depth where it is made, `scope_fn` and `scope_base` there and the
-// length of `bindings` there.
-const CLOSURE_SCOPE_WORDS: u64 = 5;
+// stack's depth, lexical scope and base, number of label bindings
+// in scope, and the graph making the literal.
 const CLOSURE_SCOPE_BINDINGS: u64 = 4;
+const CLOSURE_OWNER: u64 = CLOSURE_SCOPE_BINDINGS +% 1;
+const CLOSURE_SCOPE_WORDS: u64 = CLOSURE_OWNER +% 1;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
@@ -165,6 +170,9 @@ pub const HANDLER_HOME: u64 = 131072;
 const HANDLE_POOL: u64 = 2;
 const HANDLE_ALIASES: u64 = 3;
 const PAIR_WORDS: u64 = 2;
+// Operation patterns end in the state (when present) and continuation.
+const STATE_AND_CONTINUATION: u64 = 2;
+const CONTINUATION_ONLY: u64 = 1;
 // A view row's words before its reads: the parameter word and read count.
 const VIEW_ROW_HEADER_WORDS: u64 = 2;
 // A capture keeps its scalar kind in the low word and its copy size above it.
@@ -625,6 +633,32 @@ fn has(in names: ChunkSeq[u32], a: u64, n: u64, name: u64) -> bool {
     false
 }
 
+// A native instance substitutes a graph's types before the scalar planner
+// sees it. The handler facts, shared by all instances of the same literal,
+// still carry declaration names. Specialize that graph's rows alone.
+pub copy struct HandlerBinding {
+    pub graph: u64,
+    pub parameter: u32,
+    pub argument: u32,
+}
+
+impl HandlerFacts {
+    pub fn specialize(inout self, in c: Ctx, in bindings: Slice[HandlerBinding]) {
+        for binding in bindings {
+            let parameter = c.nmap.try_get(widen_u64(binding.parameter)).unwrap_or(NONE32);
+            let argument = c.nmap.try_get(widen_u64(binding.argument)).unwrap_or(NONE32);
+            for k in 0..self.fn_n.try_get(binding.graph).unwrap_or(0) {
+                let index = self.row_of(binding.graph, k);
+                let mut row = self.row_at(index);
+                if row.nargs == 1 && row.arg == parameter && row.arg != 0 {
+                    row.arg = if argument == NONE32 { 0 } else { argument };
+                    let _ = self.rows.try_set(index, row);
+                }
+            }
+        }
+    }
+}
+
 impl HandlerFacts {
     // The facts row of the `k`-th handler of function `fi`, or NONE64.
     fn row_of(in self, fi: u64, k: u64) -> u64 {
@@ -725,14 +759,15 @@ impl Gen {
                         n = add(n, self.graph_call_count_at(h.body, depth, in env));
                         n = add(n, self.graph_call_count_at(h.ret_graph, depth, in env));
                         for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count_at(
-                                    self.handler_op(add(h.op_a, j)).graph,
-                                    depth,
-                                    in env,
-                                ),
-                            );
+                            let operation = self.handler_op(add(h.op_a, j));
+                            let Option::Some(inner) = self.clause_bindings(
+                                in env,
+                                h,
+                                operation,
+                            ) else {
+                                continue;
+                            };
+                            n = add(n, self.graph_call_count_at(operation.graph, depth, in inner));
                         }
                     }
                 } else if op == Op::Data || op == Op::Write {
@@ -989,10 +1024,15 @@ impl Gen {
                         n = add(n, self.graph_call_count(h.body));
                         n = add(n, self.graph_call_count(h.ret_graph));
                         for j in 0..h.op_n {
-                            n = add(
-                                n,
-                                self.graph_call_count(self.handler_op(add(h.op_a, j)).graph),
-                            );
+                            let operation = self.handler_op(add(h.op_a, j));
+                            let Option::Some(inner) = self.clause_bindings(
+                                in self.fn_env,
+                                h,
+                                operation,
+                            ) else {
+                                continue;
+                            };
+                            n = add(n, self.graph_call_count_at(operation.graph, 0, in inner));
                         }
                     }
                 }
@@ -1124,7 +1164,7 @@ impl Gen {
     }
 
     pub fn note_closure_scope(
-        inout self.{bindings, closure_scopes},
+        inout self.{bindings, closure_scopes, fi},
         x: u64,
         depth: u64,
         scope: u64,
@@ -1136,6 +1176,7 @@ impl Gen {
         self.closure_scopes.push(scope);
         self.closure_scopes.push(base);
         self.closure_scopes.push(bound);
+        self.closure_scopes.push(self.fi);
     }
 
     // The depth of the innermost handler of `effect` with the label `label`,
@@ -1244,11 +1285,21 @@ impl Gen {
     fn row_takes(inout self, fi: u64, entry: u64) -> bool {
         let f = self.program.function(fi);
         if (entry & EFFECT_ENTRY) != 0 {
-            let effect = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK).effect;
+            let h = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
             let row = self.ctx.types.row(function_effects(in self.program, in self.ctx, f));
             for k in 0..widen_u64(row.n) {
-                if self.ctx.types.effect_at(add(widen_u64(row.a), k)).name == effect {
+                let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+                if effect.name != h.effect || effect.label != h.label {
+                    continue;
+                }
+                if h.nargs == 0 {
                     return true;
+                }
+                if effect.n == 1 {
+                    let arg = self.ctx.types.effect_arg(effect, 0);
+                    if self.ctx.types.name(arg) == h.arg {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1283,6 +1334,19 @@ impl Gen {
                     let entry = u64_at(in saved, k);
                     if entry == MASKED_ENTRY {
                         continue;
+                    }
+                    if (entry & EFFECT_ENTRY) != 0 {
+                        let handler = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
+                        if handler.label == 0
+                            && self.ctx.names.spells(handler.effect, in PULSE_CANCEL.as_bytes())
+                            && self.program.pulse_block(
+                                in self.ctx.names,
+                                u64_at(in self.closure_scopes, add(at, CLOSURE_OWNER)),
+                                x,
+                            )
+                        {
+                            continue;
+                        }
                     }
                     let mut captured = self.row_takes(scope, entry);
                     for j in base..depth {
@@ -1332,6 +1396,10 @@ impl Gen {
             return self.handle_refused(HANDLE_NESTED_GRAPH);
         }
         let saved_fi = self.fi;
+        let saved_site = self.site_inst;
+        if self.session_active {
+            self.session_callers.push(SessionFrame { fi: saved_fi, site: saved_site });
+        }
         self.fi = fi;
         let mut outer_scan = super::fn_scan_empty();
         swap(inout outer_scan, inout self.fn_scan);
@@ -1370,6 +1438,10 @@ impl Gen {
         swap(inout outer, inout self.sp);
         swap(inout outer_scan, inout self.fn_scan);
         self.fi = saved_fi;
+        if self.session_active {
+            let _ = self.session_callers.pop();
+            self.site_inst = saved_site;
+        }
         if ok {
             words.push(
                 if self.body_declares_realtime(fi) {
@@ -1847,7 +1919,11 @@ impl Gen {
         } else if r.ret_kind != PATTERN_WILD && r.ret_kind != PATTERN_BIND {
             return false;
         }
-        let tail = if r.stateful { 2 } else { 1 };
+        let tail = if r.stateful {
+            STATE_AND_CONTINUATION
+        } else {
+            CONTINUATION_ONLY
+        };
         for j in 0..r.op_n {
             let op = self.handler_op(add(r.op_a, j));
             if op.graph == NO_GRAPH || op.pat_n < tail {
@@ -1871,6 +1947,25 @@ impl Gen {
         } else {
             NO_LOCAL
         }
+    }
+
+    fn clause_bindings(
+        in self,
+        in env: ChunkSeq[u64],
+        h: HandlerRow,
+        op: HandlerOp,
+    ) -> Option[ChunkSeq[u64]] {
+        clause_env(
+            in self.program,
+            in self.ctx,
+            in self.handlers,
+            in self.inline_by_name,
+            in self.fn_by_name,
+            in self.fn_scan,
+            in env,
+            h,
+            op,
+        )
     }
 
     // The rest of `INST_HANDLE_EFFECT`'s words after the captures (#6683):
@@ -1910,7 +2005,11 @@ impl Gen {
         let ret_base = add(body_base, self.graph_call_count(r.body));
         let mut op_base = add(ret_base, self.graph_call_count(r.ret_graph));
         extra.push(r.op_n);
-        let tail = if r.stateful { 2 } else { 1 };
+        let tail = if r.stateful {
+            STATE_AND_CONTINUATION
+        } else {
+            CONTINUATION_ONLY
+        };
         // Whether a clause keeps frames, and the `return`s of the enclosing
         // function planned before this handler.
         let mut frames = false;
@@ -1931,6 +2030,12 @@ impl Gen {
             );
             let cont_name = self.op_pattern_name(op, op.pat_n -% 1);
             extra.push(cont_name);
+            let Option::Some(bindings) = self.clause_bindings(in self.fn_env, r, op) else {
+                // An unused callback has no literal to inline. Keep the
+                // operation index and an empty length-prefixed plan.
+                extra.push(0);
+                continue;
+            };
             let outer_cont = self.bound_cont;
             self.bound_cont = cont_name;
             let saved_mark = self.saved_conts.len();
@@ -1961,7 +2066,11 @@ impl Gen {
             for p in 0..params {
                 self.clause_binds.push(self.op_pattern_name(op, p));
             }
+            let mut inner = bindings;
+            swap(inout inner, inout self.fn_env);
+            let count = self.graph_call_count(op.graph);
             let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
+            swap(inout inner, inout self.fn_env);
             self.fn_lane = outer_lane;
             self.bound_cont = outer_cont;
             self.framed_cont = outer_framed;
@@ -1979,7 +2088,7 @@ impl Gen {
                 }
                 frames = true;
             }
-            op_base = add(op_base, self.graph_call_count(op.graph));
+            op_base = add(op_base, count);
         }
         // The handled body, with this handler in scope.
         self.hstack.push(
@@ -2197,10 +2306,10 @@ impl Gen {
                         continue;
                     }
                     let nested = self.handler(at);
-                    // A nested handler of the same effect takes the calls
-                    // its body makes, unless `r` has a label a call can
-                    // name it by past that handler.
-                    if ((nested.effect != r.effect || r.label != 0)
+                    // A nested handler hides calls of the same instance.
+                    // A labelled capability can still name the outer one.
+                    let shadows = nested.effect == r.effect && r.label == 0 && nested.arg == r.arg;
+                    if (!shadows
                         && self.operates_in_loop(
                             nested.body,
                             r,
@@ -2590,24 +2699,37 @@ impl Gen {
             return false;
         }
         let op = self.handler_op(add(r.op_a, index));
-        let tail = if r.stateful { 2 } else { 1 };
+        let tail = if r.stateful {
+            STATE_AND_CONTINUATION
+        } else {
+            CONTINUATION_ONLY
+        };
         if nargs != (op.pat_n -% tail) || !effect_word(self.body_lane(i.ty)) {
             return false;
         }
         for k in 0..nargs {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let pass = self.program.op(at);
-            if (pass != PASS_SINK && pass != PASS_IN)
+            if (pass != PASS_SINK && pass != PASS_IN && pass != PASS_INOUT)
                 || !self.body_operand(in h, inc(at), inout ops)
             {
                 return false;
             }
             let ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
-            // A borrowed argument is a value the clause reads where the
-            // caller keeps it. One that owns memory needs the clause to end
-            // at its `resume`, since the resumed computation can free it.
-            if !effect_word(self.body_lane(ty))
-                || (pass == PASS_IN
+            let lane = self.body_lane(ty);
+            // A product read from a place already carries the address of
+            // that projection in the enclosing frame. Lend the address to
+            // the clause. Copying a scalar here would lose a writeback,
+            // and a temporary has no enclosing place to lend.
+            let loan = pass == PASS_INOUT
+                && lane == LANE_PRODUCT
+                && self.program.op(add(at, CALL_ARG_ROOT_OFFSET)) != 0
+                && !contains_function(inout self.ctx.types, in self.ctx.world, ty);
+            // A borrowed value that owns memory has to stay valid until
+            // the clause ends. Resuming its caller can release that memory.
+            if !effect_word(lane)
+                || (pass == PASS_INOUT && !loan)
+                || (pass != PASS_SINK
                     && !self.body_inline_type(ty)
                     && self.resumes_early(add(r.op_a, index)))
             {
@@ -4314,7 +4436,12 @@ fn record_closures_scan(
 ) -> ChunkSeq[u64] {
     let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let i = program.inst(x);
-    if i.op != Op::Call || inline_site_in(in program, in inline, x) != NONE64 {
+    if i.op != Op::Call
+        || inline_site_in(in program, in inline, x) != NONE64
+        || function_named(in fns, program.op(i.a)) == 0
+    {
+        // Operations have no callee definition. Their closures run when
+        // the receiving clause invokes them, under that clause's handlers.
         return found;
     }
     for k in 0..program.op(inc(i.a)) {
@@ -4438,6 +4565,403 @@ fn inline_call_insts(
     );
 }
 
+// A function passed to an effect operation is a value of the performing
+// graph. Its tag and captures go to the clause just like any other operand.
+// Recover its possible callees before numbering the clause's call sites so
+// the request, the plan and the emitter agree on the nested graphs.
+copy struct Callback {
+    effect: u32,
+    label: u32,
+    instance: u32,
+    operation: u32,
+    argument: u64,
+    hidden: bool,
+}
+
+// A typed operation belongs to just one installation. Keep inferred
+// calls in the set and let effect_site reject any ambiguous use.
+fn callback_instance(in program: Program, in ctx: Ctx, i: InstRow, instance: u32) -> bool {
+    if instance == 0 {
+        return true;
+    }
+    let n = program.op(inc(i.a));
+    let after = add(add(i.a, CALL_ARGS), n *% CALL_ARG_WORDS);
+    if program.op(after) != 1 {
+        return true;
+    }
+    let arg = n32(program.op(inc(after)));
+    let ty = ctx.types.node(arg);
+    ty.kind != TyKind::Named || ty.n != 0 || ty.name == instance
+}
+
+fn reads_callback(
+    in program: Program,
+    in ctx: Ctx,
+    in handlers: HandlerFacts,
+    fi: u64,
+    name: u64,
+    depth: u64,
+) -> bool {
+    if fi >= program.fn_count() || depth >= INLINE_DEPTH {
+        return false;
+    }
+    let f = program.function(fi);
+    let mut hk: u64 = 0;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for j in 0..row.ic {
+            let i = program.inst(add(row.i0, j));
+            if i.op == Op::Read
+                && program.op(i.a) == name
+                && i.ty != NONE32
+                && ctx.types.kind(i.ty) == TyKind::Fn
+            {
+                return true;
+            }
+            if i.op == Op::Handle {
+                let h = handlers.row_at(handlers.row_of(fi, hk));
+                hk = inc(hk);
+                if reads_callback(in program, in ctx, in handlers, h.body, name, inc(depth))
+                    || reads_callback(
+                        in program,
+                        in ctx,
+                        in handlers,
+                        h.ret_graph,
+                        name,
+                        inc(depth),
+                    )
+                {
+                    return true;
+                }
+                for k in 0..h.op_n {
+                    let op = handlers.op_at(add(h.op_a, k));
+                    if reads_callback(in program, in ctx, in handlers, op.graph, name, inc(depth)) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Follow the same inline edges as graph_call_insts. A nested handler
+// hides direct calls of the same instance. A passed closure can still
+// capture the outer installation, so keep its targets and let
+// mask_shadowing select the clause. An unknown source invalidates the
+// whole set, never just that alternative.
+fn operation_targets(
+    in program: Program,
+    in ctx: Ctx,
+    in handlers: HandlerFacts,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    fi: u64,
+    in env: ChunkSeq[u64],
+    owner: Callback,
+    depth: u64,
+    inout found: ChunkSeq[u64],
+) -> bool {
+    if fi == NO_GRAPH {
+        return true;
+    }
+    if fi >= program.fn_count() || depth >= INLINE_DEPTH {
+        return false;
+    }
+    let f = program.function(fi);
+    let mut hk: u64 = 0;
+    for bi in 0..f.bc {
+        let row = program.block(add(f.b0, bi));
+        for j in 0..row.ic {
+            let x = add(row.i0, j);
+            let i = program.inst(x);
+            if i.op == Op::Call {
+                let name = n32(program.op(i.a));
+                if name == owner.operation {
+                    if owner.hidden || !callback_instance(in program, in ctx, i, owner.instance) {
+                        continue;
+                    }
+                    if owner.argument >= program.op(inc(i.a)) {
+                        return false;
+                    }
+                    let arg = call_arg_value(in program, i.a, owner.argument);
+                    if !closure_choices(
+                        in program,
+                        in inline,
+                        in fns,
+                        in scan,
+                        fi,
+                        in env,
+                        arg,
+                        0,
+                        inout found,
+                    )
+                        || found.len() > DISPATCH_TARGETS
+                    {
+                        return false;
+                    }
+                } else {
+                    let nested = inline_callee_in(in inline, name);
+                    if nested == NONE64 {
+                        continue;
+                    }
+                    let inner = inner_env_scan(
+                        in program,
+                        in inline,
+                        in fns,
+                        in scan,
+                        fi,
+                        in env,
+                        x,
+                        nested,
+                    );
+                    if !operation_targets(
+                        in program,
+                        in ctx,
+                        in handlers,
+                        in inline,
+                        in fns,
+                        in scan,
+                        nested,
+                        in inner,
+                        owner,
+                        inc(depth),
+                        inout found,
+                    ) {
+                        return false;
+                    }
+                }
+            } else if i.op == Op::Indirect {
+                let targets = indirect_targets_scan(
+                    in program,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in env,
+                    x,
+                );
+                let captures = site_captures_scan(
+                    in program,
+                    in ctx.names,
+                    in inline,
+                    in fns,
+                    in scan,
+                    fi,
+                    in env,
+                    x,
+                );
+                for target in targets.as_slice() {
+                    if target >= CLOSURE_TARGET {
+                        let nested = closure_graph_of(
+                            in program,
+                            in ctx.names,
+                            target -% inc(CLOSURE_TARGET),
+                        );
+                        let mut captured = owner;
+                        captured.hidden = false;
+                        if !operation_targets(
+                            in program,
+                            in ctx,
+                            in handlers,
+                            in inline,
+                            in fns,
+                            in scan,
+                            nested,
+                            in captures,
+                            captured,
+                            inc(depth),
+                            inout found,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            } else if i.op == Op::Handle {
+                let h = handlers.row_at(handlers.row_of(fi, hk));
+                hk = inc(hk);
+                let mut inner = owner;
+                if h.effect == owner.effect && h.label == owner.label && h.arg == owner.instance {
+                    inner.hidden = true;
+                }
+                if !operation_targets(
+                    in program,
+                    in ctx,
+                    in handlers,
+                    in inline,
+                    in fns,
+                    in scan,
+                    h.body,
+                    in env,
+                    inner,
+                    inc(depth),
+                    inout found,
+                ) {
+                    return false;
+                }
+                if !operation_targets(
+                    in program,
+                    in ctx,
+                    in handlers,
+                    in inline,
+                    in fns,
+                    in scan,
+                    h.ret_graph,
+                    in env,
+                    owner,
+                    inc(depth),
+                    inout found,
+                ) {
+                    return false;
+                }
+                for k in 0..h.op_n {
+                    let op = handlers.op_at(add(h.op_a, k));
+                    if !operation_targets(
+                        in program,
+                        in ctx,
+                        in handlers,
+                        in inline,
+                        in fns,
+                        in scan,
+                        op.graph,
+                        in env,
+                        owner,
+                        inc(depth),
+                        inout found,
+                    ) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// A partial set cannot select a callback safely. Discard the entire
+// result if any branch of the handled computation is unknown.
+fn callback_choices(
+    in program: Program,
+    in ctx: Ctx,
+    in handlers: HandlerFacts,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    body: u64,
+    in env: ChunkSeq[u64],
+    owner: Callback,
+) -> Option[ChunkSeq[u64]] {
+    let mut choices = ChunkSeq::with_capacity[u64](DISPATCH_TARGETS +% 1);
+    if operation_targets(
+        in program,
+        in ctx,
+        in handlers,
+        in inline,
+        in fns,
+        in scan,
+        body,
+        in env,
+        owner,
+        0,
+        inout choices,
+    ) {
+        Option::Some(choices)
+    } else {
+        Option::None
+    }
+}
+
+// None only for an operation with no callback sites in a complete
+// search. An unknown source still requires a runtime dispatch plan.
+fn clause_env(
+    in program: Program,
+    in ctx: Ctx,
+    in handlers: HandlerFacts,
+    in inline: ChunkSeq[u64],
+    in fns: ChunkSeq[u64],
+    in scan: FnScan,
+    in env: ChunkSeq[u64],
+    h: HandlerRow,
+    op: HandlerOp,
+) -> Option[ChunkSeq[u64]] {
+    let mut inner = ChunkSeq::new[u64]();
+    let tail = if h.stateful {
+        STATE_AND_CONTINUATION
+    } else {
+        CONTINUATION_ONLY
+    };
+    if op.pat_n > tail {
+        for p in 0..(op.pat_n -% tail) {
+            let at = add(op.pat_a, p *% PAIR_WORDS);
+            if u64_at(in handlers.pats, at) != PATTERN_BIND {
+                continue;
+            }
+            let name = u64_at(in handlers.pats, inc(at));
+            if !reads_callback(in program, in ctx, in handlers, op.graph, name, 0) {
+                continue;
+            }
+            let mut qualified = ChunkSeq::new[u8]();
+            ctx.names.write(h.effect, inout qualified);
+            qualified.extend(in EFFECT_SEPARATOR.as_bytes());
+            ctx.names.write(op.name, inout qualified);
+            let owner = Callback {
+                effect: h.effect,
+                label: h.label,
+                instance: h.arg,
+                operation: ctx.names.lookup(in qualified.as_slice()),
+                argument: p,
+                hidden: false,
+            };
+            let Option::Some(choices) = callback_choices(
+                in program,
+                in ctx,
+                in handlers,
+                in inline,
+                in fns,
+                in scan,
+                h.body,
+                in env,
+                owner,
+            ) else {
+                inner.push(name);
+                inner.push(RUN_TIME_CHOICE);
+                continue;
+            };
+            if choices.is_empty() {
+                return Option::None;
+            }
+            if choices.len() != 1 {
+                inner.push(name);
+                inner.push(RUN_TIME_CHOICE);
+            }
+            for choice in choices.as_slice() {
+                inner.push(name);
+                inner.push(choice);
+            }
+        }
+    }
+    for k in 0..env.len() / ENV_PAIR_WORDS {
+        let at = k *% ENV_PAIR_WORDS;
+        let name = u64_at(in env, at);
+        let mut shadowed = false;
+        for p in 0..op.pat_n {
+            let pos = add(op.pat_a, p *% PAIR_WORDS);
+            if u64_at(in handlers.pats, pos) == PATTERN_BIND
+                && u64_at(in handlers.pats, inc(pos)) == name
+            {
+                shadowed = true;
+                break;
+            }
+        }
+        if !shadowed {
+            inner.push(name);
+            inner.push(u64_at(in env, inc(at)));
+        }
+    }
+    Option::Some(inner)
+}
+
 // `native::handle_calls`: the calls of handler row `r`'s handled body,
 // `return` clause and operation clauses, in that order.
 fn handle_call_insts(
@@ -4487,6 +5011,20 @@ fn handle_call_insts(
         inout r#out,
     );
     for j in 0..h.op_n {
+        let operation = handlers.op_at(add(h.op_a, j));
+        let Option::Some(inner) = clause_env(
+            in program,
+            in ctx,
+            in handlers,
+            in inline,
+            in fns,
+            in scan,
+            in env,
+            h,
+            operation,
+        ) else {
+            continue;
+        };
         graph_call_insts(
             in program,
             in ctx,
@@ -4495,9 +5033,9 @@ fn handle_call_insts(
             in inline,
             in fns,
             in scan,
-            handlers.op_at(add(h.op_a, j)).graph,
+            operation.graph,
             depth,
-            in env,
+            in inner,
             parent,
             inout r#out,
         );

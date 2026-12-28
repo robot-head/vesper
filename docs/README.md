@@ -9,6 +9,7 @@ rather than repeat it.
 ## Workflows
 
 - [Build and test with Bazel](bazel.md)
+- [Run, simulate and inspect Pulse fibers](pulse.md)
 - [CI platform lanes](ci-platforms.md)
 - [Interface comparison and offline package resolution](package-workflows.md)
 - [Local CAS commands](cas-workflows.md)

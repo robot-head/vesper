@@ -1,0 +1,254 @@
+//! Lexical capabilities for cooperative fibers. A yield, a timer and a
+//! completion each resume exactly once. A checkpoint is the only boundary
+//! here at which a handler may abandon its continuation.
+pub use @vesper-std/core::pulse::{Cancel, Timeout};
+use @vesper-std/core::pulse::Pulse as Pair;
+pub use self::frame::FrameWriter;
+pub use self::oneshot::{LinearRx, LinearTx};
+use self::oneshot::oneshot;
+pub use self::storage::{
+    CommitReceipt,
+    InFlightRead,
+    ReadTarget,
+    ReadTicket,
+    Storage,
+    WriteTxn,
+    begin_txn,
+    submit_read,
+};
+pub use @vesper/ffi::PinnedBuf;
+
+pub linear effect Async {
+    fn yield_now();
+}
+
+pub linear effect Clock {
+    fn now_ns() -> u64;
+    fn sleep_ns(duration_ns: u64);
+}
+
+pub copy struct IoError {
+    pub code: u32,
+}
+
+pub const MAX_TRANSFER: u64 = 4_294_967_295;
+pub const BUFFER_TOO_LONG: u32 = 1_000_008;
+
+// These are capabilities passed to a handler. Only the handler knows what
+// the numbers designate. They may be simulated endpoints or host handles.
+pub affine struct TcpListener {
+    pub file: u64,
+}
+
+pub affine struct TcpStream {
+    pub file: u64,
+}
+
+/// A stream lends this field to the handler for the duration of one
+/// operation. The allocation stays put even if the enclosing header moves.
+pub linear struct ByteSlice {
+    pub bytes: PinnedBuf[u8],
+}
+
+impl ByteSlice {
+    pub fn new(sink bytes: ChunkSeq[u8]) -> ByteSlice {
+        ByteSlice { bytes: PinnedBuf::pin(sink bytes) }
+    }
+
+    pub fn into_seq(sink self) -> ChunkSeq[u8] {
+        let ByteSlice { bytes } = self;
+        bytes.into_seq()
+    }
+}
+
+pub linear effect Net {
+    fn accept(in listener: TcpListener) -> Result[TcpStream, IoError];
+    fn read_some(inout stream: TcpStream, inout buf: ByteSlice) -> Result[u32, IoError];
+    fn write_all(inout stream: TcpStream, in buf: ByteSlice) -> Result[Unit, IoError];
+    fn close(sink stream: TcpStream) -> Result[Unit, IoError];
+}
+
+// Scope::spawn_scoped[T] requests a handler for children returning T.
+// The row eff [Scope] collects explicit requests and those forwarded
+// by named functions with known child types. A polymorphic caller can
+// also name the instance directly as Scope[T].
+pub linear effect Scope[T: mod copy] {
+    fn spawn_scoped(sink child: fn @linear + portable() -> T eff [Async, Cancel]) -> JoinHandle[T];
+}
+
+pub linear struct JoinHandle[T: mod linear] {
+    value: T,
+}
+
+impl [T: mod linear] JoinHandle[T] {
+    pub fn join(sink self) -> T {
+        let JoinHandle { value } = self;
+        value
+    }
+}
+
+pub affine struct Nursery {
+    worker: u64,
+}
+
+impl Nursery {
+    // The in-order schedule also works on targets without a thread pool.
+    // The handle, including a linear child result, must be joined before
+    // the enclosing affine body can return.
+    pub fn spawn[T: mod linear + portable, e: eff](
+        in self,
+        sink child: fn @linear + portable() -> T eff [e],
+    ) -> JoinHandle[T] eff [e] {
+        JoinHandle { value: child() }
+    }
+
+    pub fn spawn_local[T: mod linear, e: eff](
+        in self,
+        sink child: fn @linear() -> T eff [e],
+    ) -> JoinHandle[T] eff [e] {
+        JoinHandle { value: child() }
+    }
+
+    // Lend both capture sets in one call so the projection checker sees
+    // the sibling accesses together. Native Pulse can run this pair on
+    // separate threads. Both children are joined before either borrow ends.
+    pub fn spawn_pair[A: mod linear + portable, B: mod linear + portable, e: eff](
+        in self,
+        in first: fn @portable() -> A eff [e],
+        in second: fn @portable() -> B eff [e],
+    ) -> (JoinHandle[A], JoinHandle[B]) eff [e] {
+        let (a, b) = Pair::scope(in first, in second);
+        (JoinHandle { value: a }, JoinHandle { value: b })
+    }
+}
+
+const RACE_OPEN: u64 = 0;
+const RACE_WON: u64 = 1;
+
+fn candidate[T: mod affine + portable, e: eff](
+    in winner: Atomic[u64],
+    in task: fn @portable() -> Option[T] eff [Cancel, e],
+) -> Option[T] eff [e] {
+    let answer = handle Cancel in {
+        Cancel::check();
+        task()
+    } with {
+        return value => value,
+        check(k) => if winner.load(MemoryOrder::Acquire) == RACE_OPEN {
+            k(())
+        } else {
+            Option::None
+        },
+    };
+    match answer {
+        Option::Some(value) =>
+            match winner.compare_exchange(
+                RACE_OPEN,
+                RACE_WON,
+                MemoryOrder::AcqRel,
+                MemoryOrder::Acquire,
+            )
+        {
+            Result::Ok(_) => Option::Some(value),
+            Result::Err(_) => Option::None,
+        },
+        Option::None => Option::None,
+    }
+}
+
+pub struct Pulse {}
+
+impl Pulse {
+    pub fn scope[T: mod affine, e: eff](inout body: fn(inout Nursery) -> T eff [e]) -> T eff [e] {
+        let mut nursery = Nursery { worker: 0 };
+        body(inout nursery)
+    }
+
+    /// Install a nursery for explicit Scope operations. A linear spawn
+    /// always produces a handle. A child checkpoint cannot abandon that
+    /// obligation, so this installation defers cancellation to the parent.
+    pub fn with_scope[T: mod copy, A: mod affine, e: eff](
+        inout body: fn() -> A eff [Scope[T], e],
+    ) -> A eff [Async, e] {
+        handle Scope[T] in {
+            body()
+        } with {
+            return value => value,
+            spawn_scoped(child, k) => {
+                let value = handle Cancel in {
+                    child()
+                } with {
+                    return value => value,
+                    check(next) => next(()),
+                };
+                let job = JoinHandle { value };
+                k(sink job)
+            },
+        }
+    }
+
+    pub fn linear_oneshot[T: mod affine + portable + unordered]() -> (LinearTx[T], LinearRx[T]) {
+        oneshot[T]()
+    }
+
+    // Expiration takes effect at a checkpoint or at return. A pending
+    // linear operation always reaches its handler first.
+    pub fn timeout[T: mod affine, e: eff](
+        duration_ns: u64,
+        inout task: fn() -> T eff [Cancel, Clock, e],
+    ) -> Result[T, Timeout] eff [Cancel, Clock, e] {
+        Cancel::check();
+        if duration_ns == 0 {
+            return Result::Err(Timeout {});
+        }
+        let start = Clock::now_ns();
+        handle Cancel in {
+            let value = task();
+            Cancel::check();
+            value
+        } with {
+            return value => Result::Ok(value),
+            check(resume) => {
+                if Clock::now_ns() -% start >= duration_ns {
+                    Result::Err(Timeout {})
+                } else {
+                    Cancel::check();
+                    resume(())
+                }
+            },
+        }
+    }
+
+    // The winner is the first task to publish Some. A losing task
+    // finishes its current linear operation and stops at its next check.
+    // Both arms join before any captured storage returns to the caller.
+    pub fn race[T: mod affine + portable, e: eff](
+        in first: fn @portable() -> Option[T] eff [Cancel, e],
+        in second: fn @portable() -> Option[T] eff [Cancel, e],
+    ) -> Option[T] eff [Cancel, e] {
+        Cancel::check();
+        let winner = Atomic::new(RACE_OPEN);
+        let (left, right) = Pair::scope(
+            || candidate(in winner, in first),
+            || candidate(in winner, in second),
+        );
+        match left {
+            Option::Some(v) => Option::Some(v),
+            Option::None => right,
+        }
+    }
+}
+
+test {
+    fn test_park_with_join() -> bool {
+        let mut n = Nursery { worker: 0 };
+        let child = n.spawn(|| 42u64);
+        handle Async in {
+            Async::yield_now();
+        } with {
+            return v => v,
+            yield_now(k) => k(()),
+        };
+        child.join() == 42
+    }
+}

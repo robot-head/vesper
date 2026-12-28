@@ -122,17 +122,31 @@ const SHOWN_WORD_BYTES: u64 = 8;
 // What follows the range in a published diagnostic.
 const DIAGNOSTIC_TAIL: Str = ",\"severity\":1,\"source\":\"vesper\"}";
 
-pub struct PackageChecks {
+// A frame can record a notification during either replay or a live session.
+// Only the live loop owns the child process and its queue.
+pub struct PackageNotes {
     // Set by the live loop for a client that did not ask for one-file checks.
     pub enabled: bool,
-    // The client's negotiated capabilities (`session_flags`).
-    pub flags: u64,
     // The document notification the loop has still to route: the document's
     // URI, and the one-file params to publish if no package holds it.
     pub noted_uri: ChunkSeq[u8],
     pub noted_params: ChunkSeq[u8],
     // The document a close just dropped.
     pub closed_uri: ChunkSeq[u8],
+}
+
+pub fn package_notes() -> PackageNotes {
+    PackageNotes {
+        enabled: false,
+        noted_uri: ChunkSeq::new[u8](),
+        noted_params: ChunkSeq::new[u8](),
+        closed_uri: ChunkSeq::new[u8](),
+    }
+}
+
+pub struct PackageChecks {
+    // The client's negotiated capabilities (`session_flags`).
+    pub flags: u64,
     // The package roots waiting for a check, as records with empty values.
     queue: ChunkSeq[u8],
     // When the first of them may start.
@@ -164,11 +178,7 @@ pub struct PackageChecks {
 
 pub fn package_checks() -> PackageChecks {
     PackageChecks {
-        enabled: false,
         flags: 0,
-        noted_uri: ChunkSeq::new[u8](),
-        noted_params: ChunkSeq::new[u8](),
-        closed_uri: ChunkSeq::new[u8](),
         queue: ChunkSeq::new[u8](),
         due: 0,
         running: ChunkSeq::new[ProcChild](),
@@ -377,7 +387,6 @@ fn unavailable(in params: Slice[u8]) -> bool {
 fn note_loose(
     inout checks.{
         loose,
-        noted_params,
         queue,
         running,
         running_root,
@@ -387,9 +396,10 @@ fn note_loose(
     }: PackageChecks,
     in docs: Documents,
     in uri: Slice[u8],
+    in params: Slice[u8],
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
     let mut text = ChunkSeq::new[u8]();
-    if unavailable(in checks.noted_params.as_slice())
+    if unavailable(in params)
         && open_document(in docs, in uri, inout text).is_some()
     {
         if let Option::Some(file) = loose_file(in uri) {
@@ -415,14 +425,18 @@ fn now_millis() -> u64 eff [Ffi[StdProcess]] {
     monotonic_millis().unwrap_or(0)
 }
 
-// Stops the running check and returns its package to the queue.
-fn cancel(inout checks.{running, running_root, queue}: PackageChecks) eff [Ffi[StdProcess]] {
-    let Option::Some(taken) = checks.running.pop() else {
-        return;
-    };
+fn stop_child(sink taken: ProcChild) eff [Ffi[StdProcess]] {
     let mut child = taken;
     let _ = kill_tree(inout child);
     release(sink child);
+}
+
+// Stops the running check and returns its package to the queue.
+fn cancel(inout checks.{running, running_root, queue}: PackageChecks) eff [Ffi[StdProcess]] {
+    match checks.running.pop() {
+        Option::None => return,
+        Option::Some(child) => stop_child(sink child),
+    }
     mirror_set(inout checks.queue, in checks.running_root.as_slice(), in "".as_bytes());
     checks.running_root.clear();
 }
@@ -515,8 +529,6 @@ pub fn route_change(
         running,
         running_input,
         running_root,
-        noted_uri,
-        noted_params,
         reported,
         unparsed,
         declined,
@@ -524,16 +536,17 @@ pub fn route_change(
         loose,
         settled
     }: PackageChecks,
+    in notes: PackageNotes,
     in docs: Documents,
     parse_failed: bool,
     passed: bool,
     inout outbox: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
-    if checks.noted_uri.is_empty() {
+    if notes.noted_uri.is_empty() {
         return false;
     }
-    let uri = copy_of(in checks.noted_uri.as_slice());
-    note_loose(inout checks, in docs, in uri.as_slice());
+    let uri = copy_of(in notes.noted_uri.as_slice());
+    note_loose(inout checks, in docs, in uri.as_slice(), in notes.noted_params.as_slice());
     let members = open_members(in docs, in checks.loose.as_slice());
     let mut found = ChunkSeq::new[u8]();
     if !member_root(in members.as_slice(), in uri.as_slice(), inout found) {
@@ -556,7 +569,7 @@ pub fn route_change(
             in checks.loose.as_slice(),
         )
     {
-        republish(inout checks, in docs, in members.as_slice(), inout outbox);
+        republish(inout checks, in notes, in docs, in members.as_slice(), inout outbox);
         return true;
     }
     // A loose document's file is checked because the one-file answer says
@@ -578,7 +591,7 @@ pub fn route_change(
         || book_has(in checks.declined.as_slice(), in found.as_slice())
         || (passed && !book_has(in checks.reported.as_slice(), in uri.as_slice()))
     {
-        mirror_set(inout outbox, in uri.as_slice(), in checks.noted_params.as_slice());
+        mirror_set(inout outbox, in uri.as_slice(), in notes.noted_params.as_slice());
     } else if mended {
         // The syntax error on the client is gone.
         withdraw_all(in docs, in uri.as_slice(), inout outbox);
@@ -991,7 +1004,8 @@ fn records(in book: Slice[u8]) -> u64 {
 // answers are of the new texts.
 @allow(demote_alloc_to_region)
 fn republish(
-    inout checks.{settled, shown, unparsed, noted_uri, noted_params}: PackageChecks,
+    inout checks.{settled, shown, unparsed}: PackageChecks,
+    in notes: PackageNotes,
     in docs: Documents,
     in members: Slice[u8],
     inout outbox: ChunkSeq[u8],
@@ -1013,14 +1027,14 @@ fn republish(
         if !member_root(in record[input_at..record.len()], in uri.as_slice(), inout old) {
             continue;
         }
-        let noted = checks.noted_uri.as_slice().eq(in uri.as_slice());
+        let noted = notes.noted_uri.as_slice().eq(in uri.as_slice());
         if !noted && old.as_slice().eq(in text.as_slice()) {
             continue;
         }
         // A syntax error keeps its one-file answer.
         if book_has(in checks.unparsed.as_slice(), in uri.as_slice()) {
             if noted {
-                mirror_set(inout outbox, in uri.as_slice(), in checks.noted_params.as_slice());
+                mirror_set(inout outbox, in uri.as_slice(), in notes.noted_params.as_slice());
             }
             continue;
         }
@@ -1096,7 +1110,6 @@ fn recheck_open(
 @allow(demote_alloc_to_region)
 pub fn route_close(
     inout checks.{
-        closed_uri,
         due,
         queue,
         reported,
@@ -1108,14 +1121,15 @@ pub fn route_close(
         loose,
         settled
     }: PackageChecks,
+    inout closed_uri: ChunkSeq[u8],
     in docs: Documents,
     inout outbox: ChunkSeq[u8],
 ) eff [Ffi[StdFs], Ffi[StdProcess]] {
-    if checks.closed_uri.is_empty() {
+    if closed_uri.is_empty() {
         return;
     }
-    let uri = copy_of(in checks.closed_uri.as_slice());
-    checks.closed_uri.clear();
+    let uri = copy_of(in closed_uri.as_slice());
+    closed_uri.clear();
     // The close withdrew the document's own diagnostics.
     mirror_forget(inout checks.reported, in uri.as_slice());
     mirror_forget(inout checks.unparsed, in uri.as_slice());
@@ -1171,53 +1185,67 @@ pub fn wait_millis(in checks: PackageChecks) -> i64 eff [Ffi[StdProcess]] {
     }
 }
 
-// Ends the running check, if any.
-pub fn stop(inout checks.{queue, running, running_root}: PackageChecks) eff [Ffi[StdProcess]] {
-    cancel(inout checks);
-    checks.queue.clear();
+// Consume the session's linear owner even when no check has started.
+pub fn stop(sink checks: PackageChecks) eff [Ffi[StdProcess]] {
+    let PackageChecks { running, .. } = checks;
+    let mut running = running;
+    loop {
+        match running.pop() {
+            Option::Some(child) => stop_child(sink child),
+            Option::None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink running);
+    } with {
+        return unit => unit,
+        raise(_, _) => (),
+    }
 }
 
 // Takes a finished check's report, or starts the next queued one.
 pub fn advance(inout checks: PackageChecks, in docs: Documents, inout outbox: ChunkSeq[u8])
     eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    if let Option::Some(taken) = checks.running.pop() {
-        let mut child = taken;
-        match wait_timeout(inout child, 0) {
-            Result::Ok(Option::Some(status)) => {
-                let report = stdout(in child);
-                release(sink child);
-                let root_dir = copy_of(in checks.running_root.as_slice());
-                checks.running_root.clear();
-                finish(
-                    inout checks,
-                    in docs,
-                    in root_dir.as_slice(),
-                    in checks.loose.as_slice(),
-                    checks.flags,
-                    in checks.unparsed.as_slice(),
-                    status.exited && status.code == 0,
-                    in checks.running_input.as_slice(),
-                    in report.as_slice(),
-                    inout outbox,
-                );
-            },
-            Result::Ok(Option::None) => checks.running.push(sink child),
-            Result::Err(_) => {
-                let _ = kill_tree(inout child);
-                release(sink child);
-                let root_dir = copy_of(in checks.running_root.as_slice());
-                checks.running_root.clear();
-                unanswered(
-                    inout checks,
-                    in docs,
-                    in root_dir.as_slice(),
-                    in checks.loose.as_slice(),
-                    checks.flags,
-                    inout outbox,
-                );
-            },
-        }
-        return;
+    match checks.running.pop() {
+        Option::None => {},
+        Option::Some(taken) => {
+            let mut child = taken;
+            match wait_timeout(inout child, 0) {
+                Result::Ok(Option::Some(status)) => {
+                    let report = stdout(in child);
+                    release(sink child);
+                    let root_dir = copy_of(in checks.running_root.as_slice());
+                    checks.running_root.clear();
+                    finish(
+                        inout checks,
+                        in docs,
+                        in root_dir.as_slice(),
+                        in checks.loose.as_slice(),
+                        checks.flags,
+                        in checks.unparsed.as_slice(),
+                        status.exited && status.code == 0,
+                        in checks.running_input.as_slice(),
+                        in report.as_slice(),
+                        inout outbox,
+                    );
+                },
+                Result::Ok(Option::None) => checks.running.push(sink child),
+                Result::Err(_) => {
+                    stop_child(sink child);
+                    let root_dir = copy_of(in checks.running_root.as_slice());
+                    checks.running_root.clear();
+                    unanswered(
+                        inout checks,
+                        in docs,
+                        in root_dir.as_slice(),
+                        in checks.loose.as_slice(),
+                        checks.flags,
+                        inout outbox,
+                    );
+                },
+            }
+            return;
+        },
     }
     if checks.queue.is_empty() || now_millis() < checks.due {
         return;
@@ -1313,10 +1341,10 @@ fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]
     );
     process_group(inout command);
     capture_limit(inout command, MAX_REPORT_BYTES);
-    let Result::Ok(spawned) = spawn(sink command) else {
-        return false;
+    let mut child = match spawn(sink command) {
+        Result::Ok(started) => started,
+        Result::Err(_) => return false,
     };
-    let mut child = spawned;
     if !buffers.is_empty() {
         let mut sent: u64 = 0;
         while sent < buffers.len() {
@@ -1334,8 +1362,7 @@ fn start(inout checks: PackageChecks, in docs: Documents, in root_dir: Slice[u8]
         }
         close_input(inout child);
         if sent < buffers.len() {
-            let _ = kill_tree(inout child);
-            release(sink child);
+            stop_child(sink child);
             return false;
         }
     }

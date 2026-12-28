@@ -512,10 +512,15 @@ enum ProjectionError: _ {
     LiveSequenceView = 17,
     SelfExtension = 18,
     BorrowedMove = 19,
+    PulseProtocol = 20,
+    ScopeResult = 21,
+    ScopeChild = 22,
+    NurseryMove = 23,
 }
 
 copy struct ProjectionFault {
-    span: Ex,
+    start: u64,
+    end: u64,
     kind: u8,
 }
 
@@ -1221,6 +1226,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
         let dt = default_type(inout tc.types, ty);
         let (adt, vi, vars) = ctor_info(inout tc, n32(p.a), dt);
         if adt != NONE32 {
+            check_protocol(inout tc, tc.world.adt(adt).name, p.s0, p.s1);
             let v = tc.world.variant(vi);
             for i in 0..p.n {
                 let fnm = n32(u64_at(in a.pxs, p.b +% (i *% 2)));
@@ -3594,7 +3600,22 @@ fn projection_param(in tc: Tc, root: u32) -> u64 {
 
 fn projection_fault(inout tc.{projection_fault}: Tc, span: Ex, kind: u8) {
     if tc.projection_fault.is_none() {
-        tc.projection_fault = Option::Some(ProjectionFault { span, kind });
+        tc.projection_fault = Option::Some(ProjectionFault { start: span.s0, end: span.s1, kind });
+    }
+}
+
+fn check_protocol(
+    inout tc.{projection_fault, names, cur_fn}: Tc,
+    owner: u32,
+    start: u64,
+    end: u64,
+) {
+    if tc.projection_fault.is_none() && tc.names.private_pulse(owner, tc.cur_fn) {
+        tc.projection_fault = Option::Some(ProjectionFault {
+            start,
+            end,
+            kind: ProjectionError::PulseProtocol,
+        });
     }
 }
 
@@ -4424,7 +4445,100 @@ pub fn record_stream_argument(
 }
 
 use self::linear::{final_return, scope_declaration};
-use @vesper/check-data::names::{PULSE_ARMS, PULSE_CANCEL, PULSE_SCOPE, PULSE_TIMEOUT, PULSE_TIMER};
+use @vesper/check-data::names::{
+    PULSE_ARMS,
+    PULSE_CANCEL,
+    PULSE_NURSERY,
+    PULSE_NURSERY_TYPE,
+    PULSE_PRIVATE,
+    PULSE_SCHEDULER,
+    PULSE_SCOPE,
+    PULSE_TIMEOUT,
+    PULSE_TIMER,
+    PULSE_WITH_SCOPE,
+};
+
+// The nursery closes before its result reaches the parent. Check the
+// instantiated result before scope inlining can erase the call boundary.
+fn check_nursery_result(inout tc: Tc, in a: Ast, name: u32, site: Ex, ty: u32) {
+    if !tc.names.is_instance(name, in PULSE_NURSERY)
+        && !tc.names.is_instance(name, in PULSE_WITH_SCOPE)
+    {
+        return;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    if mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Linear {
+        projection_fault(inout tc, site, ProjectionError::ScopeResult);
+    } else if tc.names.spells(tc.types.name(ty), in PULSE_NURSERY_TYPE.as_bytes()) {
+        projection_fault(inout tc, site, ProjectionError::NurseryMove);
+    }
+}
+
+// A callback can declare a child result even when this function never
+// calls it. Check each use in the enclosing function's generic bounds.
+fn invalid_scope_type(in tc: Tc, ty: u32, scheduler: u32, in bounds: Bounds) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = tc.types.node(ty);
+    if node.kind == TyKind::Fn && invalid_scope_type(in tc, node.r, scheduler, in bounds) {
+        return true;
+    }
+    if (node.kind == TyKind::Fn || node.kind == TyKind::Row)
+        && invalid_scope_row(in tc, node.r2, scheduler, in bounds)
+    {
+        return true;
+    }
+    for i in 0..tc.types.arity(ty) {
+        if invalid_scope_type(in tc, tc.types.arg(ty, i), scheduler, in bounds) {
+            return true;
+        }
+    }
+    false
+}
+
+fn invalid_scope_row(in tc: Tc, row_id: u32, scheduler: u32, in bounds: Bounds) -> bool {
+    if row_id == NONE32 || row_id == tc.types.empty_row {
+        return false;
+    }
+    let row = tc.types.row(row_id);
+    for i in 0..w(row.n) {
+        let effect = tc.types.effect_at(w(row.a) +% i);
+        for j in 0..w(effect.n) {
+            let ty = tc.types.effect_arg(effect, j);
+            if effect.name == scheduler
+                && mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) != TyMode::Copy
+            {
+                return true;
+            }
+            if invalid_scope_type(in tc, ty, scheduler, in bounds) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn check_scope_row(inout tc: Tc, in a: Ast, f: FnR) {
+    let scheduler = tc.names.lookup(in PULSE_SCHEDULER.as_bytes());
+    if scheduler == NONE32 {
+        return;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    if invalid_scope_row(in tc, f.effects, scheduler, in bounds)
+        || invalid_scope_type(in tc, f.result, scheduler, in bounds)
+    {
+        projection_fault(inout tc, a.ex(f.body), ProjectionError::ScopeChild);
+        return;
+    }
+    for i in 0..f.param_count {
+        let param = a.param(f.param_start +% i);
+        if invalid_scope_type(in tc, param.ty, scheduler, in bounds) {
+            projection_fault(inout tc, a.ex(f.body), ProjectionError::ScopeChild);
+            return;
+        }
+    }
+}
 
 const TIMEOUT_ARGS: u64 = 2;
 const TIMEOUT_TASK: u64 = 1;
@@ -4657,6 +4771,119 @@ fn record_unpack(inout tc.{names, spans, types, world.k.option}: Tc, pm: Pm, at:
         && is_packed_args(in tc.types, in tc.names, at)
     {
         tc.spans.push(SpanRow { start: e.s0 +% UNPACK_ROW, end: e.s1, ty: at });
+    }
+}
+
+// An unannotated literal receives the callback's contextual row. A
+// residual row bound to its own tail from that hint is not a parameter
+// of the caller. Close only that tail for instance selection. Forward
+// a real caller row variable and retain every fixed effect.
+fn scope_instance_argument(inout types: Types, in a: Ast, caller_name: u32, arg: Pair) -> Pair {
+    let ty = types.node(arg.ty);
+    if ty.kind != TyKind::Row || types.row(ty.r2).tail != arg.name +% 1 {
+        return arg;
+    }
+    if let Option::Some(caller) = find_fn(in a, caller_name) {
+        for i in 0..caller.generic_count {
+            if let Option::Some(g) = a.gens.try_get(caller.generic_start +% i) {
+                if g.is_row && g.name == arg.name {
+                    return arg;
+                }
+            }
+        }
+    }
+    let empty = types.empty_row;
+    let mut closed = vars_new();
+    closed.set(arg.name, types.row_type(empty));
+    let actual = substitute(inout types, arg.ty, in closed);
+    Pair { name: arg.name, ty: actual }
+}
+
+// A callback's fixed row can be the only mention of a type parameter.
+// A direct call inside a literal supplies a named instance before the
+// contextual type would replace that parameter with Infer. Do not bind
+// through another handler, a shadowed name or an ambiguous instance.
+fn callback_instance(inout tc: Tc, in a: Ast, call: Ex, effect: u32) -> u32 {
+    if call.kind != X_CALL || call.x != 0 {
+        return NONE32;
+    }
+    let callee = a.ex(call.a);
+    if callee.kind != X_NAME || sequence_binding(in tc, callee) != NONE64 {
+        return NONE32;
+    }
+    let name = n32(callee.a);
+    let fi = a.fn_index(name);
+    if fi == NONE64 {
+        if call.m == 1 {
+            if let Option::Some((decl, _)) = find_eop(in a, inout tc.names, name) {
+                if decl.name == effect && decl.generic_count == 1 {
+                    return call_type_argument(inout tc, in a, call, 0);
+                }
+            }
+        }
+        return NONE32;
+    }
+    let f = a.function(fi);
+    if f.generic_count != 0 || f.effects == NONE32 {
+        return NONE32;
+    }
+    let row = tc.types.row(f.effects);
+    let mut found = NONE32;
+    for j in 0..w(row.n) {
+        let op = tc.types.effect_at(w(row.a) +% j);
+        if op.name == effect && op.n == 1 && op.label == 0 {
+            if found != NONE32 {
+                return NONE32;
+            }
+            found = tc.types.effect_arg(op, 0);
+        }
+    }
+    found
+}
+
+fn bind_callback_instances(
+    inout tc: Tc,
+    in a: Ast,
+    literal: Ex,
+    formal: u32,
+    in gnames: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    if literal.kind != X_CLOSURE
+        || literal.n != 0
+        || literal.c == NONE64
+        || tc.types.kind(formal) != TyKind::Fn
+    {
+        return;
+    }
+    let signature = tc.types.node(formal);
+    if signature.r2 == NONE32 {
+        return;
+    }
+    let row = tc.types.row(signature.r2);
+    for i in 0..w(row.n) {
+        let head = tc.types.effect_at(w(row.a) +% i);
+        if head.n != 1 || head.label != 0 {
+            continue;
+        }
+        let variable = tc.types.effect_arg(head, 0);
+        let param = tc.types.node(variable);
+        if param.kind != TyKind::Named || param.n != 0 || vars.get(param.name) != NONE32 {
+            continue;
+        }
+        let mut call = a.ex(literal.c);
+        if call.kind == X_BLOCK {
+            if call.n == 0 && call.b != NONE64 {
+                call = a.ex(call.b);
+            } else if call.n != 0 {
+                // Only the first initializer is outside any block locals.
+                call = a.ex(a.x(call.a +% BLOCK_STATEMENT_VALUE_OFFSET));
+            }
+        }
+        let instance = callback_instance(inout tc, in a, call, head.name);
+        if instance != NONE32 {
+            infer(inout tc.types, tc.world.k, variable, instance, in gnames, inout vars);
+        }
     }
 }
 
@@ -4910,6 +5137,14 @@ fn check_fn_call_with_buffers(
                             || argument.kind == X_MATCH
                             || argument.kind == X_CLOSURE)
                     {
+                        bind_callback_instances(
+                            inout tc,
+                            in a,
+                            argument,
+                            pm.ty,
+                            in gnames,
+                            inout vars,
+                        );
                         // A callee's unbound parameters are holes in the
                         // contextual type. Constructor fields, the arguments
                         // of a nested call, the arms of a `match` or the types
@@ -5064,9 +5299,18 @@ fn check_fn_call_with_buffers(
             tc.calls.push(CallRow { s0: e.s0, s1: e.s1, v0, vn: checked_count });
             if tc.tr.active && vn > 0 {
                 let g0 = tc.trait_calls.pairs.len();
+                let installation = infer_remaining
+                    && tc.names.spells(f.name, in PULSE_WITH_SCOPE.as_bytes());
                 for k in 0..vn {
                     match tc.pairs.try_get(v0 +% k) {
-                        Option::Some(pr) => tc.trait_calls.pairs.push(pr),
+                        Option::Some(pr) => {
+                            let arg = if installation {
+                                scope_instance_argument(inout tc.types, in a, tc.cur_fn, pr)
+                            } else {
+                                pr
+                            };
+                            tc.trait_calls.pairs.push(arg);
+                        },
                         Option::None => {},
                     }
                 }
@@ -5138,6 +5382,7 @@ fn check_fn_call_with_buffers(
         }
     }
     let rty = region_annotation(inout tc, substituted);
+    check_nursery_result(inout tc, in a, f.name, e, rty);
     record_span(inout tc, ce.s0, ce.s1, rty);
     record_span(inout tc, e.s0, e.s1, rty);
     rty
@@ -6495,7 +6740,15 @@ fn check_later(
 pub fn check_owned_expr(inout tc: Tc, in a: Ast, id: u64, expected: u32) -> u32 {
     let ty = check_expr(inout tc, in a, id, expected);
     if id != NONE64 {
-        check_later(inout tc, expected, ty, a.ex(id));
+        let value = a.ex(id);
+        check_later(inout tc, expected, ty, value);
+        // Only `Pulse::scope` owns the nursery. Its callback may lend it
+        // to a helper, but must not embed it in a result or a capture.
+        if value.kind == X_NAME
+            && tc.names.spells(tc.types.name(ty), in PULSE_NURSERY_TYPE.as_bytes())
+        {
+            projection_fault(inout tc, value, ProjectionError::NurseryMove);
+        }
     }
     check_value_place(inout tc, in a, id, ty, true);
     if id != NONE64 && tc.types.name(ty) == tc.world.k.region_seq {
@@ -6941,6 +7194,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let nm = n32(e.a);
         let dt = default_type(inout tc.types, expected);
         let (adt, vi, initial) = ctor_info(inout tc, nm, dt);
+        if adt != NONE32 {
+            check_protocol(inout tc, tc.world.adt(adt).name, e.s0, e.s1);
+        }
         let generator = adt != NONE32 && generator_cursor(in tc.names, in tc.world, nm);
         let affine_generator = generator && tc.world.adt(adt).mode == TyMode::Affine;
         let mut vars = initial;
@@ -7008,6 +7264,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver, NONE32));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
+        if tc.types.kind(bt) == TyKind::Named {
+            check_protocol(inout tc, tc.types.name(bt), e.s0, e.s1);
+        }
         if tc.projection_fault.is_none() {
             let mut fields = take_vector[u32](inout tc.types.work.ids);
             let root = sequence_place(in a, e.a, false, inout fields);
@@ -7199,6 +7458,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         push_scope(inout tc);
         let update = e.c != 0;
         let owner = if update { n32(e.c -% 1) } else { NONE32 };
+        if update {
+            check_protocol(inout tc, owner, e.s0, e.s1);
+        }
         // The base supplies the field types. Check it once here, before
         // using those types, and keep its original position in the block.
         let update_goal = if update
@@ -8320,6 +8582,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             let mut gnames = take_vector[u32](inout tc.types.work.ids);
                             if adt != NONE32 {
                                 let ad = tc.world.adt(adt);
+                                check_protocol(inout tc, ad.name, e.s0, e.s1);
                                 for gi in 0..w(ad.gn) {
                                     let gn = tc.world.generic(w(ad.ga) +% gi);
                                     gnames.push(gn.name);
@@ -9341,6 +9604,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
     tc.sugar_ambient_row = f.effects;
     tc.sugar_generic_start = f.generic_start;
     tc.sugar_generic_count = f.generic_count;
+    check_scope_row(inout tc, in a, f);
     let rt = check_owned_expr(inout tc, in a, f.body, tc.ret_ty);
     check_fixed_constant_initializer(inout tc, in a, f, rt);
     pop_scope(inout tc);
@@ -10667,6 +10931,15 @@ fn check_with_traits(
             "E1598 a delayed value cannot change its clock at "
         } else if fault.kind == ProjectionError::PrivateRepresentation {
             "E1598 private quotient representation at "
+        } else if fault.kind == ProjectionError::PulseProtocol {
+            region_errors.extend(in PULSE_PRIVATE.as_bytes());
+            " at "
+        } else if fault.kind == ProjectionError::ScopeResult {
+            "E0205 a nursery result cannot carry a linear obligation out of its scope at "
+        } else if fault.kind == ProjectionError::ScopeChild {
+            "E0205 scoped child result exceeds the Copy bound at "
+        } else if fault.kind == ProjectionError::NurseryMove {
+            "E0305 cannot move a borrowed nursery out of its scope at "
         } else if fault.kind == ProjectionError::LinearTemporary {
             "E0306 destructure a temporary linear aggregate before projecting its fields at "
         } else if fault.kind == ProjectionError::SequenceCopy {
@@ -10689,9 +10962,9 @@ fn check_with_traits(
             "E0304 place is outside the declared parameter projections at "
         };
         region_errors.extend(in message.as_bytes());
-        push_decimal(inout region_errors, fault.span.s0);
+        push_decimal(inout region_errors, fault.start);
         region_errors.extend(in "..".as_bytes());
-        push_decimal(inout region_errors, fault.span.s1);
+        push_decimal(inout region_errors, fault.end);
         region_errors.extend(in "\n".as_bytes());
     }
     if let Option::Some(fault) = tc.unary_fault {
@@ -11139,7 +11412,7 @@ test {
         bind_var(inout tc, base, boolean);
         let _ = check_expr(inout tc, in a, 2, infer);
         match tc.projection_fault {
-            Option::Some(f) if f.kind == ProjectionError::ScalarIndexBase && f.span.s0 == 10 => (),
+            Option::Some(f) if f.kind == ProjectionError::ScalarIndexBase && f.start == 10 => (),
             _ => return false,
         }
         pop_scope(inout tc);
@@ -11147,7 +11420,7 @@ test {
         bind_var(inout tc, key, boolean);
         let _ = check_expr(inout tc, in a, 2, infer);
         match tc.projection_fault {
-            Option::Some(f) => f.kind == ProjectionError::SequenceIndex && f.span.s0 == 16,
+            Option::Some(f) => f.kind == ProjectionError::SequenceIndex && f.start == 16,
             Option::None => false,
         }
     }

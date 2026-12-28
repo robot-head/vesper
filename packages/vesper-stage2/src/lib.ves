@@ -39,7 +39,7 @@ use @vesper/ast::region_calls::{
     specialize_regions,
 };
 use @vesper/check-data::input::Ctx;
-use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, PULSE_WITH_SCOPE, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
     add,
@@ -158,7 +158,7 @@ use self::collect::{
     complete_declarations,
     declaration_snapshot,
     program_needs,
-    record_native_prelude,
+    record_prelude,
 };
 use self::facts::record_failure_ops;
 use self::fip::verify_reuse;
@@ -245,12 +245,11 @@ use self::sugar_policy::{
     policy_inputs,
     resolve_rows,
 };
-use self::typecheck::{UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
+use self::typecheck::{NONE32, UNPACK_ROW, typecheck_ast, typecheck_ast_traits, typecheck_for_plan};
 use self::linear::{
     LinearCode,
     check_generator_sequence_loans,
     check_linear,
-    check_region_linear,
     expose_tail_resumptions,
     scope_blocks,
     write_linear_fault,
@@ -1090,7 +1089,7 @@ pub fn stage2_lower_dir_tensor(
         scalar_handlers,
         rust_shape,
         word_regions,
-        ConstantAccess::Table,
+        LowerTarget::Native,
         inout err,
     )
 }
@@ -1119,7 +1118,7 @@ pub fn stage2_lower_dir_for_evaluation(
         true,
         false,
         false,
-        ConstantAccess::Initializer,
+        LowerTarget::Evaluation,
         inout err,
     )
 }
@@ -1147,7 +1146,7 @@ pub fn stage2_lower_dir_with_codegen(
         true,
         false,
         false,
-        ConstantAccess::Table,
+        LowerTarget::Native,
         inout err,
     )
 }
@@ -1246,7 +1245,7 @@ fn lower_dir_with_modules(
     scalar_handlers: bool,
     rust_shape: bool,
     word_regions: bool,
-    constant_access: u8,
+    lower_target: u8,
     inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
     profile_heap(profile, in "read_foreign_declarations");
@@ -1339,12 +1338,7 @@ fn lower_dir_with_modules(
         );
         return match optimized {
             Option::Some(f) => {
-                let (lowered, why) = lower_library_front(
-                    sink f,
-                    true,
-                    word_regions,
-                    constant_access,
-                );
+                let (lowered, why) = lower_library_front(sink f, true, word_regions, lower_target);
                 err.extend(in why.as_slice());
                 lowered
             },
@@ -1363,7 +1357,7 @@ fn lower_dir_with_modules(
         false,
         scalar_handlers,
         word_regions,
-        constant_access,
+        lower_target,
     );
     err.extend(in why.as_slice());
     lowered
@@ -1547,6 +1541,17 @@ fn function_object_assembly(in encoded: Slice[u8]) -> Option[Assembly] {
     Option::Some(
         assembly_begin_extended_bytes(in encoded, sink module, in bytes[text.len()..bytes.len()]),
     )
+}
+
+fn prelude_module(in a: Assembly, in mods: Slice[AssembledModule]) -> Option[u32] {
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                return Option::Some(n32(i));
+            }
+        }
+    }
+    Option::None
 }
 
 fn assemble_native_front(
@@ -1749,7 +1754,7 @@ pub fn stage2_lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    lower_library_front(sink front, scalar_handlers, false, ConstantAccess::Table)
+    lower_library_front(sink front, scalar_handlers, false, LowerTarget::Native)
 }
 
 // Use the same checked Pact instances as Wasm. Capture and loan checks
@@ -1833,7 +1838,7 @@ fn lower_library_front(
     sink front: LibraryFront,
     scalar_handlers: bool,
     word_regions: bool,
-    constant_access: u8,
+    lower_target: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
 
@@ -1846,7 +1851,7 @@ fn lower_library_front(
         false,
         scalar_handlers,
         word_regions,
-        constant_access,
+        lower_target,
     )
 }
 
@@ -1867,7 +1872,7 @@ fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u
         true,
         true,
         false,
-        ConstantAccess::Table,
+        LowerTarget::Native,
     )
 }
 
@@ -2132,7 +2137,7 @@ pub fn stage2_lower_lint_front(
         false,
         false,
         false,
-        ConstantAccess::Table,
+        LowerTarget::Native,
         true,
         inout kept,
     )
@@ -2285,7 +2290,7 @@ pub fn lint_generic_bodies(
         false,
         false,
         false,
-        ConstantAccess::Table,
+        LowerTarget::Native,
     );
     result
 }
@@ -2299,7 +2304,7 @@ fn lower_assembled_dir(
     check_only: bool,
     scalar_handlers: bool,
     word_regions: bool,
-    constant_access: u8,
+    lower_target: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let mut unused = empty_lint_modules();
     lower_assembled_with_modules(
@@ -2311,7 +2316,7 @@ fn lower_assembled_dir(
         check_only,
         scalar_handlers,
         word_regions,
-        constant_access,
+        lower_target,
         false,
         inout unused,
     )
@@ -2326,7 +2331,7 @@ fn lower_assembled_with_modules(
     check_only: bool,
     scalar_handlers: bool,
     word_regions: bool,
-    constant_access: u8,
+    lower_target: u8,
     keep: bool,
     inout kept: LintModules,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
@@ -2389,9 +2394,13 @@ fn lower_assembled_with_modules(
     if !check_contracts(inout mods, inout err) {
         return (Option::None, err);
     }
+    let prelude = prelude_module(in a, in mods.as_slice());
     let prepared = match declarations {
-        Option::Some(p) =>
-            plain_traits_front(sink p, in mods, in foreign, in "", profile, inout err),
+        Option::Some(p) => {
+            let mut collected = p;
+            record_prelude(inout collected, prelude, false);
+            plain_traits_front(sink collected, in mods, in foreign, in "", profile, inout err)
+        },
         Option::None => {
             // A library with deferred generator shells is lowered type-aware
             // first. A front with precomputed declarations was collected
@@ -2406,7 +2415,7 @@ fn lower_assembled_with_modules(
                 in foreign,
                 in "",
                 false,
-                Option::None,
+                prelude,
                 profile,
                 rust_shape,
                 inout err,
@@ -2544,7 +2553,7 @@ fn lower_assembled_with_modules(
         scalar_handlers,
         rust_shape,
         word_regions,
-        constant_access,
+        lower_target,
     )
 }
 
@@ -2563,7 +2572,7 @@ fn lower_checked_library(
     scalar_handlers: bool,
     rust_shape: bool,
     word_regions: bool,
-    constant_access: u8,
+    lower_target: u8,
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let mut err = ChunkSeq::new[u8]();
     profile_heap(profile, in "prepare_native_lowering");
@@ -2590,13 +2599,21 @@ fn lower_checked_library(
     let effect_calls = call_words(in call_rows, in call_pairs);
     record_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
     close_foreign_ops(inout ir_ast, inout names, in foreign);
-    lower_constants(inout ir_ast, inout names, in types, in world, constant_access);
+    let access = if lower_target == LowerTarget::Evaluation {
+        ConstantAccess::Initializer
+    } else {
+        ConstantAccess::Table
+    };
+    lower_constants(inout ir_ast, inout names, in types, in world, access);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
     let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
     profile_heap(profile, in "check_linearity");
-    scope_blocks(inout ir_ast, in c);
-    let linear_fault = check_region_linear(in ir_ast, inout c);
+    let nursery_calls = scope_blocks(inout ir_ast, in c, lower_target == LowerTarget::Evaluation);
+    // A package can import an ordinary source-declared linear type, such
+    // as JoinHandle or InFlightRead. It has the same obligation here as
+    // when the program is checked as a single entry.
+    let (ir_ast, c, linear_fault) = check_linear(sink ir_ast, sink c, sink nursery_calls);
     if linear_fault.code != LinearCode::None {
         write_linear_fault(in c.names, linear_fault, inout err);
         return (Option::None, err);
@@ -2640,7 +2657,9 @@ fn lower_checked_library(
     low.native_scalar_handlers = scalar_handlers;
     low.native_scalar_regions = !rust_shape;
     low.native_word_regions = word_regions && !rust_shape;
-    low.scope_marks = !rust_shape;
+    // A sequential evaluator executes the two bodies in order. Only
+    // native code schedules a sibling at the three scope markers.
+    low.scope_marks = !rust_shape && lower_target == LowerTarget::Native;
     low.native_tiled = !rust_shape;
     low.scope_ends = releases_handles(in foreign) || low.ctx.world.counts_shared();
     low.native_effect_row_limit = top_fns;
@@ -3254,10 +3273,13 @@ fn front_with_traits(
     let mut instances = !first.tr.traits.is_empty()
         || !first.tr.confs.is_empty()
         || !first.tr.isa_params.is_empty();
-    if specialize_generics {
+    // A nested installation of the same generic handler needs a
+    // distinct graph for each concrete callback row.
+    let scope = first.names.lookup(in PULSE_WITH_SCOPE.as_bytes());
+    if specialize_generics || scope != NONE32 {
         for i in 0..first.fns.len() {
             if let Option::Some(f) = first.fns.try_get(i) {
-                if f.gn != 0 {
+                if f.gn != 0 && (specialize_generics || f.name == scope) {
                     mark_for_instantiation(inout first.tr, f.name);
                     instances = true;
                 }
@@ -3266,7 +3288,7 @@ fn front_with_traits(
     }
     profile_heap(profile, in "build_first_ir_ast");
     if !instances {
-        record_native_prelude(inout first, prelude);
+        record_prelude(inout first, prelude, specialize_generics);
         return lower_plain_traits(
             sink first,
             in mods,
@@ -3296,7 +3318,7 @@ fn front_with_traits(
     declarations.names = names_k;
     declarations.types = types_k;
     let mut second = complete_declarations(in mods, sink declarations, sink plan_k, needs);
-    record_native_prelude(inout second, prelude);
+    record_prelude(inout second, prelude, specialize_generics);
     add_foreign_decls(inout second, in foreign);
     profile_heap(profile, in "build_second_ir_ast");
     let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
@@ -3587,6 +3609,7 @@ pub fn stage2_lower_entry(
 enum LowerTarget: _ {
     Wasm = 0,
     Native = 1,
+    Evaluation = 2,
 }
 
 // The standalone compiler writes sidecars. The CLI builds entirely in
@@ -3677,16 +3700,11 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
     let mut mods = assemble_all_bytes(inout a, in encoded.as_slice());
     let _ = lower_module_wires(inout mods);
-    let mut prelude: Option[u32] = Option::None;
-    if native {
-        for i in 0..mods.len() {
-            if let Option::Some(m) = mods.try_get(i) {
-                if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
-                    prelude = Option::Some(n32(i));
-                }
-            }
-        }
-    }
+    let prelude = if native {
+        prelude_module(in a, in mods.as_slice())
+    } else {
+        Option::None
+    };
     if assembly_parse_errors(in a) != 0 {
         detail.clear();
         append_parse_diagnostics(in a, inout detail);
@@ -3875,9 +3893,9 @@ fn stage2_lower_entry_impl(
     lower_table_reads(inout ir_ast, inout names, in types, in world);
     let mut c = Ctx { names, types, world, tmap: ChunkSeq::new[u32](), nmap: ChunkSeq::new[u32]() };
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
-    scope_blocks(inout ir_ast, in c);
+    let nursery_calls = scope_blocks(inout ir_ast, in c, false);
     expose_tail_resumptions(inout ir_ast, inout c.types);
-    let (ir_ast, c, linear_fault) = check_linear(sink ir_ast, sink c);
+    let (ir_ast, c, linear_fault) = check_linear(sink ir_ast, sink c, sink nursery_calls);
     let mut ir_ast = ir_ast;
     let mut c = c;
     if linear_fault.code != LinearCode::None {

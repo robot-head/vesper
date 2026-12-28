@@ -28,6 +28,7 @@ use @vesper/fiber-abi::{
     fiber_word,
 };
 use @vesper/pulse-native::{
+    CANCEL_DURING_IO,
     Completion,
     Completions,
     Driver,
@@ -36,6 +37,7 @@ use @vesper/pulse-native::{
     FAULT_IO_TO_YIELD,
     FAULT_NO_FIBER,
     FAULT_REJECTED_RESUME,
+    FAULT_STALE_READ,
     INCOMPLETE_DRIVER,
     INCOMPLETE_LOST,
     INCOMPLETE_RETAINED,
@@ -276,7 +278,10 @@ fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
             }
         } else if kind == RESUME_ERROR {
             h = mix(h, HASH_ERROR +% value);
-        } else if kind == RESUME_CANCELLED {
+        } else {
+            if kind != RESUME_CANCELLED {
+                return EXIT_ABI_VIOLATION;
+            }
             if behavior == BEHAVIOR_IGNORES {
                 h = mix(h, HASH_IGNORED);
                 continue;
@@ -292,8 +297,6 @@ fn program(ctx: u64, arg: u64) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
             }
             entry_set_result(ctx, h);
             return EXIT_CANCELLED;
-        } else {
-            return EXIT_ABI_VIOLATION;
         }
     }
 }
@@ -304,9 +307,15 @@ fn push3(inout log: ChunkSeq[u64], a: u64, b: u64, c: u64) {
     log.push(c);
 }
 
+copy struct Issued {
+    request: Request,
+    generation: u64,
+}
+
 struct Fixture {
     rng: Rng,
-    queued: ChunkSeq[Request],
+    accepted: u64,
+    queued: ChunkSeq[Issued],
     cancelled: bool,
     eager: bool,
     /// The fiber id of each task, in the order the runtime numbers them.
@@ -315,9 +324,12 @@ struct Fixture {
 }
 
 /// Remove one queued request, keeping the others in order.
-fn take_queued(inout driver.{queued}: Fixture, pick: u64) -> Request {
-    let mut taken = Request { task: 0, file: 0, offset: 0, len: 0 };
-    let mut kept = ChunkSeq::new[Request]();
+fn take_queued(inout driver.{queued}: Fixture, pick: u64) -> Issued {
+    let mut taken = Issued {
+        request: Request { task: 0, file: 0, offset: 0, len: 0 },
+        generation: 0,
+    };
+    let mut kept = ChunkSeq::new[Issued]();
     for i in 0..driver.queued.len() {
         match driver.queued.try_get(i) {
             Option::Some(request) => {
@@ -336,9 +348,16 @@ fn take_queued(inout driver.{queued}: Fixture, pick: u64) -> Request {
 }
 
 /// Answer one request: an error, too many bytes, or some of what it asked.
-fn finish_request(inout driver: Fixture, request: Request, inout done: Completions) {
+fn finish_request(inout driver.{rng, cancelled}: Fixture, read: Issued, inout done: Completions) {
+    let request = read.request;
     let start = done.data.len();
-    let mut item = Completion { task: request.task, errno: 0, start, len: 0 };
+    let mut item = Completion {
+        task: request.task,
+        generation: read.generation,
+        errno: 0,
+        start,
+        len: 0,
+    };
     let cancelled = driver.cancelled && below(inout driver.rng, IDLE_ONE_IN) != 0;
     if cancelled {
         item.errno = ECANCELED;
@@ -361,6 +380,10 @@ fn finish_request(inout driver: Fixture, request: Request, inout done: Completio
 }
 
 impl Driver for Fixture {
+    fn issued(in self) -> u64 {
+        self.accepted
+    }
+
     fn submit(inout self, request: Request) -> u32 {
         let mut refused: u32 = 0;
         if !self.eager {
@@ -372,7 +395,8 @@ impl Driver for Fixture {
         self.log.push(request.len);
         self.log.push(widen_u64(refused));
         if refused == 0 {
-            self.queued.push(request);
+            self.accepted = self.accepted +% 1;
+            self.queued.push(Issued { request, generation: self.accepted });
         }
         refused
     }
@@ -462,8 +486,11 @@ struct Session {
     special: u64,
 }
 
-fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
-    eff [Ffi[FiberSys], Ffi[PulseSys], Ffi[ReplayHost], Ffi[Switch], Fail[RuntimeError]] {
+fn spawn_one(
+    inout s.{rng, tokens, evidence, regular, special, tickets, with_escrow}: Session,
+    inout rt.{fibers, has_pool, held, observer, pool, ready, tasks}: NativeRuntime,
+    inout driver.{ids, log}: Fixture,
+) eff [Ffi[FiberSys], Ffi[PulseSys], Ffi[ReplayHost], Ffi[Switch], Fail[RuntimeError]] {
     let digits = 1 +% below(inout s.rng, OPERATION_MASK +% 1);
     let mut arg: u64 = 0;
     let mut place: u64 = 1;
@@ -489,10 +516,8 @@ fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
         match runtime_reserve(inout rt, step, s.tickets) {
             Option::Some(reservation) => {
                 driver.ids.push(id);
-                let mut state = ChunkSeq::new[u8]();
-                state.push(0);
-                state.push(goal);
-                let _ = runtime_payload_write(inout rt, in reservation, 0, in state.as_slice());
+                let state: [u8; 2] = [0, goal];
+                let _ = runtime_payload_write(inout rt, in reservation, 0, in state [0..2]);
                 let (_id, token) = runtime_spawn_leased(
                     inout rt,
                     sink reservation,
@@ -522,7 +547,7 @@ fn spawn_one(inout s: Session, inout rt: NativeRuntime, inout driver: Fixture)
     }
 }
 
-fn index_of(in ids: ChunkSeq[u64], id: u64) -> u64 {
+fn index_of(in ids: Slice[u64], id: u64) -> u64 {
     for i in 0..ids.len() {
         if ids.try_get(i).unwrap_or(0) == id {
             return i;
@@ -531,7 +556,7 @@ fn index_of(in ids: ChunkSeq[u64], id: u64) -> u64 {
     ids.len()
 }
 
-fn log_incomplete(inout driver: Fixture, in reason: Incomplete) {
+fn log_incomplete(inout driver.{log, ids}: Fixture, in reason: Incomplete) {
     driver.log.push(SAW_DRAIN);
     driver.log.push(reason.reason);
     if reason.reason == INCOMPLETE_DRIVER {
@@ -540,13 +565,13 @@ fn log_incomplete(inout driver: Fixture, in reason: Incomplete) {
     }
     driver.log.push(reason.fibers.len());
     for i in 0..reason.fibers.len() {
-        let index = index_of(in driver.ids, reason.fibers.try_get(i).unwrap_or(0));
+        let index = index_of(in driver.ids.as_slice(), reason.fibers.try_get(i).unwrap_or(0));
         driver.log.push(index);
     }
 }
 
 /// The report of a runtime whose every task has ended.
-fn report(in rt: NativeRuntime, inout driver: Fixture) {
+fn report(in rt: NativeRuntime, inout driver.{ids, log}: Fixture) {
     driver.log.push(SAW_DRAIN);
     driver.log.push(DRAINED);
     for i in 0..runtime_completed_count(in rt) {
@@ -565,7 +590,7 @@ fn report(in rt: NativeRuntime, inout driver: Fixture) {
     for i in 0..runtime_failure_count(in rt) {
         match runtime_failure(in rt, i) {
             Option::Some(failed) => {
-                let index = index_of(in driver.ids, failed.fiber_id);
+                let index = index_of(in driver.ids.as_slice(), failed.fiber_id);
                 push3(inout driver.log, SAW_FAILURE, index, failed.kind);
                 driver.log.push(failed.code);
             }
@@ -575,7 +600,7 @@ fn report(in rt: NativeRuntime, inout driver: Fixture) {
     for i in 0..runtime_record_count(in rt) {
         match runtime_record(in rt, i) {
             Option::Some(record) => {
-                let index = index_of(in driver.ids, record.fiber_id);
+                let index = index_of(in driver.ids.as_slice(), record.fiber_id);
                 push3(inout driver.log, SAW_RECORD, index, record.status);
                 push3(inout driver.log, record.result, record.cancelled, record.parks);
             }
@@ -607,7 +632,7 @@ fn run(
         } else if action == ACTION_SPAWN && spawned < MAX_TASKS {
             spawned = spawned +% 1;
             spawn_one(inout s, inout rt, inout driver);
-        } else if action == ACTION_TICKET && s.tokens.len() != 0 {
+        } else if action == ACTION_TICKET && !s.tokens.is_empty() {
             let i = below(inout s.rng, s.tokens.len());
             let index = below(inout s.rng, s.tickets +% 1);
             let result = below(inout s.rng, 100);
@@ -704,12 +729,12 @@ fn session(seed: u64, regular: u64, special: u64) -> Option[ChunkSeq[u64]]
             return Option::None;
         }
     };
-    let mut effects = ChunkSeq::new[u32]();
-    effects.push(PARKING_EFFECT);
-    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let effects: [u32; 1] = [PARKING_EFFECT];
+    let evidence = evidence_new(inout rt.fibers, in effects[0..1]);
     let mut driver = Fixture {
         rng: rng_new(seed ^ DRIVER_SEED),
-        queued: ChunkSeq::new[Request](),
+        accepted: 0,
+        queued: ChunkSeq::new[Issued](),
         cancelled: false,
         eager: false,
         ids: ChunkSeq::new[u64](),
@@ -765,7 +790,7 @@ fn read_line(in text: Slice[u8], inout at: u64) -> ChunkSeq[u64] {
     words
 }
 
-fn same(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> bool {
+fn same(in left: Slice[u64], in right: Slice[u64]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -812,6 +837,10 @@ struct Scripted {
 }
 
 impl Driver for Scripted {
+    fn issued(in self) -> u64 {
+        self.accepted
+    }
+
     fn submit(inout self, request: Request) -> u32 {
         self.accepted = self.accepted +% 1;
         0
@@ -820,7 +849,13 @@ impl Driver for Scripted {
     fn poll(inout self, wait: bool, inout done: Completions) -> u32 {
         match self.inject {
             Option::Some(task) => {
-                done.items.push(Completion { task, errno: 0, start: 0, len: 0 });
+                done.items.push(Completion {
+                    task,
+                    generation: self.accepted,
+                    errno: 0,
+                    start: 0,
+                    len: 0,
+                });
             }
             Option::None => {}
         }
@@ -838,11 +873,10 @@ impl Driver for Scripted {
 }
 
 /// A fiber of `rt` running `code`, over one parking handler of its own.
-fn scripted_fiber(inout rt: NativeRuntime, code: u64) -> u64
+fn scripted_fiber(inout rt.{fibers}: NativeRuntime, code: u64) -> u64
     eff [Ffi[FiberSys], Ffi[ReplayHost], Ffi[Switch]] {
-    let mut effects = ChunkSeq::new[u32]();
-    effects.push(PARKING_EFFECT);
-    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let effects: [u32; 1] = [PARKING_EFFECT];
+    let evidence = evidence_new(inout rt.fibers, in effects[0..1]);
     let address = address_of(program);
     let fiber = fiber_create(inout rt.fibers, address, code, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
@@ -869,7 +903,7 @@ fn saw_fault(in rt: NativeRuntime, reason: u64, retained: bool) -> bool {
     }
 }
 
-fn first_retained(in taken: ChunkSeq[Retained]) -> u64 {
+fn first_retained(in taken: Slice[Retained]) -> u64 {
     match taken.try_get(0) {
         Option::Some(entry) => entry.fiber_id,
         Option::None => 0,
@@ -894,7 +928,7 @@ fn retained_fault() -> bool
     let discarded = runtime_discard(inout rt, id);
     let (reason, count) = drain_reason(inout rt, inout driver, inout reaper);
     let live = runtime_live(in rt);
-    let mut ok = !discarded && reason == INCOMPLETE_RETAINED && count == 1 && live.len() == 0;
+    let mut ok = !discarded && reason == INCOMPLETE_RETAINED && count == 1 && live.is_empty();
     match early {
         Option::Some(_owner) => {
             ok = false;
@@ -903,7 +937,7 @@ fn retained_fault() -> bool
     }
     ok = ok && saw_fault(in rt, FAULT_IO_TO_YIELD, true);
     let taken = runtime_take_retained(inout rt);
-    ok = ok && taken.len() == 1 && first_retained(in taken) == id;
+    ok = ok && taken.len() == 1 && first_retained(in taken.as_slice()) == id;
     match runtime_into_owner(inout rt, id) {
         Option::Some((owned, file)) => {
             ok = ok && owned == fiber;
@@ -947,7 +981,7 @@ fn unscoped_fault() -> bool
     let taken = runtime_take_retained(inout rt);
     // The fault is reported before the yield still queued for the task, which
     // then finds no fiber.
-    let ok = reason == DRAINED && taken.len() == 0 && saw_fault(in rt, FAULT_IO_TO_YIELD, false);
+    let ok = reason == DRAINED && taken.is_empty() && saw_fault(in rt, FAULT_IO_TO_YIELD, false);
     runtime_close(sink rt);
     ok
 }
@@ -992,10 +1026,8 @@ fn leased_fault() -> bool
             return false;
         }
     };
-    let mut state = ChunkSeq::new[u8]();
-    state.push(0);
-    state.push(1);
-    let _ = runtime_payload_write(inout rt, in reservation, 0, in state.as_slice());
+    let state: [u8; 2] = [0, 1];
+    let _ = runtime_payload_write(inout rt, in reservation, 0, in state [0..2]);
     let fiber = scripted_fiber(inout rt, YIELDS_ONCE);
     let (id, token) = runtime_spawn_leased(inout rt, sink reservation, fiber, Option::None, 1);
     let (reason, _count) = drain_reason(inout rt, inout driver, inout reaper);
@@ -1012,7 +1044,7 @@ fn leased_fault() -> bool
     ok = ok && runtime_discard(inout rt, id) && runtime_pending_reapers(in rt) == 1;
     let (lost, count) = drain_reason(inout rt, inout driver, inout reaper);
     ok = ok && lost == INCOMPLETE_LOST && count == 1;
-    ok = ok && runtime_pending_reapers(in rt) == 0 && reaper.log.len() != 0;
+    ok = ok && runtime_pending_reapers(in rt) == 0 && !reaper.log.is_empty();
     runtime_close(sink rt);
     ok
 }
@@ -1061,10 +1093,8 @@ fn moved_park_fault(op: u64, file: Option[u64]) -> bool
     };
     let mut driver = Scripted { inject: Option::None, accepted: 0 };
     let mut reaper = NoReaper {};
-    let mut effects = ChunkSeq::new[u32]();
-    effects.push(PARKING_EFFECT);
-    effects.push(PARKING_EFFECT);
-    let evidence = evidence_new(inout rt.fibers, in effects.as_slice());
+    let effects: [u32; 2] = [PARKING_EFFECT, PARKING_EFFECT];
+    let evidence = evidence_new(inout rt.fibers, in effects[0..2]);
     let address = address_of(two_handlers);
     let fiber = fiber_create(inout rt.fibers, address, op, evidence, 0, FRAME, 0);
     let _ = evidence_free(inout rt.fibers, evidence);
@@ -1084,6 +1114,40 @@ fn moved_park_fault(op: u64, file: Option[u64]) -> bool
     ok
 }
 
+/// A delayed duplicate after the next submission must not acknowledge that
+/// submission or deliver the cancellation. Only the second terminal can.
+fn stale_read(regular: u64) -> bool
+    eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => return false,
+    };
+    let mut driver = Scripted { inject: Option::None, accepted: 0 };
+    let mut reaper = NoReaper {};
+    let code = PROGRAM_READS | (PROGRAM_READS << OPERATION_BITS);
+    let fiber = scripted_fiber(inout rt, code);
+    let id = runtime_spawn(inout rt, fiber, Option::Some(regular));
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    let mut delayed = Scripted { inject: Option::Some(0), accepted: driver.accepted };
+    driver.inject = Option::Some(0);
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    let _ = runtime_cancel(inout rt, inout driver);
+    let _ = runtime_tick(inout rt, inout delayed, inout reaper, false);
+    let waiting = driver.accepted == 2
+        && runtime_record_count(in rt) == 0
+        && runtime_live(in rt).try_get(0).unwrap_or(0) == id
+        && saw_fault(in rt, FAULT_STALE_READ, false);
+    driver.inject = Option::Some(0);
+    let _ = runtime_tick(inout rt, inout driver, inout reaper, false);
+    let ended = match runtime_record(in rt, 0) {
+        Option::Some(record) =>
+            record.status == EXIT_CANCELLED && record.cancelled == CANCEL_DURING_IO,
+        Option::None => false,
+    };
+    runtime_close(sink rt);
+    waiting && ended
+}
+
 fn scripted_faults(regular: u64) -> bool
     eff [Ffi[ReplayHost], Ffi[FiberSys], Ffi[PulseSys], Ffi[Switch], Fail[RuntimeError]] {
     retained_fault()
@@ -1091,6 +1155,7 @@ fn scripted_faults(regular: u64) -> bool
         && foreign_completion()
         && leased_fault()
         && forgotten_request(regular)
+        && stale_read(regular)
         && moved_park_fault(OP_YIELD, Option::None)
         && moved_park_fault(OP_READ, Option::Some(regular))
 }
@@ -1114,7 +1179,7 @@ pub fn main() -> u64 eff [Ffi[PulseSys], Ffi[ReplayHost], Ffi[FiberSys], Ffi[Swi
         let seed = n +% 1;
         let matched = handle Fail[RuntimeError] in {
             match session(seed, regular, special) {
-                Option::Some(log) => same(in log, in expected),
+                Option::Some(log) => same(in log.as_slice(), in expected.as_slice()),
                 Option::None => false,
             }
         } with {

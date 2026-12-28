@@ -18,7 +18,7 @@ use @vesper/ast::{
 use @vesper/check-collect::name_text;
 use @vesper/check-data::names::region_handle_operation;
 use @vesper/check-data::types::TyPass;
-use @vesper/front::parse::MODE_PINNED_BIT;
+use @vesper/front::parse::{MODE_LINEAR_BIT, MODE_PINNED_BIT};
 use self::gate_diagnostic::GateReason;
 use self::ghost::{PAIR_WORDS, argument, erased, marked};
 use self::ghost_purity::{
@@ -58,6 +58,7 @@ use self::modal_state::{
 use self::modal_storage::allocation;
 use self::modal_transfer::{call_conflict, loses_order, parameter_word};
 use self::modal_types::{abstract_bits, compatible, conflict, mentions, modal_bits, requirements};
+use self::modal_usage::consume;
 use self::modes_4axis::{
     CAPSULE,
     OPEN,
@@ -156,6 +157,22 @@ fn signature_type(in a: Ast, ty: u32, generics: u32) -> u32 {
     id
 }
 
+pub fn argument_type(in a: Ast, site: Option[(u32, u64, bool)]) -> u32 {
+    let Option::Some((params, i, paired)) = site else {
+        return none();
+    };
+    let pos = parameter_word(i, paired, PAIR_WORDS);
+    if pos >= list_len(in a, params) {
+        return none();
+    }
+    let word = list_at(in a, params, pos);
+    if paired {
+        word
+    } else {
+        param_node(in a, word).ty
+    }
+}
+
 pub fn call(
     in a: Ast,
     in g: ChunkSeq[u64],
@@ -195,7 +212,18 @@ pub fn call(
     }
     let slot = find_local(in s, name);
     let alias = match s.locals.try_get(slot) {
-        Option::Some(binding) => binding.immutable_alias,
+        Option::Some(binding) => {
+            // A read strips the binding's usage bits from the returned
+            // value. Invocation consumes the owned callback at its source.
+            if target.kind == EX_NAME
+                && !binding.borrowed
+                && (sig.kind == TYPE_FUNCTION || indirect.closure != none())
+                && (binding.value.bits & MODE_LINEAR_BIT) != 0
+            {
+                consume(inout s, slot, target, TyPass::Sink);
+            }
+            binding.immutable_alias
+        },
         Option::None => none(),
     };
     let mut kind = proof_target(
@@ -261,6 +289,7 @@ pub fn call(
     }
     let mut selected = false;
     for i in 0..count {
+        s.argument = Option::Some((params, i, paired));
         let self_arg = i < receiver;
         let row = if self_arg {
             none()

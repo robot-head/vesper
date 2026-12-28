@@ -26,7 +26,14 @@ use @vesper/check-collect::floats::{
 };
 use @vesper/check-collect::prelude::{PARALLEL_FOR, needs_workers, uses_of};
 use @vesper/check-collect::widths::public_byte_order_source;
-use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
+use @vesper/check-data::names::{
+    APPEND_BUFFER_NAME,
+    ATOMIC_BOX_NAME,
+    ATOMIC_NAME,
+    GENERATED_PRELUDE_FILE,
+    GENERATOR_TRAIT_SOURCE_PREFIX,
+    SHARED_NAME,
+};
 use @vesper/check-data::util::{
     WorkVectors,
     find_byte,
@@ -45,7 +52,8 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
 use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
-use @vesper/check-names-packages::load::PACKAGE_PRIVATE_MODULE;
+use @vesper/check-names-packages::load::module_owner;
+use @vesper/loom-calculus::manifest_toml::empty_ceiling;
 use @vesper/loom-sources::{
     Pinned,
     activates,
@@ -242,11 +250,7 @@ const WIRE_DECODERS_RESERVE: u64 = 1048576;
 const WIRE_DECODERS_LIMIT: u64 = WIRE_DECODERS_RESERVE - 64;
 // The extension of a Vesper source file, which `include_str` does not read.
 const SOURCE_EXTENSION: Str = ".ves";
-const ATOMIC_NAME: Str = "Atomic";
 const MEMORY_ORDER_NAME: Str = "MemoryOrder";
-const SHARED_TYPE_NAME: Str = "Shared";
-const ATOMIC_BOX_TYPE_NAME: Str = "AtomicBox";
-const APPEND_BUFFER_TYPE_NAME: Str = "AppendBuffer";
 const TRACE_NAME: Str = "Trace";
 const ACTIVE_SPAN_NAME: Str = "ActiveSpan";
 const SPAN_CONTEXT_NAME: Str = "SpanContext";
@@ -949,6 +953,7 @@ fn scan_mods(
 }
 
 struct PkgNode {
+    pure: bool,
     name: ChunkSeq[u8],
     dir: ChunkSeq[u8],
     dep_names: ChunkSeq[ChunkSeq[u8]],
@@ -1197,6 +1202,7 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
                 let mut indices = ChunkSeq::with_capacity[u64](p.dep_indices.len());
                 indices.extend(in p.dep_indices.as_slice());
                 packages.push(sink PkgNode {
+                    pure: p.pure,
                     name: copy_bytes_seq(in p.name),
                     dir: copy_bytes_seq(in p.dir),
                     dep_names: copy_byte_seqs(in p.dep_names.as_slice()),
@@ -1606,6 +1612,7 @@ fn load_pkg_graph(
     {
         return Option::None;
     }
+    let pure = empty_ceiling(in mbytes.as_slice());
     if pkgs.is_empty() {
         keys.root.clear();
         keys.root.extend(in norm.as_slice());
@@ -1660,6 +1667,7 @@ fn load_pkg_graph(
     let idx = pkgs.len();
     record_package(inout keys, idx, in norm.as_slice(), in manifest.name.as_slice());
     pkgs.push(sink PkgNode {
+        pure,
         name: manifest.name,
         dir: norm,
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -1723,6 +1731,7 @@ fn load_pkg_graph(
     let _ = pkgs.try_set(
         idx,
         sink PkgNode {
+            pure,
             name: name_copy,
             dir: dir_copy,
             dep_names,
@@ -3609,21 +3618,21 @@ fn scan_methods_and_atomics(in src: Slice[u8], inout used: u64, inout defined: u
             {
                 atomic = atomic | ATOMICS_USED;
             }
-            if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_TYPE_NAME.as_bytes()) {
+            if b == b'A' && eq_bytes(in tok, in ATOMIC_BOX_NAME.as_bytes()) {
                 if after_decl {
                     own_types = own_types | ATOMIC_BOX_USED;
                 } else {
                     atomic = atomic | ATOMIC_BOX_USED;
                 }
             }
-            if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_TYPE_NAME.as_bytes()) {
+            if b == b'A' && eq_bytes(in tok, in APPEND_BUFFER_NAME.as_bytes()) {
                 if after_decl {
                     own_types = own_types | APPEND_BUFFER_USED;
                 } else {
                     atomic = atomic | APPEND_BUFFER_USED;
                 }
             }
-            if b == b'S' && eq_bytes(in tok, in SHARED_TYPE_NAME.as_bytes()) {
+            if b == b'S' && eq_bytes(in tok, in SHARED_NAME.as_bytes()) {
                 // A bare `Shared` is often a user's own variant: the built-in
                 // type is named in a type (`Shared[..]`) or a path.
                 if after_decl {
@@ -5226,6 +5235,7 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     name.extend(in STANDALONE_PACKAGE.as_bytes());
     let mut pkgs = ChunkSeq::new[PkgNode]();
     pkgs.push(PkgNode {
+        pure: false,
         name,
         dir: ChunkSeq::new[u8](),
         dep_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -7088,11 +7098,18 @@ fn encode_package_graph(
     for mi in 0..mods.len() {
         match mods.try_get(mi) {
             Option::Some(m) => {
-                if m.package_private {
-                    put_u64(inout r#out, m.pkg +% PACKAGE_PRIVATE_MODULE);
-                } else {
-                    put_u64(inout r#out, m.pkg);
-                }
+                // The synthetic prelude shares the root package index.
+                // Its declarations are available to every package.
+                let generated = match files.try_get(m.file) {
+                    Option::Some(source) =>
+                        source.display.as_slice().eq(in GENERATED_PRELUDE_FILE.as_bytes()),
+                    Option::None => false,
+                };
+                let pure = !generated && match pkgs.try_get(m.pkg) {
+                    Option::Some(owner) => owner.pure,
+                    Option::None => false,
+                };
+                put_u64(inout r#out, module_owner(m.pkg, m.package_private, pure));
                 put_u64(inout r#out, m.segs.len());
                 for si in 0..m.segs.len() {
                     match m.segs.try_get(si) {
@@ -7444,6 +7461,7 @@ test {
 
     fn fixture_package(in name: Str) -> PkgNode {
         PkgNode {
+            pure: false,
             name: fixture_bytes(in name),
             dir: ChunkSeq::new[u8](),
             dep_names: ChunkSeq::new[ChunkSeq[u8]](),
