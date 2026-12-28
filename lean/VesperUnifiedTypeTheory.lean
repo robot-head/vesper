@@ -177,6 +177,27 @@ theorem semver_refinement_variance_sound
   obtain ⟨y, h_qn⟩ := h_impl_new x (h_pre_contra x h_po)
   exact ⟨y, h_post_cov y h_qn⟩
 
+-- A caller supplies x and relies on a property of every successful result.
+def RefinedCall {Input Output : Type}
+    (P : Input → Prop) (Q : Input → Output → Prop)
+    (x : Input) (needs : Output → Prop) : Prop :=
+  P x ∧ ∀ y, Q x y → needs y
+
+theorem semver_dependent_refinement_iff {Input Output : Type}
+    (P_old P_new : Input → Prop) (Q_old Q_new : Input → Output → Prop) :
+    ((∀ x, P_old x → P_new x) ∧
+     (∀ x y, P_old x → Q_new x y → Q_old x y)) ↔
+    (∀ x needs, RefinedCall P_old Q_old x needs →
+                RefinedCall P_new Q_new x needs) := by
+  constructor
+  · rintro ⟨pre, post⟩ x needs ⟨accepted, safe⟩
+    exact ⟨pre x accepted, fun y h => safe y (post x y accepted h)⟩
+  · intro preserve
+    -- Take the caller that relies on the whole old promise at this input.
+    have keep (x : Input) (hx : P_old x) : RefinedCall P_new Q_new x (Q_old x) :=
+      preserve x (Q_old x) ⟨hx, fun _ h => h⟩
+    exact ⟨fun x hx => (keep x hx).1, fun x y hx => (keep x hx).2 y⟩
+
 -- ==================== 6. GRADED ARENA BUMP-CHECK ELISION ===================
 theorem graded_region_loop_elides_limit_checks
     (cursor0 initB iters stepB i limit : Nat)
@@ -245,6 +266,7 @@ end Vesper.UnifiedTypeTheory
 #print axioms Vesper.UnifiedTypeTheory.ghost_linear_token_zero_runtime_footprint
 #print axioms Vesper.UnifiedTypeTheory.out_split_slice_disjoint_and_exhaustive
 #print axioms Vesper.UnifiedTypeTheory.semver_refinement_variance_sound
+#print axioms Vesper.UnifiedTypeTheory.semver_dependent_refinement_iff
 #print axioms Vesper.UnifiedTypeTheory.graded_region_loop_elides_limit_checks
 #print axioms Vesper.UnifiedTypeTheory.uncompacted_zset_eq_compacted
 #print axioms Vesper.UnifiedTypeTheory.sugar_shared_hole_forbids_hidden_mutation

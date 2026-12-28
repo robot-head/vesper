@@ -4,6 +4,7 @@
 
 use self::{Huff, HuffmanError};
 use self::huffman_codes::huffman_codes;
+use self::huffman_decode::{huffman_depths, huffman_nibbles};
 use self::int::{bit, byte, div_ceil, inc, shl, shr, word};
 use self::table::static_new;
 
@@ -13,11 +14,6 @@ const CODE_MASK: u64 = 0xffffffff;
 // The encoder writes its code bits in 32-bit (4-byte) words.
 const WRITE_BITS: u64 = 32;
 const WRITE_BYTES: u64 = 4;
-// The trie's internal nodes (the code is complete) and the EOS symbol
-// (RFC 7541 Appendix B); a leaf child holds `leaf() | symbol`.
-const INTERNAL_NODES: u64 = 256;
-const EOS_SYMBOL: u64 = 256;
-const SYMBOL_MASK: u64 = 0x1ff;
 // The nibble table: 16 entries per node, each the next node in the low 16
 // bits and a decoded symbol above them.
 const NIBBLE_BITS: u64 = 4;
@@ -31,91 +27,26 @@ const INFO_DEPTH_MASK: u64 = 0xff;
 const INFO_ALL_ONES: u64 = 0x100;
 const MAX_PADDING_BITS: u64 = 7;
 
-fn symbol_count() -> u64 { 257 }
-
-fn zeros(n: u64) -> ChunkSeq[u64] {
-    let mut s = ChunkSeq::with_capacity[u64](n);
-    for i in 0..n {
-        s.push(0);
-    }
-    s
-}
-
-// A trie child that is a leaf: this flag and the symbol.
-fn leaf() -> u64 { 1048576 }
-
 // Nibble-table entry flags: a symbol was decoded, or EOS was reached.
 fn emitted() -> u64 { 4294967296 }
 
 fn eos_seen() -> u64 { 8589934592 }
 
-// The decoding tables. The code's binary trie has 256 internal nodes (the
-// code is complete, RFC 7541 Appendix B); `child[2 * node + bit]` is a node
-// index, `leaf() | symbol`, or 0 while unbuilt (the root is never a child).
-// `nib[16 * node + nibble]` is where four more bits lead from `node`: the
-// next node, the symbol decoded on the way (`emitted()`, at most one, as
-// every code is at least 5 bits long) or `eos_seen()`. `info[node]` is the
-// node's depth (bits since the last symbol) and, in bit 8, whether those
-// bits are all ones (the EOS prefix, valid padding).
+// The decoding tables of the code's binary trie (huffman_decode, generated
+// from huffman_codes, because building the trie here takes more than the
+// default fuel of `vesper test`). `nib[16 * node + nibble]` is where four
+// more bits lead from `node`: the next node, the symbol decoded on the way
+// (`emitted()`, at most one, as every code is at least 5 bits long) or
+// `eos_seen()`. `info[node]` is the node's depth (bits since the last symbol)
+// and, in bit 8, whether those bits are all ones (the EOS prefix, valid
+// padding).
 pub fn huff_tables() -> Huff {
-    let codes = huffman_codes();
-    let mut child = zeros(2);
-    let mut info = ChunkSeq::with_capacity[u64](INTERNAL_NODES);
-    info.push(INFO_ALL_ONES);
-    let mut nodes: u64 = 1;
-    for s in 0..symbol_count() {
-        let e = word(in codes.as_slice(), s);
-        let len = shr(e, CODE_LEN_SHIFT);
-        let code = e & CODE_MASK;
-        let mut node: u64 = 0;
-        for k in 0..len {
-            let b = shr(code, (len -% 1) -% k) & 1;
-            let slot = (node *% 2) +% b;
-            if inc(k) == len {
-                let _set = child.try_set(slot, leaf() | s);
-            } else {
-                let mut c = word(in child.as_slice(), slot);
-                if c == 0 {
-                    c = nodes;
-                    nodes = inc(nodes);
-                    child.push(0);
-                    child.push(0);
-                    let _set = child.try_set(slot, c);
-                    let up = word(in info.as_slice(), node);
-                    let ones = if b == 1 { up & INFO_ALL_ONES } else { 0 };
-                    info.push(inc(up & INFO_DEPTH_MASK) | ones);
-                }
-                node = c;
-            }
-        }
+    Huff {
+        codes: huffman_codes(),
+        nib: huffman_nibbles(),
+        info: huffman_depths(),
+        st: static_new(),
     }
-    let mut nib = ChunkSeq::with_capacity[u64](nodes *% NIBBLES);
-    for node_at in 0..nodes {
-        for n in 0..NIBBLES {
-            nib.push(walk(in child, node_at, n));
-        }
-    }
-    Huff { codes, nib, info, st: static_new() }
-}
-
-fn walk(in child: ChunkSeq[u64], node_at: u64, nibble: u64) -> u64 {
-    let mut node = node_at;
-    let mut r#out: u64 = 0;
-    for k in 0..4 {
-        let b = shr(nibble, wrapping_u64(3 -% k)) & 1;
-        let c = word(in child.as_slice(), (node *% 2) +% b);
-        if (c & leaf()) != 0 {
-            let sym = c & SYMBOL_MASK;
-            if sym == EOS_SYMBOL {
-                return eos_seen();
-            }
-            r#out = emitted() | shl(sym, NIB_SYMBOL_SHIFT);
-            node = 0;
-        } else {
-            node = c;
-        }
-    }
-    r#out | node
 }
 
 // Encoded length in bytes, padding included.

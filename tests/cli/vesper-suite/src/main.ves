@@ -1,6 +1,7 @@
-// Run the CLI over each directory of standalone sources. If one unsupported
-// file prevents a directory report, also run every file separately so a
-// refusal cannot mask the results of the remaining evaluator and checker tests.
+// Run the CLI over each directory of standalone sources. A directory with a
+// file the engine refuses (`unsupported`) or one with a test that fails
+// (`failing`) is also run file by file, so neither can mask the results of the
+// remaining evaluator and checker tests.
 use @vesper-std/bytes::views::{ends_with, find};
 use @vesper-std/env::{os, os_windows, var};
 use @vesper-std/fs::{IoError, create_dir_all, exists, kind_dir, read, write, write_stderr};
@@ -45,10 +46,10 @@ const CACHE_FLAG: Str = "--no-cache";
 const FUEL_FLAG: Str = "--fuel";
 const FUEL: Str = "200000000";
 const JSON_FLAG: Str = "--json";
-const FAMILIES: u64 = 108;
+const FAMILIES: u64 = 110;
 const CONVERTED_FAMILIES: u64 = 68;
-const FILE_COUNT: u64 = 1529;
-const TEST_COUNT: u64 = 2371;
+const FILE_COUNT: u64 = 1578;
+const TEST_COUNT: u64 = 2447;
 const FAILED: u64 = 1;
 const CLI_FAILURE: i64 = 1;
 const TIMEOUT_MS: u64 = 180000;
@@ -65,6 +66,10 @@ const TOTAL: Str = "total";
 const TESTS: Str = "tests";
 const FAMILY: Str = "family";
 const UNSUPPORTED: Str = "unsupported";
+const FAILING: Str = "failing";
+// What surrounds the count of failed tests in a failed run's summary.
+const SUMMARY_START: Str = "vesper: ";
+const SUMMARY_END: Str = " test(s) failed (0 file error(s))\n";
 const SYNTAX: Str = "syntax";
 const FILE_ERROR: Str = "vesper: 0 test(s) failed (1 file error(s))\n";
 
@@ -89,14 +94,40 @@ fn same(in doc: Doc, node: Node, in value: Str) -> bool {
     kind(in doc, node) == STRING && doc.pool[a..b].eq(in value.as_bytes())
 }
 
-fn unsupported(in doc: Doc, row: Node, in name: Str) -> bool {
-    let excluded = field(in doc, row, in UNSUPPORTED);
+// Whether the list `key` of the family's row names the file `name`.
+fn listed(in doc: Doc, row: Node, in key: Str, in name: Str) -> bool {
+    let excluded = field(in doc, row, in key);
     for i in 0..items(in doc, excluded) {
         if same(in doc, item(in doc, excluded, i), in name) {
             return true;
         }
     }
     false
+}
+
+// The report of one file with a failing test: `expected` tests, not all passed.
+fn failure_ok(in data: Slice[u8], expected: u64) -> bool {
+    let result = parse(in data);
+    let top = root(in result);
+    let files = field(in result, top, in FILES);
+    if failed(in result)
+        || is_true(in result, field(in result, top, in PASSED))
+        || u64_value(in result, field(in result, top, in TOTAL)) != Option::Some(expected)
+        || kind(in result, files) != ARRAY
+        || items(in result, files) != 1
+    {
+        return false;
+    }
+    let tests = field(in result, item(in result, files, 0), in TESTS);
+    kind(in result, tests) == ARRAY && items(in result, tests) == expected
+}
+
+fn is_failure_summary(in text: Slice[u8]) -> bool {
+    let start = SUMMARY_START.as_bytes().len();
+    let end = SUMMARY_END.as_bytes().len();
+    text.len() > start +% end
+        && text[0..start].eq(in SUMMARY_START.as_bytes())
+        && ends_with(in text, in SUMMARY_END.as_bytes())
 }
 
 fn report_ok(in data: Slice[u8], in doc: Doc, row: Node, expected: u64, single: bool) -> bool {
@@ -164,6 +195,7 @@ fn invoke(
     expected: u64,
     in name: Str,
     refused: bool,
+    failing: bool,
 ) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in suite.compiler.as_str(), in suite.work.as_str(), limits) {
@@ -204,6 +236,13 @@ fn invoke(
                 if status.code == CLI_FAILURE
                     && stdout.is_empty()
                     && stderr.eq(in UNAVAILABLE.as_bytes())
+                {
+                    return true;
+                }
+            } else if failing {
+                if status.code == CLI_FAILURE
+                    && is_failure_summary(in stderr)
+                    && failure_ok(in stdout, expected)
                 {
                     return true;
                 }
@@ -321,30 +360,43 @@ fn family(in suite: Suite, row: Node) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], F
         return 0;
     }
     let blocked = items(in suite.inventory, field(in suite.inventory, row, in UNSUPPORTED));
-    if !invoke(in suite, in relative.as_str(), row, cases, in "", blocked != 0) {
+    let failures = items(in suite.inventory, field(in suite.inventory, row, in FAILING));
+    // A refused file refuses the directory, whatever else it holds.
+    if (blocked != 0 || failures == 0)
+        && !invoke(in suite, in relative.as_str(), row, cases, in "", blocked != 0, false)
+    {
         return 0;
     }
-    if blocked == 0 {
+    if blocked == 0 && failures == 0 {
         return cases;
     }
     let mut seen: u64 = 0;
+    let mut seen_failing: u64 = 0;
     for i in 0..count {
         let file = match string(in suite.inventory, entry_key(in suite.inventory, files, i)) {
             Option::Some(file) => file,
             Option::None => return 0,
         };
         let input = join(in relative.as_str(), in file.as_str());
-        let refused = unsupported(in suite.inventory, row, in file.as_str());
+        let refused = listed(in suite.inventory, row, in UNSUPPORTED, in file.as_str());
+        let failing = listed(in suite.inventory, row, in FAILING, in file.as_str());
         let number = u64_value(in suite.inventory, entry_value(in suite.inventory, files, i))
             .unwrap_or(0);
-        if !invoke(in suite, in input.as_str(), row, number, in file.as_str(), refused) {
+        if !invoke(in suite, in input.as_str(), row, number, in file.as_str(), refused, failing) {
             return 0;
         }
         if refused {
             seen = seen +% 1;
         }
+        if failing {
+            seen_failing = seen_failing +% 1;
+        }
     }
-    if blocked == seen { cases } else { 0 }
+    if blocked == seen && failures == seen_failing {
+        cases
+    } else {
+        0
+    }
 }
 
 fn check(in suite: Suite) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {

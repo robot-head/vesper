@@ -29,7 +29,7 @@ use @vesper/asm::{
     register_info,
     word_end,
 };
-use self::symbols::{Assembly, add_unwind};
+use self::symbols::{Assembly, FrameChange, FrameRule, MachineFrame, Symbol, add_unwind};
 use self::unwind::{Save, unwind_info};
 
 // A location is a general register by its number (AArch64 `sp` is 31), a
@@ -94,6 +94,8 @@ const STACK_ALIGN: u64 = 16;
 // The bytes above the stack pointer a Win64 callee may write.
 const WIN64_SHADOW: u64 = 32;
 const SIGN_BIT: u64 = 9223372036854775808;
+// The bytes below the stack pointer that a signal or interrupt leaves alone.
+const RED_ZONE_BYTES: u64 = 128;
 
 const ASCII_SPACE: u8 = 32;
 const ASCII_DOT: u8 = 46;
@@ -153,6 +155,9 @@ pub copy struct Line {
     pub start: u64,
     pub end: u64,
     pub source_line: u64,
+    // Token range in the original file, before role and address resolution.
+    pub token_start: u64,
+    pub token_end: u64,
     pub written: Set,
     // Whether the statement's left side is `caller_saved`, and whether it
     // stores to memory.
@@ -203,6 +208,7 @@ pub const FINDING_RETURN: u64 = 6;
 pub const FINDING_ALIGN: u64 = 7;
 pub const FINDING_STUB: u64 = 8;
 pub const FINDING_CALL_WRITES: u64 = 9;
+pub const FINDING_FALLOFF: u64 = 10;
 // What a `@const_time` routine does that its timing may depend on a secret by.
 pub const FINDING_TIMED_BRANCH: u64 = 20;
 pub const FINDING_TIMED_DIVISION: u64 = 21;
@@ -915,6 +921,8 @@ fn line_at(in program: Program, i: u64) -> Line {
                 start: 0,
                 end: 0,
                 source_line: 0,
+                token_start: 0,
+                token_end: 0,
                 written: no_registers(),
                 calls: false,
                 stores: false,
@@ -1422,6 +1430,25 @@ fn step(inout state: ChunkSeq[Cell], in program: Program, routine: Routine, i: u
 
 // ------------------------------------------------------------- routines
 
+// Formatting may correct the hazard gutter only. Compute it with the
+// verifier's instruction table, including implicit writes and writeback.
+// The complete verifier still runs on the corrected program.
+pub fn correct_sigils(inout program: Program) {
+    for r in 0..program.routines.len() {
+        let routine = routine_at(in program, r);
+        for i in 0..routine.count {
+            let at = routine.first +% i;
+            let mut line = line_at(in program, at);
+            if line.kind == LINE_INSTRUCTION {
+                let text = program.text[line.start..line.end];
+                let ins = parse(arch_of(routine.target), in text);
+                line.sigil = sigil_of(routine.target, in text, in ins);
+                let _ = program.lines.try_set(at, line);
+            }
+        }
+    }
+}
+
 // The first line that does not name what its instruction writes.
 fn check_writes(in program: Program, routine: Routine) -> Finding {
     let arch = arch_of(routine.target);
@@ -1555,6 +1582,9 @@ fn entry_states(in program: Program, routine: Routine) -> Lines {
 
 // The first exit or call of `routine` that is wrong.
 fn check_flow(in program: Program, routine: Routine) -> Finding {
+    if routine.count == 0 {
+        return finding(routine, routine.source_line, FINDING_FALLOFF, no_registers());
+    }
     let entry = entry_states(in program, routine);
     let mut state = ChunkSeq::new[Cell]();
     for _ in 0..STRIDE {
@@ -1568,6 +1598,10 @@ fn check_flow(in program: Program, routine: Routine) -> Finding {
         if flow.wrong != FINDING_NONE {
             let line = line_at(in program, routine.first +% i);
             return finding(routine, line.source_line, flow.wrong, flow.registers);
+        }
+        if flow.falls && i +% 1 == routine.count && entry.seen.try_get(i).unwrap_or(false) {
+            let line = line_at(in program, routine.first +% i);
+            return finding(routine, line.source_line, FINDING_FALLOFF, no_registers());
         }
     }
     finding(routine, 0, FINDING_NONE, no_registers())
@@ -1618,18 +1652,276 @@ fn unwind_at(in state: Slice[Cell]) -> ChunkSeq[u8] {
     unwind_info(depth, in saves.as_slice())
 }
 
-// Give each stretch of a Win64 routine's code the unwind record that holds in
-// it. A `context_switch` routine moves between stacks, so it has none.
-pub fn add_windows_unwind(
-    inout assembly.{symbols, unwinds, records}: Assembly,
+// A routine may contain several exported entry symbols. Each symbol starts
+// a fresh FDE. Within it only emit changes to the preceding row, even when
+// control arrives at a block from multiple predecessors.
+copy struct Recovery {
+    rule: FrameRule,
+    value: u64,
+}
+
+fn original() -> Recovery {
+    Recovery { rule: FrameRule::OriginalRegister, value: 0 }
+}
+
+// AAPCS64 keeps the low 64 bits of v8..v15. Register numbers 64..95
+// identify SIMD registers in the AArch64 DWARF mapping.
+const A64_DWARF_VECTOR: u64 = 64;
+const X86_XMM_BASE: u64 = 16;
+
+fn frame_register(location: u64, sp: u64) -> u64 {
+    if location < GENERAL {
+        return location;
+    }
+    let first = if sp == A64_SP {
+        A64_DWARF_VECTOR
+    } else {
+        X86_XMM_BASE
+    };
+    first +% (location -% GENERAL)
+}
+
+// The stack slot that holds the entry value of `location`, among those at or
+// above the stack pointer, or among those in the red zone below it.
+fn saved_slot(
+    in state: Slice[Cell],
+    location: u64,
+    sp: u64,
+    depth: u64,
+    red_zone: bool,
+) -> Option[u64] {
+    for k in REGISTER_CELLS..STRIDE {
+        let cell = get(in state, k);
+        let offset = cell.address +% depth;
+        let reachable = if red_zone {
+            offset >= SIGN_BIT && 0 -% offset <= RED_ZONE_BYTES && cell.address % WORD_BYTES == 0
+        } else {
+            offset < SIGN_BIT
+        };
+        if cell.root == sp
+            && cell.kind == ENTRY
+            && cell.reg == location
+            && cell.at == 0
+            && cell.bytes >= WORD_BYTES
+            && reachable
+        {
+            return Option::Some(offset);
+        }
+    }
+    Option::None
+}
+
+fn recovery(in state: Slice[Cell], location: u64, sp: u64, depth: u64) -> Recovery {
+    if let Option::Some(offset) = saved_slot(in state, location, sp, depth, false) {
+        return Recovery { rule: FrameRule::SavedOnStack, value: offset };
+    }
+    let entry = entry_value(location);
+    if same_cell(value(in state, location), entry) {
+        return original();
+    }
+    if let Option::Some(offset) = saved_slot(in state, location, sp, depth, true) {
+        return Recovery { rule: FrameRule::SavedOnStack, value: offset };
+    }
+    for k in 0..(GENERAL +% VECTORS) {
+        if same_cell(value(in state, k), entry) {
+            return Recovery { rule: FrameRule::SavedInRegister, value: frame_register(k, sp) };
+        }
+    }
+    Recovery { rule: FrameRule::UnavailableRegister, value: 0 }
+}
+
+fn stack_depth(in state: Slice[Cell], sp: u64) -> Option[u64] {
+    let stack = value(in state, sp);
+    let depth = 0 -% stack.at;
+    if stack.kind != ENTRY || stack.reg != sp || depth >= SIGN_BIT {
+        return Option::None;
+    }
+    Option::Some(depth)
+}
+
+fn add_cfi(
+    inout changes: ChunkSeq[FrameChange],
+    inout symbol.{cfi_end, cfi_start, code_end, code_start, has_cfi}: Symbol,
+    in program: Program,
+    routine: Routine,
+    in entry: Lines,
+) {
+    let arch = arch_of(routine.target);
+    let sp = stack_pointer(arch);
+    let mut preserved = callee_saved(routine.target);
+    if arch == ARCH_AARCH64 {
+        preserved = union(preserved, only(A64_LR));
+    }
+    let mut previous = ChunkSeq::new[Recovery]();
+    previous.resize(GENERAL +% VECTORS, original());
+    let mut old_depth: u64 = 0;
+    symbol.cfi_start = changes.len();
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind != LINE_INSTRUCTION || !entry.seen.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let pc = program.offsets.try_get(routine.first +% i).unwrap_or(routine.code_end);
+        if pc < symbol.code_start || pc >= symbol.code_end {
+            continue;
+        }
+        let offset = pc -% symbol.code_start;
+        let state = entry.states[(i *% STRIDE)..((i +% 1) *% STRIDE)];
+        let depth = match stack_depth(in state, sp) {
+            Option::Some(n) => n,
+            Option::None => {
+                // Never guess a CFA for a dynamically pivoted stack.
+                changes.truncate(symbol.cfi_start);
+                return;
+            },
+        };
+        let moved = depth != old_depth;
+        if moved {
+            changes.push(FrameChange {
+                offset,
+                rule: FrameRule::CfaDepth,
+                register: sp,
+                value: depth,
+            });
+            old_depth = depth;
+        }
+        for k in 0..(GENERAL +% VECTORS) {
+            if !has(preserved, k) {
+                continue;
+            }
+            let next = recovery(in state, k, sp, depth);
+            let last = previous.try_get(k).unwrap_or(original());
+            if next.rule == last.rule
+                && next.value == last.value
+                && !(moved && next.rule == FrameRule::SavedOnStack)
+            {
+                continue;
+            }
+            changes.push(FrameChange {
+                offset,
+                rule: next.rule,
+                register: frame_register(k, sp),
+                value: next.value,
+            });
+            let _ = previous.try_set(k, next);
+        }
+    }
+    symbol.cfi_end = changes.len();
+    symbol.has_cfi = true;
+}
+
+// Record the local high-water mark and reachable calls for Silicon. The
+// abstract stack state follows restores and branches beyond the prologue.
+// How far below the entry stack pointer the stored slots of `state` reach,
+// which is past the stack pointer for a save in the red zone.
+fn deepest_slot(in state: Slice[Cell], sp: u64) -> u64 {
+    let mut depth: u64 = 0;
+    for k in REGISTER_CELLS..STRIDE {
+        let cell = get(in state, k);
+        if cell.root == sp && cell.address >= SIGN_BIT && 0 -% cell.address > depth {
+            depth = 0 -% cell.address;
+        }
+    }
+    depth
+}
+
+fn measure(
+    in program: Program,
+    routine: Routine,
+    in entry: Lines,
+    inout callees: ChunkSeq[u64],
+) -> MachineFrame {
+    let arch = arch_of(routine.target);
+    let first_callee = callees.len();
+    let mut high: u64 = 0;
+    let mut unknown_depth = false;
+    let mut indirect = false;
+    for i in 0..routine.count {
+        let line = line_at(in program, routine.first +% i);
+        if line.kind != LINE_INSTRUCTION || !entry.seen.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let state = entry.states[(i *% STRIDE)..((i +% 1) *% STRIDE)];
+        match stack_depth(in state, stack_pointer(arch)) {
+            Option::Some(depth) => if depth > high {
+                high = depth;
+            },
+            Option::None => unknown_depth = true,
+        }
+        let reached = deepest_slot(in state, stack_pointer(arch));
+        if reached > high {
+            high = reached;
+        }
+        let text = program.text[line.start..line.end];
+        let ins = parse(arch, in text);
+        let name = text[0..ins.name_end];
+        let jump = is_jump(arch, in name);
+        if !is_call(in name) && !jump {
+            continue;
+        }
+        let op = op_at(in ins, 0);
+        if op.kind != OPERAND_SYM {
+            indirect = true;
+            continue;
+        }
+        let through = text[op.start..op.end];
+        if jump && label_line(in program, routine, in through) != NOT_FOUND {
+            continue;
+        }
+        let target = routine_named(in program, routine.target, in through);
+        if target == NOT_FOUND {
+            indirect = true;
+        } else {
+            callees.push(target);
+        }
+    }
+    if arch == ARCH_X86_64 && routine.frame != FRAME_STUB {
+        high = high +% X86_RETURN_ADDRESS;
+    }
+    MachineFrame {
+        frame_bytes: if unknown_depth {
+            Option::None
+        } else {
+            Option::Some(high)
+        },
+        first_callee,
+        callee_end: callees.len(),
+        has_indirect_call: indirect,
+        suspends_fiber: routine.frame == FRAME_SWITCH,
+    }
+}
+
+// Use the same dataflow facts for COFF ranges, DWARF rules and the stack
+// budget. A context switch transfers ownership of the stack and never gets
+// an unwind record. An entry stub has no caller to recover.
+pub fn add_frames(
+    inout assembly.{callees, changes, frames, records, symbols, unwinds}: Assembly,
     in program: Program,
 ) {
+    let mut next: u64 = 0;
     for r in 0..program.routines.len() {
         let routine = routine_at(in program, r);
+        let entry = entry_states(in program, routine);
+        let frame = measure(in program, routine, in entry, inout assembly.callees);
+        assembly.frames.push(frame);
+        while next < assembly.symbols.len() {
+            let mut symbol = match assembly.symbols.try_get(next) {
+                Option::Some(s) => s,
+                Option::None => break,
+            };
+            if symbol.code_start >= routine.code_end {
+                break;
+            }
+            symbol.frame = Option::Some(r);
+            if routine.target != TARGET_WIN64 && routine.frame == FRAME_ORDINARY {
+                add_cfi(inout assembly.changes, inout symbol, in program, routine, in entry);
+            }
+            let _ = assembly.symbols.try_set(next, symbol);
+            next = next +% 1;
+        }
         if routine.target != TARGET_WIN64 || routine.frame == FRAME_SWITCH {
             continue;
         }
-        let entry = entry_states(in program, routine);
         let mut state = ChunkSeq::new[Cell]();
         for _ in 0..STRIDE {
             state.push(unknown());

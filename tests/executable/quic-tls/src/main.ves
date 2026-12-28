@@ -1,0 +1,134 @@
+// Loss recovery through the public packetizer of @vesper/warp-tls. Nothing is sealed or sent: a
+// departure is committed as if it left.
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, HdrErr};
+use @vesper/warp-crypto::WcErr;
+use @vesper/warp-tls::{mux_capacity, mux_deadline, mux_new, mux_offer, mux_timeout};
+use @vesper/warp-tls::mux::{Mux, commit_departure, schedule_packet};
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::update::{OneRtt, install};
+
+const HISTORY: u64 = 8;
+const TIMEOUTS: u64 = 10;
+const MTU: u64 = 1200;
+const MAX_ACK_DELAY_NS: u64 = 25000000;
+const ACK_DELAY_EXPONENT: u8 = 3;
+const INITIAL_RTT_NS: u64 = 100000000;
+const START_NS: u64 = 1000;
+const SECRET_LEN: u64 = 32;
+// What sealing adds to a packet.
+const TAG_LEN: u64 = 16;
+// A STREAM frame on stream 0 that carries one byte.
+const ONE_BYTE_STREAM: Str = "\x0a\x00\x01x";
+
+const PASSED: u64 = 0;
+const NOTHING_FILLED: u64 = 1;
+const PROBE_REFUSED: u64 = 2;
+const TIMEOUT_WITHOUT_PROBE: u64 = 3;
+const SETUP_FAILED: u64 = 4;
+
+// Schedules everything that is due and counts it as sent.
+fn send_due(inout path: Mux, in keys: OneRtt, now_ns: u64) -> u64
+    eff [Fail[HdrErr], Fail[FrameErr], Fail[AckErr], Fail[RecoveryError]] {
+    let mut dst = zeros(MTU);
+    let mut sent: u64 = 0;
+    loop {
+        match schedule_packet(
+            inout path,
+            in keys,
+            in "abcd".as_bytes(),
+            ACK_DELAY_EXPONENT,
+            now_ns,
+            inout dst.as_slice_mut(),
+        ) {
+            Option::Some(plan) => {
+                commit_departure(inout path, plan, plan.frame.packet_len +% TAG_LEN, now_ns);
+                sent = sent +% 1;
+            },
+            Option::None => return sent,
+        }
+    }
+}
+
+// A silent peer and a short history: every probe timeout still sends (RFC 9002 section 6.2.4).
+fn silent_peer() -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[WcErr],
+        Fail[CryptoError],
+        Fail[HdrErr],
+        Fail[FrameErr],
+        Fail[AckErr],
+        Fail[RecoveryError],
+        Fail[SpaceError]
+    ] {
+    let mut path = mux_new(
+        MTU,
+        MAX_ACK_DELAY_NS,
+        ACK_DELAY_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        MAX_ACK_DELAY_NS,
+    );
+    let secret = zeros(SECRET_LEN);
+    let mut keys = install(in secret.as_slice(), in secret.as_slice(), 1, 1);
+    let mut now_ns = START_NS;
+    while mux_capacity(in path) != 0 && mux_offer(inout path, in ONE_BYTE_STREAM.as_bytes()) {
+        let _ = send_due(inout path, in keys, now_ns);
+    }
+    if now_ns >= mux_deadline(in path) {
+        return NOTHING_FILLED;
+    }
+    for _ in 0..TIMEOUTS {
+        now_ns = mux_deadline(in path);
+        let _ = mux_timeout(inout path, inout keys, now_ns);
+        if send_due(inout path, in keys, now_ns) == 0 {
+            return TIMEOUT_WITHOUT_PROBE;
+        }
+    }
+    PASSED
+}
+
+fn probes_with_a_full_history() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[WcErr] in {
+        handle Fail[CryptoError] in {
+            handle Fail[HdrErr] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[AckErr] in {
+                        handle Fail[RecoveryError] in {
+                            handle Fail[SpaceError] in {
+                                silent_peer()
+                            } with {
+                                return failed => failed,
+                                raise(_, _) => SETUP_FAILED,
+                            }
+                        } with {
+                            return failed => failed,
+                            raise(_, _) => PROBE_REFUSED,
+                        }
+                    } with {
+                        return failed => failed,
+                        raise(_, _) => SETUP_FAILED,
+                    }
+                } with {
+                    return failed => failed,
+                    raise(_, _) => SETUP_FAILED,
+                }
+            } with {
+                return failed => failed,
+                raise(_, _) => SETUP_FAILED,
+            }
+        } with {
+            return failed => failed,
+            raise(_, _) => SETUP_FAILED,
+        }
+    } with {
+        return failed => failed,
+        raise(_, _) => SETUP_FAILED,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[Crypto]] {
+    probes_with_a_full_history()
+}

@@ -20,6 +20,10 @@ the views that read it; no `AnyView` tree is rebuilt.
 | Button | `Button` | label | – | Click, Focused |
 | Input | `TextField` | placeholder and accessibility label | text | Changed, Focused |
 
+An input's `Value` is controlled: after the app receives a Changed event, the
+next render writes its `Value`, so the app can clear the field or refuse an
+edit. `next_event` takes the host `inout` to record that.
+
 `Enabled` maps to `.disabled`, `Visible` hides the view, and `Width` sets
 `.frame(width:)`.
 
