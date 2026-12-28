@@ -5047,19 +5047,31 @@ fn slice_loan(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     true
 }
 
-// The arguments of the call `slice_overlap` answers for: the two views.
-const SLICE_PAIR_ARGUMENTS: u32 = 2;
-
-// Two interval views of one sequence place lent in a two-argument call, at
-// least one `inout`, that `disjoint_views` cannot separate (`[T-CallSliceProj]`
-// is not discharged, so the lent places may overlap): one E0301 row at the
-// later view. Answers whether the call is exactly that.
+// Two interval views of one sequence place lent in one call, at least one
+// `inout`, that `disjoint_views` cannot separate (`[T-CallSliceProj]` is not
+// discharged, so the lent places may overlap): one E0301 row at the later view
+// of the first such pair. Answers whether there is one.
 fn slice_overlap(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
-    if ex.n != SLICE_PAIR_ARGUMENTS {
-        return false;
+    for i in 0..widen_u64(ex.n) {
+        for j in i +% 1..widen_u64(ex.n) {
+            if overlapping_views(inout ck, ex, i, j, inout found) {
+                return true;
+            }
+        }
     }
-    let first = arg_at(in ck, widen_u64(ex.a));
-    let second = arg_at(in ck, widen_u64(ex.a) +% 1);
+    false
+}
+
+// `slice_overlap` for the arguments `i` and `j` of the call `ex`.
+fn overlapping_views(
+    inout ck: Ck,
+    ex: Ex,
+    i: u64,
+    j: u64,
+    inout found: ChunkSeq[FailUnwind],
+) -> bool {
+    let first = arg_at(in ck, widen_u64(ex.a) +% i);
+    let second = arg_at(in ck, widen_u64(ex.a) +% j);
     if widen_u64(first.expr) >= ck.exs.len() || widen_u64(second.expr) >= ck.exs.len() {
         return false;
     }
@@ -5079,14 +5091,14 @@ fn slice_overlap(inout ck: Ck, ex: Ex, inout found: ChunkSeq[FailUnwind]) -> boo
     if ex_site(in ck, a.x) != ex_site(in ck, b.x) {
         return false;
     }
-    if arg_pass(inout ck, ex, 0, first) != P_INOUT && arg_pass(inout ck, ex, 1, second) != P_INOUT {
+    if arg_pass(inout ck, ex, i, first) != P_INOUT && arg_pass(inout ck, ex, j, second) != P_INOUT {
         return false;
     }
     // Equal bounds name the same place twice: the loan check reports that.
     if same_bound(in ck, ck.ex(a.z), ck.ex(b.z)) && same_bound(in ck, ck.ex(a.b), ck.ex(b.b)) {
         return false;
     }
-    if disjoint_views(inout ck, ex, 0, 1) {
+    if disjoint_views(inout ck, ex, i, j) {
         return false;
     }
     found.push(FailUnwind {
@@ -5259,14 +5271,87 @@ fn lends_elsewhere(in ck: Ck, in proj: Projections, pi: u64, place: u32) -> bool
     true
 }
 
+// Whether the match `m` is a mutable element view the element path rewrite
+// made (`element_paths`, `f(inout xs[i].f)`): its span is made up and does not
+// enclose its arms, so no walk over the matches around an access finds it.
+fn rewritten_view(in ck: Ck, m: Ex) -> bool {
+    let s = ck.ex(m.x);
+    if s.kind != E_CALL || ck.ex(s.x).kind != E_FIELD {
+        return false;
+    }
+    if !is_method(in ck, ck.ex(s.x).y, TRY_GET_MUT) {
+        return false;
+    }
+    let body = ck.ex(ck.arm(widen_u64(m.a)).body);
+    body.start < m.start || body.end > m.end
+}
+
+// The first arm's body of the view `m`, past the views the rewrite nested in
+// it: the expression as written.
+fn viewed_body(in ck: Ck, m: Ex) -> Ex {
+    let mut body = ck.ex(ck.arm(widen_u64(m.a)).body);
+    for _ in 0..ck.exs.len() {
+        if body.kind != E_MATCH || !rewritten_view(in ck, body) {
+            break;
+        }
+        body = ck.ex(ck.arm(widen_u64(body.a)).body);
+    }
+    body
+}
+
+// Whether the name `used` is part of the sequence the view `m`, or a view the
+// rewrite nested in it, is taken of.
+fn view_source(in ck: Ck, m: Ex, used: Ex) -> bool {
+    let mut view = m;
+    for _ in 0..ck.exs.len() {
+        let place = ck.ex(ck.ex(ck.ex(view.x).x).x);
+        if used.start >= place.start && used.end <= place.end {
+            return true;
+        }
+        view = ck.ex(ck.arm(widen_u64(view.a)).body);
+        if view.kind != E_MATCH || !rewritten_view(in ck, view) {
+            break;
+        }
+    }
+    false
+}
+
+// Whether the use `used`, beside the element views of `call`, is in an argument
+// that only copies a scalar out of the sequence: the reserved loan admits that.
+fn scalar_copy_argument(inout ck: Ck, in uses: NameUses, call: Ex, root: u32, used: Ex) -> bool {
+    for i in 0..widen_u64(call.n) {
+        let arg = arg_at(in ck, widen_u64(call.a) +% i);
+        if widen_u64(arg.expr) >= ck.exs.len() {
+            continue;
+        }
+        let value = ck.ex(arg.expr);
+        if used.start >= value.start && used.end <= value.end {
+            return arg_pass(inout ck, call, i, arg) != P_INOUT
+                && scalar_value(in ck, ex_type(in ck, arg.expr))
+                && reads_only(inout ck, in uses, root, arg.expr);
+        }
+    }
+    false
+}
+
 // Each use of the sequence or array a `for p in inout s` loop lends, in the
-// loop's body (E0301): the loop holds the place until it leaves.
-fn element_loop_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
+// loop's body (E0301): the loop holds the place until it leaves. A sugared
+// `inout` element path lends its sequence to the rest of its call the same way.
+// An assignment through one holds its value already.
+fn element_loop_findings(inout ck: Ck, in uses: NameUses, inout found: ChunkSeq[FailUnwind]) {
     let mut lent = take_vector[u32](inout ck.work.ids);
     let mut path = take_vector[u32](inout ck.work.ids);
     for i in 0..ck.exs.len() {
         let step = ck.ex(wrapping_u32(i));
-        if step.kind != E_MATCH || !element_loop(in ck, step) {
+        if step.kind != E_MATCH {
+            continue;
+        }
+        let rewritten = rewritten_view(in ck, step);
+        if !rewritten && !element_loop(in ck, step) {
+            continue;
+        }
+        let body = viewed_body(in ck, step);
+        if rewritten && body.kind != E_CALL {
             continue;
         }
         let place = ck.ex(ck.ex(step.x).x).x;
@@ -5276,7 +5361,6 @@ fn element_loop_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
         }
         let site = root_site(in ck, place);
         let whole = ck.ex(place);
-        let body = ck.ex(ck.arm(widen_u64(step.a)).body);
         lent.clear();
         place_of(in ck, place, inout lent);
         let mut inside = ck.inside(body.start, body.end);
@@ -5296,6 +5380,12 @@ fn element_loop_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
             if site != NONE64 && used_site != NONE64 && used_site != site {
                 continue;
             }
+            if rewritten
+                && (view_source(in ck, step, name)
+                    || scalar_copy_argument(inout ck, in uses, body, root, name))
+            {
+                continue;
+            }
             let at = mention_place(in ck, used);
             path.clear();
             place_of(in ck, at, inout path);
@@ -5304,12 +5394,18 @@ fn element_loop_findings(inout ck: Ck, inout found: ChunkSeq[FailUnwind]) {
                 continue;
             }
             let span = ck.ex(at);
+            // A sugared element path is an argument beside the one reading
+            // the sequence.
             found.push(FailUnwind {
-                kind: FINDING_ELEMENT_LOOP,
-                effect: place,
+                kind: if rewritten {
+                    FINDING_OVERLAP
+                } else {
+                    FINDING_ELEMENT_LOOP
+                },
+                effect: if rewritten { at } else { place },
                 start: span.start,
                 end: span.end,
-                name: at,
+                name: if rewritten { root } else { at },
                 binding_start: whole.start,
                 binding_end: whole.end,
                 use_start: whole.start,
@@ -5863,12 +5959,17 @@ fn named_after(in ck: Ck, name: u32, start: u64, end: u64) -> bool {
     false
 }
 
-// A shared view bound by an immutable let has the same pass as an
-// `in` parameter. Match the resolved binding site so a later shadow
-// does not inherit the loan.
+// A shared view bound by an immutable let, and a handler clause's binding of
+// an `in` operation parameter, have the same pass as an `in` parameter. Match
+// the resolved binding site so a later shadow does not inherit the loan.
 fn borrowed_view(in ck: Ck, root: u32, site: u64) -> bool {
     if site == NONE64 {
         return false;
+    }
+    for i in 0..ck.clause_loans.len() {
+        if ck.clause_loans.try_get(i) == Option::Some(site) {
+            return true;
+        }
     }
     for i in 0..ck.let_views.len() / LET_VIEW_WIDTH {
         let row = i *% LET_VIEW_WIDTH;
@@ -8181,10 +8282,10 @@ pub fn maybe_ownership_error(
     let mut reborrows = take_vector[u32](inout ck.work.ids);
     let mut outside = take_vector[u32](inout ck.work.ids);
     let spans = function_spans(in ck);
-    element_loop_findings(inout ck, inout unwinds);
     // Projections of parameters (E0300, E0304). The use maps are built once
     // for every projected parameter.
     let uses = name_uses(in ck);
+    element_loop_findings(inout ck, in uses, inout unwinds);
     let mut selectors = take_vector[u64](inout ck.work.words);
     let mut projected = false;
     for i in 0..ck.params.len() {
