@@ -52,7 +52,16 @@ use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
 use @vesper/warp-tls::wire::WireError;
-use @vesper/warp-udp::{BoundSocket, DatagramError, UdpPeer, udp_bind, udp_close, udp_peer};
+use @vesper/warp-udp::{
+    BoundSocket,
+    DatagramError,
+    UdpPeer,
+    udp_bind,
+    udp_close,
+    udp_descriptor,
+    udp_peer,
+    udp_send_to,
+};
 
 const LOOPBACK: Str = "\x7f\x00\x00\x01";
 const HOST: Str = "warp.test";
@@ -106,6 +115,10 @@ const AT_STREAM: u8 = 115;
 const AT_COOKIE: u8 = 119;
 // A step the server would not finish waiting, were nothing to do at once.
 const LONG_MS: i32 = 5000;
+// The first byte of a 1-RTT packet, and what follows its connection ID in a
+// forged one.
+const SHORT_HEADER: u8 = 0x40;
+const FORGED_BYTES: u64 = 40;
 
 struct App {
     // Requests the handler has seen, and those that named the test's host.
@@ -763,8 +776,9 @@ fn requests(
         in none.as_slice(),
     );
     let reply = response(inout first, in one, inout server, inout app, id);
-    // A `HEAD` response has no content, so none declares its length.
-    if !answered(in reply, 200, in none.as_slice()) || reply.declared != 0 {
+    // A `HEAD` response declares the length its `GET` would have, and has no
+    // content.
+    if !answered(in reply, 200, in none.as_slice()) || reply.declared != 5 {
         return 7;
     }
     // Giving a request up resets its stream alone.
@@ -816,6 +830,30 @@ fn requests(
     let _ = h3_step(inout server, inout app, answer, LONG_MS);
     if app.seen != seen +% 1 {
         return 15;
+    }
+    // A packet that does not authenticate is dropped, and its connection goes
+    // on.
+    let mut forged = ChunkSeq::new[u8]();
+    forged.push(SHORT_HEADER);
+    forged.extend(in first.channel.peer.as_slice());
+    forged.resize(forged.len() +% FORGED_BYTES, FILL);
+    let _ = udp_send_to(udp_descriptor(in one), first.to, in forged.as_slice());
+    settle(inout server, inout app);
+    if h3_connections(in server) != 1 {
+        return 18;
+    }
+    let id = ask(
+        inout first,
+        in one,
+        inout server,
+        inout app,
+        in "GET",
+        in "/",
+        in none.as_slice(),
+    );
+    let reply = response(inout first, in one, inout server, inout app, id);
+    if !answered(in reply, 200, in "hello".as_bytes()) {
+        return 19;
     }
     // Two connections share the port.
     let mut second = connect(
