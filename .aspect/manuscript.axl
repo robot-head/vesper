@@ -231,9 +231,10 @@ _FORGE_LIB = _FORGE_KERNELS + "lib.ves"
 _BEGIN_EXPANSION = "host_check_begin_expansion"
 _COUNTER_MINT = "counter_mint"
 _COUNTER_START = "const COUNTER_EXHAUSTED:"
-_SANDBOX = "crates/vesper-loom-sandbox/"
-_SANDBOX_POLICY = _SANDBOX + "vesper/src/lib.ves"
-_LOOM_HOST = "packages/vesper-loom-host/src/host.ves"
+_SANDBOX = "crates/vesper-loom-sandbox/vesper/"
+_SANDBOX_POLICY = _SANDBOX + "src/lib.ves"
+_LOOM_HOST = "packages/vesper-loom-host/"
+_LOOM_CONFIG = _LOOM_HOST + "src/config.ves"
 _ELEMENT_MODULE = "ElementExtracted"
 _ELEMENT_REPORT = _ELEMENT_MODULE + ".report"
 _WASM_LOWER = "packages/vesper-wasm-backend/src/lower.ves"
@@ -13500,7 +13501,7 @@ def _tools(ctx, options):
         lean = ctx.std.fs.read_to_string(installed_lean).strip() if ctx.std.fs.exists(installed_lean) else ctx.std.process.which("lean")
     vesper = options.get("--vesper") or ctx.std.env.var("VESPER_BIN") or ctx.std.process.which("vesper")
     if not lean or not vesper:
-        ctx.std.process.exit(2, "Manuscript proofs require Lean 4.35.0 and a vesper compiler")
+        ctx.std.process.exit(2, "Manuscript proofs require Lean 4.37.1 and a vesper compiler")
     lean = root_path(cwd, lean) if "/" in lean else lean
     vesper = root_path(cwd, vesper) if "/" in vesper else vesper
     return struct(typst = typst, lean = lean, vesper = vesper)
@@ -13529,8 +13530,13 @@ def _proof_failures(ctx, root, tools):
         missing = [theorem for theorem in _DEPENDENCIES[name] if theorem not in cited]
         if missing:
             failures.append("%s: the manuscript does not cite %s" % (name, ", ".join(missing)))
+    # A fixed-point build produces a CLI component before a host executable.
+    # Use the same extraction path as check-draft for that component.
+    wasmtime = None
+    if tools.vesper.endswith(".wasm"):
+        wasmtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
     for name in _GENERATED:
-        error, _ = catch(_generated_module, ctx, root, tools.vesper, None, artifacts, modules, audits, name)
+        error, _ = catch(_generated_module, ctx, root, tools.vesper, wasmtime, artifacts, modules, audits, name)
         if error:
             failures.append("%s: extraction failed: %s" % (name, error))
             blocked[name] = True
@@ -13851,6 +13857,11 @@ def _test(ctx):
     _require(_VESPER_FENCE + indexer + "\n```" in manuscript, "§32.3 must reproduce the running indexer")
     work = scratch_dir(ctx, "vesper-manuscript-tests-")
     _test_release_match(ctx, work)
+    inputs = _bootstrap_sources(ctx, root)
+    for path in [_SANDBOX_POLICY, _LOOM_CONFIG, _DECISION_WHEEL, _LAZY_SOURCE, _BLOCK_TABLE]:
+        _require(path in inputs, "Missing bootstrap source " + path)
+    error, _ = catch(_bootstrap_sources, ctx, work)
+    _require(error != None and "Missing bootstrap input" in str(error), "Accepted an incomplete bootstrap tree")
     ctx.std.fs.create_dir_all(work + "/lean")
     ctx.std.fs.write(work + "/lean/Example.lean", "theorem actual : True := by trivial\n")
     source = "```lean\n-- lean/Example.lean\ntheorem missing : True := by trivial\n```\n"
@@ -25453,36 +25464,10 @@ release_builders = task(
     implementation = _release_builders, args = {"tool_args": args.trailing_var_args(description = _RELEASE_USAGE)},
 )
 
-def _bootstrap_evidence(ctx):
-    if len(ctx.args.tool_args) != len(_BOOTSTRAP_INPUTS):
-        ctx.std.process.exit(2, _BOOTSTRAP_USAGE)
-    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
-    wasmtime, cli, lean, candidate, core, wac = [root_path(cwd, value) for value in ctx.args.tool_args]
-    chain = scratch_dir(ctx, "manuscript-bootstrap-")
-    stage, hashes = _build_generations(ctx, root, wasmtime, chain)
-    # Build the extractor with C and compare the uncomposed CLI with the
-    # Bazel input. WAC can reorder component imports, so check its output
-    # by comparing every extracted file, with both CLI hashes recorded.
-    rebuilt = _build_component(ctx, root, wasmtime, chain, stage, _CLI_PACKAGE, _CLI_CORE, _WIDE_HEAP)
-    composed = chain + "/vesper-cli.wasm"
-    receipt = root + "/tools/receipt-component/vesper-receipt-checker.wasm"
-    foreign_stub = root + "/tools/foreign-denied/vesper-foreign-denied.wasm"
-    supplied_hash = _file_hash(ctx, core)
-    rebuilt_hash = _file_hash(ctx, rebuilt)
-    _require(supplied_hash == rebuilt_hash,
-             "CLI core mismatch between supplied %s and fixed-point %s" % (supplied_hash, rebuilt_hash))
-    capture(ctx, "cmp", [core, rebuilt], chain)
-    capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "--plug", foreign_stub, "-o", composed], chain)
-    inputs = {
-        "wasmtime": wasmtime, "wac": wac, "receipt": receipt, "foreign_stub": foreign_stub,
-        _CLI_CORE: rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
-    }
-    for key, path in inputs.items():
-        hashes[key] = _file_hash(ctx, path)
-    # Replay the bridges against the extractor built with C. The supplied
-    # CLI must reproduce each of the exact files that Lean checked.
-    audits = {name: _DEPENDENCIES[name].keys() for name in _GENERATED}
-    audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
+# Check every path before the first self-build. Repeated source files have one
+# digest even when several extracted modules use them.
+def _bootstrap_sources(ctx, root):
+    inputs = {}
     for name, spec in _GENERATED.items():
         sources = STATE_INPUTS + _EVIDENCE_PROOFS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
         if name == _QUEUE_PROOF:
@@ -25495,6 +25480,10 @@ def _bootstrap_evidence(ctx):
             sources = sources + [_ARENA_SOLVER, _ARENA_EXTRACTOR, _SOLVER_SOURCE, _SOLVER_UTIL, _SESSION_CONTROL,
                                  _SESSION_NATIVE, _SCALAR_PRODUCER, _SCALAR_BODY, _SCALAR_HOMES, _RECORD_PROGRAM, _PLACE_CODES,
                                  _CHECK_UTIL, _CHECK_LOWER_INPUT, _CHECK_TYPES_SOURCE, _CHECK_WORLD_SOURCE] + SLICE_SOURCES + _RESUME_SOURCES + _FRAME_INPUTS + [_SEQ_COMMON, _NUMBERS]
+            sources += [_LAZY_SOURCE, _BLOCK_TABLE]
+        if spec.module == _DECISION_MODULE:
+            sources += _DECISION_FILES + [_DECISION_WHEEL]
+            sources += [path for path, _ in _DECISION_DECLARATIONS + _DECISION_CALLS]
         if spec.module == _BRACKET_MODULE:
             sources = sources + _BRACKET_INPUTS
         if spec.module == _LOOM_MODULE:
@@ -25506,7 +25495,9 @@ def _bootstrap_evidence(ctx):
         if spec.module == _ELEMENT_MODULE:
             sources = sources + [_CHECK_UTIL, _WASM_LOWER, _WASM_ENC, _WASM_PLAN, _PLACE_CODES, _CHECK_TYPES_SOURCE]
         if spec.module == _FORGE_MODULE:
-            sources = sources + [_SANDBOX_POLICY, _LOOM_HOST, _SANDBOX + "port/binding.rs"]
+            # The host checks resource limits through its Vesper sandbox dependency.
+            sources += [_SANDBOX_POLICY, _SANDBOX + "Loom.toml", _LOOM_HOST + "Loom.toml",
+                        _LOOM_HOST + "src/host.ves", _LOOM_CONFIG]
             sources = sources + [
                 _FORGE_UTIL, _FORGE_CHECKS, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_DOMAIN,
                 _FORGE_GATE_ADAPTER, _FORGE_SESSION, _FORGE_IDENTITY, _FORGE_PORT, _FORGE_RESOLVE_VES,
@@ -25523,8 +25514,69 @@ def _bootstrap_evidence(ctx):
             ]
         for path in sources:
             inputs[path] = root + "/" + path
-            hashes[path] = _file_hash(ctx, inputs[path])
-    replay = _standalone_audit(ctx, root, audits, lean, composed, wasmtime)
+    for path, file in inputs.items():
+        _require(ctx.std.fs.exists(file), "Missing bootstrap input " + path)
+    return inputs
+
+_BOOTSTRAP_REPLAY = "bootstrap-replay"
+_REPLAY_INPUTS = ["WASMTIME", "RECOMPOSED.wasm", "LEAN"]
+_REPLAY_USAGE = "aspect manuscript " + _BOOTSTRAP_REPLAY + " -- " + " ".join(_REPLAY_INPUTS)
+
+def _bootstrap_replay(ctx):
+    if len(ctx.args.tool_args) != len(_REPLAY_INPUTS):
+        ctx.std.process.exit(2, _REPLAY_USAGE)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    wasmtime, cli, lean = [root_path(cwd, value) for value in ctx.args.tool_args]
+    audits = {name: _DEPENDENCIES[name].keys() for name in _GENERATED}
+    audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
+    replay = _standalone_audit(ctx, root, audits, lean, cli, wasmtime)
+    ctx.std.io.stdout.write(json.encode(replay) + "\n")
+    return 0
+
+bootstrap_replay = task(
+    kind = _BOOTSTRAP_REPLAY, group = ["manuscript"],
+    summary = "Compile and kernel-replay the bootstrap extractions with one CLI",
+    implementation = _bootstrap_replay, args = {"tool_args": args.trailing_var_args(description = _REPLAY_USAGE)},
+)
+
+def _bootstrap_evidence(ctx):
+    if len(ctx.args.tool_args) != len(_BOOTSTRAP_INPUTS):
+        ctx.std.process.exit(2, _BOOTSTRAP_USAGE)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    wasmtime, cli, lean, candidate, core, wac = [root_path(cwd, value) for value in ctx.args.tool_args]
+    inputs = _bootstrap_sources(ctx, root)
+    source_hashes = {path: _file_hash(ctx, file) for path, file in inputs.items()}
+    chain = scratch_dir(ctx, "manuscript-bootstrap-")
+    stage, hashes = _build_generations(ctx, root, wasmtime, chain)
+    # Build the extractor with C and compare the uncomposed CLI with the
+    # Bazel input. WAC can reorder component imports, so check its output
+    # by comparing every extracted file, with both CLI hashes recorded.
+    rebuilt = _build_component(ctx, root, wasmtime, chain, stage, _CLI_PACKAGE, _CLI_CORE, _WIDE_HEAP)
+    composed = chain + "/vesper-cli.wasm"
+    receipt = root + "/tools/receipt-component/vesper-receipt-checker.wasm"
+    foreign_stub = root + "/tools/foreign-denied/vesper-foreign-denied.wasm"
+    supplied_hash = _file_hash(ctx, core)
+    rebuilt_hash = _file_hash(ctx, rebuilt)
+    _require(supplied_hash == rebuilt_hash,
+             "CLI core mismatch between supplied %s and fixed-point %s" % (supplied_hash, rebuilt_hash))
+    capture(ctx, "cmp", [core, rebuilt], chain)
+    capture(ctx, wac, ["plug", rebuilt, "--plug", receipt, "--plug", foreign_stub, "-o", composed], chain)
+    tools = {
+        "wasmtime": wasmtime, "wac": wac, "receipt": receipt, "foreign_stub": foreign_stub,
+        _CLI_CORE: rebuilt, "recomposed.wasm": composed, "cli.wasm": cli,
+    }
+    inputs.update(tools)
+    hashes.update(source_hashes)
+    for key, path in tools.items():
+        hashes[key] = _file_hash(ctx, path)
+    # Replay the bridges against the extractor built with C. The supplied
+    # CLI must reproduce each of the exact files that Lean checked.
+    # Release the extracted sources and Lean reports before extracting
+    # again. Holding both sets in one Aspect heap exceeds 16 GiB.
+    argv = ["manuscript", _BOOTSTRAP_REPLAY, "--", wasmtime, composed, lean]
+    replay = json.decode(capture(ctx, ctx.std.env.current_exe(), argv, root))
+    _require(replay["cli_sha256"] == hashes["recomposed.wasm"], "Replayed a different CLI")
+    _require(replay["theorems"] == len(replay["axioms"]) and replay["theorems"], "Incomplete kernel replay")
     extracted = {}
     for spec in _GENERATED.values():
         supplied = _extraction(ctx, root, cli, wasmtime, chain, spec)

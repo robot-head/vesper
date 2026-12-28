@@ -1,0 +1,314 @@
+// A value separates its source type from its C expression. A mutable
+// element loan also records its original place, so a successful match
+// writes back into the container. Local scopes leave by truncation.
+use self::catalog::{List, RECORD, TUPLE, UNKNOWN, empty};
+use self::gen::{Gen, NEVER};
+use self::types::{
+    array,
+    by_ref,
+    compatible,
+    element,
+    member,
+    named,
+    result,
+    scalar,
+    sequence,
+    signed,
+    unknown,
+    wide,
+    width,
+};
+
+pub copy struct Val {
+    pub ty: u64,
+    pub c: u64,
+    pub view: u64,
+}
+
+pub copy struct Local {
+    pub key: u64,
+    pub v: Val,
+}
+
+pub copy struct Handler {
+    pub fault: u64,
+    pub label: u64,
+}
+
+pub struct Frame {
+    pub scope: u64,
+    pub vars: List,
+    pub ret: u64,
+    pub failures: List,
+    pub locals: ChunkSeq[Local],
+    pub floor: u64,
+    pub depth: u64,
+    pub diagnostic: u64,
+    pub lines: ChunkSeq[u64],
+    pub handlers: ChunkSeq[Handler],
+    pub loops: ChunkSeq[Val],
+    next: u64,
+}
+
+pub fn val(ty: u64, c: u64) -> Val {
+    Val { ty, c, view: 0 }
+}
+
+pub fn absent() -> Val { val(0, 0) }
+
+pub fn unit(inout g.{db.lex.n}: Gen) -> Val {
+    let t = g.lit(in TUPLE);
+    val(t, g.lit(in "0"))
+}
+
+pub fn never(inout g.{db.lex.n}: Gen) -> Val {
+    let t = g.lit(in NEVER);
+    val(t, g.lit(in "0"))
+}
+
+pub fn diverges(in g: Gen, v: Val) -> bool {
+    g.eq(v.ty, in NEVER)
+}
+
+pub fn reject(inout g.{db.lex}: Gen, in why: Str, key: u64) -> Val {
+    g.fail(in why, key);
+    never(inout g)
+}
+
+pub fn frame(inout g.{db.lex.n}: Gen, scope: u64, vars: List, ret: u64) -> Frame {
+    let mut f = Frame {
+        scope,
+        vars,
+        ret,
+        failures: empty(),
+        locals: ChunkSeq::new[Local](),
+        floor: 0,
+        depth: 0,
+        diagnostic: 0,
+        lines: ChunkSeq::new[u64](),
+        handlers: ChunkSeq::new[Handler](),
+        loops: ChunkSeq::new[Val](),
+        next: 0,
+    };
+    f.tick(inout g);
+    f
+}
+
+impl Frame {
+    pub fn line(inout self.{lines}, code: u64) {
+        self.lines.push(code);
+    }
+
+    pub fn tick(inout self.{lines}, inout g.{db.lex.n}: Gen) {
+        self.line(g.lit(in "guest_tick();"));
+    }
+
+    pub fn fresh(inout self.{next}, inout g.{db.lex.n}: Gen) -> u64 {
+        self.next = self.next +% 1;
+        let index = g.num(self.next);
+        g.one(in "x$", index)
+    }
+
+    pub fn named(in self, inout g.{db}: Gen, t: u64) -> u64 {
+        named(inout g.db, self.scope, t, self.vars)
+    }
+
+    pub fn local(inout self.{locals}, key: u64, v: Val) {
+        self.locals.push(Local { key, v });
+    }
+
+    pub fn lookup(in self, key: u64) -> Val {
+        let mut i = self.locals.len();
+        loop {
+            if i <= self.floor {
+                break;
+            }
+            i = i -% 1;
+            if let Option::Some(entry) = self.locals.try_get(i) {
+                if entry.key == key {
+                    return entry.v;
+                }
+            }
+        }
+        absent()
+    }
+
+    pub fn leave(inout self.{locals}, mark: u64) {
+        loop {
+            if self.locals.len() <= mark {
+                break;
+            }
+            self.locals.pop();
+        }
+    }
+
+    pub fn temp(inout self.{lines, next}, inout g: Gen, t: u64, value: u64) -> Val {
+        let name = self.fresh(inout g);
+        let ct = g.ctype(t);
+        self.line(g.three(in "$ $=$;", ct, name, value));
+        val(t, name)
+    }
+
+    pub fn zero(inout self.{lines, next}, inout g: Gen, t: u64) -> Val {
+        let init = g.lit(in "{0}");
+        self.temp(inout g, t, init)
+    }
+
+    pub fn bind(inout self.{lines, locals, next}, inout g: Gen, key: u64, v: Val) {
+        if !g.eq(key, in UNKNOWN) {
+            let mut place = self.temp(inout g, v.ty, v.c);
+            place.view = v.view;
+            self.local(key, place);
+        }
+    }
+
+    pub fn value(inout self, inout g: Gen, v: Val, want: u64) -> u64 {
+        if diverges(in g, v) || (v.c == 0 && result(in g.db, want)) {
+            let ct = g.ctype(want);
+            return g.one(in "($){0}", ct);
+        }
+        if v.c == 0 {
+            return g.fail(in "ambiguous empty constructor", want);
+        }
+        if v.ty == want
+            || unknown(in g.db, want)
+            || (sequence(in g.db, v.ty)
+                && sequence(in g.db, want)
+                && compatible(in g.db, v.ty, want))
+        {
+            return v.c;
+        }
+        let ct = g.ctype(want);
+        if wide(in g.db, want) && !wide(in g.db, v.ty) && width(in g.db, v.ty) != 0 {
+            let sign = g.flag(signed(in g.db, v.ty));
+            return g.two(in "v_widen($,$)", v.c, sign);
+        }
+        if wide(in g.db, v.ty) && !wide(in g.db, want) && width(in g.db, want) != 0 {
+            return g.two(in "(($)($).lo)", ct, v.c);
+        }
+        if scalar(in g.db, v.ty)
+            && scalar(in g.db, want)
+            && !wide(in g.db, v.ty)
+            && !wide(in g.db, want)
+        {
+            return g.two(in "(($)($))", ct, v.c);
+        }
+        if g.db.is(v.ty, in TUPLE)
+            && g.db.is(want, in TUPLE)
+            && g.db.args(v.ty).len == g.db.args(want).len
+        {
+            let place_value = self.zero(inout g, want);
+            for i in 0..g.db.args(want).len {
+                let label = g.num(i);
+                let a = field(inout g, place_value, label);
+                let b = field(inout g, v, label);
+                self.assign(inout g, a, b);
+            }
+            return place_value.c;
+        }
+        if g.ctype(v.ty) == ct {
+            return v.c;
+        }
+        let mismatch = g.two(in "$ to $", v.ty, want);
+        g.fail(in "cannot convert", mismatch)
+    }
+
+    pub fn assign(inout self, inout g: Gen, place: Val, v: Val) {
+        if !diverges(in g, v) {
+            let rhs = self.value(inout g, v, place.ty);
+            self.line(g.two(in "$=$;", place.c, rhs));
+        }
+    }
+
+    pub fn fault(inout self.{lines, handlers}, inout g.{db.lex.n}: Gen) {
+        let target = match self.handlers.try_get(self.handlers.len() -% 1) {
+            Option::Some(h) => h.label,
+            Option::None => g.lit(in "unhandled"),
+        };
+        self.line(g.one(in "if(v_fault)goto $;", target));
+    }
+
+    pub fn parameter(
+        inout self.{locals},
+        inout g: Gen,
+        inout signature: String,
+        key: u64,
+        ty: u64,
+        mode: u8,
+        i: u64,
+    ) {
+        let ct = g.param(ty, mode);
+        let index = g.num(i);
+        g.db.lex.n.template(inout signature, in ",$ p$", ct, index, 0, 0);
+        let place = if by_ref(in g.db, ty, mode) {
+            g.one(in "(*p$)", index)
+        } else {
+            g.one(in "p$", index)
+        };
+        self.local(key, val(ty, place));
+    }
+
+    pub fn finish(inout self, inout g: Gen, tail: Val, in signature: Str) {
+        if !diverges(in g, tail) {
+            let ret = self.ret;
+            let code = self.value(inout g, tail, ret);
+            self.line(g.one(in "return $;", code));
+        }
+        let ct = g.ctype(self.ret);
+        self.line(g.one(in "unhandled: return ($){0};", ct));
+        g.start_body();
+        g.units.push_str(in signature);
+        g.units.push_str(in " {\n");
+        for i in 0..self.lines.len() {
+            let line = self.lines.try_get(i).unwrap_or(0);
+            g.db.lex.n.append_name(inout g.units, line);
+            g.units.push_str(in "\n");
+        }
+        g.units.push_str(in "}\n");
+        g.end_body(false);
+    }
+}
+
+pub fn field(inout g.{db}: Gen, v: Val, name: u64) -> Val {
+    let (i, t) = member(inout g.db, v.ty, name, RECORD);
+    let index = g.num(i);
+    val(t, g.two(in "$.f$", v.c, index))
+}
+
+pub fn payload(inout g.{db.lex.n}: Gen, v: Val, tag: u64, i: u64, ty: u64) -> Val {
+    let variant = g.num(tag);
+    let index = g.num(i);
+    val(ty, g.three(in "$.value.c$.f$", v.c, variant, index))
+}
+
+pub fn length(inout g.{db}: Gen, v: Val) -> u64 {
+    if array(in g.db, v.ty) {
+        return g.bound(v.ty);
+    }
+    if !sequence(in g.db, v.ty) {
+        return g.fail(in "no length for", v.ty);
+    }
+    g.one(in "$.len", v.c)
+}
+
+pub fn view(inout g.{db}: Gen, v: Val) -> u64 {
+    if array(in g.db, v.ty) {
+        let size = g.bound(v.ty);
+        return g.two(in "v_view($.data,$)", v.c, size);
+    }
+    if !sequence(in g.db, v.ty) {
+        return g.fail(in "expected sequence", v.ty);
+    }
+    v.c
+}
+
+pub fn indexed(inout g: Gen, v: Val, index: u64) -> Val {
+    let item = element(inout g.db, v.ty);
+    let ct = g.ctype(item);
+    let code = if array(in g.db, v.ty) {
+        g.two(in "$.data[$]", v.c, index)
+    } else {
+        g.three(in "(($*)$.data)[$]", ct, v.c, index)
+    };
+    val(item, code)
+}

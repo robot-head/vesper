@@ -582,10 +582,12 @@ theorem drop_test (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool)
   unfold dropSteps dropNeeded
   cases owned : r.kind &&& dropSlotFlag != 0
   · rw [ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_51$fuel»]
+    dsimp only
     rw [show (r.kind &&& (262144 : UInt64) != 0) = false from owned,ite_eq_right Bool.false_ne_true,
       «$block_Body::graph_locals_35$fuel»]
     rfl
   · rw [ite_eq_left rfl,«$block_Body::graph_locals_51$fuel»]
+    dsimp only
     rw [show (r.kind &&& (262144 : UInt64) != 0) = true from owned,ite_eq_left rfl,
       «$block_Body::graph_locals_33$fuel»]
     cases fresh
@@ -604,6 +606,7 @@ theorem spill_report (k : Nat) (r : NestedLocalRow) (slot : UInt64) (fresh : Boo
   dsimp only
   split
   · rw [«$block_Body::graph_locals_31$fuel»]
+    dsimp only
     cases «Body::spill$fuel» (m := Option) (k+2) (appendLocal body r slot) b r.ptr r.key with
     | none => simp only [Option.bind_eq_bind,Option.bind_none,Option.map_none]
     | some out =>
@@ -675,7 +678,9 @@ theorem tree_exact (seed : TreeStep) (done : NextLocal) (r : NestedLocalRow)
     · simp only [treeSteps,copyTree,openGraphLocals43,decide_eq_false stop,
         Bool.false_eq_true,ite_false]
       rfl
-    · rw [treeDepth,«$block_Body::graph_locals_43$fuel»,decide_eq_false stop,
+    · rw [treeDepth,«$block_Body::graph_locals_43$fuel»]
+      dsimp only
+      rw [decide_eq_false stop,
         ite_eq_right Bool.false_ne_true,«$block_Body::graph_locals_45$fuel»]
       rfl
   | succ n ih =>
@@ -689,6 +694,7 @@ theorem tree_exact (seed : TreeStep) (done : NextLocal) (r : NestedLocalRow)
       simp only [openGraphLocals43,decide_eq_true more,ite_true]
       exact opened
     · rw [treeDepth,← Nat.add_assoc,«$block_Body::graph_locals_43$fuel»]
+      dsimp only
       rw [decide_eq_true more,ite_eq_left rfl,«$block_Body::graph_locals_44$fuel»,
         «$block_Body::graph_locals_46$fuel»]
       exact fuel

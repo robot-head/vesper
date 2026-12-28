@@ -5,7 +5,7 @@ load("./expanded-verifier-coverage.axl", "CHECKER_PASS_HELPERS", "CURSOR_LITERAL
 load("./lib/binary-fixture.axl", "write_bytes")
 load("./lib/elf-exports.axl", "aarch64_exports")
 load("./lib/flip-statistics.axl", "natural")
-load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
+load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "emit_receipt_bounds", "receipt_source")
 load("./lib/place-ir-blocks.axl", "lean_blocks")
 load("./lib/lean-modules.axl", "lean_source_args", _modules = "lean_modules", _topological = "lean_order")
 load("./lib/process.axl", "capture", "exit_code", "root_path", "scratch_dir")
@@ -126,7 +126,10 @@ def _wasmtime_argv(runtime, cwd, argv):
     # source directory; `build` also writes its object and interface beside the
     # unit, so that directory is mapped at its own path.
     if argv[1:2] == ["emit"]:
-        _require(len(argv) == 5 and argv[3] == "--emit", "unexpected extractor invocation")
+        # BeforeFusion and AfterFusion must see the same input, with the
+        # optimization flag preserved on the former.
+        base = argv[:-1] if argv[-1] == "--no-opt" else argv
+        _require(len(base) == 5 and base[3] == "--emit", "unexpected extractor invocation")
         source = root_path(cwd, argv[2])
         return [
             runtime, "run", "--allow-precompiled", "--dir", _parent(source) + "::.",
@@ -137,7 +140,12 @@ def _wasmtime_argv(runtime, cwd, argv):
         directories = {_parent(root_path(cwd, argv[argv.index(flag) + 1])): True for flag in ["-o", "--interface"]}
         _require(len(directories) == 1, "the object and interface must share a directory")
         directory = list(directories)[0]
-        return [runtime, "run", "--allow-precompiled", "--dir", directory + "::" + directory, "--argv0", "vesper", argv[0]] + argv[1:]
+        # The fiber probe is a repository package with a relative path
+        # dependency. Other builds read the staged output directory alone.
+        inputs = ["--dir", cwd + "::."] if _FIBER_PROBE in argv else []
+        return [runtime, "run", "--allow-precompiled"] + inputs + [
+            "--dir", directory + "::" + directory, "--argv0", "vesper",
+        ] + argv
     return argv
 
 def _command(ctx, cwd, argv, env):
@@ -383,6 +391,23 @@ def _link_aarch64(ctx, repository, lld, obj, elf, names, build):
     build(ctx, repository, [lld, "-o", elf, "--gc-sections", "--no-undefined", "--entry", names[0]] + ["--undefined=" + name for name in names[1:]] + [obj])
     return aarch64_exports(ctx.std.fs.open(elf).read(), names)
 
+def _build_refinement_library(ctx, repository, compiler, destination, stem, source, build):
+    # The self-hosted library driver takes a Loom package. The Lean and IR
+    # extractors read the very same src/lib.ves that the package builds.
+    root = destination + "/" + stem + "_input"
+    unit = root + "/src/lib.ves"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
+    ctx.std.fs.write(unit, source)
+    obj = destination + "/" + stem + ".o"
+    interface = destination + "/" + stem + ".json"
+    build(ctx, repository, [
+        compiler, "build", root, "--lib", "--lib-name", _AARCH64_LIBRARY,
+        "--target", _AARCH64_TARGET, "-o", obj, "--interface", interface,
+    ])
+    _require(ctx.std.fs.read_to_string(unit) == source, "the library source changed during the build")
+    return unit, obj
+
 def _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build):
     # Compile the production declarations and the state fixture as an AArch64
     # library, read the exported instruction words, and give them to the
@@ -391,11 +416,9 @@ def _extract_aarch64_exports(ctx, repository, compiler, destination, package, ll
     for path, header in _AARCH64_SCALAR_HEADERS:
         declarations.append(_production_definition(ctx.std.fs.read_to_string(repository + "/" + path), header))
     declarations.append(ctx.std.fs.read_to_string(repository + "/" + _AARCH64_STATE_FIXTURE + ".ves"))
-    unit = destination + "/aarch64_exports_input.ves"
-    ctx.std.fs.write(unit, "\n".join(declarations) + "\n" + _AARCH64_MAIN)
+    source = "\n".join(declarations) + "\n" + _AARCH64_MAIN
     names = [_AARCH64_SYMBOL_PREFIX + name for name in _AARCH64_EXPORTS]
-    obj = destination + "/aarch64_exports.o"
-    build(ctx, repository, [compiler, "build", unit, "--lib", "--lib-name", _AARCH64_LIBRARY, "--target", _AARCH64_TARGET, "-o", obj, "--interface", destination + "/aarch64_exports.json"])
+    unit, obj = _build_refinement_library(ctx, repository, compiler, destination, "aarch64_exports", source, build)
     words = aarch64_exports(ctx.std.fs.open(obj).read(), names)
     if lld:
         # Linking adds no code the object lacks: the executable has no
@@ -415,10 +438,7 @@ def _extract_advance_native(ctx, repository, compiler, destination, package, lld
     source = ctx.std.fs.read_to_string(repository + "/" + _ADVANCE_FIXTURE + ".ves")
     entry, found, _ = source.partition(_ADVANCE_ENTRY_END)
     _require(found, "expected " + _ADVANCE_ENTRY_END + " in the advance fixture")
-    unit = destination + "/advance_input.ves"
-    ctx.std.fs.write(unit, entry)
-    obj = destination + "/advance.o"
-    build(ctx, repository, [compiler, "build", unit, "--lib", "--lib-name", _AARCH64_LIBRARY, "--target", _AARCH64_TARGET, "-o", obj, "--interface", destination + "/advance.json"])
+    unit, obj = _build_refinement_library(ctx, repository, compiler, destination, "advance", entry, build)
     words = _link_aarch64(ctx, repository, lld, obj, destination + "/advance.elf", [_ADVANCE_SYMBOL], build)[_ADVANCE_SYMBOL]
     ir = build(ctx, repository, [compiler, "emit", unit, "--emit", "ir"])
     code = "def advance_code : List UInt32 := [%s]\n" % ", ".join([_word_hex(word) for word in words])
@@ -1431,6 +1451,13 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
     archived = _modules(ctx, repository + "/tools/lean4lean-foundations42/upstream")
     models = _modules(ctx, repository + "/lean")
+    # Even a models-only run needs the live receipt helper definitions.
+    # --vesper additionally selects the optional fixture extractions.
+    if BOUNDS_MODEL not in extracted:
+        required = work + "/required"
+        ctx.std.fs.create_dir_all(required)
+        emit_receipt_bounds(ctx, repository, required)
+        models.update(_modules(ctx, required))
     sources = {}
     for tree in [archived, models, extracted]:
         for name, source in tree.items():
@@ -1647,7 +1674,7 @@ def sweep(ctx, repository, root, driver, lean, report_path, vesper = None, work 
     source_manifest = json.decode(verified)["source_manifest_blake3"]
     env = {"PATH": _parent(lean) + ":" + (ctx.std.env.var("PATH") or ""), "LEAN_PATH": None}
     version = _run(ctx, repository, [lean, "--version"], env).strip()
-    _require("version 4.35.0" in version, "expected Lean 4.35.0, got " + version)
+    _require("version 4.37.1" in version, "expected Lean 4.37.1, got " + version)
     if jobs == None or batch_jobs == None:
         available = 1
         nproc = ctx.std.process.which("nproc")
@@ -1775,9 +1802,17 @@ def _test_wasmtime(ctx):
     wrapped = _wasmtime_argv("wt", cwd, build)
     _require(wrapped[:7] == ["wt", "run", "--allow-precompiled", "--dir", "/w::/w", "--argv0", "vesper"] and wrapped[7:] == build,
              "a precompiled build maps the output directory at its own path")
+    fiber = build[:2] + [_FIBER_PROBE] + build[3:]
+    _require(_wasmtime_argv("wt", cwd, fiber) == [
+        "wt", "run", "--allow-precompiled", "--dir", "/work::.", "--dir", "/w::/w", "--argv0", "vesper",
+    ] + fiber, "the fiber probe and its Loom dependency need the repository beside the staged output")
     _test_error(_wasmtime_argv, "share a directory", "wt", cwd, build[:-1] + ["/v/out.json"])
-    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "emit", "/w/in.ves", "--emit", "lean"])[3:5] == ["--dir", "/w::."],
-             "a precompiled emit keeps its source directory")
+    emit = ["/c/vesper.cwasm", "emit", "/w/in.ves", "--emit", "lean"]
+    wrapped = _wasmtime_argv("wt", cwd, emit)
+    _require(wrapped[3:5] == ["--dir", "/w::."], "a precompiled emit keeps its source directory")
+    _require(_wasmtime_argv("wt", cwd, emit + ["--no-opt"]) == wrapped + ["--no-opt"],
+             "the unoptimized extraction must keep its flag")
+    _test_error(_wasmtime_argv, "unexpected extractor invocation", "wt", cwd, emit + ["--unknown"])
     _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "check"]) == ["/c/vesper.cwasm", "check"], "other commands pass through")
 
 def _test_exports(ctx):
@@ -1990,7 +2025,12 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ], "proved fixtures and checked production modules are extracted")
     _require([argv[1] for argv in built if argv[0] == "/bin/echo"] == ["build", "build", "emit"] and len([argv for argv in built if argv[0] == lld]) == 2,
             "each native proof builds an AArch64 library and links it")
-    _require(all([_AARCH64_TARGET in argv and "--lib" in argv for argv in built if argv[0] == "/bin/echo" and argv[1] == "build"]), "the exports come from AArch64 library builds")
+    libraries = [argv for argv in built if argv[0] == "/bin/echo" and argv[1] == "build"]
+    for argv in libraries:
+        _require(_AARCH64_TARGET in argv and "--lib" in argv, "the exports come from AArch64 library builds")
+        _require(ctx.std.fs.read_to_string(argv[2] + "/Loom.toml") == _STATE_MANIFEST, "library builds need a package")
+        _require(ctx.std.fs.exists(argv[2] + "/src/lib.ves"), "missing library source")
+    _require(built[-1][2] == libraries[-1][2] + "/src/lib.ves", "IR and native advance must use the same source")
     state = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/StateExports.lean")
     _require("-- linked state inputs" in state and "-- needs native code lists" in state and ARENA_PROOF in state, "package proof inputs missing")
     aarch64 = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/Aarch64Exports.lean")
