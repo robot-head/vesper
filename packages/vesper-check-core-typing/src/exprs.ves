@@ -33,6 +33,7 @@ use @vesper/check-data::names::{
     OUT_INITIALIZE,
     OUT_STORAGE,
     PATTERN_REST,
+    PULSE_JOIN_HANDLE,
     PULSE_PRIVATE,
     PULSE_SCHEDULER,
     PULSE_WITH_SCOPE,
@@ -5289,11 +5290,11 @@ pub fn place_of(in ck: Ck, e: u32, inout path: ChunkSeq[u32]) -> u32 {
     NONE32
 }
 
-// `World::field(ty, path)`.
 fn private_protocol(in ck: Ck, owner: u32) -> bool {
     ck.ctx.names.private_pulse(owner, ck.fsig(ck.current).name)
 }
 
+// `World::field(ty, path)`.
 pub fn field_path(inout ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> Option[u32] {
     let mut field_ty = ty;
     for i in 0..path.len() {
@@ -5321,12 +5322,13 @@ const PRIVATE_PROJECTION: Str = "E1598 private quotient representation";
 
 // Distinguish private projections from an unknown field. Only a failed
 // public lookup can expose a quotient's hidden representation.
-fn private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32]) -> Option[Str] {
+fn report_private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32], ex: Ex) -> bool {
     let private = ck.ctx.names.lookup(in PRIVATE_REPR_FIELD.as_bytes());
     let mut ty = base;
     for name in path.as_slice() {
         if private_protocol(in ck, ck.ctx.types.name(ty)) {
-            return Option::Some(PULSE_PRIVATE);
+            error(inout ck, PULSE_PRIVATE, ex.start, ex.end);
+            return true;
         }
         let next = field_step(
             inout ck.ctx.types,
@@ -5349,13 +5351,14 @@ fn private_projection(inout ck: Ck, base: u32, in path: ChunkSeq[u32]) -> Option
                 )
                     != NONE32
             {
-                return Option::Some(PRIVATE_PROJECTION);
+                error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
+                return true;
             }
-            return Option::None;
+            return false;
         }
         ty = next;
     }
-    Option::None
+    false
 }
 
 // The first segment of `path` from `ty` that reads a field of a `TiledSeq`,
@@ -5440,8 +5443,7 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         if let Option::Some(path_ty) = field_path(inout ck, root_ty, in path) {
             return path_ty;
         }
-        if let Option::Some(message) = private_projection(inout ck, root_ty, in path) {
-            error(inout ck, message, ex.start, ex.end);
+        if report_private_projection(inout ck, root_ty, in path, ex) {
             return hole;
         }
         if string_update_on_str(inout ck, root_ty, in path) {
@@ -5485,8 +5487,7 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     step.push(ex.y);
     let Option::Some(field_ty) = field_path(inout ck, base_ty, in step) else {
-        if let Option::Some(message) = private_projection(inout ck, base_ty, in step) {
-            error(inout ck, message, ex.start, ex.end);
+        if report_private_projection(inout ck, base_ty, in step, ex) {
             return hole;
         }
         let follows = untyped(in ck, base_ty);
@@ -10284,15 +10285,14 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let target_ex = ck.ex(ex.x);
     let target_bind = binding(in ck, bind_index);
-    let reinitializes_consumed = path.is_empty()
+    // A previous statement may already have joined the child. Only
+    // the nursery ownership walk knows if this slot still owes a join.
+    let can_reinitialize = path.is_empty()
         && ex.y == 0
-        && target_bind.mutable
         && target_bind.pass == P_SINK
-        && expr_consumes_name(in ck, ex.z, root);
-    if ex.b != OUT_INITIALIZE
-        && mode(in ck, expected) == TyMode::Linear
-        && !reinitializes_consumed
-    {
+        && (is_join_handle(in ck, expected)
+            || (target_bind.mutable && expr_consumes_name(in ck, ex.z, root)));
+    if ex.b != OUT_INITIALIZE && mode(in ck, expected) == TyMode::Linear && !can_reinitialize {
         error(
             inout ck,
             "E0302 assignment cannot discard an existing linear value",
@@ -10304,6 +10304,10 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let checked_result = ck.ctx.types.unit;
     return_vector[u32](inout ck.work.ids, sink path);
     checked_result
+}
+
+pub fn is_join_handle(in ck: Ck, ty: u32) -> bool {
+    ty != NONE32 && ck.ctx.names.spells(ck.ctx.types.name(ty), in PULSE_JOIN_HANDLE.as_bytes())
 }
 
 // Whether `expr_id` unconditionally consumes local binding `name` via an

@@ -319,7 +319,7 @@ pub const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 
 copy struct Binding {
-    frozen_sequence: bool,
+    frozen_local: bool,
     view_owner: u64,
     name: u32,
     ty: u32,
@@ -374,7 +374,7 @@ fn check_sequence_write(inout tc: Tc, site: Ex) {
     }
     if let Option::Some(binding) = tc.env.try_get(owner) {
         let shared = binding.pass == TyPass::In;
-        let frozen = binding.frozen_sequence;
+        let frozen = binding.frozen_local;
         if shared {
             projection_fault(inout tc, site, ProjectionError::ReadOnly);
         } else if frozen {
@@ -516,6 +516,7 @@ enum ProjectionError: _ {
     ScopeResult = 21,
     ScopeChild = 22,
     NurseryMove = 23,
+    FrozenHandle = 24,
 }
 
 copy struct ProjectionFault {
@@ -743,12 +744,12 @@ fn match_bindings_agree(in tc: Tc, base: u64, in first: Slice[Binding]) -> bool 
     true
 }
 
-fn bind_var(inout tc.{env}: Tc, name: u32, ty: u32) {
+fn bind_var(inout tc.{env}: Tc, name: u32, ty: u32, frozen_local: bool) {
     tc.env.push(Binding {
         name,
         ty,
         pass: TyPass::Sink,
-        frozen_sequence: false,
+        frozen_local,
         view_owner: NONE64,
         projected_param: NONE64,
         open: NONE64,
@@ -792,7 +793,7 @@ fn open_named(inout tc.{env, lit_open}: Tc, name: u32, pid: u64) {
                             name: b.name,
                             ty: b.ty,
                             pass: b.pass,
-                            frozen_sequence: b.frozen_sequence,
+                            frozen_local: b.frozen_local,
                             view_owner: b.view_owner,
                             projected_param: b.projected_param,
                             open: pid,
@@ -821,7 +822,7 @@ fn open_last(inout tc.{env, lit_open}: Tc, pid: u64) {
                     name: b.name,
                     ty: b.ty,
                     pass: b.pass,
-                    frozen_sequence: b.frozen_sequence,
+                    frozen_local: b.frozen_local,
                     view_owner: b.view_owner,
                     projected_param: b.projected_param,
                     open: pid,
@@ -1134,9 +1135,9 @@ fn check_irrefutable_range(inout tc.{range_fault}: Tc, in a: Ast, id: u64) {
     }
 }
 
-fn bind_irrefutable_pat(inout tc: Tc, in a: Ast, id: u64, ty: u32) {
+fn bind_irrefutable_pat(inout tc: Tc, in a: Ast, id: u64, ty: u32, local: bool) {
     check_irrefutable_range(inout tc, in a, id);
-    bind_pat(inout tc, in a, id, ty);
+    bind_pat(inout tc, in a, id, ty, local);
 }
 
 fn range_bound_ok(known: Known, ty: u32, p: Pt) -> bool {
@@ -1188,7 +1189,7 @@ fn correct_pattern_range(inout tc.{types, world.k}: Tc, in a: Ast, p: Pt, ty: u3
     }
 }
 
-fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
+fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32, local: bool) {
     let p = match a.pts.try_get(pid) {
         Option::Some(v) => v,
         Option::None => return,
@@ -1206,7 +1207,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
     if p.kind == Pat::Bind {
         // The binding's type, for the linearity pass (linear.ves).
         record_span(inout tc, p.s0, p.s1, ty);
-        bind_var(inout tc, n32(p.a), ty);
+        bind_var(inout tc, n32(p.a), ty, local && p.b != PT_MUTABLE);
         return;
     }
     if p.kind == Pat::Tuple {
@@ -1218,7 +1219,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
             } else {
                 tc.infer_ty
             };
-            bind_pat(inout tc, in a, sub, et);
+            bind_pat(inout tc, in a, sub, et, local);
         }
         return;
     }
@@ -1239,7 +1240,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32) {
                         break;
                     }
                 }
-                bind_pat(inout tc, in a, sub, fty);
+                bind_pat(inout tc, in a, sub, fty, local);
             }
         }
     }
@@ -1974,7 +1975,7 @@ fn type_region_closure_with_buffers(
             name: pm.name,
             ty,
             pass: pm.pass,
-            frozen_sequence: false,
+            frozen_local: false,
             view_owner: NONE64,
             projected_param: NONE64,
             open: NONE64,
@@ -3740,6 +3741,10 @@ fn check_shared_box_write(inout tc: Tc, in a: Ast, id: u64, owner: bool) {
             // A payload binding is local, with no projected parameter row.
             if binding.pass == TyPass::In && (owner || binding.projected_param == NONE64) {
                 projection_fault(inout tc, place, ProjectionError::ReadOnly);
+            } else if binding.frozen_local
+                && tc.names.spells(tc.types.name(binding.ty), in PULSE_JOIN_HANDLE.as_bytes())
+            {
+                projection_fault(inout tc, place, ProjectionError::FrozenHandle);
             }
         }
     }
@@ -4448,6 +4453,7 @@ use self::linear::{final_return, scope_declaration};
 use @vesper/check-data::names::{
     PULSE_ARMS,
     PULSE_CANCEL,
+    PULSE_JOIN_HANDLE,
     PULSE_NURSERY,
     PULSE_NURSERY_TYPE,
     PULSE_PRIVATE,
@@ -7728,12 +7734,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 };
                 check_borrowed_let(inout tc, in a, pt, val, vt);
                 let before = tc.env.len();
-                bind_irrefutable_pat(inout tc, in a, pt, bound);
-                if tc.region_active && a.pt(pt).kind == Pat::Bind {
-                    let frozen = tc.types.name(bound) == tc.world.k.region_seq
-                        && a.pt(pt).b != PT_MUTABLE;
+                bind_irrefutable_pat(inout tc, in a, pt, bound, true);
+                if view != NONE64 && a.pt(pt).kind == Pat::Bind {
                     if let Option::Some(binding) = tc.env.try_get_mut(before) {
-                        binding.frozen_sequence = frozen;
                         binding.view_owner = view;
                     }
                 }
@@ -7850,7 +7853,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             let body = a.match_body(e, i);
             let base = tc.env.len();
             push_scope(inout tc);
-            bind_pat(inout tc, in a, pt, vt);
+            bind_pat(inout tc, in a, pt, vt, false);
             if boxed && e.c != MATCH_WRITABLE && a.pt(pt).kind == Pat::Constructor {
                 for slot in base..tc.env.len() {
                     if let Option::Some(local) = tc.env.try_get_mut(slot) {
@@ -8054,7 +8057,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             }
         };
         push_scope(inout tc);
-        bind_irrefutable_pat(inout tc, in a, e.a, elem);
+        bind_irrefutable_pat(inout tc, in a, e.a, elem, false);
         if literal_range && plain && hint == NONE32 && is_int_ty(in tc, it) {
             open_last(inout tc, e.a);
         }
@@ -8144,7 +8147,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
                 let state = if h.has_state {
                     let st = check_owned_expr(inout tc, in a, h.state_expr, tc.infer_ty);
-                    bind_pat(inout tc, in a, h.state_pattern, st);
+                    bind_pat(inout tc, in a, h.state_pattern, st, false);
                     st
                 } else {
                     tc.unit_ty
@@ -8196,6 +8199,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 in a,
                                 u64_at(in a.xs, rc.pattern_start),
                                 input,
+                                false,
                             );
                         }
                         rt = check_owned_expr(inout tc, in a, rc.body, expected);
@@ -8245,6 +8249,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     in a,
                                     u64_at(in a.xs, oc.pattern_start +% pi),
                                     pty,
+                                    false,
                                 );
                             }
                             // Rust unifies the literal a literal handler's operation
@@ -9591,7 +9596,7 @@ fn check_fn_body(inout tc: Tc, in a: Ast, f: FnR) {
                     name: pm.name,
                     ty,
                     pass: pm.pass,
-                    frozen_sequence: false,
+                    frozen_local: false,
                     view_owner: NONE64,
                     projected_param: (f.param_start +% pi),
                     open: NONE64,
@@ -10934,6 +10939,8 @@ fn check_with_traits(
         } else if fault.kind == ProjectionError::PulseProtocol {
             region_errors.extend(in PULSE_PRIVATE.as_bytes());
             " at "
+        } else if fault.kind == ProjectionError::FrozenHandle {
+            "E0313 mutating a child handle requires a 'let mut' binding at "
         } else if fault.kind == ProjectionError::ScopeResult {
             "E0205 a nursery result cannot carry a linear obligation out of its scope at "
         } else if fault.kind == ProjectionError::ScopeChild {
@@ -11403,13 +11410,13 @@ test {
         let index_ty = tc.u64_ty;
         let infer = tc.infer_ty;
         let seq = named1(inout tc, known.chunk_seq, boolean);
-        bind_var(inout tc, base, seq);
-        bind_var(inout tc, key, index_ty);
+        bind_var(inout tc, base, seq, false);
+        bind_var(inout tc, key, index_ty, false);
         if check_expr(inout tc, in a, 2, infer) != boolean || tc.projection_fault.is_some() {
             return false;
         }
         push_scope(inout tc);
-        bind_var(inout tc, base, boolean);
+        bind_var(inout tc, base, boolean, false);
         let _ = check_expr(inout tc, in a, 2, infer);
         match tc.projection_fault {
             Option::Some(f) if f.kind == ProjectionError::ScalarIndexBase && f.start == 10 => (),
@@ -11417,7 +11424,7 @@ test {
         }
         pop_scope(inout tc);
         tc.projection_fault = Option::None;
-        bind_var(inout tc, key, boolean);
+        bind_var(inout tc, key, boolean, false);
         let _ = check_expr(inout tc, in a, 2, infer);
         match tc.projection_fault {
             Option::Some(f) => f.kind == ProjectionError::SequenceIndex && f.start == 16,

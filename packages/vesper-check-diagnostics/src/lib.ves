@@ -161,6 +161,7 @@ use @vesper/check-core-typing::exprs::{
     free_typing_garbage,
     frozen_fact,
     index_spans,
+    is_join_handle,
     mode,
     stream_query,
 };
@@ -4145,6 +4146,26 @@ fn unknown_callee_row(in d: Diags) -> bool {
     for i in 0..d.rows.len() {
         let row = diag_at(in d.rows.as_slice(), i);
         if code_is(in d, row, in CODE_UNKNOWN_NAME) || code_is(in d, row, in CODE_UNKNOWN_METHOD) {
+            return true;
+        }
+    }
+    false
+}
+
+// A handle assignment needs the nursery's full ownership proof. If
+// typing already failed, that proof cannot repair any of the errors
+// in this graph, including errors outside the assignment itself.
+fn typing_before_join_proof(in ck: Ck, in d: Diags, first: u64, length: u64) -> bool {
+    if d.rows.len() <= first || d.unported || diagnostic_past_source(in d, length) {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if ex.kind == E_ASSIGN
+            && ex.y == 0
+            && ck.ex(ex.x).kind == E_NAME
+            && is_join_handle(in ck, ex_type(in ck, ex.x))
+        {
             return true;
         }
     }
@@ -8996,6 +9017,10 @@ fn typed_checks(
         && !d.unported
         && (!ck.ceiling_refused || !d.rows.is_empty());
     if !ownership.is_empty() && unwinds.is_empty() && !defer_ownership {
+        if typing_before_join_proof(in ck, in d, collect_end, source.len()) {
+            finish_rows(inout d, in ck, in unwinds, in a, false);
+            return ChunkSeq::new[u8]();
+        }
         let mut why = reason_text(in ownership);
         if d.defer_world && declined_expr != NONE32 {
             let ex = ck.ex(declined_expr);
@@ -9109,7 +9134,9 @@ fn typed_checks(
         // need their original evaluation order before the driver can print them.
         // The value of an unknown call has no type, so the walk's findings
         // beside that error say nothing: the typing rows answer alone.
-        if !unknown_callee_row(in d) {
+        if !unknown_callee_row(in d)
+            && !typing_before_join_proof(in ck, in d, collect_end, source.len())
+        {
             return reason_text(in REASON_UNWIND_ORDER);
         }
         unwinds = ChunkSeq::new[FailUnwind]();

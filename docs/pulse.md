@@ -127,6 +127,11 @@ ends. The outer child can stay in the queue until the parent drains it.
 Moving the inner child's handle into that queue and leaving it there
 would let it outlive its nursery (`E0205`).
 
+You can [reuse a mutable variable](../tests/cli/sim-fibers-live/data/reuse_join.ves.in)
+after joining its child. Overwriting a live handle leaves the first
+child unjoined (`E0302`). The replacement keeps its own nursery and
+borrows, even when both handles have the same type.
+
 ```vesper
 use @vesper-std/pulse::Pulse;
 
