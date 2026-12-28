@@ -128,6 +128,9 @@ pub copy enum KafkaError {
     KafkaOutputCircuit,
     KafkaOutputTruncated,
     KafkaNotReadCommitted,
+    // The output topic has been written but the sink's progress offsets are
+    // gone: publishing would repeat epochs.
+    KafkaOutputProgressLost,
     KafkaInjectedFault,
     KafkaChannel {
         error: ChannelError,
@@ -1449,6 +1452,34 @@ pub fn kafka_in_transaction(in p: KafkaProducer) -> bool {
 }
 
 // Group offsets over the producer's connection.
+// Whether a transaction ever committed a record to `partition`: one shows, or
+// records have been deleted from it. Aborted records don't count.
+pub fn kafka_producer_partition_written(
+    inout p.{conn}: KafkaProducer,
+    in topic: Slice[u8],
+    partition: i64,
+) -> bool eff [KafkaEff] {
+    p.conn.read_committed = true;
+    let bounds = kafka_offsets(inout p.conn, in topic, partition);
+    if bounds.earliest > 0 {
+        return true;
+    }
+    let mut at = bounds.earliest;
+    while at < bounds.latest {
+        let reply = fetch_once(inout p.conn, in topic, partition, at);
+        let mut found = records_new();
+        take_records(inout found, in reply, at, bounds.latest);
+        if records_len(in found) > 0 {
+            return true;
+        }
+        match fetched_end(in reply) {
+            Option::Some(end) if end > at => at = end,
+            _ => break,
+        }
+    }
+    false
+}
+
 pub fn kafka_producer_group_offsets(
     inout p: KafkaProducer,
     in group: Slice[u8],
