@@ -98,6 +98,16 @@ const PT_BIND: u8 = 2;
 const PT_TUPLE: u8 = 4;
 const PT_CTOR: u8 = 5;
 
+// A clause of a handler is its body, the number of its patterns, and the patterns.
+const CLAUSE_HEADER_WORDS: u64 = 2;
+
+// A name bound in an operation clause: whether calling it resumes the clause's
+// continuation.
+copy struct ClauseName {
+    name: u32,
+    resumes: bool,
+}
+
 // Symbols the checks compare against, interned once.
 pub copy struct Syms {
     box_: u32,
@@ -163,8 +173,9 @@ pub struct Fip {
     // per type id: 0 unknown, else one more than what the type owns
     // (`OWNS_NOTHING`, `OWNS_SEQUENCE`, `OWNS_BOX`)
     box_memo: ChunkSeq[u8],
-    // The names the enclosing operation clauses give their continuations.
-    continuations: ChunkSeq[u32],
+    // The names bound in the enclosing operation clauses, innermost last, and
+    // which of them are the clause's continuation.
+    continuations: ChunkSeq[ClauseName],
     // `type_contains_box`'s `seen` ADT names
     seen: ChunkSeq[u32],
     // tuple field names "0", "1", ...
@@ -199,7 +210,7 @@ pub fn fip_new(sink input_ctx: Ctx, sink ast: Ast) -> Fip {
         sizes: sizes_new(),
         paths: paths_new(),
         box_memo: ChunkSeq::new[u8](),
-        continuations: ChunkSeq::new[u32](),
+        continuations: ChunkSeq::new[ClauseName](),
         seen: ChunkSeq::new[u32](),
         digits: ChunkSeq::new[u32](),
         caller_slot,
@@ -1405,6 +1416,10 @@ impl Fip {
             return;
         }
         if pat.kind == PT_BIND {
+            // The name hides a continuation that has it.
+            if !self.continuations.is_empty() {
+                self.continuations.push(ClauseName { name: pat.a, resumes: false });
+            }
             if self.owns_memory(ty) {
                 fip_state.binds.insert(
                     in self.ctx.names,
@@ -1981,6 +1996,7 @@ impl Fip {
             }
         } else if kind == E_BLOCK {
             let outer = copy_binds(in fip_state.binds);
+            let depth = self.continuations.len();
             for i in 0..w(expr.b) {
                 if fip_state.diverged {
                     break;
@@ -1997,8 +2013,13 @@ impl Fip {
                         self.ast.at(inc(at))
                     };
                     self.check_expr(func, value_id, inout fip_state, true, false);
+                    let resumes = value_expr.kind == E_NAME && self.is_continuation(value_expr.a);
                     if !fip_state.diverged {
                         self.bind_pattern(stmt_pat -% 1, val_ty, inout fip_state);
+                    }
+                    let bound = self.ast.pat(stmt_pat -% 1);
+                    if resumes && bound.kind == PT_BIND {
+                        self.continuations.push(ClauseName { name: bound.a, resumes: true });
                     }
                 } else {
                     let stmt_ty = self.expr_type(value_expr);
@@ -2018,6 +2039,7 @@ impl Fip {
             if !fip_state.diverged && expr.c != 0 {
                 self.check_expr(func, expr.c -% 1, inout fip_state, owned, in_tail);
             }
+            self.continuations.truncate(depth);
             self.close_scope(inout fip_state, in outer);
         } else if kind >= E_LOOP && kind <= E_CONTINUE {
             // Loops and early exits leave the FIP ownership model.
@@ -2081,7 +2103,7 @@ impl Fip {
         for i in 0..clause_count {
             let clause_body = self.ast.at(at);
             let pat_count = w(self.ast.at(inc(at)));
-            let pats = add(at, 2);
+            let pats = add(at, CLAUSE_HEADER_WORDS);
             if i == 0 {
                 if !fip_state.diverged {
                     self.check_return_clause(
@@ -2117,11 +2139,20 @@ impl Fip {
         inout fip_state: FipState,
     ) {
         let outer = copy_binds(in fip_state.binds);
+        let depth = self.continuations.len();
         if pat_count > 0 {
             let body_ty = self.expr_type(self.ast.expr(expr.d));
-            self.bind_pattern(self.ast.at(pats), body_ty, inout fip_state);
+            // With a state, the pattern takes the body's value and the state.
+            let answer = if expr.b != 0 {
+                let state_ty = self.expr_type(self.ast.expr(expr.c));
+                self.ctx.types.tuple2(body_ty, state_ty)
+            } else {
+                body_ty
+            };
+            self.bind_pattern(self.ast.at(pats), answer, inout fip_state);
         }
         self.check_expr(func, clause_body, inout fip_state, true, false);
+        self.continuations.truncate(depth);
         self.close_scope(inout fip_state, in outer);
     }
 
@@ -2140,6 +2171,7 @@ impl Fip {
         clause_state.binds = copy_binds(in entry.binds);
         clause_state.caller_used = true;
         let outer = copy_binds(in clause_state.binds);
+        let depth = self.continuations.len();
         for i in 0..pat_count {
             self.bind_pattern(self.ast.at(add(pats, i)), self.ctx.types.infer, inout clause_state);
         }
@@ -2149,9 +2181,8 @@ impl Fip {
         } else {
             self.ast.pat(NONE32)
         };
-        let depth = self.continuations.len();
         if continuation.kind == PT_BIND {
-            self.continuations.push(continuation.a);
+            self.continuations.push(ClauseName { name: continuation.a, resumes: true });
         }
         self.check_expr(func, clause_body, inout clause_state, true, false);
         self.continuations.truncate(depth);
@@ -2165,12 +2196,13 @@ impl Fip {
 
     // Whether `name` is the continuation of a clause around the expression.
     fn is_continuation(in self, name: u32) -> bool {
-        for i in 0..self.continuations.len() {
-            if u32_at(in self.continuations, i) == name {
-                return true;
+        let mut resumes = false;
+        for bound in self.continuations.as_slice() {
+            if bound.name == name {
+                resumes = bound.resumes;
             }
         }
-        false
+        resumes
     }
 
     // E0805 for every `ReuseSlot` a path ends with.
@@ -2239,11 +2271,13 @@ impl Fip {
             let at = add(w(expr.b), i *% 2);
             let mut arm = copy_state(in fip_state);
             let arm_outer = copy_binds(in arm.binds);
+            let depth = self.continuations.len();
             // A sequence of a borrowed value stays its owner's.
             if !borrowed || self.contains_box(scrutinee_ty) {
                 self.bind_pattern(self.ast.at(at), scrutinee_ty, inout arm);
             }
             self.check_expr(func, self.ast.at(inc(at)), inout arm, owned, in_tail);
+            self.continuations.truncate(depth);
             self.close_scope(inout arm, in arm_outer);
             self.merge_step(func, inout acc, inout have, sink arm, inout flags);
         }
