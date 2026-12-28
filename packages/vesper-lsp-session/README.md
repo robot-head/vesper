@@ -103,6 +103,7 @@ its gates:
 | --- | --- |
 | `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
 | `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
+| `textDocument/references` | `references.ves` |
 | `textDocument/hover` | `hover.ves` |
 | `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
 | `textDocument/codeLens` | `lenses.ves` |
@@ -128,6 +129,20 @@ attribute other than `@allow`, which can change what the moved code means.
 A document in a package is checked together with the package, which takes as
 long as two package checks or more, so it gets the action only for a request
 the user made (`context.only`, or `triggerKind` 1), not for an automatic one.
+
+### Find references
+
+`textDocument/references` lists the uses of a local binding (a parameter, a
+pattern binding or a generic parameter) or of a top-level item (a function,
+type, effect, trait or constant). Fields, methods and enum variants have no
+result.
+
+A local's uses come from its document. An item's uses come from every `.ves`
+file under the package's `src`, including uses through `use` lists, aliases,
+`module::item` paths and re-exports, with an open document read as the editor
+holds it. Modules of other packages are not searched. The request reads
+tokens and the syntax tree, so it does not need the package to check. For a
+document outside `src`, or outside a package, only its own uses are listed.
 
 Completion and inlay hints work on a document the checker rejects: the module
 is typed with its diagnostics kept, and the Lens request layer runs over that
