@@ -8630,7 +8630,16 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
             nested.shells.push(shell);
         }
     }
-    if !clone_bind_arguments(inout l, f.params, call.c, inout env, inout nested) {
+    let mut lets = ChunkSeq::new[u32]();
+    if !clone_bind_arguments(
+        inout l,
+        f.params,
+        call.c,
+        f.generics,
+        inout env,
+        inout nested,
+        inout lets,
+    ) {
         env.refused = true;
         return n.b;
     }
@@ -8640,7 +8649,20 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
         env.refused = true;
     }
     generator_reserve_push_places(inout l, cloned, in nested.loan_places);
-    cloned
+    generator_bound_block(inout l, in lets, cloned, w(n.start))
+}
+
+// `body` after the statements of `lets`, or `body` itself when there are none.
+fn generator_bound_block(inout l: L, in lets: ChunkSeq[u32], body: u32, start: u64) -> u32 {
+    if lets.is_empty() {
+        return body;
+    }
+    let first = mark(in l);
+    for i in 0..lets.len() {
+        push(inout l, u32_at(in lets, i));
+    }
+    let statements = list_from(inout l, first);
+    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, body, none())
 }
 
 // A place expression: a name, or a field of one.
@@ -8653,12 +8675,17 @@ fn generator_place(in l: L, e: u32) -> bool {
 }
 
 // Bind each parameter in `params` to its argument in `args`, cloned in `from`.
+// A borrowed parameter reads as the argument's place. A `copy` value passed by
+// value is read once, into a local of its own, which `lets` declares; `generics`
+// is the generator's generic list.
 fn clone_bind_arguments(
     inout l: L,
     params: u32,
     args: u32,
+    generics: u32,
     inout from: CloneEnv,
-    inout into.{exprs, from, loan_places, to}: CloneEnv,
+    inout into.{counter, exprs, from, loan_places, to}: CloneEnv,
+    inout lets: ChunkSeq[u32],
 ) -> bool {
     for i in 0..list_len(in l.ast, params) {
         let arg = l.ast.args.get_or(
@@ -8681,6 +8708,16 @@ fn clone_bind_arguments(
             return false;
         }
         let value = clone_expression(inout l, arg.expr, inout from);
+        if param.pass != TyPass::Inout && generator_copy_capture(in l.ast, generics, param.ty) {
+            into.counter = inc(into.counter);
+            let fresh = named_marker(inout l, GENERATOR_PUSH_LOCAL_PREFIX, into.counter);
+            let start = w(ex(in l, arg.expr).start);
+            let pattern = generator_bind_pattern(inout l, start, fresh);
+            let ty = if generics == 0 { param.ty } else { infer(inout l) };
+            lets.push(let_stmt(inout l, pattern, ty, value, false));
+            clone_bind(inout into, param.name, fresh, none());
+            continue;
+        }
         clone_bind(inout into, param.name, none(), value);
         if param.pass == TyPass::In && !generator_copy_capture(in l.ast, 0, param.ty) {
             into.loan_places.push(value);
@@ -9506,7 +9543,16 @@ fn inline_push_shell(
             }
         }
         let mut outer = clone_env(false);
-        if !clone_bind_arguments(inout l, f.params, iter.c, inout outer, inout env) {
+        let mut lets = ChunkSeq::new[u32]();
+        if !clone_bind_arguments(
+            inout l,
+            f.params,
+            iter.c,
+            f.generics,
+            inout outer,
+            inout env,
+            inout lets,
+        ) {
             return PUSH_REFUSED;
         }
         let cloned = clone_expression(inout l, shell.body, inout env);
@@ -9519,6 +9565,7 @@ fn inline_push_shell(
         } else {
             generator_stop_scope(inout l, env.stop, cloned, w(x.start), w(x.end))
         };
+        let expansion = generator_bound_block(inout l, in lets, expansion, w(x.start));
         let row = ex(in l, expansion);
         let replacement = ExprNode {
             kind: row.kind,
