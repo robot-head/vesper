@@ -2404,15 +2404,19 @@ fn holds_source(in path: Slice[u8], in input: Slice[u8]) -> bool eff [Ffi[StdFs]
     {
         return true;
     }
-    let source = match existing_path(in input) {
-        Option::Some(found) => found,
-        Option::None => return false,
-    };
-    if target.as_slice().eq(in source.as_slice()) {
+    match existing_path(in input) {
+        Option::Some(source) => same_file(in target.as_slice(), in source.as_slice()),
+        Option::None => false,
+    }
+}
+
+// Whether two canonical paths are one file.
+fn same_file(in a: Slice[u8], in b: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if a.eq(in b) {
         return true;
     }
-    match (file_numbers(in target.as_slice()), file_numbers(in source.as_slice())) {
-        (Option::Some(a), Option::Some(b)) => a == b,
+    match (file_numbers(in a), file_numbers(in b)) {
+        (Option::Some(x), Option::Some(y)) => x == y,
         _ => false,
     }
 }
@@ -2964,10 +2968,12 @@ fn partial_path(in path: Slice[u8], attempt: u64) -> ChunkSeq[u8] {
     partial
 }
 
-// Create the partial file of the output at `path` under a name no file has, so
-// that a build never writes over or removes a file it did not make. An output
-// that was not asked for has none. `None` when no file can be created.
-fn reserve_partial(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+// Create the partial file of the output at `path` under a name no file has and
+// no output of this build (`outputs`) takes, so that a build never writes over
+// or removes a file it did not make. An output that was not asked for has none.
+// `None` when no file can be created.
+fn reserve_partial(in path: Slice[u8], in outputs: LibOutputs) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
     if path.is_empty() {
         return Option::Some(ChunkSeq::new[u8]());
     }
@@ -2975,28 +2981,52 @@ fn reserve_partial(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] 
     for attempt in 0..PARTIAL_ATTEMPTS {
         let candidate = partial_path(in path, attempt);
         if bridge_file(in candidate.as_slice(), in nothing.as_slice()) {
-            return Option::Some(candidate);
+            if !names_output(in outputs, in candidate.as_slice()) {
+                return Option::Some(candidate);
+            }
+            remove_quietly(in candidate.as_slice());
         }
     }
     Option::None
 }
 
+// The paths a library build publishes to, empty for one not asked for.
+struct LibOutputs {
+    object: ChunkSeq[u8],
+    interface: ChunkSeq[u8],
+    binding: ChunkSeq[u8],
+}
+
+// Whether one of `outputs` is the existing file at `path`, by any spelling.
+fn names_output(in outputs: LibOutputs, in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match existing_path(in path) {
+        Option::Some(made) =>
+            is_output(in outputs.object.as_slice(), in made.as_slice())
+                || is_output(in outputs.interface.as_slice(), in made.as_slice())
+                || is_output(in outputs.binding.as_slice(), in made.as_slice()),
+        Option::None => false,
+    }
+}
+
+fn is_output(in output: Slice[u8], in made: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    match existing_path(in output) {
+        Option::Some(found) => same_file(in found.as_slice(), in made),
+        Option::None => false,
+    }
+}
+
 // The partial files of a library build, or `None`, with none left, when one
 // cannot be created.
-fn reserve_lib_partials(
-    in object: Slice[u8],
-    in interface: Slice[u8],
-    in binding: Slice[u8],
-) -> Option[LibPartials] eff [Ffi[StdFs]] {
-    let object = reserve_partial(in object)?;
-    let interface = match reserve_partial(in interface) {
+fn reserve_lib_partials(in outputs: LibOutputs) -> Option[LibPartials] eff [Ffi[StdFs]] {
+    let object = reserve_partial(in outputs.object.as_slice(), in outputs)?;
+    let interface = match reserve_partial(in outputs.interface.as_slice(), in outputs) {
         Option::Some(path) => path,
         Option::None => {
             remove_quietly(in object.as_slice());
             return Option::None;
         },
     };
-    let binding = match reserve_partial(in binding) {
+    let binding = match reserve_partial(in outputs.binding.as_slice(), in outputs) {
         Option::Some(path) => path,
         Option::None => {
             remove_quietly(in object.as_slice());
@@ -3265,11 +3295,15 @@ fn build_lib_at(
     reuse.instances.extend(in directives.extra.as_slice());
     reuse.tensor_source.extend(in tensor_source);
     reuse.scratch = stage2_heap_mark();
-    let partials = match reserve_lib_partials(
-        in output.as_slice(),
-        in interface_output.as_slice(),
-        in binding_output.as_slice(),
-    ) {
+    let mut outputs = LibOutputs {
+        object: ChunkSeq::new[u8](),
+        interface: ChunkSeq::new[u8](),
+        binding: ChunkSeq::new[u8](),
+    };
+    outputs.object.extend(in output.as_slice());
+    outputs.interface.extend(in interface_output.as_slice());
+    outputs.binding.extend(in binding_output.as_slice());
+    let partials = match reserve_lib_partials(in outputs) {
         Option::Some(value) => value,
         Option::None => {
             let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -3411,8 +3445,11 @@ fn build_lib_at(
         in partials.binding.as_slice(),
         in binding_output.as_slice(),
     );
-    let object_moved = publish_output(in partials.object.as_slice(), in output.as_slice());
-    if interface_moved != EXIT_OK || binding_moved != EXIT_OK || object_moved != EXIT_OK {
+    if interface_moved != EXIT_OK || binding_moved != EXIT_OK {
+        remove_lib_outputs(in partials);
+        return EXIT_FAILED;
+    }
+    if publish_output(in partials.object.as_slice(), in output.as_slice()) != EXIT_OK {
         remove_lib_outputs(in partials);
         return EXIT_FAILED;
     }
