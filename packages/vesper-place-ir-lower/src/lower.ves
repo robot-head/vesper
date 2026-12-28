@@ -1488,7 +1488,49 @@ fn argument_with(
     Arg { pass, value, root: 0, path: 0 }
 }
 
+// Whether the index expression `ex` takes a range, as `a[i..j]` does.
+fn is_range_index(in l: L, ex: Ex) -> bool {
+    let index = l.ast.ex(ex.b);
+    index.kind == X_BINARY && n32(index.a) == l.dotdot_sym
+}
+
+// Whether `base` has a tuple type: a tuple, or a fixed array, whose elements
+// need not share one type word here (an unsuffixed literal keeps its own).
+fn is_tuple_typed(in l: L, base: Ex) -> bool {
+    let ty = span_type(in l, base.s0, base.s1);
+    ty != NONE32 && l.ctx.types.kind(ty) == TyKind::Tuple
+}
+
+// Whether the place `id` reaches through an element of a fixed array at an
+// index known only when the program runs. It has no place of its own, so
+// lowering it as a value copies it, and a write through the copy is lost.
+fn copies_array_element(inout l: L, id: u64) -> bool {
+    let mut cur = id;
+    let mut indexed = false;
+    loop {
+        let ex = l.ast.ex(cur);
+        if ex.kind == X_INDEX && is_range_index(in l, ex) {
+            // A slice of a slice reaches the same storage.
+        } else if ex.kind == X_INDEX && is_tuple_typed(in l, l.ast.ex(ex.a)) {
+            indexed = true;
+        } else if ex.kind != X_FIELD {
+            break;
+        }
+        cur = ex.a;
+    }
+    if !indexed {
+        return false;
+    }
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
+    let placed = place(inout l, id, inout path, true) != NONE32;
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    !placed
+}
+
 fn emit_subslice(inout l: L, ex: Ex, index_ex: Ex, base_pass: u8) -> u32 {
+    if base_pass == TyPass::Inout && copies_array_element(inout l, ex.a) {
+        l.skip = true;
+    }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     args.push(argument(inout l, ex.a, base_pass, 0, 0));
     args.push(argument(inout l, index_ex.b, TyPass::Sink, 0, 0));
