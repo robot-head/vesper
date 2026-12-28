@@ -11806,9 +11806,6 @@ impl Gen {
                     }
                     self.recycle_words(sink taken);
                 }
-                if i.op == Op::Handle {
-                    self.handler_moved_names(i, inout refused);
-                }
                 if i.op == Op::Write {
                     let root = widen_u64(self.body_place_root(n32(self.program.op(i.a))));
                     if word_in(in slots, root) {
@@ -12154,14 +12151,15 @@ impl Gen {
     }
 
     // Whether instruction `x` makes a value nothing else owns: a call,
-    // constructor, tuple or `ChunkSeq::with_capacity` result, or a local
-    // moved out of its drop slot.
+    // constructor, tuple, `handle`, `ChunkSeq::with_capacity`, `pop` or
+    // `replace` result, or a local moved out of its drop slot.
     fn body_makes_owned(inout self, in h: Header, f: FnRow, x: u64) -> bool {
         let op = self.program.inst(x).op;
         op == Op::Call
             || op == Op::Data
             || op == Op::Tuple
-            || self.body_allocates(x)
+            || op == Op::Handle
+            || self.body_gives_owned(x)
             || self.body_moved_read(in h, f, x)
     }
 
@@ -12222,14 +12220,18 @@ impl Gen {
         jumps != 0
     }
 
-    // Whether `x` is a `ChunkSeq::with_capacity`, whose result owns storage.
-    fn body_allocates(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
+    // Whether `x` is a sequence operation whose result the program owns: a
+    // `ChunkSeq::with_capacity`, or the value `pop` or `replace` takes out.
+    fn body_gives_owned(inout self.{ctx.names, ops.seq_with_capacity, program}, x: u64) -> bool {
         let inst = self.program.inst(x);
         if inst.op != Op::Seq {
             return false;
         }
         let row = self.program.pool_row(self.program.op(inst.a));
-        seq_pool_label(inout self.ctx.names, row.kind, row.label) == self.ops.seq_with_capacity
+        let label = seq_pool_label(inout self.ctx.names, row.kind, row.label);
+        label == self.ops.seq_with_capacity
+            || self.ctx.names.spells(label, in POP_LABEL.as_bytes())
+            || self.ctx.names.spells(label, in REPLACE_LABEL.as_bytes())
     }
 
     // Whether `x` moves a whole local out of its drop slot, which leaves
@@ -12692,10 +12694,11 @@ impl Gen {
         false
     }
 
-    // Whether `value` is a temporary nothing else owns: a call, constructor
-    // or tuple makes it, or it is a block parameter every jump passes such a
-    // temporary, as an inlined callee's returns do.
-    fn body_owned_temporary(in self, f: FnRow, value: u64, depth: u64) -> bool {
+    // Whether `value` is a temporary nothing else owns: a call, constructor,
+    // tuple or `handle` makes it, or `pop` or `replace` takes it out, or it
+    // is a block parameter every jump passes such a temporary, as an inlined
+    // callee's returns do.
+    fn body_owned_temporary(inout self, f: FnRow, value: u64, depth: u64) -> bool {
         if depth > MAX_FORWARD_DEPTH {
             return false;
         }
@@ -12706,7 +12709,12 @@ impl Gen {
                 let inst = self.program.inst(add(row.i0, j));
                 if widen_u64(inst.dest) == value {
                     let op = inst.op;
-                    if op != Op::Call && op != Op::Data && op != Op::Tuple {
+                    if op != Op::Call
+                        && op != Op::Data
+                        && op != Op::Tuple
+                        && op != Op::Handle
+                        && !self.body_gives_owned(add(row.i0, j))
+                    {
                         return false;
                     }
                     made = true;
@@ -12832,7 +12840,7 @@ impl Gen {
     }
 
     // A temporary may be consumed by its selected arm.
-    fn body_fresh_match(in self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
+    fn body_fresh_match(inout self, f: FnRow, value: u64, inout targets: ChunkSeq[u64]) -> bool {
         self.body_owned_temporary(f, value, 0)
             && self.body_match_only(f, value, false, inout targets)
     }
@@ -12990,7 +12998,7 @@ impl Gen {
 
     // Whether `value` is a temporary that one destructuring bind, and
     // nothing else, takes apart.
-    fn body_fresh_bind(in self, f: FnRow, value: u64) -> bool {
+    fn body_fresh_bind(inout self, f: FnRow, value: u64) -> bool {
         if self.body_operand_uses(f, value) != 1 || !self.body_owned_temporary(f, value, 0) {
             return false;
         }
