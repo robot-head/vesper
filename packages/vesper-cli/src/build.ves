@@ -37,8 +37,12 @@
 // `virt` board (freestanding.ves), which takes no hosted linker flags and
 // no `--tee` or `--target-features`.
 //
+// The verifier flags (`--verify*`) and `--verify-policy` add to the
+// verifiers the program's capabilities pick; the object is written only when
+// they all pass. `--codegen verified` is the front's (verified.ves).
+//
 // Everything else `build` takes says it is not here yet: `--target bpf`,
-// `--lib` for a freestanding triple, the verifier flags and `--codegen`.
+// and `--lib` for a freestanding triple.
 
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
 use @vesper-std/fmt::parse_u64;
@@ -135,7 +139,6 @@ use @vesper/driver::{
     slot_lib_name,
     slot_linker,
     slot_output,
-    slot_policy,
     slot_rust_binding,
     slot_rust_types,
     slot_target,
@@ -162,7 +165,7 @@ use @vesper/exe-builder::object::{
     build_stats,
     object_from_request_with_origin,
     park_request_emit,
-    park_request_optimized,
+    park_request_verified,
     parked_text,
 };
 use @vesper/export-build::{
@@ -212,6 +215,7 @@ use self::hosted::{DIAGNOSTIC_SUFFIX, ENTRY_FAILED};
 use self::root_directives::root_directives;
 use self::schema_build::{has_schema_steps, park_schema_request};
 use self::single::{SOURCE_FILE, package_new, package_new_lib, package_remove};
+use self::verified_emit::policy_bytes;
 use self::wasm::build_wasm_package;
 
 native_effect NativeTerminal {
@@ -655,7 +659,6 @@ const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
-const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
 // `vsys_commands::run`'s refusal of the options `exclusive` names for a
 // package with `.vsys` imports.
 const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
@@ -2202,13 +2205,6 @@ pub fn apply_target_features(in o: Options, in triple: Slice[u8], in object: Sli
     }
 }
 
-// The options that make `build` not take the command yet: the verifier
-// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
-// without `--tee`, which `build_executable` routes).
-fn untee_exclusive(in o: Options) -> bool {
-    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
-}
-
 // What `build` does not take here yet, or empty. `--no-ast-opt` and
 // `--no-ir-opt` alone are `emit`'s: `build` refuses them while the options
 // are parsed.
@@ -2225,9 +2221,6 @@ pub fn declined_emit(in o: Options) -> ChunkSeq[u8] {
 }
 
 fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
-    if (image && untee_exclusive(in o)) || has(in o, slot_codegen()) {
-        return str_bytes(in NOT_YET_EXCLUSIVE);
-    }
     if has(in o, slot_target()) {
         let target = value(in o, slot_target());
         if eq(in target.as_slice(), in TARGET_BPF)
@@ -2480,6 +2473,14 @@ fn build_executable(
             },
         }
     }
+    // A policy that cannot be read or does not parse is refused before the
+    // check, never replaced by the default.
+    let policy = match policy_bytes(in o) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(message) => {
+            return error(in message.as_slice());
+        },
+    };
     let path = if has(in o, slot_output()) {
         value(in o, slot_output())
     } else {
@@ -2523,13 +2524,22 @@ fn build_executable(
     }
     let mut region_entry = false;
     let reason = if schema {
-        park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
-    } else {
-        park_request_optimized(
+        park_schema_request(
             in root,
             in triple.as_slice(),
             in object.as_slice(),
             optimized,
+            o.verifiers,
+            in policy.as_slice(),
+        )
+    } else {
+        park_request_verified(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized,
+            o.verifiers,
+            in policy.as_slice(),
             inout region_entry,
         )
     };
