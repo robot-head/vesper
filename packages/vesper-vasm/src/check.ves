@@ -94,6 +94,8 @@ const STACK_ALIGN: u64 = 16;
 // The bytes above the stack pointer a Win64 callee may write.
 const WIN64_SHADOW: u64 = 32;
 const SIGN_BIT: u64 = 9223372036854775808;
+// The bytes below the stack pointer that a signal or interrupt leaves alone.
+const RED_ZONE_BYTES: u64 = 128;
 
 const ASCII_SPACE: u8 = 32;
 const ASCII_DOT: u8 = 46;
@@ -1679,22 +1681,46 @@ fn frame_register(location: u64, sp: u64) -> u64 {
     first +% (location -% GENERAL)
 }
 
-fn recovery(in state: Slice[Cell], location: u64, sp: u64, depth: u64) -> Recovery {
+// The stack slot that holds the entry value of `location`, among those at or
+// above the stack pointer, or among those in the red zone below it.
+fn saved_slot(
+    in state: Slice[Cell],
+    location: u64,
+    sp: u64,
+    depth: u64,
+    red_zone: bool,
+) -> Option[u64] {
     for k in REGISTER_CELLS..STRIDE {
         let cell = get(in state, k);
+        let offset = cell.address +% depth;
+        let reachable = if red_zone {
+            offset >= SIGN_BIT && 0 -% offset <= RED_ZONE_BYTES && cell.address % WORD_BYTES == 0
+        } else {
+            offset < SIGN_BIT
+        };
         if cell.root == sp
             && cell.kind == ENTRY
             && cell.reg == location
             && cell.at == 0
             && cell.bytes >= WORD_BYTES
-            && cell.address +% depth < SIGN_BIT
+            && reachable
         {
-            return Recovery { rule: FrameRule::SavedOnStack, value: cell.address +% depth };
+            return Option::Some(offset);
         }
+    }
+    Option::None
+}
+
+fn recovery(in state: Slice[Cell], location: u64, sp: u64, depth: u64) -> Recovery {
+    if let Option::Some(offset) = saved_slot(in state, location, sp, depth, false) {
+        return Recovery { rule: FrameRule::SavedOnStack, value: offset };
     }
     let entry = entry_value(location);
     if same_cell(value(in state, location), entry) {
         return original();
+    }
+    if let Option::Some(offset) = saved_slot(in state, location, sp, depth, true) {
+        return Recovery { rule: FrameRule::SavedOnStack, value: offset };
     }
     for k in 0..(GENERAL +% VECTORS) {
         if same_cell(value(in state, k), entry) {
