@@ -3025,14 +3025,18 @@ fn match_intrinsic_token(in tok: Slice[u8]) -> u64 {
 
 // The byte-order builtins' families, in `PreludeMasks.byte_orders` order. A
 // name's bit is its family times `INTEGER_KINDS`, plus its kind.
-const BYTE_ORDER_FAMILIES: u64 = 4;
+const TO_LE_BYTES: u64 = 0;
+const TO_BE_BYTES: u64 = 1;
+const FROM_LE_BYTES: u64 = 2;
+const FROM_BE_BYTES: u64 = 3;
+const BYTE_ORDER_FAMILIES: u64 = FROM_BE_BYTES + 1;
 
 fn byte_order_prefix(family: u64) -> Str {
-    if family == 0 {
+    if family == TO_LE_BYTES {
         "to_le_bytes_"
-    } else if family == 1 {
+    } else if family == TO_BE_BYTES {
         "to_be_bytes_"
-    } else if family == 2 {
+    } else if family == FROM_LE_BYTES {
         "from_le_bytes_"
     } else {
         "from_be_bytes_"
@@ -3066,6 +3070,45 @@ fn append_byte_orders(mask: u64, inout r#out: ChunkSeq[u8]) {
             }
         }
     }
+}
+
+// The byte-order builtins `src` names and does not define, read from its code:
+// comments and string literals are skipped.
+fn scan_byte_orders(in src: Slice[u8]) -> u64 {
+    let n = src.len();
+    let mut used: u64 = 0;
+    let mut defined: u64 = 0;
+    let mut after_fn = false;
+    let mut pos: u64 = 0;
+    while pos < n {
+        let b = byte_at(in src, pos);
+        if b == QUOTE_BYTE || b == SLASH_BYTE {
+            let (next, skipped) = next_code_byte(in src, pos);
+            if skipped != 0 {
+                pos = next;
+                continue;
+            }
+        }
+        if b == SLASH_BYTE && pos +% 1 < n && byte_at(in src, pos +% 1) == STAR_BYTE {
+            pos = block_comment_end(in src, pos);
+            continue;
+        }
+        if !is_ident_byte(b) {
+            pos = pos +% 1;
+            after_fn = after_fn && is_space_byte(b);
+            continue;
+        }
+        let start = pos;
+        pos = identifier_end(in src, pos);
+        let tok = src[start..pos];
+        if after_fn {
+            defined = defined | byte_order_bit(in tok);
+        } else {
+            used = used | byte_order_bit(in tok);
+        }
+        after_fn = eq_bytes(in tok, in "fn".as_bytes());
+    }
+    used & ~defined
 }
 
 fn next_code_byte(in src: Slice[u8], pos0: u64) -> (u64, u64) {
@@ -3388,11 +3431,9 @@ fn add_intrinsic(inout mask: Intrinsics, slot: u64) {
 // Intrinsics, stream and Beacon names share a walk. Their historical
 // scanner skips line comments and strings. Option and atomic names also
 // skip nested block comments, so they share a separate walk below.
-fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64, u64) {
+fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64) {
     let mut used = Intrinsics { lo: 0, hi: 0 };
     let mut defined = Intrinsics { lo: 0, hi: 0 };
-    let mut used_byte_orders: u64 = 0;
-    let mut defined_byte_orders: u64 = 0;
     let mut flags: u64 = 0;
     // The Beacon names this module declares, which it means by its own item.
     let mut beacon_declared: u64 = 0;
@@ -3446,13 +3487,6 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64, u64) {
                 }
             }
         }
-        if b == b't' || b == b'f' {
-            if prev_was_fn {
-                defined_byte_orders = defined_byte_orders | byte_order_bit(in tok);
-            } else {
-                used_byte_orders = used_byte_orders | byte_order_bit(in tok);
-            }
-        }
         if b == b'S' || b == b'E' || b == b'T' || b == b'I' {
             let name = streaming_name(in tok);
             if after_decl || after_type {
@@ -3485,7 +3519,6 @@ fn scan_item_names(in src: Slice[u8]) -> (u64, u64, u64, u64, bool, u64, u64) {
         stream_defs,
         generators,
         flags & ~beacon_declared,
-        used_byte_orders & ~defined_byte_orders,
     )
 }
 
@@ -3590,9 +3623,10 @@ fn scan_lexical_preludes(
     schedule: u64,
 ) -> PreludeMasks {
     let mark = stage2_heap_mark();
-    let (
-        intrinsic_lo, intrinsic_hi, streams, stream_defs, generators, flags, byte_orders,
-    ) = scan_item_names(in src);
+    let (intrinsic_lo, intrinsic_hi, streams, stream_defs, generators, flags) = scan_item_names(
+        in src
+    );
+    let byte_orders = scan_byte_orders(in src);
     let mut options: u64 = 0;
     let mut option_defs: u64 = 0;
     let atomic = scan_methods_and_atomics(in src, inout options, inout option_defs);
