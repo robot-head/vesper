@@ -24,6 +24,8 @@ use @vesper/cli-platform::native_effect;
 use @vesper/doc::pretty_json;
 use @vesper/doc::codex::{FUNS, SPECS, search_script, signature_page};
 use @vesper/doc::package::render_package;
+use @vesper/driver-front::host::host_session_new;
+use @vesper/driver-front::load::{no_sugar_expansions, sugar_expansions};
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::lex_raw;
 use @vesper/loom-calculus::loader::parse_manifest;
@@ -38,9 +40,9 @@ use self::report::{INDEX_HEAD, INDEX_TAIL, inventory};
 
 const MAX_DEPTH: u64 = 64;
 const MAX_ENTRIES: u64 = 65536;
-pub const MAX_FILES: u64 = 1024;
-pub const MAX_PACKAGE_SOURCE: u64 = 2097152;
-const MAX_PACKAGE_OUTPUT: u64 = 8388608;
+pub const MAX_FILES: u64 = 4096;
+pub const MAX_PACKAGE_SOURCE: u64 = 67108864;
+const MAX_PACKAGE_OUTPUT: u64 = 67108864;
 const MAX_MANIFEST: u64 = 65536;
 pub const MANIFEST: Str = "Loom.toml";
 pub const SUFFIX: Str = ".ves";
@@ -375,13 +377,21 @@ fn prepare(
     if !lean(in root, in FUNS, inout job.funs) || !lean(in root, in SPECS, inout job.specs) {
         return failed_text(in "invalid or oversized extracted Lean source", req.json);
     }
+    // Sugar is expanded before the source is read, as `vesper check` does.
+    let sugar = if has_manifest {
+        let mut session = host_session_new();
+        sugar_expansions(inout session, in root)
+    } else {
+        no_sugar_expansions()
+    };
     for i in 0..count(in job.files) {
         let file = get(in job.files, i);
         let path = join(in root, in file.as_slice(), false);
-        let src = read_source(in path.as_slice());
+        let mut src = read_source(in path.as_slice());
         if src.failed {
             return file_error(in file.as_slice(), in src.error.as_slice(), req.json);
         }
+        src.bytes = self::assembly::expanded_source(in sugar.pairs, in src.bytes.as_slice());
         if (sources.bytes.len() +% src.bytes.len()) > MAX_PACKAGE_SOURCE {
             return failed_text(in "package source byte budget exceeded", req.json);
         }
@@ -426,6 +436,7 @@ fn prepare(
             in job.files,
             in sources,
             !req.baseline.is_empty(),
+            in sugar,
             inout api,
             inout job.assembly_key,
             inout job.graph,

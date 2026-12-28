@@ -4771,11 +4771,50 @@ fn rebase_sugar_files(inout l: Ld, inout g: Sg) {
     }
 }
 
+// The regions block of `sm` row `r` after its module number. `authors`
+// receives, per region, the offset in `o` of its author's module number.
+fn put_region_block(
+    inout o: ChunkSeq[u8],
+    in l: Ld,
+    in g: Sg,
+    r: u64,
+    inout authors: ChunkSeq[u64],
+) {
+    let t = l.t.as_slice();
+    let count = sm_field(in g, r, SM_REGIONS);
+    put_str(inout o, in t[sm_field(in g, r, SM_PREFIX)..sm_field(in g, r, SM_PREFIX_END)]);
+    put(inout o, count);
+    let first = sm_field(in g, r, SM_FIRST_REGION);
+    for k in first..(first +% count) {
+        put(inout o, row_field(in g.regions, RG, k, 0));
+        put(inout o, row_field(in g.regions, RG, k, RG_END));
+        authors.push(o.len());
+        put(inout o, row_field(in g.regions, RG, k, RG_AUTHOR));
+        let holes = row_field(in g.regions, RG, k, RG_HOLES);
+        put(inout o, holes);
+        let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
+        for j in h..(h +% holes) {
+            put(inout o, w(in g.holes.as_slice(), j *% HOLE));
+            put(inout o, w(in g.holes.as_slice(), inc(j *% HOLE)));
+        }
+        let text = t[sm_field(in g, r, SM_EXPANDED)..sm_field(in g, r, SM_EXPANDED_END)];
+        let spans = g.holes.as_slice()[(h *% HOLE)..((h +% holes) *% HOLE)];
+        let names = hole_names(in text, in spans);
+        put(inout o, names.len() / 2);
+        for n in 0..(names.len() / 2) {
+            let start = w(in names.as_slice(), n *% 2);
+            let end = w(in names.as_slice(), inc(n *% 2));
+            put_str(inout o, in text[start..end]);
+        }
+    }
+    // No synthetic helper aliases.
+    put(inout o, 0);
+}
+
 // The assembler's input for the expanded graph (`Loading::
 // sugar_assembly_input`): the sugar declarations, no source maps, an empty
 // policy and the regions suffix.
 fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
-    let t = l.t.as_slice();
     let mut o = assembly_envelope(in l, in ChunkSeq::new[u64]());
     put_sugar_declarations(inout o, in l, in g);
     put(inout o, 0);
@@ -4787,38 +4826,13 @@ fn sugar_assembly_input(in l: Ld, in g: Sg) -> ChunkSeq[u8] {
         }
     }
     put(inout o, n);
+    let mut authors = ChunkSeq::new[u64]();
     for r in 0..g.sm.len() / SM {
-        let count = sm_field(in g, r, SM_REGIONS);
-        if count == 0 {
+        if sm_field(in g, r, SM_REGIONS) == 0 {
             continue;
         }
         put(inout o, sm_field(in g, r, 0));
-        put_str(inout o, in t[sm_field(in g, r, SM_PREFIX)..sm_field(in g, r, SM_PREFIX_END)]);
-        put(inout o, count);
-        let first = sm_field(in g, r, SM_FIRST_REGION);
-        for k in first..(first +% count) {
-            put(inout o, row_field(in g.regions, RG, k, 0));
-            put(inout o, row_field(in g.regions, RG, k, RG_END));
-            put(inout o, row_field(in g.regions, RG, k, RG_AUTHOR));
-            let holes = row_field(in g.regions, RG, k, RG_HOLES);
-            put(inout o, holes);
-            let h = row_field(in g.regions, RG, k, RG_FIRST_HOLE);
-            for j in h..(h +% holes) {
-                put(inout o, w(in g.holes.as_slice(), j *% HOLE));
-                put(inout o, w(in g.holes.as_slice(), inc(j *% HOLE)));
-            }
-            let text = t[sm_field(in g, r, SM_EXPANDED)..sm_field(in g, r, SM_EXPANDED_END)];
-            let spans = g.holes.as_slice()[(h *% HOLE)..((h +% holes) *% HOLE)];
-            let names = hole_names(in text, in spans);
-            put(inout o, names.len() / 2);
-            for n in 0..(names.len() / 2) {
-                let start = w(in names.as_slice(), n *% 2);
-                let end = w(in names.as_slice(), inc(n *% 2));
-                put_str(inout o, in text[start..end]);
-            }
-        }
-        // No synthetic helper aliases.
-        put(inout o, 0);
+        put_region_block(inout o, in l, in g, r, inout authors);
     }
     o
 }
@@ -6032,6 +6046,136 @@ pub fn closure_inputs(inout s: HostSession, in input: Slice[u8]) -> Option[Chunk
         }
     }
     Option::Some(o)
+}
+
+// A sugar a module of a package graph declares.
+pub struct SugarDeclaration {
+    // The text of the declaring module, expanded when it uses sugar.
+    pub module_text: ChunkSeq[u8],
+    pub name: ChunkSeq[u8],
+    pub public: u64,
+}
+
+// The regions an expansion wrote in one module, as the assembler reads them.
+pub struct SugarRegions {
+    // The module's expanded text.
+    pub module_text: ChunkSeq[u8],
+    // The block after its module number, and in it the offset of each
+    // region's author's module number, with that module's text.
+    pub body: ChunkSeq[u8],
+    pub author_at: ChunkSeq[u64],
+    pub author_texts: ChunkSeq[ChunkSeq[u8]],
+}
+
+// What a reader of a package graph's own sources needs about its sugar.
+pub struct SugarExpansions {
+    // Pairs of entries: a sugared module's text as written, then expanded.
+    pub pairs: ChunkSeq[ChunkSeq[u8]],
+    pub declarations: ChunkSeq[SugarDeclaration],
+    pub regions: ChunkSeq[SugarRegions],
+}
+
+pub fn no_sugar_expansions() -> SugarExpansions {
+    SugarExpansions {
+        pairs: ChunkSeq::new[ChunkSeq[u8]](),
+        declarations: ChunkSeq::new[SugarDeclaration](),
+        regions: ChunkSeq::new[SugarRegions](),
+    }
+}
+
+fn copied(in l: Ld, from: u64, to: u64) -> ChunkSeq[u8] {
+    let text = l.t.as_slice()[from..to];
+    copy(in text, 0, text.len())
+}
+
+// The text module `m` is checked with.
+fn checked_text(in l: Ld, m: u64) -> ChunkSeq[u8] {
+    let f = file_of(in l, m);
+    copied(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END))
+}
+
+// The regions of every expanded module that has any.
+fn collect_regions(inout found: ChunkSeq[SugarRegions], in l: Ld, in g: Sg) {
+    for r in 0..g.sm.len() / SM {
+        let count = sm_field(in g, r, SM_REGIONS);
+        if count == 0 {
+            continue;
+        }
+        let mut body = ChunkSeq::new[u8]();
+        let mut author_at = ChunkSeq::new[u64]();
+        put_region_block(inout body, in l, in g, r, inout author_at);
+        let mut author_texts = ChunkSeq::new[ChunkSeq[u8]]();
+        let first = sm_field(in g, r, SM_FIRST_REGION);
+        for k in first..(first +% count) {
+            author_texts.push(checked_text(in l, row_field(in g.regions, RG, k, RG_AUTHOR)));
+        }
+        found.push(SugarRegions {
+            module_text: checked_text(in l, sm_field(in g, r, 0)),
+            body,
+            author_at,
+            author_texts,
+        });
+    }
+}
+
+// The sugar of the package graph at `root`. Empty when the graph has none or
+// does not load.
+pub fn sugar_expansions(inout s: HostSession, in root: Slice[u8]) -> SugarExpansions
+    eff [Ffi[StdFs]] {
+    let mut result = no_sugar_expansions();
+    let os_bytes = match source_os(false, in "".as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return result,
+    };
+    let mut l = new_ld(false, false, sink os_bytes, false);
+    l.host = selected_vsys_target(l.host, os() == OS_WASM, false, in "".as_bytes());
+    s.set_vsys_target(
+        if l.host == no_target() {
+            REFERENCE_VSYS_TARGET
+        } else {
+            l.host
+        }
+    );
+    let shown = unix_zero(in root);
+    let _ = package(inout s, inout l, in root, in shown.as_slice());
+    if l.failed || l.manifest_errors != 0 {
+        return result;
+    }
+    let graph = assembly_input(in l);
+    let assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
+    if assembly_parse_errors(in assembly) == 0 {
+        return result;
+    }
+    let failed = assembly_failed_modules(in assembly);
+    let mut sugars = sugar_graph(l.mods.len() / MODULE);
+    if expand_graph_sugar(inout l, in failed, inout sugars).is_none() {
+        return result;
+    }
+    for r in 0..sugars.sm.len() / SM {
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_TEXT),
+            sm_field(in sugars, r, SM_TEXT_END),
+        ));
+        result.pairs.push(copied(
+            in l,
+            sm_field(in sugars, r, SM_EXPANDED),
+            sm_field(in sugars, r, SM_EXPANDED_END),
+        ));
+    }
+    collect_regions(inout result.regions, in l, in sugars);
+    for d in 0..sugars.decls.len() / DECL {
+        result.declarations.push(SugarDeclaration {
+            module_text: checked_text(in l, decl_field(in sugars, d, 0)),
+            name: copied(
+                in l,
+                decl_field(in sugars, d, DECL_NAME),
+                decl_field(in sugars, d, DECL_NAME_END),
+            ),
+            public: decl_field(in sugars, d, DECL_PUBLIC),
+        });
+    }
+    result
 }
 
 // The driver's read of a package graph.
