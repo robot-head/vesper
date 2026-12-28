@@ -8380,7 +8380,8 @@ fn clone_pattern(inout l: L, p: u32, inout env: CloneEnv) -> u32 {
         clone_bind(inout env, n.a, fresh, none());
         return mkp(inout l, n.kind, w(n.start), w(n.end), fresh, n.b, n.c);
     }
-    if n.kind == PAT_WILD || n.kind == PAT_BIND || n.kind == PAT_LITERAL {
+    // None of these binds a name; a range's ends are literals.
+    if n.kind == PAT_WILD || n.kind == PAT_BIND || n.kind == PAT_LITERAL || n.kind == PAT_RANGE {
         return mkp(inout l, n.kind, w(n.start), w(n.end), n.a, n.b, n.c);
     }
     if n.kind == PAT_TUPLE {
@@ -8597,6 +8598,54 @@ fn clone_expression(inout l: L, e: u32, inout env: CloneEnv) -> u32 {
         let low = clone_expression(inout l, n.a, inout env);
         let high = clone_expression(inout l, n.b, inout env);
         return mk(inout l, n.kind, start, end, low, high, n.c);
+    }
+    if n.kind == EX_INDEX {
+        let base = clone_expression(inout l, n.a, inout env);
+        let index = clone_expression(inout l, n.b, inout env);
+        return mk(inout l, n.kind, start, end, base, index, n.c);
+    }
+    if n.kind == EX_STRUCT {
+        let first = mark(in l);
+        for i in 0..(list_len(in l.ast, n.b) / NAMED_PATTERN_FIELD_WORDS) {
+            let at = i *% NAMED_PATTERN_FIELD_WORDS;
+            let field = list_at(in l.ast, n.b, at);
+            let value = clone_expression(inout l, list_at(in l.ast, n.b, at +% 1), inout env);
+            push(inout l, field);
+            push(inout l, value);
+        }
+        let fields = list_from(inout l, first);
+        return mk(inout l, n.kind, start, end, n.a, fields, n.c);
+    }
+    // The rest stay as written, so they are taken only from the consumer's
+    // body: in the generator's, `?` would leave the consumer's function and a
+    // closure's or handler's own names are not renamed.
+    if !env.callee {
+        if n.kind == EX_TRY {
+            let inner = clone_expression(inout l, n.a, inout env);
+            return mk(inout l, n.kind, start, end, inner, n.b, n.c);
+        }
+        if n.kind == EX_CLOSURE {
+            let body = clone_expression(inout l, n.e, inout env);
+            return mk5(inout l, n.kind, start, end, n.a, n.b, n.c, n.d, body);
+        }
+        if n.kind == EX_HANDLE {
+            let bound = clone_expression(inout l, n.c, inout env);
+            let inner = clone_expression(inout l, n.d, inout env);
+            let first = mark(in l);
+            for i in 0..list_len(in l.ast, n.e) {
+                let Option::Some(clause) = l.ast.clauses
+                    .get(idx_from_raw[ClauseNode](list_at(in l.ast, n.e, i))) else {
+                    env.refused = true;
+                    return e;
+                };
+                let body = clone_expression(inout l, clause.body, inout env);
+                let copied = l.ast.clauses
+                    .alloc(ClauseNode { name: clause.name, pats: clause.pats, body });
+                push(inout l, copied.raw());
+            }
+            let clauses = list_from(inout l, first);
+            return mk5(inout l, n.kind, start, end, n.a, n.b, bound, inner, clauses);
+        }
     }
     env.refused = true;
     e
@@ -9006,7 +9055,7 @@ fn generator_stop_scope(inout l: L, stop: u32, expansion: u32, start: u64, end: 
     mk(inout l, EX_BLOCK, generator_at(in l), generator_at(in l), outer_list, looping, none())
 }
 
-pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places, and no return in the generator, and no `use model` scope in the modules that share it";
+pub const GENERATOR_PUSH_MESSAGE: Str = "E0002 a generator with a borrowed parameter must be consumed by a `for` loop whose arguments are plain places; its own body may not use `return`, `?`, a closure or a handler, and the modules that share it may have no `use model` scope";
 const NO_ITEM_NODE: u32 = 4294967295;
 
 // Inline every push-style shell at its consumers in this module. False when a
