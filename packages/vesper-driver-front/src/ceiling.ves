@@ -1,0 +1,1312 @@
+// The foreign capabilities a package's effect rows may name (§11.2): those its
+// `capability_ceiling` lists and, for each package that depends on it with
+// `effects`, those that list grants. A function that reaches foreign code names
+// the capability in its row, so the rows of the sources are enough to compare.
+use @vesper-std/toml::{Doc, parse};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{
+    lex_sugar_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+    token_count,
+    token_end,
+    token_start,
+};
+
+const PACKAGE_TABLE: Str = "package";
+const CEILING_KEY: Str = "capability_ceiling";
+const FORBID_KEY: Str = "forbid_unsafe_ffi";
+const DEPENDENCIES_TABLE: Str = "dependencies";
+const EFFECTS_KEY: Str = "effects";
+const FOREIGN: Str = "Ffi";
+const ROW_WORD: Str = "eff";
+const CAPABILITY_WORD: Str = "capability";
+const EFFECT_WORD: Str = "effect";
+const ALIAS_WORD: Str = "alias";
+const FUNCTION_WORD: Str = "fn";
+const USE_WORD: Str = "use";
+const USE_START: Str = "use ";
+const RENAMED: Str = " as ";
+const SELF_WORD: Str = "self";
+// The name of the import that stands for a qualified path in a row, before the
+// row's module and where the path is.
+const PATH_IMPORT: Str = "Row__path_";
+const PUBLIC_WORD: Str = "pub";
+const TEST_WORD: Str = "test";
+const OPEN: Str = "[";
+const CLOSE: Str = "]";
+const BLOCK: Str = "{";
+const END: Str = ";";
+const COMMA: Str = ",";
+const ASSIGN: Str = "=";
+const PATH: Str = "::";
+const LABEL: Str = ":";
+const GRADE: Str = "@";
+const TAIL: Str = "|";
+const LINE_COMMENT: Str = "//";
+const BLOCK_COMMENT: Str = "/*";
+// What a name stands for when its scope gives it two meanings: no manifest lists
+// it, so only the name itself does.
+const AMBIGUOUS: Str = "?";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const RADIX: u64 = 10;
+const COLON: u8 = 58;
+const OPEN_BYTE: u8 = 91;
+const CLOSE_BYTE: u8 = 93;
+
+// A list of capabilities that bounds a package's rows.
+pub struct Bound {
+    // The dependency the list grants to; empty when it is the ceiling of the
+    // manifest's own package.
+    pub dependency: ChunkSeq[u8],
+    pub entries: ChunkSeq[ChunkSeq[u8]],
+    // Whether `forbid_unsafe_ffi` sets it, which leaves the ceiling no foreign
+    // capability to list.
+    pub forbids: bool,
+}
+
+// A part of an expanded module that the template of a sugar from module `scope`
+// wrote. Its names mean what they do there when that module has them.
+pub struct Written {
+    pub start: u64,
+    pub end: u64,
+    pub scope: u64,
+    // The starts and ends of what the sugar's caller wrote in it.
+    pub holes: ChunkSeq[u64],
+}
+
+// An entry of an effect row.
+struct Entry {
+    // The last name of its path, and where the text has it.
+    name: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    // Where the text has the path, when it is longer than the name.
+    path: Option[u64],
+    // The last name in its brackets.
+    module: ChunkSeq[u8],
+}
+
+// `effect alias Name = [...];`: the token of the name and the first of the row.
+struct RowAlias {
+    name: u64,
+    row: u64,
+}
+
+// A declaration in module `scope` of package `package`:
+// `capability Fs = Ffi[os];`.
+pub struct Declared {
+    pub scope: u64,
+    pub package: u64,
+    pub public: bool,
+    pub name: ChunkSeq[u8],
+    // The module in the brackets when it is `foreign`, and else the name of another
+    // declaration.
+    pub foreign: bool,
+    pub target: ChunkSeq[u8],
+    // The module that gives `target` its meaning, when it has the name.
+    pub target_scope: u64,
+}
+
+// A name that module `scope` imports: `name` there is `source` in module
+// `source_scope`.
+pub struct Imported {
+    pub scope: u64,
+    pub package: u64,
+    pub name: ChunkSeq[u8],
+    pub source_scope: u64,
+    pub source: ChunkSeq[u8],
+}
+
+// `use` items that module `scope` has, or that stand for the paths in rows whose
+// names it gives a meaning.
+pub struct ImportItems {
+    pub scope: u64,
+    pub text: ChunkSeq[u8],
+}
+
+// What a name stands for in one module of the graph.
+pub struct ForeignName {
+    pub scope: u64,
+    pub package: u64,
+    pub name: ChunkSeq[u8],
+    // The foreign module: `os` for `capability Fs = Ffi[os];`.
+    pub module: ChunkSeq[u8],
+}
+
+fn strings(in doc: Doc, list: u32) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+    let Option::Some(values) = doc.array_values(list) else {
+        return entries;
+    };
+    for id in values {
+        if let Option::Some(text) = doc.string_bytes(id) {
+            entries.push(sink text);
+        }
+    }
+    entries
+}
+
+// The bounds a manifest sets: on its own package and on each dependency with
+// `effects`. A package without a ceiling is not bounded unless it sets
+// `forbid_unsafe_ffi`, which allows no foreign capability, also beside a ceiling
+// that lists some.
+pub fn bounds(in manifest: Slice[u8]) -> ChunkSeq[Bound] {
+    let mut found = ChunkSeq::new[Bound]();
+    let doc = parse(in manifest);
+    let Option::Some(root) = doc.root_id() else {
+        return found;
+    };
+    if let Option::Some(package) = doc.field(root, in PACKAGE_TABLE) {
+        let forbids = match doc.field(package, in FORBID_KEY) {
+            Option::Some(value) => doc.boolean(value) == Option::Some(true),
+            Option::None => false,
+        };
+        if forbids {
+            found.push(
+                sink Bound {
+                    dependency: ChunkSeq::new[u8](),
+                    entries: ChunkSeq::new[ChunkSeq[u8]](),
+                    forbids,
+                },
+            );
+        } else if let Option::Some(list) = doc.field(package, in CEILING_KEY) {
+            found.push(
+                sink Bound {
+                    dependency: ChunkSeq::new[u8](),
+                    entries: strings(in doc, list),
+                    forbids,
+                },
+            );
+        }
+    }
+    let Option::Some(table) = doc.field(root, in DEPENDENCIES_TABLE) else {
+        return found;
+    };
+    let mut index: u64 = 0;
+    loop {
+        let Option::Some(dependency) = doc.entry_name(table, index) else {
+            return found;
+        };
+        let Option::Some(value) = doc.entry_value(table, index) else {
+            return found;
+        };
+        index = index +% 1;
+        if !doc.is_table(value) {
+            continue;
+        }
+        if let Option::Some(list) = doc.field(value, in EFFECTS_KEY) {
+            found.push(sink Bound { dependency, entries: strings(in doc, list), forbids: false });
+        }
+    }
+}
+
+fn holds(in text: Slice[u8], in part: Str) -> bool {
+    let wanted = part.as_bytes();
+    let n = wanted.len();
+    let mut at: u64 = 0;
+    while at +% n <= text.len() {
+        if text.try_get(at) == wanted.try_get(0) && text[at..at +% n].eq(in wanted) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn starts(in text: Slice[u8], in part: Str) -> bool {
+    text.len() >= part.len() && text[0..part.len()].eq(in part.as_bytes())
+}
+
+fn copied(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::new[u8]();
+    copy.extend(in text);
+    copy
+}
+
+// The start and end of each token of `text` but spaces and comments, in turn, and
+// but its test blocks unless `tests`. `None` when the lexer gives up, which the
+// parse reports.
+fn token_spans(in text: Slice[u8], tests: bool) -> Option[ChunkSeq[u64]] {
+    let mut diags = diags_new();
+    let tokens = lex_sugar_with_limits(
+        in text,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.rejected {
+        return Option::None;
+    }
+    let mut spans = ChunkSeq::new[u64]();
+    for i in 0..token_count(in tokens) {
+        let start = token_start(in tokens, i);
+        let end = token_end(in tokens, i);
+        if start >= end || text.try_get(start).unwrap_or(0) <= SPACE {
+            continue;
+        }
+        let token = text[start..end];
+        if starts(in token, in LINE_COMMENT) || starts(in token, in BLOCK_COMMENT) {
+            continue;
+        }
+        spans.push(start);
+        spans.push(end);
+    }
+    Option::Some(
+        if tests {
+            spans
+        } else {
+            without_tests(in text, in spans.as_slice())
+        }
+    )
+}
+
+// `spans` without those of the module's test blocks.
+fn without_tests(in text: Slice[u8], in spans: Slice[u64]) -> ChunkSeq[u64] {
+    let mut kept = ChunkSeq::new[u64]();
+    let mut depth: u64 = 0;
+    // Whether the token is in a test block.
+    let mut inside = false;
+    for i in 0..spans.len() / SPAN {
+        if depth == 0 {
+            inside = is_token(in text, in spans, i, in TEST_WORD)
+                && is_token(in text, in spans, i +% 1, in BLOCK)
+                || inside && is_token(in text, in spans, i, in BLOCK);
+        }
+        if !inside {
+            kept.extend(in spans[i *% SPAN..(i +% 1) *% SPAN]);
+        }
+        if opens(in text, in spans, i) {
+            depth = depth +% 1;
+        } else if closes(in text, in spans, i) && depth != 0 {
+            depth = depth -% 1;
+        }
+    }
+    kept
+}
+
+const SPAN: u64 = 2;
+
+// Token `index` of `text`; empty past the last.
+fn token(in text: Slice[u8], in spans: Slice[u64], index: u64) -> ChunkSeq[u8] {
+    let at = index *% SPAN;
+    if at +% 1 >= spans.len() {
+        return ChunkSeq::new[u8]();
+    }
+    copied(in text[spans.try_get(at).unwrap_or(0)..spans.try_get(at +% 1).unwrap_or(0)])
+}
+
+fn is_token(in text: Slice[u8], in spans: Slice[u64], index: u64, in word: Str) -> bool {
+    let at = index *% SPAN;
+    if at +% 1 >= spans.len() {
+        return false;
+    }
+    text[spans.try_get(at).unwrap_or(0)..spans.try_get(at +% 1).unwrap_or(0)].eq(in word.as_bytes())
+}
+
+fn is_name(in text: Slice[u8]) -> bool {
+    let first = text.try_get(0).unwrap_or(0);
+    let letter = first | SPACE;
+    (letter >= b'a' && letter <= b'z') || first == b'_'
+}
+
+// What `name` stands for in module `scope`; empty when it is not such a name.
+fn stands_for(in names: Slice[ForeignName], scope: u64, in name: Slice[u8]) -> ChunkSeq[u8] {
+    for known in names {
+        if known.scope == scope && known.name.as_slice().eq(in name) {
+            return copied(in known.module.as_slice());
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The one meaning that `meaning` and `module` leave: either when the other is
+// empty or the same.
+fn joined(sink meaning: ChunkSeq[u8], in module: Slice[u8]) -> ChunkSeq[u8] {
+    if meaning.is_empty() {
+        copied(in module)
+    } else if meaning.as_slice().eq(in module) {
+        meaning
+    } else {
+        copied(in AMBIGUOUS.as_bytes())
+    }
+}
+
+// The name of the import that stands for the path at `start` in module `scope`.
+fn path_name(scope: u64, start: u64) -> ChunkSeq[u8] {
+    let mut name = copied(in PATH_IMPORT.as_bytes());
+    push_number(inout name, scope);
+    name.push(b'_');
+    push_number(inout name, start);
+    name
+}
+
+fn push_number(inout text: ChunkSeq[u8], value: u64) {
+    let mut digits = ChunkSeq::new[u8]();
+    let mut rest = value;
+    while rest != 0 || digits.is_empty() {
+        digits.push(b'0' +% wrapping_u8(rest % RADIX));
+        rest = rest / RADIX;
+    }
+    while let Option::Some(digit) = digits.pop() {
+        text.push(digit);
+    }
+}
+
+// Whether the path at `start` begins at a package, which an import can follow.
+fn is_rooted(in text: Slice[u8], start: u64) -> bool {
+    let path = text[start..text.len()];
+    starts(in path, in GRADE) || starts(in path, in SELF_WORD)
+}
+
+// What the last name of a path stands for that does not begin at a package: the
+// modules of the graph with that name have to agree.
+fn path_stands_for(in names: Slice[ForeignName], in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut meaning = ChunkSeq::new[u8]();
+    for known in names {
+        if known.name.as_slice().eq(in name) {
+            meaning = joined(sink meaning, in known.module.as_slice());
+        }
+    }
+    meaning
+}
+
+fn holds_package(in packages: Slice[u64], package: u64) -> bool {
+    for listed in packages {
+        if listed == package {
+            return true;
+        }
+    }
+    false
+}
+
+// What a manifest entry stands for: the modules of `packages` with that name
+// have to agree.
+fn entry_stands_for(
+    in names: Slice[ForeignName],
+    in packages: Slice[u64],
+    in name: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut meaning = ChunkSeq::new[u8]();
+    for known in names {
+        if holds_package(in packages, known.package) && known.name.as_slice().eq(in name) {
+            meaning = joined(sink meaning, in known.module.as_slice());
+        }
+    }
+    meaning
+}
+
+// Records that `name` stands for `module` in module `scope`. Whether that is
+// news.
+fn add_name(
+    scope: u64,
+    package: u64,
+    in name: Slice[u8],
+    in module: Slice[u8],
+    inout names: ChunkSeq[ForeignName],
+) -> bool {
+    if module.is_empty() {
+        return false;
+    }
+    let known = stands_for(in names.as_slice(), scope, in name);
+    let new = known.is_empty();
+    let meaning = joined(sink known, in module);
+    if new {
+        names.push(sink ForeignName { scope, package, name: copied(in name), module: meaning });
+        return true;
+    }
+    if stands_for(in names.as_slice(), scope, in name).as_slice().eq(in meaning.as_slice()) {
+        return false;
+    }
+    let mut at: u64 = 0;
+    for row in names {
+        if row.scope == scope && row.name.as_slice().eq(in name) {
+            break;
+        }
+        at = at +% 1;
+    }
+    let _ = names.try_set(
+        at,
+        sink ForeignName { scope, package, name: copied(in name), module: meaning },
+    );
+    true
+}
+
+// The module whose names the one at `start..end` of module `scope` uses first:
+// that of the innermost template which wrote it, and else `scope`.
+fn scope_at(in written: Slice[Written], scope: u64, start: u64, end: u64) -> u64 {
+    let mut best = scope;
+    let mut length: Option[u64] = Option::None;
+    for part in written {
+        if part.start > start || end > part.end || in_hole(in part.holes.as_slice(), start, end) {
+            continue;
+        }
+        let long = part.end -% part.start;
+        let inner = match length {
+            Option::Some(known) => long <= known,
+            Option::None => true,
+        };
+        if inner {
+            best = part.scope;
+            length = Option::Some(long);
+        }
+    }
+    best
+}
+
+fn in_hole(in holes: Slice[u64], start: u64, end: u64) -> bool {
+    for i in 0..holes.len() / SPAN {
+        let at = i *% SPAN;
+        if holes.try_get(at).unwrap_or(end) <= start && end <= holes.try_get(at +% 1).unwrap_or(0) {
+            return true;
+        }
+    }
+    false
+}
+
+// What an unqualified name stands for in module `scope` when a template of
+// module `first` may have written it.
+fn name_stands_for(
+    in names: Slice[ForeignName],
+    first: u64,
+    scope: u64,
+    in name: Slice[u8],
+) -> ChunkSeq[u8] {
+    let meaning = stands_for(in names, first, in name);
+    if meaning.is_empty() {
+        stands_for(in names, scope, in name)
+    } else {
+        meaning
+    }
+}
+
+// The effect-row aliases that a module declares.
+fn row_aliases(in text: Slice[u8], in spans: Slice[u64]) -> ChunkSeq[RowAlias] {
+    let mut aliases = ChunkSeq::new[RowAlias]();
+    for i in 0..spans.len() / SPAN {
+        if is_token(in text, in spans, i, in EFFECT_WORD)
+            && is_token(in text, in spans, i +% 1, in ALIAS_WORD)
+            && is_token(in text, in spans, i +% 3, in ASSIGN)
+            && is_token(in text, in spans, i +% 4, in OPEN)
+        {
+            aliases.push(RowAlias { name: i +% 2, row: i +% 5 });
+        }
+    }
+    aliases
+}
+
+// The first token of the row that `name` is an alias of.
+fn alias_row(
+    in text: Slice[u8],
+    in spans: Slice[u64],
+    in aliases: Slice[RowAlias],
+    in name: Slice[u8],
+) -> Option[u64] {
+    for alias in aliases {
+        if token(in text, in spans, alias.name).as_slice().eq(in name) {
+            return Option::Some(alias.row);
+        }
+    }
+    Option::None
+}
+
+// Adds the entries of the row whose first token is `start` to `entries`. A
+// capability's target reads like a row of one that `;` ends.
+fn add_entries(
+    in text: Slice[u8],
+    in spans: Slice[u64],
+    start: u64,
+    inout entries: ChunkSeq[Entry],
+) {
+    let mut depth: u64 = 1;
+    let mut i = start;
+    // The tokens of the last name of the path and of the last one in the brackets.
+    let mut name: Option[u64] = Option::None;
+    let mut module: Option[u64] = Option::None;
+    let mut qualified = false;
+    // The token that the path starts with.
+    let mut path: Option[u64] = Option::None;
+    // Whether the token is in the entry's grade.
+    let mut graded = false;
+    while i < spans.len() / SPAN {
+        let at = i;
+        i = i +% 1;
+        if opens(in text, in spans, at) {
+            depth = depth +% 1;
+            continue;
+        }
+        if closes(in text, in spans, at) {
+            depth = depth -% 1;
+        }
+        let last = depth == 0
+            || depth == 1
+                && (is_token(in text, in spans, at, in TAIL)
+                    || is_token(in text, in spans, at, in END));
+        if last || depth == 1 && is_token(in text, in spans, at, in COMMA) {
+            if let Option::Some(own) = name {
+                entries.push(
+                    sink Entry {
+                        name: token(in text, in spans, own),
+                        start: spans.try_get(own *% SPAN).unwrap_or(0),
+                        end: spans.try_get(own *% SPAN +% 1).unwrap_or(0),
+                        path: match path {
+                            Option::Some(first) if qualified => spans.try_get(first *% SPAN),
+                            _ => Option::None,
+                        },
+                        module: match module {
+                            Option::Some(inner) => token(in text, in spans, inner),
+                            Option::None => ChunkSeq::new[u8](),
+                        },
+                    },
+                );
+            }
+            if last {
+                return;
+            }
+            name = Option::None;
+            module = Option::None;
+            path = Option::None;
+            qualified = false;
+            graded = false;
+            continue;
+        }
+        if graded {
+            continue;
+        }
+        if depth == 1 && path == Option::None {
+            path = Option::Some(at);
+        }
+        if is_name(in token(in text, in spans, at).as_slice()) {
+            if depth == 1 {
+                name = Option::Some(at);
+            } else if depth == 2 {
+                module = Option::Some(at);
+            }
+        } else if depth == 1 {
+            if is_token(in text, in spans, at, in PATH) {
+                qualified = true;
+            } else if is_token(in text, in spans, at, in LABEL) {
+                name = Option::None;
+                path = Option::None;
+            } else if is_token(in text, in spans, at, in GRADE) && name != Option::None {
+                graded = true;
+            }
+        }
+    }
+}
+
+fn holds_row(in rows: Slice[u64], row: u64) -> bool {
+    for known in rows {
+        if known == row {
+            return true;
+        }
+    }
+    false
+}
+
+// The entries of the row whose first token is `start`, each alias as those of
+// its own row.
+fn expanded_entries(
+    in text: Slice[u8],
+    in spans: Slice[u64],
+    start: u64,
+    in aliases: Slice[RowAlias],
+) -> ChunkSeq[Entry] {
+    let mut found = ChunkSeq::new[Entry]();
+    let mut rows = ChunkSeq::new[u64]();
+    rows.push(start);
+    let mut next: u64 = 0;
+    while next < rows.len() {
+        let mut entries = ChunkSeq::new[Entry]();
+        add_entries(in text, in spans, rows.try_get(next).unwrap_or(start), inout entries);
+        next = next +% 1;
+        for entry in entries {
+            let row = if entry.path != Option::None {
+                Option::None
+            } else {
+                alias_row(in text, in spans, in aliases, in entry.name.as_slice())
+            };
+            if let Option::Some(own) = row {
+                if !holds_row(in rows.as_slice(), own) {
+                    rows.push(own);
+                }
+            } else {
+                found.push(
+                    sink Entry {
+                        name: copied(in entry.name.as_slice()),
+                        start: entry.start,
+                        end: entry.end,
+                        path: entry.path,
+                        module: copied(in entry.module.as_slice()),
+                    },
+                );
+            }
+        }
+    }
+    found
+}
+
+fn is_foreign(in entry: Entry) -> bool {
+    entry.name.as_slice().eq(in FOREIGN.as_bytes())
+}
+
+// Adds the capabilities that `text`, module `scope` of `package`, declares.
+// Templates wrote the parts `written` of it.
+pub fn add_declared(
+    in text: Slice[u8],
+    tests: bool,
+    scope: u64,
+    package: u64,
+    in written: Slice[Written],
+    inout declared: ChunkSeq[Declared],
+) {
+    if !holds(in text, in CAPABILITY_WORD) {
+        return;
+    }
+    let Option::Some(spans) = token_spans(in text, tests) else {
+        return;
+    };
+    let spans = spans.as_slice();
+    let aliases = row_aliases(in text, in spans);
+    for i in 0..spans.len() / SPAN {
+        if !is_token(in text, in spans, i, in CAPABILITY_WORD)
+            || !is_token(in text, in spans, i +% 2, in ASSIGN)
+        {
+            continue;
+        }
+        let public = i != 0 && is_token(in text, in spans, i -% 1, in PUBLIC_WORD);
+        let targets = expanded_entries(in text, in spans, i +% 3, in aliases.as_slice());
+        for entry in targets {
+            let foreign = is_foreign(in entry);
+            declared.push(
+                sink Declared {
+                    scope,
+                    package,
+                    public,
+                    name: token(in text, in spans, i +% 1),
+                    foreign,
+                    target: if foreign {
+                        copied(in entry.module.as_slice())
+                    } else {
+                        copied(in entry.name.as_slice())
+                    },
+                    target_scope: scope_at(in written, scope, entry.start, entry.end),
+                },
+            );
+        }
+    }
+}
+
+// Adds an import for each qualified path of the rows of module `scope`, whose
+// `text` has the tokens `spans`.
+fn add_path_imports(
+    in text: Slice[u8],
+    in spans: Slice[u64],
+    scope: u64,
+    in written: Slice[Written],
+    inout items: ChunkSeq[ImportItems],
+) {
+    let mut entries = ChunkSeq::new[Entry]();
+    for i in 0..spans.len() / SPAN {
+        if is_token(in text, in spans, i, in ROW_WORD)
+            && is_token(in text, in spans, i +% 1, in OPEN)
+        {
+            add_entries(in text, in spans, i +% 2, inout entries);
+        }
+    }
+    let aliases = row_aliases(in text, in spans);
+    for alias in aliases {
+        add_entries(in text, in spans, alias.row, inout entries);
+    }
+    for entry in entries {
+        let Option::Some(path) = entry.path else {
+            continue;
+        };
+        let mut item = copied(in USE_START.as_bytes());
+        item.extend(in text[path..entry.end]);
+        item.extend(in RENAMED.as_bytes());
+        item.extend(in path_name(scope, path).as_slice());
+        item.extend(in END.as_bytes());
+        item.push(NEWLINE);
+        let owner = scope_at(in written, scope, entry.start, entry.end);
+        items.push(sink ImportItems { scope: owner, text: item });
+    }
+}
+
+// Adds the `use` items of module `scope`'s `text`, each on a line, and an import
+// for each qualified path in its rows. Templates wrote the parts `written` of it.
+pub fn import_items(
+    in text: Slice[u8],
+    tests: bool,
+    scope: u64,
+    in written: Slice[Written],
+    inout found: ChunkSeq[ImportItems],
+) {
+    let mut items = ChunkSeq::new[u8]();
+    let Option::Some(spans) = token_spans(in text, tests) else {
+        return;
+    };
+    let spans = spans.as_slice();
+    let mut depth: u64 = 0;
+    // Where the item starts, in an item.
+    let mut start: Option[u64] = Option::None;
+    for i in 0..spans.len() / SPAN {
+        if depth == 0 && is_token(in text, in spans, i, in USE_WORD) {
+            let public = i != 0 && is_token(in text, in spans, i -% 1, in PUBLIC_WORD);
+            start = spans.try_get((if public { i -% 1 } else { i }) *% SPAN);
+        }
+        if opens(in text, in spans, i) {
+            depth = depth +% 1;
+        } else if closes(in text, in spans, i) && depth != 0 {
+            depth = depth -% 1;
+        }
+        if let Option::Some(from) = start {
+            if is_token(in text, in spans, i, in END) {
+                items.extend(in text[from..spans.try_get(i *% SPAN +% 1).unwrap_or(from)]);
+                items.push(NEWLINE);
+                start = Option::None;
+            }
+        }
+    }
+    add_path_imports(in text, in spans, scope, in written, inout found);
+    found.push(sink ImportItems { scope, text: items });
+}
+
+// What the names that the graph's modules declare and import stand for, foreign
+// ones only.
+pub fn foreign_names(
+    in declared: Slice[Declared],
+    in imported: Slice[Imported],
+) -> ChunkSeq[ForeignName] {
+    let mut names = ChunkSeq::new[ForeignName]();
+    // A name can stand for one that a later row gives its meaning.
+    let mut more = true;
+    while more {
+        more = false;
+        for row in declared {
+            let target = row.target.as_slice();
+            let module = if row.foreign {
+                copied(in target)
+            } else {
+                name_stands_for(in names.as_slice(), row.target_scope, row.scope, in target)
+            };
+            more = add_name(
+                row.scope,
+                row.package,
+                in row.name.as_slice(),
+                in module.as_slice(),
+                inout names,
+            )
+                || more;
+        }
+        for row in imported {
+            let module = stands_for(
+                in names.as_slice(),
+                row.source_scope,
+                in row.source.as_slice(),
+            );
+            more = add_name(
+                row.scope,
+                row.package,
+                in row.name.as_slice(),
+                in module.as_slice(),
+                inout names,
+            )
+                || more;
+        }
+    }
+    names
+}
+
+// Where the last name of `path` starts, whose names `::` divides.
+fn leaf(in path: Slice[u8]) -> u64 {
+    let mut start: u64 = 0;
+    for i in 0..path.len() {
+        if path.try_get(i) == Option::Some(COLON) {
+            start = i +% 1;
+        }
+    }
+    start
+}
+
+// Whether `entries`, which name capabilities of `packages`, list the one a row
+// names as `name`, which stands for the foreign `module`.
+fn listed(
+    in entries: Slice[ChunkSeq[u8]],
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+    in name: Slice[u8],
+    in module: Slice[u8],
+) -> bool {
+    for entry in entries {
+        let entry = entry.as_slice();
+        if entry.eq(in FOREIGN.as_bytes()) {
+            return true;
+        }
+        let head = FOREIGN.len();
+        if starts(in entry, in FOREIGN)
+            && entry.try_get(head) == Option::Some(OPEN_BYTE)
+            && entry.try_get(entry.len() -% 1) == Option::Some(CLOSE_BYTE)
+        {
+            let inner = entry[head +% 1..entry.len() -% 1];
+            if inner[leaf(in inner)..inner.len()].eq(in module) {
+                return true;
+            }
+            continue;
+        }
+        let own = entry[leaf(in entry)..entry.len()];
+        if own.eq(in name) {
+            return true;
+        }
+        if !module.eq(in AMBIGUOUS.as_bytes())
+            && entry_stands_for(in names, in packages, in own).as_slice().eq(in module)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether token `index` opens a list or a block.
+fn opens(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
+    is_token(in text, in spans, index, in OPEN)
+        || is_token(in text, in spans, index, in "(")
+        || is_token(in text, in spans, index, in "{")
+}
+
+fn closes(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
+    is_token(in text, in spans, index, in CLOSE)
+        || is_token(in text, in spans, index, in ")")
+        || is_token(in text, in spans, index, in "}")
+}
+
+// Whether a function type written before token `index` cannot go on past it.
+fn ends_type(in text: Slice[u8], in spans: Slice[u64], index: u64) -> bool {
+    is_token(in text, in spans, index, in COMMA)
+        || is_token(in text, in spans, index, in ";")
+        || is_token(in text, in spans, index, in ASSIGN)
+        || is_token(in text, in spans, index, in "{")
+        || is_token(in text, in spans, index, in FUNCTION_WORD)
+}
+
+fn no_depths() -> ChunkSeq[u64] {
+    ChunkSeq::new[u64]()
+}
+
+// Forgets the function types written at `depth` or deeper.
+fn leave_types(inout types: ChunkSeq[u64], depth: u64) {
+    let mut kept = types.len();
+    while kept != 0 && types.try_get(kept -% 1).unwrap_or(0) >= depth {
+        kept = kept -% 1;
+    }
+    types.truncate(kept);
+}
+
+// The first of the row's `row` that `entries` do not list, as a manifest lists
+// it, or empty.
+fn beyond_row(
+    in text: Slice[u8],
+    in row: Slice[Entry],
+    scope: u64,
+    in written: Slice[Written],
+    in entries: Slice[ChunkSeq[u8]],
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    for entry in row {
+        let name = entry.name.as_slice();
+        let foreign = is_foreign(in entry);
+        let module = if foreign {
+            copied(in entry.module.as_slice())
+        } else if let Option::Some(path) = entry.path {
+            let first = scope_at(in written, scope, entry.start, entry.end);
+            let meaning = stands_for(in names, first, in path_name(scope, path).as_slice());
+            if meaning.is_empty() && !is_rooted(in text, path) {
+                path_stands_for(in names, in name)
+            } else {
+                meaning
+            }
+        } else {
+            let first = scope_at(in written, scope, entry.start, entry.end);
+            name_stands_for(in names, first, scope, in name)
+        };
+        if !foreign && module.is_empty()
+            || listed(in entries, in packages, in names, in name, in module.as_slice())
+        {
+            continue;
+        }
+        let mut found = copied(in name);
+        if foreign && !module.is_empty() {
+            found.push(OPEN_BYTE);
+            found.extend(in module.as_slice());
+            found.push(CLOSE_BYTE);
+        }
+        return found;
+    }
+    ChunkSeq::new[u8]()
+}
+
+// The first capability that the effect row of a function in `text`, module
+// `scope`, names and `entries` do not list, as a manifest lists it; empty when
+// there is none. The names in `entries` are those of `packages`. The row of a
+// function type does not count: calling such a value takes the capability in the
+// caller's own row. Test blocks count when `tests`. Templates wrote the parts
+// `written` of `text`.
+pub fn beyond(
+    in text: Slice[u8],
+    tests: bool,
+    scope: u64,
+    in written: Slice[Written],
+    in entries: Slice[ChunkSeq[u8]],
+    in packages: Slice[u64],
+    in names: Slice[ForeignName],
+) -> ChunkSeq[u8] {
+    if !holds(in text, in ROW_WORD) || (names.is_empty() && !holds(in text, in FOREIGN)) {
+        return ChunkSeq::new[u8]();
+    }
+    let Option::Some(spans) = token_spans(in text, tests) else {
+        return ChunkSeq::new[u8]();
+    };
+    let spans = spans.as_slice();
+    let aliases = row_aliases(in text, in spans);
+    let mut depth: u64 = 0;
+    // The depths of the function types that a row can still follow.
+    let mut types = no_depths();
+    for i in 0..spans.len() / SPAN {
+        if ends_type(in text, in spans, i) {
+            leave_types(inout types, depth);
+        }
+        if opens(in text, in spans, i) {
+            depth = depth +% 1;
+        } else if closes(in text, in spans, i) {
+            leave_types(inout types, depth);
+            if depth != 0 {
+                depth = depth -% 1;
+            }
+        } else if is_token(in text, in spans, i, in FUNCTION_WORD)
+            && is_token(in text, in spans, i +% 1, in "(")
+        {
+            types.push(depth);
+        } else if is_token(in text, in spans, i, in ROW_WORD)
+            && is_token(in text, in spans, i +% 1, in OPEN)
+        {
+            if types.try_get(types.len() -% 1) == Option::Some(depth) {
+                types.truncate(types.len() -% 1);
+                continue;
+            }
+            let row = expanded_entries(in text, in spans, i +% 2, in aliases.as_slice());
+            let found = beyond_row(
+                in text,
+                in row.as_slice(),
+                scope,
+                in written,
+                in entries,
+                in packages,
+                in names,
+            );
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+test {
+    fn no_templates() -> ChunkSeq[Written] {
+        ChunkSeq::new[Written]()
+    }
+
+    // `text` is module 0 of package 0.
+    fn reported(in text: Str, in listed: Str) -> ChunkSeq[u8] {
+        let mut declared = ChunkSeq::new[Declared]();
+        add_declared(in text.as_bytes(), false, 0, 0, in no_templates().as_slice(), inout declared);
+        // `Pure` is what the module calls the `Fs` it declares.
+        let mut imported = ChunkSeq::new[Imported]();
+        imported.push(
+            sink Imported {
+                scope: 0,
+                package: 0,
+                name: copied(in "Pure".as_bytes()),
+                source_scope: 0,
+                source: copied(in "Fs".as_bytes()),
+            },
+        );
+        let names = foreign_names(in declared.as_slice(), in imported.as_slice());
+        let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+        if !listed.is_empty() {
+            entries.push(copied(in listed.as_bytes()));
+        }
+        let packages: [u64; 1] = [0];
+        beyond(
+            in text.as_bytes(),
+            false,
+            0,
+            in no_templates().as_slice(),
+            in entries.as_slice(),
+            in packages[0..1],
+            in names.as_slice(),
+        )
+    }
+
+    fn allowed(in text: Str, in listed: Str) -> bool {
+        reported(in text, in listed).is_empty()
+    }
+
+    fn test_row_against_ceiling() -> bool {
+        let text = "// eff [Ffi[no]]\nfn a() eff [Fail[u64], Ffi[os]] {}";
+        allowed(in text, in "Ffi[os]")
+            && allowed(in text, in "Ffi")
+            && allowed(in text, in "Ffi[@cap/os::os]")
+            && reported(in text, in "").as_slice().eq(in "Ffi[os]".as_bytes())
+            && reported(in text, in "Ffi[time]").as_slice().eq(in "Ffi[os]".as_bytes())
+            && reported(in "fn a() eff [Ffi] {}", in "Ffi[os]").as_slice().eq(in "Ffi".as_bytes())
+    }
+
+    fn test_declared_name() -> bool {
+        let text = "pub capability Disk = Fs;\npub capability Fs = Ffi[os];\nfn a() eff [Disk] {}";
+        allowed(in text, in "Ffi[os]")
+            && allowed(in text, in "Disk")
+            && allowed(in text, in "Fs")
+            && reported(in text, in "Ffi[time]").as_slice().eq(in "Disk".as_bytes())
+    }
+
+    fn test_renamed_and_ambiguous_names() -> bool {
+        let renamed = "capability Fs = Ffi[os];\nuse self::{Fs as Pure};\nfn a() eff [Pure] {}";
+        let twice = "capability Fs = Ffi[os];\ncapability Fs = Ffi[time];\nfn a() eff [Fs] {}";
+        reported(in renamed, in "").as_slice().eq(in "Pure".as_bytes())
+            && !allowed(in twice, in "Ffi[os]")
+            && allowed(in twice, in "Fs")
+    }
+
+    // Packages 0 and 1 give `Fs` different meanings, and module 2 of package 0
+    // imports that of package 1.
+    fn test_names_are_scoped() -> bool {
+        let mut declared = ChunkSeq::new[Declared]();
+        add_declared(
+            in "capability Fs = Ffi[os];".as_bytes(),
+            false,
+            0,
+            0,
+            in no_templates().as_slice(),
+            inout declared,
+        );
+        add_declared(
+            in "pub capability Fs = Ffi[time];".as_bytes(),
+            false,
+            1,
+            1,
+            in no_templates().as_slice(),
+            inout declared,
+        );
+        let mut imported = ChunkSeq::new[Imported]();
+        imported.push(
+            sink Imported {
+                scope: 2,
+                package: 0,
+                name: copied(in "Fs".as_bytes()),
+                source_scope: 1,
+                source: copied(in "Fs".as_bytes()),
+            },
+        );
+        let names = foreign_names(in declared.as_slice(), in imported.as_slice());
+        let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+        entries.push(copied(in "Ffi[os]".as_bytes()));
+        let packages: [u64; 1] = [0];
+        let text = "fn a() eff [Fs] {}".as_bytes();
+        let mut refused: [bool; 4] = [false; 4];
+        for scope in 0..4 {
+            refused[scope] = !beyond(
+                in text,
+                false,
+                scope,
+                in no_templates().as_slice(),
+                in entries.as_slice(),
+                in packages[0..1],
+                in names.as_slice(),
+            )
+                .is_empty();
+        }
+        // Module 3 has no such name, so its row names something else.
+        !refused[0] && refused[1] && refused[2] && !refused[3]
+    }
+
+    fn test_aliases_of_a_row() -> bool {
+        let text = "effect alias All = [Fail[u64], Own];\neffect alias Own = [x: Ffi[os]];\nfn a() eff [All] {}";
+        let unused = "effect alias Own = [Ffi[os]];\nfn a(f: fn() eff [Own]) {}";
+        let target = "effect alias Own = [Ffi[os]];\npub capability Fs = Own;\nfn a() eff [Fs] {}";
+        reported(in text, in "").as_slice().eq(in "Ffi[os]".as_bytes())
+            && allowed(in text, in "Ffi[os]")
+            && allowed(in unused, in "")
+            && reported(in target, in "").as_slice().eq(in "Fs".as_bytes())
+            && allowed(in target, in "Ffi[os]")
+    }
+
+    fn test_what_follows_an_entry() -> bool {
+        !allowed(in "fn a() eff [Ffi[os] | r] {}", in "")
+            && !allowed(in "fn a() eff [Ffi[os]@exact] {}", in "")
+            && !allowed(in "fn a() eff [Ffi[os] @ <= (n | m), Fail[u64]] {}", in "")
+            && !allowed(in "fn a() eff [Fail[u64]@exact, Ffi[os]] {}", in "")
+            && allowed(in "fn a() eff [Ffi[os]@exact | r] {}", in "Ffi[os]")
+    }
+
+    // Module 1 has a sugar, whose template wrote `eff [Fs, Pure]` in module 0 but
+    // for `Pure`.
+    fn test_names_of_a_template() -> bool {
+        let text = "fn a() eff [Fs, Pure] {}";
+        let mut declared = ChunkSeq::new[Declared]();
+        let none = no_templates();
+        add_declared(
+            in "pub capability Fs = Ffi[os];\npub capability Pure = Ffi[time];".as_bytes(),
+            false,
+            1,
+            1,
+            in none.as_slice(),
+            inout declared,
+        );
+        let imported = ChunkSeq::new[Imported]();
+        let names = foreign_names(in declared.as_slice(), in imported.as_slice());
+        let mut written = no_templates();
+        let mut holes = ChunkSeq::new[u64]();
+        holes.push(16);
+        holes.push(20);
+        written.push(sink Written { start: 0, end: text.len(), scope: 1, holes });
+        let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+        let packages: [u64; 1] = [0];
+        let refused = beyond(
+            in text.as_bytes(),
+            false,
+            0,
+            in written.as_slice(),
+            in entries.as_slice(),
+            in packages[0..1],
+            in names.as_slice(),
+        );
+        entries.push(copied(in "Ffi[os]".as_bytes()));
+        let granted = beyond(
+            in text.as_bytes(),
+            false,
+            0,
+            in written.as_slice(),
+            in entries.as_slice(),
+            in packages[0..1],
+            in names.as_slice(),
+        );
+        refused.as_slice().eq(in "Fs".as_bytes()) && granted.is_empty()
+    }
+
+    // Packages 0 and 1 have an `Fs`, and a row of package 0 names its own.
+    fn test_path_in_a_row() -> bool {
+        let text = "pub capability Fs = Ffi[os];\nfn a() eff [self::Fs] {}";
+        let mut declared = ChunkSeq::new[Declared]();
+        let none = no_templates();
+        add_declared(in text.as_bytes(), false, 0, 0, in none.as_slice(), inout declared);
+        add_declared(
+            in "pub capability Fs = Ffi[time];".as_bytes(),
+            false,
+            1,
+            1,
+            in none.as_slice(),
+            inout declared,
+        );
+        let mut imported = ChunkSeq::new[Imported]();
+        imported.push(
+            sink Imported {
+                scope: 0,
+                package: 0,
+                name: path_name(0, 41),
+                source_scope: 0,
+                source: copied(in "Fs".as_bytes()),
+            },
+        );
+        let names = foreign_names(in declared.as_slice(), in imported.as_slice());
+        let packages: [u64; 1] = [0];
+        let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+        let refused = beyond(
+            in text.as_bytes(),
+            false,
+            0,
+            in none.as_slice(),
+            in entries.as_slice(),
+            in packages[0..1],
+            in names.as_slice(),
+        );
+        entries.push(copied(in "Ffi[os]".as_bytes()));
+        let granted = beyond(
+            in text.as_bytes(),
+            false,
+            0,
+            in none.as_slice(),
+            in entries.as_slice(),
+            in packages[0..1],
+            in names.as_slice(),
+        );
+        refused.as_slice().eq(in "Fs".as_bytes()) && granted.is_empty()
+    }
+
+    fn test_blocks_count_when_active() -> bool {
+        let text = "test { fn a() eff [Ffi[os]] { {} } }\nfn b() {}";
+        let after = "test { fn a() {} }\nfn b() eff [Ffi[os]] {}";
+        let packages = ChunkSeq::new[u64]();
+        let none = ChunkSeq::new[ChunkSeq[u8]]();
+        let names = ChunkSeq::new[ForeignName]();
+        let active = beyond(
+            in text.as_bytes(),
+            true,
+            0,
+            in no_templates().as_slice(),
+            in none.as_slice(),
+            in packages.as_slice(),
+            in names.as_slice(),
+        );
+        allowed(in text, in "") && !active.is_empty() && !allowed(in after, in "")
+    }
+
+    // Whether module 7 with `text` imports `expected`.
+    fn imports_are(in text: Str, in expected: Str) -> bool {
+        let mut found = ChunkSeq::new[ImportItems]();
+        import_items(in text.as_bytes(), false, 7, in no_templates().as_slice(), inout found);
+        let mut all = ChunkSeq::new[u8]();
+        for items in found {
+            all.extend(in items.text.as_slice());
+        }
+        all.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_import_items() -> bool {
+        let text = "// use a::b;\npub use self::{A as B};\nfn f() { use }\nuse @x/y::c;\n";
+        imports_are(in text, in "pub use self::{A as B};\nuse @x/y::c;\n")
+            && imports_are(
+                in "fn f() eff [x: @a/b-c::Fs, Fs, self::m::Fs@exact] {}",
+                in "use @a/b-c::Fs as Row__path_7_15;\nuse self::m::Fs as Row__path_7_31;\n",
+            )
+    }
+
+    fn test_function_types_do_not_count() -> bool {
+        allowed(in "fn a(f: fn() -> u64 eff [Ffi]) -> u64 { 0 }", in "")
+            && allowed(in "struct S { f: fn(u64) eff [Ffi[os]], g: u64 }", in "")
+            && !allowed(in "fn a(f: fn() -> u64) -> u64 eff [Ffi[os]] { 0 }", in "")
+            && !allowed(in "fn a() { let g: fn() = b; }\nfn b() eff [Ffi[os]] {}", in "")
+    }
+
+    fn test_bounds_of_a_manifest() -> bool {
+        let text = "[package]\ncapability_ceiling = [\"Alloc\"]\n[dependencies]\n\"a\" = \"1\"\n\"b\" = { version = \"1\", effects = [] }\n";
+        let found = bounds(in text.as_bytes());
+        let forbidding = bounds(in "[package]\nforbid_unsafe_ffi = true\n".as_bytes());
+        let both = bounds(
+            in "[package]\nforbid_unsafe_ffi = true\ncapability_ceiling = [\"Ffi[os]\"]\n"
+                .as_bytes(),
+        );
+        let mut only = both.len() == 1;
+        for bound in both {
+            only = only && bound.forbids && bound.entries.is_empty();
+        }
+        only
+            && found.len() == 2
+            && forbidding.len() == 1
+            && bounds(in "[package]\n".as_bytes()).is_empty()
+    }
+}
