@@ -87,6 +87,7 @@ const CH_UPPER_A: u64 = 65;
 const CH_UPPER_B: u64 = 66;
 const CH_UPPER_F: u64 = 70;
 const CH_UPPER_X: u64 = 88;
+const CH_UPPER_Z: u64 = 90;
 const CH_LBRACKET: u64 = 91;
 const CH_RBRACKET: u64 = 93;
 const CH_LOWER_A: u64 = 97;
@@ -94,6 +95,11 @@ const CH_LOWER_B: u64 = 98;
 const CH_LOWER_F: u64 = 102;
 const CH_LOWER_S: u64 = 115;
 const CH_LOWER_X: u64 = 120;
+const CH_LOWER_Z: u64 = 122;
+// The most digits of one end of a numeric `dimIndex` range.
+const MAX_INDEX_DIGITS: u64 = 9;
+// The bytes of a letter range such as `A-D`.
+const LETTER_RANGE_LEN: u64 = 3;
 
 const UTF8_BOM_0: u64 = 239;
 const UTF8_BOM_1: u64 = 187;
@@ -1475,78 +1481,131 @@ fn push_u64_dec(inout bytes: ChunkSeq[u8], n: u64) -> StrRef {
     StrRef { off: start | STR_SYNTH_BIT, len: bytes.len() -% start }
 }
 
+// What a `lo-hi` `dimIndex` names: decimal numbers, or single letters.
+copy struct IndexRange {
+    first: u64,
+    count: u64,
+    letters: bool,
+}
+
+// The number written in digits `from..to` of `s`.
+fn index_number(
+    in xml: Slice[u8],
+    in bytes: Slice[u8],
+    s: StrRef,
+    from: u64,
+    to: u64,
+) -> Option[u64] {
+    if from >= to || to -% from > MAX_INDEX_DIGITS {
+        return Option::None;
+    }
+    let mut n: u64 = 0;
+    let mut k = from;
+    while k < to {
+        let c = str_byte(in xml, in bytes, s, k);
+        if c < CH_0 || c > CH_9 {
+            return Option::None;
+        }
+        n = n *% RADIX_10 +% (c -% CH_0);
+        k = k +% 1;
+    }
+    Option::Some(n)
+}
+
+// The names from `first` to `last`; none if they run backwards.
+fn index_range(first: u64, last: u64, letters: bool) -> IndexRange {
+    let count = if last >= first { last -% first +% 1 } else { 0 };
+    IndexRange { first, count, letters }
+}
+
+// The range `dim_idx` spells; none if it is a list.
+fn dim_index_range(in xml: Slice[u8], in bytes: Slice[u8], dim_idx: StrRef) -> Option[IndexRange] {
+    let mut dash: u64 = 0;
+    while dash < dim_idx.len && str_byte(in xml, in bytes, dim_idx, dash) != CH_DASH {
+        dash = dash +% 1;
+    }
+    if dash >= dim_idx.len {
+        return Option::None;
+    }
+    let low = index_number(in xml, in bytes, dim_idx, 0, dash);
+    let high = index_number(in xml, in bytes, dim_idx, dash +% 1, dim_idx.len);
+    if let Option::Some(first) = low {
+        if let Option::Some(last) = high {
+            return Option::Some(index_range(first, last, false));
+        }
+    }
+    if dash != 1 || dim_idx.len != LETTER_RANGE_LEN {
+        return Option::None;
+    }
+    let first = str_byte(in xml, in bytes, dim_idx, 0);
+    let last = str_byte(in xml, in bytes, dim_idx, LETTER_RANGE_LEN -% 1);
+    let upper = first >= CH_UPPER_A
+        && first <= CH_UPPER_Z
+        && last >= CH_UPPER_A
+        && last <= CH_UPPER_Z;
+    let lower = first >= CH_LOWER_A
+        && first <= CH_LOWER_Z
+        && last >= CH_LOWER_A
+        && last <= CH_LOWER_Z;
+    if upper || lower {
+        Option::Some(index_range(first, last, true))
+    } else {
+        Option::None
+    }
+}
+
+// Fails the parse unless a `dimIndex` names exactly the `dim` elements.
+fn check_dim_index(
+    in xml: Slice[u8],
+    inout p.{bytes, err, err_w1, err_w2}: Parser,
+    dim_idx: StrRef,
+    dim: u64,
+) {
+    if dim_idx.len == 0 {
+        return;
+    }
+    let named = match dim_index_range(in xml, in p.bytes.as_slice(), dim_idx) {
+        Option::Some(range) => range.count,
+        Option::None => {
+            let mut items: u64 = 1;
+            for j in 0..dim_idx.len {
+                if str_byte(in xml, in p.bytes.as_slice(), dim_idx, j) == CH_COMMA {
+                    items = items +% 1;
+                }
+            }
+            items
+        },
+    };
+    if named != dim {
+        fail_parse(inout p, in "<dimIndex> does not name <dim> elements".as_bytes());
+    }
+}
+
+// The name of element `i`: its number, or what `dim_idx` calls it.
 fn dim_index_at(in xml: Slice[u8], inout bytes: ChunkSeq[u8], dim_idx: StrRef, i: u64) -> StrRef {
     if dim_idx.len == 0 {
         return push_u64_dec(inout bytes, i);
     }
-    // Check for comma-separated list first, then range `A-B` / `0-3`.
-    let mut cur: u64 = 0;
-    let mut tok_start: u64 = 0;
-    let mut j: u64 = 0;
-    let mut has_comma = false;
-    loop {
-        if j >= dim_idx.len {
-            break;
-        }
-        if str_byte(in xml, in bytes.as_slice(), dim_idx, j) == CH_COMMA {
-            has_comma = true;
-            if cur == i {
-                let out_start = bytes.len();
-                let mut k = tok_start;
-                loop {
-                    if k >= j {
-                        break;
-                    }
-                    let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, k);
-                    if !is_ws(ch) {
-                        push_byte(inout bytes, ch);
-                    }
-                    k = k +% 1;
-                }
-                return StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start };
-            }
-            cur = cur +% 1;
-            tok_start = j +% 1;
-        }
-        j = j +% 1;
-    }
-    if has_comma && cur == i {
-        let out_start = bytes.len();
-        let mut k = tok_start;
-        loop {
-            if k >= dim_idx.len {
-                break;
-            }
-            let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, k);
-            if !is_ws(ch) {
-                push_byte(inout bytes, ch);
-            }
-            k = k +% 1;
-        }
-        return StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start };
-    }
-    // Range `lo-hi`.
-    let mut dash: Option[u64] = Option::None;
-    let mut dpos: u64 = 0;
-    loop {
-        if dpos >= dim_idx.len {
-            break;
-        }
-        if str_byte(in xml, in bytes.as_slice(), dim_idx, dpos) == CH_DASH {
-            dash = Option::Some(dpos);
-            break;
-        }
-        dpos = dpos +% 1;
-    }
-    if dash == Option::Some(1) && dim_idx.len == 3 {
-        let lo = str_byte(in xml, in bytes.as_slice(), dim_idx, 0);
-        if (lo >= CH_UPPER_A && lo <= 90) || (lo >= CH_LOWER_A && lo <= 122) {
+    if let Option::Some(range) = dim_index_range(in xml, in bytes.as_slice(), dim_idx) {
+        if range.letters {
             let out_start = bytes.len();
-            push_byte(inout bytes, lo +% i);
+            push_byte(inout bytes, range.first +% i);
             return StrRef { off: out_start | STR_SYNTH_BIT, len: 1 };
         }
+        return push_u64_dec(inout bytes, range.first +% i);
     }
-    push_u64_dec(inout bytes, i)
+    // Item `i` of the comma-separated list, without its spaces.
+    let out_start = bytes.len();
+    let mut item: u64 = 0;
+    for j in 0..dim_idx.len {
+        let ch = str_byte(in xml, in bytes.as_slice(), dim_idx, j);
+        if ch == CH_COMMA {
+            item = item +% 1;
+        } else if item == i && !is_ws(ch) {
+            push_byte(inout bytes, ch);
+        }
+    }
+    StrRef { off: out_start | STR_SYNTH_BIT, len: bytes.len() -% out_start }
 }
 
 fn expand_dim_name(
@@ -1795,6 +1854,9 @@ fn collect_register(
         return;
     }
     let count = if reg.dim > 0 { reg.dim } else { 1 };
+    if reg.dim > 0 {
+        check_dim_index(in xml, inout p, reg.dim_idx, count);
+    }
     let mut di: u64 = 0;
     loop {
         if di >= count || p.err != STATUS_OK {
@@ -1892,6 +1954,12 @@ fn collect_register(
                     return;
                 }
                 let fcount = if f.dim > 0 { f.dim } else { 1 };
+                if f.dim > 0 {
+                    check_dim_index(in xml, inout p, f.dim_idx, fcount);
+                    if p.err != STATUS_OK {
+                        return;
+                    }
+                }
                 let mut fdi: u64 = 0;
                 loop {
                     if fdi >= fcount {
@@ -2059,6 +2127,9 @@ fn collect_items(
                 return;
             }
             let ccount = if c.dim > 0 { c.dim } else { 1 };
+            if c.dim > 0 {
+                check_dim_index(in xml, inout p, c.dim_idx, ccount);
+            }
             let mut cdi: u64 = 0;
             loop {
                 if cdi >= ccount || p.err != STATUS_OK {
