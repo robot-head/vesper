@@ -12,7 +12,15 @@ use @vesper/ast::lower::lower_source;
 use @vesper/verify-source::boolean_contract::{prepare, prepare_compilation_output, Preparation};
 use @vesper-std/env::{arg_bytes, arg_count, os, os_windows};
 use @vesper-std/fmt::{fmt, write_bytes, write_str};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, replace_path, write_path};
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    is_dir_path,
+    is_file_path,
+    read_path,
+    replace_path,
+    write_path,
+};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver::{
     Args,
@@ -57,6 +65,8 @@ use self::host::{
     dh_package_interface,
     dh_package_needs_stream_checker,
     dh_packaged,
+    dh_refused,
+    dh_reports_success,
     dh_retry_package_check,
     dh_set_vsys,
     dh_text,
@@ -105,12 +115,9 @@ use self::front::{
     parse_front,
     source_needs_package_checker,
 };
-use self::interface::interface_json;
 // `vesper emit --emit ir`.
-use self::ir::{IrStatus, emit_ir_json};
+use self::ir::{IrStatus, WHOLE_PROGRAM, emit_checked_ir_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report, emit_report_colored};
-// The checked world the driver holds.
-use self::world::{world_of, interface_stream};
 
 // Keep host-specific authority in the replaceable I/O module. Callers
 // must not acquire filesystem authority for a driver-host call.
@@ -130,6 +137,7 @@ pub use self::host_io::{
 pub const FORMAT_LEAN: Str = "lean";
 // The checked lowering report used by verify --extract.
 pub const FORMAT_LEAN_REPORT: Str = "lean-report";
+pub const FORMAT_LEAN_NOTATIONS: Str = "lean-notations";
 
 pub const VERIFICATION_FAILED: Str = "source verification failed; run vesper verify for the contract diagnostic";
 
@@ -295,18 +303,23 @@ fn source_contracts_checked(in bytes: Slice[u8]) -> bool {
 }
 
 // A rejected proof stays rejected. Recover an independent source diagnostic
-// only when the complete file parses and the contract checker has a finding.
-fn rejected_source(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+// only when the complete file parses and the checker has a finding: a contract
+// violation, or with `types` a type error.
+fn rejected_source(in bytes: Slice[u8], types: bool) -> Option[ChunkSeq[u8]] {
     let text = String::from_utf8(in bytes)?;
     let lowered = lower_source(in text.as_str());
     if lowered.p.t.limited
         || !lowered.p.d.code.is_empty()
         || lowered.desync != 0
-        || !has_contracts(in lowered.ast)
+        || (!types && !has_contracts(in lowered.ast))
     {
         return Option::None;
     }
-    @vesper/check-diagnostics::rejected_contract_detail(in text.as_str(), in lowered.ast)
+    if types {
+        @vesper/check-diagnostics::rejected_type_detail(in text.as_str(), in lowered.ast)
+    } else {
+        @vesper/check-diagnostics::rejected_contract_detail(in text.as_str(), in lowered.ast)
+    }
 }
 
 fn load_with_proofs(
@@ -343,12 +356,24 @@ fn load_with_proofs(
         }
         r
     } else {
-        let failed = handle Fail[IoError] in {
-            source = read_path(in input.as_slice());
-            0
-        } with {
-            return v => v,
-            raise(e, _) => error_word(e),
+        let buffers = dh_overlays(in s);
+        let buffer = if buffers.is_empty() {
+            Option::None
+        } else {
+            file_overlay(in buffers.as_slice(), in input.as_slice())
+        };
+        let failed = match buffer {
+            Option::Some(text) => {
+                source = text;
+                0
+            },
+            Option::None => handle Fail[IoError] in {
+                source = read_path(in input.as_slice());
+                0
+            } with {
+                return v => v,
+                raise(e, _) => error_word(e),
+            },
         };
         if failed != 0 {
             let mut message = input;
@@ -389,16 +414,25 @@ fn load_with_proofs(
             inout proofs,
         ) {
             Preparation::CheckedExecutable(text) => {
+                // An ordinary file has no erased contracts to recover.
+                // Its sugar expansion can change the spans of later items.
+                if !lean && (interface_emit(in o) || o.embed_abi) {
+                    s.keep_original(in source.as_slice());
+                }
                 source.truncate(0);
                 source.extend(in text.as_bytes());
             },
             Preparation::RejectedContract => {
-                if let Option::Some(message) = rejected_source(in source.as_slice()) {
+                if let Option::Some(message) = rejected_source(in source.as_slice(), false) {
                     return error(in message.as_slice());
                 }
                 if !(o.command == cmd_check() || o.command == cmd_run())
                     || !source_contracts_checked(in source.as_slice())
                 {
+                    // A type error stops the contract checker too, and says more.
+                    if let Option::Some(message) = rejected_source(in source.as_slice(), true) {
+                        return error(in message.as_slice());
+                    }
                     return error(in VERIFICATION_FAILED.as_bytes());
                 }
             },
@@ -471,6 +505,27 @@ fn overlay_part(in records: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
     part
 }
 
+// The buffer of the overlay records that stands in for the single file `path`,
+// which a record names as given or by its canonical path.
+fn file_overlay(in records: Slice[u8], in path: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let identity = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let mut at: u64 = 0;
+    while at < records.len() {
+        let named = overlay_part(in records, inout at);
+        let text = overlay_part(in records, inout at);
+        if path.eq(in named.as_slice()) || identity.as_slice().eq(in named.as_slice()) {
+            return Option::Some(text);
+        }
+    }
+    Option::None
+}
+
 // The loader's overlays from the records `dh_set_overlays` takes.
 fn source_overlays(in records: Slice[u8]) -> ChunkSeq[SourceOverlay] {
     let mut overlays = ChunkSeq::new[SourceOverlay]();
@@ -481,6 +536,26 @@ fn source_overlays(in records: Slice[u8]) -> ChunkSeq[SourceOverlay] {
         overlays.push(SourceOverlay { path, text });
     }
     overlays
+}
+
+// Whether every buffer standing in for a source file holds that file's bytes,
+// so that a check reading the package from disk answers for the buffers.
+pub fn overlays_saved(in s: HostSession) -> bool eff [Ffi[StdFs]] {
+    let records = dh_overlays(in s);
+    let overlays = source_overlays(in records.as_slice());
+    for overlay in overlays.as_slice() {
+        let same = handle Fail[IoError] in {
+            let text = read_path(in overlay.path.as_slice());
+            text.as_slice().eq(in overlay.text.as_slice())
+        } with {
+            return v => v,
+            raise(_, _) => false,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 // The script launcher supplies an ordinary host run of its scratch
@@ -708,10 +783,8 @@ pub enum FrontEnd {
     // (`dh_typer_check`).
     FrontTyped(ChunkSeq[u8], bool),
     // The interface export that waits for the Stage 2 typer to accept the
-    // input (`dh_typer_interface`): the source, whether the input is a
-    // package and whether the driver holds its parse, which `emit_interface`
-    // takes.
-    FrontTypedInterface(ChunkSeq[u8], bool, bool),
+    // input (`dh_typer_interface`). The session retains the source and parse.
+    FrontTypedInterface(bool),
 }
 
 // The compile command from loading the input through the check, pass by
@@ -898,7 +971,7 @@ fn drive_front_with_jit(
         };
         let result = step(inout s, checking);
         if interface && result == fail_code() && dh_typer_interface(in s) {
-            return FrontEnd::FrontTypedInterface(source, package, held);
+            return FrontEnd::FrontTypedInterface(package);
         }
         if package_jit && result == fail_code() && dh_retry_package_check(in s) {
             return FrontEnd::FrontPackageCheck(result);
@@ -914,13 +987,7 @@ fn drive_front_with_jit(
             return FrontEnd::FrontChecked(source, held);
         }
         if interface {
-            return FrontEnd::FrontDone(emit_interface(
-                inout s,
-                in o,
-                in source.as_slice(),
-                package,
-                held,
-            ));
+            return FrontEnd::FrontDone(emit_interface(inout s, in o, package));
         }
         return FrontEnd::FrontDone(0);
     }
@@ -943,7 +1010,7 @@ fn drive_front_with_jit(
         return FrontEnd::FrontTyped(source, held);
     }
     if r == fail_code() && !lib && interface && dh_typer_interface(in s) {
-        return FrontEnd::FrontTypedInterface(source, package, held);
+        return FrontEnd::FrontTypedInterface(package);
     }
     if package_jit && r == fail_code() && dh_retry_package_check(in s) {
         // Package JIT reloads and checks the graph before verifying and evaluating it.
@@ -979,6 +1046,9 @@ fn drive_front_with_jit(
         return FrontEnd::FrontLib(package);
     }
     if c == cmd_check() {
+        if !dh_reports_success(in s) {
+            return FrontEnd::FrontDone(0);
+        }
         if o.json {
             print(stdout_stream(), in "[]\n".as_bytes());
         } else {
@@ -994,13 +1064,7 @@ fn drive_front_with_jit(
         return FrontEnd::FrontDone(0);
     }
     if interface_emit(in o) {
-        return FrontEnd::FrontDone(emit_interface(
-            inout s,
-            in o,
-            in source.as_slice(),
-            package,
-            held,
-        ));
+        return FrontEnd::FrontDone(emit_interface(inout s, in o, package));
     }
     FrontEnd::FrontChecked(source, held)
 }
@@ -1030,13 +1094,14 @@ pub enum BuildCheck {
     BuildNeedsStage2(ChunkSeq[u8]),
 }
 
-// The whole-program check that runs before a package's executable or
-// component is built, over the sources the build's target selects:
+// The whole-program check that runs before a package's executable, component
+// or library is built, over the sources the build's target selects:
 // `BuildFails` when the check reported errors (the same diagnostics `vesper
 // check` prints), `BuildProceeds` when the package is clean or is not for this
-// check (a library, another target, a load error or a program Stage 2's checker
-// declines: the build answers those itself). A package with `.vsys` imports
-// that the check declines is built with a warning. A program that `check`
+// check (another target or a program Stage 2's checker declines: the build
+// answers those itself). A package with `.vsys` imports
+// that the check declines is built with a warning; one the check refuses is
+// not built. A program that `check`
 // rejects, such as an unhandled `Fail` in `main`, is reported here rather than
 // refused by the backend.
 //
@@ -1063,15 +1128,13 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     if let Option::Some(code) = refused {
         return BuildCheck::BuildFails(code);
     }
-    if lib_mode(in o) {
-        return BuildCheck::BuildProceeds;
-    }
     let target = value(in o, slot_target());
-    if is_freestanding(in target.as_slice()) || is(in o, slot_target(), in TARGET_BPF) {
+    if is(in o, slot_target(), in TARGET_BPF) {
         return BuildCheck::BuildProceeds;
     }
     let component = is_wasi_target(has(in o, slot_target()), in target.as_slice());
-    if !component && !is(in o, slot_entry(), in BUILD_ENTRY) {
+    // A library has no entry.
+    if !component && !lib_mode(in o) && !is(in o, slot_entry(), in BUILD_ENTRY) {
         return BuildCheck::BuildProceeds;
     }
     let input = value(in o, slot_input());
@@ -1084,16 +1147,18 @@ pub fn check_package_build(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[Std
     found
 }
 
-// The same check before `vesper run` or `vesper jit` of a package with `.vsys`
-// imports, which the front hands to the evaluator as a whole without a `.vsys`
-// pass (`drive_front_with_jit`). The front checks every other run itself.
+// The same check before `vesper run`, `vesper jit` or a native `vesper emit` of a
+// package with `.vsys` imports, which the front hands to the evaluator or the
+// back end as a whole without a `.vsys` pass (`drive_front_with_jit`). The front
+// checks every other one itself.
 pub fn check_package_run(in args: Args) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
         return BuildCheck::BuildProceeds;
     }
     let o = p.options;
-    if o.command != cmd_run() && o.command != cmd_jit() {
+    let emits = o.command == cmd_emit() && native_output(in o);
+    if o.command != cmd_run() && o.command != cmd_jit() && !emits {
         return BuildCheck::BuildProceeds;
     }
     // The front refuses these commands for a package with schema steps.
@@ -1206,8 +1271,8 @@ fn schema_graph(in o: Options, in target: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi
 // What a build's refusal of a changed registry source begins with.
 const CHANGED_SOURCE: Str = "E0115: dependency ";
 
-// A library, freestanding, BPF or other-entry build reads a package's registry
-// sources without the load below, so every build refuses a changed one first.
+// A BPF or other-entry build reads a package's registry sources without the
+// load below, so every build refuses a changed one first.
 fn changed_sources(in o: Options) -> Option[i64] eff [Ffi[StdFs]] {
     let input = value(in o, slot_input());
     if !is_package(in input.as_slice()) {
@@ -1247,7 +1312,9 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
             found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
         } else if r != 0 {
             let why = text(in s);
-            if dh_build_needs_package_check(in s) {
+            if dh_refused(in s) {
+                found = BuildCheck::BuildFails(error(in why.as_slice()));
+            } else if dh_build_needs_package_check(in s) {
                 found = BuildCheck::BuildNeedsStage2(why);
             } else {
                 // A declined package still goes on; the warning says so.
@@ -1298,48 +1365,40 @@ pub fn warn_unchecked_package(running: bool, in why: Slice[u8]) eff [Ffi[StdFs]]
     print(stderr_stream(), in line.as_slice());
 }
 
-// `vesper emit --emit interface` of the checked input. An explicit
-// `--package` is validated in Vesper (`@vesper/loom-calculus`); a package
-// directory without `--package` exports under its manifest name.
-pub fn emit_interface(
-    inout s: HostSession,
-    in o: Options,
-    in source: Slice[u8],
-    package: bool,
-    held: bool,
-) -> i64 eff [Ffi[StdFs]] {
-    let name = if has(in o, slot_package()) {
+// Validate an explicit namespace, or use the package manifest. Embedded
+// single-file interfaces may supply the comparator's default namespace.
+pub fn interface_name(in o: Options, package: bool, in fallback: Str) -> (bool, ChunkSeq[u8])
+    eff [Ffi[StdFs]] {
+    if has(in o, slot_package()) {
         let pkg = value(in o, slot_package());
         let err = lock_graph_focus_error(in pkg.as_slice());
-        if err.pool.len() > 0 {
-            return error(in err.pool.as_slice());
+        if !err.pool.is_empty() {
+            return (false, err.pool);
         }
-        pkg
-    } else {
-        let input = value(in o, slot_input());
-        let (named, name) = manifest_package(in input.as_slice(), package);
-        if !named {
-            return error(in name.as_slice());
-        }
-        name
-    };
-    // A package's interface holds its own public items, not its
-    // dependencies'.
-    if dh_packaged(in s) {
-        let r = dh_package_interface(inout s, in name.as_slice());
-        if is_failure(r) {
-            return pass_failed(in s, r);
-        }
-        let json = text(in s);
-        return write_atomic_output(inout s, in o, in json.as_slice());
+        return (true, pkg);
     }
-    let r = world_decls(inout s, in source, held);
+    if !package && !fallback.is_empty() {
+        let mut name = ChunkSeq::with_capacity[u8](fallback.len());
+        name.extend(in fallback.as_bytes());
+        return (true, name);
+    }
+    let input = value(in o, slot_input());
+    manifest_package(in input.as_slice(), package)
+}
+
+// `vesper emit --emit interface` of the checked input.
+pub fn emit_interface(inout s: HostSession, in o: Options, package: bool) -> i64 eff [Ffi[StdFs]] {
+    let (named, name) = interface_name(in o, package, in "");
+    if !named {
+        return error(in name.as_slice());
+    }
+    // Both input forms retain the original contracts. Only a package
+    // restricts the export set to its public declarations.
+    let r = dh_package_interface(inout s, in name.as_slice());
     if is_failure(r) {
         return pass_failed(in s, r);
     }
-    let world = world_of(text(in s));
-    let input = interface_stream(in world, in name.as_slice());
-    let json = interface_json(in input.as_slice());
+    let json = text(in s);
     write_atomic_output(inout s, in o, in json.as_slice())
 }
 
@@ -1409,7 +1468,12 @@ pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> IrEmit eff [Ffi[S
         return IrEmit::IrSession(r);
     }
     let input = text(in s);
-    let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
+    let (status, json) = emit_checked_ir_json(
+        in input.as_slice(),
+        o.optimize,
+        WHOLE_PROGRAM,
+        s.ir_needs_reuse,
+    );
     if status != IrStatus::Ok {
         return IrEmit::IrUnfinished;
     }

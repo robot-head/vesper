@@ -1,6 +1,28 @@
 // Open a buffer with an error in a file of a package's `tests/` directory.
 // `vesper lsp` checks such a file as a consumer of its package, publishes the
 // error and stays up.
+//
+// Open a buffer outside the package's sources that is larger than the one-file
+// session analyzes, with an error its file on disk does not have. `vesper lsp`
+// publishes the error from a check of the file over the buffer.
+//
+// Complete a member of a struct value, where an enum has a variant of the
+// struct's name. `vesper lsp` offers the struct's field.
+//
+// Hover a `let` name and a callee, and go to the declaration of a struct
+// literal's type, of a field, of a method and of a field read through `self`.
+//
+// Edit only the comments of a checked package buffer. `vesper lsp` answers with
+// the check's diagnostic, moved, without waiting for another check.
+//
+// Ask for code actions on a buffer with a misspelled name. `vesper lsp` offers
+// the declared name as a quick fix.
+//
+// Complete a method in a package whose capability
+// ceiling leaves out the method's effect: the completion says so.
+//
+// In a package, go to a type, a field and a method declared in another module
+// and in a path dependency.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -12,6 +34,7 @@ use @vesper-test/blackbox::{
     end_input,
     finish,
     prepare,
+    read_frame_timeout,
     start_piped,
     write_frame,
 };
@@ -32,8 +55,87 @@ const OPEN_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\"
 const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}}";
 const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
 const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
+// A comment line, repeated to make a document larger than the session analyzes.
+const PADDING: Str = "// padding past the size bound of the one-file session\n";
+const PADDING_TEXT: Str = "// padding past the size bound of the one-file session\\n";
+const PADDING_LINES: u64 = 1000;
+const CLEAN_MAIN: Str = "fn main() -> i64 { 0 }\n";
+const LARGE_FILE: Str = "loose/large.ves";
+const LARGE_TAIL: Str = "fn main() -> i64 { missing_name() }\\n\"}}}";
+const TEXT_HEAD: Str = "\",\"text\":\"";
 const UNKNOWN_NAME: Str = "\"code\":\"E0201\"";
+// A buffer that reads a struct field, and a completion request after `s.`.
+const FIELDS_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:fields\",\"text\":\"enum Other { Shard }\\nstruct Shard { metrics: u64 }\\nfn main(in s: Shard) -> u64 { s.metrics }\\n\"}}}";
+const FIELDS_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:fields\"},\"position\":{\"line\":2,\"character\":32}}}";
+const FIELD_LABEL: Str = "\"label\":\"metrics\"";
+const FIELD_KIND: Str = "\"kind\":5";
+// A buffer with a struct, a function that reads it and a `let` that builds it,
+// and requests at the `let` name, at the callee and at the literal's type.
+const NAV_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:nav\",\"text\":\"copy struct Point {\\n    x: i64,\\n}\\nfn area(p: Point) -> i64 {\\n    p.x\\n}\\nfn main() -> i64 {\\n    let origin = Point { x: 1 };\\n    area(origin)\\n}\\nimpl Point {\\n    fn norm(self) -> i64 {\\n        self.x\\n    }\\n}\\nfn twice(q: Point) -> i64 {\\n    q.norm()\\n}\\n\"}}}";
+const HOVER_BINDING: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":8}}}";
+const HOVER_CALLEE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":3,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":8,\"character\":4}}}";
+const TYPE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":4,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":17}}}";
+const FIELD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":5,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":4,\"character\":6}}}";
+const METHOD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":6,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":16,\"character\":6}}}";
+const SELF_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":7,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":12,\"character\":13}}}";
+const BINDING_TYPE: Str = "\"value\":\"type: Point";
+const CALLEE_SIGNATURE: Str = "\"value\":\"fn area(";
+const DECLARED_AT: Str = "\"start\":{\"character\":12,\"line\":0}";
+// A client that takes literal code actions, a buffer that misspells a function
+// name, and a request for the actions on that line.
+const ACTIONS_INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[\"quickfix\"]}}}},\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true}}}}}";
+const MISSPELLED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:fix\",\"text\":\"fn count_rows() -> i64 { 3 }\\nfn main() -> i64 { count_row() }\\nfn other(count_rowz: i64) -> i64 { count_rowz }\\n\"}}}";
+const ACTIONS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/codeAction\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:fix\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":32}},\"context\":{\"diagnostics\":[]}}}";
+const FIX_TITLE: Str = "\"title\":\"Replace with `count_rows`\"";
+// Another function's parameter is as close, and `main` cannot see it.
+const HIDDEN_TITLE: Str = "\"title\":\"Replace with `count_rowz`\"";
+const FIELD_AT: Str = "\"start\":{\"character\":4,\"line\":1}";
+const METHOD_AT: Str = "\"start\":{\"character\":7,\"line\":11}";
+// An app package with a module of its own and a path dependency, and requests
+// for what the app's root module takes from them.
+const GEO_MANIFEST: Str = "[package]\nname = \"@test/geo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const APP_MANIFEST: Str = "[package]\nname = \"@test/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@test/geo\" = { version = \"0.1.0\", path = \"../geo\" }\n";
+const GEO_LIBRARY: Str = "pub copy struct Dot {\n    pub x: i64,\n}\n\nimpl Dot {\n    pub fn twice(self) -> i64 {\n        self.x +% self.x\n    }\n}\n";
+const SHAPES: Str = "pub copy struct Point {\n    pub x: i64,\n}\n\nimpl Point {\n    pub fn norm(self) -> i64 {\n        self.x\n    }\n}\n";
+const APP_LIBRARY: Str = "use self::shapes::Point;\nuse @test/geo::Dot;\n\npub fn run(p: Point, d: Dot) -> i64 {\n    p.x +% p.norm() +% d.x +% d.twice()\n}\n";
+const APP_OPEN_TAIL: Str = "\",\"text\":\"use self::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn run(p: Point, d: Dot) -> i64 {\\n    p.x +% p.norm() +% d.x +% d.twice()\\n}\\n\"}}}";
+const DEFINITION_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file://";
+const IMPORTED_AT: Str = "\"},\"position\":{\"line\":3,\"character\":14}},\"id\":2}";
+const IMPORTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":6}},\"id\":3}";
+const IMPORTED_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":13}},\"id\":4}";
+const DEPENDENCY_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":25}},\"id\":5}";
+const DEPENDENCY_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":32}},\"id\":6}";
+const TYPE_IN_MODULE: Str = "\"start\":{\"character\":16,\"line\":0}},\"uri\":\"file://";
+const FIELD_IN_MODULE: Str = "\"start\":{\"character\":8,\"line\":1}},\"uri\":\"file://";
+const METHOD_IN_MODULE: Str = "\"start\":{\"character\":11,\"line\":5}},\"uri\":\"file://";
+const NESTED: Str = "use super::shapes::Point;\nuse @test/geo::Dot;\n\npub fn make[U](p: Point) -> Dot {\n    Dot { x: p.x }\n}\n\npub fn scoped(p: Point, x: i64) -> i64 {\n    let mut t = x;\n    for x in 0..3 {\n        t = t +% x;\n    }\n    t +% x +% make[u8](p).x\n}\n";
+const NESTED_OPEN_TAIL: Str = "\",\"text\":\"use super::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn make[U](p: Point) -> Dot {\\n    Dot { x: p.x }\\n}\\n\\npub fn scoped(p: Point, x: i64) -> i64 {\\n    let mut t = x;\\n    for x in 0..3 {\\n        t = t +% x;\\n    }\\n    t +% x +% make[u8](p).x\\n}\\n\"}}}";
+const CALLER: Str = "use self::outer::make;\nuse self::shapes::Point;\n\npub fn call(p: Point) -> i64 {\n    make[u8](p).x\n}\n";
+const CALLER_OPEN_TAIL: Str = "\",\"text\":\"use self::outer::make;\\nuse self::shapes::Point;\\n\\npub fn call(p: Point) -> i64 {\\n    make[u8](p).x\\n}\\n\"}}}";
+// `super`, a name past a loop that rebinds it, and a call with type arguments.
+const SUPER_AT: Str = "\"},\"position\":{\"line\":7,\"character\":17}},\"id\":7}";
+const AFTER_LOOP_AT: Str = "\"},\"position\":{\"line\":12,\"character\":9}},\"id\":8}";
+const RESULT_FIELD_AT: Str = "\"},\"position\":{\"line\":12,\"character\":26}},\"id\":9}";
+// A function of a directory module, and a field of what it returns.
+const NESTED_FUNCTION_AT: Str = "\"},\"position\":{\"line\":4,\"character\":4}},\"id\":10}";
+const NESTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":16}},\"id\":11}";
+const PARAMETER_IN_MODULE: Str = "\"start\":{\"character\":24,\"line\":7}},\"uri\":\"file://";
+const FUNCTION_IN_MODULE: Str = "\"start\":{\"character\":7,\"line\":3}},\"uri\":\"file://";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
+// The package buffer, then the same with a comment line above and one after the
+// unknown name, which a check reads alike.
+const LAYOUT_TAIL: Str = "\",\"text\":\"fn main() -> i64 {\\n    missing_name()\\n}\\n\"}}}";
+const CHANGE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":\"file://";
+const CHANGE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"// about\\nfn main() -> i64 {\\n    missing_name() // why\\n}\\n\"}]}}";
+const CHANGED_VERSION: Str = "\"version\":2";
+const MOVED_START: Str = "\"start\":{\"character\":4,\"line\":2}";
+const CEILED_MANIFEST: Str = "[package]\nname = \"@test/ceiled\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\"]\n";
+// The buffer, as JSON: `job.` asks for the methods of `Job`, and `report`
+// performs `Fail`.
+const OPEN_CEILED_TAIL: Str = "\",\"text\":\"struct Job { id: u64 }\\nimpl Job {\\n    fn report(in self) -> u64 eff [Fail[u64]] { raise(self.id) }\\n}\\nfn main() -> u64 {\\n    let job = Job { id: 7 };\\n    job.\\n}\\n\"}}}";
+const COMPLETE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":2,\"params\":{\"position\":{\"line\":6,\"character\":8},\"textDocument\":{\"uri\":\"file://";
+const COMPLETE_TAIL: Str = "\"}}}";
+const OVER_CEILING: Str = "exceeds Loom.toml capability ceiling: Fail";
 
 fn contains(in data: Slice[u8], in needle: Str) -> bool {
     let wanted = needle.as_bytes();
@@ -72,24 +174,49 @@ fn requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool eff [Ffi[Std
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
 
+fn completion_requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in OPEN_CEILED_TAIL);
+    let mut completed = String::new();
+    completed.push_str(in COMPLETE_HEAD);
+    completed.push_str(in file);
+    completed.push_str(in COMPLETE_TAIL);
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in completed.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+// `vesper lsp` started in `dir`, with its pipes open.
+fn server(in cli: Str, in dir: Str) -> Option[BlackBoxProc] eff [Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return Option::None,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return Option::None;
+    }
+    match start_piped(sink spec) {
+        Result::Ok(v) => Option::Some(v),
+        Result::Err(_) => Option::None,
+    }
+}
+
 fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     create_dir_all(in under(in dir, in "src").as_str());
     create_dir_all(in under(in dir, in "tests").as_str());
     put(in dir, in "Loom.toml", in MANIFEST);
     put(in dir, in "src/lib.ves", in LIBRARY);
     put(in dir, in "tests/consumer.ves", in SUITE);
-    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
-    let mut spec = match prepare(in cli, in dir, limits) {
-        Result::Ok(v) => v,
-        Result::Err(_) => return false,
-    };
-    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
-        discard(sink spec);
-        return false;
-    }
-    let mut proc = match start_piped(sink spec) {
-        Result::Ok(v) => v,
-        Result::Err(_) => return false,
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
     };
     let sent = requests(inout proc, in under(in dir, in "tests/consumer.ves").as_str());
     end_input(inout proc);
@@ -111,6 +238,496 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
     true
 }
 
+fn repeated(in line: Str) -> String {
+    let mut text = String::new();
+    for _ in 0..PADDING_LINES {
+        text.push_str(in line);
+    }
+    text
+}
+
+// Sends the large buffer and reads frames until one reports the unknown name,
+// which only a check of the whole document does.
+fn large_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in TEXT_HEAD);
+    let padding = repeated(in PADDING_TEXT);
+    opened.push_str(in padding.as_str());
+    opened.push_str(in LARGE_TAIL);
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn large_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    create_dir_all(in under(in dir, in "loose").as_str());
+    let mut disk = repeated(in PADDING);
+    disk.push_str(in CLEAN_MAIN);
+    put(in dir, in LARGE_FILE, in disk.as_str());
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = large_requests(inout proc, in under(in dir, in LARGE_FILE).as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Sends `first` and reads frames until one holds `wanted` and `also`, then
+// stops the server.
+fn exchange(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in first: Str,
+    in second: Str,
+    in wanted: Str,
+    in also: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in first.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in second.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in wanted) && contains(in frame.as_slice(), in also) {
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn field_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = exchange(
+        inout proc,
+        in FIELDS_OPEN,
+        in FIELDS_COMPLETION,
+        in FIELD_LABEL,
+        in FIELD_KIND,
+    );
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Waits for the check of a package buffer, then edits only its comments: the
+// first answer to the edit still holds the diagnostic, where it moved.
+fn layout_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in file);
+    opened.push_str(in LAYOUT_TAIL);
+    let mut changed = String::new();
+    changed.push_str(in CHANGE_HEAD);
+    changed.push_str(in file);
+    changed.push_str(in CHANGE_TAIL);
+    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+            break;
+        }
+    }
+    if write_frame(inout proc, in changed.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in CHANGED_VERSION) {
+            if !contains(in frame.as_slice(), in UNKNOWN_NAME)
+                || !contains(in frame.as_slice(), in MOVED_START)
+            {
+                return false;
+            }
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn layout_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let package = under(in dir, in "layout");
+    create_dir_all(in under(in package.as_str(), in "src").as_str());
+    put(in package.as_str(), in "Loom.toml", in MANIFEST);
+    put(in package.as_str(), in "src/main.ves", in SUITE);
+    let mut proc = match server(in cli, in package.as_str()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = layout_requests(
+        inout proc,
+        in under(in package.as_str(), in "src/main.ves").as_str(),
+    );
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Sends `request` and reads frames until one holds `wanted`.
+fn answers(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in request: Str,
+    in wanted: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in request.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in wanted) {
+            return true;
+        }
+    }
+}
+
+fn navigation_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in NAV_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in HOVER_BINDING, in BINDING_TYPE)
+        && answers(inout proc, in HOVER_CALLEE, in CALLEE_SIGNATURE)
+        && answers(inout proc, in TYPE_DEFINITION, in DECLARED_AT)
+        && answers(inout proc, in FIELD_DEFINITION, in FIELD_AT)
+        && answers(inout proc, in METHOD_DEFINITION, in METHOD_AT)
+        && answers(inout proc, in SELF_DEFINITION, in FIELD_AT)
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn navigation_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = navigation_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// Sends the buffer and the request and reads frames until one offers the fix.
+fn fix_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    if write_frame(inout proc, in ACTIONS_INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in MISSPELLED_OPEN.as_bytes(), DEADLINE_MS) != Result::Ok(())
+        || write_frame(inout proc, in ACTIONS.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in FIX_TITLE) {
+            if contains(in frame.as_slice(), in HIDDEN_TITLE) {
+                return false;
+            }
+            break;
+        }
+    }
+    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+fn fix_session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in dir, limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = fix_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
+// A method past the package's capability ceiling, in the package at
+// `dir/ceiled`: its completion says so.
+fn ceiling_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let ceiled = under(in dir, in "ceiled");
+    create_dir_all(in under(in ceiled.as_str(), in "src").as_str());
+    put(in ceiled.as_str(), in "Loom.toml", in CEILED_MANIFEST);
+    put(in ceiled.as_str(), in "src/main.ves", in SUITE);
+    let mut proc = match server(in cli, in ceiled.as_str()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let file = under(in ceiled.as_str(), in "src/main.ves");
+    let sent = completion_requests(inout proc, in file.as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let normal = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == 0,
+        _ => false,
+    };
+    let answered = contains(in output.stdout_bytes.as_slice(), in OVER_CEILING)
+        && contains(in output.stdout_bytes.as_slice(), in STOPPED);
+    if !sent || !normal || !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+        return false;
+    }
+    true
+}
+
+// Asks for the definition at `position` of the open file `file`, and reads
+// frames until one holds the location `start` in the file `home`.
+fn declares(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in file: Str,
+    in position: Str,
+    in start: Str,
+    in home: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut request = String::new();
+    request.push_str(in DEFINITION_HEAD);
+    request.push_str(in file);
+    request.push_str(in position);
+    let mut wanted = String::new();
+    wanted.push_str(in start);
+    wanted.push_str(in home);
+    wanted.push_str(in "\"}");
+    answers(inout proc, in request.as_str(), in wanted.as_str())
+}
+
+fn workspace_requests(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in dir: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let app = under(in dir, in "app/src/lib.ves");
+    let shapes = under(in dir, in "app/src/shapes.ves");
+    let geo = under(in dir, in "geo/src/lib.ves");
+    let nested = under(in dir, in "app/src/outer/mod.ves");
+    let caller = under(in dir, in "app/src/caller.ves");
+    let mut opened = String::new();
+    opened.push_str(in OPEN_HEAD);
+    opened.push_str(in app.as_str());
+    opened.push_str(in APP_OPEN_TAIL);
+    let mut inner = String::new();
+    inner.push_str(in OPEN_HEAD);
+    inner.push_str(in nested.as_str());
+    inner.push_str(in NESTED_OPEN_TAIL);
+    let mut calls = String::new();
+    calls.push_str(in OPEN_HEAD);
+    calls.push_str(in caller.as_str());
+    calls.push_str(in CALLER_OPEN_TAIL);
+    write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_AT,
+            in TYPE_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in IMPORTED_METHOD_AT,
+            in METHOD_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in DEPENDENCY_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in DEPENDENCY_METHOD_AT,
+            in METHOD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && write_frame(inout proc, in inner.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && declares(
+            inout proc,
+            in nested.as_str(),
+            in SUPER_AT,
+            in TYPE_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in nested.as_str(),
+            in AFTER_LOOP_AT,
+            in PARAMETER_IN_MODULE,
+            in nested.as_str(),
+        )
+        && declares(
+            inout proc,
+            in nested.as_str(),
+            in RESULT_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && write_frame(inout proc, in calls.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && declares(
+            inout proc,
+            in caller.as_str(),
+            in NESTED_FUNCTION_AT,
+            in FUNCTION_IN_MODULE,
+            in nested.as_str(),
+        )
+        && declares(
+            inout proc,
+            in caller.as_str(),
+            in NESTED_FIELD_AT,
+            in FIELD_IN_MODULE,
+            in geo.as_str(),
+        )
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+// Definition across the modules of a package and into its path dependency.
+fn workspace_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let root = under(in dir, in "workspace");
+    create_dir_all(in under(in root.as_str(), in "app/src").as_str());
+    create_dir_all(in under(in root.as_str(), in "geo/src").as_str());
+    put(in root.as_str(), in "app/Loom.toml", in APP_MANIFEST);
+    put(in root.as_str(), in "app/src/lib.ves", in APP_LIBRARY);
+    put(in root.as_str(), in "app/src/shapes.ves", in SHAPES);
+    create_dir_all(in under(in root.as_str(), in "app/src/outer").as_str());
+    put(in root.as_str(), in "app/src/outer/mod.ves", in NESTED);
+    put(in root.as_str(), in "app/src/caller.ves", in CALLER);
+    put(in root.as_str(), in "geo/Loom.toml", in GEO_MANIFEST);
+    put(in root.as_str(), in "geo/src/lib.ves", in GEO_LIBRARY);
+    let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in cli, in root.as_str(), limits) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if add_arg(inout spec, in "lsp") != Result::Ok(()) {
+        discard(sink spec);
+        return false;
+    }
+    let mut proc = match start_piped(sink spec) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    let answered = workspace_requests(inout proc, in root.as_str());
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -123,6 +740,13 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let dir = path(in scratch);
     let pass = handle Fail[IoError] in {
         session(in cli.as_str(), in dir.as_str())
+            && large_session(in cli.as_str(), in dir.as_str())
+            && field_session(in cli.as_str(), in dir.as_str())
+            && layout_session(in cli.as_str(), in dir.as_str())
+            && navigation_session(in cli.as_str(), in dir.as_str())
+            && fix_session(in cli.as_str(), in dir.as_str())
+            && ceiling_session(in cli.as_str(), in dir.as_str())
+            && workspace_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,

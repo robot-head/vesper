@@ -4,27 +4,14 @@ load("./lib/bazel_exec.axl", "VESPER", "executable")
 load("./lib/native-package.axl", "build_package", "wasm_compiler")
 load("./lib/process.axl", "check", "root_path", "scratch_dir")
 
-# One directory per library under _PACKAGES, each the fragments `join.txt` lists with
-# `glue/lib.ves` behind them.
+# One library package per Warp library under _PACKAGES, and the driver that links it.
 _PACKAGES = "tests/native/warp-alloc/"
 _LIBRARIES = ["shard", "tcp", "wheel"]
 _DRIVER_PACKAGE = _PACKAGES + "driver"
-_JOIN_LIST = "/join.txt"
-_JOIN_GLUE = "/glue/lib.ves"
-_JOIN_OUTPUT = "/src/lib.ves"
 # The static library the driver's `.vsys` names.
 _LIBRARY_NAME = "warp_alloc"
 _TARGET = "x86_64-unknown-linux-gnu"
 _STACK = "max-wasm-stack=67108864"
-
-def _stage_joined(ctx, root, package):
-    text = ""
-    fragments = [line for line in ctx.std.fs.read_to_string(root + "/" + package + _JOIN_LIST).split("\n") if line]
-    for path in fragments + [package + _JOIN_GLUE]:
-        part = ctx.std.fs.read_to_string(root + "/" + path)
-        text += part if part.endswith("\n") else part + "\n"
-    ctx.std.fs.create_dir_all(root + "/" + package + "/src")
-    ctx.std.fs.write(root + "/" + package + _JOIN_OUTPUT, text)
 
 def _run(ctx):
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
@@ -38,20 +25,23 @@ def _run(ctx):
         compiler = struct(native = native)
     for name in _LIBRARIES:
         package = _PACKAGES + name
-        _stage_joined(ctx, root, package)
         directory = work + "/" + name
         ctx.std.fs.create_dir_all(directory)
         obj = name + "-library.o"
         library = ["build", package, "--lib", "--lib-name", _LIBRARY_NAME, "--alloc-stats", "--target", _TARGET, "-o"]
+        # A library build does not enforce effect rows, so `check` holds the `eff []` steps.
         if compiler.native:
+            check(ctx, compiler.native, ["check", package], root)
             built = directory + "/" + obj
             check(ctx, compiler.native, library + [built], root, {"VESPER_BUILD_UI": "simple"})
         else:
-            built = work + "/obj/" + obj
-            check(ctx, compiler.wasmtime, [
+            cli = [
                 "run", "-W", _STACK, "--dir", ".::.", "--dir", work + "/obj::/out",
                 "--argv0", "vesper", "--allow-precompiled", compiler.cli,
-            ] + library + ["/out/" + obj], root)
+            ]
+            check(ctx, compiler.wasmtime, cli + ["check", package], root)
+            built = work + "/obj/" + obj
+            check(ctx, compiler.wasmtime, cli + library + ["/out/" + obj], root)
         archive = directory + "/lib" + _LIBRARY_NAME + ".a"
         check(ctx, "ar", ["rcs", archive, built], root)
         driver = directory + "/driver"

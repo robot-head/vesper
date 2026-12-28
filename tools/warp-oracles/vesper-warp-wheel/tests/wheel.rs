@@ -60,7 +60,7 @@ fn clock_never_moves_backwards() {
             requested_ns: 99
         })
     );
-    assert_eq!(w.advance(u64::MAX), Err(AdvanceError::OutOfRange));
+    assert_eq!(w.advance(u64::MAX), Err(AdvanceError::TimeOutOfRange));
     w.advance(MAX_TIME_NS).unwrap();
     let mut clock = VirtualClock::starting_at(5);
     assert!(clock.advance_to(4).is_err());

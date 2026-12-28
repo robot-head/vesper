@@ -1,4 +1,4 @@
-use super::interface::{Compiler, Value, fresh, typecheck};
+use super::interface::{Compiler, Value, fresh, literal, typecheck};
 use super::lexer::{Bad, Lexer};
 use super::spirv::{
     B2,
@@ -11,6 +11,7 @@ use super::spirv::{
     OP_BITWISE_AND,
     OP_BITWISE_OR,
     OP_BITWISE_XOR,
+    OP_CONSTANT_COMPOSITE,
     OP_CONSTRUCT,
     OP_FADD,
     OP_FDIV,
@@ -29,6 +30,7 @@ use super::spirv::{
     OP_LOGICAL_EQUAL,
     OP_LOGICAL_NOT_EQUAL,
     OP_LOGICAL_OR,
+    OP_SELECT,
     OP_SHIFT_LEFT_LOGICAL,
     OP_SHIFT_RIGHT_LOGICAL,
     OP_UDIV,
@@ -42,6 +44,9 @@ use super::spirv::{
     op4,
     op5,
 };
+
+// The mask that takes a shift count modulo the 32 bits of a `u32`.
+const SHIFT_COUNT_MASK: u32 = 31;
 
 const PREC_NONE: u32 = 0;
 pub const PREC_OR: u32 = 1;
@@ -67,8 +72,46 @@ fn promote(inout c.{body, bound}: Compiler, arg: Value, target: u32) -> Value ef
     Value { id, ty: target }
 }
 
-pub fn binary(inout c.{body, bound}: Compiler, opcode: u32, a: Value, b: Value) -> Value
-    eff [Fail[Bad]] {
+// The constant `n` of the integer type `ty`, in each lane of a vector.
+fn splat(inout c.{bound, declarations}: Compiler, ty: u32, n: u32) -> u32 {
+    let one = literal(inout c, UINT, n);
+    if ty != U2 {
+        return one.id;
+    }
+    let id = fresh(inout c.bound);
+    op4(inout c.declarations, OP_CONSTANT_COMPOSITE, U2, id, one.id, one.id);
+    id
+}
+
+// The right operand of a shift, division or remainder, changed where SPIR-V
+// leaves the result undefined and WGSL does not: a shift count counts modulo
+// 32, and a zero divisor becomes 1, so `x / 0` is `x` and `x % 0` is 0.
+fn defined_operand(inout c.{body, bound, declarations}: Compiler, op: u32, rhs: Value) -> u32 {
+    if op == OP_SHIFT_LEFT_LOGICAL || op == OP_SHIFT_RIGHT_LOGICAL {
+        let mask = splat(inout c, rhs.ty, SHIFT_COUNT_MASK);
+        let id = fresh(inout c.bound);
+        op4(inout c.body, OP_BITWISE_AND, rhs.ty, id, rhs.id, mask);
+        return id;
+    }
+    if op != OP_UDIV && op != OP_UMOD {
+        return rhs.id;
+    }
+    let zero = splat(inout c, rhs.ty, 0);
+    let one = splat(inout c, rhs.ty, 1);
+    let is_zero = fresh(inout c.bound);
+    let flag = if rhs.ty == U2 { B2 } else { BOOL };
+    op4(inout c.body, OP_IEQUAL, flag, is_zero, rhs.id, zero);
+    let id = fresh(inout c.bound);
+    op5(inout c.body, OP_SELECT, rhs.ty, id, is_zero, one, rhs.id);
+    id
+}
+
+pub fn binary(
+    inout c.{body, bound, declarations}: Compiler,
+    opcode: u32,
+    a: Value,
+    b: Value,
+) -> Value eff [Fail[Bad]] {
     let mut lhs = a;
     let mut rhs = b;
     let mut op = opcode;
@@ -131,8 +174,9 @@ pub fn binary(inout c.{body, bound}: Compiler, opcode: u32, a: Value, b: Value) 
     } else {
         typecheck(ty == UINT || ty == U2);
     }
+    let operand = defined_operand(inout c, op, rhs);
     let id = fresh(inout c.bound);
-    op4(inout c.body, op, ty, id, lhs.id, rhs.id);
+    op4(inout c.body, op, ty, id, lhs.id, operand);
     Value { id, ty }
 }
 

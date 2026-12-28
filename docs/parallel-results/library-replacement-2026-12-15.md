@@ -60,7 +60,7 @@ Transport parameters and handshake transcripts exercise protocol state. Live pee
 | [`warp-crypto`](../../tools/warp-oracles/vesper-warp-crypto/) | `protection`, `rfc9001_vectors`, `zero_alloc` | `warp`, `warp-tls` | — |
 | [`warp-bbr`](../../tools/warp-oracles/vesper-warp-bbr/) | `divergence`, `lean_model`, `properties`, `simulator`, `zero_alloc` | `warp` | — |
 | [`warp-shard`](../../tools/warp-oracles/vesper-warp-shard/) | `divergence`, `equivalence`, `million`, `rekey`, `rss`, `zero_alloc` | `warp` | — |
-| [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `alloc_audit`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
+| [`warp-wheel`](../../tools/warp-oracles/vesper-warp-wheel/) | `alloc`, `divergence`, `layers`, `model`, `port_memory`, `wheel` | `warp` | — |
 | [`warp-tcp`](../../tools/warp-oracles/vesper-warp-tcp/) | `alloc`, `controller`, `divergence`, `fixtures`, `malformed`, `state_machine`, `transfer`, `units` | `warp` | — |
 
 - **warp-tls** — Compare transcripts, parameters and replay decisions against rustls. Loom callers include `@vesper-test/chorus-warp`, `@vesper-test/prism-h3-interop`, `@vesper-test/prism-warp-live`, `@vesper-test/prism-warp-peer`, `@vesper-test/warp-cache`, `@vesper-test/warp-retry`, `@vesper/chorus-warp`, `@vesper/flux-tls`, `@vesper/prism-h3-endpoint`, `@vesper/prism-h3-linux`, `@vesper/prism-h3-warp`.

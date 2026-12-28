@@ -58,6 +58,10 @@ const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
 const NO_LOAN_PASS: u8 = 255;
+// The source rules an IR finding can break: a move out of a borrowed binding
+// and a write through a shared one.
+const BORROWED_MOVE_CODE: Str = "E0305";
+const SHARED_WRITE_CODE: Str = "E0307";
 
 enum JoinStep: _ {
     Advance = 0,
@@ -328,6 +332,10 @@ const F_VIEW_INOUT: u64 = 64;
 // caller has checked the joint row. Standalone callers without proof set neither.
 const F_PULSE_LEFT: u64 = 128;
 const F_PULSE_RIGHT: u64 = 256;
+// A sequence operation that views an interval of its first argument (`s[a..b]`).
+const F_INTERVAL: u64 = 512;
+// Where the first argument's value follows an argument count and its pass.
+const FIRST_ARGUMENT_OFFSET: u64 = 2;
 
 pub copy struct Inst {
     dest: u32,
@@ -1225,6 +1233,9 @@ pub copy struct SlotS {
 pub copy struct Loan {
     location: u64,
     pass: u8,
+    // An interval of the place. Whether two intervals of one place are apart
+    // is the ownership check's to say (`[T-CallSliceProj]`).
+    interval: bool,
 }
 
 pub copy struct ValS {
@@ -1309,10 +1320,36 @@ impl State {
         if val.id > incoming.id {
             return JoinStep::Insert;
         }
-        if val.consumed == incoming.consumed && (!val.consumed || val.loan_pass == NO_LOAN_PASS) {
+        if val.consumed == incoming.consumed
+            && (!val.consumed || val.loan_pass == NO_LOAN_PASS)
+            && (val.consumed || !other.lends_more(j, in self, i))
+        {
             return JoinStep::Keep;
         }
         JoinStep::Update
+    }
+
+    // Whether value `i` holds a loan that value `j` of `other` does not. The
+    // parameter of a block holds the loans of whichever view reached it.
+    fn lends_more(in self, i: u64, in other: State, j: u64) -> bool {
+        let val = self.val_at(i);
+        for k in 0..w(val.loan_count) {
+            if !other.lends(j, self.loan(add(w(val.loan_start), k))) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether value `i` holds `loan`.
+    fn lends(in self, i: u64, loan: Loan) -> bool {
+        let val = self.val_at(i);
+        for k in 0..w(val.loan_count) {
+            if same_loan(self.loan(add(w(val.loan_start), k)), loan) {
+                return true;
+            }
+        }
+        false
     }
 
     // Index of the slot with `rank`, or the insertion point with bit 63.
@@ -1503,7 +1540,7 @@ impl State {
     pub fn loan(in self, i: u64) -> Loan {
         match self.loans.try_get(i) {
             Option::Some(v) => v,
-            Option::None => Loan { location: 0, pass: TyPass::Inout },
+            Option::None => Loan { location: 0, pass: TyPass::Inout, interval: false },
         }
     }
 }
@@ -2004,6 +2041,60 @@ fn group_by(
     let _ = starts.try_set(0, 0);
 }
 
+// Appends the values that `inst` takes to `uses`.
+fn values_taken(in program: Program, inst: Inst, inout uses: ChunkSeq[u32]) {
+    let os = w(inst.operand_start);
+    if inst.op == OP_BIND
+        || inst.op == OP_WRITE
+        || inst.op == OP_CONSUME1
+        || inst.op == OP_PROJECT
+        || inst.op == OP_TRY
+    {
+        uses.push(n32(program.op(os)));
+    } else if inst.op == OP_BINARY {
+        uses.push(n32(program.op(inc(os))));
+        uses.push(n32(program.op(add(os, 2))));
+    } else if inst.op == OP_INDEX {
+        uses.push(n32(program.op(os)));
+        uses.push(n32(program.op(inc(os))));
+    } else if inst.op == OP_CONSUME_N || inst.op == OP_VECTOR {
+        for j in 0..program.op(os) {
+            uses.push(n32(program.op(add(inc(os), j))));
+        }
+    } else if inst.op == OP_SEQ || inst.op == OP_CALL {
+        arguments_taken(in program, os, inout uses);
+    } else if inst.op == OP_INDIRECT {
+        uses.push(n32(program.op(os)));
+        arguments_taken(in program, inc(os), inout uses);
+    } else if inst.op == OP_HANDLE {
+        let n = program.op(os);
+        if program.op(add(inc(os), n)) != 0 {
+            uses.push(n32(program.op(add(add(os, 2), n))));
+        }
+    }
+}
+
+// Appends the values of the arguments at `args_start` to `uses`.
+fn arguments_taken(in program: Program, args_start: u64, inout uses: ChunkSeq[u32]) {
+    for j in 0..program.op(args_start) {
+        uses.push(n32(program.op(add(args_start, add(FIRST_ARGUMENT_OFFSET, j *% 2)))));
+    }
+}
+
+// Appends the values that the terminator of `block` takes to `uses`.
+fn values_left(in program: Program, block: Blk, inout uses: ChunkSeq[u32]) {
+    let term_start = w(block.term_start);
+    if block.term == TERM_RETURN {
+        uses.push(n32(program.op(term_start)));
+    } else if block.term == TERM_JUMP {
+        for j in 0..program.op(inc(term_start)) {
+            uses.push(n32(program.op(add(add(term_start, 2), j))));
+        }
+    } else if block.term == TERM_MATCH {
+        uses.push(n32(program.op(add(inc(term_start), program.op(term_start)))));
+    }
+}
+
 impl Liveness {
     fn define(inout self.{home}, id: u32, block: u64) {
         let at = w(id);
@@ -2040,59 +2131,16 @@ impl Liveness {
         // the block they enter.
         self.use_ids.clear();
         self.use_blocks.clear();
+        let mut taken = ChunkSeq::new[u32]();
         for bi in 0..blocks {
             let block = program.block(add(first, bi));
+            taken.clear();
             for ii in 0..w(block.inst_count) {
-                let inst = program.inst(add(w(block.inst_start), ii));
-                let os = w(inst.operand_start);
-                if inst.op == OP_BIND
-                    || inst.op == OP_WRITE
-                    || inst.op == OP_CONSUME1
-                    || inst.op == OP_PROJECT
-                    || inst.op == OP_TRY
-                {
-                    self.record_use(ids, bi, n32(program.op(os)));
-                } else if inst.op == OP_BINARY {
-                    self.record_use(ids, bi, n32(program.op(inc(os))));
-                    self.record_use(ids, bi, n32(program.op(add(os, 2))));
-                } else if inst.op == OP_INDEX {
-                    self.record_use(ids, bi, n32(program.op(os)));
-                    self.record_use(ids, bi, n32(program.op(inc(os))));
-                } else if inst.op == OP_CONSUME_N || inst.op == OP_VECTOR {
-                    let n = program.op(os);
-                    for j in 0..n {
-                        self.record_use(ids, bi, n32(program.op(add(inc(os), j))));
-                    }
-                } else if inst.op == OP_SEQ || inst.op == OP_CALL {
-                    let n = program.op(os);
-                    for j in 0..n {
-                        self.record_use(ids, bi, n32(program.op(add(os, add(2, j *% 2)))));
-                    }
-                } else if inst.op == OP_INDIRECT {
-                    self.record_use(ids, bi, n32(program.op(os)));
-                    let args_start = inc(os);
-                    let n = program.op(args_start);
-                    for j in 0..n {
-                        self.record_use(ids, bi, n32(program.op(add(args_start, add(2, j *% 2)))));
-                    }
-                } else if inst.op == OP_HANDLE {
-                    let n = program.op(os);
-                    if program.op(add(inc(os), n)) != 0 {
-                        self.record_use(ids, bi, n32(program.op(add(add(os, 2), n))));
-                    }
-                }
+                values_taken(in program, program.inst(add(w(block.inst_start), ii)), inout taken);
             }
-            let term_start = w(block.term_start);
-            if block.term == TERM_RETURN {
-                self.record_use(ids, bi, n32(program.op(term_start)));
-            } else if block.term == TERM_JUMP {
-                let n = program.op(inc(term_start));
-                for j in 0..n {
-                    self.record_use(ids, bi, n32(program.op(add(add(term_start, 2), j))));
-                }
-            } else if block.term == TERM_MATCH {
-                let n = program.op(term_start);
-                self.record_use(ids, bi, n32(program.op(add(inc(term_start), n))));
+            values_left(in program, block, inout taken);
+            for i in 0..taken.len() {
+                self.record_use(ids, bi, u32_at(in taken, i));
             }
         }
         group_by(in self.use_ids, in self.use_blocks, ids, inout self.use_start, inout self.uses);
@@ -2211,6 +2259,12 @@ pub struct Flow {
     // that bind `inout` (`element_views`), sorted.
     views_in: ChunkSeq[u32],
     views_inout: ChunkSeq[u32],
+    // Per value: whether an instruction or a terminator takes it. Only filled
+    // for a function that views a place.
+    taken: ChunkSeq[u8],
+    uses: ChunkSeq[u32],
+    // The values that only an interval of is viewed, sorted.
+    interval_bases: ChunkSeq[u32],
     // The values read `inout`: a match scrutinee among them lends its place
     // `inout` to the arms' bindings (`match inout e`, §4.3).
     inout_reads: ChunkSeq[u32],
@@ -2254,6 +2308,9 @@ pub fn flow_new() -> Flow {
         callees: ChunkSeq::new[u32](),
         views_in: ChunkSeq::new[u32](),
         views_inout: ChunkSeq::new[u32](),
+        taken: ChunkSeq::new[u8](),
+        uses: ChunkSeq::new[u32](),
+        interval_bases: ChunkSeq::new[u32](),
         inout_reads: ChunkSeq::new[u32](),
         origins: origins_new(),
         pulse_left: Option::None,
@@ -2406,7 +2463,20 @@ impl Flow {
 
     // `Flow::caused` with up to two causes; message in `self.message`.
     fn caused(inout self, s0: u64, s1: u64, first_cause: Cause, second_cause: Cause, in help: Str) {
-        let code_start = self.diags.open("E0410");
+        self.caused_as("E0410", s0, s1, first_cause, second_cause, help);
+    }
+
+    // `caused` under the code of the source rule that the IR breaks.
+    fn caused_as(
+        inout self,
+        in code: Str,
+        s0: u64,
+        s1: u64,
+        first_cause: Cause,
+        second_cause: Cause,
+        in help: Str,
+    ) {
+        let code_start = self.diags.open(code);
         let msg_start = self.diags.text.len();
         self.diags.text.extend(in self.message.as_slice());
         let msg_end = self.diags.text.len();
@@ -2550,6 +2620,10 @@ impl Flow {
         }
         let val = state.val_at(val_index);
         if self.mode(in types, in names, in world, val.ty) == TyMode::Copy {
+            // The value is taken, and a view with it.
+            if val.loan_count != 0 {
+                let _ = self.release(inout state, id);
+            }
             return;
         }
         if !val.owned {
@@ -2621,6 +2695,34 @@ impl Flow {
         true
     }
 
+    // Marks every value that something in `func` takes.
+    fn mark_taken(inout self.{taken, uses}, in program: Program, func: FnRow) {
+        for bi in 0..w(func.block_count) {
+            let block = program.block(add(w(func.block_start), bi));
+            self.uses.clear();
+            for ii in 0..w(block.inst_count) {
+                values_taken(
+                    in program,
+                    program.inst(add(w(block.inst_start), ii)),
+                    inout self.uses,
+                );
+            }
+            values_left(in program, block, inout self.uses);
+            for i in 0..self.uses.len() {
+                let id = w(u32_at(in self.uses, i));
+                if id >= self.taken.len() {
+                    self.taken.resize(inc(id), 0);
+                }
+                let _ = self.taken.try_set(id, 1);
+            }
+        }
+    }
+
+    // Whether something takes the value `id`, in a function that views a place.
+    fn takes(in self, id: u32) -> bool {
+        u8_at(in self.taken, w(id)) == 1
+    }
+
     fn scrutinee(in self, id: u32) -> bool {
         sorted_contains(in self.scrutinees, id)
     }
@@ -2659,6 +2761,7 @@ impl Flow {
         in program: Program,
         place: u64,
         pass: u8,
+        interval: bool,
         s0: u64,
         s1: u64,
     ) {
@@ -2702,6 +2805,7 @@ impl Flow {
                     for j in 0..w(val.loan_count) {
                         let loan = state.loan(add(w(val.loan_start), j));
                         if (exclusive || loan.pass == TyPass::Inout)
+                            && !(interval && loan.interval)
                             && place_root(loan.location) == root
                             && program.paths.overlaps(path, place_path(loan.location))
                         {
@@ -2759,7 +2863,8 @@ impl Flow {
         }
         if pass == TyPass::Inout && declared == TyPass::In {
             self.say("IR mutates a shared parameter");
-            self.caused(
+            self.caused_as(
+                SHARED_WRITE_CODE,
                 s0,
                 s1,
                 slot_cause(rank),
@@ -2770,7 +2875,8 @@ impl Flow {
         if pass == TyPass::Sink && place_mode != TyMode::Copy {
             if declared != TyPass::Sink {
                 self.say("IR moves from a borrowed parameter");
-                self.caused(
+                self.caused_as(
+                    BORROWED_MOVE_CODE,
                     s0,
                     s1,
                     slot_cause(rank),
@@ -2839,6 +2945,7 @@ impl Flow {
                         let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
                         if found == 18446744073709551615
                             && inout_loan.pass == TyPass::Inout
+                            && !(inout_loan.interval && arg_loan.interval)
                             && place_root(inout_loan.location) == place_root(arg_loan.location)
                             && program.paths.overlaps(
                                 place_path(inout_loan.location),
@@ -2895,6 +3002,75 @@ fn is_scalar_type(in types: Types, known: Known, ty: u32) -> bool {
         return true;
     }
     node.kind == TyKind::Named && node.n == 0 && known.is_scalar(node.name)
+}
+
+// Whether a sequence operation with a result of type `ty` views an argument: a
+// slice or a string view is always a part of one.
+fn views_argument(in types: Types, known: Known, ty: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named
+        && (node.name == known.slice
+            || node.name == known.region_slice
+            || (node.name == known.str_ && node.n == 0))
+}
+
+// The value `old` of `state` with the loans of `val`, the same value in
+// `incoming`, as well.
+fn with_loans(inout state: State, old: ValS, in incoming: State, val: ValS) -> ValS {
+    let mut joined = old;
+    let first = state.loans.len();
+    for j in 0..w(old.loan_count) {
+        state.loans.push(state.loan(add(w(old.loan_start), j)));
+    }
+    for j in 0..w(val.loan_count) {
+        let loan = incoming.loan(add(w(val.loan_start), j));
+        let mut held = false;
+        for k in first.. state.loans.len() {
+            held = held || same_loan(state.loan(k), loan);
+        }
+        if !held {
+            state.loans.push(loan);
+        }
+    }
+    joined.loan_start = n32(first);
+    joined.loan_count = n32(state.loans.len() -% first);
+    if joined.loan_pass != TyPass::Inout && val.loan_pass != NO_LOAN_PASS {
+        joined.loan_pass = val.loan_pass;
+    }
+    joined
+}
+
+fn same_loan(one: Loan, two: Loan) -> bool {
+    one.location == two.location && one.pass == two.pass && one.interval == two.interval
+}
+
+// Appends to `state.loans` the loans of the borrowed arguments at `args_start`,
+// for the view that the operation answers, and returns their strongest
+// permission, or NO_LOAN_PASS for none.
+fn lent_by(inout state: State, in program: Program, args_start: u64, interval: bool) -> u8 {
+    let mut strongest = NO_LOAN_PASS;
+    for i in 0..program.op(args_start) {
+        if wrapping_u8(program.op(add(args_start, inc(i *% 2)))) == TyPass::Sink {
+            continue;
+        }
+        let at = state.find_val(n32(program.op(add(args_start, add(2, i *% 2)))));
+        if at >= LOOKUP_MISS {
+            continue;
+        }
+        let val = state.val_at(at);
+        if val.consumed || val.loan_pass == NO_LOAN_PASS {
+            continue;
+        }
+        for j in 0..w(val.loan_count) {
+            let mut loan = state.loan(add(w(val.loan_start), j));
+            loan.interval = loan.interval || interval;
+            state.loans.push(loan);
+        }
+        if val.loan_count != 0 && strongest != TyPass::Inout {
+            strongest = val.loan_pass;
+        }
+    }
+    strongest
 }
 
 // The transfer functions: bind, frame, end, the instruction transfer,
@@ -3177,6 +3353,8 @@ impl Flow {
         let mut loan_pass: u8 = NO_LOAN_PASS;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
+        // The first of the loans that a view takes over from its arguments.
+        let viewed = state.loans.len();
         if inst.op == OP_READ {
             let root = n32(program.op(operand_start));
             let read_pass = wrapping_u8(program.op(inc(operand_start)));
@@ -3211,6 +3389,7 @@ impl Flow {
                     pass = TyPass::In;
                 }
             }
+            let interval = sorted_contains(in self.interval_bases, inst.dest);
             if state.find_slot(program.rank_of(root)) < 9223372036854775808 || !is_fn {
                 for j in 0..path_count {
                     let operand = program.op(add(add(operand_start, 4), j));
@@ -3223,6 +3402,7 @@ impl Flow {
                         in program,
                         place(root, path),
                         read_mode(operand, pass),
+                        interval,
                         s0,
                         s1,
                     );
@@ -3295,6 +3475,7 @@ impl Flow {
                 in program,
                 place(root, path),
                 TyPass::Inout,
+                false,
                 s0,
                 s1,
             );
@@ -3394,6 +3575,18 @@ impl Flow {
             // keeps owning.
             if inst.op == OP_SEQ && (inst.flags & (F_VIEW_IN | F_VIEW_INOUT)) != 0 {
                 owned = false;
+            }
+            if inst.op == OP_SEQ
+                && views_argument(in types, known, inst.ty)
+                && self.takes(inst.dest)
+            {
+                loan_pass = lent_by(
+                    inout state,
+                    in program,
+                    operand_start,
+                    (inst.flags & F_INTERVAL) != 0,
+                );
+                loan_count = state.loans.len() -% viewed;
             }
             self.activate(in state, in types, in names, known, in program, operand_start, s0, s1);
             self.args(inout state, in types, in names, in world, in program, operand_start, s0, s1);
@@ -3511,6 +3704,7 @@ impl Flow {
                     in program,
                     program.op(add(inc(operand_start), j)),
                     TyPass::Sink,
+                    false,
                     s0,
                     s1,
                 );
@@ -3541,13 +3735,14 @@ impl Flow {
         } else {
             inst.ty
         };
-        let loan_start = n32(state.loans.len());
-        if loan_pass != NO_LOAN_PASS {
+        let loan_start = n32(viewed);
+        if inst.op == OP_READ && loan_pass != NO_LOAN_PASS {
             for j in 0..loan_count {
                 let operand = program.op(add(loan_from, j));
                 state.loans.push(Loan {
                     location: place(n32(program.op(operand_start)), n32(operand)),
                     pass: read_mode(operand, loan_pass),
+                    interval: false,
                 });
             }
         }
@@ -3709,7 +3904,8 @@ impl Flow {
                         loan_count: 0,
                     });
                 } else {
-                    self.merged_values.push(old_val);
+                    self.merged_values.push(with_loans(inout r#out, old_val, in incoming, val));
+                    changed = true;
                 }
             } else {
                 changed = true;
@@ -3851,8 +4047,9 @@ impl Flow {
     }
 
     // Whether a state without value `val` answers as one with it once no
-    // block to come names it: it holds no loan and leaves no linear value to
-    // consume.
+    // block to come names it: it leaves no linear value to consume. A loan
+    // ends with the last use of what holds it, so a call that a `break` in a
+    // later argument skips borrows nothing after the loop.
     fn spent(
         inout self.{modes, bounds, has_linear},
         in types: Types,
@@ -3860,13 +4057,10 @@ impl Flow {
         in world: World,
         val: ValS,
     ) -> bool {
-        if !self.has_linear {
-            return val.consumed || val.loan_pass == NO_LOAN_PASS;
-        }
-        val.consumed
-            || (val.loan_pass == NO_LOAN_PASS
-                && (!val.owned
-                    || self.mode(in types, in names, in world, val.ty) != TyMode::Linear))
+        !self.has_linear
+            || val.consumed
+            || !val.owned
+            || self.mode(in types, in names, in world, val.ty) != TyMode::Linear
     }
 
     // `edge` becomes what `state` hands block `target`: all of it but the
@@ -4123,7 +4317,10 @@ impl Flow {
         self.scrutinees.clear();
         self.views_in.clear();
         self.views_inout.clear();
+        self.interval_bases.clear();
+        self.taken.clear();
         self.inout_reads.clear();
+        let mut views = false;
         self.callees.clear();
         let blocks_s = program.blocks.as_slice();
         let insts_s = program.insts.as_slice();
@@ -4179,6 +4376,13 @@ impl Flow {
                     let added = set_insert(inout self.views_inout, inst.dest);
                 }
                 let operand_start = w(inst.operand_start);
+                if inst.op == OP_SEQ && views_argument(in types, world.k, inst.ty) {
+                    views = true;
+                    if (inst.flags & F_INTERVAL) != 0 {
+                        let base = n32(program.op(add(operand_start, FIRST_ARGUMENT_OFFSET)));
+                        let added = set_insert(inout self.interval_bases, base);
+                    }
+                }
                 if inst.op == OP_READ
                     && wrapping_u8(ops_s.try_get(add(operand_start, READ_PASS_OFFSET)).unwrap_or(0))
                         == TyPass::Inout
@@ -4208,6 +4412,9 @@ impl Flow {
                     }
                 }
             }
+        }
+        if views {
+            self.mark_taken(in program, func);
         }
         self.origins_build(in names, in program, func);
         self.restores_build(in program, func);
@@ -4324,6 +4531,13 @@ impl Flow {
                         }
                         let arg = n32(program.op(add(add(term_start, 2), j)));
                         let param = n32(program.op(add(w(target_block.param_start), j)));
+                        // The view that a branch answers keeps its loans.
+                        let given = state.find_val(arg);
+                        let lent = if given < LOOKUP_MISS && self.takes(param) {
+                            state.val_at(given)
+                        } else {
+                            NOVAL
+                        };
                         self.consume(inout state, in types, in names, in world, arg, s0, s1);
                         let pty = if w(param) < self.value_tys.len() {
                             u32_at(in self.value_tys, w(param))
@@ -4335,9 +4549,9 @@ impl Flow {
                             ty: pty,
                             owned: true,
                             consumed: false,
-                            loan_pass: NO_LOAN_PASS,
-                            loan_start: 0,
-                            loan_count: 0,
+                            loan_pass: lent.loan_pass,
+                            loan_start: lent.loan_start,
+                            loan_count: lent.loan_count,
                         });
                     }
                 }

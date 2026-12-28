@@ -1,11 +1,12 @@
 // Cooperative tasks beside GTK (manuscript §18.4, the port of `mainloop.rs`).
 //
-// A `Co` runs tasks, values of one type that implement `CoTask`, in slices on
-// the thread that owns it. A task is resumed with an event and answers with a
-// step: it finishes with a result, fails with a text, yields to its siblings,
-// or waits until a descriptor is readable. The scheduler never blocks on a
-// descriptor: it asks `poll(2)` with a zero timeout whether a waiting task's
-// descriptor can be read, and resumes the task once it can.
+// A `Co` runs tasks, values of one type that implement `CoTask` and need no
+// explicit consumption (`mod affine`), in slices on the thread that owns it. A
+// task is resumed with an event and answers with a step: it finishes with a
+// result, fails with a text, yields to its siblings, or waits until a
+// descriptor is readable. The scheduler never blocks on a descriptor: it asks
+// `poll(2)` with a zero timeout whether a waiting task's descriptor can be
+// read, and resumes the task once it can.
 //
 // Two ways to run a `Co`:
 //
@@ -138,13 +139,13 @@ pub copy struct WorkerEnd {
     pub broken: bool,
 }
 
-struct Slot[T: CoTask] {
+struct Slot[T: mod affine + CoTask] {
     task: T,
     event: CoEvent,
     fd: i32,
 }
 
-pub struct Co[T: CoTask] {
+pub struct Co[T: mod affine + CoTask] {
     ready: ChunkSeq[Slot[T]],
     // Tasks that yielded in the current pass; they run after `ready` empties.
     next: ChunkSeq[Slot[T]],
@@ -161,7 +162,7 @@ pub fn co_schedule_default() -> CoSchedule {
     CoSchedule { slice: 32, min_wait_us: 250, max_wait_us: 8000 }
 }
 
-pub fn co_new[T: CoTask](config: CoSchedule) -> Result[Co[T], CoFault] {
+pub fn co_new[T: mod affine + CoTask](config: CoSchedule) -> Result[Co[T], CoFault] {
     if config.slice == 0 || config.min_wait_us == 0 || config.max_wait_us < config.min_wait_us {
         return Result::Err(CoFault::InvalidSchedule);
     }
@@ -177,25 +178,25 @@ pub fn co_new[T: CoTask](config: CoSchedule) -> Result[Co[T], CoFault] {
     })
 }
 
-pub fn co_spawn[T: CoTask](inout co.{ready}: Co[T], sink task: T) -> () {
+pub fn co_spawn[T: mod affine + CoTask](inout co.{ready}: Co[T], sink task: T) -> () {
     co.ready.push(Slot { task, event: CoEvent::Start, fd: NO_FD });
 }
 
-pub fn co_is_idle[T: CoTask](in co: Co[T]) -> bool {
+pub fn co_is_idle[T: mod affine + CoTask](in co: Co[T]) -> bool {
     co.ready.is_empty() && co.next.is_empty() && co.waiting.is_empty()
 }
 
-pub fn co_stats[T: CoTask](in co: Co[T]) -> CoStats {
+pub fn co_stats[T: mod affine + CoTask](in co: Co[T]) -> CoStats {
     co.stats
 }
 
 // The oldest unreported result, most recent first among equals.
-pub fn co_take_output[T: CoTask](inout co.{outputs}: Co[T]) -> Option[CoOutput] {
+pub fn co_take_output[T: mod affine + CoTask](inout co.{outputs}: Co[T]) -> Option[CoOutput] {
     co.outputs.pop()
 }
 
 // Stop every task, running or waiting. Their results are not reported.
-pub fn co_cancel_all[T: CoTask](inout co.{next, ready, waiting}: Co[T]) -> () {
+pub fn co_cancel_all[T: mod affine + CoTask](inout co.{next, ready, waiting}: Co[T]) -> () {
     co.ready.clear();
     co.next.clear();
     co.waiting.clear();
@@ -216,7 +217,7 @@ fn fd_readable(fd: i32) -> bool eff [Ffi[AuraLibc]] {
 // Move the waiting tasks whose descriptor can be read behind the tasks that
 // are ready, so a descriptor that stays readable cannot keep its task ahead
 // of the others.
-fn wake_waiting[T: CoTask](inout co.{kept, next, waiting}: Co[T]) eff [Ffi[AuraLibc]] {
+fn wake_waiting[T: mod affine + CoTask](inout co.{kept, next, waiting}: Co[T]) eff [Ffi[AuraLibc]] {
     loop {
         match co.waiting.pop() {
             Option::Some(slot) => {
@@ -240,7 +241,7 @@ fn wake_waiting[T: CoTask](inout co.{kept, next, waiting}: Co[T]) eff [Ffi[AuraL
     }
 }
 
-fn refill[T: CoTask](inout co.{next, ready}: Co[T]) -> bool {
+fn refill[T: mod affine + CoTask](inout co.{next, ready}: Co[T]) -> bool {
     if !co.ready.is_empty() {
         return true;
     }
@@ -255,7 +256,7 @@ fn refill[T: CoTask](inout co.{next, ready}: Co[T]) -> bool {
 
 // Resume at most `slice` tasks; returns how many were resumed. Waiting tasks
 // whose descriptor became readable run first.
-pub fn co_dispatch[T: CoTask](
+pub fn co_dispatch[T: mod affine + CoTask](
     inout co.{
         config.slice,
         kept,
@@ -317,7 +318,7 @@ pub fn main_drain() -> () eff [Ffi[AuraGlib]] {
 // One turn on the GTK main thread: let GLib dispatch what is ready, resume at
 // most `slice` tasks, and with only I/O in flight sleep on the backoff.
 // Returns false once every task has finished.
-pub fn co_turn[T: CoTask](inout co: Co[T]) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+pub fn co_turn[T: mod affine + CoTask](inout co: Co[T]) -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     main_drain();
     let resumed = co_dispatch(inout co);
     if co_is_idle(in co) {
@@ -345,7 +346,7 @@ fn backoff(wait_us: u64, max_us: u64) -> u64 {
 // worker polls the descriptors without waiting and sleeps on the backoff,
 // checking between polls whether the inbox is still open, so closing the
 // inbox stops a worker whose I/O never completes.
-pub fn co_worker_run[T: CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
+pub fn co_worker_run[T: mod affine + CoTask](inout co: Co[T], dispatcher: u64) -> WorkerEnd
     eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
     let mut posted: u64 = 0;
     let mut wait_us = co.config.min_wait_us;

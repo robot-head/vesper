@@ -67,7 +67,8 @@ These are partial-correctness proofs of the extracted model with inhabited preco
 
 ## Complete local model audit
 
-Set `VESPER_BIN` to the built compiler and run `aspect ci lean`. The task uses
+No workflow runs this audit: run it by hand. Set `VESPER_BIN` to the built
+compiler and run `aspect ci lean`. The task uses
 `VESPER_LEAN` or the `lean` on PATH and checks its version against
 `lean-toolchain`. A precompiled Stage 2 component also needs `WASMTIME_BIN`.
 It generates fresh extraction fixtures, compiles the models with their
@@ -92,7 +93,7 @@ against the replayed inventory, including private entries in split modules.
 An import can merge an axiom with a theorem or hide a second proof under
 the same name. Two modules can also generate the same equation independently
 and refer to different module-private helpers. If the headers and mutual
-groups match exactly and only private name prefixes differ, CI checks the
+groups match exactly and only private name prefixes differ, the audit checks the
 original second proof under a fresh name in an isolated kernel environment.
 It traverses the original proof's dependencies and records the alias with
 its source module in the ledger. Aliases do not increase the number of

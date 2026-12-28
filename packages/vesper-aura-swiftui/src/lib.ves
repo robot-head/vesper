@@ -58,69 +58,41 @@ use @vesper/aura::{
     prepared_ops,
     reconciler_adopt,
     reconciler_commit_check,
+    reconciler_edited,
     reconciler_new,
     reconciler_prepare,
     reconciler_reserve,
     reconciler_widget,
     recorder_apply,
     recorder_dispatch,
+    recorder_edited,
     recorder_new,
 };
+use @vesper/aura::backend_words::{
+    COMMIT_FOREIGN,
+    COMMIT_OK,
+    COMMIT_STALE,
+    NODE_KIDS,
+    NODE_KIND,
+    OP_BIND_SLOT,
+    OP_CREATE,
+    OP_DESTROY,
+    OP_DISCONNECT,
+    OP_INSERT_CHILD,
+    OP_REMOVE_CHILD,
+    OP_SET_ROOT,
+    OP_SET_SLOT,
+    OP_SUBSCRIBE,
+    OP_UNBIND_SLOT,
+    TREE_COUNT,
+    TREE_ROOT,
+    children_at,
+    encode,
+    node_offsets,
+    value_of,
+    word,
+};
 
-// Codes shared with @vesper/aura (packages/vesper-aura/src/codes.ves).
-pub const KIND_CONTAINER: u64 = 0;
-pub const KIND_TEXT: u64 = 1;
-pub const KIND_BUTTON: u64 = 2;
-pub const KIND_INPUT: u64 = 3;
-pub const PROP_TEXT: u64 = 0;
-pub const PROP_VALUE: u64 = 1;
-pub const PROP_ENABLED: u64 = 2;
-pub const PROP_VISIBLE: u64 = 3;
-pub const PROP_WIDTH: u64 = 4;
-pub const EVENT_CLICK: u64 = 0;
-pub const EVENT_CHANGED: u64 = 1;
-pub const EVENT_FOCUSED: u64 = 2;
-pub const TAG_TEXT: u64 = 0;
-pub const TAG_BOOL: u64 = 1;
-pub const TAG_INT: u64 = 2;
-
-// Patch tags (OpTag in codes.ves).
-const OP_SET_ROOT: u64 = 0;
-const OP_CREATE: u64 = 1;
-const OP_DESTROY: u64 = 2;
-const OP_BIND_SLOT: u64 = 3;
-const OP_SET_SLOT: u64 = 4;
-const OP_UNBIND_SLOT: u64 = 5;
-const OP_SUBSCRIBE: u64 = 6;
-const OP_DISCONNECT: u64 = 7;
-const OP_REMOVE_CHILD: u64 = 8;
-const OP_INSERT_CHILD: u64 = 9;
-
-// reconciler_commit_check answers.
-const COMMIT_OK: u64 = 0;
-const COMMIT_FOREIGN: u64 = 1;
-const COMMIT_STALE: u64 = 2;
-
-// The recorder's patch encoding: ten words per patch (apply.ves).
-// The tree encoding: a two-word header, then per node a five-word header,
-// five words per property and two per subscription.
-const TREE_HEADER: u64 = 2;
-const NODE_HEADER: u64 = 5;
-const PROP_WORDS: u64 = 5;
-const SUB_WORDS: u64 = 2;
-// Word offsets in the tree header, a node header and a property.
-const TREE_ROOT: u64 = 0;
-const TREE_COUNT: u64 = 1;
-const NODE_KIND: u64 = 1;
-const NODE_PROPS: u64 = 2;
-const NODE_SUBS: u64 = 3;
-const NODE_KIDS: u64 = 4;
-const PROP_TAG: u64 = 1;
-const PROP_PAYLOAD: u64 = 2;
-const PROP_START: u64 = 3;
-const PROP_LEN: u64 = 4;
-// SetRoot's `a` word when a root is present.
-const ROOT_PRESENT: u64 = 1;
 const HOST_OK: i32 = 0;
 // AuraSwiftHost answers for an absent widget, and reports the root and a
 // polled subscription as their serial plus ROOT_BIAS (0 means none).
@@ -129,14 +101,24 @@ const NO_EVENT: u64 = 0;
 const ROOT_BIAS: u64 = 1;
 
 pub use @vesper/aura::backend_faults::{SwiftUiFault as UiFault};
-
-// One routed user gesture: the live subscription, its handler, and the
-// length of the text it carries (an Input's text for Changed).
-pub copy struct UiEvent {
-    subscription: u64,
-    handler: u64,
-    text_len: u64,
-}
+pub use @vesper/aura::backend_words::{
+    KIND_CONTAINER,
+    KIND_TEXT,
+    KIND_BUTTON,
+    KIND_INPUT,
+    PROP_TEXT,
+    PROP_VALUE,
+    PROP_ENABLED,
+    PROP_VISIBLE,
+    PROP_WIDTH,
+    EVENT_CLICK,
+    EVENT_CHANGED,
+    EVENT_FOCUSED,
+    TAG_TEXT,
+    TAG_BOOL,
+    TAG_INT,
+    UiEvent,
+};
 
 // Must be released with `close`.
 pub linear struct SwiftUi {
@@ -146,10 +128,6 @@ pub linear struct SwiftUi {
     shadow: Recorder,
     patch: ChunkSeq[u64],
     poisoned: bool,
-}
-
-fn word(in w: Slice[u64], i: u64) -> u64 {
-    w.try_get(i).unwrap_or(0)
 }
 
 // A backend for `session` bounded by the eight @vesper/aura limit words.
@@ -183,119 +161,6 @@ pub fn present(in ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
 // evaluates the bodies a change invalidated.
 pub fn settle(in ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
     aura_swift_settle(ui.host);
-}
-
-// The word index of each node's header in an encoded tree.
-fn node_offsets(in words: Slice[u64]) -> ChunkSeq[u64] {
-    let count = word(in words, TREE_COUNT);
-    let mut offsets: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut at = TREE_HEADER;
-    for _ in 0..count {
-        offsets.push(at);
-        let kids = word(in words, at +% NODE_KIDS);
-        at = children_at(in words, at) +% kids;
-    }
-    offsets
-}
-
-// The word index of the first child key of the node whose header is at `at`.
-fn children_at(in words: Slice[u64], at: u64) -> u64 {
-    let props = word(in words, at +% NODE_PROPS) *% PROP_WORDS;
-    let subs = word(in words, at +% NODE_SUBS) *% SUB_WORDS;
-    (at +% NODE_HEADER) +% (props +% subs)
-}
-
-// The value words (tag, payload, text start, text length) of `property` on
-// input node `node`.
-fn value_of(
-    in words: Slice[u64],
-    in offsets: Slice[u64],
-    node: u64,
-    property: u64,
-) -> (u64, u64, u64, u64) {
-    let at = match offsets.try_get(node) {
-        Option::Some(at) => at,
-        Option::None => return (TAG_BOOL, 0, 0, 0),
-    };
-    let first = at +% NODE_HEADER;
-    for k in 0..word(in words, at +% NODE_PROPS) {
-        let p = first +% (k *% PROP_WORDS);
-        if word(in words, p) == property {
-            return (
-                word(in words, p +% PROP_TAG),
-                word(in words, p +% PROP_PAYLOAD),
-                word(in words, p +% PROP_START),
-                word(in words, p +% PROP_LEN),
-            );
-        }
-    }
-    (TAG_BOOL, 0, 0, 0)
-}
-
-fn push10(
-    inout w: ChunkSeq[u64],
-    w0: u64,
-    w1: u64,
-    w2: u64,
-    w3: u64,
-    w4: u64,
-    w5: u64,
-    w6: u64,
-    w7: u64,
-    w8: u64,
-    w9: u64,
-) {
-    w.push(w0);
-    w.push(w1);
-    w.push(w2);
-    w.push(w3);
-    w.push(w4);
-    w.push(w5);
-    w.push(w6);
-    w.push(w7);
-    w.push(w8);
-    w.push(w9);
-}
-
-// One plan op as the recorder's ten patch words.
-fn encode(
-    inout w: ChunkSeq[u64],
-    session: u64,
-    o: Op,
-    in words: Slice[u64],
-    in offsets: ChunkSeq[u64],
-) {
-    let s = session;
-    if o.tag == OP_SET_ROOT && o.a == ROOT_PRESENT {
-        return push10(inout w, OP_SET_ROOT, ROOT_PRESENT, s, o.b, 0, 0, 0, 0, 0, 0);
-    }
-    if o.tag == OP_SET_ROOT {
-        return push10(inout w, OP_SET_ROOT, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    }
-    if o.tag == OP_CREATE {
-        return push10(inout w, OP_CREATE, s, o.a, o.b, 0, 0, 0, 0, 0, 0);
-    }
-    if o.tag == OP_DESTROY || o.tag == OP_DISCONNECT {
-        return push10(inout w, o.tag, s, o.a, 0, 0, 0, 0, 0, 0, 0);
-    }
-    if o.tag == OP_BIND_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
-        return push10(inout w, OP_BIND_SLOT, s, o.a, o.b, s, o.c, tag, payload, start, len);
-    }
-    if o.tag == OP_SET_SLOT {
-        let (tag, payload, start, len) = value_of(in words, in offsets.as_slice(), o.d, o.b);
-        return push10(inout w, OP_SET_SLOT, s, o.a, tag, payload, start, len, 0, 0, 0);
-    }
-    if o.tag == OP_UNBIND_SLOT {
-        return push10(inout w, OP_UNBIND_SLOT, s, o.a, o.b, s, o.c, 0, 0, 0, 0);
-    }
-    if o.tag == OP_SUBSCRIBE {
-        return push10(inout w, OP_SUBSCRIBE, s, o.a, o.b, o.c, s, o.d, 0, 0, 0);
-    }
-    if o.tag == OP_REMOVE_CHILD || o.tag == OP_INSERT_CHILD {
-        return push10(inout w, o.tag, s, o.a, s, o.b, o.c, 0, 0, 0, 0);
-    }
-    push10(inout w, o.tag, s, o.a, s, o.b, o.c, o.d, 0, 0, 0);
 }
 
 fn write_value(host: u64, slot: u64, value: (u64, u64, u64, u64), in text: Slice[u8]) -> i32
@@ -408,18 +273,23 @@ pub fn render(
 
 // The next routed gesture of a live subscription, if any. Its text stays
 // readable through `event_text` until the next call.
-pub fn next_event(in ui: SwiftUi) -> Option[UiEvent] eff [Ffi[AuraSwiftHost]] {
+pub fn next_event(inout ui.{core.m, host, session, shadow}: SwiftUi) -> Option[UiEvent]
+    eff [Ffi[AuraSwiftHost]] {
     let polled = aura_swift_poll_event(ui.host);
     if polled == NO_EVENT {
         return Option::None;
     }
     let subscription = polled -% ROOT_BIAS;
     match recorder_dispatch(in ui.shadow, ui.session, subscription) {
-        Result::Ok(handler) => Option::Some(UiEvent {
-            subscription,
-            handler,
-            text_len: aura_swift_event_text_len(ui.host),
-        }),
+        Result::Ok(handler) => {
+            reconciler_edited(inout ui.core, subscription);
+            recorder_edited(inout ui.shadow, subscription);
+            Option::Some(UiEvent {
+                subscription,
+                handler,
+                text_len: aura_swift_event_text_len(ui.host),
+            })
+        },
         Result::Err(_) => Option::None,
     }
 }

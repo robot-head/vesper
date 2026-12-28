@@ -1,33 +1,32 @@
-// The Baseline128 scanner from source: whole 16-byte chunks as vectors,
-// then the remaining bytes one at a time, so no load runs past the slice.
-use super::vvec::{ScanCounts};
+// The same strip-mined source runs with 16, 32 or 64 fixed byte lanes
+// and at the hardware vector length on SVE2 and RVV.
+use super::vvec::ScanCounts;
 
-const CHUNK_BYTES: u64 = 16;
-
-fn byte(in s: Slice[u8], i: u64) -> u8 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
+pub fn scan_record_delimiters[P: IsaProfile](in data: ByteSlice, delim: u8) -> (u64, u8)
+    eff [Isa[P]] {
+    let needle = VVec::splat[P, u8](delim);
+    let mut xor_acc = VVec::splat[P, u8](0);
+    let mut matches: u64 = 0;
+    let mut at: u64 = 0;
+    let len = data.len();
+    while at != len {
+        let mask: VMask[P, u8] = P::active_mask[u8](at, len);
+        let chunk = VVec::load_masked(in data, at, mask, 0);
+        // Inactive lanes load zero. In particular a zero delimiter must
+        // not count those lanes as matches.
+        let hits = chunk.simd_eq(needle).and(mask);
+        matches = matches +% hits.count_ones();
+        xor_acc = xor_acc.bit_xor(chunk);
+        at = at +% P::lanes[u8](mask);
     }
+    (matches, xor_acc.reduce_xor())
+}
+
+pub fn scan_profile[P: IsaProfile](in data: Slice[u8], delimiter: u8) -> ScanCounts eff [Isa[P]] {
+    let (matches, xor) = scan_record_delimiters[P](in data, delimiter);
+    ScanCounts { matches, xor }
 }
 
 pub fn scan_vectors(in data: Slice[u8], delimiter: u8) -> ScanCounts eff [Isa[Baseline128]] {
-    let needle = Vec::splat[u8, 16](delimiter);
-    let mut folded = Vec::splat[u8, 16](0);
-    let mut matches: u64 = 0;
-    let chunks = data.len() / CHUNK_BYTES;
-    for k in 0..chunks {
-        let chunk = Vec::load_masked[u8, 16](in data, k *% CHUNK_BYTES);
-        matches = matches +% widen_u64(Mask::count(Vec::eq(chunk, needle)));
-        folded = Vec::xor(folded, chunk);
-    }
-    let mut xor = Vec::reduce_xor(folded);
-    for i in (chunks *% CHUNK_BYTES)..data.len() {
-        let b = byte(in data, i);
-        if b == delimiter {
-            matches = matches +% 1;
-        }
-        xor = xor ^ b;
-    }
-    ScanCounts { matches, xor }
+    scan_profile[Baseline128](in data, delimiter)
 }
