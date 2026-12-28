@@ -169,6 +169,10 @@ The request is refused, with the reason as its error message, when:
 
 The rename does not run the checker. Uses in other repositories are not seen.
 
+In the live `vesper lsp` loop, completion reads the `capability_ceiling` of the
+document's `Loom.toml`. A method whose effects exceed it ranks last and its
+detail says which effects the ceiling leaves out.
+
 Completion and inlay hints work on a document the checker rejects: the module
 is typed with its diagnostics kept, and the Lens request layer runs over that
 partial world. A document whose typing is skipped, or that leaves a type
