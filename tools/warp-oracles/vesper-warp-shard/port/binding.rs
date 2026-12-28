@@ -378,6 +378,7 @@ impl<'a> ToeplitzCoreRef<'a> {
 }
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<(u64, Option<u64>) as Abi>::WORDS == 3);
 const _: () = assert!(<(u64, u64) as Abi>::WORDS == 2);
 const _: () = assert!(<Option<(u64, u64)> as Abi>::WORDS == 3);
 const _: () = assert!(<Option<crate::port::types::CidKey> as Abi>::WORDS == 6);
@@ -679,14 +680,14 @@ pub fn table_core_remove(c: &mut TableCore, index: u64, generation: u64, hash: u
 }
 
 /// Calls `table_core_scan_idle` of the Vesper library `shard` (`vesper_shard_table_core_scan_idle`).
-pub fn table_core_scan_idle(c: &TableCore, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, u64) {
-    let mut result = [0u64; 2];
+pub fn table_core_scan_idle(c: &TableCore, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, Option<u64>) {
+    let mut result = [0u64; 3];
     let mut arg_c = c.words;
     // SAFETY: `vesper_shard_table_core_scan_idle` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_shard_table_core_scan_idle(result.as_mut_ptr(), arg_c.as_mut_ptr(), now as i64, from as i64, view_out, vector as i64) });
-    <(u64, u64) as Abi>::get(&result[0..])
+    <(u64, Option<u64>) as Abi>::get(&result[0..])
 }
 
 /// Calls `table_core_set` of the Vesper library `shard` (`vesper_shard_table_core_set`).
@@ -859,7 +860,7 @@ impl TableCore {
     }
 
     /// `table_core_scan_idle` (`vesper_shard_table_core_scan_idle`).
-    pub fn scan_idle(&self, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, u64) {
+    pub fn scan_idle(&self, now: u64, from: u64, out: &mut [u64], vector: bool) -> (u64, Option<u64>) {
         table_core_scan_idle(self, now, from, out, vector)
     }
 

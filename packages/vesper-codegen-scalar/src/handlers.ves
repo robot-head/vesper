@@ -1407,9 +1407,12 @@ impl Gen {
         if !self.body_drop_slots(f, in h, inout owned) {
             owned.clear();
         }
-        // A handled body or clause shares its parameters with its function, and a
-        // closure borrows its captures, its first parameters; only a function
-        // inlined for its handler effects owns its `sink` parameters.
+        // A handled body or clause shares its captures with its function, and a
+        // closure borrows its captures, its first parameters; a function
+        // inlined for its handler effects owns its `sink` parameters, and a
+        // clause the `sink` arguments of its operation.
+        let mut binds: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        swap(inout binds, inout self.clause_binds);
         let mut shared: u64 = 0;
         if self.ctx.names.has_prefix(f.name, in HANDLER_GRAPH_PREFIX.as_bytes()) {
             shared = h.params.len();
@@ -1427,7 +1430,9 @@ impl Gen {
                 let name = u64_at(in owned, k);
                 let mut lent = false;
                 for j in 0..shared {
-                    if u64_at(in h.params, j) == name {
+                    if u64_at(in h.params, j) == name
+                        && !(u64_at(in h.ppass, j) == PASS_SINK && homed_has(in binds, name))
+                    {
                         lent = true;
                     }
                 }
@@ -1938,6 +1943,11 @@ impl Gen {
             // value is in a graph that calls one.
             let outer_lane = self.fn_lane;
             self.fn_lane = true;
+            // The state is left out: its slot's owner frees it.
+            self.clause_binds.clear();
+            for p in 0..params {
+                self.clause_binds.push(self.op_pattern_name(op, p));
+            }
             let ok = self.body_nested(op.graph, op_base, in h, inout builtin_calls, inout extra);
             self.fn_lane = outer_lane;
             self.bound_cont = outer_cont;
@@ -2482,13 +2492,13 @@ impl Gen {
                 return false;
             }
             let ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
-            // A borrowed argument is a value that needs no drop, or a
-            // `String`, which the clause reads where the caller keeps it.
-            // The clause must then end at its `resume`, since the resumed
-            // computation can free the `String`.
-            let lent_string = self.body_string_type(ty) && !self.resumes_early(add(r.op_a, index));
+            // A borrowed argument is a value the clause reads where the
+            // caller keeps it. One that owns memory needs the clause to end
+            // at its `resume`, since the resumed computation can free it.
             if !effect_word(self.body_lane(ty))
-                || (pass == PASS_IN && !self.body_inline_type(ty) && !lent_string)
+                || (pass == PASS_IN
+                    && !self.body_inline_type(ty)
+                    && self.resumes_early(add(r.op_a, index)))
             {
                 return false;
             }
@@ -2619,18 +2629,23 @@ impl Gen {
         inc(root)
     }
 
+    // Whether the graph declares a slot it frees at its exits.
+    fn owns_slots(in self, in h: Header) -> bool {
+        for k in 0..h.lname.len() {
+            if self.body_drop_bit(u64_at(in h.lname, k)) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     // Whether the call at instruction `x` of graph `f` is the clause's tail:
     // the last instruction of its block, whose value the graph returns
-    // unchanged (`returns_unchanged`), in a `handler_clause` graph that owns
-    // no slot to free.
+    // unchanged (`returns_unchanged`), in a `handler_clause` graph. A tail
+    // resume frees the slots the clause owns before it leaves.
     fn resume_is_tail(in self, in h: Header, f: FnRow, x: u64) -> bool {
         if !self.ctx.names.has_prefix(f.name, in CLAUSE_GRAPH_PREFIX.as_bytes()) {
             return false;
-        }
-        for k in 0..h.lname.len() {
-            if self.body_drop_bit(u64_at(in h.lname, k)) != 0 {
-                return false;
-            }
         }
         let mut found = NONE64;
         for bi in 0..f.bc {
@@ -2689,6 +2704,9 @@ impl Gen {
         if !self.body_operand(in h, i.a, inout ops) {
             return false;
         }
+        // An argument lent from a slot of the clause keeps that slot alive
+        // until the continuation returns.
+        let mut lends = false;
         for k in 0..nargs {
             let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
             let pass = self.program.op(at);
@@ -2697,13 +2715,17 @@ impl Gen {
             {
                 return false;
             }
-            let lane = self.body_lane(n32(u64_at(in h.vty, u64_at(in ops, inc(k)))));
-            if !effect_word(lane) {
+            let ty = n32(u64_at(in h.vty, u64_at(in ops, inc(k))));
+            if !effect_word(self.body_lane(ty)) {
                 return false;
+            }
+            if pass == PASS_IN && !self.body_inline_type(ty) {
+                lends = true;
             }
         }
         let f = self.program.function(self.fi);
-        let tail = self.resume_is_tail(in h, f, self.site_inst);
+        let tail = self.resume_is_tail(in h, f, self.site_inst)
+            && !(lends && self.owns_slots(in h));
         if !tail {
             self.saved_conts.push(self.bound_cont);
         }

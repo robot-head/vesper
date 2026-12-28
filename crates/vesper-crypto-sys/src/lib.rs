@@ -66,7 +66,7 @@ use libcrux_ml_kem::{ENCAPS_SEED_SIZE, KEY_GENERATION_SEED_SIZE, SHARED_SECRET_S
 use sha2::digest::OutputSizeUser;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Success.
 pub const OK: u32 = 0;
@@ -242,7 +242,11 @@ unsafe fn slice_mut<'a>(ptr: *mut u8, len: usize) -> &'a mut [u8] {
 
 /// Runs `f`, turning a panic into [`FAILED`].
 fn guard(f: impl FnOnce() -> u32) -> u32 {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or(FAILED)
+    guard_or(FAILED, f)
+}
+
+fn guard_or<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(fallback)
 }
 
 fn array<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
@@ -791,32 +795,48 @@ pub struct Ecdh(ring::agreement::EphemeralPrivateKey);
 /// empty slot across calls. The slot stores only the non-exportable key.
 pub type EcdhSlot = AtomicPtr<core::ffi::c_void>;
 
+/// The caller lends a live slot for the call. Reject invalid addresses
+/// before forming a Rust reference or performing an atomic operation.
+unsafe fn ecdh_slot<'a>(slot: *const EcdhSlot) -> Option<&'a EcdhSlot> {
+    if !slot.is_aligned() {
+        return None;
+    }
+    // SAFETY: the caller guarantees a live slot for non-null, aligned pointers.
+    unsafe { slot.as_ref() }
+}
+
 /// Transfers a fresh handle to the slot. A failed transfer consumes the
 /// supplied key and leaves the previous occupant intact.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn vcr_ecdh_put(slot: &EcdhSlot, key: *mut Ecdh) -> u32 {
+pub unsafe extern "C" fn vcr_ecdh_put(slot: *const EcdhSlot, key: *mut Ecdh) -> u32 {
     if key.is_null() {
         return FAILED;
     }
-    if slot
-        .compare_exchange(
-            std::ptr::null_mut(),
-            key.cast(),
-            Ordering::Release,
-            Ordering::Relaxed,
-        )
-        .is_err()
+    // SAFETY: the slot is borrowed only for this call.
+    if let Some(slot) = unsafe { ecdh_slot(slot) }
+        && slot
+            .compare_exchange(
+                std::ptr::null_mut(),
+                key.cast(),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
     {
-        // SAFETY: this sink received ownership and the transfer failed.
-        unsafe { vcr_ecdh_free(key) };
-        return FAILED;
+        return OK;
     }
-    OK
+    // SAFETY: this sink received ownership and the transfer failed.
+    unsafe { vcr_ecdh_free(key) };
+    FAILED
 }
 
 /// Returns the held key once. Owners must drain the slot on abandonment.
 #[unsafe(no_mangle)]
-pub extern "C" fn vcr_ecdh_take(slot: &EcdhSlot) -> *mut Ecdh {
+pub unsafe extern "C" fn vcr_ecdh_take(slot: *const EcdhSlot) -> *mut Ecdh {
+    // SAFETY: the slot is borrowed only for this call.
+    let Some(slot) = (unsafe { ecdh_slot(slot) }) else {
+        return std::ptr::null_mut();
+    };
     slot.swap(std::ptr::null_mut(), Ordering::Acquire).cast()
 }
 
@@ -1106,6 +1126,16 @@ macro_rules! on_isa {
     }};
 }
 
+// libcrux exposes the private bytes through mutable range indexing.
+// Wipe the full key even if the backend or an output copy unwinds.
+struct DecapsulationKey(libcrux_ml_kem::mlkem768::MlKem768PrivateKey);
+
+impl Drop for DecapsulationKey {
+    fn drop(&mut self) {
+        self.0[..MLKEM768_DK_LEN].zeroize();
+    }
+}
+
 /// Expands a 64-byte seed `d || z` into the encapsulation key (1184 bytes)
 /// and the decapsulation key (2400 bytes).
 #[unsafe(no_mangle)]
@@ -1130,17 +1160,19 @@ pub unsafe extern "C" fn vcr_mlkem768_keygen(
         if !isa_available(isa) {
             return UNSUPPORTED;
         }
-        let Some(s) = array::<KEY_GENERATION_SEED_SIZE>(seed) else {
-            return LENGTH;
-        };
-        if ek.len() != MLKEM768_EK_LEN || dk.len() != MLKEM768_DK_LEN {
+        if seed.len() != KEY_GENERATION_SEED_SIZE
+            || ek.len() != MLKEM768_EK_LEN
+            || dk.len() != MLKEM768_DK_LEN
+        {
             return LENGTH;
         }
-        let kp = on_isa!(isa, generate_key_pair(s));
-        let (mut sk, pk) = kp.into_parts();
+        let mut s = Zeroizing::new([0; KEY_GENERATION_SEED_SIZE]);
+        s.copy_from_slice(seed);
+        let kp = on_isa!(isa, generate_key_pair(*s));
+        let (sk, pk) = kp.into_parts();
+        let sk = DecapsulationKey(sk);
         ek.copy_from_slice(pk.as_slice());
-        dk.copy_from_slice(sk.as_slice());
-        sk[0..MLKEM768_DK_LEN].zeroize();
+        dk.copy_from_slice(sk.0.as_slice());
         OK
     })
 }
@@ -1194,19 +1226,22 @@ pub unsafe extern "C" fn vcr_mlkem768_encaps(
         if !isa_available(isa) {
             return UNSUPPORTED;
         }
-        let (Some(ek), Some(mut r)) = (array::<MLKEM768_EK_LEN>(ek), array::<ENCAPS_SEED_SIZE>(m))
-        else {
+        let Some(ek) = array::<MLKEM768_EK_LEN>(ek) else {
             return LENGTH;
         };
-        if ct.len() != MLKEM768_CT_LEN || ss.len() != SHARED_SECRET_SIZE {
+        if m.len() != ENCAPS_SEED_SIZE
+            || ct.len() != MLKEM768_CT_LEN
+            || ss.len() != SHARED_SECRET_SIZE
+        {
             return LENGTH;
         }
         let pk = libcrux_ml_kem::mlkem768::MlKem768PublicKey::from(ek);
-        let (c, mut k) = on_isa!(isa, encapsulate(&pk, r));
-        r.zeroize();
+        let mut r = Zeroizing::new([0; ENCAPS_SEED_SIZE]);
+        r.copy_from_slice(m);
+        let (c, k) = on_isa!(isa, encapsulate(&pk, *r));
+        let k = Zeroizing::new(k);
         ct.copy_from_slice(c.as_slice());
-        ss.copy_from_slice(&k);
-        k.zeroize();
+        ss.copy_from_slice(k.as_slice());
         OK
     })
 }
@@ -1230,20 +1265,19 @@ pub unsafe extern "C" fn vcr_mlkem768_decaps(
         if !isa_available(isa) {
             return UNSUPPORTED;
         }
-        let (Some(mut d), Some(c)) = (array::<MLKEM768_DK_LEN>(dk), array::<MLKEM768_CT_LEN>(ct))
-        else {
+        let Some(c) = array::<MLKEM768_CT_LEN>(ct) else {
             return LENGTH;
         };
         if ss.len() != SHARED_SECRET_SIZE {
             return LENGTH;
         }
-        let mut sk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(d);
-        d.zeroize();
+        let Ok(sk) = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::try_from(dk) else {
+            return LENGTH;
+        };
+        let sk = DecapsulationKey(sk);
         let ct = libcrux_ml_kem::mlkem768::MlKem768Ciphertext::from(c);
-        let mut k = on_isa!(isa, decapsulate(&sk, &ct));
-        sk[0..MLKEM768_DK_LEN].zeroize();
-        ss.copy_from_slice(&k);
-        k.zeroize();
+        let k = Zeroizing::new(on_isa!(isa, decapsulate(&sk.0, &ct)));
+        ss.copy_from_slice(k.as_slice());
         OK
     })
 }
@@ -1266,7 +1300,7 @@ pub unsafe extern "C" fn vcr_pkcs8_sign(
     used_len: usize,
 ) -> u32 {
     use ring::signature as s;
-    if used_len != 1 || used.is_null() {
+    if used_len != 1 || used.is_null() || !used.is_aligned() {
         return LENGTH;
     }
     // SAFETY: the `.vsys` contract guarantees disjoint, live slices.

@@ -81,7 +81,7 @@ impl Trace {
         assert_eq!(got.delivered, b.delivered_bytes());
         assert_eq!(got.lost, b.lost_bytes());
         assert_eq!(got.max_bw, b.max_bw());
-        assert_eq!(got.min_rtt_ns, b.min_rtt_ns().unwrap_or(u64::MAX));
+        assert_eq!(got.min_rtt_ns.get(), b.min_rtt_ns());
         assert_eq!(got.next_edt_ns, self.oracle.next_edt_ns(now));
         assert_eq!(
             port::recovery_can_send(&self.candidate, MTU.into()),

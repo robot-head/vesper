@@ -14,18 +14,6 @@ use @vesper/aegis::host_shell::{
     region_new,
     region_used,
 };
-use @vesper/aegis::secret_slot::{
-    LockPolicy,
-    SecretSlot,
-    SlotError,
-    slot_from_bytes,
-    slot_len,
-    slot_new,
-    slot_protection,
-    slot_read,
-    slot_shred,
-    slot_write,
-};
 use @vesper/aegis::tee_error::TeeError;
 use @vesper/aegis::vault_gate::{
     GateReply,
@@ -42,14 +30,22 @@ use @vesper/aegis::vault_gate::{
 use @vesper/crypto::{Aead, aead_free, aead_new};
 use @vesper/vault::{
     AeadKind,
-    SealerSt,
+    AeadSealer,
+    LockPolicy,
+    SecretSlot,
+    SlotError,
+    Vault,
     VaultErr,
     alg_code,
     frame_header_parse,
     opener_open_frame,
-    sealer_mint_nonce,
     sealer_new,
-    sealer_seal_frame,
+    slot_from_bytes,
+    slot_len,
+    slot_new,
+    slot_protection,
+    slot_read,
+    slot_write,
 };
 
 const SCENARIOS: u64 = 10;
@@ -83,7 +79,7 @@ fn score(in r: PrivateRegion, p: PrivateSlice, inout reply: ChunkSeq[u8]) {
     }
 }
 
-fn keyed_slot(byte: u8) -> Option[SecretSlot] eff [Ffi[Crypto]] {
+fn keyed_slot(byte: u8) -> Option[SecretSlot] eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut key = ChunkSeq::new[u8]();
     key.resize(KEY_BYTES, byte);
     match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
@@ -92,7 +88,7 @@ fn keyed_slot(byte: u8) -> Option[SecretSlot] eff [Ffi[Crypto]] {
     }
 }
 
-fn tenant_aead(alg: AeadKind, byte: u8) -> Option[Aead] eff [Ffi[Crypto]] {
+fn tenant_aead(alg: AeadKind, byte: u8) -> Option[Aead] eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut key = ChunkSeq::new[u8]();
     key.resize(KEY_BYTES, byte);
     aead_new(alg_code(alg), in key.as_slice())
@@ -106,38 +102,55 @@ fn aad() -> ChunkSeq[u8] {
 
 // Tenant and enclave halves of one channel.
 linear struct Rig {
-    tenant_tx: Aead,
+    tenant_tx: AeadSealer,
     tenant_rx: Aead,
-    tx_state: SealerSt,
     gate: VaultGate,
     ap: BounceAperture,
 }
 
-fn rig_new(alg: AeadKind, limit: u64, slot_cap: u64) -> Option[Rig] eff [Ffi[Crypto]] {
-    let tx_a = match tenant_aead(alg, TENANT_TX_KEY) {
+fn tenant_sealer(alg: AeadKind, byte: u8) -> Option[AeadSealer] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let key = match keyed_slot(byte) {
+        Option::Some(s) => s,
+        Option::None => return Option::None,
+    };
+    match sealer_new(sink key, alg, 0, BIG_LIMIT) {
+        Result::Ok(sealer) => Option::Some(sealer),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn gate_retire_slot(sink s: SecretSlot) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    Vault::shred(sink s).verified_zero
+}
+
+fn drop_tenant(sink tx: AeadSealer, sink rx: Aead) eff [Ffi[Crypto], Ffi[Cpu]] {
+    let _receipt = tx.retire();
+    aead_free(sink rx);
+}
+
+fn rig_new(alg: AeadKind, limit: u64, slot_cap: u64) -> Option[Rig] eff [Ffi[Crypto], Ffi[Cpu]] {
+    let tx_a = match tenant_sealer(alg, TENANT_TX_KEY) {
         Option::Some(a) => a,
         Option::None => return Option::None,
     };
     let rx_a = match tenant_aead(alg, TENANT_RX_KEY) {
         Option::Some(a) => a,
         Option::None => {
-            aead_free(sink tx_a);
+            let _receipt = tx_a.retire();
             return Option::None;
         },
     };
     let rx_key = match keyed_slot(TENANT_TX_KEY) {
         Option::Some(s) => s,
         Option::None => {
-            aead_free(sink tx_a);
-            aead_free(sink rx_a);
+            drop_tenant(sink tx_a, sink rx_a);
             return Option::None;
         },
     };
     let tx_key = match keyed_slot(TENANT_RX_KEY) {
         Option::Some(s) => s,
         Option::None => {
-            aead_free(sink tx_a);
-            aead_free(sink rx_a);
+            drop_tenant(sink tx_a, sink rx_a);
             let _r = gate_retire_slot(sink rx_key);
             return Option::None;
         },
@@ -146,44 +159,32 @@ fn rig_new(alg: AeadKind, limit: u64, slot_cap: u64) -> Option[Rig] eff [Ffi[Cry
     let ap = match aperture_new(1, slot_cap) {
         Option::Some(x) => x,
         Option::None => {
-            aead_free(sink tx_a);
-            aead_free(sink rx_a);
+            drop_tenant(sink tx_a, sink rx_a);
             let _r1 = gate_retire_slot(sink rx_key);
             let _r2 = gate_retire_slot(sink tx_key);
             return Option::None;
         },
     };
     match gate_new(sink rx_key, sink tx_key, alg, 0, 0, limit, in a.as_slice()) {
-        Option::Some(gate) => Option::Some(Rig {
-            tenant_tx: tx_a,
-            tenant_rx: rx_a,
-            tx_state: sealer_new(0, alg, 0, 0, BIG_LIMIT),
-            gate,
-            ap,
-        }),
+        Option::Some(gate) => Option::Some(Rig { tenant_tx: tx_a, tenant_rx: rx_a, gate, ap }),
         Option::None => {
-            aead_free(sink tx_a);
-            aead_free(sink rx_a);
+            drop_tenant(sink tx_a, sink rx_a);
             Option::None
         },
     }
 }
 
-fn gate_retire_slot(sink s: SecretSlot) -> bool eff [Ffi[Crypto]] {
-    @vesper/aegis::secret_slot::slot_shred(sink s).verified_zero
-}
-
 // Retires every key; true when every shred read back zero.
-fn rig_retire(sink r: Rig) -> bool eff [Ffi[Crypto]] {
-    let Rig { tenant_tx, tenant_rx, tx_state, gate, ap } = r;
-    aead_free(sink tenant_tx);
+fn rig_retire(sink r: Rig) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
+    let Rig { tenant_tx, tenant_rx, gate, ap } = r;
+    let tenant = tenant_tx.retire();
     aead_free(sink tenant_rx);
     let receipts = gate_retire(sink gate);
-    receipts.rx.verified_zero && receipts.tx.verified_zero
+    tenant.verified_zero && receipts.rx.verified_zero && receipts.tx.verified_zero
 }
 
 // A request frame carrying `payload`, sealed by the tenant.
-fn request(inout r: Rig, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+fn request(inout r: Rig, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut frame = ChunkSeq::new[u8]();
     frame.resize(FRAME_HEADER +% payload.len(), 0);
     let _c = frame.try_copy_from(FRAME_HEADER, in payload);
@@ -192,19 +193,10 @@ fn request(inout r: Rig, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]
     nonce.resize(NONCE, 0);
     let mut work = ChunkSeq::new[u8]();
     work.resize(AAD_LEN +% payload.len() +% TAG, 0);
-    let seq = handle Fail[VaultErr] in {
-        sealer_mint_nonce(inout r.tx_state.{limit, next_seq})
-    } with {
-        return v => v,
-        raise(_e, _) => 0,
-    };
     handle Fail[VaultErr] in {
-        sealer_seal_frame(
-            in r.tx_state,
-            r.tx_state.id,
-            r.tx_state.epoch,
-            seq,
-            in r.tenant_tx,
+        let ticket = r.tenant_tx.mint_nonce();
+        r.tenant_tx.seal_in_place(
+            sink ticket,
             in a.as_slice(),
             inout frame.as_slice_mut(),
             inout nonce.as_slice_mut(),
@@ -218,7 +210,7 @@ fn request(inout r: Rig, in payload: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto]
     frame
 }
 
-fn request_of(inout r: Rig, len: u64, byte: u8) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+fn request_of(inout r: Rig, len: u64, byte: u8) -> ChunkSeq[u8] eff [Ffi[Crypto], Ffi[Cpu]] {
     let payload = filled(len, byte);
     request(inout r, in payload.as_slice())
 }
@@ -230,7 +222,7 @@ fn filled(len: u64, byte: u8) -> ChunkSeq[u8] {
 }
 
 // Opens a reply frame as the tenant; true on success (the plaintext replaces the payload).
-fn tenant_open(in r: Rig, inout frame: ChunkSeq[u8]) -> bool eff [Ffi[Crypto]] {
+fn tenant_open(in r: Rig, inout frame: ChunkSeq[u8]) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let a = aad();
     let mut nonce = ChunkSeq::new[u8]();
     nonce.resize(NONCE, 0);
@@ -264,7 +256,7 @@ fn all_zero_from(in b: ChunkSeq[u8], from: u64) -> bool {
 
 // One request through the gate: the host writes `frame` into slot 0 and reports `reported` bytes.
 fn exchange(inout r: Rig, in frame: Slice[u8], reported: u64) -> Result[GateReply, VaultGateError]
-    eff [Ffi[Crypto]] {
+    eff [Ffi[Crypto], Ffi[Cpu]] {
     exchange_with(inout r, in frame, reported, score)
 }
 
@@ -273,7 +265,7 @@ fn exchange_with(
     in frame: Slice[u8],
     reported: u64,
     evaluate: copy fn(in PrivateRegion, PrivateSlice, inout ChunkSeq[u8]),
-) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto]] {
+) -> Result[GateReply, VaultGateError] eff [Ffi[Crypto], Ffi[Cpu]] {
     host_write(in r.ap, 0, 0, in frame);
     let mut scratch = match region_new(SCRATCH) {
         Option::Some(region) => region,
@@ -346,7 +338,7 @@ fn shared(in r: Rig, n: u64) -> ChunkSeq[u8] {
     host_read(in r.ap, 0, 0, n)
 }
 
-fn round_trip(alg: AeadKind) -> bool eff [Ffi[Crypto]] {
+fn round_trip(alg: AeadKind) -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(alg, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -395,15 +387,15 @@ fn round_trip(alg: AeadKind) -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_1() -> bool eff [Ffi[Crypto]] {
+fn scenario_1() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     round_trip(AeadKind::VaultChaCha20Poly1305)
 }
 
-fn scenario_2() -> bool eff [Ffi[Crypto]] {
+fn scenario_2() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     round_trip(AeadKind::VaultAes256Gcm)
 }
 
-fn scenario_3() -> bool eff [Ffi[Crypto]] {
+fn scenario_3() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -430,7 +422,7 @@ fn scenario_3() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_4() -> bool eff [Ffi[Crypto]] {
+fn scenario_4() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -463,7 +455,7 @@ fn scenario_4() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_5() -> bool eff [Ffi[Crypto]] {
+fn scenario_5() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -482,7 +474,7 @@ fn scenario_5() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_6() -> bool eff [Ffi[Crypto]] {
+fn scenario_6() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, 2, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -501,7 +493,7 @@ fn scenario_6() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_7() -> bool eff [Ffi[Crypto]] {
+fn scenario_7() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -513,7 +505,7 @@ fn scenario_7() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario_8() -> bool eff [Ffi[Crypto]] {
+fn scenario_8() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     // A slot of exactly the sealed reply's size takes it.
     let mut rig = match rig_new(AeadKind::VaultAes256Gcm, BIG_LIMIT, VAULT_REPLY_FRAME_LEN) {
         Option::Some(r) => r,
@@ -541,17 +533,17 @@ fn scenario_8() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink small) && ok
 }
 
-fn zero_size_refused() -> bool eff [Ffi[Crypto]] {
+fn zero_size_refused() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     match slot_new(0, LockPolicy::BestEffort) {
         Result::Ok(s) => {
-            let _r = slot_shred(sink s);
+            let _r = Vault::shred(sink s);
             false
         },
         Result::Err(e) => e == SlotError::SlotZeroSize,
     }
 }
 
-fn scenario_9() -> bool eff [Ffi[Crypto]] {
+fn scenario_9() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut key = filled(KEY_BYTES, 90);
     let mut slot = match slot_from_bytes(inout key.as_slice_mut(), LockPolicy::BestEffort) {
         Result::Ok(s) => s,
@@ -575,7 +567,7 @@ fn scenario_9() -> bool eff [Ffi[Crypto]] {
     let prot = slot_protection(in slot);
     ok = prot.page_aligned && prot.mapped_bytes >= KEY_BYTES && ok;
     // Shredding zero-fills the whole mapping and reads it back.
-    let receipt = slot_shred(sink slot);
+    let receipt = Vault::shred(sink slot);
     ok = receipt.verified_zero && receipt.wiped_bytes >= KEY_BYTES && ok;
     zero_size_refused() && ok
 }
@@ -590,7 +582,7 @@ fn reply_long(in r: PrivateRegion, p: PrivateSlice, inout reply: ChunkSeq[u8]) {
     reply.resize(REPLY_LEN +% 1, 0);
 }
 
-fn scenario_10() -> bool eff [Ffi[Crypto]] {
+fn scenario_10() -> bool eff [Ffi[Crypto], Ffi[Cpu]] {
     let mut rig = match rig_new(AeadKind::VaultChaCha20Poly1305, BIG_LIMIT, SLOT) {
         Option::Some(r) => r,
         Option::None => return false,
@@ -616,7 +608,7 @@ fn scenario_10() -> bool eff [Ffi[Crypto]] {
     rig_retire(sink rig) && ok
 }
 
-fn scenario(n: u64) -> u64 eff [Ffi[Crypto]] {
+fn scenario(n: u64) -> u64 eff [Ffi[Crypto], Ffi[Cpu]] {
     let passed = if n == 1 {
         scenario_1()
     } else if n == 2 {
@@ -678,7 +670,7 @@ fn wanted(n: u64) -> u64 {
     found
 }
 
-pub fn main() -> u64 eff [Ffi[Crypto]] {
+pub fn main() -> u64 eff [Ffi[Crypto], Ffi[Cpu]] {
     for n in 1..(SCENARIOS +% 1) {
         if scenario(n) != wanted(n) {
             return EXIT_MISMATCH;
