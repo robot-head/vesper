@@ -169,6 +169,8 @@ pub struct VsockDevice {
     // Buffers reused between chains.
     request: ChunkSeq[u8],
     response: ChunkSeq[u8],
+    // The transmit queue was left with packets because the replies were full.
+    transmit_stopped: bool,
 }
 
 // A device for the guest at `guest_cid`. CIDs 0, 1, 2 and `u32::MAX` are
@@ -186,6 +188,7 @@ pub fn vsock_device(guest_cid: u64) -> Result[VsockDevice, VsockError] {
             slots: ChunkSeq::new[SlotBytes](),
             request: ChunkSeq::new[u8](),
             response,
+            transmit_stopped: false,
         },
     )
 }
@@ -462,12 +465,13 @@ fn guest_packet(
 
 impl VsockDevice {
     fn transmit(
-        inout self.{request, response, slots, state},
+        inout self.{request, response, slots, state, transmit_stopped},
         inout io: QueueIo,
         in table: Slice[u64],
         inout memory: Slice[u8],
     ) -> Result[(), DeviceFault] {
         if vsock_outbox_len(in self.state) >= VSOCK_OUTBOX_LIMIT {
+            self.transmit_stopped = true;
             return Result::Ok(());
         }
         loop {
@@ -488,6 +492,7 @@ impl VsockDevice {
                 Result::Err(fault) => return Result::Err(fault),
             }
             if full {
+                self.transmit_stopped = true;
                 break;
             }
         }
@@ -594,10 +599,20 @@ impl VirtioDevice for VsockDevice {
     fn reset(inout self) {
         vsock_reset(inout self.state);
         self.slots = ChunkSeq::new[SlotBytes]();
+        self.transmit_stopped = false;
     }
 
     fn take_config_change(inout self) -> bool {
         false
+    }
+
+    // Delivering replies makes room for the packets the transmit queue holds.
+    fn take_resumed(inout self) -> Option[u32] {
+        if self.transmit_stopped && vsock_outbox_len(in self.state) < VSOCK_OUTBOX_LIMIT {
+            self.transmit_stopped = false;
+            return Option::Some(widen_u32(VSOCK_TX_QUEUE));
+        }
+        Option::None
     }
 
     fn process(

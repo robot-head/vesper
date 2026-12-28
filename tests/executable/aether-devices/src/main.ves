@@ -86,6 +86,7 @@ use @vesper/aether-vsock::{
     VSOCK_OP_REQUEST,
     VSOCK_OP_RW,
     VSOCK_OP_SHUTDOWN,
+    VSOCK_OUTBOX_LIMIT,
     VSOCK_SEQ_EOM,
     VSOCK_SHUTDOWN_BOTH,
     VSOCK_TYPE_SEQPACKET,
@@ -125,6 +126,18 @@ const BAD_REFUSALS: u64 = 3;
 const BAD_BACKLOG: u64 = 4;
 const BAD_MESSAGES: u64 = 5;
 const BAD_GUEST_CLOSE: u64 = 6;
+const BAD_BURST: u64 = 7;
+// The vsock receive queue, its areas, and the packets sent past a full reply
+// queue.
+const RX_QUEUE: u32 = 0;
+const RX_DESC_AT: u64 = 20480;
+const RX_AVAIL_AT: u64 = 24576;
+const RX_USED_AT: u64 = 28672;
+const RX_BUFFER_AT: u64 = 32768;
+const RX_BUFFER_BYTES: u32 = 128;
+const DESC_FLAGS_AT: u64 = 12;
+const DESC_DEVICE_WRITES: u16 = 2;
+const PAST_THE_LIMIT: u64 = 2;
 // The byte `guest_close` sends before it closes, and the packets each of its
 // connections takes: the request, the byte and the shutdown.
 const CLOSING_BYTE: u8 = 77;
@@ -999,6 +1012,10 @@ impl VirtioDevice for Holder {
         false
     }
 
+    fn take_resumed(inout self) -> Option[u32] {
+        Option::None
+    }
+
     fn process(
         inout self,
         queue: u16,
@@ -1275,6 +1292,78 @@ fn guest_close() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
         && vsock_device_connection(in transport.device, messages) == Option::None
 }
 
+// Sets up queue `queue` of a vsock device over the areas given.
+fn set_queue(
+    inout transport: MmioTransport[VsockDevice],
+    inout machine: Machine,
+    queue: u32,
+    desc: u64,
+    driver: u64,
+    device: u64,
+) -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    register(inout transport, inout machine, REG_QUEUE_SEL, queue)
+        && register(inout transport, inout machine, REG_QUEUE_NUM, widen_u32(HOLDER_QUEUE))
+        && register(inout transport, inout machine, REG_QUEUE_DESC, wrapping_u32(desc))
+        && register(inout transport, inout machine, REG_QUEUE_DRIVER, wrapping_u32(driver))
+        && register(inout transport, inout machine, REG_QUEUE_DEVICE, wrapping_u32(device))
+        && register(inout transport, inout machine, REG_QUEUE_READY, 1)
+}
+
+// The used ring index of the queue whose used ring is at `ring`.
+fn used_index(in machine: Machine, ring: u64) -> u64 {
+    widen_u64(machine.memory.try_read_u16_le(ring +% AVAIL_IDX_AT).unwrap_or(0))
+}
+
+// Makes one receive buffer available: ring entry 0 is descriptor 0.
+fn post_reply_buffer(inout machine: Machine) {
+    let mut memory = machine.memory.as_slice_mut();
+    let _ = memory.try_write_u64_le(RX_DESC_AT, RX_BUFFER_AT);
+    let _ = memory.try_write_u32_le(RX_DESC_AT +% DESC_LEN_AT, RX_BUFFER_BYTES);
+    let _ = memory.try_write_u16_le(RX_DESC_AT +% DESC_FLAGS_AT, DESC_DEVICE_WRITES);
+    let _ = memory.try_write_u16_le(RX_AVAIL_AT +% AVAIL_IDX_AT, 1);
+}
+
+// A burst that fills the reply queue stops the transmit queue, and delivering
+// a reply starts it again without another notification.
+fn burst_resumes() -> bool eff [Ffi[StdCpu], Ffi[StdFs]] {
+    let mut machine = match new_machine() {
+        Option::Some(machine) => machine,
+        Option::None => return false,
+    };
+    // Nothing listens, so every connection request is answered with a reset.
+    let device = match vsock_device(GUEST_CID) {
+        Result::Ok(device) => device,
+        Result::Err(_) => return false,
+    };
+    let mut transport = mmio_transport(sink device, 1, limits(), 0);
+    let ready = register(inout transport, inout machine, REG_STATUS, DRIVER_FOUND)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, SEQPACKET_FEATURE)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES_SEL, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_DRIVER_FEATURES, FEATURE_HIGH_WORD)
+        && register(inout transport, inout machine, REG_STATUS, FEATURES_OK)
+        && set_queue(inout transport, inout machine, TX_QUEUE, DESC_AT, AVAIL_AT, USED_AT)
+        && set_queue(inout transport, inout machine, RX_QUEUE, RX_DESC_AT, RX_AVAIL_AT, RX_USED_AT)
+        && register(inout transport, inout machine, REG_STATUS, DRIVER_OK);
+    if !ready {
+        return false;
+    }
+    let packets = VSOCK_OUTBOX_LIMIT +% PAST_THE_LIMIT;
+    for number in 0..packets {
+        send_packet(inout machine, number, Option::None);
+        if !register(inout transport, inout machine, REG_QUEUE_NOTIFY, TX_QUEUE) {
+            return false;
+        }
+    }
+    if used_index(in machine, USED_AT) != VSOCK_OUTBOX_LIMIT {
+        return false;
+    }
+    post_reply_buffer(inout machine);
+    // Room for one reply lets one more packet in.
+    register(inout transport, inout machine, REG_QUEUE_NOTIFY, RX_QUEUE)
+        && used_index(in machine, RX_USED_AT) == 1
+        && used_index(in machine, USED_AT) == VSOCK_OUTBOX_LIMIT +% 1
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     let repo = match var(in REPO_VARIABLE) {
         Option::Some(repo) => repo,
@@ -1308,6 +1397,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdCpu]] {
     }
     if !guest_close() {
         return BAD_GUEST_CLOSE;
+    }
+    if !burst_resumes() {
+        return BAD_BURST;
     }
     0
 }
