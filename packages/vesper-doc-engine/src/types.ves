@@ -40,6 +40,11 @@ const MAX_NAME_BYTES: u64 = 1024;
 const WORD_BYTES: u64 = 8;
 const WIDE_BYTES: u64 = 16;
 const MIN_LAYOUT_BYTES: u64 = 8;
+// A field's size follows at most this many nested types and visits at most
+// this many; past either, the size is not known. The checker accepts types
+// that contain themselves, and a chain of structs can double at each step.
+const MAX_LAYOUT_DEPTH: u64 = 48;
+const MAX_LAYOUT_VISITS: u64 = 65536;
 // Ends each interned name.
 const NAME_END: u8 = 0;
 
@@ -101,9 +106,20 @@ fn scalar_bytes(in name: Str) -> u64 {
     WORD_BYTES
 }
 
-// The bytes a field of this type takes, or 0 when that is not known here.
-// Surface expansion has already bounded nested products and rejected cycles.
+// The bytes a field of type `t` takes, 0 when that is not known.
 fn field_bytes(in a: Ast, t: u32) -> u64 {
+    let mut visits = MAX_LAYOUT_VISITS;
+    let bytes = type_bytes(in a, t, 0, inout visits);
+    if visits == 0 { 0 } else { bytes }
+}
+
+// `field_bytes` within a budget, which is left at 0 once it is exceeded.
+fn type_bytes(in a: Ast, t: u32, depth: u64, inout visits: u64) -> u64 {
+    if depth > MAX_LAYOUT_DEPTH || visits <= 1 {
+        visits = 0;
+        return 0;
+    }
+    visits = visits -% 1;
     let n = type_at(in a, t);
     if n.kind == TYPE_FUNCTION {
         return WORD_BYTES;
@@ -111,7 +127,8 @@ fn field_bytes(in a: Ast, t: u32) -> u64 {
     if n.kind == TYPE_TUPLE {
         let mut bytes: u64 = 0;
         for j in 0..list_len(in a, n.a) {
-            let part = field_bytes(in a, list_at(in a, n.a, j));
+            let at = list_at(in a, n.a, j);
+            let part = type_bytes(in a, at, depth +% 1, inout visits);
             if part == 0 {
                 return 0;
             }
@@ -141,8 +158,8 @@ fn field_bytes(in a: Ast, t: u32) -> u64 {
     if !is_scalar(in name.as_bytes()) {
         let nested = named_adt(in a, n.a);
         if nested != none() {
-            if list_len(in a, adt_node(in a, nested).generics) == 0 && sized(in a, nested) {
-                return layout_bytes(in a, nested);
+            if list_len(in a, adt_node(in a, nested).generics) == 0 {
+                return nominal_bytes(in a, nested, depth +% 1, inout visits);
             }
             return 0;
         }
@@ -157,17 +174,7 @@ fn field_bytes(in a: Ast, t: u32) -> u64 {
 // Whether every field of the type `id` has a known size, so that the type has
 // a layout.
 fn sized(in a: Ast, id: u32) -> bool {
-    let n = adt_node(in a, id);
-    for v in 0..list_len(in a, n.variants) {
-        let variant = variant_node(in a, list_at(in a, n.variants, v));
-        for i in 0..list_len(in a, variant.fields) {
-            let f = field_node(in a, list_at(in a, variant.fields, i));
-            if field_bytes(in a, f.ty) == 0 {
-                return false;
-            }
-        }
-    }
-    true
+    layout_bytes(in a, id) != 0
 }
 
 fn plain_variant(in a: Ast, v: u32, tiled: bool) -> bool {
@@ -263,6 +270,11 @@ fn first_offset(is_enum: bool) -> u64 {
 // The bytes of the whole layout: the greatest end of any variant, at least a
 // word.
 fn layout_bytes(in a: Ast, id: u32) -> u64 {
+    let mut visits = MAX_LAYOUT_VISITS;
+    nominal_bytes(in a, id, 0, inout visits)
+}
+
+fn nominal_bytes(in a: Ast, id: u32, depth: u64, inout visits: u64) -> u64 {
     let n = adt_node(in a, id);
     let mut size = MIN_LAYOUT_BYTES;
     for v in 0..list_len(in a, n.variants) {
@@ -270,7 +282,11 @@ fn layout_bytes(in a: Ast, id: u32) -> u64 {
         let mut offset = first_offset(n.is_enum);
         for i in 0..list_len(in a, variant.fields) {
             let f = field_node(in a, list_at(in a, variant.fields, i));
-            offset = offset +% field_bytes(in a, f.ty);
+            let bytes = type_bytes(in a, f.ty, depth, inout visits);
+            if bytes == 0 {
+                return 0;
+            }
+            offset = offset +% bytes;
         }
         if offset > size {
             size = offset;
