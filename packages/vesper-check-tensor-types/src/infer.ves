@@ -150,6 +150,7 @@ use self::codes::{
     EX_BREAK,
     EX_CALL,
     EX_CLOSURE,
+    EX_CONTINUE,
     EX_FIELD,
     EX_FOR,
     EX_HANDLE,
@@ -3185,6 +3186,9 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         let mut block_ty = state.unit;
         if node.b != NONE {
             block_ty = expr(inout state, inout ctx, in ast, node.b, expected);
+        } else if diverges(in ast, expr_id) {
+            // The block never ends, so it gives whatever is expected of it.
+            block_ty = state.unknown;
         }
         env_pop(inout ctx);
         return block_ty;
@@ -3303,14 +3307,28 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         return or_unknown(in state, result);
     }
     if kind == EX_LOOP {
+        let outer_want = ctx.loop_want;
+        let outer_result = ctx.loop_result;
+        ctx.loop_want = expected;
+        ctx.loop_result = NONE;
         let operand_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
-        return state.unknown;
+        let result = ctx.loop_result;
+        ctx.loop_want = outer_want;
+        ctx.loop_result = outer_result;
+        return tensor_or_unknown(in state, result);
     }
     if kind == EX_FOR {
         let element = expr(inout state, inout ctx, in ast, node.b, NONE);
         ctx.env_marks.push(ctx.env_names.len());
         pattern(inout state, inout ctx, in ast, node.a, element);
+        // A `break` in this body leaves this loop, and gives no value.
+        let outer_want = ctx.loop_want;
+        let outer_result = ctx.loop_result;
+        ctx.loop_want = NONE;
+        ctx.loop_result = NONE;
         let loop_body_ty = expr(inout state, inout ctx, in ast, node.c, NONE);
+        ctx.loop_want = outer_want;
+        ctx.loop_result = outer_result;
         env_pop(inout ctx);
         return state.unit;
     }
@@ -3329,7 +3347,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
     }
     if kind == EX_BREAK || kind == EX_RETURN {
         if node.a != NONE {
-            let value_ty = expr(inout state, inout ctx, in ast, node.a, NONE);
+            jump_value(inout state, inout ctx, in ast, node.a, kind == EX_RETURN);
         }
         return state.unknown;
     }
@@ -3348,7 +3366,10 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         }
         let declared_ret = scope_ty(inout state, in ctx, in ast, node.c);
         let ret_ty = or_unknown(in state, declared_ret);
+        let outer_return = ctx.return_ty;
+        ctx.return_ty = ret_ty;
         let closure_body_ty = expr(inout state, inout ctx, in ast, node.e, ret_ty);
+        ctx.return_ty = outer_return;
         expect_s(
             inout state,
             in ctx,
@@ -3386,6 +3407,7 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
             pattern(inout state, inout ctx, in ast, node.b, bound_ty);
         }
         let body_ty = expr(inout state, inout ctx, in ast, node.d, NONE);
+        let mut result = NONE;
         for i in 0..list_len(in ast, node.e) {
             let clause = clausen(in ast, list_at(in ast, node.e, i));
             ctx.env_marks.push(ctx.env_names.len());
@@ -3396,13 +3418,105 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
                 }
                 pattern(inout state, inout ctx, in ast, list_at(in ast, clause.pats, j), pat_ty);
             }
-            let clause_ty = expr(inout state, inout ctx, in ast, clause.body, NONE);
+            let mut want = expected;
+            if want == NONE {
+                want = tensor_or_unknown(in state, result);
+            }
+            let clause_ty = expr(inout state, inout ctx, in ast, clause.body, want);
             env_pop(inout ctx);
+            // Every clause gives the handler's result.
+            if has_tensor(in state, want) || has_tensor(in state, clause_ty) {
+                expect_s(
+                    inout state,
+                    in ctx,
+                    or_unknown(in state, want),
+                    clause_ty,
+                    widen_u64(expr_at(in ast, clause.body).start),
+                    widen_u64(expr_at(in ast, clause.body).end),
+                    in "handler result",
+                );
+                result = clause_ty;
+            }
         }
         env_pop(inout ctx);
-        return state.unknown;
+        return tensor_or_unknown(in state, result);
     }
     state.unknown
+}
+
+// The type of a `loop` or `handle` as far as tensor shapes go: what it gives
+// otherwise is the type checker's to say.
+fn tensor_or_unknown(in state: St, ty: u32) -> u32 {
+    if ty == NONE || !has_tensor(in state, ty) {
+        state.unknown
+    } else {
+        ty
+    }
+}
+
+// The value of a `return` (of the body or closure) or of a `break` (of the
+// loop), against what it has to be.
+fn jump_value(inout state: St, inout ctx: Cx, in ast: Ast, value: u32, returns: bool) {
+    let mut want = if returns {
+        ctx.return_ty
+    } else {
+        ctx.loop_want
+    };
+    if want == NONE && !returns {
+        want = ctx.loop_result;
+    }
+    let value_ty = expr(inout state, inout ctx, in ast, value, want);
+    let given = or_unknown(in state, want);
+    if has_tensor(in state, given) || has_tensor(in state, value_ty) {
+        let context = if returns {
+            "return value"
+        } else {
+            "break value"
+        };
+        expect_s(
+            inout state,
+            in ctx,
+            given,
+            value_ty,
+            widen_u64(expr_at(in ast, value).start),
+            widen_u64(expr_at(in ast, value).end),
+            in context,
+        );
+    }
+    if !returns && ctx.loop_result == NONE {
+        ctx.loop_result = value_ty;
+    }
+}
+
+// Whether no path through the expression `id` reaches its end: it returns,
+// breaks or continues first.
+fn diverges(in ast: Ast, id: u32) -> bool {
+    let node = expr_at(in ast, id);
+    if node.kind == EX_RETURN || node.kind == EX_BREAK || node.kind == EX_CONTINUE {
+        return true;
+    }
+    if node.kind == EX_BLOCK {
+        for i in 0..list_len(in ast, node.a) {
+            let stmt = stmtn(in ast, list_at(in ast, node.a, i));
+            if diverges(in ast, stmt.value) {
+                return true;
+            }
+        }
+        return node.b != NONE && diverges(in ast, node.b);
+    }
+    if node.kind == EX_IF {
+        return node.c != NONE && diverges(in ast, node.b) && diverges(in ast, node.c);
+    }
+    if node.kind == EX_MATCH {
+        let arms = list_len(in ast, node.b) >> 1;
+        for i in 0..arms {
+            if !diverges(in ast, list_at(in ast, node.b, inc(i *% PAIR))) {
+                return false;
+            }
+        }
+        return arms != 0;
+    }
+    false
 }
 
 // `check_body`: the function's obligations into `ctx.body_obs`.
@@ -3444,6 +3558,9 @@ fn check_body(inout state: St, inout ctx: Cx, in ast: Ast, fn_id: u32, row: u32)
     }
     if func.body != NONE {
         let ret_ty = u32_at(in ctx.sig_results, widen_u64(row));
+        ctx.return_ty = ret_ty;
+        ctx.loop_want = NONE;
+        ctx.loop_result = NONE;
         let body_ty = expr(inout state, inout ctx, in ast, func.body, ret_ty);
         let mut context = take_vector[u8](inout state.vectors.bytes);
         put(inout context, in "body of '");
