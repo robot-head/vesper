@@ -1,18 +1,9 @@
 // Replays data/isolation.golden against @vesper/isolation: every scenario runs and must give the
-// value on its line (see Loom.toml).
+// value on its line (see Loom.toml). A scenario that needs protection keys is skipped, and said
+// so, only when the kernel reports none for this processor.
+use @vesper-std/fs::{IoError, read, write_stderr};
 use @vesper/isolation::{
     ARCH,
-    c_close,
-    c_getpid,
-    c_kill,
-    exit_now,
-    int_outcome,
-    pipe2,
-    poke,
-    usleep,
-    write_word,
-};
-use @vesper/isolation::{
     CallError,
     ChildExit,
     Contained,
@@ -25,6 +16,9 @@ use @vesper/isolation::{
     Rights,
     add_region,
     all_granted,
+    c_close,
+    c_getpid,
+    c_kill,
     contain,
     copy_out,
     decode_reply,
@@ -32,7 +26,11 @@ use @vesper/isolation::{
     domain_key_raw,
     domain_new,
     domain_rights,
+    exit_now,
+    int_outcome,
     monotonic_nanos,
+    pipe2,
+    poke,
     probe,
     protected_call,
     read_register,
@@ -46,7 +44,9 @@ use @vesper/isolation::{
     run_child,
     send,
     send_frame,
+    usleep,
     with_revoked,
+    write_word,
 };
 
 // The result of a scenario that needs protection keys on a host without them.
@@ -75,6 +75,10 @@ const POKE_BYTES: u64 = 8;
 const PID_BYTES: u64 = 8;
 const EPROTO: u64 = 71;
 
+// The kernel's report of the processor, and the flags it names once protection keys are on.
+const CPU_REPORT: Str = "/proc/cpuinfo";
+const X86_KEYS_FLAG: Str = "ospke";
+const ARM_KEYS_FLAG: Str = "poe";
 const ASCII_HASH: u8 = 35;
 const ASCII_NEWLINE: u8 = 10;
 const ASCII_SPACE: u8 = 32;
@@ -395,9 +399,57 @@ fn available() -> bool eff [Ffi[isolation_sys]] {
     }
 }
 
+// Whether `flags` holds `flag` as a whole word.
+fn has_word(in flags: Slice[u8], in flag: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(flags.len(), 1) {
+        let byte = flags.try_get(i).unwrap_or(ASCII_SPACE);
+        if byte == ASCII_SPACE || byte == ASCII_NEWLINE {
+            if flags[start..i].eq(in flag) {
+                return true;
+            }
+            start = wrapping_add(i, 1);
+        }
+    }
+    false
+}
+
+// Whether this machine has protection keys that the kernel has turned on, read from the
+// kernel's own report and not from the library, so that a library that finds no key where
+// there is one fails.
+fn keys_supported() -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let flags = read(in CPU_REPORT);
+        has_word(in flags.as_slice(), in X86_KEYS_FLAG.as_bytes())
+            || has_word(in flags.as_slice(), in ARM_KEYS_FLAG.as_bytes())
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
+// The result of a scenario the library found no key for.
+fn without_keys() -> u64 eff [Ffi[StdFs]] {
+    if keys_supported() { 0 } else { SKIPPED }
+}
+
+fn note_skip() eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(
+            in "isolation: scenario skipped, this machine has no protection keys\n".as_bytes()
+        );
+    } with {
+        return _ => (),
+        raise(_, _) => (),
+    }
+}
+
 fn noop(r: Reporter, in unused: u64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {}
 
-fn scenario_unavailable() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_unavailable() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
+    if keys_supported() {
+        return if available() { 1 } else { 0 };
+    }
     if available() {
         return 1;
     }
@@ -435,9 +487,9 @@ fn some_id(r: Result[RegionId, DomainError]) -> RegionId {
     }
 }
 
-fn scenario_rights() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_rights() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
+        Result::Err(_) => without_keys(),
         Result::Ok(d) => {
             let mut d = d;
             let key = widen_u64(wrapping_u32(domain_key_raw(in d)));
@@ -492,13 +544,13 @@ fn scenario_rights() -> u64 eff [Ffi[isolation_sys]] {
     }
 }
 
-fn scenario_bounds() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_bounds() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
+        Result::Err(_) => without_keys(),
         Result::Ok(a) => match domain_new() {
             Result::Err(_) => {
                 domain_close(sink a);
-                SKIPPED
+                without_keys()
             },
             Result::Ok(b) => {
                 let mut a = a;
@@ -604,9 +656,9 @@ fn child_plain_write(r: Reporter, in c: Region)
     send(r, 7);
 }
 
-fn scenario_stray_write() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_stray_write() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
+        Result::Err(_) => without_keys(),
         Result::Ok(d) => {
             let mut d = d;
             let id = some_id(add_region(inout d, PAGE));
@@ -654,9 +706,9 @@ fn is_pk_fault(c: Contained) -> bool {
     }
 }
 
-fn scenario_read_revoked() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_read_revoked() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
+        Result::Err(_) => without_keys(),
         Result::Ok(d) => {
             let mut d = d;
             let id = some_id(add_region(inout d, 8));
@@ -724,9 +776,9 @@ fn legacy_stray(in base: u64) -> ChunkSeq[u8]
     pattern(1)
 }
 
-fn scenario_protected_call() -> u64 eff [Ffi[isolation_sys]] {
+fn scenario_protected_call() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     match domain_new() {
-        Result::Err(_) => SKIPPED,
+        Result::Err(_) => without_keys(),
         Result::Ok(d) => {
             let mut d = d;
             let id = some_id(add_region(inout d, PAGE));
@@ -918,7 +970,7 @@ fn scenario_clock() -> u64 eff [Ffi[isolation_sys]] {
 
 // --- the golden ---
 
-fn scenario(n: u64) -> u64 eff [Ffi[isolation_sys]] {
+fn scenario(n: u64) -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     if n == 1 {
         return scenario_pid();
     }
@@ -1022,7 +1074,7 @@ fn line_end(in text: Slice[u8], at: u64) -> u64 {
 }
 
 // Run every scenario of the golden: how many gave another value than its line says.
-fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys]] {
+fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys], Ffi[StdFs]] {
     let mut wrong: u64 = 0;
     let mut rows: u64 = 0;
     let mut at: u64 = 0;
@@ -1037,7 +1089,9 @@ fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys]] {
             let (expected, _) = number(in text, wrapping_add(after, 1));
             let got = scenario(n);
             rows = wrapping_add(rows, 1);
-            if got != SKIPPED && got != expected {
+            if got == SKIPPED {
+                note_skip();
+            } else if got != expected {
                 wrong = wrapping_add(wrong, 1);
             }
         }
@@ -1046,7 +1100,7 @@ fn mismatches(in text: Slice[u8]) -> (u64, u64) eff [Ffi[isolation_sys]] {
     (wrong, rows)
 }
 
-pub fn main() -> u64 eff [Ffi[isolation_sys]] {
+pub fn main() -> u64 eff [Ffi[isolation_sys], Ffi[StdFs]] {
     let text = golden().as_bytes();
     let (wrong, rows) = mismatches(in text);
     if rows < LEAST_SCENARIOS {
