@@ -1,7 +1,7 @@
 // What the host functions share, in C memory because a callback that
 // Wasmtime keeps gets only a word: the tenant that is running, the trap the
 // last host function raised, the resource and lend tables and the rejections.
-use @vesper/nexus::{BLOB_SLOT_WORDS, PluginRejection};
+use @vesper/nexus::{BLOB_SLOT_WORDS, Free, PluginRejection, Row, blob_image_put, blob_image_slot};
 use @vesper/wasmtime::{allocate, word_at, write_word};
 
 const TENANT_AT: u64 = 0;
@@ -11,7 +11,11 @@ const REJECTED_AT: u64 = 3;
 // How many slots of each table, from the first, have ever held anything.
 const RESOURCES_USED_AT: u64 = 4;
 const LENDS_USED_AT: u64 = 5;
-const TABLES_AT: u64 = 6;
+// How many slots each table has vacated and can fill again. Each table keeps
+// their indices in a stack, the slot vacated last on top.
+const RESOURCES_VACATED_AT: u64 = 6;
+const LENDS_VACATED_AT: u64 = 7;
+const TABLES_AT: u64 = 8;
 const REJECTION_WORDS: u64 = 5;
 // The rejections kept until they are taken; later ones are only counted.
 pub const MAX_REJECTIONS: u64 = 4096;
@@ -33,14 +37,20 @@ fn table_words(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     read(state, CAPACITY_AT) *% BLOB_SLOT_WORDS
 }
 
-fn rejections_at(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+// The resource table, the lend table and their two stacks come in that order.
+fn stacks_at(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
     TABLES_AT +% table_words(state) *% 2
+}
+
+fn rejections_at(state: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
+    stacks_at(state) +% read(state, CAPACITY_AT) *% 2
 }
 
 // A state with `capacity` resources and as many lends, or 0 when C has no
 // memory for it.
 pub fn new_state(capacity: u64) -> u64 eff [Ffi[WasmtimeMemory]] {
-    let words = TABLES_AT +% capacity *% BLOB_SLOT_WORDS *% 2 +% MAX_REJECTIONS *% REJECTION_WORDS;
+    let tables = capacity *% (BLOB_SLOT_WORDS +% 1) *% 2;
+    let words = TABLES_AT +% tables +% MAX_REJECTIONS *% REJECTION_WORDS;
     let state = allocate(words, WORD_STRIDE);
     if state != 0 {
         write(state, CAPACITY_AT, capacity);
@@ -66,54 +76,122 @@ pub fn record_trap(state: u64, status: u64) eff [Ffi[WasmtimeMemory]] {
     write(state, TRAP_AT, status);
 }
 
-// The words of the used slots and of one unused slot, if any is left. The
-// table rules answer for that prefix as for the whole table, so a host call
-// costs by how much of its table has been used, not by its capacity.
-fn copy_table(state: u64, start: u64, used_at: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    let used = read(state, used_at);
-    let capacity = read(state, CAPACITY_AT);
-    let slots = if used < capacity { used +% 1 } else { capacity };
-    let count = slots *% BLOB_SLOT_WORDS;
-    let mut words = ChunkSeq::with_capacity[u64](count);
-    for i in 0..count {
-        words.push(read(state, start +% i));
+// Where one of the two tables and what goes with it sit.
+pub copy struct Table {
+    slots: u64,
+    stack: u64,
+    used_at: u64,
+    vacated_at: u64,
+}
+
+pub fn resource_table(state: u64) -> Table eff [Ffi[WasmtimeMemory]] {
+    Table {
+        slots: TABLES_AT,
+        stack: stacks_at(state),
+        used_at: RESOURCES_USED_AT,
+        vacated_at: RESOURCES_VACATED_AT,
+    }
+}
+
+pub fn lend_table(state: u64) -> Table eff [Ffi[WasmtimeMemory]] {
+    Table {
+        slots: TABLES_AT +% table_words(state),
+        stack: stacks_at(state) +% read(state, CAPACITY_AT),
+        used_at: LENDS_USED_AT,
+        vacated_at: LENDS_VACATED_AT,
+    }
+}
+
+// The slot an insert into `table` takes next, the one vacated last or else the
+// first that was never used, and the release order of the one vacated last.
+pub fn next_free(state: u64, table: Table) -> Free eff [Ffi[WasmtimeMemory]] {
+    let vacated = read(state, table.vacated_at);
+    if vacated == 0 {
+        return Free { index: read(state, table.used_at), order: 0 };
+    }
+    let index = read(state, table.stack +% vacated -% 1);
+    let empty = Free { index: 0, order: 0 };
+    // A vacant slot holds its release order as its value.
+    Free { index, order: load_row(state, table, index, empty).slot.value }
+}
+
+// A vacant slot's words, to fill from C memory or from a table.
+fn blank_words() -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::with_capacity[u64](BLOB_SLOT_WORDS);
+    for _ in 0..BLOB_SLOT_WORDS {
+        words.push(0);
     }
     words
 }
 
-// Writes the words of `table` that differ from the ones in memory, and counts
-// the unused slot as used once an operation has taken it.
-fn put_table(state: u64, start: u64, used_at: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
-    let used = read(state, used_at);
-    let spare = used *% BLOB_SLOT_WORDS;
-    for i in spare..table.len() {
-        if table.try_get(i).unwrap_or(0) != 0 {
-            write(state, used_at, used +% 1);
+// Slot `index` of `table`, absent when the table has no such slot.
+pub fn load_row(state: u64, table: Table, index: u64, free: Free) -> Row eff [Ffi[WasmtimeMemory]] {
+    let present = index < read(state, CAPACITY_AT);
+    let mut words = blank_words();
+    if present {
+        let start = table.slots +% index *% BLOB_SLOT_WORDS;
+        for i in 0..BLOB_SLOT_WORDS {
+            words.try_set(i, read(state, start +% i));
         }
     }
-    for i in 0..table.len() {
-        if let Option::Some(word) = table.try_get(i) {
-            if word != read(state, start +% i) {
-                write(state, start +% i, word);
-            }
+    Row { index, present, slot: blob_image_slot(in words.as_slice()), free }
+}
+
+// Writes back the row an operation read as `before`, and keeps count of the
+// slot it filled or vacated.
+pub fn put_row(state: u64, table: Table, before: Row, after: Row) eff [Ffi[WasmtimeMemory]] {
+    if !after.present {
+        return;
+    }
+    let start = table.slots +% after.index *% BLOB_SLOT_WORDS;
+    let mut words = blank_words();
+    blob_image_put(after.slot, inout words.as_slice_mut());
+    for i in 0..BLOB_SLOT_WORDS {
+        let word = words.try_get(i).unwrap_or(0);
+        if word != read(state, start +% i) {
+            write(state, start +% i, word);
         }
+    }
+    let vacated = read(state, table.vacated_at);
+    if after.slot.live && !before.slot.live {
+        // An insert takes the top of the stack when it has one.
+        if vacated == 0 {
+            write(state, table.used_at, after.index +% 1);
+        } else {
+            write(state, table.vacated_at, vacated -% 1);
+        }
+    }
+    if before.slot.live && !after.slot.live && !after.slot.retired {
+        write(state, table.stack +% vacated, after.index);
+        write(state, table.vacated_at, vacated +% 1);
     }
 }
 
-pub fn resources(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    copy_table(state, TABLES_AT, RESOURCES_USED_AT)
+// The words of the slots of `table` that have ever been used, for a teardown
+// or a count, which visit them all.
+pub fn used_slots(state: u64, table: Table) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
+    let count = read(state, table.used_at) *% BLOB_SLOT_WORDS;
+    let mut words = ChunkSeq::with_capacity[u64](count);
+    for i in 0..count {
+        words.push(read(state, table.slots +% i));
+    }
+    words
 }
 
-pub fn lends(state: u64) -> ChunkSeq[u64] eff [Ffi[WasmtimeMemory]] {
-    copy_table(state, TABLES_AT +% table_words(state), LENDS_USED_AT)
-}
-
-pub fn put_resources(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
-    put_table(state, TABLES_AT, RESOURCES_USED_AT, in table);
-}
-
-pub fn put_lends(state: u64, in table: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
-    put_table(state, TABLES_AT +% table_words(state), LENDS_USED_AT, in table);
+// Writes back what `used_slots` answered, vacating in index order as
+// `blob_image_reclaim` does.
+pub fn put_used_slots(state: u64, table: Table, in words: Slice[u64]) eff [Ffi[WasmtimeMemory]] {
+    let empty = Free { index: 0, order: 0 };
+    for index in 0..(words.len() / BLOB_SLOT_WORDS) {
+        let mut slot = blank_words();
+        for i in 0..BLOB_SLOT_WORDS {
+            slot.try_set(i, words.try_get(index *% BLOB_SLOT_WORDS +% i).unwrap_or(0));
+        }
+        let before = load_row(state, table, index, empty);
+        let mut after = before;
+        after.slot = blob_image_slot(in slot.as_slice());
+        put_row(state, table, before, after);
+    }
 }
 
 pub fn record_rejection(state: u64, in found: PluginRejection) eff [Ffi[WasmtimeMemory]] {
