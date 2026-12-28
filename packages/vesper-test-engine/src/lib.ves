@@ -68,7 +68,7 @@ use @vesper/driver-front::load::{GraphRead, SourceOverlay, package_display, read
 use @vesper/exe-builder::jit_check::{assembly_test_program, compile_test_imports};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/place-ir-lower::lower::L;
-use @vesper/run-host::{add_assembly, bind_externs, jit_host_new};
+use @vesper/run-host::{HostState, add_assembly, bind_externs, jit_host_new};
 use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
 use @vesper/test-runner::fingerprint::source_digest;
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases, function_of};
@@ -950,10 +950,53 @@ fn object_step(
     )
 }
 
-// The tests of one source: a standalone file, or a module of a loaded
-// package. `display` is the name its report shows. The loader expanded the
-// sugar of a package's file when `origins` holds the map from `original_text`
-// back to `written`, the file as written.
+// Gives `host` the assembly a package's tests call: each `.vasm` source, and
+// the assembly imports compiled from the checked module. Answers the step's
+// result when the file stops here.
+fn load_assembly(
+    inout host: HostState,
+    in session: HostSession,
+    in joined: Str,
+    in merged: Ast,
+    in display: Slice[u8],
+    total: u64,
+) -> Option[FileStep] eff [Ffi[CodegenProgress]] {
+    let triple = dh_assembly_target(in session);
+    for i in 0..session.asm_sources.len() {
+        if let Option::Some(body) = session.asm_sources.try_get(i) {
+            add_assembly(inout host, in triple.as_bytes(), in body.as_slice());
+        }
+    }
+    if !session.asm_imports.functions.is_empty() {
+        // Native projection consumes some of the type facts that the
+        // evaluator uses. Lower both from the same checked module.
+        let native = match lowered_program_of(in joined, in merged) {
+            Option::Some(l) => l,
+            Option::None => match lowered_package_pass(in joined, in merged) {
+                Option::Some((l, _)) => l,
+                Option::None =>
+                    return Option::Some(step_declined("the test's assembly imports do not lower")),
+            },
+        };
+        let mut imports = session.asm_imports.declarations();
+        let (ok, reason) = compile_test_imports(
+            assembly_test_program(sink native),
+            in triple.as_bytes(),
+            inout imports,
+        );
+        if !ok {
+            return Option::Some(
+                FileStep::StepReported(file_error(in display, sink reason), total),
+            );
+        }
+        bind_externs(inout host, sink imports);
+    }
+    Option::None
+}
+
+// The host is owned here and lent to `file_step_on`: a host local in a
+// function that large takes the Stage 2 exe builder over 10 GiB more memory,
+// to compile its drop at every return.
 fn file_step(
     in o: Options,
     in display: Slice[u8],
@@ -968,6 +1011,42 @@ fn file_step(
     in package_root: Slice[u8],
     // The package's files that declare `expect_error` tests.
     in negative_sources: Slice[NegativeFile],
+) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut host = jit_host_new();
+    file_step_on(
+        in o,
+        in display,
+        in original_text,
+        in written,
+        in origins,
+        packaged,
+        in session,
+        in entry_prefix,
+        in package_root,
+        in negative_sources,
+        inout host,
+    )
+}
+
+// The tests of one source: a standalone file, or a module of a loaded
+// package. `display` is the name its report shows. The loader expanded the
+// sugar of a package's file when `origins` holds the map from `original_text`
+// back to `written`, the file as written.
+fn file_step_on(
+    in o: Options,
+    in display: Slice[u8],
+    in original_text: Str,
+    in written: Str,
+    in origins: Slice[u64],
+    packaged: bool,
+    in session: HostSession,
+    in entry_prefix: Slice[u8],
+    // The package the source belongs to, or empty: a test the evaluator
+    // cannot run is built from it (native.ves).
+    in package_root: Slice[u8],
+    // The package's files that declare `expect_error` tests.
+    in negative_sources: Slice[NegativeFile],
+    inout host: HostState,
 ) -> FileStep eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
     let original = if origins.is_empty() {
         original_text.as_bytes()
@@ -1234,7 +1313,6 @@ fn file_step(
         verdicts.dir.extend(in o.cache_dir.as_slice());
         verdicts.declarations = source_digest(text.as_bytes());
     }
-    let mut host = jit_host_new();
     let mut program = if packaged {
         // `package_errors` checked the assembled modules.
         joined = match dh_session_text(in session) {
@@ -1254,33 +1332,15 @@ fn file_step(
         };
         // No tensor lowering runs on a package.
         lower_wire_fields(inout merged);
-        let triple = dh_assembly_target(in session);
-        for i in 0..session.asm_sources.len() {
-            if let Option::Some(body) = session.asm_sources.try_get(i) {
-                add_assembly(inout host, in triple.as_bytes(), in body.as_slice());
-            }
-        }
-        if !session.asm_imports.functions.is_empty() {
-            // Native projection consumes some of the type facts that the
-            // evaluator uses. Lower both from the same checked module.
-            let native = match lowered_program_of(in joined.as_str(), in merged) {
-                Option::Some(l) => l,
-                Option::None => match lowered_package_pass(in joined.as_str(), in merged) {
-                    Option::Some((l, _)) => l,
-                    Option::None =>
-                        return step_declined("the test's assembly imports do not lower"),
-                },
-            };
-            let mut imports = session.asm_imports.declarations();
-            let (ok, reason) = compile_test_imports(
-                assembly_test_program(sink native),
-                in triple.as_bytes(),
-                inout imports,
-            );
-            if !ok {
-                return FileStep::StepReported(file_error(in display, sink reason), total);
-            }
-            bind_externs(inout host, sink imports);
+        if let Option::Some(stopped) = load_assembly(
+            inout host,
+            in session,
+            in joined.as_str(),
+            in merged,
+            in display,
+            total,
+        ) {
+            return stopped;
         }
         match lowered_program_of(in joined.as_str(), in merged) {
             Option::Some(l) => l,
