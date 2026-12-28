@@ -704,11 +704,17 @@ test('debugger scopes, types and fails like the compiler', () => {
     ['fn f(v: u16, c: u64) -> u16 { handle Fail[ArithOverflow] in { v << c } with { return r => r, raise(_e, _) => 7 } } fn main() -> u64 { widen_u64(f(1, 16)) }', '7'],
     ['fn f(x: f32) -> bool { x + 1.0 == x } fn main() -> bool { let b: f32 = 16777216.0; f(b) }', 'true'],
     ['fn half(x: i64) -> Result[i64, i64] { if x == 0 { Err(42) } else { Ok(x) } } fn main() -> i64 { handle Fail[i64] in { half(0)? } with { return v => v, raise(e, _) => e } }', '42'],
+    ['fn main() -> i64 { let x = 1; let f = { let x = 2; || x }; f() }', '2'],
+    ['fn main() -> i64 { let mut x = 1; let f = || x; x = 5; f() }', '1'],
+    ['fn main() -> i64 { let x = 1; let f = || x; let x = 2; f() +% x *% 100 }', '201'],
+    ['fn main() -> i64 { handle Fail[Option[i64]] in { Fail::raise(Option::Some(1)) } with { return v => v, raise(e, _) => 42 } }', '42'],
   ];
   for (const [program, expected] of cases) {
     assert.equal(traceProgram(program).output, expected, program);
   }
   assert(sameResult('Some(1)', 'Option::Some(1)'));
+  assert(!sameResult('"a b"', '"ab"'));
+  assert(!sameResult('"Foo::Bar"', '"Bar"'));
   assert(sameResult('()', ''));
   assert(!sameResult('2', '1'));
 });

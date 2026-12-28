@@ -156,6 +156,22 @@ export class Tracer {
     };
   }
 
+  // What a closure captures: the bindings in scope, which later `let`s and the
+  // end of the block leave alone. A closure passed straight to a call shares
+  // them, so its writes reach the caller.
+  captureFrame(frame) {
+    if (!frame) return null;
+    const bindings = new Map(frame.bindings);
+    return { ...frame, bindings, parentFrame: this.captureFrame(frame.parentFrame) };
+  }
+
+  // A closure bound to a local owns its captures: their values as they are now.
+  ownCaptures(frame) {
+    for (let cur = frame; cur; cur = cur.parentFrame) {
+      for (const [name, binding] of cur.bindings) cur.bindings.set(name, { ...binding });
+    }
+  }
+
   findBinding(frame, name) {
     let cur = frame;
     while (cur) {
@@ -542,6 +558,7 @@ export class Tracer {
       if (st.isGhost) this.recording = true;
       const rhs = this.evalArgValue(st.init, frame, 'sink');
       this.recording = prevRec;
+      if (st.init.kind === 'closure') this.ownCaptures(rhs.parentFrame);
       const matched = new Map();
       if (!this.matchPattern(st.pat, rhs, matched)) {
         if (st.elseBlock) return this.execBlock(st.elseBlock, frame);
@@ -839,7 +856,7 @@ export class Tracer {
           tag: 'closure',
           params: expr.params,
           body: expr.body,
-          parentFrame: frame,
+          parentFrame: this.captureFrame(frame),
           line: expr.line,
         };
       }
@@ -1434,7 +1451,8 @@ export class Tracer {
   // `Fail[E]` handles only an `E`, where the raised value names its type.
   handlesFailure(handler, raised) {
     if (raised?.tag !== 'enum' || !handler.failTypes.length) return true;
-    return handler.failTypes.includes(raised.enumName);
+    // A handler names the type with its arguments, a value only the enum.
+    return handler.failTypes.some(type => type.split('[')[0].split('::').pop() === raised.enumName);
   }
 
   matchesHandler(handler, effectName, opName, label, args = []) {
@@ -1598,8 +1616,15 @@ export class Tracer {
 
 // Whether the debugger's final value is the compiler's. The two print enum
 // variants and the unit value differently.
+// String and character literals, which compare byte for byte.
+const QUOTED_LITERAL = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/;
+
 export function sameResult(traced, compiled) {
-  const plain = text => String(text).replace(/\b[A-Za-z_]\w*::/g, '').replace(/\s+|^\(\)$/g, '');
+  // `split` puts the quoted literals at the odd positions.
+  const plain = text => String(text).split(QUOTED_LITERAL)
+    .map((part, i) => (i % 2 ? part : part.replace(/\b[A-Za-z_]\w*::/g, '').replace(/\s+/g, '')))
+    .join('')
+    .replace(/^\(\)$/, '');
   return plain(traced) === plain(compiled);
 }
 
