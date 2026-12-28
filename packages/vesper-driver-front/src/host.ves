@@ -87,6 +87,7 @@ use @vesper/check-lower-input::{
     tensor_diagnostics_debug,
     tensor_module_of,
 };
+use @vesper/check-lower-input::wire::before_optimization;
 use @vesper/cli-commands::DECLINE_WHY_VARIABLE;
 use @vesper/driver::{
     Args,
@@ -106,6 +107,7 @@ use @vesper/driver::triple::vsys_target_abi;
 use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower, decline_name};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
+use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
@@ -318,6 +320,8 @@ pub struct HostSession {
     // The loaded package carries `.vsys` libraries.
     vsys: bool,
     vsys_target: u64,
+    pub asm_sources: ChunkSeq[ChunkSeq[u8]],
+    pub asm_imports: AssemblyImports,
     // The command, and whether an option this host does not answer for a
     // package with `.vsys` libraries (`exclusive`) was given.
     command: u32,
@@ -374,6 +378,8 @@ pub fn host_session_new() -> HostSession {
         fuel: 0,
         vsys: false,
         vsys_target: VSYS_REFERENCE_TARGET,
+        asm_sources: ChunkSeq::new[ChunkSeq[u8]](),
+        asm_imports: no_imports(),
         command: 0,
         native: false,
         exclusive: false,
@@ -1321,6 +1327,7 @@ fn lowering_parse(
     } else {
         parsed
     };
+    let parsed = before_optimization(in text, sink parsed)?;
     if !has_generator(in parsed) {
         return Option::Some((parsed, false));
     }
@@ -3877,8 +3884,8 @@ const WORD_SHIFT_STEP: u32 = 8;
 const WORD_SHIFT_END: u32 = 64;
 // The link mode a static library's descriptor records.
 const LINK_STATIC: Str = "static";
-// The link of a `.vasm` file's library.
-const LINK_ASSEMBLY: Str = "asm";
+// The link mode an assembly library's descriptor records.
+const LINK_ASM: Str = "asm";
 
 // `bytes` as a length word and its bytes packed little-endian into words.
 fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
@@ -3905,9 +3912,15 @@ fn push_text_words(inout words: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
 pub struct VsysLibrary {
     name: ChunkSeq[u8],
     words: ChunkSeq[u64],
-    // Linked statically or assembled from `.vasm`: only `vesper build` links
-    // it, so the evaluator's host must not stand in.
-    built_only: bool,
+    // Linked statically: its objects come from a package, which only
+    // `vesper build` links, so the evaluator's host must not stand in.
+    statically: bool,
+    // Assembled from `.vasm`: the host loads its routines where it can.
+    assembly: bool,
+}
+
+pub fn dh_assembly_target(in s: HostSession) -> Str {
+    target_triple(s.vsys_target)
 }
 
 // The `.vsys` libraries of the session's package and its dependencies, for
@@ -3921,14 +3934,14 @@ pub fn dh_vsys_libraries(in s: HostSession) -> Option[ChunkSeq[VsysLibrary]] {
     for descriptor in descriptors.as_slice() {
         let facts = descriptor_facts(in descriptor.as_slice())?;
         let linked = facts.link.as_slice();
-        let built_only = linked.eq(in LINK_STATIC.as_bytes())
-            || linked.eq(in LINK_ASSEMBLY.as_bytes());
+        let statically = linked.eq(in LINK_STATIC.as_bytes());
         let mut name = ChunkSeq::new[u8]();
         name.extend(in facts.name.as_slice());
         let mut words = ChunkSeq::new[u64]();
         words.push(LIBRARY_HANDLER_DIRECT);
         push_text_words(inout words, in descriptor);
-        libraries.push(VsysLibrary { name, words, built_only });
+        let assembly = linked.eq(in LINK_ASM.as_bytes());
+        libraries.push(VsysLibrary { name, words, statically, assembly });
     }
     Option::Some(libraries)
 }

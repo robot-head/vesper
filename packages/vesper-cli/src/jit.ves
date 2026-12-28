@@ -1,4 +1,4 @@
-use @vesper/exe-builder::jit_check::verify_jit_entry;
+use @vesper/exe-builder::jit_check::{Imports, no_imports, verify_jit_entry};
 // Package counterpart of the source-file JIT. Keep the package loader's
 // module resolution and independent optimizer flags, then execute the
 // selected entry in-process on the checked IR. Native verification can
@@ -9,7 +9,7 @@ use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
 use @vesper/export-build::target_os;
 use @vesper/export-build::calls_input::{element_view_spans, stage2_lower_jit_entry};
 use @vesper/run::{RUN_DECLINED, RUN_OK, RunOutput, evaluate};
-use @vesper/run-host::{add_search_dir, jit_host_new};
+use @vesper/run-host::{add_assembly, add_search_dir, bind_externs, jit_host_new};
 use @vesper/run-input::{
     ENTRY_MISSING,
     checked_ir_bytes,
@@ -62,9 +62,19 @@ test {
     }
 }
 
-fn run_imports(in program: Slice[u8], in libraries: Slice[u64], in options: Options) -> RunOutput
-    eff [Ffi[RunHost]] {
+fn run_imports(
+    in program: Slice[u8],
+    in libraries: Slice[u64],
+    in assembly: Slice[ChunkSeq[u8]],
+    sink bindings: Imports,
+    in triple: Slice[u8],
+    in options: Options,
+) -> RunOutput eff [Ffi[RunHost]] {
     let mut host = jit_host_new();
+    bind_externs(inout host, sink bindings);
+    for body in assembly {
+        add_assembly(inout host, in triple, in body.as_slice());
+    }
     for i in 0..item_count(in options) {
         if options.item_kind.try_get(i) == Option::Some(list_link_search()) {
             let start = options.item_start.try_get(i).unwrap_or(0);
@@ -86,9 +96,11 @@ pub fn jit_package(
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]] {
     let os = target_os(in triple);
     let mut err = ChunkSeq::new[u8]();
+    let mut externs = no_imports();
     let mut imports = JitImports {
         effects: ChunkSeq::new[u32](),
         libraries: ChunkSeq::new[u64](),
+        assembly: ChunkSeq::new[ChunkSeq[u8]](),
     };
     let mut lw = match stage2_lower_jit_entry(
         in root,
@@ -97,6 +109,8 @@ pub fn jit_package(
         ast_optimize,
         inout imports.effects,
         inout imports.libraries,
+        inout imports.assembly,
+        inout externs,
         inout err,
     ) {
         Option::Some(lw) => lw,
@@ -150,6 +164,7 @@ pub fn jit_package(
         in triple,
         in entry,
         optimize,
+        inout externs,
     );
     if !verified {
         return (false, diagnostic);
@@ -158,6 +173,9 @@ pub fn jit_package(
         let answer = run_imports(
             in program.as_slice(),
             in imports.libraries.as_slice(),
+            in imports.assembly.as_slice(),
+            sink externs,
+            in triple,
             in options,
         );
         if answer.status != RUN_OK {
@@ -178,6 +196,7 @@ pub fn jit_package(
 struct JitImports {
     effects: ChunkSeq[u32],
     libraries: ChunkSeq[u64],
+    assembly: ChunkSeq[ChunkSeq[u8]],
 }
 
 fn bind_objects(

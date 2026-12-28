@@ -86,7 +86,8 @@ use @vesper/front::lex::{
     token_kind,
     token_start,
 };
-use @vesper/vasm::{Lowered, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::{Lowered, assemble_file, check_wire, lower, module_files, wire_modules};
+use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper/verify-source::boolean_contract::{
     Preparation,
@@ -294,6 +295,8 @@ struct Ld {
     // `.vsys` libraries: package (start, end), display (start, end), text
     // (start, end), first target, target count.
     vsys: ChunkSeq[u64],
+    asm_sources: ChunkSeq[ChunkSeq[u8]],
+    asm_imports: AssemblyImports,
     // Their per-target files: target, display (start, end), text (start,
     // end).
     vt: ChunkSeq[u64],
@@ -662,6 +665,8 @@ fn library_text(
     in source: Slice[u8],
     t: u64,
     wires: bool,
+    owner: SysOwner,
+    selected: bool,
     inout library: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
     let mut lowered = lower(in source, in target_triple(t).as_bytes());
@@ -675,6 +680,18 @@ fn library_text(
         let why = line_message(lowered.line, in lowered.message.as_slice());
         refused_file(inout l, in shown, in field.as_bytes(), in written, in why.as_slice());
         return false;
+    }
+    if selected && l.tests {
+        let file = assemble_file(in source);
+        l.asm_imports.collect(
+            in file.assembly,
+            in file.library.as_slice(),
+            in l.t[owner.name_start..owner.name_end],
+            owner.index == ROOT_PACKAGE,
+        );
+        let mut checked = ChunkSeq::new[u8]();
+        checked.extend(in source);
+        l.asm_sources.push(sink checked);
     }
     library = lowered.library;
     true
@@ -3023,6 +3040,8 @@ fn package_with_buffers(
                     in ttext.as_slice(),
                     t,
                     true,
+                    owner,
+                    t == l.host,
                     inout library,
                 ) {
                     refused = true;
@@ -3090,6 +3109,8 @@ fn package_with_buffers(
                     in source.as_slice(),
                     t,
                     t == 0,
+                    owner,
+                    t == l.host || (l.host == no_target() && t == 0),
                     inout library,
                 ) {
                     refused = true;
@@ -5754,6 +5775,8 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         activations: ChunkSeq::new[Activated](),
         in_registry: false,
         vsys: ChunkSeq::new[u64](),
+        asm_sources: ChunkSeq::new[ChunkSeq[u8]](),
+        asm_imports: no_imports(),
         vt: ChunkSeq::new[u64](),
         objs: ChunkSeq::new[u64](),
         of: ChunkSeq::new[u64](),
@@ -6592,6 +6615,8 @@ fn read_graph_internal(
     }
     // The graph's own bytes go to the host with the assembly (`HostSession::assembled`).
     let arg = graph_arg(in l, in graph_bytes.as_slice());
+    s.asm_sources = l.asm_sources;
+    s.asm_imports = l.asm_imports;
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
 }
 
