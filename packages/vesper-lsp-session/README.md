@@ -106,11 +106,27 @@ its gates:
 | `textDocument/hover` | `hover.ves` |
 | `textDocument/completion`, `textDocument/inlayHint` | `lens.ves`, over the Lens request layer of `@vesper/lsp-features` |
 | `textDocument/codeLens` | `lenses.ves` |
-| `textDocument/codeAction` | `actions.ves` |
+| `textDocument/codeAction` | `actions.ves`, `extract.ves` |
 | `vesper/macroPreview` | `preview.ves` |
 | `vesper/recoveryStatus` | `recovery_status.ves` |
 | `vesper/signatureSearch` | `search.ves`, `query.ves`, `snapshot.ves` |
 | `workspace/executeCommand` (`vesper.proofAudit`) | `command.ves`, `ledger.ves` |
+
+### Extract function
+
+A code action request over a non-empty selection, whose `context.only` allows
+`refactor.extract.function`, offers to move the selected statements or
+expression into a new function placed after the enclosing function or `impl`
+block. A value the selection only needs some fields of is passed as a field
+projection (`inout stats.{hits, total}`), the modes follow how the selection
+uses each value, and the new function declares the effects the checker asks
+for. An action is offered only when the checker accepts both the document and
+the edited source; a selection that returns, breaks or uses `?` out of itself
+has none.
+
+A document in a package is checked together with the package, which takes as
+long as two package checks or more, so it gets the action only for a request
+the user made (`context.only`, or `triggerKind` 1), not for an automatic one.
 
 Completion and inlay hints work on a document the checker rejects: the module
 is typed with its diagnostics kept, and the Lens request layer runs over that
