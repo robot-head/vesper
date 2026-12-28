@@ -540,6 +540,8 @@ pub struct L {
     // The capability labels in scope: those the enclosing function's and
     // closures' rows name, and those of the handlers around.
     labels: ChunkSeq[u32],
+    // The rows each method with type parameters of its own added.
+    method_rows: ChunkSeq[ItemRows],
     aliases: ChunkSeq[EffectAlias],
     // Further items of the latest declaration: the member constants of a
     // value enum after its first (`Parser::extra_items`).
@@ -3901,7 +3903,10 @@ fn method(inout l: L, impl_generics: u32, inherent: bool) -> u32 {
     }
     let previous = l.inline_generics;
     l.inline_generics = impl_generics;
+    let before = rows_mark(in l);
     let f = function(inout l, false, fip);
+    let after = rows_mark(in l);
+    note_method_rows(inout l.method_rows, before, after);
     l.inline_generics = previous;
     if realtime {
         realtime_callback(inout l, f, start);
@@ -7185,7 +7190,10 @@ fn trait_decl(inout l: L, start: u64, public: bool) -> u32 {
             push(inout l, a.raw());
         } else if at(in l, k_fn()) {
             let bm = l.ast.m_bounds.len();
+            let before = rows_mark(in l);
             let f = function(inout l, true, false);
+            let after = rows_mark(in l);
+            note_method_rows(inout l.method_rows, before, after);
             later.push(f);
             unsupported_owned(inout l, bm);
         }
@@ -10357,6 +10365,7 @@ fn lower_permanent(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -10907,6 +10916,7 @@ fn lower_core_bytes_limited(
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11035,6 +11045,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11107,6 +11118,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         pending: ChunkSeq::new[u32](),
         regions: ChunkSeq::new[u32](),
         labels: ChunkSeq::new[u32](),
+        method_rows: ChunkSeq::new[ItemRows](),
         aliases: ChunkSeq::new[EffectAlias](),
         extra: ChunkSeq::new[u32](),
         evpos: ChunkSeq::new[u32](),
@@ -11144,24 +11156,67 @@ copy struct ItemRows {
 // source name holds it.
 const SHADOWING_PARAM_MARK: Str = "'";
 const PATH_SEPARATOR: Str = "::";
+// Where a projection's argument list names the member.
+const PROJECTION_MEMBER: u64 = 2;
 
+// Where the arenas that renaming a type parameter reads end now.
+fn rows_mark(in l: L) -> ItemRows {
+    let generics = l.ast.generics.len();
+    let types = l.ast.types.len();
+    let bounds = l.ast.bounds.len();
+    let exprs = l.ast.exprs.len();
+    ItemRows {
+        generics_from: generics,
+        generics_to: generics,
+        types_from: types,
+        types_to: types,
+        bounds_from: bounds,
+        bounds_to: bounds,
+        exprs_from: exprs,
+        exprs_to: exprs,
+    }
+}
+
+// Notes the rows a method with type parameters of its own added between the
+// marks `before` and `after`.
+fn note_method_rows(inout methods: ChunkSeq[ItemRows], before: ItemRows, after: ItemRows) {
+    if after.generics_from == before.generics_from {
+        return;
+    }
+    let mut rows = before;
+    rows.generics_to = after.generics_from;
+    rows.types_to = after.types_from;
+    rows.bounds_to = after.bounds_from;
+    rows.exprs_to = after.exprs_from;
+    methods.push(rows);
+}
+
+// A method's type parameter is in scope in that method only, so the item's own
+// rows end where its first method's parameters start.
 fn item_noting_params(inout l: L, inout noted: ChunkSeq[ItemRows]) {
-    let generics_from = l.ast.generics.len();
-    let types_from = l.ast.types.len();
-    let bounds_from = l.ast.bounds.len();
-    let exprs_from = l.ast.exprs.len();
+    let mut rows = rows_mark(in l);
+    let first_method = l.method_rows.len();
     item(inout l);
-    if l.ast.generics.len() != generics_from {
-        noted.push(ItemRows {
-            generics_from,
-            generics_to: l.ast.generics.len(),
-            types_from,
-            types_to: l.ast.types.len(),
-            bounds_from,
-            bounds_to: l.ast.bounds.len(),
-            exprs_from,
-            exprs_to: l.ast.exprs.len(),
-        });
+    if l.ast.generics.len() == rows.generics_from {
+        return;
+    }
+    let mut header_end = l.ast.generics.len();
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            if method.generics_from < header_end {
+                header_end = method.generics_from;
+            }
+        }
+    }
+    rows.generics_to = header_end;
+    rows.types_to = l.ast.types.len();
+    rows.bounds_to = l.ast.bounds.len();
+    rows.exprs_to = l.ast.exprs.len();
+    noted.push(rows);
+    for i in first_method..l.method_rows.len() {
+        if let Option::Some(method) = l.method_rows.try_get(i) {
+            noted.push(method);
+        }
     }
 }
 
@@ -11208,8 +11263,25 @@ fn rename_type_param(inout l: L, rows: ItemRows, name: u32, alias: u32) {
             }
         }
     }
+    // The last argument of a projection names a member of the trait, which
+    // keeps its name.
+    let mut members = ChunkSeq::new[u32]();
+    for t in rows.types_from..rows.types_to {
+        if let Option::Some(node) = l.ast.types.get(idx_from_raw[TypeNode](n32(t))) {
+            if node.kind == TYPE_NAMED && node.a == l.s.projection {
+                members.push(list_at(in l.ast, node.b, PROJECTION_MEMBER));
+            }
+        }
+    }
     for t in rows.types_from..rows.types_to {
         let id = idx_from_raw[TypeNode](n32(t));
+        let mut member = false;
+        for m in 0..members.len() {
+            member = member || w(u32_at(in members, m)) == t;
+        }
+        if member {
+            continue;
+        }
         if let Option::Some(node) = l.ast.types.get(id) {
             if node.kind == TYPE_NAMED && node.a == name {
                 let mut renamed = node;
@@ -11238,7 +11310,8 @@ fn rename_type_param(inout l: L, rows: ItemRows, name: u32, alias: u32) {
         let Option::Some(node) = l.ast.exprs.get(id) else {
             continue;
         };
-        if node.kind != EX_CALL && node.kind != EX_NAME {
+        // A call names its callee through an `EX_NAME` node of its own.
+        if node.kind != EX_NAME {
             continue;
         }
         if !branch_name_has_prefix(in l, node.a, in head.as_str()) {

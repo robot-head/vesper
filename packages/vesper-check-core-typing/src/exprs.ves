@@ -330,6 +330,8 @@ const E_MATCH: u8 = 14;
 // `base[index]` (y = 0, z = index) or `base[lo..hi]` (y = 1, z = lo,
 // b = hi), x = base; typed by methods.ves.
 const E_INDEX: u8 = 40;
+// The `y` of an `E_INDEX` that names one element rather than an interval.
+const ELEMENT_INDEX: u32 = 0;
 const E_RETURN: u8 = 15;
 const E_ASSIGN: u8 = 16;
 const E_FOR: u8 = 17;
@@ -4619,6 +4621,7 @@ fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         } else {
             alloc_edge(inout ck, f_index, ex.start, ex.end);
         }
+        refuse_private(inout ck, sig, ex.start, ex.end);
         return function_value(inout ck, sig);
     }
     if let Option::Some(ctor) = ctor_of(in ck, ex.y, ex.z) {
@@ -8895,6 +8898,34 @@ pub fn constrain_literals(inout ck: Ck, e: u32, target: u32) {
     }
 }
 
+// The unsuffixed literals that give `e`'s value, typed before the integer
+// type `target` was known, have to fit it.
+pub fn settle_literals(inout ck: Ck, e: u32, target: u32) {
+    let ex = ck.ex(e);
+    if ex.kind == E_INT {
+        if let Option::Some(kind) = int_kind(in ck, target) {
+            let value = Lit { neg: ex.neg, mag: ex.mag, hi: ex.hi };
+            if !fits(ck.ctx.world.k, kind, value) {
+                literal_range(inout ck, value, kind, ex.start, ex.end);
+            }
+            record(inout ck, e, target);
+        }
+    } else if ex.kind == E_BLOCK {
+        if ex.x != NONE32 {
+            settle_literals(inout ck, ex.x, target);
+        }
+    } else if ex.kind == E_IF {
+        settle_literals(inout ck, ex.y, target);
+        if ex.z != NONE32 {
+            settle_literals(inout ck, ex.z, target);
+        }
+    } else if ex.kind == E_MATCH {
+        for i in 0..w(ex.n) {
+            settle_literals(inout ck, ck.arm(add(w(ex.a), i)).body, target);
+        }
+    }
+}
+
 // ----- control ---------------------------------------------------------------
 
 // ----- handlers ----------------------------------------------------------------
@@ -10468,7 +10499,7 @@ fn nested_array_steps(
         if cur_ex.kind == E_FIELD {
             steps.push(cur);
             cur = cur_ex.x;
-        } else if cur_ex.kind == E_INDEX && cur_ex.y == 0 {
+        } else if cur_ex.kind == E_INDEX && cur_ex.y == ELEMENT_INDEX {
             has_index = true;
             steps.push(cur);
             cur = cur_ex.x;
@@ -10584,7 +10615,7 @@ fn unknown_element_field(inout ck: Ck, target: u32) -> bool {
         let cur_ex = ck.ex(cur);
         if cur_ex.kind == E_FIELD {
             steps.push(cur);
-        } else if cur_ex.kind == E_INDEX && cur_ex.y == 0 {
+        } else if cur_ex.kind == E_INDEX && cur_ex.y == ELEMENT_INDEX {
             has_index = true;
             steps.push(cur);
         } else {
@@ -12749,6 +12780,13 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
 }
 
+// A method private to its package is E0112 to use from another one.
+fn refuse_private(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
+    if sig.private && of_another_package(in ck, sig.name) {
+        fail(inout ck, "E0112 '$n' is private to its package", w(sig.name), 0, 0, start, end);
+    }
+}
+
 // Whether the function `name` belongs to a package other than that of the
 // function being checked. The package loader's names start `scope__package__`;
 // the root module's and the preludes' have no such prefix.
@@ -12801,17 +12839,7 @@ fn apply_specialized(
 ) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
-    if sig.private && of_another_package(in ck, sig.name) {
-        fail(
-            inout ck,
-            "E0112 '$n' is private to its package",
-            w(sig.name),
-            0,
-            0,
-            ex.start,
-            ex.end,
-        );
-    }
+    refuse_private(inout ck, sig, ex.start, ex.end);
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
     let bound_specialized = is_bound_specialized_stub(in ck.ctx.names, sig.name);
