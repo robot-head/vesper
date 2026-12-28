@@ -1,0 +1,264 @@
+// Weak action fairness. A class is owed at the start of a round exactly
+// when it is enabled there. Taking the class or visiting a state that
+// disables it discharges that obligation for the entire repeated walk.
+// Search the product with this shrinking set to find a shortest fair loop,
+// including loops that revisit the same vertex with different debts.
+use self::graph::{Edge, reverse_path};
+use @vesper-std/hash::fast::hash_pair;
+use @vesper-std/sugar::guard;
+
+const NO_WITNESS_YET: u64 = 0xffffffffffffffff;
+use self::index::{Index, index_new};
+use self::scc::{Graph, adjacency, components, word};
+
+pub struct Obligations {
+    // Rows of distinct enabled classes, including exits and cut-off edges.
+    offsets: ChunkSeq[u64],
+    classes: ChunkSeq[u64],
+    enabled: Index,
+    taken: Index,
+}
+
+pub fn obligations() -> Obligations {
+    Obligations {
+        offsets: ChunkSeq::new[u64](),
+        classes: ChunkSeq::new[u64](),
+        enabled: index_new(),
+        taken: index_new(),
+    }
+}
+
+impl Obligations {
+    pub fn start_vertex(inout self.{offsets, classes}: Obligations) {
+        self.offsets.push(self.classes.len());
+    }
+
+    pub fn add(
+        inout self.{classes, enabled, taken}: Obligations,
+        vertex: u64,
+        action: u64,
+        class: u64,
+    ) {
+        self.taken.set(vertex, action, class);
+        if self.enabled.get(vertex, class).is_none() {
+            self.enabled.set(vertex, class, self.classes.len());
+            self.classes.push(class);
+        }
+    }
+}
+
+pub struct Lasso {
+    pub vertex: u64,
+    pub cycle: ChunkSeq[u64],
+}
+
+pub enum SearchResult {
+    NoLasso,
+    Witness(Lasso),
+    Exhausted,
+}
+
+copy struct Product {
+    vertex: u64,
+    offset: u64,
+    count: u64,
+    depth: u64,
+    parent: u64,
+    action: u64,
+    collision: Option[u64],
+}
+
+struct Queue {
+    rows: ChunkSeq[Product],
+    sets: ChunkSeq[u64],
+    visited: Index,
+}
+
+impl Queue {
+    // Preserve exact set equality even on hash collisions. A subset keeps
+    // the order of its parent, so each set has a single encoding.
+    fn enqueue(inout self, state: Product, digest: u64) -> bool {
+        let mut row = state;
+        row.collision = self.visited.get(row.vertex, digest);
+        let mut other = row.collision;
+        loop {
+            guard let Option::Some(i) = other else {
+                break;
+            };
+            guard let Option::Some(prior) = self.rows.try_get(i) else {
+                break;
+            };
+            if row.count == prior.count {
+                let mut equal = true;
+                for j in 0..row.count {
+                    if self.sets.try_get(prior.offset +% j) != self.sets.try_get(row.offset +% j) {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    self.sets.truncate(row.offset);
+                    return false;
+                }
+            }
+            other = prior.collision;
+        }
+        self.visited.set(row.vertex, digest, self.rows.len());
+        self.rows.push(row);
+        true
+    }
+}
+
+fn collect(in rows: Slice[Product], index: u64, last: u64) -> ChunkSeq[u64] {
+    let mut result = ChunkSeq::new[u64]();
+    result.push(last);
+    let mut current = index;
+    loop {
+        if current == 0 {
+            break;
+        }
+        guard let Option::Some(row) = rows.try_get(current) else {
+            break;
+        };
+        result.push(row.action);
+        current = row.parent;
+    }
+    reverse_path(inout result);
+    result
+}
+
+fn shortest(
+    in g: Graph,
+    in roots: Slice[Option[u64]],
+    in owed: Obligations,
+    root: u64,
+    max_len: u64,
+    inout remaining: u64,
+) -> SearchResult {
+    let mut q = Queue {
+        rows: ChunkSeq::new[Product](),
+        sets: ChunkSeq::new[u64](),
+        visited: index_new(),
+    };
+    let start = word(in owed.offsets.as_slice(), root);
+    let end = owed.offsets.try_get(root +% 1).unwrap_or(owed.classes.len());
+    let mut hash: u64 = 0;
+    for i in start..end {
+        let class = word(in owed.classes.as_slice(), i);
+        q.sets.push(class);
+        hash = hash_pair(hash, class);
+    }
+    q.enqueue(
+        Product {
+            vertex: root,
+            offset: 0,
+            count: end -% start,
+            depth: 0,
+            parent: 0,
+            action: 0,
+            collision: Option::None,
+        },
+        hash,
+    );
+    let mut cursor: u64 = 0;
+    loop {
+        guard let Option::Some(row) = q.rows.try_get(cursor) else {
+            break;
+        };
+        if row.depth >= max_len {
+            break;
+        }
+        for i in g.start(row.vertex)..g.end(row.vertex) {
+            guard let Option::Some(edge) = g.edges.try_get(i) else {
+                continue;
+            };
+            if roots.try_get(root) != roots.try_get(edge.to) {
+                continue;
+            }
+            if remaining == 0 {
+                return SearchResult::Exhausted;
+            }
+            remaining = remaining -% 1;
+            let taken = owed.taken.get(row.vertex, edge.label);
+            let offset = q.sets.len();
+            hash = 0;
+            for j in row.offset..(row.offset +% row.count) {
+                let class = word(in q.sets.as_slice(), j);
+                if taken != Option::Some(class) && owed.enabled.get(edge.to, class).is_some() {
+                    q.sets.push(class);
+                    hash = hash_pair(hash, class);
+                }
+            }
+            let count = q.sets.len() -% offset;
+            if edge.to == root && count == 0 {
+                let cycle = collect(in q.rows.as_slice(), cursor, edge.label);
+                return SearchResult::Witness(Lasso { vertex: root, cycle });
+            }
+            q.enqueue(
+                Product {
+                    vertex: edge.to,
+                    offset,
+                    count,
+                    depth: row.depth +% 1,
+                    parent: cursor,
+                    action: edge.label,
+                    collision: Option::None,
+                },
+                hash,
+            );
+        }
+        cursor = cursor +% 1;
+    }
+    SearchResult::NoLasso
+}
+
+// Only edges between pending vertices participate in SCCs. Tarjan is
+// linear in the explored graph. Exact shortest-loop reconstruction may be
+// exponential in the number of independent classes, so it is fuelled too.
+pub fn lasso(
+    in pending: Slice[bool],
+    in depths: Slice[u64],
+    in edges: Slice[Edge],
+    in owed: Obligations,
+    budget: u64,
+) -> SearchResult {
+    let g = adjacency(pending.len(), in edges);
+    let roots = components(in g, in pending);
+    let mut remaining = budget;
+    let mut best = ChunkSeq::new[u64]();
+    let mut vertex: u64 = 0;
+    let mut exhausted = false;
+    let mut bound = NO_WITNESS_YET;
+    for v in 0..pending.len() {
+        let depth = word(in depths, v);
+        if !pending.try_get(v).unwrap_or(false) || (depth +% 1) >= bound {
+            continue;
+        }
+        match shortest(
+            in g,
+            in roots.as_slice(),
+            in owed,
+            v,
+            bound -% depth -% 1,
+            inout remaining,
+        ) {
+            SearchResult::Witness(found) => {
+                bound = depth +% found.cycle.len();
+                vertex = found.vertex;
+                best = found.cycle;
+            },
+            SearchResult::Exhausted => {
+                exhausted = true;
+                break;
+            },
+            SearchResult::NoLasso => {},
+        }
+    }
+    if !best.is_empty() {
+        SearchResult::Witness(Lasso { vertex, cycle: best })
+    } else if exhausted {
+        SearchResult::Exhausted
+    } else {
+        SearchResult::NoLasso
+    }
+}

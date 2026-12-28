@@ -1,5 +1,6 @@
 pub const DEFAULT_WGL_STEP_BUDGET: u64 = 250000;
 pub const MAX_WGL_INLINE_OPS: u64 = 128;
+const INFINITE_END: u64 = 18446744073709551615;
 
 pub copy enum Completion[R] {
     Ok(u64, R),
@@ -19,6 +20,7 @@ pub copy enum LinearVerdict {
     UnknownBudget,
     TooManyOperations,
     InvalidInterval(u64),
+    InvalidOperation(u64),
 }
 
 // A completed response at t precedes invocations after t. Tied timestamps
@@ -53,27 +55,74 @@ pub fn check[S: mod copy + Eq, O: mod copy, R: mod copy + Eq](
         }
         index = index +% 1;
     }
-    let mut search: Search[S] = Search {
-        failed: ChunkSeq::new[Memo[S]](),
-        required,
-        budget,
-        deepest: 0,
-    };
-    match search.visit(in ops, apply, initial, ignored, 0) {
-        Decision::Found => LinearVerdict::Linearizable,
-        Decision::DeadEnd => LinearVerdict::NotLinearizable(search.deepest),
-        Decision::Budget => LinearVerdict::UnknownBudget,
+    // At each frame the eligible invocations are exactly those at or
+    // before the first remaining successful completion. The stack saves
+    // the cursor across backtracking without recursing through 'apply'.
+    let mut failed = ChunkSeq::new[Memo[S]]();
+    let mut remaining = budget;
+    let mut deepest: u64 = 0;
+    let mut current = frame(initial, ignored, 0);
+    let mut stack = ChunkSeq::new[Frame[S]]();
+    stack.resize(ops.len(), current);
+    let mut depth: u64 = 0;
+    loop {
+        if (current.done & required) == required {
+            return LinearVerdict::Linearizable;
+        }
+        if current.cursor == 0 {
+            if current.committed > deepest {
+                deepest = current.committed;
+            }
+            if memoized(in failed.as_slice(), current.state, current.done) {
+                if depth == 0 {
+                    break;
+                }
+                depth = depth -% 1;
+                current = stack.try_get(depth).unwrap_or(current);
+                continue;
+            }
+            if remaining == 0 {
+                return LinearVerdict::UnknownBudget;
+            }
+            remaining = remaining -% 1;
+            current.earliest = first_end(in ops, current.done);
+        }
+        if current.cursor == ops.len() {
+            failed.push(Memo { mask: current.done, state: current.state });
+            if depth == 0 {
+                break;
+            }
+            depth = depth -% 1;
+            current = stack.try_get(depth).unwrap_or(current);
+            continue;
+        }
+        let i = current.cursor;
+        current.cursor = i +% 1;
+        if (current.done & bit(i)) != 0 {
+            continue;
+        }
+        if let Option::Some(operation) = ops.try_get(i) {
+            if operation.invoke_ns > current.earliest {
+                continue;
+            }
+            let (next, actual) = apply(current.state, operation.op);
+            let mut committed = current.committed;
+            if let Completion::Ok(_, expected) = operation.completion {
+                if !actual.eq(expected) {
+                    continue;
+                }
+                committed = committed +% 1;
+            }
+            stack.try_set(depth, current);
+            depth = depth +% 1;
+            current = frame(next, current.done | bit(i), committed);
+        }
     }
+    LinearVerdict::NotLinearizable(deepest)
 }
 
 fn bit(index: u64) -> u128 {
     wrapping_shl_u128(widen_u128(1), wrapping_u32(index))
-}
-
-copy enum Decision {
-    Found,
-    DeadEnd,
-    Budget,
 }
 
 copy struct Memo[S] {
@@ -81,76 +130,68 @@ copy struct Memo[S] {
     state: S,
 }
 
-struct Search[S] {
-    failed: ChunkSeq[Memo[S]],
-    required: u128,
-    budget: u64,
-    deepest: u64,
+fn memoized[S: mod copy + Eq](in failed: Slice[Memo[S]], state: S, done: u128) -> bool {
+    for entry in failed {
+        if entry.mask == done && entry.state.eq(state) {
+            return true;
+        }
+    }
+    false
 }
 
-impl [S: mod copy + Eq] Search[S] {
-    fn visit[O: mod copy, R: mod copy + Eq](
-        inout self,
-        in ops: Slice[Operation[O, R]],
-        apply: fn(S, O) -> (S, R),
-        state: S,
-        done: u128,
-        committed: u64,
-    ) -> Decision {
-        if (done & self.required) == self.required {
-            return Decision::Found;
-        }
-        if committed > self.deepest {
-            self.deepest = committed;
-        }
-        for entry in self.failed.as_slice() {
-            if entry.mask == done && entry.state.eq(state) {
-                return Decision::DeadEnd;
-            }
-        }
-        if self.budget == 0 {
-            return Decision::Budget;
-        }
-        self.budget = self.budget -% 1;
+copy struct Frame[S] {
+    state: S,
+    done: u128,
+    committed: u64,
+    cursor: u64,
+    earliest: u64,
+}
 
-        let mut earliest: u64 = 18446744073709551615;
-        let mut index: u64 = 0;
-        for operation in ops {
-            if (done & bit(index)) == 0 {
-                if let Completion::Ok(end, _) = operation.completion {
-                    if end < earliest {
-                        earliest = end;
-                    }
+fn frame[S: mod copy](state: S, done: u128, committed: u64) -> Frame[S] {
+    Frame { state, done, committed, cursor: 0, earliest: INFINITE_END }
+}
+
+fn first_end[O: mod copy, R: mod copy](in ops: Slice[Operation[O, R]], done: u128) -> u64 {
+    let mut earliest = INFINITE_END;
+    let mut index: u64 = 0;
+    for operation in ops {
+        if (done & bit(index)) == 0 {
+            if let Completion::Ok(end, _) = operation.completion {
+                if end < earliest {
+                    earliest = end;
                 }
             }
-            index = index +% 1;
         }
-        index = 0;
-        for operation in ops {
-            let mask = bit(index);
-            if (done & mask) == 0 && operation.invoke_ns <= earliest {
-                let (next, actual) = apply(state, operation.op);
-                let (matches, count) = match operation.completion {
-                    Completion::Ok(_, expected) => (actual.eq(expected), committed +% 1),
-                    _ => (true, committed),
-                };
-                if matches {
-                    match self.visit(in ops, apply, next, done | mask, count) {
-                        Decision::DeadEnd => {},
-                        other => {
-                            return other;
-                        },
-                    }
-                }
-            }
-            index = index +% 1;
-        }
-        self.failed.push(Memo { mask: done, state });
-        Decision::DeadEnd
+        index = index +% 1;
     }
+    earliest
 }
 
 test {
+    fn test_backtrack_to_the_other_concurrent_write() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Ok(2, 0) });
+        ops.push(Operation { invoke_ns: 1, op: 6, completion: Completion::Ok(3, 0) });
+        ops.push(Operation { invoke_ns: 4, op: 0, completion: Completion::Ok(5, 5) });
+        let apply = |state: u64, op: u64| -> (u64, u64) {
+            if op == 0 { (state, state) } else { (op, 0) }
+        };
+        check(in ops.as_slice(), 0, apply, 100) == LinearVerdict::Linearizable
+    }
+
+    fn test_required_bit_in_upper_word_is_checked() -> bool {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        ops.resize(
+            MAX_WGL_INLINE_OPS -% 1,
+            Operation { invoke_ns: 0, op: 0, completion: Completion::Rejected(1) },
+        );
+        ops.push(Operation { invoke_ns: 2, op: 0, completion: Completion::Ok(3, 5) });
+        let read = |state: u64, ignored: u64| -> (u64, u64) {
+            (state, state)
+        };
+        check(in ops.as_slice(), 0, read, 10) == LinearVerdict::NotLinearizable(0)
+    }
+
     fn test_open_write_can_explain_a_read() -> bool {
         let mut ops = ChunkSeq::new[Operation[u64, u64]]();
         ops.push(Operation { invoke_ns: 0, op: 5, completion: Completion::Open });
