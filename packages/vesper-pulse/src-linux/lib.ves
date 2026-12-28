@@ -3036,40 +3036,11 @@ fn uring_complete(
     0
 }
 
-// Hand queued entries to the kernel and collect the posted completions.
-// `wait` waits for at least one when a request or cancellation is
-// outstanding. A failed wait returns no completions.
-pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi[PulseSys]] {
-    let mut r#out = UringPoll {
-        completions: ChunkSeq::new[IoCompletion](),
-        data: ChunkSeq::new[u8](),
-        error: 0,
-    };
-    if d.eventfd >= 0 {
-        // Reset the counter before harvesting, so a completion posted
-        // after this point signals the descriptor again.
-        uring_drain(d.eventfd);
-    }
-    let want: u64 = if wait && (d.requests.len() > 0 || d.cancellations.len() > 0) {
-        1
-    } else {
-        0
-    };
-    loop {
-        let e = uring_submit_entries(in d, want);
-        if e == EINTR_ERR {
-            continue;
-        }
-        if e != 0 {
-            r#out.error = e;
-            return r#out;
-        }
-        break;
-    }
-    // A short submit must wake an outside loop to flush the remaining SQEs.
-    if d.eventfd >= 0 && uring_queued(in d) != 0 {
-        uring_signal(d.eventfd);
-    }
+const EBUSY_ERR: u32 = 16;
+
+// Take every completion the ring holds into `out`, and answer how many there
+// were.
+fn uring_harvest(inout d: UringDriver, inout r#out: UringPoll) -> u64 eff [Ffi[PulseSys]] {
     let head = uring_get_word(d.cq_head);
     let tail = uring_get_word(d.cq_tail);
     ring_fence();
@@ -3097,6 +3068,51 @@ pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi
             r#out.error = e;
         }
     }
+    events.len()
+}
+
+// Hand queued entries to the kernel and collect the posted completions.
+// `wait` waits for at least one when a request or cancellation is
+// outstanding. A failed wait returns only what a refused submission collected.
+pub fn uring_driver_poll(inout d: UringDriver, wait: bool) -> UringPoll eff [Ffi[PulseSys]] {
+    let mut r#out = UringPoll {
+        completions: ChunkSeq::new[IoCompletion](),
+        data: ChunkSeq::new[u8](),
+        error: 0,
+    };
+    if d.eventfd >= 0 {
+        // Reset the counter before harvesting, so a completion posted
+        // after this point signals the descriptor again.
+        uring_drain(d.eventfd);
+    }
+    let want: u64 = if wait && (d.requests.len() > 0 || d.cancellations.len() > 0) {
+        1
+    } else {
+        0
+    };
+    let mut waiting = want;
+    loop {
+        let e = uring_submit_entries(in d, waiting);
+        if e == EINTR_ERR {
+            continue;
+        }
+        // Linux 5.5 to 5.12 refuses a submission while completions wait in the
+        // overflow list: make room by collecting what the ring holds.
+        if e == EBUSY_ERR && uring_harvest(inout d, inout r#out) != 0 {
+            waiting = 0;
+            continue;
+        }
+        if e != 0 {
+            r#out.error = e;
+            return r#out;
+        }
+        break;
+    }
+    // A short submit must wake an outside loop to flush the remaining SQEs.
+    if d.eventfd >= 0 && uring_queued(in d) != 0 {
+        uring_signal(d.eventfd);
+    }
+    let _ = uring_harvest(inout d, inout r#out);
     r#out
 }
 
