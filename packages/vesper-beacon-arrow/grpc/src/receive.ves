@@ -2,15 +2,37 @@ use @vesper/beacon-arrow::otap_frame_header_parse;
 use @vesper/beacon-arrow::transport::{FRAME_COMPRESSED, FRAME_HEADER_BYTES};
 use @vesper/prism-hpack::{HpackHeaderBlock, HpackLimits, decode_hpack_opening, decode_hpack_zero};
 use @vesper/prism-http2::{
+    HTTP2_ACK,
+    HTTP2_CLIENT_PREFACE,
     HTTP2_CONTINUATION_FRAME,
     HTTP2_DATA_FRAME,
+    HTTP2_ENABLE_PUSH,
+    HTTP2_ERROR_CODE_BYTES,
     HTTP2_FRAME_HEADER_BYTES,
+    HTTP2_GOAWAY_BYTES,
+    HTTP2_GOAWAY_FRAME,
     HTTP2_HEADERS_FRAME,
+    HTTP2_HEADER_TABLE_SIZE,
+    HTTP2_INCREMENT_BYTES,
+    HTTP2_INITIAL_WINDOW,
+    HTTP2_INITIAL_WINDOW_SIZE,
+    HTTP2_MAX_CONCURRENT_STREAMS,
+    HTTP2_MAX_FRAME_SIZE,
+    HTTP2_MAX_WINDOW,
+    HTTP2_PING_BYTES,
+    HTTP2_PING_FRAME,
+    HTTP2_PUSH_PROMISE_FRAME,
     HTTP2_RESET_FRAME,
+    HTTP2_SETTINGS_FRAME,
+    HTTP2_SETTING_BYTES,
+    HTTP2_SETTING_ID_BYTES,
+    HTTP2_STREAM_ID_BYTES,
     HTTP2_STREAM_ID_MASK,
+    HTTP2_WINDOW_UPDATE_FRAME,
     Http2Frame,
     Http2StreamFrameKind,
     append_http2_frame_header,
+    http2_number,
     http2_stream_awaits_continuation,
     read_http2_frame,
     read_http2_stream_frame,
@@ -29,60 +51,39 @@ use self::{
     call_finish,
     call_reply,
 };
-use self::encoding::read_encoding;
+use self::encoding::{CODING_READ, CODING_UNKNOWN, read_encoding};
 use self::protocol::{
-    ACK,
     BASE,
     CLEAR_SCHEME,
     CONTENT_TYPE,
     CONTENT_TYPE_PROTO,
-    ENABLE_PUSH,
     FIRST_STREAM,
-    GOAWAY,
-    GOAWAY_PREFIX,
     GRPC_STATUS,
-    HEADER_TABLE_SIZE,
     HOST_NAME,
     HTTP_OK,
     HTTP_STATUS,
     IDENTITY,
-    INCREMENT_BYTES,
-    INITIAL_WINDOW,
-    MAX_CONCURRENT,
     MAX_FIELDS,
     MAX_FRAME,
-    MAX_FRAME_SIZE,
     MAX_HEADERS,
     MAX_READ,
     MAX_STATUS,
     MAX_STREAMS,
-    MAX_WINDOW,
     METHOD_NAME,
     MIME,
     NINE,
     PATH_START,
-    PING,
-    PING_BYTES,
-    PREFACE,
     PSEUDO,
-    PUSH_PROMISE,
     REQUEST_METHOD,
-    RESET_BYTES,
     ROUTE_NAME,
     SCHEME_NAME,
     SECURE_SCHEME,
-    SETTINGS,
-    SETTING_BYTES,
-    SETTING_ID_BYTES,
     SHIFT,
     STATUS_DIGITS,
-    STREAM_ID_BYTES,
     STREAM_STEP,
     TE_NAME,
     TRAILERS,
     UNSET,
-    WINDOW,
-    WINDOW_UPDATE,
     ZERO,
     mime_capacity,
     octet,
@@ -92,14 +93,6 @@ use self::protocol::{
 };
 use self::reason::{GRPC_MESSAGE, UNKNOWN_STATUS, decode_reason};
 use self::streams::{adjust_parked, call_select, call_stream_count, discard_stream, open_stream};
-
-fn be(in bytes: Slice[u8]) -> u64 {
-    let mut n: u64 = 0;
-    for b in bytes {
-        n = (n << SHIFT) | widen_u64(b);
-    }
-    n
-}
 
 fn settings(
     inout c.{
@@ -121,10 +114,10 @@ fn settings(
     f: Http2Frame,
     in bytes: Slice[u8],
 ) -> u64 {
-    if f.stream_id != 0 || bytes.len() % SETTING_BYTES != 0 {
+    if f.stream_id != 0 || bytes.len() % HTTP2_SETTING_BYTES != 0 {
         return BAD_FRAME;
     }
-    if (f.flags & ACK) != 0 {
+    if (f.flags & HTTP2_ACK) != 0 {
         if !c.settings || c.ready || bytes.try_get(0) != Option::None {
             return BAD_FRAME;
         }
@@ -134,60 +127,60 @@ fn settings(
     c.settings = true;
     let mut at: u64 = 0;
     while at < bytes.len() {
-        let mid = at +% SETTING_ID_BYTES;
-        let end = at +% SETTING_BYTES;
-        let id = be(in bytes[at..mid]);
-        let v = be(in bytes[mid..end]);
-        if id == HEADER_TABLE_SIZE && c.dynamic {
+        let mid = at +% HTTP2_SETTING_ID_BYTES;
+        let end = at +% HTTP2_SETTING_BYTES;
+        let id = http2_number(in bytes[at..mid]);
+        let v = http2_number(in bytes[mid..end]);
+        if id == HTTP2_HEADER_TABLE_SIZE && c.dynamic {
             c.can_index = v >= mime_capacity();
             if !c.can_index {
                 c.reset_table = true;
                 c.indexed = false;
             }
-        } else if id == INITIAL_WINDOW {
-            if v > MAX_WINDOW {
+        } else if id == HTTP2_INITIAL_WINDOW_SIZE {
+            if v > HTTP2_MAX_WINDOW {
                 return BAD_WINDOW;
             }
             let change = wrapping_i64(v) -% wrapping_i64(c.initial);
             c.credit = c.credit +% change;
-            if c.credit > wrapping_i64(MAX_WINDOW) || !adjust_parked(inout c, change) {
+            if c.credit > wrapping_i64(HTTP2_MAX_WINDOW) || !adjust_parked(inout c, change) {
                 return BAD_WINDOW;
             }
             c.initial = v;
-        } else if id == MAX_FRAME_SIZE {
+        } else if id == HTTP2_MAX_FRAME_SIZE {
             if !valid_http2_frame_size(v) {
                 return BAD_FRAME;
             }
             c.max_payload = smaller(v, MAX_READ);
-        } else if id == MAX_CONCURRENT {
+        } else if id == HTTP2_MAX_CONCURRENT_STREAMS {
             c.permit = v > 0;
-        } else if id == ENABLE_PUSH && v != 0 && (!c.server || v != 1) {
+        } else if id == HTTP2_ENABLE_PUSH && v != 0 && (!c.server || v != 1) {
             return BAD_FRAME;
         }
         at = end;
     }
-    append_http2_frame_header(inout c.control, 0, 0, SETTINGS, ACK);
+    append_http2_frame_header(inout c.control, 0, 0, HTTP2_SETTINGS_FRAME, HTTP2_ACK);
     OK
 }
 
 fn widen_stream(inout c.{credit}: Call, n: u64) -> u64 {
     c.credit = c.credit +% wrapping_i64(n);
-    if c.credit > wrapping_i64(MAX_WINDOW) {
+    if c.credit > wrapping_i64(HTTP2_MAX_WINDOW) {
         return BAD_WINDOW;
     }
     OK
 }
 
 fn grant(inout c: Call, id: u32, in bytes: Slice[u8]) -> u64 {
-    if bytes.len() != INCREMENT_BYTES {
+    if bytes.len() != HTTP2_INCREMENT_BYTES {
         return BAD_FRAME;
     }
-    let n = be(in bytes) & widen_u64(HTTP2_STREAM_ID_MASK);
+    let n = http2_number(in bytes) & widen_u64(HTTP2_STREAM_ID_MASK);
     if n == 0 {
         return BAD_WINDOW;
     }
     if id == 0 {
-        if n > MAX_WINDOW -% c.connection {
+        if n > HTTP2_MAX_WINDOW -% c.connection {
             return BAD_WINDOW;
         }
         c.connection = c.connection +% n;
@@ -222,6 +215,9 @@ const SCHEME_LOWER: Str = "bearer ";
 const SCHEME_UPPER: Str = "BEARER ";
 const TOKEN_SEPARATOR: u8 = 0x2c;
 const UNAUTHENTICATED: u64 = 16;
+const RESOURCE_EXHAUSTED: u64 = 8;
+const UNIMPLEMENTED: u64 = 12;
+const INTERNAL: u64 = 13;
 
 // RFC 6750 token bytes exclude commas. Compare every configured token,
 // including those following a match, without retaining the allowlist.
@@ -429,9 +425,10 @@ fn validate_messages(
             c.max_message,
             inout len,
         );
-        if len > c.max_message
-            || (kind != OK && (kind != FRAME_COMPRESSED || c.inbound == IDENTITY))
-        {
+        if len > c.max_message {
+            return OVER_LIMIT;
+        }
+        if kind != OK && (kind != FRAME_COMPRESSED || c.inbound == IDENTITY) {
             return BAD_MESSAGE;
         }
         let end = at +% FRAME_HEADER_BYTES +% len;
@@ -445,6 +442,45 @@ fn validate_messages(
         return BAD_MESSAGE;
     }
     OK
+}
+
+// A server answers what is wrong with one request on its own stream, so the
+// other calls of the connection go on. The rest of the request is dropped.
+fn refuse_stream(
+    inout c.{
+        body,
+        can_index,
+        checked,
+        control,
+        cursor,
+        error,
+        half_closed,
+        indexed,
+        max_payload,
+        offset,
+        outbound,
+        reader.stream_id,
+        reply_started,
+        reset_table,
+        response,
+        server,
+        status,
+        unsent
+    }: Call,
+    refusal: u64,
+) -> u64 {
+    c.body.clear();
+    c.cursor = 0;
+    c.checked = 0;
+    // A request whose headers were refused is answered all the same.
+    c.response = true;
+    if !c.reply_started {
+        let replied = call_reply(inout c);
+        if replied != OK {
+            return replied;
+        }
+    }
+    call_finish(inout c, refusal)
 }
 
 fn stream_frame(
@@ -499,12 +535,15 @@ fn stream_frame(
             return BAD_MESSAGE;
         }
         let charged = frame.next -% HTTP2_FRAME_HEADER_BYTES;
-        if charged > WINDOW -% c.consumed || charged > WINDOW -% c.stream_consumed {
+        if charged > HTTP2_INITIAL_WINDOW -% c.consumed
+            || charged > HTTP2_INITIAL_WINDOW -% c.stream_consumed
+        {
             return BAD_WINDOW;
         }
         c.consumed = c.consumed +% charged;
         c.stream_consumed = c.stream_consumed +% charged;
-        if c.server && c.status == UNAUTHENTICATED {
+        // The stream is answered already.
+        if c.server && c.status != UNSET {
             return OK;
         }
         let limit = c.max_message +% FRAME_HEADER_BYTES +% MAX_READ;
@@ -516,10 +555,23 @@ fn stream_frame(
             c.cursor = 0;
         }
         if c.body.len() +% n > limit {
-            return OVER_LIMIT;
+            return if c.server {
+                refuse_stream(inout c, RESOURCE_EXHAUSTED)
+            } else {
+                OVER_LIMIT
+            };
         }
         c.body.extend(in bytes[start..end]);
-        return validate_messages(inout c, frame.end_stream);
+        let checked = validate_messages(inout c, frame.end_stream);
+        if checked == OK || !c.server {
+            return checked;
+        }
+        let refusal = if checked == OVER_LIMIT {
+            RESOURCE_EXHAUSTED
+        } else {
+            INTERNAL
+        };
+        return refuse_stream(inout c, refusal);
     }
     if n > MAX_HEADERS -% c.block.len() {
         return OVER_LIMIT;
@@ -541,8 +593,13 @@ fn stream_frame(
             Result::Err(_) => return BAD_HEADERS,
         };
         c.block.clear();
+        // Decoded all the same, to keep the header table in step.
+        if c.server && c.status != UNSET {
+            return OK;
+        }
         let trailers = c.response;
-        if !read_encoding(inout c, in h, trailers) {
+        let coding = read_encoding(inout c, in h, trailers);
+        if !c.server && coding != CODING_READ {
             return BAD_HEADERS;
         }
         let result = if c.server {
@@ -551,7 +608,11 @@ fn stream_frame(
             headers(inout c, in h, frame.end_stream)
         };
         if result != OK {
-            return result;
+            return if c.server {
+                refuse_stream(inout c, INTERNAL)
+            } else {
+                result
+            };
         }
         if c.server && !authorized(in h, in tokens) {
             let reply = call_reply(inout c);
@@ -559,6 +620,14 @@ fn stream_frame(
                 return reply;
             }
             return call_finish(inout c, UNAUTHENTICATED);
+        }
+        if c.server && coding != CODING_READ {
+            let refusal = if coding == CODING_UNKNOWN {
+                UNIMPLEMENTED
+            } else {
+                INTERNAL
+            };
+            return refuse_stream(inout c, refusal);
         }
         if frame.end_stream {
             return validate_messages(inout c, true);
@@ -576,16 +645,16 @@ fn many_streams(
     in tokens: Slice[u8],
 ) -> Option[u64] eff [Ffi[Crypto]] {
     let start = HTTP2_FRAME_HEADER_BYTES;
-    if f.kind == GOAWAY {
+    if f.kind == HTTP2_GOAWAY_FRAME {
         // It names the last stream the server opened, and it opens none.
-        if f.stream_id != 0 || f.next -% start < GOAWAY_PREFIX {
+        if f.stream_id != 0 || f.next -% start < HTTP2_GOAWAY_BYTES {
             return Option::Some(BAD_FRAME);
         }
         return Option::Some(OK);
     }
     let known = f.stream_id % STREAM_STEP == FIRST_STREAM && f.stream_id <= c.highest;
     if f.kind == HTTP2_RESET_FRAME {
-        if f.next -% start != RESET_BYTES || !known {
+        if f.next -% start != HTTP2_ERROR_CODE_BYTES || !known {
             return Option::Some(BAD_FRAME);
         }
         // The peer gave the stream up; the others go on.
@@ -617,7 +686,7 @@ fn many_streams(
 
 fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64
     eff [Ffi[Crypto]] {
-    if !c.settings && f.kind != SETTINGS {
+    if !c.settings && f.kind != HTTP2_SETTINGS_FRAME {
         return BAD_FRAME;
     }
     if http2_stream_awaits_continuation(in c.reader)
@@ -631,25 +700,32 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
             return code;
         }
     }
-    if f.kind == SETTINGS {
+    if f.kind == HTTP2_SETTINGS_FRAME {
         return settings(inout c, f, in bytes[start..f.next]);
     }
-    if f.kind == WINDOW_UPDATE {
+    if f.kind == HTTP2_WINDOW_UPDATE_FRAME {
         return grant(inout c, f.stream_id, in bytes[start..f.next]);
     }
-    if f.kind == PING {
-        if f.stream_id != 0 || f.next -% start != PING_BYTES {
+    if f.kind == HTTP2_PING_FRAME {
+        if f.stream_id != 0 || f.next -% start != HTTP2_PING_BYTES {
             return BAD_FRAME;
         }
-        if (f.flags & ACK) == 0 {
-            append_http2_frame_header(inout c.control, 0, PING_BYTES, PING, ACK);
+        if (f.flags & HTTP2_ACK) == 0 {
+            append_http2_frame_header(
+                inout c.control,
+                0,
+                HTTP2_PING_BYTES,
+                HTTP2_PING_FRAME,
+                HTTP2_ACK,
+            );
             c.control.extend(in bytes[start..f.next]);
         }
-    } else if f.kind == GOAWAY {
-        if f.stream_id != 0 || f.next -% start < GOAWAY_PREFIX {
+    } else if f.kind == HTTP2_GOAWAY_FRAME {
+        if f.stream_id != 0 || f.next -% start < HTTP2_GOAWAY_BYTES {
             return BAD_FRAME;
         }
-        let last = be(in bytes[start..start +% STREAM_ID_BYTES]) & widen_u64(HTTP2_STREAM_ID_MASK);
+        let last = http2_number(in bytes[start..start +% HTTP2_STREAM_ID_BYTES])
+            & widen_u64(HTTP2_STREAM_ID_MASK);
         if last > c.last_stream {
             return BAD_FRAME;
         }
@@ -662,12 +738,20 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
             return RECONNECT;
         }
     } else if f.kind == HTTP2_RESET_FRAME {
-        if f.next -% start != RESET_BYTES
+        if f.next -% start != HTTP2_ERROR_CODE_BYTES
             || f.stream_id % STREAM_STEP != FIRST_STREAM
             || f.stream_id > c.reader.stream_id
             || (f.stream_id == c.reader.stream_id && !c.started)
         {
             return BAD_FRAME;
+        }
+        if f.stream_id == c.reader.stream_id && !c.server && c.reader.ended {
+            // The answer is whole. A server may reset the stream after it to
+            // stop the rest of the request (RFC 9113 section 8.1), so nothing
+            // more of the request leaves and the answer stands.
+            c.offset = c.unsent.len();
+            c.stream_consumed = 0;
+            return OK;
         }
         if f.stream_id < c.reader.stream_id
             || (c.reader.ended && c.half_closed && c.offset == c.unsent.len())
@@ -675,7 +759,7 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
             return OK;
         }
         return PEER_RESET;
-    } else if f.kind == PUSH_PROMISE {
+    } else if f.kind == HTTP2_PUSH_PROMISE_FRAME {
         return BAD_FRAME;
     } else if f.kind == HTTP2_DATA_FRAME
         || f.kind == HTTP2_HEADERS_FRAME
@@ -697,8 +781,24 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
     OK
 }
 
+// Takes bytes of any length, `MAX_READ` at a time. One read of a TLS connection can decrypt to a
+// little more than that, when part of a record was left from the read before.
 pub fn receive(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
-    if bytes.len() > MAX_READ || c.control.len() > MAX_READ {
+    let mut at: u64 = 0;
+    while bytes.len() -% at > MAX_READ {
+        let next = at +% MAX_READ;
+        let code = receive_piece(inout c, in bytes[at..next], in tokens);
+        if code != OK {
+            return code;
+        }
+        at = next;
+    }
+    receive_piece(inout c, in bytes[at..bytes.len()], in tokens)
+}
+
+fn receive_piece(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64
+    eff [Ffi[Crypto]] {
+    if c.control.len() > MAX_READ {
         return OVER_LIMIT;
     }
     let mut input = ChunkSeq::new[u8]();
@@ -706,8 +806,10 @@ pub fn receive(inout c: Call, in bytes: Slice[u8], in tokens: Slice[u8]) -> u64 
     input.extend(in bytes);
     let mut at: u64 = 0;
     if c.server {
-        while c.preface_bytes < PREFACE.as_bytes().len() && at < input.len() {
-            if octet(in input.as_slice(), at) != octet(in PREFACE.as_bytes(), c.preface_bytes) {
+        while c.preface_bytes < HTTP2_CLIENT_PREFACE.as_bytes().len() && at < input.len() {
+            if octet(in input.as_slice(), at)
+                != octet(in HTTP2_CLIENT_PREFACE.as_bytes(), c.preface_bytes)
+            {
                 return BAD_FRAME;
             }
             at = at +% 1;

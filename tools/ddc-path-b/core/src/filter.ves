@@ -1,0 +1,118 @@
+// Build the Linux filter with Aether's cBPF compiler. Evaluate the result
+// for both supported architectures before emitting the target initializer.
+use @vesper/aether-core::seccomp::seccomp_evaluate;
+use @vesper-std/fmt::text::push_u64;
+use @vesper/aether-seccomp::{
+    SECCOMP_ACTION_ALLOW,
+    SECCOMP_ACTION_ERRNO,
+    SECCOMP_ACTION_KILL_PROCESS,
+    SeccompAction,
+    SeccompArch,
+    SeccompCall,
+    SeccompProfile,
+    compile_profile,
+    seccomp_audit_arch,
+    seccomp_call_number,
+};
+
+const EPERM: u16 = 1;
+const MREMAP_X86_64: u32 = 25;
+const MREMAP_AARCH64: u32 = 216;
+const FILTER_JT_SHIFT: u32 = 16;
+const FILTER_JF_SHIFT: u32 = 24;
+const FILTER_K_SHIFT: u32 = 32;
+
+fn profile(arch: SeccompArch) -> SeccompProfile {
+    let mut allowed = ChunkSeq::new[u32]();
+    allowed.push(seccomp_call_number(SeccompCall::SysRead, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysWrite, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysClose, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysBrk, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMmap, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMunmap, arch));
+    allowed.push(match arch {
+        SeccompArch::SeccompX86_64 => MREMAP_X86_64,
+        SeccompArch::SeccompAarch64 => MREMAP_AARCH64,
+    });
+    allowed.push(seccomp_call_number(SeccompCall::SysMadvise, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysMprotect, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysRtSigprocmask, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysRtSigreturn, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysFutex, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysExit, arch));
+    allowed.push(seccomp_call_number(SeccompCall::SysExitGroup, arch));
+    SeccompProfile {
+        arch,
+        allowed,
+        ioctl_requests: ChunkSeq::new[u32](),
+        default_action: SeccompAction::ActionErrno(EPERM),
+    }
+}
+
+fn action(in program: Slice[u64], arch: u32, nr: u32, expected: u32) -> bool {
+    let args = ChunkSeq::new[u64]();
+    match seccomp_evaluate(in program, nr, arch, 0, 0, in args.as_slice()) {
+        Result::Ok(actual) => actual == expected,
+        Result::Err(_) => false,
+    }
+}
+
+fn checked(in program: Slice[u64], in p: SeccompProfile) -> bool {
+    let arch = seccomp_audit_arch(p.arch);
+    for nr in p.allowed.as_slice() {
+        if !action(in program, arch, nr, SECCOMP_ACTION_ALLOW) {
+            return false;
+        }
+    }
+    let denied = SECCOMP_ACTION_ERRNO | widen_u32(EPERM);
+    let mut blocked = ChunkSeq::new[SeccompCall]();
+    blocked.push(SeccompCall::SysGetpid);
+    blocked.push(SeccompCall::SysOpenat);
+    blocked.push(SeccompCall::SysSocket);
+    blocked.push(SeccompCall::SysExecve);
+    blocked.push(SeccompCall::SysIoctl);
+    for call in blocked.as_slice() {
+        if !action(in program, arch, seccomp_call_number(call, p.arch), denied) {
+            return false;
+        }
+    }
+    let read = seccomp_call_number(SeccompCall::SysRead, p.arch);
+    action(in program, 0, read, SECCOMP_ACTION_KILL_PROCESS)
+}
+
+fn rules(inout output: String, arch: SeccompArch) -> bool {
+    let p = profile(arch);
+    let program = match compile_profile(in p) {
+        Result::Ok(words) => words,
+        Result::Err(_) => return false,
+    };
+    if !checked(in program.as_slice(), in p) {
+        return false;
+    }
+    for word in program.as_slice() {
+        output.push_str(in "{");
+        push_u64(inout output, widen_u64(wrapping_u16(word)));
+        output.push_str(in ",");
+        push_u64(inout output, widen_u64(wrapping_u8(wrapping_shr_u64(word, FILTER_JT_SHIFT))));
+        output.push_str(in ",");
+        push_u64(inout output, widen_u64(wrapping_u8(wrapping_shr_u64(word, FILTER_JF_SHIFT))));
+        output.push_str(in ",");
+        push_u64(inout output, wrapping_shr_u64(word, FILTER_K_SHIFT));
+        output.push_str(in "U},\n");
+    }
+    true
+}
+
+pub fn filter(inout output: String) -> bool {
+    output.push_str(in "static struct sock_filter rules[]={\n");
+    output.push_str(in "#if defined(__x86_64__) && !defined(__ILP32__)\n");
+    if !rules(inout output, SeccompArch::SeccompX86_64) {
+        return false;
+    }
+    output.push_str(in "#elif defined(__aarch64__)\n");
+    if !rules(inout output, SeccompArch::SeccompAarch64) {
+        return false;
+    }
+    output.push_str(in "#else\n#error Unsupported Loom target\n#endif\n};\n");
+    true
+}

@@ -1,0 +1,255 @@
+// The offline half of a public package registry: its root key is made here and
+// signs the root here, on a machine that is not the server.
+//
+//     key FILE                        a new root key in FILE
+//     sign FILE REQUEST ROOT EXPIRES  the root, in ROOT, over the daily key that
+//                                     REQUEST names, good until EXPIRES
+//
+// REQUEST is what `loom-local root-request` writes on the server, and ROOT is
+// what `loom-local init --root` takes. Neither file is secret; FILE is.
+use @vesper-std/env::{os, os_windows};
+use @vesper-std/fs::{IoError, create_staged, read_path};
+use @vesper-std/process::unix_seconds;
+use @vesper-std/sugar::guard;
+use @vesper/crypto::{CryptoError, random};
+use @vesper/loom-cas-codec::IdErr;
+use @vesper/loom-cas-codec::id::{from_hex, hex_into};
+use @vesper/loom-publish::{PublishError, sign_root, unexpired};
+use @vesper/loom-tuf::{tuf_canonical_time, tuf_sha256_hex};
+use @vesper/tool-kit::{
+    EXIT_FAILED,
+    EXIT_OK,
+    argument,
+    argument_count,
+    arguments,
+    print,
+    report_error,
+    same,
+};
+
+const HELP: Str = "Usage: vesper-loom-root key FILE | sign FILE REQUEST ROOT EXPIRES\n\nkey makes a package registry's root key in FILE. Keep it off the server, and keep a second copy: a registry's root cannot be replaced once clients pin it.\nsign writes to ROOT the root signed by the key in FILE, over the daily key in REQUEST (from `loom-local root-request`), good until EXPIRES, such as 2036-01-01T00:00:00Z. Clients refuse the registry from then on.\n";
+const OPTION_HELP: Str = "--help";
+const COMMAND_KEY: Str = "key";
+const COMMAND_SIGN: Str = "sign";
+const SEED_BYTES: u64 = 32;
+const HEX_BYTES: u64 = 64;
+// An Ed25519 public key, or the PEM of the key Cloud KMS signs metadata with.
+const RAW_PUBLIC_BYTES: u64 = 32;
+const PEM_START: Str = "-----BEGIN PUBLIC KEY-----\n";
+const PEM_END: Str = "-----END PUBLIC KEY-----\n";
+const LINE_FEED: u8 = 10;
+const CARRIAGE_RETURN: u8 = 13;
+// The permission word of a file: owner read and write on Unix, an ordinary file
+// on Windows, where the folder's own access list keeps a key private.
+const UNIX_PRIVATE: u32 = 0o600;
+const UNIX_SHARED: u32 = 0o644;
+const WINDOWS_NORMAL: u32 = 128;
+
+fn say(inout message: ChunkSeq[u8], in text: Str) -> bool {
+    message.clear();
+    message.extend(in text.as_bytes());
+    false
+}
+
+fn contents(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut data = ChunkSeq::new[u8]();
+    handle Fail[IoError] in {
+        data = read_path(in path);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    data
+}
+
+// Writes a new file at `path`; false when there is one already, or it cannot be
+// written.
+fn creates(in path: Slice[u8], in data: Slice[u8], unix_mode: u32) -> bool eff [Ffi[StdFs]] {
+    let mode = if os() == os_windows() {
+        WINDOWS_NORMAL
+    } else {
+        unix_mode
+    };
+    let mut created = false;
+    handle Fail[IoError] in {
+        create_staged(in path, in data, mode);
+        created = true;
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+    created
+}
+
+fn makes_key(in path: Slice[u8], inout message: ChunkSeq[u8]) -> bool
+    eff [Ffi[StdFs], Ffi[Crypto]] {
+    let mut seed = ChunkSeq::new[u8]();
+    seed.resize(SEED_BYTES, 0);
+    let made = handle Fail[CryptoError] in {
+        random(inout seed.as_slice_mut());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !made {
+        return say(inout message, in "cannot make a random key");
+    }
+    let mut text = ChunkSeq::new[u8]();
+    hex_into(in seed.as_slice(), inout text);
+    text.push(LINE_FEED);
+    if !creates(in path, in text.as_slice(), UNIX_PRIVATE) {
+        return say(inout message, in "cannot create the key file; it is not written over");
+    }
+    print(
+        in "made a root key. Keep it off the registry's server, and keep a second copy.\n"
+            .as_bytes(),
+    )
+}
+
+// The key in the file at `path`; empty when it holds none.
+fn read_key(in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut text = contents(in path);
+    while !text.is_empty() {
+        let last = text.try_get(text.len() -% 1).unwrap_or(0);
+        if last != LINE_FEED && last != CARRIAGE_RETURN {
+            break;
+        }
+        let _ = text.pop();
+    }
+    let mut seed = ChunkSeq::new[u8]();
+    if text.len() == HEX_BYTES {
+        handle Fail[IdErr] in {
+            seed = from_hex(in text.as_slice());
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+    }
+    seed
+}
+
+fn is_base64(byte: u8) -> bool {
+    (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'a' && byte <= b'z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'+'
+        || byte == b'/'
+        || byte == b'='
+}
+
+// Whether `request` is a public key a root can be signed over: the raw bytes,
+// or a PEM with nothing but base64 between its two lines. It is written into
+// the root as it stands.
+fn public_key_of(in request: Slice[u8]) -> bool {
+    if request.len() == RAW_PUBLIC_BYTES {
+        return true;
+    }
+    let start = PEM_START.as_bytes();
+    let end = PEM_END.as_bytes();
+    if request.len() <= start.len() +% end.len() {
+        return false;
+    }
+    let body_end = request.len() -% end.len();
+    for i in 0..request.len() {
+        let byte = request.try_get(i).unwrap_or(0);
+        let fits = if i < start.len() {
+            byte == start.try_get(i).unwrap_or(0)
+        } else if i >= body_end {
+            byte == end.try_get(i -% body_end).unwrap_or(0)
+        } else if i +% 1 == body_end {
+            byte == LINE_FEED
+        } else {
+            byte == LINE_FEED || is_base64(byte)
+        };
+        if !fits {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether `expires` is a time as a root writes it, later than now.
+fn future(in expires: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in expires);
+    let canonical = tuf_canonical_time(in expires);
+    guard let Option::Some(now) = unix_seconds() else {
+        return false;
+    };
+    same(in canonical.as_slice(), in text.as_slice()) && unexpired(in expires, now)
+}
+
+fn signs(
+    in key_path: Slice[u8],
+    in request_path: Slice[u8],
+    in root_path: Slice[u8],
+    in expires: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto]] {
+    let seed = read_key(in key_path);
+    if seed.is_empty() {
+        return say(inout message, in "the key file holds no root key");
+    }
+    let request = contents(in request_path);
+    if !public_key_of(in request.as_slice()) {
+        return say(inout message, in "the request holds no public key");
+    }
+    if !future(in expires) {
+        return say(
+            inout message,
+            in "EXPIRES is a later time in UTC, such as 2036-01-01T00:00:00Z",
+        );
+    }
+    let mut root = ChunkSeq::new[u8]();
+    let signed = handle Fail[PublishError] in {
+        root = sign_root(in seed.as_slice(), in request.as_slice(), in expires);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !signed {
+        return say(inout message, in "cannot sign with this key");
+    }
+    if !creates(in root_path, in root.as_slice(), UNIX_SHARED) {
+        return say(inout message, in "cannot create the root file; it is not written over");
+    }
+    let mut said = ChunkSeq::new[u8]();
+    said.extend(in "signed the root; clients pin tuf_root_sha256 = \"".as_bytes());
+    let pin = tuf_sha256_hex(in root);
+    said.extend(in pin.as_slice());
+    said.extend(in "\"\n".as_bytes());
+    print(in said.as_slice())
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto]] {
+    let args = arguments();
+    let count = argument_count(in args);
+    let command = argument(in args, 0);
+    let file = argument(in args, 1);
+    let mut message = ChunkSeq::new[u8]();
+    let done = if count == 1 && same(in command.as_slice(), in OPTION_HELP.as_bytes()) {
+        print(in HELP.as_bytes())
+    } else if count == 2 && same(in command.as_slice(), in COMMAND_KEY.as_bytes()) {
+        makes_key(in file.as_slice(), inout message)
+    } else if count == 5 && same(in command.as_slice(), in COMMAND_SIGN.as_bytes()) {
+        let request = argument(in args, 2);
+        let root = argument(in args, 3);
+        let expires = argument(in args, 4);
+        signs(
+            in file.as_slice(),
+            in request.as_slice(),
+            in root.as_slice(),
+            in expires.as_slice(),
+            inout message,
+        )
+    } else {
+        say(inout message, in "bad arguments; see --help")
+    };
+    if done {
+        return EXIT_OK;
+    }
+    report_error(in message.as_slice());
+    EXIT_FAILED
+}

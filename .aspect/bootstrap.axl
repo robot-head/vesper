@@ -4,6 +4,8 @@ load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path")
 
 _USAGE = "usage: aspect bootstrap run -- [stage1 [--reproduce] [--record | --outcome] [--require-cross-backend]]"
+_RUST_SEED_ROOT = "VESPER_RUST_SEED_ROOT"
+_STAGE0_WORK = "target/bootstrap"
 
 # Stage 1 measures the self-hosted frontend with the Stage 2 `vesper` named by
 # $VESPER (#6898): the evidence runner is a Vesper package that vesper builds,
@@ -31,10 +33,13 @@ def _profile(ctx: TaskContext) -> tuple[str, ...]:
         ctx.std.process.exit(2, "PROFILE must be release or dev")
     return profile, "release" if profile == "release" else "debug"
 
-def _remap_flags(ctx: TaskContext, root: str) -> list[str]:
+def _remap_flags(ctx: TaskContext, root: str, target: str) -> list[str]:
     cargo_home = ctx.std.env.var("CARGO_HOME") or ctx.std.env.home_dir() + "/.cargo"
+    # Generated Rust sources include their OUT_DIR in the executable. The
+    # last matching prefix wins, including when the target lies under root.
     return ["--remap-path-prefix=" + root + "=/vesper",
-            "--remap-path-prefix=" + root_path(root, cargo_home) + "=/cargo"]
+            "--remap-path-prefix=" + root_path(root, cargo_home) + "=/cargo",
+            "--remap-path-prefix=" + target + "=/vesper/" + _STAGE0_WORK + "/target"]
 
 def _measure(ctx: TaskContext, root: str, vesper: str, runner: str, bootstrap: str, scratch: str, evidence: str, out: str):
     # The scratch directory is the same for every measurement, so a path the
@@ -97,16 +102,34 @@ def _stage1(ctx: TaskContext, root: str, values: list[str]) -> int:
     return 0
 
 def _build_seed(ctx: TaskContext, root: str, work: str, profile: str, profile_dir: str, side: str, env: dict[str, str]):
-    target = work + "/target"
+    target = work + "/target-" + side
+    build_env = dict(env, CARGO_ENCODED_RUSTFLAGS = "\x1f".join(_remap_flags(ctx, root, target)))
     ctx.std.io.stdout.write("== building seed %s (%s) from a clean target directory\n" % (side, profile))
     _remove_tree(ctx, root, target)
-    check(ctx, "cargo", ["build", "--locked", "--profile", profile, "--bin", "vesper", "--target-dir", target], root, env)
+    check(ctx, "cargo", ["build", "--locked", "--profile", profile, "--bin", "vesper", "--target-dir", target], root, build_env)
     ctx.std.fs.copy(target + "/" + profile_dir + "/vesper", work + "/seed-" + side)
+    _remove_tree(ctx, root, target)
+
+def _seed_revision(ctx: TaskContext, root: str) -> str:
+    if capture(ctx, "git", ["status", "--porcelain"], root).strip():
+        ctx.std.process.exit(2, "Stage 0 requires a clean Rust seed checkout")
+    return capture(ctx, "git", ["rev-parse", "HEAD"], root).strip()
 
 def _stage0(ctx: TaskContext, root: str) -> int:
+    # Only the two compiler builds use the Rust checkout. The corpus, Lean
+    # reference and lock recorder belong to the tree under verification.
+    source = ctx.std.env.var(_RUST_SEED_ROOT)
+    seed_root = root_path(root, source) if source else root
+    if not ctx.std.fs.exists(seed_root + "/src/main.rs"):
+        ctx.std.process.exit(2, "Stage 0 needs the Rust compiler. Set " + _RUST_SEED_ROOT + " to a rust-compiler-final checkout (see bootstrap/README.md).")
+    if source:
+        if capture(ctx, "git", ["rev-parse", "--show-prefix"], seed_root).strip():
+            ctx.std.process.exit(2, _RUST_SEED_ROOT + " must point to the root of the Rust seed checkout")
+        seed_root = capture(ctx, "git", ["rev-parse", "--show-toplevel"], seed_root).strip()
+    commit = _seed_revision(ctx, seed_root)
     profile, profile_dir = _profile(ctx)
-    work = root_path(root, ctx.std.env.var("WORK") or "target/bootstrap")
-    output = ctx.std.env.var("OUT") or root + "/bootstrap/stage0_seed.lock"
+    work = root_path(root, ctx.std.env.var("WORK") or seed_root + "/" + _STAGE0_WORK)
+    output = ctx.std.env.var("OUT") or (work + "/stage0.fresh.lock" if source else root + "/bootstrap/stage0_seed.lock")
     lean = ctx.std.env.var("VESPER_LEAN") or (ctx.std.fs.try_read_to_string(root + "/.ci-lean-path") or "").strip() or "lean"
     cc = ctx.std.env.var("CC_B") or "gcc"
     invocation = ctx.std.env.current_dir()
@@ -117,18 +140,18 @@ def _stage0(ctx: TaskContext, root: str) -> int:
     if not cc or not ctx.std.process.which(cc):
         ctx.std.process.exit(2, "C compiler not found (set CC_B)")
     lean_home = capture(ctx, lean, ["--print-prefix"], invocation).strip()
-    epoch = ctx.std.env.var("SOURCE_DATE_EPOCH") or capture(ctx, "git", ["log", "-1", "--format=%ct"], root).strip()
-    commit = capture(ctx, "git", ["rev-parse", "HEAD"], root).strip()
+    epoch = ctx.std.env.var("SOURCE_DATE_EPOCH") or capture(ctx, "git", ["log", "-1", "--format=%ct", commit], seed_root).strip()
     env = {"SOURCE_DATE_EPOCH": epoch, "CARGO_INCREMENTAL": "0"}
-    build_env = dict(env, CARGO_ENCODED_RUSTFLAGS = "\x1f".join(_remap_flags(ctx, root)))
     ctx.std.fs.create_dir_all(work)
+    work = capture(ctx, "realpath", [work], root).rstrip("\r\n")
     for name in ["seed-a", "seed-b", "objects-a", "objects-b", "exe", "path-b"]:
         _remove_tree(ctx, root, work + "/" + name)
     for name in ["objects-a", "objects-b", "exe", "path-b"]:
         ctx.std.fs.create_dir_all(work + "/" + name)
     for side in ["a", "b"]:
-        _build_seed(ctx, root, work, profile, profile_dir, side, build_env)
-    _remove_tree(ctx, root, work + "/target")
+        _build_seed(ctx, seed_root, work, profile, profile_dir, side, env)
+    if _seed_revision(ctx, seed_root) != commit:
+        ctx.std.process.exit(2, "Rust seed checkout changed during the build")
 
     programs = sorted([entry.path for entry in ctx.std.fs.read_dir(root + "/bootstrap/corpus") if entry.path.endswith(".ves")])
     corpus = ["bootstrap/corpus/" + name for name in programs]
@@ -159,7 +182,7 @@ def _stage0(ctx: TaskContext, root: str) -> int:
     executable = path_b + "/vesperc-lean-ddc"
     check(ctx, cc, [path_b + "/reference.o", "-L" + library, "-lleanshared", "-Wl,-rpath," + library, "-o", executable], root, env)
     ctx.std.fs.write(result_b, capture(ctx, executable, corpus, root, env))
-    rust_version = " ".join(capture(ctx, "rustc", ["--version"], root, env).split()[:2])
+    rust_version = " ".join(capture(ctx, "rustc", ["--version"], seed_root, env).split()[:2])
     lean_version = capture(ctx, lean, ["--version"], root, env).partition("version ")[2].split()[0].rstrip(",")
     cc_version = capture(ctx, cc, ["--version"], root, env).splitlines()[0]
 

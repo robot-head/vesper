@@ -1,6 +1,6 @@
-//! `lean/IgnisTriBackendEquiv.lean` (§38.10): verified structurally against
-//! D3D12_BARRIER_SYNC constants (`crates/vesper-ignis/vesper/src/d3d12.ves`) and
-//! kernel-checked when `VESPER_LEAN` is set.
+//! `lean/IgnisTriBackendEquiv.lean` (§41.10): its bit tables are compared with
+//! the constants in `d3d12.ves` and the translation in `translate.ves`, and it
+//! is kernel-checked when `VESPER_LEAN` is set.
 use std::{path::PathBuf, process::Command};
 
 /// The repository root: this crate lives at `crates/vesper-oracles`.
@@ -27,6 +27,7 @@ fn model_has_no_escape_hatches() {
     }
     for theorem in [
         "tri_backend_barriers_preserve_hazards",
+        "vulkan14_refuses_raytracing_graphs",
         "lowerEdge_preserves_edge",
         "lowerBarriers_sound",
         "tri_backend_barriers_preserve_any_dag",
@@ -42,101 +43,149 @@ fn model_has_no_escape_hatches() {
     }
 }
 
+const D3D12_SOURCE: &str = "crates/vesper-ignis/vesper/src/d3d12.ves";
+const VK_SOURCE: &str = "crates/vesper-ignis-vulkan/vesper/core/src/translate.ves";
+
+fn source(relative: &str) -> String {
+    std::fs::read_to_string(PathBuf::from(REPO_ROOT).join(relative))
+        .unwrap_or_else(|error| panic!("read {relative}: {error}"))
+}
+
+/// The lines from the one that starts with `header` up to the next blank line
+/// or closing brace.
+fn block<'a>(text: &'a str, header: &str) -> impl Iterator<Item = &'a str> {
+    let mut lines = text
+        .lines()
+        .skip_while(move |line| !line.starts_with(header));
+    assert!(lines.next().is_some(), "missing `{header}`");
+    lines.take_while(|line| !line.is_empty() && *line != "}")
+}
+
+fn number(text: &str) -> u64 {
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => text.parse(),
+    };
+    parsed.unwrap_or_else(|error| panic!("`{text}` is not a number: {error}"))
+}
+
+/// The value of a Vesper `const` declaration.
+fn constant(text: &str, name: &str) -> u64 {
+    let declaration = format!("const {name}: ");
+    let line = text
+        .lines()
+        .find(|line| line.trim_start_matches("pub ").starts_with(&declaration))
+        .unwrap_or_else(|| panic!("missing `{declaration}`"));
+    let (_, value) = line.split_once('=').expect("a const has a value");
+    number(value.trim().trim_end_matches(';'))
+}
+
+/// The constructors of a model `inductive`.
+fn constructors<'a>(model: &'a str, name: &str) -> Vec<&'a str> {
+    let header = format!("inductive {name} where");
+    let found: Vec<&str> = block(model, &header)
+        .filter_map(|line| line.trim().strip_prefix("| "))
+        .collect();
+    assert!(!found.is_empty(), "no constructors of {name}");
+    found
+}
+
+/// The number a model table gives to one constructor.
+fn model_value(model: &str, table: &str, constructor: &str) -> u64 {
+    let header = format!("def {table} ");
+    let arm = format!("| .{constructor} => ");
+    let value = block(model, &header)
+        .find_map(|line| line.trim().strip_prefix(&arm))
+        .unwrap_or_else(|| panic!("{table} has no arm for {constructor}"));
+    number(value)
+}
+
+/// `depthStencil` under `SYNC` is `SYNC_DEPTH_STENCIL`.
+fn vesper_name(prefix: &str, constructor: &str) -> String {
+    let mut name = format!("{prefix}_");
+    for letter in constructor.chars() {
+        if letter.is_ascii_uppercase() {
+            name.push('_');
+        }
+        name.push(letter.to_ascii_uppercase());
+    }
+    name
+}
+
+/// The Vulkan bits the `take(inout acc, bit, mask)` call for `bit` adds in
+/// one translator function, or `None` when it takes no such bit.
+fn vk_mask(translate: &str, function: &str, bit: &str) -> Option<u64> {
+    let header = format!("pub fn {function}(");
+    let body = block_to_brace(translate, &header);
+    body.split("take(").skip(1).find_map(|call| {
+        let arguments = call.split(");").next()?;
+        let mut arguments = arguments.split(',').map(str::trim);
+        if arguments.next() != Some("inout acc") || arguments.next() != Some(bit) {
+            return None;
+        }
+        let mask = arguments.next()?;
+        Some(
+            mask.split('|')
+                .fold(0, |bits, name| bits | constant(translate, name.trim())),
+        )
+    })
+}
+
+/// A function from its header to its closing brace.
+fn block_to_brace<'a>(text: &'a str, header: &str) -> &'a str {
+    let start = text
+        .find(header)
+        .unwrap_or_else(|| panic!("missing `{header}`"));
+    let body = &text[start..];
+    &body[..body.find("\n}").expect("a closing brace")]
+}
+
 #[test]
-fn model_d3d12_sync_bits_match_spec() {
-    let text = model();
-    // Matches the sync bit constants in `crates/vesper-ignis/vesper/src/d3d12.ves`.
-    let expected: [(&str, u32); 9] = [
-        ("all", 0x1),
-        ("vertexShading", 0x8),
-        ("pixelShading", 0x10),
-        ("depthStencil", 0x20),
-        ("renderTarget", 0x40),
-        ("computeShading", 0x80),
-        ("raytracing", 0x100),
-        ("copy", 0x200),
-        ("allShading", 0x1000),
-    ];
-    for (variant, bits) in expected {
-        let needle = format!("| .{variant} => {bits:#x}");
-        assert!(
-            text.contains(&needle),
-            "IgnisTriBackendEquiv.lean missing `{needle}` for Sync::{variant}"
-        );
+fn model_d3d12_bits_match_d3d12_ves() {
+    let (model, d3d12) = (model(), source(D3D12_SOURCE));
+    for (inductive, table, prefix) in [
+        ("SyncScope", "d3d12SyncBits", "SYNC"),
+        ("AccessScope", "d3d12AccessBits", "ACCESS"),
+    ] {
+        for constructor in constructors(&model, inductive) {
+            assert_eq!(
+                model_value(&model, table, constructor),
+                constant(&d3d12, &vesper_name(prefix, constructor)),
+                "{table} .{constructor}"
+            );
+        }
     }
 }
 
 #[test]
-fn model_d3d12_access_bits_match_spec() {
-    let text = model();
-    // Matches the access bit constants in `crates/vesper-ignis/vesper/src/d3d12.ves`.
-    let expected: [(&str, u32); 12] = [
-        ("noAccess", 0x8000_0000),
-        ("vertexBuffer", 0x1),
-        ("constantBuffer", 0x2),
-        ("indexBuffer", 0x4),
-        ("renderTarget", 0x8),
-        ("unorderedAccess", 0x10),
-        ("depthStencilWrite", 0x20),
-        ("depthStencilRead", 0x40),
-        ("shaderResource", 0x80),
-        ("indirectArgument", 0x200),
-        ("copyDest", 0x400),
-        ("copySource", 0x800),
-    ];
-    for (variant, bits) in expected {
-        let needle = format!("| .{variant} => {bits:#x}");
-        assert!(
-            text.contains(&needle),
-            "IgnisTriBackendEquiv.lean missing `{needle}` for Access::{variant}"
+fn model_vk_masks_match_translate_ves() {
+    let (model, translate) = (model(), source(VK_SOURCE));
+    for constructor in constructors(&model, "SyncScope") {
+        let mask = vk_mask(&translate, "stages", &vesper_name("SYNC", constructor));
+        let refused = model.contains(&format!("| .vulkan14 => s != .{constructor}\n"));
+        assert_eq!(
+            refused,
+            mask.is_none(),
+            "SyncScope.loweredBy and `stages` disagree on .{constructor}"
+        );
+        assert_eq!(
+            model_value(&model, "vkStageMask", constructor),
+            mask.unwrap_or(0),
+            "vkStageMask .{constructor}"
         );
     }
-}
-
-#[test]
-fn model_vk_stage_and_access_masks_match_translate() {
-    let text = model();
-    // Matches `stages` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`
-    // (including `VERTEX_ATTRIBUTE_INPUT = 0x20_0000_0000` in VERTEX_SHADING and ALL_SHADING).
-    let expected_stages: [(&str, u64); 9] = [
-        ("all", 0x10000),
-        ("vertexShading", 0x20_0000_0008),
-        ("pixelShading", 0x80),
-        ("depthStencil", 0x300),
-        ("renderTarget", 0x400),
-        ("computeShading", 0x800),
-        ("raytracing", 0x200000),
-        ("copy", 0x9_0000_0000),
-        ("allShading", 0x60_0000_0880),
-    ];
-    for (variant, bits) in expected_stages {
-        let needle = format!("| .{variant} => {bits:#x}");
-        assert!(
-            text.contains(&needle),
-            "IgnisTriBackendEquiv.lean missing `{needle}` for vkStageMask .{variant}"
-        );
-    }
-
-    // Matches `accesses` in `crates/vesper-ignis-vulkan/vesper/core/src/translate.ves`.
-    let expected_accesses: [(&str, u64); 12] = [
-        ("noAccess", 0x0),
-        ("vertexBuffer", 0x4),
-        ("constantBuffer", 0x8),
-        ("indexBuffer", 0x2),
-        ("renderTarget", 0x180),
-        ("unorderedAccess", 0x6_0000_0000),
-        ("depthStencilWrite", 0x600),
-        ("depthStencilRead", 0x200),
-        ("shaderResource", 0x3_0000_0000),
-        ("indirectArgument", 0x1),
-        ("copyDest", 0x1000),
-        ("copySource", 0x800),
-    ];
-    for (variant, bits) in expected_accesses {
-        let needle = format!("| .{variant} => {bits:#x}");
-        assert!(
-            text.contains(&needle),
-            "IgnisTriBackendEquiv.lean missing `{needle}` for vkAccessMask .{variant}"
+    for constructor in constructors(&model, "AccessScope") {
+        // `accesses` returns no access for NO_ACCESS before its table.
+        let mask = if constructor == "noAccess" {
+            constant(&translate, "VK_ACCESS_NONE")
+        } else {
+            vk_mask(&translate, "accesses", &vesper_name("ACCESS", constructor))
+                .unwrap_or_else(|| panic!("`accesses` takes no bit for .{constructor}"))
+        };
+        assert_eq!(
+            model_value(&model, "vkAccessMask", constructor),
+            mask,
+            "vkAccessMask .{constructor}"
         );
     }
 }

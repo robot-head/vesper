@@ -2,12 +2,17 @@
 // the typed AST. Names and types in Prog are indices in the live Ctx.
 pub use @vesper/backend-checks-input::policy::{policy_error};
 use @vesper-std/sugar::guard;
-use @vesper/backend-checks-input::source_wire::from_typed_with_policy;
+use @vesper/backend-checks-input::source_wire::{
+    MODULE_INPUT_END,
+    MODULE_INPUT_START,
+    MODULE_INPUT_WORDS,
+    from_typed_with_policy,
+};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, n32, w};
 use @vesper/check-data::world::set_by_symbol;
-use @vesper/check-effects::check::{check_world, cmp_names};
+use @vesper/check-effects::check::{check_world, cmp_names, write_errors};
 use @vesper/check-effects::kinds::{
     EXPR_ASSIGN,
     EXPR_BINARY,
@@ -429,6 +434,7 @@ fn source_snapshot(
     in path: Slice[u8],
     inout file: ChunkSeq[u8],
     inout text: ChunkSeq[u8],
+    inout modules: ChunkSeq[u64],
 ) -> bool {
     if graph.is_empty() {
         return false;
@@ -436,6 +442,9 @@ fn source_snapshot(
     let mut loader = st_new();
     decode_bytes(inout loader, in graph);
     file.extend(in path);
+    // Module bases and file names, in the order of the loader's modules.
+    let mut bases = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[u8]();
     for i in 0..loader.mod_file.len() {
         let index = match loader.mod_file.try_get(i) {
             Option::Some(value) => w(value),
@@ -459,12 +468,50 @@ fn source_snapshot(
         if !text.try_copy_from(base, in graph[first..last]) {
             return false;
         }
+        guard let Option::Some(display) = loader.file_display.try_get(index) else {
+            return false;
+        };
         if file.is_empty() && i == w(loader.root_mod) {
-            guard let Option::Some(display) = loader.file_display.try_get(index) else {
-                return false;
-            };
             put_sym(inout file, in loader.interner, display);
         }
+        let start = names.len();
+        put_sym(inout names, in loader.interner, display);
+        if names.len() > start {
+            bases.push(base);
+            bases.push(start);
+            bases.push(names.len());
+        }
+    }
+    // Rising bases, each with its name's range in `file` past the path.
+    let path_len = file.len();
+    file.extend(in names.as_slice());
+    let mut last: Option[u64] = Option::None;
+    loop {
+        let mut next: Option[u64] = Option::None;
+        for k in 0..bases.len() / MODULE_INPUT_WORDS {
+            let at = k *% MODULE_INPUT_WORDS;
+            let base = bases.try_get(at).unwrap_or(0);
+            let after = match last {
+                Option::Some(seen) => base > seen,
+                Option::None => true,
+            };
+            let better = match next {
+                Option::Some(other) => base < bases.try_get(other).unwrap_or(0),
+                Option::None => true,
+            };
+            if after && better {
+                next = Option::Some(at);
+            }
+        }
+        let at = match next {
+            Option::Some(at) => at,
+            Option::None => break,
+        };
+        let base = bases.try_get(at).unwrap_or(0);
+        modules.push(base);
+        modules.push(add(path_len, bases.try_get(add(at, MODULE_INPUT_START)).unwrap_or(0)));
+        modules.push(add(path_len, bases.try_get(add(at, MODULE_INPUT_END)).unwrap_or(0)));
+        last = Option::Some(base);
     }
     !file.is_empty() && !text.is_empty()
 }
@@ -475,6 +522,7 @@ pub fn verifier_source(
     in path: Slice[u8],
     requested: u64,
     in policy: Slice[u8],
+    inout refusal: ChunkSeq[u8],
 ) -> ChunkSeq[u8] {
     let mut p = Prog {
         exprs: ChunkSeq::new[ExprNode](),
@@ -536,11 +584,19 @@ pub fn verifier_source(
     let mut walk = walk_new(syms);
     let diagnostics = check_world(inout lw.low.ctx, in p, inout walk);
     if !diagnostics.is_empty() {
+        write_errors(in walk, in diagnostics, inout refusal);
         return ChunkSeq::new[u8]();
     }
     let mut file = ChunkSeq::new[u8]();
     let mut text = ChunkSeq::new[u8]();
-    if !source_snapshot(in lw.verifier_graph.as_slice(), in path, inout file, inout text) {
+    let mut modules = ChunkSeq::new[u64]();
+    if !source_snapshot(
+        in lw.verifier_graph.as_slice(),
+        in path,
+        inout file,
+        inout text,
+        inout modules,
+    ) {
         return ChunkSeq::new[u8]();
     }
     match from_typed_with_policy(
@@ -549,6 +605,7 @@ pub fn verifier_source(
         true,
         in file.as_slice(),
         in text.as_slice(),
+        in modules.as_slice(),
         requested,
         in policy,
     ) {

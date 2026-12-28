@@ -1,13 +1,18 @@
 # The export ABI
 
-`vesper build --lib` compiles a Loom package, or one `.ves` file, to a static
-library with a C ABI. Vesper and Rust programs call it. The language rule is
+`vesper build --lib` compiles a Loom package, or one `.ves` file, to one
+relocatable object with a C ABI. Vesper and Rust programs call it. The language rule is
 manuscript §16.6; this page describes the boundary and the tools around it.
 
 ```
 vesper build --lib --lib-name <name> <package dir or file.ves> [--target <triple>] \
-    -o lib<name>.a [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+    -o <name>.o [--interface <name>.json] [--rust-binding <name>.rs] [--rust-types <path>]
+ar rcs lib<name>.a <name>.o
 ```
+
+The output is an object whatever its name is. `ar rcs` puts it in a static
+library, which `--link-search` and a Rust `-l static=<name>` find by the name
+`lib<name>.a`.
 
 A Vesper program declares the symbols in a `.vsys` file and links the library
 with `vesper build <package> --link-search <dir>`.
@@ -18,7 +23,7 @@ with `vesper build <package> --link-search <dir>`.
 |---|---|---|
 | `vesper build --lib` | `@vesper/codegen-export` (`packages/vesper-codegen-export`) | Every `pub fn` becomes the C symbol `vesper_<library>_<fn>`. |
 | Interface file | `--interface out.json` | Describes every symbol and type at the boundary (schema `vesper.native.export-abi/<n>`). |
-| Rust binding | `--rust-binding out.rs` | `extern "C"` declarations plus a safe wrapper per function. |
+| Rust binding | `--rust-binding out.rs` | `extern "C"` declarations plus a safe wrapper per function. A function, parameter or field named like a Rust keyword is a raw identifier, or takes a trailing `_` for `crate`, `self`, `Self` and `super`. A tuple of more than eight fields of different types is written as nested tuples, seven fields and then the rest, which cross as the same words. |
 | `vesper-port-abi` | `crates/vesper-port-abi` | The `Abi` trait the bindings use, `ArithOverflow` and `RuntimeError`. It has no dependencies. |
 | `vesper_package`, `vesper_port_object` | `tools/bazel/vesper_port.bzl` | The same compile step in Bazel, with `//:vesper_shipped_compiler`. |
 
@@ -95,16 +100,16 @@ it to `vesper.native.export-abi/2`, which adds:
   source, or `--instance` on the command line, exports one instance as
   `vesper_<lib>_<name>`. The default name is `f__t1__t2`, so the symbol stays
   stable as long as the spelling does.
-- **`.vsys` imports.** `// @export vsys direct` followed by `// | ` lines
-  holding a `sys library` declaration imports C functions
-  (`eff [Ffi[Lib]]`). With `rust=<path>` on the directive, the Rust crate
-  that links the library provides them at `<path>`. Write
-  `target = "@TARGET@", abi = "@ABI@"`; the compiler fills them in for the
-  object's target. The binding references the shim symbols, so the linker
+- **`.vsys` imports.** `// @export vsys <Module> direct` links a `sys module`
+  of the package (`[vsys.<name>]`, manuscript §16.3), named by its
+  `capability` or, without one, by the module's name; calling it performs
+  `Ffi[<Module>]`. With `rust=<path>` on the directive, the Rust crate that
+  links the library provides its functions at `<path>`. The binding references
+  the shim symbols, so the linker
   keeps them. Rust state a library must keep between calls (an expanded key
   schedule, a TLS session, a buffer pool) is an opaque handle:
-  declare `linear extern type Sealer;` in the library, return it from a
-  constructor as `ForeignVal[Option[Sealer]]` (the shim returns
+  declare `linear extern resource Sealer: usize (invalid = 0);` in the module,
+  return it from a constructor as `Option[Sealer]` (the shim returns
   `Box::into_raw`, or null), take it `in s: Sealer` / `inout s: Sealer`, and
   free it in one `sink s: Sealer` import (`Box::from_raw`). The checker then
   makes every Vesper path finalize the handle exactly once. A
@@ -191,10 +196,10 @@ byte for byte. The manuscript rule is §16.6.
   place; in v4 a `ChunkSeq` of handle elements is an `<Elem>Seq<'a>` view
   (`len`, `get`, `iter`) of `<Elem>Ref<'a>` views instead of an opaque
   length, so Rust can walk a tree Vesper built without decoding it.
-- **Lent Rust handles.** A `.vsys` extern type declared in the library's
-  `// @export vsys direct rust=<path>` block (`affine extern type World;`
-  with accessor imports such as `fn world_type_count(in w: World) ->
-  ForeignVal[u64];`) may be an `in` parameter of an exported function. The
+- **Lent Rust handles.** A `.vsys` resource of a module that the library
+  links with `// @export vsys <Module> direct rust=<path>` (`affine extern
+  resource World: usize (invalid = 0);` with accessor imports such as
+  `fn world_type_count(in w: World) -> u64;`) may be an `in` parameter of an exported function. The
   binding's `World<'a>` is made with `unsafe { World::lend(&value) }`; the
   handle word is the value's address, and the caller vouches that it has the
   type the accessors read (nothing checks it). The linking crate implements the
@@ -211,7 +216,7 @@ root module are an error.
 
 What is exportable:
 
-- Scalars: every integer kind (`u8 u16 u32 u64 usize i8 i16 i32 i64 isize`), `f64`, `bool` and `Unit`.
+- Scalars: every integer kind (`u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize`), `f32`, `f64`, `bool` and `Unit`.
 - Tuples, and non-generic `copy` structs and enums built from exportable types.
 - `Option[T]`, `Result[T, E]`, `ArithOverflow` and `RuntimeError`.
 - Effect rows that hold only unlabeled `Fail[E]` and imported `Ffi[Lib]`.
@@ -224,7 +229,8 @@ What is exportable:
   buffer of the library, which the callee owns and may keep in a returned
   handle), and `String` fields of handles.
 - Handle types (non-`copy` structs and enums, affine or linear), with
-  sequence, box, `Option` and nested handle fields.
+  sequence, box, `Option` and nested handle fields. A by-value handle
+  (`sink`) belongs to the callee, which frees what it holds.
 - With `abi 4`: `in` parameters of the library's `.vsys` extern types,
   lent by Rust.
 - Instances of generic functions.
@@ -232,9 +238,6 @@ What is exportable:
 Everything else is refused, with a message that names the function:
 
 - generic functions without an instance
-- a handle that owns a sequence or string, taken by value (`sink`): native
-  code does not free the sequences inside a dropped handle, so take it
-  `in` or `inout`
 - strings as sequence or slice elements, and `String` errors
 - a `Box[T]` as a parameter or result of its own (wrap it in a handle type)
 - any other effect, including capability effects and unlabeled rows

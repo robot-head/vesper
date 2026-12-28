@@ -1,0 +1,305 @@
+// Intrinsics are reached only after looking up source functions and
+// constructors. Each operand is evaluated once with its source type.
+use self::catalog::{List, INPUT, TUPLE};
+use @vesper-std/bytes::ascii::UNDERSCORE;
+use self::calls::argument;
+use self::expr::expr;
+use self::frame::{Frame, Val, never, reject, unit, val};
+use self::gen::Gen;
+use self::ops::arithmetic;
+use self::text::{ends, find};
+use self::types::{element, prefer, scalar, signed, wide, width};
+
+pub const PAIR: u64 = 2;
+pub const TRIPLE: u64 = 3;
+pub const THIRD: u64 = 2;
+pub const FOURTH: u64 = 3;
+
+pub fn operand(inout g: Gen, inout f: Frame, args: List, i: u64, ty: u64) -> Val {
+    if i >= args.len {
+        return reject(inout g, in "missing operand", 0);
+    }
+    let id = g.db.field(args, i).name;
+    expr(inout g, inout f, id, ty)
+}
+
+pub fn one(inout g: Gen, inout f: Frame, args: List, ty: u64) -> Val {
+    if args.len != 1 {
+        return reject(inout g, in "expected one argument", 0);
+    }
+    operand(inout g, inout f, args, 0, ty)
+}
+
+pub fn two(inout g: Gen, inout f: Frame, args: List, t: u64, u: u64) -> (Val, Val) {
+    if args.len != PAIR {
+        g.fail(in "expected two arguments", 0);
+    }
+    let first = operand(inout g, inout f, args, 0, t);
+    let a = f.snapshot(inout g, first);
+    let b = operand(inout g, inout f, args, 1, u);
+    (a, b)
+}
+
+pub fn option(inout g: Gen, inout f.{lines, next}: Frame, ty: u64) -> Val {
+    let t = g.db.one(in "Option", ty);
+    f.zero(inout g, t)
+}
+
+fn checked(inout g: Gen, inout f: Frame, core: u64, a: Val, b: Val, ty: u64) -> Val {
+    let opcode = if g.eq(core, in "add") {
+        g.lit(in "V_ADD")
+    } else if g.eq(core, in "sub") || g.eq(core, in "neg") {
+        g.lit(in "V_SUB")
+    } else if g.eq(core, in "mul") {
+        g.lit(in "V_MUL")
+    } else {
+        return reject(inout g, in "unsupported checked operation", core);
+    };
+    let ct = g.ctype(ty);
+    let result = option(inout g, inout f, ty);
+    let sign = g.flag(signed(in g.db, ty));
+    let call = if wide(in g.db, ty) {
+        let l = f.value(inout g, a, ty);
+        let r = f.value(inout g, b, ty);
+        g.four(in "v_wop($,V_CHECK,$,$,$)", opcode, sign, l, r)
+    } else {
+        let bits = width(in g.db, ty);
+        if bits == 0 {
+            return reject(inout g, in "expected integer type", ty);
+        }
+        let size = g.num(bits);
+        let operands = g.three(in "$,$,$", sign, a.c, b.c);
+        g.four(in "($)v_int($,V_CHECK,$,$)", ct, opcode, size, operands)
+    };
+    f.line(g.three(in "$.value.c1.f0=$;$.tag=!v_fault;v_fault=0;", result.c, call, result.c));
+    result
+}
+
+fn integer_call(inout g: Gen, inout f: Frame, name: u64, args: List) -> Val {
+    let s = g.db.lex.n.text(name);
+    let i = find(in s.as_str(), 0, UNDERSCORE);
+    if i == s.len() {
+        return reject(inout g, in "unknown builtin", name);
+    }
+    let prefix = g.lit(in s[0..i]);
+    let j = find(in s.as_str(), i +% 1, UNDERSCORE);
+    let core = g.lit(in s[(i +% 1)..j]);
+    let wrap = g.eq(prefix, in "wrapping");
+    let saturate = g.eq(prefix, in "saturating");
+    let check = g.eq(prefix, in "checked");
+    if j == s.len() && (wrap || g.eq(prefix, in "widen")) && scalar(in g.db, core) {
+        let v = one(inout g, inout f, args, 0);
+        let code = f.value(inout g, v, core);
+        return f.temp(inout g, core, code);
+    }
+    if !wrap && !saturate && !check {
+        return reject(inout g, in "unknown builtin", name);
+    }
+    let suffix = if j == s.len() {
+        0
+    } else {
+        g.lit(in s[(j +% 1)..s.len()])
+    };
+    let neg = g.eq(core, in "neg");
+    let opcode = if g.eq(core, in "add") {
+        g.lit(in "+")
+    } else if g.eq(core, in "sub") || neg {
+        g.lit(in "-")
+    } else if g.eq(core, in "mul") {
+        g.lit(in "*")
+    } else if g.eq(core, in "shl") {
+        g.lit(in "<<")
+    } else if g.eq(core, in "shr") {
+        g.lit(in ">>")
+    } else {
+        return reject(inout g, in "unknown integer operation", name);
+    };
+    let op = if wrap {
+        g.one(in "$%", opcode)
+    } else if saturate {
+        g.one(in "$|", opcode)
+    } else {
+        opcode
+    };
+    let word = g.lit(in "u64");
+    let rhs = if g.eq(core, in "shl") || g.eq(core, in "shr") {
+        word
+    } else {
+        suffix
+    };
+    let (a, b) = if neg {
+        let v = one(inout g, inout f, args, suffix);
+        (val(word, g.num(0)), v)
+    } else {
+        two(inout g, inout f, args, suffix, rhs)
+    };
+    let ty = prefer(inout g.db, suffix, if neg { b.ty } else { a.ty });
+    if check {
+        return checked(inout g, inout f, core, a, b, ty);
+    }
+    arithmetic(inout g, inout f, op, a, b, ty)
+}
+
+fn parallel(inout g: Gen, inout f: Frame, args: List, word: u64) -> Val {
+    if args.len != TRIPLE {
+        return reject(inout g, in "invalid parallel_for call", 0);
+    }
+    let data = operand(inout g, inout f, args, 0, 0);
+    let count = operand(inout g, inout f, args, 1, word);
+    let mut types = ChunkSeq::new[u64]();
+    types.push(g.db.one(in "in", data.ty));
+    types.push(word);
+    types.push(g.lit(in TUPLE));
+    let params = g.db.list(in types);
+    let head = g.lit(in "fn");
+    let t = g.db.apply(head, params);
+    let cb = operand(inout g, inout f, args, THIRD, t);
+    let index = f.fresh(inout g);
+    let arg = argument(inout g, inout f, data, data.ty, INPUT);
+    f.line(g.four(in "for(v_u64 $=0;$<$;++$){", index, index, count.c, index));
+    f.tick(inout g);
+    f.line(g.four(in "$.call($.env,$,$);", cb.c, cb.c, arg, index));
+    f.fault(inout g);
+    f.line(g.lit(in "}"));
+    unit(inout g)
+}
+
+fn rotate(inout g: Gen, inout f: Frame, n: u64, args: List, want: u64, word: u64) -> Val {
+    let (a, b) = two(inout g, inout f, args, want, word);
+    if g.eq(n, in "bit_shl") || g.eq(n, in "bit_shr") {
+        let op = if g.eq(n, in "bit_shl") {
+            g.lit(in "<<%")
+        } else {
+            g.lit(in ">>%")
+        };
+        return arithmetic(inout g, inout f, op, a, b, a.ty);
+    }
+    let bits = width(in g.db, a.ty);
+    if bits == 0 {
+        return reject(inout g, in "expected integer for rotation", a.ty);
+    }
+    let left = g.flag(g.eq(n, in "rotate_left"));
+    let code = if wide(in g.db, a.ty) {
+        let count = f.value(inout g, b, word);
+        g.three(in "v_rotate128($,$,$)", a.c, count, left)
+    } else {
+        let size = g.num(bits);
+        g.four(in "v_rotate($,$,$,$)", a.c, b.c, size, left)
+    };
+    f.temp(inout g, a.ty, code)
+}
+
+pub fn builtin(inout g: Gen, inout f: Frame, n: u64, ts: List, args: List, want: u64) -> Val {
+    let word = g.lit(in "u64");
+    let string = g.eq(n, in "String::new") || g.eq(n, in "String::with_capacity");
+    if string || g.eq(n, in "ChunkSeq::new") || g.eq(n, in "ChunkSeq::with_capacity") {
+        let first = g.db.get(ts, 0);
+        let t = if string {
+            g.lit(in "String")
+        } else if first != 0 {
+            g.db.one(in "ChunkSeq", first)
+        } else if g.db.is(want, in "ChunkSeq") {
+            want
+        } else {
+            return reject(inout g, in "cannot infer container type", n);
+        };
+        if g.eq(n, in "String::new") || g.eq(n, in "ChunkSeq::new") {
+            if args.len != 0 {
+                return reject(inout g, in "unexpected constructor arguments", n);
+            }
+            return f.zero(inout g, t);
+        }
+        let capacity = one(inout g, inout f, args, word);
+        let item = element(inout g.db, t);
+        let ct = g.ctype(item);
+        let code = g.two(in "v_capacity($,sizeof($))", capacity.c, ct);
+        return f.temp(inout g, t, code);
+    }
+    if g.eq(n, in "String::from_utf8") {
+        let byte = g.lit(in "u8");
+        let slice = g.db.one(in "Slice", byte);
+        let bytes = one(inout g, inout f, args, slice);
+        let t = g.lit(in "String");
+        let v = option(inout g, inout f, t);
+        f.line(g.three(in "$.tag=v_string($,&$.value.c1.f0);", v.c, bytes.c, v.c));
+        return v;
+    }
+    if g.eq(n, in "replace") || g.eq(n, in "swap") {
+        if args.len != PAIR {
+            return reject(inout g, in "wrong argument count", n);
+        }
+        let place = operand(inout g, inout f, args, 0, 0);
+        let other = operand(inout g, inout f, args, 1, place.ty);
+        let saved = f.temp(inout g, place.ty, place.c);
+        f.assign(inout g, place, other);
+        if g.eq(n, in "swap") {
+            f.assign(inout g, other, saved);
+            return unit(inout g);
+        }
+        return saved;
+    }
+    if g.eq(n, in "Fail::raise") {
+        let problem = one(inout g, inout f, args, 0);
+        let fault = g.fault_id(problem.ty);
+        let saved = f.temp(inout g, problem.ty, problem.c);
+        f.line(g.three(in "v_raise($,&$,sizeof($));", fault, saved.c, saved.c));
+        f.fault(inout g);
+        return never(inout g);
+    }
+    if g.eq(n, in "Atomic::new") {
+        let t = element(inout g.db, want);
+        let v = one(inout g, inout f, args, t);
+        let code = g.one(in "v_atomic($)", v.c);
+        return f.temp(inout g, want, code);
+    }
+    if g.eq(n, in "mul_wide") {
+        let (a, b) = two(inout g, inout f, args, word, word);
+        let mut types = ChunkSeq::new[u64]();
+        types.resize(PAIR, word);
+        let ids = g.db.list(in types);
+        let ty = g.db.tuple(ids);
+        let v = f.zero(inout g, ty);
+        f.line(g.four(in "v_mul64($,$,&$.f0,&$.f1);", a.c, b.c, v.c, v.c));
+        return v;
+    }
+    if g.eq(n, in "parallel_for") {
+        return parallel(inout g, inout f, args, word);
+    }
+    if g.eq(n, in "bit_shl")
+        || g.eq(n, in "bit_shr")
+        || g.eq(n, in "rotate_left")
+        || g.eq(n, in "rotate_right")
+    {
+        return rotate(inout g, inout f, n, args, want, word);
+    }
+    let count = g.eq(n, in "trailing_zeros_u64")
+        || g.eq(n, in "leading_zeros_u64")
+        || g.eq(n, in "count_ones_u64");
+    if count
+        || g.eq(n, in "from_bits_f64")
+        || g.eq(n, in "to_bits_f64")
+        || g.eq(n, in "nearest_f64")
+        || g.eq(n, in "from_bits_f32")
+        || g.eq(n, in "to_bits_f32")
+        || g.eq(n, in "nearest_f32")
+        || g.eq(n, in "saturating_u64")
+        || g.eq(n, in "saturating_i64")
+    {
+        let v = one(inout g, inout f, args, if count { word } else { 0 });
+        let name = g.db.lex.n.text(n);
+        let t = if count || g.eq(n, in "to_bits_f32") {
+            g.lit(in "u32")
+        } else if g.eq(n, in "to_bits_f64") || g.eq(n, in "saturating_u64") {
+            word
+        } else if g.eq(n, in "saturating_i64") {
+            g.lit(in "i64")
+        } else if ends(in name.as_str(), in "f32") {
+            g.lit(in "f32")
+        } else {
+            g.lit(in "f64")
+        };
+        let code = g.two(in "v_$($)", n, v.c);
+        return f.temp(inout g, t, code);
+    }
+    integer_call(inout g, inout f, n, args)
+}

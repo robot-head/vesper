@@ -1,0 +1,575 @@
+"""Build the reference compiler from source and run a test-only DDC audit.
+
+The Vesper reference compiler reads source independently of the staged
+front end. Its guest runs before Path A opens the bootstrap seed.
+"""
+
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/native-package.axl", "build_package")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir", "wasmtime_memory_args")
+load("./lib/stage2_seed.axl", "SEED", "fetch_seed_if_pointer")
+
+_REFERENCE = "tools/ddc-path-b"
+_SANDBOX = "crates/vesper-loom-sandbox"
+_STAGES = "packages/vesper-stage2"
+_CLI = "packages/vesper-cli"
+_CFLAGS = ["-O0", "-std=c11", "-fstruct-passing"]
+_LDFLAGS = ["-no-pie", "-l:libgc.so.1", "-lm"]
+_WAL_ENV = ["VESPER_STAGE2_CORE=1"]
+_WAL_PACKAGE = "examples/wal"
+_WAL_MAIN = "vesper:program/entry@0.1.0#main"
+_WASM_ENV = ["VESPER_STAGE2_HEAP_PAGES=262144", "VESPER_STAGE2_SYMS=1"]
+_ENTRY = "main"
+_OUT = "/out/stage2.wasm"
+_CC_ID = "The CompCert C verified compiler"
+_GUEST_REFUSAL = 126
+_PROOFS = ["BootstrapDdc", "RewriteWitness"]
+_REWRITE_REQUEST = "VESPER_WASM_REWRITE_CERT=1"
+_ARENA_FIXTURE = "tests/fixtures/lean_extract/arena/allocate_once.ves"
+_ARENA_ENTRY = ["--entry", "allocate_once"]
+_FACTOR = "* SCALE"
+_ZERO = "* 0"
+_ARENA_EXACT = "12u64"
+_ARENA_SHORT = "11u64"
+_REFUSAL = "needs a single source with a nonempty checked rewrite chain"
+_CRYPTO_LIBRARY = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
+
+def _setup(ctx: TaskContext):
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() not in ["x86_64", "aarch64"]:
+        fail("Native Loom requires a little-endian Linux x86_64 or aarch64 host")
+    root = ctx.std.env.aspect_root_dir()
+    base = ctx.std.env.current_dir()
+    work = root_path(base, ctx.args.work) if ctx.args.work else scratch_dir(ctx, "vesper-ddc-")
+    if ctx.args.work:
+        if ctx.std.fs.exists(work):
+            fail("Choose a new DDC work directory. Refusing to reuse " + work)
+        ctx.std.fs.create_dir_all(work)
+    cc = root_path(base, ctx.args.ccomp) if ctx.args.ccomp else ctx.std.process.which("ccomp")
+    if not cc:
+        fail("Pass --ccomp with the path to CompCert's ccomp")
+    version = capture(ctx, cc, ["-version"], work).strip()
+    if not version.startswith(_CC_ID):
+        fail("Expected CompCert, got " + version)
+    ctx.std.io.stdout.write("== " + version + "\n")
+    vesper = _native_vesper(ctx)
+    return struct(root = root, work = work, cc = cc, version = version, ref = work + "/reference", vesper = vesper)
+
+def _parts(ctx: TaskContext, directory: str) -> list[str]:
+    parts = sorted([e.path for e in ctx.std.fs.read_dir(directory) if e.is_file and e.path.startswith("part") and e.path.endswith(".c")])
+    if not parts:
+        fail("Reference compiler emitted no translation units")
+    return parts
+
+def _compile_guest(ctx: TaskContext, cfg, root: str, package: str, directory: str, binary: str):
+    check(ctx, cfg.ref, [root, package, directory], cfg.work)
+    sources = _parts(ctx, directory) + ["runtime.c"]
+    objects = []
+    for source in sources:
+        obj = source.removesuffix(".c") + ".o"
+        check(ctx, cfg.cc, _CFLAGS + ["-c", source, "-o", obj], directory)
+        objects.append(obj)
+    check(ctx, cfg.cc, _CFLAGS + objects + _LDFLAGS + ["-o", binary], directory)
+
+def _guest(ctx: TaskContext, cfg, binary: str, package: str, image: str, output: str, expect: int = 0, environment: list[str] = _WASM_ENV):
+    # The adapter confines the guest before reading the first source byte.
+    # The only inherited capabilities are the three new files on its stdio.
+    child = command(ctx, "env", ["-i"] + environment + [binary, package, _OUT, _ENTRY], cfg.work)
+    log = output + ".log"
+    process = child.stdin("piped").stdout(ctx.std.fs.create(output)).stderr(ctx.std.fs.create(log)).spawn()
+    payload = ctx.std.fs.open(image).read()
+    stream = process.stdin()
+    sent = 0
+    for _ in range(len(payload)):
+        if sent == len(payload):
+            break
+        count = stream.write(payload[sent:])
+        if not count:
+            break
+        sent += count
+    stream.close()
+    status = process.wait()
+    if sent != len(payload):
+        fail("Short write while mounting " + image)
+    if status.code != expect:
+        ctx.std.io.stderr.write(ctx.std.fs.read_to_string(log))
+        fail("Unexpected native Loom status for " + package)
+
+def _tests(ctx: TaskContext, compiler: str, root: str, work: str, label: str, package: str):
+    raw = capture(ctx, compiler, ["test", package, "--json"], root)
+    result = json.decode(raw)
+    if not result["passed"] or result["total"] == 0:
+        fail("Expected passing Vesper tests in " + package)
+    ctx.std.fs.write(work + "/" + label + ".tests.json", raw)
+    ctx.std.io.stdout.write("== %s passed %d Vesper tests\n" % (package, result["total"]))
+
+def _test_manifest(name: str) -> str:
+    return '[package]\nname = "@test/' + name + '"\nversion = "0.1.0"\nedition = "2026"\n'
+
+def _reject_sources(ctx: TaskContext, cfg, test: str):
+    base = _test_manifest("bad")
+    deps = base + '[dependencies]\n"@test/dependency" = '
+    valid = "pub fn main() -> u64 { 7 }"
+    for label, manifest, program, reason in [
+        ("name", base + 'name = "@test/again"\n', valid, "duplicate package name"),
+        ("registry", deps + '"^0.1"\n', valid, "expected a local source path"),
+        ("wrong", deps + '{ path = "../checked" }\n', valid, "dependency name mismatch"),
+        ("escape", deps + '{ path = "../.." }\n', valid, "path outside the input tree"),
+        ("groups", base, "pub fn main() -> u64 { (7] }", "unbalanced group"),
+        ("declaration", base, "unsupported main;", "unsupported declaration"),
+        ("duplicate", base, valid + "\n" + valid, "duplicate function"),
+        ("symbol", base, "pub fn main() -> u64 { absent() }", "unknown builtin: absent"),
+        ("modules", base, valid, "duplicate module"),
+        ("symlink", base, valid, "symbolic link under"),
+    ]:
+        case = test + "/bad-" + label
+        ctx.std.fs.create_dir_all(case + "/src")
+        ctx.std.fs.write(case + "/Loom.toml", manifest)
+        ctx.std.fs.write(case + "/src/lib.ves", program)
+        if label == "modules":
+            ctx.std.fs.write(case + "/src/main.ves", valid)
+        elif label == "symlink":
+            check(ctx, "ln", ["-s", "lib.ves", "alias.ves"], case + "/src")
+        output = case + "/c"
+        p = command(ctx, cfg.ref, [test, "bad-" + label, output], cfg.work).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if p.status.code != 1 or reason not in p.stderr or ctx.std.fs.exists(output):
+            fail("Expected refusal for " + label + ", got " + p.stderr)
+        ctx.std.fs.write(case + "/refusal.txt", p.stderr)
+    ctx.std.io.stdout.write("== Refused malformed source trees before code generation\n")
+
+def _reference(ctx: TaskContext, cfg):
+    root, work = cfg.root, cfg.work
+    tool = root + "/" + _REFERENCE
+    ctx.std.io.stdout.write("== Building the Vesper reference translator and testing its confined guest\n")
+    build_package(ctx, root, work, struct(native = cfg.vesper), "reference", _REFERENCE, cfg.ref)
+    _tests(ctx, cfg.vesper, root, work, "core", _REFERENCE + "/core")
+    _tests(ctx, cfg.vesper, root, work, "guest", _REFERENCE + "/guest")
+    # Exercise the generated code through the exact guest entry used by
+    # stage1_B. The virtual mount contains only the actual test package.
+    test = work + "/tests"
+    policy = test + "/" + _SANDBOX
+    ctx.std.fs.create_dir_all(policy)
+    check(ctx, "cp", ["-R", root + "/" + _SANDBOX + "/vesper", policy], work)
+    guest = test + "/" + _REFERENCE
+    ctx.std.fs.create_dir_all(guest)
+    check(ctx, "cp", ["-R", tool + "/guest", guest], work)
+    for name, expected in [("signed", 0), ("scalars", 0), ("arithmetic", 0), ("checked", 7), ("overflow", 42), ("chain", 42), ("operands", 0)]:
+        ctx.std.io.stdout.write("== Reference test " + name + "\n")
+        case = test + "/" + name
+        ctx.std.fs.create_dir_all(case + "/src")
+        ctx.std.fs.write(case + "/Loom.toml", _test_manifest(name))
+        ctx.std.fs.copy(tool + "/tests/" + name + ".ves", case + "/src/lib.ves")
+        binary = case + "/run"
+        _compile_guest(ctx, cfg, test, name, case + "/c", binary)
+        _guest(ctx, cfg, binary, name, case + "/c/source.loom", case + "/result", expected)
+        _guest(ctx, cfg, binary, name, case + "/Loom.toml", case + "/refused", _GUEST_REFUSAL)
+    _reject_sources(ctx, cfg, test)
+
+def _quick(ctx: TaskContext) -> int:
+    _reference(ctx, _setup(ctx))
+    return 0
+
+def _args():
+    return {
+        "work": args.string(default = "", description = "Keep all artifacts in this new directory."),
+        "vesper": args.string(default = "", description = "Native Vesper executable (default vesper on PATH)."),
+        "ccomp": args.string(default = "", description = "CompCert compiler executable (default ccomp on PATH)."),
+    }
+
+test_ddc_reference = task(
+    kind = "test-ddc-reference",
+    group = ["bootstrap"],
+    summary = "Run source compiler and native Loom tests without opening a seed",
+    implementation = _quick,
+    args = _args(),
+)
+
+def _stage(ctx: TaskContext, cfg, wasmtime: str, compiler: str, package: str, result: str):
+    ctx.std.io.stdout.write("== " + compiler + " builds " + result + "\n")
+    argv = ["run"] + wasmtime_memory_args(ctx) + [
+        "--dir", cfg.root + "::.",
+        "--dir", cfg.root + "::/repo",
+        "--dir", cfg.work + "::/out",
+    ]
+    for value in _WASM_ENV:
+        argv.extend(["--env", value])
+    check(ctx, wasmtime, argv + [
+        "--argv0", "stage2", cfg.work + "/" + compiler,
+        package, "/out/" + result, _ENTRY,
+    ], cfg.root)
+
+def _wal(ctx: TaskContext, cfg, wasmtime: str):
+    # Compare the actual guest with both self-hosted compilers on the
+    # transaction example. Its core module uses the default heap.
+    work = cfg.work
+    ctx.std.io.stdout.write("== Checking the WAL example on both compiler paths\n")
+    check(ctx, cfg.ref, [cfg.root, _WAL_PACKAGE, work + "/wal-input"], work)
+    _guest(ctx, cfg, work + "/stage1_B", _WAL_PACKAGE, work + "/wal-input/source.loom", work + "/wal.wasm", environment = _WAL_ENV)
+    inputs = work + "/wal-src"
+    ctx.std.fs.create_dir_all(inputs + "/examples")
+    check(ctx, "cp", ["-R", cfg.root + "/" + _WAL_PACKAGE, inputs + "/examples"], work)
+    for stage in ["stage2_B.wasm", "stage3_A.wasm"]:
+        run = ["run"] + wasmtime_memory_args(ctx) + ["--dir", inputs + "::."]
+        for value in _WAL_ENV:
+            run.extend(["--env", value])
+        result = "wal-" + stage
+        check(ctx, wasmtime, run + [work + "/" + stage, _WAL_PACKAGE, result], inputs)
+        check(ctx, "cmp", [work + "/wal.wasm", result], inputs)
+    if capture(ctx, wasmtime, ["run", "--invoke", _WAL_MAIN, "wal.wasm"], work).strip() != "0":
+        fail("Transaction example failed")
+
+def _program(ctx: TaskContext, cfg, wasmtime: str):
+    root, work = cfg.root, cfg.work
+    _stage(ctx, cfg, wasmtime, "stage3_A.wasm", _CLI, "cli.wasm")
+    check(ctx, "wac", [
+        "plug", work + "/cli.wasm",
+        "--plug", root + "/tools/receipt-component/vesper-receipt-checker.wasm",
+        "--plug", root + "/tools/foreign-denied/vesper-foreign-denied.wasm",
+        "-o", work + "/compiler.wasm",
+    ], root)
+    _rewrite_examples(ctx, root, work, wasmtime, work + "/compiler.wasm")
+
+def _native_vesper(ctx):
+    if ctx.args.vesper:
+        return root_path(ctx.std.env.current_dir(), ctx.args.vesper)
+    binary = ctx.std.process.which("vesper")
+    if not binary:
+        fail("Provide --vesper with a native Vesper compiler")
+    return binary
+
+def _vectors(ctx, root, work, compiler, reader):
+    tool = work + "/vectors"
+    build_package(ctx, root, work, struct(native = compiler), "vectors", _REFERENCE + "/tests/vectors", tool)
+    check(ctx, tool, [], work)
+    for name in ["arithmetic", "mixed", "max-steps", "max-bytes"]:
+        report = capture(ctx, reader, [name + ".vrwc"], work)
+        if name == "arithmetic":
+            if report.count("integer ") != 96 or report.count(" rule ") != 96:
+                fail("Expected all 24 integer rules at four widths")
+        elif name == "mixed":
+            for part in ["guard 0", "congr 0,1", "trans 2,0", "destination 1 ops 4", "tail 2 words 2", "abort 3", "region 4 base 1", "simd 5 u32 lanes 4 remaining 4"]:
+                if part not in report:
+                    fail("Missing rewrite case " + part)
+        elif name == "max-steps" and report.count("tail ") != 4096:
+            fail("Expected an exact step-limit chain")
+        elif name == "max-bytes" and report.count(" size 1 alignment 1") != 65532:
+            fail("Expected an exact byte-limit chain")
+        if name in ["arithmetic", "mixed"]:
+            ctx.std.fs.write(work + "/" + name + ".replay", report)
+    refused = command(ctx, reader, ["too-large.vrwc"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if refused.status.code != 1 or "exceeds 1 MiB" not in refused.stderr or refused.stdout:
+        fail("The reader must reject a byte beyond the exact size limit")
+    ctx.std.io.stdout.write("== Replayed all rule, side condition and size-limit fixtures\n")
+
+def _replay(ctx: TaskContext, root: str, work: str):
+    tool = work + "/replay"
+    compiler = _native_vesper(ctx)
+    _tests(ctx, compiler, root, work, "cert", "packages/vesper-rewrite-cert")
+    build_package(ctx, root, work, struct(native = compiler), "replay", _REFERENCE + "/replay", tool)
+    _vectors(ctx, root, work, compiler, tool)
+    reports = {}
+    for name in ["checked", "chain", "literal", "arena"]:
+        report = capture(ctx, tool, [name + ".wasm.vrwc"], work)
+        ctx.std.fs.write(work + "/" + name + ".replay", report)
+        reports[name] = report
+    if reports["checked"] != "integer 2 i64 2 -> 0 by 0\n  2 = 0 rule 1 0\n":
+        fail("Wrong endpoints or substitution for simplify")
+    guarded = reports["literal"].split("integer 13 ")
+    named = reports["chain"].split("integer 13 ")
+    if len(guarded) != 2 or len(named) != 2 or guarded[1] != named[1]:
+        fail("Only the multiplier in guarded may change its proof")
+    if guarded[0] != "integer 5 u8 3 -> 1 by 1\n  2 = 0 rule 1 0\n  3 = 1 rule 6 2 guard 0\n":
+        fail("Erasing x + 0 needs its earlier totality proof")
+    all_bytes = capture(ctx, tool, ["literal-bytes.wasm.vrwc"], work)
+    if all_bytes != guarded[0]:
+        fail("Only the total product in literal-bytes.ves may be folded")
+    ctx.std.fs.write(work + "/literal-bytes.replay", all_bytes)
+    if not named[0].startswith("integer 5 u8 ") or " congr " not in named[0]:
+        fail("A named multiplier must retain the outer multiplication")
+    common = guarded[1].split("integer 19 ")
+    if len(common) != 2 or not common[0].startswith("u64 ") or " congr " not in common[0] or " sym " not in common[0] or not common[1].startswith("i64 ") or " trans " not in common[1]:
+        fail("Expected proofs for both children and the composed equality")
+    if reports["literal"].count("integer ") != 3 or reports["chain"].count("integer ") != 3:
+        fail("The potentially failing addition must stay in the program")
+    if reports["arena"] != "tail 33 words 1\nregion 33 base 8 used 0 capacity 4 grade 4 size 4 alignment 1\n":
+        fail("Expected a tail resumption and a single exact allocation at the same site")
+
+def _rewrite_examples(ctx: TaskContext, root: str, work: str, wasmtime: str, compiler: str):
+    # Only execute a cache we just compiled from the supplied component.
+    cache = work + "/cli.cwasm"
+    memory = wasmtime_memory_args(ctx)
+    check(ctx, wasmtime, ["compile"] + memory + [compiler, "-o", cache], work)
+    run = ["run"] + memory + [
+        "--allow-precompiled",
+        "--dir", work + "::.",
+        "--dir", work + "::/out",
+    ]
+    command_line = ["--argv0", "vesper", cache, "build", "--target", "wasm32-wasip2"]
+    build = run + ["--env", _REWRITE_REQUEST] + command_line
+    fixtures = root + "/" + _REFERENCE + "/tests/"
+    for name in ["checked", "signed", "scalars", "arithmetic"]:
+        ctx.std.fs.copy(fixtures + name + ".ves", work + "/" + name + ".ves")
+    # Compare the same code before and after inlining the zero multiplier.
+    # The inlined product needs the extra totality guard in the proof.
+    for name, inline, count in [
+        ("chain", "literal", 2),
+        ("overflow", "literal-overflow", 1),
+        ("all-bytes", "literal-bytes", 2),
+    ]:
+        source = ctx.std.fs.read_to_string(fixtures + name + ".ves")
+        if source.count(_FACTOR) != count:
+            fail("Unexpected multiplier count in " + name)
+        ctx.std.fs.write(work + "/" + name + ".ves", source)
+        ctx.std.fs.write(work + "/" + inline + ".ves", source.replace(_FACTOR, _ZERO))
+    arena = ctx.std.fs.read_to_string(root + "/" + _ARENA_FIXTURE)
+    if arena.count(_ARENA_EXACT) != 1:
+        fail("Expected one allocator limit in " + _ARENA_FIXTURE)
+    ctx.std.fs.write(work + "/arena.ves", arena)
+    ctx.std.fs.write(work + "/short.ves", arena.replace(_ARENA_EXACT, _ARENA_SHORT))
+    # Repeat the six native examples with the self-hosted compiler. Check
+    # full return words, including 256 where an exit status would wrap.
+    # The two allocator results encode 100 * address + final cursor.
+    ordinary = run + command_line
+    for name, expected, flags, proof in [
+        ("signed", "0", [], False),
+        ("scalars", "0", [], False),
+        ("arithmetic", "0", [], False),
+        ("checked", "7", [], True),
+        ("overflow", "42", [], False),
+        ("chain", "42", [], True),
+        ("literal", "42", [], True),
+        ("literal-overflow", "42", [], False),
+        ("arena", "812", _ARENA_ENTRY, True),
+        ("short", "808", _ARENA_ENTRY, False),
+        ("all-bytes", "256", [], False),
+        ("literal-bytes", "256", [], True),
+    ]:
+        source = "/out/" + name + ".ves"
+        for optimized in [True, False]:
+            output = name + ("" if optimized else "-plain") + ".wasm"
+            requested = proof and optimized
+            cli = build if requested else ordinary
+            mode = [] if optimized else ["--no-opt"]
+            check(ctx, wasmtime, cli + flags + mode + [source, "-o", "/out/" + output], work)
+            result = capture(ctx, wasmtime, ["run", "--invoke", "main()", work + "/" + output], work).strip()
+            if result != expected:
+                fail(output + " returned " + result + ", expected " + expected)
+            if ctx.std.fs.exists(work + "/" + output + ".vrwc") != requested:
+                fail("Unexpected certificate status for " + output)
+        ctx.std.io.stdout.write("== %s.ves returned %s with and without optimization\n" % (name, expected))
+    # A package contains module-local sites that cannot be interpreted
+    # as a single chain. A partial source proof is equally unacceptable.
+    ctx.std.fs.create_dir_all(work + "/package/src")
+    ctx.std.fs.write(work + "/package/Loom.toml", _test_manifest("checked"))
+    ctx.std.fs.copy(work + "/checked.ves", work + "/package/src/lib.ves")
+    for args in [
+        ["/out/package"],
+        ["--no-opt", "/out/checked.ves"],
+        ["/out/overflow.ves"],
+        ["/out/literal-overflow.ves"],
+        _ARENA_ENTRY + ["/out/short.ves"],
+    ]:
+        refused = command(ctx, wasmtime, build + args + ["-o", "/out/refused.wasm"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+        if refused.status.success or _REFUSAL not in refused.stderr:
+            fail("The compiler must refuse an empty rewrite proof for " + args[-1])
+        for file in ["refused.wasm", "refused.wasm.vrwc"]:
+            if ctx.std.fs.exists(work + "/" + file):
+                fail("The compiler left a refused artifact " + file)
+    # An unwritable component must not publish fresh evidence. A directory
+    # as the target also exercises this path when the test runs as root.
+    ctx.std.fs.create_dir_all(work + "/blocked.wasm")
+    failed = command(ctx, wasmtime, build + ["/out/checked.ves", "-o", "/out/blocked.wasm"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if failed.status.success or ctx.std.fs.exists(work + "/blocked.wasm.vrwc"):
+        fail("A failed component write must leave the certificate unpublished")
+    ctx.std.fs.create_dir_all(work + "/sidecar.wasm.vrwc")
+    failed = command(ctx, wasmtime, build + ["/out/checked.ves", "-o", "/out/sidecar.wasm"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    if failed.status.success or not ctx.std.fs.exists(work + "/sidecar.wasm") or "sidecar.wasm.vrwc" not in failed.stderr:
+        fail("A failed certificate write must fail the compilation")
+    _replay(ctx, root, work)
+
+def _chain(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-rewrite-")
+    compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler)
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    _rewrite_examples(ctx, root, work, wasmtime, compiler)
+    return 0
+
+test_rewrite_chain = task(
+    kind = "test-rewrite-chain",
+    group = ["bootstrap"],
+    summary = "Replay the self-hosted optimizer's VRWC chains and check the overflow boundary",
+    implementation = _chain,
+    args = {
+        "compiler": args.string(required = True, description = "Composed Vesper CLI .wasm component"),
+        "vesper": args.string(default = "", description = "Native Vesper executable (default vesper on PATH)."),
+    },
+)
+
+def _crypto(ctx: TaskContext, root: str) -> str:
+    if ctx.args.crypto_archive:
+        return root_path(ctx.std.env.current_dir(), ctx.args.crypto_archive)
+    return executable(ctx, root, _CRYPTO_LIBRARY)
+
+def _auditor(ctx: TaskContext, root: str, work: str, compiler: str, archive: str, binary: str):
+    build_package(
+        ctx, root, work, struct(native = compiler), "evidence", _REFERENCE + "/evidence", binary,
+        link_search = [archive.rpartition("/")[0]], archives = [("crypto", archive)],
+    )
+
+def _build_auditor(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    output = root_path(ctx.std.env.current_dir(), ctx.args.output)
+    if ctx.std.fs.exists(output):
+        fail("Refusing to replace " + output)
+    _auditor(ctx, root, scratch_dir(ctx, "vesper-ddc-audit-"), _native_vesper(ctx), _crypto(ctx, root), output)
+    return 0
+
+def _audit_args():
+    return {
+        "vesper": args.string(default = "", description = "Native Vesper executable (default vesper on PATH)."),
+        "crypto_archive": args.string(default = "", description = "Vesper's libvesper_crypto_sys.a (default the workspace archive)."),
+    }
+
+build_ddc_auditor = task(
+    kind = "build-ddc-auditor",
+    group = ["bootstrap"],
+    summary = "Build the Vesper DDC test evidence writer and offline verifier",
+    implementation = _build_auditor,
+    args = dict(_audit_args(), output = args.string(required = True, description = "New path for the native test verifier.")),
+)
+
+def _offline(ctx: TaskContext) -> int:
+    # Never execute a binary from the evidence directory.
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-ddc-replay-")
+    binary = work + "/evidence"
+    _auditor(ctx, root, work, _native_vesper(ctx), _crypto(ctx, root), binary)
+    check(ctx, binary, ["replay", root_path(ctx.std.env.current_dir(), ctx.args.work)], root)
+    return 0
+
+replay_ddc = task(
+    kind = "replay-ddc",
+    group = ["bootstrap"],
+    summary = "Check a saved test quorum against this checkout without invoking a guest or signing",
+    implementation = _offline,
+    args = dict(_audit_args(), work = args.string(required = True, description = "Existing DDC test evidence directory.")),
+)
+
+def _reject_reports(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-ddc-reject-")
+    binary = work + "/reject-reports"
+    archive = _crypto(ctx, root)
+    build_package(
+        ctx, root, work, struct(native = _native_vesper(ctx)), "reject-reports",
+        _REFERENCE + "/tests/reports", binary,
+        link_search = [archive.rpartition("/")[0]], archives = [("crypto", archive)],
+    )
+    check(ctx, binary, [root_path(ctx.std.env.current_dir(), ctx.args.work)], root)
+    return 0
+
+test_ddc_report_rejection = task(
+    kind = "test-ddc-report-rejection",
+    group = ["bootstrap"],
+    summary = "Verify that Aegis rejects both simulated report fields as hardware evidence",
+    implementation = _reject_reports,
+    args = dict(_audit_args(), work = args.string(required = True, description = "Existing DDC test evidence directory.")),
+)
+
+def _proofs(ctx: TaskContext, cfg):
+    for model in _PROOFS:
+        output = capture(ctx, "lean", [
+            "-DwarningAsError=true", "-o", cfg.work + "/" + model + ".olean",
+            "-R", "lean", "lean/" + model + ".lean",
+        ], cfg.root)
+        ctx.std.fs.write(cfg.work + "/" + model + ".axioms", output)
+
+def _measurement(ctx, work, name, path):
+    if path and "/" not in path:
+        path = ctx.std.process.which(path)
+    if not path or not ctx.std.fs.exists(path):
+        fail("Cannot measure " + name)
+    digest = capture(ctx, "sha256sum", [path], work).split()[0]
+    return "sha256 " + digest + " " + name
+
+def _tools(ctx, cfg, wasmtime, archive):
+    # Keep path names local to the builder. The portable transcript names
+    # each tool and contains its measured bytes and reported version.
+    record = ["vesper.ddc.test-only/1", cfg.version, " ".join(_CFLAGS + _LDFLAGS), " ".join(_WASM_ENV), " ".join(_WAL_ENV), _REWRITE_REQUEST]
+    record.append(_measurement(ctx, cfg.work, "ccomp", cfg.cc))
+    record.append(_measurement(ctx, cfg.work, "libvesper_crypto_sys.a", archive))
+    for name, tool in [
+        ("aspect", ctx.std.env.current_exe()),
+        ("vesper", cfg.vesper),
+        ("lean", ctx.std.process.which("lean")),
+        ("wasmtime", wasmtime),
+        ("wac", ctx.std.process.which("wac")),
+        ("cc", ctx.std.process.which("cc")),
+        ("as", ctx.std.process.which("as")),
+        ("ld", ctx.std.process.which("ld")),
+    ]:
+        record.append(_measurement(ctx, cfg.work, name, tool))
+        record.append(capture(ctx, tool, ["--version"], cfg.root).strip().split("\n")[0])
+    gc = capture(ctx, "cc", ["-print-file-name=libgc.so.1"], cfg.root).strip()
+    record.append(_measurement(ctx, cfg.work, "libgc.so.1", gc))
+    return record
+
+def _recipe(ctx, cfg, tools):
+    work = cfg.work
+    record = list(tools)
+    inputs = [
+        "reference", "replay", "vectors", "evidence",
+        "c/program.h", "c/runtime.c", "c/symbols.tsv",
+        "seed.wasm", "stage1_A.wasm", "cli.wasm",
+        "wal-input/source.loom",
+    ]
+    inputs.extend(["c/" + name for name in _parts(ctx, work + "/c")])
+    for name in inputs:
+        record.append(_measurement(ctx, work, name, work + "/" + name))
+    ctx.std.fs.write(work + "/recipe.txt", "\n".join(record) + "\n")
+
+def _test(ctx: TaskContext) -> int:
+    cfg = _setup(ctx)
+    root, work = cfg.root, cfg.work
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    archive = _crypto(ctx, root)
+    tools = _tools(ctx, cfg, wasmtime, archive)
+    _reference(ctx, cfg)
+    _tests(ctx, cfg.vesper, root, work, "audit", _REFERENCE + "/audit")
+    _tests(ctx, cfg.vesper, root, work, "release", _REFERENCE + "/production")
+    _proofs(ctx, cfg)
+    # Validate even the bodies outside the call graph of the native main.
+    check(ctx, cfg.ref, [root, _STAGES], work)
+    ctx.std.io.stdout.write("== Path B translates " + _STAGES + " to C11 and builds stage1_B with CompCert\n")
+    _compile_guest(ctx, cfg, root, _STAGES, work + "/c", work + "/stage1_B")
+    ctx.std.io.stdout.write("== Native Loom runs stage1_B on the mounted source image\n")
+    _guest(ctx, cfg, work + "/stage1_B", _STAGES, work + "/c/source.loom", work + "/stage2_B.wasm")
+    fetch_seed_if_pointer(ctx, root)
+    ctx.std.fs.copy(root + "/" + SEED, work + "/seed.wasm")
+    _stage(ctx, cfg, wasmtime, "seed.wasm", _STAGES, "stage1_A.wasm")
+    _stage(ctx, cfg, wasmtime, "stage1_A.wasm", _STAGES, "stage2_A.wasm")
+    _stage(ctx, cfg, wasmtime, "stage2_A.wasm", _STAGES, "stage3_A.wasm")
+    for other in ["stage2_A.wasm", "stage2_B.wasm"]:
+        check(ctx, "cmp", ["stage3_A.wasm", other], work)
+    _wal(ctx, cfg, wasmtime)
+    _program(ctx, cfg, wasmtime)
+    binary = work + "/evidence"
+    _auditor(ctx, root, work, cfg.vesper, archive, binary)
+    if tools != _tools(ctx, cfg, wasmtime, archive):
+        fail("The build tools changed during compilation")
+    _recipe(ctx, cfg, tools)
+    check(ctx, binary, ["create", work], root)
+    check(ctx, binary, ["replay", work], root)
+    if not ctx.std.fs.exists(work + "/test-evidence.json"):
+        fail("No test evidence was recorded")
+    if ctx.args.work:
+        ctx.std.io.stdout.write("Test evidence in " + work + "/test-evidence.json\n")
+    return 0
+
+test_ddc = task(
+    kind = "test-ddc",
+    group = ["bootstrap"],
+    summary = "Compare independent compiler bytes, replay a rewrite and check a simulated quorum",
+    implementation = _test,
+    args = dict(_args(), crypto_archive = _audit_args()["crypto_archive"]),
+)

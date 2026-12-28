@@ -10,7 +10,7 @@ kind's range, and otherwise raise `Fail[ArithOverflow]`. Signed `/` raises
 out-of-bounds indexing raise `Fail[RuntimeError]` instead. `wrapping_add`,
 `wrapping_sub` and `wrapping_mul` are total and compute modulo `2^bits`.
 
-The executable extractor (`src/lean.rs`) represents values with Lean's
+The executable extractor (`packages/vesper-lean-extract`) represents values with Lean's
 `UInt8`/`UInt32`/`UInt64`/`Int64`, whose operators wrap. Before each checked
 operation it tests a guard written over exact `Nat`/`Int` arithmetic
 (`decide (a.toNat + b.toNat ≤ 255)`, `inI64 (a.toInt + b.toInt)`, ...) and

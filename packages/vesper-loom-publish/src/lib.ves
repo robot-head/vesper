@@ -7,6 +7,7 @@
 // by logging a new revision of its record. It does no input or
 // output: the caller serves the files `file` returns.
 use self::gate::check_release;
+use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper-std/sugar::ensure;
 use @vesper/loom-calculus::semver_text::{SVer, version_result};
 use @vesper/loom-cas-codec::id::{hex_into, object_hash};
@@ -40,7 +41,12 @@ use @vesper/loom-tlog::{
     tile_path,
     truncate_log,
 };
-use @vesper/loom-tuf::tuf_percent_encode_role;
+use @vesper/loom-tuf::{
+    tuf_parse_time,
+    tuf_percent_encode_role,
+    tuf_root_header,
+    tuf_root_self_signed,
+};
 use @vesper/loom-vpkg::{Files, VpkgError, decode, source_id};
 use self::json::{copy_of, empty, key, number, put, quoted};
 use self::manifest::{Manifest, read_manifest};
@@ -96,10 +102,17 @@ pub copy enum PublishError {
     VersionRefused,
     // The version is already published.
     AlreadyPublished,
+    // Its `Loom.toml` is over the size a registry reads.
+    ManifestTooLarge,
+    // Its archives would be over what a registry keeps for one package.
+    PackageFull,
     // The interface is not readable.
     InterfaceUnreadable,
     // The version's number does not allow the changes to the interface.
     VersionTooLow,
+    // A higher release is published, and none of this version's minor version
+    // comes before it.
+    VersionSkipped,
     // The record the registry would write is not one a client reads.
     RecordRefused,
     SigningKeyUnusable,
@@ -135,8 +148,15 @@ pub struct Settings {
     pub log_origin: ChunkSeq[u8],
     pub witness_name: ChunkSeq[u8],
     pub operator_group: ChunkSeq[u8],
-    // When the TUF metadata expires, as `2030-01-01T00:00:00Z`.
+    // When the TUF metadata expires, as `2030-01-01T00:00:00Z`, and when the
+    // timestamp, which is signed the most often, does.
     pub expires: ChunkSeq[u8],
+    pub timestamp_expires: ChunkSeq[u8],
+    // Added to the version of the targets, role and snapshot documents, and to
+    // the timestamp's, so that metadata signed again for a later expiry has a
+    // higher version. Each only grows; a registry that signs once uses 0.
+    pub generation: u64,
+    pub timestamp_generation: u64,
     // The identity provider every record names as the publisher's.
     pub issuer: ChunkSeq[u8],
 }
@@ -174,7 +194,14 @@ struct Held {
     manifest: Manifest,
     interface_mif: ChunkSeq[u8],
     countersig: ChunkSeq[u8],
+    // The position in the log of the record that published it, and the size of
+    // its archive.
+    position: u64,
+    size: u64,
 }
+
+// What one package's archives may add up to.
+const MAX_PACKAGE_BYTES: u64 = 536870912;
 
 // A file the registry serves, at a path relative to its URL.
 struct Served {
@@ -187,10 +214,20 @@ pub struct TestRegistry {
     settings: Settings,
     log: MemoryLog,
     releases: ChunkSeq[Held],
-    // The positions in `releases` of the yanked ones.
+    // The positions in `releases` of the yanked ones, and in `yank_positions`
+    // the place in the log of each one's yanked record.
     yanked: ChunkSeq[u64],
+    yank_positions: ChunkSeq[u64],
     // Every file written, later ones replacing earlier ones at the same path.
+    // `settle` keeps one entry a path among the first `settled`.
     files: ChunkSeq[Served],
+    settled: u64,
+    // A directory, ending in `/`, that holds what the registry serves, where
+    // the archives and interfaces `settle` has dropped are read from. Empty for
+    // a registry that keeps everything.
+    stored: ChunkSeq[u8],
+    // Whether the metadata waits for `sign_metadata`.
+    deferred: bool,
 }
 
 fn write(inout files: ChunkSeq[Served], in path: Slice[u8], in bytes: Slice[u8]) {
@@ -390,8 +427,44 @@ fn releases_of(in releases: Slice[Held], in name: Slice[u8]) -> u64 {
     count
 }
 
-// The `@scope/name/versions.json` target of a package.
-fn versions_document(in releases: Slice[Held], in name: Slice[u8]) -> ChunkSeq[u8] {
+// How many of the releases of `name` are yanked.
+fn yanks_of(in releases: Slice[Held], in yanked: Slice[u64], in name: Slice[u8]) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..yanked.len() {
+        let at = yanked.try_get(i).unwrap_or(releases.len());
+        if let Option::Some(release) = releases.try_get(at) {
+            if same_bytes(in release.name.as_slice(), in name) {
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+// Where the log holds the newest record of the release at `at`.
+fn standing_position(
+    in yanked: Slice[u64],
+    in yank_positions: Slice[u64],
+    at: u64,
+    published: u64,
+) -> u64 {
+    for i in 0..yanked.len() {
+        if yanked.try_get(i) == Option::Some(at) {
+            return yank_positions.try_get(i).unwrap_or(published);
+        }
+    }
+    published
+}
+
+// The `@scope/name/versions.json` target of a package: each version's digests
+// and the log position of its newest record, so that a client sees when an
+// index leaves out a release or a yank.
+fn versions_document(
+    in releases: Slice[Held],
+    in yanked: Slice[u64],
+    in yank_positions: Slice[u64],
+    in name: Slice[u8],
+) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     put(inout r#out, "{");
     key(inout r#out, "name");
@@ -415,6 +488,12 @@ fn versions_document(in releases: Slice[Held], in name: Slice[u8]) -> ChunkSeq[u
                 put(inout r#out, ",");
                 key(inout r#out, "source_id");
                 quoted(inout r#out, in release.source_id.as_slice());
+                put(inout r#out, ",");
+                key(inout r#out, "tlog_seq");
+                number(
+                    inout r#out,
+                    standing_position(in yanked, in yank_positions, i, release.position),
+                );
                 put(inout r#out, "}");
             }
         }
@@ -425,13 +504,16 @@ fn versions_document(in releases: Slice[Held], in name: Slice[u8]) -> ChunkSeq[u
 
 // Writes the TUF metadata over the releases held: each package's role and
 // target, the targets that delegate to them, the snapshot and the timestamp.
-// A package's role counts its releases and the targets role the packages, so
-// every document's version grows when its contents change.
+// A package's role counts its releases and yanks and the targets role the
+// packages, plus the generation, so every document's version grows when its
+// contents change.
 fn write_metadata(
     inout files: ChunkSeq[Served],
     in seeds: Seeds,
     in settings: Settings,
     in releases: Slice[Held],
+    in yanked: Slice[u64],
+    in yank_positions: Slice[u64],
 ) eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
     let expires = settings.expires.as_slice();
     let names = package_names(in releases);
@@ -439,7 +521,7 @@ fn write_metadata(
     let keys_path = target_path(in KEYS_TARGET.as_bytes(), in keys.as_slice());
     write(inout files, in keys_path.as_slice(), in keys.as_slice());
 
-    let targets_version = names.len() +% 1;
+    let targets_version = names.len() +% 1 +% settings.generation;
     let targets = targets_file(
         in seeds,
         targets_version,
@@ -461,13 +543,20 @@ fn write_metadata(
 
     for i in 0..names.len() {
         if let Option::Some(name) = names.try_get(i) {
-            let versions = versions_document(in releases, in name.as_slice());
+            let versions = versions_document(
+                in releases,
+                in yanked,
+                in yank_positions,
+                in name.as_slice(),
+            );
             let mut target = copy_of(in name.as_slice());
             put(inout target, in VOUCH_SUFFIX);
             let path = target_path(in target.as_slice(), in versions.as_slice());
             write(inout files, in path.as_slice(), in versions.as_slice());
 
-            let version = releases_of(in releases, in name.as_slice());
+            let version = releases_of(in releases, in name.as_slice())
+                +% yanks_of(in releases, in yanked, in name.as_slice())
+                +% settings.generation;
             let role = role_file(
                 in seeds,
                 version,
@@ -488,7 +577,9 @@ fn write_metadata(
         }
     }
 
-    let snapshot_version = releases.len() +% 1;
+    let changes = releases.len() +% yanked.len();
+    let snapshot_version = changes +% 1 +% settings.generation;
+    let timestamp_version = changes +% 1 +% settings.timestamp_generation;
     let snapshot = meta_file(
         in seeds,
         in ROLE_SNAPSHOT,
@@ -509,8 +600,8 @@ fn write_metadata(
     let timestamp = meta_file(
         in seeds,
         in ROLE_TIMESTAMP,
-        snapshot_version,
-        in expires,
+        timestamp_version,
+        in settings.timestamp_expires.as_slice(),
         in over.as_slice(),
     );
     write_at(inout files, in TIMESTAMP_FILE, in timestamp.as_slice());
@@ -594,6 +685,51 @@ pub fn sign_root(in root: Slice[u8], in online: Slice[u8], in expires: Slice[u8]
     root_file(in root, in online, in expires)
 }
 
+// Why a root signed elsewhere cannot be the root of a public registry.
+pub copy enum RootFault {
+    // It is not a root signed by its own root role.
+    RootUnsigned,
+    RootExpired,
+    // Its root role names the key that is not to be trusted.
+    RootNamesKey,
+}
+
+// `tuf_parse_time`'s seconds are two's complement: with this bit set the
+// instant is before 1970.
+const BEFORE_EPOCH: u64 = 0x8000_0000_0000_0000;
+const INSTANT_WORDS: u64 = 2;
+
+// Whether `expires`, an RFC 3339 time, is later than `time` in Unix seconds.
+pub fn unexpired(in expires: Slice[u8], time: u64) -> bool {
+    let mut instant = ChunkSeq::new[u64]();
+    instant.resize(INSTANT_WORDS, 0);
+    if !tuf_parse_time(in expires, inout instant.as_slice_mut()) {
+        return false;
+    }
+    let seconds = instant.try_get(0).unwrap_or(0);
+    seconds < BEFORE_EPOCH && seconds > time
+}
+
+// What is wrong with `root` as the root of a registry that must not trust the
+// public key `refused`, at `time`; nothing when it will do.
+pub fn root_fault(in root: Slice[u8], in refused: Slice[u8], time: u64) -> Option[RootFault]
+    eff [Ffi[Crypto]] {
+    let document = copy_of(in root);
+    if !tuf_root_self_signed(in document) {
+        return Option::Some(RootFault::RootUnsigned);
+    }
+    let header = tuf_root_header(in document);
+    if !unexpired(in header.expires.as_slice(), time) {
+        return Option::Some(RootFault::RootExpired);
+    }
+    // The served form is the signatures and the signed payload, which the
+    // check below reads.
+    if !root_omits(in root, in refused) {
+        return Option::Some(RootFault::RootNamesKey);
+    }
+    Option::None
+}
+
 // Whether the root role of `root` leaves out the key of every seed in `seeds`,
 // all of which the running registry holds.
 fn keeps_root_apart(in root: Slice[u8], in seeds: Seeds) -> bool
@@ -628,11 +764,192 @@ pub fn create(
     let log = new_log();
     let releases = ChunkSeq::new[Held]();
     let yanked = ChunkSeq::new[u64]();
+    let yank_positions = ChunkSeq::new[u64]();
     let mut files = ChunkSeq::new[Served]();
     write_at(inout files, in ROOT_FILE, in root);
     write_log(inout files, in log, in seeds, in settings, time);
-    write_metadata(inout files, in seeds, in settings, in releases.as_slice());
-    TestRegistry { seeds, settings, log, releases, yanked, files }
+    write_metadata(
+        inout files,
+        in seeds,
+        in settings,
+        in releases.as_slice(),
+        in yanked.as_slice(),
+        in yank_positions.as_slice(),
+    );
+    TestRegistry {
+        seeds,
+        settings,
+        log,
+        releases,
+        yanked,
+        yank_positions,
+        files,
+        settled: 0,
+        stored: ChunkSeq::new[u8](),
+        deferred: false,
+    }
+}
+
+fn no_files() -> ChunkSeq[Served] {
+    ChunkSeq::new[Served]()
+}
+
+// Puts off signing the metadata until `sign_metadata`, and drops what is signed
+// already but the root: for making again a registry whose releases are known.
+pub fn defer_metadata(inout registry.{files, deferred, settled}: TestRegistry) {
+    let metadata = TUF_DIRECTORY.as_bytes();
+    let root = ROOT_FILE.as_bytes();
+    let mut held = no_files();
+    loop {
+        match registry.files.pop() {
+            Option::Some(served) => held.push(sink served),
+            Option::None => break,
+        }
+    }
+    loop {
+        match held.pop() {
+            Option::Some(served) => {
+                let path = served.path.as_slice();
+                let signed = path.len() >= metadata.len()
+                    && same_bytes(in path[0..metadata.len()], in metadata)
+                    && !same_bytes(in path, in root);
+                if !signed {
+                    registry.files.push(sink served);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    registry.settled = 0;
+    registry.deferred = true;
+}
+
+// Signs the metadata over the releases held, and keeps it signed from here on.
+pub fn sign_metadata(
+    inout registry.{
+        seeds,
+        settings,
+        releases,
+        yanked,
+        yank_positions,
+        files,
+        deferred
+    }: TestRegistry
+) eff [Ffi[Crypto], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Fail[PublishError]] {
+    write_metadata(
+        inout registry.files,
+        in registry.seeds,
+        in registry.settings,
+        in registry.releases.as_slice(),
+        in registry.yanked.as_slice(),
+        in registry.yank_positions.as_slice(),
+    );
+    registry.deferred = false;
+}
+
+// Says that what the registry serves is kept under `directory`, which ends in
+// `/`.
+pub fn stored_under(inout registry.{stored}: TestRegistry, in directory: Slice[u8]) {
+    registry.stored = copy_of(in directory);
+}
+
+// Whether the file at `path` is an archive or an interface.
+fn is_blob(in path: Slice[u8]) -> bool {
+    let sources = SOURCE_TREE.as_bytes();
+    let interfaces = INTERFACE_TREE.as_bytes();
+    (path.len() >= sources.len() && same_bytes(in path[0..sources.len()], in sources))
+        || (path.len() >= interfaces.len()
+            && same_bytes(in path[0..interfaces.len()], in interfaces))
+}
+
+// Whether the file at `path` is under the directory the registry is stored in.
+fn kept_on_disk(in stored: Slice[u8], in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    if stored.is_empty() {
+        return false;
+    }
+    let mut full = copy_of(in stored);
+    full.extend(in path);
+    is_file_path(in full.as_slice())
+}
+
+// Keeps one entry a path among the files written so far, and drops the
+// archives and interfaces that are on disk. For after a change that was taken.
+pub fn settle(inout registry.{files, settled, stored}: TestRegistry) eff [Ffi[StdFs]] {
+    let mut added = no_files();
+    while registry.files.len() > registry.settled {
+        match registry.files.pop() {
+            Option::Some(served) => added.push(sink served),
+            Option::None => break,
+        }
+    }
+    loop {
+        match added.pop() {
+            Option::Some(served) => {
+                let path = served.path.as_slice();
+                if is_blob(in path) && kept_on_disk(in registry.stored.as_slice(), in path) {
+                    continue;
+                }
+                let mut at = registry.files.len();
+                for i in 0..registry.files.len() {
+                    if let Option::Some(other) = registry.files.try_get(i) {
+                        if same_bytes(in other.path.as_slice(), in path) {
+                            at = i;
+                        }
+                    }
+                }
+                if at == registry.files.len() {
+                    registry.files.push(sink served);
+                } else if let Option::Some(slot) = registry.files.try_get_mut(at) {
+                    slot = served;
+                }
+            },
+            Option::None => break,
+        }
+    }
+    registry.settled = registry.files.len();
+}
+
+// The archive `source_id` names; empty when the registry has none.
+pub fn release_archive(in registry: TestRegistry, in source_id: Slice[u8]) -> ChunkSeq[u8]
+    eff [Ffi[StdFs]] {
+    let path = archive_path(in source_id);
+    let mut archive = file(in registry, in path.as_slice());
+    if archive.is_empty() && !registry.stored.is_empty() {
+        let mut full = copy_of(in registry.stored.as_slice());
+        full.extend(in path.as_slice());
+        handle Fail[IoError] in {
+            archive = read_path(in full.as_slice());
+        } with {
+            return v => v,
+            raise(_, _) => (),
+        }
+    }
+    archive
+}
+
+// What the manifest of the release `name` at `version` asks for.
+pub fn requirements_of(
+    in registry: TestRegistry,
+    in name: Slice[u8],
+    in version: Slice[u8],
+) -> ChunkSeq[UploadRequirement] {
+    let mut r#out = ChunkSeq::new[UploadRequirement]();
+    let found = release_at(in registry.releases.as_slice(), in name, in version);
+    let at = found.unwrap_or(registry.releases.len());
+    if let Option::Some(release) = registry.releases.try_get(at) {
+        for i in 0..release.manifest.requirements.len() {
+            if let Option::Some(wanted) = release.manifest.requirements.try_get(i) {
+                r#out.push(
+                    UploadRequirement {
+                        name: copy_of(in wanted.name.as_slice()),
+                        requirement: copy_of(in wanted.requirement.as_slice()),
+                        optional: wanted.optional,
+                    },
+                );
+            }
+        }
+    }
+    r#out
 }
 
 fn parsed_version(in text: Slice[u8]) -> SVer eff [Fail[PublishError]] {
@@ -649,14 +966,18 @@ fn same_version(in a: Slice[u8], in first: SVer, in b: Slice[u8], in second: SVe
         && same_bytes(in a[first.pre_a..first.pre_b], in b[second.pre_a..second.pre_b])
 }
 
-// The release a new version of `name` is gated against: the highest one with
-// its major number. Refuses a version already taken.
+// The release a new version of `name` is gated against: the highest stable one
+// below it with its major number. A prerelease is gated against none, and a
+// patch of an older minor version must follow that version's own releases.
+// Refuses a version already taken.
 fn baseline(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8]) -> Option[u64]
     eff [Fail[PublishError]] {
     let wanted = parsed_version(in version);
+    let prerelease = wanted.pre_a != wanted.pre_b;
     let mut found: Option[u64] = Option::None;
     let mut minor: u64 = 0;
     let mut patch: u64 = 0;
+    let mut behind = false;
     for i in 0..releases.len() {
         if let Option::Some(release) = releases.try_get(i) {
             if !same_bytes(in release.name.as_slice(), in name) {
@@ -666,13 +987,26 @@ fn baseline(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8])
             if same_version(in release.version.as_slice(), in held, in version, in wanted) {
                 Fail::raise(PublishError::AlreadyPublished);
             }
+            if held.major != wanted.major || held.pre_a != held.pre_b {
+                continue;
+            }
+            let below = held.minor < wanted.minor
+                || (held.minor == wanted.minor && held.patch < wanted.patch);
             let higher = held.minor > minor || (held.minor == minor && held.patch >= patch);
-            if held.major == wanted.major && (found == Option::None || higher) {
+            if !below {
+                behind = true;
+            } else if found == Option::None || higher {
                 found = Option::Some(i);
                 minor = held.minor;
                 patch = held.patch;
             }
         }
+    }
+    if prerelease {
+        return Option::None;
+    }
+    if behind && (found == Option::None || minor != wanted.minor) {
+        Fail::raise(PublishError::VersionSkipped);
     }
     found
 }
@@ -827,6 +1161,7 @@ fn release_at(in releases: Slice[Held], in name: Slice[u8], in version: Slice[u8
 struct Extent {
     releases: u64,
     yanked: u64,
+    yank_positions: u64,
     files: u64,
     logged: u64,
 }
@@ -835,18 +1170,25 @@ fn extent_of(in registry: TestRegistry) -> Extent {
     Extent {
         releases: registry.releases.len(),
         yanked: registry.yanked.len(),
+        yank_positions: registry.yank_positions.len(),
         files: registry.files.len(),
         logged: log_size(in registry.log),
     }
 }
 
 // Drops what a change added since `before`, for one that was refused part way.
-fn rewind(inout registry.{files, log, releases, yanked}: TestRegistry, before: Extent) {
+fn rewind(
+    inout registry.{files, log, releases, yanked, yank_positions}: TestRegistry,
+    before: Extent,
+) {
     while registry.releases.len() > before.releases {
         let _ = registry.releases.pop();
     }
     while registry.yanked.len() > before.yanked {
         let _ = registry.yanked.pop();
+    }
+    while registry.yank_positions.len() > before.yank_positions {
+        let _ = registry.yank_positions.pop();
     }
     while registry.files.len() > before.files {
         let _ = registry.files.pop();
@@ -884,6 +1226,7 @@ fn yank_into(inout registry: TestRegistry, in name: Slice[u8], in version: Slice
     let standing = !is_yanked(in registry, at);
     ensure standing else PublishError::AlreadyYanked;
     let mut line = ChunkSeq::new[u8]();
+    let position = log_size(in registry.log);
     if let Option::Some(release) = registry.releases.try_get(at) {
         line = record_line(
             in release.manifest,
@@ -892,15 +1235,26 @@ fn yank_into(inout registry: TestRegistry, in name: Slice[u8], in version: Slice
             in release.interface_mif.as_slice(),
             in registry.settings.issuer.as_slice(),
             in release.countersig.as_slice(),
-            log_size(in registry.log),
+            position,
             true,
         );
     }
     log_record(inout registry.log, in line.as_slice());
     registry.yanked.push(at);
+    registry.yank_positions.push(position);
     write_log(inout registry.files, in registry.log, in registry.seeds, in registry.settings, time);
     let index = index_path(in name);
     let lines = index_with(in registry, in index.as_slice(), in line.as_slice());
+    if !registry.deferred {
+        write_metadata(
+            inout registry.files,
+            in registry.seeds,
+            in registry.settings,
+            in registry.releases.as_slice(),
+            in registry.yanked.as_slice(),
+            in registry.yank_positions.as_slice(),
+        );
+    }
     write(inout registry.files, in index.as_slice(), in lines.as_slice());
 }
 
@@ -937,11 +1291,21 @@ fn publish_into(
     let package = unpacked(in archive);
     let manifest = read_manifest(in package);
     ensure package_name_ok(in manifest.name.as_slice()) else PublishError::NameRefused;
+    let mut kept: u64 = 0;
+    for i in 0..registry.releases.len() {
+        if let Option::Some(release) = registry.releases.try_get(i) {
+            if same_bytes(in release.name.as_slice(), in manifest.name.as_slice()) {
+                kept = kept +% release.size;
+            }
+        }
+    }
+    let room = archive.len() <= MAX_PACKAGE_BYTES && kept <= MAX_PACKAGE_BYTES -% archive.len();
     let previous = baseline(
         in registry.releases.as_slice(),
         in manifest.name.as_slice(),
         in manifest.version.as_slice(),
     );
+    ensure room else PublishError::PackageFull;
     if let Option::Some(at) = previous {
         if let Option::Some(release) = registry.releases.try_get(at) {
             check_release(
@@ -1021,15 +1385,21 @@ fn publish_into(
             manifest,
             interface_mif,
             countersig: signature,
+            position,
+            size: archive.len(),
         },
     );
     write_log(inout registry.files, in registry.log, in registry.seeds, in registry.settings, time);
-    write_metadata(
-        inout registry.files,
-        in registry.seeds,
-        in registry.settings,
-        in registry.releases.as_slice(),
-    );
+    if !registry.deferred {
+        write_metadata(
+            inout registry.files,
+            in registry.seeds,
+            in registry.settings,
+            in registry.releases.as_slice(),
+            in registry.yanked.as_slice(),
+            in registry.yank_positions.as_slice(),
+        );
+    }
     // The index comes last: what it names is in place.
     write(inout registry.files, in index.as_slice(), in lines.as_slice());
 }

@@ -2,24 +2,25 @@
 
 load("./lib/process.axl", "capture", "command")
 
-# The Linux checks job that runs this task, and the job conclusions that count
-# as a failure of another Linux check.
+# Job conclusions that count as a failure of another Linux check.
 _JOB_FAILED = ["failure", "timed_out", "cancelled", "action_required"]
+
+# What find_dispatch answers when another Linux check has failed.
+BLOCKED = "blocked"
 
 def find_dispatch(repo, sha, run_id, get, tell):
     """The pull request to start macOS and Windows for, from the Linux checks job that passed acceptance.
 
-    `run_id` is the Linux checks run this task runs in: it is running its
-    `Native and acceptance scripts` job, which reached this step because
-    acceptance passed. Another job of the run that has already failed holds
-    the platform checks back; jobs still running do not (starting them once
-    acceptance is green is #1479's point).
+    The dispatch job depends on a successful Native and acceptance scripts
+    job. A failure in the same Linux checks run blocks platform checks and
+    answers BLOCKED, so that the dispatch job fails and rerunning the failed
+    jobs runs it again. Jobs still running do not delay the dispatch.
     """
     jobs = get("/actions/runs/" + run_id + "/jobs?per_page=100")["jobs"]
     failed = [job["name"] for job in jobs if job["conclusion"] in _JOB_FAILED]
     if failed:
         tell("Linux checks failed: " + ", ".join(failed) + "\n")
-        return None
+        return BLOCKED
     for pr in get("/commits/" + sha + "/pulls"):
         head = pr["head"]
         if pr["state"] == "open" and head["sha"] == sha and (head.get("repo") or {}).get("full_name") == repo:
@@ -42,8 +43,8 @@ def dispatch(repo, sha, number, branch, get, run, tell):
     ]
     if not run(argv):
         # Branches from before #1479 can lack the pull_request input.
-        tell("::warning::could not dispatch Platforms on %s; merge main into it\n" % branch)
-        return ""
+        tell("::error::could not dispatch Platforms on %s; merge main into it\n" % branch)
+        return None
     return "started macOS and Windows for PR #%s at %s\n" % (number, sha)
 
 def _required(ctx, name):
@@ -63,6 +64,8 @@ def _find(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     repo = _required(ctx, "REPO")
     selected = find_dispatch(repo, _required(ctx, "SHA"), _required(ctx, "RUN_ID"), lambda path: _get(ctx, root, repo, path), ctx.std.io.stdout.write)
+    if selected == BLOCKED:
+        return 1
     if selected:
         _append(ctx, "GITHUB_OUTPUT", "".join(["%s=%s\n" % (key, value) for key, value in selected.items()]))
     return 0
@@ -81,7 +84,7 @@ def _dispatch(ctx: TaskContext) -> int:
     )
     if summary:
         _append(ctx, "GITHUB_STEP_SUMMARY", summary)
-    return 0
+    return 1 if summary == None else 0
 
 find_native_dispatch = task(
     kind = "find-native-dispatch",

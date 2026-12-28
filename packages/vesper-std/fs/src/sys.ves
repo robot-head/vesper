@@ -7,64 +7,93 @@
 // error word of src/lib.ves (the kind in the low 8 bits, the OS error in
 // the high 32).
 use @vesper/ffi::{CStr, OsError, c_str};
-use self::{FileId, IoError, Metadata, error_of, kind_dir, kind_file, kind_other, kind_symlink};
+use self::{
+    FileId,
+    IoError,
+    Metadata,
+    already_exists,
+    directory_not_empty,
+    error_of,
+    interrupted,
+    invalid_input,
+    is_a_directory,
+    kind_dir,
+    kind_file,
+    kind_other,
+    kind_symlink,
+    not_a_directory,
+    not_found,
+    other,
+    out_of_memory,
+    permission_denied,
+    unsupported,
+    write_zero,
+};
 use self::sys::os as os;
 
-const EINTR: u32 = 4;
+const EPERM: u32 = 1;
 const ENOENT: u32 = 2;
+const EINTR: u32 = 4;
+const ENOMEM: u32 = 12;
+const EACCES: u32 = 13;
 const EEXIST: u32 = 17;
+const EISDIR: u32 = 21;
+const EINVAL: u32 = 22;
+const OS_MACOS: u32 = 2;
+const WORD_BITS: u32 = 32;
+const LOW_WORD_MASK: u64 = 4294967295;
+const KIND_MASK: u64 = 255;
+const S_IFMT: u64 = 0o170000;
+const S_IFLNK: u64 = 0o120000;
+const S_IFDIR: u64 = 0o040000;
+const S_IFREG: u64 = 0o100000;
+const EXECUTE_BITS: u64 = 0o111;
+const PERMISSION_BITS: u32 = 0o7777;
+const DEFAULT_FILE_MODE: u32 = 0o666;
+const PRIVATE_FILE_MODE: u32 = 0o600;
+const DEFAULT_DIR_MODE: u32 = 0o777;
+const COPY_BUFFER_BYTES: u64 = 65536;
 // macOS's `fcntl` command that writes a file through to the drive.
 const F_FULLFSYNC: i32 = 51;
 
 // ---------------------------------------------------------------------------
 // Errors.
 
-// The `IoError` kind of the OS error `e`, as `std` decodes it: an `errno`
-// value on Unix, a Win32 error on Windows (the shim's last error).
+// The platform-specific errno values are selected in sys/os.vsys.
 fn errno_kind(e: u32) -> u32 {
-    if os::OS == 3 {
-        return match e {
-            2 | 3 => 1,
-            5 => 2,
-            8 | 14 => 12,
-            50 | 120 => 11,
-            80 | 183 => 3,
-            87 | 123 | 161 | 206 => 7,
-            145 => 6,
-            267 => 4,
-            _ => 13,
-        };
-    }
-    let mac = os::OS == 2;
-    match e {
-        1 | 13 => 2,
-        2 => 1,
-        4 => 8,
-        12 => 12,
-        17 => 3,
-        20 => 4,
-        21 => 5,
-        22 => 7,
-        36 => if mac { 13 } else { 7 },
-        39 => if mac { 13 } else { 6 },
-        63 => if mac { 7 } else { 13 },
-        66 => if mac { 6 } else { 13 },
-        38 => if mac { 13 } else { 11 },
-        78 => if mac { 11 } else { 13 },
-        95 => if mac { 13 } else { 11 },
-        102 => if mac { 11 } else { 13 },
-        _ => 13,
+    if e == EPERM || e == EACCES {
+        permission_denied()
+    } else if e == ENOENT {
+        not_found()
+    } else if e == EINTR {
+        interrupted()
+    } else if e == ENOMEM {
+        out_of_memory()
+    } else if e == EEXIST {
+        already_exists()
+    } else if e == wrapping_u32(os::ENOTDIR) {
+        not_a_directory()
+    } else if e == EISDIR {
+        is_a_directory()
+    } else if e == EINVAL || e == os::ENAMETOOLONG {
+        invalid_input()
+    } else if e == os::ENOTEMPTY {
+        directory_not_empty()
+    } else if e == os::ENOSYS || e == os::EOPNOTSUPP {
+        unsupported()
+    } else {
+        other()
     }
 }
 
 // The error word of the OS error `e`.
 pub fn os_error_word(e: u32) -> u64 {
-    (widen_u64(e) *% 4294967296) +% widen_u64(errno_kind(e))
+    wrapping_shl_u64(widen_u64(e), WORD_BITS) | widen_u64(errno_kind(e))
 }
 
 // The kind of an error word.
 pub fn os_word_kind(word: u64) -> u32 {
-    wrapping_u32(word & 255)
+    wrapping_u32(word & KIND_MASK)
 }
 
 // The `IoError` an error word names, which `error_text` prints.
@@ -74,7 +103,9 @@ pub fn os_word_error(word: u64) -> IoError {
 
 // A path that is not a C string (it holds a NUL byte): `invalid_input()`
 // with no OS error.
-fn bad_path() -> u64 { 7 }
+fn bad_path() -> u64 {
+    widen_u64(invalid_input())
+}
 
 // The `errno` value of a failed call.
 fn os_code(e: OsError) -> u32 {
@@ -99,25 +130,34 @@ fn status(r: Result[Unit, OsError], inout err: u64) -> u32 {
 // ---------------------------------------------------------------------------
 // Files.
 
-// Open modes, as src/lib.ves names them.
+// Storage for an open descriptor in cross-platform records.
+pub copy struct FileDescriptor {
+    pub raw: i32,
+}
+
+pub fn invalid_fd() -> i32 { -1 }
+
+pub const MODE_READ: u32 = 0;
+pub const MODE_TRUNCATE: u32 = 1;
+pub const MODE_CREATE_NEW: u32 = 2;
+pub const MODE_APPEND: u32 = 3;
+
 fn open_flags(mode: u32) -> os::OpenFlags {
-    let f = match mode {
-        0 => os::OpenFlags::none(),
-        1 => os::OpenFlags::wronly().or(os::OpenFlags::creat()).or(os::OpenFlags::trunc()),
-        2 => os::OpenFlags::wronly().or(os::OpenFlags::creat()).or(os::OpenFlags::excl()),
-        _ => os::OpenFlags::wronly().or(os::OpenFlags::append()).or(os::OpenFlags::creat()),
+    let f = if mode == MODE_READ {
+        os::OpenFlags::none()
+    } else if mode == MODE_TRUNCATE {
+        os::OpenFlags::wronly().or(os::OpenFlags::creat()).or(os::OpenFlags::trunc())
+    } else if mode == MODE_CREATE_NEW {
+        os::OpenFlags::wronly().or(os::OpenFlags::creat()).or(os::OpenFlags::excl())
+    } else {
+        os::OpenFlags::wronly().or(os::OpenFlags::append()).or(os::OpenFlags::creat())
     };
     f.or(os::OpenFlags::cloexec())
 }
 
 // Open `path` in `mode`: its descriptor, or -1 with `err` set.
 pub fn os_open(in path: Slice[u8], mode: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
-    open_perm(in path, mode, 438, inout err)
-}
-
-// `os_open` creating a file with permission bits `perm` (less the umask).
-fn open_perm(in path: Slice[u8], mode: u32, perm: u32, inout err: u64) -> i32 eff [Ffi[StdFs]] {
-    open_raw(in path, open_flags(mode), perm, inout err)
+    open_raw(in path, open_flags(mode), DEFAULT_FILE_MODE, inout err)
 }
 
 // Open `path` for reading without following a final symbolic link or
@@ -133,12 +173,12 @@ pub fn os_open_nofollow(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdF
 // Create a new file at `path` (`O_EXCL`) whose permission bits are 0o600
 // (less the umask): its descriptor, or -1 with `err` set.
 pub fn os_create_private(in path: Slice[u8], inout err: u64) -> i32 eff [Ffi[StdFs]] {
-    open_perm(in path, 2, 384, inout err)
+    open_raw(in path, open_flags(MODE_CREATE_NEW), PRIVATE_FILE_MODE, inout err)
 }
 
 // Set the open file's permission word (`fchmod`): 0, or 1 with `err` set.
 pub fn os_set_file_perm(fd: i32, perm: u32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    status(os::fchmod(fd, perm & 4095), inout err)
+    status(os::fchmod(fd, perm & PERMISSION_BITS), inout err)
 }
 
 // What identifies the open file `fd` (`fstat`), with `err` set on failure.
@@ -160,7 +200,11 @@ pub fn os_file_id(fd: i32, inout err: u64) -> FileId eff [Ffi[StdFs]] {
     let m = metadata_of(in st);
     // Apple's `st_dev` is 32 bits.
     let word = wrapping_u64(st.st_dev);
-    let dev = if os::OS == 2 { word & 4294967295 } else { word };
+    let dev = if os::OS == OS_MACOS {
+        word & LOW_WORD_MASK
+    } else {
+        word
+    };
     FileId {
         regular: m.kind == kind_file(),
         size: m.size,
@@ -197,28 +241,48 @@ fn open_raw(in path: Slice[u8], flags: os::OpenFlags, perm: u32, inout err: u64)
     }
 }
 
-// Copy the file `from` to `to` as `std::fs::copy` does on Unix: `to` is
-// created or truncated with the source's bits `perm` as its creation
-// mode and set to exactly them (`fchmod`) before any byte is written, so
-// a private file is never readable by others on its way; the contents
-// then go through a 64 KiB buffer. The bytes copied, with `err` set on
-// failure.
+// Whether `path` names the file `file`. A path that cannot be opened for
+// reading is not one that was just read.
+fn is_file(in path: Slice[u8], file: FileId) -> bool eff [Ffi[StdFs]] {
+    let mut err: u64 = 0;
+    let fd = os_open_nofollow(in path, inout err);
+    if fd < 0 {
+        return false;
+    }
+    let found = os_file_id(fd, inout err);
+    os_close(fd);
+    err == 0 && found.dev == file.dev && found.ino == file.ino
+}
+
+// Refuse a destination that is the source, which the truncating open would
+// empty. Refuse a final symbolic link at the destination in the same open that
+// truncates it. Apply the source permissions to that descriptor before
+// writing any data. Return the number of bytes copied and set `err` on failure.
 pub fn os_copy(in from: Slice[u8], in to: Slice[u8], perm: u32, inout err: u64) -> u64
     eff [Ffi[StdFs]] {
-    let src = os_open(in from, 0, inout err);
+    let src = os_open(in from, MODE_READ, inout err);
     if src < 0 {
         return 0;
     }
-    let dst = open_perm(in to, 1, perm & 4095, inout err);
+    let source = os_file_id(src, inout err);
+    if err == 0 && is_file(in to, source) {
+        err = widen_u64(invalid_input());
+    }
+    if err != 0 {
+        os_close(src);
+        return 0;
+    }
+    let flags = open_flags(MODE_TRUNCATE).or(os::OpenFlags::nofollow());
+    let dst = open_raw(in to, flags, perm & PERMISSION_BITS, inout err);
     if dst < 0 {
         os_close(src);
         return 0;
     }
     let mut total: u64 = 0;
-    if status(os::fchmod(dst, perm & 4095), inout err) == 0 {
+    if os_set_file_perm(dst, perm, inout err) == 0 {
         let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
         loop {
-            buf.resize(65536, 0);
+            buf.resize(COPY_BUFFER_BYTES, 0);
             let n = os_read(src, inout buf, 0, inout err);
             if err != 0 || n == 0 {
                 break;
@@ -278,7 +342,7 @@ pub fn os_write(fd: i32, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[Std
             Result::Ok(n) => {
                 if n == 0 {
                     // `write_zero()`: the file took nothing.
-                    err = 10;
+                    err = widen_u64(write_zero());
                     return 1;
                 }
                 done = done +% wrapping_u64(n);
@@ -299,7 +363,7 @@ pub fn os_write(fd: i32, in data: Slice[u8], inout err: u64) -> u32 eff [Ffi[Std
 // `fcntl(F_FULLFSYNC)` as `std` does.
 pub fn os_sync(fd: i32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     loop {
-        let code = if os::OS == 2 {
+        let code = if os::OS == OS_MACOS {
             match os::fcntl(fd, F_FULLFSYNC, 0) {
                 Result::Ok(_) => 0,
                 Result::Err(e) => os_code(e),
@@ -327,26 +391,44 @@ pub fn os_sync(fd: i32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
 // The kind of a `st_mode` (`S_IFMT` bits), a symbolic link first as
 // `std`'s `FileType` checks.
 fn mode_kind(mode: u64) -> u32 {
-    let t = mode & 61440;
-    if t == 40960 {
+    let t = mode & S_IFMT;
+    if t == S_IFLNK {
         kind_symlink()
-    } else if t == 16384 {
+    } else if t == S_IFDIR {
         kind_dir()
-    } else if t == 32768 {
+    } else if t == S_IFREG {
         kind_file()
     } else {
         kind_other()
     }
 }
 
+// Some special files report a negative length. Never use it as a capacity.
+fn file_size(size: i64) -> u64 {
+    if size > 0 { wrapping_u64(size) } else { 0 }
+}
+
+test {
+    fn test_file_size() -> bool {
+        file_size(-1) == 0 && file_size(0) == 0 && file_size(4294967296) == 4294967296
+    }
+
+    fn test_unix_file_kinds() -> bool {
+        mode_kind(0o100755) == kind_file()
+            && mode_kind(0o040700) == kind_dir()
+            && mode_kind(0o120777) == kind_symlink()
+            && mode_kind(0o010600) == kind_other()
+    }
+}
+
 fn metadata_of(in st: os::Stat) -> Metadata {
     let mode = wrapping_u64(st.st_mode);
     Metadata {
-        size: wrapping_u64(st.st_size),
+        size: file_size(st.st_size),
         mtime_s: st.st_mtim.tv_sec,
         mtime_ns: wrapping_u32(st.st_mtim.tv_nsec),
         kind: mode_kind(mode),
-        mode: wrapping_u32(mode & 4095),
+        mode: wrapping_u32(mode) & PERMISSION_BITS,
     }
 }
 
@@ -387,7 +469,7 @@ pub fn os_is_executable(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     match os::stat(in file, inout st) {
         Result::Ok(_) => {
             let mode = wrapping_u64(st.st_mode);
-            mode_kind(mode) == kind_file() && (mode & 73) != 0
+            mode_kind(mode) == kind_file() && (mode & EXECUTE_BITS) != 0
         },
         Result::Err(_) => false,
     }
@@ -423,7 +505,7 @@ pub fn os_canonicalize(in path: Slice[u8], inout err: u64) -> ChunkSeq[u8] eff [
 pub fn os_file_len(fd: i32) -> u64 eff [Ffi[StdFs]] {
     let mut st = os::Stat::zeroed();
     match os::fstat(fd, inout st) {
-        Result::Ok(_) => wrapping_u64(st.st_size),
+        Result::Ok(_) => file_size(st.st_size),
         Result::Err(_) => 0,
     }
 }
@@ -477,7 +559,7 @@ fn rmdir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
 
 fn mkdir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
     match c_str(in path) {
-        Option::Some(file) => status(os::mkdir(in file, 511), inout err),
+        Option::Some(file) => status(os::mkdir(in file, DEFAULT_DIR_MODE), inout err),
         Option::None => {
             err = bad_path();
             1
@@ -489,7 +571,7 @@ fn mkdir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
 // `DirBuilder::mode`.
 pub fn os_create_dir_mode(in path: Slice[u8], mode: u32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     match c_str(in path) {
-        Option::Some(file) => status(os::mkdir(in file, mode & 4095), inout err),
+        Option::Some(file) => status(os::mkdir(in file, mode & PERMISSION_BITS), inout err),
         Option::None => {
             err = bad_path();
             1
@@ -500,7 +582,7 @@ pub fn os_create_dir_mode(in path: Slice[u8], mode: u32, inout err: u64) -> u32 
 // Set the permission bits of `path` (`chmod`, following a symbolic link).
 pub fn os_set_permissions(in path: Slice[u8], mode: u32, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     match c_str(in path) {
-        Option::Some(file) => status(os::chmod(in file, mode & 4095), inout err),
+        Option::Some(file) => status(os::chmod(in file, mode & PERMISSION_BITS), inout err),
         Option::None => {
             err = bad_path();
             1
@@ -509,7 +591,7 @@ pub fn os_set_permissions(in path: Slice[u8], mode: u32, inout err: u64) -> u32 
 }
 
 fn is_separator(b: u8) -> bool {
-    b == 47 || (os::OS == 3 && b == 92)
+    b == b'/'
 }
 
 fn byte_at(in s: Slice[u8], i: u64) -> u8 {
@@ -517,9 +599,7 @@ fn byte_at(in s: Slice[u8], i: u64) -> u8 {
 }
 
 // The length of the directory part of `path`, its trailing separator
-// included: 4 for `a/b/c` (`a/b/`), 0 for a bare name. `/` separates on
-// every platform; `\` and a drive prefix (`C:`) only on Windows, since on
-// Unix a backslash is an ordinary name byte.
+// included. On Unix a backslash is an ordinary name byte.
 pub fn os_parent_len(in path: Slice[u8]) -> u64 {
     let mut i = path.len();
     loop {
@@ -530,9 +610,6 @@ pub fn os_parent_len(in path: Slice[u8]) -> u64 {
             return i;
         }
         i = i -% 1;
-    }
-    if os::OS == 3 && path.len() >= 2 && byte_at(in path, 1) == 58 {
-        return 2;
     }
     0
 }
@@ -566,10 +643,6 @@ fn parent_end(in path: Slice[u8]) -> i64 {
         // The parent is the root.
         return 1;
     }
-    if os::OS == 3 && p == 2 && byte_at(in path, 1) == 58 {
-        // `C:\x`: the parent is the drive's root, `C:\`.
-        return wrapping_i64(cut);
-    }
     wrapping_i64(p)
 }
 
@@ -596,7 +669,7 @@ pub fn os_create_dir(in path: Slice[u8], recursive: bool, inout err: u64) -> u32
     let p = parent_end(in path);
     if p < 0 {
         // `std`'s "failed to create whole tree": an `other()` error.
-        err = 13;
+        err = widen_u64(other());
         return 1;
     }
     if os_create_dir(in path[0..wrapping_u64(p)], true, inout err) != 0 {
@@ -750,14 +823,9 @@ fn next_entry(inout d: os::Dir) -> (u64, u32) eff [Ffi[StdFs]] {
     }
 }
 
-// Flush a directory's entries to storage after a rename: `fsync` on the
-// directory on Unix, nothing on Windows, where the rename is durable.
+// Flush a directory's entries to storage after a rename.
 pub fn os_sync_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
-    if os::OS == 3 {
-        err = 0;
-        return 0;
-    }
-    let fd = os_open(in path, 0, inout err);
+    let fd = os_open(in path, MODE_READ, inout err);
     if fd < 0 {
         return 1;
     }
@@ -770,7 +838,7 @@ pub fn os_sync_dir(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
 // `n` in the low 32.
 pub fn os_unique(n: u64) -> u64 eff [Ffi[StdFs]] {
     let pid = widen_u64(wrapping_u32(os::getpid()));
-    ((pid *% 4294967296) +% (n & 4294967295))
+    wrapping_shl_u64(pid, WORD_BITS) | (n & LOW_WORD_MASK)
 }
 
 // ---------------------------------------------------------------------------

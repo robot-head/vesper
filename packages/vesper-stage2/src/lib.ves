@@ -106,6 +106,7 @@ use @vesper/check-names-packages::{
     assembly_root_source,
     assembly_take_parsed,
 };
+use @vesper/ir-opt::simd::optimize_vectors;
 use @vesper/library-ir::drops::plan_counted_releases;
 use @vesper/optimize::optimize_checked;
 use @vesper/place-ir::{Program, reads_counts, remove_scope_ends};
@@ -211,6 +212,7 @@ use self::ffi::{
 use self::loader::{
     PackageGraph,
     WASM_IMPORT_ON_NATIVE,
+    codegen_package_budgets,
     copy_package_graph,
     discover_package_graph,
     encode_checked_graph,
@@ -229,6 +231,7 @@ pub use self::loader::{
     load_lint_overlay,
 };
 use @vesper/ast::try_option::desugar_packed_unpacks;
+use self::codegen_check::{check_codegen_graph, codegen_source};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy,
@@ -257,16 +260,18 @@ pub use self::memory_profile::{profile_heap, profile_peak_sites};
 use self::field_modes::{check_field_usage, check_package_fields, has_package_modes};
 use self::ghost::{
     check_package_ghosts,
+    erase_module_modes,
     has_package_ghosts,
     lower_module_wires,
     next_optimizer_module,
 };
 use self::region_flow::{builtin_region, check_region_rewinds};
 use self::region_signatures::check_region_signatures;
+use self::simd_check::check_package_vectors;
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
-const INVALID_PROFILE: Str = "E1401 profile vectors require a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
+const INVALID_PROFILE: Str = "E1401 profile vectors require Baseline128, Avx2, Avx512, Sve2 or Rvv1 and a supported SIMD lane type";
 // A builtin sequence has no user conformance to a bound's trait; that is
 // a type error (E0200) at the instantiation, not E0608.
 const CHUNK_SEQ_NAME: Str = "ChunkSeq";
@@ -275,10 +280,10 @@ const MODULE_SPAN_SHIFT: u32 = 32;
 const MODULE_SPAN_MASK: u64 = 4294967295;
 const AST_OPTIMIZER_TYPES: Str = "E0000 the AST optimizer cannot read a type the checker inferred";
 const INVALID_SUGAR_POLICY: Str = "invalid sugar policy metadata";
-const INVALID_GENERATED_MODULE: Str = "invalid generated module or conflicting mount";
-const INVALID_CODEGEN_BOUNDS: Str = "invalid generated module authority bounds";
-const MERGED_CODEGEN_BOUNDS: Str = "generated module authority bounds cannot apply to function objects that cross modules";
-const CODEGEN_EFFECT_MESSAGE: Str = "generated module uses effects outside its authority bounds";
+const INVALID_GENERATED_MODULE: Str = "E0115: invalid generated module or conflicting mount";
+const INVALID_CODEGEN_BOUNDS: Str = "E0115: invalid generated module authority bounds";
+const MERGED_CODEGEN_BOUNDS: Str = "E0115: generated module authority bounds cannot apply to function objects that cross modules";
+const CODEGEN_EFFECT_MESSAGE: Str = "E0700: generated module uses effects outside its authority bounds";
 const BYTE_STRING_CHECK: Str = "E1531 byte strings require the Rust source checker's read-only view checks";
 const BYTE_STRING_VIEW_CHECK: Str = "E1531 a Stage 2 byte string must stay a read-only view";
 const PATTERN_REST_CHECK: Str = "E0211 invalid named rest or unsupported field ownership in a Stage 2 pattern";
@@ -981,6 +986,19 @@ pub struct Lowered {
     dyn_out: DynOut,
 }
 
+// Tests already hold checked, specialized IR. Only closed, effect-free
+// functions can be roots of a native call from an assembly routine.
+pub fn assembly_test_program(sink low: L) -> Lowered {
+    Lowered {
+        verifier_graph: ChunkSeq::new[u8](),
+        low,
+        call_rows: ChunkSeq::new[CallRow](),
+        call_pairs: ChunkSeq::new[Pair](),
+        foreign: foreign_none(),
+        dyn_out: dyn_out_new(),
+    }
+}
+
 /// `stage2_compile_dir`'s front end for the package at `root_dir`, for
 /// native target OS `os` (`linux`, `macos`, `windows`; its
 /// `src-<os>` sources), every function included: load, assemble, collect,
@@ -1155,8 +1173,10 @@ fn load_codegen_graph(
     in root_extra: Slice[u8],
     in generated: ChunkSeq[GeneratedModule],
     inout first_generated: u64,
+    inout capped: ChunkSeq[bool],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let graph = discover_package_graph(in root_dir)?;
+    capped = codegen_package_budgets(in graph)?;
     encode_discovered_graph_generated(
         in graph,
         in os,
@@ -1267,6 +1287,7 @@ fn lower_dir_with_modules(
         Option::None
     };
     let mut first_generated = NONE64;
+    let mut capped = ChunkSeq::new[bool]();
     profile_heap(profile, in "encode_package_graph");
     let graph = if generated.is_empty() {
         load_graph_compact_with(
@@ -1279,7 +1300,14 @@ fn lower_dir_with_modules(
             inout err,
         )
     } else {
-        load_codegen_graph(in root_dir, in os, in root_extra, in generated, inout first_generated)
+        load_codegen_graph(
+            in root_dir,
+            in os,
+            in root_extra,
+            in generated,
+            inout first_generated,
+            inout capped,
+        )
     };
     let encoded = match graph {
         Option::Some(b) => b,
@@ -1345,6 +1373,7 @@ fn lower_dir_with_modules(
         sink front,
         in generated,
         first_generated,
+        in capped,
         profile,
         false,
         scalar_handlers,
@@ -1358,9 +1387,9 @@ fn lower_dir_with_modules(
 pub struct LibraryFront {
     assembly: Assembly,
     modules: ChunkSeq[AssembledModule],
-    ghost_error: Option[ChunkSeq[u8]],
+    source_error: Option[ChunkSeq[u8]],
     had_ghosts: bool,
-    had_wire_consts: bool,
+    spans_wires: bool,
     declarations: Option[CollectedProgram],
     foreign: Foreign,
     scratch: u64,
@@ -1681,11 +1710,12 @@ fn assemble_front(
     let merging = keep_encoded;
     let mut a = begin_front_assembly(in encoded, in tensor_source, merging);
     let mut mods = assemble_all_bytes(inout a, in encoded);
-    let had_wire_consts = lower_module_wires(inout mods);
-    let had_ghosts = has_package_ghosts(in mods);
     let mut detail = ChunkSeq::new[u8]();
-    let ghost_error = if had_ghosts
-        && !check_package_ghosts(in a, in encoded, inout mods, inout detail)
+    let spans_wires = lower_module_wires(inout mods, inout detail);
+    let had_ghosts = has_package_ghosts(in mods);
+    let source_error = if !detail.is_empty()
+        || (had_ghosts && !check_package_ghosts(in a, in encoded, inout mods, inout detail))
+        || !check_package_vectors(in a, in encoded, in mods.as_slice(), false, inout detail)
     {
         Option::Some(detail)
     } else {
@@ -1698,9 +1728,9 @@ fn assemble_front(
     LibraryFront {
         assembly: a,
         modules: mods,
-        ghost_error,
+        source_error,
         had_ghosts,
-        had_wire_consts,
+        spans_wires,
         declarations: Option::None,
         foreign,
         scratch,
@@ -1827,6 +1857,7 @@ fn lower_library_front(
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         false,
         scalar_handlers,
@@ -1847,6 +1878,7 @@ fn check_library_front(sink front: LibraryFront) -> (Option[Lowered], ChunkSeq[u
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         true,
         true,
@@ -1884,9 +1916,9 @@ fn optimize_library_front_with(
     let LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
-        ghost_error,
+        source_error,
         had_ghosts,
-        had_wire_consts,
+        spans_wires,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1897,9 +1929,9 @@ fn optimize_library_front_with(
     let unmarked = LibraryFront {
         assembly: first_assembly,
         modules: first_modules,
-        ghost_error,
+        source_error,
         had_ghosts,
-        had_wire_consts,
+        spans_wires,
         declarations: first_declarations,
         foreign: first_foreign,
         scratch: mark,
@@ -1922,10 +1954,13 @@ fn optimize_library_front_with(
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice(), true);
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut projected = ChunkSeq::new[AssembledModule]();
-    if had_ghosts || had_wire_consts || parsed_writes_fn_objects(inout a) {
+    if had_ghosts || spans_wires || parsed_writes_fn_objects(inout a) {
         projected = assemble_all_bytes(inout a, in encoded.as_slice());
-        let _ = lower_module_wires(inout projected);
         let mut why = ChunkSeq::new[u8]();
+        let _ = lower_module_wires(inout projected, inout why);
+        if !why.is_empty() {
+            return (Option::None, why);
+        }
         if had_ghosts
             && !check_package_ghosts(in a, in encoded.as_slice(), inout projected, inout why)
         {
@@ -1985,6 +2020,13 @@ fn optimize_library_front_with(
     };
     append_foreign_drops(inout mods, in foreign);
     let declarations = if shared && !has_package_modes(in mods) {
+        // Reassembly reads the written grades again. Collecting before
+        // the checked projection would give the native functions an
+        // extra runtime capability and lose their exported entry keys.
+        let mut detail = ChunkSeq::new[u8]();
+        if !check_contracts(inout mods, inout detail) {
+            return (Option::None, detail);
+        }
         Option::Some(collect_program(in mods))
     } else {
         Option::None
@@ -1992,9 +2034,9 @@ fn optimize_library_front_with(
     let front = LibraryFront {
         assembly: a,
         modules: mods,
-        ghost_error: Option::None,
+        source_error: Option::None,
         had_ghosts,
-        had_wire_consts,
+        spans_wires,
         declarations,
         foreign,
         scratch,
@@ -2039,7 +2081,9 @@ fn has_declarations(in front: LibraryFront) -> bool {
     }
 }
 
-fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+// Both ABI planning and lowering collect from the checked projection.
+// Elaboration marks a module so a shared front checks each grade once.
+pub fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
     if !check_package_fields(inout mods, inout err) {
         return false;
     }
@@ -2055,6 +2099,7 @@ fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8
             }
         }
     }
+    erase_module_modes(inout mods);
     true
 }
 
@@ -2076,7 +2121,7 @@ pub fn empty_lint_modules() -> LintModules {
 // across modules. The retained lint ASTs instead use module-local symbols.
 // Resolve by the lowered name so that a public function in a sibling
 // module cannot make a private function with the same spelling public.
-fn restore_lint_visibility(inout saved: LintModules, in meta: AssemblyMetadata) {
+fn restore_lint_visibility(inout saved.{modules}: LintModules, in meta: AssemblyMetadata) {
     if saved.modules.is_empty() || meta.public_items.is_empty() {
         return;
     }
@@ -2110,6 +2155,7 @@ pub fn stage2_lower_lint_front(
         sink front,
         in generated,
         NONE64,
+        in ChunkSeq::new[bool](),
         false,
         false,
         false,
@@ -2276,6 +2322,7 @@ fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
     first_generated: u64,
+    in capped: ChunkSeq[bool],
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
@@ -2287,6 +2334,7 @@ fn lower_assembled_dir(
         sink front,
         in generated,
         first_generated,
+        in capped,
         profile,
         check_only,
         scalar_handlers,
@@ -2301,6 +2349,7 @@ fn lower_assembled_with_modules(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
     first_generated: u64,
+    in capped: ChunkSeq[bool],
     profile: bool,
     check_only: bool,
     scalar_handlers: bool,
@@ -2317,9 +2366,9 @@ fn lower_assembled_with_modules(
     let LibraryFront {
         assembly: a0,
         modules: mods,
-        ghost_error,
+        source_error,
         had_ghosts: _had_ghosts,
-        had_wire_consts: _had_wire_consts,
+        spans_wires: _spans_wires,
         declarations: declarations,
         foreign: foreign,
         scratch: m_front,
@@ -2334,9 +2383,23 @@ fn lower_assembled_with_modules(
         append_parse_diagnostics(in a, inout err);
         return (Option::None, err);
     }
-    if let Option::Some(detail) = ghost_error {
+    if let Option::Some(detail) = source_error {
         return (Option::None, detail);
     }
+    let original = if generated.is_empty() {
+        Option::None
+    } else {
+        match codegen_source(
+            in a,
+            in mods.as_slice(),
+            first_generated,
+            generated.len(),
+            inout err,
+        ) {
+            Option::Some(module) => Option::Some(module),
+            Option::None => return (Option::None, err),
+        }
+    };
     profile_heap(profile, in "read_module_policies");
     let mut policy_problem: Option[PolicyFailure] = Option::None;
     let mut sugar = match policy_inputs(in a, in mods, inout policy_problem) {
@@ -2412,6 +2475,21 @@ fn lower_assembled_with_modules(
         inout err,
     ) {
         return (Option::None, err);
+    }
+    if let Option::Some(source) = original {
+        if !check_codegen_graph(
+            in source,
+            in a,
+            in verifier_graph.as_slice(),
+            in mods.as_slice(),
+            in names0,
+            in types0,
+            in sugar.generated.as_slice(),
+            in capped.as_slice(),
+            inout err,
+        ) {
+            return (Option::None, err);
+        }
     }
     // The IR now owns its nodes and span information. Release the
     // source ASTs on native hosts before allocating the checked world.
@@ -2535,12 +2613,11 @@ fn lower_checked_library(
         in call_rows,
         in call_pairs,
     );
-    // Pass 2 of the foreign check: one operation per slice-length vector.
     let mut names = names;
     let mut types = types;
     let effect_calls = call_words(in call_rows, in call_pairs);
     record_effect_arguments(inout ir_ast, in names, inout types, in effect_calls);
-    close_foreign_ops(inout ir_ast, inout names, inout types, in world, in foreign);
+    close_foreign_ops(inout ir_ast, inout names, in foreign);
     lower_constants(inout ir_ast, inout names, in types, in world, constant_access);
     // `recv.eq(arg)` on a sequence is the method, not `==`.
     restore_seq_eq(inout ir_ast, in types, in world);
@@ -2603,6 +2680,9 @@ fn lower_checked_library(
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
     erase_carried_regions(inout low);
+    if !rust_shape {
+        let _ = optimize_vectors(inout low.program, inout low.ctx.names);
+    }
     if !insert_foreign_drops(inout low.ctx, inout low.program, in low.ast, in foreign, inout err) {
         return (Option::None, err);
     }
@@ -2751,7 +2831,7 @@ fn foreign_handled_effects(in a: Ast, in names: Slice[u32]) -> ChunkSeq[ChunkSeq
 // `owner`, into module `module`.
 const MODULE_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 
-struct EffectImport {
+copy struct EffectImport {
     module: u64,
     owner: u64,
     decl: u64,
@@ -3204,7 +3284,7 @@ fn front_with_traits(
     }
     let mut instances = !first.tr.traits.is_empty()
         || !first.tr.confs.is_empty()
-        || !first.tr.isa_params.is_empty();
+        || !first.tr.specialized.is_empty();
     if specialize_generics {
         for i in 0..first.fns.len() {
             if let Option::Some(f) = first.fns.try_get(i) {
@@ -3627,7 +3707,13 @@ fn stage2_lower_entry_impl(
     let mut a = program_assembly(in encoded.as_slice(), false);
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
     let mut mods = assemble_all_bytes(inout a, in encoded.as_slice());
-    let _ = lower_module_wires(inout mods);
+    let mut wire_error = ChunkSeq::new[u8]();
+    let _ = lower_module_wires(inout mods, inout wire_error);
+    if !wire_error.is_empty() {
+        build_failure(in out_wasm, inout stage_log, in "typecheck", in wire_error.as_slice());
+        fault = (FRONTEND_FAILED, wire_error.len());
+        return Option::None;
+    }
     let mut prelude: Option[u32] = Option::None;
     if native {
         for i in 0..mods.len() {
@@ -3662,6 +3748,13 @@ fn stage2_lower_entry_impl(
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     detail.clear();
     if !check_package_ghosts(in a, in encoded.as_slice(), inout mods, inout detail)
+        || !check_package_vectors(
+            in a,
+            in encoded.as_slice(),
+            in mods.as_slice(),
+            !native,
+            inout detail,
+        )
         || !check_contracts(inout mods, inout detail)
         || !prepare_modules(inout mods, prelude, inout detail)
     {
@@ -3868,6 +3961,7 @@ fn stage2_lower_entry_impl(
     }
     lower_all(inout low);
     normalize_effect_rows(inout low, top_fns);
+    let _ = optimize_vectors(inout low.program, inout low.ctx.names);
     // `plan_counted_releases` releases at the marks, which only a program that
     // can read a count needs.
     if low.scope_ends && !reads_counts(in low.program, in low.ctx.names) {
@@ -4131,29 +4225,26 @@ fn compile_package(
     let mut world_wit = ChunkSeq::new[u8]();
     let mut imports_wit = ChunkSeq::new[u8]();
     let mut interface = ChunkSeq::new[u8]();
-    let mut functions = ChunkSeq::new[u8]();
-    if world
-        && !read_world(
+    let mut exported = String::new();
+    if world {
+        let functions = match read_world(
             in world_path,
             in imports_path,
             inout world_wit,
             inout imports_wit,
             inout interface,
-            inout functions,
-        )
-    {
-        stage_log.clear();
-        stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
-        write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
-        return (6, 0);
-    }
-    let names = match String::from_utf8(in functions.as_slice()) {
-        Option::Some(names) => names,
-        Option::None => String::new(),
-    };
-    let mut exported = String::new();
-    if world {
-        exported.push_str(in names.as_str());
+        ) {
+            Option::Some(functions) => functions,
+            Option::None => {
+                stage_log.clear();
+                stage_log.extend(in "cannot read the world's WIT or its imports' WIT".as_bytes());
+                write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
+                return (6, 0);
+            },
+        };
+        if let Option::Some(names) = String::from_utf8(in functions.as_slice()) {
+            exported = names;
+        }
     } else {
         exported.push_str(in entry_name);
     }
@@ -4497,7 +4588,7 @@ fn read_wit(in path: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
 }
 
 // The WIT of a world and of its imports, and the exports the world names
-// (`world_export_names`). False when either file is missing or the world is
+// (`world_export_names`). None when either file is missing or the world is
 // not a single-export world.
 fn read_world(
     in world_path: Str,
@@ -4505,17 +4596,14 @@ fn read_world(
     inout world: ChunkSeq[u8],
     inout imports: ChunkSeq[u8],
     inout interface: ChunkSeq[u8],
-    inout functions: ChunkSeq[u8],
-) -> bool eff [Ffi[StdFs]] {
-    world = match read_wit(in world_path) {
-        Option::Some(source) => source,
-        Option::None => return false,
-    };
-    imports = match read_wit(in imports_path) {
-        Option::Some(source) => source,
-        Option::None => return false,
-    };
-    world_export_names(in world.as_slice(), inout interface, inout functions)
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    world = read_wit(in world_path)?;
+    imports = read_wit(in imports_path)?;
+    let mut functions = ChunkSeq::new[u8]();
+    if !world_export_names(in world.as_slice(), inout interface, inout functions) {
+        return Option::None;
+    }
+    Option::Some(functions)
 }
 
 fn write_sandbox_component(

@@ -1,37 +1,9 @@
-//! Under `vesper-port`, compile the Vesper port into a static library and
-//! check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
-//!
-//! The port is one library written as several files (`PARTS`), which this
-//! script joins into `$OUT_DIR/wheel.ves` in order. It is not a Loom package: the types that
-//! cross the boundary must be declared in the root module to keep their
-//! names, and other modules cannot import the root module. It is not one
-//! file either: `vesper fmt` refuses sources over 8192 tokens.
-
-/// The files of the port, in order.
-const PARTS: &[&str] = &[
-    "types",
-    "util",
-    "wheel",
-    "wheel_lists",
-    "wheel_api",
-    "leases",
-    "edt",
-    "clock",
-];
+//! Under `vesper-port`, compile the Vesper port, the package `packages/vesper-warp-wheel`, into a static
+//! library and check the committed binding (see tools/warp-oracles/port-harness/src/lib.rs).
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let mut source = String::new();
-    for part in PARTS {
-        let path = format!("../../../packages/vesper-warp-wheel/src/{part}.ves");
-        println!("cargo:rerun-if-changed={path}");
-        source.push_str(&std::fs::read_to_string(&path).expect("read a port file"));
-        source.push('\n');
-    }
-    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let joined = out.join("wheel.ves");
-    std::fs::write(&joined, source).expect("write the joined port");
-    let port = vesper_port_harness::Port::new("wheel", &joined)
+    let port = vesper_port_harness::Port::new("wheel", "../../../packages/vesper-warp-wheel")
         .binding("port/binding.rs")
         .rust_types("crate");
     #[cfg(feature = "vesper-port-divergent")]

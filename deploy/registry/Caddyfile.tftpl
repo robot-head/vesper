@@ -1,0 +1,59 @@
+# The web server in front of the registry. It gets and renews the certificate
+# for the name, serves the registry's published files and passes the write
+# requests to `loom-local`, which listens on this machine alone.
+{
+	servers {
+		# One request at a time on a connection, so the firewall's limit on an
+		# address's connections (web-limits.nft) is one on its requests.
+		protocols h1
+		# A client that stops sending is dropped: what it sent is held in memory.
+		timeouts {
+			read_header 10s
+			read_body 60s
+		}
+		max_header_size 32KB
+	}
+}
+
+${domain} {
+	root * /var/lib/loom/registry/public
+
+	@read method GET HEAD
+	handle @read {
+		file_server
+	}
+
+	# A request is read whole before it is passed on, because `loom-local` reads
+	# one at a time. Only an upload that carries a token is large.
+	@upload {
+		method PUT
+		path /v1/publish/upload/*
+		header Authorization "DPoP *"
+	}
+	handle @upload {
+		# The largest source archive the registry holds.
+		request_body {
+			max_size 4MiB
+		}
+		reverse_proxy 127.0.0.1:8787 {
+			buffer_requests
+		}
+	}
+
+	@write {
+		method POST
+		path /v1/*
+	}
+	handle @write {
+		request_body {
+			max_size 64KiB
+		}
+		reverse_proxy 127.0.0.1:8787 {
+			buffer_requests
+		}
+	}
+
+	handle {
+		respond 405
+	}
+}

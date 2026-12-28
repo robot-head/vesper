@@ -9,9 +9,11 @@ use @vesper/loom-fetch::{
     fetch_cached,
     no_roots,
     roots_from_pem,
+    submit,
     system_roots,
 };
 use @vesper-std/fs::sys::{
+    MODE_READ,
     os_close,
     os_create_private,
     os_file_len,
@@ -33,7 +35,6 @@ const SMALL_LIMIT: u64 = 3;
 const AGENT: Str = "test/1";
 const SCRATCH: Str = "/tmp/vesper-loom-fetch-";
 const BYTE_SLASH: u8 = 47;
-const OPEN_READ: u32 = 0;
 
 fn test_roots() -> Roots {
     match roots_from_pem(in include_str("data/ca.pem").as_bytes()) {
@@ -108,7 +109,50 @@ fn expect(inout report: Report, in what: Str, in got: Slice[u8], in want: Str) e
     check_text(inout report, in what, in got, in want);
 }
 
+// Submits a `POST` of a short body to `path` of a fresh server of `kind`.
+fn posted(in scheme: Str, kind: ServerKind, in path: Str, in roots: Roots) -> ChunkSeq[u8]
+    eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let Option::Some(server) = start_server(kind, 1) else {
+        return bytes_of(in "no server");
+    };
+    let text = url_text_of(in scheme, in "127.0.0.1", server.port, in path);
+    let url = url_of(in text.as_slice());
+    let limits = Limits { max_bytes: BIG_LIMIT, connect_ms: IO_MS, io_ms: IO_MS };
+    let mut request = bytes_of(in "POST ");
+    request.extend(in path.as_bytes());
+    request.extend(
+        in " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi"
+            .as_bytes(),
+    );
+    let got = summary(sink submit(in url, in roots, in request.as_slice(), limits));
+    if !finish_server(in server) {
+        return bytes_of(in "server failed");
+    }
+    without_endpoint(in got.as_slice())
+}
+
+fn submit_tests(inout report: Report) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    let roots = test_roots();
+    let got = posted(in "https", ServerKind::P256, in "/made", in roots);
+    expect(inout report, in "a POST over TLS", in got.as_slice(), in "201 made");
+    let roots = test_roots();
+    let got = posted(in "https", ServerKind::P384, in "/refused", in roots);
+    expect(inout report, in "a refusal keeps its body", in got.as_slice(), in "422 why");
+    let none = no_roots();
+    let got = posted(in "http", ServerKind::Plain, in "/made", in none);
+    expect(inout report, in "a plain POST", in got.as_slice(), in "201 made");
+    let none = no_roots();
+    let got = posted(in "https", ServerKind::P256, in "/made", in none);
+    expect(
+        inout report,
+        in "a POST needs a trusted server",
+        in got.as_slice(),
+        in "no trusted root certificates",
+    );
+}
+
 pub fn tls_tests(inout report: Report) eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto], Ffi[HostTest]] {
+    submit_tests(inout report);
     let roots = test_roots();
     let ok = "200 hello";
     let got = one(in "https", ServerKind::P256, in "127.0.0.1", in "/ok", in roots, BIG_LIMIT);
@@ -186,8 +230,8 @@ pub fn root_tests(inout report: Report) eff [Ffi[StdFs], Ffi[FetchSys]] {
 // tell that the entry is damaged.
 fn flip_last_byte(in path: Slice[u8]) eff [Ffi[StdFs]] {
     let mut err: u64 = 0;
-    let source = os_open(in path, OPEN_READ, inout err);
-    if source < 0 {
+    let source = os_open(in path, MODE_READ, inout err);
+    if err != 0 {
         return;
     }
     let mut bytes = ChunkSeq::new[u8]();
@@ -203,7 +247,7 @@ fn flip_last_byte(in path: Slice[u8]) eff [Ffi[StdFs]] {
     bytes.push(flipped);
     let _ = os_remove_file(in path, inout err);
     let target = os_create_private(in path, inout err);
-    if target >= 0 {
+    if err == 0 {
         let _ = os_write(target, in bytes.as_slice(), inout err);
         os_close(target);
     }

@@ -8,7 +8,7 @@
 use @vesper/ast::{Ast, StmtNode, list_at, list_len, none, type_at, type_name};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows, var_bytes};
 use @vesper-std/fmt::{fmt, parse_u64, write_bytes, write_str, write_u64};
-use @vesper-std/fs::{IoError, process_id, replace_compiler_output};
+use @vesper-std/fs::{IoError, is_file_path, process_id, remove_staged, replace_compiler_output};
 use @vesper-std/sugar::guard;
 use @vesper-std/toml::parse as parse_toml;
 use @vesper/ast::lower::lower_source;
@@ -35,7 +35,7 @@ use @vesper/driver::{
 };
 use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
 use @vesper/driver::triple::{WASIP2, WASIP3, is_wasip3};
-use @vesper/optimize::optimize_checked;
+use @vesper/optimize::optimize_checked_with_vrwc_v2;
 use @vesper/stage2::{GRANT_END, wasm_library_package, wasm_package, wasm_world_package};
 use @vesper/wasm-backend::{WasmModuleResult, wasm_backend_target};
 use @vesper/wasm-input::{WasmInputStatus, build_options, wasm_input_source};
@@ -51,6 +51,19 @@ native_effect NativeFs {
 const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
 // The component written when `-o` is not given.
 const DEFAULT_OUTPUT: Str = "a.wasm";
+// A requested sidecar must cover installed rewrites in this compilation.
+const REWRITE_VARIABLE: Str = "VESPER_WASM_REWRITE_CERT";
+const REWRITE_SUFFIX: Str = ".vrwc";
+const UNREMOVABLE_SIDECAR: Str = "cannot remove the rewrite chain an earlier build left beside the output";
+const MISSING_REWRITES: Str = "VESPER_WASM_REWRITE_CERT needs a single source with a nonempty checked rewrite chain";
+
+fn want_rewrites() -> bool eff [Ffi[StdEnv]] {
+    match var_bytes(in REWRITE_VARIABLE) {
+        Option::Some(named) => !named.is_empty(),
+        Option::None => false,
+    }
+}
+
 // `VESPER_WASM_THREADS=N` builds a threaded core module with `N` workers beside
 // the main thread (@vesper/wasm-backend threads.ves) instead of a component:
 // it imports its shared memory, so no component wraps it, and
@@ -167,7 +180,13 @@ fn lowered_parse(in text: Str, sink parsed: Ast) -> Option[Ast] {
 
 // Keep the checked source when no rewrite applies or the annotated AST
 // cannot express an inferred type. The backend still requires typed IR.
-fn module_of(in o: Options, in text: Str, sink parsed: Ast, as_written: bool) -> Option[Ast] {
+fn module_of(
+    in o: Options,
+    in text: Str,
+    sink parsed: Ast,
+    as_written: bool,
+    inout evidence: ChunkSeq[u8],
+) -> Option[Ast] {
     let parsed = lowered_parse(in text, sink parsed)?;
     if as_written || !o.ast_optimize {
         return Option::Some(parsed);
@@ -176,7 +195,11 @@ fn module_of(in o: Options, in text: Str, sink parsed: Ast, as_written: bool) ->
         Option::Some(t) => (t.ast, t.codes, t.inferred),
         Option::None => return lowered_parse(in text, sink lower_source(in text).ast),
     };
-    let (ast, changed) = optimize_checked(sink optimized, in codes, in inferred);
+    let (ast, changed, chain) = optimize_checked_with_vrwc_v2(
+        sink optimized,
+        in codes,
+        in inferred,
+    );
     if !changed {
         let again = lower_source(in text);
         return lowered_parse(in text, sink again.ast);
@@ -190,6 +213,7 @@ fn module_of(in o: Options, in text: Str, sink parsed: Ast, as_written: bool) ->
             return lowered_parse(in text, sink lower_source(in text).ast);
         }
     }
+    evidence = chain;
     Option::Some(ast)
 }
 
@@ -304,11 +328,13 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
     if check_package || needs_objects {
         return build_as_package(in o, in source, options.threads);
     }
+    let mut evidence = ChunkSeq::new[u8]();
     guard let Option::Some(optimized) = module_of(
         in o,
         in text.as_str(),
         sink lowered.ast,
         holes,
+        inout evidence,
     ) else {
         return build_as_package(in o, in source, options.threads);
     };
@@ -423,7 +449,14 @@ pub fn build_wasm(in o: Options, in source: Slice[u8], check_package: bool) -> O
             return Option::Some(target_error(p3, in WASM_WRAP_DECLINED.as_bytes()));
         }
     }
-    Option::Some(write_component(in o, in component, threaded, false, p3))
+    if want_rewrites() {
+        if evidence.is_empty() || status != WasmInputStatus::Written {
+            return Option::Some(error(in MISSING_REWRITES.as_bytes()));
+        }
+    } else {
+        evidence = ChunkSeq::new[u8]();
+    }
+    Option::Some(write_component(in o, in component, in evidence, threaded, false, p3))
 }
 
 const PACKAGE_KEY: Str = "package";
@@ -491,6 +524,9 @@ fn compile_root(
     restricted: bool,
     in ceiling: ChunkSeq[u8],
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+    if want_rewrites() {
+        return error(in MISSING_REWRITES.as_bytes());
+    }
     guard let Option::Some(root_text) = String::from_utf8(in root) else {
         return error(in "invalid UTF-8 package path".as_bytes());
     };
@@ -500,6 +536,7 @@ fn compile_root(
     };
     let p3 = preview_three(in o);
     let mut bytes = ChunkSeq::new[u8]();
+    let no_proof = ChunkSeq::new[u8]();
     let library = match var_bytes(in LIBRARY_VARIABLE) {
         Option::Some(named) => !named.is_empty(),
         Option::None => false,
@@ -517,7 +554,7 @@ fn compile_root(
         ) {
             return error(in bytes.as_slice());
         }
-        return write_component(in o, in bytes, false, true, false);
+        return write_component(in o, in bytes, in no_proof, false, true, false);
     }
     let world = path_variable(in WORLD_VARIABLE);
     if !world.is_empty() {
@@ -535,7 +572,7 @@ fn compile_root(
         ) {
             return error(in bytes.as_slice());
         }
-        return write_component(in o, in bytes, false, false, false);
+        return write_component(in o, in bytes, in no_proof, false, false, false);
     }
     if !wasm_package(
         in root_text.as_str(),
@@ -547,20 +584,18 @@ fn compile_root(
     ) {
         return error(in bytes.as_slice());
     }
-    write_component(in o, in bytes, false, false, p3)
+    write_component(in o, in bytes, in no_proof, false, false, p3)
 }
 
-fn write_component(
-    in o: Options,
-    in component: ChunkSeq[u8],
-    threaded: bool,
-    library: bool,
-    p3: bool,
-) -> i64 eff [Ffi[StdFs]] {
+fn component_path(in o: Options) -> ChunkSeq[u8] {
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {
         path.extend(in DEFAULT_OUTPUT.as_bytes());
     }
+    path
+}
+
+fn store_output(in path: ChunkSeq[u8], in component: ChunkSeq[u8]) -> i64 eff [Ffi[StdFs]] {
     let host = os();
     let staging = if host == os_windows() {
         match windows_output_stage_prefix(in path.as_slice()) {
@@ -597,18 +632,66 @@ fn write_component(
     if failed != 0 {
         // A host with no staging prefix names the output itself.
         let failed_path = if staged || staging.is_empty() {
-            path
+            path.as_slice()
         } else {
-            staging
+            staging.as_slice()
         };
         let detail = io_error_text(failed -% 2);
         let message = fmt{
             new;
-            write_bytes(in failed_path.as_slice()),
+            write_bytes(in failed_path),
             write_str(in ": "),
             write_bytes(in detail.as_slice())
         };
         return error(in message.as_slice());
+    }
+    0
+}
+
+// Removes the sidecar an earlier build left at this output. Nothing in one
+// names its component, so it would pass for evidence about the new one.
+fn drop_sidecar(in o: Options) -> i64 eff [Ffi[StdFs]] {
+    let mut sidecar = component_path(in o);
+    sidecar.extend(in REWRITE_SUFFIX.as_bytes());
+    if !is_file_path(in sidecar.as_slice()) {
+        return 0;
+    }
+    // Removed by its bytes, which need not be UTF-8.
+    remove_staged(in sidecar.as_slice());
+    if is_file_path(in sidecar.as_slice()) {
+        return error(in UNREMOVABLE_SIDECAR.as_bytes());
+    }
+    0
+}
+
+fn write_component(
+    in o: Options,
+    in component: ChunkSeq[u8],
+    in evidence: ChunkSeq[u8],
+    threaded: bool,
+    library: bool,
+    p3: bool,
+) -> i64 eff [Ffi[StdFs]] {
+    let path = component_path(in o);
+    // Old evidence goes first, so a failure below never leaves it beside
+    // the new component.
+    let dropped = drop_sidecar(in o);
+    if dropped != 0 {
+        return dropped;
+    }
+    let status = store_output(in path, in component);
+    if status != 0 {
+        return status;
+    }
+    // A failed component write must never publish fresh evidence beside
+    // a previous build. Report success only after both writes succeed.
+    if !evidence.is_empty() {
+        let mut sidecar = component_path(in o);
+        sidecar.extend(in REWRITE_SUFFIX.as_bytes());
+        let saved = store_output(in sidecar, in evidence);
+        if saved != 0 {
+            return saved;
+        }
     }
     let line = fmt{
         new;

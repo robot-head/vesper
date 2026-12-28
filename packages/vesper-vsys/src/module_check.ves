@@ -12,7 +12,6 @@ use self::module_eval::{
     evaluate_count,
     fits,
     integer_width,
-    low_bits,
     new_evaluator,
     struct_layout,
     to_word,
@@ -20,7 +19,9 @@ use self::module_eval::{
     variant_value,
     width_of,
 };
+use self::module_interface::{ASCII_HYPHEN, check_interfaces};
 use self::module_ir::{
+    MAX_CHAIN,
     SYS_NONE,
     SysAlias,
     SysErrorContract,
@@ -67,6 +68,7 @@ use self::module_names::{
     find_signature,
     find_struct,
     name_is,
+    name_starts,
     same_name,
     scalar_named,
 };
@@ -82,9 +84,6 @@ const IID_FIRST_HYPHEN: u64 = 8;
 const IID_SECOND_HYPHEN: u64 = 13;
 const IID_THIRD_HYPHEN: u64 = 18;
 const IID_FOURTH_HYPHEN: u64 = 23;
-const ASCII_HYPHEN: u8 = 45;
-// How deeply struct and alias chains are followed.
-const MAX_CHAIN: u64 = 128;
 
 // ---------------------------------------------------------------------------
 // Declared names.
@@ -131,6 +130,37 @@ fn declare_type(in ir: SysModuleIr, inout names: ChunkSeq[SysName], name: SysNam
     declare(in ir, inout names, name, span);
 }
 
+// Whether Vesper reserves `name`, so that no function or parameter of the
+// generated module can have it.
+fn is_keyword(in ir: SysModuleIr, name: SysName) -> bool {
+    name_is(in ir, name, in "in")
+        || name_is(in ir, name, in "inout")
+        || name_is(in ir, name, in "out")
+        || name_is(in ir, name, in "sink")
+        || name_is(in ir, name, in "match")
+        || name_is(in ir, name, in "impl")
+        || name_is(in ir, name, in "true")
+        || name_is(in ir, name, in "false")
+        || name_is(in ir, name, in "return")
+        || name_is(in ir, name, in "fn")
+        || name_is(in ir, name, in "struct")
+        || name_is(in ir, name, in "enum")
+        || name_is(in ir, name, in "if")
+        || name_is(in ir, name, in "let")
+        || name_is(in ir, name, in "else")
+}
+
+// A function name must also leave the built-ins the generated wrappers call:
+// `replace` and the `wrapping_` conversions.
+fn check_function_name(in ir: SysModuleIr, name: SysName, span: SysSpan) eff [Fail[ModuleError]] {
+    if is_keyword(in ir, name)
+        || name_is(in ir, name, in "replace")
+        || name_starts(in ir, name, in "wrapping_")
+    {
+        return refuse_name(SysRefusal::YrReservedName, span, name);
+    }
+}
+
 fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     let mut types: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
     for i in 0..ir.aliases.len() {
@@ -159,7 +189,10 @@ fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     }
     for i in 0..ir.groups.len() {
         let item = group_at(in ir, i);
-        declare_type(in ir, inout types, item.name, item.span);
+        // An interface is declared as its resource.
+        if !item.interface {
+            declare_type(in ir, inout types, item.name, item.span);
+        }
     }
     let mut values: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
     for i in 0..ir.consts.len() {
@@ -168,6 +201,7 @@ fn check_names(in ir: SysModuleIr) eff [Fail[ModuleError]] {
     }
     for i in 0..ir.funs.len() {
         let item = fun_at(in ir, i);
+        check_function_name(in ir, item.name, item.span);
         if item.group == SYS_NONE {
             declare(in ir, inout values, item.name, item.span);
         }
@@ -213,6 +247,9 @@ fn check_parameter_names(in ir: SysModuleIr, range: SysRange) eff [Fail[ModuleEr
     let mut names: ChunkSeq[SysName] = ChunkSeq::new[SysName]();
     for i in range.start..(range.start +% range.count) {
         let item = param_at(in ir, i);
+        if is_keyword(in ir, item.name) {
+            return refuse_name(SysRefusal::YrReservedName, item.span, item.name);
+        }
         declare(in ir, inout names, item.name, item.span);
     }
 }
@@ -337,10 +374,6 @@ fn resolve_types(inout ir: SysModuleIr, target: SysTarget) eff [Fail[ModuleError
 // ---------------------------------------------------------------------------
 // Values.
 
-fn require_integer(in e: Evaluator, ty: u64) eff [Fail[ModuleError]] {
-    let _ = integer_width(in e, ty);
-}
-
 fn evaluate_enums(inout e: Evaluator) eff [Fail[ModuleError]] {
     for i in 0..e.ir.enums.len() {
         let item = enum_at(in e.ir, i);
@@ -395,6 +428,10 @@ fn evaluate_declarations(inout e: Evaluator) eff [Fail[ModuleError]] {
     }
     for i in 0..e.ir.resources.len() {
         let item = resource_at(in e.ir, i);
+        // An interface's only invalid value, 0, is not an expression.
+        if item.interface != SYS_NONE {
+            continue;
+        }
         let width = if item.mapping {
             width_of(in e, SysScalar::YcUsize)
         } else {
@@ -472,6 +509,9 @@ fn pointer_of(in ir: SysModuleIr, ty: u64) -> Option[SysTypeNode] {
     Option::None
 }
 
+// The alignment of a byte sequence's storage.
+const SLICE_COPY_ALIGN: u64 = 8;
+
 // What may be behind a pointer: the value, or each element of a slice.
 fn check_pointee(in ir: SysModuleIr, pointer: SysTypeNode, span: SysSpan) eff [Fail[ModuleError]] {
     let mut pointee = type_at(in ir, pointer.inner);
@@ -507,6 +547,13 @@ fn check_pointee(in ir: SysModuleIr, pointer: SysTypeNode, span: SysSpan) eff [F
             }
         },
         _ => return refuse(SysRefusal::YrParameterType, span),
+    }
+    // C is given a slice of structs as a copy in a byte sequence.
+    if ty != pointer.inner
+        && pointee.kind == SysTypeKind::YtStruct
+        && struct_at(in ir, pointee.item).align > SLICE_COPY_ALIGN
+    {
+        return refuse(SysRefusal::YrOveralignedSlice, span);
     }
     if pointer.kind == SysTypeKind::YtPointerConst {
         return ();
@@ -942,6 +989,77 @@ fn tests_presence(in ir: SysModuleIr, expr: u64) -> bool {
     }
 }
 
+// Whether the predicate compares `ret` with a negative number, or asks for it
+// to be below zero: for an unsigned result, a test C's error value never meets
+// or a comparison that says nothing.
+fn tests_for_negative(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    match node.kind {
+        SysExprKind::YxAnd | SysExprKind::YxOr =>
+            tests_for_negative(in ir, node.lhs) || tests_for_negative(in ir, node.rhs),
+        SysExprKind::YxNot => tests_for_negative(in ir, node.lhs),
+        SysExprKind::YxEq
+        | SysExprKind::YxNe
+        | SysExprKind::YxLt
+        | SysExprKind::YxLe
+        | SysExprKind::YxGt
+        | SysExprKind::YxGe => {
+            let result_first = is_result(in ir, node.lhs);
+            if !result_first && !is_result(in ir, node.rhs) {
+                return false;
+            }
+            let other = if result_first { node.rhs } else { node.lhs };
+            let below = if result_first {
+                node.kind == SysExprKind::YxLt
+            } else {
+                node.kind == SysExprKind::YxGt
+            };
+            is_negative(in ir, other) || (below && is_zero(in ir, other))
+        },
+        _ => false,
+    }
+}
+
+fn is_result(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    node.kind == SysExprKind::YxIdent && name_is(in ir, node.name, in "ret")
+}
+
+// The value of a literal or a constant, or `None` for any other expression.
+fn plain_value(in ir: SysModuleIr, expr: u64) -> Option[SysInt] {
+    let node = expr_at(in ir, expr);
+    if node.kind == SysExprKind::YxLiteral {
+        return Option::Some(SysInt { negative: false, magnitude: node.value });
+    }
+    if node.kind == SysExprKind::YxIdent {
+        if let Option::Some(index) = find_const(in ir, node.name) {
+            return Option::Some(const_at(in ir, index).value);
+        }
+    }
+    Option::None
+}
+
+fn is_negative(in ir: SysModuleIr, expr: u64) -> bool {
+    let node = expr_at(in ir, expr);
+    if node.kind == SysExprKind::YxNegate {
+        return match plain_value(in ir, node.lhs) {
+            Option::Some(value) => !value.negative && value.magnitude != 0,
+            Option::None => false,
+        };
+    }
+    match plain_value(in ir, expr) {
+        Option::Some(value) => value.negative,
+        Option::None => false,
+    }
+}
+
+fn is_zero(in ir: SysModuleIr, expr: u64) -> bool {
+    match plain_value(in ir, expr) {
+        Option::Some(value) => value.magnitude == 0,
+        Option::None => false,
+    }
+}
+
 // Whether the type at `ty` and `result` are integers of one width.
 fn same_width(in e: Evaluator, ty: u64, result: SysTypeNode) -> bool {
     let node = type_at(in e.ir, ty);
@@ -976,6 +1094,18 @@ fn check_contract(in e: Evaluator, fun: SysFun) eff [Fail[ModuleError]] {
         );
         if unit && fun.raw == SYS_NONE && reads_result(in e.ir, fun.when) {
             return refuse(SysRefusal::YrErrorContractForm, span);
+        }
+        // The predicate reads the word as `raw` names it, or else as the result.
+        let word = if fun.raw != SYS_NONE {
+            type_at(in e.ir, fun.raw)
+        } else {
+            result
+        };
+        if word.kind == SysTypeKind::YtInteger
+            && !width_of(in e, word.scalar).signed
+            && tests_for_negative(in e.ir, fun.when)
+        {
+            return refuse(SysRefusal::YrUnsignedErrorTest, span);
         }
         if tests_presence(in e.ir, fun.when) && result.kind != SysTypeKind::YtOption {
             return refuse(SysRefusal::YrErrorContractForm, span);
@@ -1353,6 +1483,7 @@ fn check_groups(inout e: Evaluator) eff [Fail[ModuleError]] {
             check_slots(in e.ir, group);
         }
     }
+    check_interfaces(in e.ir, e.target);
 }
 
 // ---------------------------------------------------------------------------
