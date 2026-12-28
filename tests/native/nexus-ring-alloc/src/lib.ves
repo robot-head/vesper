@@ -1,4 +1,4 @@
-// The warmed cycle of the shared ring and of one ring per tenant: lease a slot,
+// The warmed cycle of the shared ring and of one ring per tenant. Lease a slot,
 // publish 64 records, filter them in place, read the first one and release. The
 // caller counts the allocations of a run with no measured cycles and of a run
 // with many: the difference belongs to the cycles.
@@ -24,8 +24,10 @@ use @vesper-test/nexus-ring::{
     FILTER_THRESHOLD_WAT,
     get_u64,
     put_record,
+    record_is,
     zero_image,
 };
+use @vesper/nexus::stream::{apply_tenant_wasm_udf, compile_stream_filter, tenant_udf_metrics};
 
 const A: u64 = 1;
 const B: u64 = 2;
@@ -43,6 +45,10 @@ const WARMUP: u64 = 64;
 const FIRST_KEPT_KEY: u64 = 34;
 const PASSED: u64 = 0;
 const FAILED: u64 = 1;
+
+// Read the first record through the input loan, and stamp the result
+// with the timestamp that changes on each invocation.
+const FILTER: Str = "(module (import \"nexus\" \"private\" (memory $in 1 1)) (import \"nexus\" \"ring\" (memory $out 1 1)) (func (export \"filter\") (param i32) (result i32) (i64.store $out (i32.const 0) (i64.add (i64.load $in (i32.const 0)) (i64.const 1))) (i64.store $out offset=8 (i32.const 0) (i64.load $out offset=16 (local.get 0))) (i32.const 16)))";
 
 fn records() -> ChunkSeq[u8] {
     let mut bytes = zero_image(RECORDS *% FILTER_RECORD_BYTES);
@@ -102,13 +108,38 @@ fn owned(cycles: u64, in input: Slice[u8]) -> bool eff [Fail[u64]] {
     ok
 }
 
-// Runs both kinds of ring for `cycles` cycles after warming them; 0 when every
-// cycle filtered its records.
+fn stream(cycles: u64, in input: Slice[u8]) -> bool {
+    let Result::Ok(ready) = compile_stream_filter(A, in FILTER.as_bytes(), IMAGE_BYTES, 1) else {
+        return false;
+    };
+    let mut compiled = ready;
+    let mut output = zero_image(IMAGE_BYTES);
+    let mut metrics = tenant_udf_metrics();
+    for i in 0..(WARMUP +% cycles) {
+        let result = apply_tenant_wasm_udf(
+            inout compiled,
+            in input,
+            inout output[0..IMAGE_BYTES],
+            i,
+            inout metrics,
+        );
+        let Result::Ok(written) = result else {
+            return false;
+        };
+        if widen_u64(written) != FILTER_RECORD_BYTES || !record_is(in output.as_slice(), 0, 1, i) {
+            return false;
+        }
+    }
+    metrics.udf_invocations == WARMUP +% cycles && metrics.udf_traps == 0
+}
+
+// Count complete instance creation, transform and teardown along with
+// shared and tenant-private ring cycles.
 pub fn ring_steady(cycles: u64) -> u64 {
     let input = records();
     let ran = handle Fail[u64] in {
         let one = shared(cycles, in input.as_slice());
-        owned(cycles, in input.as_slice()) && one
+        owned(cycles, in input.as_slice()) && one && stream(cycles, in input.as_slice())
     } with {
         return v => v,
         raise(_, _) => false,
