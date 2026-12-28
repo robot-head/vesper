@@ -216,8 +216,9 @@ const BINDER_ARG: u64 = 1;
 const UPDATE_ARGS: u64 = 2;
 const WORK_LIMIT: u64 = 20000;
 // Fresh variables a function's proof may introduce, in bits. Every cell that a
-// boundary forgets and every read of a contended cell takes a new word.
-const PROOF_INPUT_BITS: u64 = 4096;
+// boundary forgets, every read of a contended cell and every call of a function
+// with a precondition takes a new word: enough words for `MAX_PROOFS` of them.
+const PROOF_INPUT_BITS: u64 = 32768;
 const ALIAS_DEPTH: u64 = 8;
 const DEPTH_LIMIT: u64 = 64;
 // Rust's MAX_PROOFS and MAX_PREDICATE_NODES.
@@ -6216,7 +6217,7 @@ fn unrolled_for(
     unit()
 }
 
-// `for i in 2..5`: both bounds are bare literals, so nothing here says which
+// `for i in 2..5` or `2..=4`: both bounds are bare literals, so nothing here says which
 // integer type the loop variable has. A small range runs one iteration for each
 // value, bound as a literal that takes the type each use gives it. A use that
 // gives none declines, and so does a longer or negative range.
@@ -6229,12 +6230,16 @@ fn literal_for(
     body: u32,
     lo: Val,
     hi: Val,
+    inclusive: bool,
     depth: u64,
 ) -> Val {
     if lo.width != 0 || hi.width != 0 {
         return unknown();
     }
-    let n = if lo.at < hi.at { hi.at -% lo.at } else { 0u64 };
+    let between = if lo.at <= hi.at { hi.at -% lo.at } else { 0u64 };
+    // Past the bound either way, so adding the last value cannot wrap.
+    let last = inclusive && lo.at <= hi.at && between <= LOOP_UNROLL_MAX;
+    let n = if last { between +% 1 } else { between };
     if n > LOOP_UNROLL_MAX || (p.unrolled +% n) > LOOP_UNROLL_TOTAL {
         return unknown();
     }
@@ -6293,7 +6298,7 @@ fn for_value(
         }
     } else {
         let range = expr_at(in a, e.b);
-        if range.kind != EX_RANGE || range.c != 0 {
+        if range.kind != EX_RANGE {
             return unknown();
         }
         if pat.kind == PAT_BIND {
@@ -6308,7 +6313,23 @@ fn for_value(
             return unknown();
         }
         if lo.kind == V_LITERAL && hi.kind == V_LITERAL {
-            return literal_for(in a, inout p, inout fr, in entry, var, e.c, lo, hi, depth);
+            let inclusive = range.c != 0;
+            return literal_for(
+                in a,
+                inout p,
+                inout fr,
+                in entry,
+                var,
+                e.c,
+                lo,
+                hi,
+                inclusive,
+                depth,
+            );
+        }
+        // Typed bounds are modelled only half open.
+        if range.c != 0 {
+            return unknown();
         }
         s = if typed(shape_of(lo)) {
             shape_of(lo)
