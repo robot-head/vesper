@@ -216,6 +216,8 @@ const LOW32: u64 = 4294967295;
 // A packed parameter range (`callee_params`): the first parameter's index above
 // this many bits, the parameter count in the low `LOW32`.
 const PARAM_RANGE_START_SHIFT: u32 = 32;
+// Where the symbol sits in the (symbol << 32) words of free names.
+const FREE_SYMBOL_SHIFT: u32 = 32;
 const AS_SLICE_LABEL: Str = "AsSlice";
 const AS_SLICE_METHOD: Str = "as_slice";
 // The hidden `let $for{n}_seq = iterable` Rust binds before a `for`; its slot sorts among the
@@ -227,6 +229,8 @@ const HIDDEN_ELEMENT_SUFFIX: Str = "_x";
 // module's last span, which the calls-input comparison reads by order.
 pub const HIDDEN_FOR_BASE: u64 = 4611686018427387904;
 const HIDDEN_PREFIX: Str = "$for";
+// The name of a `sink` argument a clause pattern discards, before its position.
+const DISCARDED_PREFIX: Str = "$discarded";
 // The pass of an `Arg` that is not a whole view (no real pass has this value).
 const NO_VIEW_PASS: u8 = 255;
 const TRY_GET_METHOD: Str = "try_get";
@@ -3993,7 +3997,7 @@ fn unary_call(inout l: L, ex: Ex, op: u32, operand: u64) -> u32 {
 }
 
 // "{a}::{b}" of two symbols' spellings, as bytes.
-fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
+pub fn path_text(in l: L, qual: u32, member: u32, inout r#out: ChunkSeq[u8]) {
     name_bytes(in l, qual, inout r#out);
     r#out.push(58);
     r#out.push(58);
@@ -6224,7 +6228,7 @@ pub fn free_pattern(in a: Ast, inout state: FreeNames, pattern_id: u64) {
 
 fn free_use(in state: FreeNames, sym: u32, inout r#out: ChunkSeq[u64]) {
     if !state.collect_nodes && u32_at(in state.bound, w(sym)) == 0 {
-        r#out.push(wrapping_shl_u64(w(sym), 32));
+        r#out.push(wrapping_shl_u64(w(sym), FREE_SYMBOL_SHIFT));
     }
 }
 
@@ -6353,7 +6357,7 @@ pub fn sorted_names(in names: Names, inout words: ChunkSeq[u64]) -> ChunkSeq[u32
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut last = NONE32;
     for i in 0..words.len() {
-        let sym = n32(wrapping_shr_u64(u64_at(in words, i), 32));
+        let sym = n32(wrapping_shr_u64(u64_at(in words, i), FREE_SYMBOL_SHIFT));
         if sym != last {
             r#out.push(sym);
             last = sym;
@@ -6422,6 +6426,20 @@ fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
         Option::Some(param) => param,
         Option::None => Pm { name: 0, pass: 0, proj_start: 0, proj_count: 0, ty: 0, s0: 0, s1: 0 },
     }
+}
+
+// Names the argument at `position` that the pattern `pattern_id` discards.
+fn name_discarded(inout l: L, pattern_id: u64, position: u64) {
+    let mut pattern = l.ast.pt(pattern_id);
+    if pattern.kind != Pat::Wild {
+        return;
+    }
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    bytes.extend(in DISCARDED_PREFIX.as_bytes());
+    push_decimal(inout bytes, position);
+    pattern.kind = Pat::Bind;
+    pattern.a = w(intern_bytes(inout l, in bytes));
+    let _ = l.ast.pts.try_set(pattern_id, pattern);
 }
 
 // `pattern_params`: the bindings of pattern `pattern_id` at type `ty`.
@@ -6599,6 +6617,25 @@ pub fn closure_free_names(
     free_walk(in a, inout state, closure.c, inout raw);
     free_unbind(inout state, mark);
     (sorted_names(in names, inout raw), !state.saw_foreign)
+}
+
+// How often the body of `f` reads `name` as a name bound outside `f`. A
+// parameter or local of the same name is not such a read.
+pub fn outer_reads(in a: Ast, inout state: FreeNames, f: FnR, name: u32) -> u64 {
+    let mark = state.bound_trail.len();
+    let mut raw = ChunkSeq::new[u64]();
+    for i in 0..f.param_count {
+        free_bind(inout state, a.param(add(f.param_start, i)).name);
+    }
+    free_walk(in a, inout state, f.body, inout raw);
+    free_unbind(inout state, mark);
+    let mut count: u64 = 0;
+    for i in 0..raw.len() {
+        if n32(wrapping_shr_u64(u64_at(in raw, i), FREE_SYMBOL_SHIFT)) == name {
+            count = inc(count);
+        }
+    }
+    count
 }
 
 // The root name of a place expression (`s`, `s.f`, `s[i].f`), or NONE32.
@@ -7035,11 +7072,11 @@ fn prepare_handler(inout l: L, ex: Ex) {
     // The body is typed with no expected type, so a constructor there can
     // leave a type argument open (`Result::Ok(x)`, whose error type only the
     // clauses name). A `return` clause that passes the value on makes the
-    // body's type the handler's, which fills it. A body that always raises has
-    // type `Never`, which no graph returns: its `return` clause never runs, so
-    // its graph declares the handler's type where the clause passes the value
-    // on, else the unit.
-    let body_type = if is_never(in l, recorded_body) {
+    // body's type the handler's, which fills it. A body that never returns has
+    // type `Never`, or none, which no graph returns: its `return` clause never
+    // runs, so its graph declares the handler's type where the clause passes
+    // the value on, else the unit.
+    let body_type = if recorded_body == l.ctx.types.infer || is_never(in l, recorded_body) {
         if returns_body_value(in l, handler_row) {
             output
         } else {
@@ -11019,12 +11056,50 @@ fn lower_defined_fn(inout l: L, index: u64) {
     }
 }
 
+// A clause owns its `sink` arguments, so one a `_` discards gets a name to be
+// freed by. Every handler is named before a function is lowered: lowering frees
+// the heap it works in after each batch, and a write to the source made there
+// is lost with it.
+fn name_discarded_sinks(inout l: L) {
+    for h in 0..l.ast.hds.len() {
+        let Option::Some(handler) = l.ast.hds.try_get(h) else {
+            break;
+        };
+        let eff_index = l.ast.effect_index(handler.eff_name);
+        if eff_index == NONE64 {
+            continue;
+        }
+        let eff_decl = l.ast.effect_decl(eff_index);
+        for j in 0..handler.op_count {
+            let clause = l.ast.clause(add(inc(handler.return_clause), j));
+            for k in 0..eff_decl.op_count {
+                let op_sig = l.ast.eop(add(eff_decl.op_start, k));
+                if op_sig.name != clause.name {
+                    continue;
+                }
+                for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
+                    if l.ast.param(add(op_sig.param_start, i)).pass == TyPass::Sink {
+                        let pattern_id = l.ast.x(add(clause.pattern_start, i));
+                        name_discarded(inout l, pattern_id, i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 // Lowers every function, after writing out the source forms that lowering does
 // not read: named pattern rests and handlers with several heads. A caller that
 // has already written them out, as the native build has, finds none.
 pub fn lower_all(inout l: L) {
     expand_pattern_rests(inout l);
     distribute_handler_clauses(inout l.ast, inout l.ctx.names);
+    // The Wasm backend passes a clause the arguments its patterns bind in the
+    // source, so only native code names one.
+    if l.native_scalar_handlers {
+        name_discarded_sinks(inout l);
+    }
     copy_field_captures(inout l);
     if l.native_word_regions {
         prepare_region_parameters(inout l);
