@@ -2,8 +2,7 @@
 use self::{
     RouterCore,
     Resolved,
-    none,
-    work_exhausted,
+    Walk,
     byte,
     byte_of,
     word,
@@ -23,24 +22,26 @@ fn segment_lo(in ends: Slice[u64], k: u64) -> u64 {
 pub fn allow_header(in r: RouterCore, in resolved: Resolved) -> ChunkSeq[u8] {
     let mut value = ChunkSeq::new[u8]();
     for i in 0..resolved.allowed.len() {
-        let id = word(in resolved.allowed.as_slice(), i);
         if i != 0 {
             value.extend(in ", ".as_bytes());
         }
-        if id == none() {
-            value.extend(in "HEAD".as_bytes());
-        } else {
-            let term = term_at(in r, id);
-            value.extend(in r.methods[term.method_lo..term.method_hi]);
+        match resolved.allowed.try_get(i).unwrap_or(Option::None) {
+            Option::Some(id) => {
+                let term = term_at(in r, id);
+                value.extend(in r.methods[term.method_lo..term.method_hi]);
+            },
+            Option::None => {
+                value.extend(in "HEAD".as_bytes());
+            },
         }
     }
     value
 }
 
 // Depth first, static before parameter: the first complete path found is the
-// highest-precedence one. The matched node, `none()`, or `work_exhausted()`.
-// A node with only one way on is followed in the loop; only a node with
-// both a static and a parameter child recurses, for the backtracking.
+// highest-precedence one. A node with only one way on is followed in the
+// loop; only a node with both a static and a parameter child recurses, for
+// the backtracking.
 pub fn find_path(
     in r: RouterCore,
     from: u64,
@@ -50,7 +51,7 @@ pub fn find_path(
     from_depth: u64,
     inout captured: ChunkSeq[u64],
     inout work: u64,
-) -> u64 {
+) -> Walk {
     let mut node = from;
     let mut depth = from_depth;
     // Captures this call pushed, popped again when it finds nothing.
@@ -58,11 +59,11 @@ pub fn find_path(
     loop {
         work = work +% 1;
         if work > r.limits.max_match_work {
-            return work_exhausted();
+            return Walk::WalkOverBudget;
         }
         if depth >= ends.len() {
-            if terms_at(in r, node, trailing) != none() {
-                return node;
+            if terms_at(in r, node, trailing).is_some() {
+                return Walk::WalkFound(node);
             }
             break;
         }
@@ -72,40 +73,48 @@ pub fn find_path(
         let param_child = if hi > lo {
             param_child_of(in r, node)
         } else {
-            none()
+            Option::None
         };
         let child = static_child(in r, node, in segments, lo, hi);
         let next = depth +% 1;
-        if child != none() && param_child != none() {
-            let found = find_path(
-                in r,
-                child,
-                in segments,
-                in ends,
-                trailing,
-                next,
-                inout captured,
-                inout work,
-            );
-            if found != none() {
-                return found;
-            }
-        }
-        if child != none() && param_child == none() {
-            node = child;
-        } else if param_child != none() {
-            captured.push(depth);
-            pushed = pushed +% 1;
-            node = param_child;
-        } else {
-            break;
+        match param_child {
+            Option::Some(param) => {
+                if let Option::Some(fixed) = child {
+                    match find_path(
+                        in r,
+                        fixed,
+                        in segments,
+                        in ends,
+                        trailing,
+                        next,
+                        inout captured,
+                        inout work,
+                    ) {
+                        Walk::WalkMissed => (),
+                        done => {
+                            return done;
+                        },
+                    }
+                }
+                captured.push(depth);
+                pushed = pushed +% 1;
+                node = param;
+            },
+            Option::None => match child {
+                Option::Some(fixed) => {
+                    node = fixed;
+                },
+                Option::None => {
+                    break;
+                },
+            },
         }
         depth = next;
     }
     for i in 0..pushed {
         captured.pop();
     }
-    none()
+    Walk::WalkMissed
 }
 
 pub fn is_lit(in s: Slice[u8], lo: u64, hi: u64, in lit: Str) -> bool {
@@ -123,31 +132,32 @@ pub fn is_lit(in s: Slice[u8], lo: u64, hi: u64, in lit: Str) -> bool {
     true
 }
 
-// Byte order of two methods; a `none()` term stands for `HEAD`.
-fn method_less(in r: RouterCore, a: u64, b: u64) -> bool {
+// The bytes of term `t`'s method in `methods`, or of `HEAD` for no term.
+fn method_range(in r: RouterCore, t: Option[u64], head: u64) -> (u64, u64) {
+    match t {
+        Option::Some(at) => {
+            let term = term_at(in r, at);
+            (term.method_lo, term.method_hi)
+        },
+        Option::None => (0, head),
+    }
+}
+
+// Byte order of two methods; no term stands for `HEAD`.
+fn method_less(in r: RouterCore, a: Option[u64], b: Option[u64]) -> bool {
     let head = "HEAD".as_bytes();
-    let ta = term_at(in r, a);
-    let tb = term_at(in r, b);
-    let (alo, ahi) = if a == none() {
-        (0, head.len())
-    } else {
-        (ta.method_lo, ta.method_hi)
-    };
-    let (blo, bhi) = if b == none() {
-        (0, head.len())
-    } else {
-        (tb.method_lo, tb.method_hi)
-    };
+    let (alo, ahi) = method_range(in r, a, head.len());
+    let (blo, bhi) = method_range(in r, b, head.len());
     let al = ahi -% alo;
     let bl = bhi -% blo;
     let n = if al < bl { al } else { bl };
     for i in 0..n {
-        let x = if a == none() {
+        let x = if a.is_none() {
             head.try_get(i).unwrap_or(0)
         } else {
             byte_of(in r.methods, alo +% i)
         };
-        let y = if b == none() {
+        let y = if b.is_none() {
             head.try_get(i).unwrap_or(0)
         } else {
             byte_of(in r.methods, blo +% i)
@@ -159,16 +169,19 @@ fn method_less(in r: RouterCore, a: u64, b: u64) -> bool {
     al < bl
 }
 
-pub fn not_allowed(in r: RouterCore, first: u64) -> Resolved {
+pub fn not_allowed(in r: RouterCore, first: Option[u64]) -> Resolved {
     let mut count: u64 = 0;
     let mut get = false;
     let mut head = false;
     let mut t = first;
     loop {
-        if t == none() {
-            break;
-        }
-        let term = term_at(in r, t);
+        let at = match t {
+            Option::Some(at) => at,
+            Option::None => {
+                break;
+            },
+        };
+        let term = term_at(in r, at);
         if is_lit(in r.methods.as_slice(), term.method_lo, term.method_hi, "GET") {
             get = true;
         }
@@ -178,13 +191,15 @@ pub fn not_allowed(in r: RouterCore, first: u64) -> Resolved {
         count = count +% 1;
         t = term.next;
     }
-    let mut order = ChunkSeq::new[u64]();
+    let mut order = ChunkSeq::new[Option[u64]]();
     let n = if get && !head { count +% 1 } else { count };
-    order.resize(n, none());
+    order.resize(n, Option::None);
     t = first;
     for i in 0..count {
         order.try_set(i, t);
-        t = term_at(in r, t).next;
+        if let Option::Some(at) = t {
+            t = term_at(in r, at).next;
+        }
     }
     // Insertion sort by method bytes.
     for i in 1..n {
@@ -193,8 +208,8 @@ pub fn not_allowed(in r: RouterCore, first: u64) -> Resolved {
             if j == 0 {
                 break;
             }
-            let a = (order.try_get(j -% 1)).unwrap_or(0);
-            let b = (order.try_get(j)).unwrap_or(0);
+            let a = order.try_get(j -% 1).unwrap_or(Option::None);
+            let b = order.try_get(j).unwrap_or(Option::None);
             if !method_less(in r, b, a) {
                 break;
             }
@@ -203,20 +218,21 @@ pub fn not_allowed(in r: RouterCore, first: u64) -> Resolved {
             j = j -% 1;
         }
     }
-    let mut allowed: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut allowed: ChunkSeq[Option[u64]] = ChunkSeq::new[Option[u64]]();
     for i in 0..n {
         match order.try_get(i) {
-            Option::Some(v) => if v == none() {
-                allowed.push(none());
-            } else {
-                allowed.push(term_at(in r, v).route);
+            Option::Some(Option::Some(v)) => {
+                allowed.push(Option::Some(term_at(in r, v).route));
+            },
+            Option::Some(Option::None) => {
+                allowed.push(Option::None);
             },
             Option::None => (),
         }
     }
     Resolved {
         kind: 1,
-        route: none(),
+        route: Option::None,
         head_fallback: false,
         captured: ChunkSeq::new[u64](),
         allowed,
@@ -226,9 +242,9 @@ pub fn not_allowed(in r: RouterCore, first: u64) -> Resolved {
 pub fn not_found() -> Resolved {
     Resolved {
         kind: 2,
-        route: none(),
+        route: Option::None,
         head_fallback: false,
         captured: ChunkSeq::new[u64](),
-        allowed: ChunkSeq::new[u64](),
+        allowed: ChunkSeq::new[Option[u64]](),
     }
 }

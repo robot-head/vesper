@@ -50,38 +50,39 @@ pub copy enum RouteFault {
     RouteAllocationFailed,
 }
 
-// The words of a node and of an edge in `RouterCore::nodes` and `edges`.
-const NODE_WORDS: u64 = 6;
+// The words of a node in `node_links` and `node_names`, and of an edge in
+// `edge_next` and `edges`.
+const NODE_LINKS: u64 = 4;
 const FIRST_STATIC: u64 = 0;
 const PARAM_CHILD: u64 = 1;
-const PARAM_LO: u64 = 2;
-const PARAM_HI: u64 = 3;
-const TERMS: u64 = 4;
-const TERMS_SLASH: u64 = 5;
-const EDGE_WORDS: u64 = 4;
-const EDGE_NEXT: u64 = 0;
-const EDGE_CHILD: u64 = 1;
-const KEY_LO: u64 = 2;
-const KEY_HI: u64 = 3;
+const TERMS: u64 = 2;
+const TERMS_SLASH: u64 = 3;
+const NAME_WORDS: u64 = 2;
+const PARAM_LO: u64 = 0;
+const PARAM_HI: u64 = 1;
+const EDGE_WORDS: u64 = 3;
+const EDGE_CHILD: u64 = 0;
+const KEY_LO: u64 = 1;
+const KEY_HI: u64 = 2;
 
 copy struct Node {
-    first_static: u64,
-    param_child: u64,
+    first_static: Option[u64],
+    param_child: Option[u64],
     param_lo: u64,
     param_hi: u64,
-    terms: u64,
-    terms_slash: u64,
+    terms: Option[u64],
+    terms_slash: Option[u64],
 }
 
 copy struct Edge {
-    next: u64,
+    next: Option[u64],
     child: u64,
     key_lo: u64,
     key_hi: u64,
 }
 
 copy struct Term {
-    next: u64,
+    next: Option[u64],
     method_lo: u64,
     method_hi: u64,
     route: u64,
@@ -100,10 +101,11 @@ pub struct Pattern {
 
 pub struct RouterCore {
     limits: RouterLimits,
-    // `NODE_WORDS` words per node and `EDGE_WORDS` per edge, in the field
-    // order of `Node` and `Edge`: matching reads single fields, never a
-    // whole record.
-    nodes: ChunkSeq[u64],
+    // The fields of `Node` and `Edge`, their links apart from their plain
+    // words: matching reads single fields, never a whole record.
+    node_links: ChunkSeq[Option[u64]],
+    node_names: ChunkSeq[u64],
+    edge_next: ChunkSeq[Option[u64]],
     edges: ChunkSeq[u64],
     terms: ChunkSeq[Term],
     keys: ChunkSeq[u8],
@@ -115,19 +117,22 @@ pub struct RouterCore {
 // The outcome of `router_core_resolve`. `kind` is 0 for a match (`route`,
 // `head_fallback`, and `captured`, the segment index of each parameter in
 // route order), 1 for a path whose methods differ (`allowed`: route ids in
-// method order, with `none()` for the HEAD that GET implies), 2 for no path.
+// method order, with `None` for the HEAD that GET implies), 2 for no path.
 pub struct Resolved {
     kind: u64,
-    route: u64,
+    route: Option[u64],
     head_fallback: bool,
     captured: ChunkSeq[u64],
-    allowed: ChunkSeq[u64],
+    allowed: ChunkSeq[Option[u64]],
 }
 
-pub fn none() -> u64 { 18446744073709551615 }
-
-pub fn work_exhausted() -> u64 {
-    18446744073709551614
+// Where a path search ends.
+pub enum Walk {
+    // At the node with a route for the path.
+    WalkFound(u64),
+    WalkMissed,
+    // The search visited `max_match_work` nodes.
+    WalkOverBudget,
 }
 
 pub fn byte(in s: Slice[u8], i: u64) -> u8 {
@@ -166,58 +171,62 @@ fn token(b: u8) -> bool {
     }
 }
 
-// Word `k` of node `i` (`none()` past the end).
-fn node_word(in r: RouterCore, i: u64, k: u64) -> u64 {
-    match r.nodes.try_get((i *% NODE_WORDS) +% k) {
-        Option::Some(w) => w,
-        Option::None => none(),
-    }
+// Link `k` of node `i`.
+fn node_link(in r: RouterCore, i: u64, k: u64) -> Option[u64] {
+    r.node_links.try_get((i *% NODE_LINKS) +% k).unwrap_or(Option::None)
 }
 
-// Word `k` of edge `i` (`none()` past the end).
+// The link to the edge after edge `i` in its node's list.
+fn edge_link(in r: RouterCore, i: u64) -> Option[u64] {
+    r.edge_next.try_get(i).unwrap_or(Option::None)
+}
+
+// Name word `k` of node `i` (0 past the end).
+fn name_word(in r: RouterCore, i: u64, k: u64) -> u64 {
+    r.node_names.try_get((i *% NAME_WORDS) +% k).unwrap_or(0)
+}
+
+// Word `k` of edge `i` (0 past the end).
 fn edge_word(in r: RouterCore, i: u64, k: u64) -> u64 {
-    match r.edges.try_get((i *% EDGE_WORDS) +% k) {
-        Option::Some(w) => w,
-        Option::None => none(),
-    }
+    r.edges.try_get((i *% EDGE_WORDS) +% k).unwrap_or(0)
 }
 
 fn node_at(in r: RouterCore, i: u64) -> Node {
     Node {
-        first_static: node_word(in r, i, FIRST_STATIC),
-        param_child: node_word(in r, i, PARAM_CHILD),
-        param_lo: node_word(in r, i, PARAM_LO),
-        param_hi: node_word(in r, i, PARAM_HI),
-        terms: node_word(in r, i, TERMS),
-        terms_slash: node_word(in r, i, TERMS_SLASH),
+        first_static: node_link(in r, i, FIRST_STATIC),
+        param_child: node_link(in r, i, PARAM_CHILD),
+        param_lo: name_word(in r, i, PARAM_LO),
+        param_hi: name_word(in r, i, PARAM_HI),
+        terms: node_link(in r, i, TERMS),
+        terms_slash: node_link(in r, i, TERMS_SLASH),
     }
 }
 
-// Node `i`'s parameter child, or `none()`.
-pub fn param_child_of(in r: RouterCore, i: u64) -> u64 {
-    node_word(in r, i, PARAM_CHILD)
+// Node `i`'s parameter child.
+pub fn param_child_of(in r: RouterCore, i: u64) -> Option[u64] {
+    node_link(in r, i, PARAM_CHILD)
 }
 
 // Node `i`'s first terminal for a path with or without the trailing slash.
-pub fn terms_at(in r: RouterCore, i: u64, trailing: bool) -> u64 {
-    node_word(in r, i, if trailing { TERMS_SLASH } else { TERMS })
+pub fn terms_at(in r: RouterCore, i: u64, trailing: bool) -> Option[u64] {
+    node_link(in r, i, if trailing { TERMS_SLASH } else { TERMS })
 }
 
 fn node_count(in r: RouterCore) -> u64 {
-    r.nodes.len() / NODE_WORDS
+    r.node_links.len() / NODE_LINKS
 }
 
-fn push_node(inout r.{nodes}: RouterCore, n: Node) {
-    r.nodes.push(n.first_static);
-    r.nodes.push(n.param_child);
-    r.nodes.push(n.param_lo);
-    r.nodes.push(n.param_hi);
-    r.nodes.push(n.terms);
-    r.nodes.push(n.terms_slash);
+fn push_node(inout r.{node_links, node_names}: RouterCore, n: Node) {
+    r.node_links.push(n.first_static);
+    r.node_links.push(n.param_child);
+    r.node_links.push(n.terms);
+    r.node_links.push(n.terms_slash);
+    r.node_names.push(n.param_lo);
+    r.node_names.push(n.param_hi);
 }
 
-fn push_edge(inout r.{edges}: RouterCore, e: Edge) {
-    r.edges.push(e.next);
+fn push_edge(inout r.{edge_next, edges}: RouterCore, e: Edge) {
+    r.edge_next.push(e.next);
     r.edges.push(e.child);
     r.edges.push(e.key_lo);
     r.edges.push(e.key_hi);
@@ -226,22 +235,22 @@ fn push_edge(inout r.{edges}: RouterCore, e: Edge) {
 pub fn term_at(in r: RouterCore, i: u64) -> Term {
     match r.terms.try_get(i) {
         Option::Some(t) => t,
-        Option::None => Term { next: none(), method_lo: 0, method_hi: 0, route: none() },
+        Option::None => Term { next: Option::None, method_lo: 0, method_hi: 0, route: 0 },
     }
 }
 
 fn fresh_node() -> Node {
     Node {
-        first_static: none(),
-        param_child: none(),
+        first_static: Option::None,
+        param_child: Option::None,
         param_lo: 0,
         param_hi: 0,
-        terms: none(),
-        terms_slash: none(),
+        terms: Option::None,
+        terms_slash: Option::None,
     }
 }
 
-fn terms_of(n: Node, trailing: bool) -> u64 {
+fn terms_of(n: Node, trailing: bool) -> Option[u64] {
     if trailing { n.terms_slash } else { n.terms }
 }
 
@@ -251,7 +260,9 @@ pub fn router_core_new(limits: RouterLimits) -> RouterCore eff [Fail[RouteFault]
     }
     let mut r = RouterCore {
         limits,
-        nodes: ChunkSeq::new[u64](),
+        node_links: ChunkSeq::new[Option[u64]](),
+        node_names: ChunkSeq::new[u64](),
+        edge_next: ChunkSeq::new[Option[u64]](),
         edges: ChunkSeq::new[u64](),
         terms: ChunkSeq::new[Term](),
         keys: ChunkSeq::new[u8](),
@@ -271,7 +282,7 @@ pub fn router_core_len(in r: RouterCore) -> u64 {
 // `[lo, hi)` byte ranges of the pattern in route order.
 pub fn pattern_params(in pattern: Slice[u8]) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    match parse_pattern(in pattern, none()) {
+    match parse_pattern(in pattern, u64::MAX) {
         Result::Ok(parsed) => for k in 0..parsed.pieces.len() {
             match parsed.pieces.try_get(k) {
                 Option::Some(q) => if q.param {
@@ -286,12 +297,16 @@ pub fn pattern_params(in pattern: Slice[u8]) -> ChunkSeq[u64] {
     r#out
 }
 
-pub fn static_child(in r: RouterCore, node: u64, in key: Slice[u8], lo: u64, hi: u64) -> u64 {
-    let mut e = node_word(in r, node, FIRST_STATIC);
+pub fn static_child(
+    in r: RouterCore,
+    node: u64,
+    in key: Slice[u8],
+    lo: u64,
+    hi: u64,
+) -> Option[u64] {
+    let mut next = node_link(in r, node, FIRST_STATIC);
     loop {
-        if e == none() {
-            return none();
-        }
+        let e = next?;
         let key_lo = edge_word(in r, e, KEY_LO);
         let key_hi = edge_word(in r, e, KEY_HI);
         // Inline rather than `same` (a call per edge): the length test,
@@ -303,18 +318,22 @@ pub fn static_child(in r: RouterCore, node: u64, in key: Slice[u8], lo: u64, hi:
             && hi <= key.len()
             && r.keys[key_lo..key_hi].eq(in key[lo..hi])
         {
-            return edge_word(in r, e, EDGE_CHILD);
+            return Option::Some(edge_word(in r, e, EDGE_CHILD));
         }
-        e = edge_word(in r, e, EDGE_NEXT);
+        next = edge_link(in r, e);
     }
 }
 
-fn find_term(in r: RouterCore, first: u64, in method: Slice[u8], lo: u64, hi: u64) -> u64 {
-    let mut t = first;
+fn find_term(
+    in r: RouterCore,
+    first: Option[u64],
+    in method: Slice[u8],
+    lo: u64,
+    hi: u64,
+) -> Option[u64] {
+    let mut next = first;
     loop {
-        if t == none() {
-            return none();
-        }
+        let t = next?;
         let term = term_at(in r, t);
         if (term.method_hi -% term.method_lo) == (hi -% lo)
             && term.method_lo <= term.method_hi
@@ -323,20 +342,21 @@ fn find_term(in r: RouterCore, first: u64, in method: Slice[u8], lo: u64, hi: u6
             && hi <= method.len()
             && r.methods[term.method_lo..term.method_hi].eq(in method[lo..hi])
         {
-            return t;
+            return Option::Some(t);
         }
-        t = term.next;
+        next = term.next;
     }
 }
 
-fn set_node(inout r.{nodes}: RouterCore, i: u64, n: Node) {
-    let at = i *% NODE_WORDS;
-    r.nodes.try_set(at +% FIRST_STATIC, n.first_static);
-    r.nodes.try_set(at +% PARAM_CHILD, n.param_child);
-    r.nodes.try_set(at +% PARAM_LO, n.param_lo);
-    r.nodes.try_set(at +% PARAM_HI, n.param_hi);
-    r.nodes.try_set(at +% TERMS, n.terms);
-    r.nodes.try_set(at +% TERMS_SLASH, n.terms_slash);
+fn set_node(inout r.{node_links, node_names}: RouterCore, i: u64, n: Node) {
+    let links = i *% NODE_LINKS;
+    r.node_links.try_set(links +% FIRST_STATIC, n.first_static);
+    r.node_links.try_set(links +% PARAM_CHILD, n.param_child);
+    r.node_links.try_set(links +% TERMS, n.terms);
+    r.node_links.try_set(links +% TERMS_SLASH, n.terms_slash);
+    let names = i *% NAME_WORDS;
+    r.node_names.try_set(names +% PARAM_LO, n.param_lo);
+    r.node_names.try_set(names +% PARAM_HI, n.param_hi);
 }
 
 // `Router::insert`: the route id, or why it was refused. The router is
@@ -374,46 +394,46 @@ pub fn router_core_insert(
             };
             let next = if piece.param {
                 let current = node_at(in r, node);
-                if current.param_child == none() {
-                    none()
-                } else if same(
-                    in r.names.as_slice(),
-                    current.param_lo,
-                    current.param_hi,
-                    in pattern,
-                    piece.lo,
-                    piece.hi,
-                ) {
-                    current.param_child
-                } else {
-                    return Result::Err(RouteFault::AmbiguousParameter {
-                        existing_lo: current.param_lo,
-                        existing_hi: current.param_hi,
-                        new_lo: piece.lo,
-                        new_hi: piece.hi,
-                    });
+                match current.param_child {
+                    Option::None => Option::None,
+                    Option::Some(child) =>
+                        if same(
+                            in r.names.as_slice(),
+                            current.param_lo,
+                            current.param_hi,
+                            in pattern,
+                            piece.lo,
+                            piece.hi,
+                        )
+                    {
+                        Option::Some(child)
+                    } else {
+                        return Result::Err(RouteFault::AmbiguousParameter {
+                            existing_lo: current.param_lo,
+                            existing_hi: current.param_hi,
+                            new_lo: piece.lo,
+                            new_hi: piece.hi,
+                        });
+                    },
                 }
             } else {
                 static_child(in r, node, in pattern, piece.lo, piece.hi)
             };
-            if next == none() {
-                walking = false;
-            } else {
-                node = next;
+            match next {
+                Option::Some(found) => {
+                    node = found;
+                },
+                Option::None => {
+                    walking = false;
+                },
             }
         }
     }
-    if walking
-        && find_term(
-            in r,
-            terms_of(node_at(in r, node), parsed.trailing),
-            in method,
-            0,
-            method.len(),
-        )
-            != none()
-    {
-        return Result::Err(RouteFault::DuplicateRoute);
+    if walking {
+        let first = terms_of(node_at(in r, node), parsed.trailing);
+        if find_term(in r, first, in method, 0, method.len()).is_some() {
+            return Result::Err(RouteFault::DuplicateRoute);
+        }
     }
     // Every refusal was found above; from here the insert cannot fail.
     let id = r.routes;
@@ -425,35 +445,42 @@ pub fn router_core_insert(
         };
         let mut current = node_at(in r, node);
         if piece.param {
-            if current.param_child == none() {
-                let child = node_count(in r);
-                push_node(inout r, fresh_node());
-                current.param_child = child;
-                current.param_lo = r.names.len();
-                for i in piece.lo..piece.hi {
-                    r.names.push(byte(in pattern, i));
-                }
-                current.param_hi = r.names.len();
-                set_node(inout r, node, current);
+            match current.param_child {
+                Option::Some(child) => {
+                    node = child;
+                },
+                Option::None => {
+                    let child = node_count(in r);
+                    push_node(inout r, fresh_node());
+                    current.param_child = Option::Some(child);
+                    current.param_lo = r.names.len();
+                    for i in piece.lo..piece.hi {
+                        r.names.push(byte(in pattern, i));
+                    }
+                    current.param_hi = r.names.len();
+                    set_node(inout r, node, current);
+                    node = child;
+                },
             }
-            node = current.param_child;
         } else {
-            let found = static_child(in r, node, in pattern, piece.lo, piece.hi);
-            if found == none() {
-                let child = node_count(in r);
-                push_node(inout r, fresh_node());
-                let key_lo = r.keys.len();
-                for i in piece.lo..piece.hi {
-                    r.keys.push(byte(in pattern, i));
-                }
-                let e = r.edges.len() / EDGE_WORDS;
-                let key_hi = r.keys.len();
-                push_edge(inout r, Edge { next: current.first_static, child, key_lo, key_hi });
-                current.first_static = e;
-                set_node(inout r, node, current);
-                node = child;
-            } else {
-                node = found;
+            match static_child(in r, node, in pattern, piece.lo, piece.hi) {
+                Option::Some(found) => {
+                    node = found;
+                },
+                Option::None => {
+                    let child = node_count(in r);
+                    push_node(inout r, fresh_node());
+                    let key_lo = r.keys.len();
+                    for i in piece.lo..piece.hi {
+                        r.keys.push(byte(in pattern, i));
+                    }
+                    let e = r.edge_next.len();
+                    let key_hi = r.keys.len();
+                    push_edge(inout r, Edge { next: current.first_static, child, key_lo, key_hi });
+                    current.first_static = Option::Some(e);
+                    set_node(inout r, node, current);
+                    node = child;
+                },
             }
         }
     }
@@ -470,9 +497,9 @@ pub fn router_core_insert(
         route: id,
     });
     if parsed.trailing {
-        last.terms_slash = t;
+        last.terms_slash = Option::Some(t);
     } else {
-        last.terms = t;
+        last.terms = Option::Some(t);
     }
     set_node(inout r, node, last);
     r.routes = id +% 1;
@@ -496,34 +523,36 @@ pub fn router_core_resolve(
     let mut work: u64 = 0;
     // Allocated by the first capture only: a static route needs none.
     let mut captured: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let node = find_path(in r, 0, in segments, in ends, trailing, 0, inout captured, inout work);
-    if node == work_exhausted() {
-        Fail::raise(RouteFault::WorkLimit);
-    }
-    if node == none() {
-        return not_found();
-    }
+    let walk = find_path(in r, 0, in segments, in ends, trailing, 0, inout captured, inout work);
+    let node = match walk {
+        Walk::WalkFound(node) => node,
+        Walk::WalkMissed => {
+            return not_found();
+        },
+        Walk::WalkOverBudget => {
+            Fail::raise(RouteFault::WorkLimit);
+        },
+    };
     let first = terms_at(in r, node, trailing);
-    let exact = find_term(in r, first, in method, 0, method.len());
+    let mut found = find_term(in r, first, in method, 0, method.len());
     let mut head_fallback = false;
-    let mut t = exact;
-    if t == none() && is_lit(in method, 0, method.len(), "HEAD") {
+    if found.is_none() && is_lit(in method, 0, method.len(), "HEAD") {
         let mut get: ChunkSeq[u8] = ChunkSeq::new[u8]();
         get.push(71);
         get.push(69);
         get.push(84);
-        t = find_term(in r, first, in get.as_slice(), 0, 3);
+        found = find_term(in r, first, in get.as_slice(), 0, 3);
         head_fallback = true;
     }
-    if t == none() {
+    let Option::Some(t) = found else {
         return not_allowed(in r, first);
-    }
+    };
     Resolved {
         kind: 0,
-        route: term_at(in r, t).route,
+        route: Option::Some(term_at(in r, t).route),
         head_fallback,
         captured,
-        allowed: ChunkSeq::new[u64](),
+        allowed: ChunkSeq::new[Option[u64]](),
     }
 }
 
@@ -594,8 +623,8 @@ test {
         q1: u64,
         qlen: u64,
         qtrail: bool,
-    ) -> (u64, u64, bool) {
-        let mut best: u64 = none();
+    ) -> (u64, Option[u64], bool) {
+        let mut best: Option[u64] = Option::None;
         let mut best_mask: u64 = 0;
         for i in 0..ids.len() {
             let plen = lens.try_get(i).unwrap_or(0);
@@ -614,14 +643,14 @@ test {
                     break;
                 }
             }
-            if ok && (best == none() || mask > best_mask) {
-                best = i;
+            if ok && (best.is_none() || mask > best_mask) {
+                best = Option::Some(i);
                 best_mask = mask;
             }
         }
-        if best == none() {
-            return (RT_KIND_NOT_FOUND, none(), false);
-        }
+        let Option::Some(best) = best else {
+            return (RT_KIND_NOT_FOUND, Option::None, false);
+        };
         let b0 = segs.try_get(best *% 2).unwrap_or(RT_SEG_UNUSED);
         let b1 = segs.try_get((best *% 2) +% 1).unwrap_or(RT_SEG_UNUSED);
         for i in 0..ids.len() {
@@ -630,7 +659,7 @@ test {
                 && segs.try_get(i *% 2).unwrap_or(RT_SEG_UNUSED) == b0
                 && segs.try_get((i *% 2) +% 1).unwrap_or(RT_SEG_UNUSED) == b1;
             if same_pat && methods.try_get(i).unwrap_or(RT_SEG_UNUSED) == qm {
-                return (RT_KIND_FOUND, ids.try_get(i).unwrap_or(0), false);
+                return (RT_KIND_FOUND, ids.try_get(i), false);
             }
         }
         if qm == RT_METHOD_HEAD {
@@ -640,11 +669,11 @@ test {
                     && segs.try_get(i *% 2).unwrap_or(RT_SEG_UNUSED) == b0
                     && segs.try_get((i *% 2) +% 1).unwrap_or(RT_SEG_UNUSED) == b1;
                 if same_pat && methods.try_get(i).unwrap_or(RT_SEG_UNUSED) == RT_METHOD_GET {
-                    return (RT_KIND_FOUND, ids.try_get(i).unwrap_or(0), true);
+                    return (RT_KIND_FOUND, ids.try_get(i), true);
                 }
             }
         }
-        (RT_KIND_METHOD_NOT_ALLOWED, none(), false)
+        (RT_KIND_METHOD_NOT_ALLOWED, Option::None, false)
     }
 
     @fuzz_prop
