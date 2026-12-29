@@ -4,18 +4,17 @@
 // would satisfy is refused.
 use self::ReplayError;
 use @vesper/loom-calculus::loader::version_matches;
-use @vesper/loom-calculus::semver_text::{SVer, version_result};
 use @vesper/loom-publish::{
     PublishError,
     PublishedRelease,
     TestRegistry,
     Upload,
     UploadRequirement,
-    archive_path,
-    file,
     read_upload,
     releases,
+    requirements_of,
 };
+use @vesper/semver::version::{cmp_precedence, parse as parse_semver};
 
 // Standard packages come from the compiler's catalog, not the registry.
 const STANDARD_PREFIX: Str = "@vesper-std/";
@@ -57,9 +56,9 @@ fn upload_of(in archive: Slice[u8]) -> Upload eff [Fail[ReplayError]] {
     }
 }
 
-fn ask(inout wanted: ChunkSeq[UploadRequirement], in upload: Upload) {
-    for i in 0..upload.requirements.len() {
-        if let Option::Some(requirement) = upload.requirements.try_get(i) {
+fn ask(inout wanted: ChunkSeq[UploadRequirement], in requirements: Slice[UploadRequirement]) {
+    for i in 0..requirements.len() {
+        if let Option::Some(requirement) = requirements.try_get(i) {
             if !standard(in requirement.name.as_slice()) {
                 wanted.push(
                     UploadRequirement {
@@ -87,15 +86,18 @@ fn allowed(in wanted: Slice[UploadRequirement], in name: Slice[u8], in version: 
     true
 }
 
-// Whether `a` is at least as new as `b` by their three numbers.
-fn newer(a: SVer, b: SVer) -> bool {
-    if a.major != b.major {
-        return a.major > b.major;
-    }
-    if a.minor != b.minor {
-        return a.minor > b.minor;
-    }
-    a.patch >= b.patch
+fn owned(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    r#out
+}
+
+// Whether the version `a` comes no earlier than `b` in SemVer's order, in
+// which a prerelease comes before its release.
+fn newer(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    let first = owned(in a);
+    let second = owned(in b);
+    cmp_precedence(in first, parse_semver(in first), in second, parse_semver(in second)) >= 0
 }
 
 // The newest release of `name` that is not yanked and that every requirement
@@ -106,27 +108,17 @@ fn newest(
     in name: Slice[u8],
 ) -> Option[u64] {
     let mut found: Option[u64] = Option::None;
-    let mut best = SVer {
-        major: 0,
-        minor: 0,
-        patch: 0,
-        pre_a: 0,
-        pre_b: 0,
-        build_a: 0,
-        build_b: 0,
-    };
+    let mut best = ChunkSeq::new[u8]();
     for i in 0..published.len() {
         if let Option::Some(release) = published.try_get(i) {
             let version = release.version.as_slice();
             if !release.yanked
                 && release.name.as_slice().eq(in name)
                 && allowed(in wanted, in name, in version)
+                && (found == Option::None || newer(in version, in best.as_slice()))
             {
-                let (ok, parsed, _) = version_result(in version, 0, version.len());
-                if ok && (found == Option::None || newer(parsed, best)) {
-                    found = Option::Some(i);
-                    best = parsed;
-                }
+                found = Option::Some(i);
+                best = owned(in version);
             }
         }
     }
@@ -151,7 +143,7 @@ pub fn resolve(in registry: TestRegistry, in archive: Slice[u8]) -> ChunkSeq[Pic
     let published = releases(in registry);
     let mut wanted = ChunkSeq::new[UploadRequirement]();
     let upload = upload_of(in archive);
-    ask(inout wanted, in upload);
+    ask(inout wanted, in upload.requirements.as_slice());
     let mut picks = ChunkSeq::new[Pick]();
     let mut next: u64 = 0;
     // A choice only gets older as requirements are added, so this ends.
@@ -183,10 +175,12 @@ pub fn resolve(in registry: TestRegistry, in archive: Slice[u8]) -> ChunkSeq[Pic
                 version: copy_of(in release.version.as_slice()),
                 source_id: copy_of(in release.source_id.as_slice()),
             };
-            let served = archive_path(in release.source_id.as_slice());
-            let bytes = file(in registry, in served.as_slice());
-            let dependency = upload_of(in bytes.as_slice());
-            ask(inout wanted, in dependency);
+            let requirements = requirements_of(
+                in registry,
+                in release.name.as_slice(),
+                in release.version.as_slice(),
+            );
+            ask(inout wanted, in requirements.as_slice());
             match held {
                 Option::Some(i) => {
                     if let Option::Some(slot) = picks.try_get_mut(i) {

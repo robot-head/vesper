@@ -19,11 +19,11 @@ use self::sys::session_host::{
     open,
     pipe,
     read,
+    sched_yield,
     setenv,
     store_word_bytes,
     unlink,
     unsetenv,
-    usleep,
     waitpid,
     write,
 };
@@ -108,7 +108,16 @@ const F_SETFL: i32 = 4;
 /// `O_NONBLOCK` of Linux and of macOS together: each ignores the other's bit
 /// when it sets a descriptor's flags.
 const O_NONBLOCK: i64 = 2052;
-const PRODUCER_DELAY_MICROSECONDS: u32 = 50000;
+/// How often the producer looks for the runner to block before it writes, so
+/// that a runner that never blocks cannot hang the replay.
+const BLOCK_CHECKS: u64 = 100000;
+/// A process's state in `/proc/<pid>/stat` follows the `)` that ends its name
+/// and a space. A blocked process is in state `S`.
+const STAT_PREFIX: Str = "/proc/";
+const STAT_SUFFIX: Str = "/stat";
+const NAME_END: u8 = 41;
+const STATE_OFFSET: u64 = 2;
+const BLOCKED_STATE: u8 = 83;
 const EVENTFD_COUNT: u32 = 5;
 const READ_CHUNK: u64 = 4096;
 
@@ -129,6 +138,10 @@ const NULL_PATH: Str = "/dev/null";
 const PATH_PREFIX: Str = "/tmp/vesper-pulse-session-";
 const DRIVER_VARIABLE: Str = "VESPER_PULSE_DRIVER";
 const DESCRIPTOR: Str = "{\"result\":{\"name\":\"result\",\"offset\":0,\"shape\":{\"Product\":[{\"name\":\"word\",\"offset\":0,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":32}}},{\"name\":\"set\",\"offset\":8,\"shape\":\"Bool\"}]}},\"failures\":[{\"name\":\"Short\",\"offset\":0,\"shape\":{\"Integer\":{\"signed\":true,\"bits\":16}}}]}";
+// A packed result: fields narrower than a word, side by side, the last two
+// in the frame's final bytes. Each is read at its own width.
+const PACKED_DESCRIPTOR: Str = "{\"result\":{\"name\":\"result\",\"offset\":0,\"shape\":{\"Product\":[{\"name\":\"a\",\"offset\":0,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":8}}},{\"name\":\"b\",\"offset\":2,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":16}}},{\"name\":\"c\",\"offset\":4,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":32}}},{\"name\":\"d\",\"offset\":62,\"shape\":{\"Integer\":{\"signed\":false,\"bits\":8}}},{\"name\":\"e\",\"offset\":63,\"shape\":\"Bool\"}]}},\"failures\":[]}";
+const PACKED_LINE: Str = "{\"a\":104,\"b\":27756,\"c\":1970282607,\"d\":0,\"e\":false}\n";
 const BAD_DESCRIPTOR: Str = "{\"result\":";
 const RESULT_LINE: Str = "{\"set\":true,\"word\":1819043176}\n";
 const NO_LINE: Str = "";
@@ -154,10 +167,11 @@ const CASE_UNKNOWN_STATUS: u64 = 9;
 const CASE_TYPED_RESULT: u64 = 10;
 const CASE_TYPED_FAILURE: u64 = 11;
 const CASE_BAD_DESCRIPTOR: u64 = 12;
-const CASE_COUNT: u64 = 13;
-const SCRIPT_NONBLOCKING: u64 = 13;
-const SCRIPT_COUNTER: u64 = 14;
-const SCRIPT_YIELD: u64 = 15;
+const CASE_PACKED_RESULT: u64 = 13;
+const CASE_COUNT: u64 = 14;
+const SCRIPT_NONBLOCKING: u64 = 14;
+const SCRIPT_COUNTER: u64 = 15;
+const SCRIPT_YIELD: u64 = 16;
 
 // What the replay exits with: a case's number plus one, then these.
 const FAILED_NONBLOCKING: u64 = 20;
@@ -224,7 +238,7 @@ fn script_of(id: u64) -> Script {
     } else if id == CASE_UNKNOWN_STATUS {
         status = EXIT_UNKNOWN;
         result = 0;
-    } else if id == CASE_TYPED_RESULT {
+    } else if id == CASE_TYPED_RESULT || id == CASE_PACKED_RESULT {
         op(inout ops, OP_READ, 16, 0);
         result = 0;
     } else if id == CASE_TYPED_FAILURE {
@@ -376,20 +390,54 @@ fn sys_unsetenv() -> i32 eff [Ffi[SessionHost]] {
 
 /// A path of this run's own, with no NUL.
 fn temporary(name: Str) -> ChunkSeq[u8] eff [Ffi[SessionHost]] {
-    let mut digits = ChunkSeq::new[u8]();
+    let mut path = ChunkSeq::new[u8]();
+    push_all(inout path, in PATH_PREFIX.as_bytes());
+    push_pid(inout path);
+    push_all(inout path, in name.as_bytes());
+    path
+}
+
+/// Appends this process's id in decimal.
+fn push_pid(inout path: ChunkSeq[u8]) eff [Ffi[SessionHost]] {
+    let mut reversed = ChunkSeq::new[u8]();
     let mut rest = wrapping_u64(widen_i64(sys_getpid()));
     loop {
-        digits.push(wrapping_u8(widen_u64(DIGIT_ZERO) +% rest % TEN));
+        reversed.push(wrapping_u8(widen_u64(DIGIT_ZERO) +% rest % TEN));
         rest = rest / TEN;
         if rest == 0 {
             break;
         }
     }
-    let mut path = ChunkSeq::new[u8]();
-    push_all(inout path, in PATH_PREFIX.as_bytes());
-    push_all(inout path, in digits.as_slice());
-    push_all(inout path, in name.as_bytes());
-    path
+    for at in 0..reversed.len() {
+        path.push(reversed.try_get(reversed.len() -% 1 -% at).unwrap_or(0));
+    }
+}
+
+/// Whether the text of a `stat` file says its process is blocked.
+fn says_blocked(in stat: Slice[u8]) -> bool {
+    let mut state_at = stat.len();
+    for at in 0..stat.len() {
+        if stat.try_get(at).unwrap_or(0) == NAME_END {
+            state_at = at +% STATE_OFFSET;
+        }
+    }
+    stat.try_get(state_at).unwrap_or(0) == BLOCKED_STATE
+}
+
+/// Waits until the process of the `stat` file at `path` blocks, as the runner
+/// does once it finds no input. Where there is no such file, this only yields.
+fn await_blocked(in path: ChunkSeq[u8]) eff [Ffi[SessionHost]] {
+    for _ in 0..BLOCK_CHECKS {
+        let file = sys_open(in path);
+        if file >= 0 {
+            let stat = read_all(file);
+            let _ = close(file);
+            if says_blocked(in stat.as_slice()) {
+                break;
+            }
+        }
+        let _ = sched_yield();
+    }
 }
 
 fn write_to(fd: i32, in bytes: Slice[u8]) eff [Ffi[SessionHost]] {
@@ -597,6 +645,7 @@ fn input_of(id: u64) -> u64 {
         || id == CASE_BAD_READS
         || id == CASE_TYPED_RESULT
         || id == CASE_TYPED_FAILURE
+        || id == CASE_PACKED_RESULT
     {
         INPUT_REGULAR
     } else if id == CASE_PIPE {
@@ -611,6 +660,8 @@ fn input_of(id: u64) -> u64 {
 fn descriptor_of(id: u64) -> Str {
     if id == CASE_TYPED_RESULT || id == CASE_TYPED_FAILURE {
         DESCRIPTOR
+    } else if id == CASE_PACKED_RESULT {
+        PACKED_DESCRIPTOR
     } else if id == CASE_BAD_DESCRIPTOR {
         BAD_DESCRIPTOR
     } else {
@@ -640,7 +691,7 @@ fn message_of(id: u64) -> Str {
 fn status_of(id: u64) -> i32 {
     if id == CASE_FILE || id == CASE_PIPE {
         0 -% READ_FRAME_NEGATED
-    } else if id == CASE_TYPED_RESULT {
+    } else if id == CASE_TYPED_RESULT || id == CASE_PACKED_RESULT {
         0
     } else {
         UNTOUCHED_FRAME
@@ -672,7 +723,7 @@ fn resumes_of(id: u64) -> ChunkSeq[u64] {
         resume(inout resumes, ERROR, EFAULT);
     } else if id == CASE_UNHANDLED {
         resume(inout resumes, ERROR, ENOSYS);
-    } else if id == CASE_TYPED_RESULT || id == CASE_TYPED_FAILURE {
+    } else if id == CASE_TYPED_RESULT || id == CASE_TYPED_FAILURE || id == CASE_PACKED_RESULT {
         resume(inout resumes, VALUE, 16);
     }
     resumes
@@ -702,6 +753,8 @@ fn check_case(id: u64) -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
     };
     let line = if id == CASE_TYPED_RESULT {
         RESULT_LINE
+    } else if id == CASE_PACKED_RESULT {
+        PACKED_LINE
     } else {
         NO_LINE
     };
@@ -721,10 +774,14 @@ fn check_nonblocking() -> bool eff [Ffi[SessionHost], Ffi[PulseRun]] {
     let reader = wrapping_i32(wrapping_u32(pair));
     let writer = wrapping_i32(wrapping_u32(pair >> FD_BITS));
     let _ = fcntl(reader, F_SETFL, O_NONBLOCK);
+    let mut parent = ChunkSeq::new[u8]();
+    push_all(inout parent, in STAT_PREFIX.as_bytes());
+    push_pid(inout parent);
+    push_all(inout parent, in STAT_SUFFIX.as_bytes());
     let producer = sys_fork();
     if producer == 0 {
         let _ = close(reader);
-        let _ = usleep(PRODUCER_DELAY_MICROSECONDS);
+        await_blocked(in parent);
         write_to(writer, in PRODUCED.as_bytes());
         exit_now(0);
     }

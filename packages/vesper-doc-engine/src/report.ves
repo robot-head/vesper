@@ -11,7 +11,18 @@ use self::walk::{
     named_text,
 };
 use @vesper-std/arena::idx_from_raw;
-use @vesper-std/bytes::ascii::{COLON, HYPHEN, UPPER_A, UPPER_Z};
+use @vesper-std/bytes::ascii::{
+    COLON,
+    DIGIT_NINE,
+    DIGIT_ZERO,
+    HYPHEN,
+    LOWER_A,
+    LOWER_Z,
+    SLASH,
+    UNDERSCORE,
+    UPPER_A,
+    UPPER_Z,
+};
 use @vesper-std/sugar::guard;
 use @vesper/ast::{
     Ast,
@@ -30,6 +41,7 @@ use @vesper/ast::{
     FUNCTION_PARAM_WORDS,
     FnNode,
     GenericNode,
+    ITEM_CONSTANT,
     ImplNode,
     LIT_INT,
     TYPE_FUNCTION,
@@ -67,6 +79,7 @@ use @vesper/check-collect::{
 };
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::push_decimal;
+use @vesper/check-data::world::DIM_GENERIC_BOUND;
 use @vesper/check-diagnostics::empty_effect_row;
 use @vesper/doc::pretty_json;
 use @vesper/front::Tokens;
@@ -134,7 +147,16 @@ use self::sets::{
     set_remove,
     set_union,
 };
-use self::types::{adt_name, max_types, named_adt, plain_adt, put_types, put_visuals, sorted_adts};
+use self::types::{
+    adt_name,
+    max_types,
+    named_adt,
+    plain_adt,
+    put_types,
+    put_visuals,
+    scalar_alias,
+    sorted_adts,
+};
 use self::walk::{
     adt_node,
     arg_node,
@@ -151,15 +173,15 @@ use self::walk::{
 
 // Function counts share the lexical preflight budget. Keep the report's
 // separate limit on the byte length of each name.
-const MAX_NAME_BYTES: u64 = 32;
+const MAX_NAME_BYTES: u64 = 1024;
 // Row and declaration limits. Operation signatures consume the same
 // function-token budget as ordinary functions.
-const MAX_ROW_EFFECTS: u64 = 4;
-const MAX_EFFECT_DECLS: u64 = 8;
+const MAX_ROW_EFFECTS: u64 = 64;
+const MAX_EFFECT_DECLS: u64 = 4096;
 // The separator of an effect and its operation in a call path.
 const PATH_SEPARATOR: Str = "::";
 // `Limits::default().max_output_bytes`.
-const MAX_OUTPUT_BYTES: u64 = 2097152;
+const MAX_OUTPUT_BYTES: u64 = 33554432;
 // Bytes of the budget word that leads a request of `pretty_json`.
 // The status byte that leads a result of `pretty_json`.
 const RESULT_OK: u8 = 0;
@@ -197,15 +219,18 @@ const PAT_RANGE: u8 = 6;
 const COPY_ARROW: Str = "@copy";
 const AFFINE_ARROW: Str = "@affine";
 const LINEAR_ARROW: Str = "@linear";
+const DERIVE_ATTRIBUTE: Str = "derive";
+const TEST_ATTRIBUTE: Str = "test";
+const FUZZ_PROP_ATTRIBUTE: Str = "fuzz_prop";
 const AT_SIGN: u8 = 64;
 
 // The `In` pass number.
 pub const PASS_IN: u8 = 0;
-const MAX_GENERICS: u64 = 8;
-const MAX_PARAMETERS: u64 = 32;
-// The type nodes the whole module may spell, far below the budget of 8192.
-const MAX_MODULE_TYPE_NODES: u64 = 2048;
-const MAX_TYPE_DEPTH: u64 = 16;
+const MAX_GENERICS: u64 = 64;
+const MAX_PARAMETERS: u64 = 1024;
+// The type nodes the whole package may spell.
+const MAX_MODULE_TYPE_NODES: u64 = 1048576;
+const MAX_TYPE_DEPTH: u64 = 128;
 const X_INDEX: u8 = 8;
 
 // The walk budgets (`MAX_DEPTH` and `MAX_NODES` of footprints.rs, cut).
@@ -330,6 +355,23 @@ fn opens_test_block(in source: Slice[u8], in t: Tokens, brace: u64) -> bool {
     false
 }
 
+// `rest` starts at an `@`. A package-qualified path, `@scope/name::item`,
+// names a package and is not an attribute.
+fn package_path(in rest: Slice[u8]) -> bool {
+    let mut i: u64 = 1;
+    while i < rest.len() && scope_byte(rest.try_get(i).unwrap_or(0)) {
+        i = i +% 1;
+    }
+    i > 1 && rest.try_get(i).unwrap_or(0) == SLASH
+}
+
+fn scope_byte(b: u8) -> bool {
+    (b >= LOWER_A && b <= LOWER_Z)
+        || (b >= DIGIT_ZERO && b <= DIGIT_NINE)
+        || b == HYPHEN
+        || b == UNDERSCORE
+}
+
 // Accept attributes whose semantics are present in the checked metadata.
 fn has_marker(in a: Ast, in source: Slice[u8], in t: Tokens) -> bool {
     let mut depth: u64 = 0;
@@ -380,10 +422,21 @@ fn has_marker(in a: Ast, in source: Slice[u8], in t: Tokens) -> bool {
                     continue;
                 }
             }
+            // Attributes that add nothing to the pages.
+            if let Option::Some(pos) = t.start.try_get(next) {
+                let attr = source[widen_u64(pos)..token_end(in t, next)];
+                if attr.eq(in DERIVE_ATTRIBUTE.as_bytes())
+                    || attr.eq(in TEST_ATTRIBUTE.as_bytes())
+                    || attr.eq(in FUZZ_PROP_ATTRIBUTE.as_bytes())
+                {
+                    continue;
+                }
+            }
             let rest = source[start..source.len()];
             if starts_with(in rest, in COPY_ARROW)
                 || starts_with(in rest, in AFFINE_ARROW)
                 || starts_with(in rest, in LINEAR_ARROW)
+                || package_path(in rest)
             {
                 continue;
             }
@@ -449,7 +502,7 @@ fn type_mode(in a: Ast, gens: u32, t: u32) -> u8 {
     let name = name_text(in a, n.a);
     let argc = list_len(in a, n.b);
     if argc == 0 {
-        if is_scalar(in name.as_bytes()) {
+        if is_scalar(in name.as_bytes()) || scalar_alias(in a, n.a).is_some() {
             return MODE_COPY;
         }
         let bound = generic_bound(in a, gens, n.a);
@@ -582,6 +635,9 @@ fn signature_nodes(in a: Ast, id: u32, receiver: u32) -> u64 {
 }
 
 pub fn mode_text(mode: u8) -> Str {
+    if mode == DIM_GENERIC_BOUND {
+        return "Dim";
+    }
     if mode == MODE_COPY {
         return "Copy";
     }
@@ -876,11 +932,33 @@ fn effect_nodes(in a: Ast, id: u32) -> u64 {
     count
 }
 
-fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search: bool) -> bool {
+// Whether a type alias stands for something other than a scalar: the report
+// reads the modes and sizes of scalars through their names, and of no other.
+fn has_opaque_alias(in a: Ast) -> bool {
+    for i in 0..a.type_aliases.len() {
+        let Option::Some(alias) = a.type_aliases.at(i) else {
+            continue;
+        };
+        if scalar_alias(in a, alias.name).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+// `refused` is left at the item the report does not cover, if one is.
+fn admits(
+    in a: Ast,
+    in source: Slice[u8],
+    in t: Tokens,
+    assembled: bool,
+    search: bool,
+    inout refused: u32,
+) -> bool {
     if !assembled && (!a.m_uses.is_empty() || !a.m_model_uses.is_empty()) {
         return false;
     }
-    if !a.constants.is_empty() || a.type_aliases.len() != 0 {
+    if has_opaque_alias(in a) {
         return false;
     }
     if has_marker(in a, in source, in t) {
@@ -894,6 +972,11 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
     let mut effects: u64 = 0;
     for i in 0..n {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        // The pages list no constants.
+        if item.kind == ITEM_CONSTANT {
+            continue;
+        }
+        refused = a.m_items.try_get(i).unwrap_or(none());
         if item.kind == ITEM_ADT {
             let decl = adt_node(in a, item.node);
             if search {
@@ -991,7 +1074,26 @@ fn admits(in a: Ast, in source: Slice[u8], in t: Tokens, assembled: bool, search
             return false;
         }
     }
+    refused = none();
     !name_clash(in a)
+}
+
+// The name of the item `id`, empty when the report has none to give.
+fn item_label(in a: Ast, id: u32) -> String {
+    if id == none() {
+        return String::new();
+    }
+    let item = item_node(in a, id);
+    if item.kind == ITEM_ADT {
+        return adt_name(in a, item.node);
+    }
+    if item.kind == ITEM_FUNCTION {
+        return fn_name(in a, item.node);
+    }
+    if item.kind == ITEM_EFFECT {
+        return effect_decl_name(in a, item.node);
+    }
+    String::new()
 }
 
 // Whether two items share a name, or an effect declares an operation twice
@@ -1322,6 +1424,12 @@ struct Walk {
     // The effects performed so far, as a sorted set of names.
     performed: ChunkSeq[u8],
     complete: bool,
+    // A runtime fault (an overflow, an index) may be raised here.
+    faults: bool,
+    // A `Fail` of another type may pass through here: `?`, or a callee's row.
+    typed: bool,
+    // The module functions called, whose completeness this one depends on.
+    callees: ChunkSeq[u32],
     // The walk met a form the report does not follow.
     unsupported: bool,
     nodes: u64,
@@ -1427,9 +1535,29 @@ fn bind_pattern(inout w: Walk, in a: Ast, p: u32) {
 // What the callee of a call adds: `call_effects` of footprints.rs, for the
 // callees the report covers (module functions, `Fail::raise`, the integer
 // intrinsics); any other callee ends the report.
-fn perform_fail(inout w.{performed}: Walk) {
+fn perform_fail(inout w.{faults, performed}: Walk) {
+    w.faults = true;
     set_add(inout w.performed, in EFFECT_FAIL.as_bytes());
 }
+
+// Whether an effect instance is a `Fail` of one of the runtime faults.
+fn runtime_fail(in a: Ast, instance: u32) -> bool {
+    let e = effect_node(in a, instance);
+    if !path_is(in name_text(in a, e.name).as_bytes(), in EFFECT_FAIL)
+        || list_len(in a, e.args) == 0
+    {
+        return false;
+    }
+    let ty = type_at(in a, list_at(in a, e.args, 0));
+    if ty.kind != TYPE_NAMED {
+        return false;
+    }
+    let name = name_text(in a, ty.a);
+    path_is(in name.as_bytes(), in FAULT_RUNTIME) || path_is(in name.as_bytes(), in FAULT_ARITH)
+}
+
+const FAULT_RUNTIME: Str = "RuntimeError";
+const FAULT_ARITH: Str = "ArithOverflow";
 
 // The offset of the first `::` in `name`, else its length.
 fn separator_at(in name: Slice[u8]) -> u64 {
@@ -1466,9 +1594,16 @@ fn call_effects(inout w: Walk, in a: Ast, callee: u32) {
     }
     let id = module_function(in a, in w, c.a);
     if id != none() {
+        w.callees.push(id);
+        let row = effects_node(in a, fn_node(in a, id).effects);
         for k in 0..row_len(in a, id) {
             let name = row_name(in a, id, k);
             set_add(inout w.performed, in name.as_bytes());
+            if runtime_fail(in a, list_at(in a, row.instances, k)) {
+                w.faults = true;
+            } else if path_is(in name.as_bytes(), in EFFECT_FAIL) {
+                w.typed = true;
+            }
         }
         return;
     }
@@ -1627,11 +1762,24 @@ fn walk_handle(inout w: Walk, in a: Ast, x: ExprNode, next: u64) {
         walk_expr(inout w, in a, x.c, CTX_VALUE, next);
     }
     let outer = set_clone(in w.performed.as_slice());
+    let faulted = w.faults;
+    let typed_before = w.typed;
+    w.faults = false;
+    w.typed = false;
     w.performed = ChunkSeq::new[u8]();
     walk_expr(inout w, in a, x.d, CTX_VALUE, next);
-    // The handled effect leaves the body's row.
+    // The handled effect leaves the body's row. A `Fail` handler takes
+    // either the runtime faults or the other failures, and lets the rest
+    // past.
+    let fails = path_is(in effect_name.as_bytes(), in EFFECT_FAIL);
+    let runtime = fails && runtime_fail(in a, x.a);
+    let passes = fails && ((w.faults && !runtime) || (w.typed && runtime));
+    w.faults = faulted || (w.faults && !runtime);
+    w.typed = typed_before || (w.typed && !(fails && !runtime));
     let mut inner = set_clone(in w.performed.as_slice());
-    set_remove(inout inner, in effect_name.as_bytes());
+    if !passes {
+        set_remove(inout inner, in effect_name.as_bytes());
+    }
     w.performed = outer;
     set_union(inout w.performed, in inner.as_slice());
     for i in 0..list_len(in a, x.e) {
@@ -1661,6 +1809,7 @@ fn walk_indices(inout w: Walk, in a: Ast, e: u32, depth: u64) {
     let mut expr = expr_at(in a, e);
     while expr.kind == X_INDEX || expr.kind == EX_FIELD {
         if expr.kind == X_INDEX {
+            perform_fail(inout w);
             walk_expr(inout w, in a, expr.b, CTX_VALUE, depth);
         }
         expr = expr_at(in a, expr.a);
@@ -1690,6 +1839,7 @@ fn walk_expr(inout w: Walk, in a: Ast, e: u32, ctx: u8, depth: u64) {
             record(inout w.flow, p, access);
             walk_indices(inout w, in a, e, next);
         } else if x.kind == X_INDEX {
+            perform_fail(inout w);
             walk_expr(inout w, in a, x.a, CTX_VALUE, next);
             walk_expr(inout w, in a, x.b, CTX_VALUE, next);
         } else if x.kind == EX_FIELD {
@@ -1706,7 +1856,8 @@ fn walk_expr(inout w: Walk, in a: Ast, e: u32, ctx: u8, depth: u64) {
             field = field +% PAIR_WORDS;
         }
     } else if x.kind == X_TRY {
-        perform_fail(inout w);
+        w.typed = true;
+        set_add(inout w.performed, in EFFECT_FAIL.as_bytes());
         walk_expr(inout w, in a, x.a, CTX_VALUE, next);
     } else if x.kind == X_CLOSURE {
         let mark = w.locals.len();
@@ -1834,6 +1985,9 @@ fn walk_function(in a: Ast, id: u32, in order: Slice[u32], sink flow: Flow) -> W
         order: ChunkSeq::new[u32](),
         performed: ChunkSeq::new[u8](),
         complete: true,
+        faults: false,
+        typed: false,
+        callees: ChunkSeq::new[u32](),
         unsupported: false,
         nodes: 0,
     };
@@ -2362,14 +2516,15 @@ fn public_target(
     guard let Option::Some(owner) = a.names.lookup_view(in name[0..end]) else {
         return false;
     };
-    self::states::exported(in a, owner.id())
+    // A trait carries its visibility on itself, not among the public names.
+    self::states::public_trait(in a, owner.id())
         && (target_kind_of(target) != TARGET_INHERENT
             || self::states::visible(in a, in source, in tokens, target_id(target)))
 }
 
 // The page and the resolver use the same anchor construction.
 pub fn inventory(
-    inout c.{anchors, kinds, names, owners, pages}: Catalog,
+    inout c.{anchors, kinds, names, owners, pages, unlisted}: Catalog,
     in a: Ast,
     package: bool,
     dependency: bool,
@@ -2402,6 +2557,16 @@ pub fn inventory(
             push_hex_byte(inout c.anchors.bytes, name.as_bytes().try_get(k).unwrap_or(0));
         }
         c.anchors.ends.push(c.anchors.bytes.len());
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(constant) = a.constants.try_get(i) {
+            push(inout c.unlisted, name_text(in a, constant.name).as_bytes());
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            push(inout c.unlisted, name_text(in a, alias.name).as_bytes());
+        }
     }
     true
 }
@@ -2613,6 +2778,8 @@ pub fn put_bool(inout o: ChunkSeq[u8], value: bool) {
 
 fn analyze(in a: Ast, in order: ChunkSeq[u32]) -> Flow {
     let mut flow = empty_flow();
+    // Caller and callee positions in `order`, in pairs.
+    let mut calls = ChunkSeq::new[u64]();
     for i in 0..order.len() {
         let id = order.try_get(i).unwrap_or(none());
         let previous = replace(inout flow, empty_flow());
@@ -2622,8 +2789,33 @@ fn analyze(in a: Ast, in order: ChunkSeq[u32]) -> Flow {
             return flow;
         }
         flow = w.flow;
+        for callee in w.callees.as_slice() {
+            for j in 0..order.len() {
+                if order.try_get(j).unwrap_or(none()) == callee {
+                    calls.push(i);
+                    calls.push(j);
+                }
+            }
+        }
         push(inout flow.performed, in w.performed.as_slice());
         flow.complete.push(if w.complete { 1 } else { 0 });
+    }
+    // A call to a function with unknown effects leaves the caller's unknown.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut k = 0u64;
+        while k < calls.len() {
+            let caller = calls.try_get(k).unwrap_or(0);
+            let callee = calls.try_get(k +% 1).unwrap_or(0);
+            if flow.complete.try_get(caller).unwrap_or(0) != 0
+                && flow.complete.try_get(callee).unwrap_or(0) == 0
+            {
+                let _ = flow.complete.try_set(caller, 0);
+                changed = true;
+            }
+            k = k +% PAIR_WORDS;
+        }
     }
     if !solve(inout flow) {
         flow.failed = true;
@@ -3421,7 +3613,14 @@ pub fn report_json(
         job.error = links.error;
         return declined_report();
     }
-    if !admits(in a, in source, in t, job.package_checked, false) {
+    let mut refused = none();
+    if !admits(in a, in source, in t, job.package_checked, false, inout refused) {
+        let label = item_label(in a, refused);
+        if !label.is_empty() {
+            put(inout job.error, in "the report does not cover `");
+            put(inout job.error, in label.as_str());
+            put(inout job.error, in "`");
+        }
         return declined_report();
     }
     let flow = analyze(in a, in order);
@@ -4075,7 +4274,8 @@ pub fn search_signatures(
 ) -> bool {
     let mut diagnostics = diags_new();
     let t = lex_raw(in source, inout diagnostics);
-    if !diagnostics.code.is_empty() || !admits(in a, in source, in t, false, true) {
+    let mut refused = none();
+    if !diagnostics.code.is_empty() || !admits(in a, in source, in t, false, true, inout refused) {
         return false;
     }
     let world = self::contracts::world(in a);

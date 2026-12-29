@@ -1,0 +1,453 @@
+// The declaration that a name in a document refers to, where the syntax alone
+// tells: a binding or item at its own declaration, a type, a variant of
+// `Enum::Variant`, and a field of a struct literal or pattern. Which field or
+// method `value.name` refers to takes the receiver's type, which
+// `receiver_type` reads from the checker's facts.
+use @vesper/front::kinds::{
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_dot,
+    k_effect,
+    k_enum,
+    k_fn,
+    k_impl,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_struct,
+    k_upper,
+};
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use self::hover::{Facts, binding_at, binding_type, recorded_type, type_name};
+use self::nav::{
+    Ix,
+    KIND_ENUM,
+    KIND_INTERFACE,
+    KIND_STRUCT,
+    PACKED_START_SHIFT,
+    node_target,
+    u32_at,
+    u8_at,
+    w,
+};
+
+const NONE: u64 = 18446744073709551615;
+// An expression the checker gave no type.
+const NO_TYPE: u32 = 4294967295;
+
+// The significant tokens of the document.
+struct Words {
+    kinds: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn words(in text: Slice[u8]) -> Words {
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text, inout diags);
+    let mut kinds = ChunkSeq::new[u8]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if !trivia_kind(kind) {
+            kinds.push(kind);
+            starts.push(token_start(in tokens, i));
+            ends.push(token_end(in tokens, i));
+        }
+    }
+    Words { kinds, starts, ends }
+}
+
+fn kind_at(in words: Words, i: u64) -> u8 {
+    words.kinds.try_get(i).unwrap_or(0)
+}
+
+fn start_at(in words: Words, i: u64) -> u64 {
+    words.starts.try_get(i).unwrap_or(0)
+}
+
+fn end_at(in words: Words, i: u64) -> u64 {
+    words.ends.try_get(i).unwrap_or(0)
+}
+
+fn name_kind(kind: u8) -> bool {
+    kind == k_lower() || kind == k_upper()
+}
+
+// A declaration's answer: its span as `start << 32 | end`, plus 1.
+fn spanned(start: u64, end: u64) -> u64 {
+    (wrapping_shl_u64(start, PACKED_START_SHIFT) | end) +% 1
+}
+
+fn same(in text: Slice[u8], a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
+    a_end <= text.len()
+        && b_end <= text.len()
+        && a < a_end
+        && b < b_end
+        && text[a..a_end].eq(in text[b..b_end])
+}
+
+fn reads(in text: Slice[u8], in words: Words, i: u64, in word: Str) -> bool {
+    let from = start_at(in words, i);
+    let to = end_at(in words, i);
+    to <= text.len() && from < to && text[from..to].eq(in word.as_bytes())
+}
+
+// The declaring words the lexer reads as names.
+const TRAIT_WORD: Str = "trait";
+const INTERFACE_WORD: Str = "interface";
+const TYPE_WORD: Str = "type";
+
+// Whether token `i` is a word that a type parameter list follows after a name.
+fn takes_parameters(in text: Slice[u8], in words: Words, i: u64) -> bool {
+    let kind = kind_at(in words, i);
+    kind == k_fn()
+        || kind == k_struct()
+        || kind == k_enum()
+        || kind == k_effect()
+        || reads(in text, in words, i, in TRAIT_WORD)
+        || reads(in text, in words, i, in INTERFACE_WORD)
+        || reads(in text, in words, i, in TYPE_WORD)
+}
+
+fn opening_kind(kind: u8) -> bool {
+    kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket()
+}
+
+fn closing_kind(kind: u8) -> bool {
+    kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket()
+}
+
+// The token that closes the bracket opened at `open`, or NONE.
+fn closer(in words: Words, open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    for i in open..words.kinds.len() {
+        let kind = kind_at(in words, i);
+        if opening_kind(kind) {
+            depth = depth +% 1;
+        } else if closing_kind(kind) {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+    }
+    NONE
+}
+
+// Whether token `at` is inside the declaration whose type parameter list ends
+// at `end`: before the end of its body, or its `;`.
+fn declares_around(in text: Slice[u8], in words: Words, end: u64, at: u64) -> bool {
+    let mut i = end +% 1;
+    while i < words.kinds.len() {
+        let kind = kind_at(in words, i);
+        if kind == k_semi() {
+            return at < i;
+        }
+        if opening_kind(kind) {
+            let close = closer(in words, i);
+            if close == NONE {
+                return true;
+            }
+            if kind == k_l_brace() {
+                return at <= close;
+            }
+            i = close;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+// In `fn name[T]` and `struct Name[T]`, how many tokens after the keyword the
+// type parameter list opens.
+const KEYWORD_BEFORE_PARAMETERS: u64 = 2;
+
+// The token that declares the type parameter the name at token `at` refers to,
+// or NONE: a name of the list `[T, ..]` after `impl` or after the name of a
+// declaration around `at`.
+fn type_parameter(in text: Slice[u8], in words: Words, at: u64) -> u64 {
+    let from = start_at(in words, at);
+    let to = end_at(in words, at);
+    let mut found = NONE;
+    for i in 0..at {
+        let list = if kind_at(in words, i) == k_impl() {
+            i +% 1
+        } else if takes_parameters(in text, in words, i) && name_kind(kind_at(in words, i +% 1)) {
+            i +% KEYWORD_BEFORE_PARAMETERS
+        } else {
+            NONE
+        };
+        if list == NONE || kind_at(in words, list) != k_l_bracket() {
+            continue;
+        }
+        let end = closer(in words, list);
+        if end == NONE {
+            continue;
+        }
+        let mut j = list +% 1;
+        while j < end {
+            let before = kind_at(in words, j -% 1);
+            if (before == k_l_bracket() || before == k_comma())
+                && same(in text, from, to, start_at(in words, j), end_at(in words, j))
+                && declares_around(in text, in words, end, at)
+            {
+                // A later list is the nearer one.
+                found = j;
+            }
+            // A bound's own arguments declare nothing.
+            if opening_kind(kind_at(in words, j)) {
+                let inner = closer(in words, j);
+                if inner == NONE {
+                    break;
+                }
+                j = inner;
+            }
+            j = j +% 1;
+        }
+    }
+    found
+}
+
+// The declaration of kind `first` or `second` that the token `i` spells, as its
+// index, or NONE.
+fn item_named(
+    in index: Ix,
+    in text: Slice[u8],
+    in words: Words,
+    i: u64,
+    first: u8,
+    second: u8,
+) -> u64 {
+    for d in 0..index.decl_sel_start.len() {
+        let kind = u8_at(in index.decl_kind, d);
+        if (kind == first || kind == second)
+            && same(
+                in text,
+                start_at(in words, i),
+                end_at(in words, i),
+                w(u32_at(in index.decl_sel_start, d)),
+                w(u32_at(in index.decl_sel_end, d)),
+            )
+        {
+            return d;
+        }
+    }
+    NONE
+}
+
+// The member of the struct or enum declaration `d` that the token `i` spells:
+// a field is followed by `:`, a variant follows the `{` or a `,`.
+fn member(in index: Ix, in text: Slice[u8], in words: Words, i: u64, d: u64, field: bool) -> u64 {
+    let from = w(u32_at(in index.decl_sel_end, d));
+    let to = w(u32_at(in index.decl_end, d));
+    let mut depth: u64 = 0;
+    for at in 0..words.kinds.len() {
+        if start_at(in words, at) < from || end_at(in words, at) > to {
+            continue;
+        }
+        let kind = kind_at(in words, at);
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = depth +% 1;
+            continue;
+        }
+        if kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket() {
+            depth = depth -% 1;
+            continue;
+        }
+        if depth != 1 || !name_kind(kind) {
+            continue;
+        }
+        let declares = if field {
+            kind_at(in words, at +% 1) == k_colon()
+        } else {
+            let before = kind_at(in words, at -% 1);
+            before == k_l_brace() || before == k_comma()
+        };
+        if declares
+            && same(
+                in text,
+                start_at(in words, i),
+                end_at(in words, i),
+                start_at(in words, at),
+                end_at(in words, at),
+            )
+        {
+            return spanned(start_at(in words, at), end_at(in words, at));
+        }
+    }
+    0
+}
+
+// The `{` that encloses the token `at`, or NONE.
+fn brace_around(in words: Words, at: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        let kind = kind_at(in words, i);
+        if kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket() {
+            depth = depth +% 1;
+        } else if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            if depth == 0 {
+                return if kind == k_l_brace() { i } else { NONE };
+            }
+            depth = depth -% 1;
+        }
+    }
+    NONE
+}
+
+// The token that holds the byte `at`, or NONE.
+fn token_at(in words: Words, at: u64) -> u64 {
+    for k in 0..words.kinds.len() {
+        if start_at(in words, k) <= at && at < end_at(in words, k) {
+            return k;
+        }
+    }
+    NONE
+}
+
+// The token of the name at the byte `at` when it follows a `.`, as a field or
+// method does, or NONE.
+fn member_token(in words: Words, at: u64) -> u64 {
+    let i = token_at(in words, at);
+    if i == NONE
+        || i < 2
+        || !name_kind(kind_at(in words, i))
+        || kind_at(in words, i -% 1) != k_dot()
+    {
+        NONE
+    } else {
+        i
+    }
+}
+
+// Whether the name at the byte `at` follows a `.`.
+pub fn member_cursor(in index: Ix, at: u64) -> bool {
+    let words = words(in index.src.as_bytes());
+    member_token(in words, at) != NONE
+}
+
+// The name of the type the checker gave the receiver of `value.name` at the
+// byte `at`, appended to `r#out`: false when it recorded no nominal type.
+pub fn receiver_type(in index: Ix, in facts: Facts, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    let words = words(in index.src.as_bytes());
+    let i = member_token(in words, at);
+    if i == NONE {
+        return false;
+    }
+    // The longest expression that ends where the receiver does.
+    let end = end_at(in words, i -% 2);
+    let mut start = NONE;
+    let mut node = NONE;
+    for n in 0..index.node_start.len() {
+        if w(u32_at(in index.node_end, n)) == end && w(u32_at(in index.node_start, n)) < start {
+            node = n;
+            start = w(u32_at(in index.node_start, n));
+        }
+    }
+    if node == NONE {
+        return false;
+    }
+    let mut ty = recorded_type(in facts, start, end);
+    if ty == NO_TYPE {
+        // A name used only as a field's receiver has its binding's type.
+        let target = u32_at(in index.node_target_start, node);
+        let bound = if target == 0 {
+            0
+        } else {
+            binding_at(in index, w(target -% 1))
+        };
+        if bound != 0 {
+            ty = binding_type(in index, in facts, bound -% 1);
+        }
+    }
+    ty != NO_TYPE && type_name(in facts, ty, inout r#out)
+}
+
+// The declaration that the name at the byte `at` refers to, as its span
+// `start << 32 | end` plus 1, or 0 when the syntax does not tell.
+pub fn declared_at(in index: Ix, at: u64) -> u64 {
+    let text = index.src.as_bytes();
+    let words = words(in text);
+    let i = token_at(in words, at);
+    if i == NONE || !name_kind(kind_at(in words, i)) {
+        return 0;
+    }
+    let start = start_at(in words, i);
+    let end = end_at(in words, i);
+    for b in 0..index.bind_start.len() {
+        if w(u32_at(in index.bind_start, b)) == start {
+            return spanned(start, end);
+        }
+    }
+    for d in 0..index.decl_sel_start.len() {
+        if w(u32_at(in index.decl_sel_start, d)) == start {
+            return spanned(start, end);
+        }
+    }
+    let before = if i == 0 { 0 } else { kind_at(in words, i -% 1) };
+    if before == k_dot() {
+        return 0;
+    }
+    if before == k_colon_colon() {
+        if i < 2 {
+            return 0;
+        }
+        let owner = item_named(in index, in text, in words, i -% 2, KIND_ENUM, KIND_ENUM);
+        return if owner == NONE {
+            0
+        } else {
+            member(in index, in text, in words, i, owner, false)
+        };
+    }
+    if kind_at(in words, i +% 1) == k_colon() {
+        let brace = brace_around(in words, i);
+        if brace == NONE || brace == 0 {
+            return 0;
+        }
+        let owner = item_named(in index, in text, in words, brace -% 1, KIND_STRUCT, KIND_STRUCT);
+        return if owner == NONE {
+            0
+        } else {
+            member(in index, in text, in words, i, owner, true)
+        };
+    }
+    if kind_at(in words, i) != k_upper() {
+        return 0;
+    }
+    let parameter = type_parameter(in text, in words, i);
+    if parameter != NONE {
+        return spanned(start_at(in words, parameter), end_at(in words, parameter));
+    }
+    let found = item_named(in index, in text, in words, i, KIND_STRUCT, KIND_ENUM);
+    let found = if found == NONE {
+        item_named(in index, in text, in words, i, KIND_INTERFACE, KIND_INTERFACE)
+    } else {
+        found
+    };
+    if found == NONE {
+        return 0;
+    }
+    spanned(w(u32_at(in index.decl_sel_start, found)), w(u32_at(in index.decl_sel_end, found)))
+}
+
+// The declaration the name at the byte `at` refers to: what the lexical index
+// resolved, or else what the syntax tells.
+pub fn definition_target(in index: Ix, at: u64) -> u64 {
+    let resolved = node_target(in index, at);
+    if resolved != 0 {
+        resolved
+    } else {
+        declared_at(in index, at)
+    }
+}

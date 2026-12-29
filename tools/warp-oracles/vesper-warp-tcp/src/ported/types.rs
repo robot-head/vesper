@@ -73,8 +73,8 @@ pub enum TcpFail {
     InvalidState(State),
     ConnectionClosing,
     SendViewMissing { start: u64, end: u64 },
-    BufferTooSmall,
-    InvalidConfig(u8),
+    OutputTooSmall,
+    InvalidTcpConfig(u8),
     ReleaseExceedsUnread,
     Overflow,
 }

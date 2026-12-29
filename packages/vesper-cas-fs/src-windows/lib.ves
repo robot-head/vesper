@@ -75,6 +75,10 @@ pub const FAILED: u32 = 2;
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_BAD_ARGUMENTS: u32 = 160;
+const ERROR_ACCESS_DENIED: u32 = 5;
+// The tries of `cfs_sync_at` to open a file that another caller of it makes
+// read-only again in between.
+const SYNC_OPEN_ATTEMPTS: u64 = 16;
 // `GetFileAttributesW`'s failure value.
 // `FILE_BASIC_INFO`'s class for `SetFileInformationByHandle`, its size and
 // where its `FileAttributes` sits (after four 8-byte times).
@@ -432,6 +436,62 @@ pub fn cfs_write(in f: StoreFile, in buf: Slice[u8], inout err: u64) -> u32 eff 
 // `File::sync_all`.
 pub fn cfs_sync(in f: StoreFile, inout err: u64) -> u32 eff [Ffi[StdFs]] {
     win32_status(os::flush_file_buffers(f.raw), inout err)
+}
+
+// `File::sync_all` of the regular file at `path`: 0, or 1 with `err` set.
+// `FlushFileBuffers` needs a handle with write access, which a read-only file
+// refuses, and the store's objects are read-only: the attribute is lifted
+// while the handle is opened, then put back.
+pub fn cfs_sync_at(in path: Slice[u8], inout err: u64) -> u32 eff [Ffi[StdFs]] {
+    let file = match wide_text_of(in path, inout err) {
+        Option::Some(file) => file,
+        Option::None => return 1,
+    };
+    let readonly = os::FILE_ATTRIBUTE_READONLY;
+    let mut h = os::INVALID_HANDLE_VALUE;
+    for attempt in 0..SYNC_OPEN_ATTEMPTS {
+        let attrs = match os::get_file_attributes_w(in file) {
+            Result::Ok(a) => a,
+            Result::Err(e) => {
+                err = word_of_os(os_code(e));
+                return 1;
+            },
+        };
+        let locked = (attrs & readonly) != 0;
+        if locked {
+            let writable = attrs & (os::INVALID_FILE_ATTRIBUTES ^ readonly);
+            if win32_status(os::set_file_attributes_w(in file, writable), inout err) != 0 {
+                return 1;
+            }
+        }
+        h = open_handle(
+            in path,
+            os::GENERIC_WRITE,
+            os::OPEN_EXISTING,
+            os::FILE_FLAG_OPEN_REPARSE_POINT,
+            inout err,
+        );
+        if locked {
+            let mut restored: u64 = 0;
+            if win32_status(os::set_file_attributes_w(in file, attrs), inout restored) != 0 {
+                if h != os::INVALID_HANDLE_VALUE {
+                    let _ = os::close_handle(h);
+                }
+                err = restored;
+                return 1;
+            }
+        }
+        let denied = word_of_os(ERROR_ACCESS_DENIED);
+        if h != os::INVALID_HANDLE_VALUE || err != denied {
+            break;
+        }
+    }
+    if h == os::INVALID_HANDLE_VALUE {
+        return 1;
+    }
+    let status = win32_status(os::flush_file_buffers(h), inout err);
+    let _ = os::close_handle(h);
+    status
 }
 
 // `fsutil::make_readonly`: the read-only attribute, through

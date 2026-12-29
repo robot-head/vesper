@@ -66,6 +66,7 @@ use @vesper/stage2::{
     ForeignSource,
     assemble_library_front,
     assemble_tensor_library_front,
+    check_contracts,
     discover_graph_compact,
     foreign_source,
     library_declarations_shared,
@@ -82,6 +83,7 @@ use @vesper/vasm::{
     name_of,
     wire_modules,
 };
+use @vesper/vasm::bindings::{Imports, function_name};
 use @vesper/vsys::mounted_descriptor;
 use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_ir::SysLinkKind;
@@ -1020,41 +1022,27 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
     o
 }
 
-// The target OS as Stage 2's loader takes it. An object target need not
-// have a corresponding entry in Rust's VSYS_TARGETS.
+// The target OS as Stage 2's loader takes it.
 pub fn target_os(in triple: Slice[u8]) -> ChunkSeq[u8] {
-    match object_target(in triple) {
+    match target_of(in triple) {
         Option::Some(t) => t.os,
         Option::None => ChunkSeq::new[u8](),
     }
 }
 
-// Intel Mach-O is an object format supported by both writers. There is
-// no corresponding descriptor ABI. Keep it out of the foreign link plan.
-fn object_target(in triple: Slice[u8]) -> Option[Target] {
-    let mut t = ChunkSeq::new[u8]();
-    t.extend(in triple);
-    if same_bytes(in t, MACOS_X86_64) {
-        return Option::Some(Target {
-            triple: t,
-            abi: ChunkSeq::new[u8](),
-            os: text_of(OS_MACOS),
-            arch: text_of(ARCH_X86_64),
-        });
-    }
-    target_of(in triple)
-}
-
 test {
-    fn test_intel_macos_has_objects_without_foreign_descriptors() -> bool {
+    fn test_intel_macos_uses_sysv_assembly_descriptors() -> bool {
         let triple = MACOS_X86_64.as_bytes();
         let os = target_os(in triple);
-        if !same_bytes(in os, in OS_MACOS) || link_target_known(in triple) {
+        if !same_bytes(in os, in OS_MACOS) || !link_target_known(in triple) {
             return false;
         }
         match target_for(in os.as_slice(), in triple) {
-            Option::Some(_) => false,
-            Option::None => link_target_known(in MACOS_AARCH64.as_bytes()),
+            Option::Some(t) =>
+                same_bytes(in t.abi, in ABI_SYSV64)
+                    && same_bytes(in t.arch, in ARCH_X86_64)
+                    && link_target_known(in MACOS_AARCH64.as_bytes()),
+            Option::None => false,
         }
     }
 }
@@ -1084,6 +1072,14 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
             abi: text_of(ABI_DARWIN64),
             os: text_of(OS_MACOS),
             arch: text_of(ARCH_AARCH64),
+        });
+    }
+    if same_bytes(in t, MACOS_X86_64) {
+        return Option::Some(Target {
+            triple: t,
+            abi: text_of(ABI_SYSV64),
+            os: text_of(OS_MACOS),
+            arch: text_of(ARCH_X86_64),
         });
     }
     if same_bytes(in t, WINDOWS_X86_64) {
@@ -1221,16 +1217,20 @@ fn wire_layouts_match(in path: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi
     true
 }
 
-// The mounted library of the `.vasm` file at `path` for the target `triple`;
-// None for any other file.
-fn read_assembly(in path: Slice[u8], in triple: Slice[u8]) -> Option[ChunkSeq[u8]]
-    eff [Ffi[StdFs]] {
+// The mounted library of the `.vasm` file at `path` for the target `triple`,
+// with the text it was lowered from in `assembly`; None for any other file.
+fn read_assembly(
+    in path: Slice[u8],
+    in triple: Slice[u8],
+    inout assembly: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if !is_assembly_path(in path) {
         return Option::None;
     }
     let source = try_read(in path)?;
     let lowered = lower(in source.as_slice(), in triple);
     if lowered.ok && wire_layouts_match(in path, in source.as_slice()) {
+        assembly = source;
         Option::Some(lowered.library)
     } else {
         Option::None
@@ -1608,13 +1608,8 @@ fn host_target_of(in os: Slice[u8]) -> Option[Target] {
 // descriptors. OS-only requests still use the host triple.
 fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
     if !triple.is_empty() {
-        match object_target(in triple) {
-            Option::Some(t) => {
-                if t.abi.is_empty() {
-                    return Option::None;
-                }
-                return Option::Some(t);
-            },
+        match target_of(in triple) {
+            Option::Some(t) => return Option::Some(t),
             Option::None => {},
         }
     }
@@ -1654,12 +1649,14 @@ fn tier_of(handler: u8) -> u64 {
 // build on OS `os`, with their handler tiers: its mounted modules, then its
 // manifest files. An empty list when the OS has no `.vsys` target; None when a
 // directive or file does not read.
-pub fn foreign_sources(in root_dir: Slice[u8], in os: Slice[u8]) -> Option[ChunkSeq[ForeignSource]]
-    eff [Ffi[StdFs]] {
+pub fn foreign_sources(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    // The triple `.vsys` imports lower for: the host's, without `--target`.
+    in triple: Slice[u8],
+) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut discovered: Option[PackageGraph] = Option::None;
-    // No `--target`: `.vsys` imports lower for the OS's host triple.
-    let no_triple: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    foreign_inputs_with_discovery(in root_dir, in os, in no_triple.as_slice(), inout discovered)
+    foreign_inputs_with_discovery(in root_dir, in os, in triple, inout discovered)
 }
 
 pub fn foreign_inputs(
@@ -1802,9 +1799,11 @@ fn foreign_inputs_of(
         } else {
             expand_path(in pattern, in target)
         };
+        let mut assembly = ChunkSeq::new[u8]();
         guard let Option::Some(text) = read_assembly(
             in path.as_slice(),
             in target.triple.as_slice(),
+            inout assembly,
         ) else {
             return Option::None;
         };
@@ -1813,7 +1812,9 @@ fn foreign_inputs_of(
             return Option::None;
         };
         let handler = link_handler(in plain.links.as_slice(), in d.name);
-        r#out.push(foreign_source(tier_of(handler), in filled));
+        let mut imported = foreign_source(tier_of(handler), in filled);
+        imported.assembly = assembly;
+        r#out.push(sink imported);
     }
     Option::Some(r#out)
 }
@@ -1934,24 +1935,8 @@ const JIT_LIBRARY: Str = "jit: library ";
 const OBJECTS_PROVIDER: Str = " is provided by the objects of ";
 const BUILD_OBJECTS: Str = " (`[package] objects`), which only `vesper build` links; build an executable instead";
 
-const ASSEMBLY_PROVIDER: Str = " is assembly of ";
-const BUILD_ASSEMBLY: Str = " (`[package] vasm`), which only `vesper build` links; build an executable instead";
-
-fn put_assembly_refusal(
-    inout err: ChunkSeq[u8],
-    in prefix: Str,
-    in library: ChunkSeq[u8],
-    in package: ChunkSeq[u8],
-) {
-    err.extend(in prefix.as_bytes());
-    err.extend(in library.as_slice());
-    err.extend(in ASSEMBLY_PROVIDER.as_bytes());
-    err.extend(in package.as_slice());
-    err.extend(in BUILD_ASSEMBLY.as_bytes());
-}
-
-// As in host_symbols, visit the called names in order. A dependency's
-// assembly or C objects are linked only by build, never by the evaluator.
+// Object providers need a host link. Structured assembly has its own
+// checked, in-memory provider.
 fn object_error(
     in imports: Slice[StaticImport],
     in called: ChunkSeq[ChunkSeq[u8]],
@@ -1965,8 +1950,7 @@ fn object_error(
                     continue;
                 }
                 if lib.assembly {
-                    put_assembly_refusal(inout err, in JIT_LIBRARY, in name, in lib.provider);
-                    return true;
+                    continue;
                 }
                 // The last provider of a link name wins (Imports::provide_by_objects).
                 let mut k = imports.len();
@@ -1993,11 +1977,40 @@ pub fn jit_object_error(
     in graph: PackageGraph,
     in sources: ChunkSeq[ForeignSource],
     in called: ChunkSeq[ChunkSeq[u8]],
+    inout bindings: Imports,
     inout err: ChunkSeq[u8],
 ) -> bool {
     let packages = discovered_native_packages(in graph);
     let imports = static_imports(in packages.as_slice(), in sources.as_slice());
-    object_error(in imports.as_slice(), in called, inout err)
+    if object_error(in imports.as_slice(), in called, inout err) {
+        return true;
+    }
+    // Resolve in the descriptor's owning package, using the same bytes
+    // that passed the layout and contract checks.
+    for source in sources.as_slice() {
+        if source.assembly.is_empty() {
+            continue;
+        }
+        let file = assemble_file(in source.assembly.as_slice());
+        for i in 0..imports.len() {
+            if let Option::Some(item) = imports.try_get(i) {
+                if item.assembly && same_seq(in item.library, in file.library) {
+                    let root = match packages.try_get(0) {
+                        Option::Some(p) => same_seq(in item.provider, in p.name),
+                        Option::None => false,
+                    };
+                    bindings.collect(
+                        in file.assembly,
+                        in file.library.as_slice(),
+                        in item.provider.as_slice(),
+                        root,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    false
 }
 
 // Whether a package of `graph` lists `.vasm` files, whose routines an
@@ -2022,15 +2035,6 @@ pub fn graph_has_assembly(in graph: PackageGraph) -> bool {
 // exports it under EXTERN_SYMBOL_PREFIX and its name.
 pub const PLAN_BIND: Str = "bind ";
 pub const EXTERN_SYMBOL_PREFIX: Str = "__vesper_vasm__";
-const PATH_SEPARATOR: Str = "::";
-const NAME_SEPARATOR: Str = "__";
-const ESCAPED_UNDERSCORE: Str = "_1";
-const ESCAPED_HYPHEN: Str = "_2";
-const BYTE_AT_SIGN: u8 = 64;
-const BYTE_SLASH: u8 = 47;
-const BYTE_UNDERSCORE: u8 = 95;
-const BYTE_HYPHEN: u8 = 45;
-const BYTE_COLON: u8 = 58;
 
 // The functions the `.vasm` files of a program name, one a line, and the
 // link plan's lines that bind them.
@@ -2041,71 +2045,6 @@ pub struct ExternBindings {
 
 pub fn no_bindings() -> ExternBindings {
     ExternBindings { functions: ChunkSeq::new[u8](), lines: ChunkSeq::new[u8]() }
-}
-
-// Append `text` as the program writes it in a function's name.
-fn put_escaped(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
-    for i in 0..text.len() {
-        let c = text.try_get(i).unwrap_or(0);
-        if c == BYTE_UNDERSCORE {
-            r#out.extend(in ESCAPED_UNDERSCORE.as_bytes());
-        } else if c == BYTE_HYPHEN {
-            r#out.extend(in ESCAPED_HYPHEN.as_bytes());
-        } else {
-            r#out.push(c);
-        }
-    }
-}
-
-// The program's name of `self::<path>` in the package `package`: the item
-// itself in the root module of the root package, and otherwise the package's
-// scope and name, the modules and the item (@vesper/check-names-packages
-// `module_prefix`).
-fn function_name(in package: Slice[u8], root: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
-    let mut name = ChunkSeq::new[u8]();
-    let mut nested = false;
-    for i in 0..path.len() {
-        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
-            nested = true;
-        }
-    }
-    if root && !nested {
-        name.extend(in path);
-        return name;
-    }
-    let mut start: u64 = 0;
-    while start < package.len() && package.try_get(start).unwrap_or(0) == BYTE_AT_SIGN {
-        start = start +% 1;
-    }
-    let mut slash = package.len();
-    for i in start..package.len() {
-        if slash == package.len() && package.try_get(i).unwrap_or(0) == BYTE_SLASH {
-            slash = i;
-        }
-    }
-    if slash == package.len() {
-        name.extend(in NAME_SEPARATOR.as_bytes());
-        put_escaped(inout name, in package);
-    } else {
-        put_escaped(inout name, in package[start..slash]);
-        name.extend(in NAME_SEPARATOR.as_bytes());
-        put_escaped(inout name, in package[(slash +% 1)..package.len()]);
-    }
-    name.extend(in NAME_SEPARATOR.as_bytes());
-    let mut from: u64 = 0;
-    let mut i: u64 = 0;
-    while i < path.len() {
-        if path.try_get(i).unwrap_or(0) == BYTE_COLON {
-            put_escaped(inout name, in path[from..i]);
-            name.extend(in NAME_SEPARATOR.as_bytes());
-            i = i +% PATH_SEPARATOR.as_bytes().len();
-            from = i;
-        } else {
-            i = i +% 1;
-        }
-    }
-    put_escaped(inout name, in path[from..path.len()]);
-    name
 }
 
 fn read_bytes(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -2296,7 +2235,7 @@ fn plan_library(
     in called: Slice[ChunkSeq[u8]],
     provides: bool,
     inout matched: ChunkSeq[bool],
-    inout links: LinkTable,
+    inout links.{names, statics}: LinkTable,
 ) -> bool {
     guard let Option::Some(d) = scan_descriptor(in filled) else {
         return false;
@@ -2357,6 +2296,7 @@ fn link_plan(
     let mut links = LinkTable {
         names: ChunkSeq::new[ChunkSeq[u8]](),
         statics: ChunkSeq::new[bool](),
+        archives: ChunkSeq::new[u8](),
     };
     let mut used = ChunkSeq::new[bool]();
     let mut matched = ChunkSeq::new[bool]();
@@ -2367,9 +2307,11 @@ fn link_plan(
             Option::Some(package) => {
                 for vi in 0..package.vsys.len() {
                     let path = expand_path(in token(in package.vsys.as_slice(), vi), in target);
+                    let mut assembly = ChunkSeq::new[u8]();
                     let text = match read_assembly(
                         in path.as_slice(),
                         in target.triple.as_slice(),
+                        inout assembly,
                     ) {
                         Option::Some(t) => t,
                         Option::None => continue,
@@ -2396,7 +2338,6 @@ fn link_plan(
     // unless the module's `workspace_archive` says the workspace builds it.
     let modules = mounted_links(in graph);
     let mut bundled = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut archives = ChunkSeq::new[u8]();
     for mi in 0..modules.len() {
         if let Option::Some(module) = modules.try_get(mi) {
             let mut text = ChunkSeq::new[u8]();
@@ -2422,7 +2363,7 @@ fn link_plan(
                     let ok = used.try_set(module.pkg, true);
                 }
             } else if module.link == SysLinkKind::YlStatic && !module.workspace_archive {
-                put_archive_line(inout archives, in filled, in called.as_slice(), in module);
+                put_archive_line(inout links.archives, in filled, in called.as_slice(), in module);
             }
         }
     }
@@ -2439,7 +2380,7 @@ fn link_plan(
         }
         plan.push(PLAN_NEWLINE);
     }
-    plan.extend(in archives.as_slice());
+    plan.extend(in links.archives.as_slice());
     for i in 0..bundled.len() {
         if !put_object_line(inout plan, in token(in bundled.as_slice(), i), in target) {
             return plan;
@@ -2626,7 +2567,7 @@ fn export_plan_input_discovered(
     in discovery: Option[PackageGraph],
     inout reuse.{front, retained, scratch, enabled, instances, tensor_source}: ExportReuse,
 ) -> PlanInput eff [Ffi[StdFs]] {
-    guard let Option::Some(target) = object_target(in triple) else {
+    guard let Option::Some(target) = target_of(in triple) else {
         return declined(DECLINE_TARGET);
     };
     let mut root_path = ChunkSeq::new[u8]();
@@ -2668,9 +2609,11 @@ fn export_plan_input_discovered(
     }
     for vi in 0..vsys_paths.len() {
         let path = expand_path(in token(in vsys_paths.as_slice(), vi), in target);
+        let mut assembly = ChunkSeq::new[u8]();
         guard let Option::Some(text) = read_assembly(
             in path.as_slice(),
             in target.triple.as_slice(),
+            inout assembly,
         ) else {
             return declined(DECLINE_VSYS);
         };
@@ -2742,8 +2685,8 @@ fn export_plan_input_discovered(
         return declined(DECLINE_DIAGNOSTICS);
     }
     // Taken out of the record, which the rest of the function still reads.
-    let ghost_error = replace(inout front.ghost_error, Option::None);
-    if let Option::Some(detail) = ghost_error {
+    let source_error = replace(inout front.source_error, Option::None);
+    if let Option::Some(detail) = source_error {
         let mut why = declined(DECLINE_DIAGNOSTICS);
         why.bytes = detail;
         return why;
@@ -2755,6 +2698,14 @@ fn export_plan_input_discovered(
     if assembly_has_diagnostics(in front.assembly) {
         let mut why = declined(DECLINE_DIAGNOSTICS);
         why.bytes = assembly_diagnostics_text(in front.assembly);
+        return why;
+    }
+    // Validate grades before collecting runtime effects. A proved resource
+    // meter belongs in the source contract and needs no foreign handler.
+    let mut contract_error = ChunkSeq::new[u8]();
+    if !check_contracts(inout front.modules, inout contract_error) {
+        let mut why = declined(DECLINE_DIAGNOSTICS);
+        why.bytes = contract_error;
         return why;
     }
     share = share && !assembly_has_sugar_policy(in front.assembly);
@@ -2774,6 +2725,7 @@ fn export_plan_input_discovered(
     };
     // The export projection installs ABI-only declarations into its tables.
     // Shared native declarations always use the original tables.
+    cp.world.word_layout = true;
     add_box_prelude(inout cp.world, inout cp.names, inout cp.types, in front.modules.as_slice());
     add_handle_types(inout cp.world, inout cp.names, in imports.as_slice());
     // The root module's public names (not qualified), as collected symbols.
@@ -3363,4 +3315,6 @@ test {
 struct LinkTable {
     names: ChunkSeq[ChunkSeq[u8]],
     statics: ChunkSeq[bool],
+    // Prebuilt archives follow the sorted library entries in the plan.
+    archives: ChunkSeq[u8],
 }

@@ -14,6 +14,7 @@ const RW_WRITER_ACTIVE: u32 = 1;
 const RW_WRITERS_WAITING: u32 = 2;
 const RW_READERS_WAITING: u32 = 4;
 const RW_CLEAR_WRITER_ACTIVE: u32 = 4294967294;
+const RW_CLEAR_WRITERS_WAITING: u32 = 4294967293;
 const RW_CLEAR_WRITER_AND_WRITERS_WAITING: u32 = 4294967292;
 const RW_CLEAR_WRITER_AND_READERS_WAITING: u32 = 4294967290;
 const RW_READER_UNIT: u32 = 8;
@@ -37,6 +38,10 @@ pub struct RawRwLock {
     state: Atomic[u32],
     reader_key: u64,
     writer_key: u64,
+    // Writers that are asleep or about to sleep. `RW_WRITERS_WAITING` alone
+    // does not say that one is: a writer that has slept leaves it set for
+    // others that may not exist.
+    sleeping_writers: Atomic[u32],
 }
 
 impl RawRwLock {
@@ -47,6 +52,7 @@ impl RawRwLock {
             state: Atomic::new(RW_UNLOCKED),
             reader_key: r_key,
             writer_key: w_key,
+            sleeping_writers: Atomic::new(0u32),
         }
     }
 
@@ -55,6 +61,7 @@ impl RawRwLock {
             state: Atomic::new(RW_UNLOCKED),
             reader_key,
             writer_key,
+            sleeping_writers: Atomic::new(0u32),
         }
     }
 
@@ -132,14 +139,51 @@ impl RawRwLock {
         }
     }
 
-    // Release shared read access. If this was the last active reader and a writer
-    // is waiting, wakes one writer.
+    // Release shared read access. If this was the last active reader and the
+    // lock is marked as wanted by writers, wakes a sleeping writer, or clears
+    // the mark and wakes the readers when no writer sleeps.
     pub fn unlock_read(in self, sink ticket: ReadTicket) eff [Park] {
         let ReadTicket { key: _ } = ticket;
         let prev = self.state.fetch_sub(RW_READER_UNIT, MemoryOrder::SeqCst);
         let remaining_readers = wrapping_sub(prev, RW_READER_UNIT) & RW_READER_COUNT_MASK;
         if remaining_readers == 0 && (prev & RW_WRITERS_WAITING) != 0 {
+            if self.sleeping_writers.load(MemoryOrder::SeqCst) != 0 {
+                let _ = Park::wake_one(self.writer_key);
+            } else {
+                self.clear_writers_mark();
+            }
+        }
+    }
+
+    // Clear `RW_WRITERS_WAITING` from a free lock that no writer sleeps on.
+    // A lock that is held again is left alone: its release does this.
+    fn clear_writers_mark(in self) eff [Park] {
+        let mut s = self.state.load(MemoryOrder::Relaxed);
+        loop {
+            if (s & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) != 0 {
+                return;
+            }
+            let next = s & RW_CLEAR_WRITERS_WAITING;
+            match self.state.compare_exchange(s, next, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
+                Result::Ok(_) => {
+                    self.wake_after_release(true, (s & RW_READERS_WAITING) != 0);
+                    return;
+                },
+                Result::Err(prev) => {
+                    s = prev;
+                },
+            }
+        }
+    }
+
+    // Wake whom a release leaves able to run: a sleeping writer first, else the
+    // readers. A writer counts itself before its last look at the state, so one
+    // that is not counted here sees the release and does not sleep on it.
+    fn wake_after_release(in self, writers_marked: bool, readers_marked: bool) eff [Park] {
+        if writers_marked && self.sleeping_writers.load(MemoryOrder::SeqCst) != 0 {
             let _ = Park::wake_one(self.writer_key);
+        } else if readers_marked {
+            let _ = Park::wake_all(self.reader_key);
         }
     }
 
@@ -190,6 +234,7 @@ impl RawRwLock {
             if (current & (RW_WRITER_ACTIVE | RW_READER_COUNT_MASK)) == 0 {
                 continue;
             }
+            let _ = self.sleeping_writers.fetch_add(1u32, MemoryOrder::SeqCst);
             let marked = current | RW_WRITERS_WAITING;
             if current != marked {
                 let _ = self.state
@@ -203,12 +248,13 @@ impl RawRwLock {
                 queued = RW_WRITERS_WAITING;
                 spins = 0;
             }
+            let _ = self.sleeping_writers.fetch_sub(1u32, MemoryOrder::SeqCst);
         }
     }
 
     // Release exclusive write access. With no writer waiting, clears
-    // `RW_READERS_WAITING` and wakes all waiting readers. Otherwise wakes one
-    // writer, and wakes the readers too if no writer was parked.
+    // `RW_READERS_WAITING` and wakes all waiting readers. Otherwise wakes a
+    // sleeping writer, or the waiting readers when no writer sleeps.
     pub fn unlock_write(in self, sink ticket: WriteTicket) eff [Park] {
         let WriteTicket { key: _ } = ticket;
         let mut s = self.state.load(MemoryOrder::Relaxed);
@@ -222,13 +268,7 @@ impl RawRwLock {
             };
             match self.state.compare_exchange(s, next, MemoryOrder::SeqCst, MemoryOrder::Relaxed) {
                 Result::Ok(_) => {
-                    let mut woke = false;
-                    if writers_waiting {
-                        woke = Park::wake_one(self.writer_key) != 0;
-                    }
-                    if !woke && readers_waiting {
-                        let _ = Park::wake_all(self.reader_key);
-                    }
+                    self.wake_after_release(writers_waiting, readers_waiting);
                     return;
                 },
                 Result::Err(prev) => {
@@ -380,6 +420,43 @@ test {
             }
         );
         ok
+    }
+
+    // A writer that has slept and then downgrades leaves the lock marked as
+    // wanted by writers, with none asleep.
+    fn test_rwlock_last_reader_clears_a_mark_no_writer_holds_up() -> bool {
+        let (ok, stats) = run_with_sim_park(
+            || {
+                let rw = RawRwLock::new();
+                let w = rw.acquire_write();
+                let _ = rw.state.fetch_add(RW_WRITERS_WAITING, MemoryOrder::SeqCst);
+                let r = rw.downgrade(sink w);
+                rw.unlock_read(sink r);
+                match rw.try_acquire_read() {
+                    Option::Some(again) => {
+                        rw.unlock_read(sink again);
+                        true
+                    },
+                    Option::None => false,
+                }
+            }
+        );
+        ok && stats.wake_ones == 0
+    }
+
+    fn test_rwlock_write_release_wakes_readers_when_no_writer_sleeps() -> bool {
+        let (_, stats) = run_with_sim_park(
+            || {
+                let rw = RawRwLock::new();
+                let w = rw.acquire_write();
+                let _ = rw.state.fetch_add(
+                    RW_WRITERS_WAITING | RW_READERS_WAITING,
+                    MemoryOrder::SeqCst,
+                );
+                rw.unlock_write(sink w);
+            }
+        );
+        stats.wake_ones == 0 && stats.wake_alls == 1
     }
 
     fn test_rwlock_typed_read_write() -> bool {

@@ -1,0 +1,293 @@
+//! Region-owned heap cells. A box of plain data needs a single free.
+//! An owned string needs a buffer release. Copy values and buffers
+//! already backed by this frame never enter the list.
+use @vesper/check-data::util::{add, inc};
+use @vesper/native-backend::scalar::{
+    ADD,
+    AND,
+    BLOCK_LABEL,
+    BLOCK_RETURN,
+    BRANCH_BLOCK,
+    CALL_ARGUMENT,
+    CALL_VOID,
+    COMPARE,
+    COMPARE_IMMEDIATE,
+    CONSTANT,
+    EQUAL,
+    JUMP_LABEL,
+    LOAD,
+    NOT_EQUAL,
+    NO_VALUE,
+    SELECT,
+    STACK_ADDRESS,
+    STACK_LOAD,
+    STACK_SLOT,
+    STACK_STORE_QWORD,
+    SUB,
+    WINDOWS_ABI,
+};
+use @vesper/native-backend::x86_64::QWORD_BITS;
+use self::abi::ScalarKind;
+use self::borrowed_bytes::append_record;
+use self::call_abi::CallArguments;
+use self::call_graph::{CallGraph, NativeImport};
+use self::native::{Function, HOME_BYTES, HOME_SLOT};
+use self::region::{MAX_LEXICAL_STORAGE_BYTES, REGION_WORD_BYTES, RegionPlan};
+use self::region_collections::{SEQ_MAX_RECORDS, SEQ_PAYLOAD_OFFSET};
+
+pub const DRAIN_NAME: Str = "$vesper$region_drain";
+pub const DRAIN_TEXT_NAME: Str = "$vesper$region_drain_text";
+// Both a heap cell and a region slot are at least word aligned.
+const STRING_HEADER_TAG: u64 = 1;
+const PREVIOUS: u64 = 0;
+const PAYLOAD: u64 = PREVIOUS + HOME_BYTES;
+const NODE_BYTES: u64 = PAYLOAD + HOME_BYTES;
+
+pub struct RegionDrops {
+    sites: ChunkSeq[u64],
+    text: bool,
+    head: u64,
+    drain: u64,
+    mapped_bytes: u64,
+}
+
+impl RegionDrops {
+    pub fn empty() -> RegionDrops {
+        RegionDrops {
+            sites: ChunkSeq::new[u64](),
+            text: false,
+            head: NO_VALUE,
+            drain: NO_VALUE,
+            mapped_bytes: 0,
+        }
+    }
+
+    // Each successful box costs at least a word and one record. One
+    // further node owns the sink during a failing capacity check.
+    fn node_bytes(in self, in region: RegionPlan) -> u64 {
+        if self.sites.is_empty() {
+            return 0;
+        }
+        if !region.shared && !region.sequences {
+            return self.sites.len() *% NODE_BYTES;
+        }
+        let capacity = if region.external || region.sequences {
+            region.scope.capacity
+        } else {
+            region.bytes -% SEQ_PAYLOAD_OFFSET
+        };
+        let words = capacity / REGION_WORD_BYTES;
+        let count = if words < SEQ_MAX_RECORDS {
+            words
+        } else {
+            SEQ_MAX_RECORDS
+        };
+        inc(count) *% NODE_BYTES
+    }
+
+    // Keep the list next to the payload in large reservations. It is
+    // compiler metadata and never contributes to the language's used().
+    pub fn place_nodes(inout self, inout region: RegionPlan) {
+        if (region.shared || region.sequences)
+            && !self.sites.is_empty()
+            && (region.external
+                || add(region.bytes, self.node_bytes(in region)) > MAX_LEXICAL_STORAGE_BYTES)
+        {
+            region.external = true;
+            region.bytes = region.header_bytes();
+            self.mapped_bytes = self.node_bytes(in region);
+        }
+    }
+
+    // The static timeline proves that no site can run a second time
+    // with its previous allocation still live. A loop must restore its
+    // incoming stack before the back edge.
+    pub fn reserve(inout self, start: u64, in region: RegionPlan) -> u64 {
+        if self.sites.is_empty() {
+            return start;
+        }
+        self.head = start;
+        let local = self.node_bytes(in region) -% self.mapped_bytes;
+        add(add(start, HOME_BYTES), local)
+    }
+
+    fn index(in self, instruction: u64) -> u64 {
+        for i in 0..self.sites.len() {
+            if self.sites.try_get(i) == Option::Some(instruction) {
+                return i;
+            }
+        }
+        NO_VALUE
+    }
+
+    fn home(in self, instruction: u64) -> u64 {
+        let index = self.index(instruction);
+        if index == NO_VALUE {
+            NO_VALUE
+        } else {
+            add(add(self.head, HOME_BYTES), index *% NODE_BYTES)
+        }
+    }
+}
+
+impl Function {
+    pub fn initialize_region_drops(inout self, inout graph.{imports, pending}: CallGraph) {
+        if self.drops.head != NO_VALUE {
+            let helper = if self.drops.text {
+                NativeImport::RegionDrainText
+            } else {
+                NativeImport::RegionDrain
+            };
+            self.drops.drain = graph.discover_import(helper);
+            let zero = self.record(CONSTANT, 0, 0, 0);
+            self.store_cell(zero, self.drops.head, ScalarKind::U64);
+        }
+    }
+
+    pub fn own_region_text(inout self, instruction: u64, header: u64) -> bool {
+        let tag = self.record(CONSTANT, STRING_HEADER_TAG, 0, 0);
+        let payload = self.record(ADD, header, tag, QWORD_BITS);
+        self.own_region_cell(instruction, payload)
+    }
+
+    // A failing reservation owns the source. After the move the same
+    // node follows the header to its stable address in the region.
+    pub fn move_region_text(inout self, address: u64) {
+        let node = self.load_cell(self.drops.head, ScalarKind::U64);
+        let tag = self.record(CONSTANT, STRING_HEADER_TAG, 0, 0);
+        let moved = self.record(ADD, address, tag, QWORD_BITS);
+        self.store_addressed(node, moved, ScalarKind::U64, PAYLOAD);
+    }
+
+    pub fn own_region_cell(inout self, instruction: u64, payload: u64) -> bool {
+        let home = self.drops.home(instruction);
+        if home == NO_VALUE || payload == NO_VALUE {
+            return false;
+        }
+        let previous = self.load_cell(self.drops.head, ScalarKind::U64);
+        let node = if self.region.shared || self.region.sequences {
+            let base = if self.drops.mapped_bytes != 0 {
+                let mapping = self.load_cell(self.region_home, ScalarKind::U64);
+                let end = self.mapped_nodes_offset();
+                let offset = self.record(CONSTANT, end, 0, 0);
+                self.record(ADD, mapping, offset, QWORD_BITS)
+            } else {
+                self.record(STACK_ADDRESS, HOME_SLOT, add(self.drops.head, HOME_BYTES), 0)
+            };
+            let first = self.record(COMPARE_IMMEDIATE, previous, 0, EQUAL);
+            let stride = self.record(CONSTANT, NODE_BYTES, 0, 0);
+            let next = self.record(ADD, previous, stride, QWORD_BITS);
+            self.record(SELECT, first, base, next)
+        } else {
+            self.record(STACK_ADDRESS, HOME_SLOT, home, 0)
+        };
+        self.store_addressed(node, previous, ScalarKind::U64, PREVIOUS);
+        self.store_addressed(node, payload, ScalarKind::U64, PAYLOAD);
+        self.store_cell(node, self.drops.head, ScalarKind::U64);
+        true
+    }
+
+    pub fn drain_region(inout self) -> bool {
+        if self.drops.drain == NO_VALUE {
+            return true;
+        }
+        let empty = self.record(CONSTANT, 0, 0, 0);
+        self.drain_region_to(empty)
+    }
+
+    pub fn drain_region_to(inout self, stop: u64) -> bool {
+        let mut args = CallArguments::new();
+        let head = self.load_cell(self.drops.head, ScalarKind::U64);
+        args.push(head, 0, inout self);
+        args.push(stop, 0, inout self);
+        let target = self.drops.drain;
+        let after = args.call(target, ScalarKind::U64, false, inout self);
+        if after == NO_VALUE {
+            return false;
+        }
+        self.store_cell(after, self.drops.head, ScalarKind::U64);
+        true
+    }
+}
+
+const HEAD: u64 = 0;
+const STOP: u64 = 1;
+const PARAMETERS: u64 = 2;
+const HEAD_CELL: u64 = 0;
+const STOP_CELL: u64 = HEAD_CELL + HOME_BYTES;
+const FRAME_BYTES: u64 = STOP_CELL + HOME_BYTES;
+const ENTRY: u64 = 0;
+const TEST: u64 = 1;
+const RELEASE: u64 = 2;
+const DONE: u64 = 3;
+const RELEASE_TEXT: u64 = 4;
+const RELEASE_BOX: u64 = 5;
+const SCALAR_RETURN: u64 = 1;
+
+fn emit(inout words: ChunkSeq[u64], op: u64, a: u64, b: u64, extra: u64) -> u64 {
+    append_record(inout words, PARAMETERS, op, a, b, extra)
+}
+
+fn load(inout words: ChunkSeq[u64], offset: u64) -> u64 {
+    emit(inout words, STACK_LOAD, HOME_SLOT, offset, QWORD_BITS)
+}
+
+fn release_node(inout words: ChunkSeq[u64], target: u64, text: bool) {
+    let node = load(inout words, HEAD_CELL);
+    let payload = emit(inout words, LOAD, node, PAYLOAD, QWORD_BITS);
+    let previous = emit(inout words, LOAD, node, PREVIOUS, QWORD_BITS);
+    let _ = emit(inout words, STACK_STORE_QWORD, previous, HOME_SLOT, HEAD_CELL);
+    let address = if text {
+        let tag = emit(inout words, CONSTANT, STRING_HEADER_TAG, 0, 0);
+        emit(inout words, SUB, payload, tag, QWORD_BITS)
+    } else {
+        payload
+    };
+    let _ = emit(inout words, CALL_ARGUMENT, address, 0, 0);
+    let _ = emit(inout words, CALL_VOID, target, 1, 0);
+    let _ = emit(inout words, JUMP_LABEL, TEST, 0, 0);
+}
+
+// Drain the actual dynamic order of pushes, independent of branch layout.
+// Keep the stop node and omit the text dependency on the box-only path.
+pub fn drain_words(
+    windows: bool,
+    text: bool,
+    inout graph.{imports, pending}: CallGraph,
+) -> ChunkSeq[u64] {
+    let release = graph.discover_import(NativeImport::Free);
+    let mut words = ChunkSeq::new[u64]();
+    words.push(PARAMETERS | (if windows { WINDOWS_ABI } else { 0 }));
+    words.push(NO_VALUE);
+    let _ = emit(inout words, STACK_SLOT, FRAME_BYTES, HOME_BYTES, 0);
+    let _ = emit(inout words, BLOCK_LABEL, ENTRY, inc(HOME_SLOT), SCALAR_RETURN);
+    let _ = emit(inout words, STACK_STORE_QWORD, HEAD, HOME_SLOT, HEAD_CELL);
+    let _ = emit(inout words, STACK_STORE_QWORD, STOP, HOME_SLOT, STOP_CELL);
+    let _ = emit(inout words, JUMP_LABEL, TEST, 0, 0);
+
+    let _ = emit(inout words, BLOCK_LABEL, TEST, 0, SCALAR_RETURN);
+    let head = load(inout words, HEAD_CELL);
+    let stop = load(inout words, STOP_CELL);
+    let more = emit(inout words, COMPARE, head, stop, NOT_EQUAL);
+    let _ = emit(inout words, BRANCH_BLOCK, more, DONE, 0);
+    let _ = emit(inout words, JUMP_LABEL, RELEASE, 0, 0);
+
+    let _ = emit(inout words, BLOCK_LABEL, RELEASE, 0, SCALAR_RETURN);
+    if text {
+        let node = load(inout words, HEAD_CELL);
+        let payload = emit(inout words, LOAD, node, PAYLOAD, QWORD_BITS);
+        let tag = emit(inout words, CONSTANT, STRING_HEADER_TAG, 0, 0);
+        let is_text = emit(inout words, AND, payload, tag, QWORD_BITS);
+        let _ = emit(inout words, BRANCH_BLOCK, is_text, RELEASE_BOX, 0);
+        let _ = emit(inout words, JUMP_LABEL, RELEASE_TEXT, 0, 0);
+        let _ = emit(inout words, BLOCK_LABEL, RELEASE_TEXT, 0, SCALAR_RETURN);
+        release_node(inout words, graph.discover_import(NativeImport::StrRelease), true);
+        let _ = emit(inout words, BLOCK_LABEL, RELEASE_BOX, 0, SCALAR_RETURN);
+    }
+    release_node(inout words, release, false);
+
+    let _ = emit(inout words, BLOCK_LABEL, DONE, 0, SCALAR_RETURN);
+    let after = load(inout words, HEAD_CELL);
+    let _ = emit(inout words, BLOCK_RETURN, after, 0, 0);
+    words
+}

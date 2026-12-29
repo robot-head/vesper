@@ -47,16 +47,18 @@ fails the run when the environment requires no reviewer.
   run fails it. GitHub fails a run that waits 30 days.
 - Merging without CI takes the administrator bypass of the `main` ruleset
   (`gh pr merge --admin`).
-- A newer push to a pull request cancels its waiting runs. On main, a waiting
-  run holds its workflow's concurrency group, where there is one, so later
-  runs queue behind it; cancel it to test a newer commit.
+- A newer push to a pull request cancels its waiting runs. A newer scheduled
+  Linux checks run on main replaces one still waiting for approval, and an
+  approved run is left to finish. In the other workflows a waiting run on main
+  holds the concurrency group, where there is one, so later runs queue behind
+  it; cancel it to test a newer commit.
 - `CI gate` needs no approval, because it only reports. Release validation,
   which is dispatched by hand, asks for approval where it calls Platforms.
 
 ## Linux checks
 
-Each job runs on an `ubuntu-24.04` runner (4 vCPUs, 16 GB). Its first steps
-are the merge gate, then `.github/actions/linux-check`, which runs
+Each test job runs on an `ubuntu-24.04` runner (4 vCPUs, 16 GB). After the
+merge gate, each job uses `.github/actions/linux-check`, which runs
 `aspect ci prepare-runner` (frees about 30 GB of disk and adds a large swap
 file, so a test that peaks past 11 GiB pages instead of being killed) and
 `aspect ci reclaim-disk`. Bazel uses `--config=gha`: local tests share 4 CPUs
@@ -65,12 +67,12 @@ and 11,264 MiB, and nothing executes remotely. A job may run 6 hours.
 | Job | What it runs |
 | --- | --- |
 | Test all targets | Build-file sync check, Cranelift dependency checks, `aspect ci check-sh7-compiler`, and every Bazel test except the tags the other jobs own |
-| Self-host differentials | Tests tagged `self_host` |
 | Stage 2 gate tests | `aspect ci tests wasm-probes`, `aspect acceptance test-wasm-probes`, `aspect acceptance test-stage2-fixed-point`, `aspect acceptance test-stage2-runner --seed` and `aspect acceptance test-native-objects` |
 | Hybrid driver tests | Tests tagged `hybrid_tests` |
 | Lean replay | `aspect ci check-lean-models`, the source receipt export, `aspect ci test-certificate-replay`, and half of `aspect ci test-lean-replay` |
 | Lean replay 2 | The other half of `aspect ci test-lean-replay` |
-| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; then it starts Platforms for the pull request |
+| Native and acceptance scripts | The acceptance tasks (`aspect acceptance test-*`), the certificate line budget and `aspect ci verify-native-source`; a failed check does not skip the ones after it |
+| Dispatch native checks | Starts Platforms for a same-repository pull request after acceptance passes |
 
 The test jobs run `aspect ci bazel-tests` with `--test_summary=short`, which
 prints each target's time; split a job when it nears the limit.
@@ -81,12 +83,16 @@ run.
 
 ### The merge gate
 
-`.github/actions/merge-gate` (`aspect ci merge-gate`) is the first step of
-every job that runs on pull requests. A pull request that cannot merge yet
-gets no CI: when its base is not `main`, its branch carries another open pull
-request's commits, or it conflicts with `main`, the gate cancels every Actions
-run for that push and fails with the reason. Push again once the parent has
-merged.
+After approval each pull request workflow calls `.github/workflows/merge-gate.yml`
+once. The gate runs `.github/actions/merge-gate` from `main` and fetches the
+pull request commit for comparison. It cancels the runs for that commit and
+reports the reason if the base differs from `main`, the branch carries
+another open pull request's commits, or it conflicts with `main`.
+
+Only the merge gate and the separate Platforms dispatch job have
+`actions: write`. The build and test jobs wait for the gate and have
+read-only Actions access. External actions and reusable workflows use full
+commit SHAs, checked by `aspect ci check-automation-policy`.
 
 The gate also rejects a pull request that changes the generated
 `docs/maintenance/rust-census.md` together with anything else. Status changes
@@ -102,16 +108,16 @@ merge base with `origin/main`. The job's tag filters still apply. A job with
 nothing affected passes without running Bazel, and so does one whose selection
 holds no test it runs.
 
-The whole job runs instead:
+The job runs its full set of tests in the following cases.
 
-- on main and scheduled runs;
-- when a commit message on the branch has `[ci full]`;
-- when the branch changes something every target can see: `MODULE.bazel`, a
-  `.bazelrc`, any `.bzl` file, `tools/bazel/`, a `Cargo.toml` or `Cargo.lock`,
-  `linux-checks.yml`, `lean-toolchain`, or the runner's own tasks
-  (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`);
-- when the selection cannot be worked out: no merge base, a failed query, or
-  a changed BUILD file whose package does not load.
+- The workflow runs on main or on a schedule.
+- A commit message on the branch has `[ci full]`.
+- The branch changes shared inputs such as `MODULE.bazel`,
+  `bootstrap/compiler.json`, a `.bazelrc`, any `.bzl` file, `tools/bazel/`,
+  a `Cargo.toml` or `Cargo.lock`, `linux-checks.yml`, `lean-toolchain`, or
+  the runner's own tasks (`_EVERYTHING_FILES` in `.aspect/affected-tests.axl`).
+- The selector cannot find a merge base, a query fails, or Bazel cannot
+  load the package of a changed BUILD file.
 
 A changed BUILD file, or a deleted file, starts the query from every rule of
 its package. A test that reads a file outside its Bazel inputs is invisible to
@@ -137,10 +143,12 @@ inputs, tag it `lean_replay` only if those inputs are in the scope list.
 
 Platforms runs on pushes to main, nightly, on merge queue groups and by
 dispatch. Pull requests do not trigger it directly: once
-`Native and acceptance scripts` passes and no other Linux job has failed, that
-job dispatches Platforms on the branch with `pull_request` set, and the macOS
-and Windows jobs report on the pull request head. Never start Platforms by
-hand (`AGENTS.md`); leave hand dispatches to a maintainer.
+`Native and acceptance scripts` passes and no other Linux job has failed,
+`Dispatch native checks` starts Platforms on the branch with `pull_request` set, and the macOS
+and Windows jobs report on the pull request head. When another Linux job has
+failed, or GitHub refuses the dispatch, `Dispatch native checks` fails too, so
+rerunning the failed jobs starts Platforms. Never start Platforms by hand
+(`AGENTS.md`); leave hand dispatches to a maintainer.
 
 | Job | What it does |
 | --- | --- |
@@ -196,12 +204,27 @@ request, and posts `CI gate` on the commit:
   `pull_request` or `push` event, and for Platforms runs dispatched for it.
   Only the newest run of each workflow counts, so a rerun replaces a cancelled
   run.
+- For a pull request of this repository that ran Linux checks, it stays pending
+  until Platforms has started. A pull request from a fork starts none.
 - It fails as soon as any of them fails, stays pending while any is
   unfinished, waiting for approval or skipped as a whole (Linux checks on a
   draft), and passes when all have passed. Its description names the checks it
   is waiting for or that failed.
 
+The runs of a pull request use its own copy of the workflows, so the gate,
+which runs from main, adds two rules:
+
+- A pull request from a fork that changes `.github/` or `.aspect/` stays
+  pending. A maintainer reads the change, then merges with the administrator
+  bypass or opens a pull request with the same commits from a branch of this
+  repository.
+- A pull request that changes the Stage 2 seed waits for a `Stage 2 seed`
+  status on its newest commit. Start the `Stage 2 seed` workflow on main with
+  that SHA: main's seed must build the new one from the commit's sources
+  ([Refreshing the seed](../bootstrap/stage2-seed/README.md#refreshing-the-seed)).
+
 `workflow_run` in `ci-gate.yml` must name every workflow it follows. Add a new
 workflow with a `pull_request` or `push` trigger to that list;
 `aspect ci tests workflows` fails until you do. Release validation requires
-`CI gate` on the candidate SHA.
+`CI gate` on the candidate SHA and a passing scheduled Linux checks run at
+that SHA.

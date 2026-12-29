@@ -1,9 +1,13 @@
 // The options of `vesper test`, from the NUL-terminated arguments
 // @vesper/cli-engine-commands validated (src/test_runner.rs `parse_args`).
 
-use @vesper/cli-commands::TEST_DECLINE_WHY_OPTION;
+use @vesper/cli-commands::{TEST_DECLINE_WHY_OPTION, TEST_FAIL_NOT_RUN_OPTION};
+use @vesper/driver-front::GENERATED_MODULE_OPTION;
+use @vesper/driver-front::load::{GENERATED_OVERLAY_PREFIX, SourceOverlay};
 const NUL: u8 = 0;
 const DASH: u8 = 45;
+// What ends the module path inside the value of `GENERATED_MODULE_OPTION`.
+const LINE_FEED: u8 = 10;
 const UNDERSCORE: u8 = 95;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
@@ -26,6 +30,8 @@ pub struct Options {
     pub fuel: u64,
     pub doc: bool,
     pub mutate: bool,
+    // A test that did not run fails the run.
+    pub fail_not_run: bool,
     pub max_mutants: u64,
     pub mutant_offset: u64,
     // The verdict cache directory @vesper/cli-engine-commands appended: empty
@@ -36,6 +42,9 @@ pub struct Options {
     pub unsupported: bool,
     // Say why the engine declines (`TEST_DECLINE_WHY_OPTION`).
     pub explain: bool,
+    // The modules a package's `[[codegen]]` steps generated, mounted over the
+    // package the tests load.
+    pub generated: ChunkSeq[SourceOverlay],
 }
 
 fn same(in bytes: Slice[u8], in text: Str) -> bool {
@@ -115,11 +124,13 @@ pub fn parse_options(in packed: Slice[u8]) -> Options {
         fuel: DEFAULT_FUEL,
         doc: false,
         mutate: false,
+        fail_not_run: false,
         max_mutants: DEFAULT_MAX_MUTANTS,
         mutant_offset: 0,
         cache_dir: ChunkSeq::new[u8](),
         unsupported: false,
         explain: false,
+        generated: ChunkSeq::new[SourceOverlay](),
     };
     let mut at: u64 = 0;
     loop {
@@ -150,6 +161,8 @@ pub fn parse_options(in packed: Slice[u8]) -> Options {
             o.doc = true;
         } else if same(in text, in "--mutate") {
             o.mutate = true;
+        } else if same(in text, in TEST_FAIL_NOT_RUN_OPTION) {
+            o.fail_not_run = true;
         } else if same(in text, in "--filter") {
             o.has_filter = true;
             o.filter.extend(in value);
@@ -166,6 +179,9 @@ pub fn parse_options(in packed: Slice[u8]) -> Options {
         } else if same(in text, in "--cache-dir") {
             o.cache_dir.extend(in value);
             consumed = value_end;
+        } else if same(in text, in GENERATED_MODULE_OPTION) {
+            add_generated(inout o.generated, in value);
+            consumed = value_end;
         } else if same(in text, in "--no-cache") || same(in text, in "--no-opt") {} else if same(
             in text,
             in "--engines",
@@ -179,5 +195,28 @@ pub fn parse_options(in packed: Slice[u8]) -> Options {
         }
         at = consumed +% 1;
     }
+    // A verdict is kept under the source of the file under test, which does
+    // not cover the generated modules it calls.
+    if !o.generated.is_empty() {
+        o.cache_dir = ChunkSeq::new[u8]();
+    }
     o
+}
+
+// The overlay of the generated module in `value`: its path, a line feed and
+// its source.
+fn add_generated(inout generated: ChunkSeq[SourceOverlay], in value: Slice[u8]) {
+    let mut end: u64 = 0;
+    while end < value.len() && value.try_get(end).unwrap_or(0) != LINE_FEED {
+        end = end +% 1;
+    }
+    if end == value.len() {
+        return;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in GENERATED_OVERLAY_PREFIX.as_bytes());
+    path.extend(in value[0..end]);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in value[(end +% 1)..value.len()]);
+    generated.push(SourceOverlay { path, text });
 }

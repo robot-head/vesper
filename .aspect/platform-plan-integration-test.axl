@@ -6,7 +6,7 @@ load("./lib/task-fixture.axl", "contains", "equal", "fixture_workspace", "invoke
 _CATALOG = "/scripts/ci/platform_test_profiles.json"
 
 def _test(ctx):
-    workspace = fixture_workspace(ctx, "vesper-platform-plan-test-")
+    workspace = fixture_workspace(ctx, "vesper-platform-plan-test-", ["platform-plan.axl"])
     root, cwd = workspace.root, workspace.cwd
 
     def git(argv):
@@ -18,40 +18,16 @@ def _test(ctx):
     git(["init", "-q", "-b", "main"])
     for key, value in {"user.name": "Fixture", "user.email": "fixture@example.invalid", "commit.gpgsign": "false"}.items():
         git(["config", key, value])
-    good = {"package": "vesper", "target": "suite", "bazel": "//:test/suite", "group": "proof",
-            "source": "tests/suite.rs", "skip_tests": ["slow"]}
-    policy = {
-        "version": 1, "shared_paths": ["Cargo.*"], "host_independent_paths": ["lean/**"],
-        "groups": {"frontend": {"paths": ["src/native*"]}, "proof": {"paths": ["lean/**"]}},
-        "deferred_targets": [good],
-    }
-    source = root + "/tests/suite.rs"
+    policy = {"version": 2, "host_independent_paths": ["lean/**"]}
     write_fixture(ctx, root + _CATALOG, json.encode(policy))
-    write_fixture(ctx, source, "#[test]\n#[cfg(unix)]\nfn slow() {}\n#[test]\nfn fast() {}\n")
-    git(["add", "scripts", "tests"])
+    git(["add", "scripts"])
     git(["commit", "-qm", "base"])
     base = git(["rev-parse", "HEAD"])
-    command = ["ci", "platform-test-plan", "--", "plan"]
-    empty = json.decode(run(command + ["--profile=pr", "--base", base, "--head", base]).stdout)
-    equal((empty["groups"], empty["changed_paths"]), ([], []))
-    branch_path = "src/native part λ\nodd.rs"
     git(["switch", "-qc", "feature"])
-    write_fixture(ctx, root + "/" + branch_path, "fixture\n")
+    write_fixture(ctx, root + "/src/native part λ\nodd.rs", "fixture\n")
     git(["add", "src"])
     git(["commit", "-qm", "feature"])
     feature = git(["rev-parse", "HEAD"])
-    body = json.decode(run(command + ["--profile", "pr", "--head", feature, "--base", base]).stdout)
-    equal(body, {"profile": "pr", "groups": ["frontend"], "sha": feature,
-                 "reason": "groups selected from changed paths", "changed_paths": [branch_path]})
-    for unavailable in ["", "f" * 40, "bad-ref"]:
-        result = json.decode(run(command + ["--profile", "pr", "--head", feature, "--base", unavailable]).stdout)
-        equal(result["groups"], ["frontend", "proof"])
-        equal(result["reason"], "base unavailable; full coverage selected")
-    full = command + ["--profile", "full", "--head"]
-    for invalid, message in [("HEAD", "full 40-hex SHA"), ("f" * 40, "commit unavailable"), (base, "checked-out commit")]:
-        contains(message, run(full + [invalid], 2).stderr)
-    run(command + ["--profile", "quick", "--head", feature], 2)
-    run(full, 2)
     verify_dispatch = ["ci", "verify-platform-dispatch"]
     verify_checkout = ["ci", "verify-platform-checkout"]
     run(verify_dispatch, env = {"PR_HEAD": feature})
@@ -67,13 +43,17 @@ def _test(ctx):
     output_file, output_dir = root + "/github output", root + "/runner temp"
     write_fixture(ctx, output_file, "earlier=preserved\n")
     workflow = ["ci", "plan-platform-workflow"]
-    env = {"GITHUB_OUTPUT": output_file, "RUNNER_TEMP": output_dir, "REQUESTED_PROFILE": "pr", "BASE_SHA": base}
+    env = {"GITHUB_OUTPUT": output_file, "RUNNER_TEMP": output_dir, "REQUESTED_PROFILE": "pr"}
     result = json.decode(run(workflow, env = env).stdout)
+    equal(result, {"profile": "pr", "sha": head, "native": "all"})
     equal(result, json.decode(ctx.std.fs.read_to_string(output_dir + "/platform-plan.json")))
-    equal(result["sha"], head)
-    equal(ctx.std.fs.read_to_string(output_file), 'earlier=preserved\nprofile=pr\ngroups=["frontend"]\nsha=' + head + "\nnative=all\n")
+    equal(ctx.std.fs.read_to_string(output_file), "earlier=preserved\nprofile=pr\nsha=" + head + "\nnative=all\n")
+    # A pull request that changes a path the native jobs build runs them.
+    write_fixture(ctx, output_file, "")
+    run(workflow, env = dict(env, PULL_REQUEST = "1"))
+    equal(ctx.std.fs.read_to_string(output_file), "profile=pr\nsha=" + head + "\nnative=all\n")
     run(workflow, 2, dict(env, GITHUB_OUTPUT = ""))
-
+    contains("unknown platform test profile", run(workflow, 2, dict(env, REQUESTED_PROFILE = "quick")).stderr)
     # A pull request that changes only host-independent paths skips macOS and Windows.
     git(["switch", "-qc", "lean-only"])
     write_fixture(ctx, root + "/lean/Only.lean", "-- model\n")
@@ -83,17 +63,9 @@ def _test(ctx):
     git(["merge", "--no-ff", "-qm", "lean test merge", "lean-only"])
     lean_head = git(["rev-parse", "HEAD"])
     write_fixture(ctx, output_file, "")
-    run(workflow, env = dict(env, BASE_SHA = head, PULL_REQUEST = "1"))
-    equal(ctx.std.fs.read_to_string(output_file), 'profile=pr\ngroups=["proof"]\nsha=' + lean_head + "\nnative=none\n")
+    run(workflow, env = dict(env, PULL_REQUEST = "1"))
+    equal(ctx.std.fs.read_to_string(output_file), "profile=pr\nsha=" + lean_head + "\nnative=none\n")
     git(["switch", "-q", "main"])
-
-    git(["switch", "--orphan", "unrelated"])
-    git(["commit", "--allow-empty", "-qm", "unrelated root"])
-    unrelated = git(["rev-parse", "HEAD"])
-    git(["switch", "-q", "main"])
-    result = json.decode(run(command + ["--profile", "pr", "--head", head, "--base", unrelated]).stdout)
-    equal(result["reason"], "diff unavailable; full coverage selected")
-    equal(result["groups"], ["frontend", "proof"])
 
     pwsh = ctx.std.process.which("pwsh")
     if pwsh:
@@ -104,29 +76,16 @@ def _test(ctx):
         contains("found " + head, run(argv, 2, {"EXPECTED_SHA": "f" * 40}, pwsh).stderr)
         run(argv, 2, {"EXPECTED_SHA": ""}, pwsh)
 
-    def reject(message, changes = {}):
+    def reject(message, changes):
         write_fixture(ctx, root + _CATALOG, json.encode(dict(policy, **changes)))
-        output = run(["ci", "platform-test-plan", "--", "--profile", "full", "--head", head], 2)
-        equal(output.stdout, "")
+        output = run(workflow, 2, env)
         contains(message, output.stderr)
 
-    reject("unsupported platform test policy version", {"version": 2})
-    reject("policy needs named escalation groups", {"groups": {}})
-    reject("invalid paths for proof", {"groups": {"proof": {"paths": [""]}}})
-    reject("invalid shared paths", {"shared_paths": [1]})
-    reject("invalid deferred-target record", {"deferred_targets": [{}]})
-    reject("unknown escalation group", {"deferred_targets": [dict(good, group = "missing")]})
-    reject("selectors disagree", {"deferred_targets": [dict(good, bazel = "//:test/other")]})
-    reject("duplicate deferred-target selector", {"deferred_targets": [good, good]})
-    reject("invalid exact test-case selectors", {"deferred_targets": [dict(good, skip_tests = ["slow", "slow"])]})
-    reject("stale test cases", {"deferred_targets": [dict(good, skip_tests = ["renamed"])]})
-    reject("partial exclusion leaves no PR tests", {"deferred_targets": [dict(good, skip_tests = ["slow", "fast"])]})
-    ctx.std.fs.remove_file(source)
-    reject("catalog source missing")
+    reject("unsupported platform test policy version", {"version": 1})
+    reject("invalid host-independent paths", {"host_independent_paths": [""]})
     return 0
-
 test_platform_plan_integration = task(
     kind = "platform-plan-integration", group = ["ci", "tests"],
-    summary = "Test platform selection, receipt identity and malformed catalogs in real Git histories",
+    summary = "Test the platform plan, checkout checks and a malformed policy in real Git histories",
     implementation = _test,
 )

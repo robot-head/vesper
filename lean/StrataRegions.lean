@@ -1,6 +1,7 @@
 /-
   Strata regions (design §15.2): a Lean model of the source region rules that
-  the Vesper checker implements (`src/regions.rs`, `src/regions/check.rs`).
+  `vesper check` implements. The Lean model replay
+  (`tests/cli/lean-models`) compares the checker's verdicts with this model.
 
   Model. A first-order expression language with lexical region blocks.
   Region labels are de Bruijn levels: inside `n` enclosing blocks the live

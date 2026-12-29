@@ -1,12 +1,9 @@
-// The machine request of src/native_machine.rs over `Func`: the words
-// @vesper/native-backend encodes into machine code (SH7 slice 6,
-// #2216). The same records in the same order as `IntegerBlocks`, so a
-// function's words match the Rust lowering's word for word.
-//
-// This file holds the state, the record writer and the ABI helpers;
-// machine_ops.ves lowers instructions and machine_cfg.ves walks blocks.
+// This module writes a Func as machine words for @vesper/native-backend.
+// It holds the encoding state, record writer and ABI helpers. machine_ops.ves
+// lowers individual instructions and machine_cfg.ves walks the blocks.
 
 use @vesper/check-data::util::{WorkVectors, copy_seq};
+use self::clif_fork::FORK_MARK_NAMESPACE;
 use self::codes::Ext;
 use self::func::{AbiParam, Cat, Func, NONE, ValKind, n32, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I16, TY_I32, TY_I64, TY_I8, is_vector, lane_bits};
@@ -271,6 +268,10 @@ pub const MEMMOVE_LIBCALL: u64 = 0;
 pub const MEMSET_LIBCALL: u64 = 2;
 pub const FUNCTION_NAMESPACE: u32 = 0;
 pub const DATA_NAMESPACE: u32 = 1;
+// Keep packed operations separate from Pulse scope markers. split_scopes
+// removes marker calls before the machine pass expands the packed stores.
+pub const PACKED_NAMESPACE: u32 = FORK_MARK_NAMESPACE + 1;
+pub const PACKED_PARAMETERS: u64 = 3;
 pub const U32_MAX: u64 = 4294967295;
 pub const LOW_32: u64 = 4294967295;
 pub const SIGN_32: u64 = 2147483648;
@@ -314,6 +315,8 @@ pub const ARG_KIND_SHIFT: u32 = 32;
 // What the target allows (the Rust lowering reads these off the ISA).
 pub copy struct Target {
     aarch64: bool,
+    // The LP64D module uses the RV64 encoder even when V is disabled.
+    riscv64: bool,
     // Ordinary objects use CPU memory faults directly.
     hardware_faults: bool,
     canonicalize_nans: bool,
@@ -683,7 +686,6 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
         fp: 0,
     };
     let mut stack: u64 = 0;
-    let mut wide_on_stack = false;
     for k in 0..n {
         let p = param_of(in f, sig, n32(k));
         let ty = p.ty;
@@ -704,7 +706,9 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
                 args.gp = end;
                 register = loc(ARG_GP, first);
             } else {
-                wide_on_stack = true;
+                // AAPCS64 C.13: once a pair goes to the stack, so does every
+                // later integer argument.
+                args.gp = AARCH64_GP_ARGUMENTS;
             }
         } else if float {
             if args.fp < AARCH64_FP_ARGUMENTS {
@@ -712,9 +716,6 @@ pub fn aarch64_arguments(in f: Func, sig: u32, convention: u32) -> Layout {
                 args.fp = args.fp +% 1;
             }
         } else if args.gp < AARCH64_GP_ARGUMENTS {
-            if wide_on_stack {
-                return no_layout();
-            }
             register = loc(ARG_GP, args.gp);
             args.gp = args.gp +% 1;
         }

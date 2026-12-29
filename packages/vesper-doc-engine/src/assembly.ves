@@ -35,6 +35,7 @@ use @vesper/cli-commands::join;
 use @vesper/cli-commands::doc_store::directory;
 use @vesper/driver-front::load::{
     DependencyResolver,
+    SugarExpansions,
     dependency_resolver,
     heap_capped,
     resolve_dependency,
@@ -56,16 +57,14 @@ use @vesper/loom-calculus::loader::{
     version_matches,
 };
 use @vesper/proof-audit::strs::{Strs, byte, count, get, index_of, push, same, same_str, strs_new};
-use self::{MAX_ITEMS, MAX_TYPE_NODES, first_diagnostic, read_source};
+use self::{MAX_ITEMS, TEXT_ITEM_BUDGET, first_diagnostic, read_source};
 use self::bundle::{MANIFEST, MAX_FILES, MAX_PACKAGE_SOURCE, SUFFIX, discover};
 use self::dependencies::Scope;
 use self::emit::{WORD_BYTES, push_bytes, push_hex_byte, push_word, put};
 use self::links::{Catalog, add_page, bind_alias};
-use self::preflight::budget_error;
-use self::surface::{SURFACE_OK, surface_expansion};
-use self::walk::{WALK_OK, ast_walk};
+use self::preflight::{budget_error, lexing_error};
 
-pub const MAX_PACKAGES: u64 = 64;
+pub const MAX_PACKAGES: u64 = 256;
 pub const MAX_DEPTH: u64 = 16;
 const ROOT: u64 = 0;
 const SOURCE_DIR: Str = "src";
@@ -77,13 +76,15 @@ const ENCODED_COMPONENT: Str = "-doc-";
 const HEX_DIGITS_PER_BYTE: u64 = 2;
 
 struct Graph {
-    walk: self::walk::WalkScratch,
     resolver: DependencyResolver,
     direct_dirs: Strs,
     direct_manifests: Strs,
     direct_registries: ChunkSeq[u8],
     directories: Strs,
     failure: ChunkSeq[u8],
+    expansions: ChunkSeq[ChunkSeq[u8]],
+    // Each module's text, in module order.
+    texts: ChunkSeq[ChunkSeq[u8]],
     packages: Strs,
     versions: Strs,
     dependencies: Strs,
@@ -161,34 +162,165 @@ fn module_path(inout o: ChunkSeq[u8], in file: Slice[u8]) {
     }
 }
 
+const TEXT_GRAPH_BUDGET: Str = "package source budget exceeded";
+const TEXT_NOT_UTF8: Str = "source is not UTF-8";
+const TEXT_UNPARSED: Str = "source parse failed";
+const TEXT_LINK_BUDGET: Str = "intra-doc link budget exceeded";
+
+// Record why the module at `mount`/`file` was refused.
+fn refuse(
+    inout failure: ChunkSeq[u8],
+    in mount: Slice[u8],
+    in file: Slice[u8],
+    in why: Slice[u8],
+) -> bool {
+    let path = join(in mount, in file, false);
+    failure.clear();
+    failure.extend(in path.as_slice());
+    put(inout failure, in ": ");
+    failure.extend(in why);
+    false
+}
+
+// `source` as the loader expands its sugar, or `source` itself. `expansions`
+// pairs each sugared module's text with its expansion.
+pub fn expanded_source(
+    in expansions: ChunkSeq[ChunkSeq[u8]],
+    in source: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    let mut written = true;
+    let mut matched = false;
+    for entry in expansions.as_slice() {
+        if written {
+            matched = same(in entry.as_slice(), in source);
+        } else if matched {
+            result.extend(in entry.as_slice());
+            return result;
+        }
+        written = !written;
+    }
+    result.extend(in source);
+    result
+}
+
+// The module whose text is `text`, or the count when none is.
+fn module_of(in texts: ChunkSeq[ChunkSeq[u8]], in text: Slice[u8]) -> u64 {
+    let mut module = 0u64;
+    for entry in texts.as_slice() {
+        if same(in entry.as_slice(), in text) {
+            break;
+        }
+        module = module +% 1;
+    }
+    module
+}
+
+// The sugar sections of the assembler's input, after the foreign types it has
+// none of: the declarations, which a `use` of a sugar resolves against, and
+// the regions the expansions wrote, whose free names resolve where the rule
+// is declared.
+fn put_sugar_declarations(
+    inout input: ChunkSeq[u8],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in sugar: SugarExpansions,
+) {
+    let mut entries = ChunkSeq::new[u8]();
+    let mut count = 0u64;
+    for declaration in sugar.declarations.as_slice() {
+        let module = module_of(in texts, in declaration.module_text.as_slice());
+        if module < texts.len() {
+            push_word(inout entries, module);
+            string(inout entries, in declaration.name.as_slice());
+            push_word(inout entries, declaration.public);
+            count = count +% 1;
+        }
+    }
+    if count == 0 {
+        return;
+    }
+    push_word(inout input, 0);
+    push_word(inout input, count);
+    input.extend(in entries.as_slice());
+    put_sugar_regions(inout input, in texts, in sugar);
+}
+
+fn put_sugar_regions(
+    inout input: ChunkSeq[u8],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in sugar: SugarExpansions,
+) {
+    let mut blocks = ChunkSeq::new[u8]();
+    let mut count = 0u64;
+    for regions in sugar.regions.as_slice() {
+        let module = module_of(in texts, in regions.module_text.as_slice());
+        if module >= texts.len() {
+            continue;
+        }
+        // The author numbers are the loader's; these modules have their own.
+        let mut body = ChunkSeq::new[u8]();
+        body.extend(in regions.body.as_slice());
+        let mut k = 0u64;
+        for text in regions.author_texts.as_slice() {
+            let author = module_of(in texts, in text.as_slice());
+            set_word(inout body, regions.author_at.try_get(k).unwrap_or(0), author);
+            k = k +% 1;
+        }
+        push_word(inout blocks, module);
+        blocks.extend(in body.as_slice());
+        count = count +% 1;
+    }
+    if count == 0 {
+        return;
+    }
+    // No source maps and an empty policy precede the blocks.
+    push_word(inout input, 0);
+    push_word(inout input, 0);
+    push_word(inout input, count);
+    input.extend(in blocks.as_slice());
+}
+
+// Overwrite the word at `at` with `value`.
+fn set_word(inout o: ChunkSeq[u8], at: u64, value: u64) {
+    let mut word = ChunkSeq::new[u8]();
+    push_word(inout word, value);
+    for k in 0..word.len() {
+        let _ = o.try_set(at +% k, word.try_get(k).unwrap_or(0));
+    }
+}
+
 fn add(
-    inout g.{files, modules, n, source, walk}: Graph,
-    inout catalog.{anchors, kinds, modules, names, owners, pages, paths}: Catalog,
+    inout g.{failure, files, modules, n, source, texts}: Graph,
+    inout catalog.{anchors, kinds, modules, names, owners, pages, paths, unlisted}: Catalog,
     pkg: u64,
     in mount: Slice[u8],
     in file: Slice[u8],
     in b: Slice[u8],
 ) -> bool {
     if g.n >= MAX_FILES || (g.source.len() +% b.len()) > MAX_PACKAGE_SOURCE {
-        return false;
+        return refuse(inout g.failure, in mount, in file, in TEXT_GRAPH_BUDGET.as_bytes());
     }
     guard let Option::Some(text) = String::from_utf8(in b) else {
-        return false;
+        return refuse(inout g.failure, in mount, in file, in TEXT_NOT_UTF8.as_bytes());
     };
     let mut diagnostics = diags_new();
     let tokens = lex_raw(in b, inout diagnostics);
+    if !diagnostics.code.is_empty() {
+        let why = lexing_error(in diagnostics);
+        return refuse(inout g.failure, in mount, in file, in why.as_slice());
+    }
     let budget = budget_error(in tokens);
-    if !diagnostics.code.is_empty() || !budget.is_empty() {
-        return false;
+    if !budget.is_empty() {
+        return refuse(inout g.failure, in mount, in file, in budget.as_slice());
     }
     let lowered = lower_source(in text.as_str());
-    if !lowered.p.d.code.is_empty()
-        || lowered.desync != 0
-        || lowered.ast.m_items.len() > MAX_ITEMS
-        || ast_walk(in lowered.ast, true, inout g.walk).status != WALK_OK
-        || surface_expansion(in lowered.ast, MAX_TYPE_NODES).status != SURFACE_OK
-    {
-        return false;
+    if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return refuse(inout g.failure, in mount, in file, in TEXT_UNPARSED.as_bytes());
+    }
+    // The package is checked as a whole by the compiler's checker, so the
+    // single-file pre-check profile (walk.ves) does not apply to its modules.
+    if lowered.ast.m_items.len() > MAX_ITEMS {
+        return refuse(inout g.failure, in mount, in file, in TEXT_ITEM_BUDGET.as_bytes());
     }
     if pkg != ROOT {
         // Preserve the compiler's module numbers. The same traversal
@@ -197,7 +329,7 @@ fn add(
         let href = join(in mount, in page.as_slice(), false);
         add_page(inout catalog, in file, in href.as_slice());
         if !self::report::inventory(inout catalog, in lowered.ast, true, true, in b, in tokens) {
-            return false;
+            return refuse(inout g.failure, in mount, in file, in TEXT_LINK_BUDGET.as_bytes());
         }
     }
     string(inout g.files, in file);
@@ -209,6 +341,9 @@ fn add(
     push_word(inout g.modules, g.n);
     string(inout g.modules, in b);
     g.n = g.n +% 1;
+    let mut kept = ChunkSeq::new[u8]();
+    kept.extend(in b);
+    g.texts.push(sink kept);
     true
 }
 
@@ -322,16 +457,18 @@ fn dependencies(
                 let file = get(in files, j);
                 let p = join(in path.as_slice(), in file.as_slice(), false);
                 let src = read_source(in p.as_slice());
-                if src.failed
-                    || !add(
-                        inout g,
-                        inout catalog,
-                        target,
-                        in mount.as_slice(),
-                        in file.as_slice(),
-                        in src.bytes.as_slice(),
-                    )
-                {
+                if src.failed {
+                    return false;
+                }
+                let text = expanded_source(in g.expansions, in src.bytes.as_slice());
+                if !add(
+                    inout g,
+                    inout catalog,
+                    target,
+                    in mount.as_slice(),
+                    in file.as_slice(),
+                    in text.as_slice(),
+                ) {
                     return false;
                 }
             }
@@ -491,6 +628,7 @@ pub fn check(
     in files: Strs,
     in sources: Strs,
     compare: bool,
+    in sugar: SugarExpansions,
     inout api: ChunkSeq[u8],
     inout key: ChunkSeq[u8],
     inout states: self::states::Graph,
@@ -501,13 +639,14 @@ pub fn check(
         scope.project.extend(in root);
     }
     let mut g = Graph {
-        walk: self::walk::walk_scratch(),
         resolver: dependency_resolver(in scope.project.as_slice()),
         direct_dirs: strs_new(),
         direct_manifests: strs_new(),
         direct_registries: ChunkSeq::new[u8](),
         directories: strs_new(),
         failure: ChunkSeq::new[u8](),
+        expansions: ChunkSeq::new[ChunkSeq[u8]](),
+        texts: ChunkSeq::new[ChunkSeq[u8]](),
         packages: strs_new(),
         versions: strs_new(),
         dependencies: strs_new(),
@@ -518,6 +657,11 @@ pub fn check(
         source: ChunkSeq::new[u8](),
         n: 0,
     };
+    for pair in sugar.pairs.as_slice() {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in pair.as_slice());
+        g.expansions.push(sink text);
+    }
     for i in 0..count(in files) {
         let file = get(in files, i);
         let contents = get(in sources, i);
@@ -529,8 +673,7 @@ pub fn check(
             in file.as_slice(),
             in contents.as_slice(),
         ) {
-            put(inout error, in "package module failed documentation preflight");
-            return error;
+            return g.failure;
         }
     }
     catalog.local_pages = count(in files);
@@ -567,6 +710,7 @@ pub fn check(
     input.extend(in g.files.as_slice());
     push_word(inout input, g.n);
     input.extend(in g.modules.as_slice());
+    put_sugar_declarations(inout input, in g.texts, in sugar);
     digest_bytes(blake3(in input.as_slice()), inout key);
     digest_bytes(blake3(in g.source.as_slice()), inout key);
     let mut assembly = assembly_begin_bytes(in input.as_slice());

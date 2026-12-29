@@ -36,6 +36,9 @@ use @vesper/check-data::world::{Known, World, packed_option_witness, vector_word
 // values equal.
 const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
+// Native RegionSeq is a value. Besides the three header words it carries
+// the element stride, alignment and the pointer to its region record.
+const REGION_SEQUENCE_WORDS: u64 = 6;
 
 pub const L_SCALAR: u8 = 0;
 pub const L_PRODUCT: u8 = 1;
@@ -62,9 +65,16 @@ const NICHE_PACKING: u64 = 1;
 // A word, which is a niche payload's size and the size an enum's tag takes
 // in a layout.
 const WORD_SIZE: u32 = 8;
-// The words of a struct field of `fn` type: the address of the function's
-// code, then up to three captured words. A `fn` value anywhere else is one
-// word.
+// The bytes a packed `bool` or `u8`, `u16` and `u32` take.
+const BYTE_SIZE: u32 = 1;
+const SHORT_SIZE: u32 = 2;
+const INT_SIZE: u32 = 4;
+// Whether a named struct packs its `bool` and narrow unsigned fields at their
+// natural sizes (manuscript 16.6, narrow layout tier 2).
+const PACK_FIELDS: bool = true;
+// The words of a struct or variant field of `fn` type: the address of the
+// function's code, then up to three captured words. A `fn` value anywhere
+// else is one word.
 pub const FN_FIELD_WORDS: u64 = 4;
 
 pub copy struct LNode {
@@ -310,14 +320,27 @@ impl Layouts {
     }
 }
 
-// Field offsets are i32 words: a size added to an offset must fit.
-// `next_offset` returns false when the sum does not fit an i32.
+// Field offsets are nonnegative i32 byte counts. Widen the unsigned size
+// before adding so a large field cannot become a negative displacement.
+const MAX_FIELD_OFFSET: i64 = 2147483647;
+
 fn next_offset(offset: i32, size: u32) -> i64 {
-    widen_i64(offset) +% widen_i64(wrapping_i32(size))
+    widen_i64(offset) +% wrapping_i64(widen_u64(size))
 }
 
 fn fits_i32(x: i64) -> bool {
-    x <= 2147483647 && x >= -2147483648
+    x >= 0 && x <= MAX_FIELD_OFFSET
+}
+
+test {
+    fn test_field_offset_limit() -> bool {
+        fits_i32(next_offset(8, 2147483639))
+            && !fits_i32(next_offset(8, 2147483640))
+            && !fits_i32(next_offset(8, 2147483656))
+            && next_offset(8, 4294967295) == 4294967303
+            && !fits_i32(next_offset(8, 4294967295))
+            && !fits_i32(-1)
+    }
 }
 
 fn max_u32(a: u32, b: u32) -> u32 {
@@ -338,10 +361,9 @@ pub fn layout_of(
     build(inout ls, inout t, inout names, in wd, d, 0)
 }
 
-// The layout of a struct field of `fn` type `ty`: `FN_FIELD_WORDS` words,
-// kept in memory. The fields are words, so whatever copies the struct copies
-// them; the layout's own type stays `ty`, which keeps them from being split
-// into the registers of a local.
+// A field of function type `ty` stores FN_FIELD_WORDS words inline.
+// Copying the enclosing value copies the record. The layout's own type
+// stays `ty` to keep it from being split into the registers of a local.
 fn fn_field(
     inout ls: Layouts,
     inout t: Types,
@@ -411,6 +433,104 @@ fn carrier_option_witness(in t: Types, in wd: World, ty: u32) -> Option[u64] {
     wd.carrier_none(an.name)
 }
 
+// Whether layouts `a` and `b` of `ls` store a value the same way, so that its
+// bytes may be copied from one to the other.
+pub fn same_storage(in ls: Layouts, a: u32, b: u32) -> bool {
+    let x = ls.node(a);
+    let y = ls.node(b);
+    if x.kind != y.kind || x.size != y.size || x.n != y.n {
+        return false;
+    }
+    if x.kind == L_PRODUCT {
+        return same_fields(in ls, w(x.a), w(y.a), w(x.n));
+    }
+    if x.kind == L_ENUM || x.kind == L_NICHE || x.kind == L_SENTINEL {
+        for v in 0..w(x.n) {
+            let f = ls.lvariant(add(w(x.a), v));
+            let g = ls.lvariant(add(w(y.a), v));
+            if f.fc != g.fc || !same_fields(in ls, w(f.fa), w(g.fa), w(f.fc)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether the `count` fields from `a` and from `b` of `ls` are stored the
+// same way at the same offsets.
+fn same_fields(in ls: Layouts, a: u64, b: u64, count: u64) -> bool {
+    for i in 0..count {
+        let f = ls.lfield(add(a, i));
+        let g = ls.lfield(add(b, i));
+        if f.offset != g.offset || !same_storage(in ls, f.layout, g.layout) {
+            return false;
+        }
+    }
+    true
+}
+
+// The size and alignment of a field of type `ty` in a packed struct: its
+// natural one for a `bool` or narrow unsigned integer, else 0, which keeps
+// the layout of its type. Code that loads or overwrites a value of `ty`
+// through memory uses this width, since the value may be such a field.
+pub fn packed_field_size(in t: Types, in wd: World, ty: u32) -> u32 {
+    let k = wd.k;
+    let n = t.node(ty);
+    if !PACK_FIELDS || wd.word_layout || n.kind != TyKind::Named || n.n != 0 {
+        return 0;
+    }
+    if n.name == k.bool_ || n.name == k.u8_ {
+        BYTE_SIZE
+    } else if n.name == k.u16_ {
+        SHORT_SIZE
+    } else if n.name == k.u32_ {
+        INT_SIZE
+    } else {
+        0
+    }
+}
+
+// `offset` rounded up to the alignment `align`, a power of two.
+fn align_up(offset: u32, align: u32) -> u32 {
+    (offset +% (align -% 1)) & ~(align -% 1)
+}
+
+// Places the fields of `fs` from index `from` on, a struct's or one
+// variant's, at `base` by descending alignment, ties in declaration order, so
+// that no padding lies between them (manuscript 16.6). The fields keep their
+// declaration order in the list; only their offsets move. A field of a word
+// or more is aligned to a word, and a narrow one to its size.
+fn place_by_alignment(in ls: Layouts, inout fs: ChunkSeq[LField], from: u64, base: u32) {
+    let mut offset = base;
+    let mut align = WORD_SIZE;
+    while align != 0 {
+        for i in from..fs.len() {
+            match fs.try_get(i) {
+                Option::Some(f) => {
+                    let size = ls.node(f.layout).size;
+                    let own = if size != 0 && size < WORD_SIZE {
+                        size
+                    } else {
+                        WORD_SIZE
+                    };
+                    if own == align {
+                        let placed = LField {
+                            name: f.name,
+                            ty: f.ty,
+                            offset: wrapping_i32(offset),
+                            layout: f.layout,
+                        };
+                        let ok = fs.try_set(i, placed);
+                        offset = offset +% size;
+                    }
+                }
+                Option::None => {}
+            }
+        }
+        align = align >> 1;
+    }
+}
+
 fn build(
     inout ls: Layouts,
     inout t: Types,
@@ -434,6 +554,14 @@ fn build(
     // `i128` and `u128` are two words, low word first.
     if n.kind == TyKind::Named && n.n == 0 && k.is_wide(name) {
         return ls.scalar_sized(ty, 16);
+    }
+    if n.kind == TyKind::Named && name == k.region_seq && n.n == 2 {
+        let descriptor = word_tuple(inout t, k, REGION_SEQUENCE_WORDS);
+        let l = build(inout ls, inout t, inout names, in wd, descriptor, inc(depth));
+        if l == NONE32 {
+            return NONE32;
+        }
+        return retag(inout ls, l, ty);
     }
     let scalar = n.kind == TyKind::Lit
         || n.kind == TyKind::Fn
@@ -469,7 +597,12 @@ fn build(
         let mut fs: ChunkSeq[LField] = ChunkSeq::with_capacity[LField](w(n.n));
         for i in 0..w(n.n) {
             let ft = u32_at(in t.items, add(w(n.a), i));
-            let l = build(inout ls, inout t, inout names, in wd, ft, inc(depth));
+            let narrow = packed_field_size(in t, in wd, ft);
+            let l = if narrow != 0 {
+                ls.scalar_sized(ft, narrow)
+            } else {
+                build(inout ls, inout t, inout names, in wd, ft, inc(depth))
+            };
             if l == NONE32 {
                 return NONE32;
             }
@@ -481,7 +614,8 @@ fn build(
             }
             offset = wrapping_i32(next);
         }
-        return ls.product(ty, max_u32(wrapping_u32(offset), 8), in fs);
+        place_by_alignment(in ls, inout fs, 0, 0);
+        return ls.product(ty, max_u32(align_up(wrapping_u32(offset), WORD_SIZE), WORD_SIZE), in fs);
     }
     // Vectors and masks (§14.3) are their packed lane bytes.
     let words = vector_words(in t, in names, k, ty);
@@ -568,12 +702,30 @@ fn build(
             0
         };
         let fa = n32(all.len());
+        let base = wrapping_u32(offset);
+        // A variant with several narrow fields packs them as a struct does; a
+        // single one stays in its word, as an `Option`'s payload is.
+        let mut narrow_fields: u64 = 0;
+        for fi in 0..w(v.fc) {
+            let ft = substitute(inout t, wd.field(add(w(v.fa), fi)).ty, in vars);
+            if packed_field_size(in t, in wd, ft) != 0 {
+                narrow_fields = inc(narrow_fields);
+            }
+        }
+        let packs = !a.is_enum || (!niche && !packed && narrow_fields > 1);
         for fi in 0..w(v.fc) {
             let f = wd.field(add(w(v.fa), fi));
             let mut ft = substitute(inout t, f.ty, in vars);
-            let held = !a.is_enum && t.node(ft).kind == TyKind::Fn;
+            let held = t.node(ft).kind == TyKind::Fn;
+            let narrow = if packs && !held {
+                packed_field_size(in t, in wd, ft)
+            } else {
+                0
+            };
             let l = if held {
                 fn_field(inout ls, inout t, inout names, in wd, ft, depth)
+            } else if narrow != 0 {
+                ls.scalar_sized(ft, narrow)
             } else {
                 build(inout ls, inout t, inout names, in wd, ft, inc(depth))
             };
@@ -591,7 +743,10 @@ fn build(
             }
             offset = wrapping_i32(next);
         }
-        size = max_u32(size, wrapping_u32(offset));
+        if packs {
+            place_by_alignment(in ls, inout all, w(fa), base);
+        }
+        size = max_u32(size, align_up(wrapping_u32(offset), WORD_SIZE));
         let unwritten = if v.fc == 0 { witness.unwrap_or(0) } else { 0 };
         let sentinel = wd.sentinel(add(w(a.va), vi)).unwrap_or(unwritten);
         vs.push(LVariant { name: v.name, fa, fc: v.fc, sentinel });

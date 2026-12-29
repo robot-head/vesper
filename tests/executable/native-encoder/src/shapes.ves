@@ -1,0 +1,97 @@
+//! The instructions the AArch64 encoder chooses where a shorter form exists.
+
+use @vesper/native-backend::aarch64_system_v_function;
+use self::report::check;
+use self::tape::{WORD_BITS, packet_code, record};
+use self::unwind::number;
+
+const OP_MUL_IMMEDIATE: u64 = 54;
+const OP_FLOAT_CONSTANT: u64 = 80;
+const OP_FLOAT_ADD: u64 = 81;
+const OP_FLOAT_MUL: u64 = 83;
+const OP_FLOAT_TO_BITS: u64 = 94;
+const OP_FLOAT_RETURN: u64 = 96;
+const ELEMENT_BYTES: u64 = 8;
+const INSTRUCTION: u64 = 4;
+// Without the register fields: `lsl xd, xn, #3` and `fmov xd, dn`.
+const SHIFT_BY_THREE: u64 = 0xd37df000;
+const WITHOUT_REGISTERS: u64 = 0xfffffc00;
+const MOVE_FROM_FLOAT: u64 = 0x9e660000;
+// `fmov xd, d16`, without the destination.
+const MOVE_FROM_LEFT: u64 = 0x9e660200;
+const WITHOUT_DESTINATION: u64 = 0xffffffe0;
+
+/// How many instructions of `code` are `wanted` in the bits of `mask`.
+fn count(in code: Slice[u8], mask: u64, wanted: u64) -> u64 {
+    let mut found = 0u64;
+    let mut at = 0u64;
+    while at +% INSTRUCTION <= code.len() decreases code.len() -% at {
+        if (number(in code, at, INSTRUCTION) & mask) == wanted {
+            found = found +% 1;
+        }
+        at = at +% INSTRUCTION;
+    }
+    found
+}
+
+fn multiply_by_an_element_size(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(1);
+    words.push(1);
+    record(inout words, OP_MUL_IMMEDIATE, 0, ELEMENT_BYTES, WORD_BITS);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    check(
+        inout report,
+        in "arm-multiply-by-eight-shifts",
+        count(in code.as_slice(), WITHOUT_REGISTERS, SHIFT_BY_THREE) == 1,
+    );
+}
+
+/// `a * b + c` keeps the constants, the product and the sum in float
+/// registers, so nothing moves back to a general register.
+fn chained_float_operations(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    words.push(4);
+    for factor in 0..3 {
+        record(inout words, OP_FLOAT_CONSTANT, factor, 0, WORD_BITS);
+    }
+    record(inout words, OP_FLOAT_MUL, 0, 1, WORD_BITS);
+    record(inout words, OP_FLOAT_ADD, 3, 2, WORD_BITS);
+    record(inout words, OP_FLOAT_RETURN, 0, 0, 0);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    check(
+        inout report,
+        in "arm-chained-float-stays",
+        !code.is_empty() && count(in code.as_slice(), WITHOUT_REGISTERS, MOVE_FROM_FLOAT) == 0,
+    );
+}
+
+/// A product that is read as bits goes back to a general register from the
+/// float temporary it was computed in, not from a float register.
+fn float_read_as_bits(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    words.push(3);
+    for factor in 0..2 {
+        record(inout words, OP_FLOAT_CONSTANT, factor, 0, WORD_BITS);
+    }
+    record(inout words, OP_FLOAT_MUL, 0, 1, WORD_BITS);
+    record(inout words, OP_FLOAT_TO_BITS, 2, 0, WORD_BITS);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    check(
+        inout report,
+        in "arm-float-read-as-bits-stays-general",
+        count(in code.as_slice(), WITHOUT_REGISTERS, MOVE_FROM_FLOAT) == 1
+            && count(in code.as_slice(), WITHOUT_DESTINATION, MOVE_FROM_LEFT) == 1,
+    );
+}
+
+pub fn checks(inout report: ChunkSeq[u8]) {
+    multiply_by_an_element_size(inout report);
+    chained_float_operations(inout report);
+    float_read_as_bits(inout report);
+}

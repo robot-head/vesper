@@ -13,10 +13,11 @@ use @vesper/ast::lower_wire_fields;
 use @vesper/check-lower-input::{editor_hover_of, editor_lens_of, editor_lens_partial_of};
 use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
 use @vesper/lsp::NO_TOKEN;
-use @vesper/lsp-features::hover_session;
+use @vesper/lsp-features::{hover_session, member_position, receiver_type_session};
 use @vesper/lsp-features::json::put_string;
 use @vesper/lsp::commands::get;
 use @vesper/serde::Doc;
+use @vesper/span::Position;
 use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
 use self::lens::{
     OBLIGATIONS_DECLINED,
@@ -29,6 +30,7 @@ use self::lens::{
     read_position,
 };
 use self::navigation::snapshot_error;
+use self::project::{PROJECT_FOUND, project_definition, project_new, typed_member_definition};
 use self::publish::{DOCUMENT_BOUND_BYTES, Standing, analyze, parse_damaged};
 use self::recovery::{Repaired, repaired_view};
 use self::snapshot::check_snapshot;
@@ -258,6 +260,85 @@ fn damaged_hover(
     }
     result = with;
     Answer::AnsError
+}
+
+// The definition of the field or method of `value.name`, which takes the
+// receiver's type, for a checked document that `textDocument/definition`
+// otherwise declines: a location or `null` in `result`. False, with `result`
+// untouched, when the cursor is not on such a name.
+pub fn member_definition(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8],
+) -> bool {
+    let mut uri = ChunkSeq::new[u8]();
+    let mut ignored = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout ignored) {
+        return false;
+    }
+    let p = get(in doc, in body, params, in "position");
+    let mut line: u64 = 0;
+    let mut character: u64 = 0;
+    if p == NO_TOKEN
+        || !read_position(in doc, in body, p, inout line, inout character, inout ignored)
+    {
+        return false;
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return false;
+    }
+    let text_end = found.text_at +% found.text_len;
+    let bytes = docs[found.text_at..text_end];
+    if !member_position(in bytes, wrapping_u32(line), wrapping_u32(character)) {
+        return false;
+    }
+    // The written types tell most receivers; the checker's tell the others.
+    let position = Position { line: wrapping_u32(line), character: wrapping_u32(character) };
+    let mut alone = project_new(in uri.as_slice(), in "".as_bytes(), in bytes);
+    if project_definition(inout alone, position, inout result) == PROJECT_FOUND {
+        return true;
+    }
+    let Option::Some(text) = String::from_utf8(in bytes) else {
+        return false;
+    };
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in text.as_str());
+    let Option::Some(h) = editor_hover_of(in text.as_str(), lowered.ast, inout code) else {
+        result.extend(in NULL_RESULT.as_bytes());
+        return true;
+    };
+    let mut type_name = ChunkSeq::new[u8]();
+    receiver_type_session(
+        sink text,
+        sink h.ctx,
+        in h.rows.fn_name,
+        in h.rows.fn_start,
+        in h.rows.fn_end,
+        in h.rows.fn_result,
+        in h.rows.fn_param_count,
+        in h.rows.param_start,
+        in h.rows.param_end,
+        in h.rows.param_name,
+        in h.rows.param_ty,
+        wrapping_u32(line),
+        wrapping_u32(character),
+        inout type_name,
+    );
+    if type_name.is_empty()
+        || !typed_member_definition(
+            in uri.as_slice(),
+            in bytes,
+            in type_name.as_slice(),
+            position,
+            inout result,
+        )
+    {
+        result.extend(in NULL_RESULT.as_bytes());
+    }
+    true
 }
 
 // `textDocument/hover`.

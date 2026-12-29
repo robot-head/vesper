@@ -1,14 +1,17 @@
 """Attest that the exact release candidate passed all required validation."""
 
 load("@std//hash.axl", "sha256")
-load("./ci-gate.axl", "GATE_CONTEXT")
+load("./ci-gate.axl", "GATE_CONTEXT", "RUN_COMPLETED", "RUN_SUCCEEDED", "STATE_SUCCESS")
 load("./lib/export-layout.axl", "ADDRESS_SPACE", "WORD_BYTES", "checked_layouts")
 load("./lib/kernel-replay.axl", "kernel_replay")
 load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
 
 # The CI gate passes only when every GitHub Actions run on the candidate
-# passed, Linux checks included (#6189, #6781).
+# passed. It does not say that Linux checks was one of them, so the candidate
+# also needs a passing Linux checks run of its own: the scheduled run on main,
+# which builds and tests everything.
 _LINUX = [GATE_CONTEXT]
+_LINUX_RUNS = "/actions/workflows/linux-checks.yml/runs?event=schedule&per_page=100&head_sha="
 
 def valid_candidate(sha):
     return sha != None and len(sha) == 40 and all([char in "0123456789abcdef" for char in sha.elems()])
@@ -26,16 +29,21 @@ def linux_checks(statuses):
     passing = []
     for name in _LINUX:
         status = latest.get(name)
-        if not status or status["state"] != "success":
+        if not status or status["state"] != STATE_SUCCESS:
             missing.append(name)
         else:
             passing.append({"context": name, "id": status["id"], "state": status["state"], "target_url": status.get("target_url")})
     return struct(missing = missing, passing = passing)
 
+def linux_run_passed(runs):
+    return any([run["status"] == RUN_COMPLETED and run["conclusion"] == RUN_SUCCEEDED for run in runs])
+
 def _request(ctx, args):
     return capture(ctx, "gh", ["api"] + args, ctx.std.env.aspect_root_dir())
 
 def _statuses(ctx, prefix, sha, report):
+    if not linux_run_passed(json.decode(_request(ctx, [prefix + _LINUX_RUNS + sha]))["workflow_runs"]):
+        ctx.std.process.exit(1, "No scheduled Linux checks run has passed on the exact candidate " + sha)
     rows = _request(ctx, ["--paginate", prefix + "/statuses/" + sha + "?per_page=100", "--jq", ".[] | @json"])
     result = linux_checks([json.decode(row) for row in rows.splitlines() if row])
     if result.missing:
@@ -593,6 +601,12 @@ def _test(ctx: TaskContext) -> int:
             older = {"id": 0, "context": name, "state": state}
             if linux_checks([failed] + good).missing != [name] or linux_checks(good + [older]) != original:
                 fail("Did not use the latest status for " + name)
+    done = {"status": "completed", "conclusion": "success"}
+    if not linux_run_passed([dict(done, conclusion = "failure"), done]):
+        fail("Refused a candidate with a passing Linux checks run")
+    for runs in [[], [dict(done, conclusion = "failure")], [dict(done, conclusion = "cancelled")], [{"status": "waiting", "conclusion": None}]]:
+        if linux_run_passed(runs):
+            fail("Accepted a candidate without a passing Linux checks run: %r" % runs)
     ctx.std.io.stdout.write("Passed release identity, Linux status, object header, symbol and layout cases\n")
     return 0
 

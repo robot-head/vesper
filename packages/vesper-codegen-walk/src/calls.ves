@@ -65,6 +65,7 @@ use @vesper/codegen-calls::instances::{
     function_value_instance,
     handler_inline_row,
     inline_expanded,
+    inline_fail_row,
     inline_function_param,
     instance_key,
     is_object,
@@ -76,7 +77,7 @@ use @vesper/codegen-calls::instances::{
     value_taking,
     vtable,
 };
-use @vesper/place-ir::{FnRow, Program, read_program_sized};
+use @vesper/place-ir::{FnRow, Program, field_binding, is_replace, read_program_sized};
 use @vesper/place-ir::codes::{Op, Pat, Term};
 use self::frame::enum_words;
 
@@ -617,6 +618,7 @@ fn value_targets(
     fi: u64,
     in vars: IVars,
     in nested: Slice[u64],
+    sink direct: ChunkSeq[u64],
 ) -> ChunkSeq[u32] {
     let mut targets: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let header = p.function(fi).ha;
@@ -629,7 +631,7 @@ fn value_targets(
         let nproj = p.op(add(i, HEADER_PARAM_PROJECTIONS));
         i = add(add(i, HEADER_PARAM_FIXED), nproj);
     }
-    let graphs = expanded_graphs(in names, in p, in graph_of, fi, in nested);
+    let graphs = expanded_graphs(in names, in p, in graph_of, sink direct, in nested);
     for k in 0..graphs.len() {
         let f = p.function(graphs.try_get(k).unwrap_or(0));
         for bi in f.b0..add(f.b0, f.bc) {
@@ -654,17 +656,15 @@ fn value_targets(
     targets
 }
 
-// Graph `fi`, the graphs of the calls `nested` expands in it, and the graphs
-// of the closures all of those make, each once.
+// Complete the set of graphs expanded at direct calls with those of
+// nested calls and the closures all of those graphs make, each once.
 fn expanded_graphs(
     in names: Names,
     in p: Program,
     in graph_of: Slice[u64],
-    fi: u64,
+    sink graphs: ChunkSeq[u64],
     in nested: Slice[u64],
 ) -> ChunkSeq[u64] {
-    let mut graphs: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    graphs.push(fi);
     for j in 0..nested_sites(nested) {
         let inst = p.inst(nested.try_get(j *% NESTED_SITE_WORDS).unwrap_or(0));
         // A run-time choice expands a named function's graph at the read of
@@ -1090,13 +1090,13 @@ fn bound_args(
 }
 
 // The arguments of the call at operands `a` of graph `f` that read a value
-// from a struct field, as a mask. One of `fn` type is a record's address,
+// from a field, as a mask. One of `fn` type is a record's address,
 // which an inlined callee takes as it takes a bound function.
-fn field_args(in names: Names, in p: Program, f: FnRow, in defs: Defs, a: u64) -> u64 {
+fn field_args(in t: Types, in names: Names, in p: Program, f: FnRow, in defs: Defs, a: u64) -> u64 {
     let mut mask: u64 = 0;
     for j in 0..p.op(inc(a)) {
         let at = add(add(a, CALL_ARGS_AT), j *% ARG_WORDS);
-        if j < BOUND_BITS && field_value(in names, in p, f, in defs, p.op(inc(at))) {
+        if j < BOUND_BITS && field_value(in t, in names, in p, f, in defs, p.op(inc(at))) {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -1169,9 +1169,16 @@ fn record_value(in p: Program, f: FnRow, in defs: Defs, in records: Slice[u32], 
     false
 }
 
-// Whether value `v` of graph `f` is read from a struct field, directly or
-// through a local bound once to such a read.
-fn field_value(in names: Names, in p: Program, f: FnRow, in defs: Defs, v: u64) -> bool {
+// Whether value `v` of graph `f` is read from a field by projection,
+// by matching a constructor or through a local bound once to such a read.
+fn field_value(
+    in t: Types,
+    in names: Names,
+    in p: Program,
+    f: FnRow,
+    in defs: Defs,
+    v: u64,
+) -> bool {
     let ii = defs.maker(in p, f, v);
     if ii == NO_INST {
         return false;
@@ -1179,6 +1186,9 @@ fn field_value(in names: Names, in p: Program, f: FnRow, in defs: Defs, v: u64) 
     let inst = p.inst(ii);
     if inst.op == Op::Project {
         return field_name(in names, n32(p.op(inc(inst.a))));
+    }
+    if inst.op == Op::Seq && t.kind(inst.ty) == TyKind::Fn {
+        return is_replace(in p, in names, inst);
     }
     if inst.op != Op::Read {
         return false;
@@ -1188,8 +1198,12 @@ fn field_value(in names: Names, in p: Program, f: FnRow, in defs: Defs, v: u64) 
     if path.n != 0 {
         return field_name(in names, p.path_name(path_id, path.n -% 1));
     }
-    let once = defs.once(in p, f, p.op(inst.a));
-    once != NONE64 && once != v && field_value(in names, in p, f, in defs, once)
+    let name = p.op(inst.a);
+    if t.kind(inst.ty) == TyKind::Fn && field_binding(in p, f, name) {
+        return true;
+    }
+    let once = defs.once(in p, f, name);
+    once != NONE64 && once != v && field_value(in t, in names, in p, f, in defs, once)
 }
 
 // Whether `name` names a struct's field rather than a tuple's element, which
@@ -1225,6 +1239,9 @@ fn inline_call_word(
     }
     let handler_inline = handler_inline_row(in t, in names, k, f.row);
     let fn_inline = inline_function_param(inout t, in names, in wd, k, in f);
+    // The parameters of a callee expanded for its row, `Fail` beside `Isa[..]`
+    // included, may stay in the caller's storage.
+    let row_inline = handler_inline || inline_fail_row(inout t, in names, in wd, k, in f);
     // A function that returns a closure has its tag for a result (#6716).
     if t.node(f.result).kind != TyKind::Fn
         && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
@@ -1245,19 +1262,19 @@ fn inline_call_word(
             && (scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
                 || (t.node(param.ty).kind != TyKind::Fn
                     && plain_aggregate(inout ls, inout t, inout names, in wd, param.ty))
-                || ((handler_inline || fn_inline) && handle_type(inout t, k, param.ty)));
+                || ((row_inline || fn_inline) && handle_type(inout t, k, param.ty)));
         // The data a worker loop, handled effect helper or function with a
         // function parameter hands on stays in the caller's storage and is
         // passed by address (#7144).
         let worker_data = (worker_loop || handler_inline || fn_inline)
             && pass == PASS_IN
             && in_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
-        let handler_sink = (handler_inline || fn_inline)
+        let handler_sink = (row_inline || fn_inline)
             && pass == PASS_SINK
             && sink_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
         let root = p.op(add(at, ARG_ROOT));
         let node = t.node(param.ty);
-        let handler_inout = (handler_inline || fn_inline)
+        let handler_inout = (row_inline || fn_inline)
             && pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && !contains_function(inout t, in wd, param.ty)
@@ -1273,7 +1290,7 @@ fn inline_call_word(
             && is_local(in locals, root);
         // The `inout` sequence of a callee expanded for its handler effects or
         // its function parameter is the caller's local.
-        let lent_sequence = (handler_inline || fn_inline)
+        let lent_sequence = (row_inline || fn_inline)
             && pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
             && handle_type(inout t, k, param.ty)
@@ -1284,15 +1301,26 @@ fn inline_call_word(
             && widen_u64(param.pass) == PASS_INOUT
             && slice_type(in t, b, param.ty)
             && (root == 0 || (p.path(p.op(add(at, ARG_PATH))).n == 0 && is_local(in locals, root)));
+        // A text view borrowed by a callee that is expanded here is the
+        // caller's, as a slice is.
         let viewed_slice = pass == PASS_IN
             && widen_u64(param.pass) == PASS_IN
-            && slice_type(in t, b, param.ty);
+            && (slice_type(in t, b, param.ty)
+                || ((row_inline || fn_inline) && view_type(in t, b, param.ty)));
         // A function value taken `in` that the caller names statically is
         // bound to its tag (#5717); one read from a field is its record.
         let function_in = (pass == PASS_IN || pass == PASS_SINK)
             && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
             && (is_bound(bound, j) || is_bound(fields, j));
+        // An inlined helper can lend a callback field on to another
+        // helper. Its body checks that the actual place holds a record.
+        let lent_record = fn_inline
+            && pass == PASS_INOUT
+            && widen_u64(param.pass) == PASS_INOUT
+            && node.kind == TyKind::Fn
+            && root != 0
+            && is_local(in locals, root);
         if !scalar_in
             && !worker_data
             && !handler_sink
@@ -1302,6 +1330,7 @@ fn inline_call_word(
             && !lent_slice
             && !viewed_slice
             && !function_in
+            && !lent_record
         {
             return NO_CALLEE;
         }
@@ -1772,7 +1801,6 @@ fn instance_word(
         0
     };
     if (!taking && specialized(inout t, in names, in wd, k, in f))
-        || uses_caller_slot(in d, info)
         || function_value_instance(inout t, in names, in wd, in d, k, info)
     {
         return NO_CALLEE;
@@ -2172,6 +2200,8 @@ fn graph_calls(
     let f = p.function(fi);
     let locals = header_locals(in p, f);
     let records = record_params(inout t, inout names, in wd, in d, in p, f, in vars);
+    let mut direct = ChunkSeq::new[u64]();
+    direct.push(fi);
     let at = o.len();
     o.push(0);
     let mut n: u64 = 0;
@@ -2207,7 +2237,7 @@ fn graph_calls(
                 n = inc(n);
                 continue;
             }
-            o.push(plain_call(
+            let word = plain_call(
                 inout ls,
                 inout t,
                 inout names,
@@ -2228,9 +2258,24 @@ fn graph_calls(
                     inc(w(target))
                 },
                 bound,
-                field_args(in names, in p, f, in defs, inst.a)
+                field_args(in t, in names, in p, f, in defs, inst.a)
                     | record_args(in p, f, in defs, in records.as_slice(), inst.a),
-            ));
+            );
+            // A directly inlined helper can store a named function in
+            // a callback field even if the helper itself makes no call.
+            // Its own entry does not occur in the nested site list.
+            if word == INLINE_CALL {
+                let name = if target == NONE32 {
+                    n32(p.op(inst.a))
+                } else {
+                    target
+                };
+                let graph = graph_of.try_get(w(name)).unwrap_or(0);
+                if graph != 0 {
+                    add_graph(graph -% 1, inout direct);
+                }
+            }
+            o.push(word);
             n = inc(n);
         }
     }
@@ -2314,7 +2359,7 @@ fn graph_calls(
             continue;
         }
         let fields = if owner < p.fn_count() {
-            field_args(in names, in p, p.function(owner), in defs, inst.a)
+            field_args(in t, in names, in p, p.function(owner), in defs, inst.a)
         } else {
             0
         };
@@ -2354,6 +2399,7 @@ fn graph_calls(
         fi,
         in vars,
         in nested,
+        sink direct,
     );
     let mut values: u64 = 0;
     for j in 0..targets.len() {

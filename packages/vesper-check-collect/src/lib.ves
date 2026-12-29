@@ -49,6 +49,7 @@ use @vesper/ast::{
     LIT_BYTE_STRING,
     LIT_INT,
     LIT_STRING,
+    MODE_SPEC_TYPE_NAME,
     OPEN_ENUM_WORDS,
     ParamNode,
     TYPE_PART_I_EXPR,
@@ -71,8 +72,9 @@ use @vesper/ast::{
     type_name,
 };
 use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
-use @vesper/ast::lower::lower_source;
+use @vesper/ast::lower::{lower_source, lower_source_tests};
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
+use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
     CORE_TRAIT_PREFIX,
@@ -82,7 +84,7 @@ use @vesper/check-data::names::{
     region_handle_name,
     region_storage_name,
 };
-use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM};
+use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM, DIM_GENERIC_BOUND};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -159,13 +161,21 @@ use self::regions::{builtin_region, needs_region, signature_uses_region};
 use self::secret::secret_source;
 use self::signature::{
     blanket,
+    enclosing_impl,
+    exported_bound,
+    has_default,
     marked_heap_free,
+    mixed_access,
     put_adt_signature,
+    put_alias,
     put_conformance,
+    put_constant,
     put_effect_signature,
     put_fn,
     put_generator,
     put_trait,
+    signature_modes,
+    type_modes,
 };
 pub use self::scalar_traits::{named_scalar_kinds, scalar_trait_items};
 pub use self::signature::SIGNATURE_NAME_QUOTE;
@@ -467,6 +477,20 @@ fn is_wrapping_intrinsic(in a: Ast, sym: u32) -> bool {
         || name_is(in a, sym, "wrapping_mul")
 }
 
+// E0100 for each parameter of a generic `list` whose name an earlier one has.
+fn duplicate_generics(inout c.{diags}: Collect, in a: Ast, list: u32, start: u32, end: u32) {
+    for i in 1..list_len(in a, list) {
+        let name = generic_node(in a, list_at(in a, list, i)).name;
+        for j in 0..i {
+            if generic_node(in a, list_at(in a, list, j)).name == name {
+                let m = prefixed("duplicate type parameter ", in a, name);
+                diag(inout c, "E0100", in m, start, end, "-");
+                break;
+            }
+        }
+    }
+}
+
 // One item of `World::collect`'s loop.
 // `shift` moves a prelude's spans to where the checker parses it; with
 // `skip`, an `impl` method the module defines itself (`defined`) is left
@@ -482,6 +506,7 @@ fn collect_item(
 ) {
     if it.kind == I_ADT {
         let n = adt_node(in a, it.node);
+        duplicate_generics(inout c, in a, n.generics, n.start +% shift, n.end +% shift);
         if name_is(in a, n.name, "Unit")
             || name_is(in a, n.name, "Never")
             || name_is(in a, n.name, "String")
@@ -498,6 +523,7 @@ fn collect_item(
         }
     } else if it.kind == I_EFFECT {
         let n = effect_decl_node(in a, it.node);
+        duplicate_generics(inout c, in a, n.generics, n.start +% shift, n.end +% shift);
         if src == SRC_MODULE && c.region_prelude && name_is(in a, n.name, "Region") {
             diag(
                 inout c,
@@ -517,7 +543,11 @@ fn collect_item(
                 in m,
                 n.start,
                 n.end,
-                "remove the declaration; ConstTime, Realtime, DetFloat and ConstDenorm are built in",
+                if name_is(in a, n.name, "Isa") {
+                    "remove the declaration and use the built-in Isa[P] capability"
+                } else {
+                    "remove the declaration; ConstTime, Realtime, DetFloat and ConstDenorm are built in"
+                },
             );
             return;
         }
@@ -529,6 +559,7 @@ fn collect_item(
         }
     } else if it.kind == I_FN {
         let n = fn_node(in a, it.node);
+        duplicate_generics(inout c, in a, n.generics, n.start +% shift, n.end +% shift);
         let key = name_text(in a, n.name);
         if is_wrapping_intrinsic(in a, n.name)
             || (src == SRC_MODULE && reserved_width_name(in key.as_str()))
@@ -560,6 +591,7 @@ fn collect_item(
             if skip && replaced(in a, b.ty, n.name, in defined) {
                 continue;
             }
+            duplicate_generics(inout c, in a, n.generics, n.start +% shift, n.end +% shift);
             let mut key = String::new();
             if ty != none() {
                 let ok = a.names.resolve_into(symbol_from_id(ty), inout key);
@@ -609,7 +641,8 @@ fn indent(inout o: ChunkSeq[u8], depth: u64) {
     }
 }
 
-fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
+// The row `e`, its effect arguments normalized by `nm`.
+fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32, in nm: Norm) {
     o.push(OPEN_BRACE);
     if e != none() {
         let n = effects_node(in a, e);
@@ -623,7 +656,7 @@ fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
                 o.push(COLON);
             }
             put_name(inout o, in a, x.name);
-            put_type_list(inout o, in a, x.args);
+            put_norm_list(inout o, in a, x.args, in nm);
         }
         o.push(PIPE);
         if n.tail == none() {
@@ -635,6 +668,22 @@ fn put_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
         o.extend(in "|-".as_bytes());
     }
     o.push(CLOSE_BRACE);
+}
+
+// `put_type_list` with each type normalized by `nm`.
+fn put_norm_list(inout o: ChunkSeq[u8], in a: Ast, list: u32, in nm: Norm) {
+    let n = list_len(in a, list);
+    if n == 0 {
+        return;
+    }
+    o.push(OPEN_BRACKET);
+    for i in 0..n {
+        if i > 0 {
+            o.extend(in ", ".as_bytes());
+        }
+        put_norm(inout o, in a, list_at(in a, list, i), in nm);
+    }
+    o.push(CLOSE_BRACKET);
 }
 
 // `[a, b]`, or nothing for an empty list.
@@ -685,12 +734,12 @@ fn put_type(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
         o.extend(in ") -> ".as_bytes());
         put_type(inout o, in a, n.b);
         o.push(SPACE);
-        put_effects(inout o, in a, n.c);
+        put_effects(inout o, in a, n.c, in norm_off());
         o.extend(in " mode=".as_bytes());
         put_u64(inout o, widen_u64(n.d));
     } else if n.kind == T_ROW {
         o.extend(in "row".as_bytes());
-        put_effects(inout o, in a, n.a);
+        put_effects(inout o, in a, n.a, in norm_off());
     } else if n.kind == T_INFER {
         o.push(UNDERSCORE);
     } else {
@@ -711,7 +760,7 @@ pub struct Norm {
     labels: ChunkSeq[u32],
 }
 
-fn norm_off() -> Norm {
+pub fn norm_off() -> Norm {
     Norm { active: false, key: String::new(), labels: ChunkSeq::new[u32]() }
 }
 
@@ -843,7 +892,7 @@ fn put_norm(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
         o.extend(in ") -> ".as_bytes());
         put_norm(inout o, in a, n.b, in nm);
         o.push(SPACE);
-        put_effects(inout o, in a, n.c);
+        put_effects(inout o, in a, n.c, in nm);
         o.extend(in " mode=".as_bytes());
         put_u64(inout o, widen_u64(n.d));
     } else {
@@ -926,7 +975,7 @@ fn put_function(
     o.push(NEWLINE);
     indent(inout o, depth);
     o.extend(in "effects ".as_bytes());
-    put_effects(inout o, in a, n.effects);
+    put_effects(inout o, in a, n.effects, in norm_off());
     o.push(NEWLINE);
 }
 
@@ -1491,7 +1540,8 @@ fn w_key(inout o: ChunkSeq[u8], in t: Table, id: u32) {
     put_key(inout o, in t, id);
 }
 
-fn w_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
+// The row `e`, its effect arguments normalized by `nm`.
+fn w_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32, in nm: Norm) {
     if e == none() {
         w_n(inout o, 0);
         w_b(inout o, false);
@@ -1508,14 +1558,14 @@ fn w_effects(inout o: ChunkSeq[u8], in a: Ast, e: u32) {
         let m = list_len(in a, x.args);
         w_n(inout o, m);
         for j in 0..m {
-            w_ty(inout o, in a, list_at(in a, x.args, j), in norm_off());
+            w_ty(inout o, in a, list_at(in a, x.args, j), in nm);
         }
     }
     w_b(inout o, n.tail != none());
     w_name(inout o, in a, n.tail);
 }
 
-fn grade_name(in a: Ast, sym: u32) -> bool {
+pub fn grade_name(in a: Ast, sym: u32) -> bool {
     name_is(in a, sym, in BOUNDED_EFFECT_GRADE_NAME)
         || name_is(in a, sym, in EQUALITY_EFFECT_GRADE_NAME)
         || name_is(in a, sym, in EXACT_EFFECT_GRADE_NAME)
@@ -1700,27 +1750,32 @@ fn eval_const_u64(in a: Ast, id: u32, width: u64, depth: u64) -> Option[u64] {
     Option::None
 }
 
-// The value of a grade (`Stack @ <= 4096`, `Fuel @ <= PAGE * 4`) as a named
-// type spelled by its decimal digits, so the interface export can publish a
-// constant ceiling; a value that does not fold to a `u64` stays unresolved.
-fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+// Structured and written signatures use the same constant evaluator.
+// A symbolic grade is handled by the contract exporter.
+pub fn constant_grade(in a: Ast, t: u32) -> Option[u64] {
     let n = type_at(in a, t);
     if n.kind == TYPE_PART_I_EXPR {
-        if let Option::Some(val) = eval_const_u64(in a, n.a, UNKNOWN_WIDTH, 0) {
-            let mut digits: u64 = 1;
-            let mut remaining = val;
-            while remaining >= DECIMAL {
-                remaining = remaining / DECIMAL;
-                digits = digits +% 1;
-            }
-            w_n(inout o, W_NAMED);
-            w_n(inout o, digits);
-            put_u64(inout o, val);
-            w_n(inout o, 0);
-            return;
-        }
+        return eval_const_u64(in a, n.a, UNKNOWN_WIDTH, 0);
     }
-    w_n(inout o, W_INFER);
+    Option::None
+}
+
+// The interface stream spells the ceiling as a named type in decimal.
+fn w_grade(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+    let Option::Some(value) = constant_grade(in a, t) else {
+        w_n(inout o, W_INFER);
+        return;
+    };
+    let mut digits: u64 = 1;
+    let mut remaining = value;
+    while remaining >= DECIMAL {
+        remaining = remaining / DECIMAL;
+        digits = digits +% 1;
+    }
+    w_n(inout o, W_NAMED);
+    w_n(inout o, digits);
+    put_u64(inout o, value);
+    w_n(inout o, 0);
 }
 
 // `t` (normalized by `nm` as `put_norm` prints it: a normalized region
@@ -1778,7 +1833,7 @@ fn w_ty(inout o: ChunkSeq[u8], in a: Ast, t: u32, in nm: Norm) {
             w_ty(inout o, in a, list_at(in a, n.a, (i *% PAIR) +% 1), in nm);
         }
         w_ty(inout o, in a, n.b, in nm);
-        w_effects(inout o, in a, n.c);
+        w_effects(inout o, in a, n.c, in nm);
         w_n(inout o, widen_u64(n.d));
     } else if n.kind == T_ROW {
         w_n(inout o, W_ROW);
@@ -1792,7 +1847,7 @@ fn w_generic_items(inout o: ChunkSeq[u8], in a: Ast, list: u32) {
         let g = generic_node(in a, list_at(in a, list, i));
         w_name(inout o, in a, g.name);
         w_b(inout o, g.row);
-        w_n(inout o, widen_u64(g.bound));
+        w_n(inout o, widen_u64(exported_bound(g.bound)));
     }
 }
 
@@ -1826,7 +1881,7 @@ fn w_function(inout o: ChunkSeq[u8], in a: Ast, f: u32, imp: u32, in nm: Norm) {
         }
     }
     w_ty(inout o, in a, n.result, in nm);
-    w_effects(inout o, in a, n.effects);
+    w_effects(inout o, in a, n.effects, in norm_off());
 }
 
 // A function table entry: its generics (an `impl` block's first), then
@@ -2019,15 +2074,7 @@ fn elem_bits(in a: Ast, t: u32) -> u64 {
     if n.kind != T_NAMED || list_len(in a, n.b) != 0 {
         return 0;
     }
-    if name_is(in a, n.a, "u8") {
-        U8_BITS
-    } else if name_is(in a, n.a, "u32") || name_is(in a, n.a, "f32") {
-        U32_BITS
-    } else if name_is(in a, n.a, "u64") || name_is(in a, n.a, "i64") || name_is(in a, n.a, "f64") {
-        U64_BITS
-    } else {
-        0
-    }
+    vector_lane_bits(in a, n.a)
 }
 
 // `vector::shape_of(t).is_some()` for a Named `Vec`/`Mask` type.
@@ -2684,23 +2731,59 @@ pub fn has_generator(in a: Ast) -> bool {
 
 // ------------------------------------------------- interface declarations
 
-// The `WorldDecls` stream an interface export reads. It takes a module with
-// traits, conformances, trait bounds and generators, none of which the world
-// holds: `unrepresented_exports` lists what the export marks as outside its
-// schema. A conformance to `Telemetrable`, which `@vesper-std/sugar` has, is
-// one of them, so the trait's prelude is not asked for.
-pub fn interface_declarations_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
-    if probe.m_model_uses.len() > 0
-        || other_frontend(in source, in probe, true, true, false, true)
-        || wants_stream_prelude(in probe)
-        || passes_region_argument(in probe)
-    {
-        return Option::None;
-    }
-    Option::Some(checked_declarations(sink probe))
+// Optional preludes and synthetic model brands enter the checked world
+// on demand. A body may use either without changing the module's exports.
+// A public signature still needs their type identities in world key order.
+pub copy enum TypeOrigin {
+    TypeFromDeclaration,
+    TypeFromPrelude,
+    TypeFromBrand,
 }
 
-// A record of `unrepresented_exports` is a mark, the export's `kind::name` and
+pub struct InterfaceOrigins {
+    pub adts: ChunkSeq[TypeOrigin],
+    pub prelude_effects: ChunkSeq[bool],
+}
+
+impl InterfaceOrigins {
+    pub fn type_origin(in self, index: u64) -> TypeOrigin {
+        self.adts.try_get(index).unwrap_or(TypeOrigin::TypeFromDeclaration)
+    }
+}
+
+pub fn empty_interface_origins() -> InterfaceOrigins {
+    InterfaceOrigins { adts: ChunkSeq::new[TypeOrigin](), prelude_effects: ChunkSeq::new[bool]() }
+}
+
+fn from_prelude(e: Entry) -> bool {
+    e.src != SRC_MODULE && e.src != SRC_BASE
+}
+
+// The checker has already validated the module. Keep declarations as
+// written, before specializing calls or injecting implementation preludes.
+// A local model choice or a stream operation in a body has no bearing on
+// the signature. Tensor shapes, dyn types and projections survive in the
+// canonical signatures from the export records. Only untyped members
+// need a separate check because collection removes their declarations.
+pub fn interface_input(
+    sink probe: Ast,
+    source_adts: u64,
+) -> Option[(ChunkSeq[u8], InterfaceOrigins)] {
+    let _ = literal_member_names(in probe)?;
+    let w = collected_ast(sink probe, true);
+    let mut decls = ChunkSeq::new[u8]();
+    let mut origins = empty_interface_origins();
+    world_rows(in w, inout decls, Option::Some(source_adts), inout origins);
+    Option::Some((decls, origins))
+}
+
+pub fn interface_declarations_of(in _source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
+    let source_adts = probe.adts.len();
+    let (decls, _) = interface_input(sink probe, source_adts)?;
+    Option::Some(decls)
+}
+
+// An export record is a mark, the export's `kind::name` and
 // its signature, or else the reason it has none, each of the last two ended by
 // NUL.
 pub const EXPORT_ADDED: u8 = b'+';
@@ -2717,13 +2800,14 @@ pub const EXPORT_FALLBACK_SIGNATURE: u8 = b'?';
 const REALTIME_ROW_ENTRY: Str = "Realtime";
 const HEAP_ROW_ENTRY: Str = "Alloc";
 const GENERATOR_REASON: Str = "this generator's signature is not representable in this interface schema";
-const BOUND_REASON: Str = "trait bounds on this declaration are not representable in this interface schema";
+const BOUND_REASON: Str = "the full declaration is not representable in this interface schema";
 // Stands for the subject of a conformance for every type, in its export's
 // name. No type is named so.
 pub const BLANKET_SUBJECT: Str = "_";
 const TRAIT_REASON: Str = "this trait's signature is not representable in this interface schema";
 const CONFORMANCE_REASON: Str = "this conformance is not representable in this interface schema";
 const FN_KIND: Str = "fn::";
+const CONSTANT_KIND: Str = "const::";
 const TYPE_KIND: Str = "type::";
 const EFFECT_KIND: Str = "effect::";
 const TRAIT_KIND: Str = "trait::";
@@ -2733,36 +2817,55 @@ const IMPL_KIND: Str = "impl::";
 const STEP_METHOD: Str = "next";
 const ADT_MODE_LINEAR: u8 = 2;
 
-fn put_record(inout o: ChunkSeq[u8], mark: u8, in kind: Str, in name: Str, in text: Slice[u8]) {
+// Write directly to the export stream. A failed signature can discard its
+// own bytes without allocating another buffer or disturbing prior records.
+copy struct RecordStart {
+    mark: u8,
+    start: u64,
+    text: u64,
+}
+
+fn begin_record(inout o: ChunkSeq[u8], mark: u8, in kind: Str, in name: Str) -> RecordStart {
+    let start = o.len();
     o.push(mark);
     o.extend(in kind.as_bytes());
     o.extend(in name.as_bytes());
     o.push(0);
-    o.extend(in text);
+    RecordStart { mark, start, text: o.len() }
+}
+
+fn end_record(inout o: ChunkSeq[u8], record: RecordStart, written: bool, in reason: Str) {
+    if !written {
+        if record.mark == EXPORT_FALLBACK_SIGNATURE {
+            o.truncate(record.start);
+            return;
+        }
+        let mark = if record.mark == EXPORT_ADDED_SIGNATURE {
+            EXPORT_ADDED
+        } else {
+            EXPORT_REPLACED
+        };
+        o.truncate(record.text);
+        let _ = o.try_set(record.start, mark);
+        o.extend(in reason.as_bytes());
+    }
     o.push(0);
 }
 
-// The name of function `f`: `Type::method` for a method of an `impl`.
-fn exported_fn_name(in a: Ast, f: u32) -> String {
+// The method's bounds use its qualified name. Its type arguments
+// start with the enclosing impl's binders, as in w_fn_in.
+pub fn exported_fn(in a: Ast, f: u32) -> (String, u32) {
     let mut name = String::new();
-    for i in 0..a.m_items.len() {
-        let it = item_node(in a, word32(in a.m_items, i));
-        if it.kind != I_IMPL {
-            continue;
-        }
-        let block = impl_node(in a, it.node);
-        for j in 0..list_len(in a, block.methods) {
-            if list_at(in a, block.methods, j) == f {
-                let owner = type_name(in a, block.ty);
-                if owner != none() {
-                    name.push_str(in name_text(in a, owner).as_str());
-                    name.push_str(in MEMBER_SEPARATOR);
-                }
-            }
+    let (outer, receiver) = enclosing_impl(in a, f);
+    if receiver != none() {
+        let owner = type_name(in a, receiver);
+        if owner != none() {
+            name.push_str(in name_text(in a, owner).as_str());
+            name.push_str(in MEMBER_SEPARATOR);
         }
     }
     name.push_str(in name_text(in a, fn_node(in a, f).name).as_str());
-    name
+    (name, outer)
 }
 
 // Whether function `f` is a lowered generator: it answers its frame.
@@ -2817,7 +2920,7 @@ fn put_lowered_generator(
     inout o: ChunkSeq[u8],
     in a: Ast,
     f: u32,
-    in name: String,
+    in name: Str,
     in heap_free: Slice[bool],
 ) -> bool {
     let frame = type_name(in a, fn_node(in a, f).result);
@@ -2834,10 +2937,16 @@ fn put_lowered_generator(
 }
 
 // Whether a trait bound belongs to `owner`.
-fn has_bounds(in a: Ast, in owner: String) -> bool {
+fn has_bounds(in a: Ast, in owner: Str) -> bool {
     for i in 0..a.m_bounds.len() {
         if let Option::Some(bound) = a.bounds.at(widen_u64(word32(in a.m_bounds, i))) {
             if bound.owner != none() {
+                // The structural schema already carries modal binders.
+                if let Option::Some(r) = a.trait_refs.at(widen_u64(bound.trait_ref)) {
+                    if name_is(in a, r.name, in MODE_SPEC_TYPE_NAME) {
+                        continue;
+                    }
+                }
                 let name = name_text(in a, bound.owner);
                 if same_text(in name.as_bytes(), in owner.as_bytes()) {
                     return true;
@@ -2887,69 +2996,71 @@ fn heap_free_fns(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[bool] {
     marked
 }
 
-// Records the function `f` when it is a generator or has trait bounds, and
-// otherwise whether it does not grow the heap.
-fn put_fn_record(inout o: ChunkSeq[u8], in a: Ast, f: u32, in heap_free: Slice[bool]) {
+// The world records one pass per parameter. A mixed borrow also needs
+// the individual access mode for each projected path.
+fn mixed_projection(in a: Ast, f: u32) -> bool {
+    let params = fn_node(in a, f).params;
+    for k in 0..list_len(in a, params) {
+        let p = param_node(in a, list_at(in a, params, k));
+        if mixed_access(in a, p) {
+            return true;
+        }
+    }
+    false
+}
+
+// Keep the written signature when the world would omit part of it.
+fn put_fn_record(
+    inout o: ChunkSeq[u8],
+    in a: Ast,
+    f: u32,
+    in heap_free: Slice[bool],
+    source: bool,
+) {
+    if source && !signature_modes(in a, f, false) {
+        return;
+    }
     // A deferred generator is recorded as one.
     if generator_shell(in a, f).is_some() {
         return;
     }
-    let name = exported_fn_name(in a, f);
+    let (name, _) = exported_fn(in a, f);
     let generator = answers_frame(in a, f);
-    if !generator && !has_bounds(in a, in name) {
-        if marked_heap_free(in heap_free, f) {
-            put_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str(), in "".as_bytes());
-        }
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(in "fn".as_bytes());
-        let outer = ChunkSeq::new[u32]();
-        if put_fn(inout text, in a, in outer, f, in name, in heap_free) {
-            put_record(
-                inout o,
-                EXPORT_FALLBACK_SIGNATURE,
-                in FN_KIND,
-                in name.as_str(),
-                in text.as_slice(),
-            );
-        }
-        return;
+    let replace = source
+        || generator
+        || mixed_projection(in a, f)
+        || has_bounds(in a, in name.as_str());
+    if !replace && marked_heap_free(in heap_free, f) {
+        let _ = begin_record(inout o, EXPORT_HEAP_FREE, in FN_KIND, in name.as_str());
+        o.push(0);
     }
-    let mut text = ChunkSeq::new[u8]();
-    let written = if generator {
-        put_lowered_generator(inout text, in a, f, in name, in heap_free)
+    let mark = if replace {
+        EXPORT_REPLACED_SIGNATURE
     } else {
-        text.extend(in "fn".as_bytes());
-        let outer = ChunkSeq::new[u32]();
-        put_fn(inout text, in a, in outer, f, in name, in heap_free)
+        EXPORT_FALLBACK_SIGNATURE
     };
-    if written {
-        put_record(
-            inout o,
-            EXPORT_REPLACED_SIGNATURE,
-            in FN_KIND,
-            in name.as_str(),
-            in text.as_slice(),
-        );
-        return;
+    let record = begin_record(inout o, mark, in FN_KIND, in name.as_str());
+    if generator {
+        let written = put_lowered_generator(inout o, in a, f, in name.as_str(), in heap_free);
+        end_record(inout o, record, written, in GENERATOR_REASON);
+    } else {
+        o.extend(in "fn".as_bytes());
+        let written = put_fn(inout o, in a, none(), f, in name.as_str(), in heap_free);
+        end_record(inout o, record, written, in BOUND_REASON);
     }
-    let reason = if generator {
-        GENERATOR_REASON.as_bytes()
-    } else {
-        BOUND_REASON.as_bytes()
-    };
-    put_record(inout o, EXPORT_REPLACED, in FN_KIND, in name.as_str(), in reason);
 }
 
-// Records every generator and every function with a trait bound.
-fn put_fn_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+// Source records retain nested modes. Projected records cover generators,
+// functions with trait bounds and structural fallbacks.
+fn put_fn_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool], source: bool) {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
         if it.kind == I_FN {
-            put_fn_record(inout o, in a, it.node, in heap_free);
+            put_fn_record(inout o, in a, it.node, in heap_free, source);
         } else if it.kind == I_IMPL {
             let block = impl_node(in a, it.node);
             for j in 0..list_len(in a, block.methods) {
-                put_fn_record(inout o, in a, list_at(in a, block.methods, j), in heap_free);
+                put_fn_record(inout o, in a, list_at(in a, block.methods, j), in heap_free, source);
             }
         }
     }
@@ -2974,67 +3085,74 @@ fn put_conformance_record(
     in name: Str,
     in heap_free: Slice[bool],
 ) {
-    let mut text = ChunkSeq::new[u8]();
-    if put_conformance(inout text, in a, conf, in heap_free) {
-        put_record(inout o, EXPORT_ADDED_SIGNATURE, in kind, in name, in text.as_slice());
+    let record = begin_record(inout o, EXPORT_ADDED_SIGNATURE, in kind, in name);
+    let written = put_conformance(inout o, in a, conf, in heap_free);
+    end_record(inout o, record, written, in CONFORMANCE_REASON);
+}
+
+fn type_mark(in a: Ast, in name: Str) -> u8 {
+    if has_bounds(in a, in name) {
+        EXPORT_REPLACED_SIGNATURE
     } else {
-        put_record(inout o, EXPORT_ADDED, in kind, in name, in CONFORMANCE_REASON.as_bytes());
+        EXPORT_FALLBACK_SIGNATURE
     }
 }
 
-// The record of the type or effect `name`, whose signature `text` is when
-// `written`. A bounded one is compared by it.
-fn put_type_record(
-    inout o: ChunkSeq[u8],
-    bounded: bool,
-    written: bool,
-    in kind: Str,
-    in name: Str,
-    in text: Slice[u8],
-) {
-    if written {
-        let mark = if bounded {
-            EXPORT_REPLACED_SIGNATURE
-        } else {
-            EXPORT_FALLBACK_SIGNATURE
-        };
-        put_record(inout o, mark, in kind, in name, in text);
-    } else if bounded {
-        put_record(inout o, EXPORT_REPLACED, in kind, in name, in BOUND_REASON.as_bytes());
+// The structural field table lists types. The written declaration also
+// carries per-field modes, temperatures and the width of tiled storage.
+fn detailed_fields(in a: Ast, node: AdtNode) -> bool {
+    if node.tiled {
+        return true;
     }
+    for i in 0..list_len(in a, node.variants) {
+        let variant = variant_node(in a, list_at(in a, node.variants, i));
+        for j in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, j));
+            if f.modality != NO_MODALITY || f.temperature != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-// Records every struct, enum and effect.
-fn put_type_records(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice[bool]) {
+// The aggregate mode is a join. It cannot say which fields require a
+// portable value, or which generic arguments those fields constrain.
+fn annotated_fields(in a: Ast, node: AdtNode) -> bool {
+    for i in 0..list_len(in a, node.variants) {
+        let variant = variant_node(in a, list_at(in a, node.variants, i));
+        for j in 0..list_len(in a, variant.fields) {
+            let f = field_node(in a, list_at(in a, variant.fields, j));
+            if type_modes(in a, f.ty, true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Record annotated fields before erasure. Wire types use the checked
+// layout in the header, including byte offsets and explicit padding.
+fn put_adt_records(inout o: ChunkSeq[u8], in a: Ast, source: bool) {
     for i in 0..a.m_items.len() {
         let it = item_node(in a, word32(in a.m_items, i));
-        let mut text = ChunkSeq::new[u8]();
         if it.kind == I_ADT {
             let node = adt_node(in a, it.node);
+            if source && (node.wire || !annotated_fields(in a, node)) {
+                continue;
+            }
             let name = name_text(in a, node.name);
-            let written = put_adt_signature(inout text, in a, node, in name);
-            let bounded = has_bounds(in a, in name);
-            put_type_record(
-                inout o,
-                bounded,
-                written,
-                in TYPE_KIND,
-                in name.as_str(),
-                in text.as_slice(),
-            );
-        } else if it.kind == I_EFFECT {
-            let node = effect_decl_node(in a, it.node);
-            let name = name_text(in a, node.name);
-            let written = put_effect_signature(inout text, in a, node, in name, in heap_free);
-            let bounded = has_bounds(in a, in name);
-            put_type_record(
-                inout o,
-                bounded,
-                written,
-                in EFFECT_KIND,
-                in name.as_str(),
-                in text.as_slice(),
-            );
+            let mark = if source || detailed_fields(in a, node) {
+                EXPORT_REPLACED_SIGNATURE
+            } else {
+                type_mark(in a, in name.as_str())
+            };
+            let record = begin_record(inout o, mark, in TYPE_KIND, in name.as_str());
+            if node.is_enum && is_open_enum(in a, it.node) {
+                o.extend(in "open ".as_bytes());
+            }
+            let written = put_adt_signature(inout o, in a, node, in name.as_str());
+            end_record(inout o, record, written, in BOUND_REASON);
         }
     }
 }
@@ -3045,74 +3163,119 @@ fn put_deferred_generators(inout o: ChunkSeq[u8], in a: Ast, in heap_free: Slice
     let shells: ChunkSeq[GeneratorShell] = generator_shells(in a);
     for i in 0..shells.len() {
         if let Option::Some(shell) = shells.try_get(i) {
-            let name = exported_fn_name(in a, shell.id);
-            let mut text = ChunkSeq::new[u8]();
-            if put_generator(
-                inout text,
+            let (name, _) = exported_fn(in a, shell.id);
+            let record = begin_record(
+                inout o,
+                EXPORT_REPLACED_SIGNATURE,
+                in FN_KIND,
+                in name.as_str(),
+            );
+            let written = put_generator(
+                inout o,
                 in a,
                 shell.mode == ADT_MODE_LINEAR,
                 shell.id,
                 shell.id,
                 fn_node(in a, shell.id).result,
-                in name,
+                in name.as_str(),
                 in heap_free,
-            ) {
-                put_record(
-                    inout o,
-                    EXPORT_REPLACED_SIGNATURE,
-                    in FN_KIND,
-                    in name.as_str(),
-                    in text.as_slice(),
-                );
-            } else {
-                put_record(
-                    inout o,
-                    EXPORT_REPLACED,
-                    in FN_KIND,
-                    in name.as_str(),
-                    in GENERATOR_REASON.as_bytes(),
-                );
-            }
+            );
+            end_record(inout o, record, written, in GENERATOR_REASON);
         }
     }
 }
 
-// The exports of `a` that are compared by their written signature: generators,
-// and functions, types and effects with a trait bound, replace their
-// declaration, and traits and conformances are added. A signature that cannot
-// be written is unrepresented. Every other function, type and effect has its
-// signature recorded to fall back on. `bounded` marks, by id, the
-// functions whose header or package forbids heap growth.
-pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
+// The alias expander calls this after resolving each target, while
+// its binders are still in scope. Visibility comes from the module's
+// public name table, just as it does for a root re-export.
+pub fn alias_exports(in a: Ast) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
+    let mut public = ChunkSeq::new[bool]();
+    public.resize(a.names.len(), false);
+    for name in a.m_public {
+        public.try_set(widen_u64(name), true);
+    }
+    for alias in a.type_aliases.items.as_slice() {
+        if !public.try_get(widen_u64(alias.name)).unwrap_or(false) {
+            continue;
+        }
+        let name = name_text(in a, alias.name);
+        let record = begin_record(inout o, EXPORT_ADDED_SIGNATURE, in TYPE_KIND, in name.as_str());
+        let written = put_alias(inout o, in a, alias);
+        end_record(inout o, record, written, in BOUND_REASON);
+    }
+    o
+}
+
+// For callers with a single module, collect both sets of records together.
+pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8] {
+    let mut records = ChunkSeq::new[u8]();
+    source_exports(inout records, in a, in bounded);
+    projected_exports(inout records, in a, in bounded);
+    records
+}
+
+// Record signatures that need the source AST before projection erases
+// modal bounds and annotations. The package's public name table selects
+// which records are exported.
+pub fn source_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
     let heap_free = heap_free_fns(in a, in bounded);
-    put_type_records(inout o, in a, in heap_free.as_slice());
-    put_fn_records(inout o, in a, in heap_free.as_slice());
-    put_deferred_generators(inout o, in a, in heap_free.as_slice());
+    let modal = a.names.lookup(in MODE_SPEC_TYPE_NAME).is_some();
     for i in 0..a.m_items.len() {
-        let id = word32(in a.m_items, i);
-        let it = item_node(in a, id);
+        let it = item_node(in a, word32(in a.m_items, i));
         if it.kind == I_TRAIT {
             let node = trait_node(in a, it.node);
             let name = name_text(in a, node.name);
-            let mut text = ChunkSeq::new[u8]();
-            if put_trait(inout text, in a, node, in heap_free.as_slice()) {
-                put_record(
-                    inout o,
-                    EXPORT_ADDED_SIGNATURE,
-                    in TRAIT_KIND,
-                    in name.as_str(),
-                    in text.as_slice(),
-                );
-            } else {
-                put_record(
-                    inout o,
-                    EXPORT_ADDED,
-                    in TRAIT_KIND,
-                    in name.as_str(),
-                    in TRAIT_REASON.as_bytes(),
-                );
+            let record = begin_record(
+                inout o,
+                EXPORT_ADDED_SIGNATURE,
+                in TRAIT_KIND,
+                in name.as_str(),
+            );
+            let written = put_trait(inout o, in a, node, in heap_free.as_slice());
+            end_record(inout o, record, written, in TRAIT_REASON);
+        } else if it.kind == I_EFFECT {
+            let node = effect_decl_node(in a, it.node);
+            let name = name_text(in a, node.name);
+            let mut mark = type_mark(in a, in name.as_str());
+            // The effect world carries the operation types but erases
+            // omitted arguments. Keep defaults in its written declaration.
+            for k in 0..list_len(in a, node.generics) {
+                if has_default(in a, list_at(in a, node.generics, k)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
             }
+            for k in 0..list_len(in a, node.ops) {
+                let op = list_at(in a, node.ops, k);
+                if mixed_projection(in a, op) || (modal && signature_modes(in a, op, true)) {
+                    mark = EXPORT_REPLACED_SIGNATURE;
+                }
+            }
+            let record = begin_record(inout o, mark, in EFFECT_KIND, in name.as_str());
+            let written = put_effect_signature(
+                inout o,
+                in a,
+                node,
+                in name.as_str(),
+                in heap_free.as_slice(),
+            );
+            end_record(inout o, record, written, in BOUND_REASON);
+        } else if it.kind == ITEM_CONSTANT {
+            let Option::Some(decl) = a.constants.try_get(widen_u64(it.node)) else {
+                continue;
+            };
+            if !decl.public && !decl.exported {
+                continue;
+            }
+            let name = name_text(in a, decl.name);
+            let record = begin_record(
+                inout o,
+                EXPORT_ADDED_SIGNATURE,
+                in CONSTANT_KIND,
+                in name.as_str(),
+            );
+            let written = put_constant(inout o, in a, decl);
+            end_record(inout o, record, written, in BOUND_REASON);
         } else if it.kind == I_CONFORMANCE && !generator_stream_conformance(in a, it.node) {
             let conf = conf_node(in a, it.node);
             // Nothing outside the package sees a private trait's conformances.
@@ -3152,7 +3315,20 @@ pub fn unrepresented_exports(in a: Ast, in bounded: Slice[bool]) -> ChunkSeq[u8]
             );
         }
     }
-    o
+    if modal {
+        put_adt_records(inout o, in a, true);
+        put_fn_records(inout o, in a, in heap_free.as_slice(), true);
+    }
+}
+
+// Append the records that depend on the projected module. A source
+// replacement takes precedence over a runtime fallback for the same item.
+// `bounded` marks functions whose header or package forbids heap growth.
+pub fn projected_exports(inout o: ChunkSeq[u8], in a: Ast, in bounded: Slice[bool]) {
+    let heap_free = heap_free_fns(in a, in bounded);
+    put_adt_records(inout o, in a, false);
+    put_fn_records(inout o, in a, in heap_free.as_slice(), false);
+    put_deferred_generators(inout o, in a, in heap_free.as_slice());
 }
 
 // The symbols that are a string literal's value. The name table holds them
@@ -3758,6 +3934,23 @@ fn declares_wire_struct(in a: Ast) -> bool {
     false
 }
 
+// Whether a struct or enum has an `N: dim` parameter.
+fn declares_dim_adt(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_ADT {
+            continue;
+        }
+        let generics = adt_node(in a, it.node).generics;
+        for k in 0..list_len(in a, generics) {
+            if generic_node(in a, list_at(in a, generics, k)).bound == DIM_GENERIC_BOUND {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // `tensor_types::RESERVED`.
 fn reserved_tensor_name(in a: Ast, sym: u32) -> bool {
     name_is(in a, sym, "Tensor")
@@ -3771,9 +3964,11 @@ fn reserved_tensor_name(in a: Ast, sym: u32) -> bool {
 }
 
 // Whether `tensor_types::active` is true of `a`: it declares a `wire struct` or
-// names the tensor prelude, and declares none of the prelude's names itself.
+// a type with a `dim` parameter, or names the tensor prelude, and declares none
+// of the prelude's names itself.
 pub fn uses_tensor_types(in a: Ast) -> bool {
-    !declares_tensor_prelude(in a) && (declares_wire_struct(in a) || mentions_tensor_names(in a))
+    !declares_tensor_prelude(in a)
+        && (declares_wire_struct(in a) || declares_dim_adt(in a) || mentions_tensor_names(in a))
 }
 
 // Elaborations a declaration-only Pact check cannot do from the supplied AST.
@@ -4016,13 +4211,13 @@ fn declares_item(in a: Ast, in name: Str) -> bool {
 // The streaming prelude's declarations for each of its names that `a` names, a
 // bound included, and does not declare itself, in the prelude's order: the
 // text a checked module gets on demand, empty when there is none. A module with
-// a generator gets the declarations only when one of its bounds names a stream
-// trait: the generator lowering makes the conformances, and a bound needs the
-// trait declared.
+// a generator gets the declarations only when one of its bounds or `dyn` types
+// names a stream trait: the generator lowering makes the conformances, and a
+// bound or an object needs the trait declared.
 pub fn stream_prelude_items(in a: Ast) -> String {
     let text = streaming_source().as_bytes();
     let mut items = String::new();
-    if has_generator(in a) && !bounds_name_stream_trait(in a) {
+    if has_generator(in a) && !bounds_name_stream_trait(in a) && !dyn_names_stream_trait(in a) {
         return items;
     }
     let mut copying = false;
@@ -4061,12 +4256,49 @@ fn bounds_name_stream_trait(in a: Ast) -> bool {
                 TraitRefNode { package: none(), name: none(), args: 0, start: 0, end: 0 },
             )
             .name;
-        if name != none()
-            && (name_is(in a, name, STREAM_NAME)
-                || name_is(in a, name, EFF_STREAM_NAME)
-                || name_is(in a, name, TRY_STREAM_NAME)
-                || name_is(in a, name, INTO_STREAM_NAME))
-        {
+        if name != none() && is_stream_trait_name(in a, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_stream_trait_name(in a: Ast, name: u32) -> bool {
+    name_is(in a, name, STREAM_NAME)
+        || name_is(in a, name, EFF_STREAM_NAME)
+        || name_is(in a, name, TRY_STREAM_NAME)
+        || name_is(in a, name, INTO_STREAM_NAME)
+}
+
+// The name of the trait that type `t` of `a` names as `dyn Trait`, else
+// `none()`.
+fn dyn_trait_name(in a: Ast, t: u32) -> u32 {
+    let n = type_at(in a, t);
+    if n.kind != T_NAMED || !name_is(in a, n.a, "dyn") || list_len(in a, n.b) != 1 {
+        return none();
+    }
+    let inner = type_at(in a, list_at(in a, n.b, 0));
+    if inner.kind == T_NAMED {
+        inner.a
+    } else {
+        none()
+    }
+}
+
+// Whether a `dyn` type of `a` names the trait `name`.
+pub fn dyn_names_trait(in a: Ast, name: u32) -> bool {
+    for t in 0..a.types.len() {
+        if dyn_trait_name(in a, wrapping_u32(t)) == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn dyn_names_stream_trait(in a: Ast) -> bool {
+    for t in 0..a.types.len() {
+        let name = dyn_trait_name(in a, wrapping_u32(t));
+        if name != none() && is_stream_trait_name(in a, name) {
             return true;
         }
     }
@@ -4711,19 +4943,44 @@ pub fn key_text(in t: Table, id: u32) -> String {
 
 // The `WorldDecls` stream of a collected world without elaboration.
 fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
+    let mut origins = empty_interface_origins();
+    world_rows(in w, inout o, Option::None, inout origins);
+}
+
+fn world_rows(
+    in w: Collected,
+    inout o: ChunkSeq[u8],
+    source_adts: Option[u64],
+    inout origins: InterfaceOrigins,
+) {
+    let exporting = source_adts.is_some();
     let adts = sorted_keys(in w.c.adts);
     let effects = sorted_keys(in w.c.effects);
     let functions = sorted_keys(in w.c.functions);
     w_n(inout o, adts.len());
     for i in 0..adts.len() {
         let id = word32(in adts, i);
+        let e = entry_at(in w.c.adts, id);
+        if let Option::Some(limit) = source_adts {
+            let origin = if from_prelude(e) {
+                TypeOrigin::TypeFromPrelude
+            } else if e.src == SRC_MODULE && widen_u64(e.node) >= limit {
+                TypeOrigin::TypeFromBrand
+            } else {
+                TypeOrigin::TypeFromDeclaration
+            };
+            origins.adts.push(origin);
+        }
         w_key(inout o, in w.c.adts, id);
-        w_adt_head(inout o, in w, entry_at(in w.c.adts, id), in key_text(in w.c.adts, id));
+        w_adt_head(inout o, in w, e, in key_text(in w.c.adts, id));
     }
     w_n(inout o, effects.len());
     for i in 0..effects.len() {
         let id = word32(in effects, i);
         let e = entry_at(in w.c.effects, id);
+        if exporting {
+            origins.prelude_effects.push(from_prelude(e));
+        }
         w_key(inout o, in w.c.effects, id);
         w_n(inout o, effect_generic_count(in w.s, e));
         w_b(inout o, effect_head(in w.s, e).linear);
@@ -4752,7 +5009,7 @@ fn world_words(in w: Collected, inout o: ChunkSeq[u8]) {
         let generated = active
             && entry.src == SRC_MODULE
             && region_instance_shift(in w.s.module, fn_node(in w.s.module, entry.node)) != 0;
-        w_b(inout o, generated);
+        w_b(inout o, generated || (exporting && from_prelude(entry)));
         w_fn_entry(inout o, in w.s, entry, in key_text(in w.c.functions, id), active);
     }
 }
@@ -4773,8 +5030,8 @@ pub fn decls_bytes_of(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 // A build can read the entry signature of a checked module before generating
-// the private frame declarations. The full world and interface projections
-// still require decls_bytes_of's elaboration checks.
+// the private frame declarations. The full execution world still requires
+// decls_bytes_of's elaboration checks.
 pub fn checked_declarations(sink probe: Ast) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     let w = collected_ast(sink probe, true);
@@ -5270,7 +5527,15 @@ fn world_facts(in w: Collected, inout o: ChunkSeq[u8]) -> bool {
 // the checked world carries its lowered frame types and functions), or when the
 // world has a type or an inferred result the facts cannot name.
 pub fn facts_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
-    let probe = lower_source(in source).ast;
+    facts_of_module(in source, lower_source(in source).ast)
+}
+
+// `facts_bytes` with the functions of the `test { }` blocks.
+pub fn facts_bytes_tests(in source: Str) -> Option[ChunkSeq[u8]] {
+    facts_of_module(in source, lower_source_tests(in source, false).ast)
+}
+
+fn facts_of_module(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
     if declined(in source, in probe) {
         return Option::None;
     }

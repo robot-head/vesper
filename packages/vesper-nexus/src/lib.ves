@@ -1,6 +1,36 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
+pub use self::authority::{
+    ALL_HOST_IMPORTS,
+    CAPABILITY_DENIED,
+    CAP_CONSUME,
+    CAP_CREATE,
+    CAP_DROP,
+    CAP_LEND,
+    CAP_PEEK_RAW,
+    CAP_RAW,
+    CAP_TAG,
+    CAP_UNLEND,
+    TABLE_STATUS_ACTIVE_BORROWS,
+    TABLE_STATUS_BORROW_OVERFLOW,
+    TABLE_STATUS_FOREIGN_OWNER,
+    TABLE_STATUS_FULL,
+    TABLE_STATUS_GENERATION_EXHAUSTED,
+    TABLE_STATUS_INVALID_HANDLE,
+    TABLE_STATUS_NO_ACTIVE_BORROW,
+    TABLE_STATUS_OK,
+    TABLE_STATUS_UNAUTHORIZED,
+    TableBorrowResult,
+    TableDropResult,
+    U32_MAX_U32,
+    permits_imports,
+    table_begin_borrow,
+    table_drop_check,
+    table_end_borrow,
+    table_transfer_check,
+};
+use self::authority::check_owned_slot;
 pub use self::binary::{
     BATCH_ACTIVE,
     BOUNDS,
@@ -18,14 +48,19 @@ pub use self::binary::{
     UNREACHABLE,
 };
 pub use self::binary::MAX_BINARY;
-pub use self::blob::{CONSUME, CTOR, DROP, LEND, PEEK, RAW, TAG, UNLEND};
+pub use self::module::{PRIVATE_MEMORY, PRIVATE_PAGES, RING_MEMORY, RING_MODULE};
+pub use self::blob::{CONSUME, CTOR, DROP, Free, LEND, PEEK, RAW, Row, TAG, UNLEND};
 pub use self::wit::{COLLISION, PARSE, TOO_LARGE, UNSUPPORTED, WORLD};
 pub use self::blob_image::{
     BLOB_SLOT_WORDS,
     BlobCall,
     blob_image_call,
     blob_image_count,
+    blob_image_put,
     blob_image_reclaim,
+    blob_image_resource,
+    blob_image_slot,
+    blob_image_ticket,
 };
 use self::attach::{attach, member_slot};
 use self::batch::{
@@ -43,12 +78,22 @@ use self::batch::{
 use self::binary::{Cursor, EXTERNREF, FUNCREF, I32, MAX_BINARY, V128, named};
 use self::blob::{GEN_SHIFT, INITIAL_GENERATION, raw_id};
 use self::casts::host_word;
-use self::component::{link, plugin_memory};
+use self::component::{link, link_granted, plugin_memory};
 use self::component_text::{binary_input, encode as encode_component};
 use self::handles::{call as handles_call, open as handles_open};
 use self::host::{KvData, MAX_KV_ENTRIES};
 use self::images::initialize;
-use self::instances::{Runtime, call, compile, destroy, inspect, instantiate, register, release_all};
+use self::instances::{
+    Runtime,
+    call,
+    compile,
+    compile_with_grants,
+    destroy,
+    inspect,
+    instantiate,
+    register,
+    release_all,
+};
 use self::journal::{inspect_replay, playback, record};
 use self::kv::{call as kv_call, open as kv_open};
 use self::lifecycle::{run as run_isolated, run_scoped};
@@ -91,7 +136,7 @@ use self::module::{
     subtype,
 };
 use self::ops::REF_FUNC;
-use self::ownership::insert_slot;
+use self::ownership::{Custody, insert_slot};
 use self::prepaid::plan;
 pub use self::ring::{
     APPLY_TENANT_FLAGS,
@@ -287,6 +332,18 @@ pub fn wasm_host(in bytes: Slice[u8], capacity: u64) -> PluginHost eff [Fail[u64
     PluginHost { runtime: compile(in bytes, capacity), batch: queue() }
 }
 
+// The same immutable grant set applies to every subsequent registration.
+pub fn wasm_host_with_grants(in bytes: Slice[u8], capacity: u64, grants: u64) -> PluginHost
+    eff [Fail[u64]] {
+    PluginHost { runtime: compile_with_grants(in bytes, capacity, grants), batch: queue() }
+}
+
+// Wasmtime hosts check the exact component bytes passed to the engine.
+pub fn check_component_imports(in bytes: Slice[u8], grants: u64) eff [Fail[u64]] {
+    let mut exported = false;
+    let _ = link_granted(in bytes, grants, inout exported);
+}
+
 pub fn wasm_epoch_host(in bytes: Slice[u8], capacity: u64, deadline_slices: u64) -> PluginHost
     eff [Fail[u64]] {
     let mut host = wasm_host(in bytes, capacity);
@@ -307,7 +364,7 @@ pub fn wasm_instantiate(
 }
 
 pub fn wasm_register_component(
-    inout h.{runtime.components, batch.progress.remaining}: PluginHost,
+    inout h.{runtime.components, runtime.grants, batch.progress.remaining}: PluginHost,
     in bytes: Slice[u8],
 ) -> u64 eff [Fail[u64]] {
     if h.batch.progress.remaining > 0 {
@@ -600,14 +657,29 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
 pub fn wasm_open_core(in bytes: Slice[u8], inout mem: Slice[u8], budget: u64) -> CoreInstance
     eff [Fail[u64]] {
     let mut fuel = meter(FuelMode::EveryInstruction);
-    open_core(in bytes, inout mem, budget, false, inout fuel)
+    open_core(in bytes, inout mem, budget, CoreProfile::Standalone, inout fuel)
+}
+
+copy enum CoreProfile {
+    Standalone,
+    SharedRing,
+    TenantRing,
+}
+
+// The first image is private only for the ordered nexus.private,
+// nexus.ring pair. Its host-backed image must belong to just one tenant.
+fn secondary_ring(in module: Module) -> bool {
+    match module.storage_exports.images.try_get(0) {
+        Option::Some(first) => module.imported_memory && first.base.is_some(),
+        Option::None => false,
+    }
 }
 
 fn open_core(
     in bytes: Slice[u8],
     inout mem: Slice[u8],
     budget: u64,
-    ring: bool,
+    profile: CoreProfile,
     inout fuel: Meter,
 ) -> CoreInstance eff [Fail[u64]] {
     let range = Cursor { pos: 0, end: bytes.len() };
@@ -615,8 +687,18 @@ fn open_core(
     let links = ChunkSeq::new[Link]();
     let mut module = read_module(in bytes, range, mem.len(), namespace, in links.as_slice());
     let program = validate(in bytes, in module);
-    if ring && !module.imported_memory {
-        return Fail::raise(LINK_ERROR);
+    match profile {
+        CoreProfile::Standalone => (),
+        CoreProfile::SharedRing => {
+            if !module.imported_memory || secondary_ring(in module) {
+                return Fail::raise(LINK_ERROR);
+            }
+        },
+        CoreProfile::TenantRing => {
+            if !module.imported_memory {
+                return Fail::raise(LINK_ERROR);
+            }
+        },
     }
     if let FuelMode::Wasmi = fuel.mode {
         plan(in module, in program, inout fuel.debits);
@@ -1777,7 +1859,6 @@ const SLOT_ALIGN_BYTES: u64 = 8;
 pub const PAGE_BYTES: u64 = 65536;
 const MIN_RING_PAGES: u64 = 1;
 pub const U32_MAX_U64: u64 = 4294967295;
-pub const U32_MAX_U32: u32 = 4294967295;
 
 pub copy struct BlobSlot {
     pub tenant: u64,
@@ -1793,16 +1874,6 @@ pub copy struct WasmRun {
     pub value: u64,
     pub consumed: u64,
 }
-
-pub const TABLE_STATUS_OK: u32 = 0;
-pub const TABLE_STATUS_INVALID_HANDLE: u32 = 1;
-pub const TABLE_STATUS_UNAUTHORIZED: u32 = 2;
-pub const TABLE_STATUS_BORROW_OVERFLOW: u32 = 3;
-pub const TABLE_STATUS_NO_ACTIVE_BORROW: u32 = 4;
-pub const TABLE_STATUS_ACTIVE_BORROWS: u32 = 5;
-pub const TABLE_STATUS_GENERATION_EXHAUSTED: u32 = 6;
-pub const TABLE_STATUS_FULL: u32 = 7;
-pub const TABLE_STATUS_FOREIGN_OWNER: u32 = 8;
 
 pub copy struct RingGeometryResult {
     pub ok: bool,
@@ -1866,8 +1937,18 @@ pub fn wasm_filter_ring(issuer: u64, slots: u64, slot_bytes: u64, shared: bool) 
 // lend as a slice, such as the linear memory of another WebAssembly engine.
 // The ring is the book of its slots; the host owns the image and the guests.
 
+pub struct CheckedFilter {
+    pub binary: ChunkSeq[u8],
+    pub secondary: bool,
+}
+
 // The binary form of a filter that a ring of `image_size` bytes accepts.
 pub fn wasm_filter_check(in bytes: Slice[u8], image_size: u64) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let CheckedFilter { binary, secondary: _ } = wasm_filter_layout(in bytes, image_size);
+    binary
+}
+
+pub fn wasm_filter_layout(in bytes: Slice[u8], image_size: u64) -> CheckedFilter eff [Fail[u64]] {
     let binary = if bytes.try_get(0).unwrap_or(0) == 0 {
         let mut copied = ChunkSeq::with_capacity[u8](bytes.len());
         copied.extend(in bytes);
@@ -1890,7 +1971,7 @@ pub fn wasm_filter_check(in bytes: Slice[u8], image_size: u64) -> ChunkSeq[u8] e
         return Fail::raise(LINK_ERROR);
     }
     let _ = filter_export(in binary.as_slice(), in module);
-    binary
+    CheckedFilter { binary, secondary: secondary_ring(in module) }
 }
 
 pub fn wasm_ring_image_size(in h: FilterRing) -> u64 {
@@ -2000,11 +2081,16 @@ fn register_filter(
 ) -> u64 eff [Fail[u64]] {
     check_registration(in h, tenant, mem.len());
     let mut fuel = meter(mode);
+    let profile = if h.shared {
+        CoreProfile::SharedRing
+    } else {
+        CoreProfile::TenantRing
+    };
     let instance = if bytes.try_get(0).unwrap_or(0) == 0 {
-        open_core(in bytes, inout mem, budget, true, inout fuel)
+        open_core(in bytes, inout mem, budget, profile, inout fuel)
     } else {
         let binary = wasm_filter_text(in bytes);
-        open_core(in binary.as_slice(), inout mem, budget, true, inout fuel)
+        open_core(in binary.as_slice(), inout mem, budget, profile, inout fuel)
     };
     let guest = filter(sink instance, tenant, budget, sink fuel);
     h.filters.push(sink guest);
@@ -2021,6 +2107,16 @@ pub fn wasm_release_slot(inout h: FilterRing, tenant: u64, lease: RingLease) -> 
     h.slots.try_set(lease.slot, Slot { tenant: 0, serial: 0 });
     h.free.push(lease.slot);
     h.free.len()
+}
+
+// Canonical little-endian layout in the guest image. PluginGrant contains
+// the corresponding host values. ring::store_grant also handles unaligned slots.
+wire struct PluginSliceGrantWire {
+    ring_offset: u32le,
+    byte_len: u32le,
+    schema_id: u32le,
+    tenant_flags: u32le,
+    record_timestamp_ns: u64le,
 }
 
 pub copy struct PluginGrant {
@@ -2278,131 +2374,6 @@ pub fn ring_geometry_pages(slots: u64, slot_bytes: u64) -> RingGeometryResult {
     RingGeometryResult { ok: true, pages: raw_pages }
 }
 
-pub copy struct TableBorrowResult {
-    pub status: u32,
-    pub active_borrows: u32,
-}
-
-fn check_owned_slot(
-    slot_live: bool,
-    slot_gen: u32,
-    handle_gen: u32,
-    owner_tenant: u64,
-    req_tenant: u64,
-) -> u32 {
-    if !slot_live || slot_gen != handle_gen {
-        return TABLE_STATUS_INVALID_HANDLE;
-    }
-    if owner_tenant != req_tenant {
-        return TABLE_STATUS_UNAUTHORIZED;
-    }
-    TABLE_STATUS_OK
-}
-
-// `WitResourceTable::begin_borrow_raw`: checks ownership and increments `active_borrows`.
-pub fn table_begin_borrow(
-    slot_live: bool,
-    slot_gen: u32,
-    handle_gen: u32,
-    owner_tenant: u64,
-    req_tenant: u64,
-    active_borrows: u32,
-) -> TableBorrowResult {
-    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
-    if status != TABLE_STATUS_OK {
-        return TableBorrowResult { status, active_borrows };
-    }
-    if active_borrows == U32_MAX_U32 {
-        return TableBorrowResult { status: TABLE_STATUS_BORROW_OVERFLOW, active_borrows };
-    }
-    TableBorrowResult { status: TABLE_STATUS_OK, active_borrows: (active_borrows +% 1) }
-}
-
-// `WitResourceTable::end_borrow_raw`: checks ownership and decrements `active_borrows`.
-pub fn table_end_borrow(
-    slot_live: bool,
-    slot_gen: u32,
-    handle_gen: u32,
-    owner_tenant: u64,
-    req_tenant: u64,
-    active_borrows: u32,
-) -> TableBorrowResult {
-    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
-    if status != TABLE_STATUS_OK {
-        return TableBorrowResult { status, active_borrows };
-    }
-    if active_borrows == 0 {
-        return TableBorrowResult { status: TABLE_STATUS_NO_ACTIVE_BORROW, active_borrows };
-    }
-    TableBorrowResult { status: TABLE_STATUS_OK, active_borrows: (active_borrows -% 1) }
-}
-
-pub copy struct TableDropResult {
-    pub status: u32,
-    pub next_generation: u32,
-    pub retired: bool,
-}
-
-// `WitResourceTable::drop_own_raw`: checks ownership, active borrows, and generation retirement.
-pub fn table_drop_check(
-    slot_live: bool,
-    slot_gen: u32,
-    handle_gen: u32,
-    owner_tenant: u64,
-    req_tenant: u64,
-    active_borrows: u32,
-    max_generation: u32,
-) -> TableDropResult {
-    let status: u32 = check_owned_slot(slot_live, slot_gen, handle_gen, owner_tenant, req_tenant);
-    if status != TABLE_STATUS_OK {
-        return TableDropResult { status, next_generation: slot_gen, retired: false };
-    }
-    if active_borrows > 0 {
-        return TableDropResult {
-            status: TABLE_STATUS_ACTIVE_BORROWS,
-            next_generation: slot_gen,
-            retired: false,
-        };
-    }
-    if slot_gen < max_generation {
-        return TableDropResult {
-            status: TABLE_STATUS_OK,
-            next_generation: (slot_gen +% 1),
-            retired: false,
-        };
-    }
-    TableDropResult { status: TABLE_STATUS_OK, next_generation: slot_gen, retired: true }
-}
-
-// `WitResourceTable::transfer_raw`: checks ownership, active borrows, and generation limit.
-pub fn table_transfer_check(
-    slot_live: bool,
-    slot_gen: u32,
-    handle_gen: u32,
-    owner_tenant: u64,
-    req_tenant: u64,
-    active_borrows: u32,
-    max_generation: u32,
-) -> TableDropResult {
-    let res: TableDropResult = table_drop_check(
-        slot_live,
-        slot_gen,
-        handle_gen,
-        owner_tenant,
-        req_tenant,
-        active_borrows,
-        max_generation,
-    );
-    if res.status == TABLE_STATUS_OK && res.retired {
-        return TableDropResult {
-            status: TABLE_STATUS_GENERATION_EXHAUSTED,
-            next_generation: slot_gen,
-            retired: false,
-        };
-    }
-    res
-}
-
 // Host-owned WIT resources. The payload is a word or an index into the
 // caller's typed storage. Tokens bind guest-visible handles to one table.
 // Use a fresh issuer for each table, including after destruction.
@@ -2411,6 +2382,7 @@ pub struct WitTable {
     capacity: u64,
     ceiling: u32,
     slots: ChunkSeq[BlobSlot],
+    custody: ChunkSeq[Custody],
     free: ChunkSeq[u64],
     retired: u64,
 }
@@ -2440,6 +2412,7 @@ pub fn wit_table(issuer: u64, capacity: u64, max_generation: u32) -> WitTable ef
         capacity,
         ceiling,
         slots: ChunkSeq::with_capacity[BlobSlot](capacity),
+        custody: ChunkSeq::with_capacity[Custody](capacity),
         free: ChunkSeq::with_capacity[u64](capacity),
         retired: 0,
     }
@@ -2462,10 +2435,11 @@ pub fn wit_table_slot(in t: WitTable, index: u64) -> BlobSlot eff [Fail[u32]] {
 }
 
 pub fn wit_table_insert(inout t: WitTable, tenant: u64, value: u64) -> TableToken eff [Fail[u32]] {
-    insert_slot(inout t, tenant, Option::Some(value))
+    insert_slot(inout t, tenant, Option::Some(value), Custody::GuestHeld)
 }
 
-fn resource(in t: WitTable, tenant: u64, token: TableToken) -> BlobSlot eff [Fail[u32]] {
+pub fn wit_table_resource(in t: WitTable, tenant: u64, token: TableToken) -> BlobSlot
+    eff [Fail[u32]] {
     if t.issuer != token.issuer {
         return Fail::raise(TABLE_STATUS_FOREIGN_OWNER);
     }
@@ -2479,12 +2453,12 @@ fn resource(in t: WitTable, tenant: u64, token: TableToken) -> BlobSlot eff [Fai
 }
 
 pub fn wit_table_lookup(in t: WitTable, tenant: u64, token: TableToken) -> u64 eff [Fail[u32]] {
-    let s = resource(in t, tenant, token);
+    let s = wit_table_resource(in t, tenant, token);
     s.value
 }
 
 fn update_borrow(inout t: WitTable, tenant: u64, token: TableToken, begin: bool) eff [Fail[u32]] {
-    let mut s = resource(in t, tenant, token);
+    let mut s = wit_table_resource(in t, tenant, token);
     let r = if begin {
         table_begin_borrow(s.live, s.generation, s.generation, s.tenant, tenant, s.borrows)
     } else {
@@ -2508,7 +2482,7 @@ pub fn wit_table_end(inout t: WitTable, tenant: u64, token: TableToken) eff [Fai
 
 pub fn wit_table_transfer(inout t: WitTable, from: u64, token: TableToken, to: u64) -> TableToken
     eff [Fail[u32]] {
-    let mut s = resource(in t, from, token);
+    let mut s = wit_table_resource(in t, from, token);
     let r = table_transfer_check(
         s.live,
         s.generation,
@@ -2558,7 +2532,7 @@ fn release_resource(inout t.{slots, free, retired, ceiling}: WitTable, index: u6
 }
 
 pub fn wit_table_drop(inout t: WitTable, tenant: u64, token: TableToken) -> u64 eff [Fail[u32]] {
-    let s = resource(in t, tenant, token);
+    let s = wit_table_resource(in t, tenant, token);
     release_resource(inout t, token.raw & U32_MAX_U64, s);
     s.value
 }
@@ -2566,13 +2540,109 @@ pub fn wit_table_drop(inout t: WitTable, tenant: u64, token: TableToken) -> u64 
 // All guest borrows expire at teardown. Return payloads in slot order.
 pub fn wit_table_reclaim(inout t: WitTable, tenant: u64) -> ChunkSeq[u64] eff [Fail[u32]] {
     let mut values = ChunkSeq::new[u64]();
+    let _ = sweep(inout t, tenant, true, inout values);
+    values
+}
+
+// An instance can own guest representations with no host payload to
+// return. Recycle those slots in place even on the out-of-fuel path.
+pub fn wit_table_discard(inout t: WitTable, tenant: u64) -> u64 eff [Fail[u32]] {
+    let mut empty = ChunkSeq::new[u64]();
+    sweep(inout t, tenant, false, inout empty)
+}
+
+fn sweep(inout t: WitTable, tenant: u64, collect: bool, inout values: ChunkSeq[u64]) -> u64
+    eff [Fail[u32]] {
+    let mut count: u64 = 0;
     for i in 0..t.slots.len() {
         let mut s = wit_table_slot(in t, i);
         if s.live && s.tenant == tenant {
-            values.push(s.value);
+            if collect {
+                values.push(s.value);
+            }
             s.borrows = 0;
             release_resource(inout t, i, s);
+            count = count +% 1;
         }
     }
-    values
+    count
+}
+
+test {
+    // The module in hex, since the text reader has no `throw` or `try_table`:
+    //   (type $f (func (result i32))) (type $c (cont $f)) (tag $e)
+    //   (func $body (type $f) (throw $e))
+    //   (func $middle (type $f) (resume $c (cont.new $c (ref.func $body))))
+    // `direct` catches `$e` around a call of `$body`, `resumed` around a
+    // `resume` of it and `nested` around a `resume` of `$middle`. Each
+    // answers 42 from the catch.
+    fn thrown() -> ChunkSeq[u8] {
+        let mut digits = ChunkSeq::new[u8]();
+        digits.extend(
+            in "0061736d01000000010a036000017f5d0060000003060500000000000d030100".as_bytes()
+        );
+        digits.extend(
+            in "02071d0306646972656374000207726573756d65640003066e65737465640004".as_bytes()
+        );
+        digits.extend(
+            in "09060103000200010a5005040008000b0900d200e001e301000b110002401f7f".as_bytes()
+        );
+        digits.extend(
+            in "0100000010000b0f0b412a0b160002401f7f01000000d200e001e301000b0f0b".as_bytes()
+        );
+        digits.extend(in "412a0b160002401f7f01000000d201e001e301000b0f0b412a0b".as_bytes());
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..digits.len() / 2 {
+            bytes.push(digit(in digits, 2 *% i) *% HEX +% digit(in digits, 2 *% i +% 1));
+        }
+        bytes
+    }
+
+    const HEX: u8 = 16;
+    const ZERO: u8 = 48;
+    const NINE: u8 = 57;
+    // `a` stands for ten.
+    const LETTER_BASE: u8 = 87;
+
+    // The value of the lower-case hex digit at `at`.
+    fn digit(in digits: ChunkSeq[u8], at: u64) -> u8 {
+        let c = digits.try_get(at).unwrap_or(0);
+        if c <= NINE {
+            c -% ZERO
+        } else {
+            c -% LETTER_BASE
+        }
+    }
+
+    fn caught(name: Str) -> u64 eff [Fail[u64]] {
+        let bytes = thrown();
+        let mut mem = ChunkSeq::new[u8]();
+        let args = ChunkSeq::new[u64]();
+        let run = wasm_core(
+            in bytes.as_slice(),
+            in name,
+            in args.as_slice(),
+            inout mem.as_slice_mut(),
+            100000,
+        );
+        if run.status == 0 {
+            run.value
+        } else {
+            run.status
+        }
+    }
+
+    fn all_caught() -> bool eff [Fail[u64]] {
+        caught("direct") == 42 && caught("resumed") == 42 && caught("nested") == 42
+    }
+
+    @test
+    fn test_an_exception_that_leaves_a_continuation_reaches_the_resume() -> bool {
+        handle Fail[u64] in {
+            all_caught()
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
 }

@@ -8,6 +8,7 @@
 use @vesper/check-data::names::{
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
+    LAZY_FORCING_VARIANT,
     OUT_STORAGE,
     function_region_lookup,
 };
@@ -15,6 +16,21 @@ use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use @vesper/check-data::util::{add, copy_seq, inc, n32, push_decimal, u32_at, u64_at, u8_at, w};
 use @vesper/library-ir::drops::Table;
 use @vesper/place-ir::{PlaceElem, READ_PASS_AT, constructor_step};
+use @vesper/place-ir::box_slots::{
+    BOX_IN_CALLER,
+    BOX_NEW,
+    BoxDestination,
+    CALL_SLOT_WORDS,
+    JOIN_COUNT,
+    JOIN_GROUP_WORDS,
+    JOIN_HEAD_WORDS,
+    JOIN_INDEX,
+    JOIN_SOURCE_WORDS,
+    REUSE_PREFIX,
+    box_callers,
+    box_credit,
+    call_destination,
+};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, STREAM_END_BORROW, Tag, Term};
 use self::cfg::{Cfg, cfg_of, dominators, natural_loop, reaches_header, topological};
 use self::cps::{CpsEmit, CpsPoint, cps_emit_new, prepare_cps};
@@ -104,6 +120,7 @@ use self::tables::{
     profile_table,
     stage2_heap_mark,
     stage2_heap_reset,
+    sym_ends_with,
 };
 use self::threads::{fast_limit_global, threads_declare, threads_globals, threads_import};
 use self::wasm_imports::declare_wasm_imports;
@@ -203,7 +220,7 @@ const OP_I64_CLZ: u8 = 121;
 pub const OP_I64_SUB: u8 = 125;
 pub const OP_I64_MUL: u8 = 126;
 const OP_I64_DIV_S: u8 = 127;
-const OP_I64_DIV_U: u8 = 128;
+pub const OP_I64_DIV_U: u8 = 128;
 const OP_I64_REM_S: u8 = 129;
 const OP_I64_REM_U: u8 = 130;
 const OP_I64_XOR: u8 = 133;
@@ -232,6 +249,13 @@ const K_INVALID: u8 = 3;
 const K_NOT_PORTED: u8 = 5;
 // The refusal site of a `match inout e` that binds the whole scrutinee (§4.3).
 const WRITABLE_MATCH_SITE: u64 = 37;
+// A value `copy_fn` and `rewalk_fn` have no record layout for.
+const RECORD_LAYOUT_SITE: u64 = 120;
+// The two passes of `$rewalk`, and the bit that marks a field the first one
+// has copied and the second one has yet to move down. No heap value sets it.
+const REWALK_COPY: i64 = 0;
+const REWALK_SETTLE: i64 = 1;
+const UNSETTLED: u64 = 9223372036854775808;
 const E_CPS_LOOP_REENTRY: u64 = 54;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
@@ -347,6 +371,9 @@ const COMPILER_LABEL_PREFIX: Str = "$";
 const RESERVE_EXACT_LABEL: Str = "ReserveExact";
 const TRY_RESERVE_EXACT_LABEL: Str = "TryReserveExact";
 const SQ_WIDE: u64 = 64;
+const PROVED_PREFIX: Str = "Hoisted(";
+const PROVED_GET: Str = "Hoisted(TryGet)";
+const PROVED_SET: Str = "Hoisted(TrySet)";
 const SK_OTHER: u8 = 0;
 const SK_BUF: u8 = 1;
 const SK_VIEW: u8 = 2;
@@ -489,28 +516,11 @@ fn bind_read(
     }
 }
 
-const CALL_SLOT_WORDS: u64 = 5;
-const FORWARD_SLOT: u64 = 0;
-const REUSE_SLOT: u64 = 1;
-const CALL_BIND: u64 = 2;
-const CALL_INDEX: u64 = 3;
-const BOX_IN_CALLER: Str = "BoxNewInCaller";
-const BOX_NEW: Str = "BoxNew";
 // The initial word of `note_filled_box`'s first global: above every address.
 const NO_FILLED_BOX: i64 = -1;
-const JOIN_GROUP_WORDS: u64 = 2;
-const JOIN_COUNT: u64 = 2;
-const JOIN_HEAD_WORDS: u64 = 3;
-const JOIN_INDEX: u64 = 2;
-const JOIN_SOURCE_WORDS: u64 = 3;
 const MISSING_BOX_SLOT: u64 = 246;
 const INVALID_TUPLE_BINDING: u64 = 172;
 const UNKNOWN_CONSTRUCTOR_FIELD: u64 = 195;
-const DIGIT_ZERO: u8 = 48;
-const DIGIT_NINE: u8 = 57;
-const DECIMAL_RADIX: u64 = 10;
-const REUSE_PREFIX: Str = "BoxReuse { bind_dest: ";
-const REUSE_INDEX: Str = ", slot_index: ";
 
 copy struct BoxSlot {
     bind: u64,
@@ -969,6 +979,8 @@ pub struct L {
     wide_fns: ChunkSeq[u32],
     // type display -> `$copy` function + 1
     copy_fns: ChunkSeq[u32],
+    // type display -> `$rewalk` function + 1
+    recopy_fns: ChunkSeq[u32],
     hfns: ChunkSeq[HFns],
     hcap_name: ChunkSeq[u32],
     hcap_off: ChunkSeq[u64],
@@ -980,12 +992,17 @@ pub struct L {
     // The module uses destination holes, which write new blocks into old ones
     // (`may_outlive_mark`).
     module_holes: bool,
+    // Some function writes into a record without making a new one
+    // (`rewrites_records`).
+    module_rewrites: bool,
     // What keeps blocks alive where no heap mark sees them (`plan_shared`):
     // resetting none, or copying appends into their buffer's arena.
     module_pins: bool,
     module_arenas: bool,
     // The module reads a `Shared` count (shared_counts.ves).
     module_counts: bool,
+    // Some closure writes a capture (`writes_captures`).
+    module_lends: bool,
     // type display -> `$release` function + 1
     release_fns: ChunkSeq[u32],
     cur_fn: Em,
@@ -993,6 +1010,36 @@ pub struct L {
     det_float: bool,
     // The module constants kept in globals once evaluated (const_memo.ves).
     const_memos: ChunkSeq[u32],
+}
+
+// Within `$rewalk`: whether the field at `offset` of the record in local 0 is
+// untagged, left on the stack.
+fn untagged(inout code: Code, offset: u64) {
+    let value: u32 = 0;
+    code.get(value);
+    code.addr();
+    code.load(offset);
+    code.u64_const(UNSETTLED);
+    code.op(OP_I64_AND);
+    code.op(OP_I64_EQZ);
+}
+
+// Within `$rewalk`: the same pass over the record the field at `offset` holds.
+fn walk_record(inout code: Code, offset: u64, walk: u32, pass: i64, tail: bool) {
+    let value: u32 = 0;
+    let mark: u32 = 1;
+    let delta: u32 = 2;
+    code.get(value);
+    code.addr();
+    code.load(offset);
+    code.get(mark);
+    code.get(delta);
+    code.i64_const(pass);
+    if tail {
+        code.return_call(walk);
+    } else {
+        code.call(walk);
+    }
 }
 
 pub fn set32(inout table: ChunkSeq[u32], key: u32, value: u32) {
@@ -1155,48 +1202,6 @@ fn boxed_data(in ctx: Cx, fi: u64, block: u64, at: u64) -> u64 {
     NONE64
 }
 
-// A caller slot is a hidden final i64 parameter of the concrete
-// function. The IR records every transfer in its call-slot trailer.
-// Passing it as an argument also handles recursion and reentrant calls.
-fn box_callers(in ctx: Cx) -> ChunkSeq[u32] {
-    let mut table = ChunkSeq::new[u32]();
-    let mut active = false;
-    for i in 0..ctx.ir.program.pool.len() {
-        let row = ctx.ir.program.pool_row(i);
-        if (row.kind == PoolKind::MakeFip || row.kind == PoolKind::Fip)
-            && ctx.names.spells(row.label, in BOX_IN_CALLER.as_bytes())
-        {
-            active = true;
-            break;
-        }
-    }
-    if !active {
-        return table;
-    }
-    for fi in 0..ctx.ir.program.fn_count() {
-        let f = ctx.ir.program.function(fi);
-        for i in 0..ctx.ir.word(f.ta) {
-            let slot = add(inc(f.ta), i *% CALL_SLOT_WORDS);
-            if ctx.ir.word(inc(slot)) == FORWARD_SLOT {
-                set32(inout table, f.name, 1);
-            }
-        }
-        for bi in f.b0..add(f.b0, f.bc) {
-            let b = ctx.ir.program.block(bi);
-            for at in b.i0..add(b.i0, b.ic) {
-                let i = ctx.ir.program.inst(at);
-                if i.op == Op::Fip {
-                    let label = ctx.ir.program.pool_row(ctx.ir.word(i.a)).label;
-                    if ctx.names.spells(label, in BOX_IN_CALLER.as_bytes()) {
-                        set32(inout table, f.name, 1);
-                    }
-                }
-            }
-        }
-    }
-    table
-}
-
 // A box has a pointer-sized value and, when the module reconstructs
 // aggregates in place, room for their widest flat Wasm representation.
 // Native layout-equivalent types can have different Wasm arities. One
@@ -1250,6 +1255,40 @@ fn fills_boxes(in ctx: Cx) -> bool {
                         return true;
                     }
                 } else if i.op == Op::Bind && names_box_payload(in ctx, inc(i.a)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether some function writes into a record it did not just make: a box
+// written in place (`fills_boxes`), or a `match inout`, whose names write
+// into the record it detached when the match began.
+pub fn rewrites_records(in ctx: Cx) -> bool {
+    if fills_boxes(in ctx) {
+        return true;
+    }
+    for fi in 0..ctx.ir.program.fn_count() {
+        let f = ctx.ir.program.function(fi);
+        let info = ctx.ir.info(fi);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = ctx.ir.program.block(bi);
+            for at in b.i0..add(b.i0, b.ic) {
+                let i = ctx.ir.program.inst(at);
+                if i.op != Op::Bind {
+                    continue;
+                }
+                let kind = ctx.ir.word(inc(i.a));
+                let row = ctx.ir.place_definition(info, ctx.ir.word(i.a));
+                if row == 0 || kind != Pat::Tuple && kind != Pat::Constructor {
+                    continue;
+                }
+                let read = ctx.ir.program.inst(w(row -% 1));
+                if read.op == Op::Read
+                    && ctx.ir.word(add(read.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+                {
                     return true;
                 }
             }
@@ -1389,7 +1428,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         }
     }
     let box_bytes = box_storage(in ctx);
-    let caller_slots = box_callers(in ctx);
+    let caller_slots = box_callers(in ctx.ir.program, in ctx.names);
     L {
         emission: Emission::Direct,
         ctx,
@@ -1436,6 +1475,7 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         option_scratch: 0,
         wide_fns: ChunkSeq::new[u32](),
         copy_fns: ChunkSeq::new[u32](),
+        recopy_fns: ChunkSeq::new[u32](),
         hfns: ChunkSeq::new[HFns](),
         hcap_name: ChunkSeq::new[u32](),
         hcap_off: ChunkSeq::new[u64](),
@@ -1444,9 +1484,11 @@ pub fn lowerer_new(sink ctx: Cx, sink plan: Plan, max_instructions: u64) -> L ef
         max_instructions,
         heap_movers: ChunkSeq::new[u8](),
         module_holes: false,
+        module_rewrites: false,
         module_pins: false,
         module_arenas: false,
         module_counts: false,
+        module_lends: false,
         release_fns: ChunkSeq::new[u32](),
         cur_fn,
         det_float: canonical,
@@ -1501,6 +1543,7 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         option_scratch: src.option_scratch,
         wide_fns: copy_seq[u32](in src.wide_fns),
         copy_fns: copy_seq[u32](in src.copy_fns),
+        recopy_fns: copy_seq[u32](in src.recopy_fns),
         hfns: copy_seq[HFns](in src.hfns),
         hcap_name: copy_seq[u32](in src.hcap_name),
         hcap_off: copy_seq[u64](in src.hcap_off),
@@ -1509,9 +1552,11 @@ pub fn worker_lowerer(in src: L, sink ctx: Cx, sink plan: Plan, sink host: Host)
         max_instructions: src.max_instructions,
         heap_movers: copy_seq[u8](in src.heap_movers),
         module_holes: src.module_holes,
+        module_rewrites: src.module_rewrites,
         module_pins: src.module_pins,
         module_arenas: src.module_arenas,
         module_counts: src.module_counts,
+        module_lends: src.module_lends,
         release_fns: copy_seq[u32](in src.release_fns),
         cur_fn: em_new(plan_inst0(), info0(), false),
         det_float: src.det_float,
@@ -2163,11 +2208,175 @@ impl L {
             }
             code.op(OP_UNREACHABLE);
         } else {
-            Fail::raise(werr(K_INVALID, 0, 120));
+            Fail::raise(werr(K_INVALID, 0, RECORD_LAYOUT_SITE));
         }
         code.op(OP_END);
         self.builder.define(func, in body_n(2, in code));
         func
+    }
+
+    // `$rewalk<ty>(v, mark, delta, pass)`: for a record below the mark, which
+    // stays where it is but may have been written since it was made. The
+    // fields it holds above the mark are copied and written back. A record can
+    // be reached twice, so a first pass tags each field it copies and a second,
+    // once every copy is made, gives the field the address the copy moves to.
+    fn rewalk_fn(inout self, raw_ty: u32) -> u32 eff [Fail[WErr]] {
+        let ty = self.ctx.default_ty(raw_ty);
+        let key = self.type_key(ty);
+        let cached = get32(in self.recopy_fns, key);
+        if cached != 0 {
+            return cached -% 1;
+        }
+        if self.needs_binding() {
+            return 0;
+        }
+        let func = self.builder.declare(in i64s(4), in i64s(0));
+        set32(inout self.recopy_fns, key, inc32(func));
+        let value: u32 = 0;
+        let mut code = code_for(self.heap_wide());
+        // A local that holds no record yet.
+        code.get(value);
+        code.op(OP_I64_EQZ);
+        code.open(OP_IF);
+        code.op(OP_RETURN);
+        code.op(OP_END);
+        let shape = self.ctx.shape(ty);
+        if shape.kind == SH_TUPLE {
+            let mut field_tys = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.arity(shape.ty) {
+                field_tys.push(self.ctx.tuple_elem(shape.ty, i));
+            }
+            self.rewalk_fields(inout code, ty, in field_tys, 0);
+            recycle(inout self.cur_fn.work.ids, sink field_tys);
+        } else if shape.kind == SH_STRUCT {
+            let mut field_tys = checkout(inout self.cur_fn.work.ids);
+            for i in 0..self.ctx.field_count(shape, 0) {
+                let (fname, field_ty) = self.ctx.variant_field(shape, 0, i);
+                field_tys.push(field_ty);
+            }
+            self.rewalk_fields(inout code, ty, in field_tys, 0);
+            recycle(inout self.cur_fn.work.ids, sink field_tys);
+        } else if shape.kind == SH_ENUM {
+            for variant_index in 0..self.ctx.variant_count(shape) {
+                code.get(value);
+                code.addr();
+                code.load(0);
+                code.u64_const(variant_index);
+                code.op(OP_I64_EQ);
+                code.open(OP_IF);
+                let mut field_tys = checkout(inout self.cur_fn.work.ids);
+                for i in 0..self.ctx.field_count(shape, variant_index) {
+                    let (fname, field_ty) = self.ctx.variant_field(shape, variant_index, i);
+                    field_tys.push(field_ty);
+                }
+                self.rewalk_fields(inout code, ty, in field_tys, ABI_SLOT_BYTES);
+                recycle(inout self.cur_fn.work.ids, sink field_tys);
+                code.op(OP_END);
+            }
+        } else {
+            Fail::raise(werr(K_INVALID, 0, RECORD_LAYOUT_SITE));
+        }
+        code.op(OP_END);
+        self.builder.define(func, in body_n(0, in code));
+        func
+    }
+
+    // The fields from byte `base` of the record of type `ty` that `rewalk_fn`
+    // walks. A field that leads back to `ty` goes last, as a tail call: a
+    // long list needs no stack.
+    fn rewalk_fields(inout self, inout code: Code, ty: u32, in field_tys: ChunkSeq[u32], base: u64)
+        eff [Fail[WErr]] {
+        let mut tail = field_tys.len();
+        for i in 0..field_tys.len() {
+            let field_ty = u32_at(in field_tys, i);
+            if tail == field_tys.len() && self.is_record(field_ty) && self.reaches(field_ty, ty) {
+                tail = i;
+                continue;
+            }
+            self.rewalk_field(inout code, field_ty, add(base, ABI_SLOT_BYTES *% i), false);
+        }
+        if tail != field_tys.len() {
+            let field_ty = u32_at(in field_tys, tail);
+            self.rewalk_field(inout code, field_ty, add(base, ABI_SLOT_BYTES *% tail), true);
+        }
+    }
+
+    fn is_record(inout self.{ctx}, ty: u32) -> bool eff [Fail[WErr]] {
+        let kind = self.ctx.shape(ty).kind;
+        kind == SH_TUPLE || kind == SH_STRUCT || kind == SH_ENUM
+    }
+
+    // One field of `rewalk_fn`'s record: a value above the mark is copied and
+    // written back, and a record below it is walked in turn.
+    fn rewalk_field(inout self, inout code: Code, field_ty: u32, offset: u64, tail: bool)
+        eff [Fail[WErr]] {
+        let value: u32 = 0;
+        let mark: u32 = 1;
+        let delta: u32 = 2;
+        let pass: u32 = 3;
+        let shape = self.ctx.shape(field_ty);
+        let node = self.ctx.types.node(field_ty);
+        if shape.kind == SH_SCALAR
+            || shape.kind == SH_FUNCTION
+            || node.kind == TyKind::Named && self.ctx.known.region_handle(node.name)
+        {
+            return;
+        }
+        let record = self.is_record(field_ty);
+        let walk = if record { self.rewalk_fn(field_ty) } else { 0 };
+        let copy = self.copy_fn(field_ty);
+        code.get(pass);
+        code.op(OP_I64_EQZ);
+        code.open(OP_IF);
+        code.get(value);
+        code.addr();
+        code.load(offset);
+        code.get(mark);
+        code.op(OP_I64_GE_U);
+        code.open(OP_IF);
+        untagged(inout code, offset);
+        code.open(OP_IF);
+        code.get(value);
+        code.addr();
+        code.get(value);
+        code.addr();
+        code.load(offset);
+        code.get(mark);
+        code.get(delta);
+        code.call(copy);
+        code.u64_const(UNSETTLED);
+        code.op(OP_I64_OR);
+        code.store(offset);
+        code.op(OP_END);
+        if record {
+            code.op(OP_ELSE);
+            walk_record(inout code, offset, walk, REWALK_COPY, tail);
+        }
+        code.op(OP_END);
+        code.op(OP_ELSE);
+        untagged(inout code, offset);
+        code.open(OP_IF);
+        if record {
+            code.get(value);
+            code.addr();
+            code.load(offset);
+            code.get(mark);
+            code.op(OP_I64_LT_U);
+            code.open(OP_IF);
+            walk_record(inout code, offset, walk, REWALK_SETTLE, tail);
+            code.op(OP_END);
+        }
+        code.op(OP_ELSE);
+        code.get(value);
+        code.addr();
+        code.get(value);
+        code.addr();
+        code.load(offset);
+        code.u64_const(UNSETTLED);
+        code.op(OP_I64_XOR);
+        code.store(offset);
+        code.op(OP_END);
+        code.op(OP_END);
     }
 
     // The `fields` closure of `copy_fn`.
@@ -2302,12 +2511,42 @@ impl L {
                 return false;
             }
         }
-        !self.module_holes || !self.may_outlive_mark(key)
+        !self.module_holes && !self.module_lends || !self.may_outlive_mark(key)
+    }
+
+    // Whether some closure takes a capture `inout`: a call of it stores what
+    // it allocates in storage made before the call.
+    pub fn writes_captures(in self) -> bool {
+        for fi in 0..self.ctx.ir.program.fn_count() {
+            let f = self.ctx.ir.program.function(fi);
+            for bi in f.b0..add(f.b0, f.bc) {
+                let b = self.ctx.ir.program.block(bi);
+                for at in b.i0..add(b.i0, b.ic) {
+                    let i = self.ctx.ir.program.inst(at);
+                    if i.op != Op::Closure {
+                        continue;
+                    }
+                    let (pool, _, _) = closure_operands(in self.ctx, i.a);
+                    let nested = self.ctx.ir.find(self.ctx.facts.expr(pool).fn_);
+                    if nested == 0 {
+                        continue;
+                    }
+                    let info = self.ctx.ir.info(nested -% 1);
+                    for k in 0..info.pn {
+                        if self.ctx.ir.param(add(info.p0, k)).pass == TyPass::Inout {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     // Whether an argument of `key` can hand it a hole made before its heap
-    // mark: a block filled there must outlive the function. A function without
-    // such an argument fills only the holes of blocks it opens itself.
+    // mark, or a callback that writes a capture: a block filled or stored there
+    // must outlive the function. A function without such an argument fills only
+    // the holes of blocks it opens itself.
     fn may_outlive_mark(inout self, key: u32) -> bool {
         let (passes, param_tys) = self.params_of(key);
         let mut seen = ChunkSeq::new[u32]();
@@ -3694,7 +3933,7 @@ impl L {
         if self.cur_fn.heap_mark != NONE32 {
             self.keep_filled_boxes(self.cur_fn.heap_mark);
         }
-        self.reclaim_roots(self.cur_fn.heap_mark, in param_tys, in vals, false);
+        self.reclaim_roots(self.cur_fn.heap_mark, in param_tys, in vals, false, false);
         for k in 0..vals.len() {
             self.cur_fn.code.get(u32_at(in vals, k));
         }
@@ -4323,7 +4562,10 @@ impl L {
                 self.pin_buffer(protected, candidate, candidate_ty);
             }
         }
-        self.reclaim_roots(protected, in types, in values, true);
+        // A buffer can hold the mark above a record made earlier in the
+        // iteration, which may since point above the mark.
+        let below = protected != mark && self.module_rewrites;
+        self.reclaim_roots(protected, in types, in values, true, below);
         // Update the original aliases only after every root has been
         // read and all the new payloads are in their final locations.
         for i in 0..cells.len() {
@@ -4342,16 +4584,20 @@ impl L {
         in ptys: ChunkSeq[u32],
         in args: ChunkSeq[u32],
         iteration: bool,
+        below: bool,
     ) eff [Fail[WErr]] {
         if mark == NONE32 || self.cur_fn.heap_moves {
             return;
         }
         let mut copy_vals = checkout(inout self.cur_fn.work.ids);
         let mut copy_fns = checkout(inout self.cur_fn.work.ids);
+        // The walker of a root that may stay below the mark, or `NONE32`.
+        let mut walk_fns = checkout(inout self.cur_fn.work.ids);
         let mut seen = ChunkSeq::new[u32]();
         let mut strings = false;
         for i in 0..args.len() {
             if i >= ptys.len() {
+                recycle(inout self.cur_fn.work.ids, sink walk_fns);
                 recycle(inout self.cur_fn.work.ids, sink copy_fns);
                 recycle(inout self.cur_fn.work.ids, sink copy_vals);
                 return;
@@ -4367,11 +4613,17 @@ impl L {
                 || shape.kind == SH_ENUM)
                 && self.evacuable_in(ty, inout seen, inout strings)
             {
-                let copy_idx = self.copy_fn(ty);
+                let walk = if below && shape.kind != SH_STR {
+                    self.rewalk_fn(ty)
+                } else {
+                    NONE32
+                };
                 copy_vals.push(u32_at(in args, i));
-                copy_fns.push(copy_idx);
+                copy_fns.push(self.copy_fn(ty));
+                walk_fns.push(walk);
                 continue;
             }
+            recycle(inout self.cur_fn.work.ids, sink walk_fns);
             recycle(inout self.cur_fn.work.ids, sink copy_fns);
             recycle(inout self.cur_fn.work.ids, sink copy_vals);
             return;
@@ -4391,12 +4643,47 @@ impl L {
         self.cur_fn.code.set(delta);
         for k in 0..copy_vals.len() {
             let val = u32_at(in copy_vals, k);
+            let walk = u32_at(in walk_fns, k);
+            if walk != NONE32 {
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.op(OP_I64_GE_U);
+                self.cur_fn.code.open(OP_IF);
+            }
             self.cur_fn.code.get(val);
             self.cur_fn.code.get(mark);
             self.cur_fn.code.get(delta);
             self.cur_fn.code.call(u32_at(in copy_fns, k));
             self.cur_fn.code.set(val);
+            if walk != NONE32 {
+                self.cur_fn.code.op(OP_ELSE);
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.get(delta);
+                self.cur_fn.code.i64_const(REWALK_COPY);
+                self.cur_fn.code.call(walk);
+                self.cur_fn.code.op(OP_END);
+            }
         }
+        // Every copy is made: give the tagged fields their final addresses. A
+        // root still below the mark is one that was walked.
+        for k in 0..copy_vals.len() {
+            let val = u32_at(in copy_vals, k);
+            let walk = u32_at(in walk_fns, k);
+            if walk != NONE32 {
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.op(OP_I64_LT_U);
+                self.cur_fn.code.open(OP_IF);
+                self.cur_fn.code.get(val);
+                self.cur_fn.code.get(mark);
+                self.cur_fn.code.get(delta);
+                self.cur_fn.code.i64_const(REWALK_SETTLE);
+                self.cur_fn.code.call(walk);
+                self.cur_fn.code.op(OP_END);
+            }
+        }
+        recycle(inout self.cur_fn.work.ids, sink walk_fns);
         recycle(inout self.cur_fn.work.ids, sink copy_fns);
         recycle(inout self.cur_fn.work.ids, sink copy_vals);
         self.cur_fn.code.get(mark);
@@ -4488,6 +4775,16 @@ impl L {
             } else {
                 self.ctx.variant_count(shape)
             };
+            // Forcing reverses the spine through its original Box cells.
+            // An older cell may therefore point above the heap mark. The
+            // recursive copier would both miss such a link and traverse
+            // an unbounded chain on each back edge. Keep these roots live.
+            if shape.kind == SH_ENUM && n_variants != 0 {
+                let last = self.ctx.variant(shape, n_variants -% 1);
+                if sym_ends_with(in self.ctx.names, last.name, in LAZY_FORCING_VARIANT.as_bytes()) {
+                    return false;
+                }
+            }
             for variant_index in 0..n_variants {
                 for field_index in 0..self.ctx.field_count(shape, variant_index) {
                     let (fname, field_ty) = self.ctx.variant_field(
@@ -4742,21 +5039,6 @@ impl L {
         }
     }
 
-    // Pool labels are shared with the PlaceIR serializer.
-    fn slot_number(in self, label: u32, inout pos: u64) -> u64 {
-        let start = pos;
-        let mut v = 0u64;
-        while pos < self.ctx.names.size(label) {
-            let digit = self.ctx.names.byte(label, pos);
-            if digit < DIGIT_ZERO || digit > DIGIT_NINE {
-                break;
-            }
-            v = add(v *% DECIMAL_RADIX, widen_u64(digit -% DIGIT_ZERO));
-            pos = inc(pos);
-        }
-        if start == pos { NONE64 } else { v }
-    }
-
     fn caller_pointer(in self) -> u32 eff [Fail[WErr]] {
         if get32(in self.caller_slots, self.cur_fn.inst.base) == 0 {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
@@ -4769,32 +5051,21 @@ impl L {
             return;
         }
         let f = self.ctx.ir.program.function(self.cur_fn.inst.fn_index);
-        for i in 0..self.ctx.ir.word(f.ta) {
-            let at = add(inc(f.ta), i *% CALL_SLOT_WORDS);
-            if self.ctx.ir.word(at) != dest {
-                continue;
-            }
-            let kind = self.ctx.ir.word(inc(at));
-            let slot = if kind == FORWARD_SLOT {
-                self.caller_pointer()
-            } else if kind == REUSE_SLOT {
-                self.box_slot(
-                    self.ctx.ir.word(add(at, CALL_BIND)),
-                    self.ctx.ir.word(add(at, CALL_INDEX)),
-                )
-            } else {
-                NONE32
-            };
-            if slot == NONE32 {
-                Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-            }
-            self.cur_fn.code.get(slot);
-            return;
+        let slot = match call_destination(in self.ctx.ir.program, f, dest) {
+            BoxDestination::ForwardCell => self.caller_pointer(),
+            BoxDestination::ReuseCellAt(credit) => self.box_slot(credit.bind, credit.index),
+            BoxDestination::FreshCell => {
+                // verify_reuse rejects annotated calls without a slot.
+                self.cur_fn.code.u64_const(self.box_bytes);
+                self.cur_fn.code.call(self.alloc);
+                return;
+            },
+            BoxDestination::InvalidCell => NONE32,
+        };
+        if slot == NONE32 {
+            Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
         }
-        // Ordinary callers supply fresh storage. An annotated caller
-        // without a proven slot has already failed verify_reuse.
-        self.cur_fn.code.u64_const(self.box_bytes);
-        self.cur_fn.code.call(self.alloc);
+        self.cur_fn.code.get(slot);
     }
 
     fn reuse_pointer(in self, operands: u64) -> u32 eff [Fail[WErr]] {
@@ -4805,14 +5076,10 @@ impl L {
         if self.is_op(label, in BOX_NEW) {
             return NONE32;
         }
-        if !self.has_prefix(label, in REUSE_PREFIX) {
-            Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
-        }
-        let mut pos = REUSE_PREFIX.len();
-        let bind = self.slot_number(label, inout pos);
-        pos = add(pos, REUSE_INDEX.len());
-        let index = self.slot_number(label, inout pos);
-        let ptr = self.box_slot(bind, index);
+        let ptr = match box_credit(in self.ctx.names, label) {
+            Option::Some(key) => self.box_slot(key.bind, key.index),
+            Option::None => NONE32,
+        };
         if ptr == NONE32 {
             Fail::raise(werr(K_INVALID, 0, MISSING_BOX_SLOT));
         }
@@ -5613,6 +5880,8 @@ impl L {
             self.cur_fn.code.op(OP_END);
         } else if op == Op::Seq {
             self.seq(at, ty, dest_val, block_index);
+        } else if op == Op::Tiled {
+            self.tiled(operands, dest_val);
         } else if op == Op::Fip {
             // A proven reuse consumes the original pattern's storage.
             if self.ctx.ir.word(inc(operands)) != 1 {
@@ -8374,14 +8643,18 @@ impl L {
         if self.ctx.names.spells(label, in "Set".as_bytes()) {
             return 7;
         }
-        if self.ctx.names.spells(label, in "TryGet".as_bytes()) {
+        if self.ctx.names.spells(label, in "TryGet".as_bytes())
+            || self.ctx.names.spells(label, in PROVED_GET.as_bytes())
+        {
             return wrapping_u8(SQ_TRY_GET);
         }
         if self.ctx.names.spells(label, in "Last".as_bytes()) {
             return 9;
         }
-        if self.ctx.names.spells(label, in "TrySet".as_bytes()) {
-            return 10;
+        if self.ctx.names.spells(label, in "TrySet".as_bytes())
+            || self.ctx.names.spells(label, in PROVED_SET.as_bytes())
+        {
+            return wrapping_u8(SQ_TRY_SET);
         }
         if self.ctx.names.spells(label, in "Clear".as_bytes()) {
             return 11;
@@ -8503,8 +8776,12 @@ impl L {
         if self.ctx.names.spells(label, in SWAP_ELEMENTS_LABEL.as_bytes()) {
             return wrapping_u8(SQ_SWAP_ELEMENTS);
         }
+        let proved = self.ctx.names.has_prefix(label, in PROVED_PREFIX.as_bytes());
         for k in 0..24 {
             let mut spelled = ChunkSeq::new[u8]();
+            if proved {
+                append_text(inout spelled, PROVED_PREFIX);
+            }
             append_text(inout spelled, "Wide(Wide { bytes: ");
             let bytes = wide_bytes(k);
             spelled.push(48 +% wrapping_u8(bytes));
@@ -8515,6 +8792,9 @@ impl L {
             append_text(inout spelled, ", total: ");
             append_bool(inout spelled, (k & 1) != 0);
             append_text(inout spelled, " })");
+            if proved {
+                append_text(inout spelled, ")");
+            }
             if self.ctx.names.spells(label, in spelled.as_slice()) {
                 return wrapping_u8(add(SQ_WIDE, k));
             }
@@ -8584,7 +8864,7 @@ impl L {
         argument_at(args_at, arg_index)
     }
 
-    fn seq_val(in self, args_at: u64, arg_index: u64) -> u32 eff [Fail[WErr]] {
+    pub fn seq_val(in self, args_at: u64, arg_index: u64) -> u32 eff [Fail[WErr]] {
         self.value(self.ctx.ir.word(inc(self.seq_arg(args_at, arg_index))))
     }
 
@@ -8715,6 +8995,9 @@ impl L {
         stride: u64,
         value: u32,
     ) {
+        if stride == 0 {
+            return;
+        }
         if stride == ARRAY_BYTE_STRIDE
             && self.cur_fn.inline_heap != NONE64
             && self.cur_fn.inline_heap >= INLINE_HEAP_SHARED
@@ -8997,21 +9280,26 @@ impl L {
     // Write `val` to the place of Seq argument `arg_index` (an element view, or the
     // receiver's root and path).
     fn write_arg(inout self, args_at: u64, arg_index: u64, val: u32) eff [Fail[WErr]] {
+        if !self.try_write_arg(args_at, arg_index, val) {
+            Fail::raise(werr(K_INVALID, 0, 232));
+        }
+    }
+
+    // `write_arg`, answering false for a temporary, which has no place.
+    fn try_write_arg(inout self, args_at: u64, arg_index: u64, val: u32) -> bool eff [Fail[WErr]] {
         let arg_at = self.seq_arg(args_at, arg_index);
         let vid = self.ctx.ir.word(inc(arg_at));
         if let Some(binding) = bound_element(in self.cur_fn.elems, vid) {
             self.write_element(binding, val);
-            return;
+            return true;
         }
         let root = self.ctx.ir.word(add(arg_at, 2));
         if root == 0 {
-            if self.write_indexed_element(vid, val) {
-                return;
-            }
-            Fail::raise(werr(K_INVALID, 0, 232));
+            return self.write_indexed_element(vid, val);
         }
         let segs = self.path_names(self.ctx.ir.word(add(arg_at, 3)));
         self.write_place(n32(root -% 1), in segs, val);
+        true
     }
 
     // Write `val` to the element `a[i]` of a fixed array place that value
@@ -9433,6 +9721,15 @@ impl L {
             let lo = self.seq_val(args_at, 1);
             let hi = self.seq_val(args_at, 2);
             self.check_interval(lo, hi, n);
+            // The array's block is shared with its copies, so an `inout`
+            // slice writes a fresh one, which becomes the array's value.
+            let mut array = recv;
+            if self.ctx.ir.word(self.seq_arg(args_at, 0)) == widen_u64(TyPass::Inout) {
+                let fresh = self.shallow_aggregate_copy(recv, arr_len);
+                if self.try_write_arg(args_at, 0, fresh) {
+                    array = fresh;
+                }
+            }
             let len = self.local();
             self.cur_fn.code.get(hi);
             self.cur_fn.code.get(lo);
@@ -9450,7 +9747,7 @@ impl L {
                 self.cur_fn.code.op(OP_I64_GE_U);
                 self.cur_fn.code.br_if(1);
                 let src_idx = self.add_locals(lo, idx);
-                let elem = self.elem_load(recv, src_idx, ARRAY_WORD_STRIDE);
+                let elem = self.elem_load(array, src_idx, ARRAY_WORD_STRIDE);
                 self.elem_store(buf, idx, ARRAY_BYTE_STRIDE, elem);
                 let next = self.add_locals(idx, one);
                 self.cur_fn.code.get(next);
@@ -9460,13 +9757,15 @@ impl L {
                 self.cur_fn.code.op(OP_END);
                 let val = self.pack(buf, len);
                 self.set_value(dest_val, val);
-                self.cur_fn.packed_slices.push(PackedSlice { vid: dest_val, recv, buf, lo, len });
+                self.cur_fn
+                    .packed_slices
+                    .push(PackedSlice { vid: dest_val, recv: array, buf, lo, len });
             } else {
                 // Every non-`u8` element in Wasm `Op::Tuple` and `Slice[T]`
                 // occupies one `ABI_SLOT_BYTES` (8-byte) `i64` word (scalars
                 // directly, aggregates as heap pointers), matching `stride`.
                 let start = self.local();
-                self.elem_addr(recv, lo, stride);
+                self.elem_addr(array, lo, stride);
                 self.cur_fn.code.addr_value();
                 self.cur_fn.code.set(start);
                 let val = self.pack(start, len);
@@ -9475,11 +9774,28 @@ impl L {
             return;
         }
         let stride = self.stride(recv_ty);
+        let label = self.ctx.ir.program.pool_row(self.ctx.ir.word(args_at)).label;
+        let proved = self.ctx.names.has_prefix(label, in PROVED_PREFIX.as_bytes());
         if seq_op >= SQ_WIDE {
-            self.wide(args_at, seq_op -% SQ_WIDE, recv, recv_ty, ty, dest_val, block_index);
+            self.wide(args_at, seq_op -% SQ_WIDE, recv, recv_ty, ty, dest_val, block_index, proved);
             return;
         }
         let (base, n) = self.parts(recv, recv_ty);
+        if proved && (seq_op == SQ_TRY_GET || seq_op == SQ_TRY_SET) {
+            let index = self.seq_val(args_at, 1);
+            if seq_op == SQ_TRY_SET {
+                let val = self.seq_val(args_at, 2);
+                self.refuse_counted_elements(recv_ty);
+                self.elem_store(base, index, stride, val);
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.set(dest);
+            } else {
+                let val = self.elem_load(base, index, stride);
+                self.proved_read(block_index, dest_val, ty, val);
+            }
+            return;
+        }
         if seq_op >= 36 && seq_op <= 38 {
             self.find_scan(args_at, seq_op, base, n, recv_ty, ty, dest_val, block_index);
         } else if seq_op == SQ_LEN || seq_op == SQ_SLICE_LEN || seq_op == SQ_STR_LEN {
@@ -9749,10 +10065,13 @@ impl L {
             let src = self.seq_val(args_at, 2);
             let src_ty = self.seq_ty(args_at, 2);
             let (src_addr, src_len) = self.parts(src, src_ty);
+            // A view of Unit may be backed only by a length, even when
+            // the receiving ChunkSeq reserves a word per element.
+            let copy_width = if self.stride(src_ty) == 0 { 0 } else { stride };
             self.copy_from_seq(
                 base,
                 n,
-                stride,
+                copy_width,
                 at_idx,
                 src_addr,
                 src_len,
@@ -9913,6 +10232,17 @@ impl L {
 
     // `read_u32_le`, `try_write_u64_be` and the other fixed-width accesses
     // of a byte sequence or slice (`Wide`, variant `k` of `seq_code`).
+    // A projected scalar is immediately matched on Some. Keep the tag
+    // and payload in locals, including on single-threaded targets.
+    fn proved_read(inout self, block: u64, result: u64, ty: u32, val: u32) eff [Fail[WErr]] {
+        let dest = if self.option_match_only(block, result) {
+            self.option_dest(result)
+        } else {
+            self.dest(result)
+        };
+        self.option_into(dest, ty, val);
+    }
+
     fn wide(
         inout self,
         args_at: u64,
@@ -9922,6 +10252,7 @@ impl L {
         ty: u32,
         dest_val: u64,
         block_index: u64,
+        proved: bool,
     ) eff [Fail[WErr]] {
         let bytes = wide_bytes(k);
         let big = (k & 4) != 0;
@@ -9929,6 +10260,37 @@ impl L {
         let total = (k & 1) != 0;
         let (base, n) = self.parts(recv, recv_ty);
         let at = self.seq_val(args_at, 1);
+        if proved && total {
+            let addr = self.add_locals(base, at);
+            if write {
+                let val = self.seq_val(args_at, 2);
+                if big {
+                    self.wide_store_big(addr, val, bytes);
+                } else {
+                    self.cur_fn.code.get(addr);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.get(val);
+                    self.cur_fn.code.mem(wide_store_op(bytes), UNALIGNED, 0);
+                }
+                let dest = self.dest(dest_val);
+                self.cur_fn.code.i64_const(1);
+                self.cur_fn.code.set(dest);
+            } else {
+                let val = self.local();
+                if big {
+                    self.cur_fn.code.i64_const(0);
+                    self.cur_fn.code.set(val);
+                    self.wide_load_big(addr, val, bytes);
+                } else {
+                    self.cur_fn.code.get(addr);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.mem(wide_load_op(bytes), UNALIGNED, 0);
+                    self.cur_fn.code.set(val);
+                }
+                self.proved_read(block_index, dest_val, ty, val);
+            }
+            return;
+        }
         // In bounds when `at <= n && n - at >= bytes`.
         let in_bounds = self.local();
         self.cur_fn.code.get(at);

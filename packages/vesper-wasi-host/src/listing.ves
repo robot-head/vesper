@@ -36,6 +36,7 @@ use self::files::{descriptor, not_a_descriptor, type_name};
 use self::os::{DOT, dot_path};
 use self::reps::{LISTING_REPS, slot_of};
 use self::state::{
+    close_listing,
     WORD,
     DESCRIPTOR_FILE,
     DESCRIPTOR_KIND,
@@ -59,6 +60,12 @@ use self::state::{
 const INT_MAX: u32 = 2147483647;
 const FIRST_ENTRIES: u64 = 16;
 const MOST_ENTRIES: u64 = 65536;
+
+// What `collect` answers: nothing, or the `error-code` of a listing it cannot
+// give.
+const HELD: Str = "";
+const TOO_LARGE: Str = "insufficient-memory";
+const UNREADABLE: Str = "io";
 
 // UTF-8 lead bytes: the first byte of each sequence length, and the range a
 // continuation byte takes.
@@ -200,9 +207,8 @@ fn sort_entries(entries: u64, count: u64) eff [Ffi[WasmtimeMemory], Ffi[wasi_sys
     }
 }
 
-// Reads the directory behind `reader` into the listing at `listing`. False when
-// it cannot be held.
-fn collect(directory: u64, reader: u64, listing: u64) -> bool
+// Reads the directory behind `reader` into the listing at `listing`.
+fn collect(directory: u64, reader: u64, listing: u64) -> Str
     eff [Ffi[WasmtimeMemory], Ffi[HostFiles], Ffi[wasi_system]] {
     let mut capacity = FIRST_ENTRIES;
     let mut entries = allocate(capacity, ENTRY_BYTES);
@@ -218,11 +224,11 @@ fn collect(directory: u64, reader: u64, listing: u64) -> bool
             } else {
                 if count == capacity {
                     if capacity >= MOST_ENTRIES {
-                        return false;
+                        return TOO_LARGE;
                     }
                     let wider = allocate(capacity *% 2, ENTRY_BYTES);
                     if wider == 0 {
-                        return false;
+                        return TOO_LARGE;
                     }
                     memcpy(wider, entries, count *% ENTRY_BYTES);
                     release(entries);
@@ -232,7 +238,7 @@ fn collect(directory: u64, reader: u64, listing: u64) -> bool
                 }
                 let copy = allocate(name_length +% 1, 1);
                 if copy == 0 {
-                    return false;
+                    return TOO_LARGE;
                 }
                 memcpy(copy, name, name_length);
                 let mut kind = next.kind;
@@ -250,11 +256,14 @@ fn collect(directory: u64, reader: u64, listing: u64) -> bool
         }
         next = next_entry(reader);
     }
-    if entries == 0 || next.outcome == ENTRY_FAILED {
-        return false;
+    if entries == 0 {
+        return TOO_LARGE;
+    }
+    if next.outcome == ENTRY_FAILED {
+        return UNREADABLE;
     }
     sort_entries(entries, count);
-    true
+    HELD
 }
 
 fn free_listing(data: u64) -> Option[u64] eff [Ffi[WasmtimeMemory]] {
@@ -309,10 +318,12 @@ pub fn read_directory(
     write_word(listing +% LISTING_COUNT, 0);
     write_word(listing +% LISTING_NEXT, 0);
     write_word(listing +% LISTING_INVALID, 0);
-    let held = collect(word_at(entry +% DESCRIPTOR_FILE), reader, listing);
+    let code = collect(word_at(entry +% DESCRIPTOR_FILE), reader, listing);
     close_reader(reader);
-    if !held {
-        return host_error("a directory is too large to list");
+    if code != HELD {
+        close_listing(data, slot);
+        answer_error(results, in code);
+        return 0;
     }
     give_ok(context, results, DIRECTORY_STREAM, LISTING_REPS +% wrapping_u32(slot))
 }

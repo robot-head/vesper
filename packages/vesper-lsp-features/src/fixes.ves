@@ -1,0 +1,1329 @@
+// Quick fixes for the compiler errors a document shows. They are read from the
+// diagnostics the server published for the document and from its text, never
+// from the diagnostics or edits a client sends back.
+//
+// - A missing `;` (`E0002`) is inserted, unless an operator follows.
+// - A misspelled name (`E0201`) is replaced with a name the document declares
+//   and the error's place can see.
+// - An unconsumed linear value (`E0302`) is passed to a `sink self` method of
+//   its type whose result can be dropped, or destructured where no field can be
+//   linear. Neither is offered where the block's result uses the value.
+// - A write to an `in` parameter (`E0307`) makes the parameter `inout`.
+// - A write to a `let` binding (`E0313`) declares it `let mut`.
+// - A missing effect (`E0401`, `E0700`) is added to the function's `eff` row.
+//   One with type arguments is offered only where the failing operation gives
+//   them: the type it raises, or the row of the function it calls.
+use @vesper-std/sugar::guard;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_dot,
+    k_eff,
+    k_eof,
+    k_eq,
+    k_fn,
+    k_impl,
+    k_in,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_let,
+    k_linear,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_self_kw,
+    k_semi,
+    k_sink,
+    k_struct,
+    k_upper,
+};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use @vesper/json-doc::json::{
+    Doc,
+    Node,
+    failed,
+    field,
+    item,
+    items,
+    parse,
+    put_str_of,
+    root,
+    u64_or_zero,
+};
+use @vesper/span::Limits;
+use self::json::{put, put_i64, put_string};
+use self::nav::{Ix, cursor, index_new, put_source_range};
+
+// The largest document the fixes read, and the bounds of its line index.
+const MAX_SOURCE_BYTES: u64 = 1048576;
+const MAX_SOURCE_LIMIT: usize = 1048576;
+const MAX_LINES: usize = 262145;
+const MAX_INDEX_WORK: usize = 16777216;
+const MAX_INDEX_OUTPUT: usize = 1048576;
+const MAX_INDEX_ENTRIES: usize = 1024;
+// The most replacements offered for one misspelled name.
+const MAX_NAME_CHOICES: u64 = 3;
+// Names of at most this many bytes may differ from a suggestion by one edit,
+// longer ones by two.
+const SHORT_NAME_BYTES: u64 = 3;
+const SHORT_NAME_DISTANCE: u64 = 1;
+const LONG_NAME_DISTANCE: u64 = 2;
+// A longer name gets no suggestion: comparing two names costs the product of
+// their lengths, and this runs on every code action request.
+const MAX_SUGGESTED_NAME_BYTES: u64 = 128;
+// The most ways offered to consume one unconsumed value.
+const MAX_CONSUMERS: u64 = 3;
+const INDENT: Str = "    ";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const DOLLAR: u8 = 36;
+const OPEN_BRACKET: u8 = 91;
+const CLOSE_BRACKET: u8 = 93;
+const QUOTE: u8 = 39;
+
+const CODE_SYNTAX: Str = "E0002";
+const CODE_UNKNOWN_NAME: Str = "E0201";
+const CODE_UNCONSUMED: Str = "E0302";
+const CODE_SHARED_PARAMETER: Str = "E0307";
+const CODE_IMMUTABLE_LET: Str = "E0313";
+const CODE_UNHANDLED_EFFECT: Str = "E0401";
+const CODE_CAPABILITY: Str = "E0700";
+const SEMICOLON_MESSAGE: Str = "expected Semi, found ";
+const UNKNOWN_MESSAGE: Str = "unknown name '";
+const UNCONSUMED_MESSAGE: Str = "linear value '";
+const SHARED_MESSAGE: Str = "cannot mutate shared parameter '";
+const IMMUTABLE_MESSAGE: Str = "cannot mutate '";
+const EFFECT_MESSAGE: Str = "unhandled effect '";
+const CAPABILITY_MESSAGE: Str = "eff [";
+const CAPABILITY_CALL: Str = "] body calls '";
+const FAIL_EFFECT: Str = "Fail";
+const OPERATOR_STARTS: Str = "+-*/%&|^<>=.?!";
+const KIND_QUICKFIX: Str = "quickfix";
+
+// The significant tokens of a document.
+struct Toks {
+    kinds: ChunkSeq[u8],
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+// A function with a body: its `fn`, name, `eff` and body brace tokens, and the
+// first token of its contract clauses, or its body brace.
+copy struct Header {
+    found: bool,
+    name: u64,
+    eff: u64,
+    clause: u64,
+    open: u64,
+    close: u64,
+}
+
+// What a fix needs besides the document: the diagnostic's byte range and the
+// start of its first related location.
+copy struct Site {
+    start: u64,
+    end: u64,
+    related: u64,
+    has_related: bool,
+}
+
+const NONE: u64 = 18446744073709551615;
+
+fn significant(in text: Slice[u8]) -> Toks {
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text, inout diags);
+    let mut kinds = ChunkSeq::new[u8]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if !trivia_kind(kind) && kind != k_eof() {
+            kinds.push(kind);
+            starts.push(token_start(in tokens, i));
+            ends.push(token_end(in tokens, i));
+        }
+    }
+    Toks { kinds, starts, ends }
+}
+
+fn kind_at(in toks: Toks, i: u64) -> u8 {
+    toks.kinds.try_get(i).unwrap_or(k_eof())
+}
+
+fn start_at(in toks: Toks, i: u64) -> u64 {
+    toks.starts.try_get(i).unwrap_or(0)
+}
+
+fn end_at(in toks: Toks, i: u64) -> u64 {
+    toks.ends.try_get(i).unwrap_or(0)
+}
+
+fn spelled(in text: Slice[u8], in toks: Toks, i: u64, in word: Slice[u8]) -> bool {
+    let start = start_at(in toks, i);
+    let end = end_at(in toks, i);
+    end <= text.len() && start < end && text[start..end].eq(in word)
+}
+
+fn starts_with(in text: Slice[u8], in head: Str) -> bool {
+    let wanted = head.as_bytes();
+    text.len() >= wanted.len() && text[0..wanted.len()].eq(in wanted)
+}
+
+// The bytes of `text` from `from` up to the next quote.
+fn quoted(in text: Slice[u8], from: u64, inout r#out: ChunkSeq[u8]) {
+    let mut at = from;
+    while at < text.len() && text.try_get(at) != Option::Some(QUOTE) {
+        r#out.push(text.try_get(at).unwrap_or(0));
+        at = at +% 1;
+    }
+}
+
+// The first token that starts at or after `offset`.
+fn token_from(in toks: Toks, offset: u64) -> u64 {
+    let count = toks.starts.len();
+    let mut i: u64 = 0;
+    while i < count && start_at(in toks, i) < offset {
+        i = i +% 1;
+    }
+    i
+}
+
+// The bracket, brace or parenthesis that closes the one at `open`.
+fn closing(in toks: Toks, open: u64) -> u64 {
+    let count = toks.kinds.len();
+    let mut depth: u64 = 0;
+    let mut i = open;
+    while i < count {
+        let kind = kind_at(in toks, i);
+        if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace() {
+            depth = depth -% 1;
+            if depth == 0 {
+                return i;
+            }
+        }
+        i = i +% 1;
+    }
+    NONE
+}
+
+fn contract_word(in text: Slice[u8], in toks: Toks, i: u64) -> bool {
+    spelled(in text, in toks, i, in "requires".as_bytes())
+        || spelled(in text, in toks, i, in "ensures".as_bytes())
+        || spelled(in text, in toks, i, in "decreases".as_bytes())
+        || spelled(in text, in toks, i, in "where".as_bytes())
+}
+
+// The header of the function whose `fn` is the token `at`.
+fn header(in text: Slice[u8], in toks: Toks, at: u64) -> Header {
+    let none = Header {
+        found: false,
+        name: NONE,
+        eff: NONE,
+        clause: NONE,
+        open: NONE,
+        close: NONE,
+    };
+    let name = at +% 1;
+    if kind_at(in toks, name) != k_lower() {
+        return none;
+    }
+    let count = toks.kinds.len();
+    let mut eff = NONE;
+    let mut clause = NONE;
+    // The function types the return type names, and the rows that follow. Each
+    // row closes the innermost function type still open, and only one more row
+    // than there are types is the function's own.
+    let mut types: u64 = 0;
+    let mut rows: u64 = 0;
+    let mut i = name +% 1;
+    while i < count {
+        let kind = kind_at(in toks, i);
+        if kind == k_l_brace() {
+            let close = closing(in toks, i);
+            if close == NONE {
+                return none;
+            }
+            let first = if clause == NONE { i } else { clause };
+            // A row written here would belong to a returned function type.
+            if rows < types {
+                return none;
+            }
+            let own = if rows == types { NONE } else { eff };
+            return Header { found: true, name, eff: own, clause: first, open: i, close };
+        }
+        // A signature without a body.
+        if kind == k_semi() || kind == k_r_brace() || kind == k_fn() && clause != NONE {
+            return none;
+        }
+        if kind == k_l_paren() || kind == k_l_bracket() {
+            let close = closing(in toks, i);
+            if close == NONE {
+                return none;
+            }
+            i = close +% 1;
+            continue;
+        }
+        if kind == k_eff() && clause == NONE {
+            eff = i;
+            rows = rows +% 1;
+        } else if kind == k_fn() && clause == NONE {
+            types = types +% 1;
+        } else if clause == NONE && contract_word(in text, in toks, i) {
+            clause = i;
+        }
+        i = i +% 1;
+    }
+    none
+}
+
+// The innermost function whose body holds the byte `offset`, or the function
+// named `name` when `name` is not empty.
+fn function(in text: Slice[u8], in toks: Toks, offset: u64, in name: Slice[u8]) -> Header {
+    let mut best = Header {
+        found: false,
+        name: NONE,
+        eff: NONE,
+        clause: NONE,
+        open: NONE,
+        close: NONE,
+    };
+    for i in 0..toks.kinds.len() {
+        if kind_at(in toks, i) != k_fn() {
+            continue;
+        }
+        let found = header(in text, in toks, i);
+        if !found.found {
+            continue;
+        }
+        let wanted = if name.is_empty() {
+            start_at(in toks, found.open) <= offset && offset < end_at(in toks, found.close)
+        } else {
+            spelled(in text, in toks, found.name, in name)
+        };
+        if wanted {
+            best = found;
+        }
+    }
+    best
+}
+
+// Whether the document writes type arguments for the effect `named`.
+fn takes_arguments(in text: Slice[u8], in toks: Toks, in named: Slice[u8]) -> bool {
+    if named.eq(in FAIL_EFFECT.as_bytes()) {
+        return true;
+    }
+    for i in 0..toks.kinds.len() {
+        if spelled(in text, in toks, i, in named) && kind_at(in toks, i +% 1) == k_l_bracket() {
+            return true;
+        }
+    }
+    false
+}
+
+// The one function of the document named by the token `callee`, or a header
+// that is not found when none or several are.
+fn only_function(in text: Slice[u8], in toks: Toks, callee: u64) -> Header {
+    let name = text[start_at(in toks, callee)..end_at(in toks, callee)];
+    let mut only = Header {
+        found: false,
+        name: NONE,
+        eff: NONE,
+        clause: NONE,
+        open: NONE,
+        close: NONE,
+    };
+    let mut count: u64 = 0;
+    for i in 0..toks.kinds.len() {
+        if kind_at(in toks, i) == k_fn() && spelled(in text, in toks, i +% 1, in name) {
+            only = header(in text, in toks, i);
+            count = count +% 1;
+        }
+    }
+    if count != 1 {
+        only.found = false;
+    }
+    only
+}
+
+// The type of the value that `Fail::raise(..)` at token `at` raises, when the
+// argument writes it: a struct literal or a variant.
+fn raised_type(in text: Slice[u8], in toks: Toks, at: u64, inout r#out: ChunkSeq[u8]) -> bool {
+    if !spelled(in text, in toks, at +% 1, in "::".as_bytes())
+        || !spelled(in text, in toks, at +% 2, in "raise".as_bytes())
+        || kind_at(in toks, at +% 3) != k_l_paren()
+        || kind_at(in toks, at +% 4) != k_upper()
+    {
+        return false;
+    }
+    let after = at +% 5;
+    let end = if kind_at(in toks, after) == k_l_brace() {
+        closing(in toks, after)
+    } else if spelled(in text, in toks, after, in "::".as_bytes())
+        && kind_at(in toks, after +% 1) == k_upper()
+    {
+        if kind_at(in toks, after +% 2) == k_l_paren() {
+            closing(in toks, after +% 2)
+        } else {
+            after +% 1
+        }
+    } else {
+        NONE
+    };
+    if end == NONE || end +% 1 != closing(in toks, at +% 3) {
+        return false;
+    }
+    r#out.extend(in text[start_at(in toks, at +% 4)..end_at(in toks, at +% 4)]);
+    true
+}
+
+// The arguments of the effect `named` that the operation at the byte `site`
+// performs: the type it raises, or what the row of the function it calls
+// writes. The message names the effect alone, so nothing else tells them.
+fn performed_effect(
+    in text: Slice[u8],
+    in toks: Toks,
+    site: u64,
+    in named: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool {
+    let at = token_from(in toks, site);
+    if named.eq(in FAIL_EFFECT.as_bytes()) && spelled(in text, in toks, at, in named) {
+        let mut raised = ChunkSeq::new[u8]();
+        if !raised_type(in text, in toks, at, inout raised) {
+            return false;
+        }
+        r#out.extend(in named);
+        r#out.push(OPEN_BRACKET);
+        r#out.extend(in raised.as_slice());
+        r#out.push(CLOSE_BRACKET);
+        return true;
+    }
+    // A plain call, `name(..)`.
+    if kind_at(in toks, at) != k_lower() || kind_at(in toks, at +% 1) != k_l_paren() {
+        return false;
+    }
+    let callee = only_function(in text, in toks, at);
+    if !callee.found || callee.eff == NONE || kind_at(in toks, callee.eff +% 1) != k_l_bracket() {
+        return false;
+    }
+    let row_end = closing(in toks, callee.eff +% 1);
+    if row_end == NONE {
+        return false;
+    }
+    for i in (callee.eff +% 2)..row_end {
+        if !spelled(in text, in toks, i, in named) || kind_at(in toks, i +% 1) != k_l_bracket() {
+            continue;
+        }
+        let close = closing(in toks, i +% 1);
+        if close == NONE {
+            return false;
+        }
+        let written = text[start_at(in toks, i)..end_at(in toks, close)];
+        if r#out.is_empty() {
+            r#out.extend(in written);
+        } else if !r#out.as_slice().eq(in written) {
+            return false;
+        }
+    }
+    !r#out.is_empty()
+}
+
+// The effect to write for the one a message names. `Ffi$Host` is `Ffi[Host]`.
+fn effect_text(
+    in text: Slice[u8],
+    in toks: Toks,
+    site: u64,
+    in named: Slice[u8],
+    inout r#out: ChunkSeq[u8],
+) -> bool {
+    if takes_arguments(in text, in toks, in named) {
+        return performed_effect(in text, in toks, site, in named, inout r#out);
+    }
+    let mut split = false;
+    for i in 0..named.len() {
+        let byte = named.try_get(i).unwrap_or(0);
+        if byte == DOLLAR && !split {
+            r#out.push(OPEN_BRACKET);
+            split = true;
+        } else {
+            r#out.push(byte);
+        }
+    }
+    if split {
+        r#out.push(CLOSE_BRACKET);
+    }
+    !r#out.is_empty()
+}
+
+// Where to write `effect` in `header`'s row, and the text to insert there.
+fn row_edit(
+    in text: Slice[u8],
+    in toks: Toks,
+    header: Header,
+    in effect: Slice[u8],
+    inout insert: ChunkSeq[u8],
+) -> u64 {
+    if header.eff != NONE && kind_at(in toks, header.eff +% 1) == k_l_bracket() {
+        let close = closing(in toks, header.eff +% 1);
+        if close == NONE {
+            return NONE;
+        }
+        // The effects of an open row come before its `| r`.
+        for i in (header.eff +% 2)..close {
+            if !spelled(in text, in toks, i, in "|".as_bytes()) {
+                continue;
+            }
+            if kind_at(in toks, i -% 1) == k_l_bracket() {
+                insert.extend(in effect);
+                put(inout insert, in " ");
+                return start_at(in toks, i);
+            }
+            put(inout insert, in ", ");
+            insert.extend(in effect);
+            return end_at(in toks, i -% 1);
+        }
+        let last = kind_at(in toks, close -% 1);
+        if last == k_comma() {
+            put(inout insert, in " ");
+        } else if last != k_l_bracket() {
+            put(inout insert, in ", ");
+        }
+        insert.extend(in effect);
+        return start_at(in toks, close);
+    }
+    put(inout insert, in " eff [");
+    insert.extend(in effect);
+    put(inout insert, in "]");
+    end_at(in toks, header.clause -% 1)
+}
+
+// The number of single-byte insertions, deletions and substitutions between
+// `a` and `b`.
+fn distance(in a: Slice[u8], in b: Slice[u8]) -> u64 {
+    let mut row = ChunkSeq::new[u64]();
+    for j in 0..(b.len() +% 1) {
+        row.push(j);
+    }
+    for i in 0..a.len() {
+        let mut next = ChunkSeq::new[u64]();
+        next.push(i +% 1);
+        for j in 0..b.len() {
+            let same = a.try_get(i) == b.try_get(j);
+            let mut best = row.try_get(j).unwrap_or(0) +% if same { 0 } else { 1 };
+            let delete = row.try_get(j +% 1).unwrap_or(0) +% 1;
+            let add = next.try_get(j).unwrap_or(0) +% 1;
+            if delete < best {
+                best = delete;
+            }
+            if add < best {
+                best = add;
+            }
+            next.push(best);
+        }
+        row = next;
+    }
+    row.try_get(b.len()).unwrap_or(0)
+}
+
+// Whether the token `i` declares the name it spells.
+fn declares(in text: Slice[u8], in toks: Toks, i: u64) -> bool {
+    let kind = kind_at(in toks, i);
+    if kind != k_lower() && kind != k_upper() {
+        return false;
+    }
+    if kind_at(in toks, i +% 1) == k_colon() {
+        return true;
+    }
+    if i == 0 {
+        return false;
+    }
+    let before = kind_at(in toks, i -% 1);
+    before == k_fn()
+        || before == k_let()
+        || before == k_struct()
+        || spelled(in text, in toks, i -% 1, in "mut".as_bytes())
+        || spelled(in text, in toks, i -% 1, in "const".as_bytes())
+}
+
+// The innermost brace that encloses the token `at`, if any.
+fn block_of(in toks: Toks, at: u64) -> u64 {
+    let mut depth: u64 = 0;
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        let kind = kind_at(in toks, i);
+        if kind == k_r_brace() {
+            depth = depth +% 1;
+        } else if kind == k_l_brace() {
+            if depth == 0 {
+                return i;
+            }
+            depth = depth -% 1;
+        }
+    }
+    NONE
+}
+
+// Whether code at the byte `offset` can use the name the token `at` declares: a
+// top-level item, a binding made earlier in an enclosing block, or a name in
+// the signature of the function around it.
+fn visible(in text: Slice[u8], in toks: Toks, at: u64, offset: u64) -> bool {
+    let before = if at == 0 {
+        k_eof()
+    } else {
+        kind_at(in toks, at -% 1)
+    };
+    if before == k_fn() || before == k_struct() {
+        return block_of(in toks, at) == NONE;
+    }
+    if before == k_let()
+        || at > 0 && spelled(in text, in toks, at -% 1, in "mut".as_bytes())
+        || at > 0 && spelled(in text, in toks, at -% 1, in "const".as_bytes())
+    {
+        let block = block_of(in toks, at);
+        if block == NONE {
+            return true;
+        }
+        let close = closing(in toks, block);
+        return start_at(in toks, at) < offset && close != NONE && offset < end_at(in toks, close);
+    }
+    let around = function(in text, in toks, offset, in "".as_bytes());
+    around.found && around.name < at && at < around.open
+}
+
+// One action that replaces the bytes `start..end`.
+fn put_action(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    in uri: Slice[u8],
+    version: i64,
+    start: u64,
+    end: u64,
+    in insert: Slice[u8],
+    in title: Slice[u8],
+) -> bool {
+    let mut action = ChunkSeq::new[u8]();
+    put(inout action, in "{\"edit\":{\"documentChanges\":[{\"edits\":[{\"newText\":");
+    put_string(inout action, in insert);
+    put(inout action, in ",\"range\":");
+    if !put_source_range(inout action, inout index, start, end) {
+        return false;
+    }
+    put(inout action, in "}],\"textDocument\":{\"uri\":");
+    put_string(inout action, in uri);
+    put(inout action, in ",\"version\":");
+    put_i64(inout action, version);
+    put(inout action, in "}}]},\"kind\":\"quickfix\",\"title\":");
+    put_string(inout action, in title);
+    put(inout action, in "}");
+    if !r#out.is_empty() {
+        put(inout r#out, in ",");
+    }
+    r#out.extend(in action.as_slice());
+    true
+}
+
+fn title_of(in head: Str, in name: Slice[u8], in tail: Str) -> ChunkSeq[u8] {
+    let mut title = ChunkSeq::new[u8]();
+    put(inout title, in head);
+    title.extend(in name);
+    put(inout title, in tail);
+    title
+}
+
+// Whether the byte at `at` starts an operator, so a statement cannot start
+// there.
+fn continues_expression(in text: Slice[u8], at: u64) -> bool {
+    let Option::Some(first) = text.try_get(at) else {
+        return false;
+    };
+    let operators = OPERATOR_STARTS.as_bytes();
+    for i in 0..operators.len() {
+        if operators.try_get(i) == Option::Some(first) {
+            return true;
+        }
+    }
+    false
+}
+
+// The fixes of one diagnostic.
+fn fix(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    in text: Slice[u8],
+    in toks: Toks,
+    in uri: Slice[u8],
+    version: i64,
+    in code: Slice[u8],
+    in message: Slice[u8],
+    site: Site,
+) {
+    if code.eq(in CODE_SYNTAX.as_bytes()) && starts_with(in message, in SEMICOLON_MESSAGE) {
+        let next = token_from(in toks, site.start);
+        // Before an operator the statement goes on: `;` would not end it.
+        if next > 0 && !continues_expression(in text, site.start) {
+            let at = end_at(in toks, next -% 1);
+            let _ = put_action(
+                inout r#out,
+                inout index,
+                in uri,
+                version,
+                at,
+                at,
+                in ";".as_bytes(),
+                in "Insert `;`".as_bytes(),
+            );
+        }
+        return;
+    }
+    if code.eq(in CODE_UNKNOWN_NAME.as_bytes()) && starts_with(in message, in UNKNOWN_MESSAGE) {
+        let mut name = ChunkSeq::new[u8]();
+        quoted(in message, UNKNOWN_MESSAGE.len(), inout name);
+        if site.end > text.len()
+            || site.start > site.end
+            || !text[site.start..site.end].eq(in name.as_slice())
+        {
+            return;
+        }
+        let limit = if name.len() <= SHORT_NAME_BYTES {
+            SHORT_NAME_DISTANCE
+        } else {
+            LONG_NAME_DISTANCE
+        };
+        let mut closest = limit +% 1;
+        let mut choices = ChunkSeq::new[u64]();
+        let searched = if name.len() <= MAX_SUGGESTED_NAME_BYTES {
+            toks.kinds.len()
+        } else {
+            0
+        };
+        for i in 0..searched {
+            if !declares(in text, in toks, i) || spelled(in text, in toks, i, in name.as_slice()) {
+                continue;
+            }
+            let candidate = text[start_at(in toks, i)..end_at(in toks, i)];
+            // Lengths further apart than the limit are further apart than that.
+            if candidate.len() > name.len() +% limit || name.len() > candidate.len() +% limit {
+                continue;
+            }
+            let apart = distance(in name.as_slice(), in candidate);
+            if apart > limit || apart > closest || !visible(in text, in toks, i, site.start) {
+                continue;
+            }
+            if apart < closest {
+                closest = apart;
+                choices.clear();
+            }
+            let mut seen = false;
+            for other in choices.as_slice() {
+                if spelled(in text, in toks, other, in candidate) {
+                    seen = true;
+                }
+            }
+            if !seen && choices.len() < MAX_NAME_CHOICES {
+                choices.push(i);
+            }
+        }
+        for i in choices.as_slice() {
+            let candidate = text[start_at(in toks, i)..end_at(in toks, i)];
+            let title = title_of(in "Replace with `", in candidate, in "`");
+            let _ = put_action(
+                inout r#out,
+                inout index,
+                in uri,
+                version,
+                site.start,
+                site.end,
+                in candidate,
+                in title.as_slice(),
+            );
+        }
+        return;
+    }
+    if code.eq(in CODE_SHARED_PARAMETER.as_bytes()) && starts_with(in message, in SHARED_MESSAGE) {
+        let at = token_from(in toks, site.related);
+        if !site.has_related || kind_at(in toks, at) != k_in() {
+            return;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        quoted(in message, SHARED_MESSAGE.len(), inout name);
+        let title = title_of(in "Pass `", in name.as_slice(), in "` as `inout`");
+        let _ = put_action(
+            inout r#out,
+            inout index,
+            in uri,
+            version,
+            start_at(in toks, at),
+            end_at(in toks, at),
+            in "inout".as_bytes(),
+            in title.as_slice(),
+        );
+        return;
+    }
+    if code.eq(in CODE_IMMUTABLE_LET.as_bytes()) && starts_with(in message, in IMMUTABLE_MESSAGE) {
+        let at = token_from(in toks, site.related);
+        if !site.has_related || at == 0 || kind_at(in toks, at -% 1) != k_let() {
+            return;
+        }
+        let mut name = ChunkSeq::new[u8]();
+        quoted(in message, IMMUTABLE_MESSAGE.len(), inout name);
+        let title = title_of(in "Declare `", in name.as_slice(), in "` with `let mut`");
+        let start = start_at(in toks, at);
+        let _ = put_action(
+            inout r#out,
+            inout index,
+            in uri,
+            version,
+            start,
+            start,
+            in "mut ".as_bytes(),
+            in title.as_slice(),
+        );
+        return;
+    }
+    if code.eq(in CODE_UNCONSUMED.as_bytes()) && starts_with(in message, in UNCONSUMED_MESSAGE) {
+        let mut name = ChunkSeq::new[u8]();
+        quoted(in message, UNCONSUMED_MESSAGE.len(), inout name);
+        // The diagnostic covers the block the value is left in.
+        let open = token_from(in toks, site.start);
+        let mut at = token_from(in toks, site.related);
+        // A parameter's location starts at its mode.
+        if kind_at(in toks, at) == k_sink() {
+            at = at +% 1;
+        }
+        if !site.has_related
+            || kind_at(in toks, open) != k_l_brace()
+            || !spelled(in text, in toks, at, in name.as_slice())
+        {
+            return;
+        }
+        let close = closing(in toks, open);
+        let ty = bound_type(in toks, at);
+        if close == NONE || ty == NONE {
+            return;
+        }
+        consumers(
+            inout r#out,
+            inout index,
+            in text,
+            in toks,
+            in uri,
+            version,
+            open,
+            close,
+            in name.as_slice(),
+            ty,
+        );
+        return;
+    }
+    let mut named = ChunkSeq::new[u8]();
+    let mut callee = ChunkSeq::new[u8]();
+    if code.eq(in CODE_UNHANDLED_EFFECT.as_bytes()) && starts_with(in message, in EFFECT_MESSAGE) {
+        quoted(in message, EFFECT_MESSAGE.len(), inout named);
+    } else if code.eq(in CODE_CAPABILITY.as_bytes())
+        && starts_with(in message, in CAPABILITY_MESSAGE)
+    {
+        // `eff [Capability] body calls 'callee', which ...`
+        let mut at = CAPABILITY_MESSAGE.len();
+        while at < message.len() && message.try_get(at) != Option::Some(CLOSE_BRACKET) {
+            named.push(message.try_get(at).unwrap_or(0));
+            at = at +% 1;
+        }
+        if at >= message.len() || !starts_with(in message[at..message.len()], in CAPABILITY_CALL) {
+            return;
+        }
+        quoted(in message, at +% CAPABILITY_CALL.len(), inout callee);
+        if callee.is_empty() {
+            return;
+        }
+    } else {
+        return;
+    }
+    let header = function(in text, in toks, site.start, in callee.as_slice());
+    let mut effect = ChunkSeq::new[u8]();
+    if !header.found
+        || !effect_text(in text, in toks, site.start, in named.as_slice(), inout effect)
+    {
+        return;
+    }
+    let mut insert = ChunkSeq::new[u8]();
+    let at = row_edit(in text, in toks, header, in effect.as_slice(), inout insert);
+    if at == NONE {
+        return;
+    }
+    let mut title = title_of(in "Add `", in effect.as_slice(), in "` to the effects of `");
+    title.extend(in text[start_at(in toks, header.name)..end_at(in toks, header.name)]);
+    put(inout title, in "`");
+    let _ = put_action(
+        inout r#out,
+        inout index,
+        in uri,
+        version,
+        at,
+        at,
+        in insert.as_slice(),
+        in title.as_slice(),
+    );
+}
+
+// The token that names the type of the binding whose name is the token `at`:
+// its annotation, or the type its initializer constructs.
+fn bound_type(in toks: Toks, at: u64) -> u64 {
+    if kind_at(in toks, at +% 1) == k_colon() && kind_at(in toks, at +% 2) == k_upper() {
+        return at +% 2;
+    }
+    if kind_at(in toks, at +% 1) == k_eq() && kind_at(in toks, at +% 2) == k_upper() {
+        let after = kind_at(in toks, at +% 3);
+        if after == k_l_brace() || after == k_colon_colon() {
+            return at +% 2;
+        }
+    }
+    NONE
+}
+
+// The first token of the tail of the block that opens at `open` and closes at
+// `close`: what follows its last statement's `;`, or `close` itself.
+fn tail_of(in toks: Toks, open: u64, close: u64) -> u64 {
+    let mut tail = open +% 1;
+    let mut i = open +% 1;
+    while i < close {
+        let kind = kind_at(in toks, i);
+        if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+            let end = closing(in toks, i);
+            if end == NONE {
+                return close;
+            }
+            i = end +% 1;
+            continue;
+        }
+        if kind == k_semi() {
+            tail = i +% 1;
+        }
+        i = i +% 1;
+    }
+    tail
+}
+
+// The white space that starts the line of the byte `at`, and where that line
+// starts.
+fn indentation(in text: Slice[u8], at: u64, inout indent: ChunkSeq[u8]) -> u64 {
+    let mut line = at;
+    while line > 0 && text.try_get(line -% 1) != Option::Some(NEWLINE) {
+        line = line -% 1;
+    }
+    let mut i = line;
+    while text.try_get(i) == Option::Some(SPACE) || text.try_get(i) == Option::Some(TAB) {
+        indent.push(text.try_get(i).unwrap_or(SPACE));
+        i = i +% 1;
+    }
+    line
+}
+
+// An action that runs `statement` before the tail of the block `open`.
+fn put_statement(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    in text: Slice[u8],
+    in toks: Toks,
+    in uri: Slice[u8],
+    version: i64,
+    open: u64,
+    close: u64,
+    in statement: Slice[u8],
+    in title: Slice[u8],
+) {
+    let tail = tail_of(in toks, open, close);
+    let at = start_at(in toks, tail);
+    let mut indent = ChunkSeq::new[u8]();
+    let line = indentation(in text, at, inout indent);
+    let mut insert = ChunkSeq::new[u8]();
+    let mut spot = at;
+    if tail == close && line +% indent.len() == at {
+        // The closing brace is on a line of its own.
+        spot = line;
+        insert.extend(in indent.as_slice());
+        put(inout insert, in INDENT);
+        insert.extend(in statement);
+        insert.push(NEWLINE);
+    } else if line +% indent.len() == at {
+        insert.extend(in statement);
+        insert.push(NEWLINE);
+        insert.extend(in indent.as_slice());
+    } else {
+        insert.extend(in statement);
+        put(inout insert, in " ");
+    }
+    let _ = put_action(
+        inout r#out,
+        inout index,
+        in uri,
+        version,
+        spot,
+        spot,
+        in insert.as_slice(),
+        in title,
+    );
+}
+
+// Whether the tail of the block `open` names `name`.
+fn tail_uses(in text: Slice[u8], in toks: Toks, open: u64, close: u64, in name: Slice[u8]) -> bool {
+    let tail = tail_of(in toks, open, close);
+    for i in tail..close {
+        // `value.name` is a field, not the binding.
+        if spelled(in text, in toks, i, in name) && kind_at(in toks, i -% 1) != k_dot() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a type name is built in, and a value of it may be discarded when its
+// arguments may.
+fn builtin_discardable(in word: Slice[u8]) -> bool {
+    for name in [
+        "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32",
+        "f64", "Str", "String", "ChunkSeq", "Option",
+    ] {
+        if word.eq(in name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the document declares `word` as a `copy` or `affine` type.
+fn declared_discardable(in text: Slice[u8], in toks: Toks, in word: Slice[u8]) -> bool {
+    for i in 1..toks.kinds.len() {
+        if (kind_at(in toks, i) == k_struct() || spelled(in text, in toks, i, in "enum".as_bytes()))
+            && spelled(in text, in toks, i +% 1, in word)
+            && (spelled(in text, in toks, i -% 1, in "copy".as_bytes())
+                || spelled(in text, in toks, i -% 1, in "affine".as_bytes()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a wildcard may discard a value of the type written by the tokens
+// `from..to`: every name in it is built in, or a `copy` or `affine` type of the
+// document. Any other may be linear.
+fn discardable(in text: Slice[u8], in toks: Toks, from: u64, to: u64) -> bool {
+    for i in from..to {
+        let kind = kind_at(in toks, i);
+        if kind != k_lower() && kind != k_upper() && kind != k_linear() {
+            continue;
+        }
+        let word = text[start_at(in toks, i)..end_at(in toks, i)];
+        if !builtin_discardable(in word) && !declared_discardable(in text, in toks, in word) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether a statement may drop the result of the method whose parameter list
+// ends before token `from`.
+fn result_discardable(in text: Slice[u8], in toks: Toks, from: u64) -> bool {
+    if !spelled(in text, in toks, from, in "->".as_bytes()) {
+        return true;
+    }
+    let mut to = from +% 1;
+    while to < toks.kinds.len()
+        && kind_at(in toks, to) != k_l_brace()
+        && kind_at(in toks, to) != k_eff()
+        && !contract_word(in text, in toks, to)
+    {
+        to = to +% 1;
+    }
+    discardable(in text, in toks, from +% 1, to)
+}
+
+// The ways to consume the value `name` of the type the token `ty` names: each
+// method of its `impl` that takes `sink self` and nothing else, or else a
+// destructuring of its struct.
+fn consumers(
+    inout r#out: ChunkSeq[u8],
+    inout index: Ix,
+    in text: Slice[u8],
+    in toks: Toks,
+    in uri: Slice[u8],
+    version: i64,
+    open: u64,
+    close: u64,
+    in name: Slice[u8],
+    ty: u64,
+) {
+    // Either fix runs before the block's result, which must not use the value.
+    if tail_uses(in text, in toks, open, close, in name) {
+        return;
+    }
+    let type_name = text[start_at(in toks, ty)..end_at(in toks, ty)];
+    let mut found: u64 = 0;
+    for i in 0..toks.kinds.len() {
+        if kind_at(in toks, i) != k_impl()
+            || !spelled(in text, in toks, i +% 1, in type_name)
+            || kind_at(in toks, i +% 2) != k_l_brace()
+        {
+            continue;
+        }
+        let end = closing(in toks, i +% 2);
+        if end == NONE {
+            continue;
+        }
+        for j in (i +% 3)..end {
+            if found < MAX_CONSUMERS
+                && kind_at(in toks, j) == k_fn()
+                && kind_at(in toks, j +% 1) == k_lower()
+                && kind_at(in toks, j +% 2) == k_l_paren()
+                && kind_at(in toks, j +% 3) == k_sink()
+                && kind_at(in toks, j +% 4) == k_self_kw()
+                && kind_at(in toks, j +% 5) == k_r_paren()
+                && result_discardable(in text, in toks, j +% 6)
+            {
+                let method = text[start_at(in toks, j +% 1)..end_at(in toks, j +% 1)];
+                let mut call = ChunkSeq::new[u8]();
+                call.extend(in name);
+                put(inout call, in ".");
+                call.extend(in method);
+                put(inout call, in "();");
+                let mut title = title_of(in "Consume `", in name, in "` with `");
+                title.extend(in method);
+                put(inout title, in "`");
+                put_statement(
+                    inout r#out,
+                    inout index,
+                    in text,
+                    in toks,
+                    in uri,
+                    version,
+                    open,
+                    close,
+                    in call.as_slice(),
+                    in title.as_slice(),
+                );
+                found = found +% 1;
+            }
+        }
+    }
+    if found != 0 {
+        return;
+    }
+    for i in 0..toks.kinds.len() {
+        if kind_at(in toks, i) != k_struct()
+            || !spelled(in text, in toks, i +% 1, in type_name)
+            || kind_at(in toks, i +% 2) != k_l_brace()
+        {
+            continue;
+        }
+        let end = closing(in toks, i +% 2);
+        if end == NONE {
+            return;
+        }
+        let mut pattern = ChunkSeq::new[u8]();
+        put(inout pattern, in "let ");
+        pattern.extend(in type_name);
+        put(inout pattern, in " {");
+        let mut fields: u64 = 0;
+        let mut j = i +% 3;
+        while j < end {
+            let kind = kind_at(in toks, j);
+            if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+                let skip = closing(in toks, j);
+                if skip == NONE {
+                    return;
+                }
+                j = skip +% 1;
+                continue;
+            }
+            if kind_at(in toks, j +% 1) == k_colon() {
+                let mut past = j +% 2;
+                while past < end && kind_at(in toks, past) != k_comma() {
+                    let inner = kind_at(in toks, past);
+                    if inner == k_l_paren() || inner == k_l_bracket() || inner == k_l_brace() {
+                        let skip = closing(in toks, past);
+                        if skip == NONE {
+                            return;
+                        }
+                        past = skip +% 1;
+                        continue;
+                    }
+                    past = past +% 1;
+                }
+                // A wildcard cannot discard a linear field.
+                if kind_at(in toks, j -% 1) == k_linear()
+                    || !discardable(in text, in toks, j +% 2, past)
+                {
+                    return;
+                }
+                if fields != 0 {
+                    put(inout pattern, in ",");
+                }
+                put(inout pattern, in " ");
+                pattern.extend(in text[start_at(in toks, j)..end_at(in toks, j)]);
+                put(inout pattern, in ": _");
+                fields = fields +% 1;
+                j = past;
+                continue;
+            }
+            j = j +% 1;
+        }
+        put(inout pattern, in " } = ");
+        pattern.extend(in name);
+        put(inout pattern, in ";");
+        let title = title_of(in "Destructure `", in name, in "`");
+        put_statement(
+            inout r#out,
+            inout index,
+            in text,
+            in toks,
+            in uri,
+            version,
+            open,
+            close,
+            in pattern.as_slice(),
+            in title.as_slice(),
+        );
+        return;
+    }
+}
+
+// The byte offset of the LSP position `node`.
+fn offset_of(in doc: Doc, node: Node, inout index: Ix, inout at: u64) -> bool {
+    let line = u64_or_zero(in doc, field(in doc, node, in "line"));
+    let character = u64_or_zero(in doc, field(in doc, node, in "character"));
+    cursor(inout index, wrapping_u32(line), wrapping_u32(character), inout at)
+}
+
+// The URI of the document a `textDocument/codeAction` request is about.
+pub fn requested_uri(in request: Slice[u8], inout uri: ChunkSeq[u8]) {
+    let doc = parse(in request);
+    if !failed(in doc) {
+        let params = field(in doc, root(in doc), in "params");
+        let target = field(in doc, params, in "textDocument");
+        put_str_of(inout uri, in doc, field(in doc, target, in "uri"));
+    }
+}
+
+// Whether the request's `context.only` allows a quick fix.
+fn wants_quick_fixes(in doc: Doc, params: Node) -> bool {
+    let only = field(in doc, field(in doc, params, in "context"), in "only");
+    if only.is_none() {
+        return true;
+    }
+    for i in 0..items(in doc, only) {
+        let mut kind = ChunkSeq::new[u8]();
+        put_str_of(inout kind, in doc, item(in doc, only, i));
+        if kind.is_empty() || kind.as_slice().eq(in KIND_QUICKFIX.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The URI that `publishDiagnostics` params name.
+pub fn published_uri(in params: Slice[u8], inout uri: ChunkSeq[u8]) {
+    let doc = parse(in params);
+    if !failed(in doc) {
+        put_str_of(inout uri, in doc, field(in doc, root(in doc), in "uri"));
+    }
+}
+
+// The quick fixes of the diagnostics in `published` that meet the range the
+// `textDocument/codeAction` request asks about, as the members of a JSON array
+// of code actions for the document `uri` at `version`.
+pub fn quick_fixes(
+    in request: Slice[u8],
+    in published: Slice[u8],
+    in text: Slice[u8],
+    in uri: Slice[u8],
+    version: i64,
+    inout r#out: ChunkSeq[u8],
+) {
+    if text.len() > MAX_SOURCE_BYTES {
+        return;
+    }
+    let asked = parse(in request);
+    if failed(in asked) {
+        return;
+    }
+    let params = field(in asked, root(in asked), in "params");
+    let span = field(in asked, params, in "range");
+    if span.is_none() || !wants_quick_fixes(in asked, params) {
+        return;
+    }
+    guard let Option::Some(source) = String::from_utf8(in text) else {
+        return;
+    };
+    let limits = Limits {
+        max_source_bytes: MAX_SOURCE_LIMIT,
+        max_lines: MAX_LINES,
+        max_metadata_bytes: MAX_INDEX_WORK,
+        max_work: MAX_INDEX_WORK,
+        max_edits: MAX_INDEX_ENTRIES,
+        max_output_bytes: MAX_INDEX_OUTPUT,
+        max_diagnostics: MAX_INDEX_ENTRIES,
+        max_labels: MAX_INDEX_ENTRIES,
+        max_fixes: MAX_INDEX_ENTRIES,
+        max_text_bytes: MAX_SOURCE_LIMIT,
+    };
+    let mut index = index_new(sink source, in limits);
+    let mut first: u64 = 0;
+    if !offset_of(in asked, field(in asked, span, in "start"), inout index, inout first) {
+        return;
+    }
+    // An end past the document asks about all that follows the start.
+    let mut last: u64 = 0;
+    if !offset_of(in asked, field(in asked, span, in "end"), inout index, inout last) {
+        last = text.len();
+    }
+    let doc = parse(in published);
+    if failed(in doc) {
+        return;
+    }
+    let toks = significant(in text);
+    let list = field(in doc, root(in doc), in "diagnostics");
+    for i in 0..items(in doc, list) {
+        let diagnostic = item(in doc, list, i);
+        let range = field(in doc, diagnostic, in "range");
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        if !offset_of(in doc, field(in doc, range, in "start"), inout index, inout start)
+            || !offset_of(in doc, field(in doc, range, in "end"), inout index, inout end)
+            || start > last
+            || end < first
+        {
+            continue;
+        }
+        let mut related: u64 = 0;
+        let mut has_related = false;
+        let labels = field(in doc, diagnostic, in "relatedInformation");
+        if items(in doc, labels) != 0 {
+            let location = field(in doc, item(in doc, labels, 0), in "location");
+            let spot = field(in doc, field(in doc, location, in "range"), in "start");
+            has_related = offset_of(in doc, spot, inout index, inout related);
+        }
+        let mut code = ChunkSeq::new[u8]();
+        let mut message = ChunkSeq::new[u8]();
+        put_str_of(inout code, in doc, field(in doc, diagnostic, in "code"));
+        put_str_of(inout message, in doc, field(in doc, diagnostic, in "message"));
+        fix(
+            inout r#out,
+            inout index,
+            in text,
+            in toks,
+            in uri,
+            version,
+            in code.as_slice(),
+            in message.as_slice(),
+            Site { start, end, related, has_related },
+        );
+    }
+}

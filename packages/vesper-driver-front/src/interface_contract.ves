@@ -1,0 +1,1151 @@
+// Source facts the runtime world intentionally erases. Resolve names in the
+// checked AST, and use the verifier's retained input only at matching spans.
+// The interface carries binder positions, never local variable spellings.
+use self::interface::{E_ADT, E_EFFECT, E_FUNCTION};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/fmt::write_u64;
+use @vesper-std/verify::{
+    Int,
+    add,
+    compare,
+    copy_int,
+    decimal_bytes,
+    from_i64,
+    from_u64,
+    subtract,
+    zero,
+};
+use @vesper/ast::{
+    Ast,
+    ENSURES_PRED_INDEX,
+    ENSURES_TYPE_NAME,
+    ENSURES_VALUE_INDEX,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    FnNode,
+    LIT_BOOL,
+    LIT_INT,
+    PARAM_INDEX_SELECTOR_NAME,
+    ParamNode,
+    SUBSET_BINDER_INDEX,
+    SUBSET_PRED_INDEX,
+    TYPE_PART_I_EXPR,
+    arg_at,
+    effect_node_at,
+    effects_at,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    param_at,
+    type_at,
+    type_name,
+};
+use @vesper/ast::lower::{fold_integer_suffix_kind, integer_fold_bounds, lower_source};
+use @vesper/ast::resource_grades::{PublishedGrade, published_grade};
+use @vesper/check-collect::{exported_fn, name_is, name_text};
+use @vesper/check-collect::signature::{SIGNATURE_NAME_QUOTE, put_default};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-diagnostics::gate_diagnostic::GateDiagnostic;
+use @vesper/check-diagnostics::modal_graph::{facts, graph_of, nominal};
+use @vesper/check-diagnostics::modal_transfer::generic_restrictions;
+use @vesper/check-diagnostics::modal_types::{binder_bits, modal_bits};
+use @vesper/check-diagnostics::modes_4axis::{annotation, base_type, bound, has_mode_spec, symbol};
+use @vesper/check-diagnostics::source_contracts::{after, base, before};
+use @vesper/check-diagnostics::source_proof::resolve;
+use @vesper/check-tensor-types::wire_layouts;
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_comma, k_int, k_r_bracket};
+use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
+use @vesper/front::parse::{MODE_CONTENDED_BIT, MODE_LIFO_BIT, MODE_PINNED_BIT, integer_word};
+use @vesper/semver::contract::{
+    CONTENDED,
+    LIFO,
+    ORIGIN,
+    PINNED,
+    RESULT,
+    WIRE_SIGNATURE,
+    input_column,
+    output_column,
+};
+use @vesper/semver::word_term::{
+    COLUMN,
+    MAX_LENGTH,
+    MAX_TOKENS,
+    SPACE,
+    WORD_NEGATE,
+    operator,
+    unary,
+};
+use @vesper/verify-source::boolean_contract::token_spells;
+use @vesper/verify-source::stack_contract::header_ceiling;
+use @vesper/verify-source::word_contract::at_region_grade;
+
+const REQUIRES: Str = "requires";
+const ENSURES: Str = "ensures";
+const DECREASES: Str = "decreases";
+const RESULT_NAME: Str = "result";
+const PRE_STATE: Str = "old";
+const AND: Str = "&&";
+const OR: Str = "||";
+const UNEQUAL: Str = "!=";
+const MAX_CNF_ATOMS: u64 = 256;
+const EQUAL: Str = "==";
+const LESS: Str = "<";
+const GREATER: Str = ">";
+const AT_MOST: Str = "<=";
+const AT_LEAST: Str = ">=";
+const PLUS: Str = "+";
+const NEGATE: Str = "-";
+const MAX_FORMULA_STEPS: u64 = 4096;
+const NOT: Str = "!";
+const SIGNED: Str = "i64";
+const UNSIGNED: Str = "u64";
+const SIGN_BIT: u64 = 9223372036854775808;
+const UNSIGNED_MAX: u64 = 18446744073709551615;
+const MAX_PREDICATE_DEPTH: u64 = 128;
+const EXPR_PREFIX: Str = "fn condition() -> bool { ";
+const EXPR_SUFFIX: Str = "\n}";
+
+pub struct Predicate {
+    pub post: bool,
+    pub alternatives: ChunkSeq[Difference],
+    pub word: ChunkSeq[u8],
+}
+
+pub struct Difference {
+    pub lhs: u64,
+    pub rhs: u64,
+    pub bound: Int,
+}
+
+// The checked destination pass uses inout storage at runtime. The
+// projection keeps parameter ids, so the interface can restore out for
+// ordinary declarations, methods and nested written signatures alike.
+pub copy struct Destination {
+    id: u32,
+    selector: u32,
+}
+
+pub fn destination_slots(in a: Ast) -> ChunkSeq[Destination] {
+    let mut slots = ChunkSeq::new[Destination]();
+    for i in 0..a.params.len() {
+        if let Option::Some(p) = a.params.at(i) {
+            if p.pass == TyPass::Out {
+                let selector = if name_is(
+                    in a,
+                    type_name(in a, p.ty),
+                    in PARAM_INDEX_SELECTOR_NAME,
+                ) {
+                    p.ty
+                } else {
+                    none()
+                };
+                slots.push(Destination { id: wrapping_u32(i), selector });
+            }
+        }
+    }
+    slots
+}
+
+pub fn restore_destinations(inout a: Ast, in slots: Slice[Destination]) {
+    for slot in slots {
+        let mut p = param_at(in a, slot.id);
+        p.pass = TyPass::Out;
+        if slot.selector != none() {
+            p.ty = slot.selector;
+        }
+        a.params.set(idx_from_raw[ParamNode](slot.id), p);
+    }
+}
+
+pub copy struct Place {
+    pub destination: bool,
+    pub mutable: bool,
+    pub axes: u64,
+}
+
+// The verifier erases either a Stack limit or the Region budget of
+// a word function. Other meters remain in the collected effect row.
+pub copy struct VerifiedMeter {
+    pub region: bool,
+    pub limit: u64,
+}
+
+// The checker and collector keep row order. Retain the position and
+// name to verify the association before sorting capabilities for output.
+pub struct GradeFact {
+    pub position: u64,
+    pub name: String,
+    pub value: PublishedGrade,
+}
+
+fn graded_row(in a: Ast, f: FnNode) -> ChunkSeq[GradeFact] {
+    let mut facts = ChunkSeq::new[GradeFact]();
+    if f.effects != none() {
+        let row = effects_at(in a, f.effects);
+        for position in 0..list_len(in a, row.instances) {
+            let entry = effect_node_at(in a, list_at(in a, row.instances, position));
+            if let Option::Some(value) = published_grade(in a, f, entry) {
+                facts.push(GradeFact { position, name: name_text(in a, entry.name), value });
+            }
+        }
+    }
+    facts
+}
+
+pub struct Header {
+    pub name: String,
+    pub kind: u64,
+    pub valid: bool,
+    pub explicit_modes: bool,
+    pub axes: u64,
+    pub wire: ChunkSeq[u8],
+    pub bounds: ChunkSeq[u64],
+    pub defaults: ChunkSeq[ChunkSeq[u8]],
+    pub places: ChunkSeq[Place],
+    pub meter: Option[VerifiedMeter],
+    pub grades: ChunkSeq[GradeFact],
+    pub proof_only_post: bool,
+    pub predicates: ChunkSeq[Predicate],
+    pub ranges: ChunkSeq[Interval],
+}
+
+pub fn empty_header() -> Header {
+    Header {
+        name: String::new(),
+        kind: E_FUNCTION,
+        valid: true,
+        explicit_modes: false,
+        axes: 0,
+        wire: ChunkSeq::new[u8](),
+        bounds: ChunkSeq::new[u64](),
+        defaults: ChunkSeq::new[ChunkSeq[u8]](),
+        places: ChunkSeq::new[Place](),
+        meter: Option::None,
+        grades: ChunkSeq::new[GradeFact](),
+        proof_only_post: false,
+        predicates: ChunkSeq::new[Predicate](),
+        ranges: ChunkSeq::new[Interval](),
+    }
+}
+
+fn restrictions(mask: u64) -> u64 {
+    let mut bits: u64 = 0;
+    if (mask & MODE_PINNED_BIT) != 0 {
+        bits = bits | PINNED;
+    }
+    if (mask & MODE_CONTENDED_BIT) != 0 {
+        bits = bits | CONTENDED;
+    }
+    if (mask & MODE_LIFO_BIT) != 0 {
+        bits = bits | LIFO;
+    }
+    bits
+}
+
+// Unannotated binders in the built-in declarations have no source
+// header. They admit the same arguments as an unannotated source binder.
+pub fn binder_axes(in h: Header, index: u64) -> u64 {
+    h.bounds.try_get(index).unwrap_or(restrictions(generic_restrictions(0, modal_bits())))
+}
+
+fn binders(
+    inout h.{bounds, defaults, explicit_modes, valid}: Header,
+    in a: Ast,
+    owner: u32,
+    outer: u32,
+    generics: u32,
+) {
+    for index in 0..list_len(in a, generics) {
+        if let Option::Some(g) = a.generics.at(widen_u64(list_at(in a, generics, index))) {
+            let mask = bound(in a, owner, g.name);
+            h.explicit_modes = h.explicit_modes || mask != 0;
+            h.bounds.push(
+                if g.row {
+                    0
+                } else {
+                    restrictions(generic_restrictions(mask, modal_bits()))
+                }
+            );
+            let mut identity = ChunkSeq::new[u8]();
+            if !put_default(inout identity, in a, outer, generics, index) {
+                h.valid = false;
+            }
+            h.defaults.push(sink identity);
+        }
+    }
+}
+
+copy struct Scope {
+    binder: u32,
+    column: u64,
+    post: bool,
+    // A subset binder stands for the updated value. Its free parameters
+    // describe the entry state. A source ensures names final values by default.
+    final_names: bool,
+    // Subset predicates use the source type's checked arithmetic.
+    checked: bool,
+}
+
+struct Term {
+    column: u64,
+    offset: Int,
+}
+
+fn symbol_column(
+    in a: Ast,
+    name: u32,
+    in source: Ast,
+    f: FnNode,
+    scope: Scope,
+    prior: bool,
+) -> Option[u64] {
+    if name == scope.binder && !prior {
+        return Option::Some(scope.column);
+    }
+    if name_is(in a, name, in RESULT_NAME) && scope.post && !prior && scope.final_names {
+        return Option::Some(RESULT);
+    }
+    let spelling = name_text(in a, name);
+    for index in 0..list_len(in source, f.params) {
+        let p = param_at(in source, list_at(in source, f.params, index));
+        if name_is(in source, p.name, in spelling.as_str()) {
+            if !prior && scope.final_names && (p.pass == TyPass::Inout || p.pass == TyPass::Out) {
+                return Option::Some(output_column(index));
+            }
+            return Option::Some(input_column(index));
+        }
+    }
+    Option::None
+}
+
+fn column_type(in a: Ast, f: FnNode, column: u64) -> u32 {
+    if column == RESULT {
+        if name_is(in a, type_name(in a, f.result), in ENSURES_TYPE_NAME) {
+            return list_at(in a, type_at(in a, f.result).b, ENSURES_VALUE_INDEX);
+        }
+        return f.result;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let param = param_at(in a, list_at(in a, f.params, i));
+        if column == input_column(i) {
+            return before(in a, param.ty);
+        }
+        if column == output_column(i) {
+            return after(in a, param.ty);
+        }
+    }
+    none()
+}
+
+// Every intermediate checked sum or difference must fit the source
+// integer type. Mathematical offsets in proof clauses have no such guard.
+fn defined_offset(
+    inout groups: ChunkSeq[Predicate],
+    in a: Ast,
+    f: FnNode,
+    post: bool,
+    in value: Term,
+) -> bool {
+    let ty = column_type(in a, f, value.column);
+    if ty == none() {
+        return false;
+    }
+    let name = type_name(in a, base(in a, resolve(in a, base_type(in a, ty))));
+    let integer = name_text(in a, name);
+    let Option::Some(bounds) = integer_fold_bounds(in integer.as_str()) else {
+        return false;
+    };
+    let low = if bounds.signed {
+        subtract(in zero(), in from_u64(bounds.maximum +% 1))
+    } else {
+        zero()
+    };
+    let min = Term { column: ORIGIN, offset: low };
+    let max = Term { column: ORIGIN, offset: from_u64(bounds.maximum) };
+    single(inout groups, post, difference(in min, in value, false));
+    single(inout groups, post, difference(in value, in max, false));
+    true
+}
+
+fn term(
+    inout groups: ChunkSeq[Predicate],
+    in a: Ast,
+    id: u32,
+    in source: Ast,
+    f: FnNode,
+    scope: Scope,
+    depth: u64,
+) -> Option[Term] {
+    if depth > MAX_PREDICATE_DEPTH {
+        return Option::None;
+    }
+    let e = expr_at(in a, id);
+    if fold_integer_suffix_kind(in a, id).is_some() {
+        return term(inout groups, in a, e.b, in source, f, scope, depth +% 1);
+    }
+    if e.kind == EX_BINARY {
+        let plus = name_is(in a, e.a, in PLUS);
+        if !plus && !name_is(in a, e.a, in NEGATE) {
+            return Option::None;
+        }
+        let left = term(inout groups, in a, e.b, in source, f, scope, depth +% 1)?;
+        let right = term(inout groups, in a, e.c, in source, f, scope, depth +% 1)?;
+        let column = if left.column == ORIGIN && plus && right.column != ORIGIN {
+            right.column
+        } else if left.column != ORIGIN && right.column == ORIGIN {
+            left.column
+        } else {
+            return Option::None;
+        };
+        let offset = if plus {
+            add(in left.offset, in right.offset)
+        } else {
+            subtract(in left.offset, in right.offset)
+        };
+        let shifted = Term { column, offset };
+        if scope.checked && !defined_offset(inout groups, in source, f, scope.post, in shifted) {
+            return Option::None;
+        }
+        return Option::Some(sink shifted);
+    }
+    leaf(in a, id, in source, f, scope)
+}
+
+fn leaf(in a: Ast, id: u32, in source: Ast, f: FnNode, scope: Scope) -> Option[Term] {
+    let e = expr_at(in a, id);
+    if e.kind == EX_LITERAL || (e.kind == EX_UNARY && name_is(in a, e.a, in NEGATE)) {
+        let value = if e.kind == EX_UNARY {
+            expr_at(in a, e.b)
+        } else {
+            e
+        };
+        if value.kind != EX_LITERAL {
+            return Option::None;
+        }
+        let lit = lit_at(in a, value.a);
+        if (lit.kind != LIT_INT && lit.kind != LIT_BOOL) || lit.hi != 0 {
+            return Option::None;
+        }
+        let magnitude = from_u64(lit.bits);
+        let offset = if lit.neg != (e.kind == EX_UNARY) {
+            subtract(in zero(), in magnitude)
+        } else {
+            magnitude
+        };
+        return Option::Some(Term { column: ORIGIN, offset });
+    }
+    let mut prior = false;
+    let mut v = e;
+    if scope.post && e.kind == EX_CALL && list_len(in a, e.c) == 1 {
+        let callee = expr_at(in a, e.a);
+        if callee.kind != EX_NAME || !name_is(in a, callee.a, in PRE_STATE) {
+            return Option::None;
+        }
+        v = expr_at(in a, arg_at(in a, list_at(in a, e.c, 0)).expr);
+        prior = true;
+    }
+    if v.kind != EX_NAME {
+        return Option::None;
+    }
+    let column = symbol_column(in a, v.a, in source, f, scope, prior)?;
+    Option::Some(Term { column, offset: zero() })
+}
+
+fn difference(in left: Term, in right: Term, strict: bool) -> Difference {
+    let gap = subtract(in right.offset, in left.offset);
+    let bound = if strict {
+        subtract(in gap, in from_i64(1))
+    } else {
+        gap
+    };
+    Difference { lhs: left.column, rhs: right.column, bound }
+}
+
+fn single(inout groups: ChunkSeq[Predicate], post: bool, sink edge: Difference) {
+    let mut alternatives = ChunkSeq::new[Difference]();
+    alternatives.push(sink edge);
+    groups.push(Predicate { post, alternatives, word: ChunkSeq::new[u8]() });
+}
+
+fn compare_terms(
+    inout groups: ChunkSeq[Predicate],
+    post: bool,
+    in left: Term,
+    in right: Term,
+    in op: Str,
+    negative: bool,
+) -> bool {
+    if op == EQUAL || op == UNEQUAL {
+        if (op == UNEQUAL) != negative {
+            // x != y means (x < y) OR (y < x).
+            let mut alternatives = ChunkSeq::new[Difference]();
+            alternatives.push(difference(in left, in right, true));
+            alternatives.push(difference(in right, in left, true));
+            groups.push(Predicate { post, alternatives, word: ChunkSeq::new[u8]() });
+        } else {
+            single(inout groups, post, difference(in left, in right, false));
+            single(inout groups, post, difference(in right, in left, false));
+        }
+        return true;
+    }
+    if op != LESS && op != AT_MOST && op != GREATER && op != AT_LEAST {
+        return false;
+    }
+    let strict = (op == LESS || op == GREATER) != negative;
+    if (op == LESS || op == AT_MOST) != negative {
+        single(inout groups, post, difference(in left, in right, strict));
+    } else {
+        single(inout groups, post, difference(in right, in left, strict));
+    }
+    true
+}
+
+fn extend(inout alternatives: ChunkSeq[Difference], in group: Predicate) {
+    for edge in group.alternatives {
+        alternatives
+            .push(Difference { lhs: edge.lhs, rhs: edge.rhs, bound: copy_int(in edge.bound) });
+    }
+}
+
+// Distribute OR over two conjunctions. Refuse a formula before expanding
+// it beyond the solver's row limit, including nested Boolean expressions.
+fn disjoin(
+    inout groups: ChunkSeq[Predicate],
+    in left: Slice[Predicate],
+    in right: Slice[Predicate],
+) -> bool {
+    let mut count: u64 = 0;
+    for group in groups {
+        count = count +% group.alternatives.len();
+    }
+    for x in left {
+        for y in right {
+            count = count +% x.alternatives.len() +% y.alternatives.len();
+            if count >= MAX_CNF_ATOMS {
+                return false;
+            }
+            let mut alternatives = ChunkSeq::new[Difference]();
+            extend(inout alternatives, in x);
+            extend(inout alternatives, in y);
+            groups.push(Predicate { post: x.post, alternatives, word: ChunkSeq::new[u8]() });
+        }
+    }
+    true
+}
+
+fn may_be_partial(in a: Ast, id: u32, depth: u64) -> bool {
+    if depth > MAX_PREDICATE_DEPTH {
+        return true;
+    }
+    let e = expr_at(in a, id);
+    if e.kind == EX_UNARY {
+        return may_be_partial(in a, e.b, depth +% 1);
+    }
+    e.kind == EX_BINARY
+        && (name_is(in a, e.a, in PLUS)
+            || name_is(in a, e.a, in NEGATE)
+            || may_be_partial(in a, e.b, depth +% 1)
+            || may_be_partial(in a, e.c, depth +% 1))
+}
+
+fn formula(
+    inout steps: u64,
+    inout groups: ChunkSeq[Predicate],
+    in a: Ast,
+    id: u32,
+    in source: Ast,
+    f: FnNode,
+    scope: Scope,
+    depth: u64,
+    negative: bool,
+) -> bool {
+    if steps == 0 || depth > MAX_PREDICATE_DEPTH || groups.len() >= MAX_CNF_ATOMS {
+        return false;
+    }
+    steps = steps -% 1;
+    let e = expr_at(in a, id);
+    if e.kind == EX_UNARY && name_is(in a, e.a, in NOT) {
+        return formula(
+            inout steps,
+            inout groups,
+            in a,
+            e.b,
+            in source,
+            f,
+            scope,
+            depth +% 1,
+            !negative,
+        );
+    }
+    if e.kind != EX_BINARY {
+        let Option::Some(value) = term(inout groups, in a, id, in source, f, scope, depth) else {
+            return false;
+        };
+        let truth = Term { column: ORIGIN, offset: from_u64(if negative { 0 } else { 1 }) };
+        return compare_terms(inout groups, scope.post, in value, in truth, in EQUAL, false);
+    }
+    let op = name_text(in a, e.a);
+    if op.as_str() == AND || op.as_str() == OR {
+        if (op.as_str() == AND) != negative {
+            return formula(
+                inout steps,
+                inout groups,
+                in a,
+                e.b,
+                in source,
+                f,
+                scope,
+                depth +% 1,
+                negative,
+            )
+                && formula(
+                    inout steps,
+                    inout groups,
+                    in a,
+                    e.c,
+                    in source,
+                    f,
+                    scope,
+                    depth +% 1,
+                    negative,
+                );
+        }
+        let mut x = ChunkSeq::new[Predicate]();
+        let mut y = ChunkSeq::new[Predicate]();
+        // The right branch is reached only when the left evaluated
+        // successfully with the opposite truth value. Retain that guard
+        // when an undefined checked operation could otherwise be hidden.
+        if scope.checked
+            && may_be_partial(in a, e.b, depth +% 1)
+            && !formula(inout steps, inout y, in a, e.b, in source, f, scope, depth +% 1, !negative)
+        {
+            return false;
+        }
+        return formula(inout steps, inout x, in a, e.b, in source, f, scope, depth +% 1, negative)
+            && formula(inout steps, inout y, in a, e.c, in source, f, scope, depth +% 1, negative)
+            && disjoin(inout groups, in x.as_slice(), in y.as_slice());
+    }
+    let Option::Some(left) = term(inout groups, in a, e.b, in source, f, scope, depth) else {
+        return false;
+    };
+    let Option::Some(right) = term(inout groups, in a, e.c, in source, f, scope, depth) else {
+        return false;
+    };
+    compare_terms(inout groups, scope.post, in left, in right, in op.as_str(), negative)
+}
+
+// Preserve a word expression that cannot be lowered to differences.
+// Operators are selected from the same closed vocabulary as the reader.
+// Postfix order fixes grouping without embedding source in an interface.
+fn postfix(
+    inout text: ChunkSeq[u8],
+    inout remaining: u64,
+    in a: Ast,
+    id: u32,
+    in source: Ast,
+    f: FnNode,
+    scope: Scope,
+    depth: u64,
+) -> bool {
+    if depth > MAX_PREDICATE_DEPTH || remaining == 0 {
+        return false;
+    }
+    let e = expr_at(in a, id);
+    if fold_integer_suffix_kind(in a, id).is_some() {
+        return postfix(inout text, inout remaining, in a, e.b, in source, f, scope, depth +% 1);
+    }
+    remaining = remaining -% 1;
+    let minus = e.kind == EX_UNARY && name_is(in a, e.a, in NEGATE);
+    let negative = minus && expr_at(in a, e.b).kind == EX_LITERAL;
+    if (e.kind == EX_UNARY && !negative) || e.kind == EX_BINARY {
+        let name = name_text(in a, e.a);
+        let op = if minus { WORD_NEGATE } else { name.as_str() };
+        let Option::Some(code) = operator(in op.as_bytes()) else {
+            return false;
+        };
+        if unary(code) != (e.kind == EX_UNARY)
+            || !postfix(inout text, inout remaining, in a, e.b, in source, f, scope, depth +% 1)
+            || (e.kind == EX_BINARY
+                && !postfix(
+                    inout text,
+                    inout remaining,
+                    in a,
+                    e.c,
+                    in source,
+                    f,
+                    scope,
+                    depth +% 1,
+                ))
+        {
+            return false;
+        }
+        text.push(SPACE);
+        text.extend(in op.as_bytes());
+    } else {
+        let Option::Some(value) = leaf(in a, id, in source, f, scope) else {
+            return false;
+        };
+        if !text.is_empty() {
+            text.push(SPACE);
+        }
+        if value.column != ORIGIN {
+            text.push(COLUMN);
+            write_u64(inout text, value.column);
+        } else if e.kind == EX_LITERAL && lit_at(in a, e.a).kind == LIT_BOOL {
+            let spelling = if lit_at(in a, e.a).bits != 0 {
+                "true"
+            } else {
+                "false"
+            };
+            text.extend(in spelling.as_bytes());
+        } else {
+            text.extend(in decimal_bytes(in value.offset).as_slice());
+        }
+    }
+    text.len() <= MAX_LENGTH
+}
+
+fn predicate(
+    inout h.{predicates}: Header,
+    in a: Ast,
+    id: u32,
+    in source: Ast,
+    f: FnNode,
+    scope: Scope,
+) -> bool {
+    let mut steps = MAX_FORMULA_STEPS;
+    let start = h.predicates.len();
+    if formula(inout steps, inout h.predicates, in a, id, in source, f, scope, 0, false) {
+        return true;
+    }
+    h.predicates.truncate(start);
+    let mut word = ChunkSeq::new[u8]();
+    let mut remaining = MAX_TOKENS;
+    if !postfix(inout word, inout remaining, in a, id, in source, f, scope, 0) {
+        return false;
+    }
+    h.predicates
+        .push(Predicate { post: scope.post, alternatives: ChunkSeq::new[Difference](), word });
+    true
+}
+
+fn subset(
+    inout h.{predicates}: Header,
+    in a: Ast,
+    f: FnNode,
+    ty: u32,
+    column: u64,
+    post: bool,
+) -> bool {
+    let resolved = resolve(in a, ty);
+    if base(in a, resolved) == resolved {
+        return true;
+    }
+    let args = type_at(in a, resolved).b;
+    let binder = type_name(in a, list_at(in a, args, SUBSET_BINDER_INDEX));
+    let test = type_at(in a, list_at(in a, args, SUBSET_PRED_INDEX));
+    let scope = Scope { binder, column, post, final_names: false, checked: true };
+    test.kind == TYPE_PART_I_EXPR && predicate(inout h, in a, test.a, in a, f, scope)
+}
+
+// A direct interval is a type. Dependent relations, and guarantees about
+// entry values, remain predicates on the function.
+pub struct Interval {
+    pub column: u64,
+    pub signed: bool,
+    pub low: Int,
+    pub high: Int,
+}
+
+fn interval(
+    inout h.{ranges, valid, predicates}: Header,
+    in a: Ast,
+    ty: u32,
+    column: u64,
+    post: bool,
+) {
+    let name = type_name(in a, base(in a, resolve(in a, base_type(in a, ty))));
+    let signed = name_is(in a, name, in SIGNED);
+    if !signed && !name_is(in a, name, in UNSIGNED) {
+        return;
+    }
+    let mut low = if signed {
+        subtract(in zero(), in from_u64(SIGN_BIT))
+    } else {
+        zero()
+    };
+    let mut high = from_u64(if signed { SIGN_BIT -% 1 } else { UNSIGNED_MAX });
+    let mut constrained = false;
+    for group in h.predicates {
+        if group.post != post || group.alternatives.len() != 1 {
+            continue;
+        }
+        for edge in group.alternatives {
+            if edge.lhs == column && edge.rhs == ORIGIN {
+                if compare(in edge.bound, in high) < 0 {
+                    high = copy_int(in edge.bound);
+                    constrained = true;
+                }
+            } else if edge.rhs == column && edge.lhs == ORIGIN {
+                let lower = subtract(in zero(), in edge.bound);
+                if compare(in low, in lower) < 0 {
+                    low = lower;
+                    constrained = true;
+                }
+            }
+        }
+    }
+    if constrained {
+        if compare(in high, in low) < 0 {
+            h.valid = false;
+            return;
+        }
+        h.ranges.push(Interval { column, signed, low, high });
+    }
+}
+
+pub fn in_range(in h: Header, in group: Predicate) -> bool {
+    if group.alternatives.len() != 1 {
+        return false;
+    }
+    for item in h.ranges {
+        let column = item.column;
+        let post = column == RESULT || (column % @vesper/semver::contract::ARG_COLUMNS) != 0;
+        if group.post == post {
+            for edge in group.alternatives {
+                if (edge.lhs == column && edge.rhs == ORIGIN)
+                    || (edge.lhs == ORIGIN && edge.rhs == column)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The clause was proved by verify-source. Lower its expression with the
+// ordinary parser so that operator precedence, comments and literal syntax
+// have exactly the same treatment as a subset predicate.
+fn verified_clause(
+    inout h.{predicates}: Header,
+    in source: Ast,
+    f: FnNode,
+    post: bool,
+    in text: Slice[u8],
+) -> bool {
+    let Option::Some(value) = String::from_utf8(in text) else {
+        return false;
+    };
+    let mut expr = String::new();
+    expr.push_str(in EXPR_PREFIX);
+    expr.push_str(in value.as_str());
+    expr.push_str(in EXPR_SUFFIX);
+    let parsed = lower_source(in expr.as_str());
+    if parsed.desync != 0
+        || parsed.p.t.limited
+        || !parsed.p.d.code.is_empty()
+        || parsed.ast.fns.len() != 1
+    {
+        return false;
+    }
+    let Option::Some(node) = parsed.ast.fns.at(0) else {
+        return false;
+    };
+    let body = expr_at(in parsed.ast, node.body);
+    if body.kind != EX_BLOCK || list_len(in parsed.ast, body.a) != 0 || body.b == none() {
+        return false;
+    }
+    let scope = Scope { binder: none(), column: RESULT, post, final_names: post, checked: false };
+    predicate(inout h, in parsed.ast, body.b, in source, f, scope)
+}
+
+fn following(in tokens: Tokens, index: u64) -> u64 {
+    let mut i = index +% 1;
+    while i < tokens.kind.len() && trivia_kind(token_kind(in tokens, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+// Do not misread the first factor of a symbolic region bound as its
+// entire value. A nonliteral budget requires a richer interface.
+fn region_limit(in tokens: Tokens, in src: Slice[u8], at: u64) -> Option[u64] {
+    let literal = following(in tokens, following(in tokens, at));
+    let next = following(in tokens, literal);
+    let stop = token_kind(in tokens, next);
+    if token_kind(in tokens, literal) != k_int() || (stop != k_comma() && stop != k_r_bracket()) {
+        return Option::None;
+    }
+    let (ok, n) = integer_word(
+        in src,
+        token_start(in tokens, literal),
+        token_end(in tokens, literal),
+    );
+    if ok { Option::Some(n) } else { Option::None }
+}
+
+fn verified(
+    inout h.{meter, predicates}: Header,
+    in a: Ast,
+    f: FnNode,
+    in original: Slice[u8],
+    in checked: Slice[u8],
+) -> bool {
+    if original.is_empty() || f.body == none() {
+        return true;
+    }
+    let start = widen_u64(f.start);
+    let end = widen_u64(expr_at(in a, f.body).start);
+    if start >= end || end > checked.len() {
+        return true;
+    }
+    if original.len() != checked.len() {
+        return false;
+    }
+    let src = original[start..end];
+    let erased = checked[start..end];
+    if src.eq(in erased) {
+        return true;
+    }
+    let mut errors = diags_new();
+    let tokens = lex_raw(in src, inout errors);
+    if tokens.limited || !errors.code.is_empty() {
+        return false;
+    }
+    let mut clause: Option[u64] = Option::None;
+    let mut post = false;
+    for i in 0..tokens.kind.len() {
+        if trivia_kind(token_kind(in tokens, i)) {
+            continue;
+        }
+        let head = token_start(in tokens, i);
+        if let Option::Some((name, bytes)) = header_ceiling(in tokens, in src, i) {
+            if src.try_get(name) != erased.try_get(name) {
+                if h.meter.is_some() {
+                    return false;
+                }
+                h.meter = Option::Some(VerifiedMeter { region: false, limit: bytes });
+            }
+        }
+        let pre = token_spells(in tokens, i, in src, in REQUIRES);
+        let promise = token_spells(in tokens, i, in src, in ENSURES);
+        // A clause keyword ends the clause before it. So does one that the
+        // erasure keeps, such as the `ensures` after an erased `requires`.
+        if pre || promise || token_spells(in tokens, i, in src, in DECREASES) {
+            if let Option::Some(begin) = clause {
+                if !verified_clause(inout h, in a, f, post, in src[begin..head]) {
+                    return false;
+                }
+            }
+            clause = Option::None;
+        }
+        if src.try_get(head) == erased.try_get(head) {
+            continue;
+        }
+        if at_region_grade(in tokens, in src, i) {
+            let Option::Some(limit) = region_limit(in tokens, in src, i) else {
+                return false;
+            };
+            if h.meter.is_some() {
+                return false;
+            }
+            h.meter = Option::Some(VerifiedMeter { region: true, limit });
+        }
+        if pre || promise {
+            clause = Option::Some(token_end(in tokens, i));
+            post = promise;
+        }
+    }
+    if let Option::Some(begin) = clause {
+        return verified_clause(inout h, in a, f, post, in src[begin..src.len()]);
+    }
+    true
+}
+
+fn function_header(
+    in a: Ast,
+    index: u32,
+    f: FnNode,
+    in graph: ChunkSeq[u64],
+    in original: Slice[u8],
+    in checked: Slice[u8],
+) -> Header {
+    let mut h = empty_header();
+    let (name, outer) = exported_fn(in a, index);
+    let owner = symbol(in a, in name.as_str());
+    h.name = name;
+    binders(inout h, in a, owner, none(), outer);
+    binders(inout h, in a, owner, outer, f.generics);
+    let result = if name_is(in a, type_name(in a, f.result), in ENSURES_TYPE_NAME) {
+        let args = type_at(in a, f.result).b;
+        let test = type_at(in a, list_at(in a, args, ENSURES_PRED_INDEX));
+        let scope = Scope {
+            binder: none(),
+            column: RESULT,
+            post: true,
+            final_names: true,
+            checked: true,
+        };
+        if test.kind != TYPE_PART_I_EXPR || !predicate(inout h, in a, test.a, in a, f, scope) {
+            h.valid = false;
+        }
+        list_at(in a, args, ENSURES_VALUE_INDEX)
+    } else {
+        f.result
+    };
+    // A generic occurrence implies its declared bound. Only additional
+    // restrictions need a separate entry in a written signature.
+    let implied = binder_bits(in a, owner, outer, result)
+        | binder_bits(in a, owner, f.generics, result);
+    let mut mask = implied;
+    if !graph.is_empty() {
+        mask = mask | facts(in a, in graph, result);
+    }
+    h.axes = restrictions(mask);
+    h.explicit_modes = h.explicit_modes || h.axes != restrictions(implied);
+    let first_verified = h.predicates.len();
+    if !verified(inout h, in a, f, in original, in checked) {
+        h.valid = false;
+    }
+    for i in first_verified..h.predicates.len() {
+        if let Option::Some(group) = h.predicates.try_get(i) {
+            h.proof_only_post = h.proof_only_post || group.post;
+        }
+    }
+    if !subset(inout h, in a, f, result, RESULT, true) {
+        h.valid = false;
+    }
+    for k in 0..list_len(in a, f.params) {
+        let p = param_at(in a, list_at(in a, f.params, k));
+        let input = before(in a, p.ty);
+        let output = after(in a, p.ty);
+        let destination = p.pass == TyPass::Out;
+        let mutable = p.pass == TyPass::Inout;
+        if !destination && !subset(inout h, in a, f, input, input_column(k), false) {
+            h.valid = false;
+        }
+        if (mutable || destination) && !subset(inout h, in a, f, output, output_column(k), true) {
+            h.valid = false;
+        }
+        let axes = restrictions(annotation(in a, input));
+        h.explicit_modes = h.explicit_modes || axes != 0;
+        h.places.push(Place { destination, mutable, axes });
+    }
+    if !h.predicates.is_empty() {
+        if !h.proof_only_post {
+            interval(inout h, in a, result, RESULT, true);
+        }
+        for k in 0..list_len(in a, f.params) {
+            let p = param_at(in a, list_at(in a, f.params, k));
+            if p.pass != TyPass::Out {
+                interval(inout h, in a, before(in a, p.ty), input_column(k), false);
+            }
+            if p.pass == TyPass::Inout || p.pass == TyPass::Out {
+                interval(inout h, in a, after(in a, p.ty), output_column(k), true);
+            }
+        }
+    }
+    h
+}
+
+fn relevant(in h: Header) -> bool {
+    if !h.valid
+        || !h.wire.is_empty()
+        || h.explicit_modes
+        || h.axes != 0
+        || h.meter.is_some()
+        || !h.grades.is_empty()
+        || !h.predicates.is_empty()
+    {
+        return true;
+    }
+    for identity in h.defaults {
+        if !identity.is_empty() {
+            return true;
+        }
+    }
+    for mode in h.bounds {
+        if mode != 0 {
+            return true;
+        }
+    }
+    for p in h.places {
+        if p.destination || p.axes != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn headers(
+    in a: Ast,
+    in written: Ast,
+    in original: Slice[u8],
+    in checked: Slice[u8],
+) -> ChunkSeq[Header] {
+    let mut result = ChunkSeq::new[Header]();
+    let mut error: Option[GateDiagnostic] = Option::None;
+    let graph = if has_mode_spec(in a) {
+        graph_of(in a, inout error)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    let layouts = wire_layouts(in a, SIGNATURE_NAME_QUOTE);
+    for adt in a.adts.items.as_slice() {
+        let mut h = empty_header();
+        h.kind = E_ADT;
+        for layout in layouts {
+            if layout.name == adt.name {
+                h.wire.extend(in WIRE_SIGNATURE.as_bytes());
+                h.wire.extend(in layout.text.as_slice());
+                break;
+            }
+        }
+        h.valid = error.is_none() && (!adt.wire || !h.wire.is_empty());
+        if !graph.is_empty() {
+            h.axes = restrictions(nominal(in a, in graph, adt.name));
+        }
+        binders(inout h, in a, adt.name, none(), adt.generics);
+        if relevant(in h) {
+            h.name = name_text(in a, adt.name);
+            result.push(sink h);
+        }
+    }
+    for effect in a.effect_decls.items.as_slice() {
+        let mut h = empty_header();
+        h.kind = E_EFFECT;
+        binders(inout h, in a, effect.name, none(), effect.generics);
+        if relevant(in h) {
+            h.name = name_text(in a, effect.name);
+            result.push(sink h);
+        }
+    }
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        if f.body == none() {
+            continue;
+        }
+        let mut h = function_header(in a, wrapping_u32(i), f, in graph, in original, in checked);
+        // Surface elaboration keeps function indices but can wrap an
+        // unsigned parameter in a subset. Meter it as the checker does,
+        // before the rewrite of a where clause changes its type.
+        if let Option::Some(source) = written.fns.at(i) {
+            h.grades = graded_row(in written, source);
+        }
+        if relevant(in h) {
+            result.push(sink h);
+        }
+    }
+    result
+}

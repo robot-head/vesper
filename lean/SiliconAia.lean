@@ -509,7 +509,7 @@ theorem mapId_mask_idem (es : List MapEntry) (mask rid : Nat) :
     route es mask (rid &&& mask) = route es mask rid := by
   simp [route, Nat.and_assoc, Nat.and_self]
 
-/-! ## The hypervisor script of `tests/aia_qemu.rs` on this model
+/-! ## The hypervisor script of `tests/executable/silicon-aia` on this model
 
   Hart 0 of `virt,aia=aplic-imsic,aia-guests=2 -smp 4`: its S-level file
   (page 0) and guest files 1 and 2 (pages 1 and 2) of 255 identities.

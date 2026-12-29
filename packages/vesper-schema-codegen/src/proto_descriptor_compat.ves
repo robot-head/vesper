@@ -1,0 +1,512 @@
+// The compatibility check of two binary descriptor sets. It joins the field,
+// reservation, service and enum audits with a comparison of the settings which
+// change what a retained message means: the dialect and features of its file,
+// its message options and extension ranges, and the default, JSON name and
+// features of its fields.
+use @vesper-std/sugar::guard;
+use self::proto_bytes::ByteRange;
+use self::proto_compat::{DescriptorAuditLimits, compatible_descriptor_fields_and_services};
+use self::proto_descriptor_graph::{
+    DescriptorField,
+    DescriptorGraph,
+    DescriptorLimits,
+    DescriptorMessage,
+    FIELD_JSON_NAME,
+    FILE_EDITION,
+    FILE_FEATURES,
+    FILE_OPTIONS,
+    FILE_SYNTAX,
+    MESSAGE_OPTIONS,
+    PROTO2_SYNTAX,
+    SET_FILE,
+    fields,
+    optional_descriptor_payload,
+    optional_descriptor_scalar,
+    payload,
+    read_descriptor_fields,
+    read_descriptor_graph,
+};
+use self::proto_enum_compat::{EnumAuditLimits, compatible_descriptor_enum_values};
+
+// Field numbers of descriptor.proto.
+const MESSAGE_EXTENSION_RANGE: u64 = 5;
+const MESSAGE_SET_WIRE_FORMAT: u64 = 1;
+const MESSAGE_OPTIONS_FEATURES: u64 = 12;
+const EXTENSION_RANGE_START: u64 = 1;
+const EXTENSION_RANGE_END: u64 = 2;
+const FIELD_DEFAULT_VALUE: u64 = 7;
+const FIELD_OPTIONS: u64 = 8;
+const FIELD_OPTIONS_FEATURES: u64 = 21;
+const FEATURE_FIELD_PRESENCE: u64 = 1;
+const PRESENCE_LEGACY_REQUIRED: u64 = 3;
+// The syntax a file has when it does not name one.
+
+pub copy struct DescriptorSetLimits {
+    pub audit: DescriptorAuditLimits,
+    pub max_enums: u64,
+    pub max_enum_values: u64,
+    pub max_enum_comparisons: u64,
+}
+
+copy struct FileSettings {
+    file: ByteRange,
+    syntax: Option[ByteRange],
+    edition: Option[u64],
+    features: Option[ByteRange],
+}
+
+// The end is exclusive, as in a descriptor.
+copy struct TagRange {
+    start: u64,
+    end: u64,
+}
+
+struct MessageSettings {
+    features: Option[ByteRange],
+    set_wire_format: Option[u64],
+    ranges: ChunkSeq[TagRange],
+}
+
+// Accept a candidate which keeps every message, field, enum and method of the
+// baseline, and which changes none of the settings listed above. Features are
+// compared as written, so an override which restates a default is refused too.
+pub fn compatible_descriptor_sets(
+    in baseline: Slice[u8],
+    in candidate: Slice[u8],
+    limits: DescriptorSetLimits,
+) -> bool {
+    let enum_limits = EnumAuditLimits {
+        descriptor: limits.audit.descriptor,
+        max_enums: limits.max_enums,
+        max_values: limits.max_enum_values,
+        max_reservations: limits.audit.max_reservations,
+        max_comparisons: limits.max_enum_comparisons,
+    };
+    compatible_descriptor_fields_and_services(in baseline, in candidate, limits.audit)
+        && compatible_descriptor_enum_values(in baseline, in candidate, enum_limits)
+        && preserves_settings(in baseline, in candidate, limits.audit)
+}
+
+fn preserves_settings(in old: Slice[u8], in new: Slice[u8], limits: DescriptorAuditLimits) -> bool {
+    guard let Option::Some(old_graph) = read_descriptor_graph(in old, limits.descriptor) else {
+        return false;
+    };
+    guard let Option::Some(new_graph) = read_descriptor_graph(in new, limits.descriptor) else {
+        return false;
+    };
+    guard let Option::Some(old_fields) = read_descriptor_fields(
+        in old,
+        in old_graph,
+        limits.descriptor,
+        limits.max_fields,
+    ) else {
+        return false;
+    };
+    guard let Option::Some(new_fields) = read_descriptor_fields(
+        in new,
+        in new_graph,
+        limits.descriptor,
+        limits.max_fields,
+    ) else {
+        return false;
+    };
+    guard let Option::Some(old_files) = read_files(in old, limits.descriptor) else {
+        return false;
+    };
+    guard let Option::Some(new_files) = read_files(in new, limits.descriptor) else {
+        return false;
+    };
+    let mut work = limits.max_field_comparisons;
+    let mut parent: u32 = 0;
+    for message in old_graph.messages.as_slice() {
+        let name = old_graph.names[message.name.start..message.name.end];
+        guard let Option::Some(replacement) = named_message(
+            in name,
+            in new_graph,
+            inout work,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(current) = new_graph.messages.try_get(widen_u64(replacement)) else {
+            return false;
+        };
+        if !same_file_settings(
+            in old,
+            message,
+            in old_files.as_slice(),
+            in new,
+            current,
+            in new_files.as_slice(),
+        )
+            || !same_message_settings(
+                in old,
+                message,
+                in new,
+                current,
+                limits.descriptor,
+                inout work,
+            )
+            || !same_field_settings(
+                in old,
+                parent,
+                in old_fields.as_slice(),
+                in new,
+                replacement,
+                in new_fields.as_slice(),
+                limits.descriptor,
+                inout work,
+            )
+        {
+            return false;
+        }
+        parent = parent +% 1;
+    }
+    true
+}
+
+fn named_message(in name: Slice[u8], in graph: DescriptorGraph, inout work: u64) -> Option[u32] {
+    let mut index: u32 = 0;
+    for message in graph.messages.as_slice() {
+        if work == 0 {
+            return Option::None;
+        }
+        work = work -% 1;
+        if graph.names[message.name.start..message.name.end].eq(in name) {
+            return Option::Some(index);
+        }
+        index = index +% 1;
+    }
+    Option::None
+}
+
+fn same_bytes(
+    in old: Slice[u8],
+    a: Option[ByteRange],
+    in new: Slice[u8],
+    b: Option[ByteRange],
+) -> bool {
+    match (a, b) {
+        (Option::Some(left), Option::Some(right)) =>
+            old[left.start..left.end].eq(in new[right.start..right.end]),
+        (Option::None, Option::None) => true,
+        _ => false,
+    }
+}
+
+// The member of the options record that `owner` holds. The outer option is
+// `None` for a malformed record.
+fn option_member(
+    in data: Slice[u8],
+    owner: ByteRange,
+    options_number: u64,
+    member_number: u64,
+    limits: DescriptorLimits,
+) -> Option[Option[ByteRange]] {
+    let record = fields(in data[owner.start..owner.end], limits)?;
+    match optional_descriptor_payload(in data, owner, in record.as_slice(), options_number)? {
+        Option::Some(options) => {
+            let members = fields(in data[options.start..options.end], limits)?;
+            optional_descriptor_payload(in data, options, in members.as_slice(), member_number)
+        },
+        Option::None => Option::Some(Option::None),
+    }
+}
+
+fn read_files(in data: Slice[u8], limits: DescriptorLimits) -> Option[ChunkSeq[FileSettings]] {
+    let set = fields(in data, limits)?;
+    let mut files = ChunkSeq::new[FileSettings]();
+    for item in set.as_slice() {
+        if item.number != SET_FILE {
+            continue;
+        }
+        let file = payload(in data, item, 0)?;
+        let record = fields(in data[file.start..file.end], limits)?;
+        let mut syntax = optional_descriptor_payload(
+            in data,
+            file,
+            in record.as_slice(),
+            FILE_SYNTAX,
+        )?;
+        if let Option::Some(range) = syntax {
+            if data[range.start..range.end].eq(in PROTO2_SYNTAX.as_bytes()) {
+                syntax = Option::None;
+            }
+        }
+        let edition = optional_descriptor_scalar(
+            in data[file.start..file.end],
+            in record.as_slice(),
+            FILE_EDITION,
+        )?;
+        let features = option_member(in data, file, FILE_OPTIONS, FILE_FEATURES, limits)?;
+        files.push(FileSettings { file, syntax, edition, features });
+    }
+    Option::Some(files)
+}
+
+fn containing_file(
+    message: DescriptorMessage,
+    in files: Slice[FileSettings],
+) -> Option[FileSettings] {
+    for settings in files {
+        if settings.file.start <= message.descriptor.start
+            && message.descriptor.end <= settings.file.end
+        {
+            return Option::Some(settings);
+        }
+    }
+    Option::None
+}
+
+fn same_file_settings(
+    in old: Slice[u8],
+    previous: DescriptorMessage,
+    in old_files: Slice[FileSettings],
+    in new: Slice[u8],
+    current: DescriptorMessage,
+    in new_files: Slice[FileSettings],
+) -> bool {
+    match (containing_file(previous, in old_files), containing_file(current, in new_files)) {
+        (Option::Some(a), Option::Some(b)) =>
+            a.edition == b.edition
+                && same_bytes(in old, a.syntax, in new, b.syntax)
+                && same_bytes(in old, a.features, in new, b.features),
+        _ => false,
+    }
+}
+
+fn read_message_settings(
+    in data: Slice[u8],
+    message: DescriptorMessage,
+    limits: DescriptorLimits,
+) -> Option[MessageSettings] {
+    let owner = message.descriptor;
+    let record = fields(in data[owner.start..owner.end], limits)?;
+    let features = option_member(
+        in data,
+        owner,
+        MESSAGE_OPTIONS,
+        MESSAGE_OPTIONS_FEATURES,
+        limits,
+    )?;
+    let mut set_wire_format: Option[u64] = Option::None;
+    if let Option::Some(options) = optional_descriptor_payload(
+        in data,
+        owner,
+        in record.as_slice(),
+        MESSAGE_OPTIONS,
+    )? {
+        let members = fields(in data[options.start..options.end], limits)?;
+        set_wire_format = optional_descriptor_scalar(
+            in data[options.start..options.end],
+            in members.as_slice(),
+            MESSAGE_SET_WIRE_FORMAT,
+        )?;
+    }
+    let mut ranges = ChunkSeq::new[TagRange]();
+    for item in record.as_slice() {
+        if item.number != MESSAGE_EXTENSION_RANGE {
+            continue;
+        }
+        let range = payload(in data[owner.start..owner.end], item, owner.start)?;
+        let members = fields(in data[range.start..range.end], limits)?;
+        let start = optional_descriptor_scalar(
+            in data[range.start..range.end],
+            in members.as_slice(),
+            EXTENSION_RANGE_START,
+        )?;
+        let end = optional_descriptor_scalar(
+            in data[range.start..range.end],
+            in members.as_slice(),
+            EXTENSION_RANGE_END,
+        )?;
+        match (start, end) {
+            (Option::Some(first), Option::Some(limit)) if first < limit =>
+                ranges.push(TagRange { start: first, end: limit }),
+            _ => return Option::None,
+        }
+    }
+    Option::Some(MessageSettings { features, set_wire_format, ranges })
+}
+
+// Whether the candidate's ranges cover every number of `range`, in one piece or
+// in adjacent pieces.
+fn covered(range: TagRange, in ranges: Slice[TagRange], inout work: u64) -> bool {
+    let mut next = range.start;
+    while next < range.end {
+        let mut covered_to = next;
+        for candidate in ranges {
+            if work == 0 {
+                return false;
+            }
+            work = work -% 1;
+            if candidate.start <= next && next < candidate.end {
+                covered_to = candidate.end;
+                break;
+            }
+        }
+        if covered_to == next {
+            return false;
+        }
+        next = covered_to;
+    }
+    true
+}
+
+fn same_message_settings(
+    in old: Slice[u8],
+    previous: DescriptorMessage,
+    in new: Slice[u8],
+    current: DescriptorMessage,
+    limits: DescriptorLimits,
+    inout work: u64,
+) -> bool {
+    guard let Option::Some(before) = read_message_settings(in old, previous, limits) else {
+        return false;
+    };
+    guard let Option::Some(after) = read_message_settings(in new, current, limits) else {
+        return false;
+    };
+    if before.set_wire_format != after.set_wire_format
+        || !same_bytes(in old, before.features, in new, after.features)
+    {
+        return false;
+    }
+    for range in before.ranges.as_slice() {
+        if !covered(range, in after.ranges.as_slice(), inout work) {
+            return false;
+        }
+    }
+    true
+}
+
+fn numbered_field(
+    in members: Slice[DescriptorField],
+    parent: u32,
+    number: u64,
+    inout work: u64,
+) -> Option[Option[DescriptorField]] {
+    for field in members {
+        if work == 0 {
+            return Option::None;
+        }
+        work = work -% 1;
+        if field.parent == parent && field.number == number {
+            return Option::Some(Option::Some(field));
+        }
+    }
+    Option::Some(Option::None)
+}
+
+fn same_field_member(
+    in old: Slice[u8],
+    previous: DescriptorField,
+    in new: Slice[u8],
+    current: DescriptorField,
+    number: u64,
+    limits: DescriptorLimits,
+) -> bool {
+    guard let Option::Some(before) = fields(
+        in old[previous.descriptor.start..previous.descriptor.end],
+        limits,
+    ) else {
+        return false;
+    };
+    guard let Option::Some(after) = fields(
+        in new[current.descriptor.start..current.descriptor.end],
+        limits,
+    ) else {
+        return false;
+    };
+    match (
+        optional_descriptor_payload(in old, previous.descriptor, in before.as_slice(), number),
+        optional_descriptor_payload(in new, current.descriptor, in after.as_slice(), number),
+    ) {
+        (Option::Some(a), Option::Some(b)) => same_bytes(in old, a, in new, b),
+        _ => false,
+    }
+}
+
+fn same_field_features(
+    in old: Slice[u8],
+    previous: DescriptorField,
+    in new: Slice[u8],
+    current: DescriptorField,
+    limits: DescriptorLimits,
+) -> bool {
+    match (
+        option_member(in old, previous.descriptor, FIELD_OPTIONS, FIELD_OPTIONS_FEATURES, limits),
+        option_member(in new, current.descriptor, FIELD_OPTIONS, FIELD_OPTIONS_FEATURES, limits),
+    ) {
+        (Option::Some(a), Option::Some(b)) => same_bytes(in old, a, in new, b),
+        _ => false,
+    }
+}
+
+// Whether a field the baseline lacks may be absent from a message.
+fn optional_addition(in new: Slice[u8], field: DescriptorField, limits: DescriptorLimits) -> bool {
+    guard let Option::Some(found) = option_member(
+        in new,
+        field.descriptor,
+        FIELD_OPTIONS,
+        FIELD_OPTIONS_FEATURES,
+        limits,
+    ) else {
+        return false;
+    };
+    let features = match found {
+        Option::Some(range) => range,
+        Option::None => return true,
+    };
+    guard let Option::Some(record) = fields(in new[features.start..features.end], limits) else {
+        return false;
+    };
+    match optional_descriptor_scalar(
+        in new[features.start..features.end],
+        in record.as_slice(),
+        FEATURE_FIELD_PRESENCE,
+    ) {
+        Option::Some(Option::Some(presence)) => presence != PRESENCE_LEGACY_REQUIRED,
+        Option::Some(Option::None) => true,
+        Option::None => false,
+    }
+}
+
+// The field audit has already required each baseline field to be kept or
+// reserved, so only the settings are compared here.
+fn same_field_settings(
+    in old: Slice[u8],
+    parent: u32,
+    in old_fields: Slice[DescriptorField],
+    in new: Slice[u8],
+    replacement: u32,
+    in new_fields: Slice[DescriptorField],
+    limits: DescriptorLimits,
+    inout work: u64,
+) -> bool {
+    for field in new_fields {
+        if work == 0 {
+            return false;
+        }
+        work = work -% 1;
+        if field.parent != replacement {
+            continue;
+        }
+        match numbered_field(in old_fields, parent, field.number, inout work) {
+            Option::Some(Option::Some(previous)) => {
+                if !same_field_member(in old, previous, in new, field, FIELD_DEFAULT_VALUE, limits)
+                    || !same_field_member(in old, previous, in new, field, FIELD_JSON_NAME, limits)
+                    || !same_field_features(in old, previous, in new, field, limits)
+                {
+                    return false;
+                }
+            },
+            Option::Some(Option::None) => {
+                if !optional_addition(in new, field, limits) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}

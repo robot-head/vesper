@@ -1,0 +1,1366 @@
+// `textDocument/references` and `rename` of a field, a method or an enum
+// variant. Which type `value.name` belongs to is the answer of the resolver in
+// project.ves, so a search plans one query for each place it has to ask about,
+// and the caller answers them: the driver, which can load modules, or
+// `members_alone` for a
+// document on its own.
+
+use @vesper/lsp-features::MAX_OUTPUT_BYTES;
+use @vesper/lsp-features::json::{CLOSE_BRACE, put, put_range, put_string};
+use @vesper/lsp-features::members::{
+    MEMBER_FIELD,
+    MEMBER_METHOD,
+    MEMBER_VARIANT,
+    Member,
+    SITE_ACCESS,
+    SITE_BARE,
+    SITE_DECLARATION,
+    SITE_LABEL,
+    SITE_PATH,
+    SITE_PROJECTION,
+    SITE_SHORTHAND,
+    Site,
+    members_closing,
+    members_declared,
+    members_enclosing,
+    members_maybe_shorthand,
+    members_self_type,
+    members_site,
+};
+use @vesper/lsp-features::refs::{
+    NO_TOKEN_INDEX,
+    ROLE_DECLARATION,
+    Scan,
+    TK_COLON,
+    TK_COLON_COLON,
+    TK_COMMA,
+    TK_DOT,
+    TK_LOWER,
+    TK_L_BRACE,
+    TK_L_BRACKET,
+    TK_L_PAREN,
+    TK_R_PAREN,
+    TK_UPPER,
+    at_u64,
+    cursor_new,
+    holds,
+    identifier,
+    kind_of,
+    put_token,
+    range_of,
+    refs_declares,
+    refs_is_local,
+    refs_offset,
+    refs_put_locations,
+    refs_scan,
+    refs_symbol,
+    role_of,
+    spans_new,
+    spells,
+    token_at,
+};
+use @vesper/lsp-features::rename::{rename_name_problem, rename_put_edits, rename_reaches};
+use @vesper/span::Position;
+use self::answer::Answer;
+use self::project::{
+    PROJECT_FOUND,
+    PROJECT_NEEDS,
+    project_add,
+    project_declaration,
+    project_missing,
+    project_new,
+};
+use self::references::{ReferencesSelection, close_list, module_name, open_list, source_of};
+use self::rename::{UNNAMED, UNREAD, add_changes, null_result, request_failed, workspace_edit};
+
+// The most places one search asks about.
+const MAX_MEMBER_QUERIES: u64 = 4096;
+// The most imports the resolver asks for on behalf of a document on its own.
+const MAX_ALONE_MODULES: u64 = 64;
+
+// No module, or one outside those searched.
+const NO_MODULE: u64 = 18446744073709551615;
+// The function added to a document to read a field of a type it names.
+const PROBE_HEAD: Str = "\nfn vesper_probe(in vesper_probe_value: ";
+const PROBE_BODY: Str = ") -> () {\n    vesper_probe_value.";
+const PROBE_TAIL: Str = "\n}\n";
+
+// What a module keeps in `MemberSearch.pool`, in order.
+const KEY_PART: u64 = 0;
+const URI_PART: u64 = 1;
+const TEXT_PART: u64 = 2;
+const MODULE_PARTS: u64 = 3;
+
+// What an answer to a query decides. The declaration under the cursor:
+const ASK_TARGET: u64 = 1;
+// The type the declaration under the cursor belongs to.
+const ASK_TARGET_OWNER: u64 = 2;
+// A use when it is the declaration searched for.
+const ASK_MEMBER: u64 = 3;
+// A use when it is the type that declares the member.
+const ASK_OWNER: u64 = 4;
+
+const UNFOUND: Str = "cannot find the declaration of ";
+const ELSEWHERE: Str = "this member is declared in another package; rename it there";
+const TRAIT: Str = "trait methods are renamed with their trait and every implementation, which rename does not do yet";
+const UNTOLD: Str = "nothing is renamed, because it cannot be told what this use belongs to: ";
+const TAKEN: Str = "the new name is already declared or used where the rename would put it";
+const UNPARSED: Str = "a module that uses the name does not parse: ";
+const TOO_MANY: Str = "the name is written in too many places to check";
+const TOO_LARGE: Str = "the rename is too large to answer";
+const OUTSIDE: Str = "another package uses this member, and a rename does not reach it: ";
+
+// A search for one member over some modules.
+pub struct MemberSearch {
+    // The modules, the requested document first.
+    pool: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+    // Outside the package: its uses refuse a rename rather than change.
+    outside: ChunkSeq[bool],
+    name: ChunkSeq[u8],
+    new_name: ChunkSeq[u8],
+    renames: bool,
+    include_declaration: bool,
+    // The token under the cursor in the requested document.
+    cursor: u64,
+    // The declaration: its module among those searched, or NO_MODULE with its
+    // key in `key`, and where its name starts.
+    key: ChunkSeq[u8],
+    module: u64,
+    start: u64,
+    end: u64,
+    owner_start: u64,
+    owner: ChunkSeq[u8],
+    kind: u64,
+    public: bool,
+    callable: bool,
+    planned: bool,
+    // The texts the resolver reads in place of a module's own.
+    texts: ChunkSeq[u8],
+    text_ends: ChunkSeq[u64],
+    // The queries: the module, the text it is asked in, the position there,
+    // what the answer decides and the span of the use it decides about.
+    q_module: ChunkSeq[u64],
+    q_text: ChunkSeq[u64],
+    q_line: ChunkSeq[u32],
+    q_character: ChunkSeq[u32],
+    q_ask: ChunkSeq[u64],
+    q_from: ChunkSeq[u64],
+    q_to: ChunkSeq[u64],
+    // The uses found.
+    h_module: ChunkSeq[u64],
+    h_from: ChunkSeq[u64],
+    h_to: ChunkSeq[u64],
+    // The first reason to refuse a rename.
+    refusal: ChunkSeq[u8],
+}
+
+fn part(in job: MemberSearch, module: u64, which: u64) -> (u64, u64) {
+    let at = module *% MODULE_PARTS +% which;
+    let from = if at == 0 {
+        0
+    } else {
+        job.ends.try_get(at -% 1).unwrap_or(0)
+    };
+    (from, job.ends.try_get(at).unwrap_or(from))
+}
+
+fn module_count(in job: MemberSearch) -> u64 {
+    job.ends.len() / MODULE_PARTS
+}
+
+fn copied(in job: MemberSearch, module: u64, which: u64) -> ChunkSeq[u8] {
+    let (from, to) = part(in job, module, which);
+    let mut value = ChunkSeq::new[u8]();
+    value.extend(in job.pool.as_slice()[from..to]);
+    value
+}
+
+fn add_part(inout job.{pool, ends}: MemberSearch, in value: Slice[u8]) {
+    job.pool.extend(in value);
+    job.ends.push(job.pool.len());
+}
+
+fn add_module(
+    inout job.{pool, ends, outside}: MemberSearch,
+    in key: Slice[u8],
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    out_of_package: bool,
+) {
+    add_part(inout job, in key);
+    add_part(inout job, in uri);
+    add_part(inout job, in text);
+    job.outside.push(out_of_package);
+}
+
+fn refuse(inout job.{refusal}: MemberSearch, in message: Str, in detail: Slice[u8]) {
+    if job.refusal.is_empty() {
+        put(inout job.refusal, in message);
+        job.refusal.extend(in detail);
+    }
+}
+
+// The search a request at the cursor needs: none when the cursor is not on a
+// member.
+pub fn member_search_new(
+    in selection: ReferencesSelection,
+    in new_name: Slice[u8],
+    renames: bool,
+) -> Option[MemberSearch] {
+    let text = selection.text.as_slice();
+    let source = source_of(in text)?;
+    let module = module_name(in selection.uri.as_slice());
+    let scan = refs_scan(in source.as_str(), in module.as_slice());
+    let at = refs_offset(in text, selection.line, selection.character)?;
+    if refs_symbol(in scan, in text, at, in module.as_slice()).is_some() {
+        return Option::None;
+    }
+    let token = token_at(in scan, at);
+    let site = members_site(in scan, in text, token)?;
+    let upper = kind_of(in scan, token) == TK_UPPER;
+    if site.kind == SITE_SHORTHAND || (site.kind == SITE_BARE && !upper) {
+        return Option::None;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    put_token(inout name, in scan, in text, token);
+    let mut new = ChunkSeq::new[u8]();
+    new.extend(in new_name);
+    let mut job = MemberSearch {
+        pool: ChunkSeq::new[u8](),
+        ends: ChunkSeq::new[u64](),
+        outside: ChunkSeq::new[bool](),
+        name,
+        new_name: new,
+        renames,
+        include_declaration: selection.include_declaration,
+        cursor: token,
+        key: ChunkSeq::new[u8](),
+        module: NO_MODULE,
+        start: 0,
+        end: 0,
+        owner_start: 0,
+        owner: ChunkSeq::new[u8](),
+        kind: 0,
+        public: false,
+        callable: true,
+        planned: false,
+        texts: ChunkSeq::new[u8](),
+        text_ends: ChunkSeq::new[u64](),
+        q_module: ChunkSeq::new[u64](),
+        q_text: ChunkSeq::new[u64](),
+        q_line: ChunkSeq::new[u32](),
+        q_character: ChunkSeq::new[u32](),
+        q_ask: ChunkSeq::new[u64](),
+        q_from: ChunkSeq::new[u64](),
+        q_to: ChunkSeq::new[u64](),
+        h_module: ChunkSeq::new[u64](),
+        h_from: ChunkSeq::new[u64](),
+        h_to: ChunkSeq::new[u64](),
+        refusal: ChunkSeq::new[u8](),
+    };
+    add_module(
+        inout job,
+        in selection.uri.as_slice(),
+        in selection.uri.as_slice(),
+        in text,
+        false,
+    );
+    Option::Some(job)
+}
+
+// Names the requested document by the key its declarations are answered with.
+pub fn member_search_key(inout job.{pool, ends}: MemberSearch, in key: Slice[u8]) {
+    let old = job.ends.try_get(0).unwrap_or(0);
+    let mut pool = ChunkSeq::new[u8]();
+    pool.extend(in key);
+    pool.extend(in job.pool.as_slice()[old..job.pool.len()]);
+    for i in 0..job.ends.len() {
+        let end = job.ends.try_get(i).unwrap_or(0);
+        job.ends.try_set(i, end +% key.len() -% old);
+    }
+    job.pool.truncate(0);
+    job.pool.extend(in pool.as_slice());
+}
+
+// Another module of the package, under `key`, the name declarations in it are
+// answered with.
+pub fn member_search_add(
+    inout job.{ends, outside, pool}: MemberSearch,
+    in key: Slice[u8],
+    in uri: Slice[u8],
+    in text: Slice[u8],
+) {
+    add_module(inout job, in key, in uri, in text, false);
+}
+
+// The text the resolver reads: the module's own, with what it would misread
+// blanked. The `.{ }` of a projected parameter hides the binding's type, and
+// the `let` of a struct pattern makes the type's name look like a binding.
+fn readable(in scan: Scan, in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    r#out.extend(in text);
+    for open in 0..scan.kind.len() {
+        if kind_of(in scan, open) != TK_L_BRACE
+            || open == 0
+            || kind_of(in scan, open -% 1) != TK_DOT
+        {
+            continue;
+        }
+        let close = members_closing(in scan, open);
+        if close == NO_TOKEN_INDEX || kind_of(in scan, close +% 1) != TK_COLON {
+            continue;
+        }
+        blank(
+            inout r#out,
+            at_u64(in scan.start.as_slice(), open -% 1),
+            at_u64(in scan.end.as_slice(), close),
+        );
+    }
+    for i in 0..scan.kind.len() {
+        let after = kind_of(in scan, i +% 2);
+        if spells(in scan, in text, i, in "let".as_bytes())
+            && kind_of(in scan, i +% 1) == TK_UPPER
+            && (after == TK_L_BRACE || after == TK_L_BRACKET)
+        {
+            blank(
+                inout r#out,
+                at_u64(in scan.start.as_slice(), i),
+                at_u64(in scan.end.as_slice(), i),
+            );
+        }
+    }
+    r#out
+}
+
+fn blank(inout r#out: ChunkSeq[u8], from: u64, to: u64) {
+    for at in from..to {
+        r#out.try_set(at, b' ');
+    }
+}
+
+fn add_text(inout job.{texts, text_ends}: MemberSearch, in text: Slice[u8]) -> u64 {
+    job.texts.extend(in text);
+    job.text_ends.push(job.texts.len());
+    job.text_ends.len() -% 1
+}
+
+fn text_of(in job: MemberSearch, id: u64) -> (u64, u64) {
+    let from = if id == 0 {
+        0
+    } else {
+        job.text_ends.try_get(id -% 1).unwrap_or(0)
+    };
+    (from, job.text_ends.try_get(id).unwrap_or(from))
+}
+
+// Plans a query at byte `at` of the text `id` about the use at `from..to` of
+// `module`.
+fn ask(inout job: MemberSearch, module: u64, id: u64, at: u64, what: u64, from: u64, to: u64) {
+    if job.q_module.len() >= MAX_MEMBER_QUERIES {
+        refuse(inout job, in TOO_MANY, in "".as_bytes());
+        return;
+    }
+    let (first, last) = text_of(in job, id);
+    let text = job.texts.as_slice()[first..last];
+    let mut cursor = cursor_new();
+    let range = range_of(in text, inout cursor, at, at);
+    job.q_module.push(module);
+    job.q_text.push(id);
+    job.q_line.push(range.start.line);
+    job.q_character.push(range.start.character);
+    job.q_ask.push(what);
+    job.q_from.push(from);
+    job.q_to.push(to);
+}
+
+fn hit(inout job.{h_from, h_module, h_to}: MemberSearch, module: u64, from: u64, to: u64) {
+    job.h_module.push(module);
+    job.h_from.push(from);
+    job.h_to.push(to);
+}
+
+fn token_start_of(in scan: Scan, i: u64) -> u64 {
+    at_u64(in scan.start.as_slice(), i)
+}
+
+// `path:line` of byte `at` of module `module`.
+fn place(in job: MemberSearch, module: u64, at: u64) -> ChunkSeq[u8] {
+    let (from, to) = part(in job, module, TEXT_PART);
+    let text = job.pool.as_slice()[from..to];
+    let mut cursor = cursor_new();
+    let range = range_of(in text, inout cursor, at, at);
+    let mut r#out = copied(in job, module, KEY_PART);
+    r#out.push(b':');
+    put_number(inout r#out, widen_u64(range.start.line) +% 1);
+    r#out
+}
+
+fn put_number(inout r#out: ChunkSeq[u8], value: u64) {
+    if value >= 10 {
+        put_number(inout r#out, value / 10);
+    }
+    r#out.push(b'0' +% wrapping_u8(value % 10));
+}
+
+// Whether the qualifier or type at token `q` of a module may name the type
+// that declares the member.
+fn may_name_owner(in job: MemberSearch, in scan: Scan, in text: Slice[u8], q: u64) -> bool {
+    if spells(in scan, in text, q, in job.owner.as_slice()) {
+        return true;
+    }
+    for k in 0..scan.use_local.len() {
+        let local = at_u64(in scan.use_local.as_slice(), k);
+        let mut name = ChunkSeq::new[u8]();
+        put_token(inout name, in scan, in text, local);
+        if spells(in scan, in text, q, in name.as_slice()) {
+            return true;
+        }
+    }
+    for i in 1..scan.kind.len() {
+        if role_of(in scan, i) == ROLE_DECLARATION
+            && spells(in scan, in text, i -% 1, in "type".as_bytes())
+        {
+            let mut name = ChunkSeq::new[u8]();
+            put_token(inout name, in scan, in text, i);
+            if spells(in scan, in text, q, in name.as_slice()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The names of a `.{ }` path up to the one at token `i`, such as `a.b`, and
+// whether it is the first.
+fn projected_path(in scan: Scan, in text: Slice[u8], i: u64, inout first: bool) -> ChunkSeq[u8] {
+    let mut from = i;
+    while from >= 2 && kind_of(in scan, from -% 1) == TK_DOT && identifier(in scan, from -% 2) {
+        from = from -% 2;
+    }
+    first = from == i;
+    let mut path = ChunkSeq::new[u8]();
+    let mut at = from;
+    loop {
+        put_token(inout path, in scan, in text, at);
+        if at >= i {
+            return path;
+        }
+        path.push(b'.');
+        at = at +% 2;
+    }
+    path
+}
+
+// Plans what a name inside `.{ }` needs: in a parameter's projection the field
+// belongs to the annotated type; elsewhere the receiver is read as `x.name`.
+fn plan_projection(
+    inout job: MemberSearch,
+    module: u64,
+    in scan: Scan,
+    in text: Slice[u8],
+    normal: u64,
+    i: u64,
+) {
+    let from = token_start_of(in scan, i);
+    let to = at_u64(in scan.end.as_slice(), i);
+    let mut open = members_enclosing(in scan, i);
+    while open != NO_TOKEN_INDEX && !(open > 0 && kind_of(in scan, open -% 1) == TK_DOT) {
+        open = members_enclosing(in scan, open);
+    }
+    if open == NO_TOKEN_INDEX {
+        return;
+    }
+    let close = members_closing(in scan, open);
+    if close == NO_TOKEN_INDEX {
+        return;
+    }
+    let mut first = false;
+    let path = projected_path(in scan, in text, i, inout first);
+    if kind_of(in scan, close +% 1) == TK_COLON {
+        let mut at = close +% 2;
+        while kind_of(in scan, at) != TK_UPPER
+            && kind_of(in scan, at) != TK_COMMA
+            && kind_of(in scan, at) != TK_R_PAREN
+            && at < scan.kind.len()
+        {
+            at = at +% 1;
+        }
+        let self_type = spells(in scan, in text, at, in "Self".as_bytes());
+        let target = if self_type {
+            members_self_type(in scan, in text, i)
+        } else {
+            at
+        };
+        if !first {
+            refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+        } else if target
+            != NO_TOKEN_INDEX
+            // A search from here does not know the owner yet.
+        && (job.module == NO_MODULE || may_name_owner(in job, in scan, in text, target)) {
+            ask(inout job, module, normal, token_start_of(in scan, target), ASK_OWNER, from, to);
+        }
+        return;
+    }
+    let dot = token_start_of(in scan, open -% 1);
+    let end = at_u64(in scan.end.as_slice(), close);
+    let (first_byte, last_byte) = text_of(in job, normal);
+    let mut variant = ChunkSeq::new[u8]();
+    variant.extend(in job.texts.as_slice()[first_byte..(first_byte +% dot)]);
+    variant.push(b'.');
+    variant.extend(in path.as_slice());
+    while variant.len() < end {
+        variant.push(b' ');
+    }
+    variant.extend(in job.texts.as_slice()[(first_byte +% end)..last_byte]);
+    let id = add_text(inout job, in variant.as_slice());
+    let mut name = ChunkSeq::new[u8]();
+    put_token(inout name, in scan, in text, i);
+    let at = dot +% 1 +% path.len() -% name.len();
+    ask(inout job, module, id, at, ASK_MEMBER, from, to);
+}
+
+// Plans one place the name is written.
+fn plan_site(
+    inout job: MemberSearch,
+    module: u64,
+    in scan: Scan,
+    in text: Slice[u8],
+    normal: u64,
+    in site: Site,
+) {
+    let i = site.token;
+    let from = token_start_of(in scan, i);
+    let to = at_u64(in scan.end.as_slice(), i);
+    let field = job.kind == MEMBER_FIELD;
+    let method = job.kind == MEMBER_METHOD;
+    let variant = job.kind == MEMBER_VARIANT;
+    let next = kind_of(in scan, i +% 1);
+    let called = next == TK_L_PAREN || next == TK_L_BRACKET;
+    if site.kind == SITE_DECLARATION {
+        return;
+    }
+    if site.kind == SITE_ACCESS {
+        // A `[` indexes or slices a field as often as it gives a method its
+        // types, so the resolver tells those apart.
+        if (field && next == TK_L_PAREN && !job.callable) || (method && !called) || variant {
+            return;
+        }
+        ask(inout job, module, normal, from, ASK_MEMBER, from, to);
+    } else if site.kind == SITE_PROJECTION {
+        if field {
+            plan_projection(inout job, module, in scan, in text, normal, i);
+        }
+    } else if site.kind == SITE_PATH {
+        let q = site.qualifier;
+        if field || q == NO_TOKEN_INDEX {
+            return;
+        }
+        if spells(in scan, in text, q, in "Self".as_bytes()) {
+            let target = members_self_type(in scan, in text, i);
+            if target == NO_TOKEN_INDEX
+                || !spells(in scan, in text, target, in job.owner.as_slice())
+            {
+                return;
+            }
+            if !method {
+                ask(
+                    inout job,
+                    module,
+                    normal,
+                    token_start_of(in scan, target),
+                    ASK_OWNER,
+                    from,
+                    to,
+                );
+            } else if module == job.module {
+                hit(inout job, module, from, to);
+            } else {
+                // The type of that name here may be another one.
+                refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+            }
+        } else if kind_of(in scan, q) == TK_LOWER {
+            // `module::name` is a function there, or a variant.
+            if variant {
+                ask(inout job, module, normal, from, ASK_MEMBER, from, to);
+            }
+        } else if may_name_owner(in job, in scan, in text, q) {
+            ask(inout job, module, normal, from, ASK_MEMBER, from, to);
+        }
+    } else if site.kind == SITE_LABEL || site.kind == SITE_SHORTHAND {
+        if !field {
+            return;
+        }
+        let q = if spells(in scan, in text, site.qualifier, in "Self".as_bytes()) {
+            members_self_type(in scan, in text, i)
+        } else {
+            site.qualifier
+        };
+        if q
+            != NO_TOKEN_INDEX
+            // A search for a dependency's field does not know the owner's name.
+        && (job.module == NO_MODULE || may_name_owner(in job, in scan, in text, q)) {
+            if job.module == NO_MODULE {
+                ask(inout job, module, normal, from, ASK_MEMBER, from, to);
+            } else {
+                ask(inout job, module, normal, token_start_of(in scan, q), ASK_OWNER, from, to);
+            }
+        }
+    } else if site.kind == SITE_BARE && variant {
+        plan_bare(inout job, module, in scan, in text, normal, i);
+    } else if site.kind == SITE_BARE && field && module == job.module {
+        // A refinement of the struct may name its field alone.
+        let decl = token_at(in scan, job.start);
+        let body = members_enclosing(in scan, decl);
+        if body != NO_TOKEN_INDEX && i > body && i < members_closing(in scan, body) {
+            refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+        }
+    }
+}
+
+// Plans a variant's name written alone: a use where the module declares or
+// imports the enum, and nothing else it can see has the name.
+fn plan_bare(
+    inout job: MemberSearch,
+    module: u64,
+    in scan: Scan,
+    in text: Slice[u8],
+    normal: u64,
+    i: u64,
+) {
+    // A generic parameter may be spelled as the variant is.
+    if refs_is_local(in scan, in text, i) {
+        return;
+    }
+    let from = token_start_of(in scan, i);
+    let to = at_u64(in scan.end.as_slice(), i);
+    let mut shared = refs_declares(in scan, in text, in job.name.as_slice());
+    for k in 0..scan.use_local.len() {
+        shared = shared
+            || spells(
+                in scan,
+                in text,
+                at_u64(in scan.use_local.as_slice(), k),
+                in job.name.as_slice(),
+            );
+    }
+    let next = kind_of(in scan, i +% 1);
+    let previous = if i == 0 { 0 } else { kind_of(in scan, i -% 1) };
+    let written_type = previous == TK_COLON
+        || previous == TK_L_BRACKET
+        || next == TK_COLON_COLON
+        || next == TK_L_BRACE
+        || next == TK_L_BRACKET
+        || (i > 0 && spells(in scan, in text, i -% 1, in "->".as_bytes()));
+    if shared {
+        if !written_type {
+            refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+        }
+        return;
+    }
+    if module == job.module {
+        hit(inout job, module, from, to);
+        return;
+    }
+    for k in 0..scan.use_name.len() {
+        let imported = at_u64(in scan.use_name.as_slice(), k);
+        if spells(in scan, in text, imported, in job.owner.as_slice()) {
+            ask(inout job, module, normal, token_start_of(in scan, imported), ASK_OWNER, from, to);
+            return;
+        }
+    }
+    refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+}
+
+// Plans the places `module` writes the name.
+fn plan_module(inout job: MemberSearch, module: u64) {
+    let text = copied(in job, module, TEXT_PART);
+    if !holds(in text.as_slice(), in job.name.as_slice()) {
+        return;
+    }
+    let Option::Some(source) = source_of(in text.as_slice()) else {
+        refuse(inout job, in UNPARSED, in copied(in job, module, KEY_PART).as_slice());
+        return;
+    };
+    let path = copied(in job, module, KEY_PART);
+    let name = module_name(in path.as_slice());
+    let scan = refs_scan(in source.as_str(), in name.as_slice());
+    let normal = add_text(inout job, in readable(in scan, in text.as_slice()).as_slice());
+    for i in 0..scan.kind.len() {
+        if !identifier(in scan, i)
+            || !spells(in scan, in text.as_slice(), i, in job.name.as_slice())
+        {
+            continue;
+        }
+        if !scan.parses && members_maybe_shorthand(in scan, in text.as_slice(), i) {
+            refuse(inout job, in UNPARSED, in path.as_slice());
+        }
+        if let Option::Some(site) = members_site(in scan, in text.as_slice(), i) {
+            plan_site(inout job, module, in scan, in text.as_slice(), normal, in site);
+        }
+    }
+}
+
+// Takes the declaration at token `i` of `module` as the one searched for.
+// False when it declares no member of that name.
+fn take_target(
+    inout job.{
+        callable,
+        end,
+        kind,
+        module,
+        owner,
+        owner_start,
+        public,
+        refusal,
+        renames,
+        start,
+        name
+    }: MemberSearch,
+    module: u64,
+    in scan: Scan,
+    in text: Slice[u8],
+    i: u64,
+) -> bool {
+    if i == NO_TOKEN_INDEX || !spells(in scan, in text, i, in job.name.as_slice()) {
+        return false;
+    }
+    let Option::Some(member) = members_declared(in scan, in text, i) else {
+        return false;
+    };
+    job.module = module;
+    job.start = token_start_of(in scan, i);
+    job.end = at_u64(in scan.end.as_slice(), i);
+    job.kind = member.kind;
+    job.callable = member.callable;
+    job.owner_start = token_start_of(in scan, member.owner);
+    let mut owner = ChunkSeq::new[u8]();
+    put_token(inout owner, in scan, in text, member.owner);
+    job.owner = owner;
+    job.public = member.public;
+    if member.of_trait && job.renames {
+        refuse(inout job, in TRAIT, in "".as_bytes());
+    }
+    true
+}
+
+fn scan_of(in text: Slice[u8], in key: Slice[u8]) -> Option[Scan] {
+    let source = source_of(in text)?;
+    let name = module_name(in key);
+    Option::Some(refs_scan(in source.as_str(), in name.as_slice()))
+}
+
+// The member of the name declared by the type whose name starts at `start` of
+// `module`: in that module, or an `impl` block of another.
+fn target_in_owner(inout job: MemberSearch, module: u64, start: u64) -> bool {
+    let text = copied(in job, module, TEXT_PART);
+    let key = copied(in job, module, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return false;
+    };
+    let type_token = token_at(in scan, start);
+    let mut owner = ChunkSeq::new[u8]();
+    put_token(inout owner, in scan, in text.as_slice(), type_token);
+    let count = module_count(in job);
+    for k in 0..count {
+        let other = if k == 0 {
+            module
+        } else if k -% 1 < module {
+            k -% 1
+        } else {
+            k
+        };
+        let other_text = copied(in job, other, TEXT_PART);
+        if !holds(in other_text.as_slice(), in job.name.as_slice()) {
+            continue;
+        }
+        let other_key = copied(in job, other, KEY_PART);
+        let Option::Some(found) = scan_of(in other_text.as_slice(), in other_key.as_slice()) else {
+            continue;
+        };
+        for i in 0..found.kind.len() {
+            if !identifier(in found, i)
+                || !spells(in found, in other_text.as_slice(), i, in job.name.as_slice())
+            {
+                continue;
+            }
+            let Option::Some(member) = members_declared(
+                in found,
+                in other_text.as_slice(),
+                i,
+            ) else {
+                continue;
+            };
+            if spells(in found, in other_text.as_slice(), member.owner, in owner.as_slice())
+                && (member.kind == MEMBER_METHOD || other == module)
+            {
+                return take_target(inout job, other, in found, in other_text.as_slice(), i);
+            }
+        }
+    }
+    false
+}
+
+// The one variant of the name that the modules declare.
+fn target_variant(inout job: MemberSearch) -> bool {
+    let mut declared = NO_MODULE;
+    let mut token: u64 = 0;
+    let mut count: u64 = 0;
+    for module in 0..module_count(in job) {
+        let text = copied(in job, module, TEXT_PART);
+        if !holds(in text.as_slice(), in job.name.as_slice()) {
+            continue;
+        }
+        let key = copied(in job, module, KEY_PART);
+        let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+            continue;
+        };
+        for i in 0..scan.kind.len() {
+            if !identifier(in scan, i)
+                || !spells(in scan, in text.as_slice(), i, in job.name.as_slice())
+            {
+                continue;
+            }
+            if let Option::Some(member) = members_declared(in scan, in text.as_slice(), i) {
+                if member.kind == MEMBER_VARIANT {
+                    declared = module;
+                    token = i;
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    if count != 1 {
+        return false;
+    }
+    let text = copied(in job, declared, TEXT_PART);
+    let key = copied(in job, declared, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return false;
+    };
+    take_target(inout job, declared, in scan, in text.as_slice(), token)
+}
+
+// The declaration is known: plans every module's queries.
+fn plan(inout job: MemberSearch) {
+    job.planned = true;
+    if job.module != NO_MODULE {
+        hit(inout job, job.module, job.start, job.end);
+    }
+    for module in 0..module_count(in job) {
+        plan_module(inout job, module);
+    }
+}
+
+// Every module has been added: finds the declaration, or plans the query that
+// does.
+pub fn member_search_start(inout job: MemberSearch) {
+    let text = copied(in job, 0, TEXT_PART);
+    let key = copied(in job, 0, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return;
+    };
+    let Option::Some(site) = members_site(in scan, in text.as_slice(), job.cursor) else {
+        return;
+    };
+    let from = token_start_of(in scan, job.cursor);
+    let to = at_u64(in scan.end.as_slice(), job.cursor);
+    let normal = add_text(inout job, in readable(in scan, in text.as_slice()).as_slice());
+    if site.kind == SITE_DECLARATION {
+        if take_target(inout job, 0, in scan, in text.as_slice(), job.cursor) {
+            plan(inout job);
+        }
+    } else if site.kind == SITE_BARE {
+        if target_variant(inout job) {
+            plan(inout job);
+        }
+    } else if site.kind == SITE_ACCESS || site.kind == SITE_PATH {
+        let self_qualified = site.qualifier != NO_TOKEN_INDEX
+            && spells(in scan, in text.as_slice(), site.qualifier, in "Self".as_bytes());
+        if self_qualified {
+            let q = members_self_type(in scan, in text.as_slice(), job.cursor);
+            if q != NO_TOKEN_INDEX {
+                ask(inout job, 0, normal, token_start_of(in scan, q), ASK_TARGET_OWNER, from, to);
+            }
+        } else {
+            ask(inout job, 0, normal, from, ASK_TARGET, from, to);
+        }
+    } else if site.kind == SITE_LABEL {
+        let q = if spells(in scan, in text.as_slice(), site.qualifier, in "Self".as_bytes()) {
+            members_self_type(in scan, in text.as_slice(), job.cursor)
+        } else {
+            site.qualifier
+        };
+        if q != NO_TOKEN_INDEX {
+            ask(inout job, 0, normal, token_start_of(in scan, q), ASK_TARGET_OWNER, from, to);
+        }
+    } else if site.kind == SITE_PROJECTION {
+        // The same query as for a use, with the answer taken as the target.
+        job.kind = MEMBER_FIELD;
+        let before_count = job.q_module.len();
+        plan_projection(inout job, 0, in scan, in text.as_slice(), normal, job.cursor);
+        if job.q_module.len() > before_count {
+            let what = if job.q_ask.try_get(before_count) == Option::Some(ASK_OWNER) {
+                ASK_TARGET_OWNER
+            } else {
+                ASK_TARGET
+            };
+            job.q_ask.try_set(before_count, what);
+        }
+    }
+}
+
+pub fn member_search_count(in job: MemberSearch) -> u64 {
+    job.q_module.len()
+}
+
+// Query `q`: the module it is asked of, the text to read as that module and the
+// position in it. Queries with the same `id` read the same text.
+pub fn member_search_query(
+    in job: MemberSearch,
+    q: u64,
+    inout uri: ChunkSeq[u8],
+    inout text: ChunkSeq[u8],
+    inout id: u64,
+) -> Position {
+    let module = job.q_module.try_get(q).unwrap_or(0);
+    let held = job.q_text.try_get(q).unwrap_or(0);
+    if held != id {
+        uri.truncate(0);
+        uri.extend(in copied(in job, module, URI_PART).as_slice());
+        let (from, to) = text_of(in job, held);
+        text.truncate(0);
+        text.extend(in job.texts.as_slice()[from..to]);
+        id = held;
+    }
+    Position {
+        line: job.q_line.try_get(q).unwrap_or(0),
+        character: job.q_character.try_get(q).unwrap_or(0),
+    }
+}
+
+// The module searched whose key is `key`, or NO_MODULE.
+fn module_keyed(in job: MemberSearch, in key: Slice[u8]) -> u64 {
+    for module in 0..module_count(in job) {
+        let (from, to) = part(in job, module, KEY_PART);
+        if job.pool.as_slice()[from..to].eq(in key) {
+            return module;
+        }
+    }
+    NO_MODULE
+}
+
+// The field named at `from..to` of the requested document in a literal or
+// pattern of a dependency's type, whose text is not searched. Asks for the
+// field by a read of it on a value of that type, added to the document.
+fn ask_labelled_field(inout job: MemberSearch, normal: u64, from: u64, to: u64) {
+    let text = copied(in job, 0, TEXT_PART);
+    let key = copied(in job, 0, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return;
+    };
+    let Option::Some(site) = members_site(
+        in scan,
+        in text.as_slice(),
+        token_at(in scan, from),
+    ) else {
+        return;
+    };
+    if site.kind != SITE_LABEL && site.kind != SITE_SHORTHAND {
+        return;
+    }
+    let mut first = site.qualifier;
+    while first >= 2 && kind_of(in scan, first -% 1) == TK_COLON_COLON {
+        first = first -% 2;
+    }
+    let path_from = token_start_of(in scan, first);
+    let path_to = at_u64(in scan.end.as_slice(), site.qualifier);
+    let (first_byte, last_byte) = text_of(in job, normal);
+    let mut probe = ChunkSeq::new[u8]();
+    probe.extend(in job.texts.as_slice()[first_byte..last_byte]);
+    probe.extend(in PROBE_HEAD.as_bytes());
+    probe.extend(in text.as_slice()[path_from..path_to]);
+    probe.extend(in PROBE_BODY.as_bytes());
+    let at = probe.len();
+    probe.extend(in job.name.as_slice());
+    probe.extend(in PROBE_TAIL.as_bytes());
+    let id = add_text(inout job, in probe.as_slice());
+    ask(inout job, 0, id, at, ASK_TARGET, from, to);
+}
+
+// The answer to query `q`: whether the resolver found a declaration, the key of
+// its module and where its name starts.
+pub fn member_search_answer(
+    inout job: MemberSearch,
+    q: u64,
+    found: bool,
+    in key: Slice[u8],
+    start: u64,
+) {
+    let what = job.q_ask.try_get(q).unwrap_or(0);
+    let module = job.q_module.try_get(q).unwrap_or(0);
+    let from = job.q_from.try_get(q).unwrap_or(0);
+    let to = job.q_to.try_get(q).unwrap_or(0);
+    if what == ASK_TARGET || what == ASK_TARGET_OWNER {
+        if !found {
+            return;
+        }
+        let home = module_keyed(in job, in key);
+        if what == ASK_TARGET_OWNER {
+            if home == NO_MODULE {
+                let normal = job.q_text.try_get(q).unwrap_or(0);
+                ask_labelled_field(inout job, normal, from, to);
+            } else if target_in_owner(inout job, home, start) {
+                plan(inout job);
+            }
+            return;
+        }
+        if home != NO_MODULE {
+            let text = copied(in job, home, TEXT_PART);
+            if let Option::Some(scan) = scan_of(in text.as_slice(), in key) {
+                let i = token_at(in scan, start);
+                if take_target(inout job, home, in scan, in text.as_slice(), i) {
+                    plan(inout job);
+                }
+            }
+        } else {
+            // A dependency's member: its uses here can be listed.
+            job.key.truncate(0);
+            job.key.extend(in key);
+            job.start = start;
+            job.kind = guessed_kind(in job);
+            if job.renames {
+                refuse(inout job, in ELSEWHERE, in "".as_bytes());
+            }
+            plan(inout job);
+        }
+        return;
+    }
+    let owner = what == ASK_OWNER;
+    let wanted = if owner { job.owner_start } else { job.start };
+    let mut same = found && start == wanted;
+    if same {
+        same = if job.module == NO_MODULE {
+            job.key.as_slice().eq(in key)
+        } else {
+            module_keyed(in job, in key) == job.module
+        };
+    }
+    if same {
+        hit(inout job, module, from, to);
+    } else if !found {
+        refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
+    }
+}
+
+// What the member under the cursor is, from how it is written there.
+fn guessed_kind(in job: MemberSearch) -> u64 {
+    let text = copied(in job, 0, TEXT_PART);
+    let key = copied(in job, 0, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return MEMBER_FIELD;
+    };
+    let next = kind_of(in scan, job.cursor +% 1);
+    if kind_of(in scan, job.cursor) == TK_UPPER {
+        MEMBER_VARIANT
+    } else if next == TK_L_PAREN
+        || (next == TK_L_BRACKET
+            && kind_of(in scan, members_closing(in scan, job.cursor +% 1) +% 1) == TK_L_PAREN)
+    {
+        MEMBER_METHOD
+    } else {
+        MEMBER_FIELD
+    }
+}
+
+// Whether a rename has to look outside the package for uses.
+pub fn member_search_public(in job: MemberSearch) -> bool {
+    job.renames && job.planned && job.public && job.refusal.is_empty()
+}
+
+pub fn member_search_name(in job: MemberSearch) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in job.name.as_slice());
+    name
+}
+
+// A module outside the package, read for uses when a path of it goes through
+// `package`, the last part of the package's name.
+pub fn member_search_outside(
+    inout job: MemberSearch,
+    in key: Slice[u8],
+    in uri: Slice[u8],
+    in text: Slice[u8],
+    in package: Slice[u8],
+) {
+    if !holds(in text, in package) || !holds(in text, in job.name.as_slice()) {
+        return;
+    }
+    let Option::Some(scan) = scan_of(in text, in key) else {
+        return;
+    };
+    if !rename_reaches(in scan, in text, in package) {
+        return;
+    }
+    add_module(inout job, in key, in uri, in text, true);
+    let module = module_count(in job) -% 1;
+    plan_module(inout job, module);
+}
+
+// A file or directory at `path` could not be searched, so its uses are
+// unknown.
+pub fn member_search_unread(inout job.{refusal}: MemberSearch, in path: Slice[u8]) {
+    refuse(inout job, in UNREAD, in path);
+}
+
+// The package's manifest gives no name, so other packages' uses of a public
+// member cannot be searched for.
+pub fn member_search_unnamed(inout job.{refusal}: MemberSearch) {
+    refuse(inout job, in UNNAMED, in "".as_bytes());
+}
+
+// The hits of `module` in order, without repeats.
+fn hits_of(in job: MemberSearch, module: u64) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let mut from = ChunkSeq::new[u64]();
+    let mut to = ChunkSeq::new[u64]();
+    for k in 0..job.h_module.len() {
+        if job.h_module.try_get(k) != Option::Some(module) {
+            continue;
+        }
+        let start = job.h_from.try_get(k).unwrap_or(0);
+        let mut at = from.len();
+        while at > 0 && from.try_get(at -% 1).unwrap_or(0) > start {
+            at = at -% 1;
+        }
+        if at > 0 && from.try_get(at -% 1) == Option::Some(start) {
+            continue;
+        }
+        from.push(0);
+        to.push(0);
+        let mut i = from.len() -% 1;
+        while i > at {
+            from.try_set(i, from.try_get(i -% 1).unwrap_or(0));
+            to.try_set(i, to.try_get(i -% 1).unwrap_or(0));
+            i = i -% 1;
+        }
+        from.try_set(at, start);
+        to.try_set(at, job.h_to.try_get(k).unwrap_or(0));
+    }
+    (from, to)
+}
+
+// The uses found, as `Location`s.
+pub fn member_search_references(in job: MemberSearch, inout result: ChunkSeq[u8]) -> u64 {
+    open_list(inout result);
+    for module in 0..module_count(in job) {
+        let (from, to) = hits_of(in job, module);
+        if from.is_empty() {
+            continue;
+        }
+        let mut spans = spans_new();
+        for k in 0..from.len() {
+            let start = from.try_get(k).unwrap_or(0);
+            spans.start.push(start);
+            spans.end.push(to.try_get(k).unwrap_or(0));
+            spans.declares.push(module == job.module && start == job.start);
+            spans.alias.push(false);
+        }
+        let uri = copied(in job, module, URI_PART);
+        let text = copied(in job, module, TEXT_PART);
+        refs_put_locations(
+            inout result,
+            in uri.as_slice(),
+            in text.as_slice(),
+            in spans,
+            job.include_declaration,
+            MAX_OUTPUT_BYTES,
+        );
+    }
+    close_list(inout result);
+    Answer::AnsResult
+}
+
+// Whether the new name is already declared beside the old one.
+fn taken(in job: MemberSearch) -> bool {
+    let new = job.new_name.as_slice();
+    for module in 0..module_count(in job) {
+        let text = copied(in job, module, TEXT_PART);
+        if !holds(in text.as_slice(), in new) {
+            continue;
+        }
+        let key = copied(in job, module, KEY_PART);
+        let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+            return true;
+        };
+        for i in 0..scan.kind.len() {
+            if !identifier(in scan, i) || !spells(in scan, in text.as_slice(), i, in new) {
+                continue;
+            }
+            if job.kind == MEMBER_VARIANT && role_of(in scan, i) == ROLE_DECLARATION {
+                return true;
+            }
+            let Option::Some(member) = members_declared(in scan, in text.as_slice(), i) else {
+                continue;
+            };
+            let same_owner = spells(
+                in scan,
+                in text.as_slice(),
+                member.owner,
+                in job.owner.as_slice(),
+            );
+            if job.kind == MEMBER_VARIANT {
+                if member.kind == MEMBER_VARIANT {
+                    return true;
+                }
+            } else if same_owner && member.kind != MEMBER_VARIANT {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The rename's edits, or why nothing is renamed.
+pub fn member_search_rename(in job: MemberSearch, inout result: ChunkSeq[u8]) -> u64 {
+    let old = job.name.as_slice();
+    let new = job.new_name.as_slice();
+    if old.eq(in new) {
+        return null_result(inout result);
+    }
+    let problem = rename_name_problem(in old, in new);
+    if !problem.is_empty() {
+        return request_failed(inout result, in problem.as_bytes());
+    }
+    if !job.refusal.is_empty() {
+        return request_failed(inout result, in job.refusal.as_slice());
+    }
+    if !job.planned {
+        let mut message = ChunkSeq::new[u8]();
+        put(inout message, in UNFOUND);
+        message.extend(in old);
+        return request_failed(inout result, in message.as_slice());
+    }
+    if taken(in job) {
+        return request_failed(inout result, in TAKEN.as_bytes());
+    }
+    let mut changes = ChunkSeq::new[u8]();
+    for module in 0..module_count(in job) {
+        let (from, to) = hits_of(in job, module);
+        if from.is_empty() {
+            continue;
+        }
+        let key = copied(in job, module, KEY_PART);
+        if job.outside.try_get(module).unwrap_or(false) {
+            let mut message = ChunkSeq::new[u8]();
+            put(inout message, in OUTSIDE);
+            message.extend(in key.as_slice());
+            return request_failed(inout result, in message.as_slice());
+        }
+        let mut spans = spans_new();
+        for k in 0..from.len() {
+            spans.start.push(from.try_get(k).unwrap_or(0));
+            spans.end.push(to.try_get(k).unwrap_or(0));
+            spans.declares.push(false);
+            spans.alias.push(false);
+        }
+        let text = copied(in job, module, TEXT_PART);
+        let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+            return request_failed(inout result, in TOO_LARGE.as_bytes());
+        };
+        let mut edits = ChunkSeq::new[u8]();
+        if !rename_put_edits(
+            inout edits,
+            in scan,
+            in text.as_slice(),
+            in spans,
+            in old,
+            in new,
+            job.kind == MEMBER_FIELD,
+            MAX_OUTPUT_BYTES,
+        ) {
+            return request_failed(inout result, in TOO_LARGE.as_bytes());
+        }
+        add_changes(
+            inout changes,
+            in copied(in job, module, URI_PART).as_slice(),
+            in edits.as_slice(),
+        );
+        if changes.len() >= MAX_OUTPUT_BYTES {
+            return request_failed(inout result, in TOO_LARGE.as_bytes());
+        }
+    }
+    workspace_edit(in changes.as_slice(), inout result)
+}
+
+// Answers a search over the requested document alone, whose imports cannot be
+// read.
+fn members_alone(inout job: MemberSearch) {
+    member_search_start(inout job);
+    let mut uri = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
+    let mut id: u64 = NO_MODULE;
+    let mut q: u64 = 0;
+    while q < member_search_count(in job) {
+        let position = member_search_query(in job, q, inout uri, inout text, inout id);
+        let mut project = project_new(in uri.as_slice(), in "".as_bytes(), in text.as_slice());
+        let mut declared = ChunkSeq::new[u8]();
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        let mut outcome = PROJECT_NEEDS;
+        for _ in 0..MAX_ALONE_MODULES {
+            outcome = project_declaration(
+                inout project,
+                position,
+                inout declared,
+                inout start,
+                inout end,
+            );
+            if outcome != PROJECT_NEEDS {
+                break;
+            }
+            project_missing(inout project);
+        }
+        // The only module here is the document, known by its key.
+        let found = outcome == PROJECT_FOUND;
+        let key = copied(in job, 0, KEY_PART);
+        member_search_answer(inout job, q, found, in key.as_slice(), start);
+        q = q +% 1;
+    }
+}
+
+// The uses in the requested document of the member under the cursor.
+pub fn member_references_alone(sink job: MemberSearch, inout result: ChunkSeq[u8]) -> u64 {
+    let mut search = job;
+    members_alone(inout search);
+    member_search_references(in search, inout result)
+}
+
+// The rename of the member under the cursor in the requested document.
+pub fn member_rename_alone(sink job: MemberSearch, inout result: ChunkSeq[u8]) -> u64 {
+    let mut search = job;
+    members_alone(inout search);
+    member_search_rename(in search, inout result)
+}
+
+// The range and text of the member name under the cursor.
+pub fn member_search_placeholder(in job: MemberSearch, inout result: ChunkSeq[u8]) -> u64 {
+    let text = copied(in job, 0, TEXT_PART);
+    let key = copied(in job, 0, KEY_PART);
+    let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
+        return null_result(inout result);
+    };
+    let mut cursor = cursor_new();
+    let range = range_of(
+        in text.as_slice(),
+        inout cursor,
+        token_start_of(in scan, job.cursor),
+        at_u64(in scan.end.as_slice(), job.cursor),
+    );
+    result.truncate(0);
+    put(inout result, in "{\"placeholder\":");
+    put_string(inout result, in job.name.as_slice());
+    put(inout result, in ",\"range\":");
+    put_range(inout result, range);
+    result.push(CLOSE_BRACE);
+    Answer::AnsResult
+}

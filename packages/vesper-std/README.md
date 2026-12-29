@@ -11,6 +11,7 @@ ceiling.
 |---|---|---|
 | `@vesper-std/core` | `core/` | `min`, `max`, `clamp`, `swap`, `ordering_sign`, `reverse`, `then_cmp`; modules `option`, `result`, `mem`, `scratch`, `holding`, `pulse`, `txn`, `chorus`, `secret`, `fip`, `silicon`, `focus`, `pact`, `retry`, `iter`, `config`, `transition`, `anvil` |
 | `@vesper-std/collections` | `collections/` | module `btree`: `CacheBTree[K, V]` ordered map (`btree_new`, `insert`, `remove`, `get`, `contains_key`, `len`, `is_empty`, `clear`) with `btree_cursor` (`first`, `last`, `nth`, `lower_bound`, `cursor_first`, `entry`, `advance`, `range_into`); module `flat_table`: `FlatTable[K, V]` hash map; module `sets`: `OrderedSet[K]`, `FlatSet[K]`; module `radix_seq`: `RadixSeq[T]` with O(1) `freeze` snapshots; module `sek`: `Sek[T]` double-ended chunked sequence (`push_back`, `push_front`, `pop_back`, `pop_front`, `get`, `set`, `split_off`, `concat`, `fold_range`, `freeze`), its persistent snapshot `SeqSnap[T]` (`get`, `len`, `clone`, `thaw`, `fold_range`, `uncontended`, `par_map`, `par_filter`, `par_reduce`) and `LocalSnap[T]`, a snapshot on one thread (`get`, `len`, `clone`, `pushed`, `contend`, `fold_range`) |
+| `@vesper-std/region-table` | `region-table/` | A fixed-capacity hash table for `copy` keys and values held in one `RegionSeq`: `flat_table_with_region`, `get`, `try_insert`, `remove`, `length`, `entry_at`; declares no capabilities |
 | `@vesper-std/fmt` | `fmt/` | `write_u64`, `write_i64`, `write_hex_u64`, `write_u64_radix`, `write_bool`, `write_bytes`, `parse_u64`, `parse_i64`, `parse_u64_radix` (`ParseIntError`), `fnv1a64`, `fmt` tag sugar; module `text`: `push_u64`, `push_i64`, `push_hex_u64`, `push_u64_radix`, `push_bool` (append to a `String`), `u64_to_string`, `i64_to_string`, `parse_u64_str`, `parse_i64_str`, `parse_u64_radix_str` (from a `Str`) |
 | `@vesper-std/bytes` | `bytes/` | `read_u8`, `read_{u16,u32,u64,i64}_{le,be}` (an `Option`), `push_*` (append to a `ChunkSeq[u8]`), `put_*` (overwrite in a `Slice[u8]`, `false` when out of range); module `ascii`: ASCII byte constants by name (`SPACE`, `DIGIT_ZERO`, `OPEN_BRACE`, ...); module `bits`: `bits` bitfield tag sugar; module `lit`: `Ipv4Addr`, `Regex`, and `hex`, `bytes`, `dur`, `ip`, `re` literal tag sugars |
 | `@vesper-std/num` | `num/` | numbers every package means the same way: `WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK`, `DECIMAL_BASE`; declares no capabilities |
@@ -26,9 +27,10 @@ ceiling.
 | `@vesper-std/unicode` | `unicode/` | Unicode normalization and case mapping over UTF-8 bytes and the alphabetic and numeric properties of code points, from tables generated from the Unicode Character Database |
 | `@vesper-std/verify` | `verify/` | Mathematical integers for verification, and the `ghost_calc`, `while_verified`, and `assert_because` sugars |
 | `@vesper-std/test` | `test/` | Assertion helpers for Vesper Anvil tests |
-| `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory, over `StdEnv` |
-| `@vesper-std/fs` | `fs/` | Files and directories, over `StdFs` |
-| `@vesper-std/process` | `process/` | Child processes, over `StdProcess` (see [its README](process/README.md)) |
+| `@vesper-std/io` | `io/` | Pure algebraic I/O effects (`Stdio`, `Env`, `Fs`, `Process`, `Net`, `Storage`), shared `IoError`, `Metadata`, `SocketAddr` and linear handle tokens, and deterministic test handlers (`with_captured_stdio`, `with_memory_env`, `with_memory_fs`, `with_mock_process`, `with_loopback_net`, `with_memory_storage`) |
+| `@vesper-std/env` | `env/` | Process arguments, environment variables and current directory over `StdEnv`, plus `HostEnv` and `with_host_env` |
+| `@vesper-std/fs` | `fs/` | Files and directories over `StdFs`, plus `HostFs`, `with_host_stdio`, and `with_host_fs` |
+| `@vesper-std/process` | `process/` | Child processes over `StdProcess`, plus `HostProcess` and `with_host_process` (see [its README](process/README.md)) |
 | `@vesper-std/sync` | `sync/` | Concurrency primitives (`Park`, `SpinLock`, `RawMutex`, `Mutex[T]`, `Condvar`, `RawRwLock`, `RwLock[T]`, `Once`, `OnceLock[T]`, `Barrier`, `Semaphore`, `BoundedQueue[T]`), over `StdSync` (see [its README](sync/README.md)) |
 | `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
 | `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |
@@ -176,6 +178,33 @@ fn main() -> u64 {
 Keys need the builtin `Ord` (`CacheBTree`, `OrderedSet`) or `Eq + Hash`
 (`FlatTable`, `FlatSet`). The integers, `bool`, `()` and small tuples have
 them; a struct opts in with empty impls such as `impl Ord for Point {}`.
+
+The `flat_disjoint` module adds `get_disjoint_mut` to `FlatTable`. It lends the
+callback two values in key order. A missing key or two keys that name the
+same entry produce `None` without calling the callback.
+
+For a known maximum number of copy keys and values, `@vesper-std/region-table` reserves
+the index and dense entries together in one `RegionSeq`. The first slot holds
+the entry count. A zero-capacity table reserves nothing. Operations take the
+region label as an argument and leave the region cursor unchanged after
+construction. A replacement returns `Ok(Some(old))`, a fresh insertion returns
+`Ok(None)`, and a full table returns the uninserted value in `Err`.
+
+```vesper
+use @vesper-std/region-table::{flat_table_with_region, get, try_insert};
+
+fn main() -> u64 eff [] {
+    region scratch(4096) {
+        let mut table = flat_table_with_region[scratch: Region, u64, u64](32);
+        let _ = try_insert[scratch: Region](inout table, 7u64, 42u64);
+        get[scratch: Region](in table, 7).unwrap_or(0)
+    }
+}
+```
+
+Use `length` and `entry_at` to scan the dense entries. As with `FlatTable`,
+`remove` fills a hole with the last entry. Treat the underlying sequence as
+table storage and use the module functions for all mutations.
 
 Pull-stream adapters own their sources. Terminal consumers such as `find`,
 `nth`, and `collect_seq` take an `inout` stream, so it is still available after

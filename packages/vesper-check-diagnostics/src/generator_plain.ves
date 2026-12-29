@@ -1,0 +1,275 @@
+// The plain form of a source's generators. The ownership proof cannot follow
+// the state machine a generator lowers to, so `vesper check` proves the moves
+// of a generator body on the body itself: each `gen fn` as an ordinary
+// function, each `yield` as a binding that takes its operand. The rewrite keeps
+// every offset, so a finding points into the source.
+
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_block_comment, k_comment, k_whitespace};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
+
+const GENERATOR_WORD: Str = "gen";
+const FUNCTION_WORD: Str = "fn";
+const YIELD_WORD: Str = "yield";
+const DELEGATE_WORD: Str = "from";
+// As wide as `yield` and the space after it. The wildcard takes the operand
+// and names nothing, so it cannot shadow a local of the source.
+const YIELD_BINDING: Str = "let _=";
+// A body of any type, for a function that names a generator: the generator's
+// plain form returns nothing for it to use.
+const STUB_BODY: Str = "{loop{}}";
+const ARROW: Str = "->";
+const EFFECT_CLAUSE: Str = "eff";
+const REQUIRES_CLAUSE: Str = "requires";
+const ENSURES_CLAUSE: Str = "ensures";
+const DECREASES_CLAUSE: Str = "decreases";
+const WHERE_CLAUSE: Str = "where";
+const PAREN_OPEN: Str = "(";
+const PAREN_CLOSE: Str = ")";
+const BRACKET_OPEN: Str = "[";
+const BRACKET_CLOSE: Str = "]";
+const BRACE_OPEN: Str = "{";
+const BRACE_CLOSE: Str = "}";
+const SEMICOLON: Str = ";";
+const BLANK: u8 = 32;
+const LINE_FEED: u8 = 10;
+
+// The tokens of a source without its whitespace and comments.
+struct Words {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn words_of(in source: Slice[u8]) -> Words {
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in source, inout diagnostics);
+    let mut words = Words { starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
+            continue;
+        }
+        let start = token_start(in tokens, i);
+        let end = token_end(in tokens, i);
+        if start < end {
+            words.starts.push(start);
+            words.ends.push(end);
+        }
+    }
+    words
+}
+
+fn word_start(in words: Words, i: u64) -> u64 {
+    words.starts.try_get(i).unwrap_or(0)
+}
+
+fn word_end(in words: Words, i: u64) -> u64 {
+    words.ends.try_get(i).unwrap_or(0)
+}
+
+fn spells(in source: Slice[u8], in words: Words, i: u64, in word: Str) -> bool {
+    let start = word_start(in words, i);
+    let text = word.as_bytes();
+    if word_end(in words, i) -% start != text.len() {
+        return false;
+    }
+    for k in 0..text.len() {
+        if source.try_get(start +% k) != text.try_get(k) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_word(in source: Slice[u8], in words: Words, i: u64, j: u64) -> bool {
+    let a = word_start(in words, i);
+    let b = word_start(in words, j);
+    let len = word_end(in words, i) -% a;
+    if word_end(in words, j) -% b != len {
+        return false;
+    }
+    for k in 0..len {
+        if source.try_get(a +% k) != source.try_get(b +% k) {
+            return false;
+        }
+    }
+    true
+}
+
+// The `{` that opens the body of the function whose name is word `name`, or
+// nothing for a signature without one.
+fn body_open(in source: Slice[u8], in words: Words, name: u64) -> Option[u64] {
+    let mut depth: u64 = 0;
+    for i in name..words.starts.len() {
+        if spells(in source, in words, i, PAREN_OPEN)
+            || spells(in source, in words, i, BRACKET_OPEN)
+        {
+            depth = depth +% 1;
+        } else if spells(in source, in words, i, PAREN_CLOSE)
+            || spells(in source, in words, i, BRACKET_CLOSE)
+        {
+            depth = depth -% 1;
+        } else if depth == 0 {
+            if spells(in source, in words, i, BRACE_OPEN) {
+                return Option::Some(i);
+            }
+            if spells(in source, in words, i, SEMICOLON)
+                || spells(in source, in words, i, BRACE_CLOSE)
+            {
+                return Option::None;
+            }
+        }
+    }
+    Option::None
+}
+
+fn body_close(in source: Slice[u8], in words: Words, open: u64) -> Option[u64] {
+    let mut depth: u64 = 0;
+    for i in open..words.starts.len() {
+        if spells(in source, in words, i, BRACE_OPEN) {
+            depth = depth +% 1;
+        } else if spells(in source, in words, i, BRACE_CLOSE) {
+            depth = depth -% 1;
+            if depth == 0 {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn blank(inout text: ChunkSeq[u8], start: u64, end: u64) {
+    for at in start..end {
+        if text.try_get(at).unwrap_or(LINE_FEED) != LINE_FEED {
+            text.try_set(at, BLANK);
+        }
+    }
+}
+
+fn write_at(inout text: ChunkSeq[u8], start: u64, in word: Str) {
+    let bytes = word.as_bytes();
+    for k in 0..bytes.len() {
+        text.try_set(start +% k, bytes.try_get(k).unwrap_or(BLANK));
+    }
+}
+
+// Drop the return type between words `name` and `open`: a generator's names
+// the items it yields.
+fn blank_return_type(
+    in source: Slice[u8],
+    in words: Words,
+    name: u64,
+    open: u64,
+    inout text: ChunkSeq[u8],
+) {
+    let mut depth: u64 = 0;
+    let mut from = open;
+    for i in name..open {
+        if spells(in source, in words, i, PAREN_OPEN)
+            || spells(in source, in words, i, BRACKET_OPEN)
+        {
+            depth = depth +% 1;
+        } else if spells(in source, in words, i, PAREN_CLOSE)
+            || spells(in source, in words, i, BRACKET_CLOSE)
+        {
+            depth = depth -% 1;
+        } else if depth == 0 && from == open && spells(in source, in words, i, ARROW) {
+            from = i;
+        } else if depth == 0
+            && from != open
+            && (spells(in source, in words, i, EFFECT_CLAUSE)
+                || spells(in source, in words, i, REQUIRES_CLAUSE)
+                || spells(in source, in words, i, ENSURES_CLAUSE)
+                || spells(in source, in words, i, DECREASES_CLAUSE)
+                || spells(in source, in words, i, WHERE_CLAUSE))
+        {
+            blank(inout text, word_start(in words, from), word_start(in words, i));
+            return;
+        }
+    }
+    if from != open {
+        blank(inout text, word_start(in words, from), word_start(in words, open));
+    }
+}
+
+// Write each `yield` of the body between words `open` and `close` as a
+// binding. False for a delegation, or a `yield` with no room for one.
+fn bind_yields(
+    in source: Slice[u8],
+    in words: Words,
+    open: u64,
+    close: u64,
+    inout text: ChunkSeq[u8],
+) -> bool {
+    for i in open..close {
+        if !spells(in source, in words, i, YIELD_WORD) {
+            continue;
+        }
+        if spells(in source, in words, i +% 1, DELEGATE_WORD)
+            || source.try_get(word_end(in words, i)) != Option::Some(BLANK)
+        {
+            return false;
+        }
+        write_at(inout text, word_start(in words, i), YIELD_BINDING);
+    }
+    true
+}
+
+// `source` with each `gen fn` in its plain form and the body of each function
+// that names one stubbed, or nothing for a generator this does not rewrite.
+pub fn plain_generators(in source: Str) -> Option[String] {
+    let bytes = source.as_bytes();
+    let words = words_of(in bytes);
+    let count = words.starts.len();
+    // The words that name a `gen fn`.
+    let mut names = ChunkSeq::new[u64]();
+    for i in 0..count {
+        if spells(in bytes, in words, i, GENERATOR_WORD) {
+            if !spells(in bytes, in words, i +% 1, FUNCTION_WORD) {
+                return Option::None;
+            }
+            names.push(i +% 2);
+        }
+    }
+    if names.is_empty() {
+        return Option::None;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in bytes);
+    // The first word past the last function rewritten.
+    let mut next: u64 = 0;
+    for i in 0..count {
+        if i < next || !spells(in bytes, in words, i, FUNCTION_WORD) {
+            continue;
+        }
+        let Option::Some(open) = body_open(in bytes, in words, i +% 1) else {
+            continue;
+        };
+        let Option::Some(close) = body_close(in bytes, in words, open) else {
+            return Option::None;
+        };
+        next = close +% 1;
+        if i != 0 && spells(in bytes, in words, i -% 1, GENERATOR_WORD) {
+            blank(inout text, word_start(in words, i -% 1), word_end(in words, i -% 1));
+            blank_return_type(in bytes, in words, i +% 1, open, inout text);
+            if !bind_yields(in bytes, in words, open, close, inout text) {
+                return Option::None;
+            }
+            continue;
+        }
+        let from = word_start(in words, open);
+        let to = word_end(in words, close);
+        let mut named = false;
+        for j in open..close {
+            for k in 0..names.len() {
+                named = named
+                    || same_word(in bytes, in words, j, names.try_get(k).unwrap_or(count));
+            }
+        }
+        if named && to -% from >= STUB_BODY.len() {
+            blank(inout text, from, to);
+            write_at(inout text, from, STUB_BODY);
+        }
+    }
+    Option::Some(String::from_utf8(in text[0..text.len()])?)
+}

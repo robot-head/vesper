@@ -18,7 +18,7 @@ use @vesper/codegen-calls::abi::{
     push_symbol_key,
     signature,
 };
-use @vesper/codegen-calls::data::read_calls;
+use @vesper/codegen-calls::data::{Calls, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc,
     Syms,
@@ -93,10 +93,18 @@ const LOAD_FIELD: Str = " load ";
 const TEXT_I128: Str = "i128";
 const TEXT_F64: Str = "f64";
 const TEXT_F32: Str = "f32";
+const TEXT_U8: Str = "u8";
+const TEXT_U16: Str = "u16";
+const TEXT_U32: Str = "u32";
 // A parameter's load word (`Declared::loads`): by value, or loaded through
 // its address (`PARAM_LOADED` plus the value type's code).
 pub const PARAM_VALUE: u64 = 0;
 pub const PARAM_LOADED: u64 = 1;
+// A packed parameter's byte width sits above its value type code.
+const PARAM_WIDTH_SHIFT: u64 = 8;
+pub const BYTE_WIDTH: u64 = 1;
+pub const SHORT_WIDTH: u64 = 2;
+const INT_WIDTH: u64 = 4;
 pub const NEWLINE: u8 = 10;
 const DIGIT_NINE: u64 = 57;
 const UNDERSCORE: u8 = 95;
@@ -179,7 +187,7 @@ impl Exports {
         n
     }
 
-    fn push_symbol(in self, e: u64, inout r#out: ChunkSeq[u8]) {
+    pub fn push_symbol(in self, e: u64, inout r#out: ChunkSeq[u8]) {
         let start = self.bound(((e *% 3) +% 1));
         let end = self.bound(((e *% 3) +% 2));
         r#out.extend(in self.bytes[start..end]);
@@ -373,6 +381,33 @@ fn has_wide(in sig: Sig) -> bool {
     false
 }
 
+// The index of the task a build compiles: an executable's entry task, else
+// the first library task. `calls.tasks.len()` when there is none.
+pub fn first_task(in calls: Calls, executable: bool) -> u64 {
+    for ti in 0..calls.tasks.len() {
+        let t = calls.task(ti);
+        let wanted = if executable {
+            !t.library && !t.more_roots
+        } else {
+            t.library
+        };
+        if wanted {
+            return ti;
+        }
+    }
+    calls.tasks.len()
+}
+
+// The entry of the task `first` and of the tasks that give it more roots.
+pub fn push_roots(in calls: Calls, first: u64, inout roots: ChunkSeq[u32]) {
+    roots.push(calls.task(first).entry);
+    let mut ti = first +% 1;
+    while ti < calls.tasks.len() && calls.task(ti).more_roots {
+        roots.push(calls.task(ti).entry);
+        ti = ti +% 1;
+    }
+}
+
 // Declares the instances of the first library task of `input` (a calls
 // input: @vesper/check-data's context, @vesper/place-ir's program, the
 // calls section) in `m`, in instance order, into `d`. Empty on success,
@@ -486,18 +521,7 @@ fn declare_task(
     let facts = program_facts(in c.names, in calls, in p);
     let mut ls = layouts_new();
     let executable = kind != TaskKind::Library;
-    let mut first = calls.tasks.len();
-    for ti in 0..calls.tasks.len() {
-        let t = calls.task(ti);
-        let mut wanted = t.library;
-        if executable {
-            wanted = !t.library && !t.more_roots;
-        }
-        if wanted {
-            first = ti;
-            break;
-        }
-    }
+    let first = first_task(in calls, executable);
     if first == calls.tasks.len() {
         err.extend(in (if executable { NO_ENTRY } else { NO_LIBRARY }).as_bytes());
         return err;
@@ -505,7 +529,7 @@ fn declare_task(
     let task = calls.task(first);
     d.optimize = task.optimize;
     let mut roots: ChunkSeq[u32] = take_vector[u32](inout m.raw.work.ids);
-    roots.push(task.entry);
+    push_roots(in calls, first, inout roots);
     if executable {
         // `vesper build`'s check of `main` (not `emit`'s), then `compile_entry`'s.
         let func_index = calls.function(task.entry);
@@ -592,14 +616,6 @@ fn declare_task(
                 return err;
             }
         }
-    }
-    let mut tj = (first +% 1);
-    loop {
-        if tj >= calls.tasks.len() || !calls.task(tj).more_roots {
-            break;
-        }
-        roots.push(calls.task(tj).entry);
-        tj = (tj +% 1);
     }
     let found = discover_roots(
         inout c.types,
@@ -912,7 +928,16 @@ fn frame_loads(in text: ChunkSeq[u8], inout r#out: ChunkSeq[u64]) {
                 } else {
                     V_I64
                 };
-                word = (PARAM_LOADED +% widen_u64(code));
+                let width = if starts_at(in text.as_slice(), ty, in TEXT_U8.as_bytes()) {
+                    BYTE_WIDTH
+                } else if starts_at(in text.as_slice(), ty, in TEXT_U16.as_bytes()) {
+                    SHORT_WIDTH
+                } else if starts_at(in text.as_slice(), ty, in TEXT_U32.as_bytes()) {
+                    INT_WIDTH
+                } else {
+                    0
+                };
+                word = (PARAM_LOADED +% widen_u64(code)) | (width << PARAM_WIDTH_SHIFT);
             }
             r#out.push(word);
             at = end;
@@ -935,6 +960,11 @@ fn frame_loads(in text: ChunkSeq[u8], inout r#out: ChunkSeq[u64]) {
 // value type code).
 pub fn param_load_ty(word: u64) -> Ty {
     ty_of(wrapping_u8((word -% PARAM_LOADED)))
+}
+
+// The bytes a loaded parameter's load word names, 0 for a whole value.
+pub fn param_load_width(word: u64) -> u64 {
+    word >> PARAM_WIDTH_SHIFT
 }
 
 fn starts_at(in text: Slice[u8], at: u64, in word: Slice[u8]) -> bool {

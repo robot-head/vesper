@@ -47,6 +47,7 @@ use @vesper/lsp::{
     gate_new,
     gate_note,
     gate_request,
+    hard,
     new_doc,
     parse_envelope,
     perr_name,
@@ -86,6 +87,7 @@ use @vesper/lsp-proof-run::source_documents::{
 };
 use @vesper/lsp::commands::{
     SEMANTIC_TOKENS_FULL,
+    SESSION_CODE_ACTIONS,
     SESSION_LENS_REFRESH,
     gate_execute_command,
     get,
@@ -106,13 +108,15 @@ use self::package_check::{
     PackageChecks,
     PackageNotice,
     advance,
+    close,
+    forget_documents,
     package_checks,
     package_notice,
     route_change,
     route_close,
-    stop,
     wait_millis,
 };
+use self::quick_fix::{record_published, with_quick_fixes};
 use self::schema::{
     SchemaViews,
     blocks_edits,
@@ -219,7 +223,18 @@ const TAG_OBJECT: u64 = 7;
 const HAS: u64 = 1;
 const NONE: u64 = 0;
 
-// `window/logMessage`'s warning type and its two members.
+const LOG_METHOD: Str = "window/logMessage";
+const SHOW_METHOD: Str = "window/showMessage";
+// What a user reads about a document over a limit, and after a change that
+// could not be applied. The limits are those of `default_store`.
+const UNOPENED_HEAD: Str = "Vesper is not following ";
+const UNOPENED_TAIL: Str = ". It follows at most 32 open documents of at most 128 KiB: ";
+const DROPPED_HEAD: Str = "Vesper could not apply a change and stopped following ";
+const DROPPED_TAIL: Str = ". Reopen the file to restore editor support: ";
+// What a user reads after a message too large to take.
+const OVERSIZED_HEAD: Str = "Vesper ignored a message over its limit of ";
+const OVERSIZED_TAIL: Str = " bytes and stopped following the open documents, since it may have changed one. Reopen them to restore editor support.";
+// A message notification's warning type and its two members.
 const LOG_WARNING: u64 = 2;
 const LOG_MEMBERS: u64 = 2;
 
@@ -299,6 +314,9 @@ struct Server {
     // Standalone diagnostics stay authoritative unless the live provider
     // proves the exact open integration suite clean in its package.
     pending_publish: ChunkSeq[u8],
+    // The params last published for each document, as records by URI, which
+    // the quick fixes read (quick_fix.ves).
+    published: ChunkSeq[u8],
     // A document notification for the live package checker.
     packages: PackageNotice,
     // The proof ledger's records, which `vesper.proofAudit` commands added
@@ -309,18 +327,20 @@ struct Server {
     benchmark: BenchJob,
     refreshes: u64,
     method: ChunkSeq[u8],
+    // The id of the request being answered, as it is written in the frame: a
+    // reply echoes it, a string or a number.
+    reply_id: ChunkSeq[u8],
     dynamic_views: SchemaViews,
     client: Client,
 }
 
 struct BenchJob {
-    env: Env,
     source: ChunkSeq[u8],
     name: ChunkSeq[u8],
 }
 
 fn no_benchmark() -> BenchJob {
-    BenchJob { env: no_env(), source: ChunkSeq::new[u8](), name: ChunkSeq::new[u8]() }
+    BenchJob { source: ChunkSeq::new[u8](), name: ChunkSeq::new[u8]() }
 }
 
 // One `read_frame` call: the step, the body's span, or the framing error.
@@ -468,9 +488,18 @@ fn refuse_note(inout s.{error, r#out}: Server, r: Refusal, limits: Plimits) -> N
 // `window/logMessage` of type warning with `message`, as the server
 // writes for a notification its session refused.
 fn log_note(inout s.{error, r#out}: Server, in message: Slice[u8], limits: Plimits) -> Next {
+    warning(inout s, in LOG_METHOD, in message, limits)
+}
+
+// The notification `method` of type warning with `message`.
+fn warning(
+    inout s.{error, r#out}: Server,
+    in method: Str,
+    in message: Slice[u8],
+    limits: Plimits,
+) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
-    let method = "window/logMessage";
     let key_message = "message";
     let key_type = "type";
     words.push(Envelope::Notification);
@@ -637,17 +666,7 @@ fn preview_reply(
     in result: Slice[u8],
     limits: Plimits,
 ) -> bool {
-    token_reply(inout dst, in id, in result, limits, false)
-}
-
-fn token_reply(
-    inout dst: ChunkSeq[u8],
-    in id: Slice[u8],
-    in result: Slice[u8],
-    limits: Plimits,
-    error: bool,
-) -> bool {
-    let field = if error { ",\"error\":" } else { ",\"result\":" };
+    let field = ",\"result\":";
     let len = RESPONSE_PREFIX.len() +% id.len() +% field.len() +% result.len() +% 1;
     if !header(inout dst, len, limits) {
         return false;
@@ -661,25 +680,17 @@ fn token_reply(
 }
 
 fn response(
-    inout s.{error, r#out}: Server,
-    env: Env,
+    inout s.{error, r#out, reply_id}: Server,
     limits: Plimits,
     in field: Str,
     in value: Slice[u8],
 ) -> Next {
-    let id = wrapping_u64(env.id_int);
-    let mut digits: u64 = 1;
-    let mut rest = id;
-    while rest >= DECIMAL_RADIX {
-        digits = digits +% 1;
-        rest = rest / DECIMAL_RADIX;
-    }
-    let len = RESPONSE_PREFIX.len() +% digits +% field.len() +% value.len() +% 1;
+    let len = RESPONSE_PREFIX.len() +% s.reply_id.len() +% field.len() +% value.len() +% 1;
     if !header(inout s.r#out, len, limits) {
         return fail(inout s, in "LSP OutputLimit");
     }
     s.r#out.extend(in RESPONSE_PREFIX.as_bytes());
-    push_u64(inout s.r#out, id);
+    s.r#out.extend(in s.reply_id.as_slice());
     s.r#out.extend(in field.as_bytes());
     s.r#out.extend(in value);
     s.r#out.push(OBJECT_END);
@@ -687,21 +698,19 @@ fn response(
 }
 
 fn answer_json_error(
-    inout s.{error, r#out}: Server,
-    env: Env,
+    inout s.{error, r#out, reply_id}: Server,
     limits: Plimits,
     in json_error: Slice[u8],
 ) -> Next {
-    response(inout s, env, limits, in ",\"error\":", in json_error)
+    response(inout s, limits, in ",\"error\":", in json_error)
 }
 
 fn answer_json_result(
-    inout s.{error, r#out}: Server,
-    env: Env,
+    inout s.{error, r#out, reply_id}: Server,
     limits: Plimits,
     in json_result: Slice[u8],
 ) -> Next {
-    response(inout s, env, limits, in ",\"result\":", in json_result)
+    response(inout s, limits, in ",\"result\":", in json_result)
 }
 
 fn write_body(inout s.{error, r#out}: Server, limits: Plimits, in json_body: Slice[u8]) -> Next {
@@ -713,7 +722,12 @@ fn write_body(inout s.{error, r#out}: Server, limits: Plimits, in json_body: Sli
 }
 
 // A textDocument/publishDiagnostics notification.
-fn publish(inout s.{error, r#out}: Server, limits: Plimits, in params: Slice[u8]) -> Next {
+fn publish(
+    inout s.{error, r#out, published}: Server,
+    limits: Plimits,
+    in params: Slice[u8],
+) -> Next {
+    record_published(inout s.published, in params);
     if !header(inout s.r#out, PUBLISH_PREFIX.len() +% params.len() +% 1, limits) {
         return fail(inout s, in "LSP OutputLimit");
     }
@@ -756,6 +770,7 @@ fn engine(
         benchmark,
         client.chunk,
         error,
+        reply_id,
         last_benchmark,
         method,
         r#out,
@@ -781,30 +796,13 @@ fn engine(
     answered(inout s, n)
 }
 
-// A session reply preserves the request's validated JSON token, including
-// a string or negative ID. The output budget includes the complete header.
-fn session_reply(
-    inout s.{error, r#out}: Server,
-    in doc: Doc,
-    in body: Slice[u8],
-    env: Env,
-    limits: Plimits,
-    in payload: Slice[u8],
-    error: bool,
-) -> Next {
-    let id = token(in doc, env.id);
-    if !token_reply(inout s.r#out, in body[id.start..id.end], in payload, limits, error) {
-        return fail(inout s, in "LSP OutputLimit");
-    }
-    Next::NextGo
-}
-
 // The Vesper session's answer to a frame that passed the gates.
 fn session_answer(
     inout s.{
         payload,
         benchmark,
         error,
+        reply_id,
         r#out,
         pending_action,
         proof_ledger,
@@ -840,33 +838,29 @@ fn session_answer(
             in LEGEND.as_bytes(),
             inout s.payload,
         ) {
-            return session_reply(
-                inout s,
-                in doc,
-                in body,
-                env,
-                limits,
-                in s.payload.as_slice(),
-                false,
-            );
+            return answer_json_result(inout s, limits, in s.payload.as_slice());
         }
     }
     let tokens = method_is(in s.method.as_slice(), in SEMANTIC_TOKENS_FULL);
-    if env.kind == Envelope::Request && (tokens || env.id_tag == Id::Int && env.id_int >= 0) {
+    if env.kind == Envelope::Request {
         // The live loop answers these, with the filesystem to read.
         if s.client.chunk != 0
             && (method_is(in s.method.as_slice(), in "textDocument/codeAction")
-                || method_is(in s.method.as_slice(), in "textDocument/definition"))
+                || method_is(in s.method.as_slice(), in "textDocument/completion")
+                || method_is(in s.method.as_slice(), in "textDocument/definition")
+                || method_is(in s.method.as_slice(), in "textDocument/references")
+                || method_is(in s.method.as_slice(), in "textDocument/rename"))
         {
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
         let docs = if method_is(in s.method.as_slice(), in "textDocument/formatting")
             || method_is(in s.method.as_slice(), in "textDocument/rangeFormatting")
+            || method_is(in s.method.as_slice(), in "textDocument/prepareRename")
             || tokens
         {
-            // Formatting and semantic tokens read the current 1 MiB document
-            // snapshots, never a recovery mirror from an earlier edit.
+            // Formatting, renaming and semantic tokens read the current 1 MiB
+            // document snapshots, never a recovery mirror from an earlier edit.
             let no_book = ChunkSeq::new[u8]();
             pack_documents(in s.formatting_docs, in no_book.as_slice())
         } else {
@@ -884,7 +878,7 @@ fn session_answer(
             if s.client.chunk == 0 {
                 return fail(inout s, in DECLINED);
             }
-            s.benchmark = BenchJob { env, source: result, name: record };
+            s.benchmark = BenchJob { source: result, name: record };
             return Next::NextGo;
         }
         if !record.is_empty() {
@@ -894,16 +888,17 @@ fn session_answer(
             s.proof_ledger.extend(in record.as_slice());
             s.proof_records = s.proof_records +% 1;
         }
-        if outcome == SESSION_RESULT || outcome == SESSION_ERROR {
-            return session_reply(
-                inout s,
-                in doc,
-                in body,
-                env,
-                limits,
-                in result.as_slice(),
-                outcome == SESSION_ERROR,
-            );
+        if outcome == SESSION_RESULT {
+            return answer_json_result(inout s, limits, in result.as_slice());
+        }
+        if outcome == SESSION_ERROR {
+            // A hover the single-file checker cannot answer, as in a module
+            // that imports from another, is asked of the package's sources.
+            if s.client.chunk != 0 && method_is(in s.method.as_slice(), in "textDocument/hover") {
+                s.pending_action = Option::Some(env);
+                return Next::NextGo;
+            }
+            return answer_json_error(inout s, limits, in result.as_slice());
         }
     }
     decline(inout s, in doc, in body, env, limits)
@@ -1134,6 +1129,103 @@ fn accept_mirror(
 // gates: the mirror takes the change as the store accepts
 // it, and the notification publishes the document's diagnostics. A manifest
 // is not analyzed, and its notifications are ignored.
+// After a message too large to take, which may have changed any open
+// document: clears their diagnostics, forgets them and tells the user.
+fn drop_all(
+    inout s.{
+        checked_docs,
+        error,
+        formatting_docs,
+        mirrors,
+        r#out,
+        payload,
+        published,
+        revisions,
+        snapshots
+    }: Server,
+    inout checks.{
+        loose,
+        queue,
+        reported,
+        running,
+        running_root,
+        settled,
+        shown,
+        unparsed
+    }: PackageChecks,
+    limits: Plimits,
+) -> Next eff [Ffi[StdProcess]] {
+    s.snapshots = documents();
+    s.checked_docs = documents();
+    s.formatting_docs = formatting_documents();
+    reset_mirrors(inout s);
+    let mut outbox = ChunkSeq::new[u8]();
+    forget_documents(inout checks, inout outbox);
+    match send_outbox(inout s, limits, in outbox.as_slice()) {
+        Next::NextGo => {},
+        other => return other,
+    }
+    // Every list the client still shows, whichever store its document was in.
+    let mut shown = ChunkSeq::new[u8]();
+    shown.extend(in s.published.as_slice());
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut last = ChunkSeq::new[u8]();
+    while book_next(in shown.as_slice(), inout at, inout uri, inout last) {
+        s.payload.clear();
+        s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
+        put_json_string(inout s.payload, in uri.as_slice());
+        s.payload.push(OBJECT_END);
+        if last.as_slice().eq(in s.payload.as_slice()) {
+            continue;
+        }
+        match publish(inout s, limits, in s.payload.as_slice()) {
+            Next::NextGo => {},
+            other => return other,
+        }
+    }
+    let mut told = ChunkSeq::new[u8]();
+    told.extend(in OVERSIZED_HEAD.as_bytes());
+    push_u64(inout told, limits.max_body_bytes);
+    told.extend(in OVERSIZED_TAIL.as_bytes());
+    warning(inout s, in SHOW_METHOD, in told.as_slice(), limits)
+}
+
+// Forgets the document `params` names and clears its diagnostics.
+fn close_document(
+    inout s.{
+        payload,
+        checked_docs,
+        error,
+        r#out,
+        snapshots,
+        mirrors,
+        revisions,
+        packages.enabled,
+        packages.closed_uri,
+        published
+    }: Server,
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    sink uri_bytes: ChunkSeq[u8],
+    limits: Plimits,
+) -> Next {
+    forget(inout s.snapshots, in doc, in body, params);
+    forget(inout s.checked_docs, in doc, in body, params);
+    // Closing resets the session's database, which reopens the documents that
+    // remain.
+    reset_mirrors(inout s);
+    s.payload.clear();
+    s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
+    put_json_string(inout s.payload, in uri_bytes.as_slice());
+    s.payload.push(OBJECT_END);
+    if s.packages.enabled {
+        s.packages.closed_uri = uri_bytes;
+    }
+    publish(inout s, limits, in s.payload.as_slice())
+}
+
 fn native_document(
     inout s.{
         payload,
@@ -1152,7 +1244,8 @@ fn native_document(
         packages.enabled,
         packages.closed_uri,
         packages.noted_uri,
-        packages.noted_params
+        packages.noted_params,
+        published
     }: Server,
     in doc: Doc,
     in body: Slice[u8],
@@ -1180,19 +1273,7 @@ fn native_document(
             put_not_open(inout refused);
             return log_note(inout s, in refused.as_slice(), limits);
         }
-        observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
-        forget(inout s.checked_docs, in doc, in body, env.params);
-        // Closing resets the session's database, which reopens the
-        // documents that remain.
-        reset_mirrors(inout s);
-        s.payload.clear();
-        s.payload.extend(in CLOSED_PARAMS_HEAD.as_bytes());
-        put_json_string(inout s.payload, in uri_bytes.as_slice());
-        s.payload.push(OBJECT_END);
-        if s.packages.enabled {
-            s.packages.closed_uri = uri_bytes;
-        }
-        return publish(inout s, limits, in s.payload.as_slice());
+        return close_document(inout s, in doc, in body, env.params, sink uri_bytes, limits);
     }
     // The text the recovery mirror followed until this change.
     let mut old_text = ChunkSeq::new[u8]();
@@ -1206,8 +1287,52 @@ fn native_document(
         env.params,
         inout refused,
     ) {
-        // The session refuses the open or change, keeps the document as it
-        // was and logs the store's error.
+        // A change the client has moved past leaves the server's text behind
+        // the editor's: close the document rather than answer from it.
+        let sent = int32(in doc, in body, get(in doc, in body, td, in "version"));
+        let behind = match (before, sent) {
+            (Option::Some(held), Option::Some(next)) => next > held,
+            _ => false,
+        };
+        if behind && method_is(in s.method.as_slice(), in "textDocument/didChange") {
+            let mut told = ChunkSeq::new[u8]();
+            told.extend(in DROPPED_HEAD.as_bytes());
+            told.extend(in uri_bytes.as_slice());
+            told.extend(in DROPPED_TAIL.as_bytes());
+            told.extend(in refused.as_slice());
+            // The formatting copy takes larger files: it stays if it kept up.
+            if stored_version(in s.formatting_docs, in doc, in body, env.params) != sent {
+                forget(inout s.formatting_docs, in doc, in body, env.params);
+            }
+            let closed = close_document(
+                inout s,
+                in doc,
+                in body,
+                env.params,
+                sink uri_bytes,
+                limits,
+            );
+            match closed {
+                Next::NextGo => {},
+                _ => return closed,
+            }
+            return warning(inout s, in SHOW_METHOD, in told.as_slice(), limits);
+        }
+        // The session refuses the open or change and logs the store's error. A
+        // document that never opened has no features, so the user is told.
+        if method_is(in s.method.as_slice(), in "textDocument/didOpen") && before == Option::None {
+            let logged = log_note(inout s, in refused.as_slice(), limits);
+            match logged {
+                Next::NextGo => {},
+                _ => return logged,
+            }
+            let mut told = ChunkSeq::new[u8]();
+            told.extend(in UNOPENED_HEAD.as_bytes());
+            told.extend(in uri_bytes.as_slice());
+            told.extend(in UNOPENED_TAIL.as_bytes());
+            told.extend(in refused.as_slice());
+            return warning(inout s, in SHOW_METHOD, in told.as_slice(), limits);
+        }
         return log_note(inout s, in refused.as_slice(), limits);
     }
     let opened = method_is(in s.method.as_slice(), in "textDocument/didOpen");
@@ -1300,6 +1425,7 @@ fn frame(
         client.chunk,
         client.native,
         error,
+        reply_id,
         gate,
         hierarchical,
         last_benchmark,
@@ -1320,7 +1446,8 @@ fn frame(
         packages.closed_uri,
         packages.enabled,
         packages.noted_params,
-        packages.noted_uri
+        packages.noted_uri,
+        published
     }: Server,
     inout doc: Doc,
     in body: Slice[u8],
@@ -1344,6 +1471,9 @@ fn frame(
     s.method.truncate(0);
     decoded(in doc, in body, env.method, inout s.method);
     if env.kind == Envelope::Request {
+        let id = token(in doc, env.id);
+        s.reply_id.truncate(0);
+        s.reply_id.extend(in body[id.start..id.end]);
         // `workspace/executeCommand` skips the request gate
         // (`handle_work`): the session checks that it is running, then the
         // `vesper.proofAudit` arguments against its open documents.
@@ -1448,6 +1578,11 @@ fn frame(
                 if blocks_edits(in schema, in uri.as_slice(), in s.method.as_slice())
                     || blocks_edits(in s.dynamic_views, in uri.as_slice(), in s.method.as_slice())
                 {
+                    if method_is(in s.method.as_slice(), in "textDocument/prepareRename")
+                        || method_is(in s.method.as_slice(), in "textDocument/rename")
+                    {
+                        return answer_null(inout s, in doc, in body, env, limits);
+                    }
                     let mut words = ChunkSeq::new[u64]();
                     let mut pool = ChunkSeq::new[u8]();
                     array_result(in doc, in body, env, 0, inout words, inout pool);
@@ -1462,14 +1597,13 @@ fn frame(
                 Option::None => {},
             }
         }
-        if method_is(in s.method.as_slice(), in "textDocument/documentSymbol")
-            && env.id_tag == Id::Int
-            && env.id_int >= 0
-        {
+        if method_is(in s.method.as_slice(), in "textDocument/documentSymbol") {
             let mut doc_uri = ChunkSeq::new[u8]();
             let mut doc_src = ChunkSeq::new[u8]();
+            // The outline is built from the syntax alone, so a document the
+            // checker rejects, as one with imports, still has one.
             if lookup_text(
-                in s.checked_docs,
+                in s.snapshots,
                 in doc,
                 in body,
                 env.params,
@@ -1483,7 +1617,7 @@ fn frame(
                     s.hierarchical,
                     inout s.payload,
                 ) {
-                    return answer_json_result(inout s, env, limits, in s.payload.as_slice());
+                    return answer_json_result(inout s, limits, in s.payload.as_slice());
                 }
             }
         }
@@ -1517,10 +1651,7 @@ fn frame(
             }
             return answer_null(inout s, in doc, in body, env, limits);
         }
-        if method_is(in s.method.as_slice(), in "textDocument/definition")
-            && env.id_tag == Id::Int
-            && env.id_int >= 0
-        {
+        if method_is(in s.method.as_slice(), in "textDocument/definition") {
             let mut line: u32 = 0;
             let mut character: u32 = 0;
             if request_position(in doc, in body, env.params, inout line, inout character) {
@@ -1542,18 +1673,14 @@ fn frame(
                         character,
                         inout s.payload,
                     ) {
-                        return answer_json_result(inout s, env, limits, in s.payload.as_slice());
+                        return answer_json_result(inout s, limits, in s.payload.as_slice());
                     }
                 }
             }
         }
-        if method_is(in s.method.as_slice(), in "workspace/symbol")
-            && env.id_tag == Id::Int
-            && env.id_int >= 0
-            && !s.mirrors_lost
-        {
+        if method_is(in s.method.as_slice(), in "workspace/symbol") && !s.mirrors_lost {
             let total_docs = doc_count(in s.snapshots);
-            if total_docs == doc_count(in s.checked_docs) && workspace_symbol_docs_ok(total_docs) {
+            if workspace_symbol_docs_ok(total_docs) {
                 let mut query = ChunkSeq::new[u8]();
                 if request_query(in doc, in body, env.params, inout query)
                     && workspace_symbol_query_ok(in query.as_slice())
@@ -1583,7 +1710,7 @@ fn frame(
                     }
                     if ok {
                         s.payload.push(93);
-                        return answer_json_result(inout s, env, limits, in s.payload.as_slice());
+                        return answer_json_result(inout s, limits, in s.payload.as_slice());
                     }
                 }
             }
@@ -1714,6 +1841,7 @@ fn serve_stream(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        published: ChunkSeq::new[u8](),
         packages: package_notice(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
@@ -1721,6 +1849,7 @@ fn serve_stream(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
+        reply_id: ChunkSeq::new(),
         dynamic_views: no_views(),
         client: no_client(native),
     };
@@ -1864,6 +1993,7 @@ fn serve_live_with_views(
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
+        published: ChunkSeq::new[u8](),
         packages: package_notice(),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
@@ -1871,6 +2001,7 @@ fn serve_live_with_views(
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
+        reply_id: ChunkSeq::new(),
         dynamic_views: no_views(),
         client,
     };
@@ -1881,6 +2012,10 @@ fn serve_live_with_views(
     let mut ended = false;
     let mut doc = new_doc();
     let mut ok = true;
+    // A frame is read up to the hard limit, so that one past `limits` can be
+    // skipped instead of ending the server.
+    let mut framing = limits;
+    framing.max_body_bytes = hard().max_body_bytes;
     loop {
         if s.packages.enabled {
             checks.flags = s.publication;
@@ -1898,8 +2033,14 @@ fn serve_live_with_views(
                 break;
             }
         }
+        if start >= KEEP_HANDLED {
+            let mut rest: ChunkSeq[u8] = ChunkSeq::new();
+            rest.extend(in pending[start..pending.len()]);
+            pending = rest;
+            start = 0;
+        }
         let mut cursor = Cursor { pos: 0 };
-        let read = read_step(in pending[start..pending.len()], inout cursor, limits);
+        let read = read_step(in pending[start..pending.len()], inout cursor, framing);
         let partial = match read.step {
             Step::ReadFrame => false,
             Step::ReadEnd => true,
@@ -1944,6 +2085,20 @@ fn serve_live_with_views(
         let from = start +% read.start;
         let end = from +% read.len;
         start = start +% cursor.pos;
+        if read.len > limits.max_body_bytes {
+            match drop_all(inout s, inout checks, limits) {
+                Next::NextGo => {},
+                _ => {
+                    ok = false;
+                    break;
+                },
+            }
+            if !flush(inout s) {
+                ok = false;
+                break;
+            }
+            continue;
+        }
         let mut next = frame(in schema, inout s, inout doc, in pending[from..end], limits);
         if s.client.native && method_is(in s.method.as_slice(), in "textDocument/didOpen") {
             let open_parsed = parse_step(inout doc, in pending[from..end], limits);
@@ -2000,16 +2155,37 @@ fn serve_live_with_views(
         }
         if let Option::Some(env) = s.pending_action {
             s.pending_action = Option::None;
-            let docs = pack_documents(in s.snapshots, in s.mirrors.as_slice());
+            // A search of sources reads the 1 MiB documents, as it does files.
+            let docs = if method_is(in s.method.as_slice(), in "textDocument/references")
+                || method_is(in s.method.as_slice(), in "textDocument/rename")
+            {
+                let no_book = ChunkSeq::new[u8]();
+                pack_documents(in s.formatting_docs, in no_book.as_slice())
+            } else {
+                pack_documents(in s.snapshots, in s.mirrors.as_slice())
+            };
             let (outcome, result) = lsp_live_request(
                 in pending[from..end],
                 in docs.as_slice(),
                 s.publication,
             );
-            next = if outcome == SESSION_RESULT {
-                answer_json_result(inout s, env, limits, in result.as_slice())
+            let mut fixed = ChunkSeq::new[u8]();
+            let has_fixes = method_is(in s.method.as_slice(), in "textDocument/codeAction")
+                && (s.publication & SESSION_CODE_ACTIONS) != 0
+                && with_quick_fixes(
+                    in pending[from..end],
+                    in s.published.as_slice(),
+                    in s.snapshots,
+                    outcome == SESSION_RESULT,
+                    in result.as_slice(),
+                    inout fixed,
+                );
+            next = if has_fixes {
+                answer_json_result(inout s, limits, in fixed.as_slice())
+            } else if outcome == SESSION_RESULT {
+                answer_json_result(inout s, limits, in result.as_slice())
             } else if outcome == SESSION_ERROR {
-                answer_json_error(inout s, env, limits, in result.as_slice())
+                answer_json_error(inout s, limits, in result.as_slice())
             } else {
                 decline(inout s, in doc, in pending[from..end], env, limits)
             };
@@ -2026,14 +2202,8 @@ fn serve_live_with_views(
                 break;
             }
         }
-        if start >= KEEP_HANDLED {
-            let mut rest: ChunkSeq[u8] = ChunkSeq::new();
-            rest.extend(in pending[start..pending.len()]);
-            pending = rest;
-            start = 0;
-        }
     }
-    let drained = stop(sink checks);
+    let drained = close(sink checks);
     let _flushed = flush(inout s);
     error.extend(in s.error[0..s.error.len()]);
     ok && drained
@@ -2042,15 +2212,17 @@ fn serve_live_with_views(
 // The notification the frame noted, for the package checks. A document a
 // package holds is published by them; any other keeps the one-file answer.
 fn route_packages(
-    inout s.{error, r#out, pending_publish, snapshots, packages}: Server,
+    inout s.{error, r#out, pending_publish, snapshots, packages, published}: Server,
     inout checks.{
         declined,
         due,
+        loose,
         queue,
         reported,
         running,
         running_input,
         running_root,
+        settled,
         shown,
         unparsed
     }: PackageChecks,
@@ -2088,7 +2260,11 @@ fn route_packages(
 }
 
 // The notifications of an outbox. One past the client's size limit is dropped.
-fn send_outbox(inout s.{error, r#out}: Server, limits: Plimits, in outbox: Slice[u8]) -> Next {
+fn send_outbox(
+    inout s.{error, r#out, published}: Server,
+    limits: Plimits,
+    in outbox: Slice[u8],
+) -> Next {
     let mut at: u64 = 0;
     let mut uri = ChunkSeq::new[u8]();
     let mut params = ChunkSeq::new[u8]();
@@ -2105,11 +2281,19 @@ fn send_outbox(inout s.{error, r#out}: Server, limits: Plimits, in outbox: Slice
 }
 
 fn finish_benchmark(
-    inout s.{payload, benchmark, error, last_benchmark, r#out, refreshes, publication}: Server,
+    inout s.{
+        payload,
+        benchmark,
+        error,
+        reply_id,
+        last_benchmark,
+        r#out,
+        refreshes,
+        publication
+    }: Server,
     limits: Plimits,
 ) -> Next eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     s.payload.clear();
-    let env = s.benchmark.env;
     let mut title = benchmark_key(in s.benchmark.source.as_slice(), in s.benchmark.name.as_slice());
     run_benchmark(
         in s.benchmark.source.as_slice(),
@@ -2119,7 +2303,7 @@ fn finish_benchmark(
     );
     s.benchmark = no_benchmark();
     s.last_benchmark = title;
-    let status = answer_json_result(inout s, env, limits, in s.payload.as_slice());
+    let status = answer_json_result(inout s, limits, in s.payload.as_slice());
     if (s.publication & SESSION_LENS_REFRESH) == 0 {
         return status;
     }

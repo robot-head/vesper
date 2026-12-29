@@ -76,6 +76,7 @@ use self::{
     WhereNode,
     ast_new,
     expr_at,
+    is_private_method,
     list_at,
     list_len,
     lit_at,
@@ -129,6 +130,10 @@ pub struct Merger {
     ast: Ast,
     names: ChunkSeq[u32],
     scope: Rename,
+    signatures_only: bool,
+    // An effect checked outside the projected graph, in the source
+    // module's symbol table. Ordinary merges retain the complete row.
+    omitted_effect: u32,
     shift: u32,
     captured: u32,
     calls: ChunkSeq[RegionCall],
@@ -139,6 +144,8 @@ pub fn merger_new() -> Merger {
         ast: ast_new(),
         names: ChunkSeq::new[u32](),
         scope: identity(),
+        signatures_only: false,
+        omitted_effect: none(),
         shift: 0,
         captured: none(),
         calls: ChunkSeq::new[RegionCall](),
@@ -210,7 +217,11 @@ fn copy_effects(inout m: Merger, in a: Ast, e: u32) -> u32 {
     let n = effects_at(in a, e);
     let ids_mark = m.ast.list_mark();
     for i in 0..list_len(in a, n.instances) {
-        let id_word = copy_effect(inout m, in a, list_at(in a, n.instances, i));
+        let instance = list_at(in a, n.instances, i);
+        if m.omitted_effect != none() && effect_at(in a, instance).name == m.omitted_effect {
+            continue;
+        }
+        let id_word = copy_effect(inout m, in a, instance);
         m.ast.list_word(id_word);
     }
     let instances = m.ast.finish_list(ids_mark);
@@ -229,6 +240,7 @@ fn copy_type(inout m: Merger, in a: Ast, t: u32) -> u32 {
         row.b = copy_types(inout m, in a, n.b);
     } else if n.kind == TYPE_TUPLE {
         row.a = copy_types(inout m, in a, n.a);
+        row.b = n.b;
     } else if n.kind == TYPE_FUNCTION {
         let words_mark = m.ast.list_mark();
         let pairs = list_len(in a, n.a) / FUNCTION_PARAM_WORDS;
@@ -288,6 +300,7 @@ fn copy_pat(inout m: Merger, in a: Ast, p: u32) -> u32 {
         row.b = name(inout m, in a, n.b);
     } else if n.kind == PAT_TUPLE {
         row.a = copy_pats(inout m, in a, n.a);
+        row.c = n.c;
     } else if n.kind == PAT_RANGE {
         row.a = copy_pat(inout m, in a, n.a);
         row.b = copy_pat(inout m, in a, n.b);
@@ -460,7 +473,7 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         row.a = name(inout m, in a, n.a);
     } else if n.kind == EX_TUPLE {
         row.a = copy_exprs(inout m, in a, n.a);
-        // Whether it is an array literal (`ARRAY_LITERAL`).
+        // Preserve the array literal or repeat marker.
         row.b = n.b;
     } else if n.kind == EX_STRUCT {
         row.a = name(inout m, in a, n.a);
@@ -487,7 +500,6 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         row.a = copy_expr(inout m, in a, n.a);
         row.b = copy_types(inout m, in a, n.b);
         if m.scope.labels != 0 {
-            rename_receiver(inout m.ast, m.scope, row.a);
             if expr_at(in m.ast, row.a).kind == EX_NAME {
                 m.calls.push(RegionCall { expr: at, scope: m.scope });
             }
@@ -516,9 +528,15 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
             m.ast.list_word(id_word);
         }
         row.c = m.ast.finish_list(ids_mark);
+        row.d = n.d;
+        if m.scope.labels != 0 {
+            rename_receiver(inout m.ast, m.scope, row);
+        }
     } else if n.kind == EX_FIELD {
         row.a = copy_expr(inout m, in a, n.a);
         row.b = name(inout m, in a, n.b);
+        // Retain compiler-provided wire access evidence on a method callee.
+        row.d = n.d;
         // The receiver pass only an explicit one sets: the lowering leaves
         // `none()` where the Rust AST (and its crossing) holds 0.
         if n.c != none() {
@@ -540,6 +558,7 @@ fn copy_expr(inout m: Merger, in a: Ast, e: u32) -> u32 {
         row.a = copy_expr(inout m, in a, n.a);
         row.b = copy_expr(inout m, in a, n.b);
         row.c = copy_expr(inout m, in a, n.c);
+        row.d = n.d;
     } else if n.kind == EX_MATCH {
         row.a = copy_expr(inout m, in a, n.a);
         let words_mark = m.ast.list_mark();
@@ -694,7 +713,13 @@ fn copy_function(inout m: Merger, in a: Ast, f: u32) -> u32 {
     let params = copy_params(inout m, in a, n.params);
     let result = copy_type(inout m, in a, n.result);
     let effects = copy_effects(inout m, in a, n.effects);
-    let body = copy_expr(inout m, in a, n.body);
+    // An unrelated module contributes signatures for name resolution.
+    // Keep the source tree intact for the builder's ordinary lowering.
+    let body = if m.signatures_only {
+        none()
+    } else {
+        copy_expr(inout m, in a, n.body)
+    };
     let body_end = m.ast.exprs.len();
     m.ast.fns.set(
         idx_from_raw[FnNode](at),
@@ -713,6 +738,9 @@ fn copy_function(inout m: Merger, in a: Ast, f: u32) -> u32 {
     // A deferred generator shell records its body's expression ids, which a
     // copy renumbers.
     rebase_generator_shell(inout m.ast, at, body_end);
+    if is_private_method(in a, f) {
+        m.ast.private_methods.push(at);
+    }
     at
 }
 
@@ -1037,11 +1065,18 @@ fn merge_model_uses(
 // The trait bounds of `a` after those merged so far.
 fn merge_bounds(inout m: Merger, in a: Ast) {
     begin_module(inout m, in a);
+    merge_selected_bounds(inout m, in a, none());
+}
+
+fn merge_selected_bounds(inout m: Merger, in a: Ast, selected: u32) {
     for i in 0..a.m_bounds.len() {
         let b = a.bounds.get_or(
             idx_from_raw[BoundNode](a.m_bounds.try_get(i).unwrap_or(none())),
             BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
         );
+        if selected != none() && b.owner != selected {
+            continue;
+        }
         let param = name(inout m, in a, b.param);
         let trait_ref = copy_trait_ref(inout m, in a, b.trait_ref);
         let owner = name(inout m, in a, b.owner);
@@ -1087,7 +1122,13 @@ pub fn ast_merge(in mods: ChunkSeq[Ast]) -> Ast {
 
 // Append compiler-provided definitions without renumbering the source module.
 pub fn append_items(inout a: Ast, in extra: Ast) {
+    append_shifted_items(inout a, in extra, 0);
+}
+
+// Keep the spans of compiler-provided definitions disjoint from user spans.
+pub fn append_shifted_items(inout a: Ast, in extra: Ast, shift: u32) {
     let mut m = merger_new();
+    m.shift = shift;
     m.ast = replace(inout a, sink ast_new());
     merge_items(inout m, in extra);
     a = replace(inout m.ast, sink ast_new());
@@ -1120,6 +1161,34 @@ fn merge_aliases(inout m: Merger, in a: Ast) {
             let _ = m.ast.type_aliases.alloc(row);
         }
     }
+}
+
+// Package layout checking needs only nominal wire declarations. In particular
+// it never needs a second copy of every function body in a large package.
+pub fn merge_wire_declarations(inout m: Merger, in a: Ast) {
+    begin_module(inout m, in a);
+    for i in 0..a.m_items.len() {
+        let at = a.m_items.try_get(i).unwrap_or(none());
+        if let Option::Some(item) = a.items.at(widen_u64(at)) {
+            if item.kind == ITEM_ADT {
+                if let Option::Some(adt) = a.adts.at(widen_u64(item.node)) {
+                    if adt.wire {
+                        let id = copy_item(inout m, in a, at);
+                        m.ast.m_items.push(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The items of `a` beside the type aliases of `declared`, so that expanding the
+// aliases reads the types of `a` as the module `declared` does.
+pub fn items_with_aliases(in a: Ast, in declared: Ast) -> Ast {
+    let mut m = merger_new();
+    merge_items(inout m, in a);
+    merge_aliases(inout m, in declared);
+    m.ast
 }
 
 // Keep aliases and their formal names alongside nominal fields when
@@ -1196,6 +1265,35 @@ pub fn copy_function_into(inout ast: Ast, in from: Ast, f: u32) -> u32 {
     m.ast = replace(inout ast, sink ast_new());
     begin_module(inout m, in from);
     let copied = copy_function(inout m, in from, f);
+    ast = m.ast;
+    copied
+}
+
+// The shared region specializer needs only functions with region formals
+// and the heads of calls with explicit region arguments. Keep the rest of
+// a package, in particular the actual arguments, in its original modules.
+pub fn copy_region_item(inout ast: Ast, in from: Ast, f: u32) {
+    let mut m = merger_new();
+    m.ast = replace(inout ast, sink ast_new());
+    begin_module(inout m, in from);
+    let copied = copy_function(inout m, in from, f);
+    let id = m.ast.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: copied }).raw();
+    m.ast.m_items.push(id);
+    if let Option::Some(original) = from.fns.at(widen_u64(f)) {
+        merge_selected_bounds(inout m, in from, original.name);
+    }
+    ast = m.ast;
+}
+
+pub fn copy_region_call(inout ast: Ast, in from: Ast, call: ExprNode) -> u32 {
+    let mut m = merger_new();
+    m.ast = replace(inout ast, sink ast_new());
+    begin_module(inout m, in from);
+    let mut head = call;
+    head.a = copy_expr(inout m, in from, call.a);
+    head.b = copy_types(inout m, in from, call.b);
+    head.c = 0;
+    let copied = m.ast.exprs.alloc(head).raw();
     ast = m.ast;
     copied
 }

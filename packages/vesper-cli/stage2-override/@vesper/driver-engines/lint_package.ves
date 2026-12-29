@@ -4,6 +4,8 @@ use @vesper/stage2::{
     ForeignSource,
     LibraryFront,
     load_lint_graph_compact,
+    load_lint_graph_generated,
+    GeneratedModule,
     ModuleOverlay,
     lint_override_dir,
     load_lint_overlay,
@@ -19,6 +21,7 @@ use @vesper/stage2::{
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use @vesper/cli-commands::fmt::lint_candidate_formats;
+use @vesper/driver-front::source_overlays;
 use @vesper/driver-front::assemble::assembled_words_from;
 use @vesper/driver-front::host::{
     HostSession,
@@ -26,6 +29,7 @@ use @vesper/driver-front::host::{
     compiler_joined_source,
     compiler_root_modules,
     compiler_root_source,
+    dh_checked_fields,
     dh_has_vsys,
     dh_lint_compiler_input,
     dh_lint_expansion_matches,
@@ -43,6 +47,7 @@ use @vesper/driver-front::host::{
     dh_session_ast,
     dh_session_text,
     dh_set_quiet,
+    dh_shown_names,
     host_session_new,
     lint_foreign_sources,
     stage2_heap_mark,
@@ -51,6 +56,7 @@ use @vesper/driver-front::host::{
 use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
 use @vesper/driver-front::lint_sugar::{LintSugarGraph, empty_lint_sugar_graph};
 use @vesper/driver-front::load::{
+    GENERATED_OVERLAY_PREFIX,
     GraphRead,
     LintPackageSugarCatalog,
     SourceOverlay,
@@ -110,7 +116,20 @@ use @vesper/lint-engine::{
     replay_report,
     retain_operators,
 };
-use @vesper/lsp-session::{PackageSelection, package_actions};
+use @vesper/lsp-session::{
+    PackageSelection,
+    edited_text,
+    package_actions,
+    package_extract_action,
+    package_extract_candidate,
+    package_extract_new,
+    package_extract_refused,
+    package_extract_show_type,
+    package_extract_type,
+    package_extract_type_count,
+    package_extract_types,
+    unhandled_effects,
+};
 use @vesper/stage2::loader::{lint_derived_source, lint_has_descriptors, standalone_lint_graph};
 use self::lint_transaction::PackageEdit;
 
@@ -526,6 +545,15 @@ pub fn clean_open_suite(
     }
 }
 
+// A sidecar names offsets in the on-disk source. A versioned edit cannot
+// update its mapping atomically with the open document.
+fn has_source_map(in file: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mut sidecar = ChunkSeq::new[u8]();
+    sidecar.extend(in file);
+    sidecar.extend(in ".map".as_bytes());
+    is_file_path(in sidecar.as_slice())
+}
+
 // Each alternative starts from the same open document, including any
 // unsaved changes. Check both the import and the fold as one overlay.
 pub fn package_lens(
@@ -545,12 +573,7 @@ pub fn package_lens(
     if file.is_empty() {
         return false;
     }
-    // A sidecar names offsets in the on-disk source. A versioned edit
-    // cannot update its mapping atomically with the open document.
-    let mut sidecar = ChunkSeq::new[u8]();
-    sidecar.extend(in file.as_slice());
-    sidecar.extend(in ".map".as_bytes());
-    if is_file_path(in sidecar.as_slice()) {
+    if has_source_map(in file.as_slice()) {
         return false;
     }
     let target = "".as_bytes();
@@ -651,6 +674,121 @@ pub fn package_lens(
         accepted.push(ok);
     }
     package_actions(in selection, in plan, in accepted.as_slice(), inout result)
+}
+
+// The extract-function action of a package document, added to `r#out`: the
+// package must check as it stands and with the extraction as its overlay.
+pub fn package_extract(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: PackageSelection,
+    inout r#out: ChunkSeq[u8],
+) eff [Ffi[StdFs]] {
+    let Option::Some(found) = package_extract_new(in selection) else {
+        return;
+    };
+    let mut job = found;
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if file.is_empty() || has_source_map(in file.as_slice()) {
+        return;
+    }
+    let target = "".as_bytes();
+    let mut session = host_session_new();
+    dh_set_quiet(inout session);
+    match read_lint_overlay(
+        inout session,
+        in root,
+        in target,
+        windows,
+        in file.as_slice(),
+        in selection.text.as_slice(),
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            if session.assembled(in words.as_slice(), in bytes.as_slice()) != 0 {
+                return;
+            }
+        },
+        _ => return,
+    }
+    let Option::Some((0, _)) = dh_checked_fields(inout session) else {
+        return;
+    };
+    let Option::Some(base) = dh_lint_module_base(
+        in session,
+        in file.as_slice(),
+        in selection.text.as_slice(),
+    ) else {
+        return;
+    };
+    let Option::Some(merged) = dh_session_text(in session) else {
+        return;
+    };
+    let Option::Some(ast) = dh_session_ast(in session, in merged.as_str()) else {
+        return;
+    };
+    if !package_extract_types(inout job, in merged.as_str(), in ast, base) {
+        return;
+    }
+    for i in 0..package_extract_type_count(in job) {
+        let internal = package_extract_type(in job, i);
+        let shown = dh_shown_names(in session, in internal.as_slice());
+        package_extract_show_type(inout job, i, in shown.as_slice());
+    }
+    loop {
+        let Option::Some(render) = package_extract_candidate(inout job) else {
+            return;
+        };
+        let scratch = stage2_heap_mark();
+        let mut clean = false;
+        let mut checked = false;
+        let mut next = host_session_new();
+        dh_set_quiet(inout next);
+        match read_lint_overlay(
+            inout next,
+            in root,
+            in target,
+            windows,
+            in file.as_slice(),
+            in edited_text(in render),
+        ) {
+            GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+                let words = assembled_words_from(
+                    sink assembly,
+                    in graph.as_slice(),
+                    in origins,
+                    true,
+                );
+                if next.assembled(in words.as_slice(), in bytes.as_slice()) == 0 {
+                    if let Option::Some((count, fields)) = dh_checked_fields(inout next) {
+                        checked = true;
+                        clean = count == 0;
+                        if !clean {
+                            let mangled = unhandled_effects(count, in fields.as_slice());
+                            let unhandled = dh_shown_names(in next, in mangled.as_slice());
+                            package_extract_refused(inout job, in unhandled.as_slice());
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        // A candidate that does not load or check gives way to the next shape.
+        if !checked {
+            package_extract_refused(inout job, in "".as_bytes());
+        }
+        stage2_heap_reset(scratch);
+        if clean {
+            package_extract_action(in job, in selection, in render, inout r#out);
+            return;
+        }
+    }
 }
 
 // Whether the manifest's authority was measured against the checked module.
@@ -871,6 +1009,7 @@ pub fn lint_package_paths(
     capacity: u64,
     budget: u64,
     in manifest: Slice[u8],
+    in generated: Slice[u8],
     inout buffers.{
         authority_complete,
         checked_sessions,
@@ -889,7 +1028,7 @@ pub fn lint_package_paths(
         in root,
         in target,
         windows,
-        sink ChunkSeq::new[SourceOverlay](),
+        source_overlays(in generated),
         budget,
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
@@ -1160,11 +1299,18 @@ fn compact_sugar_catalog(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
+    in generated: Slice[u8],
 ) -> ChunkSeq[LintPackageSugarCatalog] eff [Ffi[StdFs]] {
     let mut kept = ChunkSeq::with_capacity[LintPackageSugarCatalog](1);
     let base = stage2_heap_mark();
     let mut session = host_session_new();
-    let loaded = match load_lint_package_sugar_catalog(inout session, in root, in target, windows) {
+    let loaded = match load_lint_package_sugar_catalog(
+        inout session,
+        in root,
+        in target,
+        windows,
+        source_overlays(in generated),
+    ) {
         Option::Some(catalog) => catalog,
         Option::None => {
             stage2_heap_reset(base);
@@ -1184,6 +1330,32 @@ fn compact_sugar_catalog(
     kept
 }
 
+// The generated modules among `records`, the overlays that mount them, as the
+// compiler's loader takes them.
+fn generated_modules(in records: Slice[u8]) -> Option[ChunkSeq[GeneratedModule]] {
+    let width = GENERATED_OVERLAY_PREFIX.len();
+    let mut modules = ChunkSeq::new[GeneratedModule]();
+    for overlay in source_overlays(in records) {
+        let path = overlay.path.as_slice();
+        if path.len() <= width {
+            return Option::None;
+        }
+        let name = String::from_utf8(in path[width..path.len()])?;
+        let source = String::from_utf8(in overlay.text.as_slice())?;
+        // The steps' effect bounds are checked before the modules are handed
+        // to lint, which lowers them like any source.
+        modules.push(
+            sink GeneratedModule {
+                path: name,
+                source,
+                step_effects: String::new(),
+                package_ceiling: String::new(),
+            },
+        );
+    }
+    Option::Some(modules)
+}
+
 pub fn compiler_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -1192,6 +1364,7 @@ pub fn compiler_paths(
     capacity: u64,
     fix: bool,
     in checked_sessions: Slice[HostSession],
+    in generated: Slice[u8],
     inout error: ChunkSeq[u8],
 ) -> Option[CompilerGraph] eff [Ffi[StdFs]] {
     let mut os = match source_os(!target.is_empty(), in target) {
@@ -1206,10 +1379,16 @@ pub fn compiler_paths(
     let sugar_catalog = if fix {
         ChunkSeq::new[LintPackageSugarCatalog]()
     } else {
-        compact_sugar_catalog(in root, in target, windows)
+        compact_sugar_catalog(in root, in target, windows, in generated)
     };
     let mut discovered = lint_discovery(in root, in os.as_slice(), in target);
-    let encoded = match load_lint_graph_compact(in root, in os.as_slice(), in discovered) {
+    let loaded = if generated.is_empty() {
+        load_lint_graph_compact(in root, in os.as_slice(), in discovered)
+    } else {
+        let modules = generated_modules(in generated)?;
+        load_lint_graph_generated(in root, in os.as_slice(), in discovered, in modules)
+    };
+    let encoded = match loaded {
         Option::Some(bytes) => bytes,
         Option::None => return Option::None,
     };

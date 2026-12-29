@@ -171,16 +171,220 @@ fn replay(in function: Str, least: u64) -> bool {
     all_match && seen >= least
 }
 
-// The exit status of a replay that found a mismatch.
+// ---------------------------------------------------------------------------
+// The particle gradients against central finite differences of the forward run:
+// three touching particles over the ground, joined in a chain.
+
+const PARTICLES: u64 = 3;
+const LINKS: u64 = 2;
+// A vector's components, the float at which a particle's velocity starts, the
+// floats of one link and the one that is its compliance.
+const AXES: u64 = 3;
+const VELOCITY_AT: u64 = 3;
+const LINK_FLOATS: u64 = 2;
+const LINK_COMPLIANCE_AT: u64 = 1;
+const PARTICLE_FLOATS: u64 = 7;
+// The floats before the particles: the tick, gravity, margin and ground.
+const SCENE_FLOATS: u64 = 6;
+const POSITION_AND_VELOCITY: u64 = 6;
+// `FLAG_CONTACTS`, `FLAG_GROUND` and `FLAG_GRADIENTS` of the scene words.
+const FORWARD_FLAGS: u64 = 3;
+const GRADIENT_FLAGS: u64 = 11;
+const STATUS_WORDS: u64 = 4;
+// Small, since a compliance enters the step divided by the substep squared.
+const STEP: f64 = 0.00000001;
+const TOLERANCE: f64 = 0.0001;
+
+fn scene_floats() -> ChunkSeq[f64] {
+    let mut r#out = ChunkSeq::new[f64]();
+    for x in [
+        0.016666666666666666,
+        0.0,
+        -9.81,
+        0.0,
+        0.01,
+        0.0,
+        // Position, velocity and inverse mass of each particle.
+        0.0,
+        0.6,
+        0.0,
+        0.2,
+        0.0,
+        0.1,
+        1.0,
+        0.9,
+        0.55,
+        0.05,
+        0.0,
+        -0.3,
+        0.0,
+        0.5,
+        1.7,
+        0.7,
+        0.0,
+        -0.2,
+        0.0,
+        0.0,
+        2.0,
+        // Rest length and compliance of each link.
+        1.0,
+        0.0001,
+        0.9,
+        0.0002,
+        // Radii, then contact compliances.
+        0.5,
+        0.5,
+        0.5,
+        0.0001,
+        0.0002,
+        0.0001,
+    ] {
+        r#out.push(x);
+    }
+    r#out
+}
+
+fn scene_words(flags: u64) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
+    // Substeps, ticks, particles, links, flags, the two seed counts, the two
+    // contact columns, then the linked pairs.
+    for x in [
+        4, 3, PARTICLES, LINKS, flags, PARTICLES, PARTICLES, PARTICLES, PARTICLES, 0, 1, 1, 2,
+    ] {
+        r#out.push(x);
+    }
+    r#out
+}
+
+// The loss weight of output `i`: different for every component.
+fn seed(i: u64) -> f64 {
+    0.25 + 0.125 * nearest_f64(i)
+}
+
+fn seeds() -> ChunkSeq[f64] {
+    let mut r#out = ChunkSeq::new[f64]();
+    for i in 0..(PARTICLES *% POSITION_AND_VELOCITY) {
+        r#out.push(seed(i));
+    }
+    r#out
+}
+
+fn zeros(n: u64) -> ChunkSeq[f64] {
+    let mut r#out = ChunkSeq::new[f64]();
+    r#out.resize(n, 0.0);
+    r#out
+}
+
+// The loss of the forward run of `floats`.
+fn loss(in floats: Slice[f64]) -> Option[f64] {
+    let words = scene_words(FORWARD_FLAGS);
+    let weights = seeds();
+    let mut column = zeros(PARTICLES *% POSITION_AND_VELOCITY);
+    let mut status = ChunkSeq::new[u64]();
+    status.resize(STATUS_WORDS, 0);
+    let code = diff_particle_run(
+        in floats,
+        in words.as_slice(),
+        in weights.as_slice(),
+        inout column.as_slice_mut(),
+        inout status.as_slice_mut(),
+    );
+    if code != 0 {
+        return Option::None;
+    }
+    let mut total = 0.0;
+    for i in 0..(PARTICLES *% POSITION_AND_VELOCITY) {
+        total = total + seed(i) * column.try_get(i).unwrap_or(0.0);
+    }
+    Option::Some(total)
+}
+
+// Whether the derivative of the loss in input `at` is `gradient`.
+fn slope_agrees(at: u64, gradient: f64) -> bool {
+    let mut above = scene_floats();
+    let mut below = scene_floats();
+    let x = above.try_get(at).unwrap_or(0.0);
+    let _ = above.try_set(at, x + STEP);
+    let _ = below.try_set(at, x - STEP);
+    match (loss(in above.as_slice()), loss(in below.as_slice())) {
+        (Option::Some(high), Option::Some(low)) => {
+            let slope = (high - low) / (2.0 * STEP);
+            let size = if gradient < 0.0 { -gradient } else { gradient };
+            let off = if slope < gradient {
+                gradient - slope
+            } else {
+                slope - gradient
+            };
+            off <= TOLERANCE * (1.0 + size)
+        }
+        _ => false,
+    }
+}
+
+fn gradients_match_finite_differences() -> bool {
+    let floats = scene_floats();
+    let words = scene_words(GRADIENT_FLAGS);
+    let weights = seeds();
+    let results = PARTICLES *% POSITION_AND_VELOCITY;
+    // The loss, then its gradients in the positions, velocities, compliances,
+    // radii and contact compliances.
+    let size = 2 *% results +% 1 +% LINKS +% 2 *% PARTICLES;
+    let mut column = zeros(size);
+    let mut status = ChunkSeq::new[u64]();
+    status.resize(STATUS_WORDS, 0);
+    let code = diff_particle_run(
+        in floats.as_slice(),
+        in words.as_slice(),
+        in weights.as_slice(),
+        inout column.as_slice_mut(),
+        inout status.as_slice_mut(),
+    );
+    if code != 0 {
+        return false;
+    }
+    let velocities = results +% 1 +% AXES *% PARTICLES;
+    let compliances = velocities +% AXES *% PARTICLES;
+    let radii = compliances +% LINKS;
+    let links_at = SCENE_FLOATS +% PARTICLES *% PARTICLE_FLOATS;
+    let radii_at = links_at +% LINK_FLOATS *% LINKS;
+    let mut all = true;
+    for i in 0..PARTICLES {
+        let particle = SCENE_FLOATS +% i *% PARTICLE_FLOATS;
+        for k in 0..AXES {
+            let lane = AXES *% i +% k;
+            let position = column.try_get(results +% 1 +% lane).unwrap_or(0.0);
+            let velocity = column.try_get(velocities +% lane).unwrap_or(0.0);
+            all = all
+                && slope_agrees(particle +% k, position)
+                && slope_agrees(particle +% VELOCITY_AT +% k, velocity);
+        }
+        let radius = column.try_get(radii +% i).unwrap_or(0.0);
+        let softness = column.try_get(radii +% PARTICLES +% i).unwrap_or(0.0);
+        all = all
+            && slope_agrees(radii_at +% i, radius)
+            && slope_agrees(radii_at +% PARTICLES +% i, softness);
+    }
+    for c in 0..LINKS {
+        let compliance = column.try_get(compliances +% c).unwrap_or(0.0);
+        all = all && slope_agrees(links_at +% LINK_FLOATS *% c +% LINK_COMPLIANCE_AT, compliance);
+    }
+    all
+}
+
+// The exit status of a replay that found a mismatch, and of a gradient that
+// disagrees with the forward run.
 const EXIT_MISMATCH: u64 = 1;
+const EXIT_GRADIENT: u64 = 2;
 
 pub fn main() -> u64 {
     let simulated = replay(in FN_RIGID_SIMULATE, LEAST_RIGID_SIMULATE);
     let gradients = replay(in FN_RIGID_GRADIENTS, LEAST_RIGID_GRADIENTS);
     let particles = replay(in FN_PARTICLE_RUN, LEAST_PARTICLE_RUN);
-    if simulated && gradients && particles {
-        0
-    } else {
+    if !(simulated && gradients && particles) {
         EXIT_MISMATCH
+    } else if !gradients_match_finite_differences() {
+        EXIT_GRADIENT
+    } else {
+        0
     }
 }

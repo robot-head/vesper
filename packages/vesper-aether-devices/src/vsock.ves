@@ -2,6 +2,7 @@
 // received until the host takes them, and the queue loops.
 use @vesper/aether-transport::{DeviceFault, MmioError, QueueIo, VirtioDevice};
 use @vesper/aether-vsock::{
+    VSOCK_ACT_CLOSING,
     VSOCK_ACT_FULL,
     VSOCK_ACT_MESSAGE,
     VSOCK_ACT_MESSAGE_EOR,
@@ -10,6 +11,7 @@ use @vesper/aether-vsock::{
     VSOCK_ACT_STREAM,
     VSOCK_CONN_CONNECTED,
     VSOCK_CONN_CONNECTING,
+    VSOCK_CONN_NONE,
     VSOCK_E_NOT_CONNECTED,
     VSOCK_E_NO_SUCH_CONNECTION,
     VSOCK_E_OK,
@@ -167,6 +169,8 @@ pub struct VsockDevice {
     // Buffers reused between chains.
     request: ChunkSeq[u8],
     response: ChunkSeq[u8],
+    // The transmit queue was left with packets because the replies were full.
+    transmit_stopped: bool,
 }
 
 // A device for the guest at `guest_cid`. CIDs 0, 1, 2 and `u32::MAX` are
@@ -184,6 +188,7 @@ pub fn vsock_device(guest_cid: u64) -> Result[VsockDevice, VsockError] {
             slots: ChunkSeq::new[SlotBytes](),
             request: ChunkSeq::new[u8](),
             response,
+            transmit_stopped: false,
         },
     )
 }
@@ -295,7 +300,25 @@ fn typed_slot(in state: VsockState, key: VsockConnKey, kind: u16) -> Result[u64,
     Result::Ok(found & VSOCK_HALF_MASK)
 }
 
-// Takes everything the guest sent on stream `key` and returns its credit.
+// Forgets the bytes of a slot whose connection ended with the host's last read
+// of it.
+fn drop_if_ended(
+    in state: VsockState,
+    inout slots: ChunkSeq[SlotBytes],
+    key: VsockConnKey,
+    slot: u64,
+) {
+    if vsock_connection_state(in state, key.guest_port, key.host_port) != VSOCK_CONN_NONE {
+        return;
+    }
+    match slots.try_get_mut(slot) {
+        Option::Some(bytes) => bytes.clear(),
+        Option::None => {},
+    }
+}
+
+// Takes everything the guest sent on stream `key` and returns its credit. A
+// connection the guest closed ends with this.
 pub fn vsock_device_recv(
     inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
@@ -310,11 +333,12 @@ pub fn vsock_device_recv(
         Option::None => ChunkSeq::new[u8](),
     };
     vsock_forwarded(inout d.state, key.guest_port, key.host_port, slot, data.len(), false);
+    drop_if_ended(in d.state, inout d.slots, key, slot);
     Result::Ok(data)
 }
 
 // The oldest complete message the guest sent on seqpacket `key`, returning
-// its bytes as credit.
+// its bytes as credit. A connection the guest closed ends with its last one.
 pub fn vsock_device_recv_message(
     inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
@@ -338,6 +362,7 @@ pub fn vsock_device_recv_message(
                 message.data.len(),
                 true,
             );
+            drop_if_ended(in d.state, inout d.slots, key, slot);
             Result::Ok(Option::Some(message))
         },
         Option::None => Result::Ok(Option::None),
@@ -369,12 +394,18 @@ pub fn vsock_device_send(
     }
 }
 
-// Shuts both directions down; the guest answers with a reset.
+// Shuts both directions down; the guest answers with a reset. A connection the
+// guest has already closed ends at once, and what it sent is dropped.
 pub fn vsock_device_shutdown(
-    inout d.{state}: VsockDevice,
+    inout d.{slots, state}: VsockDevice,
     key: VsockConnKey,
 ) -> Result[(), VsockError] {
-    result_of(vsock_shutdown(inout d.state, key.guest_port, key.host_port))
+    let found = vsock_lookup(in d.state, key.guest_port, key.host_port);
+    let code = vsock_shutdown(inout d.state, key.guest_port, key.host_port);
+    if let Option::Some(connection) = found {
+        drop_if_ended(in d.state, inout d.slots, key, connection & VSOCK_HALF_MASK);
+    }
+    result_of(code)
 }
 
 // After a snapshot restore or fork: drops every connection and waiting packet
@@ -421,6 +452,8 @@ fn guest_packet(
             } else if action == VSOCK_ACT_MESSAGE || action == VSOCK_ACT_MESSAGE_EOR {
                 kept.partial.extend(in bytes[header..bytes.len()]);
                 kept.finish_message(action == VSOCK_ACT_MESSAGE_EOR);
+            } else if action == VSOCK_ACT_CLOSING {
+                kept.partial.truncate(0);
             } else {
                 kept.clear();
             }
@@ -431,13 +464,14 @@ fn guest_packet(
 }
 
 impl VsockDevice {
-    fn transmit(
-        inout self.{request, response, slots, state},
+    pub fn transmit(
+        inout self.{request, response, slots, state, transmit_stopped},
         inout io: QueueIo,
         in table: Slice[u64],
         inout memory: Slice[u8],
     ) -> Result[(), DeviceFault] {
         if vsock_outbox_len(in self.state) >= VSOCK_OUTBOX_LIMIT {
+            self.transmit_stopped = true;
             return Result::Ok(());
         }
         loop {
@@ -458,13 +492,14 @@ impl VsockDevice {
                 Result::Err(fault) => return Result::Err(fault),
             }
             if full {
+                self.transmit_stopped = true;
                 break;
             }
         }
         Result::Ok(())
     }
 
-    fn receive(
+    pub fn receive(
         inout self.{response, state},
         inout io: QueueIo,
         in table: Slice[u64],
@@ -497,7 +532,7 @@ impl VsockDevice {
         Result::Ok(())
     }
 
-    fn events(
+    pub fn events(
         inout self.{state},
         inout io: QueueIo,
         in table: Slice[u64],
@@ -564,10 +599,20 @@ impl VirtioDevice for VsockDevice {
     fn reset(inout self) {
         vsock_reset(inout self.state);
         self.slots = ChunkSeq::new[SlotBytes]();
+        self.transmit_stopped = false;
     }
 
     fn take_config_change(inout self) -> bool {
         false
+    }
+
+    // Delivering replies makes room for the packets the transmit queue holds.
+    fn take_resumed(inout self) -> Option[u32] {
+        if self.transmit_stopped && vsock_outbox_len(in self.state) < VSOCK_OUTBOX_LIMIT {
+            self.transmit_stopped = false;
+            return Option::Some(widen_u32(VSOCK_TX_QUEUE));
+        }
+        Option::None
     }
 
     fn process(

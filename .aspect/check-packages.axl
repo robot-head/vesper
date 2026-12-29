@@ -1,0 +1,112 @@
+"""`vesper check` every package under `packages/`.
+
+A change to the checker or to one package can stop another package from
+checking, and a package that no test builds does not show it.
+
+A package that depends on the compiler's front end is left out: checking one
+takes minutes and several gigabytes.
+"""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "command", "memory_capped_workers", "root_path", "run_pool_spooled")
+
+_FRONT_END = "packages/vesper-ast"
+# Packages that `vesper check` refuses by design, with the reason.
+_SKIPPED = {
+    "packages/vesper-compiler": "its sources are compiled as one unit (.aspect/compiler-corpus-witness.axl), not as a package",
+    "packages/vesper-pulse/kqueue": "it imports items @vesper/pulse has only for macOS, and check takes no target",
+}
+_MANIFEST = "Loom.toml"
+_PACKAGE_HEADER = "[package]"
+_DEPENDENCY_TABLE = "[dependencies"
+_DEPENDENCY_PATH = "path = \""
+_MIB_PER_CHECK = 3072
+_RESERVED_MIB = 2048
+_TIME_LIMIT_SECONDS = 600
+
+def _join(directory: str, relative: str) -> str:
+    parts = directory.split("/")
+    for part in relative.split("/"):
+        if part == "..":
+            parts.pop()
+        elif part and part != ".":
+            parts.append(part)
+    return "/".join(parts)
+
+def _dependencies(manifest: str, directory: str) -> list[str]:
+    found = []
+    inside = False
+    for line in manifest.splitlines():
+        text = line.strip()
+        if text.startswith("["):
+            inside = text.startswith(_DEPENDENCY_TABLE)
+        elif inside and not text.startswith("#"):
+            path = text.partition(_DEPENDENCY_PATH)[2].partition("\"")[0]
+            if path:
+                found.append(_join(directory, path))
+    return found
+
+def _uses_front_end(dependencies: dict) -> dict:
+    """The packages that are the front end or depend on it, however indirectly."""
+    uses = {_FRONT_END: True}
+    for _ in range(len(dependencies)):
+        added = [
+            package
+            for package, needed in dependencies.items()
+            if package not in uses and any([d in uses for d in needed])
+        ]
+        if not added:
+            break
+        for package in added:
+            uses[package] = True
+    return uses
+
+def _check_packages(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    compiler = root_path(ctx.std.env.current_dir(), ctx.args.compiler) if ctx.args.compiler else executable(ctx, root, VESPER)
+    listed = capture(ctx, "git", ["ls-files", "-z", "--", "packages/*" + _MANIFEST], root)
+    dependencies = {}
+    for path in listed.split("\x00"):
+        if not path:
+            continue
+        directory = path.removesuffix("/" + _MANIFEST)
+        manifest = ctx.std.fs.read_to_string(root + "/" + path)
+        if _PACKAGE_HEADER in manifest.splitlines():
+            dependencies[directory] = _dependencies(manifest, directory)
+    stale = [package for package in _SKIPPED if package not in dependencies]
+    if stale:
+        ctx.std.io.stderr.write("check-packages skips packages that do not exist: %s\n" % ", ".join(stale))
+        return 1
+    uses = _uses_front_end(dependencies)
+    packages = [p for p in sorted(dependencies.keys()) if p not in uses and p not in _SKIPPED]
+    results = run_pool_spooled(
+        ctx,
+        packages,
+        memory_capped_workers(ctx, root, _MIB_PER_CHECK, _RESERVED_MIB),
+        lambda _, package: command(ctx, compiler, ["check", package, "--json"], root),
+        time_limit_seconds = _TIME_LIMIT_SECONDS,
+    )
+    failed = 0
+    for package, result in zip(packages, results):
+        if result.status.success and not result.timed_out:
+            continue
+        failed += 1
+        ctx.std.io.stderr.write("vesper check %s failed:\n%s%s\n" % (package, result.stdout, result.stderr))
+    if failed:
+        ctx.std.io.stderr.write("%d of %d packages do not check\n" % (failed, len(packages)))
+        return 1
+    ctx.std.io.stdout.write("%d packages check; %d that contain the compiler's front end were not checked\n" % (
+        len(packages),
+        len([p for p in dependencies if p in uses]),
+    ))
+    return 0
+
+check_packages = task(
+    kind = "check-packages",
+    group = ["ci"],
+    summary = "Run `vesper check` on every package under packages/",
+    implementation = _check_packages,
+    args = {
+        "compiler": args.string(default = "", description = "A `vesper` to use in place of building //:vesper_shipped."),
+    },
+)

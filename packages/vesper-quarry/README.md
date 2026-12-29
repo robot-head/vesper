@@ -153,8 +153,10 @@ with the other conjuncts as a residual; without one it is a nested loop. Chains
 of three or more inner joins are reordered by estimated result size and their
 result is put back into written order.
 
-Rows, their order, column definitions, errors and the `work` counter equal the
-row executor's. `vexecute` also answers the aggregates `COUNT(*)`, `COUNT`,
+Rows, their order, column definitions and the errors a statement or its data
+raise equal the row executor's. The `work` counter and the intermediate row and
+byte limits are each executor's own: the two count what they themselves do, so a
+query near a limit can fail on one and be answered by the other. `vexecute` also answers the aggregates `COUNT(*)`, `COUNT`,
 `SUM`, `MIN` and `MAX` over a query's output columns; SQL has no aggregate
 syntax. `src/vector.ves` also holds the layout kernels of 16-row tiled output
 (§35.3).

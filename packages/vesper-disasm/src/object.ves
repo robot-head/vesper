@@ -48,6 +48,10 @@ const ELF_ST_VALUE: u64 = 8;
 const ELF_ST_SIZE: u64 = 0x10;
 const ELF_TYPE_MASK: u64 = 0xf;
 const ELF_TYPE_FUNC: u64 = 2;
+const ELF_TYPE_OBJECT: u64 = 1;
+const ELF_BINDING_MASK: u64 = 0xf0;
+const ELF_GLOBAL: u64 = 0x10;
+const ELF_WEAK: u64 = 0x20;
 // Section indexes from this one up are reserved (undefined is 0).
 const ELF_RESERVED_SECTIONS: u64 = 0xff00;
 
@@ -81,6 +85,8 @@ const MACHO_N_VALUE: u64 = 8;
 const MACHO_STAB_MASK: u64 = 0xe0;
 const MACHO_TYPE_MASK: u64 = 0x0e;
 const MACHO_TYPE_SECTION: u64 = 0x0e;
+const MACHO_EXTERNAL: u64 = 1;
+const MACHO_PREFIX: u8 = b'_';
 // Sections number from 1; a one-byte section number reaches 255.
 const MACHO_MAX_SECTIONS: u64 = 0xff;
 
@@ -105,6 +111,8 @@ const COFF_SYMBOL_SECTION: u64 = 0xc;
 const COFF_SYMBOL_TYPE: u64 = 0xe;
 const COFF_SYMBOL_AUX: u64 = 0x11;
 const COFF_TYPE_FUNCTION: u64 = 0x20;
+const COFF_STORAGE_CLASS: u64 = 0x10;
+const COFF_EXTERNAL: u64 = 2;
 const ELF_HEADER_BYTES: u64 = 0x40;
 const ELF_SH_MIN_BYTES: u64 = 0x40;
 const ELF_SYM_MIN_BYTES: u64 = 0x18;
@@ -161,17 +169,78 @@ fn push_row(
 
 // The functions of `object`, as rows of `OBJECT_FIELDS` words.
 pub fn object_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
-    if read(in object, 0, 4) == ELF_MAGIC {
-        return elf_functions(in object);
+    object_symbols(in object, Symbols::ObjectFunctions)
+}
+
+pub copy enum Symbols {
+    ObjectFunctions,
+    ObjectExportedCode,
+    ObjectExportedData,
+    ObjectLocalData,
+}
+
+pub copy enum ObjectFormat {
+    Elf64,
+    MachO64,
+    Coff,
+    Unrecognized,
+}
+
+pub const OBJECT_PREFIX_BYTES: u64 = 4;
+const MACHINE_BYTES: u64 = 2;
+
+// The first bytes select a reader. The reader checks the full header
+// and section and symbol tables before returning any definitions.
+pub fn object_format(in prefix: Slice[u8]) -> ObjectFormat {
+    let magic = read(in prefix, 0, OBJECT_PREFIX_BYTES);
+    if magic == ELF_MAGIC {
+        return ObjectFormat::Elf64;
     }
-    if read(in object, 0, 4) == MACHO_MAGIC {
-        return macho_functions(in object);
+    if magic == MACHO_MAGIC {
+        return ObjectFormat::MachO64;
     }
-    let machine = read(in object, 0, 2);
+    let machine = read(in prefix, 0, MACHINE_BYTES);
     if machine == COFF_MACHINE_AMD64 || machine == COFF_MACHINE_ARM64 {
-        return coff_functions(in object);
+        return ObjectFormat::Coff;
     }
-    ChunkSeq::new[u64]()
+    ObjectFormat::Unrecognized
+}
+
+fn selected(selection: Symbols, code: bool, external: bool) -> bool {
+    match selection {
+        Symbols::ObjectFunctions => code,
+        Symbols::ObjectExportedCode => code && external,
+        Symbols::ObjectExportedData => !code && external,
+        Symbols::ObjectLocalData => !code && !external,
+    }
+}
+
+// Match the link name before the target's C symbol decoration.
+pub fn symbol_named(
+    in object: Slice[u8],
+    in rows: Slice[u64],
+    row: u64,
+    in name: Slice[u8],
+) -> bool {
+    let mut start = object_field(in rows, row, OBJECT_NAME_START);
+    let end = object_field(in rows, row, OBJECT_NAME_END);
+    if object_format(in object) == ObjectFormat::MachO64
+        && object.try_get(start) == Option::Some(MACHO_PREFIX)
+    {
+        start = start +% 1;
+    }
+    start <= end && end <= object.len() && object[start..end].eq(in name)
+}
+
+// Export checks need both the link-visible definitions and local data.
+// Only listing a function needs to search for the next code symbol.
+pub fn object_symbols(in object: Slice[u8], selection: Symbols) -> ChunkSeq[u64] {
+    match object_format(in object) {
+        ObjectFormat::Elf64 => elf_symbols(in object, selection),
+        ObjectFormat::MachO64 => macho_symbols(in object, selection),
+        ObjectFormat::Coff => coff_symbols(in object, selection),
+        ObjectFormat::Unrecognized => ChunkSeq::new[u64](),
+    }
 }
 
 // The word in `column` of function `row`.
@@ -179,7 +248,7 @@ pub fn object_field(in rows: Slice[u64], row: u64, column: u64) -> u64 {
     rows.try_get((row *% OBJECT_FIELDS) +% column).unwrap_or(0)
 }
 
-fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
+fn elf_symbols(in object: Slice[u8], selection: Symbols) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
     if size < ELF_HEADER_BYTES
@@ -188,7 +257,7 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     {
         return rows;
     }
-    let machine = read(in object, ELF_MACHINE, 2);
+    let machine = read(in object, ELF_MACHINE, MACHINE_BYTES);
     let arch = if machine == ELF_MACHINE_X86_64 {
         ARCH_X86_64
     } else if machine == ELF_MACHINE_AARCH64 {
@@ -227,7 +296,12 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         let symbols = table_size / symbol_bytes;
         for k in 0..symbols {
             let symbol = table +% (k *% symbol_bytes);
-            if (read(in object, symbol +% ELF_ST_INFO, 1) & ELF_TYPE_MASK) != ELF_TYPE_FUNC {
+            let info = read(in object, symbol +% ELF_ST_INFO, 1);
+            let code = (info & ELF_TYPE_MASK) == ELF_TYPE_FUNC;
+            let binding = info & ELF_BINDING_MASK;
+            if (!code && (info & ELF_TYPE_MASK) != ELF_TYPE_OBJECT)
+                || !selected(selection, code, binding == ELF_GLOBAL || binding == ELF_WEAK)
+            {
                 continue;
             }
             let index = read(in object, symbol +% ELF_ST_SHNDX, 2);
@@ -263,7 +337,7 @@ fn elf_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     rows
 }
 
-fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
+fn macho_symbols(in object: Slice[u8], selection: Symbols) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
     if size < MACHO_HEADER_BYTES {
@@ -327,7 +401,8 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
             continue;
         }
         let header = rows.try_get(number -% 1).unwrap_or(0);
-        if (read(in object, header +% MACHO_SECTION_FLAGS, 4) & MACHO_CODE_FLAGS) == 0 {
+        let code = (read(in object, header +% MACHO_SECTION_FLAGS, 4) & MACHO_CODE_FLAGS) != 0;
+        if !selected(selection, code, (kind & MACHO_EXTERNAL) != 0) {
             continue;
         }
         let address = read(in object, header +% MACHO_SECTION_ADDRESS, 8);
@@ -339,7 +414,12 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         let value = read(in object, symbol +% MACHO_N_VALUE, 8);
         // The code runs to the next symbol in the section.
         let mut next = section_end;
-        for j in 0..symbol_count {
+        let scan = if selection == Symbols::ObjectFunctions {
+            symbol_count
+        } else {
+            0
+        };
+        for j in 0..scan {
             let other = symbol_table +% (j *% MACHO_NLIST_BYTES);
             let other_value = read(in object, other +% MACHO_N_VALUE, 8);
             if read(in object, other +% MACHO_N_SECT, 1) == number
@@ -377,13 +457,13 @@ fn macho_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
     rows
 }
 
-fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
+fn coff_symbols(in object: Slice[u8], selection: Symbols) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
     let size = object.len();
     if size < COFF_HEADER_BYTES {
         return rows;
     }
-    let arch = if read(in object, 0, 2) == COFF_MACHINE_AMD64 {
+    let arch = if read(in object, 0, MACHINE_BYTES) == COFF_MACHINE_AMD64 {
         ARCH_X86_64
     } else {
         ARCH_AARCH64
@@ -404,15 +484,22 @@ fn coff_functions(in object: Slice[u8]) -> ChunkSeq[u64] {
         let aux = read(in object, symbol +% COFF_SYMBOL_AUX, 1);
         let number = read(in object, symbol +% COFF_SYMBOL_SECTION, 2);
         let function = read(in object, symbol +% COFF_SYMBOL_TYPE, 2) == COFF_TYPE_FUNCTION;
-        if function && number != 0 && number <= section_count {
+        let external = read(in object, symbol +% COFF_STORAGE_CLASS, 1) == COFF_EXTERNAL;
+        if selected(selection, function, external) && number != 0 && number <= section_count {
             let header = sections +% ((number -% 1) *% COFF_SECTION_BYTES);
-            if (read(in object, header +% COFF_SECTION_FLAGS, 4) & COFF_CODE) != 0 {
+            let code = (read(in object, header +% COFF_SECTION_FLAGS, 4) & COFF_CODE) != 0;
+            if function == code {
                 let raw = read(in object, header +% COFF_SECTION_RAW_OFFSET, 4);
                 let raw_size = read(in object, header +% COFF_SECTION_RAW_SIZE, 4);
                 let value = read(in object, symbol +% COFF_SYMBOL_VALUE, 4);
                 // The code runs to the next symbol in the section.
                 let mut next = raw_size;
-                for j in 0..count {
+                let scan = if selection == Symbols::ObjectFunctions {
+                    count
+                } else {
+                    0
+                };
+                for j in 0..scan {
                     let other = table +% (j *% COFF_SYMBOL_BYTES);
                     let other_value = read(in object, other +% COFF_SYMBOL_VALUE, 4);
                     if read(in object, other +% COFF_SYMBOL_SECTION, 2) == number

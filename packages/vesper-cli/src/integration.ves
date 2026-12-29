@@ -1,8 +1,18 @@
 // Stage 2 owns subprocess effects. Consumer tests come back through the
 // ordinary test engine on a separate package with the runner's environment.
-use @vesper/cli-commands::{PrintFailed, arg, fail, join, print, print_panic, stdout_stream};
+use @vesper/cli-commands::{
+    PrintFailed,
+    arg,
+    fail,
+    join,
+    print,
+    print_failed,
+    stderr_stream,
+    stdout_stream,
+};
 use @vesper-std/env::{os, os_windows};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path_limit};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, kind_file, read_path_limit};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/toml::parse;
 use @vesper/cli-commands::tool::{locate, missing, run_tool};
 use @vesper/driver::{Args, args_count, args_new, args_push, eq};
@@ -14,8 +24,86 @@ const STRICT: Str = "--require-all-capabilities";
 const ENGINES: Str = "--engines";
 const DASH: u8 = 45;
 const MANIFEST_LIMIT: u64 = 1048576;
+const SUITE_LIMIT: u64 = 1048576;
+const SUITE_SUFFIX: Str = ".ves";
+// What a source that declares a test holds.
+const TEST_ATTRIBUTE: Str = "@test";
+const TEST_FUNCTION: Str = "fn test_";
+const TEST_BLOCK: Str = "test {";
+const CASE_ROW: Str = "@case";
+const DOT: u8 = 46;
+const SKIPPED_NOTE: Str = "vesper: note: the suites in tests/ did not run; `vesper test PROJECT` with no other option runs them\n";
 const USAGE: Str = "Usage: vesper test --integration [--require-all-capabilities] [--engines unit|all] PROJECT\n";
 const INVALID: Str = "expected one Anvil project and optional --require-all-capabilities and --engines unit|all";
+
+fn holds(in text: Slice[u8], in part: Str) -> bool {
+    let want = part.as_bytes();
+    if want.len() > text.len() {
+        return false;
+    }
+    for start in 0..(text.len() -% want.len() +% 1) {
+        let mut at: u64 = 0;
+        while at < want.len() && text.try_get(start +% at) == want.try_get(at) {
+            at = at +% 1;
+        }
+        if at == want.len() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a source directly in `tests` declares a test: a suite only the
+// runner runs. Sources with none are fixtures of some other harness.
+fn has_suites(in tests: Slice[u8], windows: bool) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        let level = list_dir_path(in tests);
+        let suffix = SUITE_SUFFIX.as_bytes().len();
+        let mut found = false;
+        for i in 0..entry_count(in level) {
+            let name = level.bytes.as_slice()[entry_start(in level, i)..entry_end(in level, i)];
+            if entry_kind(in level, i) != kind_file()
+                || name.len() <= suffix
+                || name.try_get(0) == Option::Some(DOT)
+                || !holds(in name[(name.len() -% suffix)..name.len()], in SUITE_SUFFIX)
+            {
+                continue;
+            }
+            let path = join(in tests, in name, windows);
+            let text = read_path_limit(in path.as_slice(), SUITE_LIMIT);
+            if holds(in text.as_slice(), in TEST_ATTRIBUTE)
+                || holds(in text.as_slice(), in TEST_FUNCTION)
+                || holds(in text.as_slice(), in TEST_BLOCK)
+                || holds(in text.as_slice(), in CASE_ROW)
+            {
+                found = true;
+                break;
+            }
+        }
+        found
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    }
+}
+
+// Says that a run which an option keeps to the unit tests leaves the suites of
+// a project it names unrun.
+fn note_skipped_suites(in args: Args) eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
+    let windows = os() == os_windows();
+    for index in 1..args_count(in args) {
+        let word = arg(in args, index);
+        let manifest = join(in word.as_slice(), in "Loom.toml".as_bytes(), windows);
+        let tests = join(in word.as_slice(), in "tests".as_bytes(), windows);
+        if is_file_path(in manifest.as_slice())
+            && is_dir_path(in tests.as_slice())
+            && has_suites(in tests.as_slice(), windows)
+        {
+            print(stderr_stream(), in SKIPPED_NOTE.as_bytes());
+            return;
+        }
+    }
+}
 
 fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let windows = os() == os_windows();
@@ -28,7 +116,7 @@ fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs]] {
         return false;
     }
     let overlay = join(in tests.as_slice(), in "Anvil.toml".as_bytes(), windows);
-    if is_file_path(in overlay.as_slice()) {
+    if is_file_path(in overlay.as_slice()) || has_suites(in tests.as_slice(), windows) {
         return true;
     }
     // On read/parse failure let Anvil report the invalid project.
@@ -51,7 +139,14 @@ fn configured(in project: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 fn dispatch(in args: Args) -> Option[i64]
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost], Fail[PrintFailed]] {
+    eff [
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+        Ffi[RunHost],
+        Ffi[CodegenProgress],
+        Fail[PrintFailed]
+    ] {
     let mut tool = args_new();
     args_push(inout tool, in ANVIL.as_bytes());
     let mut explicit = false;
@@ -87,6 +182,7 @@ fn dispatch(in args: Args) -> Option[i64]
         } else if text.try_get(0) == Option::Some(DASH) {
             // Never reinterpret a filter, path or option value as a mode.
             if !explicit && !strict {
+                note_skipped_suites(in args);
                 return Option::None;
             }
             invalid = true;
@@ -111,30 +207,38 @@ fn dispatch(in args: Args) -> Option[i64]
     if !explicit && !strict && !configured(in project.as_slice()) {
         return Option::None;
     }
-    let binary = locate(in ANVIL.as_bytes());
-    if binary.is_empty() {
-        return Option::Some(missing(in ANVIL.as_bytes()));
-    }
+    // The unit tests and the suites both run, whichever of them fails.
+    let mut failed: Option[ChunkSeq[u8]] = Option::None;
     if !explicit && !strict {
         let units = before_integration(in project.as_slice());
-        if units.declined {
-            return Option::Some(fail(in "test: unsupported package unit tests".as_bytes()));
-        }
         print(stdout_stream(), in units.stdout.as_slice());
-        if !units.error.is_empty() {
-            return Option::Some(fail(in units.error.as_slice()));
+        if units.declined {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in "test: unsupported package unit tests".as_bytes());
+            failed = Option::Some(why);
+        } else if !units.error.is_empty() {
+            failed = Option::Some(units.error);
         }
     }
-    args_push(inout tool, in project.as_slice());
-    Option::Some(run_tool(in binary.as_slice(), in tool))
+    let binary = locate(in ANVIL.as_bytes());
+    let code = if binary.is_empty() {
+        missing(in ANVIL.as_bytes())
+    } else {
+        args_push(inout tool, in project.as_slice());
+        run_tool(in binary.as_slice(), in tool)
+    };
+    match failed {
+        Option::Some(why) => Option::Some(fail(in why.as_slice())),
+        Option::None => Option::Some(code),
+    }
 }
 
 pub fn integration(in args: Args) -> Option[i64]
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost], Ffi[CodegenProgress]] {
     handle Fail[PrintFailed] in {
         dispatch(in args)
     } with {
         return code => code,
-        raise(error, _) => Option::Some(print_panic(error)),
+        raise(error, _) => Option::Some(print_failed(error)),
     }
 }

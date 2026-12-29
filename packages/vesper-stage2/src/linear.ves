@@ -150,7 +150,7 @@ use self::linear_transfer::{
 use self::region_flow::builtin_region;
 use self::region_signatures::has_region;
 use self::traits::split_last_colon;
-use self::typecheck::{effect_with_label, find_eop};
+use self::typecheck::{PLACE_SECOND_ARG, REPLACE_OPERATION, effect_with_label, find_eop};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -212,11 +212,11 @@ const HALF_WORD_MASK: u64 = 4294967295;
 const PASS_UNRESOLVED: u8 = 255;
 // Deeper types are not searched for handles.
 const MAX_TYPE_DEPTH: u64 = 64;
-const POLL_FAILURE_OPERATION: Str = "raise";
+const RAISE_OPERATION: Str = "raise";
 // The failure types of partial operators (`world.partial_ops`) and checked
 // integer operators (`world.overflow_ops`).
-const RUNTIME_ERROR_NAME: Str = "RuntimeError";
-const ARITH_OVERFLOW_NAME: Str = "ArithOverflow";
+pub const RUNTIME_ERROR_NAME: Str = "RuntimeError";
+pub const ARITH_OVERFLOW_NAME: Str = "ArithOverflow";
 // The sequence operations that decide what `ChunkSeq::finish` may consume.
 const SEQ_NEW_OPERATION: Str = "ChunkSeq::new";
 const SEQ_WITH_CAPACITY_OPERATION: Str = "ChunkSeq::with_capacity";
@@ -260,7 +260,7 @@ pub enum LinearCode: _ {
     ResumeClause = 14,
     PushGeneratorLoan = 15,
     OpaquePushGeneratorLoan = 16,
-    BorrowedBox = 17,
+    BorrowedOwner = 17,
     ScopeAbort = 18,
     PropagationAbort = 19,
     Discarded = 20,
@@ -800,6 +800,11 @@ fn pop_to(inout lc: Lc, mark: u64) {
     lc.env.truncate(mark);
 }
 
+fn sequence_descriptor(in c: Ctx, ty: u32) -> bool {
+    ty != NONE32
+        && (c.types.name(ty) == c.world.k.tiled_seq || c.types.name(ty) == c.world.k.region_seq)
+}
+
 fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
     let strict_linear = strict_linear_resource(in c, inout lc, ty);
@@ -811,6 +816,9 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         && ty != NONE32
         && c.types.kind(ty) == TyKind::Named
         && c.types.name(ty) == c.world.k.box_;
+    // A returned or reassigned sequence transfers the descriptor. Track
+    // loans as well, so a borrowed descriptor cannot become an owner.
+    let sequence = sequence_descriptor(in c, ty);
     // A linear local with no later read has no suspension slot. Its
     // declaration still creates an ownership obligation in this poll.
     let generator_local = owned
@@ -818,7 +826,9 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         && c.names.has_prefix(name, in GENERATOR_LOCAL_SLOT_PREFIX.as_bytes());
     let mode = if owned && strict_linear {
         TyMode::Linear
-    } else if boxed && !(owned && is_linear(in c, in lc, ty)) {
+    } else if owned && ty != NONE32 && c.types.kind(ty) == TyKind::Fn {
+        c.types.node(ty).mode
+    } else if sequence || (boxed && !(owned && is_linear(in c, in lc, ty))) {
         TyMode::Affine
     } else if owned && (region || named_record || generator_local) {
         mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds)
@@ -1014,7 +1024,7 @@ fn use_name(inout lc: Lc, name: u32, moving: bool, e: Ex) {
         let code = if b.lent {
             LinearCode::BorrowedElement
         } else {
-            LinearCode::BorrowedBox
+            LinearCode::BorrowedOwner
         };
         report(inout lc, code, b);
         return;
@@ -2313,7 +2323,17 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
     {
         let second = right;
         let mut checked = take_vector[u32](inout c.types.work.ids);
-        if !resumptive_expression(inout c, in a, second, inout checked, 0, NONE32, NONE32, NONE32) {
+        if !resumptive_expression(
+            inout c,
+            in a,
+            second,
+            inout checked,
+            0,
+            NONE32,
+            NONE32,
+            NONE32,
+            NONE32,
+        ) {
             report_stream_control(inout lc, LinearCode::ScopeAbort, a.ex(second));
             return_vector[u32](inout c.types.work.ids, sink checked);
             return;
@@ -2666,7 +2686,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
                 {
                     report_stream_control(inout lc, LinearCode::Discarded, value_expr);
                 }
-                walk_flow(inout c, inout lc, in a, value, false, true);
+                // Discarding an owned sequence as a statement consumes
+                // its descriptor just as a wildcard binding does.
+                let discard = sequence_descriptor(in c, ty);
+                walk_flow(inout c, inout lc, in a, value, discard, true);
             }
         }
         walk_flow(inout c, inout lc, in a, e.b, moving, carry);
@@ -3022,22 +3045,27 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
     }
 }
 
-// The error type of the innermost enclosing `Fail` handler whose type is named
-// `error`, or NONE32: the failure then leaves the function.
+// The error type of this handler if it catches the primitive failure.
+pub fn handled_failure(in c: Ctx, in a: Ast, h: Hd, in error: Str) -> u32 {
+    if h.label == 0 && h.arg_ty_count == 1 && c.names.spells(h.eff_name, in FAIL_NAME.as_bytes()) {
+        let ty = n32(a.x(h.arg_ty_start));
+        if c.types.kind(ty) == TyKind::Named
+            && c.names.spells(c.types.name(ty), in error.as_bytes())
+        {
+            return ty;
+        }
+    }
+    NONE32
+}
+
 fn caught_error(in c: Ctx, in lc: Lc, in a: Ast, in error: Str) -> u32 {
-    let fail = c.names.lookup(in FAIL_NAME.as_bytes());
     let mut i = lc.catches.len();
     while i > 0 {
         i = i -% 1;
         if let Option::Some(frame) = lc.catches.try_get(i) {
-            let h = frame.handler;
-            if h.label == 0 && h.eff_name == fail && h.arg_ty_count == 1 {
-                let ty = n32(a.x(h.arg_ty_start));
-                if c.types.kind(ty) == TyKind::Named
-                    && c.names.spells(c.types.name(ty), in error.as_bytes())
-                {
-                    return ty;
-                }
+            let ty = handled_failure(in c, in a, frame.handler, in error);
+            if ty != NONE32 {
+                return ty;
             }
         }
     }
@@ -3214,7 +3242,7 @@ fn checked_generator_poll_handler(
     let failed = a.clause(inc(handler.return_clause));
     if returned.pattern_count == 1
         && failed.pattern_count == 2
-        && c.names.spells(failed.name, in POLL_FAILURE_OPERATION.as_bytes())
+        && c.names.spells(failed.name, in RAISE_OPERATION.as_bytes())
         && returns_clause_payload(in c.names, in a, returned, in RESULT_OK_CTOR)
         && returns_clause_payload(in c.names, in a, failed, in RESULT_ERROR_CTOR)
     {
@@ -3322,6 +3350,7 @@ fn transparent_resumption_handler(
         NONE32,
         NONE32,
         NONE32,
+        NONE32,
     ) {
         return_vector[u32](inout c.types.work.ids, sink checked);
         return false;
@@ -3377,7 +3406,17 @@ fn tail_resuming_body(inout c: Ctx, in a: Ast, clause: Cl, body: u64, resume: u6
     for i in 0..call.n {
         let arg = a.x(inc(add(call.b, i *% PAIR_WORDS)));
         if !stays_in_resume_argument(inout c, in a, arg, resume)
-            || !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32, NONE32)
+            || !resumptive_expression(
+                inout c,
+                in a,
+                arg,
+                inout checked,
+                0,
+                NONE32,
+                NONE32,
+                NONE32,
+                NONE32,
+            )
         {
             return_vector[u32](inout c.types.work.ids, sink checked);
             return false;
@@ -4009,7 +4048,7 @@ fn abort_constructor(in c: Ctx, in a: Ast, handler: Hd) -> (u64, u64) {
         return none;
     }
     let raises = a.clause(inc(handler.return_clause));
-    if !c.names.spells(raises.name, in POLL_FAILURE_OPERATION.as_bytes()) {
+    if !c.names.spells(raises.name, in RAISE_OPERATION.as_bytes()) {
         return none;
     }
     let completes = a.clause(handler.return_clause);
@@ -4131,7 +4170,7 @@ fn revive(inout lc: Lc, in c: Ctx, in a: Ast, reader: u64, pattern: u64) -> bool
 }
 
 // Whether expression `id` calls `Fail::raise`.
-fn raises(in c: Ctx, in a: Ast, id: u64) -> bool {
+pub fn raises(in c: Ctx, in a: Ast, id: u64) -> bool {
     let e = a.ex(id);
     if e.kind != X_CALL {
         return false;
@@ -4143,7 +4182,7 @@ fn raises(in c: Ctx, in a: Ast, id: u64) -> bool {
     let (effect, operation) = split_path(in c.names, n32(callee.a));
     effect != NONE32
         && c.names.spells(effect, in FAIL_NAME.as_bytes())
-        && c.names.spells(operation, in POLL_FAILURE_OPERATION.as_bytes())
+        && c.names.spells(operation, in RAISE_OPERATION.as_bytes())
 }
 
 fn forget_revivals(inout lc.{revivals}: Lc, reader: u64) {
@@ -4219,7 +4258,7 @@ fn record_call_effects(in c: Ctx, inout lc: Lc, in a: Ast, call: Ex, callee: Ex,
             let (effect, op) = split_path(in c.names, name);
             if call.n == 1
                 && c.names.spells(effect, in FAIL_NAME.as_bytes())
-                && c.names.spells(op, in POLL_FAILURE_OPERATION.as_bytes())
+                && c.names.spells(op, in RAISE_OPERATION.as_bytes())
             {
                 let value = a.ex(a.x(inc(call.b)));
                 check_failure_edge(in c, inout lc, in a, c.world.expr_type(value.s0, value.s1));
@@ -4268,7 +4307,7 @@ fn abortable_effect(in c: Ctx, effect: u32) -> bool {
 
 // Whether handler `h` is instantiated at exactly the type arguments of
 // request `effect`.
-fn same_effect_args(in c: Ctx, in a: Ast, h: Hd, effect: EffNode) -> bool {
+pub fn same_effect_args(in c: Ctx, in a: Ast, h: Hd, effect: EffNode) -> bool {
     if h.arg_ty_count != w(effect.n) {
         return false;
     }
@@ -4617,6 +4656,10 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         callee_params(in c, in a, name)
     };
     let constructs = range == NONE64 && name != NONE32 && is_constructor(in c, name);
+    let replace = range == NONE64
+        && name != NONE32
+        && callee.kind == X_NAME
+        && c.names.spells(name, in REPLACE_OPERATION.as_bytes());
     if name != NONE32 {
         check_finish(in c, inout lc, in a, e, name);
     }
@@ -4667,25 +4710,37 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             reserve_mutating_receiver(in c, inout lc, in a, e, callee);
         }
     } else if name == NONE32 {
+        // Invoking an owned affine callback consumes it. An `in` or
+        // `inout` callback remains available for subsequent calls.
         let take = value_call
-            && c.types.node(value_type).mode == TyMode::Linear
+            && c.types.node(value_type).mode != TyMode::Copy
             && owned_value(in lc, in a, e.a);
         walk(inout c, inout lc, in a, e.a, take);
     }
     for j in 0..e.n {
         let at = add(e.b, j *% PAIR_WORDS);
         let written = wrapping_u8(a.x(at));
+        let value = a.x(inc(at));
         let pass = if constructs {
             TyPass::Sink
         } else if value_call && j < c.types.arity(value_type) {
             c.types.param_pass(value_type, j)
+        } else if replace && j == PLACE_SECOND_ARG {
+            // The primitive has no declaration to supply the second mode.
+            // A Copy aggregate can remain borrowed until the exchange.
+            let new = a.ex(value);
+            let ty = c.world.expr_type(new.s0, new.s1);
+            if mode_of(in c.types, in c.names, in c.world, ty, in lc.bounds) == TyMode::Copy {
+                TyPass::In
+            } else {
+                TyPass::Sink
+            }
         } else if written == TyPass::In {
             // A bare argument and an `in` one read alike here.
             PASS_UNRESOLVED
         } else {
             written
         };
-        let value = a.x(inc(at));
         if i < param_count {
             if inline_constructor(in c, callee) {
                 let param = a.param(add(param_start, i));
@@ -4783,6 +4838,7 @@ fn generator_body_resumption(inout c: Ctx, in a: Ast, function: u32, operation: 
                 inout checked,
                 0,
                 row,
+                NONE32,
             );
             return_vector[u32](inout c.types.work.ids, sink checked);
             return resolved;
@@ -4933,7 +4989,7 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
 // needs a non-abortive signature and a check of the resolved transitive body.
 pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool {
     let mut checked = take_vector[u32](inout c.types.work.ids);
-    let resolved = resumptive_function(inout c, in a, decl, inout checked, 0, NONE32);
+    let resolved = resumptive_function(inout c, in a, decl, inout checked, 0, NONE32, NONE32);
     return_vector[u32](inout c.types.work.ids, sink checked);
     resolved
 }
@@ -4941,7 +4997,17 @@ pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool 
 fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
     let mut checked = take_vector[u32](inout c.types.work.ids);
     let resolved = decl.body != NONE64
-        && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row, NONE32);
+        && resumptive_expression(
+            inout c,
+            in a,
+            decl.body,
+            inout checked,
+            0,
+            failure,
+            row,
+            NONE32,
+            NONE32,
+        );
     return_vector[u32](inout c.types.work.ids, sink checked);
     resolved
 }
@@ -4953,9 +5019,10 @@ fn resumptive_function(
     inout checked: ChunkSeq[u32],
     depth: u64,
     handled_row: u32,
+    caught: u32,
 ) -> bool {
     if decl.body == NONE64
-        || (!resumptive_signature(inout c, in a, decl)
+        || (!resumptive_signature(inout c, in a, decl, caught)
             && !generator_effect_subset(in c, decl.effects, handled_row))
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
@@ -4976,6 +5043,7 @@ fn resumptive_function(
         NONE32,
         handled_row,
         decl.effects,
+        caught,
     )
 }
 
@@ -5017,11 +5085,14 @@ fn resumptive_import(
 }
 
 // Marker capabilities constrain code generation and have no operations
-// to perform. The body and every named callee still need verification.
+// to perform. `Fail[caught]` stops at a handler between the function and
+// the continuation. The body and every named callee still need
+// verification.
 fn resumptive_signature(
     inout c.{names, types, world.k.region}: Ctx,
     in a: Ast,
     owner: FnR,
+    caught: u32,
 ) -> bool {
     let row = owner.effects;
     if row == c.types.empty_row {
@@ -5037,6 +5108,14 @@ fn resumptive_signature(
     let mut text = take_vector[u8](inout c.types.work.bytes);
     for i in 0..w(effects.n) {
         let effect = c.types.effect_at(add(w(effects.a), i));
+        if caught != NONE32
+            && effect.label == 0
+            && effect.n == 1
+            && c.names.spells(effect.name, in FAIL_NAME.as_bytes())
+            && u32_at(in c.types.items, w(effect.a)) == caught
+        {
+            continue;
+        }
         let decl = a.effect_index(effect.name);
         if effect.label != 0 {
             // A lexical Region performs only linear operations. No
@@ -5164,23 +5243,43 @@ fn resumptive_expression(
     caught_failure: u32,
     handled_row: u32,
     ambient_row: u32,
+    caught: u32,
 ) -> bool {
     let e = a.ex(id);
     if e.kind == X_CLOSURE {
         return true;
     }
-    if e.kind == X_HANDLE
-        || e.kind == X_TRY
-        || c.world.is_partial(e.s0, e.s1)
-        || c.world.may_overflow(e.s0, e.s1)
+    if e.kind == X_HANDLE {
+        return resumptive_failure_handler(
+            inout c,
+            in a,
+            e,
+            inout checked,
+            depth,
+            caught_failure,
+            handled_row,
+            ambient_row,
+            caught,
+        );
+    }
+    // A `?` in a function the clause calls (`depth` past the clause) returns
+    // from that function: its signature has refused any failure that nothing
+    // catches. In the clause itself it leaves the continuation unresumed.
+    // A partial or overflowing operation abandons nothing where a handler
+    // around it takes its failure.
+    if (e.kind == X_TRY && depth == 0)
+        || (c.world.is_partial(e.s0, e.s1) && !catches(in c, caught, in RUNTIME_ERROR_NAME))
+        || (c.world.may_overflow(e.s0, e.s1) && !catches(in c, caught, in ARITH_OVERFLOW_NAME))
     {
         return false;
     }
     if e.kind == X_FOR && a.ex(e.b).kind != X_RANGE {
         // A user cursor's conversion and polling can abort implicitly. A
-        // builtin sequence's cannot: its loop is as total as its body.
+        // builtin sequence's or slice's cannot: its loop is as total as its
+        // body.
         let iter = a.ex(e.b);
-        if !is_seq_type(in c, c.world.expr_type(iter.s0, iter.s1)) {
+        let iter_ty = c.world.expr_type(iter.s0, iter.s1);
+        if !is_seq_type(in c, iter_ty) && !is_slice_type(in c, iter_ty) {
             return false;
         }
     }
@@ -5207,10 +5306,12 @@ fn resumptive_expression(
                     inout checked,
                     depth,
                     handled_row,
+                    caught,
                 ) {
                     return false;
                 }
             } else if !is_constructor(in c, name)
+                && !caught_raise(in c, in a, e, name, caught)
                 && !resumptive_import(inout c, in a, ambient_row, name, e.n)
                 && !direct_foreign_resumption(inout c, in a, name, e.n)
                 && !direct_generator_failure(in c, in a, e, name, caught_failure)
@@ -5233,6 +5334,7 @@ fn resumptive_expression(
                 caught_failure,
                 handled_row,
                 ambient_row,
+                caught,
             ) {
                 return_vector[u64](inout c.types.work.words, sink kids);
                 return false;
@@ -5243,13 +5345,85 @@ fn resumptive_expression(
     true
 }
 
+// A `handle Fail[E]` cannot abandon a continuation from outside it: what
+// its body raises stops there. Its body, which may raise `E`, and its
+// clauses need the same proof as any other expression.
+fn resumptive_failure_handler(
+    inout c: Ctx,
+    in a: Ast,
+    e: Ex,
+    inout checked: ChunkSeq[u32],
+    depth: u64,
+    caught_failure: u32,
+    handled_row: u32,
+    ambient_row: u32,
+    caught: u32,
+) -> bool {
+    let h = a.handler(e.a);
+    if h.label != 0
+        || h.has_state
+        || h.arg_ty_count != 1
+        || !c.names.spells(h.eff_name, in FAIL_NAME.as_bytes())
+        || !resumptive_expression(
+            inout c,
+            in a,
+            h.body,
+            inout checked,
+            depth,
+            caught_failure,
+            handled_row,
+            ambient_row,
+            n32(a.x(h.arg_ty_start)),
+        )
+    {
+        return false;
+    }
+    // The `return` clause, then one clause for each operation.
+    for j in 0..inc(h.op_count) {
+        if !resumptive_expression(
+            inout c,
+            in a,
+            a.clause(add(h.return_clause, j)).body,
+            inout checked,
+            depth,
+            caught_failure,
+            handled_row,
+            ambient_row,
+            caught,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the handled failure type `caught` is the one named `failure`.
+fn catches(in c: Ctx, caught: u32, in failure: Str) -> bool {
+    caught != NONE32 && c.names.spells(c.types.name(caught), in failure.as_bytes())
+}
+
+// Whether `call` of `name` raises what an enclosing handler catches.
+fn caught_raise(in c: Ctx, in a: Ast, call: Ex, name: u32, caught: u32) -> bool {
+    if caught == NONE32 || call.n != 1 {
+        return false;
+    }
+    let (effect, op) = split_path(in c.names, name);
+    if !c.names.spells(effect, in FAIL_NAME.as_bytes())
+        || !c.names.spells(op, in RAISE_OPERATION.as_bytes())
+    {
+        return false;
+    }
+    let value = a.ex(a.x(inc(call.b)));
+    c.world.expr_type(value.s0, value.s1) == caught
+}
+
 fn direct_generator_failure(in c: Ctx, in a: Ast, call: Ex, name: u32, error: u32) -> bool {
     if error == NONE32 || call.n != 1 {
         return false;
     }
     let (effect, op) = split_path(in c.names, name);
     if !c.names.spells(effect, in FAIL_NAME.as_bytes())
-        || !c.names.spells(op, in POLL_FAILURE_OPERATION.as_bytes())
+        || !c.names.spells(op, in RAISE_OPERATION.as_bytes())
     {
         return false;
     }
@@ -5441,6 +5615,7 @@ fn resumptive_callback(
                 argument.c,
                 inout checked,
                 0,
+                NONE32,
                 NONE32,
                 NONE32,
                 NONE32,
@@ -6987,6 +7162,21 @@ fn prepare_linear(
             }
         }
         if !guarded && !propagation_exits && !argument_loans {
+            for i in 0..a.pms.len() {
+                let p = a.param(i);
+                if p.pass == TyPass::Sink
+                    && c.types.kind(p.ty) == TyKind::Fn
+                    && c.types.node(p.ty).mode != TyMode::Copy
+                {
+                    return (has_linear_handler, true, false);
+                }
+            }
+            // Even a function with no calls can return a borrowed tile owner.
+            for i in 0..c.world.adts.len() {
+                if c.world.adt(n32(i)).tile != 0 {
+                    return (has_linear_handler, true, false);
+                }
+            }
             return (has_linear_handler, false, false);
         }
     }
@@ -7072,8 +7262,8 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "E0305: cannot move a linear field out of borrowed binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
-    } else if fault.code == LinearCode::BorrowedBox {
-        r#out.extend(in "E0305: cannot consume borrowed Box '".as_bytes());
+    } else if fault.code == LinearCode::BorrowedOwner {
+        r#out.extend(in "E0305: cannot consume borrowed binding '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::BorrowedElement {

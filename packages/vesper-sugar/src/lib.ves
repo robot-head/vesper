@@ -858,8 +858,8 @@ test {
         let text = rendered_text(in words);
         let places = places_at(in words);
         let origins = origins_at(in words);
-        word(in rendered(in pattern, in invocation, in "write(inout $p)").as_slice(), 0)
-            == STATUS_REFUSED
+        let writes = rendered(in pattern, in invocation, in "write(inout $p)");
+        word(in writes.as_slice(), 0) == STATUS_REFUSED
             && refuses_with(
                 in pattern,
                 in invocation,
@@ -942,15 +942,89 @@ test {
                 == STATUS_REFUSED
     }
 
+    // Whether the source expands after the sugar definition.
+    fn expands(in definition: Str, in source: Str) -> bool {
+        let mut text = String::new();
+        text.push_str(in definition);
+        text.push_str(in source);
+        word(in sugar_expand_words(in text.as_str(), 0, WORK).as_slice(), 0) == STATUS_FOUND
+    }
+
+    // The AST drops grouping parentheses, so a jump's value or a `?`
+    // operand in them must be rewritten with them.
+    fn test_scope_exits_keep_the_parentheses_around_their_values() -> bool {
+        let defer = "sugar defer:stmt { rule(defer $b:block $..r:scope)=>{{let exit=$..r; $b; exit.resume()}}} ";
+        expands(in defer, in "fn f(x:u64)->u64{defer {} if x==0{return (7);} x}")
+            && expands(in defer, in "fn f(x:u64)->u64{defer {} if x==0{return ((x));} x}")
+            && expands(in defer, in "fn f(x:u64)->u64{defer {} if x==0{return (x)+1;} x}")
+            && expands(in defer, in "fn f(x:u64)->u64{defer {} if x==0{return 1+(x);} x}")
+            && expands(in defer, in "fn f(x:u64)->u64{defer {} loop{break (x);}}")
+            && expands(
+                in defer,
+                in "fn f(x:Option[u64])->Option[u64]{defer {} let y=(x)?;Some(y)}",
+            )
+    }
+
+    // A `?` that returns from the function leaves through the cleanup, and a
+    // scope is refused where a raise would pass it or the source does not say
+    // where a `?` goes.
+    fn test_scope_cleanups_cover_early_returns_and_raises() -> bool {
+        let defer = "sugar defer:stmt { rule(defer $b:block $..r:scope)=>{{let exit=$..r; $b; exit.resume()}}} ";
+        let returns = "fn f(r:Result[u64,u64])->Result[u64,u64]{defer {} let x=r?;Result::Ok(x)}";
+        let required = "fn f(o:Option[u64])->Result[u64,u64]{defer {} let x=o !? (3);Result::Ok(x)}";
+        let raises = "fn f(r:Result[u64,u64])->u64 eff [Fail[u64]]{defer {} r?}";
+        let unclear = "fn f(r:Result[u64,u64])->Result[u64,bool] eff [Fail[u64]]{defer {} let x=r?;Result::Ok(x)}";
+        let raising = "fn f(g:fn()->u64 eff [Fail[u64]])->u64 eff [Fail[u64]]{defer {} g()}";
+        let quiet = "fn f(g:fn()->u64)->u64{defer {} g()}";
+        let bound = "fn f()->u64 eff [Fail[u64]]{let g=|v:u64|Fail::raise(v);defer {} g(1)}";
+        let aliased = "fn f()->u64 eff [Fail[u64]]{let g=|v:u64|v/0;let h=g;defer {} h(1)}";
+        let plain = "fn f()->u64 eff [Fail[u64]]{let g=|v:u64|v+%v;defer {} g(1)}";
+        let inside = "fn f()->u64 eff [Fail[u64]]{defer {} let g=|v:u64|Fail::raise(v);g(1)}";
+        expands(in defer, in returns)
+            && expands(in defer, in required)
+            && expands(in defer, in raises)
+            && !expands(in defer, in unclear)
+            && !expands(in defer, in raising)
+            && expands(in defer, in quiet)
+            && !expands(in defer, in bound)
+            && !expands(in defer, in aliased)
+            && expands(in defer, in plain)
+            && expands(in defer, in inside)
+    }
+
+    // A scope is accepted where nothing passes its cleanup: an `!?` whose
+    // fallback ends in `?`, a `?` handled inside a clause beside one that
+    // returns, and a plain local that hides a raising parameter.
+    fn test_scope_cleanups_accept_what_cannot_pass_them() -> bool {
+        let defer = "sugar defer:stmt { rule(defer $b:block $..r:scope)=>{{let exit=$..r; $b; exit.resume()}}} ";
+        let fallback = "fn f(o:Option[u64],r:Result[u64,u64])->Result[u64,u64]{defer {} let x=o !? r?;Result::Ok(x)}";
+        let clause = "fn f(a:Result[u64,u64],b:Result[u64,u64])->Result[u64,u64]{defer {} let y=handle Tick in {Tick::tick()} with {return v=>v,tick(k)=>k(handle Fail[u64] in {a?} with {return v=>v,raise(e,_)=>e,}),}; let x=b?;Result::Ok(x +% y)}";
+        let hidden = "fn f(g:fn()->u64 eff [Fail[u64]])->u64 eff [Fail[u64]]{let g=7u64;defer {} g}";
+        let renamed = "fn f(g:fn()->u64 eff [Fail[u64]])->u64 eff [Fail[u64]]{let g=g;defer {} g()}";
+        let discarded = "fn f()->u64 eff [Fail[u64]]{let n:u64={let _=|v:u64|v/0;7u64};defer {} n}";
+        let returned = "fn f()->u64 eff [Fail[u64]]{let n={let g=|v:u64|v/0;g};defer {} n(1)}";
+        expands(in defer, in fallback)
+            && expands(in defer, in discarded)
+            && !expands(in defer, in returned)
+            && expands(in defer, in clause)
+            && expands(in defer, in hidden)
+            && !expands(in defer, in renamed)
+    }
+
     fn test_opaque_abort_channels_are_diagnosed_before_execution() -> bool {
         let defer = "sugar defer:stmt { rule(defer $b:block $..r:scope)=>{{let exit=$..r; $b; exit.resume()}}} ";
         let first = "effect Stop {fn stop()->Never;} fn f()->i64 eff [Stop]{defer {} Stop::stop()}";
         let second = "fn f()->Option[i64] eff [Fail[RuntimeError]]{defer {} let x=Some(1)?;Some(x)}";
         let third = "fn f()->i64 {handle stop:Fail[i64] in {defer {} stop.raise(3)} with {return v=>v,raise(e,_)=>e,}}";
-        let fourth = "fn f[e: eff]() -> i64 eff [e] { defer {} 7 }";
-        expansion_status(in defer, in first) == STATUS_FOUND
-            && expansion_status(in defer, in second) == STATUS_REFUSED
-            && expansion_status(in defer, in third) == STATUS_FOUND
-            && expansion_status(in defer, in fourth) == STATUS_FOUND
+        let fourth = "fn f[eff E]()->i64 eff [..E]{defer {} 7}";
+        let ok = expands(in defer, in first)
+            && expands(in defer, in third)
+            && !expands(in defer, in fourth);
+        let mut ambig = String::new();
+        ambig.push_str(in defer);
+        ambig.push_str(in second);
+        ok
+            && word(in sugar_expand_words(in ambig.as_str(), 0, WORK).as_slice(), 0)
+                == STATUS_REFUSED
     }
 }

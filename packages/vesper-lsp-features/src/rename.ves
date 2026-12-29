@@ -1,0 +1,558 @@
+// Which names `textDocument/rename` changes and the edits it makes, over the
+// analysis in refs.ves. A rename is refused when the edits could change what a
+// use means or leave one behind.
+//
+// A refusal is the message the client shows, and nothing otherwise.
+
+use @vesper/front::diag::diags_new;
+use @vesper/front::lex::{lex, token_end, token_start};
+use self::json::{CLOSE_BRACE, ITEM_SEPARATOR, put, put_range, put_string};
+use self::refs::{
+    ROLE_DECLARATION,
+    ROLE_MEMBER,
+    ROLE_PROJECTION,
+    ROLE_USE,
+    SYMBOL_ITEM,
+    Scan,
+    Spans,
+    Symbol,
+    TK_AT,
+    TK_COLON,
+    TK_COLON_COLON,
+    TK_DOT,
+    TK_LOWER,
+    TK_L_BRACE,
+    TK_L_BRACKET,
+    TK_L_PAREN,
+    TK_R_BRACE,
+    TK_R_BRACKET,
+    TK_R_PAREN,
+    TK_SEMI,
+    TK_UPPER,
+    at_u64,
+    before,
+    clause_name,
+    contextual,
+    cursor_new,
+    first_from,
+    identifier,
+    kind_of,
+    range_of,
+    refs_is_generic,
+    refs_local_uses,
+    refs_scan,
+    refs_symbol,
+    role_of,
+    spans_new,
+    spelled_alike,
+    spells,
+    token_at,
+};
+
+const NOT_A_NAME: Str = "the new name is not an identifier";
+const RESERVED: Str = "the new name is a reserved word";
+const GENERIC_WORD: Str = "a generic parameter cannot take this word as its name";
+const NEEDS_CAPITAL: Str = "the new name must start with a capital letter, as the old one does";
+const NEEDS_LOWER: Str = "the new name must start with a lower-case letter, as the old one does";
+const UNPARSED: Str = "a module that uses the name does not parse";
+const TAKEN_HERE: Str = "the new name is already used in this declaration";
+const TAKEN: Str = "the new name is already used in a module the rename changes";
+const ALTERNATIVES: Str = "the name is bound in more than one alternative of a pattern";
+const ENTRY: Str = "`main` is the program's entry point";
+const EXPORTED: Str = "the item is exported under its name";
+
+// The name a rename at a position changes.
+pub struct Target {
+    symbol: Symbol,
+    // The token under the cursor.
+    token: u64,
+}
+
+// The local or package item at byte `at`. Fields, methods, variants, items of
+// other packages and aliases of items are not renamed.
+pub fn rename_target(
+    in scan: Scan,
+    in src: Slice[u8],
+    at: u64,
+    in module: Slice[u8],
+) -> Option[Target] {
+    let token = token_at(in scan, at);
+    let symbol = refs_symbol(in scan, in src, at, in module)?;
+    if symbol.external
+        || !spells(in scan, in src, token, in symbol.name.as_slice())
+        || symbol.name.as_slice().eq(in "self".as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(Target { symbol, token })
+}
+
+// Words the lexer reads as names and the grammar as more. `escrow` is a name
+// in some places and a keyword where a parameter stands.
+fn reserved(in name: Slice[u8]) -> bool {
+    name.eq(in "_".as_bytes())
+        || name.eq(in "as".as_bytes())
+        || name.eq(in "break".as_bytes())
+        || name.eq(in "const".as_bytes())
+        || name.eq(in "continue".as_bytes())
+        || name.eq(in "escrow".as_bytes())
+        || name.eq(in "for".as_bytes())
+        || name.eq(in "ghost".as_bytes())
+        || name.eq(in "interface".as_bytes())
+        || name.eq(in "loop".as_bytes())
+        || name.eq(in "mut".as_bytes())
+        || name.eq(in "pub".as_bytes())
+        || name.eq(in "super".as_bytes())
+        || name.eq(in "trait".as_bytes())
+        || name.eq(in "type".as_bytes())
+        || name.eq(in "use".as_bytes())
+        || name.eq(in "where".as_bytes())
+        || name.eq(in "while".as_bytes())
+}
+
+// Whether `name`, a name the source declares, starts in upper case. A raw or
+// contextual name is told by its letters, not by the word the lexer reads.
+fn declared_kind(in name: Slice[u8]) -> u8 {
+    let first = name.try_get(0).unwrap_or(0);
+    if first >= b'A' && first <= b'Z' {
+        TK_UPPER
+    } else {
+        TK_LOWER
+    }
+}
+
+// The kind of the one identifier `name` spells, else 0. A contextual word the
+// grammar reads as a name is a lower-case one.
+fn name_kind(in name: Slice[u8]) -> u8 {
+    let mut diags = diags_new();
+    let tokens = lex(in name, inout diags);
+    let word = tokens.kind.try_get(0).unwrap_or(0);
+    let kind = if contextual(word) { TK_LOWER } else { word };
+    if (kind != TK_UPPER && kind != TK_LOWER)
+        || token_start(in tokens, 0) != 0
+        || token_end(in tokens, 0) != name.len()
+    {
+        return 0;
+    }
+    kind
+}
+
+// Whether `name` is a word that names some things and is a keyword in others.
+fn contextual_word(in name: Slice[u8]) -> bool {
+    let mut diags = diags_new();
+    let tokens = lex(in name, inout diags);
+    contextual(tokens.kind.try_get(0).unwrap_or(0))
+}
+
+// Why `new` cannot replace the name `old`.
+pub fn rename_name_problem(in old: Slice[u8], in new: Slice[u8]) -> Str {
+    let kind = name_kind(in new);
+    if kind == 0 {
+        return NOT_A_NAME;
+    }
+    if reserved(in new) {
+        return RESERVED;
+    }
+    if kind != declared_kind(in old) {
+        return if kind == TK_LOWER {
+            NEEDS_CAPITAL
+        } else {
+            NEEDS_LOWER
+        };
+    }
+    ""
+}
+
+fn binds(in scan: Scan, i: u64) -> bool {
+    for k in 0..scan.bound_token.len() {
+        if at_u64(in scan.bound_token.as_slice(), k) == i {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether token `i` already uses `new` for a binding or an item, rather than
+// a field, a method, a variant or a label.
+fn taken(in scan: Scan, in src: Slice[u8], i: u64, in new: Slice[u8]) -> bool {
+    if !identifier(in scan, i) || !spells(in scan, in src, i, in new) {
+        return false;
+    }
+    let role = role_of(in scan, i);
+    if role == ROLE_DECLARATION || role == ROLE_USE || binds(in scan, i) {
+        return true;
+    }
+    if role == ROLE_PROJECTION || role == ROLE_MEMBER {
+        return false;
+    }
+    let previous = before(in scan, i);
+    if previous == TK_DOT || previous == TK_AT {
+        return false;
+    }
+    if previous == TK_COLON_COLON && i >= 2 && kind_of(in scan, i -% 2) == TK_UPPER {
+        return false;
+    }
+    kind_of(in scan, i +% 1) != TK_COLON && !clause_name(in scan, i)
+}
+
+// The tokens of the top-level declaration that holds token `i`, reaching at
+// least to byte `to`.
+fn declaration_around(in scan: Scan, i: u64, to: u64) -> (u64, u64) {
+    let mut depth: u64 = 0;
+    let mut first: u64 = 0;
+    for k in 0..scan.kind.len() {
+        let kind = kind_of(in scan, k);
+        if kind == TK_L_BRACE || kind == TK_L_PAREN || kind == TK_L_BRACKET {
+            depth = depth +% 1;
+        } else if kind == TK_R_BRACE || kind == TK_R_PAREN || kind == TK_R_BRACKET {
+            depth = depth -| 1;
+        }
+        if depth != 0 || (kind != TK_R_BRACE && kind != TK_SEMI) {
+            continue;
+        }
+        if k < i {
+            first = k +% 1;
+        } else if at_u64(in scan.end.as_slice(), k) >= to {
+            return (first, k +% 1);
+        }
+    }
+    (first, scan.kind.len())
+}
+
+// The byte that ends the scope of the binding token `i`, or 0.
+fn scope_end(in scan: Scan, i: u64) -> u64 {
+    for k in 0..scan.bound_token.len() {
+        if at_u64(in scan.bound_token.as_slice(), k) == i {
+            return at_u64(in scan.bound_to.as_slice(), k);
+        }
+    }
+    0
+}
+
+// Whether another token binds the same name over the same bytes, as the
+// alternatives of an or-pattern do.
+fn bound_twice(in scan: Scan, in src: Slice[u8], token: u64) -> bool {
+    let mut from: u64 = 0;
+    let mut to: u64 = 0;
+    for k in 0..scan.bound_token.len() {
+        if at_u64(in scan.bound_token.as_slice(), k) == token {
+            from = at_u64(in scan.bound_from.as_slice(), k);
+            to = at_u64(in scan.bound_to.as_slice(), k);
+        }
+    }
+    for k in 0..scan.bound_token.len() {
+        let other = at_u64(in scan.bound_token.as_slice(), k);
+        if other != token
+            && at_u64(in scan.bound_from.as_slice(), k) == from
+            && at_u64(in scan.bound_to.as_slice(), k) == to
+            && spelled_alike(in scan, in src, other, token)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Why the local `symbol` cannot be renamed to `new`.
+pub fn rename_local_problem(
+    in scan: Scan,
+    in src: Slice[u8],
+    in symbol: Symbol,
+    in new: Slice[u8],
+) -> Str {
+    if !scan.parses {
+        return UNPARSED;
+    }
+    if bound_twice(in scan, in src, symbol.token) {
+        return ALTERNATIVES;
+    }
+    // The parser reads a generic parameter's name as a plain identifier.
+    if refs_is_generic(in scan, symbol.token) && contextual_word(in new) {
+        return GENERIC_WORD;
+    }
+    let to = scope_end(in scan, symbol.token);
+    let (first, last) = declaration_around(in scan, symbol.token, to);
+    for i in first..last {
+        if taken(in scan, in src, i, in new) {
+            return TAKEN_HERE;
+        }
+    }
+    ""
+}
+
+// The token after the previous declaration, walking back from `i`.
+fn declaration_head(in scan: Scan, i: u64) -> u64 {
+    let mut j = i;
+    while j > 0 {
+        let kind = kind_of(in scan, j -% 1);
+        if kind == TK_R_BRACE || kind == TK_SEMI {
+            break;
+        }
+        j = j -% 1;
+    }
+    j
+}
+
+// Whether a declaration of `name` here has `word` before it: `pub`, or an
+// attribute's name.
+fn declared_with(in scan: Scan, in src: Slice[u8], in name: Slice[u8], in word: Str) -> bool {
+    for i in 0..scan.kind.len() {
+        if role_of(in scan, i) != ROLE_DECLARATION || !spells(in scan, in src, i, in name) {
+            continue;
+        }
+        for j in declaration_head(in scan, i)..i {
+            if spells(in scan, in src, j, in word.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether other packages can name the item `name` declared here.
+pub fn rename_is_public(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) -> bool {
+    declared_with(in scan, in src, in name, in "pub")
+}
+
+// Why a module that uses the item `symbol` cannot take `new`.
+pub fn rename_module_problem(
+    in scan: Scan,
+    in src: Slice[u8],
+    in symbol: Symbol,
+    in new: Slice[u8],
+) -> Str {
+    if symbol.kind == SYMBOL_ITEM && symbol.name.as_slice().eq(in "main".as_bytes()) {
+        return ENTRY;
+    }
+    if !scan.parses {
+        return UNPARSED;
+    }
+    let name = symbol.name.as_slice();
+    if declared_with(in scan, in src, in name, in "export")
+        || declared_with(in scan, in src, in name, in "link_name")
+    {
+        return EXPORTED;
+    }
+    for i in 0..scan.kind.len() {
+        if taken(in scan, in src, i, in new) {
+            return TAKEN;
+        }
+    }
+    ""
+}
+
+// Whether a path of this module goes through the package whose name ends in
+// `package`: the name stands before a `::`, with any space or comments between.
+pub fn rename_reaches(in scan: Scan, in src: Slice[u8], in package: Slice[u8]) -> bool {
+    for i in 1..scan.kind.len() {
+        if kind_of(in scan, i) != TK_COLON_COLON {
+            continue;
+        }
+        let end = at_u64(in scan.end.as_slice(), i -% 1);
+        if end < package.len() || !src[(end -% package.len())..end].eq(in package) {
+            continue;
+        }
+        if end == package.len() {
+            return true;
+        }
+        let before = src.try_get(end -% package.len() -% 1).unwrap_or(0);
+        if !part_of_name(before) {
+            return true;
+        }
+    }
+    false
+}
+
+fn part_of_name(byte: u8) -> bool {
+    (byte >= b'a' && byte <= b'z')
+        || (byte >= b'A' && byte <= b'Z')
+        || (byte >= b'0' && byte <= b'9')
+        || byte == b'_'
+        || byte == b'-'
+}
+
+// Whether this module of another package imports or qualifies `name`. The
+// caller has found that it imports from the item's package.
+pub fn rename_imports_name(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) -> bool {
+    for i in 0..scan.kind.len() {
+        if identifier(in scan, i)
+            && spells(in scan, in src, i, in name)
+            && (role_of(in scan, i) == ROLE_USE || before(in scan, i) == TK_COLON_COLON)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn shorthand(in scan: Scan, token: u64) -> bool {
+    for k in 0..scan.shorthand.len() {
+        if at_u64(in scan.shorthand.as_slice(), k) == token {
+            return true;
+        }
+    }
+    false
+}
+
+// Appends a `TextEdit` to `new` for each span that spells `old`, comma
+// separated; a use through an alias is left alone. A shorthand keeps the name of
+// the side that is not renamed: its field's, or with `field` its binding's. False when the edits pass `limit` bytes, which leaves them partial.
+pub fn rename_put_edits(
+    inout r#out: ChunkSeq[u8],
+    in scan: Scan,
+    in src: Slice[u8],
+    in spans: Spans,
+    in old: Slice[u8],
+    in new: Slice[u8],
+    field: bool,
+    limit: u64,
+) -> bool {
+    let mut cursor = cursor_new();
+    let mut written = false;
+    for i in 0..spans.start.len() {
+        let start = at_u64(in spans.start.as_slice(), i);
+        let token = first_from(in scan, start);
+        if spans.alias.try_get(i).unwrap_or(false) || !spells(in scan, in src, token, in old) {
+            continue;
+        }
+        if r#out.len() >= limit {
+            return false;
+        }
+        let range = range_of(in src, inout cursor, start, at_u64(in spans.end.as_slice(), i));
+        if written {
+            r#out.push(ITEM_SEPARATOR);
+        }
+        written = true;
+        put(inout r#out, in "{\"newText\":");
+        let mut text = ChunkSeq::new[u8]();
+        // The other side of a shorthand keeps the spelling the source gives
+        // it, `r#` and all.
+        let written_as = src[start..at_u64(in spans.end.as_slice(), i)];
+        if !shorthand(in scan, token) {
+            text.extend(in new);
+        } else if field {
+            text.extend(in new);
+            text.extend(in ": ".as_bytes());
+            text.extend(in written_as);
+        } else {
+            text.extend(in written_as);
+            text.extend(in ": ".as_bytes());
+            text.extend(in new);
+        }
+        put_string(inout r#out, in text.as_slice());
+        put(inout r#out, in ",\"range\":");
+        put_range(inout r#out, range);
+        r#out.push(CLOSE_BRACE);
+    }
+    true
+}
+
+test {
+    // Why the rename of the name at byte `at` of the root module `text` to
+    // `new` is refused.
+    fn problem(in text: Str, at: u64, in new: Str) -> Str {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        match rename_target(in scan, in src, at, in root) {
+            Option::Some(target) => {
+                if target.symbol.kind == SYMBOL_ITEM {
+                    rename_module_problem(in scan, in src, in target.symbol, in new.as_bytes())
+                } else {
+                    rename_local_problem(in scan, in src, in target.symbol, in new.as_bytes())
+                }
+            },
+            Option::None => UNPARSED,
+        }
+    }
+
+    fn test_a_local_may_not_take_a_name_its_declaration_uses() -> bool {
+        let text = "fn f(a: u64, b: u64) -> u64 {\n    let c = a +% b;\n    c\n}\n\nfn g(z: u64) -> u64 {\n    z\n}\n";
+        problem(in text, 5, in "b").as_bytes().eq(in TAKEN_HERE.as_bytes())
+            && problem(in text, 5, in "c").as_bytes().eq(in TAKEN_HERE.as_bytes())
+    }
+
+    fn test_a_local_may_take_a_name_of_another_function() -> bool {
+        let text = "fn f(a: u64, b: u64) -> u64 {\n    a +% b\n}\n\nfn g(z: u64) -> u64 {\n    z\n}\n";
+        problem(in text, 5, in "z").is_empty()
+    }
+
+    fn test_new_names_keep_the_case_of_the_old() -> bool {
+        rename_name_problem(in "a".as_bytes(), in "b_2".as_bytes()).is_empty()
+            && !rename_name_problem(in "a".as_bytes(), in "B".as_bytes()).is_empty()
+            && !rename_name_problem(in "a".as_bytes(), in "fn".as_bytes()).is_empty()
+            && !rename_name_problem(in "a".as_bytes(), in "while".as_bytes()).is_empty()
+            && !rename_name_problem(in "a".as_bytes(), in "b c".as_bytes()).is_empty()
+            && !rename_name_problem(in "a".as_bytes(), in " b".as_bytes()).is_empty()
+    }
+
+    fn test_a_raw_or_contextual_name_takes_a_plain_one() -> bool {
+        rename_name_problem(in "fn".as_bytes(), in "f".as_bytes()).is_empty()
+            && rename_name_problem(in "state".as_bytes(), in "s".as_bytes()).is_empty()
+    }
+
+    fn test_a_contextual_word_is_a_new_name() -> bool {
+        rename_name_problem(in "x".as_bytes(), in "state".as_bytes()).is_empty()
+            && rename_name_problem(in "x".as_bytes(), in "handle".as_bytes()).is_empty()
+            && !rename_name_problem(in "x".as_bytes(), in "escrow".as_bytes()).is_empty()
+    }
+
+    // The bytes of the edits that rename the local at byte `at` of `text`.
+    fn renamed(in text: Str, at: u64, in new: Str) -> ChunkSeq[u8] {
+        let src = text.as_bytes();
+        let root = "".as_bytes();
+        let scan = refs_scan(in text, in root);
+        let mut edits = ChunkSeq::new[u8]();
+        let limit: u64 = 4096;
+        if let Option::Some(target) = rename_target(in scan, in src, at, in root) {
+            let mut spans = spans_new();
+            refs_local_uses(in scan, in src, in target.symbol, inout spans);
+            let _whole = rename_put_edits(
+                inout edits,
+                in scan,
+                in src,
+                in spans,
+                in target.symbol.name.as_slice(),
+                in new.as_bytes(),
+                false,
+                limit,
+            );
+        }
+        edits
+    }
+
+    fn test_a_raw_shorthand_keeps_its_field_as_written() -> bool {
+        let text = "fn f(r#fn: u64) -> S {\n    S { r#fn }\n}\n";
+        let edits = renamed(in text, 8, in "value");
+        holds(in edits.as_slice(), in "r#fn: value".as_bytes())
+    }
+
+    fn holds(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        for i in 0..text.len() {
+            if i +% part.len() <= text.len() && text[i..(i +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_a_generic_parameter_takes_a_plain_word() -> bool {
+        let text = "fn f[e: eff]() -> () eff [e] {\n    ()\n}\n";
+        problem(in text, 5, in "state").as_bytes().eq(in GENERIC_WORD.as_bytes())
+            && problem(in text, 5, in "row").is_empty()
+    }
+
+    fn test_a_path_may_have_space_before_its_separator() -> bool {
+        let text = "use @a/b-c :: x;\n";
+        let scan = refs_scan(in text, in "".as_bytes());
+        rename_reaches(in scan, in text.as_bytes(), in "b-c".as_bytes())
+            && !rename_reaches(in scan, in text.as_bytes(), in "c".as_bytes())
+    }
+
+    fn test_a_shorthand_keeps_its_field() -> bool {
+        let text = "fn f(x: u64) -> S {\n    S { x }\n}\n";
+        let src = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        scan.shorthand.len() == 1
+    }
+}

@@ -57,6 +57,10 @@ pub copy struct Syms {
     chunk_seq: u32,
     tiled_seq: u32,
     region_box: u32,
+    region_ref: u32,
+    region_slice: u32,
+    slot_arena: u32,
+    node_id: u32,
     watermark: u32,
     f32_: u32,
     f64_: u32,
@@ -101,8 +105,12 @@ pub fn syms_new(inout names: Names, in world: World) -> Syms {
         dyn_: names.intern(in "dyn".as_bytes()),
         chunk_seq: names.intern(in "ChunkSeq".as_bytes()),
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
-        region_box: names.intern(in "RegionBox".as_bytes()),
-        watermark: names.intern(in "Watermark".as_bytes()),
+        region_box: world.k.region_box,
+        region_ref: world.k.region_ref,
+        region_slice: world.k.region_slice,
+        slot_arena: world.k.slot_arena,
+        node_id: world.k.node_id,
+        watermark: world.k.watermark,
         f32_: names.intern(in "f32".as_bytes()),
         f64_: names.intern(in "f64".as_bytes()),
         i128_: names.intern(in "i128".as_bytes()),
@@ -186,6 +194,11 @@ impl Syms {
     // how a body is checked or lowered, not how the function is called.
     pub fn is_erased(self, sym: u32) -> bool {
         self.is_verified(sym) || sym == self.const_denorm
+    }
+
+    // Isa takes a profile argument, but contributes no runtime evidence.
+    pub fn erased_instance(self, effect: EffNode) -> bool {
+        (effect.n == 0 && self.is_erased(effect.name)) || (effect.n == 1 && effect.name == self.isa)
     }
 }
 
@@ -521,9 +534,9 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
             for fi in 0..w(variant.fc) {
                 let field = world.field(add(w(variant.fa), fi));
                 let field_ty = field.ty;
-                // A struct's field that is a function holds a record's address,
-                // which is data; an enum's payload holds the value itself.
-                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                // A function stored in a field travels as the words of
+                // its record, with the same ABI in structs and variants.
+                if types.kind(field_ty) != TyKind::Fn
                     && contains_fn_in(inout types, in world, field_ty, inout seen)
                 {
                     result = true;
@@ -541,9 +554,9 @@ fn contains_fn_in(inout types: Types, in world: World, ty: u32, inout seen: Chun
             for fi in 0..w(variant.fc) {
                 let field = world.field(add(w(variant.fa), fi));
                 let field_ty = substitute(inout types, field.ty, in vars);
-                // A struct's field that is a function holds a record's address,
-                // which is data; an enum's payload holds the value itself.
-                if (adt.is_enum || types.kind(field_ty) != TyKind::Fn)
+                // A function stored in a field travels as the words of
+                // its record, with the same ABI in structs and variants.
+                if types.kind(field_ty) != TyKind::Fn
                     && contains_fn_in(inout types, in world, field_ty, inout seen)
                 {
                     result = true;
@@ -722,7 +735,11 @@ pub fn inline_function_param(
         let effect = types.effect_at(add(w(row.a), i));
         // A `Fail` is raised through the caller's own instances.
         let fails = effect.n == 1 && names.spells(effect.name, in FAIL_NAME.as_bytes());
-        let passive = is_foreign(in names, effect.name) || syms.is_verified(effect.name);
+        // Isa[P] supplies compile-time authority to the expanded kernel.
+        // The argument P does not require a runtime handler or ABI slot.
+        let passive = is_foreign(in names, effect.name)
+            || syms.is_verified(effect.name)
+            || (effect.name == syms.isa && effect.n == 1);
         if effect.label != 0 || !(fails || passive) {
             return false;
         }
@@ -751,7 +768,7 @@ pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects:
         let effect = types.effect_at(add(w(row.a), i));
         let passed = (effect.name == syms.fail && effect.n == 1)
             || (effect.n == 0 && is_foreign(in names, effect.name))
-            || (effect.n == 0 && syms.is_erased(effect.name));
+            || syms.erased_instance(effect);
         if passed && effect.label == 0 {
             continue;
         }

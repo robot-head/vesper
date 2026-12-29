@@ -30,7 +30,10 @@ use @vesper/ast::{
     ItemNode,
     MODE_SPEC_TYPE_NAME,
     ModelUseNode,
+    UseNode,
     VariantNode,
+    drop_private_foreign_methods,
+    drop_private_methods,
     expr_at,
     list_at,
     list_len,
@@ -113,6 +116,7 @@ use self::resolve::{
     name_of,
     no_key,
     overrides,
+    package_name_prefix,
     prelude_declares,
     reexports,
     shown,
@@ -291,6 +295,24 @@ test {
         left.diagnostics.is_empty() != conflict
             && left.diagnostics.as_slice().eq(in right.diagnostics.as_slice())
             && left.names.len() == right.names.len()
+    }
+
+    fn test_raw_package_parts_resolve_to_the_manifest_name() -> bool {
+        let lowered = lower_source(
+            in "use @r#in/demo-r#return::read; use @r#in::demo-r#return::write;"
+        );
+        if !lowered.p.d.code.is_empty() || lowered.desync != 0 || lowered.ast.m_uses.len() != 2 {
+            return false;
+        }
+        for id in lowered.ast.m_uses {
+            let Option::Some(item) = lowered.ast.uses.get(idx_from_raw[UseNode](id)) else {
+                return false;
+            };
+            if !lowered.ast.names.symbol_eq(symbol_from_id(item.package), in "@in/demo-return") {
+                return false;
+            }
+        }
+        true
     }
 
     fn test_owned_assembly_preserves_order_and_collision_diagnostics() -> bool {
@@ -964,6 +986,16 @@ fn enter_regions(
 const TRAIT_ITEM: u8 = 5;
 const CONFORMANCE_ITEM: u8 = 6;
 
+// Only modules an external client can import contribute their public
+// declarations to the root interface. A private sys module still makes
+// its items available to the other modules of the same package.
+fn exports_to_clients(in loader: St) -> bool {
+    loader.root_mod != none()
+        && loader.cur_pkg == at32(in loader.mod_pkg, w(loader.root_mod))
+        && loader.mod_private.try_get(w(loader.cur_module)).unwrap_or(0) == 0
+        && !is_generated(in loader, loader.cur_module)
+}
+
 // Whether the module being assembled belongs to the root package.
 fn in_root_package(in loader: St) -> bool {
     loader.root_mod != none() && loader.cur_pkg == at32(in loader.mod_pkg, w(loader.root_mod))
@@ -1113,12 +1145,13 @@ fn assemble_module_bytes_with_buffers(
     // The module keeps its own public items under their assembled names, so a
     // check on the module alone still sees which functions are exported.
     let mut visible = ChunkSeq::new[u32]();
+    let external = exports_to_clients(in loader);
     for i in 0..listed {
         let public_name = tr(inout loader, in ast, at32(in ast.m_public, i));
         match loader.names.get(public_name) {
             Option::Some(binding) => {
                 loader.public_out.push(binding.lowered);
-                if in_root_package(in loader) {
+                if external {
                     loader.root_public.push(binding.lowered);
                 }
                 visible.push(back(inout loader, inout ast, binding.lowered));
@@ -1128,7 +1161,13 @@ fn assemble_module_bytes_with_buffers(
     }
     // `m_public` does not list traits or named models; a package's interface
     // names its public ones. They are renamed by now.
-    if in_root_package(in loader) && !is_generated(in loader, loader.cur_module) {
+    if in_root_package(in loader) || is_generated(in loader, loader.cur_module) {
+        drop_private_methods(inout ast);
+    } else {
+        let package = package_name_prefix(inout loader, module);
+        drop_private_foreign_methods(inout ast, in package.as_bytes());
+    }
+    if external {
         for i in 0..ast.m_items.len() {
             let row = item_at(in ast, at32(in ast.m_items, i));
             if row.kind == TRAIT_ITEM {
@@ -1400,7 +1439,10 @@ pub fn assembly_begin_extended_bytes(
     assembly_begin_with(in input, w(none()), true, sink asts, in suffix)
 }
 
-fn extend_root(inout loader: St, in suffix: Slice[u8]) {
+fn extend_root(
+    inout loader.{file_base, mod_file, root_mod, root_suffix, sugar_row}: St,
+    in suffix: Slice[u8],
+) {
     if suffix.is_empty() || loader.root_mod == none() || !loader.sugar_row.is_empty() {
         return;
     }
@@ -1452,7 +1494,10 @@ fn assembly_begin_with(
 /// The parsed AST of `module`, taken for a rewrite before the module is
 /// assembled and returned with `assembly_put_parsed`. None for a module that
 /// was given as an AST.
-pub fn assembly_take_parsed(inout assembly.{loader}: Assembly, module: u64) -> Option[Ast] {
+pub fn assembly_take_parsed(
+    inout assembly.{loader.cached_asts, loader.lowered_module}: Assembly,
+    module: u64,
+) -> Option[Ast] {
     if n32(module) == assembly.loader.lowered_module {
         return Option::None;
     }
@@ -1462,7 +1507,11 @@ pub fn assembly_take_parsed(inout assembly.{loader}: Assembly, module: u64) -> O
     }
 }
 
-pub fn assembly_put_parsed(inout assembly.{loader}: Assembly, module: u64, sink ast: Ast) {
+pub fn assembly_put_parsed(
+    inout assembly.{loader.cached_asts}: Assembly,
+    module: u64,
+    sink ast: Ast,
+) {
     if let Option::Some(slot) = assembly.loader.cached_asts.try_get_mut(module) {
         let empty = replace(inout slot, sink Option::Some(ast));
     }
@@ -1662,6 +1711,22 @@ fn replaced_parse_diagnostics(
 /// Number of modules in the decoded graph, including generated preludes.
 pub fn assembly_module_count(in assembly: Assembly) -> u64 {
     assembly.loader.mod_pkg.len()
+}
+
+/// The source range of a module whose package ceiling excludes Alloc.
+/// Generated prelude suffixes are outside the user's source.
+pub fn assembly_capped_range(in assembly: Assembly, module: u64) -> Option[(u64, u64)] {
+    // A prelude uses the root package's index for name resolution. Its
+    // operations are charged to callers that reach them, never as roots.
+    if !assembly.loader.mod_capped.try_get(module).unwrap_or(false)
+        || is_generated(in assembly.loader, n32(module))
+    {
+        return Option::None;
+    }
+    let file = assembly.loader.mod_file.try_get(module)?;
+    let base = assembly.loader.file_base.try_get(w(file))?;
+    let (start, end) = text_range(in assembly.loader, module);
+    Option::Some((base, base +% (end -% start)))
 }
 
 /// The modules whose parse has diagnostics, in module order.
