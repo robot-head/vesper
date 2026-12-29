@@ -21,6 +21,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    PAT_CONSTRUCTOR,
     ParamNode,
     PatNode,
     SUBSET_REFINEMENT_TYPE_NAME,
@@ -41,12 +42,16 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-collect::name_text;
+use self::pact_ast::type_mentions_sym;
 
 const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
 const EX_CLOSURE: u8 = 15;
 const STMT_LET: u8 = 1;
+const PAT_WILD: u8 = 1;
 const PAT_BIND: u8 = 2;
+// `PatNode::c` of a constructor pattern that names its fields.
+const NAMED_FIELDS: u32 = 1;
 const TYPE_FUNCTION: u8 = 3;
 // The usage mode of a `copy fn` type and of a `copy struct`.
 const MODE_COPY: u8 = 0;
@@ -350,6 +355,13 @@ fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Optio
     Option::None
 }
 
+// Whether a `let` whose type is `annotation` was written with one: it has none
+// otherwise, or one to infer.
+fn annotated(in a: Ast, annotation: u32) -> bool {
+    let kind = type_at(in a, annotation).kind;
+    annotation != none() && kind != 0 && kind != TYPE_INFER
+}
+
 // The types of the fields that are kept, from the `let`'s annotation: NONE
 // where the value alone types one. None when the annotation says something
 // the rewrite cannot keep.
@@ -362,8 +374,7 @@ fn kept_types(
 ) -> Option[ChunkSeq[u32]] {
     let mut types = ChunkSeq::new[u32]();
     let written = type_at(in a, annotation);
-    // A `let` without a type has none, or one to infer.
-    let annotated = annotation != none() && written.kind != 0 && written.kind != TYPE_INFER;
+    let annotated = annotated(in a, annotation);
     if annotated
         && (written.kind != TYPE_NAMED
             || written.a != adt.name
@@ -399,6 +410,80 @@ fn kept_types(
         types.push(ty);
     }
     Option::Some(types)
+}
+
+// Whether two kept fields have types that name one parameter of `adt`, so that
+// the value of each must fit the other's. Not when a kept field names the
+// parameter of a callback's type.
+fn related_fields(in a: Ast, adt: AdtNode, in literal: Literal) -> bool {
+    let mut related = false;
+    for g in 0..list_len(in a, adt.generics) {
+        let id = idx_from_raw[GenericNode](list_at(in a, adt.generics, g));
+        let Option::Some(generic) = a.generics.get(id) else {
+            continue;
+        };
+        let mut kept: u64 = 0;
+        let mut held = false;
+        for i in 0..literal.names.len() {
+            if !type_mentions_sym(in a, word(in literal.types, i), generic.name) {
+                continue;
+            }
+            if word(in literal.lent, i) == none() {
+                kept = kept +% 1;
+            } else {
+                held = true;
+            }
+        }
+        if held && kept != 0 {
+            return false;
+        }
+        related = related || kept > 1;
+    }
+    related
+}
+
+// The pattern that takes the kept fields out of the literal `value` of `adt`,
+// whose callbacks are replaced by unit.
+fn fields_pattern(
+    inout a: Ast,
+    adt: AdtNode,
+    adapter: PatNode,
+    value: ExprNode,
+    in literal: Literal,
+) -> u32 {
+    let mut fields = ChunkSeq::new[u32]();
+    for i in 0..literal.names.len() {
+        let name = word(in literal.names, i);
+        let at = expr_at(in a, word(in literal.values, i));
+        let mut field = PatNode {
+            kind: PAT_WILD,
+            start: at.start,
+            end: at.end,
+            a: none(),
+            b: adapter.b,
+            c: adapter.c,
+        };
+        if word(in literal.lent, i) == none() {
+            field.kind = PAT_BIND;
+            field.a = field_binding(inout a, adapter.a, name);
+        }
+        fields.push(name);
+        fields.push(a.pats.alloc(field).raw());
+    }
+    let mark = a.list_mark();
+    for part in fields.as_slice() {
+        a.list_word(part);
+    }
+    let list = a.finish_list(mark);
+    a.pats.alloc(PatNode {
+        kind: PAT_CONSTRUCTOR,
+        start: value.start,
+        end: value.end,
+        a: adt.name,
+        b: list,
+        c: NAMED_FIELDS,
+    })
+        .raw()
 }
 
 // The block whose statements hold `stmt`, or NONE.
@@ -498,6 +583,9 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
     let Option::Some(types) = kept_types(inout a, f, adt, stmt.ty, in literal) else {
         return false;
     };
+    // Fields that share a parameter keep the literal, which holds them to one
+    // type. A written type already gives each its own.
+    let whole = related_fields(in a, adt, in literal) && !annotated(in a, stmt.ty);
     let scope = expr_at(in a, block);
     // Each use of the adapter: the field read and the field's position.
     let mut reads = ChunkSeq::new[u32]();
@@ -569,6 +657,12 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             kept.push(other);
             continue;
         }
+        if whole {
+            let mut taken = stmt;
+            taken.pat = fields_pattern(inout a, adt, pat, value, in literal);
+            kept.push(a.stmts.alloc(taken).raw());
+            continue;
+        }
         for i in 0..literal.names.len() {
             if word(in literal.lent, i) != none() {
                 continue;
@@ -605,7 +699,8 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
     let mut body = scope;
     body.a = a.finish_list(mark);
     set_expr(inout a, block, body);
-    // Nothing reads the literal or the callbacks it held any more.
+    // Nothing reads the callbacks that the literal held any more, or the literal
+    // itself unless its fields are taken out of it.
     for i in 0..literal.lent.len() {
         if word(in literal.lent, i) != none() {
             let given = word(in literal.values, i);
@@ -613,7 +708,9 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             set_expr(inout a, given, unit(at));
         }
     }
-    set_expr(inout a, stmt.value, unit(value));
+    if !whole {
+        set_expr(inout a, stmt.value, unit(value));
+    }
     let mut gone = stmt;
     gone.kind = 0;
     let dropped = a.stmts.set(idx_from_raw[StmtNode](id), gone);
