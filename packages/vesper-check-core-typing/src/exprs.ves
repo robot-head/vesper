@@ -2571,6 +2571,37 @@ fn index_pages(in exs: Slice[Ex]) -> ExprPages {
     pages
 }
 
+// The reader needs expression IDs and span bounds immediately. The type
+// and ownership tables are only read once all bodies have been decoded.
+fn append_node(inout ck.{ex_bounds, ex_runs, exs}: Ck, ex: Ex) -> u32 {
+    let id = n32(ck.exs.len());
+    widen_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, in ex);
+    widen_bounds(inout ck.ex_runs, w(id) / EXPR_RUN_SIZE, in ex);
+    ck.exs.push(ex);
+    id
+}
+
+fn initialize_facts(
+    inout ck.{
+        exs,
+        ex_types,
+        field_base_types,
+        frozen_facts,
+        labeled_ops,
+        ex_sites,
+        shared_view_args
+    }: Ck,
+) {
+    let count = ck.exs.len();
+    ck.ex_types.resize(count, NONE32);
+    grow_ids(inout ck.field_base_types, count);
+    ck.frozen_facts.resize(count, FROZEN_UNKNOWN);
+    grow_ids(inout ck.labeled_ops, count);
+    ck.ex_sites.resize(count, NONE64);
+    ck.shared_view_args.resize(count, false);
+}
+
+// Synthetic expressions added during checking need their own slots now.
 pub fn push_ex(
     inout ck.{
         ex_bounds,
@@ -2585,10 +2616,7 @@ pub fn push_ex(
     }: Ck,
     ex: Ex,
 ) -> u32 {
-    let id = n32(ck.exs.len());
-    widen_bounds(inout ck.ex_bounds, w(id) / EXPR_BLOCK_SIZE, in ex);
-    widen_bounds(inout ck.ex_runs, w(id) / EXPR_RUN_SIZE, in ex);
-    ck.exs.push(ex);
+    let id = append_node(inout ck, ex);
     ck.ex_types.push(NONE32);
     push_id(inout ck.field_base_types, Option::None);
     ck.frozen_facts.push(FROZEN_UNKNOWN);
@@ -3056,7 +3084,7 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             }
         }
     }
-    let id = push_ex(inout ck, ex);
+    let id = append_node(inout ck, ex);
     if kind == E_HANDLE {
         assign_group(inout ck, id);
     }
@@ -14691,6 +14719,7 @@ pub fn check_exprs_with_budgets(
     // results of the round before (the input's, at first), until no
     // checked function's result changes. Over an input that already holds
     // the checked world's results, one round suffices.
+    initialize_facts(inout ck);
     let out_mark = ck.r#out.len();
     if !zero_alloc.is_empty() || !capped.is_empty() || has_realtime_function(in ck) {
         ck.allocating.resize(ck.fns.len(), Growth::Empty);
@@ -14868,6 +14897,26 @@ test {
             && place_base(in ck, element, true) == base
             && ex_site(in ck, base) == 17
             && ex_site(in ck, member) == NONE64
+    }
+
+    fn test_decoded_facts_follow_the_expression_ids() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let first = push_ex(inout ck, blank(E_NAME, 0, 1));
+        let _ = ck.ex_types.try_set(w(first), 7);
+        set_id(inout ck.labeled_ops, w(first), 3);
+        let next = append_node(inout ck, blank(E_NAME, 2, 3));
+        initialize_facts(inout ck);
+        let last = push_ex(inout ck, blank(E_NAME, 4, 5));
+        ck.ex_types.try_get(w(first)) == Option::Some(7)
+            && id_at(in ck.labeled_ops, w(first)) == Option::Some(3)
+            && ck.ex_types.try_get(w(next)) == Option::Some(NONE32)
+            && ck.frozen_facts.try_get(w(next)) == Option::Some(FROZEN_UNKNOWN)
+            && ck.shared_view_args.try_get(w(next)) == Option::Some(false)
+            && ck.ex_sites.try_get(w(next)) == Option::Some(NONE64)
+            && id_at(in ck.labeled_ops, w(next)) == Option::None
+            && id_count(in ck.labeled_ops) == ck.exs.len()
+            && id_count(in ck.field_base_types) == ck.exs.len()
+            && ck.ex_types.try_get(w(last)) == Option::Some(NONE32)
     }
 
     fn test_checked_signature_keeps_enclosing_and_duplicate_ranges() -> bool {
