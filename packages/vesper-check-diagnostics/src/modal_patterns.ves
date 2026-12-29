@@ -1,11 +1,28 @@
-use @vesper/ast::{Ast, PAT_CONSTRUCTOR, list_at, list_len, none, pat_at};
+use @vesper/ast::{
+    Ast,
+    EX_LITERAL,
+    EX_NAME,
+    EX_TUPLE,
+    PAT_CONSTRUCTOR,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/check-collect::{is_scalar_text, name_text};
+use @vesper/front::parse::MODE_LINEAR_BIT;
 use self::gate_diagnostic::{GateReason, reject_gate};
 use self::ghost::PAIR_WORDS;
 use self::index_binders::generic_name;
+use self::modal_graph::facts;
 use self::modal_projection::project_field;
-use self::modal_state::{Flow, Value, bind, plain, scoped_type, typed};
+use self::modal_state::{Flow, Value, bind, find_local, plain, scoped_type, typed};
 use self::modal_types::mentions;
-use self::modes_4axis::{ERASED, EXTERNAL, RESTRICTED, annotation};
+use self::modes_4axis::{ERASED, EXTERNAL, RESTRICTED, annotation, base_type};
 use self::unknown_types::{adt_node, field_node, fn_node, variant_node};
 
 const PAT_WILD: u8 = 1;
@@ -89,6 +106,73 @@ pub fn discards(in a: Ast, id: u32) -> bool {
         }
     }
     p.kind == PAT_WILD
+}
+
+// Whether a `_` in `id` drops a part that may be linear. The parts are those of
+// the tuple written at `value`, or of the type `ty`.
+pub fn drops_linear(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    in s: Flow,
+    id: u32,
+    value: u32,
+    ty: u32,
+) -> bool {
+    let p = pat_at(in a, id);
+    if p.kind == PAT_WILD {
+        return may_be_linear(in a, in g, in s, value, ty);
+    }
+    if p.kind != PAT_TUPLE {
+        return false;
+    }
+    let count = list_len(in a, p.a);
+    if value != none() {
+        let e = expr_at(in a, value);
+        if e.kind == EX_TUPLE && list_len(in a, e.a) == count {
+            for i in 0..count {
+                let part = list_at(in a, e.a, i);
+                if drops_linear(in a, in g, in s, list_at(in a, p.a, i), part, none()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    if ty != none() {
+        let t = type_at(in a, base_type(in a, ty));
+        if t.kind == TYPE_TUPLE && list_len(in a, t.a) == count {
+            for i in 0..count {
+                let part = list_at(in a, t.a, i);
+                if drops_linear(in a, in g, in s, list_at(in a, p.a, i), none(), part) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    discards(in a, id)
+}
+
+// A literal, a local with no linear part and a scalar type are not linear.
+fn may_be_linear(in a: Ast, in g: ChunkSeq[u64], in s: Flow, value: u32, ty: u32) -> bool {
+    if value != none() {
+        let e = expr_at(in a, value);
+        if e.kind == EX_LITERAL {
+            return false;
+        }
+        if e.kind == EX_NAME {
+            let slot = find_local(in s, e.a);
+            if let Option::Some(local) = s.locals.try_get(slot) {
+                return (local.value.bits & MODE_LINEAR_BIT) != 0;
+            }
+        }
+        return true;
+    }
+    if ty == none() || (facts(in a, in g, ty) & MODE_LINEAR_BIT) != 0 {
+        return true;
+    }
+    let t = type_at(in a, base_type(in a, ty));
+    t.kind != TYPE_NAMED || !is_scalar_text(in name_text(in a, t.a).as_str())
 }
 
 pub fn pattern(in a: Ast, in g: ChunkSeq[u64], inout s: Flow, id: u32, v: Value, ghost: bool) {

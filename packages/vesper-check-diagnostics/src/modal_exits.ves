@@ -1,4 +1,5 @@
-use @vesper/ast::{Ast, ExprNode, expr_at, none};
+use @vesper/ast::{Ast, ExprNode, TYPE_TUPLE, expr_at, list_at, list_len, none, pat_at, type_at};
+use @vesper/ast::generators::PAT_TUPLE;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::n32;
 use @vesper/front::parse::MODE_LIFO_BIT;
@@ -13,14 +14,44 @@ use self::modal_flow::{
     visit,
     visit_expected,
 };
+use self::modal_graph::facts;
 use self::modal_patterns::pattern;
-use self::modal_projection::element_bits;
+use self::modal_projection::{element_bits, value_element_type};
 use self::modal_resolve::bound_fn;
 use self::modal_rows::end_locals;
 use self::modal_signatures::typed_contract;
 use self::modal_state::{Flow, Value, fail, plain};
-use self::modal_types::{compatible, conflict};
+use self::modal_transfer::annotation_facts;
+use self::modal_types::{compatible, conflict, modal_bits};
 use self::modal_usage::exhaust;
+use self::modes_4axis::{RESTRICTED, annotation, base_type};
+
+// Binds a loop pattern to the modes of what it reads. Each part of a tuple
+// element takes its own type's modes, and any the tuple's type writes.
+fn element_pattern(
+    in a: Ast,
+    in g: ChunkSeq[u64],
+    inout s: Flow,
+    id: u32,
+    ty: u32,
+    bits: u64,
+    ghost: bool,
+) {
+    let p = pat_at(in a, id);
+    if p.kind == PAT_TUPLE && ty != none() {
+        let tuple = type_at(in a, base_type(in a, ty));
+        if tuple.kind == TYPE_TUPLE && list_len(in a, tuple.a) == list_len(in a, p.a) {
+            let shared = annotation_facts(annotation(in a, ty), modal_bits()) & RESTRICTED;
+            for i in 0..list_len(in a, p.a) {
+                let part = list_at(in a, tuple.a, i);
+                let held = shared | (facts(in a, in g, part) & RESTRICTED);
+                element_pattern(in a, in g, inout s, list_at(in a, p.a, i), part, held, ghost);
+            }
+            return;
+        }
+    }
+    pattern(in a, in g, inout s, id, plain(bits ^ (bits & MODE_LIFO_BIT)), ghost);
+}
 
 pub fn exit_value(
     in a: Ast,
@@ -93,9 +124,9 @@ pub fn exit_value(
         if e.kind == EX_FOR {
             // The loop variable has the modes of an element. A `lifo` element is
             // not tracked: it would have to be consumed in the order bound.
-            let mut element = element_bits(in a, in g, sequence);
-            element = element ^ (element & MODE_LIFO_BIT);
-            pattern(in a, in g, inout s, e.a, plain(element), ghost);
+            let element = element_bits(in a, in g, sequence);
+            let ty = value_element_type(in a, sequence);
+            element_pattern(in a, in g, inout s, e.a, ty, element, ghost);
         }
         visit(in a, in g, inout s, body, ghost, TyPass::Sink);
         end_locals(inout s.locals, mark);

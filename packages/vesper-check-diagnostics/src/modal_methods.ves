@@ -10,6 +10,7 @@ use @vesper/ast::{
     EX_UNARY,
     ExprNode,
     FnNode,
+    TYPE_NAMED,
     TraitRefNode,
     expr_at,
     list_at,
@@ -26,8 +27,9 @@ use self::ghost::EX_STRUCT;
 use self::index_binders::generic_name;
 use self::modal_builtins::definitely_contended;
 use self::modal_flow::EX_INDEX;
+use self::modal_graph::function_of;
 use self::modal_projection::place;
-use self::modal_resolve::{bound_fn, callee_fn, function_named};
+use self::modal_resolve::{bound_fn, callee_fn};
 use self::modal_rows::method_row;
 use self::modal_state::{Flow, Value, fail, find_local, scoped_facts};
 use self::modal_transfer::{bound_matches, call_conflict, loses_order};
@@ -88,7 +90,47 @@ fn trait_method(in a: Ast, name: u32, method: u32) -> Option[Declared] {
 
 // `method` for a value of the named type `owner`: an inherent method, one a
 // conformance writes, or the default of a trait it conforms to.
-fn concrete_method(in a: Ast, owner: u32, method: u32) -> Option[Declared] {
+// Whether an argument of a conformance's self type can be `have`. Names that the
+// conformance declares, and types that nothing names, match anything.
+fn argument_matches(in a: Ast, generics: u32, want: u32, have: u32) -> bool {
+    let w = type_at(in a, base_type(in a, want));
+    let h = type_at(in a, base_type(in a, have));
+    if w.kind != TYPE_NAMED || h.kind != TYPE_NAMED {
+        return true;
+    }
+    for i in 0..list_len(in a, generics) {
+        if generic_name(in a, generics, i) == w.a {
+            return true;
+        }
+    }
+    w.a == h.a && arguments_match(in a, generics, w.b, h.b)
+}
+
+fn arguments_match(in a: Ast, generics: u32, want: u32, have: u32) -> bool {
+    for i in 0..list_len(in a, want) {
+        if i < list_len(in a, have)
+            && !argument_matches(in a, generics, list_at(in a, want, i), list_at(in a, have, i))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the conformance written for `self_ty` can be the one of a receiver
+// typed `ty`.
+fn conforms(in a: Ast, generics: u32, self_ty: u32, ty: u32) -> bool {
+    if ty == none() {
+        return true;
+    }
+    let want = type_at(in a, base_type(in a, self_ty));
+    let have = type_at(in a, base_type(in a, ty));
+    want.kind != TYPE_NAMED
+        || have.kind != TYPE_NAMED
+        || arguments_match(in a, generics, want.b, have.b)
+}
+
+fn concrete_method(in a: Ast, owner: u32, method: u32, ty: u32) -> Option[Declared] {
     let inherent = method_row(
         in a.impls.items.as_slice(),
         in a.types.items.as_slice(),
@@ -103,12 +145,18 @@ fn concrete_method(in a: Ast, owner: u32, method: u32) -> Option[Declared] {
         let (f, _, _) = callee_fn(in a, inherent);
         return Option::Some(Declared { f, outer: 0, assoc: 0, shift: 0 });
     }
+    // Two conformances that both fit leave the call's signature open.
+    let mut written = 0u64;
+    let mut found: Option[Declared] = Option::None;
     for i in 0..a.confs.len() {
         if let Option::Some(c) = a.confs.at(i) {
-            if type_name(in a, base_type(in a, c.self_ty)) == owner {
+            if type_name(in a, base_type(in a, c.self_ty)) == owner
+                && conforms(in a, c.generics, c.self_ty, ty)
+            {
                 let id = in_methods(in a, c.methods, method);
                 if id != none() {
-                    return Option::Some(Declared {
+                    written = written +% 1;
+                    found = Option::Some(Declared {
                         f: fn_node(in a, id),
                         outer: c.generics,
                         assoc: 0,
@@ -118,9 +166,14 @@ fn concrete_method(in a: Ast, owner: u32, method: u32) -> Option[Declared] {
             }
         }
     }
+    if written > 0 {
+        return if written == 1 { found } else { Option::None };
+    }
     for i in 0..a.confs.len() {
         if let Option::Some(c) = a.confs.at(i) {
-            if type_name(in a, base_type(in a, c.self_ty)) == owner {
+            if type_name(in a, base_type(in a, c.self_ty)) == owner
+                && conforms(in a, c.generics, c.self_ty, ty)
+            {
                 let found = trait_method(in a, trait_ref_name(in a, c.trait_ref), method);
                 if let Option::Some(_) = found {
                     return found;
@@ -168,13 +221,14 @@ fn bounded_method(in a: Ast, caller: u32, owner: u32, method: u32) -> Option[Dec
     Option::None
 }
 
-fn method_of(in a: Ast, caller: u32, owner: u32, method: u32) -> Option[Declared] {
+// `ty` is the receiver's type where the source settles it, or none.
+fn method_of(in a: Ast, caller: u32, owner: u32, method: u32, ty: u32) -> Option[Declared] {
     if owner == none() || method == none() {
         Option::None
     } else if caller_type_parameter(in a, caller, owner) {
         bounded_method(in a, caller, owner, method)
     } else {
-        concrete_method(in a, owner, method)
+        concrete_method(in a, owner, method, ty)
     }
 }
 
@@ -240,25 +294,30 @@ fn receiver_type(in a: Ast, in g: ChunkSeq[u64], in s: Flow, x: ExprNode) -> u32
     let callee = expr_at(in a, x.a);
     if callee.kind == EX_FIELD {
         let owner = receiver_type(in a, in g, in s, expr_at(in a, callee.a));
-        return result_name(in a, method_of(in a, s.owner, owner, callee.b), owner);
+        return result_name(in a, method_of(in a, s.owner, owner, callee.b, none()), owner);
     }
     if callee.kind != EX_NAME || find_local(in s, callee.a) != s.locals.len() {
         return none();
     }
-    let id = function_named(in a, callee.a);
+    let id = function_of(in a, in g, callee.a, none());
     if id != none() {
         return type_name(in a, base_type(in a, fn_node(in a, id).result));
     }
     let (owner, method) = path_parts(in a, callee.a);
-    result_name(in a, method_of(in a, s.owner, owner, method), owner)
+    result_name(in a, method_of(in a, s.owner, owner, method, none()), owner)
 }
 
 // The declaration that call `e`, which resolved to no function, is held to.
 pub fn declared(in a: Ast, in g: ChunkSeq[u64], in s: Flow, e: ExprNode) -> Option[Declared] {
     let target = expr_at(in a, e.a);
     if target.kind == EX_FIELD {
-        let owner = receiver_type(in a, in g, in s, expr_at(in a, target.a));
-        return match method_of(in a, s.owner, owner, target.b) {
+        let receiver = expr_at(in a, target.a);
+        let owner = receiver_type(in a, in g, in s, receiver);
+        let ty = match place(in a, in g, in s, receiver) {
+            Option::Some(v) => v.ty,
+            Option::None => none(),
+        };
+        return match method_of(in a, s.owner, owner, target.b, ty) {
             Option::Some(found) => {
                 let mut d = found;
                 d.shift = 1;
@@ -269,12 +328,12 @@ pub fn declared(in a: Ast, in g: ChunkSeq[u64], in s: Flow, e: ExprNode) -> Opti
     }
     if target.kind != EX_NAME
         || find_local(in s, target.a) != s.locals.len()
-        || function_named(in a, target.a) != none()
+        || function_of(in a, in g, target.a, none()) != none()
     {
         return Option::None;
     }
     let (owner, method) = path_parts(in a, target.a);
-    method_of(in a, s.owner, owner, method)
+    method_of(in a, s.owner, owner, method, none())
 }
 
 // Whether `ty` names a type that the declaration leaves open.
