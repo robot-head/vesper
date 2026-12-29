@@ -22,10 +22,10 @@ const GAP_BREAK: u64 = 2;
 pub struct Pairing {
     // Whether the texts differ only in white space and comments.
     pub same: bool,
-    // Where each paired token starts in each text, and its length.
+    // Where each paired token starts in each text, and where the old one ends.
     old_at: ChunkSeq[u64],
     new_at: ChunkSeq[u64],
-    len: ChunkSeq[u64],
+    old_end: ChunkSeq[u64],
     old_len: u64,
     new_len: u64,
 }
@@ -36,7 +36,7 @@ pub fn unpaired() -> Pairing {
         same: false,
         old_at: ChunkSeq::new[u64](),
         new_at: ChunkSeq::new[u64](),
-        len: ChunkSeq::new[u64](),
+        old_end: ChunkSeq::new[u64](),
         old_len: 0,
         new_len: 0,
     }
@@ -122,7 +122,6 @@ fn gap(in text: Slice[u8], from: u64, to: u64) -> u64 {
 // nothing between each two as before, and the same header where it has inner
 // doc comments.
 pub fn pair_texts(in old: Slice[u8], in new: Slice[u8]) -> Pairing {
-    let mut pairing = unpaired();
     let before = read_tokens(in old);
     let after = if old.eq(in new) {
         same_tokens(in before)
@@ -135,7 +134,7 @@ pub fn pair_texts(in old: Slice[u8], in new: Slice[u8]) -> Pairing {
         || before.header != after.header
         || !old[0..before.header].eq(in new[0..after.header])
     {
-        return pairing;
+        return unpaired();
     }
     let mut old_end: u64 = 0;
     let mut new_end: u64 = 0;
@@ -147,18 +146,16 @@ pub fn pair_texts(in old: Slice[u8], in new: Slice[u8]) -> Pairing {
         if !old[a..b].eq(in new[c..d])
             || (i != 0 && gap(in old, old_end, a) != gap(in new, new_end, c))
         {
-            return pairing;
+            return unpaired();
         }
-        pairing.old_at.push(a);
-        pairing.new_at.push(c);
-        pairing.len.push(b -% a);
         old_end = b;
         new_end = d;
     }
-    pairing.same = true;
-    pairing.old_len = old.len();
-    pairing.new_len = new.len();
-    pairing
+    // Keep the ranges collected by the lexer. Only the starts of the
+    // new tokens are needed once the spelling of each pair agrees.
+    let Read { ok: _, start: old_at, end: ends, header: _ } = before;
+    let Read { ok: _, start: new_at, end: _, header: _ } = after;
+    Pairing { same: true, old_at, new_at, old_end: ends, old_len: old.len(), new_len: new.len() }
 }
 
 // Where the offset `at` of the old text is in the new one: with its token, or
@@ -183,12 +180,23 @@ pub fn paired_offset(in pairing: Pairing, at: u64) -> u64 {
     }
     let token = low -% 1;
     let start = pairing.old_at.try_get(token).unwrap_or(0);
-    let length = pairing.len.try_get(token).unwrap_or(0);
+    let length = pairing.old_end.try_get(token).unwrap_or(start) -% start;
     let into = at -% start;
     pairing.new_at.try_get(token).unwrap_or(0) +% (if into < length { into } else { length })
 }
 
 test {
+    fn test_paired_offsets_keep_token_ends_separate_from_lengths() -> bool {
+        let pairing = pair_texts(in "  abc  xyz   ".as_bytes(), in "abc /* gap */ xyz ".as_bytes());
+        pairing.same
+            && paired_offset(in pairing, 0) == 0
+            && paired_offset(in pairing, 4) == 2
+            && paired_offset(in pairing, 6) == 3
+            && paired_offset(in pairing, 8) == 15
+            && paired_offset(in pairing, 11) == 17
+            && paired_offset(in pairing, 13) == 18
+    }
+
     fn test_spacing_and_comments_pair() -> bool {
         let old = "fn f() {\n    g(x);\n}\n".as_bytes();
         let new = "// note\nfn f() { // more\n\n  g(x);  \n}\n".as_bytes();
