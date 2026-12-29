@@ -15,7 +15,7 @@
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, PREHEADER_VIEW, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, default_type};
+use @vesper/check-data::types::{TYPE_ID_PREFIX, TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
@@ -143,6 +143,9 @@ const CLOSURE_SCOPE_BINDINGS: u64 = 4;
 
 // The separator of an effect's name and its operation's in a callee.
 const EFFECT_SEPARATOR: Str = "::";
+
+// Set in a `Fail` handler's entry that names its type by id (`fail_key`).
+const FAIL_KEY_BY_ID: u64 = 2147483648;
 
 // A `Fail` instance's or handler's type name (or type id) sits below its
 // capability label (symbol + 1, 0 for none).
@@ -1093,11 +1096,7 @@ impl Gen {
     // `label` (symbol + 1) takes only a handler with that label; an
     // unlabelled one (0) takes any.
     pub fn handled_raise(inout self.{ctx.types, hstack}, t: u32, label: u64) -> u64 {
-        let d = default_type(inout self.ctx.types, t);
-        let n = self.ctx.types.node(d);
-        if n.kind != TyKind::Named || n.n != 0 {
-            return NONE64;
-        }
+        let key = self.fail_key(t);
         let mut k = self.hstack.len();
         loop {
             if k == 0 {
@@ -1106,7 +1105,7 @@ impl Gen {
             k = k -% 1;
             let entry = u64_at(in self.hstack, k);
             if (entry & EFFECT_ENTRY) == 0
-                && widen_u64(n.name) == (entry & FAIL_NAME_MASK)
+                && key == (entry & FAIL_NAME_MASK)
                 && (label == 0 || entry >> FAIL_LABEL_SHIFT == label)
             {
                 return add(HANDLER_BASE, k);
@@ -1256,9 +1255,7 @@ impl Gen {
         }
         let h = self.body_header(f);
         for k in 0..h.fails.len() {
-            let t = default_type(inout self.ctx.types, n32(u64_at(in h.fails, k)));
-            let n = self.ctx.types.node(t);
-            if n.kind == TyKind::Named && widen_u64(n.name) == (entry & FAIL_NAME_MASK) {
+            if self.fail_key(n32(u64_at(in h.fails, k))) == (entry & FAIL_NAME_MASK) {
                 return true;
             }
         }
@@ -1312,8 +1309,26 @@ impl Gen {
     }
 
     // The type a handler's `Fail` argument names, as a type id.
-    fn handled_type(inout self.{ctx.types}, h: HandlerRow) -> u32 {
+    fn handled_type(inout self.{ctx.names, ctx.types}, h: HandlerRow) -> u32 {
+        if self.ctx.names.has_prefix(h.arg, in TYPE_ID_PREFIX.as_bytes()) {
+            let mut text = ChunkSeq::new[u8]();
+            self.ctx.names.write(h.arg, inout text);
+            let mut at = TYPE_ID_PREFIX.as_bytes().len();
+            return n32(decimal_at(in text.as_slice(), inout at));
+        }
         self.ctx.types.named0(h.arg)
+    }
+
+    // What a `Fail` entry of the handler stack names the type `t` by: the
+    // name of a named type with no arguments, else the type's id.
+    pub fn fail_key(inout self.{ctx.types}, t: u32) -> u64 {
+        let d = default_type(inout self.ctx.types, t);
+        let n = self.ctx.types.node(d);
+        if n.kind == TyKind::Named && n.n == 0 {
+            widen_u64(n.name)
+        } else {
+            widen_u64(d) | FAIL_KEY_BY_ID
+        }
     }
 
     // A nested graph's plan (`ir_graph` with a join block): `[n, n words]`
@@ -1852,8 +1867,8 @@ impl Gen {
         }
         // The handled body, with this handler in scope.
         let handled = self.handled_type(r);
-        let handled_name = widen_u64(self.ctx.types.node(handled).name);
-        self.hstack.push(handled_name | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
+        let handled_key = self.fail_key(handled);
+        self.hstack.push(handled_key | wrapping_shl_u64(widen_u64(r.label), FAIL_LABEL_SHIFT));
         // The handled body shares its aliased locals with the enclosing graph.
         // A move through the lexical name must clear the outer slot even when
         // the enclosing graph renamed it.
