@@ -157,6 +157,8 @@ pub struct PerfRepairs {
     spans: ChunkSeq[PerfRepairSpan],
     bytes: ChunkSeq[u8],
     view_arguments: ChunkSeq[ViewArgument],
+    // A loop held more than the invariant scan reads, so it may miss a finding.
+    scan_exhausted: bool,
 }
 
 pub copy struct ViewArgument {
@@ -171,7 +173,12 @@ pub fn perf_repairs_new() -> PerfRepairs {
         spans: ChunkSeq::new[PerfRepairSpan](),
         bytes: ChunkSeq::new[u8](),
         view_arguments: ChunkSeq::new[ViewArgument](),
+        scan_exhausted: false,
     }
+}
+
+pub fn perf_scan_exhausted(in repairs: PerfRepairs) -> bool {
+    repairs.scan_exhausted
 }
 
 pub fn view_argument_count(in repairs: PerfRepairs) -> u64 {
@@ -2242,6 +2249,7 @@ fn invariant_scan(
     sig_index: u64,
     loop_expr: ExprNode,
     inout pending: ChunkSeq[u32],
+    inout exhausted: bool,
 ) -> Option[PerfRepair] {
     let start = widen_u64(loop_expr.start);
     let end = widen_u64(loop_expr.end);
@@ -2340,6 +2348,7 @@ fn invariant_scan(
             continue;
         }
         if scans.len() >= MAX_HOISTED_SCANS {
+            exhausted = true;
             return Option::None;
         }
         // Traversal order is unrelated to source order. Keep this small
@@ -2357,7 +2366,11 @@ fn invariant_scan(
         }
         let _ = scans.try_set(slot, site);
     }
-    if scans.is_empty() || !pending.is_empty() {
+    if !pending.is_empty() {
+        exhausted = true;
+        return Option::None;
+    }
+    if scans.is_empty() {
         return Option::None;
     }
     let mut rep = ChunkSeq::new[u8]();
@@ -2971,7 +2984,7 @@ fn scan_blocks(
     fi: u64,
     inout work.{extrema, loops, source_functions}: RepairWork,
     inout found: ChunkSeq[IdiomFinding],
-    inout repairs.{bytes, spans}: PerfRepairs,
+    inout repairs.{bytes, scan_exhausted, spans}: PerfRepairs,
 ) {
     let mut walk = expression_walk(in ast, true);
     walk.start(root_expr);
@@ -3044,6 +3057,7 @@ fn scan_blocks(
                     sig_index,
                     loop_expr,
                     inout work.loops,
+                    inout repairs.scan_exhausted,
                 ) {
                     found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, INVARIANT_SCAN));
                     push_repair(inout repairs, in repair);
