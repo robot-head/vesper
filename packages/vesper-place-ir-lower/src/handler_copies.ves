@@ -100,6 +100,12 @@ const NONE64: u64 = 18446744073709551615;
 // A capability is its label and its effect.
 const CAPABILITY_PAIR: u64 = 2;
 const COPY_INFIX: Str = "$handled";
+// The byte `Type::method` is spelled with between its parts.
+const NAME_SEPARATOR: u8 = 58;
+// What a synthesized function's name holds, a vtable method's among them.
+const SYNTHESIZED_MARK: u8 = 36;
+// The function a program starts at.
+const ENTRY_NAME: Str = "main";
 const CLAUSE_PREFIX: Str = "$resume_";
 const UNBOUND_PREFIX: Str = "$unbound";
 const CAPTURE_SUFFIX: Str = "$capture";
@@ -297,6 +303,26 @@ fn operation_name(inout l: L, name: u32) -> bool {
             if qualified(inout l, effect.name, op.name) == name {
                 return true;
             }
+        }
+    }
+    false
+}
+
+// Whether `name` is a method's, `Type::method`.
+fn method_name(in l: L, name: u32) -> bool {
+    name_holds(in l, name, NAME_SEPARATOR)
+}
+
+// Whether `name` is one a rewrite or a vtable made, which no source spells.
+fn synthesized_name(in l: L, name: u32) -> bool {
+    name_holds(in l, name, SYNTHESIZED_MARK)
+}
+
+fn name_holds(in l: L, name: u32, byte: u8) -> bool {
+    let text = symbol_bytes(in l, name);
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(byte) {
+            return true;
         }
     }
     false
@@ -729,8 +755,11 @@ fn holds_handler(in l: L, g: FnR) -> bool {
 }
 
 // Whether the handlers under `root`, in the function `g`, are of other effects
-// than `effect` and none of their clauses performs it.
-fn handlers_apart(inout l: L, g: FnR, root: u64, effect: u32) -> bool {
+// than `effect` and none of their clauses performs it. When `effect` carries no
+// state, the clauses of a `Fail` handler may: such a clause reads what it names
+// as it was when its handler was entered, which is the wrong state but the
+// right value for anything that does not change.
+fn handlers_apart(inout l: L, g: FnR, root: u64, effect: u32, stateful: bool) -> bool {
     let nodes = nodes_of(in l, root);
     let locals = bound_names(in l, g);
     for n in 0..nodes.len() {
@@ -741,6 +770,13 @@ fn handlers_apart(inout l: L, g: FnR, root: u64, effect: u32) -> bool {
         let h = l.ast.handler(node.a);
         if h.eff_name == effect {
             return false;
+        }
+        let handled = symbol_bytes(in l, h.eff_name);
+        if !stateful
+            && handled.len() == FAIL_NAME.len()
+            && starts_with(in handled.as_slice(), FAIL_NAME)
+        {
+            continue;
         }
         // The `return` clause, then one clause for each operation.
         for j in 0..inc(h.op_count) {
@@ -786,7 +822,7 @@ fn operation_of(inout l: L, node: Ex, effect: u32) -> bool {
 // when it has no type parameters and no handler; `moved` then stays false.
 // Else it is rewritten where it is: a wrapper `specialize` rewrote is generic
 // and may no longer hold its handler.
-fn copyable(inout l: L, g: FnR, effect: u32, inout moved: bool) -> bool {
+fn copyable(inout l: L, g: FnR, effect: u32, stateful: bool, inout moved: bool) -> bool {
     if !g.has_body || g.constant || g.body == NONE64 || g.ext_count != 0 {
         return false;
     }
@@ -800,7 +836,7 @@ fn copyable(inout l: L, g: FnR, effect: u32, inout moved: bool) -> bool {
         }
     }
     let holder = holds_handler(in l, g);
-    if holder && !handlers_apart(inout l, g, g.body, effect) {
+    if holder && !handlers_apart(inout l, g, g.body, effect, stateful) {
         return false;
     }
     moved = holder || g.generic_count != 0;
@@ -1569,7 +1605,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
             return;
         }
     }
-    if !handlers_apart(inout l, from, h.body, h.eff_name) {
+    if !handlers_apart(inout l, from, h.body, h.eff_name, h.has_state) {
         return;
     }
     let locals = bound_names(in l, from);
@@ -1586,7 +1622,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         let g = l.ast.function(row.function);
         name_methods(inout l, g.body, effect.name);
         let mut moved = false;
-        if !copyable(inout l, g, effect.name, inout moved) {
+        if !copyable(inout l, g, effect.name, h.has_state, inout moved) {
             return;
         }
         let _set = reached.try_set(
@@ -1603,13 +1639,27 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
         return;
     }
     // A function that holds a handler is rewritten where it is, so only the
-    // calls rewritten here may name it.
+    // calls rewritten here may name it. Any other function that only they name
+    // is moved too: an original left behind still names what it calls, which
+    // keeps a later handler from rewriting those. A method stays, since a
+    // vtable may name it.
     for i in 0..reached.len() {
         if let Option::Some(row) = reached.try_get(i) {
-            if row.moved
-                && !called_only_from(in l, h.body, in locals, in reached.as_slice(), row.function)
-            {
+            let only = called_only_from(
+                in l,
+                h.body,
+                in locals,
+                in reached.as_slice(),
+                row.function,
+            );
+            if row.moved && !only {
                 return;
+            }
+            if only && !row.moved && !method_name(in l, l.ast.function(row.function).name) {
+                let _set = reached.try_set(
+                    i,
+                    Reached { function: row.function, name: row.name, moved: true },
+                );
             }
         }
     }
@@ -1731,9 +1781,67 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64]) {
     snapshot(inout l.ast, id, in values.as_slice());
 }
 
+// Removes the bodies of the functions performing a handled effect that nothing
+// the program runs names: none is reached from `main`, the constants, the
+// methods or the synthesized functions, the last two counting as reached since
+// a call or a vtable names them by type. Such a function is never compiled, and its calls would keep a handler
+// from being rewritten. A library has no `main`, and keeps every function.
+fn drop_unreached(inout l: L) {
+    let entry = l.ctx.names.lookup(in ENTRY_NAME.as_bytes());
+    if entry == NONE32 || l.ast.fn_index(entry) == NONE64 {
+        return;
+    }
+    let mut seen = ChunkSeq::new[bool]();
+    seen.resize(l.ast.fns.len(), false);
+    let mut work = ChunkSeq::new[u64]();
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if f.name == entry
+            || f.constant
+            || method_name(in l, f.name)
+            || synthesized_name(in l, f.name)
+        {
+            let _set = seen.try_set(fi, true);
+            work.push(fi);
+        }
+    }
+    let mut next: u64 = 0;
+    while next < work.len() {
+        let f = l.ast.function(u64_at(in work, next));
+        next = inc(next);
+        if !f.has_body || f.body == NONE64 {
+            continue;
+        }
+        let nodes = nodes_of(in l, f.body);
+        for n in 0..nodes.len() {
+            let node = l.ast.ex(u64_at(in nodes, n));
+            if node.kind != X_NAME {
+                continue;
+            }
+            let at = l.ast.fn_index(n32(node.a));
+            if at != NONE64 && seen.try_get(at) == Option::Some(false) {
+                let _set = seen.try_set(at, true);
+                work.push(at);
+            }
+        }
+    }
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        if seen.try_get(fi) == Option::Some(false)
+            && f.has_body
+            && handled_effects(in l, f.effects)
+        {
+            let mut emptied = f;
+            emptied.has_body = false;
+            let _set = l.ast.fns.try_set(fi, emptied);
+        }
+    }
+}
+
 // Rewrites the handlers of the source functions whose handled bodies reach a
 // recursive function.
 pub fn copy_handled_recursion(inout l: L) {
+    drop_unreached(inout l);
     // A rewrite adds functions, which hold the handlers it moved.
     let mut fi: u64 = 0;
     while fi < l.ast.fns.len() {
