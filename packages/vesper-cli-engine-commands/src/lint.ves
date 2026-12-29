@@ -10,8 +10,12 @@ use @vesper/driver::{Args, args_count, eq};
 use @vesper/driver::guidance::{explain_topic, render_features, render_lint_rules};
 use @vesper/driver::triple::{is_freestanding, is_source_target, is_wasi_target, vsys_target_index};
 use self::forge::push_json_str;
+use self::test::codegen_package;
 
 const OPTION_PREFIX: u8 = 45;
+// The package `vesper lint` with no path reports on.
+const CURRENT_DIR: Str = ".";
+const CODEGEN_FAILED: Str = "lint requires the package's [[codegen]] steps to run";
 const MAX_CONFIG_PATH: u64 = 4096;
 const QUOTE: u8 = 39;
 const LINT_DIVERGE_ENV: Str = "VESPER_LINT_DIVERGE";
@@ -100,7 +104,60 @@ pub fn refuse_targeted_lint(json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed
 
 // `types_unchecked` is set when the checker cannot answer for the package under
 // `--target`: the run is then reported as partial.
-pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
+// A `lint` of a package directory with `[[codegen]]` steps.
+pub struct CodegenLint {
+    pub root: ChunkSeq[u8],
+    // The `--target` value, empty for the host.
+    pub target: ChunkSeq[u8],
+    pub json: bool,
+}
+
+// The package with `[[codegen]]` steps that `args` reports on, whose generated
+// modules the caller hands to `run_lint`. Only a report over the whole
+// directory reads generated modules.
+pub fn codegen_lint_package(in args: Args) -> Option[CodegenLint] eff [Ffi[StdFs]] {
+    let n = args_count(in args);
+    let mut root: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    root.extend(in CURRENT_DIR.as_bytes());
+    let mut target = ChunkSeq::new[u8]();
+    let mut json = false;
+    let mut i: u64 = 1;
+    while i < n {
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if eq(in arg_text, in "--config") {
+            i = i +% 1;
+        } else if eq(in arg_text, in "--target") {
+            i = i +% 1;
+            if i < n {
+                target = arg(in args, i);
+            }
+        } else if eq(in arg_text, in "--json") {
+            json = true;
+        } else if !arg_text.is_empty() && byte_at(in arg_text, 0) != OPTION_PREFIX {
+            root = arg_buf;
+        } else {
+            return Option::None;
+        }
+        i = i +% 1;
+    }
+    if !codegen_package(in root.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(CodegenLint { root, target, json })
+}
+
+// The `--json` report of a package whose `[[codegen]]` steps did not run,
+// after their own diagnostics.
+pub fn refuse_codegen_lint() -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let config = ChunkSeq::new[u8]();
+    emit_invalid(true, in CODEGEN_FAILED.as_bytes(), false, in config.as_slice())
+}
+
+// `types_unchecked` is set when the checker cannot answer for the package under
+// `--target`: the run is then reported as partial. `generated` holds the records
+// that mount a package's generated modules.
+pub fn run_lint(in args: Args, types_unchecked: bool, in generated: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     let mut json = false;
@@ -293,6 +350,7 @@ pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
             has_config,
             in config.as_slice(),
             types_unchecked,
+            in generated,
         )
     } with {
         return v => v,

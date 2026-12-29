@@ -5,8 +5,10 @@ use @vesper-codegen/json-guest::{
     file_limits,
     publish_operation_source,
     read_schema_document,
+    report,
+    without_annotations,
 };
-use @vesper-codegen/schema-json::Family;
+use @vesper-codegen/schema-json::{Family, resolve_fragment};
 use @vesper-codegen/schema-json::asyncapi::operations;
 use @vesper-codegen/schema-json::asyncapi_payload::{
     ReceiveProtocolLimits,
@@ -30,6 +32,10 @@ const OPERATION_PREFIX: Str = "#/operations/";
 const MAX_OPERATIONS: u64 = 128;
 const MAX_CHANNELS: u64 = 128;
 const MAX_MESSAGES: u64 = 128;
+const UNREADABLE_DOCUMENT: Str = "the input is not a readable AsyncAPI 3.0 document (at most 65536 bytes of JSON)";
+const NOT_ONE_OPERATION: Str = "without a chosen operation the document must have exactly one";
+const NO_OPERATION: Str = ": there is no operation here";
+const UNSUPPORTED_OPERATION: Str = ": this operation is outside the supported subset, for example it has more than one message or a `schemaFormat` other than `application/schema+json;version=2020-12`";
 
 copy enum ProtocolMode {
     AsyncApiReceive,
@@ -122,12 +128,18 @@ fn compile_step(
     }
     let input = match read_schema_document(Family::AsyncApi30, in source) {
         Option::Some(value) => value,
-        Option::None => return STEP_FAILURE,
+        Option::None => {
+            report(in UNREADABLE_DOCUMENT.as_bytes());
+            return STEP_FAILURE;
+        },
     };
     if infer {
         let (pointer, name) = match infer_selection(in input.as_slice()) {
             Option::Some(value) => value,
-            Option::None => return STEP_FAILURE,
+            Option::None => {
+                report(in NOT_ONE_OPERATION.as_bytes());
+                return STEP_FAILURE;
+            },
         };
         compile_operation(
             in input.as_slice(),
@@ -164,17 +176,38 @@ fn compile_operation(
         max_pointer_steps: files.max_pointer_steps,
         max_output_bytes: files.max_total_output_bytes,
     };
+    let plain = match without_annotations(in input) {
+        Option::Some(value) => value,
+        Option::None => return STEP_FAILURE,
+    };
     let result = match protocol {
         ProtocolMode::AsyncApiRequestReply =>
-            emit_request_reply_protocol(in input, in pointer, in name, budget(), limits),
+            emit_request_reply_protocol(in plain.as_slice(), in pointer, in name, budget(), limits),
         ProtocolMode::AsyncApiReceive =>
-            emit_receive_protocol(in input, in pointer, in name, budget(), limits),
+            emit_receive_protocol(in plain.as_slice(), in pointer, in name, budget(), limits),
         ProtocolMode::AsyncApiFluxSource =>
-            emit_receive_flux_protocol(in input, in pointer, in name, budget(), limits),
+            emit_receive_flux_protocol(in plain.as_slice(), in pointer, in name, budget(), limits),
     };
     let generated = match result {
         Option::Some(value) => value,
-        Option::None => return STEP_FAILURE,
+        Option::None => {
+            let target = resolve_fragment(
+                in plain.as_slice(),
+                in pointer,
+                budget(),
+                files.max_pointer_bytes,
+                files.max_pointer_steps,
+            );
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in pointer);
+            if target == Option::None {
+                why.extend(in NO_OPERATION.as_bytes());
+            } else {
+                why.extend(in UNSUPPORTED_OPERATION.as_bytes());
+            }
+            report(in why.as_slice());
+            return STEP_FAILURE;
+        },
     };
     publish_operation_source(in input, in source, in pointer, sink generated)
 }

@@ -1,0 +1,128 @@
+// Where `vesper lint` says a finding or an error is: the line and column of a
+// byte offset, counted as `vesper check` counts them, after the file's name.
+pub const NEWLINE: u8 = 10;
+const COLON: u8 = 58;
+const SPACE: u8 = 32;
+const UTF8_CONTINUATION_MASK: u8 = 192;
+const UTF8_CONTINUATION: u8 = 128;
+pub const DECIMAL_BASE: u64 = 10;
+pub const DIGIT_ZERO: u8 = 48;
+// The spaces of a finding line that come before its position: after the
+// severity and after the code.
+const SPACES_BEFORE_POSITION: u64 = 2;
+const DENY_LINE: Str = "Deny ";
+const WARN_LINE: Str = "Warn ";
+
+// The offset each line of a source starts at.
+pub struct Lines {
+    starts: ChunkSeq[u64],
+}
+
+pub fn lines_of(in source: Slice[u8]) -> Lines {
+    let mut starts = ChunkSeq::new[u64]();
+    starts.push(0);
+    for i in 0..source.len() {
+        if source.try_get(i).unwrap_or(0) == NEWLINE {
+            starts.push(i +% 1);
+        }
+    }
+    Lines { starts }
+}
+
+pub fn put_number(inout o: ChunkSeq[u8], n: u64) {
+    if n >= DECIMAL_BASE {
+        put_number(inout o, n / DECIMAL_BASE);
+    }
+    o.push(DIGIT_ZERO +% wrapping_u8(n % DECIMAL_BASE));
+}
+
+// `line:column` of `offset`, both 1-based, the column in Unicode scalars.
+pub fn put_position(inout o: ChunkSeq[u8], in lines: Lines, in source: Slice[u8], offset: u64) {
+    let at = if offset < source.len() {
+        offset
+    } else {
+        source.len()
+    };
+    // The last line that starts at or before `at`.
+    let mut lo: u64 = 0;
+    let mut hi: u64 = lines.starts.len();
+    while hi -% lo > 1 {
+        let mid = lo +% (hi -% lo) / 2;
+        if lines.starts.try_get(mid).unwrap_or(0) <= at {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut column: u64 = 1;
+    for i in lines.starts.try_get(lo).unwrap_or(0)..at {
+        if (source.try_get(i).unwrap_or(0) & UTF8_CONTINUATION_MASK) != UTF8_CONTINUATION {
+            column = column +% 1;
+        }
+    }
+    put_number(inout o, lo +% 1);
+    o.push(COLON);
+    put_number(inout o, column);
+}
+
+fn starts_with_text(in line: Slice[u8], in head: Str) -> bool {
+    let bytes = head.as_bytes();
+    line.len() >= bytes.len() && line[0..bytes.len()].eq(in bytes)
+}
+
+// Appends `report`, naming the file in front of each finding's position. Every
+// other line gets `before`.
+pub fn extend_located(
+    inout o: ChunkSeq[u8],
+    in report: Slice[u8],
+    in name: Slice[u8],
+    in before: Slice[u8],
+) {
+    let mut start: u64 = 0;
+    for i in 0..report.len() {
+        let last = i +% 1 == report.len();
+        if report.try_get(i).unwrap_or(0) != NEWLINE && !last {
+            continue;
+        }
+        let line = report[start..(i +% 1)];
+        start = i +% 1;
+        if !starts_with_text(in line, in DENY_LINE) && !starts_with_text(in line, in WARN_LINE) {
+            o.extend(in before);
+            o.extend(in line);
+            continue;
+        }
+        let mut spaces: u64 = 0;
+        for k in 0..line.len() {
+            let c = line.try_get(k).unwrap_or(0);
+            o.push(c);
+            if c == SPACE {
+                spaces = spaces +% 1;
+                if spaces == SPACES_BEFORE_POSITION && !name.is_empty() {
+                    o.extend(in name);
+                    o.push(COLON);
+                }
+            }
+        }
+    }
+}
+
+test {
+    fn test_positions_count_lines_and_scalars() -> bool {
+        let source = "ab\né = 1\n".as_bytes();
+        let lines = lines_of(in source);
+        let mut o = ChunkSeq::new[u8]();
+        put_position(inout o, in lines, in source, 0);
+        o.push(SPACE);
+        put_position(inout o, in lines, in source, 6);
+        o.push(SPACE);
+        put_position(inout o, in lines, in source, 99);
+        o.as_slice().eq(in "1:1 2:3 3:1".as_bytes())
+    }
+
+    fn test_a_finding_line_names_its_file() -> bool {
+        let report = "Deny L0601 2:8 in f: same\nlint: 1\n".as_bytes();
+        let mut o = ChunkSeq::new[u8]();
+        extend_located(inout o, in report, in "a.ves".as_bytes(), in "a.ves: ".as_bytes());
+        o.as_slice().eq(in "Deny L0601 a.ves:2:8 in f: same\na.ves: lint: 1\n".as_bytes())
+    }
+}

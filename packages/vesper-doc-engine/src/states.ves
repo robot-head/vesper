@@ -1,36 +1,68 @@
 // Linear obligation graph. A state key is the compact, fully instantiated
 // Type JSON, never a pretty-printed name. Number states from one, reserving
 // zero for discharge. A path to discharge is an existential result.
-use @vesper/ast::{Ast, TYPE_NAMED, list_at, list_len, none, type_at};
-use @vesper/check-collect::{Collected, name_text, nominal_mode, signature_mode};
+use @vesper/ast::{Ast, TYPE_NAMED, ast_clone_in_heap, list_at, list_len, none, type_at};
+use @vesper/check-collect::{Collected, closed_type_mode, name_text, nominal_mode, signature_mode};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_fn, k_lower};
+use @vesper/front::lex::token_end;
 use @vesper/proof-audit::strs::{Strs, count, get, index_of, order, push, strs_new};
+use self::bounds::{admits, instantiate, materialize};
 use self::emit::{JSON_COMMA, put, put_json_string, put_number};
+use self::matcher::{blank, match_type};
+use self::query::empty;
 use self::report::{
     LINEAR_TEXT,
     MODE_LINEAR,
     PASS_IN,
     PASS_INOUT,
     PASS_SINK,
+    generic_node,
+    param_type,
     pass_text,
     put_type_json,
     put_type_text,
     row_len,
     row_resumption,
+    type_mentions_generic,
     unsupported_contract,
 };
 use self::sets::{put_set_strings, set_add};
 use self::types::intern;
-use self::walk::{adt_node, fn_node, param_node};
+use self::walk::{
+    ITEM_CONFORMANCE,
+    ITEM_TRAIT,
+    adt_node,
+    conf_node,
+    fn_node,
+    item_node,
+    param_node,
+    trait_node,
+    trait_ref_node,
+};
 
 const TERMINAL: u64 = 0;
 const STEP_INOUT: u64 = 1;
 const STEP_DISCHARGE: u64 = 2;
 const STEP_SINK: u64 = 3;
+const PUBLIC: Str = "pub";
+const MAX_EXPANSIONS: u64 = 8192;
+
+copy struct Method {
+    name: u64,
+    public: bool,
+    linear: bool,
+}
+
+copy struct Constructor {
+    method: Method,
+    dest: u64,
+}
 
 copy struct Edge {
     source: u64,
     dest: u64,
-    function: u32,
+    method: Method,
     parameter: u64,
     pass: u8,
 }
@@ -38,41 +70,172 @@ copy struct Edge {
 pub struct Graph {
     keys: Strs,
     labels: Strs,
+    heads: ChunkSeq[u32],
+    types: ChunkSeq[u32],
+    public_states: ChunkSeq[bool],
+    methods: Strs,
+    constructors: ChunkSeq[Constructor],
     edges: ChunkSeq[Edge],
     omitted: ChunkSeq[u8],
 }
 
-fn state (inout g.{keys, labels}: Graph, in key: Slice[u8], in label: Slice[u8]) -> u64 {
+pub fn empty_graph() -> Graph {
+    Graph {
+        keys: strs_new(),
+        labels: strs_new(),
+        heads: ChunkSeq::new[u32](),
+        types: ChunkSeq::new[u32](),
+        public_states: ChunkSeq::new[bool](),
+        methods: strs_new(),
+        constructors: ChunkSeq::new[Constructor](),
+        edges: ChunkSeq::new[Edge](),
+        omitted: ChunkSeq::new[u8](),
+    }
+}
+
+fn state (
+    inout g.{heads, keys, labels, public_states, types}: Graph,
+    in key: Slice[u8],
+    in label: Slice[u8],
+    head: u32,
+    ty: u32,
+    public: bool,
+) -> u64 {
     match index_of(in g.keys, in key) {
         Option::Some(i) => i +% 1,
         Option::None => {
             push(inout g.keys, in key);
             push(inout g.labels, in label);
+            g.heads.push(head);
+            g.types.push(ty);
+            g.public_states.push(public);
             count(in g.keys)
         },
     }
+}
+
+copy struct Pattern {
+    function: u32,
+    receiver: u32,
+    ty: u32,
+    edge: Edge,
 }
 
 struct GraphScratch {
     key: ChunkSeq[u8],
     label: ChunkSeq[u8],
     sources: ChunkSeq[u64],
+    patterns: ChunkSeq[Pattern],
+}
+
+pub fn exported(in a: Ast, sym: u32) -> bool {
+    for name in a.m_public.as_slice() {
+        if sym == name {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn public_trait(in a: Ast, sym: u32) -> bool {
+    for idx in a.m_items.as_slice() {
+        let item = item_node(in a, idx);
+        if item.kind == ITEM_TRAIT {
+            let t = trait_node(in a, item.node);
+            if sym == t.name {
+                return t.public;
+            }
+        }
+    }
+    exported(in a, sym)
+}
+
+// Top-level names are in m_public. The CST keeps an inherent
+// method's visibility on its own declaration, even after qualification.
+pub fn visible(in a: Ast, in text: Slice[u8], in tokens: Tokens, id: u32) -> bool {
+    let f = fn_node(in a, id);
+    if exported(in a, f.name) {
+        return true;
+    }
+    let start = widen_u64(f.start);
+    let end = widen_u64(f.end);
+    if end > text.len() {
+        return false;
+    }
+    let mut lo = 0u64;
+    let mut hi = tokens.start.len();
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) / 2);
+        if widen_u64(tokens.start.try_get(mid).unwrap_or(0)) < start {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for i in lo..tokens.kind.len() {
+        let from = widen_u64(tokens.start.try_get(i).unwrap_or(0));
+        let k = tokens.kind.try_get(i).unwrap_or(0);
+        if from >= end || k == k_fn() {
+            break;
+        }
+        if k == k_lower() && text[from..token_end(in tokens, i)].eq(in PUBLIC.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// A bare type variable has a mode ceiling but no nominal obligation.
+// Session[S] still has a real head and can be specialized at observed states.
+fn nominal(in a: Ast, ty: u32, gens: u32) -> bool {
+    let t = type_at(in a, ty);
+    t.kind == TYPE_NAMED && (list_len(in a, t.b) != 0 || !type_mentions_generic(in a, gens, ty))
+}
+
+fn protocol(in world: Collected, in a: Ast, id: u32, receiver: u32) -> bool {
+    let f = fn_node(in a, id);
+    if nominal(in a, f.result, f.generics)
+        && signature_mode(in world, in a, none(), f.generics, f.result) == MODE_LINEAR
+    {
+        return true;
+    }
+    for i in 0..list_len(in a, f.params) {
+        let ty = param_type(in a, list_at(in a, f.params, i), receiver);
+        if nominal(in a, ty, f.generics)
+            && signature_mode(in world, in a, none(), f.generics, ty) == MODE_LINEAR
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn named(
     inout scratch.{key, label}: GraphScratch,
-    inout g.{keys, labels}: Graph,
+    inout g.{heads, keys, labels, public_states, types}: Graph,
     in a: Ast,
     ty: u32,
+    gens: u32,
 ) -> u64 {
-    if type_at(in a, ty).kind != TYPE_NAMED {
+    if !nominal(in a, ty, gens) {
         return TERMINAL;
     }
     scratch.key.clear();
     scratch.label.clear();
     put_type_json(inout scratch.key, in a, ty);
     put_type_text(inout scratch.label, in a, ty);
-    state (inout g, in scratch.key.as_slice(), in scratch.label.as_slice())
+    state (
+        inout g,
+        in scratch.key.as_slice(),
+        in scratch.label.as_slice(),
+        type_at(in a, ty).a,
+        if type_mentions_generic(in a, gens, ty) {
+            none()
+        } else {
+            ty
+        },
+        exported(in a, type_at(in a, ty).a),
+    )
 }
 
 fn omit(inout g.{omitted}: Graph, in name: Slice[u8], in suffix: Str) {
@@ -82,26 +245,241 @@ fn omit(inout g.{omitted}: Graph, in name: Slice[u8], in suffix: Str) {
     set_add(inout g.omitted, in note.as_slice());
 }
 
+fn transitions(
+    inout g: Graph,
+    inout scratch: GraphScratch,
+    in world: Collected,
+    in a: Ast,
+    id: u32,
+    receiver: u32,
+    public: bool,
+    in name: Slice[u8],
+) {
+    if unsupported_contract(in a, id) && !protocol(in world, in a, id, receiver) {
+        omit(inout g, in name, in ": unsupported contract");
+        return;
+    }
+    let f = fn_node(in a, id);
+    let mut linear_row = row_len(in a, id) != 0
+        && self::walk::effects_node(in a, f.effects).tail == none();
+    for k in 0..row_len(in a, id) {
+        if row_resumption(in a, id, k) != LINEAR_TEXT {
+            linear_row = false;
+        }
+    }
+    let method = Method { name: count(in g.methods), public, linear: linear_row };
+    push(inout g.methods, in name);
+    let mut owned = 0u64;
+    scratch.sources.clear();
+    for j in 0..list_len(in a, f.params) {
+        let param = list_at(in a, f.params, j);
+        let p = param_node(in a, param);
+        let ty = param_type(in a, param, receiver);
+        let mut src = TERMINAL;
+        if signature_mode(in world, in a, none(), f.generics, ty) == MODE_LINEAR {
+            src = named(inout scratch, inout g, in a, ty, f.generics);
+            if p.pass == PASS_SINK {
+                owned = owned +% 1;
+            }
+            if p.pass != PASS_IN && src == TERMINAL {
+                scratch.label.clear();
+                scratch.label.extend(in name);
+                put(inout scratch.label, in " parameter ");
+                put_number(inout scratch.label, j);
+                omit(inout g, in scratch.label.as_slice(), in ": non-nominal linear state");
+            }
+        }
+        scratch.sources.push(src);
+    }
+    let linear = signature_mode(in world, in a, none(), f.generics, f.result) == MODE_LINEAR;
+    let dest = if linear {
+        named(inout scratch, inout g, in a, f.result, f.generics)
+    } else {
+        TERMINAL
+    };
+    if owned == 0 && dest != TERMINAL {
+        g.constructors.push(Constructor { method, dest });
+    }
+    for j in 0..scratch.sources.len() {
+        let src = scratch.sources.try_get(j).unwrap_or(TERMINAL);
+        let p = param_node(in a, list_at(in a, f.params, j));
+        if src == TERMINAL || p.pass == PASS_IN {
+            continue;
+        }
+        if p.pass == PASS_SINK && linear {
+            if owned != 1 {
+                omit(
+                    inout g,
+                    in name,
+                    in ": multiple owned linear inputs make attribution ambiguous",
+                );
+                continue;
+            }
+            if dest == TERMINAL {
+                omit(inout g, in name, in ": non-nominal linear result");
+                continue;
+            }
+        }
+        let to = if p.pass == PASS_INOUT { src } else { dest };
+        let edge = Edge { source: src, dest: to, method, parameter: j, pass: p.pass };
+        g.edges.push(edge);
+        let ty = param_type(in a, list_at(in a, f.params, j), receiver);
+        if list_len(in a, type_at(in a, ty).b) != 0 && type_mentions_generic(in a, f.generics, ty) {
+            scratch.patterns.push(Pattern { function: id, receiver, ty, edge });
+        }
+    }
+}
+
+// Instantiate each transition at observed states. A sink of Session[S]
+// can consume Session[Ready] only if Ready satisfies S's mode and Pact
+// bounds. New results join the same work list, preserving the substitution
+// through chains such as Session[S] -> Pending[S] -> ().
+fn specialize(
+    inout g.{edges, heads, keys, labels, omitted, public_states, types}: Graph,
+    inout scratch.{key, label, patterns}: GraphScratch,
+    in world: Collected,
+    in original: Ast,
+) {
+    if scratch.patterns.is_empty() {
+        return;
+    }
+    let mut a = ast_clone_in_heap(in original);
+    let base = empty();
+    let no_bindings = blank(in base, 0);
+    let mut remaining = MAX_EXPANSIONS;
+    let mut i = 0u64;
+    while i < g.types.len() {
+        let ty = g.types.try_get(i).unwrap_or(none());
+        let source = i +% 1;
+        i = source;
+        if ty == none() || list_len(in a, type_at(in a, ty).b) == 0 {
+            continue;
+        }
+        let mut q = empty();
+        if !instantiate(inout q, in base, in no_bindings, in a, none(), ty, 0) {
+            continue;
+        }
+        for j in 0..scratch.patterns.len() {
+            let pattern = match scratch.patterns.try_get(j) {
+                Option::Some(p) => p,
+                Option::None => continue,
+            };
+            if type_at(in a, pattern.ty).a != type_at(in a, ty).a {
+                continue;
+            }
+            if remaining == 0 {
+                omit(inout g, in "generic transitions".as_bytes(), in ": expansion limit exceeded");
+                return;
+            }
+            remaining = remaining -% 1;
+            let f = fn_node(in a, pattern.function);
+            let mut s = blank(in q, list_len(in a, f.generics));
+            if !match_type(in q, in a, f.generics, pattern.ty, 0, inout s)
+                || !admits(in world, in a, pattern.function, pattern.receiver, in q, in s)
+            {
+                continue;
+            }
+            let mut edge = pattern.edge;
+            edge.source = source;
+            if edge.pass == PASS_INOUT {
+                edge.dest = source;
+            } else if edge.dest != TERMINAL && type_mentions_generic(in a, f.generics, f.result) {
+                let mut goal = empty();
+                if !instantiate(inout goal, in q, in s, in a, f.generics, f.result, 0) {
+                    continue;
+                }
+                let result = match materialize(inout a, in goal, in no_bindings.filled, 0, 0) {
+                    Option::Some(t) => t,
+                    Option::None => continue,
+                };
+                if closed_type_mode(in world, in a, result) == MODE_LINEAR {
+                    edge.dest = named(inout scratch, inout g, in a, result, none());
+                    if edge.dest == TERMINAL {
+                        continue;
+                    }
+                } else {
+                    edge.dest = TERMINAL;
+                }
+            }
+            g.edges.push(edge);
+        }
+    }
+}
+
+// Keep an unreferenced public generic declaration visible. Once the
+// program names actual states the graph reports those individually.
+fn unused_generics(
+    inout g.{heads, keys, labels, public_states, types}: Graph,
+    inout scratch.{key, label}: GraphScratch,
+    in world: Collected,
+    in a: Ast,
+    in adts: ChunkSeq[u32],
+) {
+    for id in adts.as_slice() {
+        let d = adt_node(in a, id);
+        if list_len(in a, d.generics) == 0 || !exported(in a, d.name) {
+            continue;
+        }
+        let mut used = false;
+        for sym in g.heads.as_slice() {
+            if sym == d.name {
+                used = true;
+                break;
+            }
+        }
+        let name = name_text(in a, d.name);
+        if used || nominal_mode(in world, in a, id, in name.as_str()) != MODE_LINEAR {
+            continue;
+        }
+        scratch.key.clear();
+        scratch.label.clear();
+        put(inout scratch.key, in "{\"Named\":[");
+        put_json_string(inout scratch.key, in name.as_bytes());
+        put(inout scratch.key, in ",[");
+        scratch.label.extend(in name.as_bytes());
+        put(inout scratch.label, in "[");
+        for j in 0..list_len(in a, d.generics) {
+            if j != 0 {
+                scratch.key.push(JSON_COMMA);
+                put(inout scratch.label, in ", ");
+            }
+            let param = generic_node(in a, list_at(in a, d.generics, j));
+            let label = name_text(in a, param.name);
+            put(inout scratch.key, in "{\"Named\":[");
+            put_json_string(inout scratch.key, in label.as_bytes());
+            put(inout scratch.key, in ",[]]}");
+            scratch.label.extend(in label.as_bytes());
+        }
+        put(inout scratch.key, in "]]}");
+        put(inout scratch.label, in "]");
+        let _ = state (
+            inout g,
+            in scratch.key.as_slice(),
+            in scratch.label.as_slice(),
+            d.name,
+            none(),
+            true,
+        );
+    }
+}
+
 pub fn graph(
     in world: Collected,
     in a: Ast,
     in adts: ChunkSeq[u32],
     in functions: ChunkSeq[u32],
+    in source: Slice[u8],
+    in tokens: Tokens,
 ) -> Graph {
-    let mut g = Graph {
-        keys: strs_new(),
-        labels: strs_new(),
-        edges: ChunkSeq::new[Edge](),
-        omitted: ChunkSeq::new[u8](),
-    };
+    let mut g = empty_graph();
     let mut scratch = GraphScratch {
         key: ChunkSeq::new[u8](),
         label: ChunkSeq::new[u8](),
         sources: ChunkSeq::new[u64](),
+        patterns: ChunkSeq::new[Pattern](),
     };
     // A declared but unused state is visible even when it has no transitions.
-    for k in 0..adts.len() {
-        let id = adts.try_get(k).unwrap_or(none());
+    for id in adts.as_slice() {
         let d = adt_node(in a, id);
         let name = name_text(in a, d.name);
         if list_len(in a, d.generics) == 0
@@ -111,67 +489,50 @@ pub fn graph(
             put(inout scratch.key, in "{\"Named\":[");
             put_json_string(inout scratch.key, in name.as_bytes());
             put(inout scratch.key, in ",[]]}");
-            let _ = state (inout g, in scratch.key.as_slice(), in name.as_bytes());
+            let _ = state (
+                inout g,
+                in scratch.key.as_slice(),
+                in name.as_bytes(),
+                d.name,
+                none(),
+                exported(in a, d.name),
+            );
         }
     }
-    for k in 0..functions.len() {
-        let id = functions.try_get(k).unwrap_or(none());
-        let f = fn_node(in a, id);
-        let name = name_text(in a, f.name);
-        if unsupported_contract(in a, id) {
-            omit(inout g, in name.as_bytes(), in ": unsupported contract");
+    for id in functions.as_slice() {
+        let name = name_text(in a, fn_node(in a, id).name);
+        let public = visible(in a, in source, in tokens, id);
+        transitions(inout g, inout scratch, in world, in a, id, none(), public, in name.as_bytes());
+    }
+    // A canonical conformance is callable through its trait. A named Pact
+    // model also has its own visibility. Abstract trait signatures alone
+    // never discharge a concrete state's obligation.
+    for index in a.m_items.as_slice() {
+        let item = item_node(in a, index);
+        if item.kind != ITEM_CONFORMANCE {
             continue;
         }
-        let mut owned: u64 = 0;
-        scratch.sources.clear();
-        for j in 0..list_len(in a, f.params) {
-            let p = param_node(in a, list_at(in a, f.params, j));
-            let mut src = TERMINAL;
-            if signature_mode(in world, in a, none(), f.generics, p.ty) == MODE_LINEAR {
-                src = named(inout scratch, inout g, in a, p.ty);
-                if p.pass == PASS_SINK {
-                    owned = owned +% 1;
-                }
-                if p.pass != PASS_IN && src == TERMINAL {
-                    scratch.label.clear();
-                    scratch.label.extend(in name.as_bytes());
-                    put(inout scratch.label, in " parameter ");
-                    put_number(inout scratch.label, j);
-                    omit(inout g, in scratch.label.as_slice(), in ": non-nominal linear state");
-                }
-            }
-            scratch.sources.push(src);
-        }
-        let linear = signature_mode(in world, in a, none(), f.generics, f.result) == MODE_LINEAR;
-        let dest = if linear {
-            named(inout scratch, inout g, in a, f.result)
-        } else {
-            TERMINAL
-        };
-        for j in 0..scratch.sources.len() {
-            let src = scratch.sources.try_get(j).unwrap_or(TERMINAL);
-            let p = param_node(in a, list_at(in a, f.params, j));
-            if src == TERMINAL || p.pass == PASS_IN {
-                continue;
-            }
-            if p.pass == PASS_SINK {
-                if owned != 1 {
-                    omit(
-                        inout g,
-                        in name.as_bytes(),
-                        in ": multiple owned linear inputs make attribution ambiguous",
-                    );
-                    continue;
-                }
-                if linear && dest == TERMINAL {
-                    omit(inout g, in name.as_bytes(), in ": non-nominal linear result");
-                    continue;
-                }
-            }
-            let to = if p.pass == PASS_INOUT { src } else { dest };
-            g.edges.push(Edge { source: src, dest: to, function: id, parameter: j, pass: p.pass });
+        let c = conf_node(in a, item.node);
+        let tr = trait_ref_node(in a, c.trait_ref);
+        let public = (tr.package != none() || public_trait(in a, tr.name))
+            && (c.model == none() || c.public);
+        for j in 0..list_len(in a, c.methods) {
+            let id = list_at(in a, c.methods, j);
+            let path = self::report::method_path(in a, item.node, id);
+            transitions(
+                inout g,
+                inout scratch,
+                in world,
+                in a,
+                id,
+                c.self_ty,
+                public,
+                in path.as_slice(),
+            );
         }
     }
+    specialize(inout g, inout scratch, in world, in a);
+    unused_generics(inout g, inout scratch, in world, in a, in adts);
     g
 }
 
@@ -180,7 +541,7 @@ fn edge_at(in g: Graph, i: u64) -> Edge {
         .unwrap_or(Edge {
             source: TERMINAL,
             dest: TERMINAL,
-            function: none(),
+            method: Method { public: false, name: 0, linear: false },
             parameter: 0,
             pass: PASS_IN,
         })
@@ -195,33 +556,180 @@ fn key_json(inout o: ChunkSeq[u8], in g: Graph, id: u64) {
     }
 }
 
-// Reverse traversal from the terminal vertex. Each vertex enters the
-// worklist once, including cycles containing inout self-edges.
-fn reachable(in g: Graph) -> ChunkSeq[bool] {
-    let mut seen = ChunkSeq::new[bool]();
-    seen.push(true);
-    for _ in 0..count(in g.keys) {
-        seen.push(false);
+// Reverse breadth-first search from discharge. An adjacency list keeps
+// work linear in vertices and edges, including inout loops and sink cycles.
+// A nonzero route is the first edge (one-based) of a shortest witness.
+pub fn routes(in g: Graph, public_only: bool) -> ChunkSeq[u64] {
+    let mut incoming = ChunkSeq::new[u64]();
+    incoming.resize(count(in g.keys) +% 1, 0);
+    let mut next = ChunkSeq::new[u64]();
+    next.resize(g.edges.len(), 0);
+    let mut i = g.edges.len();
+    while i != 0 {
+        i = i -% 1;
+        let e = edge_at(in g, i);
+        if public_only && !e.method.public {
+            continue;
+        }
+        let _ = next.try_set(i, incoming.try_get(e.dest).unwrap_or(0));
+        let _ = incoming.try_set(e.dest, i +% 1);
     }
-    let mut pending = ChunkSeq::new[u64]();
-    pending.resize(seen.len(), TERMINAL);
-    let mut tail: u64 = 1;
-    while tail > 0 {
-        tail = tail -% 1;
-        let id = pending.try_get(tail).unwrap_or(TERMINAL);
-        for i in 0..g.edges.len() {
-            let e = edge_at(in g, i);
-            if id == e.dest && !seen.try_get(e.source).unwrap_or(true) {
-                let _ = seen.try_set(e.source, true);
-                let _ = pending.try_set(tail, e.source);
-                tail = tail +% 1;
+    let mut route = ChunkSeq::new[u64]();
+    route.resize(incoming.len(), 0);
+    // Each state enters the queue at most once, including discharge.
+    let mut queue = ChunkSeq::with_capacity[u64](incoming.len());
+    queue.push(TERMINAL);
+    let mut head = 0u64;
+    while head < queue.len() {
+        let id = queue.try_get(head).unwrap_or(TERMINAL);
+        head = head +% 1;
+        let mut link = incoming.try_get(id).unwrap_or(0);
+        while link != 0 {
+            let at = link -% 1;
+            let source = edge_at(in g, at).source;
+            if source != TERMINAL && route.try_get(source).unwrap_or(0) == 0 {
+                let _ = route.try_set(source, link);
+                queue.push(source);
             }
+            link = next.try_get(at).unwrap_or(0);
         }
     }
-    seen
+    route
 }
 
-pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
+fn method_json(inout o: ChunkSeq[u8], in g: Graph, m: Method) {
+    put_json_string(inout o, in get(in g.methods, m.name).as_slice());
+}
+
+pub fn has_public(in g: Graph) -> bool {
+    for public in g.public_states.as_slice() {
+        if public {
+            return true;
+        }
+    }
+    false
+}
+
+fn visible_state(in g: Graph, id: u64) -> bool {
+    id != TERMINAL && g.public_states.try_get(id -% 1).unwrap_or(false)
+}
+
+fn witness(inout o: ChunkSeq[u8], in g: Graph, in route: Slice[u64], id: u64) {
+    let mut cursor = id;
+    put(inout o, in "[");
+    while cursor != TERMINAL {
+        let link = route.try_get(cursor).unwrap_or(0);
+        if link == 0 {
+            break;
+        }
+        if cursor != id {
+            o.push(JSON_COMMA);
+        }
+        let e = edge_at(in g, link -% 1);
+        method_json(inout o, in g, e.method);
+        cursor = e.dest;
+    }
+    put(inout o, in "]");
+}
+
+pub fn hover(inout text: ChunkSeq[u8], in g: Graph, sym: u32) {
+    let public = routes(in g, true);
+    let all = routes(in g, false);
+    for i in 0..g.heads.len() {
+        if g.heads.try_get(i) != Option::Some(sym) {
+            continue;
+        }
+        let id = i +% 1;
+        let exposed = visible_state(in g, id);
+        put(inout text, in "\nLinear obligation ");
+        text.extend(in get(in g.labels, i).as_slice());
+        for c in g.constructors.as_slice() {
+            if c.dest == id && (!exposed || c.method.public) {
+                put(inout text, in "\n  Created by ");
+                text.extend(in get(in g.methods, c.method.name).as_slice());
+            }
+        }
+        let mut cursor = id;
+        while cursor != TERMINAL {
+            let link = if exposed {
+                public.try_get(cursor).unwrap_or(0)
+            } else {
+                all.try_get(cursor).unwrap_or(0)
+            };
+            if link == 0 {
+                put(
+                    inout text,
+                    in if exposed {
+                        "\n  Warning — no reachable public terminal sink consumer"
+                    } else {
+                        "\n  No terminal sink in this module"
+                    },
+                );
+                break;
+            }
+            let e = edge_at(in g, link -% 1);
+            put(
+                inout text,
+                in if cursor == id {
+                    "\n  Discharge via "
+                } else {
+                    " → "
+                },
+            );
+            text.extend(in get(in g.methods, e.method.name).as_slice());
+            cursor = e.dest;
+        }
+    }
+}
+
+pub fn obligations(inout o: ChunkSeq[u8], in g: Graph) {
+    let route = routes(in g, true);
+    let sorted = order(in g.keys);
+    put(inout o, in "[");
+    let mut first = true;
+    for index in sorted.as_slice() {
+        let id = index +% 1;
+        if !visible_state(in g, id) {
+            continue;
+        }
+        if !first {
+            o.push(JSON_COMMA);
+        }
+        first = false;
+        put(inout o, in "{\"state\":");
+        put_json_string(inout o, in get(in g.labels, index).as_slice());
+        put(inout o, in ",\"constructors\":[");
+        let mut empty = true;
+        for c in g.constructors.as_slice() {
+            if c.dest == id && c.method.public {
+                if !empty {
+                    o.push(JSON_COMMA);
+                }
+                empty = false;
+                method_json(inout o, in g, c.method);
+            }
+        }
+        put(inout o, in "],\"terminal_path_exists\":");
+        if route.try_get(id).unwrap_or(0) == 0 {
+            put(inout o, in "false,\"warning\":\"no reachable public terminal sink consumer\"");
+        } else {
+            put(inout o, in "true");
+        }
+        put(inout o, in ",\"path\":");
+        witness(inout o, in g, in route.as_slice(), id);
+        put(inout o, in "}");
+    }
+    put(inout o, in "]");
+}
+
+// The serialized state graph and the compact diagram share one checked graph.
+pub fn render(inout symbols: ChunkSeq[u8], in g: Graph) -> (ChunkSeq[u8], ChunkSeq[u8], bool) {
+    let mut json = ChunkSeq::new[u8]();
+    document(inout json, in g);
+    (json, visuals(inout symbols, in g), count(in g.keys) != 0)
+}
+
+pub fn document(inout o: ChunkSeq[u8], in g: Graph) {
     let sorted = order(in g.keys);
     put(inout o, in "\"graph\":{\"states\":[");
     for i in 0..sorted.len() {
@@ -233,7 +741,26 @@ pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
         put_json_string(inout o, in key.as_slice());
         put(inout o, in ",\"ty\":");
         o.extend(in key.as_slice());
+        if visible_state(in g, sorted.try_get(i).unwrap_or(0) +% 1) {
+            put(inout o, in ",\"public\":true");
+        }
         put(inout o, in "}");
+    }
+    if !g.constructors.is_empty() {
+        put(inout o, in "],\"constructors\":[");
+    }
+    for i in 0..g.constructors.len() {
+        if let Option::Some(c) = g.constructors.try_get(i) {
+            if i != 0 {
+                o.push(JSON_COMMA);
+            }
+            put(inout o, in "{\"function\":");
+            method_json(inout o, in g, c.method);
+            put(inout o, in ",\"to\":");
+            key_json(inout o, in g, c.dest);
+            put(inout o, in ",\"public\":");
+            put(inout o, in if c.method.public { "true}" } else { "false}" });
+        }
     }
     put(inout o, in "],\"edges\":[");
     for i in 0..g.edges.len() {
@@ -244,7 +771,11 @@ pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
         put(inout o, in "{\"from\":");
         key_json(inout o, in g, e.source);
         put(inout o, in ",\"function\":");
-        put_json_string(inout o, in name_text(in a, fn_node(in a, e.function).name).as_bytes());
+        method_json(inout o, in g, e.method);
+        if visible_state(in g, e.source) || visible_state(in g, e.dest) {
+            put(inout o, in ",\"public\":");
+            put(inout o, in if e.method.public { "true" } else { "false" });
+        }
         put(inout o, in ",\"parameter\":");
         put_number(inout o, e.parameter);
         put(inout o, in ",\"pass\":");
@@ -256,7 +787,8 @@ pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
     put(inout o, in "],\"omitted\":[");
     put_set_strings(inout o, in g.omitted.as_slice());
     put(inout o, in "]},\"reachability\":[");
-    let seen = reachable(in g);
+    let public_paths = routes(in g, true);
+    let all_paths = routes(in g, false);
     for i in 0..sorted.len() {
         if i != 0 {
             o.push(JSON_COMMA);
@@ -265,19 +797,21 @@ pub fn document(inout o: ChunkSeq[u8], in a: Ast, in g: Graph) {
         put(inout o, in "{\"identity\":");
         key_json(inout o, in g, id);
         put(inout o, in ",\"terminal_path_exists\":");
-        put(
-            inout o,
-            in if seen.try_get(id).unwrap_or(false) {
-                "true}"
-            } else {
-                "false}"
-            },
-        );
+        let path = if visible_state(in g, id) {
+            public_paths.try_get(id).unwrap_or(0)
+        } else {
+            all_paths.try_get(id).unwrap_or(0)
+        };
+        put(inout o, in if path != 0 { "true}" } else { "false}" });
     }
-    put(inout o, in "],");
+    put(inout o, in "]");
+    if has_public(in g) {
+        put(inout o, in ",\"public_obligations\":");
+        obligations(inout o, in g);
+    }
 }
 
-pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8] {
+fn visuals(inout names: ChunkSeq[u8], in g: Graph) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     let sorted = order(in g.keys);
     let mut ids = ChunkSeq::new[u64]();
@@ -295,14 +829,8 @@ pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8
             o.push(JSON_COMMA);
         }
         let e = edge_at(in g, i);
-        let name = name_text(in a, fn_node(in a, e.function).name);
-        let method = intern(inout names, in name.as_bytes());
-        let mut linear = false;
-        for j in 0..row_len(in a, e.function) {
-            if row_resumption(in a, e.function, j) == LINEAR_TEXT {
-                linear = true;
-            }
-        }
+        let name = get(in g.methods, e.method.name);
+        let method = intern(inout names, in name.as_slice());
         let tag = if e.pass == PASS_INOUT {
             STEP_INOUT
         } else if e.dest == TERMINAL {
@@ -319,7 +847,7 @@ pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8
         put(inout o, in ",\"to_typestate_opt\":");
         put_number(inout o, ids.try_get(e.dest).unwrap_or(TERMINAL));
         put(inout o, in ",\"resumption_is_linear\":");
-        put(inout o, in if linear { "true}" } else { "false}" });
+        put(inout o, in if e.method.linear { "true}" } else { "false}" });
     }
     put(inout o, in "],\"typestates\":[");
     for i in 0..sorted.len() {
@@ -336,6 +864,11 @@ pub fn visuals(inout names: ChunkSeq[u8], in a: Ast, in g: Graph) -> ChunkSeq[u8
         let item = get(in g.labels, sorted.try_get(i).unwrap_or(0));
         put_json_string(inout o, in item.as_slice());
     }
-    put(inout o, in "]}");
+    put(inout o, in "]");
+    if has_public(in g) {
+        put(inout o, in ",\"public_obligations\":");
+        obligations(inout o, in g);
+    }
+    put(inout o, in "}");
     o
 }

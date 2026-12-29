@@ -34,15 +34,28 @@ const HEADER_WORDS: u64 = 5;
 const OP_EXECUTION_MODE: u32 = 16;
 const OP_TYPE_ARRAY: u32 = 28;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT_NULL: u32 = 46;
+const OP_STORE: u32 = 62;
 const OP_DECORATE: u32 = 71;
 const DECORATION_ARRAY_STRIDE: u32 = 6;
 const STORAGE_WORKGROUP: u32 = 4;
 const MODE_LOCAL_SIZE: u32 = 17;
 const OPCODE_MASK: u32 = 65535;
+// An instruction's first word holds its length above its opcode.
+const WORD_COUNT_SHIFT: u32 = 16;
+// The words of `OpConstantNull`'s result and `OpStore`'s object.
+const NULL_RESULT_WORD: u64 = 2;
+const STORE_OBJECT_WORD: u64 = 2;
 const WORD: u64 = 4;
 // Every kernel's workgroups are at least this wide.
 const MIN_GROUP_WIDTH: u32 = 64;
 const MAX_IMMEDIATES: u64 = 16;
+// A module that reads workgroup memory it never wrote.
+const UNWRITTEN_SHARED: Str = "var<workgroup> a: array<u32, 8>;\nvar<workgroup> s: u32;\n@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(4) fn main() { b[0] = a[1] + s; }";
+// A record bound as a whole buffer and as an array's element.
+const NESTED_BLOCK: Str = "struct R { x: u32, }\n@group(0) @binding(0) var<storage, read_write> one: R;\n@group(0) @binding(1) var<storage, read_write> many: array<R>;\n@compute @workgroup_size(1) fn main() { many[0].x = 1u; }";
+// A record bound as a whole buffer twice.
+const TWICE_BOUND: Str = "struct R { x: u32, }\n@group(0) @binding(0) var<storage, read_write> one: R;\n@group(0) @binding(1) var<storage, read_write> two: R;\n@group(0) @binding(2) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(1) fn main() { b[0] = 1u; }";
 
 fn fail_word(detail: u32) -> u64 {
     gpu_word(GpuErr { kind: shader(), detail, code: 0 })
@@ -100,7 +113,7 @@ fn layout_ok(in spirv: Slice[u8], shared: bool) -> bool
     let mut at = HEADER_WORDS;
     while at < words {
         let head = word_of(in spirv, at);
-        let count = widen_u64(bit_shr(head, 16));
+        let count = widen_u64(bit_shr(head, WORD_COUNT_SHIFT));
         let op = head & OPCODE_MASK;
         if count == 0 || at + count > words {
             return false;
@@ -127,6 +140,25 @@ fn layout_ok(in spirv: Slice[u8], shared: bool) -> bool
         }
     }
     strided.len() > 0 && width >= MIN_GROUP_WIDTH && (found || !shared)
+}
+
+// The number of stores of an `OpConstantNull` value.
+fn null_stores(in spirv: Slice[u8]) -> u64 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    let words = spirv.len() / WORD;
+    let mut nulls = ChunkSeq::new[u32]();
+    let mut stores: u64 = 0;
+    let mut at = HEADER_WORDS;
+    while at < words {
+        let head = word_of(in spirv, at);
+        let op = head & OPCODE_MASK;
+        if op == OP_CONSTANT_NULL {
+            nulls.push(word_of(in spirv, at + NULL_RESULT_WORD));
+        } else if op == OP_STORE && has(in nulls, word_of(in spirv, at + STORE_OBJECT_WORD)) {
+            stores = stores + 1;
+        }
+        at = at + widen_u64(bit_shr(head, WORD_COUNT_SHIFT));
+    }
+    stores
 }
 
 fn kernel(in source: Slice[u8], in entry: Str, bindings: u64, shared: bool) -> u64
@@ -239,9 +271,16 @@ fn run_spirv() -> u64
     let does_not_compile = fail_word(SHADER_DOES_NOT_COMPILE);
     let failed = check(compile_error(in "fn (", in "x") == does_not_compile, "spirv: bad WGSL");
     let ill_typed = "@group(0) @binding(0) var<storage, read_write> b: array<u32>;\n@compute @workgroup_size(1) fn m() { b[0] = 1.5; }";
+    let shared = compile_shader(in UNWRITTEN_SHARED.as_bytes(), in "main");
     failed
         +% check(compile_error(in ill_typed, in "m") == does_not_compile, "spirv: ill-typed WGSL")
         +% kernels()
+        +% check(null_stores(in shared.as_slice()) == 2, "spirv: workgroup memory starts at zero")
+        +% check(
+            compile_error(in NESTED_BLOCK, in "main") == does_not_compile,
+            "spirv: a block inside a block",
+        )
+        +% check(compile_error(in TWICE_BOUND, in "main") == 0, "spirv: a record bound twice")
         +% corrupted()
         // A uniform buffer, a binding gap, another descriptor set, a
     // descriptor array and a fragment entry point.

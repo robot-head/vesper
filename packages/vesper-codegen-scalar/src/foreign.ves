@@ -37,6 +37,7 @@ use @vesper/check-data::row_slots::{
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at};
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, L_SENTINEL, layout_of};
+use @vesper/codegen-seq::offset_with_width;
 use @vesper/place-ir::InstRow;
 use @vesper/place-ir::codes::Op;
 use super::Gen;
@@ -228,6 +229,10 @@ const RANGE_WORDS: u64 = 2;
 const RESULT_NONNULL_HANDLE: u64 = 8;
 // A plan form's words: the form, then its scalar word.
 const FORM_WORDS: u64 = 2;
+// Where an operation's row holds its parameter count, and where its forms
+// start.
+const ROW_PARAM_COUNT: u64 = 1;
+const ROW_FORMS: u64 = 2;
 // The OS error word after the result's (`body_call`): none, or how an
 // `errno` import reads the code after the call (`foreign_os_error`).
 const ERRNO_NONE: u64 = 0;
@@ -436,6 +441,19 @@ impl Gen {
         }
     }
 
+    // Whether C keeps argument `k` of a call of the foreign operation
+    // `callee`, a callback it is given a context for.
+    fn body_kept_argument(in self, callee: u32, k: u64) -> bool {
+        let Option::Some(row) = self.foreign.row(callee) else {
+            return false;
+        };
+        if k >= self.foreign.word(row, ROW_PARAM_COUNT) {
+            return false;
+        }
+        let form = self.foreign.word(row, add(ROW_FORMS, k *% FORM_WORDS)) & PARAM_FORM_MASK;
+        form == PARAM_OWNED_ENV_FUNCTION || form == PARAM_KEPT_ENV_FUNCTION
+    }
+
     fn body_foreign(
         inout self,
         in h: Header,
@@ -520,6 +538,8 @@ impl Gen {
             }
             ops.push(v);
             let split_root = root != 0 && self.split_of(self.body_local(in h, root -% 1)) != NONE64;
+            // The form the emitter passes a lent struct by.
+            let mut lent = form;
             // A slice parameter is lent in place as a view, or marshalled by
             // element from a tuple or an `Option` of one.
             let tuple_slice = form == PARAM_SLICE && !self.body_is_slice(n32(u64_at(in h.vty, v)));
@@ -621,9 +641,14 @@ impl Gen {
                     return false;
                 }
                 let ty = self.body_local_type(in h, l);
+                // A packed struct of u32 fields lies in memory as C lays
+                // it out, so it is lent in place.
+                if packed && self.body_u32_struct_in_place(ty, size) {
+                    lent = PARAM_POINTER;
+                }
                 // A marshalled struct's native size is its own, not the
-                // wire's.
-                let native_size = if form == PARAM_STRUCT_POINTER {
+                // wire's, and a packed struct's is rounded up to a word.
+                let native_size = if form == PARAM_STRUCT_POINTER || lent == PARAM_POINTER {
                     self.body_product_size(ty)
                 } else if packed {
                     (size / U32_BYTES) *% WORD_BYTES
@@ -717,7 +742,8 @@ impl Gen {
                 }
                 extra.push(SOURCE_FIELD);
                 extra.push(l);
-                extra.push(field.offset);
+                let width = self.body_width(field.ty);
+                extra.push(offset_with_width(field.offset, width));
                 let field_ty = default_type(inout self.ctx.types, field.ty);
                 extra.push(self.body_kind(field_ty));
             } else {
@@ -739,6 +765,8 @@ impl Gen {
                     (marked_form -% form) | PARAM_TUPLE_SLICE
                 } else if form == PARAM_HANDLE_SECOND {
                     (marked_form -% form) | PARAM_HANDLE
+                } else if form == PARAM_PACKED_U32 && lent == PARAM_POINTER {
+                    (marked_form -% form) | PARAM_POINTER
                 } else {
                     marked_form
                 }
@@ -1313,6 +1341,39 @@ impl Gen {
         true
     }
 
+    // Whether the u32 fields of struct type `ty`, `size` bytes in C, lie
+    // four bytes apart from offset 0, as a packed struct's do.
+    fn body_u32_struct_in_place(
+        inout self.{ctx.names, ctx.types, layouts, ctx.world},
+        ty: u32,
+        size: u64,
+    ) -> bool {
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, ty);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d,
+        );
+        let mut ok = l != NONE32 && self.layouts.node(l).kind == L_PRODUCT;
+        if ok {
+            let node = self.layouts.node(l);
+            ok = widen_u64(node.n) == size / U32_BYTES;
+            for k in 0..widen_u64(node.n) {
+                let field = self.layouts.lfield(add(widen_u64(node.a), k));
+                if wrapping_u64(widen_i64(field.offset)) != (k *% U32_BYTES)
+                    || widen_u64(self.layouts.node(field.layout).size) != U32_BYTES
+                {
+                    ok = false;
+                }
+            }
+        }
+        self.layouts.reset(mark);
+        ok
+    }
+
     // Whether type `ty` has the size of a handle: one word, or a mapping's two.
     fn body_handle_size(inout self.{ctx.names, ctx.types, layouts, ctx.world}, ty: u32) -> bool {
         let size = self.body_product_size(ty);
@@ -1476,7 +1537,9 @@ impl Gen {
             if kind == SLICE_SCALAR && !self.body_integer_field(field.ty) {
                 return false;
             }
-            extra.push(wrapping_u64(widen_i64(field.offset)));
+            let at = wrapping_u64(widen_i64(field.offset));
+            let word = self.body_field_word(at, field.layout, field.ty);
+            extra.push(word);
         }
         if kind == SLICE_STRUCT && (flags & SLICE_IDENTICAL) == 0 {
             if enum_at >= u64_at(in self.foreign.n, row) {
@@ -1525,7 +1588,8 @@ impl Gen {
                 extra.push(offset);
                 extra.push(self.foreign.word(row, add(at, 2)));
                 extra.push(self.foreign.word(row, add(at, 3)));
-                extra.push(field_at);
+                let word = self.body_field_word(field_at, field.layout, field.ty);
+                extra.push(word);
                 at = add(at, 4);
             } else if kind == WIRE_BYTES {
                 let bytes = self.foreign.word(row, add(at, 2));
@@ -1538,7 +1602,9 @@ impl Gen {
                 extra.push(bytes);
                 for j in 0..bytes {
                     let element = self.layouts.lfield(add(widen_u64(inner.a), j));
-                    extra.push(add(field_at, wrapping_u64(widen_i64(element.offset))));
+                    let at = add(field_at, wrapping_u64(widen_i64(element.offset)));
+                    let word = self.body_field_word(at, element.layout, element.ty);
+                    extra.push(word);
                 }
                 at = add(at, 3);
             } else if kind == WIRE_STRUCT {
@@ -1656,8 +1722,12 @@ impl Gen {
                 let a = self.layouts.lfield(widen_u64(node.a));
                 let b = self.layouts.lfield(inc(widen_u64(node.a)));
                 r#out.size = widen_u64(node.size);
-                r#out.first = Field { offset: wrapping_u64(widen_i64(a.offset)), ty: a.ty };
-                r#out.second = Field { offset: wrapping_u64(widen_i64(b.offset)), ty: b.ty };
+                let first = wrapping_u64(widen_i64(a.offset));
+                let second = wrapping_u64(widen_i64(b.offset));
+                let first = self.body_field_word(first, a.layout, a.ty);
+                let second = self.body_field_word(second, b.layout, b.ty);
+                r#out.first = Field { offset: first, ty: a.ty };
+                r#out.second = Field { offset: second, ty: b.ty };
             }
         }
         self.layouts.reset(mark);

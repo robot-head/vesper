@@ -1,0 +1,159 @@
+// The descriptor, the labels and the proof of coverage all use the same
+// offsets. Check the encoded record as well as the human-facing view.
+use @vesper-std/fs::{IoError, write};
+use @vesper/json-doc::json::{Doc, Node, field, item, items, root, str_is};
+use self::json::equals;
+use self::support::{Context, folder, has, join, named, output, report};
+
+const FILE: Str = "api.ves";
+const AS_JSON: Str = "doc\tapi.ves\t--json";
+const AS_HTML: Str = "doc\tapi.ves";
+const CALLBACKS: Str = "/// Has a checked budget.\n@realtime(stack_budget_bytes = 4_096)\npub fn tick(in x: u64) -> u64 { wrapping_add(x, 1) }\n/// Has an inadequate budget on x86_64.\npub @realtime(stack_budget_bytes = 1) fn short(in x: u64) -> u64 eff [Realtime] {\n    wrapping_add(x, 2)\n}\n";
+const MEASURE: Str = "doc\tapi.ves\t--wcsd-stack\t--target\tx86_64-unknown-linux-gnu";
+const MEASURE_JSON: Str = "doc\tapi.ves\t--wcsd-stack\t--target\tx86_64-unknown-linux-gnu\t--json";
+const VISUALS: Str = "visuals";
+const SPANS: Str = "spans";
+const LAYOUTS: Str = "layouts";
+const END: u64 = 5;
+const PAD: u64 = 1;
+const SECOND_HOT: u64 = 1;
+const TILE_FLAG: Str = "is_hot_tile_col";
+const RECORD: Str = "record_hex";
+const WARNING: Str = "no reachable public terminal sink consumer";
+const GENERIC: Str = "pub copy struct Ready {}\npub linear struct Ticket[S] { n: u64 }\npub linear struct Session[S] { state: S }\npub linear struct Pending[S] { state: S }\npub fn start() -> Session[Ready] { Session { state: Ready {} } }\npub fn immediate(sink value: String) -> Session[String] { Session { state: value } }\npub fn advance[S](sink s: Session[S]) -> Pending[S] {\n    let Session { state } = s;\n    Pending { state }\n}\npub fn finish[S: mod copy](sink s: Pending[S]) { let Pending { state } = s; }\n";
+const CYCLE: Str = "pub linear struct Uphill {}\npub linear struct Downhill {}\npub fn up(sink x: Downhill) -> Uphill {\n    let Downhill {} = x;\n    Uphill {}\n}\npub fn down(sink x: Uphill) -> Downhill {\n    let Uphill {} = x;\n    Downhill {}\n}\npub fn reverse(inout x: Uphill) {}\nfn done(sink x: Uphill) { let Uphill {} = x; }\n";
+const BAD_HEADER: Str = "wire struct Padded { flag: u8, value: u32 }\n";
+const HEADER: Str = "pub wire struct Stamp {\n    pub epoch: u32be,\n    pub delta: i16le,\n}\npub wire struct Record {\n    pub kind: u16be,\n    pub pad: ZeroPad[2],\n    pub length: u32le,\n    pub data: ByteArray[64],\n    pub stamp: Stamp,\n}\n";
+const TILED: Str = "tiled(16) copy struct Particle {\n    hot mass: u64,\n    hot tag: u8,\n    hot active: bool,\n    cold id: u64,\n}\n";
+const PUBLIC: Str = "pub linear struct WriteTxn { n: u64 }\npub linear struct Pending { n: u64 }\npub linear struct Ticket {}\npub fn open() -> WriteTxn { WriteTxn { n: 1 } }\npub fn advance(sink tx: WriteTxn) -> Pending {\n    let WriteTxn { n } = tx;\n    Pending { n }\n}\nimpl Pending {\n    pub fn commit(sink self) -> u64 {\n        let Pending { n } = self;\n        n\n    }\n}\npub fn touch(inout t: Ticket) {}\nfn drop_ticket(sink t: Ticket) { let Ticket {} = t; }\n";
+const SESSION: Str = "pub copy struct New {}\npub copy struct Ready {}\npub linear struct Session[S] { state: S }\npub fn start() -> Session[New] { Session { state: New {} } }\npub fn advance(sink s: Session[New]) -> Session[Ready] {\n    let Session { state } = s;\n    Session { state: Ready {} }\n}\npub fn finish(sink s: Session[Ready]) { let Session { state } = s; }\n";
+
+fn layouts(in d: Doc) -> Node {
+    field(in d, field(in d, root(in d), in VISUALS), in LAYOUTS)
+}
+
+fn wire(in d: Doc) -> bool {
+    let record = named(in d, layouts(in d), in "name", in "Record");
+    let fields = field(in d, record, in SPANS);
+    let pad = item(in d, fields, PAD);
+    let last = item(in d, fields, END);
+    items(in d, field(in d, field(in d, root(in d), in "document"), in "public_obligations")) == 0
+        && equals(in d, field(in d, record, in "bytes"), in "78")
+        && items(in d, fields) == END +% 1
+        && equals(in d, field(in d, pad, in "endian_tag"), in "3")
+        && equals(in d, field(in d, last, in "cache_line_idx"), in "1")
+        && equals(in d, field(in d, last, in "bit_offset"), in "608")
+        && equals(in d, field(in d, last, in "bit_width"), in "16")
+        && str_is(
+            in d,
+            field(in d, last, in RECORD),
+            in "4c000000020000000100010009000000".as_bytes(),
+        )
+}
+
+fn tile(in d: Doc) -> bool {
+    let hot = named(in d, layouts(in d), in "slab", in "hot");
+    let cold = named(in d, layouts(in d), in "slab", in "cold");
+    let column = item(in d, field(in d, hot, in SPANS), SECOND_HOT);
+    let id = item(in d, field(in d, cold, in SPANS), 0);
+    equals(in d, field(in d, hot, in "bytes"), in "256")
+        && equals(in d, field(in d, cold, in "bytes"), in "8")
+        && equals(in d, field(in d, column, in TILE_FLAG), in "1")
+        && equals(in d, field(in d, id, in TILE_FLAG), in "0")
+        && str_is(
+            in d,
+            field(in d, column, in RECORD),
+            in "80000000100000000200000102000000".as_bytes(),
+        )
+}
+
+fn obligation(in d: Doc, in label: Str) -> Node {
+    let body = field(in d, root(in d), in "document");
+    let states = field(in d, body, in "public_obligations");
+    named(in d, states, in "state", in label)
+}
+
+fn paths(in d: Doc) -> bool {
+    let tx = obligation(in d, in "WriteTxn");
+    let t = obligation(in d, in "Ticket");
+    equals(in d, field(in d, tx, in "constructors"), in "[\"open\"]")
+        && equals(in d, field(in d, tx, in "path"), in "[\"advance\",\"Pending::commit\"]")
+        && str_is(in d, field(in d, t, in "warning"), in WARNING.as_bytes())
+        && equals(in d, field(in d, t, in "terminal_path_exists"), in "false")
+}
+
+fn budgets(in cx: Context, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let d = report(in cx, in dir, in MEASURE_JSON, true);
+    let caps = field(in d, root(in d), in "capabilities");
+    let rows = field(in d, caps, in "items");
+    let tick = named(in d, rows, in "item", in "tick");
+    let short = named(in d, rows, in "item", in "short");
+    let enough = field(in d, tick, in "wcsd_stack");
+    let exceeded = field(in d, short, in "wcsd_stack");
+    let html = output(in cx, in dir, in MEASURE, true);
+    let plain = output(in cx, in dir, in AS_HTML, true);
+    equals(in d, field(in d, tick, in "stack_budget_bytes"), in "4096")
+        && equals(in d, field(in d, enough, in "worst_case_bytes"), in "8")
+        && equals(in d, field(in d, enough, in "within_budget"), in "true")
+        && equals(in d, field(in d, exceeded, in "within_budget"), in "false")
+        && has(in html.as_str(), in "Stack budget exceeded")
+        && has(in html.as_str(), in "Hard-Realtime Safe")
+        && has(in plain.as_str(), in "Stack budget 4096 B")
+        && !has(in plain.as_str(), in "Hard-Realtime Safe")
+}
+
+pub fn diagrams(in cx: Context) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let dir = folder(in cx, in "diagrams");
+    let path = join(in dir.as_str(), in FILE);
+    write(in path.as_str(), in CALLBACKS.as_bytes());
+    if !budgets(in cx, in dir.as_str()) {
+        return false;
+    }
+    write(in path.as_str(), in HEADER.as_bytes());
+    if !wire(in report(in cx, in dir.as_str(), in AS_JSON, true))
+        || !has(in output(in cx, in dir.as_str(), in AS_HTML, true).as_str(), in "Bit offset")
+    {
+        return false;
+    }
+    write(in path.as_str(), in BAD_HEADER.as_bytes());
+    if !has(in output(in cx, in dir.as_str(), in AS_JSON, false).as_str(), in "E0767") {
+        return false;
+    }
+    write(in path.as_str(), in TILED.as_bytes());
+    if !tile(in report(in cx, in dir.as_str(), in AS_JSON, true))
+        || !has(
+            in output(in cx, in dir.as_str(), in AS_HTML, true).as_str(),
+            in "tiled(16) hot columns",
+        )
+    {
+        return false;
+    }
+    write(in path.as_str(), in PUBLIC.as_bytes());
+    if !paths(in report(in cx, in dir.as_str(), in AS_JSON, true))
+        || !has(in output(in cx, in dir.as_str(), in AS_HTML, true).as_str(), in WARNING)
+    {
+        return false;
+    }
+    write(in path.as_str(), in SESSION.as_bytes());
+    let d = report(in cx, in dir.as_str(), in AS_JSON, true);
+    let first = obligation(in d, in "Session[New]");
+    if !equals(in d, field(in d, first, in "path"), in "[\"advance\",\"finish\"]") {
+        return false;
+    }
+    write(in path.as_str(), in CYCLE.as_bytes());
+    let cycle = report(in cx, in dir.as_str(), in AS_JSON, true);
+    if !warning(in cycle, in "Uphill") || !warning(in cycle, in "Downhill") {
+        return false;
+    }
+    write(in path.as_str(), in GENERIC.as_bytes());
+    let generic = report(in cx, in dir.as_str(), in AS_JSON, true);
+    let ready = obligation(in generic, in "Session[Ready]");
+    equals(in generic, field(in generic, ready, in "path"), in "[\"advance\",\"finish\"]")
+        && warning(in generic, in "Session[String]")
+        && warning(in generic, in "Ticket[S]")
+}
+
+fn warning(in d: Doc, in label: Str) -> bool {
+    let id = obligation(in d, in label);
+    str_is(in d, field(in d, id, in "warning"), in WARNING.as_bytes())
+}

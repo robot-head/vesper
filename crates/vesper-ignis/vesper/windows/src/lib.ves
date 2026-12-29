@@ -206,6 +206,7 @@ use self::sys::win32::{
     SetMeshGraphRecordLimit,
     SetPrimitiveTopology,
     SetShaderApplicationIdentity,
+    SetStorageStagingSize,
     SetWorkGraphProgram,
     ShaderApplicationDesc,
     ShaderBufferSrvDesc,
@@ -1941,7 +1942,10 @@ const COMMAND_LIST_COPY: i32 = 3;
 const COMMAND_QUEUE_PRIORITY_NORMAL: i32 = 0;
 const COMMAND_QUEUE_FLAG_NONE: i32 = 0;
 const DEFAULT_NODE_MASK: u32 = 0;
-const CROSS_QUEUE_PROBE_TIMEOUT_MS: u64 = 5000;
+// How long one wait for GPU or storage work lasts before it is given up and the
+// objects in use are kept. Long dispatches, big loads and software adapters
+// need tens of seconds; a hung GPU is reset by Windows well before this.
+const QUEUE_COMPLETION_TIMEOUT_MS: u64 = 60000;
 const CROSS_QUEUE_COPY_PRODUCER: u32 = 1;
 const CROSS_QUEUE_COPY_CONSUMER: u32 = 0;
 const CROSS_QUEUE_POLL_INTERVAL_MS: u32 = 1;
@@ -2010,7 +2014,7 @@ fn await_probe_fence(fence: u64, value: u64) -> Result[u64, FenceProbeError] eff
                 return Result::Err(FenceProbeError::DeviceRemoved),
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
-        if (get_tick_count64() -% started) >= CROSS_QUEUE_PROBE_TIMEOUT_MS {
+        if (get_tick_count64() -% started) >= QUEUE_COMPLETION_TIMEOUT_MS {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
         sleep(CROSS_QUEUE_POLL_INTERVAL_MS);
@@ -4264,7 +4268,7 @@ fn await_graph_fence_packet(
         inout dispatcher,
         GRAPH_FENCE_COMPLETION_KEY,
         token,
-        wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS),
+        wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS),
     ) {
         Result::Ok(Option::Some(packet)) => {
             let _ = iocp_close_event_watch(sink watch, true);
@@ -7138,6 +7142,7 @@ fn abandon_copy_objects(sink objects: CopyObjects) eff [Ffi[IgnisWin32]] {
 }
 
 const STORAGE_FACTORY_CREATE_QUEUE_SLOT: u64 = 3;
+const STORAGE_FACTORY_STAGING_SIZE_SLOT: u64 = 7;
 const STORAGE_QUEUE_CLOSE_SLOT: u64 = 8;
 const STORAGE_QUEUE2_COMPRESSION_SUPPORT_SLOT: u64 = 13;
 const STORAGE_SOURCE_FILE: u64 = 0;
@@ -7414,6 +7419,32 @@ fn open_storage_factory(module: u64) -> Result[u64, StorageNativeError] eff [Ffi
     Result::Ok(factory)
 }
 
+// Makes the staging buffer hold a request of `bytes`, before this caller opens
+// its queue. While another queue is open the size stays as it is, and a request
+// that does not fit it reports its own failure.
+fn size_storage_staging(factory: u64, bytes: u64) -> Result[Unit, StorageNativeError]
+    eff [Ffi[IgnisWin32]] {
+    if bytes <= STORAGE_STAGING_DEFAULT_BYTES {
+        return Result::Ok(());
+    }
+    if bytes > widen_u64(STORAGE_STAGING_LARGE_BYTES) {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let method = match vtable_method(factory, STORAGE_FACTORY_STAGING_SIZE_SLOT) {
+        Option::Some(method) => method,
+        Option::None => return Result::Err(StorageNativeError::InvalidStorageInterface),
+    };
+    let size = match SetStorageStagingSize::from_raw(method) {
+        Option::Some(size) => size,
+        Option::None => return Result::Err(StorageNativeError::InvalidStorageInterface),
+    };
+    let status = size.call(factory, STORAGE_STAGING_LARGE_BYTES);
+    if status < 0 && status != E_STORAGE_STAGING_LOCKED {
+        return Result::Err(StorageNativeError::FactoryFailed(status));
+    }
+    Result::Ok(())
+}
+
 fn create_storage_queue(factory: u64, device: u64) -> Result[u64, StorageNativeError]
     eff [Ffi[IgnisWin32]] {
     let method = match vtable_method(factory, STORAGE_FACTORY_CREATE_QUEUE_SLOT) {
@@ -7564,6 +7595,15 @@ const STORAGE_STATUS_INDEX: u32 = 0;
 const STORAGE_FENCE_VALUE: u64 = 1;
 const STORAGE_COMPLETION_KEY: u64 = 1;
 const E_PENDING: i32 = -2147483638;
+// DirectStorage copies each request through a staging buffer and fails one that
+// does not fit. The buffer is 32 MiB unless the factory is told otherwise. A
+// larger request raises it to one fixed size, so that no later caller shrinks
+// the buffer another one relies on.
+const STORAGE_STAGING_DEFAULT_BYTES: u64 = 0x2000000;
+const STORAGE_STAGING_LARGE_BYTES: u32 = 0x10000000;
+// `E_DSTORAGE_STAGING_BUFFER_LOCKED`: the size can change only while no queue
+// is created and no file is open.
+const E_STORAGE_STAGING_LOCKED: i32 = -1994129377;
 const UTF8_CODE_PAGE: u32 = 65001;
 const MB_ERR_INVALID_CHARS: u32 = 8;
 const NUL_TERMINATED_INPUT: i32 = -1;
@@ -7893,7 +7933,7 @@ fn await_storage_pair_first(
     inout dispatcher: IocpDispatcher,
     inout scheduler.{in_flight, ready, ready_head}: SchedulerState,
 ) -> Result[(u64, Result[Unit, FenceProbeError]), FenceProbeError] eff [Ffi[PulseSys]] {
-    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS)) {
+    match iocp_dispatch_poll_next(inout dispatcher, wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS)) {
         Result::Ok(Option::Some(packet)) if packet.key == STORAGE_COMPLETION_KEY => {
             scheduler_enqueue_io(
                 inout scheduler,
@@ -7945,10 +7985,10 @@ fn await_storage_packet(
             Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
         }
         let elapsed = get_tick_count64() -% started;
-        if elapsed >= CROSS_QUEUE_PROBE_TIMEOUT_MS {
+        if elapsed >= QUEUE_COMPLETION_TIMEOUT_MS {
             return Result::Err(FenceProbeError::QueueCompletionTimeout);
         }
-        timeout_ms = wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS -% elapsed);
+        timeout_ms = wrapping_u32(QUEUE_COMPLETION_TIMEOUT_MS -% elapsed);
     }
 }
 
@@ -10417,7 +10457,12 @@ fn open_storage_word_objects(
     buffer_bytes: u32,
     texture: Option[StorageTextureBinding],
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    open_storage_word_io(storage, device, inout objects, in path)?;
+    // The bytes the request puts through the staging buffer.
+    let request_bytes = match texture {
+        Option::Some(binding) => widen_u64(binding.bytes),
+        Option::None => widen_u64(buffer_bytes),
+    };
+    open_storage_word_io(storage, device, inout objects, in path, request_bytes)?;
     let allocation = match texture {
         Option::Some(binding) => create_storage_placed_texture(device, in binding.desc),
         Option::None => create_storage_placed_buffer(device, buffer_bytes),
@@ -10447,8 +10492,10 @@ fn open_storage_word_io(
     device: u64,
     inout objects.{factory, fence, file, queue, status}: StorageWordObjects,
     in path: Str,
+    request_bytes: u64,
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
     objects.factory = open_storage_factory(storage)?;
+    size_storage_staging(objects.factory, request_bytes)?;
     objects.queue = create_storage_queue(objects.factory, device)?;
     objects.status = storage_create_status(objects.factory)?;
     objects.file = storage_open_file(objects.factory, in path)?;
@@ -10799,7 +10846,13 @@ pub fn open_storage_buffer_pool(
     let mut initialization: Result[Unit, StorageNativeError] = Result::Ok(());
     for i in 0..widen_u64(slot_count) {
         let mut objects = empty_storage_word_objects(Option::None);
-        let opened = open_storage_word_io(storage, device, inout objects, in path);
+        let opened = open_storage_word_io(
+            storage,
+            device,
+            inout objects,
+            in path,
+            widen_u64(slot_bytes),
+        );
         initialization = match opened {
             Result::Ok(_) => match place_storage_resource(device, heap, i *% slot_stride, in desc) {
                 Result::Ok(resource) => {
@@ -11520,8 +11573,15 @@ fn stream_storage_pair(
     first_range: StorageBufferRange,
     second_range: StorageBufferRange,
 ) -> Result[ChunkSeq[u64], StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    open_storage_word_io(storage, device, inout first, in path)?;
-    open_storage_word_io(storage, device, inout second, in path)?;
+    // The first queue locks the staging size, so it is opened for the larger of
+    // the two requests.
+    let larger = if first_range.buffer_bytes > second_range.buffer_bytes {
+        first_range.buffer_bytes
+    } else {
+        second_range.buffer_bytes
+    };
+    open_storage_word_io(storage, device, inout first, in path, widen_u64(larger))?;
+    open_storage_word_io(storage, device, inout second, in path, widen_u64(larger))?;
     match place_storage_buffer_pair(
         device,
         inout first,
@@ -16593,8 +16653,9 @@ pub fn dispatch_ready_graph(
     execute_native_work_graph_records(inout scratch.graph, in records, record_count, output_words)
 }
 
-pub fn close_scratch[S](sink scratch: WorkGraphScratch[S]) -> Result[Unit, ShaderDeliveryError]
-    eff [Ffi[IgnisWin32]] {
+pub fn close_scratch[S: mod uncontended](
+    sink scratch: WorkGraphScratch[S]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let WorkGraphScratch { graph } = scratch;
     close_native_work_graph(sink graph)
 }
@@ -17783,11 +17844,13 @@ fn dispatch_raygen_target(
         prepare_work_graph_dispatch(device, bytes, exported == 0, inout copy)?;
     } else {
         reset_retired_list(held_address(in copy.allocator), held_address(in copy.list))?;
+        // The last submission left the buffer in COPY_SOURCE, and buffer
+        // states decay to COMMON between submissions.
         record_legacy_transition(
             held_address(in copy.list),
             held_address(in copy.intermediate),
             RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            RESOURCE_STATE_COPY_SOURCE,
+            RESOURCE_STATE_COMMON,
             RESOURCE_STATE_UNORDERED_ACCESS,
         )?;
     }

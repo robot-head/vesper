@@ -1,0 +1,168 @@
+// A credit names the pointer a consuming pattern takes out of a Box.
+// Give each credit one variable. The predecessors of a control-flow join
+// assign the join variable, so only the taken arm contributes a pointer.
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc};
+use @vesper/place-ir::{FnRow, Program};
+use @vesper/place-ir::box_slots::{
+    BoxCredit,
+    BoxDestination,
+    CALL_BIND,
+    CALL_SLOT_WORDS,
+    FORWARD_SLOT,
+    JOIN_COUNT,
+    JOIN_GROUP_WORDS,
+    JOIN_HEAD_WORDS,
+    JOIN_SOURCE_WORDS,
+    REUSE_PREFIX,
+    REUSE_SLOT,
+    box_credit,
+    call_destination,
+};
+use @vesper/place-ir::codes::Op;
+
+const ABSENT: u64 = 18446744073709551615;
+pub const CALLER: u64 = ABSENT - 1;
+pub const FRESH: u64 = ABSENT - 2;
+
+pub copy struct BoxTransfer {
+    predecessor: u64,
+    from: u64,
+    to: u64,
+}
+
+pub struct BoxPlan {
+    credits: ChunkSeq[BoxCredit],
+    transfers: ChunkSeq[BoxTransfer],
+}
+
+fn credit_at(in p: Program, at: u64) -> BoxCredit {
+    BoxCredit { bind: p.op(at), index: p.op(inc(at)) }
+}
+
+impl BoxPlan {
+    pub fn empty() -> BoxPlan {
+        BoxPlan { credits: ChunkSeq::new[BoxCredit](), transfers: ChunkSeq::new[BoxTransfer]() }
+    }
+
+    pub fn slot(in self, key: BoxCredit) -> u64 {
+        for i in 0..self.credits.len() {
+            if let Option::Some(credit) = self.credits.try_get(i) {
+                if credit.bind == key.bind && credit.index == key.index {
+                    return i;
+                }
+            }
+        }
+        ABSENT
+    }
+
+    fn intern(inout self, key: BoxCredit) -> u64 {
+        let previous = self.slot(key);
+        if previous != ABSENT {
+            return previous;
+        }
+        let index = self.credits.len();
+        self.credits.push(key);
+        index
+    }
+
+    // A direct call forwards the hidden argument or passes a consumed
+    // box. A call without a slot must supply fresh storage in its caller.
+    pub fn destination(in self, in p: Program, f: FnRow, dest: u64) -> u64 {
+        match call_destination(in p, f, dest) {
+            BoxDestination::ForwardCell => CALLER,
+            BoxDestination::ReuseCellAt(credit) => self.slot(credit),
+            BoxDestination::FreshCell => FRESH,
+            BoxDestination::InvalidCell => ABSENT,
+        }
+    }
+
+    // The two slot sections precede all drop tables. Validate their
+    // lengths before reading a record or advancing to the next section.
+    fn scan(inout self, in p: Program, f: FnRow, collect: bool) -> u64 {
+        let end = add(f.ta, f.tn);
+        if f.ta >= end || end > p.ops.len() {
+            return ABSENT;
+        }
+        let mut at = inc(f.ta);
+        if p.op(f.ta) > (end -% at) / CALL_SLOT_WORDS {
+            return ABSENT;
+        }
+        for i in 0..p.op(f.ta) {
+            let kind = p.op(inc(at));
+            if kind == REUSE_SLOT {
+                if collect {
+                    let _ = self.intern(credit_at(in p, add(at, CALL_BIND)));
+                }
+            } else if kind != FORWARD_SLOT {
+                return ABSENT;
+            }
+            at = add(at, CALL_SLOT_WORDS);
+        }
+        if at >= end {
+            return ABSENT;
+        }
+        let groups = p.op(at);
+        at = inc(at);
+        for g in 0..groups {
+            if add(at, JOIN_GROUP_WORDS) > end || p.op(at) >= f.bc {
+                return ABSENT;
+            }
+            let count = p.op(inc(at));
+            at = add(at, JOIN_GROUP_WORDS);
+            for j in 0..count {
+                if add(at, JOIN_HEAD_WORDS) > end {
+                    return ABSENT;
+                }
+                let key = credit_at(in p, at);
+                let n = p.op(add(at, JOIN_COUNT));
+                at = add(at, JOIN_HEAD_WORDS);
+                if n == 0 || n > (end -% at) / JOIN_SOURCE_WORDS {
+                    return ABSENT;
+                }
+                for k in 0..n {
+                    let predecessor = p.op(at);
+                    if predecessor >= f.bc {
+                        return ABSENT;
+                    }
+                    if collect {
+                        let from = self.intern(credit_at(in p, inc(at)));
+                        let to = self.intern(key);
+                        self.transfers.push(BoxTransfer { predecessor, from, to });
+                    }
+                    at = add(at, JOIN_SOURCE_WORDS);
+                }
+            }
+        }
+        at
+    }
+
+    pub fn prepare(inout self, in p: Program, in names: Names, f: FnRow) -> bool {
+        if f.tn != 0 && self.scan(in p, f, true) == ABSENT {
+            return false;
+        }
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = p.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let i = p.inst(ii);
+                if i.op == Op::Fip {
+                    let label = p.pool_row(p.op(i.a)).label;
+                    if names.has_prefix(label, in REUSE_PREFIX.as_bytes()) {
+                        match box_credit(in names, label) {
+                            Option::Some(key) => {
+                                let _ = self.intern(key);
+                            },
+                            Option::None => return false,
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+pub fn after_slots(in p: Program, f: FnRow) -> u64 {
+    let mut plan = BoxPlan::empty();
+    plan.scan(in p, f, false)
+}

@@ -1,7 +1,9 @@
 // Exceed the documentation link limit in an unsaved editor buffer and ask
 // for an ordinary lexical definition in the same version of the document.
 // The server publishes the buffer as checked, refuses the link, answers the
-// lexical definition and stays up.
+// lexical definition and stays up. A subsequent edit exercises Codex
+// diagnostics and hovers in the same session, then clears the broken link.
+use @vesper-std/bytes::views::find;
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, read_string, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -27,12 +29,15 @@ use @vesper/json-doc::json::{
     field,
     i64_value,
     is_true,
+    item,
+    items,
     kind,
     parse,
     put_string,
     put_u64,
     root,
     str_is,
+    string_span,
     u64_value,
 };
 use @vesper/lsp-framing::{Cursor, Perr, default_limits, read_frame};
@@ -55,6 +60,15 @@ const CALL_COLUMN: u64 = 46;
 const INIT: u64 = 1;
 const LINK: u64 = 10;
 const CALL: u64 = 11;
+const LINK_HOVER: u64 = 12;
+const TYPE_HOVER: u64 = 13;
+const WIRE_HOVER: u64 = 14;
+const TILE_HOVER: u64 = 15;
+const DIAGRAM_VERSION: u64 = 2;
+const CLEAN_VERSION: u64 = 3;
+const DEFINITION: Str = "textDocument/definition";
+const HOVER: Str = "textDocument/hover";
+const DIAGRAMS: Str = "//! See [Missing] and [Tx::commit].\n/// Look at `ignored [skip]` and [manual](url).\npub linear struct Tx { n: u64 }\nimpl Tx {\n    pub fn commit(sink self) -> u64 { let Tx { n } = self; n }\n}\npub wire struct Head { seq: u32be, rest: ZeroPad[2] }\ntiled(16) copy struct Particle { hot mass: u64, cold id: u64 }\n";
 const SHUTDOWN: u64 = 9999;
 const REFUSAL: i64 = -32003;
 const PAIR: u64 = 2;
@@ -64,11 +78,11 @@ const RESULT: Str = "result";
 const ERROR: Str = "error";
 const PROTOCOL: Str = "2.0";
 
-fn definition(in uri: Str, id: u64, line: u64, column: u64) -> ChunkSeq[u8] {
+fn position(in method: Str, in uri: Str, id: u64, line: u64, column: u64) -> ChunkSeq[u8] {
     let mut request = ChunkSeq::new[u8]();
-    request.extend(
-        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":".as_bytes()
-    );
+    request.extend(in "{\"jsonrpc\":\"2.0\",\"method\":".as_bytes());
+    put_string(inout request, in method.as_bytes());
+    request.extend(in ",\"id\":".as_bytes());
     put_u64(inout request, id);
     request.extend(in ",\"params\":{\"textDocument\":{\"uri\":".as_bytes());
     put_string(inout request, in uri.as_bytes());
@@ -101,10 +115,31 @@ fn did_open(in uri: Str) -> ChunkSeq[u8] {
     opened
 }
 
+fn change(in uri: Str, version: u64, in text: Str) -> ChunkSeq[u8] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(
+        in "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":"
+            .as_bytes()
+    );
+    put_u64(inout request, version);
+    request.extend(in ",\"uri\":".as_bytes());
+    put_string(inout request, in uri.as_bytes());
+    request.extend(in "},\"contentChanges\":[{\"text\":".as_bytes());
+    put_string(inout request, in text.as_bytes());
+    request.extend(in "}]}}".as_bytes());
+    request
+}
+
 fn requests(inout proc.{child}: BlackBoxProc, in uri: Str) -> bool eff [Ffi[StdProcess]] {
     let opened = did_open(in uri);
-    let link = definition(in uri, LINK, LINK_LINE, LINK_COLUMN);
-    let call = definition(in uri, CALL, DECL_LINE, CALL_COLUMN);
+    let link = position(in DEFINITION, in uri, LINK, LINK_LINE, LINK_COLUMN);
+    let call = position(in DEFINITION, in uri, CALL, DECL_LINE, CALL_COLUMN);
+    let edited = change(in uri, DIAGRAM_VERSION, in DIAGRAMS);
+    let method = position(in HOVER, in uri, LINK_HOVER, 0, 23);
+    let obligation = position(in HOVER, in uri, TYPE_HOVER, 2, 18);
+    let wire = position(in HOVER, in uri, WIRE_HOVER, 6, 18);
+    let tile = position(in HOVER, in uri, TILE_HOVER, 7, 24);
+    let clean = change(in uri, CLEAN_VERSION, in DOCUMENT);
     let init = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{}}}";
     let stop = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
     let exit = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
@@ -112,6 +147,12 @@ fn requests(inout proc.{child}: BlackBoxProc, in uri: Str) -> bool eff [Ffi[StdP
         && write_frame(inout proc, in opened.as_slice(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in link.as_slice(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in call.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in edited.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in method.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in obligation.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in wire.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in tile.as_slice(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in clean.as_slice(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in stop.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in exit.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
@@ -139,12 +180,48 @@ fn location(in d: Doc, node: Node, in uri: Str) -> bool {
         && endpoint(in d, span, in expected, in "end")
 }
 
+fn broken(in d: Doc, rows: Node) -> bool {
+    let diag = item(in d, rows, 0);
+    let range = field(in d, diag, in "range");
+    let start = field(in d, range, in "start");
+    let end = field(in d, range, in "end");
+    items(in d, rows) == 1
+        && str_is(in d, field(in d, diag, in "code"), in "broken_intra_doc_link".as_bytes())
+        && u64_value(in d, field(in d, start, in "line")) == Option::Some(0)
+        && u64_value(in d, field(in d, start, in "character")) == Option::Some(8)
+        && u64_value(in d, field(in d, end, in "character")) == Option::Some(17)
+}
+
+fn hover(in d: Doc, result: Node, id: u64) -> bool {
+    let contents = field(in d, result, in "contents");
+    let (a, b) = string_span(in d, field(in d, contents, in "value"));
+    let value = d.pool.as_slice()[a..b];
+    if id == LINK_HOVER {
+        return find(in value, in "fn Tx::commit(sink self: Tx) -> u64".as_bytes()) != Option::None;
+    }
+    if id == TYPE_HOVER {
+        return find(in value, in "Discharge via Tx::commit".as_bytes()) != Option::None;
+    }
+    if id == WIRE_HOVER {
+        return find(in value, in "bit 32 · zero pad".as_bytes()) != Option::None
+            && find(in value, in "00000000040000000000020001000000".as_bytes()) != Option::None
+            && find(in value, in "Linear obligation".as_bytes()) == Option::None;
+    }
+    id == TILE_HOVER
+        && find(in value, in "hot columns per tile · 128 bytes".as_bytes()) != Option::None
+        && find(in value, in "cache line 0–1".as_bytes()) != Option::None
+        && find(in value, in "cold fields per row · 8 bytes".as_bytes()) != Option::None
+}
+
 fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
     let mut cursor = Cursor { pos: 0 };
     let mut initialized = false;
     let mut checked = false;
     let mut refused = false;
     let mut answered = false;
+    let mut next_hover = LINK_HOVER;
+    let mut warned = false;
+    let mut cleared = false;
     let mut closed = false;
     while cursor.pos < data.len() {
         let Option::Some(frame) = read_frame(in data, inout cursor, default_limits()) else {
@@ -160,7 +237,15 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             let params = field(in d, at, in "params");
             let status = field(in d, field(in d, params, in "vesper"), in "status");
             if str_is(in d, status, in CHECKED.as_bytes()) {
-                checked = true;
+                let version = u64_value(in d, field(in d, params, in "version"));
+                let rows = field(in d, params, in "diagnostics");
+                if version == Option::Some(DIAGRAM_VERSION) {
+                    warned = broken(in d, rows);
+                } else if version == Option::Some(CLEAN_VERSION) {
+                    cleared = warned && items(in d, rows) == 0;
+                } else {
+                    checked = true;
+                }
             }
             continue;
         }
@@ -185,6 +270,8 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             if !answered {
                 return false;
             }
+        } else if id == next_hover && error.is_none() && hover(in d, result, id) {
+            next_hover = next_hover +% 1;
         } else if id == SHUTDOWN
             && !closed
             && error.is_none()
@@ -196,7 +283,7 @@ fn answers(in data: Slice[u8], in uri: Str) -> bool eff [Fail[Perr]] {
             return false;
         }
     }
-    initialized && checked && refused && answered && closed
+    initialized && checked && refused && answered && closed && cleared && next_hover > TILE_HOVER
 }
 
 fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {

@@ -11,10 +11,10 @@
 // never raises.
 
 use @vesper/check-data::id_slots::set_id;
-use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
-use @vesper/check-data::types::{TyKind, TyMode, default_type, substitute, vars_new};
+use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, Names, SEQUENCE_IS_EMPTY};
+use @vesper/check-data::types::{TyKind, TyMode, Types, default_type, substitute, vars_new};
 use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
-use @vesper/check-data::world::mode_of;
+use @vesper/check-data::world::{Known, mode_of};
 use self::exprs::{
     Arg,
     Ck,
@@ -60,7 +60,7 @@ use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::opfacts::{array_element, mark_narrow, mark_partial, place_root};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::report::{error, error_if, fail, help, untyped, widening_error};
-use self::tiled::{is_tiled_seq, tiled_method_named, tiled_writes};
+use self::tiled::{is_tiled_seq, tiled_method_named, tiled_operation, tiled_writes};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -205,14 +205,12 @@ fn typed_as(ty: u32) -> Typed {
 
 // `strings::is_string_type`.
 pub fn is_string(in ck: Ck, ty: u32) -> bool {
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == ck.ctx.world.k.string && node.n == 0
+    is_plain(in ck.ctx.types, ty, ck.ctx.world.k.string)
 }
 
 // `strings::is_str_type`.
 pub fn is_str(in ck: Ck, ty: u32) -> bool {
-    let node = ck.ctx.types.node(ty);
-    node.kind == TyKind::Named && node.name == ck.ctx.world.k.str_ && node.n == 0
+    is_plain(in ck.ctx.types, ty, ck.ctx.world.k.str_)
 }
 
 // `strings::is_text`.
@@ -384,8 +382,19 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
         return hole;
     }
     let index = inherent_index(in ck, base_ty, callee.y);
-    if index == NONE32 && !trait_method(in ck, callee.y) {
-        // No trait declares the method: `traits.resolve` finds none.
+    if index == NONE32
+        && (!trait_method(in ck, callee.y)
+            || has_builtin_method(
+                in ck.ctx.names,
+                in ck.ctx.types,
+                ck.ctx.world.k,
+                base_ty,
+                callee.y,
+                ex.n,
+            ))
+    {
+        // No trait declares the method, or the built-in operation answers
+        // the call: `traits.resolve` finds none.
         return hole;
     }
     let index = if index == NONE32 {
@@ -575,28 +584,38 @@ fn compared_text(inout ck: Ck, e: u32) {
 }
 
 pub fn is_method(in ck: Ck, method: u32, in name: Str) -> bool {
-    ck.ctx.names.lookup(in name.as_bytes()) == method
+    spells(in ck.ctx.names, method, name)
+}
+
+pub fn spells(in names: Names, method: u32, in name: Str) -> bool {
+    names.lookup(in name.as_bytes()) == method
+}
+
+// Whether `ty` is the type `name` without arguments.
+fn is_plain(in types: Types, ty: u32, name: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.name == name && node.n == 0
 }
 
 // `strings::resolve`.
-fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
-    let op = if is_method(in ck, method, "len") || is_method(in ck, method, SEQUENCE_IS_EMPTY) {
+fn resolve(in names: Names, in types: Types, known: Known, method: u32, receiver_ty: u32) -> u8 {
+    let op = if spells(in names, method, "len") || spells(in names, method, SEQUENCE_IS_EMPTY) {
         OP_LEN
-    } else if is_method(in ck, method, "byte_at") {
+    } else if spells(in names, method, "byte_at") {
         OP_BYTE_AT
-    } else if is_method(in ck, method, "try_byte_at") {
+    } else if spells(in names, method, "try_byte_at") {
         OP_TRY_BYTE_AT
-    } else if is_method(in ck, method, "as_str") {
+    } else if spells(in names, method, "as_str") {
         OP_AS_STR
-    } else if is_method(in ck, method, AS_BYTES) {
+    } else if spells(in names, method, AS_BYTES) {
         OP_AS_BYTES
-    } else if is_method(in ck, method, PUSH_STR) {
+    } else if spells(in names, method, PUSH_STR) {
         OP_PUSH_STR
-    } else if is_method(in ck, method, PUSH_CHAR) {
+    } else if spells(in names, method, PUSH_CHAR) {
         OP_PUSH_CHAR
-    } else if is_method(in ck, method, CLEAR) {
+    } else if spells(in names, method, CLEAR) {
         OP_CLEAR
-    } else if is_method(in ck, method, RESERVE) {
+    } else if spells(in names, method, RESERVE) {
         OP_RESERVE
     } else {
         OP_NONE
@@ -604,7 +623,9 @@ fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
     if op == OP_NONE {
         return OP_NONE;
     }
-    if is_string(in ck, receiver_ty) || (is_str(in ck, receiver_ty) && !mutates(op)) {
+    if is_plain(in types, receiver_ty, known.string)
+        || (is_plain(in types, receiver_ty, known.str_) && !mutates(op))
+    {
         op
     } else {
         OP_NONE
@@ -633,7 +654,10 @@ pub fn str_bytes_view(in ck: Ck, value: Ex) -> Option[u32] {
         return Option::None;
     }
     let receiver = u32_at(in ck.ex_types, w(callee.x));
-    if is_str(in ck, receiver) && resolve(in ck, callee.y, receiver) == OP_AS_BYTES {
+    if is_str(in ck, receiver)
+        && resolve(in ck.ctx.names, in ck.ctx.types, ck.ctx.world.k, callee.y, receiver)
+            == OP_AS_BYTES
+    {
         Option::Some(callee.x)
     } else {
         Option::None
@@ -672,7 +696,7 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     {
         return unhandled();
     }
-    let op = resolve(in ck, callee.y, base_ty);
+    let op = resolve(in ck.ctx.names, in ck.ctx.types, ck.ctx.world.k, callee.y, base_ty);
     if op == OP_NONE {
         // E1532 (a `String` update on a `Str`) never reaches the corpus.
         return unhandled();
@@ -927,7 +951,7 @@ fn seq_op(code: u8, total: bool) -> SeqOp {
 
 // `Wide::parse`: `[try_](read|write)_u(16|32|64)_(le|be)`, comparing the
 // method with each of the 24 names in `WIDE_NAMES` order.
-fn wide_op(in ck: Ck, method: u32) -> SeqOp {
+fn wide_op(in names: Names, method: u32) -> SeqOp {
     for k in 0..WIDE_NAME_COUNT {
         let total = k >= WIDE_NAMES_PER_FORM;
         let write = (k / WIDE_NAMES_PER_DIRECTION) % WIDE_DIRECTIONS == 1;
@@ -956,7 +980,7 @@ fn wide_op(in ck: Ck, method: u32) -> SeqOp {
         } else {
             name.extend(in "_le".as_bytes());
         }
-        if ck.ctx.names.lookup(in name.as_slice()) == method {
+        if names.lookup(in name.as_slice()) == method {
             return SeqOp { code: SEQ_WIDE, total, bytes, write };
         }
     }
@@ -964,60 +988,60 @@ fn wide_op(in ck: Ck, method: u32) -> SeqOp {
 }
 
 // `seq::shared_method`.
-fn shared_op(in ck: Ck, method: u32) -> SeqOp {
-    if is_method(in ck, method, "copy_from") {
+fn shared_op(in names: Names, method: u32) -> SeqOp {
+    if spells(in names, method, "copy_from") {
         seq_op(SEQ_COPY_FROM, false)
-    } else if is_method(in ck, method, "try_copy_from") {
+    } else if spells(in names, method, "try_copy_from") {
         seq_op(SEQ_COPY_FROM, true)
-    } else if is_method(in ck, method, "copy_within") {
+    } else if spells(in names, method, "copy_within") {
         seq_op(SEQ_COPY_WITHIN, false)
-    } else if is_method(in ck, method, "try_copy_within") {
+    } else if spells(in names, method, "try_copy_within") {
         seq_op(SEQ_COPY_WITHIN, true)
-    } else if is_method(in ck, method, "fill") {
+    } else if spells(in names, method, "fill") {
         seq_op(SEQ_FILL, false)
-    } else if is_method(in ck, method, "try_fill") {
+    } else if spells(in names, method, "try_fill") {
         seq_op(SEQ_FILL_RANGE, true)
-    } else if is_method(in ck, method, "sum_be16") {
+    } else if spells(in names, method, "sum_be16") {
         seq_op(SEQ_SUM_BE16, false)
-    } else if is_method(in ck, method, "eq") {
+    } else if spells(in names, method, "eq") {
         seq_op(SEQ_BYTES_EQ, false)
-    } else if is_method(in ck, method, "cmp") {
+    } else if spells(in names, method, "cmp") {
         seq_op(SEQ_BYTES_CMP, false)
-    } else if is_method(in ck, method, "find_byte") {
+    } else if spells(in names, method, "find_byte") {
         seq_op(SEQ_FIND_BYTE, false)
-    } else if is_method(in ck, method, "find_either") {
+    } else if spells(in names, method, "find_either") {
         seq_op(SEQ_FIND_EITHER, false)
-    } else if is_method(in ck, method, "find_not_in") {
+    } else if spells(in names, method, "find_not_in") {
         seq_op(SEQ_FIND_NOT_IN, false)
-    } else if is_method(in ck, method, "eq_ignore_ascii_case") {
+    } else if spells(in names, method, "eq_ignore_ascii_case") {
         seq_op(SEQ_EQ_IGNORE_ASCII_CASE, false)
-    } else if is_method(in ck, method, "make_ascii_lowercase") {
+    } else if spells(in names, method, "make_ascii_lowercase") {
         seq_op(SEQ_MAKE_ASCII_LOWERCASE, false)
-    } else if is_method(in ck, method, "try_make_ascii_lowercase") {
+    } else if spells(in names, method, "try_make_ascii_lowercase") {
         seq_op(SEQ_MAKE_ASCII_LOWERCASE, true)
-    } else if is_method(in ck, method, LOAD_U32) || is_method(in ck, method, LOAD_U64) {
-        let bytes = if is_method(in ck, method, LOAD_U32) {
+    } else if spells(in names, method, LOAD_U32) || spells(in names, method, LOAD_U64) {
+        let bytes = if spells(in names, method, LOAD_U32) {
             WIDE_U32
         } else {
             WIDE_U64
         };
         SeqOp { code: SEQ_BYTE_LOAD, total: true, bytes, write: false }
-    } else if is_method(in ck, method, ATOMIC_LOAD) {
+    } else if spells(in names, method, ATOMIC_LOAD) {
         seq_op(SEQ_ATOMIC_LOAD, false)
-    } else if is_method(in ck, method, ATOMIC_STORE)
-        || is_method(in ck, method, STORE_U32)
-        || is_method(in ck, method, STORE_U64)
+    } else if spells(in names, method, ATOMIC_STORE)
+        || spells(in names, method, STORE_U32)
+        || spells(in names, method, STORE_U64)
     {
-        let bytes = if is_method(in ck, method, STORE_U32) {
+        let bytes = if spells(in names, method, STORE_U32) {
             WIDE_U32
-        } else if is_method(in ck, method, STORE_U64) {
+        } else if spells(in names, method, STORE_U64) {
             WIDE_U64
         } else {
             0
         };
         SeqOp { code: SEQ_ATOMIC_STORE, total: true, bytes, write: true }
     } else {
-        wide_op(in ck, method)
+        wide_op(in names, method)
     }
 }
 
@@ -1037,58 +1061,87 @@ const DROPPED_ELEMENT: Str = "E1523 '$n' would drop an element of the linear typ
 
 // `seq::resolve` for a `ChunkSeq` (`seq`) or `Slice` receiver, then
 // `SeqOp::with_arity`.
-fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
-    let op = if is_method(in ck, method, "len") || is_method(in ck, method, SEQUENCE_IS_EMPTY) {
+fn seq_resolve(in names: Names, method: u32, seq: bool, operands: u32) -> SeqOp {
+    let op = if spells(in names, method, "len") || spells(in names, method, SEQUENCE_IS_EMPTY) {
         seq_op(SEQ_LEN, false)
-    } else if is_method(in ck, method, "get") {
+    } else if spells(in names, method, "get") {
         seq_op(SEQ_GET, false)
-    } else if is_method(in ck, method, "set") {
+    } else if spells(in names, method, "set") {
         seq_op(SEQ_SET, false)
-    } else if is_checked_index(in ck, method)
-        || is_checked_index_mut(in ck, method)
-        || is_method(in ck, method, "try_get")
-        || is_method(in ck, method, "try_get_mut")
+    } else if spells(in names, method, CHECKED_INDEX)
+        || spells(in names, method, CHECKED_INDEX_MUT)
+        || spells(in names, method, "try_get")
+        || spells(in names, method, "try_get_mut")
     {
         seq_op(SEQ_TRY_GET, false)
-    } else if is_method(in ck, method, "last") {
+    } else if spells(in names, method, "last") {
         seq_op(SEQ_LAST, false)
-    } else if is_method(in ck, method, "try_set") {
+    } else if spells(in names, method, "try_set") {
         seq_op(SEQ_TRY_SET, false)
-    } else if is_method(in ck, method, "swap") {
+    } else if spells(in names, method, "swap") {
         seq_op(SEQ_SWAP, false)
     } else if !seq {
-        shared_op(in ck, method)
-    } else if is_method(in ck, method, "push") {
+        shared_op(in names, method)
+    } else if spells(in names, method, "push") {
         seq_op(SEQ_PUSH, false)
-    } else if is_method(in ck, method, "pop") {
+    } else if spells(in names, method, "pop") {
         seq_op(SEQ_POP, false)
-    } else if is_method(in ck, method, "clear") {
+    } else if spells(in names, method, "clear") {
         seq_op(SEQ_CLEAR, false)
-    } else if is_method(in ck, method, "truncate") {
+    } else if spells(in names, method, "truncate") {
         seq_op(SEQ_TRUNCATE, false)
-    } else if is_method(in ck, method, "reserve") {
+    } else if spells(in names, method, "reserve") {
         seq_op(SEQ_RESERVE, false)
-    } else if is_method(in ck, method, "extend") || is_method(in ck, method, "extend_from_slice") {
+    } else if spells(in names, method, "extend") || spells(in names, method, "extend_from_slice") {
         seq_op(SEQ_EXTEND, false)
-    } else if is_method(in ck, method, "extend_ascii_lowercase") {
+    } else if spells(in names, method, "extend_ascii_lowercase") {
         seq_op(SEQ_EXTEND_ASCII_LOWERCASE, false)
-    } else if is_method(in ck, method, "resize") {
+    } else if spells(in names, method, "resize") {
         seq_op(SEQ_RESIZE, false)
-    } else if is_method(in ck, method, "extend_from_within") {
+    } else if spells(in names, method, "extend_from_within") {
         seq_op(SEQ_EXTEND_FROM_WITHIN, false)
-    } else if is_method(in ck, method, "try_extend_from_within") {
+    } else if spells(in names, method, "try_extend_from_within") {
         seq_op(SEQ_EXTEND_FROM_WITHIN, true)
-    } else if is_method(in ck, method, "extend_reversed") {
+    } else if spells(in names, method, "extend_reversed") {
         seq_op(SEQ_EXTEND_REVERSED, false)
-    } else if is_method(in ck, method, AS_SLICE) || is_method(in ck, method, AS_SLICE_MUT) {
+    } else if spells(in names, method, AS_SLICE) || spells(in names, method, AS_SLICE_MUT) {
         seq_op(SEQ_AS_SLICE, false)
     } else {
-        shared_op(in ck, method)
+        shared_op(in names, method)
     };
     if op.code == SEQ_FILL && operands == 3 {
         return seq_op(SEQ_FILL_RANGE, false);
     }
     op
+}
+
+// Whether `method`, called with `operands` arguments, is an operation of the
+// built-in type `ty`: a text, a sequence or slice, or a tiled sequence. Such
+// an operation comes before a trait method of the same name.
+pub fn has_builtin_method(
+    in names: Names,
+    in types: Types,
+    known: Known,
+    ty: u32,
+    method: u32,
+    operands: u32,
+) -> bool {
+    let node = types.node(ty);
+    if node.kind != TyKind::Named {
+        return false;
+    }
+    if node.name == known.tiled_seq {
+        return tiled_operation(in names, method);
+    }
+    if node.name == known.region_seq
+        && (spells(in names, method, RESERVE_EXACT) || spells(in names, method, TRY_RESERVE_EXACT))
+    {
+        return true;
+    }
+    if node.name == known.chunk_seq || node.name == known.region_seq || node.name == known.slice {
+        return seq_resolve(in names, method, node.name != known.slice, operands).code != OP_NONE;
+    }
+    resolve(in names, in types, known, method, ty) != OP_NONE
 }
 
 // `builtin_receiver_pass` for a receiver that is no sequence, slice or text,
@@ -1116,7 +1169,7 @@ pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> 
             return P_INOUT;
         }
         let seq = is_seq(in ck, ty);
-        let op = seq_resolve(in ck, method, seq, operands);
+        let op = seq_resolve(in ck.ctx.names, method, seq, operands);
         if op.code == OP_NONE {
             return NO_RECEIVER_PASS;
         }
@@ -1135,7 +1188,7 @@ pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> 
         return P_IN;
     }
     if is_string(in ck, ty) || is_str(in ck, ty) {
-        let op = resolve(in ck, method, ty);
+        let op = resolve(in ck.ctx.names, in ck.ctx.types, ck.ctx.world.k, method, ty);
         if op == OP_NONE {
             return NO_RECEIVER_PASS;
         }
@@ -1160,7 +1213,7 @@ pub fn sequence_view_pass(in ck: Ck, ex: Ex, callee: Ex, receiver: u32) -> Optio
     if callee.kind != E_FIELD || ex.n != 0 || ex.m != 0 || !is_seq(in ck, receiver) {
         return Option::None;
     }
-    let op = seq_resolve(in ck, callee.y, true, ex.n);
+    let op = seq_resolve(in ck.ctx.names, callee.y, true, ex.n);
     if op.code != SEQ_AS_SLICE {
         return Option::None;
     }
@@ -1299,7 +1352,7 @@ pub fn borrows_source_operand(in ck: Ck, ty: u32, method: u32, operands: u32, i:
         return i == 0 && is_method(in ck, method, PUSH_STR);
     }
     is_seq_or_slice(in ck, ty)
-        && seq_source_arg(seq_resolve(in ck, method, is_seq(in ck, ty), operands), i)
+        && seq_source_arg(seq_resolve(in ck.ctx.names, method, is_seq(in ck, ty), operands), i)
 }
 
 // `seq::check`'s E0301: the source operand `source` of a sequence operation
@@ -1768,7 +1821,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let op = if fallible_reserve || (regional && is_method(in ck, callee.y, RESERVE_EXACT)) {
         seq_op(SEQ_RESERVE, false)
     } else {
-        seq_resolve(in ck, callee.y, seq, ex.n)
+        seq_resolve(in ck.ctx.names, callee.y, seq, ex.n)
     };
     // The scrutinee of an element view `match` borrows its element in
     // place; `try_get_mut` is only that (else E1522, not handled).
@@ -2026,6 +2079,22 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let ty = expr_expected(inout ck, arg.expr, elem_ty);
             if !arg.explicit && (c == SEQ_PUSH || c == SEQ_SET || c == SEQ_TRY_SET) {
                 note_place_marker(inout ck, arg.expr, ex, ty);
+            }
+            // The stored value moves or is copied in: there is no place to lend.
+            if (c == SEQ_PUSH || c == SEQ_SET || c == SEQ_TRY_SET)
+                && arg.explicit
+                && arg.pass == P_INOUT
+            {
+                let arg_ex = ck.ex(arg.expr);
+                fail(
+                    inout ck,
+                    "E0308 '$n' takes this argument by value",
+                    w(callee.y),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             if !ck.skip {
                 let arg_ex = ck.ex(arg.expr);
