@@ -1,4 +1,8 @@
 // L0607 `adhoc_sentinel_protocol` and L0634 `unexplained_magic_literal`.
+//
+// L0607 reports an integer that stands for "none": a function answering a
+// reserved value on one path, a `==` or `!=` against the greatest `u32` or
+// `u64` or against -1, and a constant whose name says it marks an absence.
 use @vesper/ast::{
     Ast,
     EX_BINARY,
@@ -6,6 +10,7 @@ use @vesper/ast::{
     EX_IF,
     EX_LITERAL,
     EX_NAME,
+    EX_UNARY,
     FnNode,
     LIT_INT,
     LIT_WIDE_INT,
@@ -21,6 +26,7 @@ use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
 
 use self::check_support::{EX_INDEX, EX_LOOP, EX_MATCH, EX_RETURN, PAIR_SECOND, PAIR_WORDS};
 use self::idioms::{IdiomFinding, add_finding, ast_symbol_is, expression_walk};
+use self::pedantic_util::NO_FUNCTION;
 
 /// The code numbers of the two rules.
 pub const ADHOC_SENTINEL: u64 = 607;
@@ -40,6 +46,26 @@ const ASCII_UPPER_Z: u8 = 90;
 const ASCII_LOWER_B: u8 = 98;
 const ASCII_LOWER_O: u8 = 111;
 const ASCII_LOWER_X: u8 = 120;
+// The words of a constant's name that say its value marks an absence.
+const NONE_WORD: Str = "none";
+const NO_WORD: Str = "no";
+const NIL_WORD: Str = "nil";
+const MISSING_WORD: Str = "missing";
+const ABSENT_WORD: Str = "absent";
+const UNSET_WORD: Str = "unset";
+const SENTINEL_WORD: Str = "sentinel";
+const MAXIMUM_WORD: Str = "max";
+const NOT_WORD: Str = "not";
+const FOUND_WORD: Str = "found";
+const PATH_SEPARATOR: Str = "__";
+// Distance between an ASCII capital and its lower-case letter.
+const ASCII_CASE_GAP: u8 = 32;
+// What a finding of L0607 saw.
+const VARIANT_ANSWERED: u8 = 0;
+const VARIANT_COMPARED: u8 = 1;
+const VARIANT_DECLARED: u8 = 2;
+// How the operator of a typed integer literal (`0u32`, `u64::MAX`) is spelled.
+const TYPED_LITERAL_PREFIX: Str = "widen_";
 // The radices L0634 leaves unnamed; 0, 1 and 2 are single digits.
 const DECIMAL_RADIX: u64 = 10;
 const HEX_RADIX: u64 = 16;
@@ -50,10 +76,14 @@ const U32_MAX: u64 = 4294967295;
 const U64_MAX: u64 = 18446744073709551615;
 
 pub fn sentinel_message(item: IdiomFinding) -> Str {
-    if item.code == ADHOC_SENTINEL {
-        "a reserved integer answers \"none\" here; return Option"
-    } else {
+    if item.code != ADHOC_SENTINEL {
         "unnamed number; bind it to a `const`"
+    } else if item.variant == VARIANT_COMPARED {
+        "a reserved integer stands for \"none\" in this comparison; use Option"
+    } else if item.variant == VARIANT_DECLARED {
+        "this constant names an integer that stands for \"none\"; use Option"
+    } else {
+        "a reserved integer answers \"none\" here; return Option"
     }
 }
 
@@ -66,10 +96,12 @@ pub fn sentinel_findings(
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
     let name = lint_name_bytes(in ast, f.name);
+    absence_constant(in ast, f, in name.as_slice(), fi, inout r#out);
     if is_constant(in name.as_slice()) {
         return;
     }
     adhoc_sentinel(in ast, f, fi, inout r#out);
+    sentinel_comparisons(in ast, f, fi, inout r#out);
     magic_literals(in ast, in bytes, f, fi, inout r#out);
 }
 
@@ -141,7 +173,7 @@ fn reserved_of(in ast: Ast, ty: u32) -> Option[Reserved] {
 }
 
 fn is_reserved_literal(in ast: Ast, id: u32, reserved: Reserved) -> bool {
-    let e = expr_at(in ast, id);
+    let e = expr_at(in ast, untyped_literal(in ast, id));
     if e.kind != EX_LITERAL {
         return false;
     }
@@ -153,6 +185,20 @@ fn is_reserved_literal(in ast: Ast, id: u32, reserved: Reserved) -> bool {
         lit.neg && lit.bits == 1
     } else {
         !lit.neg && lit.bits == reserved.max
+    }
+}
+
+// The literal inside a typed one, or `id` itself.
+fn untyped_literal(in ast: Ast, id: u32) -> u32 {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_UNARY || expr_at(in ast, e.b).kind != EX_LITERAL {
+        return id;
+    }
+    let op = lint_name_bytes(in ast, e.a);
+    if starts_at(in op.as_slice(), 0, in TYPED_LITERAL_PREFIX.as_bytes()) {
+        e.b
+    } else {
+        id
     }
 }
 
@@ -250,7 +296,193 @@ fn adhoc_sentinel(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFi
     }
     if found != none() && other {
         let e = expr_at(in ast, found);
-        add_finding(inout r#out, ADHOC_SENTINEL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        let (from, to) = (widen_u64(e.start), widen_u64(e.end));
+        add_finding(inout r#out, ADHOC_SENTINEL, fi, from, to, VARIANT_ANSWERED);
+    }
+}
+
+// Whether `id` spells one integer literal, typed, negated or neither.
+fn is_integer_value(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, untyped_literal(in ast, id));
+    e.kind == EX_LITERAL
+        && (lit_at(in ast, e.a).kind == LIT_INT || lit_at(in ast, e.a).kind == LIT_WIDE_INT)
+}
+
+// The value of a constant's body: the tail of the block that only holds it.
+fn constant_value(in ast: Ast, body: u32) -> u32 {
+    let outer = expr_at(in ast, body);
+    if outer.kind == EX_BLOCK && list_len(in ast, outer.a) == 0 && outer.b != none() {
+        outer.b
+    } else {
+        body
+    }
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= ASCII_UPPER_A && byte <= ASCII_UPPER_Z {
+        byte +% ASCII_CASE_GAP
+    } else {
+        byte
+    }
+}
+
+// Whether `name[start..end]` spells the lower-case `word` in either case.
+fn spells_word(in name: Slice[u8], start: u64, end: u64, in word: Slice[u8]) -> bool {
+    if end -% start != word.len() {
+        return false;
+    }
+    for i in 0..word.len() {
+        if lower(name.try_get(start +% i).unwrap_or(ASCII_SPACE))
+            != word.try_get(i).unwrap_or(ASCII_UNDERSCORE)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether a word of the constant or function name `name`, past its module
+// path, says that its value marks an absence, or with `maximum`, that it is a
+// greatest value. Trailing digits are no part of a word (`NONE32`).
+fn has_word(in name: Slice[u8], maximum: bool) -> bool {
+    let mut from: u64 = 0;
+    for i in 0..name.len() {
+        if starts_at(in name, i, in PATH_SEPARATOR.as_bytes()) {
+            from = i +% PATH_SEPARATOR.len();
+        }
+    }
+    if starts_at(in name, from, in CONST_PREFIX.as_bytes()) {
+        from = from +% CONST_PREFIX.len();
+    }
+    let mut start = from;
+    let mut after_not = false;
+    for i in from..(name.len() +% 1) {
+        if i != name.len() && name.try_get(i) != Option::Some(ASCII_UNDERSCORE) {
+            continue;
+        }
+        let mut end = i;
+        while end > start && is_digit(name.try_get(end -% 1).unwrap_or(ASCII_SPACE)) {
+            end = end -% 1;
+        }
+        if maximum {
+            if spells_word(in name, start, end, in MAXIMUM_WORD.as_bytes()) {
+                return true;
+            }
+        } else if (after_not && spells_word(in name, start, end, in FOUND_WORD.as_bytes()))
+            || spells_word(in name, start, end, in NONE_WORD.as_bytes())
+            || spells_word(in name, start, end, in NO_WORD.as_bytes())
+            || spells_word(in name, start, end, in NIL_WORD.as_bytes())
+            || spells_word(in name, start, end, in MISSING_WORD.as_bytes())
+            || spells_word(in name, start, end, in ABSENT_WORD.as_bytes())
+            || spells_word(in name, start, end, in UNSET_WORD.as_bytes())
+            || spells_word(in name, start, end, in SENTINEL_WORD.as_bytes())
+        {
+            return true;
+        }
+        after_not = spells_word(in name, start, end, in NOT_WORD.as_bytes());
+        start = i +% 1;
+    }
+    false
+}
+
+/// Both rules read syntax alone, so they also run where nothing type-checks.
+pub fn sentinel_syntax(in ast: Ast, in bytes: Slice[u8], inout r#out: ChunkSeq[IdiomFinding]) {
+    for fi in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(fi));
+        sentinel_findings(in ast, in bytes, f, fi, inout r#out);
+    }
+    sentinel_constants(in ast, inout r#out);
+}
+
+fn names_absence(in name: Slice[u8]) -> bool {
+    has_word(in name, false)
+}
+
+// Reports each integer `const` whose name says it marks an absence.
+pub fn sentinel_constants(in ast: Ast, inout r#out: ChunkSeq[IdiomFinding]) {
+    for i in 0..ast.constants.len() {
+        if let Option::Some(constant) = ast.constants.try_get(i) {
+            let name = lint_name_bytes(in ast, constant.name);
+            let (ty, value) = (constant.ty, constant.initializer);
+            absence_value(in ast, ty, value, in name.as_slice(), NO_FUNCTION, inout r#out);
+        }
+    }
+}
+
+fn absence_value(
+    in ast: Ast,
+    ty: u32,
+    value: u32,
+    in name: Slice[u8],
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if value == none() || !names_absence(in name) {
+        return;
+    }
+    // An integer by its declared type, or by what an untyped one is given.
+    if reserved_of(in ast, ty).is_none() && !is_integer_value(in ast, value) {
+        return;
+    }
+    let e = expr_at(in ast, value);
+    let (from, to) = (widen_u64(e.start), widen_u64(e.end));
+    add_finding(inout r#out, ADHOC_SENTINEL, fi, from, to, VARIANT_DECLARED);
+}
+
+// The same for a function of no arguments that answers an integer.
+fn absence_constant(
+    in ast: Ast,
+    f: FnNode,
+    in name: Slice[u8],
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if f.body == none() || list_len(in ast, f.params) != 0 {
+        return;
+    }
+    absence_value(in ast, f.result, constant_value(in ast, f.body), in name, fi, inout r#out);
+}
+
+// Whether `id` is a value that only marks an absence when something is tested
+// against it: the greatest `u32` or `u64`, or -1, written out or as a constant.
+// A constant that names an absence is reported where it is declared, and one
+// that names a maximum is the limit an overflow check tests.
+fn is_marker(in ast: Ast, id: u32) -> bool {
+    let narrow = Reserved { signed: false, max: U32_MAX };
+    let wide = Reserved { signed: false, max: U64_MAX };
+    let negative = Reserved { signed: true, max: 0 };
+    if is_reserved_literal(in ast, id, narrow)
+        || is_reserved_literal(in ast, id, wide)
+        || is_reserved_literal(in ast, id, negative)
+    {
+        return true;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_NAME {
+        return false;
+    }
+    let name = lint_name_bytes(in ast, e.a);
+    !names_absence(in name.as_slice())
+        && !has_word(in name.as_slice(), true)
+        && (names_reserved_constant(in ast, e.a, narrow)
+            || names_reserved_constant(in ast, e.a, wide)
+            || names_reserved_constant(in ast, e.a, negative))
+}
+
+fn sentinel_comparisons(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_BINARY
+            || !(ast_symbol_is(in ast, e.a, in "==") || ast_symbol_is(in ast, e.a, in "!="))
+        {
+            continue;
+        }
+        if is_marker(in ast, e.b) || is_marker(in ast, e.c) {
+            let (from, to) = (widen_u64(e.start), widen_u64(e.end));
+            add_finding(inout r#out, ADHOC_SENTINEL, fi, from, to, VARIANT_COMPARED);
+        }
     }
 }
 
