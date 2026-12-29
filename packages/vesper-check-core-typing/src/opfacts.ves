@@ -322,11 +322,49 @@ fn writes_receiver(in facts: OpFacts, start: u64, end: u64) -> bool {
     false
 }
 
-// The kind and datum of the first mark at (start, end), or 0.
-fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
-    let count = facts.marks.len() / MARK_WIDTH;
+// Typing usually visits operands before the enclosing call, so marks
+// arrive in order of their end positions. Generated spans can disagree.
+// Short lists cost less to search directly.
+const MIN_MARKS_FOR_SEARCH: u64 = 8;
+
+fn marks_in_order(in marks: ChunkSeq[u64]) -> bool {
+    let count = marks.len() / MARK_WIDTH;
+    if count < MIN_MARKS_FOR_SEARCH {
+        return false;
+    }
+    let mut previous: u64 = 0;
     for i in 0..count {
+        let end = u64_at(in marks, add(i *% MARK_WIDTH, MARK_END));
+        if end < previous {
+            return false;
+        }
+        previous = end;
+    }
+    true
+}
+
+// The kind and datum of the first mark at (start, end), or 0. When
+// ordered, start with the first possible end position. Several nested
+// operations can share one end, or even both ends of the same span.
+fn mark_at(in facts: OpFacts, ordered: bool, start: u64, end: u64, inout datum: u64) -> u64 {
+    let count = facts.marks.len() / MARK_WIDTH;
+    let mut first: u64 = 0;
+    if ordered {
+        let mut limit = count;
+        while first < limit {
+            let mid = first +% (limit -% first) / 2;
+            if u64_at(in facts.marks, add(mid *% MARK_WIDTH, MARK_END)) < end {
+                first = mid +% 1;
+            } else {
+                limit = mid;
+            }
+        }
+    }
+    for i in first..count {
         let row = i *% MARK_WIDTH;
+        if ordered && u64_at(in facts.marks, add(row, MARK_END)) > end {
+            break;
+        }
         if u64_at(in facts.marks, add(row, MARK_START)) == start
             && u64_at(in facts.marks, add(row, MARK_END)) == end
         {
@@ -335,6 +373,32 @@ fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
         }
     }
     0
+}
+
+test {
+    fn test_mark_search_preserves_first_match_and_handles_disorder() -> bool {
+        let mut facts = facts_new();
+        for i in 0..MIN_MARKS_FOR_SEARCH {
+            mark_partial(inout facts, i, i +% 1);
+        }
+        mark_narrow(inout facts, 10, 14, 7);
+        mark_overflow(inout facts, 10, 14);
+        mark_partial(inout facts, 9, 14);
+        let ordered = marks_in_order(in facts.marks);
+        let mut datum: u64 = 0;
+        if !ordered
+            || mark_at(in facts, ordered, 10, 14, inout datum) != MARK_NARROW
+            || datum != 7
+            || mark_at(in facts, ordered, 9, 14, inout datum) != MARK_PARTIAL
+            || mark_at(in facts, ordered, 10, 13, inout datum) != 0
+            || mark_at(in facts, ordered, 10, 15, inout datum) != 0
+        {
+            return false;
+        }
+        mark_overflow(inout facts, 1, 3);
+        let sorted = marks_in_order(in facts.marks);
+        !sorted && mark_at(in facts, sorted, 1, 3, inout datum) == MARK_OVERFLOW
+    }
 }
 
 // A check of `body` starts: the checker's marks and binding types are its
@@ -370,8 +434,8 @@ fn has_span(in spans: ChunkSeq[u64], start: u64, end: u64) -> bool {
 
 // Whether the operation at (start, end) of the body being checked may
 // raise `Fail[RuntimeError]` (`partial`) or `Fail[ArithOverflow]`, by the
-// last walk of this body. Before a walk of it the answer is no, and the
-// run is checked again once its walk is done (`finish_run`).
+// last walk of this body. Before a walk of it the answer is no.
+// `finish_run` asks for a retry if the walk could change that answer.
 pub fn op_fails(
     inout facts.{stale, body, current, overflow, partial}: OpFacts,
     start: u64,
@@ -389,8 +453,36 @@ pub fn op_fails(
     }
 }
 
-// After a run that checked `body`: walks it, and returns whether the run
-// asked about operations before this walk (so it is checked again).
+// A provisional answer from `op_fails` was false. When both lists are
+// empty every such answer stands, even for a body with many queries.
+fn needs_retry(in facts: OpFacts) -> bool {
+    facts.stale && (!facts.partial.is_empty() || !facts.overflow.is_empty())
+}
+
+test {
+    fn test_recheck_only_for_a_possible_change() -> bool {
+        let mut facts = facts_new();
+        begin_run(inout facts, 0);
+        if op_fails(inout facts, 1, 2, true) || needs_retry(in facts) {
+            return false;
+        }
+        facts.partial.push(1);
+        facts.partial.push(2);
+        if !needs_retry(in facts) {
+            return false;
+        }
+        facts.partial.clear();
+        facts.overflow.push(3);
+        facts.overflow.push(4);
+        if !needs_retry(in facts) {
+            return false;
+        }
+        begin_run(inout facts, 1);
+        !needs_retry(in facts)
+    }
+}
+
+// Walk the checked body and decide whether to retry the run.
 pub fn finish_run(inout ck: Ck, body: u32, params: u32) -> bool {
     if !ck.facts.ranges_ready {
         let mut ranges = all_ranges(in ck);
@@ -398,9 +490,9 @@ pub fn finish_run(inout ck: Ck, body: u32, params: u32) -> bool {
         ck.facts.ranges_ready = true;
     }
     record_ops(inout ck, body, params);
-    let stale = ck.facts.stale;
+    let retry = needs_retry(in ck.facts);
     ck.facts.stale = false;
-    stale
+    retry
 }
 
 // Whether a failing operation of the last walk is unhandled at the top of
@@ -449,6 +541,7 @@ fn copy_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 
 struct Fw {
     buffers: ChunkSeq[ChunkSeq[u32]],
+    ordered_marks: bool,
     env: ChunkSeq[FB],
     marks: ChunkSeq[u64],
     frames: ChunkSeq[Fr],
@@ -1841,6 +1934,19 @@ fn visit_written(
     inout buffers: ChunkSeq[ChunkSeq[u32]],
 ) -> bool {
     let e = ck.ex(id);
+    // These leaves never write or call. Walk a single child directly
+    // instead of taking a buffer to store and read back one ID.
+    if e.kind == E_NAME || e.kind == E_INT || e.kind == E_BOOL || e.kind == E_CONTINUE {
+        return false;
+    }
+    if e.kind == E_FIELD
+        || e.kind == E_TRY
+        || e.kind == E_LOOP
+        || e.kind == E_UNARY
+        || e.kind == E_CLOSURE
+    {
+        return e.x != NONE32 && visit_written(in ck, e.x, by_value, inout written, inout buffers);
+    }
     let mut calls = false;
     if e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE {
         note_written(inout written, place_root(in ck, e.x));
@@ -1869,6 +1975,44 @@ fn visit_written(
     }
     return_vector[u32](inout buffers, sink child);
     calls
+}
+
+test {
+    use @vesper/check-data::input::ctx_new;
+    use self::exprs::{ck_new, push_ex};
+
+    fn write_node(kind: u8, x: u32) -> Ex {
+        Ex {
+            kind,
+            start: 0,
+            end: 1,
+            a: 0,
+            n: 0,
+            b: 0,
+            m: 0,
+            x,
+            y: 0,
+            z: NONE32,
+            neg: false,
+            mag: 0,
+            hi: 0,
+        }
+    }
+
+    fn test_write_walk_follows_wrapped_calls_but_ignores_plain_reads() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let name = push_ex(inout ck, write_node(E_NAME, 7));
+        let field = push_ex(inout ck, write_node(E_FIELD, name));
+        let call = push_ex(inout ck, write_node(E_CALL, field));
+        let wrapped = push_ex(inout ck, write_node(E_TRY, call));
+        let mut written = ChunkSeq::new[u32]();
+        let mut buffers = ChunkSeq::new[ChunkSeq[u32]]();
+        !visit_written(in ck, field, true, inout written, inout buffers)
+            && written.is_empty()
+            && visit_written(in ck, wrapped, false, inout written, inout buffers)
+            && written.len() == 1
+            && contains_name(in written, 7)
+    }
 }
 
 fn push_kid(inout r#out: ChunkSeq[u32], id: u32) {
@@ -2048,10 +2192,6 @@ fn is_never(in ck: Ck, id: u32) -> bool {
     is_named_ty(in ck, ty_of(in ck, id), ck.ctx.world.k.never)
 }
 
-fn is_text(in ck: Ck, ty: u32) -> bool {
-    is_named_ty(in ck, ty, ck.ctx.world.k.string) || is_named_ty(in ck, ty, ck.ctx.world.k.str_)
-}
-
 // Walks `id` as the Rust checker checks it; returns whether it never
 // completes normally.
 fn ev(in ck: Ck, inout fw: Fw, id: u32) -> bool {
@@ -2167,7 +2307,7 @@ fn ev_index(in ck: Ck, inout fw: Fw, e: Ex) {
         return;
     }
     let mut datum: u64 = 0;
-    if mark_at(in ck.facts, e.start, e.end, inout datum) == MARK_PARTIAL {
+    if mark_at(in ck.facts, fw.ordered_marks, e.start, e.end, inout datum) == MARK_PARTIAL {
         primitive_failure(inout fw, e);
         return;
     }
@@ -2195,15 +2335,46 @@ fn ev_shift_amount(in ck: Ck, inout fw: Fw, e: Ex, value: u32, kind: K, checked:
     }
 }
 
-fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
-    let op = e.y;
-    if is_comparison(op)
-        && (is_text(in ck, ty_of(in ck, e.x)) || is_text(in ck, ty_of(in ck, e.z)))
-    {
-        let _l = ev(in ck, inout fw, e.x);
+// The shifts and the short-circuit operators have their own walks.
+// Only these other binary operations can fail for integer operands.
+fn checked_arithmetic(op: u32) -> bool {
+    op == B_ADD || op == B_SUB || op == B_MUL || op == B_DIV || op == B_REM
+}
+
+test {
+    fn test_binary_operations_needing_integer_facts() -> bool {
+        checked_arithmetic(B_ADD)
+            && checked_arithmetic(B_SUB)
+            && checked_arithmetic(B_MUL)
+            && checked_arithmetic(B_DIV)
+            && checked_arithmetic(B_REM)
+            && !checked_arithmetic(B_WRAP_ADD)
+            && !checked_arithmetic(B_SAT_SUB)
+            && !checked_arithmetic(B_EQ)
+            && !checked_arithmetic(B_BIT_AND)
+    }
+}
+
+// Preserve the total operand context for divisors and report a possible
+// division by zero before an overflow at the same expression.
+fn ev_arithmetic_right(in ck: Ck, inout fw: Fw, e: Ex, k: K) {
+    if e.y != B_DIV && e.y != B_REM {
         let _r = ev(in ck, inout fw, e.z);
         return;
     }
+    fw.total_operands = fw.total_operands +% 1;
+    let _r = ev(in ck, inout fw, e.z);
+    fw.total_operands = fw.total_operands -% 1;
+    if k.bits != 0 && !nonzero(in ck, in fw, e.z) {
+        let divisor = operand_bounds(in ck, in fw, e.z);
+        if !(divisor.has && (v_lt(v_zero(), divisor.lo) || divisor.hi.neg)) {
+            primitive_failure(inout fw, e);
+        }
+    }
+}
+
+fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
+    let op = e.y;
     let checked_shift = op == B_SHL || op == B_SHR;
     if checked_shift || op == B_WRAP_SHL || op == B_WRAP_SHR {
         let _l = ev(in ck, inout fw, e.x);
@@ -2215,10 +2386,6 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         return;
     }
     let _l = ev(in ck, inout fw, e.x);
-    let left_fact = integer_fact(in ck, in fw, e.x);
-    let left_bounds = integer_bounds(in ck, in fw, e.x);
-    let left_index = loop_index(in ck, in fw, e.x);
-    let left_operand = operand_bounds(in ck, in fw, e.x);
     let and = op == B_AND;
     let or = op == B_OR;
     if and || or {
@@ -2247,28 +2414,23 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         }
         return;
     }
-    if op == B_DIV || op == B_REM {
-        fw.total_operands = fw.total_operands +% 1;
+    if !checked_arithmetic(op) {
         let _r = ev(in ck, inout fw, e.z);
-        fw.total_operands = fw.total_operands -% 1;
-    } else {
-        let _r = ev(in ck, inout fw, e.z);
-    }
-    // `common` is the left operand's type (an untyped literal takes the
-    // right's, which its recorded type already is): `true + 1` and an unknown
-    // name plus a number are no integer operation.
-    let k = kind_of(in ck, e.x);
-    if k.bits == 0 {
         return;
     }
-    if (op == B_DIV || op == B_REM) && !nonzero(in ck, in fw, e.z) {
-        let divisor = operand_bounds(in ck, in fw, e.z);
-        if !(divisor.has && (v_lt(v_zero(), divisor.lo) || divisor.hi.neg)) {
-            primitive_failure(inout fw, e);
-        }
+    // Only an operation that may overflow needs the facts about the
+    // left operand from before the right one can change the bindings.
+    let k = kind_of(in ck, e.x);
+    if k.bits == 0 || !may_overflow(op, k) {
+        ev_arithmetic_right(in ck, inout fw, e, k);
+        return;
     }
-    if may_overflow(op, k)
-        && !in_range(op, k, left_fact, integer_fact(in ck, in fw, e.z))
+    let left_fact = integer_fact(in ck, in fw, e.x);
+    let left_bounds = integer_bounds(in ck, in fw, e.x);
+    let left_index = loop_index(in ck, in fw, e.x);
+    let left_operand = operand_bounds(in ck, in fw, e.x);
+    ev_arithmetic_right(in ck, inout fw, e, k);
+    if !in_range(op, k, left_fact, integer_fact(in ck, in fw, e.z))
         && !quotient_in_range(op, k, left_bounds, integer_bounds(in ck, in fw, e.z))
         && !(op == B_DIV && past_a_word(in ck, in fw, e.z))
         && !total_operation(in ck, in fw, op, k, left_operand, e.z)
@@ -2552,7 +2714,7 @@ fn ev_call(in ck: Ck, inout fw: Fw, e: Ex) {
 
 fn ev_marked_operation(in ck: Ck, inout fw: Fw, e: Ex, operand: u32) {
     let mut datum: u64 = 0;
-    let marked = mark_at(in ck.facts, e.start, e.end, inout datum);
+    let marked = mark_at(in ck.facts, fw.ordered_marks, e.start, e.end, inout datum);
     if marked == MARK_PARTIAL {
         primitive_failure(inout fw, e);
     } else if marked == MARK_OVERFLOW {
@@ -2789,11 +2951,71 @@ fn sort_spans(in spans: ChunkSeq[u64], inout order: ChunkSeq[u64]) -> ChunkSeq[u
     r#out
 }
 
+// Calls and conversions that can fail have marks. These are the other
+// operations where ev_kind can record a failure, including a nested
+// array index on an assignment target.
+fn may_record_failure(kind: u8, op: u32) -> bool {
+    if kind == E_ARRAY_WRITE || (kind == E_INDEX && op == 0) {
+        return true;
+    }
+    if kind == E_UNARY {
+        return op == U_NEG;
+    }
+    if kind != E_BINARY && kind != E_ASSIGN {
+        return false;
+    }
+    op == B_ADD
+        || op == B_SUB
+        || op == B_MUL
+        || op == B_DIV
+        || op == B_REM
+        || op == B_SHL
+        || op == B_SHR
+}
+
+// read_expr appends the children before their parent. A scan over the
+// body's own rows therefore includes the operands of every expression.
+fn needs_facts(in ck: Ck) -> bool {
+    if !ck.facts.marks.is_empty() {
+        return true;
+    }
+    for i in w(ck.body_first)..ck.body_end {
+        let e = ck.ex(n32(i));
+        if may_record_failure(e.kind, e.y) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_failure_candidates_include_checked_operators_and_array_places() -> bool {
+        may_record_failure(E_UNARY, U_NEG)
+            && may_record_failure(E_BINARY, B_ADD)
+            && may_record_failure(E_BINARY, B_DIV)
+            && may_record_failure(E_ASSIGN, B_REM)
+            && may_record_failure(E_ASSIGN, B_SHR)
+            && may_record_failure(E_INDEX, 0)
+            && may_record_failure(E_ARRAY_WRITE, 0)
+            && !may_record_failure(E_INDEX, 1)
+            && !may_record_failure(E_BINARY, B_LE)
+            && !may_record_failure(E_ASSIGN, B_WRAP_ADD)
+            && !may_record_failure(E_BINARY, B_WRAP_SHL)
+    }
+}
+
 // Walks the checked `body` of the function whose parameters are
 // `fsig(params)` and keeps its failing operations in `ck.facts`.
 fn record_ops(inout ck: Ck, body: u32, params: u32) {
+    if !needs_facts(in ck) {
+        ck.facts.partial.clear();
+        ck.facts.overflow.clear();
+        ck.facts.body = body;
+        return;
+    }
     let mut fw = Fw {
         buffers: ChunkSeq::new[ChunkSeq[u32]](),
+        ordered_marks: marks_in_order(in ck.facts.marks),
         env: ChunkSeq::new[FB](),
         marks: ChunkSeq::new[u64](),
         frames: ChunkSeq::new[Fr](),
