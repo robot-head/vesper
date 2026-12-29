@@ -313,8 +313,9 @@ parse_surface_tables s2020666e206628297b28320a297d n100800000 n8000040000 -> ok 
 ## Command-line replays
 
 Most packages under `tests/cli/` hold `data/cli.calls` and a `main` that calls
-`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), least)` from
-`@vesper-test/cli` (`packages/vesper-test-cli`). A row holds one invocation
+`replay_all($VESPER, $VESPER_REPO, include_str("data/cli.calls"), rows)` from
+`@vesper-test/cli` (`packages/vesper-test-cli`). `rows` is the exact number of rows in the golden, so
+adding or deleting a row changes it in the same commit. A row holds one invocation
 (the compiler, a C compiler or archiver, or a program the build produced) with
 the files the run wrote. Behaviour that a row cannot hold, such as an answer
 that depends on the host, is checked by a driver that runs the compiler and
@@ -574,6 +575,14 @@ row.
 
 A row that cannot run at all (no scratch directory, fixture files not written,
 compiler not started) is not a decline: it fails the replay.
+
+### Recorded refusals
+
+A row whose recorded answer says `not yet supported by vesper`, or that
+`vesper test` is not available, holds a gap as the right answer. It ends with a
+result token `u<issue>` that names the issue tracking the gap, or with `d<issue>`
+when the compiler answers the row differently. `replay_all` fails when such a row
+has neither token, and when a row holds `u` without such a refusal.
 
 A fixture whose files embed an absolute path cannot replay on another host,
 because the replay restores file contents verbatim and expands `$R` and `$S`
