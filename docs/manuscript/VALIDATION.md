@@ -50,7 +50,7 @@ Check that the transaction closes on every exit. Each error recycles the payload
 | Command | Evidence required |
 | --- | --- |
 | `aspect manuscript test` | Structural checks on the evidence tasks. |
-| `WASMTIME run --dir . CLI.wasm test packages/vesper-check-diagnostics --filter test_method_ --json` | The package tests cover receiver selection and argument crossings. The [generated controls](#receivers-and-binders) exercise the extracted tables separately. |
+| `aspect manuscript checker-evidence -- WASMTIME STAGE2.wasm` | Run the 11 [receiver tests](#receivers-and-binders) and six [source prover tests](#exchanging-nested-fields) from `@vesper/check-diagnostics`. The report lists all 17 names and the executable’s SHA-256 digest. |
 | `aspect manuscript grammar-evidence -- LEAN` | Check 735 grammar rules, 78,699 decisions and 250 traces, including escrow and negative controls. Replay the 37 theorem roots. |
 | `WASMTIME run --dir . CLI.wasm test packages/vesper-loom-calculus/src/solve.ves --json` | All 34 solver tests pass, including `test_visit_queue`, where the snapshot contains two live edges after three edge writes. The Chapter 1 audit checks `scheduled_graph` and `scheduled_snapshot` for arbitrary valid inputs. |
 | `aspect manuscript arena-evidence -- tests/fixtures/lean_extract/arena/allocate_once.ves LEAN WASMTIME CLI.wasm` | Check both linked allocator symbols against the original and optimized extractions. General lowering and dynamic requests require the Chapter 1 gate and the additional proof in item 10. |
@@ -113,6 +113,10 @@ aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_in
 
 ### Receivers and binders
 
+`checker-evidence` compiles a temporary copy of the checker with its package dependencies. In four modules it moves the selected tests and their helpers out of the final `test` block. It makes the tests public in that copy and calls them in sequence. The executable returns the number of consecutive successes, so the task can name the first failure. This avoids holding the whole package graph in the test interpreter. `aspect manuscript test` checks that the implementation and the selected test bodies survive staging. Its negative controls remove a test and change a result type.
+
+The receiver tests cover six table lookups in [`modal_rows`](../../packages/vesper-check-diagnostics/src/modal_rows.ves), three searches on parsed methods in [`modal_resolve`](../../packages/vesper-check-diagnostics/src/modal_resolve.ves) and two checks on crossings and type arguments in [`modal_signatures`](../../packages/vesper-check-diagnostics/src/modal_signatures.ves). They exercise the package separately from the generated controls used in the Lean audit.
+
 Consider a block that introduces a second `batch`, then an unrelated `count`. In `Access.registered_block`, take the outer table to contain the first `batch` and supply the two new rows in that order. The spelling selects the inner `batch` even though `count` is the last row. `Access.last_read` checks the selected slot, immutable alias, read result, state change and restrictions. Closing the block restores the outer name table. It does not undo moves. `Access.nested_names` checks two successive closes at their saved lengths.
 
 `aspect manuscript chapter-one` checks the generated `ModalRows.ves` for owner matching, duplicate order, missing rows, list bounds, absent names, expression defaults, nested field lookup, initialization, wrapper decoding, scoped binder membership, capsule payloads, recursive occurrence checks, field facts, conflicting child annotations, graph reads and nominal types including `RegionSeq`, plus multibyte, empty, final and absent names.
@@ -130,6 +134,8 @@ The modal audit checks the emitted base, prefix and reaper comparisons. Nested s
 In `fission.ves`, `capture_parameter` saves the previous capture count and passes it to `capture_place` for every origin. The gate checks these calls and extracts `reap_conflict`. The scan itself is a model. `Suspension.alternative` checks the difference between two possible sources of one parameter and two simultaneous parameters. For `Suspension.all_choices`, the frozen loans must already be safe, each resolved owner must be registered, and the place comparison must detect overlapping byte ranges of the same owner when both places are known. The extracted test treats a missing place conservatively.
 
 ### Exchanging nested fields
+
+The six [source prover tests](../../packages/vesper-check-diagnostics/src/source_proof.ves) in `checker-evidence` cover function selection, exclusive slots, fixed array indices, the state at entry to a call, shared projections and argument evaluation. The helper parses each example on its own. It passes `NO_BUILTINS` and the source length in bytes to `prove_module`, so none of the example’s functions count as injected declarations. Check the two orders of the arguments in `test_fixed_elements_and_both_prefix_directions`. A mutable loan of a pair overlaps a mutable loan of its first field in either order.
 
 Consider a local with shape `(A, (middle, B))`. Both `A` and `B` hold a count and a linear handle. An exchange takes mutable loans of `A` and `B`. The stored addresses of those two slots stay fixed. Their edges to the counts and handles move with the values.
 
@@ -218,6 +224,10 @@ Each offset is word aligned and the words are disjoint. The walk checks that add
 The gate extracts [`stack_read`](../../packages/vesper-fiber-unwind/src/stack.ves) alongside the layout functions. The reader has 14 blocks on the way to its loop, three per byte and two to finish. With 40 units of fuel, `read_failure` rejects exactly the requests that fail a width, address or copy bound. For every accepted request, `read_bytes` returns the little-endian sum of the bytes in range. For example, bytes `01 02` in increasing address order give 513. A two-byte read with only one byte left fails.
 
 `copied_view` compares the lookup of every register and eligible spill with the saved image. It assumes an aligned stack pointer and a complete copy whose bytes encode the parked machine’s words. With this premise, `arm_handler`, `sysv_handler` and `win_handler` recover the selected installation at either park in the nested example. The copying operation and decoding of caller metadata remain outside the proof.
+
+On Linux x86-64 and AArch64, build the [unwind test](../../tests/executable/fiber-unwind/src/main.ves) with `VESPER build tests/executable/fiber-unwind -o UNWIND` and run `UNWIND`. It compares its output with [34 expected observations](../../tests/executable/fiber-unwind/data/unwind.golden). The live walk and the walk on a copy must agree. A truncated copy and a mismatched ABI must both fail. In the nested example, trying the outer handler first must leave the parked stack unchanged. The two parks have different return addresses and the same canonical frame address.
+
+The copy assumption matters on Windows. [`fiber_stack_read`](../../packages/vesper-fiber-abi/src/fibers.ves) checks the phase and buffer length. The [Windows copy routine](../../packages/vesper-fiber-stack/src-windows/lib.ves) discards the result of [`ReadProcessMemory`](../../packages/vesper-fiber-stack/sys/fiber.vsys). A successful length check alone cannot establish that the buffer contains the parked words.
 
 For Win64, the gate cross-compiles the fiber probe, links the COFF object with LLD and checks the section, link map and bytes through the padding before `first_frame`. The [decoder](../../tests/fixtures/lean_extract/evidence_win.proofs.lean) checks the instructions surrounding both general-register banks and decodes the two sets of moves independently. The publication cell must lie outside both frames. The live spill area starts above the return address and the four home slots.
 

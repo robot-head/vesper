@@ -7,7 +7,7 @@ load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "
 load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_file_imports", "lean_modules", "lean_order", "lean_source_args", "run_lean_dag")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/lean-signatures.axl", "lean_headers")
-load("./lib/process.axl", "capture", "check", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir")
+load("./lib/process.axl", "capture", "check", "command", "memory_capped_workers", "root_path", "run_pool_spooled", "scratch_dir", "wasmtime_memory_args")
 load("./logos-sweep.axl", "ARENA_CLIF_REPORT", "ARENA_CLIF_SYNTAX", "ARENA_PROOF", "FISSION_DRIVER_INPUTS", "FISSION_SOURCE", "FISSION_VIEWS", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "fission_exports", "layout_fields", "source_constant", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
 load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
@@ -14172,6 +14172,7 @@ def _test_run_lean_dag(ctx):
 def _test(ctx):
     _test_block_names()
     _test_run_lean_dag(ctx)
+    _test_checker_suites(ctx)
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
     for original, changed in [
@@ -14343,7 +14344,7 @@ test = task(
 )
 
 _WAL_CANDIDATE = "wal.wasm"
-_WAL_ENTRY = "vesper:program/entry@0.1.0#main"
+_PROGRAM_ENTRY = "vesper:program/entry@0.1.0#main"
 _WAL_RECEIPT_VERSION = 1
 _WAL_MODEL = "WalSafety"
 _AUDIT = "tools/proof-audit/Audit.lean"
@@ -26545,6 +26546,131 @@ bootstrap_evidence = task(
     implementation = _bootstrap_evidence, args = {"tool_args": args.trailing_var_args(description = _BOOTSTRAP_USAGE)},
 )
 
+# Build a small entry for the source tests that exercise the claims about
+# receivers and dependent updates. Keep private helpers in their own module.
+# Compile a scratch copy with Stage 2 so the test engine does not have to
+# hold the entire checked package graph while it interprets the tests.
+_CHECK_PACKAGE = "@vesper/check-diagnostics"
+_CHECK_PACKAGE_DIR = _MODAL_ROWS.rpartition("/src/")[0]
+_CHECK_SIGNATURES = _CHECK_PACKAGE_DIR + "/src/modal_signatures.ves"
+_METHOD_TEST = "test_method_"
+_CHECK_SUITES = {
+    _MODAL_ROWS: struct(helpers = ["method_fixture_fn", "probe_method"], prefix = _METHOD_TEST, expected = 6),
+    _MODAL_RESOLVER: struct(helpers = [], prefix = _METHOD_TEST, expected = 3),
+    _CHECK_SIGNATURES: struct(helpers = ["modal_outcome"], prefix = _METHOD_TEST, expected = 2),
+    _SOURCE_PROOF: struct(helpers = ["source_proved", "stepped_bits"], prefix = "test_", expected = 6),
+}
+
+_TEST_BLOCK = "\ntest {\n"
+
+def _checker_suite(source, suite):
+    original, mark, body = source.partition(_TEST_BLOCK)
+    _require(mark and "\n}\n" not in body.rstrip() and body.rstrip().endswith("\n}"),
+             "Expected one final test block for " + suite.prefix)
+    names = []
+    declarations = []
+    imports = []
+    for line in body.splitlines():
+        if line.startswith("    use "):
+            imports.append(line.strip())
+        elif line.startswith("    const "):
+            declarations.append(line.strip())
+        elif line.startswith("    fn " + suite.prefix):
+            names.append(line.strip()[len("fn "):].partition("(")[0])
+    _require(len(names) == suite.expected and len({n: True for n in names}) == suite.expected, "Unexpected tests: %s" % names)
+    for name in suite.helpers + names:
+        item = _declaration_piece(body, "    fn " + name + "(").strip()
+        if name in names:
+            _require(item.startswith("fn " + name + "() -> bool {"), "Expected a plain test: " + name)
+            item = "pub " + item
+        declarations.append(item)
+    return "\n".join(imports + [original] + declarations) + "\n", names
+
+def _test_checker_suites(ctx):
+    for path, suite in _CHECK_SUITES.items():
+        source = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + path)
+        program, names = _checker_suite(source, suite)
+        implementation, _, body = source.partition(_TEST_BLOCK)
+        _require(implementation in program, "Changed checker implementation in " + path)
+        for name in names:
+            declaration = _declaration_piece(body, "    fn " + name + "(").strip()
+            _require("pub " + declaration in program, "Changed checker test " + name)
+        head = "fn " + names[0] + "() -> bool"
+        for changed in ["fn removed() -> bool", "fn " + names[0] + "() -> u64"]:
+            error, _ = catch(_checker_suite, source.replace(head, changed), suite)
+            _require(error != None, "Accepted missing or ill-typed test " + names[0])
+
+def _checker_entry(ctx, directory):
+    fs = ctx.std.fs
+    root = ctx.std.env.aspect_root_dir()
+    package = root + "/" + _CHECK_PACKAGE_DIR
+    src = directory + "/checker/src"
+    fs.create_dir_all(src)
+    manifest = fs.read_to_string(package + "/Loom.toml")
+    fs.write(directory + "/checker/Loom.toml", manifest.replace('path = "../', 'path = "/repo/packages/'))
+    for item in fs.read_dir(package + "/src"):
+        _require(item.is_file and not item.is_symlink, "Unexpected checker source " + item.path)
+        if _CHECK_PACKAGE_DIR + "/src/" + item.path not in _CHECK_SUITES:
+            fs.copy(package + "/src/" + item.path, src + "/" + item.path)
+    imports = []
+    tests = []
+    for path, suite in _CHECK_SUITES.items():
+        filename = path.rpartition("/")[2]
+        module = filename.removesuffix(".ves")
+        program, names = _checker_suite(fs.read_to_string(root + "/" + path), suite)
+        fs.write(src + "/" + filename, program)
+        imports.append("use " + _CHECK_PACKAGE + "::" + module + "::{" + ", ".join(names) + "};")
+        tests.extend(names)
+    fs.create_dir_all(directory + "/run/src")
+    fs.write(directory + "/run/Loom.toml", """[package]
+name = "@vesper-test/chapter-one-checker"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+"%s" = { version = "^0.1", path = "../checker" }
+""" % _CHECK_PACKAGE)
+    main = ["pub fn main() -> u64 {", "    let mut passed = 0u64;"]
+    for name in tests:
+        main.extend(["    if !" + name + "() { return passed; }", "    passed = passed +% 1;"])
+    fs.write(directory + "/run/src/main.ves", "\n".join(imports + main + ["    passed", "}", ""]))
+    return tests
+
+_CHECKER_INPUTS = "WASMTIME STAGE2.wasm"
+
+def _checker_evidence(ctx):
+    args = ctx.args.tool_args
+    if len(args) != len(_CHECKER_INPUTS.split()):
+        ctx.std.process.exit(2, "aspect manuscript checker-evidence -- " + _CHECKER_INPUTS)
+    cwd = ctx.std.env.current_dir()
+    root = ctx.std.env.aspect_root_dir()
+    runtime, stage = [root_path(cwd, arg) for arg in args]
+    work = scratch_dir(ctx, "manuscript-checker-")
+    tests = _checker_entry(ctx, work)
+    artifact = "checker.wasm"
+    binary = work + "/" + artifact
+    capture(ctx, runtime, ["run"] + wasmtime_memory_args(ctx) + [
+        "--dir", root + "::/repo", "--dir", work + "::/out", "--env", "VESPER_STAGE2_CORE=1",
+        "--argv0", "stage2", stage, "/out/run", "/out/" + artifact, "main",
+    ], work)
+    if not ctx.std.fs.exists(binary):
+        fail(ctx.std.fs.try_read_to_string(binary + ".err.txt") or "Missing checker executable")
+    result = capture(ctx, runtime, ["run", "--invoke", _PROGRAM_ENTRY, binary], work).strip()
+    _require(result and all([c in _DIGITS for c in result.elems()]), "Expected a count from checker tests: " + result)
+    passed = int(result)
+    if passed < len(tests):
+        fail("Checker test failed: " + tests[passed])
+    _require(passed == len(tests), "Invalid checker test count")
+    ctx.std.io.stdout.write(json.encode({"passed": tests, "sha256": _file_hash(ctx, binary)}) + "\n")
+    return 0
+
+checker_evidence = task(
+    kind = "checker-evidence", group = ["manuscript"],
+    summary = "Compile and run the receiver and disjoint-slot tests used in Chapter 1",
+    implementation = _checker_evidence,
+    args = {"tool_args": args.trailing_var_args(description = _CHECKER_INPUTS)},
+)
+
 def _wal_evidence(ctx):
     args = ctx.args.tool_args
     if len(args) != len(_WAL_INPUTS):
@@ -26579,7 +26705,7 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
     binary = guest + "/" + _WAL_CANDIDATE
     _require(ctx.std.fs.exists(binary) and _file_hash(ctx, binary) == hashes["candidate"], "WAL executable differs from a fresh build")
     capture(ctx, "cmp", [binary, candidate], work)
-    result = capture(ctx, wasmtime, ["run", "--invoke", _WAL_ENTRY, binary], work)
+    result = capture(ctx, wasmtime, ["run", "--invoke", _PROGRAM_ENTRY, binary], work)
     _require(result.strip() == "0", "WAL executable failed its transaction cases")
     generated = capture(ctx, wasmtime, run + [cli, "emit", "--emit", "lean", _WAL_SOURCE], work)
     for path in sources:
@@ -26604,7 +26730,7 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
              "Tool changed during verification")
     ctx.std.io.stdout.write(json.encode({
         "schema_version": _WAL_RECEIPT_VERSION,
-        "entry": _WAL_ENTRY,
+        "entry": _PROGRAM_ENTRY,
         "sha256": hashes,
         "lean": capture(ctx, lean, ["--version"], work).strip(),
         "replayed": _WAL_MODEL_THEOREMS + _WAL_THEOREMS,
