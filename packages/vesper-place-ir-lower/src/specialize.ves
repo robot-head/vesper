@@ -887,17 +887,6 @@ fn copy_symbol(inout l: L, fi: u64, k: u64, lifted: u32) -> u32 {
 
 // The copy of function `fi` that takes the target's captures in place of its
 // parameter `k`.
-// Whether the one generic of `fi` is the effect row of the parameter that a
-// copy taking the named function `target` removes: nothing at a call of the
-// copy could infer it, and the copy performs what its own body does.
-fn only_taken_row(in l: L, fi: u64, in target: Target) -> bool {
-    let f = l.ast.function(fi);
-    target.literal == NONE64
-        && f.generic_count == 1
-        && l.ctx.types.row(f.effects).tail != 0
-        && function_params(in l, fi) == 1
-}
-
 fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
     for i in 0..target.made.len() {
         match target.made.try_get(i) {
@@ -972,22 +961,6 @@ fn specialized(inout l: L, fi: u64, k: u64, inout target: Target) -> u32 {
     copy.key = name;
     copy.name = name;
     copy.body = body;
-    if only_taken_row(in l, fi, in target) {
-        copy.generic_count = 0;
-        // The copy no longer binds the parameter, whose name may be that of
-        // the function it now calls.
-        let mut kept = ChunkSeq::new[u32]();
-        let mut removed = false;
-        for i in 0..locals.len() {
-            let local = u32_at(in locals, i);
-            if local == held && !removed {
-                removed = true;
-            } else {
-                kept.push(local);
-            }
-        }
-        copy.effects = performed_row(inout l, f.effects, body, in kept);
-    }
     copy.param_start = l.ast.pms.len();
     copy.param_count = params.len();
     if f.owner == f.name {
@@ -1072,134 +1045,12 @@ fn push_performers(
     }
 }
 
-// How many expressions expanding the functions that perform a handled effect
-// at each of their calls may copy before the handler is rewritten instead. A
-// native build's passes take time that grows with the square of a function's
-// size.
-const EXPANDED_LIMIT: u64 = 16384;
-// Marks a function whose expanded size is not counted yet.
-const UNCOUNTED: u64 = 18446744073709551615;
-
-// Whether expanding the functions that perform `effect` under `root`, each at
-// every call, copies more than `EXPANDED_LIMIT` expressions.
-pub fn expands_widely(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u32) -> bool {
-    let mut reached = ChunkSeq::new[u64]();
-    let mut next: u64 = 0;
-    let nodes = nodes_of(in l, root);
-    push_performers(in l, in nodes, in locals, effect, inout reached);
-    while next < reached.len() {
-        let f = l.ast.function(u64_at(in reached, next));
-        next = inc(next);
-        if !f.has_body || f.body == NONE64 {
-            continue;
-        }
-        let inner = bound_names(in l, f);
-        let body = nodes_of(in l, f.body);
-        push_performers(in l, in body, in inner, effect, inout reached);
-    }
-    let mut sizes = ChunkSeq::new[u64]();
-    sizes.resize(reached.len(), UNCOUNTED);
-    calls_size(inout l, in nodes, in locals, in reached, inout sizes) > EXPANDED_LIMIT
-}
-
-// The expressions the calls among `nodes` expand, counted no further than
-// past `EXPANDED_LIMIT`.
-fn calls_size(
-    inout l: L,
-    in nodes: ChunkSeq[u64],
-    in locals: ChunkSeq[u32],
-    in reached: ChunkSeq[u64],
-    inout sizes: ChunkSeq[u64],
-) -> u64 {
-    let mut total: u64 = 0;
-    for n in 0..nodes.len() {
-        if total > EXPANDED_LIMIT {
-            break;
-        }
-        let node = l.ast.ex(u64_at(in nodes, n));
-        if node.kind != X_CALL {
-            continue;
-        }
-        let callee = direct_callee(in l, node, in locals);
-        if callee == NONE64 {
-            continue;
-        }
-        for i in 0..reached.len() {
-            if u64_at(in reached, i) != callee {
-                continue;
-            }
-            let mut size = u64_at(in sizes, i);
-            if size == UNCOUNTED {
-                // A call back to a function being counted adds nothing: a
-                // recursion is rewritten whatever its size.
-                let _set = sizes.try_set(i, 0);
-                let g = l.ast.function(callee);
-                if g.has_body && g.body != NONE64 {
-                    let inner = bound_names(in l, g);
-                    let body = nodes_of(in l, g.body);
-                    let called = calls_size(inout l, in body, in inner, in reached, inout sizes);
-                    size = add(body.len(), called);
-                } else {
-                    size = 0;
-                }
-                let _counted = sizes.try_set(i, size);
-            }
-            total = add(total, size);
-            break;
-        }
-    }
-    total
-}
-
-// Whether a call under `root` calls a function a closure was built into. A
-// closure left around such a call would keep the handlers around it from being
-// rewritten.
-fn calls_built(in l: L, root: u64, in locals: ChunkSeq[u32]) -> bool {
-    let nodes = nodes_of(in l, root);
-    for n in 0..nodes.len() {
-        let node = l.ast.ex(u64_at(in nodes, n));
-        if node.kind != X_CALL {
-            continue;
-        }
-        let callee = direct_callee(in l, node, in locals);
-        if callee != NONE64 && spells_lifted(in l, l.ast.function(callee).name) {
-            return true;
-        }
-    }
-    false
-}
-
-// Whether the text of the symbol `name` holds `LIFTED_PREFIX`.
-fn spells_lifted(in l: L, name: u32) -> bool {
-    let mut text = ChunkSeq::new[u8]();
-    l.ctx.names.write(name, inout text);
-    let prefix = LIFTED_PREFIX.as_bytes();
-    let mut matched: u64 = 0;
-    for i in 0..text.len() {
-        let byte = text.try_get(i).unwrap_or(0);
-        if prefix.try_get(matched).unwrap_or(0) == byte {
-            matched = inc(matched);
-        } else {
-            matched = if prefix.try_get(0).unwrap_or(0) == byte {
-                1
-            } else {
-                0
-            };
-        }
-        if matched == prefix.len() {
-            return true;
-        }
-    }
-    false
-}
-
 // The effect function `fi` handles around its calls of parameter `k`, when the
-// closure whose body is at `root` has to be built into that handler for the
-// handler to be rewritten (`handler_copies`): it reaches a function that calls
-// itself and performs the effect, which cannot expand, or expanding it would
-// copy too much, or it holds a closure already built into another handler.
-// Else NONE. `fi` is taken only when it is named once, so that it can be
-// rewritten for that one closure, and only calls the parameter.
+// closure whose body is at `root` reaches a function that calls itself and
+// performs it; else NONE. Such a function cannot expand into the handler, so
+// the handler has to hold the closure's body for the recursion to be copied
+// (`handler_copies`). `fi` is taken only when it is named once, so that it can
+// be rewritten for that one closure, and only calls the parameter.
 fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u32]) -> u32 {
     let f = l.ast.function(fi);
     if !f.has_body || f.constant || f.body == NONE64 {
@@ -1236,17 +1087,7 @@ fn threaded_effect(inout l: L, fi: u64, k: u64, root: u64, in locals: ChunkSeq[u
     if effect == NONE32 || uses != calls || times_named(in l, f.name) != 1 {
         return NONE32;
     }
-    // `handler_copies` rewrites nothing that holds a closure.
-    let body = nodes_of(in l, root);
-    for n in 0..body.len() {
-        if l.ast.ex(u64_at(in body, n)).kind == X_CLOSURE {
-            return NONE32;
-        }
-    }
-    if reaches_recursion(inout l, root, in locals, effect)
-        || expands_widely(inout l, root, in locals, effect)
-        || calls_built(in l, root, in locals)
-    {
+    if reaches_recursion(inout l, root, in locals, effect) {
         effect
     } else {
         NONE32
