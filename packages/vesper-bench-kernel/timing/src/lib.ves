@@ -7,10 +7,13 @@ use @vesper/bench-kernel::{
     Kernel,
     KernelError,
     Scalar,
+    Slot,
     alloc_read,
     alloc_ready,
-    invoke,
+    invoke_slot,
+    keep_runs,
     run_count,
+    slot,
     unload,
 };
 use @vesper/bench-kpc::{Session, kpc_close, kpc_fault, kpc_none, kpc_window_begin, kpc_window_end};
@@ -121,6 +124,9 @@ linear struct Images {
     right: Kernel,
     baseline: Option[Scalar],
     candidate: Option[Scalar],
+    // The window's arm, chosen before it is timed, and its last result.
+    active: Slot,
+    last: Option[Scalar],
     error: Option[KernelError],
     observing: bool,
     group: PerfGroup,
@@ -219,32 +225,40 @@ fn events_end(inout images.{event_errno, event_status, event_values, groups, sta
     }
 }
 
-fn call(
-    inout images.{
-        baseline,
-        candidate,
-        error,
-        left.runs,
-        left.target,
-        right.runs,
-        right.target
-    }: Images,
-    arm: Arm,
-) -> Option[u64] eff [Ffi[BenchImage]] {
-    let value = match arm {
-        Arm::Baseline => invoke(inout images.left),
-        Arm::Candidate => invoke(inout images.right),
+// The window's arm in the slot every call goes through: a call that chose the
+// kernel by its arm would cost one arm more than the other.
+fn select(inout images: Images, arm: Arm) {
+    images.active = match arm {
+        Arm::Baseline => slot(in images.left),
+        Arm::Candidate => slot(in images.right),
     };
-    match value {
+    images.last = Option::None;
+}
+
+// The window's run count and result, back to its arm.
+fn settle(inout images: Images, arm: Arm) {
+    let active = images.active;
+    let last = images.last;
+    match arm {
+        Arm::Baseline => {
+            keep_runs(inout images.left, active);
+            if let Option::Some(value) = last {
+                images.baseline = Option::Some(value);
+            }
+        },
+        Arm::Candidate => {
+            keep_runs(inout images.right, active);
+            if let Option::Some(value) = last {
+                images.candidate = Option::Some(value);
+            }
+        },
+    }
+}
+
+fn call(inout images.{active, error, last}: Images) -> Option[u64] eff [Ffi[BenchImage]] {
+    match invoke_slot(inout images.active) {
         Result::Ok(scalar) => {
-            match arm {
-                Arm::Baseline => {
-                    images.baseline = Option::Some(scalar);
-                },
-                Arm::Candidate => {
-                    images.candidate = Option::Some(scalar);
-                },
-            };
+            images.last = Option::Some(scalar);
             Option::None
         },
         Result::Err(e) => {
@@ -270,6 +284,7 @@ impl WindowHost for Images {
 
     fn before_window(inout self, invocation: Invocation, count: u64) -> Option[u64]
         eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
+        select(inout self, invocation.arm);
         events_begin(inout self);
         if !self.observing {
             alloc_begin(inout self, invocation.arm);
@@ -304,12 +319,13 @@ impl WindowHost for Images {
     }
 
     fn invoke(inout self, arm: Arm) -> Option[u64] eff [Ffi[BenchImage]] {
-        call(inout self, arm)
+        call(inout self)
     }
 
     fn after_window(inout self, completion: Completion) -> Option[u64]
         eff [Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys], Ffi[BenchImage]] {
         alloc_end(inout self, completion.invocation.arm);
+        settle(inout self, completion.invocation.arm);
         if !self.observing {
             events_end(inout self);
             return Option::None;
@@ -478,7 +494,10 @@ pub fn measure_observed(
 ) -> Evidence eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
     let left_prior = run_count(in left);
     let right_prior = run_count(in right);
+    let first = slot(in left);
     let mut images = Images {
+        active: first,
+        last: Option::None,
         left,
         right,
         baseline: Option::None,
@@ -514,6 +533,8 @@ pub fn measure_observed(
         right,
         baseline,
         candidate,
+        active: _,
+        last: _,
         error,
         observing: _,
         group: _,
