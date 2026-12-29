@@ -53,6 +53,7 @@ const DW_CFA_REGISTER: u8 = 0x09;
 const DW_CFA_REMEMBER_STATE: u8 = 0x0a;
 const DW_CFA_RESTORE_STATE: u8 = 0x0b;
 const DW_CFA_DEF_CFA: u8 = 0x0c;
+const DW_CFA_DEF_CFA_REGISTER: u8 = 0x0d;
 const DW_CFA_DEF_CFA_OFFSET: u8 = 0x0e;
 const DW_CFA_EXPRESSION: u8 = 0x10;
 const DW_OP_BREG0: u8 = 0x70;
@@ -250,6 +251,10 @@ pub fn system_v_program(
             cfa = first +% initial;
             buf.push(DW_CFA_DEF_CFA_OFFSET);
             push_uleb(inout buf, cfa);
+        } else if kind == EVENT_CFA_REGISTER {
+            push_advance(inout buf, inout location, offset);
+            buf.push(DW_CFA_DEF_CFA_REGISTER);
+            buf.push(dwarf_register(first));
         } else if kind == EVENT_SAVE {
             push_advance(inout buf, inout location, offset);
             let register = if aarch64 {
@@ -297,6 +302,19 @@ pub fn system_v_program(
     buf
 }
 
+// The length of the advance instruction that starts with `advance`.
+fn advance_bytes(advance: u8) -> Option[u64] {
+    if advance > DW_CFA_ADVANCE_LOC && advance < DW_CFA_OFFSET {
+        return Option::Some(1);
+    }
+    match advance {
+        DW_CFA_ADVANCE_LOC1 => Option::Some(1 +% 1),
+        DW_CFA_ADVANCE_LOC2 => Option::Some(1 +% ADVANCE_LOC2_BYTES),
+        DW_CFA_ADVANCE_LOC4 => Option::Some(1 +% ADVANCE_LOC4_BYTES),
+        _ => Option::None,
+    }
+}
+
 // Read the prologue emitted by system_v_program. The allocation includes
 // the AArch64 link-register slot, but excludes the x86-64 caller's return
 // address. A frameless function uses just the rules in the CIE.
@@ -304,20 +322,22 @@ pub fn frame_size(in program: Slice[u8], aarch64: bool) -> Option[u64] {
     if program.is_empty() {
         return Option::Some(0);
     }
-    // On x86-64, guard-page probes before the stack adjustment can
-    // extend the first advance beyond the compact encoding.
-    let advance = byte_at(in program, 0);
-    let extra = if advance > DW_CFA_ADVANCE_LOC && advance < DW_CFA_OFFSET {
-        0
-    } else {
-        match advance {
-            DW_CFA_ADVANCE_LOC1 => 1,
-            DW_CFA_ADVANCE_LOC2 => ADVANCE_LOC2_BYTES,
-            DW_CFA_ADVANCE_LOC4 => ADVANCE_LOC4_BYTES,
-            _ => return Option::None,
-        }
+    // A probed x86-64 frame first names the register that holds the CFA while
+    // RSP walks the pages, then RSP again, ahead of the allocation.
+    let mut at: u64 = 0;
+    let mut opcode = match advance_bytes(byte_at(in program, at)) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
     };
-    let opcode = 1 +% extra;
+    while opcode < program.len()
+        && byte_at(in program, opcode) == DW_CFA_DEF_CFA_REGISTER decreases program.len() -% opcode
+    {
+        at = opcode +% CFA_REGISTER_RULE_BYTES;
+        opcode = match advance_bytes(byte_at(in program, at)) {
+            Option::Some(bytes) => at +% bytes,
+            Option::None => return Option::None,
+        };
+    }
     if byte_at(in program, opcode) != DW_CFA_DEF_CFA_OFFSET {
         return Option::None;
     }
