@@ -21,4 +21,13 @@
   #html.elem("div", premises)
   #html.elem("div", conclusion)
 ])
-#manuscript(body => emph(body), infer: infer-rule)
+// CSS wraps long names. Preserve the exact Lean identifiers for copying.
+#let evidence-cell(module, ns, proofs) = {
+  html.elem("strong", module)
+  if ns != "Vesper." + module {
+    [ · #html.elem("code", ns)]
+  }
+  linebreak()
+  proofs.map(name => html.elem("code", name)).join(linebreak())
+}
+#manuscript(body => emph(body), infer: infer-rule, evidence-cell: evidence-cell)

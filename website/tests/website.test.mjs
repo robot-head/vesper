@@ -460,6 +460,23 @@ test('the web edition describes language features directly and preserves code in
   }
 });
 
+test('Chapter 1 evidence identifies each module and keeps Lean names copyable', () => {
+  const reference = manuscriptOnly(pages.get(referenceFile).source);
+  const table = reference.match(/Scope of the result<\/strong>(.*?)<\/table>/s)?.[1];
+  assert(table, 'Missing Chapter 1 evidence in Appendix A.1');
+  const cells = Array.from(table.matchAll(/<tr><td>(.*?)<\/td>/gs), match => match[1]);
+  for (const cell of cells) {
+    assert.match(cell, /^<strong>[^<]+<\/strong>/);
+    assert.match(cell, /<br><code>[^<]+<\/code>/);
+    assert.doesNotMatch(cell, /\u200b/u, 'Unexpected PDF word break in a Lean name');
+  }
+  const hasName = (cell, name) => cell.includes('<code>' + name + '</code>');
+  assert(cells.some(cell => cell.includes('<strong>ArenaCorrespondence</strong>') &&
+    hasName(cell, 'bound_proposal')));
+  assert(cells.some(cell => cell.includes('<strong>QueueCorrespondence</strong>') &&
+    hasName(cell, 'Vesper.ScheduledHandlers') && hasName(cell, 'issued_cps')));
+});
+
 test('each chapter and section pairs an indexed guide with its complete specification', () => {
   const reference = manuscriptOnly(pages.get(referenceFile).source);
   const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];

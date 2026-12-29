@@ -47,7 +47,7 @@
   #body
 ]
 
-#let manuscript(chapter-deck, infer: _infer) = [
+#let manuscript(chapter-deck, infer: _infer, evidence-cell: none) = [
 #let _infer = infer
 
 
@@ -12916,7 +12916,9 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     font: "DejaVu Sans Mono", size: 7.5pt, hyphenate: false,
     name.replace("_", "_\u{200b}").replace(".", ".\u{200b}"),
   ))
-  if chapter == 1 {
+  if chapter == 1 and evidence-cell != none {
+    evidence-cell(module, ns, proofs)
+  } else if chapter == 1 {
     text(weight: "bold", size: 8pt, module)
     if ns != "Vesper." + module {
       text(fill: _muted, size: 7.5pt, " · " + ns.replace(".", ".\u{200b}"))
