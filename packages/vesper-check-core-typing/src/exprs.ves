@@ -310,7 +310,7 @@ const RELABEL_RENAME: u8 = 1;
 
 // Expression kinds (the harness encoder's `E_*`).
 const E_OTHER: u8 = 0;
-const E_INT: u8 = 1;
+pub const E_INT: u8 = 1;
 const E_FLOAT: u8 = 2;
 const E_BOOL: u8 = 3;
 // The value of an `E_BOOL` expression (`ex.x`).
@@ -1190,6 +1190,9 @@ pub struct Ck {
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
     open_literal: bool,
+    // A handler left a literal's kind to its uses, which only a probe run
+    // collects, whether or not the function has an error.
+    handler_literal: bool,
     // Whether the function has an unsuffixed literal that its context gives
     // no kind where it is written.
     free_literal: bool,
@@ -1442,6 +1445,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         fn_actual: ck.fn_actual,
         errors: ck.errors,
         open_literal: ck.open_literal,
+        handler_literal: ck.handler_literal,
         free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
         lt_open: copy_seq[u32](in ck.lt_open),
@@ -1936,6 +1940,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_actual: NONE32,
         errors: 0,
         open_literal: false,
+        handler_literal: false,
         free_literal: false,
         inline_failures: false,
         lt_open: ChunkSeq::new[u32](),
@@ -6099,7 +6104,7 @@ fn is_open(in ck: Ck, pat: u32) -> bool {
 }
 
 // The hinted kind of the binding pattern `pat`, or NONE32.
-fn hint_of(in ck: Ck, pat: u32) -> u32 {
+pub fn hint_of(in ck: Ck, pat: u32) -> u32 {
     let pairs = ck.lt_hints.len() / LT_PAIR;
     for i in 0..pairs {
         let at = i *% LT_PAIR;
@@ -6166,7 +6171,10 @@ fn literal_element(in ck: Ck, pat_id: u32) -> u32 {
 // `Checker::literal_use`: in a probe run, a use of an open integer
 // binding reads as a literal (or as the expected integer kind).
 fn literal_use(inout ck: Ck, e: u32, bound: Bind, expected: u32) -> u32 {
-    if !ck.lt_probe || !is_open(in ck, bound.pat) || !integer_named(in ck, bound.ty) {
+    // A `let` binds a literal at its default kind; a handler's state and return
+    // bindings hold the literal itself.
+    let numeric = integer_named(in ck, bound.ty) || ck.ctx.types.kind(bound.ty) == TyKind::Lit;
+    if !ck.lt_probe || !is_open(in ck, bound.pat) || !numeric {
         return bound.ty;
     }
     ck.lt_uses.push(e);
@@ -6270,7 +6278,7 @@ fn settle_hints(inout ck: Ck, in hints: ChunkSeq[u32]) -> ChunkSeq[u32] {
 
 // `LiteralTyping::open_literal_bindings`: whether an unannotated `let`
 // binds a name to an integer literal type (directly or in a tuple).
-fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
+pub fn open_literal_bindings(inout ck: Ck, pat_id: u32, actual: u32) {
     let pat = ck.pats.pat(pat_id);
     let node = ck.ctx.types.node(actual);
     if pat.kind == P_BIND && node.kind == TyKind::Lit {
@@ -14326,6 +14334,7 @@ fn run_body_once(
     ck.returned = NONE32;
     ck.errors = 0;
     ck.open_literal = false;
+    ck.handler_literal = false;
     ck.free_literal = false;
     ck.lt_open.truncate(0);
     ck.lt_uses.truncate(0);
@@ -14486,7 +14495,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // the kinds probe runs find for their uses.
     let mut hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut hinted = false;
-    if !ck.skip && ck.errors != 0 && ck.open_literal {
+    if !ck.skip && (ck.errors != 0 && ck.open_literal || ck.handler_literal) {
         let first_errors = ck.errors;
         for round in 0..PROBE_ROUNDS {
             if !ck.skip {
@@ -14503,7 +14512,10 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
             let mut better = false;
             if !hints.is_empty() {
                 run_body(inout ck, sig_index, body, first, body_mark, in hints, false);
-                better = ck.errors < first_errors;
+                // A handler's hints also apply where nothing was wrong: they
+                // give a literal the width its uses compute in.
+                better = ck.errors < first_errors
+                    || ck.handler_literal && ck.errors <= first_errors;
             }
             hinted = better;
             if !ck.skip && !better {
