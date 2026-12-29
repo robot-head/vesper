@@ -15,6 +15,9 @@
 // Edit only the comments of a checked package buffer. `vesper lsp` answers with
 // the check's diagnostic, moved, without waiting for another check.
 //
+// Remove the earlier move behind a use-after-move diagnostic. The first
+// answer withdraws it even when the client does not ask for labels.
+//
 // Ask for code actions on a buffer with a misspelled name. `vesper lsp` offers
 // the declared name as a quick fix.
 //
@@ -172,6 +175,13 @@ const CHANGE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChan
 const CHANGE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"// about\\nfn main() -> i64 {\\n    missing_name() // why\\n}\\n\"}]}}";
 const CHANGED_VERSION: Str = "\"version\":2";
 const MOVED_START: Str = "\"start\":{\"character\":4,\"line\":2}";
+// A second move conflicts with the one on the line the edit removes.
+const INIT_RELATED: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":true}}}}}";
+const TWICE_TAIL: Str = "\",\"text\":\"affine struct Cell { value: u64 }\\nfn take(sink x: Cell) {}\\nfn consume(sink cell: Cell) {\\n    take(sink cell); // earlier move\\n    take(sink cell);\\n}\\nfn main() -> i64 { 0 }\\n\"}}}";
+const ONCE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"affine struct Cell { value: u64 }\\nfn take(sink x: Cell) {}\\nfn consume(sink cell: Cell) {\\n    take(sink cell);\\n}\\nfn main() -> i64 { 0 }\\n\"}]}}";
+const MOVED_PLACE: Str = "\"code\":\"E0303\"";
+const RELATED_FIELD: Str = "\"relatedInformation\":";
+const PENDING_STATUS: Str = "\"status\":\"analysis_unavailable\"";
 // A package whose root module uses a module that names an unknown function.
 const BROKEN_USER: Str = "use self::broken::number;\n\npub fn twice() -> i64 {\n    number()\n}\n";
 const BROKEN_USER_TAIL: Str = "\",\"text\":\"use self::broken::number;\\n\\npub fn twice() -> i64 {\\n    number()\\n}\\n\"}}}";
@@ -404,21 +414,35 @@ fn field_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
-// Waits for the check of a package buffer, then edits only its comments: the
-// first answer to the edit still holds the diagnostic, where it moved.
-fn layout_requests(
+copy enum EditCase {
+    Comments,
+    RemoveMove,
+    RemoveMoveWithLabels,
+}
+
+// Check the first publication at version two, before any answer to
+// the new package check can replace the pending result.
+fn edit_requests(
     inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
     in file: Str,
+    edit: EditCase,
 ) -> bool eff [Ffi[StdProcess]] {
+    let (remove, labels) = match edit {
+        EditCase::Comments => (false, false),
+        EditCase::RemoveMove => (true, false),
+        EditCase::RemoveMoveWithLabels => (true, true),
+    };
+    let init = if labels { INIT_RELATED } else { INIT };
+    let original = if remove { MOVED_PLACE } else { UNKNOWN_NAME };
     let mut opened = String::new();
     opened.push_str(in OPEN_HEAD);
     opened.push_str(in file);
-    opened.push_str(in LAYOUT_TAIL);
+    opened.push_str(in if remove { TWICE_TAIL } else { LAYOUT_TAIL });
     let mut changed = String::new();
     changed.push_str(in CHANGE_HEAD);
     changed.push_str(in file);
-    changed.push_str(in CHANGE_TAIL);
-    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    changed.push_str(in if remove { ONCE_TAIL } else { CHANGE_TAIL });
+    if write_frame(inout proc, in init.as_bytes(), DEADLINE_MS) != Result::Ok(())
         || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
     {
         return false;
@@ -427,7 +451,10 @@ fn layout_requests(
         let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
             return false;
         };
-        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+        if contains(in frame.as_slice(), in original) {
+            if remove && contains(in frame.as_slice(), in RELATED_FIELD) != labels {
+                return false;
+            }
             break;
         }
     }
@@ -439,7 +466,13 @@ fn layout_requests(
             return false;
         };
         if contains(in frame.as_slice(), in CHANGED_VERSION) {
-            if !contains(in frame.as_slice(), in UNKNOWN_NAME)
+            if remove {
+                if !contains(in frame.as_slice(), in NO_DIAGNOSTICS)
+                    || !contains(in frame.as_slice(), in PENDING_STATUS)
+                {
+                    return false;
+                }
+            } else if !contains(in frame.as_slice(), in UNKNOWN_NAME)
                 || !contains(in frame.as_slice(), in MOVED_START)
             {
                 return false;
@@ -451,7 +484,7 @@ fn layout_requests(
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
 
-fn layout_session(in cli: Str, in dir: Str) -> bool
+fn edit_session(in cli: Str, in dir: Str, edit: EditCase) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let package = under(in dir, in "layout");
     create_dir_all(in under(in package.as_str(), in "src").as_str());
@@ -461,9 +494,10 @@ fn layout_session(in cli: Str, in dir: Str) -> bool
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let answered = layout_requests(
+    let answered = edit_requests(
         inout proc,
         in under(in package.as_str(), in "src/main.ves").as_str(),
+        edit,
     );
     end_input(inout proc);
     let output = match finish(sink proc) {
@@ -1076,6 +1110,9 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
             && layout_session(in cli.as_str(), in dir.as_str())
             && disk_report_session(in cli.as_str(), in dir.as_str(), true)
             && disk_report_session(in cli.as_str(), in dir.as_str(), false)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::Comments)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMove)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMoveWithLabels)
             && navigation_session(in cli.as_str(), in dir.as_str())
             && fix_session(in cli.as_str(), in dir.as_str())
             && ceiling_session(in cli.as_str(), in dir.as_str())
