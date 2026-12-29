@@ -273,8 +273,41 @@ fn expression(
     Result::Ok(scalar(found.word))
 }
 
-// The value the caller has in the register `number`, whose rule is in `row` at
-// `slot`.
+// Describe the source before looking it up. In particular, an undefined
+// column must never expose a stale value from the callee.
+copy enum Recovery {
+    Unavailable,
+    CalleeRegister(u64),
+    Memory(u64),
+    CfaValue(u64),
+    Expression {
+        at: u64,
+        length: u64,
+        load: bool,
+    },
+}
+
+fn recovery(in row: Row, slot: u64, number: u64, cfa: u64) -> Recovery {
+    let (kind, operand, length) = row_rule(in row, slot);
+    if kind == RULE_UNDEFINED {
+        return Recovery::Unavailable;
+    }
+    if kind == RULE_SAME_VALUE {
+        return Recovery::CalleeRegister(number);
+    }
+    if kind == RULE_OFFSET {
+        return Recovery::Memory(cfa +% operand);
+    }
+    if kind == RULE_VALUE_OFFSET {
+        return Recovery::CfaValue(cfa +% operand);
+    }
+    if kind == RULE_REGISTER {
+        return Recovery::CalleeRegister(operand);
+    }
+    Recovery::Expression { at: operand, length, load: kind == RULE_EXPRESSION }
+}
+
+// Look up every rule against the same callee cursor.
 fn recover(
     in section: Section,
     in row: Row,
@@ -285,21 +318,15 @@ fn recover(
     in cursor: Cursor,
     in stack: Stack,
 ) -> Result[Value, UnwindError] {
-    let (kind, operand, length) = row_rule(in row, slot);
-    if kind == RULE_UNDEFINED || kind == RULE_SAME_VALUE {
-        return Result::Ok(current(in cursor, number));
+    match recovery(in row, slot, number, cfa) {
+        Recovery::Unavailable => Result::Ok(unknown()),
+        Recovery::CalleeRegister(source) => Result::Ok(current(in cursor, source)),
+        Recovery::Memory(address) => load_value(in stack, address, width, cursor.index),
+        Recovery::CfaValue(word) => Result::Ok(scalar(word)),
+        Recovery::Expression { at, length, load } => {
+            expression(in section, at, length, in cursor, in stack, true, cfa, load, width)
+        },
     }
-    if kind == RULE_OFFSET {
-        return load_value(in stack, cfa +% operand, width, cursor.index);
-    }
-    if kind == RULE_VALUE_OFFSET {
-        return Result::Ok(scalar(cfa +% operand));
-    }
-    if kind == RULE_REGISTER {
-        return Result::Ok(current(in cursor, operand));
-    }
-    let load = kind == RULE_EXPRESSION;
-    expression(in section, operand, length, in cursor, in stack, true, cfa, load, width)
 }
 
 // The caller of the frame at `cursor`, by the DWARF rows of `fde`.

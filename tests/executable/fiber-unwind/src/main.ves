@@ -110,6 +110,14 @@ const SYSV_PROGRAM: [u8; 14] = [14, 64, 134, 3, 131, 4, 140, 5, 141, 6, 142, 7, 
 // The same for x29, x30 and x19 to x23.
 const ARM_PROGRAM: [u8; 16] = [14, 64, 157, 8, 158, 7, 147, 6, 148, 5, 149, 4, 150, 3, 151, 2];
 
+// DWARF call frame instructions followed by one-byte register operands.
+const CFA_UNDEFINED: u8 = 7;
+const CFA_SAME_VALUE: u8 = 8;
+const CFA_REGISTER: u8 = 9;
+const UNAVAILABLE_SLOT: u64 = 1;
+const UNCHANGED_SLOT: u64 = 2;
+const MOVED_SLOT: u64 = 3;
+
 const EXIT_MISMATCH: u64 = 1;
 
 fn flag(holds: bool) -> u64 {
@@ -170,7 +178,7 @@ fn routines() -> ChunkSeq[u64] eff [Ffi[Planted]] {
 }
 
 // The bytes from `start` to the next of `starts`, or to `end`.
-fn routine_bytes(in starts: ChunkSeq[u64], start: u64, end: u64) -> u64 {
+fn routine_bytes(in starts: Slice[u64], start: u64, end: u64) -> u64 {
     let mut length = end -% start;
     for i in 0..starts.len() {
         let other = starts.try_get(i).unwrap_or(0);
@@ -203,14 +211,13 @@ fn switch_bytes(abi: u64) -> u64 {
     }
 }
 
-fn planted_table(abi: u64) -> Table eff [Ffi[Planted]] {
+fn planted_table(abi: u64, in program: Slice[u8]) -> Table eff [Ffi[Planted]] {
     let starts = routines();
-    let program = frame_program(abi);
     let mut words = ChunkSeq::new[u64]();
     let mut functions = ChunkSeq::new[Function]();
     for i in 0..starts.len() {
         let start = starts.try_get(i).unwrap_or(0);
-        let length = routine_bytes(in starts, start, Planted::planted_end_address());
+        let length = routine_bytes(in starts.as_slice(), start, Planted::planted_end_address());
         words.push(start);
         words.push(length);
         words.push(0);
@@ -218,9 +225,9 @@ fn planted_table(abi: u64) -> Table eff [Ffi[Planted]] {
         functions.push(function(start, length));
     }
     let frame = if abi == ABI_AARCH64 {
-        aarch64_eh_frame(in words.as_slice(), in program.as_slice())
+        aarch64_eh_frame(in words.as_slice(), in program)
     } else {
-        x86_64_eh_frame(in words.as_slice(), in program.as_slice())
+        x86_64_eh_frame(in words.as_slice(), in program)
     };
     match table_new(0, in frame.as_slice(), in functions.as_slice()) {
         Result::Ok(table) => table,
@@ -458,20 +465,61 @@ fn bad_tables(inout report: ChunkSeq[u8]) {
     );
 }
 
+// Each rule reads the leaf's bank. Even a register marked unavailable in
+// the caller can still supply another caller register from the leaf.
+fn rule_changes(abi: u64, in stack: Stack, inout report: ChunkSeq[u8]) eff [Ffi[Planted]] {
+    let missing = secret_register(abi, UNAVAILABLE_SLOT);
+    let kept = secret_register(abi, UNCHANGED_SLOT);
+    let moved = secret_register(abi, MOVED_SLOT);
+    let mut program = frame_program(abi);
+    program.push(CFA_UNDEFINED);
+    program.push(wrapping_u8(missing));
+    program.push(CFA_SAME_VALUE);
+    program.push(wrapping_u8(kept));
+    program.push(CFA_REGISTER);
+    program.push(wrapping_u8(moved));
+    program.push(wrapping_u8(missing));
+    let table = planted_table(abi, in program.as_slice());
+    match unwind(in stack, abi, in table, LIMITED_FRAMES) {
+        Result::Ok(trace) => {
+            let lost = match backtrace_register(in trace, 1, missing) {
+                Option::Some(_) => false,
+                Option::None => backtrace_length(in trace) == LIMITED_FRAMES,
+            };
+            let first = register_at(in trace, 0, missing);
+            let second = register_at(in trace, 0, kept);
+            line(inout report, in "undefined-register", flag(lost));
+            line(
+                inout report,
+                in "same-value",
+                flag(second != 0 && register_at(in trace, 1, kept) == second),
+            );
+            line(
+                inout report,
+                in "parallel-register",
+                flag(first != 0 && register_at(in trace, 1, moved) == first),
+            );
+        },
+        Result::Err(error) => line(inout report, in "rule-error", error_kind(error)),
+    }
+}
+
 fn deep(abi: u64, inout fibers: Fibers, inout report: ChunkSeq[u8], evidence: u64, in table: Table)
     eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
     let fiber = planted(inout fibers, evidence, false);
     line(inout report, in "parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
-    let stack = match fiber_stack(in fibers, fiber) {
-        Option::Some(found) => found,
-        Option::None => return,
-    };
-    match unwind(in stack, abi, in table, MAX_FRAMES) {
-        Result::Ok(trace) => {
-            walk_frames(abi, inout report, in fibers, fiber, in trace);
-            limits(abi, inout report, in stack, in table, in trace);
+    match fiber_stack(in fibers, fiber) {
+        Option::Some(stack) => {
+            match unwind(in stack, abi, in table, MAX_FRAMES) {
+                Result::Ok(trace) => {
+                    walk_frames(abi, inout report, in fibers, fiber, in trace);
+                    limits(abi, inout report, in stack, in table, in trace);
+                    rule_changes(abi, in stack, inout report);
+                },
+                Result::Err(error) => line(inout report, in "walk-error", error_kind(error)),
+            }
         },
-        Result::Err(error) => line(inout report, in "walk-error", error_kind(error)),
+        Option::None => line(inout report, in "stack-read", 0),
     }
     // The walk read a copy, so the fiber resumes as before.
     let resumed = fiber_resume(inout fibers, fiber, RESUME_VALUE, RESUME_WORD, 0);
@@ -518,23 +566,23 @@ fn nested(
 ) eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted]] {
     let fiber = planted(inout fibers, evidence, true);
     line(inout report, in "nested-parked", flag(fiber_begin(inout fibers, fiber) == KIND_PARKED));
-    let first = match fiber_stack(in fibers, fiber) {
-        Option::Some(found) => found,
-        Option::None => return,
+    let Option::Some(first) = fiber_stack(in fibers, fiber) else {
+        let _ = fiber_destroy(inout fibers, fiber);
+        return;
     };
     let (first_pc, first_cfa) = leaf_frame(abi, inout report, in first, in table);
     let wrong = fiber_resume(inout fibers, fiber, RESUME_VALUE, 0, 0);
     line(inout report, in "outer-rejected", flag(wrong == KIND_FAULT));
-    let kept = match fiber_stack(in fibers, fiber) {
-        Option::Some(found) => found,
-        Option::None => return,
+    let Option::Some(kept) = fiber_stack(in fibers, fiber) else {
+        let _ = fiber_destroy(inout fibers, fiber);
+        return;
     };
     line(inout report, in "stack-unchanged", flag(same_stacks(in first, in kept)));
     let inner = fiber_resume(inout fibers, fiber, RESUME_VALUE, FIRST_WORD, 1);
     line(inout report, in "parked-again", flag(inner == KIND_PARKED));
-    let second = match fiber_stack(in fibers, fiber) {
-        Option::Some(found) => found,
-        Option::None => return,
+    let Option::Some(second) = fiber_stack(in fibers, fiber) else {
+        let _ = fiber_destroy(inout fibers, fiber);
+        return;
     };
     let (second_pc, second_cfa) = leaf_frame(abi, inout report, in second, in table);
     line(inout report, in "two-call-sites", flag(first_pc != second_pc));
@@ -561,7 +609,8 @@ fn run() -> u64 eff [Ffi[FiberSys], Ffi[Switch], Ffi[Planted], Ffi[StdFs], Fail[
     }
     let evidence = evidence_new(inout fibers, in effects.as_slice());
     let abi = Planted::planted_abi();
-    let table = planted_table(abi);
+    let program = frame_program(abi);
+    let table = planted_table(abi, in program.as_slice());
     deep(abi, inout fibers, inout report, evidence, in table);
     nested(abi, inout fibers, inout report, evidence, in table);
     bad_tables(inout report);
