@@ -26,7 +26,7 @@ use @vesper/check-data::util::{
     u8_at,
     w,
 };
-use @vesper/check-data::world::{SpanRow, World, bounds_new, find_span, is_copy_type, span_row};
+use @vesper/check-data::world::{SpanRow, World, bounds_new, is_copy_type, span_position, span_row};
 use @vesper/place-ir::codes::Pat;
 use self::ast::{
     Ast,
@@ -73,6 +73,8 @@ use self::lower::{
 };
 
 const NONE32: u32 = 4294967295;
+// `_`, between the parts of a lifted function's name.
+const NAME_SEPARATOR: u8 = 95;
 const QUALIFIER: Str = "::";
 const NONE64: u64 = 18446744073709551615;
 // The deepest chain of functions a parameter is followed through.
@@ -88,6 +90,9 @@ const LIFTED_PREFIX: Str = "$lifted_";
 // The effect of a foreign library.
 const FOREIGN_PREFIX: Str = "Ffi$";
 const COPY_INFIX: Str = "$spec";
+// The effects a program need not declare.
+pub const FAIL_NAME: Str = "Fail";
+pub const CANCEL_NAME: Str = "Cancel";
 const FAIL_RAISE: Str = "Fail::raise";
 const CAPTURE_SUFFIX: Str = "$capture";
 const COPY_SUFFIX: Str = "$copy";
@@ -1785,11 +1790,11 @@ fn first_named(in closures: Slice[NamedClosure], name: u32) -> u64 {
 }
 
 // The statement of `f` that binds the local `name` to an expression of kind
-// `kind`, when it is the local's only binding and the body reads the local
-// once. A block of `NONE64` stands for none.
-fn bound_value(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
+// `kind`, when it is the local's only binding, the body never writes it and
+// reads it once. A block of `NONE64` stands for none.
+fn bound_value(inout l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
     if reads_of(in l, f.body, name) == 1 {
-        only_binding(in l, f, name, in locals, kind)
+        only_binding(inout l, f, name, in locals, kind)
     } else {
         Bound { block: NONE64, item: 0, literal: NONE64 }
     }
@@ -1809,9 +1814,10 @@ fn reads_of(in l: L, root: u64, name: u32) -> u64 {
 }
 
 // The statement of `f` that binds the local `name` to an expression of kind
-// `kind`, when it is the local's only binding. A block of `NONE64` stands for
-// none.
-fn only_binding(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
+// `kind`, when it is the local's only binding and the body never writes it, so
+// the local holds that expression wherever it is read. A block of `NONE64`
+// stands for none.
+fn only_binding(inout l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) -> Bound {
     let none = Bound { block: NONE64, item: 0, literal: NONE64 };
     let mut bindings: u64 = 0;
     for i in 0..locals.len() {
@@ -1819,7 +1825,7 @@ fn only_binding(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) 
             bindings = inc(bindings);
         }
     }
-    if bindings != 1 {
+    if bindings != 1 || written_in(inout l, f, name) {
         return none;
     }
     let nodes = nodes_of(in l, f.body);
@@ -1844,6 +1850,12 @@ fn only_binding(in l: L, f: FnR, name: u32, in locals: ChunkSeq[u32], kind: u8) 
         }
     }
     found
+}
+
+// Whether the body of `f` assigns to `name` or lends it `inout`.
+fn written_in(inout l: L, f: FnR, name: u32) -> bool {
+    let written = all_written_names(inout l, f.body);
+    has_name(in written, name)
 }
 
 // Whether the expression `id` comes after statement `item` of the block
@@ -1872,7 +1884,7 @@ fn resolve_alias(inout l: L, from: FnR, id: u64, in locals: ChunkSeq[u32]) {
     if callee.kind != X_NAME || !has_name(in locals, n32(callee.a)) {
         return;
     }
-    let statement = bound_value(in l, from, n32(callee.a), in locals, X_NAME);
+    let statement = bound_value(inout l, from, n32(callee.a), in locals, X_NAME);
     if statement.block == NONE64 || !follows(in l, statement.block, statement.item, id) {
         return;
     }
@@ -1911,8 +1923,8 @@ fn remove_statement(inout a: Ast, block: u64, item: u64) {
 pub fn needs_handler(in l: L, name: u32) -> bool {
     !l.ctx.names.has_prefix(name, in FOREIGN_PREFIX.as_bytes())
         && (l.ast.effect_index(name) != NONE64
-            || l.ctx.names.spells(name, in "Fail".as_bytes())
-            || l.ctx.names.spells(name, in "Cancel".as_bytes()))
+            || l.ctx.names.spells(name, in FAIL_NAME.as_bytes())
+            || l.ctx.names.spells(name, in CANCEL_NAME.as_bytes()))
 }
 
 // Whether calls through the function type `ty` name a handler by label. A call
@@ -2289,7 +2301,7 @@ fn lifted_name(inout l.{ctx.names, ast}: L, literal: Ex) -> u32 {
     let mut lifted = ChunkSeq::new[u8]();
     lifted.extend(in LIFTED_PREFIX.as_bytes());
     push_decimal(inout lifted, literal.s0);
-    lifted.push(95);
+    lifted.push(NAME_SEPARATOR);
     push_decimal(inout lifted, literal.s1);
     let mut symbol = intern_text(inout l, in lifted);
     let mut copy: u64 = 0;
@@ -2297,7 +2309,7 @@ fn lifted_name(inout l.{ctx.names, ast}: L, literal: Ex) -> u32 {
         copy = inc(copy);
         let mut numbered = ChunkSeq::new[u8]();
         numbered.extend(in lifted.as_slice());
-        numbered.push(95);
+        numbered.push(NAME_SEPARATOR);
         push_decimal(inout numbered, copy);
         symbol = intern_text(inout l, in numbered);
     }
@@ -2355,13 +2367,13 @@ fn specialize_argument(
         if first_named(in closures, n32(passed.a)) == NONE64 {
             return;
         }
-        statement = bound_value(in l, from, n32(passed.a), in locals, X_CLOSURE);
+        statement = bound_value(inout l, from, n32(passed.a), in locals, X_CLOSURE);
         value = statement.literal;
         if value == NONE64 {
             // A closure that performs an effect is built into each callee it
             // is passed to, from a copy of the literal. The last read takes
             // the literal itself and drops the `let`.
-            statement = only_binding(in l, from, n32(passed.a), in locals, X_CLOSURE);
+            statement = only_binding(inout l, from, n32(passed.a), in locals, X_CLOSURE);
             if statement.literal == NONE64 || !performing_literal(in l, statement.literal) {
                 return;
             }
@@ -3120,7 +3132,7 @@ fn in_scope_at(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, effect: u32) -
 // keeping the table of expression types in order.
 fn record_type(inout l.{ctx.world}: L, start: u64, end: u64, ty: u32) {
     let (first, last) = l.ctx.world.expr_key(start, end);
-    let at = find_span(in l.ctx.world.expr_types, first, last);
+    let at = span_position(in l.ctx.world.expr_types, first, last);
     let row = span_row(in l.ctx.world.expr_types, at);
     let added = SpanRow { start: first, end: last, ty };
     if row.start == first && row.end == last && row.ty != NONE32 {
@@ -3280,11 +3292,15 @@ fn yields_performing(
         if !has_name(in locals, name) {
             return performing_function(in l, name);
         }
-        let statement = only_binding(in l, f, name, in locals, X_NAME);
+        // A written local may hold any function.
+        if written_in(inout l, f, name) {
+            return true;
+        }
+        let statement = only_binding(inout l, f, name, in locals, X_NAME);
         let bound = if statement.literal != NONE64 {
             statement
         } else {
-            only_binding(in l, f, name, in locals, X_CALL)
+            only_binding(inout l, f, name, in locals, X_CALL)
         };
         return yields_performing(inout l, f, bound.literal, in locals, inout seen);
     }
@@ -3394,8 +3410,8 @@ fn taken_by_callee(
         let eff = l.ctx.types.effect_at(add(w(row.a), i));
         if eff.label != 0
             || l.ast.effect_index(eff.name) == NONE64
-            || l.ctx.names.spells(eff.name, in "Fail".as_bytes())
-            || l.ctx.names.spells(eff.name, in "Cancel".as_bytes())
+            || l.ctx.names.spells(eff.name, in FAIL_NAME.as_bytes())
+            || l.ctx.names.spells(eff.name, in CANCEL_NAME.as_bytes())
             || !in_scope_at(in l, f, in nodes, id, eff.name)
         {
             continue;
@@ -3457,7 +3473,7 @@ fn wrap_performing_arguments(
                 let mut name = n32(passed.a);
                 // A local bound once to a named function is that function.
                 if has_name(in locals, name) {
-                    let statement = only_binding(in l, f, name, in locals, X_NAME);
+                    let statement = only_binding(inout l, f, name, in locals, X_NAME);
                     if statement.literal != NONE64 {
                         name = n32(l.ast.ex(statement.literal).a);
                     }
