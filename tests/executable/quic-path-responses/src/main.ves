@@ -1,0 +1,347 @@
+// Every PATH_CHALLENGE of a packet is answered, in one datagram, on the path it
+// came from (RFC 9000 section 8.2.2). The exit status is zero, or the number of
+// the first check that failed.
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp::{AckErr, FrameErr, FrameW, HdrErr, PktType};
+use @vesper/warp-crypto::{Cipher, WcErr};
+use @vesper/warp-tls::{
+    HandshakeError,
+    Phase,
+    QuicTls,
+    mux_new,
+    quic_tls_resume_client,
+    quic_tls_resume_server,
+};
+use @vesper/warp-tls::datagram::recovery_frame_at;
+use @vesper/warp-tls::ids::RouteError;
+use @vesper/warp-tls::mux::{Mux, mux_open};
+use @vesper/warp-tls::params::TransportParameterError;
+use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::resumption::{Ticket, TicketError};
+use @vesper/warp-tls::route::{Route, quic_tls_route, route_feedback, route_poll};
+use @vesper/warp-tls::space::SpaceError;
+use @vesper/warp-tls::update::{OneRtt, install};
+use @vesper/warp-tls::wire::WireError;
+
+const HOST: Str = "example.test";
+const ALPN: Str = "h3";
+const CID: Str = "client01";
+// initial_source_connection_id, and a server's original_destination_connection_id.
+const CLIENT_PARAMS: Str = "\x0f\x08client01";
+const SERVER_PARAMS: Str = "\x00\x08original";
+const NOW_MS: u64 = 5000;
+const LIFETIME_MS: u64 = 3600000;
+const SECRET_LEN: u64 = 32;
+const PSK_BYTE: u8 = 7;
+const IDENTITY_BYTE: u8 = 9;
+const MTU: u64 = 1200;
+const MAX_ACK_DELAY_NS: u64 = 25000000;
+const ACK_DELAY_EXPONENT: u8 = 3;
+const INITIAL_RTT_NS: u64 = 100000000;
+const HISTORY: u64 = 8;
+const NOW_NS: u64 = 1000;
+const CHALLENGE_TYPE: u8 = 0x1a;
+const CHALLENGE_BYTES: u64 = 8;
+// The path the connection is on, and another the peer probes.
+const FIRST_PATH: u64 = 0;
+const SECOND_PATH: u64 = 1;
+const PACKET_CHALLENGES: u64 = 3;
+
+const PASSED: u64 = 0;
+const SETUP_FAILED: u64 = 1;
+const NOT_EVERY_CHALLENGE: u64 = 2;
+const ANSWERED_AGAIN: u64 = 3;
+const WRONG_PATH: u64 = 4;
+const OTHER_PATH_ANSWERS: u64 = 5;
+
+fn bytes(in s: Str) -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.extend(in s.as_bytes());
+    buffer
+}
+
+fn filled(value: u8) -> ChunkSeq[u8] {
+    let mut buffer = ChunkSeq::new[u8]();
+    buffer.resize(SECRET_LEN, value);
+    buffer
+}
+
+fn server_params() -> ChunkSeq[u8] {
+    let mut buffer = bytes(in CLIENT_PARAMS);
+    buffer.extend(in SERVER_PARAMS.as_bytes());
+    buffer
+}
+
+fn ticket(server: bool) -> Ticket {
+    Ticket {
+        server,
+        cipher: Cipher::Aes128Gcm,
+        name: bytes(in HOST),
+        alpn: bytes(in ALPN),
+        server_params: server_params(),
+        peer_chain: ChunkSeq::new[u8](),
+        peer_spans: ChunkSeq::new[u64](),
+        identity: filled(IDENTITY_BYTE),
+        psk: filled(PSK_BYTE),
+        issued_ms: 0,
+        lifetime_ms: LIFETIME_MS,
+        age_add: 0,
+        early: false,
+    }
+}
+
+// A resumed server, taken as confirmed: routing only reads the parameters of
+// the two ends.
+fn confirmed_server() -> QuicTls
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[HandshakeError]
+    ] {
+    let mut mine = ticket(false);
+    let client_params = bytes(in CLIENT_PARAMS);
+    let mut hello = ChunkSeq::new[u8]();
+    let _client = quic_tls_resume_client(
+        inout mine,
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in client_params.as_slice(),
+        NOW_MS,
+        false,
+        inout hello,
+    );
+    let mut held = ticket(true);
+    let params = server_params();
+    let mut initial = ChunkSeq::new[u8]();
+    let mut flight = ChunkSeq::new[u8]();
+    let mut tls = quic_tls_resume_server(
+        inout held,
+        in hello.as_slice(),
+        in ALPN.as_bytes(),
+        in params.as_slice(),
+        in CID.as_bytes(),
+        NOW_MS,
+        false,
+        inout initial,
+        inout flight,
+    );
+    tls.phase = Phase::Confirmed;
+    tls
+}
+
+fn connection() -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    mux_new(MTU, MAX_ACK_DELAY_NS, ACK_DELAY_EXPONENT, INITIAL_RTT_NS, HISTORY, MAX_ACK_DELAY_NS)
+}
+
+// Both ends seal and open with the keys of one secret.
+fn keys() -> OneRtt eff [Ffi[Crypto], Fail[WcErr], Fail[CryptoError]] {
+    let secret = zeros(SECRET_LEN);
+    install(in secret.as_slice(), in secret.as_slice(), 1, 1)
+}
+
+// A payload of `count` PATH_CHALLENGE frames; the data of each is eight bytes of
+// its number, counted from `first`.
+fn challenges(first: u8, count: u64) -> ChunkSeq[u8] {
+    let mut payload = ChunkSeq::new[u8]();
+    for i in 0..count {
+        payload.push(CHALLENGE_TYPE);
+        for _ in 0..CHALLENGE_BYTES {
+            payload.push(first +% wrapping_u8(i));
+        }
+    }
+    payload
+}
+
+// The data whose eight bytes are all `number`.
+fn data_of(number: u8) -> u64 {
+    let mut data: u64 = 0;
+    for _ in 0..CHALLENGE_BYTES {
+        data = (data << 8) | widen_u64(number);
+    }
+    data
+}
+
+fn take(inout route: Route, inout path: Mux, from: u64, first: u8, count: u64)
+    eff [Fail[FrameErr], Fail[RouteError]] {
+    let payload = challenges(first, count);
+    route_feedback(
+        inout route,
+        inout path,
+        in payload.as_slice(),
+        0,
+        from,
+        false,
+        true,
+        MTU,
+        NOW_NS,
+    );
+}
+
+// The numbers of the responses in the next datagram, one bit each, and the path
+// it goes to. A datagram with no response has no bits.
+fn answers(inout route: Route, inout path: Mux, inout sealing: OneRtt) -> (u64, u64)
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[HdrErr],
+        Fail[FrameErr],
+        Fail[SpaceError],
+        Fail[RecoveryError],
+        Fail[RouteError]
+    ] {
+    let mut wire = zeros(MTU);
+    let routed = route_poll(
+        inout route,
+        inout path,
+        inout sealing,
+        NOW_NS,
+        inout wire.as_slice_mut(),
+    );
+    if routed.len == 0 {
+        return (0, routed.path);
+    }
+    let mut peer = connection();
+    let mut opening = keys();
+    let opened = mux_open(
+        inout peer,
+        inout opening,
+        inout wire[0..routed.len],
+        in CID.as_bytes(),
+        NOW_NS,
+    );
+    let end = opened.header_len +% opened.payload_len;
+    let mut numbers: u64 = 0;
+    let mut at = opened.header_len;
+    while at < end {
+        let frame = recovery_frame_at(in wire[0..end], at, PktType::OneRtt);
+        at = frame.end;
+        match frame.f {
+            FrameW::PathResponse { data } => {
+                for number in 0..64 {
+                    if data == data_of(wrapping_u8(number)) {
+                        numbers = numbers | wrapping_shl_u64(1, wrapping_u32(number));
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    (numbers, routed.path)
+}
+
+fn checks() -> u64
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[HdrErr],
+        Fail[FrameErr],
+        Fail[SpaceError],
+        Fail[RecoveryError],
+        Fail[RouteError],
+        Fail[WireError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[HandshakeError]
+    ] {
+    let tls = confirmed_server();
+    let params = server_params();
+    let mut route = quic_tls_route(in tls, in params.as_slice(), FIRST_PATH);
+    let mut path = connection();
+    let mut sealing = keys();
+
+    // Challenges 1, 2 and 3 in one packet.
+    take(inout route, inout path, FIRST_PATH, 1, PACKET_CHALLENGES);
+    let (numbers, target) = answers(inout route, inout path, inout sealing);
+    if numbers != 0xe {
+        return NOT_EVERY_CHALLENGE;
+    }
+    if target != FIRST_PATH {
+        return WRONG_PATH;
+    }
+    let (again, _) = answers(inout route, inout path, inout sealing);
+    if again != 0 {
+        return ANSWERED_AGAIN;
+    }
+    // Challenge 4 on one path, then 5 and 6 on another: only the newer path's
+    // are still wanted.
+    take(inout route, inout path, FIRST_PATH, 4, 1);
+    take(inout route, inout path, SECOND_PATH, 5, 2);
+    let (later, moved) = answers(inout route, inout path, inout sealing);
+    if later != 0x60 {
+        return OTHER_PATH_ANSWERS;
+    }
+    if moved != SECOND_PATH {
+        return WRONG_PATH;
+    }
+    // More than one datagram holds: the newest is answered.
+    take(inout route, inout path, FIRST_PATH, 10, 20);
+    let (most, _) = answers(inout route, inout path, inout sealing);
+    if (most & wrapping_shl_u64(1, 29)) == 0 {
+        return NOT_EVERY_CHALLENGE;
+    }
+    PASSED
+}
+
+fn main() -> u64 eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[HdrErr] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[SpaceError] in {
+                        handle Fail[RecoveryError] in {
+                            handle Fail[RouteError] in {
+                                handle Fail[WireError] in {
+                                    handle Fail[TransportParameterError] in {
+                                        handle Fail[TicketError] in {
+                                            handle Fail[HandshakeError] in {
+                                                checks()
+                                            } with {
+                                                return v => v,
+                                                raise(_, _) => SETUP_FAILED,
+                                            }
+                                        } with {
+                                            return v => v,
+                                            raise(_, _) => SETUP_FAILED,
+                                        }
+                                    } with {
+                                        return v => v,
+                                        raise(_, _) => SETUP_FAILED,
+                                    }
+                                } with {
+                                    return v => v,
+                                    raise(_, _) => SETUP_FAILED,
+                                }
+                            } with {
+                                return v => v,
+                                raise(_, _) => SETUP_FAILED,
+                            }
+                        } with {
+                            return v => v,
+                            raise(_, _) => SETUP_FAILED,
+                        }
+                    } with {
+                        return v => v,
+                        raise(_, _) => SETUP_FAILED,
+                    }
+                } with {
+                    return v => v,
+                    raise(_, _) => SETUP_FAILED,
+                }
+            } with {
+                return v => v,
+                raise(_, _) => SETUP_FAILED,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => SETUP_FAILED,
+        }
+    } with {
+        return v => v,
+        raise(_, _) => SETUP_FAILED,
+    }
+}

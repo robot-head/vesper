@@ -57,6 +57,10 @@ use self::update::OneRtt;
 const PROBE_ATTEMPTS: u64 = 3;
 const CHALLENGE_BYTES: u64 = 8;
 const CONTROL_BYTES: u64 = 64;
+// A PATH_CHALLENGE or PATH_RESPONSE frame: its type and eight bytes of data.
+const PATH_FRAME_BYTES: u64 = 9;
+// The responses one datagram of control frames has room for.
+const MAX_HELD_RESPONSES: u64 = CONTROL_BYTES / PATH_FRAME_BYTES;
 const MIGRATE: u8 = 2;
 const FAILED: u8 = 3;
 const RETRY: u8 = 4;
@@ -90,9 +94,9 @@ pub struct Route {
     address_validated: bool,
     sent_ns: u64,
     deadline_ns: u64,
-    respond: bool,
+    // The path whose challenges are unanswered, and their data.
     reply: u64,
-    response: u64,
+    responses: ChunkSeq[u64],
     allowance: u64,
 }
 
@@ -179,9 +183,8 @@ pub fn initial_route(in tls: QuicTls, in local_params: Slice[u8], current: u64) 
         address_validated: false,
         sent_ns: 0,
         deadline_ns: NO_DEADLINE,
-        respond: false,
         reply: 0,
-        response: 0,
+        responses: ChunkSeq::new[u64](),
         allowance: 0,
     }
 }
@@ -487,8 +490,7 @@ pub fn route_feedback(
         probing,
         received,
         reply,
-        respond,
-        response,
+        responses,
         saved_token,
         sent,
         sent_ns,
@@ -541,12 +543,14 @@ pub fn route_feedback(
                 non_probing = true;
             },
             FrameW::PathChallenge { data } => {
-                // One response is held, and a newer challenge replaces an
-                // unanswered one, so a packet asks for at most one datagram.
-                // A peer repeats a challenge it has no answer to.
-                route.respond = true;
-                route.reply = from;
-                route.response = data;
+                // Every challenge of a packet is answered, in one datagram
+                // (RFC 9000 section 8.2.2). Another path, or a full datagram,
+                // starts again: a peer repeats a challenge it has no answer to.
+                if route.reply != from || route.responses.len() == MAX_HELD_RESPONSES {
+                    route.responses.clear();
+                    route.reply = from;
+                }
+                route.responses.push(data);
                 route.allowance = wire_bytes;
             },
             FrameW::PathResponse { data } => {
@@ -711,7 +715,6 @@ pub fn route_poll(
         local,
         peer,
         probing,
-        respond,
         sent,
         sent_ns,
         short_probes,
@@ -721,7 +724,7 @@ pub fn route_poll(
         current,
         received,
         reply,
-        response,
+        responses,
         server
     }: Route,
     inout path: Mux,
@@ -744,7 +747,8 @@ pub fn route_poll(
     let probe = timer(inout route, in path, now_ns);
     let mut bytes = zeros(CONTROL_BYTES);
     let idle = Routed { path: route.current, len: 0 };
-    if !route.respond && !probe {
+    let answers = route.responses.len();
+    if answers == 0 && !probe {
         if mux_capacity(in path) >= CONTROL_BYTES {
             let n = control(inout route.local, inout route.peer, inout bytes.as_slice_mut());
             if n != 0 {
@@ -753,7 +757,7 @@ pub fn route_poll(
         }
         return idle;
     }
-    let reply = route.respond;
+    let reply = answers != 0;
     let target = if reply { route.reply } else { route.candidate };
     let candidate = route.probing && target == route.candidate;
     let slot = if candidate {
@@ -772,18 +776,27 @@ pub fn route_poll(
     };
     let sent = if candidate { route.sent } else { 0 };
     let pad = handshake_amp_allows(validated, sent, received, MIN_UDP_PAYLOAD);
-    if !pad && !handshake_amp_allows(validated, sent, received, CONTROL_BYTES) {
+    let further = if reply {
+        (answers -% 1) *% PATH_FRAME_BYTES
+    } else {
+        0
+    };
+    if !pad && !handshake_amp_allows(validated, sent, received, CONTROL_BYTES +% further) {
         return idle;
     }
-    let data = if reply { route.response } else { challenge() };
-    let frame = if reply {
-        FrameW::PathResponse { data }
+    let mut data: u64 = 0;
+    let mut n: u64 = 0;
+    if reply {
+        for i in 0..answers {
+            let response = FrameW::PathResponse { data: route.responses.try_get(i).unwrap_or(0) };
+            n = n +% encode(inout bytes[n..CONTROL_BYTES], response);
+        }
     } else {
-        FrameW::PathChallenge { data }
-    };
-    let mut n = encode(inout bytes.as_slice_mut(), frame);
-    if !reply && !route.server {
-        n = n +% encode(inout bytes[n..CONTROL_BYTES], FrameW::Ping);
+        data = challenge();
+        n = encode(inout bytes.as_slice_mut(), FrameW::PathChallenge { data });
+        if !route.server {
+            n = n +% encode(inout bytes[n..CONTROL_BYTES], FrameW::Ping);
+        }
     }
     let pad_to = if pad { MIN_UDP_PAYLOAD } else { 0 };
     let len = mux_unreliable(
@@ -802,7 +815,7 @@ pub fn route_poll(
         route.sent = route.sent +% len;
     }
     if reply {
-        route.respond = false;
+        route.responses.clear();
     } else {
         if !pad {
             route.short_probes = route.short_probes | probe_mask(route.challenges.len());
