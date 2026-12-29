@@ -37,8 +37,6 @@ use @vesper/check-data::util::{add, inc, w};
 use self::comp::byte;
 use self::host::{HOST_UNKNOWN, host_import};
 
-pub const NONE32: u32 = 4294967295;
-
 // `Ty::kind`.
 pub const T_PRIM: u8 = 0;
 pub const T_TUPLE: u8 = 1;
@@ -107,7 +105,7 @@ pub const EXPORT_ENTRY: u8 = 1;
 // A type: a primitive (`data` is its byte), a tuple
 // (`tuple_elems[data..data+elem_count]`), or a definition (`data` is its `defs`
 // row). Lists and options store an element row in `data`. Results store the
-// ok and error rows in `data` and `elem_count`, using NONE32 for absent arms.
+// ok and error rows in `data` and `elem_count`, each as `arm_word` writes it.
 pub copy struct Ty {
     kind: u8,
     data: u64,
@@ -125,23 +123,45 @@ pub copy struct Def {
     ty: u32,
 }
 
-// A record field, variant case (`ty` is NONE32 without a payload) or
+// A record field, variant case (`ty` is `None` without a payload) or
 // function parameter.
 pub copy struct Field {
     name_start: u64,
     name_len: u64,
-    ty: u32,
+    ty: Option[u32],
+}
+
+// The type row of a record field or a parameter, which always has one.
+pub fn field_row(field: Field) -> u32 {
+    field.ty.unwrap_or(0)
+}
+
+// A result's arm as a `Ty` word: one past its row, or 0 for an absent arm.
+pub fn arm_word(arm: Option[u32]) -> u64 {
+    match arm {
+        Option::Some(row) => inc(widen_u64(row)),
+        Option::None => 0,
+    }
+}
+
+// The arm a `Ty` word of a result holds.
+pub fn arm_of(word: u64) -> Option[u32] {
+    if word == 0 {
+        Option::None
+    } else {
+        Option::Some(wrapping_u32(word -% 1))
+    }
 }
 
 // A function: its name, its parameters `fields[param_start..param_start+param_count]`
-// and its result (NONE32 for none).
+// and its result, if it has one.
 pub copy struct Func {
     is_async: bool,
     name_start: u64,
     name_len: u64,
     param_start: u64,
     param_count: u64,
-    result: u32,
+    result: Option[u32],
 }
 
 // An interface the world imports that is not a host interface, from the
@@ -232,7 +252,7 @@ pub fn def_at(in wit: Wit, def_row: u64) -> Def {
 pub fn field_at(in wit: Wit, i: u64) -> Field {
     match wit.fields.try_get(i) {
         Option::Some(x) => x,
-        Option::None => Field { name_start: 0, name_len: 0, ty: NONE32 },
+        Option::None => Field { name_start: 0, name_len: 0, ty: Option::None },
     }
 }
 
@@ -272,7 +292,7 @@ pub fn command_wit_refusal(in wit: Wit) -> Option[CommandWitRefusal] {
     for i in 0..wit.defs.len() {
         let def = def_at(in wit, i);
         let first = find_def(in wit, in names, def.name_start, add(def.name_start, def.name_len));
-        if first != def.ty {
+        if first != Option::Some(def.ty) {
             return Option::Some(CommandWitRefusal::DuplicateType(def));
         }
     }
@@ -298,7 +318,7 @@ pub fn command_wit_refusal(in wit: Wit) -> Option[CommandWitRefusal] {
             func.name_start,
             add(func.name_start, func.name_len),
         );
-        if earlier != NONE32 {
+        if earlier.is_some() {
             return Option::Some(CommandWitRefusal::DuplicateInterfaceName(func));
         }
     }
@@ -344,7 +364,7 @@ pub fn func_at(in wit: Wit, i: u64) -> Func {
             name_len: 0,
             param_start: 0,
             param_count: 0,
-            result: NONE32,
+            result: Option::None,
         },
     }
 }
@@ -543,8 +563,8 @@ fn prim(in src: Slice[u8], start: u64, end: u64) -> u8 {
     0
 }
 
-// The definition named `src[start..end]`, or NONE32.
-fn find_def(in wit: Wit, in src: Slice[u8], start: u64, end: u64) -> u32 {
+// The type row of the definition named `src[start..end]`.
+fn find_def(in wit: Wit, in src: Slice[u8], start: u64, end: u64) -> Option[u32] {
     for i in 0..wit.defs.len() {
         let candidate = def_at(in wit, i);
         if candidate.name_len == (end -% start) {
@@ -556,11 +576,11 @@ fn find_def(in wit: Wit, in src: Slice[u8], start: u64, end: u64) -> u32 {
                 }
             }
             if matches {
-                return candidate.ty;
+                return Option::Some(candidate.ty);
             }
         }
     }
-    NONE32
+    Option::None
 }
 
 pub fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
@@ -575,19 +595,19 @@ pub fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u
     }
     if !named && same(in src, start, end, in "result".as_bytes()) {
         if peek(inout cursor, in src) != C_LT {
-            return intern(inout wit, T_RESULT, w(NONE32), w(NONE32));
+            return intern(inout wit, T_RESULT, arm_word(Option::None), arm_word(Option::None));
         }
         punct(inout cursor, in src, inout wit, C_LT);
         let ok = result_arm(inout cursor, in src, inout wit, inc(depth));
-        let mut err = NONE32;
+        let mut err: Option[u32] = Option::None;
         if peek(inout cursor, in src) == C_COMMA {
             cursor.pos = inc(cursor.pos);
-            err = ty(inout cursor, in src, inout wit, inc(depth));
-        } else if ok == NONE32 {
+            err = Option::Some(ty(inout cursor, in src, inout wit, inc(depth)));
+        } else if ok.is_none() {
             wit.err = E_SYNTAX;
         }
         punct(inout cursor, in src, inout wit, C_GT);
-        return intern(inout wit, T_RESULT, w(ok), w(err));
+        return intern(inout wit, T_RESULT, arm_word(ok), arm_word(err));
     }
     let list = !named && same(in src, start, end, in "list".as_bytes());
     let option = !named && same(in src, start, end, in "option".as_bytes());
@@ -639,20 +659,22 @@ pub fn ty(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u
         }
         return intern(inout wit, if own { T_OWN } else { T_BORROW }, resource.data, 0);
     }
-    let def_ty = if wit.scoped {
+    let found = if wit.scoped {
         find_scoped(in wit, in src[start..end])
     } else {
         find_def(in wit, in src, start, end)
     };
-    if def_ty == NONE32 {
-        wit.err = E_UNKNOWN_TYPE;
-        return 0;
+    match found {
+        Option::Some(row) => row,
+        Option::None => {
+            wit.err = E_UNKNOWN_TYPE;
+            0
+        },
     }
-    def_ty
 }
 
-// The type `name` names in the imported interface being read, or NONE32.
-pub fn find_scoped(in wit: Wit, in name: Slice[u8]) -> u32 {
+// The type `name` names in the imported interface being read.
+pub fn find_scoped(in wit: Wit, in name: Slice[u8]) -> Option[u32] {
     let text = wit.text.as_slice();
     for i in 0..wit.scope.len() {
         if let Option::Some(entry) = wit.scope.try_get(i) {
@@ -661,15 +683,15 @@ pub fn find_scoped(in wit: Wit, in name: Slice[u8]) -> u32 {
             }
         }
     }
-    NONE32
+    Option::None
 }
 
-fn result_arm(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> u32 {
+fn result_arm(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, depth: u64) -> Option[u32] {
     if peek(inout cursor, in src) == C_UNDERSCORE {
         cursor.pos = inc(cursor.pos);
-        return NONE32;
+        return Option::None;
     }
-    ty(inout cursor, in src, inout wit, depth)
+    Option::Some(ty(inout cursor, in src, inout wit, depth))
 }
 
 // `record %n { %f: ty, ... }` or `variant %n { %c, %c(ty), ... }`.
@@ -682,13 +704,13 @@ pub fn def(inout cursor: Cur, in src: Slice[u8], inout wit: Wit, kind: u8) {
             break;
         }
         let (field_name_start, field_name_end) = word(inout cursor, in src, inout wit);
-        let mut field_ty = NONE32;
+        let mut field_ty: Option[u32] = Option::None;
         if kind == D_RECORD {
             punct(inout cursor, in src, inout wit, C_COLON);
-            field_ty = ty(inout cursor, in src, inout wit, 0);
+            field_ty = Option::Some(ty(inout cursor, in src, inout wit, 0));
         } else if kind == D_VARIANT && peek(inout cursor, in src) == C_LPAREN {
             cursor.pos = inc(cursor.pos);
-            field_ty = ty(inout cursor, in src, inout wit, 0);
+            field_ty = Option::Some(ty(inout cursor, in src, inout wit, 0));
             punct(inout cursor, in src, inout wit, C_RPAREN);
         }
         let field_name_at = name(inout wit, in src, field_name_start, field_name_end);
@@ -727,7 +749,7 @@ pub fn func(
     in src: Slice[u8],
     inout wit: Wit,
     in stored: Slice[u8],
-    self_ty: u32,
+    self_ty: Option[u32],
 ) {
     punct(inout cursor, in src, inout wit, C_COLON);
     let (first, last) = word(inout cursor, in src, inout wit);
@@ -740,7 +762,7 @@ pub fn func(
     }
     punct(inout cursor, in src, inout wit, C_LPAREN);
     let mut params = ChunkSeq::new[Field]();
-    if self_ty != NONE32 {
+    if self_ty.is_some() {
         let self_name = "self".as_bytes();
         let self_at = name(inout wit, in self_name, 0, self_name.len());
         params.push(Field { name_start: self_at, name_len: self_name.len(), ty: self_ty });
@@ -756,18 +778,18 @@ pub fn func(
         params.push(Field {
             name_start: param_name_at,
             name_len: param_name_end -% param_name_start,
-            ty: param_ty,
+            ty: Option::Some(param_ty),
         });
         if peek(inout cursor, in src) == C_COMMA {
             cursor.pos = inc(cursor.pos);
         }
     }
     punct(inout cursor, in src, inout wit, C_RPAREN);
-    let mut result = NONE32;
+    let mut result: Option[u32] = Option::None;
     if peek(inout cursor, in src) == C_MINUS {
         cursor.pos = inc(cursor.pos);
         punct(inout cursor, in src, inout wit, C_GT);
-        result = ty(inout cursor, in src, inout wit, 0);
+        result = Option::Some(ty(inout cursor, in src, inout wit, 0));
     }
     punct(inout cursor, in src, inout wit, C_SEMI);
     if wit.err != 0 {
@@ -878,7 +900,7 @@ fn foreign_package(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
             }
             let (func_name_start, func_name_end) = word(inout cursor, in src, inout wit);
             let stored = src[func_name_start..func_name_end];
-            func(inout cursor, in src, inout wit, in stored, NONE32);
+            func(inout cursor, in src, inout wit, in stored, Option::None);
         }
         punct(inout cursor, in src, inout wit, C_RBRACE);
         if wit.err != 0 {
@@ -1040,7 +1062,7 @@ fn sandbox_package(inout cursor: Cur, in src: Slice[u8], in package: Slice[u8], 
     punct(inout cursor, in src, inout wit, C_LBRACE);
     while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
         let (start, end) = word(inout cursor, in src, inout wit);
-        if find_def(in wit, in src, start, end) == NONE32 {
+        if find_def(in wit, in src, start, end).is_none() {
             wit.err = E_UNKNOWN_TYPE;
             return;
         }
@@ -1053,7 +1075,7 @@ fn sandbox_package(inout cursor: Cur, in src: Slice[u8], in package: Slice[u8], 
     punct(inout cursor, in src, inout wit, C_SEMI);
     while wit.err == 0 && peek(inout cursor, in src) != C_RBRACE {
         let (start, end) = word(inout cursor, in src, inout wit);
-        func(inout cursor, in src, inout wit, in src[start..end], NONE32);
+        func(inout cursor, in src, inout wit, in src[start..end], Option::None);
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
     keyword(inout cursor, in src, inout wit, in "world".as_bytes());
@@ -1075,7 +1097,7 @@ fn plugin(inout cursor: Cur, in src: Slice[u8], inout wit: Wit) {
         }
         keyword(inout cursor, in src, inout wit, in "export".as_bytes());
         let (start, end) = word(inout cursor, in src, inout wit);
-        func(inout cursor, in src, inout wit, in src[start..end], NONE32);
+        func(inout cursor, in src, inout wit, in src[start..end], Option::None);
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
     if wit.err == 0 && wit.funcs.len() == wit.entry_start {
@@ -1099,7 +1121,7 @@ pub fn parse(in src: Slice[u8]) -> Wit {
         return wit;
     }
     // wasi:cli/run's `run: func() -> result`.
-    let result_ty = intern(inout wit, T_RESULT, w(NONE32), w(NONE32));
+    let result_ty = intern(inout wit, T_RESULT, arm_word(Option::None), arm_word(Option::None));
     let run_name = wit.text.len();
     wit.text.extend(in "run".as_bytes());
     wit.run_func = wit.funcs.len();
@@ -1109,7 +1131,7 @@ pub fn parse(in src: Slice[u8]) -> Wit {
         name_len: 3,
         param_start: 0,
         param_count: 0,
-        result: result_ty,
+        result: Option::Some(result_ty),
     });
     let (first_start, first_end) = word(inout cursor, in src, inout wit);
     let mut kw_start = first_start;
@@ -1137,7 +1159,7 @@ pub fn parse(in src: Slice[u8]) -> Wit {
         let (start, end) = word(inout cursor, in src, inout wit);
         match definition_kind(in src, start, end) {
             Option::Some(kind) => def(inout cursor, in src, inout wit, kind),
-            Option::None => func(inout cursor, in src, inout wit, in src[start..end], NONE32),
+            Option::None => func(inout cursor, in src, inout wit, in src[start..end], Option::None),
         }
     }
     punct(inout cursor, in src, inout wit, C_RBRACE);
