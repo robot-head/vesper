@@ -15147,7 +15147,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_matrix-citations("", "CapabilityEffects", "CapabilityEffects", "propagation_paths", "effect_summary_exact", "propagation_fixed", "propagation_least", chapter: 1)],
   [For a finite graph closed under calls and callbacks, one propagation round per vertex suffices. Each bit in the least fixed point comes from a reachable direct effect, including effects reached through cycles. The graph and its labels are inputs.],
   [#_matrix-citations("", "CapabilityEffects", "CapabilityEffects", "host_ceiling_iff", "rejected_effect_path", chapter: 1)],
-  [The entry point passes the ceiling check exactly when every reachable declaration fits. A failed check has a path with no repeated vertex to a direct effect outside the ceiling. Constructing the graph from source and enforcing the ceiling at run time remain separate obligations.],
+  [The entry passes exactly when every reachable effect fits its ceiling. A rejection has a path with no repeated vertex to an offending effect. The separate `host-evidence` check follows a compiled Wasm callback to the argument reader. It trusts the decoder and leaves enforcement to the host.],
   [#_evidence("DecisionCorrespondence", "missing_caps_zero_iff", "accepted_chain_keeps_capabilities")],
   [The effect checker's extracted call test passes exactly when the callee carries every capability of the caller, so accepted calls keep the first function's capabilities down a call chain of any length. It does not cover the effect-graph model or how the checker reads a row.],
   [#_evidence("ReleaseContract", "passing_mode_by_value_or_pointer", "emitted_abi_chain_tables")],

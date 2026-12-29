@@ -436,8 +436,13 @@ the callees and callbacks of its members, `CapabilityEffects` derives the
 least fixed point of the modeled per-function effect masks. A rejected
 entry point has a simple path to a direct effect outside its ceiling.
 The checker tests declared effect rows at each call, and the unused-capability
-lint takes a union over the package. Relating actual bindings and callback
-edges to the graph remains open.
+lint takes a union over the package. The [host import check](VALIDATION.md#host-effects)
+constructs a graph for a restricted core WebAssembly module. It trusts the
+decoder, considers every table initializer a possible indirect target and
+allows the host to call back through any function export. The mask describes
+which bindings a caller can reach in this graph. It leaves open what those
+imports do, how the loader enforces their permissions and how to derive
+the graph from native code.
 
 The resolver can activate an optional dependency, include it in a solution
 and validate a locked feature request. Package checking and native builds

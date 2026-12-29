@@ -3,6 +3,7 @@
 load("@std//hash.axl", "sha256")
 load("./lib/block-names.axl", "block_keys", "block_renames", "rename_blocks")
 load("./lib/html-fixture.axl", "fragment_attribute", "tags")
+load("./lib/host-effects.axl", "build_host_probe", "host_certificate", "test_host_bindings")
 load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "AUDIT_THEOREM_LIMIT", "theorem_batches", "STANDARD_AXIOMS", "kernel_replay", "validate_report")
 load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_file_imports", "lean_modules", "lean_order", "lean_source_args", "run_lean_dag")
 load("./lib/bazel_exec.axl", "executable")
@@ -14173,6 +14174,7 @@ def _test(ctx):
     _test_block_names()
     _test_run_lean_dag(ctx)
     _test_checker_suites(ctx)
+    test_host_bindings()
     resolver = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _MODAL_RESOLVER)
     _require(_method_bindings(resolver), "Method binding projection does not match the resolver")
     for original, changed in [
@@ -26132,6 +26134,68 @@ grammar_evidence = task(
     kind = "grammar-evidence", group = ["manuscript"],
     summary = "Replay the Rust grammar tables and parser traces with a kernel-audited Lean checker",
     implementation = _grammar_evidence, args = {"tool_args": args.trailing_var_args(description = _GRAMMAR_USAGE)},
+)
+
+_HOST_USAGE = "aspect manuscript host-evidence -- LEAN WASM_TOOLS (MODULE.wasm [EXPORT] | --probe WASMTIME STAGE2.wasm)"
+_HOST_PROBE = "--probe"
+_HOST_MODULE = "CompiledHostEffects"
+_HOST_CERTIFICATE = "HostEvidence"
+_HOST_KERNEL = {
+    _HOST_MODULE: {
+        "CompiledHostEffects.transfer_iff": ["CapabilityEffects.DependsOn", "CompiledHostEffects.Transfer"],
+        "CompiledHostEffects.members_iff": ["CompiledHostEffects.route_sound", "CompiledHostEffects.closed_sound"],
+        "CompiledHostEffects.permits_iff": ["CompiledHostEffects.members_iff", "CapabilityEffects.host_ceiling_iff"],
+        "CompiledHostEffects.least": ["CompiledHostEffects.permits_iff", "CompiledHostEffects.required"],
+        "CompiledHostEffects.covers_transfers": ["CompiledHostEffects.transfer_iff", "CompiledHostEffects.closed_sound"],
+    },
+    _HOST_CERTIFICATE: {
+        "HostEvidence.complete": ["CompiledHostEffects.valid", "HostEvidence.certificate"],
+        "HostEvidence.charged": ["CompiledHostEffects.required", "HostEvidence.program"],
+        "HostEvidence.minimum": ["HostEvidence.complete", "HostEvidence.charged", "CompiledHostEffects.least"],
+        "HostEvidence.every_call": ["HostEvidence.complete", "CompiledHostEffects.covers_transfers"],
+    },
+}
+
+def _host_evidence(ctx):
+    args = ctx.args.tool_args
+    tools_end = len(["LEAN", "WASM_TOOLS"])
+    probe = args[tools_end:tools_end + 1] == [_HOST_PROBE]
+    rest = args[tools_end:]
+    if (probe and len(rest) != len([_HOST_PROBE, "WASMTIME", "STAGE2.wasm"])) or (not probe and len(rest) not in [1, 2]):
+        ctx.std.process.exit(2, _HOST_USAGE)
+    root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
+    lean, tools = [root_path(cwd, value) for value in args[:tools_end]]
+    work = scratch_dir(ctx, "host-evidence-")
+    artifact = "program.wasm"
+    export = _PROGRAM_ENTRY
+    if probe:
+        runtime, compiler = [root_path(cwd, value) for value in rest[1:]]
+        build_host_probe(ctx, root, work, runtime, compiler, artifact)
+    else:
+        ctx.std.fs.copy(root_path(cwd, rest[0]), work + "/" + artifact)
+        if len(rest) > 1:
+            export = rest[1]
+    digest = _file_hash(ctx, work + "/" + artifact)
+    evidence = host_certificate(ctx, work, tools, artifact, export, probe)
+    ctx.std.fs.write(work + "/" + _HOST_CERTIFICATE + ".lean", evidence.source)
+    ctx.std.fs.copy(root + "/" + _AUDIT, work + "/Audit.lean")
+    prefix = capture(ctx, lean, ["--print-prefix"], work).strip()
+    axioms = {}
+    for name in ["CapabilityEffects", _HOST_MODULE, _HOST_CERTIFICATE]:
+        if name != _HOST_CERTIFICATE:
+            ctx.std.fs.copy(root + "/lean/" + name + ".lean", work + "/" + name + ".lean")
+        check(ctx, lean, ["-o", name + ".olean", name + ".lean"], work, {"LEAN_PATH": work})
+        if name in _HOST_KERNEL:
+            deps = _HOST_KERNEL[name]
+            axioms.update(kernel_replay(ctx, work, lean, prefix, name, deps.keys(), deps))
+    _require(_file_hash(ctx, work + "/" + artifact) == digest, "Changed the audited core module")
+    ctx.std.io.stdout.write(json.encode(evidence.report | {"core_sha256": digest, "axioms": axioms}) + "\n")
+    return 0
+
+host_evidence = task(
+    kind = "host-evidence", group = ["manuscript"],
+    summary = "Check a compiled entry's host imports, indirect calls and possible reentry",
+    implementation = _host_evidence, args = {"tool_args": args.trailing_var_args(description = _HOST_USAGE)},
 )
 
 _MANUSCRIPT_TOOLS = ["WASMTIME", "CLI.wasm", "LEAN", "TYPST"]

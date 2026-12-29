@@ -167,7 +167,19 @@ The loop checker sets a limit of 128 candidates and uses the Sundance default of
 
 ### Host effects
 
-For the [callback example](REVIEW-STATUS.md#effects-reached-through-a-callback), the Chapter 1 audit checks `propagation_paths` against the modeled `effectStep`. Check that the fixed point and ceiling results use `effect_summary_exact`, including its graph closure hypothesis. The extracted `missing_caps` test covers a different direction. It checks that a callee carries the capabilities required by the caller.
+The [callback example](REVIEW-STATUS.md#effects-reached-through-a-callback) asks which permissions an entry needs when the host can call back into the guest. Use [wasm-tools 1.264.0](https://github.com/bytecodealliance/wasm-tools/releases/tag/v1.264.0) for `WASM_TOOLS`.
+
+```text
+aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only chapter_one_host_effects
+aspect manuscript host-evidence -- LEAN WASM_TOOLS --probe WASMTIME STAGE2.wasm
+aspect manuscript host-evidence -- LEAN WASM_TOOLS CANDIDATE.wasm
+```
+
+The first command runs the callback with two arguments. The second builds the core module from the same source and checks that only `wasi:cli/environment@0.2.0`’s `get-arguments` is reachable. The third checks the WAL executable, which needs no host import. For a different core module, put its path in place of `CANDIDATE.wasm` and optionally append the function export to check. The default is `vesper:program/entry@0.1.0#main`.
+
+Read the bits in `required_mask` in `import_order`, starting with the low bit. Each set bit has a path in `required`. A bit names a function import, so granting `get-environment` or `initial-cwd` cannot substitute for granting `get-arguments`. The parser reads the pinned printer’s output after validation and removal of custom sections. Validation uses core Wasm 2 with tail calls enabled and reference types disabled. The module can import up to 64 functions. It must keep its tables private, omit a start function and avoid imports of other kinds. An indirect call can target any function named in an element segment. A host import can reenter through any exported function. Both choices can include paths a particular run never takes.
+
+Lean checks the paths and the completeness of the reachable set. The kernel replays `HostEvidence.minimum` for the generated graph and `HostEvidence.every_call` for finite sequences of transfers. The least mask is exact for that graph. The decoder and host bindings remain trusted. The extracted `missing_caps` test checks a different property, that the callee carries the capabilities required by the caller.
 
 ## Lowering and machine frames
 
