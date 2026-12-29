@@ -1682,6 +1682,24 @@ copy struct Position {
     column: u64,
 }
 
+const UTF8_WORD_BYTES: u64 = 8;
+const BYTE_HIGH_BITS: u64 = 0x8080808080808080;
+const PAIR_BITS: u32 = 2;
+
+// Count UTF-16 units at their UTF-8 leading byte, even if a character
+// crosses the word boundary. Each 10xxxxxx contributes zero, 1111xxxx
+// contributes two, and every other byte contributes one.
+fn word_columns(word: u64) -> u64 {
+    let high = word & BYTE_HIGH_BITS;
+    if high == 0 {
+        return UTF8_WORD_BYTES;
+    }
+    let pairs = word & wrapping_shl_u64(word, 1);
+    let continuations = high ^ (pairs & BYTE_HIGH_BITS);
+    let four = pairs & wrapping_shl_u64(pairs, PAIR_BITS) & BYTE_HIGH_BITS;
+    UTF8_WORD_BYTES -% widen_u64(count_ones_u64(continuations)) +% widen_u64(count_ones_u64(four))
+}
+
 // The position of the byte offset `at`.
 fn position_of(in text: Slice[u8], in starts: Slice[u64], at: u64) -> Position {
     let mut end = if at < text.len() { at } else { text.len() };
@@ -1700,7 +1718,15 @@ fn position_of(in text: Slice[u8], in starts: Slice[u64], at: u64) -> Position {
         end = end -% 1;
     }
     let mut column: u64 = 0;
-    for i in start..end {
+    let mut cursor = start;
+    while cursor < end && end -% cursor >= UTF8_WORD_BYTES {
+        let Option::Some(word) = text.try_read_u64_le(cursor) else {
+            break;
+        };
+        column = column +% word_columns(word);
+        cursor = cursor +% UTF8_WORD_BYTES;
+    }
+    for i in cursor..end {
         let c = text.try_get(i).unwrap_or(0);
         if c >= UTF8_FOUR_BYTES {
             column = column +% 2;
@@ -1719,15 +1745,20 @@ fn offset_of(in text: Slice[u8], in starts: Slice[u64], line: u64, column: u64) 
     let mut at = starts.try_get(line).unwrap_or(0);
     let mut units: u64 = 0;
     while at < text.len() && units < column {
-        units = units
-            +% (
-                if text.try_get(at).unwrap_or(0) >= UTF8_FOUR_BYTES {
-                    2
-                } else {
-                    1
+        let lead = text.try_get(at).unwrap_or(0);
+        let mut bytes: u64 = 1;
+        let mut width: u64 = if lead >= UTF8_FOUR_BYTES { 2 } else { 1 };
+        if column -% units >= UTF8_WORD_BYTES && !continuation(lead) {
+            if let Option::Some(word) = text.try_read_u64_le(at) {
+                let count = word_columns(word);
+                if count <= column -% units {
+                    bytes = UTF8_WORD_BYTES;
+                    width = count;
                 }
-            );
-        at = at +% 1;
+            }
+        }
+        units = units +% width;
+        at = at +% bytes;
         while at < text.len() && continuation(text.try_get(at).unwrap_or(0)) {
             at = at +% 1;
         }
@@ -1737,6 +1768,28 @@ fn offset_of(in text: Slice[u8], in starts: Slice[u64], line: u64, column: u64) 
 
 fn continuation(c: u8) -> bool {
     c >= UTF8_CONTINUATION && c < UTF8_LEAD
+}
+
+test {
+    fn test_utf16_columns_across_word_and_line_boundaries() -> bool {
+        let text = "1234567😀éabcdefghij\r\n0123456789".as_bytes();
+        let starts = line_starts(in text);
+        let after = position_of(in text, in starts.as_slice(), 13);
+        let crlf = position_of(in text, in starts.as_slice(), 24);
+        let next = position_of(in text, in starts.as_slice(), text.len());
+        after.line == 0
+            && after.column == 10
+            && crlf.line == 0
+            && crlf.column == 20
+            && next.line == 1
+            && next.column == 10
+            && offset_of(in text, in starts.as_slice(), 0, 7) == 7
+            && offset_of(in text, in starts.as_slice(), 0, 8) == 11
+            && offset_of(in text, in starts.as_slice(), 0, 9) == 11
+            && offset_of(in text, in starts.as_slice(), 0, 10) == 13
+            && offset_of(in text, in starts.as_slice(), 0, 20) == 23
+            && offset_of(in text, in starts.as_slice(), 1, 8) == 33
+    }
 }
 
 // The position of one end of the report's `span` object.
