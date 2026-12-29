@@ -1043,8 +1043,23 @@ fn reaches_recursion(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u3
     false
 }
 
+// Whether row `row_id` has a declared effect. A native build expands a
+// function with one into the handler it runs under.
+fn row_expands(in l: L, row_id: u32) -> bool {
+    let row = l.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let name = l.ctx.types.effect_at(add(w(row.a), i)).name;
+        if !l.ctx.names.has_prefix(name, in FOREIGN_PREFIX.as_bytes())
+            && l.ast.effect_index(name) != NONE64
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Adds the functions that the calls among `nodes` name and that perform
-// `effect`.
+// `effect`, or any declared effect when `effect` is `NONE32`.
 fn push_performers(
     in l: L,
     in nodes: ChunkSeq[u64],
@@ -1058,7 +1073,16 @@ fn push_performers(
             continue;
         }
         let callee = direct_callee(in l, node, in locals);
-        if callee == NONE64 || !row_performs(in l, l.ast.function(callee).effects, effect) {
+        if callee == NONE64 {
+            continue;
+        }
+        let row = l.ast.function(callee).effects;
+        let performs = if effect == NONE32 {
+            row_expands(in l, row)
+        } else {
+            row_performs(in l, row, effect)
+        };
+        if !performs {
             continue;
         }
         let mut known = false;
@@ -1074,21 +1098,29 @@ fn push_performers(
     }
 }
 
-// How many expressions expanding the functions that perform a handled effect
-// at each of their calls may copy before the handler is rewritten instead. A
+// How many expressions expanding the functions that perform effects at each of
+// their calls may copy before the handler is rewritten instead. A
 // native build's passes take time that grows with the square of a function's
 // size.
-const EXPANDED_LIMIT: u64 = 16384;
+const EXPANDED_LIMIT: u64 = 4096;
 // Marks a function whose expanded size is not counted yet.
 const UNCOUNTED: u64 = 18446744073709551615;
 
-// Whether expanding the functions that perform `effect` under `root`, each at
-// every call, copies more than `EXPANDED_LIMIT` expressions.
+// Whether expanding the functions that perform effects under `root`, each at
+// every call, copies more than `EXPANDED_LIMIT` expressions, one of them
+// performing `effect`. The functions of every declared effect count, since
+// each one left expanded multiplies the others': no handler of a chain of
+// them need be wide alone. A `Fail` handler counts only its own.
 pub fn expands_widely(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u32) -> bool {
+    let counted = if l.ast.effect_index(effect) != NONE64 {
+        NONE32
+    } else {
+        effect
+    };
     let mut reached = ChunkSeq::new[u64]();
     let mut next: u64 = 0;
     let nodes = nodes_of(in l, root);
-    push_performers(in l, in nodes, in locals, effect, inout reached);
+    push_performers(in l, in nodes, in locals, counted, inout reached);
     while next < reached.len() {
         let f = l.ast.function(u64_at(in reached, next));
         next = inc(next);
@@ -1097,7 +1129,18 @@ pub fn expands_widely(inout l: L, root: u64, in locals: ChunkSeq[u32], effect: u
         }
         let inner = bound_names(in l, f);
         let body = nodes_of(in l, f.body);
-        push_performers(in l, in body, in inner, effect, inout reached);
+        push_performers(in l, in body, in inner, counted, inout reached);
+    }
+    let mut performed = false;
+    for i in 0..reached.len() {
+        let row = l.ast.function(u64_at(in reached, i)).effects;
+        if row_performs(in l, row, effect) {
+            performed = true;
+            break;
+        }
+    }
+    if !performed {
+        return false;
     }
     let mut sizes = ChunkSeq::new[u64]();
     sizes.resize(reached.len(), UNCOUNTED);
