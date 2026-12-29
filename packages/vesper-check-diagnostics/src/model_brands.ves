@@ -63,6 +63,8 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/check-collect::{name_is, name_text};
+use @vesper/check-data::names::hash_bytes;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use self::pact_ast::{
     GENERATED_PREFIX,
     INSTANCE_INFIX,
@@ -146,6 +148,9 @@ struct Flow {
     // The methods left in their inherent impls, and the type of each.
     methods: ChunkSeq[u32],
     heads: ChunkSeq[u32],
+    // Candidate methods for each associated call, keyed by type and member.
+    associated: RowSlots,
+    next_associated: RowSlots,
     // By a closure's value, where the count of its parameters and then their
     // values start in `closure_values`, plus one.
     closures: ChunkSeq[u32],
@@ -181,6 +186,8 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         functions: ChunkSeq::new[u32](),
         methods: ChunkSeq::new[u32](),
         heads: ChunkSeq::new[u32](),
+        associated: empty_slots(0),
+        next_associated: empty_slots(0),
         closures: ChunkSeq::new[u32](),
         closure_values: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
@@ -1038,7 +1045,14 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
         flow.used = flow.used | called_bit(in a, callee.a);
         target = recorded(in flow.functions.as_slice(), callee.a);
         if target == 0 {
-            target = associated_target(in flow, in a, callee.a);
+            target = associated_target(
+                in a,
+                callee.a,
+                in flow.methods.as_slice(),
+                in flow.heads.as_slice(),
+                inout flow.associated,
+                inout flow.next_associated,
+            );
         }
         if target == 0 && names_type(in a, callee.a, in SWAP) {
             return walk_exchange(inout flow, in a, e, false);
@@ -1116,23 +1130,79 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     values.push(result);
     starts.push(n.start);
     ends.push(n.end);
-    relate(inout flow, first, in values, in starts, in ends);
+    relate(inout flow, first, in values.as_slice(), in starts.as_slice(), in ends.as_slice());
     result
 }
 
 // The method node plus one that the name `name` calls as `Type::method`, with
 // or without a module path, or 0.
-fn associated_target(in flow: Flow, in a: Ast, name: u32) -> u32 {
+fn associated_target(
+    in a: Ast,
+    name: u32,
+    in methods: Slice[u32],
+    in heads: Slice[u32],
+    inout associated: RowSlots,
+    inout next_associated: RowSlots,
+) -> u32 {
+    if methods.is_empty() {
+        return 0;
+    }
     let called = name_text(in a, name);
-    for i in 0..flow.methods.len() {
-        let node = flow.methods.try_get(i).unwrap_or(none());
-        let head = flow.heads.try_get(i).unwrap_or(none());
+    if called.as_bytes().find_byte(SEPARATOR_BYTE) == Option::None {
+        return 0;
+    }
+    // Build the index only if a call could name an associated function.
+    // Prepending in reverse preserves the first match for repeated paths.
+    if slot_count(in associated) == 0 {
+        let count = methods.len();
+        let mut capacity: u64 = 1;
+        while capacity < count {
+            capacity = capacity +% capacity;
+        }
+        associated = empty_slots(capacity);
+        next_associated = empty_slots(count);
+        for offset in 0..count {
+            let i = count -% 1 -% offset;
+            let node = methods.try_get(i).unwrap_or(none());
+            let head = heads.try_get(i).unwrap_or(none());
+            let path = impl_method_name(in a, head, fn_node_at(in a, node).name);
+            let bucket = member_hash(in path.as_bytes()) & (capacity -% 1);
+            if let Option::Some(row) = slot_row(in associated, bucket) {
+                set_slot(inout next_associated, i, row);
+            }
+            set_slot(inout associated, bucket, i);
+        }
+    }
+    let bucket = member_hash(in called.as_bytes()) & (slot_count(in associated) -% 1);
+    let mut row = slot_row(in associated, bucket);
+    while let Option::Some(i) = row {
+        let node = methods.try_get(i).unwrap_or(none());
+        let head = heads.try_get(i).unwrap_or(none());
         let written = impl_method_name(in a, head, fn_node_at(in a, node).name);
         if same_member(in called.as_bytes(), in written.as_bytes()) {
             return node +% 1;
         }
+        row = slot_row(in next_associated, i);
     }
     0
+}
+
+fn member_hash(in text: Slice[u8]) -> u64 {
+    hash_bytes(in text[member_start(in text)..text.len()])
+}
+
+test {
+    fn test_associated_lookup_uses_the_same_segments_as_member_equality() -> bool {
+        let short = "A::make".as_bytes();
+        let deep = "pkg::outer::A::make".as_bytes();
+        let qualified = "other::A::make".as_bytes();
+        same_member(in short, in deep)
+            && same_member(in deep, in qualified)
+            && member_hash(in short) == member_hash(in deep)
+            && member_hash(in qualified) == member_hash(in deep)
+            && !same_member(in deep, in "B::make".as_bytes())
+            && !same_member(in deep, in "A::maker".as_bytes())
+    }
 }
 
 // The method node plus one that the path of the type `head` and the method
@@ -1208,9 +1278,9 @@ fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
 fn relate(
     inout flow: Flow,
     first: u64,
-    in values: ChunkSeq[u32],
-    in starts: ChunkSeq[u32],
-    in ends: ChunkSeq[u32],
+    in values: Slice[u32],
+    in starts: Slice[u32],
+    in ends: Slice[u32],
 ) {
     for i in 0..values.len() {
         let slot = signature_value(in flow, first +% i);
