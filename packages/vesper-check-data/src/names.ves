@@ -405,6 +405,23 @@ pub fn hash_bytes(in bytes: Slice[u8]) -> u64 {
     hash ^ (hash >> HASH_FOLD_BITS)
 }
 
+test {
+    fn test_spelling_handles_offsets_and_snapshot_boundaries() -> bool {
+        let mut names = names_sized(4);
+        let first = names.intern(in "π".as_bytes());
+        let word = names.intern(in "abcdefgh".as_bytes());
+        let tail = names.intern(in "abcdefghλ".as_bytes());
+        let copy = names.snapshot_text();
+        names.spells(0, in "".as_bytes())
+            && names.spells(first, in "π".as_bytes())
+            && names.spells(word, in "abcdefgh".as_bytes())
+            && !names.spells(word, in "abcdefghλ".as_bytes())
+            && !names.spells(tail, in "abcdefghμ".as_bytes())
+            && copy.spells(tail, in "abcdefghλ".as_bytes())
+            && !copy.spells(tail +% 1, in "x".as_bytes())
+    }
+}
+
 impl Names {
     // Moves the table's record to where the heap is now. Stage 2 copies a
     // record on every write to one of its fields, so a caller that frees
@@ -517,58 +534,12 @@ impl Names {
 
     // Whether symbol `sym` spells `bytes`.
     pub fn spells(in self, sym: u32, in bytes: Slice[u8]) -> bool {
-        let idx = widen_u64(sym);
-        let mut start: u64 = 0;
-        if let Option::Some(v) = self.starts.try_get(idx) {
-            start = v;
-        }
-        let mut end: u64 = 0;
-        if let Option::Some(v) = self.starts.try_get(idx +% 1) {
-            end = v;
-        }
-        let len = end -% start;
-        if len != bytes.len() {
+        let start = self.start(sym);
+        let end = self.end(sym);
+        if end -% start != bytes.len() {
             return false;
         }
-        // A word at a time, as `hash_bytes` reads them; then the last bytes.
-        let text = self.text.as_slice();
-        let whole = len -% (len % HASH_WORD_BYTES);
-        let mut i: u64 = 0;
-        loop {
-            if i >= whole {
-                break;
-            }
-            let mut actual: u64 = 0;
-            if let Option::Some(x) = text.try_read_u64_le(start +% i) {
-                actual = x;
-            }
-            let mut expected: u64 = 0;
-            if let Option::Some(x) = bytes.try_read_u64_le(i) {
-                expected = x;
-            }
-            if actual != expected {
-                return false;
-            }
-            i = i +% HASH_WORD_BYTES;
-        }
-        loop {
-            if i >= len {
-                break;
-            }
-            let mut actual: u8 = 0;
-            if let Option::Some(x) = text.try_get(start +% i) {
-                actual = x;
-            }
-            let mut expected: u8 = 0;
-            if let Option::Some(x) = bytes.try_get(i) {
-                expected = x;
-            }
-            if actual != expected {
-                return false;
-            }
-            i = i +% 1;
-        }
-        true
+        start <= end && end <= self.text.len() && self.text[start..end].eq(in bytes)
     }
 
     // [`is_static_capability`] of an interned name.
