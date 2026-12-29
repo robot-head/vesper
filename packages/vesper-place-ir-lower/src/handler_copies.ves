@@ -1626,19 +1626,29 @@ fn synthesized_clause(
     l.ast.cls.push(Cl { name, pattern_start: patterns, pattern_count: inc(ignored), body });
 }
 
-// Makes the handler at `id` the body of a `Fail[ty]` handler whose value is
-// the body's or the raised one.
-fn catch_raised(inout l.{ast, ctx.names, ctx.types}: L, id: u64, fail: u32, ty: u32) {
+// Makes the expression at `id`, the handler `h` or, when not `kept`, the block
+// that replaced it, the body of a `Fail[ty]` handler whose value is the body's
+// or the raised one.
+fn catch_raised(
+    inout l.{ast, ctx.names, ctx.types}: L,
+    id: u64,
+    h: Hd,
+    kept: bool,
+    fail: u32,
+    ty: u32,
+) {
     let handler = l.ast.ex(id);
-    let h = l.ast.handler(handler.a);
-    // The original handler now lets the failure through.
-    let outgoing = l.ctx.types.node(h.outgoing).r2;
-    let with_fail = row_with_fail(inout l, outgoing, fail, ty);
-    let mut original = h;
-    original.outgoing = l.ctx.types.row_type(with_fail);
-    // Its span has no checked type, so it names the value it has.
-    original.lit_tys = hd_lit_tys(hd_body_ty(h), ty);
-    let _ = l.ast.hds.try_set(handler.a, original);
+    let h = if kept { l.ast.handler(handler.a) } else { h };
+    if kept {
+        // The original handler now lets the failure through.
+        let outgoing = l.ctx.types.node(h.outgoing).r2;
+        let with_fail = row_with_fail(inout l, outgoing, fail, ty);
+        let mut original = h;
+        original.outgoing = l.ctx.types.row_type(with_fail);
+        // Its span has no checked type, so it names the value it has.
+        original.lit_tys = hd_lit_tys(hd_body_ty(h), ty);
+        let _ = l.ast.hds.try_set(handler.a, original);
+    }
     let mut wrapped = handler;
     wrapped.s1 = add(handler.s0, WRAPPED_SPAN_WIDTH);
     let inner = l.ast.exs.len();
@@ -1667,6 +1677,7 @@ fn catch_raised(inout l.{ast, ctx.names, ctx.types}: L, id: u64, fail: u32, ty: 
     catching.lit_tys = hd_lit_tys(ty, ty);
     catching.move_count = 0;
     let mut outer = handler;
+    outer.kind = X_HANDLE;
     outer.a = l.ast.hds.len();
     l.ast.hds.push(catching);
     let _ = l.ast.exs.try_set(id, outer);
@@ -1986,7 +1997,12 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         let function = handler_symbol(inout l, CLAUSE_PREFIX, at, i);
         handled.push(Handled { perform, clause: found, op: op_index, function, aborts });
     }
-    let removed = lent && !h.has_state && raised == NONE32;
+    // A clause that performs an effect is not expanded either: the rewrite of
+    // that effect's handler must not find it written here. Such a handler goes
+    // even when it aborts, under the `Fail` handler that catches the value.
+    let forwarding = forwards(inout l, id);
+    let unexpanded = lent || forwarding;
+    let removed = unexpanded && !h.has_state && (raised == NONE32 || forwarding);
     if removed && return_reads_body(inout l, from, h) {
         return;
     }
@@ -2056,7 +2072,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         in handled,
         in reached,
         in captures.as_slice(),
-        h.has_state || lent,
+        h.has_state || unexpanded,
     );
     if h.has_state {
         if let Option::Some(state) = captures.try_get(STATE_CAPTURE -% 1) {
@@ -2067,7 +2083,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
     }
     if raised != NONE32 {
         type_raises_under(inout l, h, in reached.as_slice());
-        catch_raised(inout l, id, fail, raised);
+        catch_raised(inout l, id, h, !removed, fail, raised);
     }
     snapshot(inout l.ast, id, in values.as_slice());
 }
