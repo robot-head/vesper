@@ -83,6 +83,7 @@ use self::mirrors::{
     mirror_append,
     mirror_forget,
     mirror_set,
+    mirror_set_tagged,
     next_input,
     put_word_le,
 };
@@ -1069,10 +1070,13 @@ fn unmoved(
     let mut empty = ChunkSeq::new[u8]();
     let mut root_dir = ChunkSeq::new[u8]();
     while book_next(in roots, inout at, inout root_dir, inout empty) {
-        let mut record = ChunkSeq::new[u8]();
-        if !member_root(in settled, in root_dir.as_slice(), inout record) {
+        let Option::Some((record_at, record_end)) = book_span(
+            in settled,
+            in root_dir.as_slice(),
+        ) else {
             return false;
-        }
+        };
+        let record = settled[record_at..record_end];
         let input_at = STATUS_BYTES;
         let input = record[input_at..record.len()];
         let alone = any_value(in loose, in root_dir.as_slice());
@@ -1248,12 +1252,38 @@ fn republish(
     let mut empty = ChunkSeq::new[u8]();
     let mut root_dir = ChunkSeq::new[u8]();
     while book_next(in roots, inout at, inout root_dir, inout empty) {
+        refresh(inout checks.settled, in root_dir.as_slice(), in buffers.as_slice());
+    }
+}
+
+// Only the saved status survives a trivia edit. Read it before replacing
+// the input in the book so neither snapshot needs a temporary copy.
+fn refresh(inout book: ChunkSeq[u8], in root_dir: Slice[u8], in buffers: Slice[u8]) {
+    let Option::Some((first, end)) = book_span(in book.as_slice(), in root_dir) else {
+        return;
+    };
+    if let Option::Some(status) = book[first..end].try_get(0) {
+        mirror_set_tagged(inout book, in root_dir, status, in buffers);
+    } else {
+        mirror_set(inout book, in root_dir, in buffers);
+    }
+}
+
+test {
+    fn test_refreshed_records_keep_only_their_own_status() -> bool {
+        let mut book = ChunkSeq::new[u8]();
+        let root_dir = "/two".as_bytes();
+        mirror_set(inout book, in "/one".as_bytes(), in "unrelated".as_bytes());
+        mirror_set_tagged(inout book, in root_dir, PASSED, in "previous".as_bytes());
+        let next = "current".as_bytes();
+        refresh(inout book, in root_dir, in next);
+        refresh(inout book, in "/absent".as_bytes(), in next);
         let mut record = ChunkSeq::new[u8]();
-        if member_root(in checks.settled.as_slice(), in root_dir.as_slice(), inout record) {
-            record.truncate(STATUS_BYTES);
-            record.extend(in buffers.as_slice());
-            mirror_set(inout checks.settled, in root_dir.as_slice(), in record.as_slice());
-        }
+        let input_at = STATUS_BYTES;
+        !book_has(in book.as_slice(), in "/absent".as_bytes())
+            && member_root(in book.as_slice(), in root_dir, inout record)
+            && record.try_get(0) == Option::Some(PASSED)
+            && record[input_at..record.len()].eq(in next)
     }
 }
 
@@ -2226,10 +2256,8 @@ fn finish(
         return;
     }
     mirror_forget(inout checks.declined, in root_dir);
-    let mut answered = ChunkSeq::new[u8]();
-    answered.push(if clean { PASSED } else { FAILED });
-    answered.extend(in read);
-    mirror_set(inout checks.settled, in root_dir, in answered.as_slice());
+    let status = if clean { PASSED } else { FAILED };
+    mirror_set_tagged(inout checks.settled, in root_dir, status, in read);
     // A file a report names is relative to the directory the check ran in. A
     // loose document's check names no file for that document.
     let alone = is_file_path(in root_dir);
