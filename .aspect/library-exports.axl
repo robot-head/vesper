@@ -4,6 +4,9 @@ load("./lib/native-package.axl", "package_compiler")
 load("./lib/process.axl", "check", "scratch_dir")
 
 _TARGET = "x86_64-unknown-linux-gnu"
+_PARTIAL_PREFIX = ".partial-"
+_RESERVED = "reserved by another build\n"
+_OUTPUTS = [".o", ".json", ".rs"]
 # (library, package, Rust types path, committed binding to compare with or "").
 _LIBRARIES = [
     ("bbr", "vesper-warp-bbr", "crate::port_types", ""),
@@ -29,13 +32,26 @@ def _run(ctx):
         for mode, flags in [("optimized", []), ("unoptimized", ["--no-opt"])]:
             stem = "/" + name + "-" + mode
             path = directory + stem
+            # Force all three outputs to use alternate names. The compiler
+            # must retain those paths across both discovery heap resets.
+            reserved = [_PARTIAL_PREFIX + stem[1:] + ext for ext in _OUTPUTS]
+            for file in reserved:
+                ctx.std.fs.write(work + "/" + file, _RESERVED)
             check(ctx, runner, prefix + [
                 "build", "--lib", "--lib-name", name, "--target", _TARGET,
                 "packages/" + package, "--rust-types", types, "-o", path + ".o",
                 "--interface", path + ".json", "--rust-binding", path + ".rs",
             ] + flags, root)
-            if not ctx.std.fs.metadata(work + stem + ".o").size:
-                fail("Empty object for " + stem)
+            partials = [e.path.rpartition("/")[2] for e in ctx.std.fs.read_dir(work)]
+            if sorted([f for f in partials if f.startswith(_PARTIAL_PREFIX)]) != sorted(reserved):
+                fail("Missing or leaked staging file for " + stem)
+            for file in reserved:
+                if ctx.std.fs.read_to_string(work + "/" + file) != _RESERVED:
+                    fail("Overwrote another build's " + file)
+                ctx.std.fs.remove_file(work + "/" + file)
+            for ext in _OUTPUTS:
+                if not ctx.std.fs.metadata(work + stem + ext).size:
+                    fail("Empty output " + stem + ext)
             interface = json.decode(ctx.std.fs.read_to_string(work + stem + ".json"))
             if interface["library"] != name:
                 fail("Wrong interface for " + stem)
