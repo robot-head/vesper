@@ -332,6 +332,34 @@ theorem uninitialized_path_is_not_a_lawful_lens :
 def pathIndices (p : Path) : List Nat :=
   p.map fun second => if second then 1 else 0
 
+-- Reading a field of a fully initialized local uses the same path as
+-- selecting a component of its product type.
+private theorem read_full_path (root : Ty) (p : Path) :
+    ((Sh.full root).at p).bind Sh.full? = root.at p := by
+  induction p generalizing root with
+  | nil => simp [Sh.at, Sh.full?]
+  | cons head tail ih =>
+    cases head <;> cases root <;> simp [Sh.at, Ty.at, ih]
+
+theorem read_full_local {G : Pcg} {slot : Nat} {root : Ty}
+    (full : G.own[slot]? = some (.full root)) (path : Path) :
+    G.read ⟨.own slot, path⟩ = root.at path := by
+  rw [← read_full_path]
+  simp only [Pcg.read, full]
+  cases (Sh.full root).at path <;> rfl
+
+/-- Recover the common field type and separation from the typing derivation
+of the source swap, without assuming either path is valid. -/
+theorem typed_swap_paths {program : Prog} {G G' : Pcg} {slot : Nat}
+    {p q : Path} {root : Ty}
+    (full : G.own[slot]? = some (.full root))
+    (typed : TyS program G (.swap ⟨.own slot, p⟩ ⟨.own slot, q⟩) G') :
+    ∃ field, root.at p = some field ∧ root.at q = some field ∧ ¬ Ovl p q := by
+  cases typed with
+  | swap _ left right apart =>
+    rw [read_full_local full] at left right
+    exact ⟨_, left, right, apart.resolve_left (fun ne => ne rfl)⟩
+
 /-- A heap graph `h` represents a typed value tree `v` rooted at `addr` when
     every node along the product tree stores `represent` of its subvalue and
     each pair's fields `0` and `1` point to the representations of its children. -/
@@ -460,6 +488,127 @@ theorem dependent_exchange_accurate_and_represented
   exact ⟨i, j, walkP, walkQ, fun ne =>
     represents_swap_preserved p q validP validQ disjoint before rep walkP walkQ ne⟩
 
+section
+open StrongUpdate.Graph (OwnedTree StoreWalk TreeWalk owned_tree_walk_live owned_tree_walk_unique)
+variable {Slot : Type} {h after : StrongUpdate.Graph.Store} {s : Slot} {base i j : Nat}
+
+/-- Swapping two cells moves their outgoing edges with them. The local
+roots and the incoming edges at the two addresses stay in place. -/
+private theorem exchange_tree (tree : OwnedTree Slot h)
+    (li : (∃ n, h i = some n) ∧ tree.parent i ≠ none)
+    (lj : (∃ n, h j = some n) ∧ tree.parent j ≠ none)
+    (left : after i = h j) (right : after j = h i)
+    (other : ∀ k, k ≠ i → k ≠ j → after k = h k) :
+    ∃ next : OwnedTree Slot after, next.root = tree.root := by
+  let f (k : Nat) := if k = i then j else if k = j then i else k
+  have twice (k) : f (f k) = k := by
+    by_cases eq : i = j
+    · subst j
+      by_cases a : k = i <;> simp [f, a]
+    by_cases a : k = i
+    · simp [f, a, Ne.symm eq]
+    by_cases b : k = j <;> simp [f, a, b, Ne.symm eq]
+  have cells (k) : after k = h (f k) := by
+    unfold f
+    split
+    · subst k; exact left
+    split
+    · subst k; exact right
+    exact other k (by assumption) (by assumption)
+  have live (k) (ok : ∃ n, h k = some n) : ∃ n, after k = some n := by
+    rw [cells]
+    unfold f
+    split
+    · exact lj.1
+    split
+    · exact li.1
+    exact ok
+  let move : Sum Slot (Nat × Nat) → Sum Slot (Nat × Nat)
+    | .inl name => .inl name
+    | .inr (addr, key) => .inr (f addr, key)
+  let parent := fun k => (tree.parent k).map move
+  refine ⟨⟨tree.root, parent, ?_, ?_⟩, rfl⟩
+  · intro name k root
+    have entry := tree.root_live name k root
+    exact ⟨live k entry.1, by simp [parent, entry.2, move]⟩
+  · intro k node key child owned hit edge
+    have src : tree.parent (f k) ≠ none := by
+      unfold f
+      split
+      · exact lj.2
+      split
+      · exact li.2
+      exact fun eq => owned (by simp [parent, eq])
+    obtain ⟨childLive, owner⟩ := tree.field_owned _ _ _ _ src ((cells k).symm.trans hit) edge
+    exact ⟨live child childLive, by simp [parent, owner, move, twice]⟩
+
+private theorem extend_walk {root : Slot → Option Nat} {p q : List Nat}
+    (start : TreeWalk root h s p base) (steps : StoreWalk h base q i) :
+    TreeWalk root h s (p ++ q) i := by
+  induction steps generalizing p with
+  | refl => simpa using start
+  | step hit edge _ ih => simpa using ih (.field start hit edge)
+
+private theorem preserve_walk {p : List Nat} (walk : StoreWalk h base p i)
+    (kept : ∀ front k tail addr, p = front ++ k :: tail →
+      StoreWalk h base front addr → after addr = h addr) :
+    StoreWalk after base p i := by
+  induction walk with
+  | refl => exact .refl
+  | @step a b target key n rest hit edge _ ih =>
+    refine .step ((kept [] key rest a rfl .refl).trans hit) edge (ih ?_)
+    intro front k tail addr eq shorter
+    exact kept (key :: front) k tail addr (by simp [eq]) (.step hit edge shorter)
+
+private theorem disjoint_walk (tree : OwnedTree Slot h) (root : tree.root s = some base)
+    {p q : List Nat} (l : StoreWalk h base p i) (r : StoreWalk h base q j)
+    (apart : ¬ q <+: p) (other : ∀ k, k ≠ i → k ≠ j → after k = h k) :
+    StoreWalk after base p i := by
+  apply preserve_walk l
+  intro front k tail addr pieces start
+  have fromRoot := extend_walk (.root root) start
+  apply other
+  · intro eq
+    subst addr
+    have same := (owned_tree_walk_unique tree fromRoot (extend_walk (.root root) l)).2
+    simp only [List.nil_append] at same
+    rw [← same] at pieces
+    have longer := congrArg List.length pieces
+    simp at longer
+  · intro eq
+    subst addr
+    have same := (owned_tree_walk_unique tree fromRoot (extend_walk (.root root) r)).2
+    simp only [List.nil_append] at same
+    exact apart ⟨k :: tail, same ▸ pieces.symm⟩
+
+private theorem index_prefix (p q : Path) : pathIndices p <+: pathIndices q ↔ Pre p q := by
+  induction p generalizing q with
+  | nil => simp [Pre, pathIndices]
+  | cons x p ih =>
+    cases q with
+    | nil => simp [Pre, pathIndices]
+    | cons y q =>
+      cases x <;> cases y <;> simp [Pre, pathIndices] at ih ⊢ <;> exact ih q
+
+/-- After exchanging non-overlapping projections, all roots remain usable.
+Both paths resolve to the same addresses. Their endpoint *values* change. -/
+theorem exchange_paths (tree : OwnedTree Slot h) (root : tree.root s = some base)
+    {p q : Path} (l : StoreWalk h base (pathIndices p) i)
+    (r : StoreWalk h base (pathIndices q) j) (apart : ¬ Ovl p q)
+    (left : after i = h j) (right : after j = h i)
+    (other : ∀ k, k ≠ i → k ≠ j → after k = h k) :
+    ∃ next : OwnedTree Slot after, next.root = tree.root ∧
+      StoreWalk after base (pathIndices p) i ∧ StoreWalk after base (pathIndices q) j := by
+  have li := owned_tree_walk_live tree (extend_walk (.root root) l)
+  have lj := owned_tree_walk_live tree (extend_walk (.root root) r)
+  obtain ⟨next, same⟩ := exchange_tree tree li lj left right other
+  refine ⟨next, same, disjoint_walk tree root l r ?_ other,
+    disjoint_walk tree root r l ?_ (fun k a b => other k b a)⟩
+  · exact fun pre => apart (.inr ((index_prefix q p).mp pre))
+  · exact fun pre => apart (.inl ((index_prefix p q).mp pre))
+
+end
+
 end Vesper.TypedPlaceRefinements
 
 #print axioms Vesper.TypedPlaceRefinements.set_get_initialized
@@ -490,6 +639,8 @@ end Vesper.TypedPlaceRefinements
 #print axioms Vesper.TypedPlaceRefinements.frame_swap_matches_lens
 #print axioms Vesper.TypedPlaceRefinements.own_swap_operational_step
 #print axioms Vesper.TypedPlaceRefinements.swap_two_linear_handles
+#print axioms Vesper.TypedPlaceRefinements.typed_swap_paths
+#print axioms Vesper.TypedPlaceRefinements.exchange_paths
 #print axioms Vesper.TypedPlaceRefinements.represents_root
 #print axioms Vesper.TypedPlaceRefinements.represents_at
 #print axioms Vesper.TypedPlaceRefinements.represents_walk_exists
