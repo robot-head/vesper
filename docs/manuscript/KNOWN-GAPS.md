@@ -608,6 +608,17 @@ accounts for every task and its data in the outstanding requests, ready
 queue and replies. It assumes the request table model and proves no
 eventual delivery.
 
+For the native ready queue, [the batch proofs](../../packages/vesper-pulse/ReadyBatches.lean)
+cover enqueue, marking the pending suffix for cancellation, taking its
+oldest event and clearing an exhausted inbox. For read completions, a
+later poll cannot supply missing bytes to an earlier one. The proof ends
+at the proposed byte copy or error. It assumes representable lengths and
+enough fuel for the extracted loops. To connect a read to the request
+table, it also assumes a live request, its task handle and selection of
+the delivery branch. Derive these facts through mixed start, yield and
+I/O histories, including failed cancellations, and verify the foreign
+copy and the actual storage used by each driver.
+
 **Cancellation and escrow.** `ContinuationFissionWorkers` models suspension
 admission and escrow custody. `DecisionCorrespondence.Suspension.all_choices`
 uses the extracted reaper conflict test in a model of the scan. It assumes

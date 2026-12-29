@@ -14,6 +14,7 @@ load("./model-audit.axl", "audit_artifacts")
 load("./lib/lexer-loop.axl", "LEXER_BYTE_TABLE", "LOOP_INPUTS", "LOOP_REPORTS", "lexer_loop")
 load("./lib/string-view.axl", "SLICE_SOURCES", "string_view", "test_string_view")
 load("./lib/parked-stack.axl", "PARK_INPUTS", "parked_stack", "test_parked_stack")
+load("./lib/ready-batches.axl", "BATCH_INPUT", "BATCH_PARTIALS", "BATCH_TOTALITY", "ready_batches", "test_ready_batches")
 load("./lib/unwind-rows.axl", "ROW_INPUTS", "test_unwind_rows", "unwind_rows")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
@@ -553,7 +554,10 @@ _DECISION_FAMILIES = {
     "LiteralTokens": "packages/vesper-lean-extract/proofs/LiteralTokens.lean",
     "InferenceCorrespondence": "packages/vesper-sundance/InferenceCorrespondence.lean",
 }
+_QUEUE_PROOF = "QueueCorrespondence"
+_QUEUE_SOURCE = "packages/vesper-pulse/"
 _HELPERS = {
+    _QUEUE_PROOF: [_QUEUE_SOURCE + "ReadyBatches.lean"],
     _READER_PROOF: [_READER_SOURCE + "ParkedStack.lean", _READER_SOURCE + "CfiRows.lean"],
     _DECISION_PROOF: [path for name, path in _DECISION_FAMILIES.items() if name != _DECISION_PROOF],
     "CutCorrespondence": [
@@ -629,9 +633,8 @@ _TASK_EXIT = "Vesper.TaskExit."
 _SCHEDULED_HANDLERS = "Vesper.ScheduledHandlers."
 _GENERAL_GRADES = "Vesper.HandlerGrades.General."
 _EXIT_CODE_BITS = 64
-_QUEUE_PROOF = "QueueCorrespondence"
 _QUEUE = "Vesper." + _QUEUE_PROOF + "."
-_QUEUE_SOURCE = "packages/vesper-pulse/"
+_BATCH = _QUEUE + "Batches."
 _URING_SOURCE = _QUEUE_SOURCE + "src-linux/lib.ves"
 # The request table of the io_uring driver, in the order the proof reads it.
 _URING_BODIES = [
@@ -2995,9 +2998,14 @@ def _queue_sources(ctx, root):
     parts.append("def " + _QUEUE + "requestWords : List (List String) := " + json.encode(bodies))
     return "\n".join(parts)
 
+_QUEUE_PARTIALS = sorted(_QUEUE_EDGES.keys() + _QUEUE_POP_EDGES.keys() + BATCH_PARTIALS)
+_QUEUE_TOTALITY = BATCH_TOTALITY + [_QUEUE_CANCEL + ": fuel", _QUEUE_POP + ": fuel"]
+
+def _queue_proof_report(report, generated):
+    return _proof_report(report, generated, _QUEUE_PARTIALS, _QUEUE_TOTALITY)
+
 def _queue_module(report, generated):
-    proof = _proof_report(report, generated, sorted(_queue_successors().keys()),
-                          [_QUEUE_CANCEL + ": fuel", _QUEUE_POP + ": fuel"])
+    proof = _queue_proof_report(report, generated)
     for bad in [
         generated.replace("def «" + _QUEUE_WRITE + "»", "def «other»"),
         generated.replace("(«" + _QUEUE_NEXT + "» ", "(«" + _QUEUE_DONE + "» "),
@@ -13183,6 +13191,13 @@ def _reader_source(abi, stack):
     _require(imported and only_docs, "Unexpected stack reader import")
     return abi + body
 
+def _queue_input(ctx, root, artifacts, source):
+    read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
+    batches = ready_batches(read(_RUNTIME_SOURCE), _declaration_piece)
+    path = _QUEUE_MODULE + ".ves"
+    ctx.std.fs.write(artifacts + "/" + path, read(source).rstrip() + "\n\n" + batches)
+    return path
+
 def _reader_input(ctx, root, artifacts, source):
     read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
     abi = read(source)
@@ -13227,6 +13242,9 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         directory = artifacts
     elif spec.module == _DECISION_MODULE:
         source = _decision_input(ctx, root, artifacts, source)
+        directory = artifacts
+    elif spec.module == _QUEUE_MODULE:
+        source = _queue_input(ctx, root, artifacts, source)
         directory = artifacts
     elif spec.module == _READER_EXTRACTION:
         source = _reader_input(ctx, root, artifacts, source)
@@ -14062,6 +14080,7 @@ def _report_controls():
     _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report, fused = _SPEC_FUSED)
     _report_checks(_DECISION_PARTIALS, _DECISION_TOTALITY, _decision_proof_report, fused = _DECISION_FUSED)
     _report_checks(_READER_PARTIALS, _READER_TOTALITY, _reader_proof_report)
+    _report_checks(_QUEUE_PARTIALS, _QUEUE_TOTALITY, _queue_proof_report)
     _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
@@ -14200,6 +14219,7 @@ def _test(ctx):
     read = lambda path: ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + path)
     test_parked_stack(read, read(_FIBER_SOURCE), read(_WINDOWS_STACK), read(_STACK_SOURCE), read(_FIBER_SYS))
     test_unwind_rows(read, _declaration_piece)
+    test_ready_batches(read(_RUNTIME_SOURCE), _declaration_piece)
     _test_outline()
     _report_controls()
     # Catch dependencies filed under a different module before extraction.
@@ -20979,6 +20999,69 @@ _DEPENDENCIES = {
         _QUEUE + "fifo_balance": [_QUEUE + "fifo", _QUEUE + "reference", _QUEUE + "delivered", _QUEUE + "enqueued"],
         _QUEUE + "scheduled_balance": [_QUEUE + "ready_history", _QUEUE + "fifo_balance", _QUEUE + "drive_balance", _QUEUE + "Models"],
         _QUEUE + "unique_delivery": [_QUEUE + "scheduled_balance", _QUEUE + "Holding"],
+        _BATCH + "queue_error": ["Vesper.queued_completion"],
+        _BATCH + "batch_check": ["Vesper.queued_completion", _BATCH + "wraps_iff", _BATCH + "shifted", _BATCH + "denied"],
+        _BATCH + "push_rest": [_BATCH + "publish", _BATCH + "hold"],
+        _BATCH + "loop_stop": [_BATCH + "loop", "Vesper.$block_enqueue_3$fuel"],
+        _BATCH + "loop_step": [_BATCH + "loop", "Vesper.$block_enqueue_2$fuel", _BATCH + "eventAt", _BATCH + "hold"],
+        _BATCH + "enqueue_suffix": [_BATCH + "loop_step", _BATCH + "loop_stop", _BATCH + "push_rest"],
+        _BATCH + "enqueue_exact": ["Vesper.enqueue$fuel", _BATCH + "enqueue_suffix", _BATCH + "appendBatch"],
+        _BATCH + "read_prefix": [_BATCH + "copying", "Vesper.$block_read_payload_20$fuel"],
+        _BATCH + "read_exact": ["Vesper.read_payload$fuel", _BATCH + "read_prefix", _BATCH + "wraps_iff"],
+        _BATCH + "isolated_read": [
+            _BATCH + "read_exact",
+            _BATCH + "eventAt",
+            _BATCH + "stable_slice",
+            _BATCH + "batch_check",
+            _BATCH + "queue_error",
+            _BATCH + "fromBatch",
+        ],
+        _BATCH + "cancel_suffix": [
+            _BATCH + "sweep",
+            "Vesper.$block_cancel_ready_3$fuel",
+            _BATCH + "withRows",
+            _BATCH + "cancelled",
+        ],
+        _BATCH + "cancel_exact": ["Vesper.cancel_ready$fuel", _BATCH + "cancel_suffix"],
+        _BATCH + "enqueue_pending": [_BATCH + "Pending", _BATCH + "appendBatch", _BATCH + "publish"],
+        _BATCH + "cancel_pending": [_BATCH + "cancel_exact", _BATCH + "Pending", _BATCH + "cancelled"],
+        _BATCH + "pop_pending": [_BATCH + "Pending", "Vesper.ready_is_empty", "Vesper.pop_ready", "Vesper.compact"],
+        _BATCH + "compact_empty": [_BATCH + "Pending", _BATCH + "cleared", "Vesper.pop_ready", "Vesper.compact"],
+        _BATCH + "event_key": [_BATCH + "Ticket.event", _BATCH + "eventAt", _BATCH + "io"],
+        _BATCH + "tracked_empty": [_BATCH + "Tracked", _BATCH + "cleared"],
+        _BATCH + "tracked_enqueue": [
+            _BATCH + "Tracked",
+            _BATCH + "enqueue_exact",
+            _BATCH + "enqueue_pending",
+            _BATCH + "arrived",
+        ],
+        _BATCH + "tracked_cancel": [_BATCH + "cancel_pending", _BATCH + "Tracked", _BATCH + "Ticket.mark"],
+        _BATCH + "tracked_pop": [_BATCH + "pop_pending", _BATCH + "Tracked", _BATCH + "Ticket.stored"],
+        _BATCH + "ticket_payload": [
+            _BATCH + "isolated_read",
+            _BATCH + "read_exact",
+            _BATCH + "Ticket.event",
+            _BATCH + "Ticket.stored",
+        ],
+        _BATCH + "poll_failure": [_BATCH + "pollResult", _BATCH + "tracked_enqueue", _BATCH + "Tracked"],
+        _BATCH + "poll_success": [_BATCH + "pollResult", _BATCH + "tracked_enqueue", _BATCH + "tracked_pop"],
+        _BATCH + "poll_empty": [_BATCH + "pollResult", _BATCH + "tracked_enqueue", _BATCH + "compact_empty"],
+        _BATCH + "report_exact": [_BATCH + "report", _BATCH + "fromBatch", _BATCH + "result"],
+        _BATCH + "matched_request": [
+            _QUEUE + "terminal_owner",
+            _QUEUE + "production_take",
+            _QUEUE + "take_iff",
+            _QUEUE + "take_owned",
+            _QUEUE + "issue",
+        ],
+        _BATCH + "delivered_once": [
+            _BATCH + "event_key",
+            _BATCH + "matched_request",
+            _BATCH + "ticket_payload",
+            _BATCH + "report_exact",
+            _BATCH + "poll_success",
+            _QUEUE + "issue",
+        ],
         _QUEUE + "start_tracking": [_QUEUE + "Tracks"],
         _QUEUE + "free_disjoint": [_QUEUE + "Tracks.vacant", _QUEUE + "Tracks.present"],
         _QUEUE + "remove_slot": [_QUEUE + "free_disjoint", _QUEUE + "Slab.remove"],
@@ -26677,7 +26760,7 @@ def _bootstrap_sources(ctx, root):
         if spec.module == _READER_EXTRACTION:
             sources += [_READER_STACK, _FIBER_SOURCE, _WINDOWS_STACK, _STACK_SOURCE, _FIBER_SYS] + PARK_INPUTS + ROW_INPUTS
         if name == _QUEUE_PROOF:
-            sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE,
+            sources += [_URING_SOURCE, "lean/FiberLease.lean", _RUNTIME_SOURCE, _ESCROW_SOURCE, BATCH_INPUT,
                                                _FIBER_SOURCE, _SWITCH_SOURCE, _STACK_SOURCE]
         if spec.source == FISSION_SOURCE:
             sources += FISSION_DRIVER_INPUTS + [FISSION_VIEWS, "lean/FiberLease.lean", _ESCROW_SOURCE, _RUNTIME_SOURCE]

@@ -60,6 +60,22 @@ Check that the transaction closes on every exit. Each error recycles the payload
 
 For the scheduler, check both multiplicity and identity. `scheduled_balance` counts even two admitted reads with equal data. After a cancellation, a matching completion and a repeated completion for the same ID, the first completion transfers one holding to the queue and the repeat transfers none. `unique_delivery` assumes a key unique across admissions. A worker that yields again can appear in several admissions, so its worker ID alone need not qualify.
 
+The [native queue projection](../../.aspect/lib/ready-batches.axl) extracts
+the completion, event and inbox operations from `runtime.ves`. In
+[the regression case](../../tests/executable/pulse-native/src/main.ves),
+one poll returns an item claiming two bytes, supplies only one and reports
+a driver error. A second poll adds another task's byte. The first read
+must still fail with `EIO`. The second task must receive its own byte.
+The `read-crosses-poll` mutation removes the length check at enqueue.
+
+[The batch proofs](../../packages/vesper-pulse/ReadyBatches.lean) separate
+three questions. `poll_failure` preserves the events returned alongside a
+driver error. `isolated_read` checks the byte range against the original
+batch for any preceding and following bytes. `delivered_once` assumes
+that a selected read belongs to an outstanding request with the same task
+handle. It derives the reply and rules out a second transfer for that
+request ID. A task handle and a request ID serve different purposes.
+
 The Appendix A.1 citations under `DecisionCorrespondence` share one extraction. To find a proof, use the subject of the claim.
 
 | Subject | Proof source |

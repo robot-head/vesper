@@ -1789,7 +1789,7 @@ abbrev Reply (α σ β : Type) := Option (NativeEvent α σ β)
 
 -- Observe each scheduler answer with the scope state at that time.
 -- Terminal reports can arrive before, between or after any two answers.
-def observe (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+def observe (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
     (view : (σ → Bool) → NativeEvent α σ β → Notice) (i : Nat) :
     List (Reply α σ β) → List Notice
   | [] => (done i).map Notice.terminal
@@ -1802,7 +1802,7 @@ def resumeView (lookup : σ → Bool) (v : NativeEvent α σ β) : Notice :=
   .resume ⟨v.2.2,v.1.cancelled lookup,v.2.1.point⟩
 
 theorem answers_agree (select : β → Bool) (scope : Nat → σ → Bool)
-    (done : Nat → List Completion) (tags : Operation → UInt32) (i : Nat)
+    (done : Nat → List FiberLease.Worker.Completion) (tags : Operation → UInt32) (i : Nat)
     (rs : List (Reply α σ β))
     (ok : ∀ v, some v ∈ rs → ∀ lookup : σ → Bool,
       ∃ d, parseDispatch dispatchSource = some d ∧
@@ -1822,14 +1822,14 @@ theorem answers_agree (select : β → Bool) (scope : Nat → σ → Bool)
       cases parsed
       simp only [eq]
 
-theorem terminals_keep (b : Bool) (cs : List Completion) (ns : List Notice) :
+theorem terminals_keep (b : Bool) (cs : List FiberLease.Worker.Completion) (ns : List Notice) :
     active b (cs.map Notice.terminal ++ ns) = active b ns := by
   induction cs with
   | nil => rfl
   | cons c cs ih => simp only [List.map_cons, List.cons_append, active, ih]
 
 theorem answers_live (select : β → Bool) (scope : Nat → σ → Bool)
-    (done : Nat → List Completion) (i : Nat) (rs : List (Reply α σ β)) :
+    (done : Nat → List FiberLease.Worker.Completion) (i : Nat) (rs : List (Reply α σ β)) :
     active true (observe select scope done resumeView i rs) := by
   induction rs generalizing i with
   | nil => simpa [observe, active] using terminals_keep true (done i) []
@@ -1845,7 +1845,7 @@ theorem scheduled_exit (tags : Operation → UInt32)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
-      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
         (epoch n : Nat) (status : UInt64) (typed : Bool),
       ∃ d h c p, parseDispatch dispatchSource = some d ∧ parseHandler taskBodies = some h ∧
         parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
@@ -2095,7 +2095,7 @@ theorem scheduled_return (tags : Operation → UInt32)
     (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags Table.initial inputs).1) :
     ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
         (drive tags Table.initial inputs).1 = some (answers,final) ∧
-      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
         (epoch n : Nat) (typed : Bool) (req : Request) (entry : Unit → UInt64 × ExitWords),
       req.valid →
       ∃ path w d h c p, parseReturn returnBodies = some path ∧
@@ -2368,7 +2368,7 @@ theorem issued_cps (tags : Operation → UInt32) (inputs : List (QueueCorrespond
       QueueCorrespondence.run rest ⟨scheduler_new, ⟨#[], []⟩⟩ (drive tags Table.initial inputs).1 =
         some (answers, final) ∧
       parseDispatch dispatchSource = some d ∧ parseCleanup taskSource finishSource = some c ∧
-      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List FiberLease.Worker.Completion)
         (env : Slots Env Cap) (handler : Slots HEnv HCap) (f : Slots State Frame)
         (h : GenHandler HEnv State Val Arg Res) (u : HEnv) (label : CancelPoint → Nat)
         (e : Env) (s : State) (p waiting : GenProgram Env Val Arg Res),
