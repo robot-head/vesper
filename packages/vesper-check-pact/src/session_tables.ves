@@ -353,6 +353,96 @@ fn cmp_entry(in names: Names, pkg_a: u64, sym_a: u32, pkg_b: u64, sym_b: u32) ->
     cmp_sym_ascii(in names, sym_a, sym_b)
 }
 
+// Keep the original slot for data carried beside the name. Equal keys
+// must keep declaration order because the sorted positions are Pact IDs.
+copy struct TableEntry {
+    pkg: u64,
+    name: u32,
+    slot: u64,
+}
+
+const AFTER: u8 = 2;
+
+fn sort_entries(in names: Names, inout entries: ChunkSeq[TableEntry]) {
+    let count = entries.len();
+    if count < 2 {
+        return;
+    }
+    let blank = TableEntry { pkg: 0, name: 0, slot: 0 };
+    // Adjacent declarations are often already ordered. Merge these runs
+    // directly and leave an ordered table in place.
+    let mut ends = ChunkSeq::new[u64]();
+    let mut previous = entries.try_get(0).unwrap_or(blank);
+    for i in 1..count {
+        let current = entries.try_get(i).unwrap_or(blank);
+        if cmp_entry(in names, previous.pkg, previous.name, current.pkg, current.name) == AFTER {
+            ends.push(i);
+        }
+        previous = current;
+    }
+    if ends.is_empty() {
+        return;
+    }
+    ends.push(count);
+    let mut merged = ChunkSeq::with_capacity[TableEntry](count);
+    let mut width: u64 = 1;
+    while width < ends.len() {
+        merged.clear();
+        let mut start: u64 = 0;
+        let mut run: u64 = 0;
+        while run < ends.len() {
+            let mid = ends.try_get(run +% width -% 1).unwrap_or(count);
+            run = run +% width +% width;
+            let end = ends.try_get(run -% 1).unwrap_or(count);
+            let mut left = start;
+            let mut right = mid;
+            while left < mid && right < end {
+                let a = entries.try_get(left).unwrap_or(blank);
+                let b = entries.try_get(right).unwrap_or(blank);
+                if cmp_entry(in names, a.pkg, a.name, b.pkg, b.name) == AFTER {
+                    merged.push(b);
+                    right = inc(right);
+                } else {
+                    merged.push(a);
+                    left = inc(left);
+                }
+            }
+            let rows = entries.as_slice();
+            merged.extend(in rows[left..mid]);
+            merged.extend(in rows[right..end]);
+            start = end;
+        }
+        swap(inout merged, inout entries);
+        width = width +% width;
+    }
+}
+
+test {
+    fn test_stable_table_order() -> bool {
+        let mut names = @vesper/check-data::names::names_new();
+        let z = names.intern(in "z".as_bytes());
+        let a = names.intern(in "a".as_bytes());
+        let mut entries = ChunkSeq::new[TableEntry]();
+        sort_entries(in names, inout entries);
+        entries.push(TableEntry { pkg: 1, name: a, slot: 0 });
+        entries.push(TableEntry { pkg: 0, name: z, slot: 1 });
+        entries.push(TableEntry { pkg: 0, name: a, slot: 2 });
+        entries.push(TableEntry { pkg: 1, name: a, slot: 3 });
+        entries.push(TableEntry { pkg: 0, name: z, slot: 4 });
+        sort_entries(in names, inout entries);
+        let mut slots = ChunkSeq::new[u64]();
+        for entry in entries.as_slice() {
+            slots.push(entry.slot);
+        }
+        slots.len() == 5
+            && slots.try_get(0) == Option::Some(2)
+            && slots.try_get(1) == Option::Some(1)
+            && slots.try_get(2) == Option::Some(4)
+            && slots.try_get(3) == Option::Some(0)
+            && slots.try_get(4) == Option::Some(3)
+    }
+}
+
 fn local_item_span(in decls: Decls, is_adt: bool, name: u32) -> (u64, u64) {
     for i in 0..decls.items.len() {
         let item = decls.item(i);
@@ -602,59 +692,21 @@ pub fn build_tables(
     }
 
     // 2. Collect and sort `effects`.
-    let mut ef_order: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](meta.eff_name.len());
-    ef_order.resize(meta.eff_name.len(), 0);
+    let mut effects = ChunkSeq::with_capacity[TableEntry](meta.eff_name.len());
     for i in 0..meta.eff_name.len() {
-        let _ = ef_order.try_set(i, n32(i));
+        let pkg = if is_eff_local(in meta, i) {
+            tables.local_pkg
+        } else {
+            tables.builtin_pkg
+        };
+        effects.push(TableEntry { pkg, name: u32_at(in meta.eff_name, i), slot: i });
     }
-    for i in 1..ef_order.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            let prev_entry = w(u32_at(in ef_order, prev));
-            let cur_entry = w(u32_at(in ef_order, j));
-            let prev_pkg = if is_eff_local(in meta, prev_entry) {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            };
-            let cur_pkg = if is_eff_local(in meta, cur_entry) {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            };
-            if cmp_entry(
-                in ctx.names,
-                prev_pkg,
-                u32_at(in meta.eff_name, prev_entry),
-                cur_pkg,
-                u32_at(in meta.eff_name, cur_entry),
-            )
-                != 2
-            {
-                break;
-            }
-            let prev_slot = u32_at(in ef_order, prev);
-            let cur_slot = u32_at(in ef_order, j);
-            let _ = ef_order.try_set(prev, cur_slot);
-            let _ = ef_order.try_set(j, prev_slot);
-            j = prev;
-        }
-    }
-    for i in 0..ef_order.len() {
-        let eff_idx = w(u32_at(in ef_order, i));
+    sort_entries(in ctx.names, inout effects);
+    for entry in effects.as_slice() {
+        let eff_idx = entry.slot;
         let is_local = is_eff_local(in meta, eff_idx);
-        let eff_name = u32_at(in meta.eff_name, eff_idx);
-        tables.ef_pkg.push(
-            if is_local {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            }
-        );
+        let eff_name = entry.name;
+        tables.ef_pkg.push(entry.pkg);
         tables.ef_name.push(eff_name);
         if is_local {
             let (span_start, span_end) = local_item_span(in decls, false, eff_name);
@@ -813,39 +865,20 @@ pub fn build_tables(
         }
     }
 
-    for i in 1..type_count {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            let prev_entry = candidates.try_get(prev).unwrap_or(blank);
-            let cur_entry = candidates.try_get(j).unwrap_or(blank);
-            if cmp_entry(
-                in ctx.names,
-                prev_entry.pkg,
-                prev_entry.name,
-                cur_entry.pkg,
-                cur_entry.name,
-            )
-                != 2
-            {
-                break;
-            }
-
-            let _ = candidates.try_set(prev, cur_entry);
-            let _ = candidates.try_set(j, prev_entry);
-            j = prev;
-        }
+    let mut types = ChunkSeq::with_capacity[TableEntry](type_count);
+    for i in 0..type_count {
+        let ty = candidates.try_get(i).unwrap_or(blank);
+        types.push(TableEntry { pkg: ty.pkg, name: ty.name, slot: i });
     }
+    sort_entries(in ctx.names, inout types);
 
     for _ in 0..TUPLE_ARITY_LIMIT {
         tables.tuple_ctor_ids.push(0);
     }
 
     for ctor_id in 0..type_count {
-        let candidate = candidates.try_get(ctor_id).unwrap_or(blank);
+        let entry = types.try_get(ctor_id).unwrap_or(TableEntry { pkg: 0, name: 0, slot: 0 });
+        let candidate = candidates.try_get(entry.slot).unwrap_or(blank);
         let origin = candidate.origin;
         let tag = candidate.tag;
         let pkg = candidate.pkg;
@@ -965,26 +998,19 @@ fn is_eff_local(in meta: SessionMeta, i: u64) -> bool {
 }
 
 fn sort_u32_pairs(in names: Names, inout syms: ChunkSeq[u32], inout vals: ChunkSeq[u32]) {
-    for i in 1..syms.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            if cmp_sym_ascii(in names, u32_at(in syms, prev), u32_at(in syms, j)) != 2 {
-                break;
-            }
-            let prev_sym = u32_at(in syms, prev);
-            let cur_sym = u32_at(in syms, j);
-            let _ = syms.try_set(prev, cur_sym);
-            let _ = syms.try_set(j, prev_sym);
-            let prev_val = u32_at(in vals, prev);
-            let cur_val = u32_at(in vals, j);
-            let _ = vals.try_set(prev, cur_val);
-            let _ = vals.try_set(j, prev_val);
-            j = prev;
-        }
+    if syms.len() < 2 {
+        return;
+    }
+    let mut entries = ChunkSeq::with_capacity[TableEntry](syms.len());
+    for i in 0..syms.len() {
+        entries.push(TableEntry { pkg: 0, name: u32_at(in syms, i), slot: w(u32_at(in vals, i)) });
+    }
+    sort_entries(in names, inout entries);
+    syms.clear();
+    vals.clear();
+    for entry in entries.as_slice() {
+        syms.push(entry.name);
+        vals.push(n32(entry.slot));
     }
 }
 
