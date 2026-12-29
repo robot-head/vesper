@@ -1302,6 +1302,18 @@ fn threaded_effect(
     }
 }
 
+// Whether the row `row_id` names `effect` without a label.
+pub fn performs(in l: L, row_id: u32, effect: u32) -> bool {
+    let row = l.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        if eff.name == effect && eff.label == 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // How many expressions of the program's functions name `name`, not counting
 // a parameter or local of the same name.
 pub fn times_named(in l: L, name: u32) -> u64 {
@@ -1957,11 +1969,169 @@ fn specialize_named(inout l: L, id: u64, k: u64, named: u32, in locals: ChunkSeq
     call_with_captures(inout l.ast, id, k, in none.as_slice(), false, name);
 }
 
+// Whether the call at `id`, one of `nodes`, is in a handled body of an effect
+// the row of the generic function `callee` names beside a row variable. Such a
+// callee cannot expand there, so it has to be taken into a handler of its own.
+fn under_its_handler(in l: L, in nodes: ChunkSeq[u64], id: u64, in locals: ChunkSeq[u32]) -> bool {
+    let callee = direct_callee(in l, l.ast.ex(id), in locals);
+    if callee == NONE64 {
+        return false;
+    }
+    let f = l.ast.function(callee);
+    if f.generic_count == 0 || l.ctx.types.row(f.effects).tail == 0 {
+        return false;
+    }
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_HANDLE {
+            continue;
+        }
+        let h = l.ast.handler(node.a);
+        if performs(in l, f.effects, h.eff_name) && has_node(in nodes_of(in l, h.body), id) {
+            return true;
+        }
+    }
+    false
+}
+
+// A call, in a handled body of function `fi`, that passes parameter `k` on to
+// a function performing the handled effect, the argument it is there and the
+// handled effect; the only use of the parameter. Else NONE.
+fn forwarded_under_handler(in l: L, fi: u64, k: u64) -> (u64, u64, u32) {
+    let none = (NONE64, NONE64, NONE32);
+    let f = l.ast.function(fi);
+    if !f.has_body || f.constant || f.body == NONE64 || times_named(in l, f.name) != 1 {
+        return none;
+    }
+    let held = l.ast.param(add(f.param_start, k)).name;
+    let locals = bound_names(in l, f);
+    let nodes = nodes_of(in l, f.body);
+    let mut uses: u64 = 0;
+    for n in 0..nodes.len() {
+        // A closure left in a function that is taken over is not built in.
+        if l.ast.ex(u64_at(in nodes, n)).kind == X_CLOSURE {
+            return none;
+        }
+        if names_param(in l, u64_at(in nodes, n), held) {
+            uses = inc(uses);
+        }
+    }
+    if uses != 1 {
+        return none;
+    }
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind != X_HANDLE {
+            continue;
+        }
+        let h = l.ast.handler(node.a);
+        let body = nodes_of(in l, h.body);
+        for c in 0..body.len() {
+            let id = u64_at(in body, c);
+            let call = l.ast.ex(id);
+            if call.kind != X_CALL {
+                continue;
+            }
+            let callee = direct_callee(in l, call, in locals);
+            if callee == NONE64 || !performs(in l, l.ast.function(callee).effects, h.eff_name) {
+                continue;
+            }
+            for j in 0..call.n {
+                if function_param(in l, callee, j)
+                    && names_param(in l, call_arg_value(in l, call, j), held)
+                {
+                    return (id, j, h.eff_name);
+                }
+            }
+        }
+    }
+    none
+}
+
+// Moves the closure literal at `value`, argument `k` of the call at `id`, into
+// its callee when the callee only passes it on, under a handler, to a function
+// that takes it into a handler of its own: the callee is expanded nowhere else,
+// and no function value is left for the expanded one to call.
+fn pass_on(
+    inout l: L,
+    from: FnR,
+    id: u64,
+    k: u64,
+    value: u64,
+    lent: bool,
+    in locals: ChunkSeq[u32],
+) -> bool {
+    let callee = direct_callee(in l, l.ast.ex(id), in locals);
+    if callee == NONE64 {
+        return false;
+    }
+    let (inner, at, around_effect) = forwarded_under_handler(in l, callee, k);
+    let literal = l.ast.ex(value);
+    if inner == NONE64 || !closure_written_names(inout l, literal).is_empty() {
+        return false;
+    }
+    let f = l.ast.function(callee);
+    let bound = bound_names(in l, f);
+    let taker = direct_callee(in l, l.ast.ex(inner), in bound);
+    let threaded = threaded_effect(inout l, taker, at, literal.c, in locals, true);
+    if threaded == NONE32 {
+        return false;
+    }
+    let mut captures = ChunkSeq::new[Capture]();
+    if !closure_captures_of(inout l, from, value, lent, in locals, inout captures) {
+        return false;
+    }
+    let ty = l.ctx.world.expr_type(literal.s0, literal.s1);
+    let mut target = Target {
+        literal: value,
+        ty,
+        lifted: lifted_name(inout l, literal),
+        captures,
+        made: ChunkSeq::new[Made](),
+    };
+    // The copy performs what the literal does, apart from what its own handler
+    // and the one it passes the literal to take.
+    let performed = performed_row(inout l, l.ctx.types.node(ty).r2, literal.c, in locals);
+    let none = l.ctx.types.mk_row(in ChunkSeq::new[EffNode](), in ChunkSeq::new[u32](), 0);
+    let left = row_handling(inout l, none, performed, around_effect);
+    let effects = row_handling(inout l, f.effects, left, threaded);
+    let name = taken_over(inout l, callee, k, in target, effects);
+    // Moved into the copy, the literal reads its captures by the names the copy
+    // takes them as.
+    for i in 0..target.captures.len() {
+        if let Option::Some(capture) = target.captures.try_get(i) {
+            rename_uses(inout l, literal.c, capture.name, capture.passed);
+        }
+    }
+    pass_literal(inout l.ast, inner, at, value);
+    call_with_captures(inout l.ast, id, k, in target.captures.as_slice(), false, name);
+    // The literal is lifted from a function without the copy's type
+    // parameters: it is written in `from`, which has none.
+    let mut taken = l.ast.function(l.ast.fn_index(name));
+    taken.generic_start = from.generic_start;
+    taken.generic_count = from.generic_count;
+    let inside = bound_names(in l, taken);
+    let closures = ChunkSeq::new[NamedClosure]();
+    specialize_argument(inout l, taken, inner, at, in inside, in closures.as_slice(), true);
+    true
+}
+
+// The name of the function the closure literal `literal` is lifted to.
+fn lifted_name(inout l.{ctx.names}: L, literal: Ex) -> u32 {
+    let mut lifted = ChunkSeq::new[u8]();
+    lifted.extend(in LIFTED_PREFIX.as_bytes());
+    push_decimal(inout lifted, literal.s0);
+    lifted.push(95);
+    push_decimal(inout lifted, literal.s1);
+    intern_text(inout l, in lifted)
+}
+
 // Builds the closure passed as argument `k` of the call at `id`, in function
 // `from`, into its callee, when the callee cannot expand it.
 //
 // `closures` are those the `let`s of `from` bind before any call is rewritten.
-// Rewriting binds no more, so another name holds none.
+// Rewriting binds no more, so another name holds none. `passed_on` marks a
+// literal `pass_on` moved into a wrapper, which its handler has to take.
 fn specialize_argument(
     inout l: L,
     from: FnR,
@@ -1969,6 +2139,7 @@ fn specialize_argument(
     k: u64,
     in locals: ChunkSeq[u32],
     in closures: Slice[NamedClosure],
+    passed_on: bool,
 ) {
     resolve_alias(inout l, from, id, in locals);
     let node = l.ast.ex(id);
@@ -2000,7 +2171,16 @@ fn specialize_argument(
     let f = l.ast.function(callee);
     let param = l.ast.param(add(f.param_start, k));
     let lent = param.pass == TyPass::In && lent_function_type(in l.ctx.types, param.ty);
-    let chained = inside_wrapper(in l, in nodes_of(in l, from.body), id, in locals);
+    if statement.block == NONE64
+        && (lent || param.pass == TyPass::Inout)
+        && pass_on(inout l, from, id, k, value, lent, in locals)
+    {
+        return;
+    }
+    let around = nodes_of(in l, from.body);
+    let chained = passed_on
+        || inside_wrapper(in l, in around, id, in locals)
+        || under_its_handler(in l, in around, id, in locals);
     let threaded = threaded_effect(inout l, callee, k, literal.c, in locals, chained);
     // A closure written as the argument of an `inout` parameter is called
     // nowhere else, so it may be taken as a `sink` one while it writes nothing.
@@ -2015,12 +2195,7 @@ fn specialize_argument(
     if ty == NONE32 || l.ctx.types.kind(ty) != TyKind::Fn {
         return;
     }
-    let mut lifted = ChunkSeq::new[u8]();
-    lifted.extend(in LIFTED_PREFIX.as_bytes());
-    push_decimal(inout lifted, literal.s0);
-    lifted.push(95);
-    push_decimal(inout lifted, literal.s1);
-    let lifted_sym = intern_text(inout l, in lifted);
+    let lifted_sym = lifted_name(inout l, literal);
     let mut captures = ChunkSeq::new[Capture]();
     if !closure_captures_of(inout l, from, value, lent, in locals, inout captures) {
         return;
@@ -2574,7 +2749,7 @@ pub fn specialize_closures(inout l: L) {
             let mut k = node.n;
             while k > 0 {
                 k = k -% 1;
-                specialize_argument(inout l, f, id, k, in locals, in closures.as_slice());
+                specialize_argument(inout l, f, id, k, in locals, in closures.as_slice(), false);
             }
         }
     }
