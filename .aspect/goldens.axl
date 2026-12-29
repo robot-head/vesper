@@ -10,7 +10,9 @@ each entry in `mutants.json` it edits one source, checks that the named
 tests fail and restores the original. Replays and edits run in scratch copies of
 the working tree, one for each worker, so they run side by side and the
 repository itself is never edited. An entry with an `arch` edits a source that only that
-architecture builds, and is skipped elsewhere.
+architecture builds, and is skipped elsewhere. An entry with `needs` edits code that only runs on a
+host with that feature (`huge-pages`, `protection-keys`), or only on one without protection keys
+(`no-protection-keys`), and is skipped on other hosts, where nothing could catch it.
 
 A build, replay or mutant run that does not finish in half an hour is killed and
 fails the task: a mutant that hangs a replay gives no verdict.
@@ -38,6 +40,16 @@ _GOLDEN_DIRECTORY = "/data/"
 _MUTANTS = "/mutants.json"
 # The key of a mutant that edits a source of one architecture.
 _MUTANT_ARCH = "arch"
+# The key of a mutant that only some hosts run the edited code of, and its values.
+_MUTANT_NEEDS = "needs"
+_NEEDS_HUGE_PAGES = "huge-pages"
+_NEEDS_PROTECTION_KEYS = "protection-keys"
+_NEEDS_NO_PROTECTION_KEYS = "no-protection-keys"
+_MEMINFO = "/proc/meminfo"
+_HUGE_PAGES_FIELD = "HugePages_Total:"
+_CPUINFO = "/proc/cpuinfo"
+# The words /proc/cpuinfo lists where user code can use protection keys: x86-64, then AArch64.
+_PROTECTION_KEY_FLAGS = ["ospke", "poe"]
 # Fuel of one replayed test: the largest replay so far (silicon) runs in under
 # 100 million steps, and the Vesper suite's usual budget is 200 million.
 _TEST_FUEL = "400000000"
@@ -493,6 +505,27 @@ def _is_executable(package: str) -> bool:
 def _path_in_dirs(path: str, dirs: list[str]) -> bool:
     return any([path == d or path.startswith(d + "/") for d in dirs])
 
+# The words of the lines of a /proc file, none where the host has no such file.
+def _proc_lines(ctx: TaskContext, path: str) -> list:
+    if not ctx.std.fs.exists(path):
+        return []
+    return [line.split() for line in ctx.std.fs.read_to_string(path).splitlines()]
+
+def _has_huge_pages(ctx: TaskContext) -> bool:
+    return any([len(words) > 1 and words[0] == _HUGE_PAGES_FIELD and words[1] != "0" for words in _proc_lines(ctx, _MEMINFO)])
+
+def _has_protection_keys(ctx: TaskContext) -> bool:
+    return any([flag in words for words in _proc_lines(ctx, _CPUINFO) for flag in _PROTECTION_KEY_FLAGS])
+
+def _host_meets(ctx: TaskContext, need: str) -> bool:
+    if need == _NEEDS_HUGE_PAGES:
+        return _has_huge_pages(ctx)
+    if need == _NEEDS_PROTECTION_KEYS:
+        return _has_protection_keys(ctx)
+    if need == _NEEDS_NO_PROTECTION_KEYS:
+        return not _has_protection_keys(ctx)
+    fail("unknown mutant requirement: " + need)
+
 def _load_mutants(ctx: TaskContext, root: str, package: str) -> list:
     path = root + "/" + package + _MUTANTS
     if not ctx.std.fs.exists(path):
@@ -500,10 +533,13 @@ def _load_mutants(ctx: TaskContext, root: str, package: str) -> list:
     host = ctx.std.env.arch()
     mutants = []
     for mutant in json.decode(ctx.std.fs.read_to_string(path)):
-        if mutant.get(_MUTANT_ARCH, host) == host:
-            mutants.append(mutant)
-        else:
+        need = mutant.get(_MUTANT_NEEDS)
+        if mutant.get(_MUTANT_ARCH, host) != host:
             ctx.std.io.stdout.write("%s: mutant %s skipped, it edits a source of %s\n" % (package, mutant["name"], mutant[_MUTANT_ARCH]))
+        elif need and not _host_meets(ctx, need):
+            ctx.std.io.stdout.write("%s: mutant %s skipped, it needs a host with %s\n" % (package, mutant["name"], need))
+        else:
+            mutants.append(mutant)
     return mutants
 
 # One build and run of an executable replay. `judge(results)` reports it and
