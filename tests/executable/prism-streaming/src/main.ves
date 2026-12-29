@@ -486,6 +486,58 @@ fn http1_endings(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] 
     0
 }
 
+const UNFRAMED_HEAD: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nConnection: close\r\n\r\n";
+const UNFRAMED_COUNTED: Str = "part1\npart2\npart3\n";
+const CLOSING_PLAIN: Str = "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+const CONTINUE: Str = "HTTP/1.1 100 Continue\r\n\r\n";
+
+// An HTTP/1.0 client gets a streamed body without chunks, ended by the close,
+// and one that expects `100 Continue` gets it before it sends its body.
+fn http10_and_continue(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let port = server_port(in server);
+    let mut old = connect(port);
+    let streamed = ask(
+        inout server,
+        inout app,
+        inout old,
+        in "GET /count HTTP/1.0\r\n\r\n",
+        in UNFRAMED_HEAD,
+    )
+        && expect(inout server, inout app, inout old, in UNFRAMED_COUNTED)
+        && expect_closed(inout server, inout app, inout old);
+    socket_close_fd(old.fd);
+    if !streamed {
+        return 30;
+    }
+    let mut checker = connect(port);
+    let checked = ask(
+        inout server,
+        inout app,
+        inout checker,
+        in "GET /plain HTTP/1.0\r\n\r\n",
+        in CLOSING_PLAIN,
+    )
+        && expect_closed(inout server, inout app, inout checker);
+    socket_close_fd(checker.fd);
+    if !checked {
+        return 31;
+    }
+    let mut waiting = connect(port);
+    let continued = ask(
+        inout server,
+        inout app,
+        inout waiting,
+        in "POST /plain HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n",
+        in CONTINUE,
+    )
+        && ask(inout server, inout app, inout waiting, in "body", in PLAIN);
+    socket_close_fd(waiting.fd);
+    if !continued {
+        return 32;
+    }
+    0
+}
+
 // A client that does not read holds the program back.
 fn http1_flood(inout server: Server, inout app: App, inout peer: Peer) -> i32 eff [Ffi[TcpNet]] {
     let request = "GET /flood HTTP/1.1\r\nHost: a\r\n\r\n";
@@ -942,6 +994,9 @@ fn each_on_a_connection(inout server: Server, inout app: App) -> i32 eff [Ffi[Tc
     socket_close_fd(peer.fd);
     if code == 0 {
         code = http1_endings(inout server, inout app);
+    }
+    if code == 0 {
+        code = http10_and_continue(inout server, inout app);
     }
     if code == 0 {
         let mut slow = connect(port);
