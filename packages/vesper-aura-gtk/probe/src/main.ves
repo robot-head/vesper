@@ -59,6 +59,7 @@ use @vesper/aura-gtk::{
     c_close,
     c_make_pipe,
     calloc,
+    class_bytes,
     clear_css,
     click,
     close,
@@ -136,6 +137,7 @@ use @vesper/aura-gtk::{
     supply_row,
     take_close,
     tolerance_exact,
+    tracked_entries,
     type_text,
     visible_rows,
     write,
@@ -167,6 +169,12 @@ const TYPED: Str = "typed";
 const WIDTH: u64 = 120;
 const TOO_WIDE: u64 = 2147483648;
 const NODES: u64 = 4;
+const LONE_NODES: u64 = 2;
+const CHURN_ROUNDS: u64 = 64;
+// Twice what one round leaves is the most a table may hold.
+const CHURN_GROWTH: u64 = 2;
+// The button and the field, mounted again in the first round and each later one.
+const CHURN_CREATED: u64 = 2 * (CHURN_ROUNDS + 1);
 const TYPED_LEN: u64 = 5;
 // Two edits made before either is drained keep their own text.
 const FIRST_EDIT: Str = "a";
@@ -382,6 +390,58 @@ fn tree_holding(
     text_prop(inout b, PROP_VALUE, in value);
     sub(inout b, EVENT_CHANGED, CHANGE_HANDLER);
     b
+}
+
+// The container with only its label.
+fn lone_label() -> TreeBuf {
+    let mut b = TreeBuf { words: ChunkSeq::new[u64](), text: ChunkSeq::new[u8]() };
+    b.words.push(ROOT);
+    b.words.push(LONE_NODES);
+    node(inout b, ROOT, KIND_CONTAINER, 0, 0, 1);
+    b.words.push(LABEL);
+    node(inout b, LABEL, KIND_TEXT, 1, 0, 0);
+    text_prop(inout b, PROP_TEXT, in "alone");
+    b
+}
+
+// Remove the button and the field and mount them again, changing the label's
+// classes each time.
+fn churn_round(inout ui: Gtk, in full: TreeBuf, classes: Str) -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let lone = lone_label();
+    styled(inout ui, LABEL, layout_none(), in classes.as_bytes())
+        && mount(inout ui, in lone)
+        && mount(inout ui, in full)
+}
+
+// Widgets, bindings and subscriptions that go away leave nothing that grows.
+fn check_churn(inout ui: Gtk, in full: TreeBuf) -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    if !churn_round(inout ui, in full, CLASSES_WIDE_TALL) {
+        return failure(in "a churn round did not audit");
+    }
+    let entries = tracked_entries(in ui);
+    let bytes = class_bytes(in ui);
+    for round in 0..CHURN_ROUNDS {
+        let classes = if round % 2 == 0 {
+            CLASSES_TALL
+        } else {
+            CLASSES_WIDE_TALL
+        };
+        if !churn_round(inout ui, in full, classes) {
+            return failure(in "a later churn round did not audit");
+        }
+    }
+    if tracked_entries(in ui) > entries *% CHURN_GROWTH {
+        return failure(in "the serial tables grew with removed widgets");
+    }
+    if class_bytes(in ui) > bytes *% CHURN_GROWTH {
+        return failure(in "the class names grew with every change");
+    }
+    if live_widgets(in ui) != NODES {
+        return failure(in "removed widgets stayed alive");
+    }
+    true
 }
 
 fn mount(inout ui: Gtk, in b: TreeBuf) -> bool
@@ -761,6 +821,13 @@ fn run(inout ui: Gtk) -> bool
         return false;
     }
     if !check_controlled_value(inout ui, in again) {
+        return false;
+    }
+    if !check_churn(inout ui, in again) {
+        return false;
+    }
+    // Events still reach the widgets mounted last.
+    if !check_events(inout ui) {
         return false;
     }
     // The close button asks; allowing it unmounts.
@@ -1681,6 +1748,7 @@ const KEYED_SESSION: u64 = 6;
 const CALLBACK_SESSION: u64 = 7;
 const FOCUS_SESSION: u64 = 8;
 const NUL_SESSION: u64 = 9;
+const CLEARED_SESSION: u64 = 12;
 const NO_PROPERTY: u64 = 2;
 // The probe's exit statuses for the groups after the first session.
 const EXIT_DISPATCH: i64 = 8;
@@ -2243,9 +2311,53 @@ fn nul_session() -> bool
     true
 }
 
+// Clearing the only classes leaves nothing stored, and the widget can still be
+// drawn and styled again.
+fn cleared_classes(inout ui: Gtk) -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let full = tree(in "styled", LABEL, BUTTON, FIELD, 1, WIDTH);
+    let changed = tree(in "cleared", LABEL, BUTTON, FIELD, 1, WIDTH);
+    if !mount(inout ui, in full)
+        || !styled(inout ui, LABEL, layout_none(), in CLASSES_WIDE_TALL.as_bytes())
+        || !styled(inout ui, LABEL, layout_none(), in "".as_bytes())
+    {
+        return failure(in "the classes were not set and cleared");
+    }
+    if !mount(inout ui, in changed)
+        || !styled(inout ui, LABEL, layout_none(), in CLASSES_TALL.as_bytes())
+        || !mount(inout ui, in full)
+    {
+        return failure(in "a widget with cleared classes could not be used again");
+    }
+    true
+}
+
+fn cleared_classes_session() -> bool
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
+    let l = limits();
+    let mut ui = match open(CLEARED_SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return failure(in "GTK could not open the styling window"),
+    };
+    let passed = cleared_classes(inout ui);
+    let report = close(sink ui);
+    if !passed {
+        return false;
+    }
+    if report.still_alive != 0 {
+        return failure(in "the styling teardown left GTK widgets alive");
+    }
+    true
+}
+
 fn tree_sessions() -> bool
     eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc], Ffi[StdFs]] {
-    reconcile_session() && keyed_session() && callback_session() && focus_session() && nul_session()
+    reconcile_session()
+        && keyed_session()
+        && callback_session()
+        && focus_session()
+        && nul_session()
+        && cleared_classes_session()
 }
 
 fn atspi_session() -> bool
@@ -2332,6 +2444,9 @@ const CLICK_EVERY_US: u64 = 10000;
 const PULSE_TIMEOUT_US: u64 = 20000000;
 const DRAIN_BYTES: u64 = 32;
 const DRAIN_FILL: Str = ".";
+const ORDER_FIRST_TAG: u64 = 101;
+const ORDER_SECOND_TAG: u64 = 102;
+const ORDER_THIRD_TAG: u64 = 103;
 const DRAIN_TAG: u64 = 200;
 const FAIR_DISPATCHES: u64 = 8;
 const MIN_ROUTED_CLICKS: u64 = 5;
@@ -2691,7 +2806,38 @@ fn pulse_co_edges() -> bool eff [Ffi[AuraGlib], Ffi[AuraLibc], Ffi[StdFs]] {
     if !spun || drained {
         return failure(in "a readable task held back its sibling");
     }
+    check_result_order()
+}
+
+// Results are reported in the order their tasks finished.
+fn check_result_order() -> bool eff [Ffi[AuraLibc], Ffi[StdFs]] {
+    let mut co = match co_new[Job](pulse_schedule()) {
+        Result::Ok(co) => co,
+        Result::Err(_) => return failure(in "the result-order schedule was refused"),
+    };
+    co_spawn(inout co, job_spin(0, ORDER_FIRST_TAG));
+    let _ = co_dispatch(inout co);
+    co_spawn(inout co, job_spin(0, ORDER_SECOND_TAG));
+    let _ = co_dispatch(inout co);
+    let first = co_take_output(inout co);
+    co_spawn(inout co, job_spin(0, ORDER_THIRD_TAG));
+    let _ = co_dispatch(inout co);
+    let second = co_take_output(inout co);
+    let third = co_take_output(inout co);
+    if !completed_as(first, ORDER_FIRST_TAG)
+        || !completed_as(second, ORDER_SECOND_TAG)
+        || !completed_as(third, ORDER_THIRD_TAG)
+    {
+        return failure(in "task results came out of order");
+    }
     true
+}
+
+fn completed_as(output: Option[CoOutput], tag: u64) -> bool {
+    match output {
+        Option::Some(CoOutput::Completed(result)) => result.tag == tag,
+        _ => false,
+    }
 }
 
 fn pulse_co_session() -> bool
@@ -2929,7 +3075,7 @@ fn main() -> i64
     if !passed {
         return 2;
     }
-    if report.still_alive != 0 || report.created != NODES {
+    if report.still_alive != 0 || report.created != NODES +% CHURN_CREATED {
         let _ = failure(in "the teardown left GTK widgets alive");
         return 3;
     }
