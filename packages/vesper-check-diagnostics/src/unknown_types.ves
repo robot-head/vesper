@@ -27,6 +27,7 @@ use @vesper/ast::{
     FnNode,
     GenericNode,
     ItemNode,
+    PROJECTION_TYPE_NAME,
     ParamNode,
     ROW_VAR_EFFECT_NAME,
     StmtNode,
@@ -564,6 +565,11 @@ pub fn type_names(
     if n.kind != TYPE_NAMED {
         return true;
     }
+    // An associated type, `T::Item`: only the type it is read from is a name
+    // here.
+    if name_is(in a, n.a, PROJECTION_TYPE_NAME) && list_len(in a, n.b) != 0 {
+        return type_names(in a, in ck, list_at(in a, n.b, 0), generics, inout found);
+    }
     let k = ck.ctx.world.k;
     // A vector spelling is checked as a whole (E1401) and its arguments are
     // never read.
@@ -890,8 +896,11 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
             }
         }
     }
+    // A method's sites are not modeled: a name written there keeps the other
+    // uses of it from accounting for every one.
+    let methods = method_fns(in a);
     for i in 0..a.fns.len() {
-        if is_effect_op(in a, i) {
+        if is_effect_op(in a, i) || methods.as_slice().try_get(i).unwrap_or(false) {
             continue;
         }
         if !signature_names(in a, in ck, fn_node(in a, wrapping_u32(i)), inout found) {
@@ -942,6 +951,35 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
         }
     }
     true
+}
+
+// For each function of `a`, whether it is a method of a trait, an inherent
+// block or a conformance.
+pub fn method_fns(in a: Ast) -> ChunkSeq[bool] {
+    let mut methods = ChunkSeq::new[bool]();
+    methods.resize(a.fns.len(), false);
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            mark(in a, t.methods, inout methods);
+        }
+    }
+    for i in 0..a.impls.len() {
+        if let Option::Some(block) = a.impls.at(i) {
+            mark(in a, block.methods, inout methods);
+        }
+    }
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            mark(in a, conf.methods, inout methods);
+        }
+    }
+    methods
+}
+
+fn mark(in a: Ast, list: u32, inout marked: ChunkSeq[bool]) {
+    for i in 0..list_len(in a, list) {
+        let _ = marked.try_set(widen_u64(list_at(in a, list, i)), true);
+    }
 }
 
 // The names of an effect operation `op` of an effect with `generics`:
@@ -1037,12 +1075,6 @@ fn counted_name(f: TypeFinding) -> u32 {
 // of each name in `source`; none (`Option::None`) when a site is not
 // walkable, no name is unknown or a name is written anywhere else too.
 pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq[u32]] {
-    // Trait declarations, inherent impls and conformances hold methods in
-    // `a.fns` that Rust does not check as functions (unused traits are
-    // dropped, conformances are rewritten): their sites are not modeled.
-    if a.traits.len() > 0 || a.impls.len() > 0 || a.confs.len() > 0 {
-        return Option::None;
-    }
     let mut found = ChunkSeq::new[TypeFinding]();
     if !all_names(in a, in ck, inout found) || found.is_empty() {
         return Option::None;
