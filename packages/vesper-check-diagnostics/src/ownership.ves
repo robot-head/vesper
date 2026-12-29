@@ -3283,8 +3283,7 @@ fn indexed_name_inside(in ck: Ck, in uses: NameUses, root: u32, start: u64, end:
     false
 }
 
-// The uses of a name that `indexed_name_inside` follows before it walks the
-// span.
+// The number of uses to follow by name before searching the source span.
 const NAME_CHAIN_LIMIT: u64 = 64;
 
 // Whether an expression inside `start..end` is the name `root`.
@@ -6173,41 +6172,42 @@ fn within(inner: Ex, outer: Ex) -> bool {
     inner.start >= outer.start && inner.end <= outer.end
 }
 
-// Whether an expression inside `start..end` names the binding of `root` that
-// starts at `site`: a name core typing resolved to another binding of the
-// same name (a sibling handler clause's `resume`) does not. Unresolved names
-// and sites count.
-fn names_binding(
+// A name resolved to a different binding (a sibling handler clause's
+// `resume`, for example) does not count. Unresolved names and sites do.
+fn conflicting_mention(
     in ck: Ck,
+    use_id: u32,
     root: u32,
     site: u64,
     start: u64,
     end: u64,
     moved: Ex,
     moved_id: u32,
+    held: u32,
 ) -> bool {
-    let mut next = id_at(in ck.name_heads, widen_u64(root));
-    while let Option::Some(use_id) = next {
-        let i = widen_u64(use_id);
-        next = id_at(in ck.name_previous, i);
-        // A zero-width generated use (the Never tail of let-else)
-        // lies inside its own suffix. Other uses at the same span count.
-        if i == widen_u64(moved_id) {
-            continue;
-        }
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
-            continue;
-        }
-        let other = ex_site(in ck, wrapping_u32(i));
-        if site == NONE64 || other == NONE64 || other == site {
-            if moved.end <= start && exclusive(in ck, moved, ex) {
-                continue;
-            }
-            return true;
-        }
+    // A zero-width generated use (the Never tail of let-else) lies inside
+    // its own suffix. Other uses at the same span count.
+    if held == NONE32 && use_id == moved_id {
+        return false;
     }
-    false
+    let ex = ck.ex(use_id);
+    if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
+        return false;
+    }
+    let other = ex_site(in ck, use_id);
+    if site != NONE64 && other != NONE64 && other != site {
+        return false;
+    }
+    if moved.end <= start && exclusive(in ck, moved, ex) {
+        return false;
+    }
+    if held == NONE32 {
+        return true;
+    }
+    // A partial move leaves the other fields usable.
+    let place = mention_place(in ck, use_id);
+    let seen = first_field(in ck, place);
+    seen == NONE32 || seen == held && !separate_fields(in ck, moved_id, place)
 }
 
 // Whether the binding `name` introduced at `site` is a parameter, not a local
@@ -6243,9 +6243,9 @@ fn first_field(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
-// `names_binding` of a moved field place `moved_id`: moving one field leaves
-// the others usable (a partial move), so a mention of another first field of
-// the binding does not count.
+// For a common spelling, search the span instead of every use in the
+// module. Both walks ask the same existence question, so a use found
+// by both walks does not change the result.
 fn names_binding_overlapping(
     in ck: Ck,
     root: u32,
@@ -6256,29 +6256,36 @@ fn names_binding_overlapping(
     moved_id: u32,
 ) -> bool {
     let held = first_field(in ck, moved_id);
-    if held == NONE32 {
-        return names_binding(in ck, root, site, start, end, moved, moved_id);
-    }
     let mut next = id_at(in ck.name_heads, widen_u64(root));
-    while let Option::Some(use_id) = next {
-        let i = widen_u64(use_id);
-        next = id_at(in ck.name_previous, i);
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind != E_NAME || ex.x != root || ex.start < start || ex.end > end {
-            continue;
+    let mut seen: u64 = 0;
+    while let Option::Some(id) = next {
+        if seen == NAME_CHAIN_LIMIT {
+            let mut inside = ck.inside(start, end);
+            while let Option::Some(at) = ck.step_inside(inout inside) {
+                let candidate = wrapping_u32(at);
+                if ck.ex_kind(candidate) == E_NAME
+                    && conflicting_mention(
+                        in ck,
+                        candidate,
+                        root,
+                        site,
+                        start,
+                        end,
+                        moved,
+                        moved_id,
+                        held,
+                    )
+                {
+                    return true;
+                }
+            }
+            return false;
         }
-        let other = ex_site(in ck, wrapping_u32(i));
-        if site != NONE64 && other != NONE64 && other != site {
-            continue;
-        }
-        if moved.end <= start && exclusive(in ck, moved, ex) {
-            continue;
-        }
-        let place = mention_place(in ck, wrapping_u32(i));
-        let seen = first_field(in ck, place);
-        if seen == NONE32 || seen == held && !separate_fields(in ck, moved_id, place) {
+        if conflicting_mention(in ck, id, root, site, start, end, moved, moved_id, held) {
             return true;
         }
+        seen = seen +% 1;
+        next = id_at(in ck.name_previous, widen_u64(id));
     }
     false
 }
@@ -9965,6 +9972,45 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
 test {
     use @vesper/check-data::input::{ctx_new};
     use @vesper/check-core-typing::exprs::{ck_new};
+
+    use @vesper/check-data::id_slots::{set_id};
+
+    fn test_move_looks_past_a_long_name_chain_and_checks_binding_sites() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let root = ck.ctx.names.intern(in "value".as_bytes());
+        let mut ex = Ex {
+            kind: E_NAME,
+            start: 13,
+            end: 14,
+            x: root,
+            y: 0,
+            z: NONE32,
+            a: 0,
+            b: 0,
+            m: 0,
+            n: 0,
+            neg: false,
+            mag: 0,
+            hi: 0,
+        };
+        let moved = ex;
+        ck.exs.push(ex);
+        ck.ex_sites.push(5);
+        ck.name_heads = empty_ids(widen_u64(root) +% 1);
+        ck.name_previous = empty_ids(NAME_CHAIN_LIMIT +% 1);
+        ex.start = 31;
+        ex.end = 32;
+        for i in 0..NAME_CHAIN_LIMIT {
+            ck.exs.push(ex);
+            ck.ex_sites.push(5);
+            set_id(inout ck.name_previous, i +% 1, wrapping_u32(i));
+        }
+        set_id(inout ck.name_heads, widen_u64(root), wrapping_u32(NAME_CHAIN_LIMIT));
+        names_binding_overlapping(in ck, root, 5, 13, 14, moved, 1)
+            && !names_binding_overlapping(in ck, root, 6, 13, 14, moved, 1)
+            && !names_binding_overlapping(in ck, root, 5, 13, 14, moved, 0)
+            && !names_binding_overlapping(in ck, root, 5, 14, 30, moved, 1)
+    }
 
     fn test_name_uses_keep_duplicate_spans_and_ignore_non_names() -> bool {
         let mut ck = ck_new(sink ctx_new());
