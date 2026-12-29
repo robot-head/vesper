@@ -650,4 +650,101 @@ test {
             && table.get(later) == Option::Some(21)
             && table.len() == 2
     }
+
+    // One edit of a table whose keys are bytes, `KEY_STRIDE` apart. A run
+    // covers consecutive keys, so that a few edits grow the index and fill
+    // it with tombstones.
+    @derive(Arbitrary)
+    enum TableEdit {
+        TableInsert(u8, u64),
+        TableRemove(u8),
+        TableInsertRun(u8, u8),
+        TableRemoveRun(u8, u8),
+        TableClear,
+    }
+
+    const KEYS: u64 = 256;
+    const KEY_STRIDE: u64 = 0x0100000000000001;
+
+    fn table_key(small: u64) -> u64 {
+        small *% KEY_STRIDE
+    }
+
+    fn apply(
+        inout table: FlatTable[u64, u64],
+        inout model: ChunkSeq[Option[u64]],
+        small: u64,
+        value: Option[u64],
+    ) -> bool {
+        let before = model.try_get(small).unwrap_or(Option::None);
+        let seen = match value {
+            Option::Some(v) => table.insert(table_key(small), v),
+            Option::None => table.remove(table_key(small)),
+        };
+        model.try_set(small, value);
+        seen == before
+    }
+
+    // Any edits leave the table with the entries of a plain one, and its
+    // index sound.
+    @fuzz_prop
+    fn prop_edits_match_a_plain_table(in edits: ChunkSeq[TableEdit]) -> bool {
+        let mut table = flat_table_new[u64, u64]();
+        let mut model = ChunkSeq::new[Option[u64]]();
+        model.resize(KEYS, Option::None);
+        for i in 0..edits.len() {
+            let mut same = true;
+            match edits.try_get(i) {
+                Option::Some(edit) => match edit {
+                    TableEdit::TableInsert(key, value) => {
+                        same = apply(
+                            inout table,
+                            inout model,
+                            widen_u64(key),
+                            Option::Some(value),
+                        );
+                    },
+                    TableEdit::TableRemove(key) => {
+                        same = apply(inout table, inout model, widen_u64(key), Option::None);
+                    },
+                    TableEdit::TableInsertRun(start, count) => {
+                        for k in 0..widen_u64(count) {
+                            let key = (widen_u64(start) +% k) % KEYS;
+                            same = apply(inout table, inout model, key, Option::Some(k)) && same;
+                        }
+                    },
+                    TableEdit::TableRemoveRun(start, count) => {
+                        for k in 0..widen_u64(count) {
+                            let key = (widen_u64(start) +% k) % KEYS;
+                            same = apply(inout table, inout model, key, Option::None) && same;
+                        }
+                    },
+                    TableEdit::TableClear => {
+                        table.clear();
+                        model.clear();
+                        model.resize(KEYS, Option::None);
+                    },
+                },
+                Option::None => {},
+            }
+            if !same || !table.index_valid() {
+                return false;
+            }
+        }
+        let mut live: u64 = 0;
+        for small in 0..KEYS {
+            let expected = model.try_get(small).unwrap_or(Option::None);
+            let key = table_key(small);
+            if table.get(key) != expected || table.contains_key(key) != expected.is_some() {
+                return false;
+            }
+            if let Option::Some(value) = expected {
+                live = live +% 1;
+                if table.entry_at(table.position(key)) != Option::Some((key, value)) {
+                    return false;
+                }
+            }
+        }
+        table.len() == live
+    }
 }

@@ -63,12 +63,14 @@ use @vesper/front::kinds::{
     k_eq,
     k_eq_eq,
     k_if,
+    k_inout,
     k_int,
     k_l_brace,
     k_l_paren,
     k_lower,
     k_match,
     k_minus,
+    k_pipe,
     k_r_brace,
     k_r_paren,
     k_semi,
@@ -763,6 +765,85 @@ fn unpacks_shared(in ast: Ast, arm_list: u32) -> bool {
     name.as_slice().eq(in SHARED_CONSTRUCTOR.as_bytes())
 }
 
+fn is_place(in ast: Ast, id: u32) -> bool {
+    let kind = expr_at(in ast, id).kind;
+    kind == EX_NAME || kind == EX_FIELD || kind == EX_INDEX
+}
+
+// Whether the one arm of a match reads the same as a `let` with its pattern.
+// A `let` takes no alternatives, and its names can't be assigned. It also
+// takes a place's value, which a match only borrows, so callers check that.
+fn match_is_let(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    inout search: ExprWalk,
+) -> bool {
+    if e.kind != EX_MATCH
+        || list_len(in ast, e.b) != PAIR_WORDS
+        || token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) != k_match()
+        || unpacks_shared(in ast, e.b)
+    {
+        return false;
+    }
+    let pat = @vesper/ast::pat_at(in ast, list_at(in ast, e.b, 0));
+    let mut at = token_at(in tokens, widen_u64(pat.start));
+    while at < tokens.start.len() && tokens_start(in tokens, at) < widen_u64(pat.end) {
+        if token_kind(in tokens, at) == k_pipe() {
+            return false;
+        }
+        at = at +% 1;
+    }
+    let arm = list_at(in ast, e.b, PAIR_VALUE);
+    let body = expr_at(in ast, arm);
+    at = token_at(in tokens, widen_u64(body.start));
+    let mut exclusive = false;
+    while at < tokens.start.len() && tokens_start(in tokens, at) < widen_u64(body.end) {
+        let kind = token_kind(in tokens, at);
+        if exclusive && pattern_spells(in tokens, in bytes, pat.start, pat.end, at) {
+            return false;
+        }
+        exclusive = kind == k_inout() || (exclusive && kind == k_whitespace());
+        at = at +% 1;
+    }
+    search.start(arm);
+    while let Option::Some(id) = search.next(in ast) {
+        let assign = expr_at(in ast, id);
+        if assign.kind == EX_ASSIGN {
+            let target = widen_u64(expr_at(in ast, assign.b).start);
+            if pattern_spells(
+                in tokens,
+                in bytes,
+                pat.start,
+                pat.end,
+                token_at(in tokens, target),
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Whether token `at` is a name that the pattern in `start..end` also holds.
+fn pattern_spells(in tokens: Tokens, in bytes: Slice[u8], start: u32, end: u32, at: u64) -> bool {
+    if token_kind(in tokens, at) != k_lower() {
+        return false;
+    }
+    let name = bytes[tokens_start(in tokens, at)..token_end(in tokens, at)];
+    let mut i = token_at(in tokens, widen_u64(start));
+    while i < tokens.start.len() && tokens_start(in tokens, i) < widen_u64(end) {
+        if token_kind(in tokens, i) == k_lower()
+            && name.eq(in bytes[tokens_start(in tokens, i)..token_end(in tokens, i)])
+        {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
 fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
     let arms = list_len(in ast, arm_list) / PAIR_WORDS;
     let mut checks: u64 = 0;
@@ -1115,6 +1196,7 @@ fn diverges(in ast: Ast, id: u32, depth: u64) -> bool {
 fn scan_surface(
     in ast: Ast,
     same_scalar_place: bool,
+    single_match_is_let: bool,
     in tokens: Tokens,
     in len_spans: ChunkSeq[u64],
     e: ExprNode,
@@ -1214,10 +1296,7 @@ fn scan_surface(
             },
         }
     } else if e.kind == EX_MATCH {
-        if list_len(in ast, e.b) == PAIR_WORDS
-            && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_match()
-            && !unpacks_shared(in ast, e.b)
-        {
+        if single_match_is_let {
             add_finding(
                 inout r#out,
                 BOOLEAN_IF,
@@ -1674,7 +1753,7 @@ fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
 pub fn syntax_idiom_findings(
     in ast: Ast,
     in tokens: Tokens,
-    source_len: u64,
+    in bytes: Slice[u8],
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
     let len_spans = ChunkSeq::new[u64]();
@@ -1685,10 +1764,13 @@ pub fn syntax_idiom_findings(
         walk.start(f.body);
         while let Option::Some(id) = walk.next(in ast) {
             let e = expr_at(in ast, id);
-            if e.start < e.end && widen_u64(e.end) <= source_len {
+            if e.start < e.end && widen_u64(e.end) <= bytes.len() {
+                let as_let = match_is_let(in ast, in tokens, in bytes, e, inout search)
+                    && !is_place(in ast, e.a);
                 scan_surface(
                     in ast,
                     false,
+                    as_let,
                     in tokens,
                     in len_spans,
                     e,
@@ -1743,6 +1825,15 @@ fn full_copy(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
         || ty == none()
         || (!update && ty != world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end)))
     {
+        return false;
+    }
+    copies(in ast, in world, id)
+}
+
+fn copies(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
+    if ty == none() {
         return false;
     }
     let bounds = bounds_new();
@@ -1888,9 +1979,12 @@ pub fn idiom_findings(
                         VARIANT_COPY_TAIL,
                     );
                 }
+                let as_let = match_is_let(in ast, in tokens, in bytes, e, inout search)
+                    && (!is_place(in ast, e.a) || copies(in ast, in world, e.a));
                 scan_surface(
                     in ast,
                     same,
+                    as_let,
                     in tokens,
                     in index.len_spans,
                     e,
@@ -3901,6 +3995,35 @@ test {
                 in "fn f(c: bool) -> u64 { if c { return 1; } else { 2 } }",
                 in "{ if c { return 1; } { 2 } }",
             )
+    }
+
+    fn single_arm_is_reported(in body: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(
+            in "struct Owned { text: Box[u64], n: u64 } copy struct Pair { a: u64, b: u64 } struct Holds { pair: Pair, owned: Owned } fn make() -> Owned { Owned { text: Box::new(1), n: 2 } } fn put(inout x: u64) { x = 1; } "
+        );
+        source.push_str(in body);
+        has_variant(in run_idioms(in source.as_str()), BOOLEAN_IF, VARIANT_SINGLE_MATCH)
+    }
+
+    fn test_l0621_single_arm_only_where_a_let_reads_the_same() -> bool {
+        // A match borrows the place that a let would move out of.
+        !single_arm_is_reported(in "fn f(in p: Owned) -> u64 { match p { Owned { n, .. } => n } }")
+            && !single_arm_is_reported(
+                in "fn f(in h: Holds) -> u64 { match h.owned { Owned { n, .. } => n } }"
+            )
+            && !single_arm_is_reported(in "fn f(b: bool) -> u64 { match b { true | false => 1 } }")
+            // The names of a let can't be written.
+        && !single_arm_is_reported(
+            in "fn f(p: Pair) -> u64 { match p { Pair { a, b } => { a = 3; a +% b } } }"
+        )
+            && !single_arm_is_reported(
+                in "fn f(p: Pair) -> u64 { match p { Pair { a, b } => { put(inout a); a +% b } } }"
+            )
+            && single_arm_is_reported(
+                in "fn f(h: Holds) -> u64 { match h.pair { Pair { a, b } => a +% b } }"
+            )
+            && single_arm_is_reported(in "fn f() -> u64 { match make() { Owned { n, .. } => n } }")
     }
 
     fn test_l0633_lifted_body_and_unrelated_function() -> bool {

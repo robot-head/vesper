@@ -1101,7 +1101,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
     let mut handled = handler_moves_new();
     if needs_handler_proof(in ck, 0, NONE64) {
         let spans = row_spans(in ck, ROW_FUNCTION);
-        let operations = failing_operations(in ck);
+        let mut operations = failing_operations(in ck);
         let mut user = ChunkSeq::new[u8]();
         user.resize(ck.params.len(), 1);
         let linear = linear_facts(in ck, in user);
@@ -1109,7 +1109,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
             let lo = span_start(in spans, k);
             let hi = span_end(in spans, k);
             if needs_handler_proof(in ck, lo, hi) {
-                handler_moves_of(inout ck, in linear, in operations, lo, hi, inout handled);
+                handler_moves_of(inout ck, in linear, inout operations, lo, hi, inout handled);
             }
         }
     }
@@ -1984,7 +1984,7 @@ fn checked_rewinds_with_buffers(
     }
     user.resize(ck.params.len(), 1);
     let spans = row_spans(in ck, ROW_FUNCTION);
-    let operations = failing_operations(in ck);
+    let mut operations = failing_operations(in ck);
     let linear = linear_facts(in ck, in user);
     for _i in 0..span_count(in spans) {
         checked.push(false);
@@ -2002,7 +2002,14 @@ fn checked_rewinds_with_buffers(
             if !checked.try_get(k).unwrap_or(false) {
                 let mut findings = ChunkSeq::new[FailUnwind]();
                 let rows = ck.r#out.len();
-                let ok = linear_proof(inout ck, in linear, in operations, lo, hi, inout findings);
+                let ok = linear_proof(
+                    inout ck,
+                    in linear,
+                    inout operations,
+                    lo,
+                    hi,
+                    inout findings,
+                );
                 ck.r#out.truncate(rows);
                 if !ok || !findings.is_empty() {
                     return false;
@@ -3202,7 +3209,7 @@ pub fn post_checks_from_source(in source: Str) -> CheckedFields {
     match direct {
         CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
         CheckedFields::Declined(reason) => match checked_fields_deferred(in source) {
-            DeferredFields::CleanModule(m) => post_checks_module(sink m),
+            DeferredFields::CleanModule(m) => post_checks_module(in source, sink m),
             _ => CheckedFields::Declined(reason),
         },
     }
@@ -4061,6 +4068,74 @@ fn graph_before_markers(
     graph_member_rows(in a, sink fields, inout retry)
 }
 
+// How many bytes `a` and `b` begin with alike.
+fn common_prefix(in a: Str, in b: Str) -> u64 {
+    let left = a.as_bytes();
+    let right = b.as_bytes();
+    let mut n: u64 = 0;
+    while n < left.len() && n < right.len() && left.try_get(n) == right.try_get(n) {
+        n = n +% 1;
+    }
+    n
+}
+
+// The u64 LE at `at` of `bytes`, and past it.
+fn take_count(in bytes: Slice[u8], inout at: u64) -> u64 {
+    let mut value: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let b = widen_u64(bytes.try_get(at +% k).unwrap_or(0));
+        value = value | wrapping_shl_u64(b, wrapping_u32(k) *% BYTE_BITS);
+    }
+    at = at +% WORD_BYTES;
+    value
+}
+
+// Past the length and the bytes of a text at `at` of `bytes`.
+fn skip_text(in bytes: Slice[u8], inout at: u64) {
+    let len = take_count(in bytes, inout at);
+    at = at +% len;
+}
+
+// The rows of `bytes` (`Post::fields`' layout, `count` of them) that point
+// into the first `limit` bytes of the text alone, in the same layout.
+fn rows_within(count: u64, in bytes: Slice[u8], limit: u64) -> (u64, ChunkSeq[u8]) {
+    let mut kept: u64 = 0;
+    let mut body = ChunkSeq::new[u8]();
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let from = at;
+        skip_text(in bytes, inout at);
+        skip_text(in bytes, inout at);
+        let _ = take_count(in bytes, inout at);
+        let mut own = take_count(in bytes, inout at) <= limit;
+        for _ in 0..take_count(in bytes, inout at) {
+            let _ = take_count(in bytes, inout at);
+            own = take_count(in bytes, inout at) <= limit && own;
+            skip_text(in bytes, inout at);
+        }
+        if take_count(in bytes, inout at) != 0 {
+            skip_text(in bytes, inout at);
+        }
+        if own && at <= bytes.len() {
+            kept = kept +% 1;
+            let row = bytes[from..at];
+            body.extend(in row);
+        }
+    }
+    let mut rows = ChunkSeq::new[u8]();
+    put_count(inout rows, kept);
+    rows.extend(in body.as_slice());
+    (kept, rows)
+}
+
+// The post-checks over the module a clean front end typed from `source`. A
+// row whose span is not the source's (in pass 2's instances, or of the tensor
+// lowering) is not relocated here.
+pub fn post_checks_module(in source: Str, sink module: InjectedModule) -> CheckedFields {
+    let mut retry = false;
+    post_module_for_graph(in source, sink module, inout retry)
+}
+
 // `post_module_for_graph` of the module typed from `a`, `source` being the text
 // its spans index. A tensor module's rows index the lowered module, so when it
 // reports any, its post-checks run again on a lowering of `a` that maps them
@@ -4072,7 +4147,7 @@ fn post_module_of_source(
     inout retry: bool,
 ) -> CheckedFields {
     let tensor = m.tensor;
-    let fields = post_module_for_graph(sink m, inout retry);
+    let fields = post_module_for_graph(in source, sink m, inout retry);
     match fields {
         CheckedFields::Declined(reason) => {
             if tensor {
@@ -4091,14 +4166,6 @@ fn post_module_of_source(
         },
         CheckedFields::Fields(count, bytes) => CheckedFields::Fields(count, bytes),
     }
-}
-
-// The post-checks over the module a clean front end typed. A row of a module
-// whose spans are not the source's (pass 2's instances, the tensor lowering)
-// is not relocated here: only a clean answer is carried over.
-pub fn post_checks_module(sink module: InjectedModule) -> CheckedFields {
-    let mut retry = false;
-    post_module_for_graph(sink module, inout retry)
 }
 
 // The post-checks of `source`'s module. A generator frame's own slot found
@@ -4153,7 +4220,11 @@ fn moves_frame_slot(in rows: Slice[u8]) -> bool {
     false
 }
 
-fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> CheckedFields {
+fn post_module_for_graph(
+    in source: Str,
+    sink module: InjectedModule,
+    inout retry: bool,
+) -> CheckedFields {
     let mut m = module;
     let lowered_generators = without_generated_bodies(inout m.module);
     let mut code = PRODUCED;
@@ -4171,6 +4242,13 @@ fn post_module_for_graph(sink module: InjectedModule, inout retry: bool) -> Chec
     ) {
         CheckedFields::Fields(count, bytes) => {
             if count != 0 && m.second {
+                // Pass 2's text is the source up to its last item, then the
+                // instances: a row in the source's own functions stands as it is.
+                let limit = common_prefix(in m.text.as_str(), in source);
+                let (own, rows) = rows_within(count, in bytes.as_slice(), limit);
+                if own != 0 {
+                    return CheckedFields::Fields(own, rows);
+                }
                 // The first rows' text says what the instances' checks found.
                 let mut why = ChunkSeq::new[u8]();
                 why.extend(in REASON_MONOMORPHIZED.as_bytes());

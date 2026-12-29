@@ -519,3 +519,60 @@ pub fn write_float(inout wire: ChunkSeq[u8], bits: u64) {
         write_be(inout wire, bits, W64);
     }
 }
+
+test {
+    // Limits no drawn cell reaches.
+    const BUDGET: u64 = 1048576;
+    const DEPTH: u64 = 8;
+
+    fn accepted(in wire: ChunkSeq[u8]) -> bool {
+        scan_cbor_cell(in wire.as_slice(), BUDGET, 1, DEPTH) == SCAN_OK
+    }
+
+    // The written cell is accepted whole, and refused with a byte cut off or added.
+    fn exactly_one(in wire: ChunkSeq[u8]) -> bool {
+        let mut longer = ChunkSeq::new[u8]();
+        longer.extend(in wire.as_slice());
+        longer.push(0);
+        let mut shorter = ChunkSeq::new[u8]();
+        shorter.extend(in wire.as_slice()[0u64..wire.len() -% 1]);
+        accepted(in wire) && !accepted(in longer) && !accepted(in shorter)
+    }
+
+    @fuzz_prop
+    fn prop_written_numbers_are_whole_cells(value: u64, bits: u64, shift: u8) -> bool {
+        let mut number = ChunkSeq::new[u8]();
+        write_header(inout number, MAJOR_UINT, wrapping_shr_u64(value, widen_u32(shift)));
+        let mut float = ChunkSeq::new[u8]();
+        write_float(inout float, bits);
+        exactly_one(in number) && exactly_one(in float)
+    }
+
+    @fuzz_prop
+    fn prop_written_arrays_are_whole_cells(in blobs: ChunkSeq[ChunkSeq[u8]], flag: bool) -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        write_header(inout wire, MAJOR_ARRAY, blobs.len() +% 2);
+        for blob in blobs {
+            write_header(inout wire, MAJOR_BYTES, blob.len());
+            wire.extend(in blob.as_slice());
+        }
+        write_bool(inout wire, flag);
+        write_null(inout wire);
+        exactly_one(in wire)
+    }
+
+    // A narrower float widens back to the bits it was written from.
+    @fuzz_prop
+    fn prop_floats_narrow_without_loss(bits: u32) -> bool {
+        let value = widen_f64(f32::from_bits(bits));
+        let mut wire = ChunkSeq::new[u8]();
+        write_float(inout wire, value.to_bits());
+        let mut short: u64 = 0;
+        for i in 1..wire.len() {
+            short = (short << BYTE_SHIFT) | widen_u64(wire.try_get(i).unwrap_or(0));
+        }
+        value != value
+            || (wire.len() == 1 +% W32 && widen_f64(f32::from_bits(wrapping_u32(short))) == value)
+            || wire.len() == 1 +% W16
+    }
+}

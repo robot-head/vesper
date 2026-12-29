@@ -1303,6 +1303,7 @@ const FIRST_TYPE_ARG: u64 = 0;
 const SECOND_TYPE_ARG: u64 = 1;
 const THIRD_TYPE_ARG: u64 = 2;
 const ITEM_KIND_ADT: u8 = 1;
+const ITEM_KIND_FN: u8 = 2;
 const ITEM_KIND_TRAIT: u8 = 5;
 const ITEM_KIND_CONF: u8 = 6;
 const MODE_COPY_RAW: u8 = 0;
@@ -2406,7 +2407,73 @@ pub fn saturate_trait_args_list(inout a: Ast, trait_name: u32, args_list: u32) -
     a.finish_list(mark)
 }
 
+fn local_fn_generics(in a: Ast, name: u32) -> u32 {
+    for i in 0..a.m_items.len() {
+        let item_id = a.m_items.try_get(i).unwrap_or(none());
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](item_id),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind == ITEM_KIND_FN {
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](item.node)) {
+                if f.name == name {
+                    return f.generics;
+                }
+            }
+        }
+    }
+    none()
+}
+
+/// The type arguments written `[..]` that calls of this module's functions
+/// give to row parameters (`run[u64, [Alloc]](..)`). Such a type is a row
+/// there, not a tensor shape.
+pub fn call_row_args(in a: Ast) -> ChunkSeq[u32] {
+    let mut rows = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let call = match a.exprs.get(idx_from_raw[ExprNode](wrapping_u32(i))) {
+            Option::Some(e) => e,
+            Option::None => continue,
+        };
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let mut generics = none();
+        for k in 0..list_len(in a, call.b) {
+            let arg = list_at(in a, call.b, k);
+            if !is_bracket_row_arg_type(in a, arg) {
+                continue;
+            }
+            if generics == none() {
+                if let Option::Some(callee) = a.exprs.get(idx_from_raw[ExprNode](call.a)) {
+                    if callee.kind == EX_NAME {
+                        generics = local_fn_generics(in a, callee.a);
+                    }
+                }
+            }
+            if k >= list_len(in a, generics) {
+                continue;
+            }
+            if let Option::Some(g) = a.generics
+                .get(idx_from_raw[GenericNode](list_at(in a, generics, k)))
+            {
+                if g.row {
+                    rows.push(arg);
+                }
+            }
+        }
+    }
+    rows
+}
+
+pub fn normalize_call_row_args(inout a: Ast) {
+    for arg in call_row_args(in a) {
+        normalize_bracket_row_arg_in_place(inout a, arg);
+    }
+}
+
 pub fn saturate_trait_defaults(inout a: Ast) {
+    normalize_call_row_args(inout a);
     if !a.traits.is_empty() {
         let tref_count = a.trait_refs.len();
         for i in 0..tref_count {

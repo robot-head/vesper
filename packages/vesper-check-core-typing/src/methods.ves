@@ -13,8 +13,9 @@
 use @vesper/check-data::id_slots::set_id;
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, default_type, substitute, vars_new};
-use @vesper/check-data::util::{add, n32, return_vector, take_vector, u32_at, w};
+use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, w};
 use @vesper/check-data::world::mode_of;
+use self::callfacts::pattern_binds;
 use self::exprs::{
     Arg,
     Ck,
@@ -51,13 +52,14 @@ use self::exprs::{
     previous_pass_type,
     push_ex,
     record,
+    scouts_element,
     trait_call_index,
     trait_method,
 };
 use self::floats::{float_to_integer, integer_after, integer_kind, is_wide};
 use self::intrinsics::paths_overlap;
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
-use self::opfacts::{array_element, mark_narrow, mark_partial, place_root};
+use self::opfacts::{arm_at, array_element, mark_narrow, mark_partial, place_root};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::report::{error, error_if, fail, help, untyped, widening_error};
 use self::tiled::{is_tiled_seq, tiled_method_named, tiled_writes};
@@ -73,6 +75,8 @@ const E_STRING: u8 = 4;
 const E_NAME: u8 = 5;
 const E_STRUCT: u8 = 7;
 const E_CALL: u8 = 9;
+const E_IF: u8 = 13;
+const E_BLOCK: u8 = 8;
 const E_FIELD: u8 = 10;
 const E_MATCH: u8 = 14;
 const E_BREAK: u8 = 20;
@@ -487,6 +491,16 @@ fn text_view_call(inout ck: Ck, e: u32, op: u8) -> bool {
     !ck.skip && is_text(in ck, base_ty)
 }
 
+// Whether the view `e` reads the bytes of a text: `s.as_bytes()`, or an
+// interval of it.
+pub fn views_text(inout ck: Ck, e: u32) -> bool {
+    let mut view = e;
+    while ck.ex_kind(view) == E_INDEX {
+        view = ck.ex_x(view);
+    }
+    text_view_call(inout ck, view, OP_AS_BYTES)
+}
+
 // Whether the initializer `e` of a `let` is a text view the reference checker refuses
 // (`Checker::bind_view`): any view bound by a `let mut` or a pattern, or the
 // view of a call result, which is no place that outlives the binding and is
@@ -892,6 +906,100 @@ pub fn text_view_base(in ck: Ck, e: u32) -> Option[u32] {
         return Option::Some(callee.x);
     }
     Option::None
+}
+
+// The base of the exclusive view `s.as_slice_mut()`, or NONE32.
+pub fn exclusive_view_base(in ck: Ck, e: u32) -> u32 {
+    let ex = ck.ex(e);
+    if ex.kind != E_CALL || ex.n != 0 {
+        return NONE32;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD && is_method(in ck, callee.y, AS_SLICE_MUT) {
+        return callee.x;
+    }
+    NONE32
+}
+
+// The views the value `e` chooses between: `e` itself, or the tails of an
+// `if`, a `match` and a block. A tail that views what its block or its arm
+// binds is left out: the source ends with them.
+pub fn chosen_views(in ck: Ck, e: u32, inout r#out: ChunkSeq[u32]) {
+    let ex = ck.ex(e);
+    let from = r#out.len();
+    if ex.kind == E_BLOCK {
+        if ex.x != NONE32 {
+            chosen_views(in ck, ex.x, inout r#out);
+            for i in 0..w(ex.n) {
+                let stmt = ck.stmt(add(w(ex.a), i));
+                if stmt.is_let {
+                    drop_views_of(in ck, stmt.pat, from, inout r#out);
+                }
+            }
+        }
+    } else if ex.kind == E_IF {
+        if ex.z != NONE32 {
+            chosen_views(in ck, ex.y, inout r#out);
+            chosen_views(in ck, ex.z, inout r#out);
+        }
+    } else if ex.kind == E_MATCH {
+        for i in 0..w(ex.n) {
+            let arm = arm_at(in ck, ex, i);
+            let start = r#out.len();
+            chosen_views(in ck, arm.body, inout r#out);
+            drop_views_of(in ck, arm.pat, start, inout r#out);
+        }
+    } else {
+        r#out.push(e);
+    }
+}
+
+// Drops from `views`, starting at `from`, those that view what the pattern
+// `pat` binds.
+fn drop_views_of(in ck: Ck, pat: u32, from: u64, inout views: ChunkSeq[u32]) {
+    let mut kept = from;
+    for i in from..views.len() {
+        let view = u32_at(in views, i);
+        let root = view_root(in ck, view);
+        if root == NONE32 || !pattern_binds(in ck, pat, root) {
+            let _ = views.try_set(kept, view);
+            kept = inc(kept);
+        }
+    }
+    views.truncate(kept);
+}
+
+// The binding whose storage the view `e` reads, or NONE32.
+fn view_root(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    for _ in 0..ck.exs.len() {
+        let ex = ck.ex(at);
+        if ex.kind == E_NAME {
+            return ex.x;
+        }
+        at = if ex.kind == E_FIELD || (ex.kind == E_INDEX && ex.y == 0) {
+            ex.x
+        } else {
+            viewed_place(in ck, at)
+        };
+        if at == NONE32 {
+            return NONE32;
+        }
+    }
+    NONE32
+}
+
+// The place the view `e` reads (`s[a..b]`, `s.as_slice()`, `s.as_bytes()`,
+// `s.as_str()`), or NONE32.
+pub fn viewed_place(in ck: Ck, e: u32) -> u32 {
+    let ex = ck.ex(e);
+    if ex.kind == E_INDEX && ex.y != 0 {
+        return view_base(in ck, e);
+    }
+    match shared_view_base(in ck, e) {
+        Option::Some(base) => base,
+        Option::None => text_view_base(in ck, e).unwrap_or(NONE32),
+    }
 }
 
 pub fn shared_sequence_view(inout ck: Ck, source: u32, actual: u32, expected: u32) -> u32 {
@@ -1639,7 +1747,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     let base = callee.x;
     // A receiver through an element (`xs[i].f.m()`) is typed in place by the
     // scout run, which the rewrite then makes an element view.
-    let place = is_place(in ck, base) || (ck.element_scout && element_chain(in ck, base));
+    let place = is_place(in ck, base) || scouts_element(inout ck, base);
     let mut base_ty = peek_type(inout ck, base);
     let mut view = if ck.ex(base).kind == E_BYTE_STRING {
         base

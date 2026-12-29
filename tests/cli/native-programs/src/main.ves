@@ -1,0 +1,450 @@
+// Builds every program of tests/vesper that has an integer `main` into a
+// native executable and runs it: its exit status is the low byte of what
+// `vesper run` prints. data/refused.golden lists the programs that the native
+// build refuses, one path below tests/vesper a line, and data/wrong.golden the
+// programs whose native answer is wrong (#11525).
+use @vesper-std/bytes::views::{ends_with, find, starts_with};
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::{IoError, exists, read, remove_file, write, write_stderr};
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-test/blackbox::{
+    CommandSpec,
+    Completion,
+    Limits,
+    add_arg,
+    discard,
+    prepare,
+    run,
+    set_env,
+};
+use @vesper-test/blackbox::scratch::{close, open, path};
+
+const COMPILER: Str = "VESPER";
+const REPOSITORY: Str = "VESPER_REPO";
+// The linker driver finds its own tools with PATH.
+const PATH: Str = "PATH";
+const TMPDIR: Str = "TMPDIR";
+const WINDOWS_TEMP: Str = "TEMP";
+const DEFAULT_TEMP: Str = "/tmp";
+const ROOT: Str = "tests/vesper";
+const SOURCE: Str = ".ves";
+const PROGRAM: Str = "program.exe";
+const RUN: Str = "run";
+const BUILD: Str = "build";
+const OUTPUT: Str = "-o";
+const MAIN: Str = "\nfn main() -> ";
+const BODY: Str = " {\n";
+// A program that asks which vector instructions it may use answers for the
+// target: the evaluator has all of them, a baseline build does not.
+const ASKS_TARGET: Str = "Isa::supported";
+const NEWLINE: u8 = 10;
+const MINUS: u8 = 45;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const DIGITS: Str = "0123456789";
+const LOW_BYTE: u64 = 255;
+const TIMEOUT_MS: u64 = 120000;
+const CAPTURE_BYTES: u64 = 1048576;
+// The fewest programs that must still match (recorded: 699).
+const LEAST_MATCHED: u64 = 690;
+// A function of this many early returns, each past a string of its own, and
+// the most bytes its executable may take (recorded: 147,792). Freeing every
+// string of the function at every return takes over a megabyte.
+const EARLY_RETURNS: u64 = 120;
+const LARGEST_EARLY_RETURNS: u64 = 400000;
+const EARLY_RETURNS_ANSWER: u64 = 6;
+const EARLY_RETURNS_SOURCE: Str = "early-returns.ves";
+const FAILED: u64 = 1;
+
+fn refused_programs() -> Str {
+    include_str("data/refused.golden")
+}
+
+fn wrong_programs() -> Str {
+    include_str("data/wrong.golden")
+}
+
+fn join(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn integer_type(in name: Slice[u8]) -> bool {
+    let kinds = "u8 u16 u32 u64 usize u128 i8 i16 i32 i64 isize i128 ";
+    let mut word = ChunkSeq::new[u8]();
+    word.extend(in name);
+    word.push(b' ');
+    find(in kinds.as_bytes(), in word.as_slice()) != Option::None
+}
+
+// Whether `source` has a `main` without effects that returns an integer.
+fn has_integer_main(in source: Slice[u8]) -> bool {
+    let at = match find(in source, in MAIN.as_bytes()) {
+        Option::Some(at) => at +% MAIN.len(),
+        Option::None => return false,
+    };
+    let rest = source[at..source.len()];
+    match find(in rest, in BODY.as_bytes()) {
+        Option::Some(end) => integer_type(in rest[0..end]),
+        Option::None => false,
+    }
+}
+
+fn push_decimal(inout text: String, value: u64) {
+    if value >= DECIMAL {
+        push_decimal(inout text, value / DECIMAL);
+    }
+    let digit = value % DECIMAL;
+    text.push_str(in DIGITS[digit..(digit +% 1)]);
+}
+
+// The low byte of the decimal integer that is `text`'s last line.
+fn low_byte(in text: Slice[u8]) -> Option[u64] {
+    let mut end = text.len();
+    while end > 0 && text.try_get(end -% 1) == Option::Some(NEWLINE) {
+        end = end -% 1;
+    }
+    let mut start = end;
+    while start > 0 && text.try_get(start -% 1) != Option::Some(NEWLINE) {
+        start = start -% 1;
+    }
+    let negative = text.try_get(start) == Option::Some(MINUS);
+    if negative {
+        start = start +% 1;
+    }
+    if start >= end {
+        return Option::None;
+    }
+    let mut value = 0u64;
+    for i in start..end {
+        let digit = text.try_get(i).unwrap_or(0);
+        if digit < ZERO || digit > NINE {
+            return Option::None;
+        }
+        value = (value *% DECIMAL) +% widen_u64(digit -% ZERO);
+    }
+    Option::Some(
+        if negative {
+            (0 -% value) & LOW_BYTE
+        } else {
+            value & LOW_BYTE
+        }
+    )
+}
+
+// Whether `list`, one program a line, names `program`.
+fn names(in list: Str, in program: Str) -> bool {
+    let mut line = ChunkSeq::new[u8]();
+    line.push(NEWLINE);
+    line.extend(in program.as_bytes());
+    line.push(NEWLINE);
+    let mut lines = ChunkSeq::new[u8]();
+    lines.push(NEWLINE);
+    lines.extend(in list.as_bytes());
+    find(in lines.as_slice(), in line.as_slice()) != Option::None
+}
+
+fn line_count(in list: Str) -> u64 {
+    let mut count: u64 = 0;
+    let text = list.as_bytes();
+    for b in text {
+        if b == NEWLINE {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+fn argument(inout spec.{process}: CommandSpec, in text: Str) -> bool {
+    text.is_empty() || add_arg(inout spec, in text) == Result::Ok(())
+}
+
+// Passes the variable `name` of this process to the command, if it is set.
+fn pass_variable(inout spec.{process}: CommandSpec, in name: Str) -> bool eff [Ffi[StdEnv]] {
+    match var(in name) {
+        Option::Some(value) => set_env(inout spec, in name, in value.as_str()) == Result::Ok(()),
+        Option::None => true,
+    }
+}
+
+struct Ended {
+    status: u64,
+    stdout: ChunkSeq[u8],
+    stderr: ChunkSeq[u8],
+}
+
+// Runs `program` in the repository with the arguments that aren't empty.
+fn ended(in program: Str, in repo: Str, in a: Str, in b: Str, in c: Str, in d: Str) -> Option[Ended]
+    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
+    let mut spec = match prepare(in program, in repo, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return Option::None,
+    };
+    if !pass_variable(inout spec, in PATH)
+        || !argument(inout spec, in a)
+        || !argument(inout spec, in b)
+        || !argument(inout spec, in c)
+        || !argument(inout spec, in d)
+    {
+        discard(sink spec);
+        return Option::None;
+    }
+    let output = match run(sink spec) {
+        Result::Ok(output) => output,
+        Result::Err(_) => return Option::None,
+    };
+    if let Completion::Exited(status) = output.completion {
+        if status.exited && !output.truncated {
+            return Option::Some(Ended {
+                status: wrapping_u64(status.code) & LOW_BYTE,
+                stdout: output.stdout_bytes,
+                stderr: output.stderr_bytes,
+            });
+        }
+    }
+    Option::None
+}
+
+enum Outcome {
+    Matched,
+    Refused,
+    Wrong,
+    Skipped,
+    Failed,
+}
+
+fn report(in program: Str, in what: Str, in detail: Slice[u8]) -> Outcome
+    eff [Ffi[StdFs], Fail[IoError]] {
+    write_stderr(in program.as_bytes());
+    write_stderr(in what.as_bytes());
+    write_stderr(in detail);
+    Outcome::Failed
+}
+
+fn check(in compiler: Str, in repo: Str, in program: Str, in artifact: Str) -> Outcome
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let file = join(in join(in repo, in ROOT).as_str(), in program);
+    let source = read(in file.as_str());
+    if !has_integer_main(in source.as_slice())
+        || find(in source.as_slice(), in ASKS_TARGET.as_bytes()) != Option::None
+    {
+        return Outcome::Skipped;
+    }
+    let expected = match ended(in compiler, in repo, in RUN, in file.as_str(), in "", in "") {
+        Option::Some(answer) => if answer.status == 0 {
+            low_byte(in answer.stdout.as_slice())
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    };
+    if exists(in artifact) {
+        remove_file(in artifact);
+    }
+    let Option::Some(built) = ended(
+        in compiler,
+        in repo,
+        in BUILD,
+        in file.as_str(),
+        in OUTPUT,
+        in artifact,
+    ) else {
+        return report(in program, in ": the build did not end", in "\n".as_bytes());
+    };
+    if built.status != 0 {
+        if names(in refused_programs(), in program) {
+            return Outcome::Refused;
+        }
+        return report(in program, in ": refused\n", in built.stderr.as_slice());
+    }
+    if names(in refused_programs(), in program) {
+        return report(
+            in program,
+            in ": builds, so data/refused.golden",
+            in " should not list it\n".as_bytes(),
+        );
+    }
+    let want = match expected {
+        Option::Some(want) => want,
+        // The evaluator declines a few programs that the build accepts.
+        Option::None => return Outcome::Skipped,
+    };
+    match ended(in artifact, in repo, in "", in "", in "", in "") {
+        Option::Some(native) => if native.status == want {
+            if names(in wrong_programs(), in program) {
+                return report(
+                    in program,
+                    in ": answers right, so data/wrong.golden",
+                    in " should not list it\n".as_bytes(),
+                );
+            }
+            Outcome::Matched
+        } else if names(in wrong_programs(), in program) {
+            Outcome::Wrong
+        } else {
+            report(
+                in program,
+                in ": another exit status than `vesper run`'s answer\n",
+                in native.stderr.as_slice(),
+            )
+        },
+        Option::None => report(in program, in ": the executable did not exit", in "\n".as_bytes()),
+    }
+}
+
+fn check_all(in compiler: Str, in repo: Str, in artifact: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let base = join(in repo, in ROOT);
+    let families = list_dir(in base.as_str());
+    let mut passed = true;
+    let mut matched: u64 = 0;
+    let mut refused: u64 = 0;
+    let mut wrong: u64 = 0;
+    for i in 0..entry_count(in families) {
+        let Option::Some(family) = entry_path(in families, i) else {
+            return false;
+        };
+        if find(in family.as_bytes(), in ".".as_bytes()) != Option::None {
+            continue;
+        }
+        let files = list_dir(in join(in base.as_str(), in family.as_str()).as_str());
+        for j in 0..entry_count(in files) {
+            let Option::Some(name) = entry_path(in files, j) else {
+                return false;
+            };
+            if !ends_with(in name.as_bytes(), in SOURCE.as_bytes()) {
+                continue;
+            }
+            let program = join(in family.as_str(), in name.as_str());
+            match check(in compiler, in repo, in program.as_str(), in artifact) {
+                Outcome::Matched => {
+                    matched = matched +% 1;
+                },
+                Outcome::Refused => {
+                    refused = refused +% 1;
+                },
+                Outcome::Wrong => {
+                    wrong = wrong +% 1;
+                },
+                Outcome::Skipped => {},
+                Outcome::Failed => {
+                    passed = false;
+                },
+            }
+        }
+    }
+    // A listed program that is gone, or too few programs, is a stale suite.
+    if refused != line_count(in refused_programs()) {
+        write_stderr(in "data/refused.golden lists a program that is not there\n".as_bytes());
+        return false;
+    }
+    if wrong != line_count(in wrong_programs()) {
+        write_stderr(in "data/wrong.golden lists a program that is not there\n".as_bytes());
+        return false;
+    }
+    if matched < LEAST_MATCHED {
+        write_stderr(in "too few programs matched\n".as_bytes());
+        return false;
+    }
+    passed
+}
+
+fn early_returns_head() -> Str {
+    include_str("data/early-returns.txt")
+}
+
+fn early_returns_source() -> String {
+    let mut text = String::new();
+    text.push_str(in early_returns_head());
+    for k in 0..EARLY_RETURNS {
+        text.push_str(in "    if k == ");
+        push_decimal(inout text, k);
+        text.push_str(in " {\n        let made = text(k);\n        return made.len();\n    }\n");
+    }
+    text.push_str(in "    0\n}\n\nfn main() -> u64 {\n    length(3)\n}\n");
+    text
+}
+
+// Whether a return frees only the strings that its path has made.
+fn check_early_returns(in compiler: Str, in folder: Str, in artifact: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    let file = join(in folder, in EARLY_RETURNS_SOURCE);
+    write(in file.as_str(), in early_returns_source().as_bytes());
+    if exists(in artifact) {
+        remove_file(in artifact);
+    }
+    let built = ended(in compiler, in folder, in BUILD, in file.as_str(), in OUTPUT, in artifact);
+    remove_file(in file.as_str());
+    match built {
+        Option::Some(built) => if built.status != 0 {
+            write_stderr(in "early returns: refused\n".as_bytes());
+            return false;
+        },
+        Option::None => return false,
+    }
+    if read(in artifact).len() > LARGEST_EARLY_RETURNS {
+        write_stderr(in "early returns: the executable is too large\n".as_bytes());
+        return false;
+    }
+    match ended(in artifact, in folder, in "", in "", in "", in "") {
+        Option::Some(native) => native.status == EARLY_RETURNS_ANSWER,
+        Option::None => false,
+    }
+}
+
+fn suite(in compiler: Str, in repo: Str, in folder: Str, in artifact: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let small = check_early_returns(in compiler, in folder, in artifact);
+        check_all(in compiler, in repo, in artifact) && small
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn temporary() -> String eff [Ffi[StdEnv]] {
+    let name = if os() == os_windows() {
+        WINDOWS_TEMP
+    } else {
+        TMPDIR
+    };
+    match var(in name) {
+        Option::Some(value) => value,
+        Option::None => {
+            let mut value = String::new();
+            value.push_str(in DEFAULT_TEMP);
+            value
+        },
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let Option::Some(compiler) = var(in COMPILER) else {
+        return FAILED;
+    };
+    let Option::Some(repo) = var(in REPOSITORY) else {
+        return FAILED;
+    };
+    let scratch = match open(in temporary().as_str()) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return FAILED,
+    };
+    let artifact = join(in path(in scratch), in PROGRAM);
+    let passed = suite(
+        in compiler.as_str(),
+        in repo.as_str(),
+        in path(in scratch),
+        in artifact.as_str(),
+    );
+    if close(sink scratch) == Result::Ok(()) && passed {
+        0
+    } else {
+        FAILED
+    }
+}

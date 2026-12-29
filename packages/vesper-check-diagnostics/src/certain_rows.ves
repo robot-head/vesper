@@ -1,0 +1,802 @@
+// The rows that are certain whatever else a module holds: a type, an effect or a
+// value written with a name nothing declares (E0101, E0400, E0201), and a type
+// written with the wrong number of arguments (E0101).
+//
+// `unknown_types.ves` answers for a module only when it can account for every
+// type the module writes. A module it cannot account for still gets these
+// rows, so a misspelled type is reported beside a trait or an `impl` too. The
+// walk skips whatever it does not model instead of refusing: a skipped type
+// writes no row, and each row it writes holds on its own.
+
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ArgNode,
+    Ast,
+    ClauseNode,
+    EX_BINARY,
+    EX_BLOCK,
+    EX_CALL,
+    EX_FIELD,
+    EX_IF,
+    EX_NAME,
+    EX_TUPLE,
+    EX_UNARY,
+    EffectNode,
+    EffectsNode,
+    ExprNode,
+    FUNCTION_PARAM_TYPE,
+    FUNCTION_PARAM_WORDS,
+    FnNode,
+    GenericNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
+    TYPE_TUPLE,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+};
+use @vesper/check-collect::name_text;
+use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
+use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
+use @vesper/check-data::world::constructor;
+use self::declarations::{
+    DECL_TYPE_ARITY,
+    DECL_UNKNOWN_EFFECT,
+    DECL_UNKNOWN_NAME,
+    DECL_UNKNOWN_TYPE,
+    DeclRow,
+    row,
+    same_bytes,
+};
+use self::ghost::EX_STRUCT;
+use self::ghost_items::ITEM_FUNCTION;
+use self::modal_flow::{
+    EX_ASSIGN,
+    EX_BREAK,
+    EX_CLOSURE,
+    EX_FOR,
+    EX_HANDLE,
+    EX_INDEX,
+    EX_LOOP,
+    EX_MATCH,
+    EX_RANGE,
+    EX_RETURN,
+    EX_TRY,
+};
+use self::scopes::is_profile;
+use self::unknown_types::{
+    VECTOR_NONE,
+    adt_node,
+    body_sites,
+    effect_at,
+    effect_decl_node,
+    field_node,
+    fn_node,
+    ident_byte,
+    is_isa_entry,
+    param_node,
+    stmt_node,
+    type_at,
+    type_written,
+    variant_node,
+    vector_status,
+};
+
+const NONE32: u32 = 4294967295;
+// `World::lookup` of a name that no ADT holds.
+const NO_ADT: u32 = NONE32;
+// `constructor` of a name no variant has.
+const NO_CONSTRUCTOR: u64 = 18446744073709551615;
+// The AST pattern that binds a name.
+const PAT_BIND: u8 = 2;
+// `Struct` lists (name, value) pairs and `Match` (pattern, body) pairs.
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+const DIGIT_ZERO: u8 = 48;
+const FOREIGN_EFFECT: Str = "Ffi";
+const DIGIT_NINE: u8 = 57;
+// The type arguments of `ChunkSeq` and `Slice`; `TiledSeq` takes a region too.
+const SEQ_ARGS: u64 = 1;
+const TILED_ARGS_MOST: u64 = 2;
+// `DeclRow::other` of an arity row for `TiledSeq`, whose message names both
+// counts it takes.
+pub const TILED_ARITY: u32 = 4294967294;
+
+// The first byte after the module's own text: a span past it is generated.
+copy struct Site {
+    start: u64,
+    end: u64,
+    text_end: u64,
+}
+
+// Whether the source spells `word` as a whole word: a name it does not spell
+// belongs to a type that lowering made.
+fn spelled(in source: Slice[u8], in word: Slice[u8]) -> bool {
+    if word.is_empty() || source.len() < word.len() {
+        return false;
+    }
+    let first = word.try_get(0).unwrap_or(0);
+    if !ident_byte(first) || (first >= DIGIT_ZERO && first <= DIGIT_NINE) {
+        return false;
+    }
+    for at in 0..((source.len() -% word.len()) +% 1) {
+        if source.try_get(at).unwrap_or(0) != first {
+            continue;
+        }
+        let after = at +% word.len();
+        if at > 0 && ident_byte(source.try_get(at -% 1).unwrap_or(0)) {
+            continue;
+        }
+        if ident_byte(source.try_get(after).unwrap_or(0)) {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..word.len() {
+            if source.try_get(at +% k).unwrap_or(0) != word.try_get(k).unwrap_or(1) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_row(
+    in a: Ast,
+    in source: Slice[u8],
+    site: Site,
+    kind: u8,
+    name: u32,
+    other: u32,
+    count: u64,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    if site.start >= site.end || site.end > site.text_end {
+        return;
+    }
+    let text = name_text(in a, name);
+    if !spelled(in source, in text.as_bytes()) {
+        return;
+    }
+    // Lowering copies declarations: one written type gets one row.
+    for i in 0..rows.len() {
+        match rows.try_get(i) {
+            Option::Some(seen) => {
+                if seen.kind == kind
+                    && seen.name == name
+                    && seen.start == site.start
+                    && seen.end == site.end
+                    && seen.count == count
+                {
+                    return;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut found = row(kind, site.start, site.end);
+    found.name = name;
+    found.other = other;
+    found.count = count;
+    rows.push(found);
+}
+
+fn plain_word(in text: Slice[u8]) -> bool {
+    for i in 0..text.len() {
+        if !ident_byte(text.try_get(i).unwrap_or(0)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn named(in a: Ast, sym: u32, in text: Slice[u8]) -> bool {
+    if sym == none() {
+        return false;
+    }
+    let other = name_text(in a, sym);
+    same_bytes(in other.as_bytes(), in text)
+}
+
+// Whether any declaration of the module gives the name to something a type
+// may be written with: a generic, a trait or an associated type of any item,
+// an alias, an import or an effect. Such a name may be in scope where this walk does not
+// follow the scope.
+fn declared_somewhere(in a: Ast, in text: Slice[u8]) -> bool {
+    for i in 0..a.generics.len() {
+        let generic = a.generics.get_or(
+            idx_from_raw[GenericNode](wrapping_u32(i)),
+            GenericNode { name: none(), bound: 0, row: false },
+        );
+        if named(in a, generic.name, in text) {
+            return true;
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(tr) = a.traits.at(i) {
+            if named(in a, tr.name, in text) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.assoc_decls.len() {
+        if let Option::Some(assoc) = a.assoc_decls.at(i) {
+            if named(in a, assoc.name, in text) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            if named(in a, alias.name, in text) {
+                return true;
+            }
+        }
+    }
+    // A name a `use` brings in: where the package it comes from is not loaded,
+    // only the import is wrong.
+    for i in 0..a.use_names.len() {
+        if let Option::Some(used) = a.use_names.at(i) {
+            if named(in a, used.name, in text) || named(in a, used.alias, in text) {
+                return true;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if named(in a, adt_node(in a, i).name, in text) {
+            return true;
+        }
+    }
+    for i in 0..a.effect_decls.len() {
+        if named(in a, effect_decl_node(in a, i).name, in text) {
+            return true;
+        }
+    }
+    same_bytes(in "Self".as_bytes(), in text)
+}
+
+// Whether the checker's symbol `known` is a type the compiler provides, which a
+// path may start with (`ChunkSeq[u64]::new()`).
+fn built_in_type(in ck: Ck, known: u32) -> bool {
+    let k = ck.ctx.world.k;
+    k.is_scalar(known)
+        || k.region_handle(known)
+        || known == k.string
+        || known == k.str_
+        || known == k.chunk_seq
+        || known == k.slice
+        || known == k.tiled_seq
+        || known == k.box_
+        || known == k.vec
+        || known == k.mask
+        || known == k.region
+}
+
+// Whether lowering put an argument of its own in the list `args`: the witness of
+// a packed `Option`.
+fn branded(in a: Ast, args: u32) -> bool {
+    for i in 0..list_len(in a, args) {
+        let arg = type_at(in a, list_at(in a, args, i));
+        if arg.kind == TYPE_NAMED && !plain_word(in name_text(in a, arg.a).as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// The rows of the AST type `t` and of the types it is written with.
+fn type_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    t: u32,
+    site: Site,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            type_rows(in a, in ck, in source, list_at(in a, n.a, i), site, inout rows);
+        }
+        return;
+    }
+    if n.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, n.a) / FUNCTION_PARAM_WORDS) {
+            let at = (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE;
+            type_rows(in a, in ck, in source, list_at(in a, n.a, at), site, inout rows);
+        }
+        type_rows(in a, in ck, in source, n.b, site, inout rows);
+        effect_rows(in a, in ck, in source, n.c, site, inout rows);
+        return;
+    }
+    if n.kind != TYPE_NAMED || n.a == none() || vector_status(in a, t) != VECTOR_NONE {
+        return;
+    }
+    let text = name_text(in a, n.a);
+    // A path names an item or a constant of another module, and any other mark
+    // is lowering's own (the length of an array the source names). A profile is
+    // an argument of `Isa`, not a type.
+    if !plain_word(in text.as_bytes()) || is_profile(in text.as_bytes()) {
+        return;
+    }
+    let args = list_len(in a, n.b);
+    let k = ck.ctx.world.k;
+    let known = ck.ctx.names.lookup(text.as_bytes());
+    if known != NONE32 {
+        // Spellings with rules of their own, whose arguments may be no types.
+        if k.region_handle(known)
+            || known == k.vec
+            || known == k.mask
+            || known == k.dyn_
+            || known == k.region
+        {
+            return;
+        }
+        let adt = ck.ctx.world.lookup(known);
+        if known == k.chunk_seq || known == k.slice {
+            if args != SEQ_ARGS {
+                push_row(
+                    in a,
+                    in source,
+                    site,
+                    DECL_TYPE_ARITY,
+                    n.a,
+                    wrapping_u32(SEQ_ARGS),
+                    args,
+                    inout rows,
+                );
+            }
+        } else if known == k.tiled_seq {
+            if args < SEQ_ARGS || args > TILED_ARGS_MOST {
+                push_row(
+                    in a,
+                    in source,
+                    site,
+                    DECL_TYPE_ARITY,
+                    n.a,
+                    TILED_ARITY,
+                    args,
+                    inout rows,
+                );
+            }
+        } else if known == k.box_ {
+            // `Box` takes a type or a `dyn Trait`; only the type is walked.
+        } else if adt != NO_ADT {
+            let arity = ck.ctx.world.adt(adt).gn;
+            if widen_u64(arity) != args && !branded(in a, n.b) {
+                push_row(in a, in source, site, DECL_TYPE_ARITY, n.a, arity, args, inout rows);
+            }
+        } else if k.is_scalar(known) || known == k.string || known == k.str_ {
+            if args != 0 {
+                push_row(in a, in source, site, DECL_TYPE_ARITY, n.a, 0, args, inout rows);
+            }
+        } else {
+            if declared_somewhere(in a, in text.as_bytes()) {
+                return;
+            }
+            push_row(in a, in source, site, DECL_UNKNOWN_TYPE, n.a, none(), 0, inout rows);
+        }
+    } else {
+        if declared_somewhere(in a, in text.as_bytes()) {
+            return;
+        }
+        push_row(in a, in source, site, DECL_UNKNOWN_TYPE, n.a, none(), 0, inout rows);
+    }
+    for i in 0..args {
+        type_rows(in a, in ck, in source, list_at(in a, n.b, i), site, inout rows);
+    }
+}
+
+// The rows of an effect row: an effect nothing declares, and the type
+// arguments of one the module declares.
+fn effect_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    effects: u32,
+    site: Site,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    let Option::Some(row) = a.effects.get(idx_from_raw[EffectsNode](effects)) else {
+        return;
+    };
+    for i in 0..list_len(in a, row.instances) {
+        instance_rows(
+            in a,
+            in ck,
+            in source,
+            effect_at(in a, list_at(in a, row.instances, i)),
+            site,
+            inout rows,
+        );
+    }
+}
+
+fn instance_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    effect: EffectNode,
+    site: Site,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    if effect.name == none() || is_isa_entry(in a, effect) {
+        return;
+    }
+    let text = name_text(in a, effect.name);
+    if !plain_word(in text.as_bytes()) {
+        return;
+    }
+    let known = ck.ctx.names.lookup(text.as_bytes());
+    if known != NONE32 && is_capability_effect(in ck, known) {
+        return;
+    }
+    if known == NONE32 || effect_decl(in ck, known).name == NONE32 {
+        // `Ffi` names a library whose declarations may not be loaded.
+        if !same_bytes(in text.as_bytes(), in FOREIGN_EFFECT.as_bytes())
+            && !declared_somewhere(in a, in text.as_bytes())
+        {
+            push_row(
+                in a,
+                in source,
+                site,
+                DECL_UNKNOWN_EFFECT,
+                effect.name,
+                none(),
+                0,
+                inout rows,
+            );
+        }
+        return;
+    }
+    for i in 0..list_len(in a, effect.args) {
+        type_rows(in a, in ck, in source, list_at(in a, effect.args, i), site, inout rows);
+    }
+}
+
+// The rows of a function's result, parameters and effects.
+fn function_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    f: FnNode,
+    text_end: u64,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    let whole = Site { start: widen_u64(f.start), end: widen_u64(f.end), text_end };
+    type_rows(in a, in ck, in source, f.result, whole, inout rows);
+    for p in 0..list_len(in a, f.params) {
+        let param = param_node(in a, list_at(in a, f.params, p));
+        let site = Site { start: widen_u64(param.start), end: widen_u64(param.end), text_end };
+        type_rows(in a, in ck, in source, param.ty, site, inout rows);
+    }
+    effect_rows(in a, in ck, in source, f.effects, whole, inout rows);
+}
+
+// The rows of the types that the bodies write: at a `let`, and at a closure's
+// result and parameters.
+fn body_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    text_end: u64,
+    inout rows: ChunkSeq[DeclRow],
+) {
+    let sites = body_sites(in a);
+    for l in sites.lets.ids.as_slice() {
+        let st = stmt_node(in a, l);
+        let value = expr_at(in a, st.value);
+        let site = Site { start: widen_u64(value.start), end: widen_u64(value.end), text_end };
+        type_rows(in a, in ck, in source, st.ty, site, inout rows);
+    }
+    for c in sites.closures.ids.as_slice() {
+        let closure = expr_at(in a, c);
+        if type_written(in a, closure.c) {
+            let site = Site {
+                start: widen_u64(closure.start),
+                end: widen_u64(closure.end),
+                text_end,
+            };
+            type_rows(in a, in ck, in source, closure.c, site, inout rows);
+        }
+        for p in 0..list_len(in a, closure.a) {
+            let param = param_node(in a, list_at(in a, closure.a, p));
+            if type_written(in a, param.ty) {
+                let site = Site {
+                    start: widen_u64(param.start),
+                    end: widen_u64(param.end),
+                    text_end,
+                };
+                type_rows(in a, in ck, in source, param.ty, site, inout rows);
+            }
+        }
+    }
+}
+
+// Marks the names that a declaration, a binding or a label of the module gives
+// a value: a parameter or pattern of any function, a function, a constant, an
+// effect's label. `bound` is indexed by the module's own symbols.
+fn mark_bound(in a: Ast, inout bound: ChunkSeq[bool]) {
+    for i in 0..a.params.len() {
+        mark_name(param_node(in a, wrapping_u32(i)).name, inout bound);
+    }
+    for i in 0..a.pats.len() {
+        if let Option::Some(pat) = a.pats.at(i) {
+            if pat.kind == PAT_BIND {
+                mark_name(pat.a, inout bound);
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        mark_name(fn_node(in a, wrapping_u32(i)).name, inout bound);
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(constant) = a.constants.try_get(i) {
+            mark_name(constant.name, inout bound);
+        }
+    }
+    for i in 0..a.effect_nodes.len() {
+        mark_name(effect_at(in a, wrapping_u32(i)).label, inout bound);
+    }
+    for i in 0..a.effects.len() {
+        if let Option::Some(row) = a.effects.at(i) {
+            mark_name(row.tail, inout bound);
+        }
+    }
+}
+
+fn mark_name(name: u32, inout bound: ChunkSeq[bool]) {
+    if name == none() {
+        return;
+    }
+    if bound.len() <= widen_u64(name) {
+        bound.resize(widen_u64(name) +% 1, false);
+    }
+    let _ = bound.try_set(widen_u64(name), true);
+}
+
+// Whether a value may be written `text`, which `bound` does not mark: a
+// function or a constructor from elsewhere, or a name declared for a type.
+fn bound_somewhere(in a: Ast, in ck: Ck, in text: Slice[u8]) -> bool {
+    let known = ck.ctx.names.lookup(text);
+    if known != NONE32
+        && (fn_index(in ck, known) != NONE32
+            || built_in_type(in ck, known)
+            || constructor(in ck.ctx.world, NONE32, known) != NO_CONSTRUCTOR)
+    {
+        return true;
+    }
+    declared_somewhere(in a, in text)
+}
+
+// Adds to `todo` the expressions written directly inside `e` that the module
+// evaluates. The callee of a call may be an operation the compiler provides, so
+// a name there is left to core typing.
+fn push_children(in a: Ast, e: ExprNode, inout todo: ChunkSeq[u32]) {
+    if e.kind == EX_TUPLE {
+        for i in 0..list_len(in a, e.a) {
+            todo.push(list_at(in a, e.a, i));
+        }
+    } else if e.kind == EX_STRUCT || e.kind == EX_MATCH {
+        for i in 0..(list_len(in a, e.b) / PAIR_WORDS) {
+            todo.push(list_at(in a, e.b, (i *% PAIR_WORDS) +% PAIR_VALUE));
+        }
+        if e.kind == EX_MATCH {
+            todo.push(e.a);
+        }
+    } else if e.kind == EX_BLOCK {
+        for i in 0..list_len(in a, e.a) {
+            todo.push(stmt_node(in a, list_at(in a, e.a, i)).value);
+        }
+        todo.push(e.b);
+    } else if e.kind == EX_CALL {
+        if expr_at(in a, e.a).kind != EX_NAME {
+            todo.push(e.a);
+        }
+        for i in 0..list_len(in a, e.c) {
+            if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i))) {
+                todo.push(arg.expr);
+            }
+        }
+    } else if e.kind == EX_CLOSURE {
+        todo.push(e.e);
+    } else if e.kind == EX_HANDLE {
+        todo.push(e.c);
+        todo.push(e.d);
+        for i in 0..list_len(in a, e.e) {
+            let id = idx_from_raw[ClauseNode](list_at(in a, e.e, i));
+            if let Option::Some(clause) = a.clauses.get(id) {
+                todo.push(clause.body);
+            }
+        }
+    } else if e.kind == EX_UNARY {
+        todo.push(e.b);
+    } else if e.kind == EX_BINARY || e.kind == EX_ASSIGN || e.kind == EX_FOR {
+        todo.push(e.b);
+        todo.push(e.c);
+    } else if e.kind == EX_IF {
+        todo.push(e.a);
+        todo.push(e.b);
+        todo.push(e.c);
+    } else if e.kind == EX_INDEX || e.kind == EX_RANGE {
+        todo.push(e.a);
+        todo.push(e.b);
+    } else if e.kind == EX_FIELD
+        || e.kind == EX_TRY
+        || e.kind == EX_LOOP
+        || e.kind == EX_BREAK
+        || e.kind == EX_RETURN
+    {
+        todo.push(e.a);
+    }
+}
+
+// The rows for a value name in a function's body that nothing in the module
+// binds or declares. A refinement or a contract binds names of its own and is no
+// part of a body.
+fn name_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Slice[u8],
+    text_end: u64,
+    inout rows: ChunkSeq[DeclRow],
+    inout work.{flags, ids}: WorkVectors,
+) {
+    let mut todo = take_vector[u32](inout work.ids);
+    let mut bound = take_vector[bool](inout work.flags);
+    mark_bound(in a, inout bound);
+    for i in 0..a.fns.len() {
+        todo.push(fn_node(in a, wrapping_u32(i)).body);
+    }
+    while let Option::Some(at) = todo.pop() {
+        if at == none() {
+            continue;
+        }
+        let e = expr_at(in a, at);
+        if e.kind != EX_NAME {
+            push_children(in a, e, inout todo);
+            continue;
+        }
+        if bound.try_get(widen_u64(e.a)).unwrap_or(false) {
+            continue;
+        }
+        let text = name_text(in a, e.a);
+        if plain_word(in text.as_bytes()) && !bound_somewhere(in a, in ck, in text.as_bytes()) {
+            let site = Site { start: widen_u64(e.start), end: widen_u64(e.end), text_end };
+            push_row(in a, in source, site, DECL_UNKNOWN_NAME, e.a, none(), 0, inout rows);
+        }
+    }
+    return_vector[u32](inout work.ids, sink todo);
+    return_vector[bool](inout work.flags, sink bound);
+}
+
+// Insertion sort by where a row starts: the walk goes by kind of item.
+fn sort_rows(inout rows: ChunkSeq[DeclRow]) {
+    for i in 1..rows.len() {
+        let mut at = i;
+        while at > 0 {
+            let here = rows.try_get(at).unwrap_or(row(DECL_UNKNOWN_TYPE, 0, 0));
+            let before = rows.try_get(at -% 1).unwrap_or(here);
+            if before.start <= here.start {
+                break;
+            }
+            let _ = rows.try_set(at, before);
+            let _ = rows.try_set(at -% 1, here);
+            at = at -% 1;
+        }
+    }
+}
+
+// The rows outside the functions `a` holds but does not list as items: an
+// `expect_error` test is parsed with its module and checked apart from it.
+fn listed_rows(
+    in a: Ast,
+    in rows: Slice[DeclRow],
+    inout work.{flags, words}: WorkVectors,
+) -> ChunkSeq[DeclRow] {
+    let mut unlisted = take_vector[bool](inout work.flags);
+    unlisted.resize(a.items.len(), true);
+    for i in 0..a.m_items.len() {
+        let _ = unlisted.try_set(widen_u64(a.m_items.try_get(i).unwrap_or(none())), false);
+    }
+    let mut starts = take_vector[u64](inout work.words);
+    let mut ends = take_vector[u64](inout work.words);
+    for i in 0..unlisted.len() {
+        if !unlisted.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        if let Option::Some(item) = a.items.at(i) {
+            if item.kind == ITEM_FUNCTION {
+                let f = fn_node(in a, item.node);
+                starts.push(widen_u64(f.start));
+                ends.push(widen_u64(f.end));
+            }
+        }
+    }
+    let mut kept = ChunkSeq::new[DeclRow]();
+    for r in 0..rows.len() {
+        let found = rows.try_get(r).unwrap_or(row(DECL_UNKNOWN_TYPE, 0, 0));
+        let mut inside = false;
+        for i in 0..starts.len() {
+            inside = inside
+                || (starts.try_get(i).unwrap_or(0) <= found.start
+                    && found.start < ends.try_get(i).unwrap_or(0));
+        }
+        if !inside {
+            kept.push(found);
+        }
+    }
+    return_vector[bool](inout work.flags, sink unlisted);
+    return_vector[u64](inout work.words, sink starts);
+    return_vector[u64](inout work.words, sink ends);
+    kept
+}
+
+// Every certain row of the module `a`, whose own text is the first `text_end`
+// bytes of `source`, in source order: with `names`, those for the values too.
+pub fn certain_rows(
+    in a: Ast,
+    in ck: Ck,
+    in source: Str,
+    text_end: u64,
+    names: bool,
+) -> ChunkSeq[DeclRow] {
+    let bytes = source.as_bytes();
+    let mut rows = ChunkSeq::new[DeclRow]();
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        let site = Site { start: widen_u64(adt.start), end: widen_u64(adt.end), text_end };
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, f));
+                type_rows(in a, in ck, in bytes, field.ty, site, inout rows);
+            }
+        }
+    }
+    // An `impl` has no span of its own: its first method stands for it.
+    for i in 0..a.impls.len() {
+        if let Option::Some(block) = a.impls.at(i) {
+            if list_len(in a, block.methods) != 0 {
+                let method = fn_node(in a, list_at(in a, block.methods, 0));
+                let site = Site {
+                    start: widen_u64(method.start),
+                    end: widen_u64(method.end),
+                    text_end,
+                };
+                type_rows(in a, in ck, in bytes, block.ty, site, inout rows);
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        function_rows(in a, in ck, in bytes, fn_node(in a, wrapping_u32(i)), text_end, inout rows);
+    }
+    body_rows(in a, in ck, in bytes, text_end, inout rows);
+    // Type arguments written at a call: `ChunkSeq::new[T]()`. A method's may
+    // name a field instead (`rows.col_get[@id](0)`).
+    for i in 0..a.exprs.len() {
+        let call = expr_at(in a, wrapping_u32(i));
+        if call.kind == EX_HANDLE {
+            let site = Site { start: widen_u64(call.start), end: widen_u64(call.end), text_end };
+            instance_rows(in a, in ck, in bytes, effect_at(in a, call.a), site, inout rows);
+            continue;
+        }
+        if call.kind != EX_CALL || expr_at(in a, call.a).kind == EX_FIELD {
+            continue;
+        }
+        let site = Site { start: widen_u64(call.start), end: widen_u64(call.end), text_end };
+        for t in 0..list_len(in a, call.b) {
+            type_rows(in a, in ck, in bytes, list_at(in a, call.b, t), site, inout rows);
+        }
+    }
+    let mut work = work_vectors();
+    if names {
+        name_rows(in a, in ck, in bytes, text_end, inout rows, inout work);
+    }
+    sort_rows(inout rows);
+    listed_rows(in a, in rows.as_slice(), inout work)
+}

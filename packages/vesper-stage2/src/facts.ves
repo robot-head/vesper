@@ -2411,6 +2411,26 @@ fn havoc(inout fw: Fw, in a: Ast, body: u64) {
     return_vector[u32](inout fw.work.ids, sink written);
 }
 
+// A closure literal passed to a call may run any number of times, and one
+// lent `inout` writes its captures in place (§4.2). So neither a run of its
+// body nor the code after the call can use the earlier facts of a binding
+// that the body writes.
+fn forget_closure_writes(inout fw: Fw, in a: Ast, body: u64) {
+    let mut written = take_vector[u32](inout fw.work.ids);
+    let mut children = take_vector[u64](inout fw.work.words);
+    let _calls = visit_written(in a, body, false, inout written, inout children);
+    return_vector[u64](inout fw.work.words, sink children);
+    for i in 0..fw.env.len() {
+        match fw.env.try_get(i) {
+            Option::Some(b) => if contains_name(in written, b.name) {
+                forget(inout fw, i);
+            },
+            Option::None => {},
+        }
+    }
+    return_vector[u32](inout fw.work.ids, sink written);
+}
+
 // `loop_body`: a `loop` (`value`) or `for` body. `pat` is the `for`
 // pattern (NONE64 for `loop`), bound with `nonzero_index` and `range`.
 fn loop_body(
@@ -3191,6 +3211,10 @@ fn ev_call(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
     }
     for i in 0..e.n {
         let arg = call_arg(in a, e, i);
+        let value = ex(in a, arg);
+        if value.kind == X_CLOSURE {
+            forget_closure_writes(inout fw, in a, value.c);
+        }
         let _n = ev(in tables, inout fw, in a, arg);
         if call_pass(in a, e, i) == TyPass::Inout {
             let root = place_root(in a, arg);
@@ -3409,13 +3433,14 @@ fn ev_handle(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
             Option::None => {},
         }
     }
-    // Clauses check in an environment of their own.
+    // Clauses check in an environment of their own: snapshots of the
+    // outer bindings they name.
     let after = take_env(inout fw);
     let saved_marks = fw.marks.len();
     for ci in 0..(h.op_count +% 1) {
         match a.cls.try_get(h.return_clause +% ci) {
             Option::Some(cl) => {
-                fw.env.clear();
+                set_env(inout fw, sink copy_env(in outer));
                 fw.frames.push(Fr {
                     kind: FRAME_OTHER,
                     entry_len: 0,

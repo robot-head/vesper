@@ -65,6 +65,9 @@ use @vesper/codegen-seq::{
     SEQ_REPLACE_PRODUCT,
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
+    SHAPE_BOX,
+    SHAPE_SEQ,
+    SHAPE_SLICE,
     SHAPE_TEXT,
 };
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -177,7 +180,6 @@ use super::refusals::{
     SEQ_WHY_COUNT_SHIFT,
     SEQ_WHY_LABEL_SHIFT,
     SEQ_WHY_RECEIVER_SHIFT,
-    TEMP_AT_ENTRY,
     TEMP_ELEMENTS,
     TEMP_NOT_SEQ,
     TEMP_NO_VALUE,
@@ -361,6 +363,9 @@ pub const RUNTIME_FREES: u64 = 4;
 // A local's kind word bit: the local is a sequence drop slot
 // (`fip::seq_drop_plan`), freed when it is bound again and at each return.
 pub const DROP_SLOT: u64 = 262144;
+// A drop slot's words end with the set of blocks a binding of it reaches
+// (`body_bound_blocks`), this many blocks to a word.
+pub const BLOCK_SET_BITS: u64 = 64;
 // With `DROP_SLOT`, a `sink` parameter the nested graph itself owns: the
 // call that binds it does not free it, so the graph does at its exits.
 pub const OWNED_PARAM_SLOT: u64 = 1048576;
@@ -479,9 +484,10 @@ pub const INST_EXIT_MEMORY: u64 = 126;
 // function's own `return`, which a nested graph sends to its join).
 pub const EXIT_ENCLOSING: u64 = 0;
 pub const EXIT_OWN: u64 = 1;
-// `==` or `!=` of two structs or enums kept in memory (#3033,
-// `emit_equal`): `EQ_NEGATED` for `!=` (else 0), the operands' size,
-// then the type's shape (`body_equal_shape`).
+// `==` or `!=` of two structs, enums or slices kept in memory, two sequences
+// or two boxes (`emit_equal`): `EQ_NEGATED` for `!=` (else 0), the size of an
+// operand in memory (0 for a sequence or a box, each one word), then the type's
+// shape (`body_equal_type`).
 pub const INST_AGG_EQ: u64 = 127;
 pub const EQ_NEGATED: u64 = 1;
 pub const INST_STR_CMP: u64 = 129;
@@ -937,7 +943,7 @@ fn is_tiled_handle(inout types: Types, tiled_seq: u32, t: u32) -> bool {
     n.kind == TyKind::Named && n.name == tiled_seq
 }
 
-fn enum_kind(kind: u8) -> bool {
+pub fn enum_kind(kind: u8) -> bool {
     kind == L_ENUM || kind == L_NICHE || kind == L_SENTINEL
 }
 
@@ -2700,11 +2706,11 @@ impl Gen {
             }
             add(STORE_AGGREGATE, size)
         } else {
-            let value_kind = self.body_kind(stored);
-            if lane != LANE_I64 || value_kind == NONE64 {
+            // A method of an object loads its `self` as one word.
+            if !loaded_whole(lane) || (dynamic && lane != LANE_I64) {
                 return false;
             }
-            value_kind
+            self.body_kind(stored)
         };
         extra.push(size);
         extra.push(store);
@@ -3827,7 +3833,12 @@ impl Gen {
         let outer_base = self.scope_base;
         let shadowing = self.mask_shadowing(x);
         let hidden = self.hide_bindings(x);
+        let bound = self.bindings.len();
+        // The closure's row says which handlers its operations go to.
+        let literal = default_type(inout self.ctx.types, self.program.inst(x).ty);
+        self.bind_labels(self.ctx.types.node(literal).r2);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
+        self.bindings.truncate(bound);
         self.restore_bindings(in hidden);
         self.unmask(in shadowing);
         self.scope_fn = outer_scope;
@@ -5647,6 +5658,11 @@ impl Gen {
             }
             return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
+        // A sequence and a box are one word, which is no value to compare.
+        let held = default_type(inout self.ctx.types, t0);
+        if self.body_seq_type(held) || self.is_box(held) {
+            return self.body_equal(t0, t1, op, inout kind, inout extra);
+        }
         if !wide_amount && select_planned_binary(planned, l0, inout kind) {
             return true;
         }
@@ -6141,6 +6157,8 @@ impl Gen {
         extra.push(size);
         extra.push(scalar_kind);
         extra.push(read);
+        // A raise where a value is expected stands for one of that type.
+        extra.push(self.body_lane(i.ty));
         true
     }
 
@@ -6272,8 +6290,8 @@ impl Gen {
         true
     }
 
-    // Whether product type `t` holds only register scalars and products of
-    // them (#2654): a pattern over it loads its fields and binds no `Box`
+    // Whether product type `t` holds only register scalars, `()` and products
+    // of them (#2654): a pattern over it loads its fields and binds no `Box`
     // or handle the walk would drop.
     fn body_plain_product(inout self, t: u32) -> bool {
         let mark = self.layouts.mark();
@@ -6293,7 +6311,7 @@ impl Gen {
                 let fine = if self.layouts.aggregate(lf.layout) {
                     self.body_plain_product(lf.ty) || self.body_plain_enum(lf.ty)
                 } else {
-                    self.body_register(lf.ty) || self.body_seq_type(lf.ty)
+                    self.body_register(lf.ty) || self.body_unit(lf.ty) || self.body_seq_type(lf.ty)
                 };
                 if !fine {
                     ok = false;
@@ -6378,7 +6396,7 @@ impl Gen {
         let d = default_type(inout self.ctx.types, t);
         let inner = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
         let lane = self.body_lane(inner);
-        if lane != LANE_I64 && lane != LANE_PRODUCT {
+        if !loaded_whole(lane) && lane != LANE_PRODUCT {
             return NONE64;
         }
         // Under `Box(inout x)` or `match inout`, the arm's names are the
@@ -9944,11 +9962,12 @@ impl Gen {
             let mut stride = word_stride;
             let mut lane = word_lane;
             if stride == 0 {
-                if self.body_lane(elem) != LANE_PRODUCT {
+                let whole = self.body_lane(elem);
+                if whole != LANE_PRODUCT && whole != LANE_I128 {
                     return false;
                 }
                 stride = self.body_stored_size(elem);
-                lane = LANE_PRODUCT;
+                lane = whole;
             }
             if stride == 0 {
                 return false;
@@ -10403,7 +10422,7 @@ impl Gen {
             let (stride, _) = self.body_elem(receiver);
             if stride == 0 {
                 let lane = self.body_lane(elem);
-                if lane != LANE_PRODUCT && !(clear && lane == LANE_I128) {
+                if lane != LANE_PRODUCT && lane != LANE_I128 {
                     return false;
                 }
             }
@@ -11183,7 +11202,7 @@ impl Gen {
             return (self.body_product_size(elem), lane);
         }
         let en = self.ctx.types.node(elem);
-        if en.kind != TyKind::Named
+        if (en.kind != TyKind::Named && !self.body_unit(elem))
             || en.n != 0
             || (lane != LANE_I64 && lane != LANE_F32 && lane != LANE_F64)
         {
@@ -11236,13 +11255,13 @@ impl Gen {
         let elem = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
         let en = self.ctx.types.node(elem);
         let lane = self.body_lane(elem);
-        // A struct, tuple or enum payload (generic ones included) is copied
-        // whole.
+        // A struct, enum or tuple payload (generic ones included) is copied whole.
         let product = lane == LANE_PRODUCT && kept == 0;
         // A popped `Box` is one word, as an inner sequence is.
         let handle = self.body_seq_type(elem) || (self.is_box(elem) && !self.body_box_dyn(elem));
-        // A tuple has no name to compare, so only its layout matters.
-        let tuple = en.kind == TyKind::Tuple && product;
+        // A tuple has no name: it is copied whole, as a struct is, and `()` is
+        // a word.
+        let tuple = en.kind == TyKind::Tuple && (product || self.body_unit(elem));
         if !tuple
             && (en.kind != TyKind::Named
                 || (en.n != 0 && !product && !handle)
@@ -11756,7 +11775,6 @@ impl Gen {
                 && !self.body_borrowed_param(in h, name)
                 && !(self.body_moved_out(f, name) && self.body_taken_by_closure(f, name))
                 && !self.body_static_string_local(f, name)
-                && !self.body_handler_aliased(f, name)
             {
                 // A `String` the body owns is a drop slot of its own
                 // (`fip::seq_drop_plan`'s `SeqDrop::Str`): its header's
@@ -11976,7 +11994,12 @@ impl Gen {
                                     continue;
                                 }
                             }
-                            if shape == Pat::Bind && self.body_scrutinee(f, value) {
+                            // An arm that names the whole of a value that
+                            // the match takes owns it, as a `let` of it would.
+                            if shape == Pat::Bind
+                                && self.body_scrutinee(f, value)
+                                && !self.body_named_whole(in h, f, value)
+                            {
                                 return self.drop_refused(DROP_BIND_SCRUTINEE);
                             }
                             // A name a borrowed `match` or `if let` binds owns
@@ -12027,10 +12050,10 @@ impl Gen {
 
     // The temporaries function `fi` drops (`fip::temporary_drops` of its
     // rewritten graph, #2653) as (block, instruction, value index) words
-    // in `self.temps`: sequences of scalars dropped after an instruction
-    // that does not diverge. False when one is any other value that frees
-    // memory, or is dropped at a block's entry. Without the facts the
-    // temporaries are not known; the walk's request then has none.
+    // in `self.temps`: values that own memory, dropped after an instruction
+    // that does not diverge or at the block's entry (AT_ENTRY). False when
+    // the plan has no drop for one. Without the facts the temporaries are not
+    // known; the walk's request then has none.
     fn body_temporaries(inout self, fi: u64, in h: Header) -> bool {
         self.temps.clear();
         if !self.enums.has_temporaries() {
@@ -12048,9 +12071,6 @@ impl Gen {
             if !type_needs_drop(inout self.ctx, t) {
                 continue;
             }
-            if ii == AT_ENTRY {
-                return self.temp_refused(TEMP_AT_ENTRY);
-            }
             if !self.body_temp_supported(t, inout tree) {
                 let detail = if self.body_seq_type(t) {
                     TEMP_ELEMENTS
@@ -12059,9 +12079,11 @@ impl Gen {
                 };
                 return self.temp_refused(detail);
             }
-            let row = self.program.block(add(f.b0, bi));
-            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
-                continue;
+            if ii != AT_ENTRY {
+                let row = self.program.block(add(f.b0, bi));
+                if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+                    continue;
+                }
             }
             self.temps.push(bi);
             self.temps.push(ii);
@@ -12374,7 +12396,7 @@ impl Gen {
                 let bi = u64_at(in self.temps, at);
                 let ii = u64_at(in self.temps, inc(at));
                 // The definition's own drop leaves nothing pending.
-                if bi == def_block && inc(ii) == def_at {
+                if ii == AT_ENTRY || (bi == def_block && inc(ii) == def_at) {
                     return;
                 }
                 found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DROP);
@@ -12650,6 +12672,36 @@ impl Gen {
         }
     }
 
+    // The drops of the temporaries of block `bi` that end after instruction
+    // `ii`, or at the block's entry for AT_ENTRY.
+    fn body_drop_temps_at(
+        inout self,
+        in h: Header,
+        bi: u64,
+        ii: u64,
+        inout tree: ChunkSeq[u64],
+        inout block_words: ChunkSeq[u64],
+    ) {
+        for k in 0..self.temps.len() / TEMP_WORDS {
+            let at = k *% TEMP_WORDS;
+            if u64_at(in self.temps, at) != bi || u64_at(in self.temps, inc(at)) != ii {
+                continue;
+            }
+            // The operands of the record are the drop tree's words for a
+            // sequence whose elements own memory (none for one of scalars,
+            // which frees its buffer alone).
+            let index = u64_at(in self.temps, add(at, 2));
+            tree.clear();
+            let _ = self.body_temp_tree(n32(u64_at(in h.vty, index)), inout tree);
+            block_words.push(INST_DROP_TEMP);
+            block_words.push(index);
+            block_words.push(0);
+            block_words.push(NONE64);
+            block_words.push(tree.len());
+            block_words.extend(in tree.as_slice());
+        }
+    }
+
     // How many temporaries are dropped in block `bi` (after instruction
     // `ii`, or anywhere in it for NONE64).
     fn body_temps_in(in self, bi: u64, ii: u64) -> u64 {
@@ -12673,6 +12725,66 @@ impl Gen {
             }
         }
         0
+    }
+
+    // The blocks of `f` a binding of drop slot `name` reaches, a bit each in
+    // `BLOCK_SET_BITS`-bit words: every block for a parameter. An exit in any
+    // other block has nothing of the slot's to free.
+    pub fn body_bound_blocks(
+        inout self,
+        f: FnRow,
+        name: u64,
+        param: bool,
+        inout words: ChunkSeq[u64],
+    ) {
+        let start = words.len();
+        let count = add(f.bc, BLOCK_SET_BITS -% 1) / BLOCK_SET_BITS;
+        for _ in 0..count {
+            words.push(if param { ~0 } else { 0 });
+        }
+        if param {
+            return;
+        }
+        let mut pending = self.take_words();
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, ii));
+                let binds = (inst.op == Op::Bind && self.body_binds(inc(inst.a), name, 0))
+                    || (inst.op == Op::Write
+                        && widen_u64(self.body_place_root(n32(self.program.op(inst.a)))) == name);
+                if binds {
+                    if add_block(inout words, start, bi) {
+                        pending.push(bi);
+                    }
+                    break;
+                }
+            }
+        }
+        // A slot bound some other way may hold a value anywhere.
+        if pending.is_empty() {
+            for k in 0..count {
+                set(inout words, add(start, k), ~0);
+            }
+        }
+        loop {
+            let n = pending.len();
+            if n == 0 {
+                break;
+            }
+            let row = self.program.block(add(f.b0, u64_at(in pending, n -% 1)));
+            pending.truncate(n -% 1);
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                if self.program.tag(at) == Tag::Block {
+                    let to = self.program.op(at);
+                    if add_block(inout words, start, to) {
+                        pending.push(to);
+                    }
+                }
+            }
+        }
+        self.recycle_words(sink pending);
     }
 
     // Whether value `v` is a borrowed `match` scrutinee
@@ -12753,6 +12865,16 @@ impl Gen {
         self.recycle_words(sink bound);
         self.recycle_words(sink names);
         Option::Some(marked)
+    }
+
+    // Whether one `match` takes `value` for good and nothing else uses it, so
+    // an arm that names the whole of it is its only owner there.
+    fn body_named_whole(inout self, in h: Header, f: FnRow, value: u64) -> bool {
+        let mut targets = self.take_words();
+        let whole = self.body_sole_owner(in h, f, value, 0)
+            && self.body_match_only(f, value, true, inout targets);
+        self.recycle_words(sink targets);
+        whole
     }
 
     // Whether value `v` is some block's `match` scrutinee.
@@ -13336,31 +13458,6 @@ impl Gen {
         bound
     }
 
-    // Whether an `Op::Handle` of `f` names local `name` through an alias:
-    // `fip::seq_drop_plan` plans no `String` slot for one (the handler's
-    // graphs name it, and a string they name is not tracked).
-    fn body_handler_aliased(in self, f: FnRow, name: u64) -> bool {
-        for bi in 0..f.bc {
-            let block = self.program.block(add(f.b0, bi));
-            for ii in 0..block.ic {
-                let inst = self.program.inst(add(block.i0, ii));
-                if inst.op != Op::Handle {
-                    continue;
-                }
-                let aliases = self.program.op(add(inst.a, HANDLE_ALIAS_COUNT));
-                for k in 0..aliases {
-                    let at = add(add(inst.a, inc(HANDLE_ALIAS_COUNT)), k *% HANDLE_ALIAS_WORDS);
-                    if self.program.op(inc(at)) == name {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
-    // root, path and pass), which moves it out.
     // Whether the value `v` of graph `f` is only lent (§4.2): called, or passed
     // to a function-typed `in` parameter, which the callee cannot keep.
     pub fn body_lent_value(inout self, f: FnRow, v: u64) -> bool {
@@ -13594,6 +13691,8 @@ impl Gen {
         false
     }
 
+    // Whether `f` reads local `name` by `sink` anywhere (`Op::Read`'s
+    // root, path and pass), which moves it out.
     fn body_moved_out(in self, f: FnRow, name: u64) -> bool {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -13790,12 +13889,10 @@ impl Gen {
             || lane == LANE_F32
             || lane == LANE_F64
             || lane == LANE_I128;
-        if node.kind != TyKind::Named
-            || node.n != 0
-            || !self.ctx.world.k.is_scalar(node.name)
-            || !one_value
-            || kind == NONE64
-        {
+        let scalar = node.kind == TyKind::Named
+            && node.n == 0
+            && self.ctx.world.k.is_scalar(node.name);
+        if !(scalar || self.body_unit(ty)) || !one_value || kind == NONE64 {
             return false;
         }
         extra.push(form);
@@ -13923,10 +14020,10 @@ impl Gen {
         uses
     }
 
-    // `==` or `!=` of operands of types `t0` and `t1` kept in memory
-    // (`ExprKind::Binary` of an aggregate, #3033): each operand copied
-    // (`expr` of a name), then `emit_equal_inline` over the type's layout.
-    // Each nested field uses its own comparison (including text by bytes).
+    // `==` or `!=` of operands of types `t0` and `t1` kept in memory, or held
+    // as a sequence's or a box's word: an operand in memory is copied, then
+    // `emit_equal` walks the type's shape. Each nested field and element uses
+    // its own comparison (text by its bytes, a sequence by its elements).
     fn body_equal(
         inout self,
         t0: u32,
@@ -13945,24 +14042,121 @@ impl Gen {
         if (op != ops_s.eq && op != ops_s.ne) || d0 != d1 {
             return false;
         }
-        let size = self.body_product_size(d0);
-        if size == 0 || size % WORD_BYTES != 0 {
+        let word = self.body_seq_type(d0) || self.is_box(d0);
+        let size = if word { 0 } else { self.body_product_size(d0) };
+        if (size == 0 && !word) || size % WORD_BYTES != 0 {
             return false;
         }
         kind = INST_AGG_EQ;
         extra.push(if op == ops_s.ne { EQ_NEGATED } else { 0 });
         extra.push(size);
+        let mut open = self.take_words();
+        let comparable = self.body_equal_held(d0, inout open, inout extra);
+        self.recycle_words(sink open);
+        comparable
+    }
+
+    // The shape of a value of type `d`, a sequence element or a box's payload:
+    // laid out on its own. `open` holds the element types being expanded, so a
+    // type that holds a sequence of itself is refused.
+    fn body_equal_held(
+        inout self,
+        d: u32,
+        inout open: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        for held in open {
+            if held == widen_u64(d) {
+                return false;
+            }
+        }
+        open.push(widen_u64(d));
         let mark = self.layouts.mark();
         let l = layout_of(
             inout self.layouts,
             inout self.ctx.types,
             inout self.ctx.names,
             in self.ctx.world,
-            d0,
+            d,
         );
-        let ok = l != NONE32 && self.body_equal_shape(l, inout extra);
+        let ok = l != NONE32 && self.body_equal_type(d, l, inout open, inout extra);
         self.layouts.reset(mark);
+        let _ = open.pop();
         ok
+    }
+
+    // The shape of a value of type `d` and layout `l`.
+    fn body_equal_type(
+        inout self,
+        d: u32,
+        l: u32,
+        inout open: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        // Text compares by its bytes, not by its header words.
+        if self.is_text(d) {
+            extra.push(SHAPE_TEXT);
+            return true;
+        }
+        let seq = self.body_seq_type(d);
+        if seq || self.body_is_slice(d) {
+            extra.push(if seq { SHAPE_SEQ } else { SHAPE_SLICE });
+            let elem = self.ctx.types.arg(d, 0);
+            return self.body_equal_elem(elem, inout open, inout extra);
+        }
+        if self.is_box(d) {
+            let payload = default_type(inout self.ctx.types, self.ctx.types.arg(d, 0));
+            extra.push(SHAPE_BOX);
+            extra.push(self.body_lane(payload));
+            return self.body_equal_held(payload, inout open, inout extra);
+        }
+        if self.layouts.aggregate(l) {
+            return self.body_equal_shape(l, inout open, inout extra);
+        }
+        let shape = self.body_equal_scalar(d);
+        extra.push(shape);
+        shape != NONE64
+    }
+
+    // The stride, lane and shape of sequence element `t`.
+    fn body_equal_elem(
+        inout self,
+        t: u32,
+        inout open: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let elem = default_type(inout self.ctx.types, t);
+        // A packed `Option` has one encoding for each value.
+        if let Some(bytes) = narrow_element_bytes(
+            in self.ctx.types,
+            in self.ctx.names,
+            self.ctx.world.k,
+            elem,
+        ) {
+            extra.push(bytes);
+            extra.push(LANE_I64);
+            extra.push(SHAPE_WORD);
+            return true;
+        }
+        let k = self.ctx.world.k;
+        let node = self.ctx.types.node(elem);
+        let plain = node.kind == TyKind::Named && node.n == 0;
+        let stride = if plain && (node.name == k.u8_ || node.name == k.bool_) {
+            STRIDE_BYTE
+        } else if plain && node.name == k.u16_ {
+            STRIDE_HALF
+        } else if plain && node.name == k.u32_ {
+            STRIDE_QUARTER
+        } else {
+            self.body_product_size(elem)
+        };
+        let lane = self.body_lane(elem);
+        if stride == 0 || lane == 0 {
+            return false;
+        }
+        extra.push(stride);
+        extra.push(lane);
+        self.body_equal_held(elem, inout open, inout extra)
     }
 
     // `a op b` of text (`Codegen::str_compare`): the operator's code
@@ -14005,12 +14199,22 @@ impl Gen {
     }
 
     // The shape `emit_equal_inline` walks for layout `l` (`SHAPE_*`).
-    fn body_equal_shape(inout self, l: u32, inout extra: ChunkSeq[u64]) -> bool {
+    fn body_equal_shape(
+        inout self,
+        l: u32,
+        inout open: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
         let node = self.layouts.node(l);
         if node.kind == L_PRODUCT {
             extra.push(SHAPE_PRODUCT);
             extra.push(widen_u64(node.n));
-            return self.body_equal_fields(widen_u64(node.a), widen_u64(node.n), inout extra);
+            return self.body_equal_fields(
+                widen_u64(node.a),
+                widen_u64(node.n),
+                inout open,
+                inout extra,
+            );
         }
         if node.kind == L_NICHE || node.kind == L_SENTINEL {
             // A packed enum is one word whose other states are values its
@@ -14021,7 +14225,12 @@ impl Gen {
                 if v.fc != 0 {
                     extra.push(SHAPE_PRODUCT);
                     extra.push(widen_u64(v.fc));
-                    return self.body_equal_fields(widen_u64(v.fa), widen_u64(v.fc), inout extra);
+                    return self.body_equal_fields(
+                        widen_u64(v.fa),
+                        widen_u64(v.fc),
+                        inout open,
+                        inout extra,
+                    );
                 }
             }
             return false;
@@ -14035,7 +14244,7 @@ impl Gen {
         for k in 0..widen_u64(node.n) {
             let v = self.layouts.lvariant(add(widen_u64(node.a), k));
             extra.push(widen_u64(v.fc));
-            if !self.body_equal_fields(widen_u64(v.fa), widen_u64(v.fc), inout extra) {
+            if !self.body_equal_fields(widen_u64(v.fa), widen_u64(v.fc), inout open, inout extra) {
                 return false;
             }
         }
@@ -14044,41 +14253,37 @@ impl Gen {
 
     // `emit_equal_fields` of the `n` layout fields from `a`: each one's
     // offset and shape.
-    fn body_equal_fields(inout self, a: u64, n: u64, inout extra: ChunkSeq[u64]) -> bool {
+    fn body_equal_fields(
+        inout self,
+        a: u64,
+        n: u64,
+        inout open: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
         for j in 0..n {
             let field = self.layouts.lfield(add(a, j));
             if field.offset < 0 {
                 return false;
             }
             extra.push(wrapping_u64(widen_i64(field.offset)));
-            // A text field compares by its bytes (`emit_equal_inline`'s
-            // `str_compare`), not by its header words.
             let fd = default_type(inout self.ctx.types, field.ty);
-            if self.is_text(fd) {
-                extra.push(SHAPE_TEXT);
-            } else if self.layouts.aggregate(field.layout) {
-                if !self.body_equal_shape(field.layout, inout extra) {
-                    return false;
-                }
-            } else {
-                let shape = self.body_equal_scalar(field.ty);
-                if shape == NONE64 {
-                    return false;
-                }
-                extra.push(shape);
+            if !self.body_equal_type(fd, field.layout, inout open, inout extra) {
+                return false;
             }
         }
         true
     }
 
     // The shape of scalar field type `t`: an integer, `bool` or `Unit` in
-    // a word or an `i128`, or a float; NONE64 for any other (a string,
-    // which `emit_equal` compares by its bytes, a sequence handle, a
-    // function value).
+    // a word or an `i128`, or a float; NONE64 for any other (a function
+    // value).
     fn body_equal_scalar(inout self, t: u32) -> u64 {
         let d = default_type(inout self.ctx.types, t);
         let n = self.ctx.types.node(d);
         let k = self.ctx.world.k;
+        if self.body_unit(d) {
+            return SHAPE_WORD;
+        }
         if n.kind != TyKind::Named {
             return NONE64;
         }
@@ -14092,7 +14297,7 @@ impl Gen {
             } else {
                 SHAPE_WORD
             }
-        } else if n.name == k.bool_ || n.name == k.unit {
+        } else if n.name == k.bool_ {
             SHAPE_WORD
         } else {
             NONE64
@@ -15041,6 +15246,7 @@ impl Gen {
             }
             block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released) -% dropped);
             let mut replayed: u64 = 0;
+            self.body_drop_temps_at(in h, bi, AT_ENTRY, inout tree, inout block_words);
             for ii in 0..row.ic {
                 let mut armed: u64 = 0;
                 let mut trees: u64 = 0;
@@ -15224,24 +15430,7 @@ impl Gen {
                     );
                 }
                 // The temporaries the walk drops after it.
-                for k in 0..self.temps.len() / TEMP_WORDS {
-                    let at = k *% TEMP_WORDS;
-                    if u64_at(in self.temps, at) == bi && u64_at(in self.temps, inc(at)) == ii {
-                        // The operands of the record are the drop tree's words
-                        // for a sequence whose elements own memory (none for
-                        // one of scalars, which frees its buffer alone).
-                        let index = u64_at(in self.temps, add(at, 2));
-                        tree.clear();
-                        let t = n32(u64_at(in h.vty, index));
-                        let _ = self.body_temp_tree(t, inout tree);
-                        block_words.push(INST_DROP_TEMP);
-                        block_words.push(index);
-                        block_words.push(0);
-                        block_words.push(NONE64);
-                        block_words.push(tree.len());
-                        block_words.extend(in tree.as_slice());
-                    }
-                }
+                self.body_drop_temps_at(in h, bi, ii, inout tree, inout block_words);
             }
             if !schedule.releases.is_empty() {
                 replayed = add(
@@ -15863,7 +16052,9 @@ impl Gen {
                     );
                     graph_words.push(OWNED_SLOT_SIZE);
                 } else {
-                    graph_words.push(self.body_kind(t) | home | drop | FIELDS_SLOT);
+                    graph_words.push(
+                        self.body_kind(t) | home | drop | FIELDS_SLOT | (name << LOCAL_NAME_SHIFT)
+                    );
                     graph_words.push(STRING_HEADER_BYTES);
                 }
                 graph_words.push(STRING_SLOT_TREE_WORDS);
@@ -15886,6 +16077,9 @@ impl Gen {
                 self.emit_fields_tree(t, self.body_is_param(in h, name), inout graph_words);
             } else {
                 graph_words.push(self.body_kind(t) | home | drop | (name << LOCAL_NAME_SHIFT));
+            }
+            if (drop & DROP_SLOT) != 0 {
+                self.body_bound_blocks(f, name, self.body_is_param(in h, name), inout graph_words);
             }
             // A split local's words (`split_declare`), each a variable of
             // its lane.
@@ -16121,6 +16315,24 @@ fn count_name(inout names: ChunkSeq[u64], inout counts: ChunkSeq[u64], name: u64
     }
     names.push(name);
     counts.push(weight);
+}
+
+// Whether a value of `lane` is one machine value, loaded and stored whole.
+fn loaded_whole(lane: u64) -> bool {
+    lane == LANE_I64 || lane == LANE_F32 || lane == LANE_F64 || lane == LANE_I128
+}
+
+// Adds block `bi` to the block set at `start` in `words`; false when it is
+// there already.
+fn add_block(inout words: ChunkSeq[u64], start: u64, bi: u64) -> bool {
+    let at = add(start, bi / BLOCK_SET_BITS);
+    let bit = wrapping_shl_u64(1, wrapping_u32(bi % BLOCK_SET_BITS));
+    let held = u64_at(in words, at);
+    if (held & bit) != 0 {
+        return false;
+    }
+    set(inout words, at, held | bit);
+    true
 }
 
 // Whether `list` holds `x`.

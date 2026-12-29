@@ -104,11 +104,12 @@ use @vesper/ast::try_option::{
     FACT_INTERVAL,
     FACT_RECEIVER,
     FACT_SEQ_RECEIVER,
+    call_borrows_elements,
+    calls_borrow_elements,
     desugar_element_paths,
     desugar_option_tries,
     desugar_view_args,
     functions_end,
-    is_distinct_name,
     push_element_fact,
 };
 use @vesper/ast::wire_views::wire_view_items;
@@ -131,9 +132,12 @@ use @vesper/check-collect::trace::{
     trace_prelude,
 };
 use @vesper/check-core-typing::exprs::{
+    ANSWER_A,
+    ANSWER_B,
     ANSWER_DIAGNOSTIC,
     ANSWER_END,
     ANSWER_FUNCTION,
+    ANSWER_KIND,
     ANSWER_START,
     ANSWER_WIDTH,
     Arg,
@@ -182,6 +186,7 @@ use @vesper/check-core-typing::methods::{
     is_slice,
     is_str,
     is_string,
+    is_text,
     seq_elem,
 };
 use @vesper/check-core-typing::opfacts::place_base;
@@ -191,6 +196,7 @@ use @vesper/check-core-typing::vectors::is_vector_intrinsic;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
+    CHECKED_INDEX_MUT,
     GENERATOR_FRAME_PREFIX,
     GENERATOR_OWNED_METHOD_FRAME_PREFIX,
     HELP_NODE_ID,
@@ -268,6 +274,7 @@ use self::builtin_prelude::{
     request_free_items,
 };
 use self::callbacks::put_type;
+use self::certain_rows::{TILED_ARITY, certain_rows};
 use self::declarations::{
     DECL_DUP_FIELD,
     DECL_DUP_PARAM,
@@ -277,7 +284,9 @@ use self::declarations::{
     DECL_REGION_ARITY,
     DECL_REGION_LABEL,
     DECL_RELAX,
+    DECL_TYPE_ARITY,
     DECL_UNKNOWN_EFFECT,
+    DECL_UNKNOWN_NAME,
     DECL_UNKNOWN_TYPE,
     DECL_VECTOR_SHAPE,
     DeclRow,
@@ -335,8 +344,10 @@ use self::refinements::check_refinements;
 use self::sentinels::sentinel_faults;
 use self::source_contracts::{
     Decision,
+    ErasedContracts,
     erase_ensures,
     erase_signatures,
+    erased_contracts,
     verify_contracts,
     verify_whole_module,
 };
@@ -379,6 +390,7 @@ use self::linear::{
     FINDING_LENT_USE,
     FINDING_OWNED_WRITE,
     FINDING_LENT_WRITE,
+    FINDING_BORROWED_CAPTURE,
     FINDING_NESTED_LOAN,
     FINDING_OVERLAP,
     FINDING_PROJECTED_OVERLAP,
@@ -387,6 +399,8 @@ use self::linear::{
     FINDING_UNCONSUMED,
     FINDING_PROJECTION_MISMATCH,
     FINDING_PROJECTION_OUTSIDE,
+    FINDING_ARGUMENT_LOAN,
+    FINDING_STORED_VIEW,
     FINDING_VIEW_ESCAPE,
     FINDING_VIEW_SOURCE,
     FINDING_LIVE_REGION,
@@ -394,7 +408,10 @@ use self::linear::{
     FINDING_UNDRAINED,
     FAIL_EFFECT,
     FailUnwind,
+    STORED_VIEW_SUNK,
     VIEW_SOURCE_MOVED,
+    VIEW_SOURCE_REBOUND,
+    VIEW_SOURCE_REPLACED,
     ex_type,
     method_fn,
     op_index,
@@ -602,6 +619,9 @@ const STRING_PUSH_STR: Str = "push_str";
 const STRING_PUSH_CHAR: Str = "push_char";
 const STRING_CLEAR: Str = "clear";
 const STRING_RESERVE: Str = "reserve";
+// Views that lend a sequence or slice `inout`.
+const TRY_GET_MUT_METHOD: Str = "try_get_mut";
+const AS_SLICE_MUT_METHOD: Str = "as_slice_mut";
 const FROZEN_MESSAGE_START: Str = "cannot mutate '";
 const FROZEN_MESSAGE_END: Str = "': it is bound by 'let' without 'mut'";
 const FROZEN_BINDING: Str = "binding introduced here";
@@ -650,6 +670,9 @@ const SLICE_OVERLAP_END: Str = "' may overlap and violate alias XOR mutability";
 const SLICE_OVERLAP_EARLIER: Str = "earlier slice argument of the same place";
 const SLICE_OVERLAP_HELP: Str = "Split a sequence at a shared bound, as in s[0..mid] and s[mid..n], to prove the intervals disjoint.";
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
+const ARGUMENT_LOAN_MIDDLE: Str = "' conflicts with the call argument that lends '";
+const ARGUMENT_LOAN_ORIGIN: Str = "the call lends the place here";
+const ARGUMENT_LOAN_HELP: Str = "A place lent to a call stays lent until the call returns, so a later argument cannot write it. Compute that argument before the call.";
 const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
 const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
 const ELEMENT_LOOP_ORIGIN: Str = "this loop lends the elements of the place";
@@ -664,6 +687,13 @@ const VIEW_SOURCE_START: Str = "cannot write or lend 'inout' '";
 const VIEW_SOURCE_MOVE_START: Str = "cannot move '";
 const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
+const VIEW_SOURCE_REBIND_START: Str = "cannot rebind '";
+const VIEW_SOURCE_REPLACED_END: Str = "' to a view of itself";
+const STORED_SLICE_CODE: Str = "E1521";
+const STORED_SLICE: Str = "a slice is a second-class borrow: write it directly as an 'in' or 'inout' call argument, or bind a view of a place with an immutable `let`";
+const STORED_TEXT: Str = "a string view is a second-class borrow: write it directly as an 'in' call argument, or bind a view of a place with an immutable `let`";
+const SUNK_SLICE: Str = "a slice is a second-class borrow and cannot be passed by 'sink'";
+const SUNK_TEXT: Str = "a string view is a second-class borrow and cannot be passed by 'sink'";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
 const VIEW_SOURCE_HELP: Str = "A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.";
 const VIEW_ESCAPE_START: Str = "a `handle` cannot answer a view of '";
@@ -923,6 +953,9 @@ struct Diags {
     // The rows hold an ownership finding, so a world check that cannot vet
     // the module leaves them as the answer.
     world_optional: bool,
+    // Core typing wrote rows, and nothing the module spells puts them in doubt: a
+    // later check that cannot follow the module leaves them its answer.
+    settled: bool,
     // The module a clean front end typed last (at most one), for the post-checks
     // to run over: `checked_typed` leaves it when it answers "post-checks".
     clean: ChunkSeq[InjectedModule],
@@ -936,6 +969,9 @@ struct Diags {
     // The source ranges, as start and end pairs, of the packages whose
     // `capability_ceiling` omits `Alloc`.
     capped: ChunkSeq[u64],
+    // What the typing runs of a module settled, for the module `typed_step`
+    // rewrites it to: empty everywhere else.
+    settled_calls: SettledCalls,
 }
 
 fn diags_new() -> Diags {
@@ -957,11 +993,13 @@ fn diags_new() -> Diags {
         ownership_found: false,
         world_pending: ChunkSeq::new[u8](),
         world_optional: false,
+        settled: false,
         clean: ChunkSeq::new[InjectedModule](),
         tensor_lowered: false,
         markers: ChunkSeq::new[u64](),
         synthetic_from: NONE64,
         capped: ChunkSeq::new[u64](),
+        settled_calls: no_settled_calls(),
     }
 }
 
@@ -2703,6 +2741,7 @@ fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
 // `explained`: the unknown names (checker symbols) whose rows the declaration
 // pass writes; an argument-free node of one is not counted.
 fn maybe_invalid_type(
+    in a: Ast,
     inout ck: Ck,
     input_types: u64,
     numeric_ok: bool,
@@ -2712,6 +2751,7 @@ fn maybe_invalid_type(
     let mut lanes = take_vector[u32](inout ck.work.ids);
     let mut object_traits = take_vector[u32](inout ck.work.ids);
     let checked = maybe_invalid_type_with_buffers(
+        in a,
         in ck,
         input_types,
         numeric_ok,
@@ -2725,7 +2765,24 @@ fn maybe_invalid_type(
     checked
 }
 
+// Whether the source writes the type `name` (a checker symbol) without
+// arguments.
+fn writes_bare_type(in a: Ast, in ck: Ck, name: u32) -> bool {
+    for i in 0..a.types.len() {
+        let ty = type_at(in a, wrapping_u32(i));
+        if ty.kind == TYPE_NAMED
+            && ty.a != none()
+            && list_len(in a, ty.b) == 0
+            && ck.ctx.names.spells(name, in name_text(in a, ty.a).as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn maybe_invalid_type_with_buffers(
+    in a: Ast,
     in ck: Ck,
     input_types: u64,
     numeric_ok: bool,
@@ -2804,7 +2861,13 @@ fn maybe_invalid_type_with_buffers(
                 k,
                 wrapping_u32(t),
             );
-            if widen_u64(decl.gn) != widen_u64(node.n) && branded.is_none() {
+            // A built-in type's parameter may share the name (`E` of
+            // `Result[T, E]` beside a user's `struct E[T]`); the source
+            // then writes no such type without arguments.
+            let parameter = node.n == 0
+                && contains32(in generics, name)
+                && !writes_bare_type(in a, in ck, name);
+            if widen_u64(decl.gn) != widen_u64(node.n) && branded.is_none() && !parameter {
                 return true;
             }
             if branded.is_none() && !takes_regions(in ck, wrapping_u32(t), adt) {
@@ -3201,6 +3264,22 @@ fn string_method_mutates(in ck: Ck, callee: Ex) -> bool {
         || is_method(in ck, callee.y, STRING_RESERVE)
 }
 
+// The function type of the callee `e`, a local function value, or NONE32.
+fn callee_fn_type(in ck: Ck, e: u32) -> u32 {
+    if ck.ex(e).kind == E_NAME && function_value(in ck, e) {
+        u32_at(in ck.ex_types, widen_u64(e))
+    } else {
+        NONE32
+    }
+}
+
+// Whether parameter `i` of the function type `ty` is `inout`.
+fn fn_type_lends(in ck: Ck, ty: u32, i: u64) -> bool {
+    ty != NONE32
+        && i < widen_u64(ck.ctx.types.node(ty).n)
+        && ck.ctx.types.param_pass(ty, i) == PASS_INOUT
+}
+
 // Whether the expression `e` has a function type: a local function value
 // that shadows an intrinsic's name.
 fn function_value(in ck: Ck, e: u32) -> bool {
@@ -3230,6 +3309,15 @@ fn called_function(in ck: Ck, e: u32) -> u32 {
     fn_index(in ck, callee.x)
 }
 
+// Whether the method `callee` lends the sequence before it to be written
+// (`s.as_slice_mut()`).
+fn lends_mutable_view(in ck: Ck, callee: Ex) -> bool {
+    let ty = ex_type(in ck, callee.x);
+    ty != NONE32
+        && is_seq_or_slice(in ck, ty)
+        && ck.ctx.names.spells(callee.y, in AS_SLICE_MUT_METHOD.as_bytes())
+}
+
 // Whether the method call `ex` changes its receiver for certain, so that a
 // frozen receiver is E0313. An argument the call also lends keeps the guard of
 // `call_borrows_frozen`.
@@ -3242,7 +3330,7 @@ fn certain_receiver_write(inout ck: Ck, ex: Ex, callee: Ex, in binders: FrozenBi
         || fact == FROZEN_UNTYPED_CALLEE
         || fact == FROZEN_CAPABILITY_CALLEE
         || answered_diagnostic(in ck, ex.start, ex.end)
-        || !receiver_written(in ck, ex, callee)
+        || !(receiver_written(inout ck, ex, callee) || lends_mutable_view(in ck, callee))
     {
         return false;
     }
@@ -3447,9 +3535,9 @@ fn borrows_frozen(
             }
         } else if ex.kind == E_CALL {
             let callee = ck.ex(ex.x);
-            let f = called_function(in ck, ex.x);
-            // A `String` method that updates its receiver lends it `inout`;
-            // its other operands are reads.
+            let mut f = called_function(in ck, ex.x);
+            // A method that updates its receiver lends it `inout`; the
+            // receiver's row stands for the call.
             if callee.kind == E_FIELD
                 && possibly_frozen(in ck, in binders, callee.x)
                 && certain_receiver_write(inout ck, ex, callee, in binders)
@@ -3463,9 +3551,23 @@ fn borrows_frozen(
                     Option::None => {},
                 }
             }
+            if f == NONE32 && callee.kind == E_NAME {
+                // `Trait::method(inout x)`: the function that answers it, or
+                // an effect's operation.
+                f = answered_function(in ck, ex.start, ex.end);
+                if f == NONE32 {
+                    f = op_index(in ck, callee.x);
+                }
+            }
+            let fn_ty = if f == NONE32 {
+                callee_fn_type(in ck, ex.x)
+            } else {
+                NONE32
+            };
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
             let place = f == NONE32 && place_intrinsic(in ck, callee);
-            let mut other = (f == NONE32 && !place) || possibly_frozen(in ck, in binders, ex.x);
+            let mut other = fn_ty == NONE32
+                && ((f == NONE32 && !place) || possibly_frozen(in ck, in binders, ex.x));
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, widen_u64(ex.a) +% k);
                 if !possibly_frozen(in ck, in binders, arg.expr) {
@@ -3479,7 +3581,9 @@ fn borrows_frozen(
                     continue;
                 }
                 let candidate = if arg.pass == PASS_INOUT
-                    && (place || param_declared_inout(in ck, f, k))
+                    && (place
+                        || param_declared_inout(in ck, f, k)
+                        || fn_type_lends(in ck, fn_ty, k))
                 {
                     frozen_finding(in ck, in binders, arg.expr, span.start, span.end)
                 } else if arg.explicit && arg.pass == PASS_IN && param_declared_inout(in ck, f, k) {
@@ -3668,13 +3772,16 @@ const LENT_USE_CODE: Str = "E0310";
 const LENT_USE_START: Str = "the `inout` callback '";
 const LENT_USE_END: Str = "' can only be called or lent on `inout`";
 const LENT_USE_BINDING: Str = "callback parameter declared here";
+const CAPTURE_START: Str = "closure cannot capture borrowed parameter '";
+const CAPTURE_HELP: Str = "A closure bound to a name or stored owns what it captures. Take the value as a parameter of the closure, or write the closure in the call that uses it.";
 // A bare `""` assigned to a `Str` local is typed as an owned `String`.
 const EMPTY_HELP: Str = "";
 const OWNED_WRITE_END: Str = "' in a closure that owns its captures";
 const OWNED_WRITE_HELP: Str = "The closure writes a copy that is lost when the call returns; pass the closure literal to an `inout` function parameter to change the caller's value.";
 
-// A write (E0307) or a move (E0305) of a capture by a callback lent `in`, or
-// a use of an `inout` callback that would keep or share it (E0310).
+// A write (E0307) or a move (E0305) of a capture by a callback lent `in`, a
+// use of an `inout` callback that would keep or share it (E0310), or a
+// borrowed parameter that an owning closure names (E0310).
 fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut code = SHARED_WRITE_CODE;
     let mut start = LENT_WRITE_START;
@@ -3692,6 +3799,12 @@ fn report_lent(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind)
         end = LENT_USE_END;
         label = LENT_USE_BINDING;
         help = EMPTY_HELP;
+    } else if unwind.kind == FINDING_BORROWED_CAPTURE {
+        code = LENT_USE_CODE;
+        start = CAPTURE_START;
+        end = NAME_QUOTE;
+        label = BORROWED_MOVE_BINDING;
+        help = CAPTURE_HELP;
     } else if unwind.kind == FINDING_OWNED_WRITE {
         end = OWNED_WRITE_END;
         help = OWNED_WRITE_HELP;
@@ -3953,6 +4066,34 @@ fn report_loop_place(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailU
     d.rows.push(row);
 }
 
+// The row for a view that is stored, moved or returned.
+fn report_stored_view(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let text = is_text(in ck, unwind.name);
+    let sunk = unwind.use_start == STORED_VIEW_SUNK;
+    let code = if text {
+        VIEW_SOURCE_CODE
+    } else {
+        STORED_SLICE_CODE
+    };
+    let message = if text && sunk {
+        SUNK_TEXT
+    } else if text {
+        STORED_TEXT
+    } else if sunk {
+        SUNK_SLICE
+    } else {
+        STORED_SLICE
+    };
+    let row = new_diag(
+        inout d,
+        in code.as_bytes(),
+        in message.as_bytes(),
+        unwind.start,
+        unwind.end,
+    );
+    d.rows.push(row);
+}
+
 // The row for a write or `inout` loan of the place a bound view reads, while
 // the view (`effect` names it, `binding_start..binding_end` binds it) is in
 // scope.
@@ -3964,15 +4105,24 @@ fn report_view_source(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
         unwind.start,
         unwind.end,
     );
-    if unwind.use_start == VIEW_SOURCE_MOVED {
-        d.text.extend(in VIEW_SOURCE_MOVE_START.as_bytes());
+    if unwind.use_start == VIEW_SOURCE_REBOUND || unwind.use_start == VIEW_SOURCE_REPLACED {
+        d.text.extend(in VIEW_SOURCE_REBIND_START.as_bytes());
+        ck.ctx.names.write(unwind.name, inout d.text);
     } else {
-        d.text.extend(in VIEW_SOURCE_START.as_bytes());
+        if unwind.use_start == VIEW_SOURCE_MOVED {
+            d.text.extend(in VIEW_SOURCE_MOVE_START.as_bytes());
+        } else {
+            d.text.extend(in VIEW_SOURCE_START.as_bytes());
+        }
+        write_place(in ck, unwind.name, inout d.text);
     }
-    write_place(in ck, unwind.name, inout d.text);
-    d.text.extend(in VIEW_SOURCE_MIDDLE.as_bytes());
-    ck.ctx.names.write(unwind.effect, inout d.text);
-    d.text.extend(in VIEW_SOURCE_END.as_bytes());
+    if unwind.use_start == VIEW_SOURCE_REPLACED {
+        d.text.extend(in VIEW_SOURCE_REPLACED_END.as_bytes());
+    } else {
+        d.text.extend(in VIEW_SOURCE_MIDDLE.as_bytes());
+        ck.ctx.names.write(unwind.effect, inout d.text);
+        d.text.extend(in VIEW_SOURCE_END.as_bytes());
+    }
     row.msg_b = d.text.len();
     let (origin_a, origin_b) = add_text(inout d, in VIEW_SOURCE_ORIGIN.as_bytes());
     d.rels.push(Rel {
@@ -4028,6 +4178,31 @@ fn report_view_escape(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fail
 // (`Place::display`).
 fn write_place(in ck: Ck, e: u32, inout text: ChunkSeq[u8]) {
     let _ = put_place(in ck, e, inout text);
+}
+
+// The row for a write of a place that an earlier argument of the call lends.
+fn report_argument_loan(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut row = new_diag(
+        inout d,
+        in LOAN_CODE.as_bytes(),
+        in "".as_bytes(),
+        unwind.start,
+        unwind.end,
+    );
+    d.text.extend(in LOAN_ACTIVE_START.as_bytes());
+    write_place(in ck, unwind.name, inout d.text);
+    d.text.extend(in ARGUMENT_LOAN_MIDDLE.as_bytes());
+    write_place(in ck, unwind.effect, inout d.text);
+    d.text.extend(in NAME_QUOTE.as_bytes());
+    row.msg_b = d.text.len();
+    let (origin_a, origin_b) = add_text(inout d, in ARGUMENT_LOAN_ORIGIN.as_bytes());
+    d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in ARGUMENT_LOAN_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
 }
 
 // The row for an access that conflicts with the match a lent `for` loop
@@ -4145,14 +4320,72 @@ fn isa_entry_message(in a: Ast, row: DeclRow, inout message: ChunkSeq[u8]) {
     message.push(CLOSE_BRACKET_BYTE);
 }
 
+// `valid_type`: the message of a type `row.name` written with `row.count`
+// arguments instead of `row.other`.
+fn type_arity_message(in a: Ast, row: DeclRow, inout message: ChunkSeq[u8]) {
+    message.extend(in name_text(in a, row.name).as_bytes());
+    message.extend(in " expects ".as_bytes());
+    if row.other == TILED_ARITY {
+        message.extend(in "1 or 2".as_bytes());
+    } else {
+        push_decimal(inout message, widen_u64(row.other));
+    }
+    if row.other == 1 {
+        message.extend(in " type argument, found ".as_bytes());
+    } else {
+        message.extend(in " type arguments, found ".as_bytes());
+    }
+    push_decimal(inout message, row.count);
+}
+
+// The answer of a module whose types this checker cannot account for in
+// full: the rows that hold whatever the rest of the module says
+// (`certain_rows` of `original`, the module with the traits and bounded
+// functions the typed one leaves out), or `reason` when it has none. Of the rows
+// core typing wrote only the unknown names stay, because the others may only
+// follow from the broken types.
+fn certain_types_or(
+    inout d: Diags,
+    in ck: Ck,
+    in original: Ast,
+    in source: Str,
+    text_end: u64,
+    second: bool,
+    sink reason: ChunkSeq[u8],
+) -> ChunkSeq[u8] {
+    // The second pass checks instances of what the first one accepted.
+    if second {
+        return reason;
+    }
+    // Core typing's own rows for unknown names are the fuller ones.
+    let typed = keep_unknown_names(inout d, text_end);
+    let rows = certain_rows(in original, in ck, in source, text_end, !typed);
+    if rows.is_empty() {
+        return reason;
+    }
+    if !typed {
+        d.rows.clear();
+    }
+    let mut merged = ChunkSeq::new[Diag]();
+    for i in 0..rows.len() {
+        let row = rows.try_get(i).unwrap_or(no_decl_row());
+        merged.push(declaration_diag(inout d, in original, row));
+    }
+    merged.extend(in d.rows.as_slice());
+    d.rows = merged;
+    ChunkSeq::new[u8]()
+}
+
 // One row of `declaration_rows`: E0100 for a repeat, E0105 for a relaxed field.
 fn declaration_diag(inout d.{rels, text}: Diags, in a: Ast, row: DeclRow) -> Diag {
     let code = if row.kind == DECL_RELAX {
         CODE_RELAX
     } else if row.kind == DECL_LINEAR_SUSPENSION {
         CODE_LINEAR_SUSPENSION
-    } else if row.kind == DECL_UNKNOWN_TYPE {
+    } else if row.kind == DECL_UNKNOWN_TYPE || row.kind == DECL_TYPE_ARITY {
         CODE_UNKNOWN_TYPE
+    } else if row.kind == DECL_UNKNOWN_NAME {
+        CODE_UNKNOWN_NAME
     } else if row.kind == DECL_VECTOR_SHAPE {
         CODE_VECTOR_SHAPE
     } else if row.kind == DECL_ISA_ENTRY {
@@ -4179,6 +4412,12 @@ fn declaration_diag(inout d.{rels, text}: Diags, in a: Ast, row: DeclRow) -> Dia
         d.text.extend(in "unknown type '".as_bytes());
         d.text.extend(in unknown.as_bytes());
         d.text.extend(in "'".as_bytes());
+    } else if row.kind == DECL_UNKNOWN_NAME {
+        d.text.extend(in "unknown name '".as_bytes());
+        d.text.extend(in name_text(in a, row.name).as_bytes());
+        d.text.extend(in "'".as_bytes());
+    } else if row.kind == DECL_TYPE_ARITY {
+        type_arity_message(in a, row, inout d.text);
     } else if row.kind == DECL_VECTOR_SHAPE {
         vector_message(in a, row, inout d.text);
     } else if row.kind == DECL_ISA_ENTRY {
@@ -4284,12 +4523,12 @@ fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
 // signature checks and a `match`'s coverage, which precede its arms.
 const CODE_COVERAGE_ROW: Str = "E0212";
 // A call's arity error, which the reference checker writes before it checks the arguments.
+const CODE_UNKNOWN_NAME: Str = "E0201";
 const CODE_ARITY: Str = "E0207";
 const CODE_TYPE_ARITY: Str = "E0205";
 // Pattern rows, which the reference checker writes after the initializer they bind.
 const CODE_PATTERN_IRREFUTABLE: Str = "E0210";
 const CODE_PATTERN_SHAPE: Str = "E0211";
-const CODE_UNKNOWN_NAME: Str = "E0201";
 const CODE_UNKNOWN_METHOD: Str = "E1525";
 
 // Whether a row that encloses a scope was written before the scope closed.
@@ -4650,6 +4889,14 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         report_match_borrow(inout d, in ck, unwind);
         return;
     }
+    if unwind.kind == FINDING_ARGUMENT_LOAN {
+        report_argument_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_STORED_VIEW {
+        report_stored_view(inout d, in ck, unwind);
+        return;
+    }
     if unwind.kind == FINDING_VIEW_SOURCE {
         report_view_source(inout d, in ck, unwind);
         return;
@@ -4657,6 +4904,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     if unwind.kind == FINDING_LENT_WRITE
         || unwind.kind == FINDING_LENT_MOVE
         || unwind.kind == FINDING_LENT_USE
+        || unwind.kind == FINDING_BORROWED_CAPTURE
         || unwind.kind == FINDING_OWNED_WRITE
     {
         report_lent(inout d, in ck, unwind);
@@ -6155,7 +6403,15 @@ fn checked_gated(
             if needs_contract_check(in a, rejection.reason) {
                 let mut erased = ast_clone_in_heap(in a);
                 match verify_contracts(in a, builtin_from, scan_len, inout erased) {
-                    Decision::ContractUnsupported => return reason_text(in REASON_CONTRACTS),
+                    Decision::ContractUnsupported =>
+                        return contract_free_rows(
+                            in source,
+                            in a,
+                            standalone,
+                            builtin_from,
+                            scan_len,
+                            inout d,
+                        ),
                     // A local output's spelling includes its Place IR slot.
                     // Preserve the decline until the lowering pass can name it.
                     Decision::ReadOutput(_, _) => return reason_text(in REASON_CONTRACTS),
@@ -6262,6 +6518,38 @@ fn checked_gated(
     checked_modal(in source, in a, standalone, builtin_from, scan_len, inout d)
 }
 
+// The answer of a module with a contract the verifier cannot prove: the rows
+// the module has with its contracts left out, which hold whatever the contracts
+// say, or the refusal where it has none.
+fn contract_free_rows(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    builtin_from: u64,
+    scan_len: u64,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
+    let mut bare = ast_clone_in_heap(in a);
+    if let Decision::ContractVerified = erase_signatures(in a, inout bare) {
+        let mut found = diags_new();
+        found.defer_world = d.defer_world;
+        found.tensor_lowered = d.tensor_lowered;
+        let reason = checked_modal(
+            in source,
+            in bare,
+            standalone,
+            builtin_from,
+            scan_len,
+            inout found,
+        );
+        if reason.is_empty() && !found.rows.is_empty() {
+            d = found;
+            return reason;
+        }
+    }
+    reason_text(in REASON_CONTRACTS)
+}
+
 // `a` once its gates are clean: a modal module is checked as its proof and
 // runtime projections, the rest as it stands. A module whose source
 // contracts were erased comes here too, so ghost values and contracts can
@@ -6358,7 +6646,14 @@ fn checked_ghost_projection(in source: Str, in a: Ast, inout detail: ChunkSeq[u8
         }
         return false;
     }
-    let proof = project(in a, source.len(), false);
+    // The proof projection sees the types and signatures the contracts leave,
+    // as `checked_modal` does. A contract the verifier cannot prove stays, and
+    // the check below refuses it.
+    let proof = match erased_contracts(in a) {
+        ErasedContracts::ContractsErased(erased) => project(in erased, source.len(), false),
+        ErasedContracts::NoContracts | ErasedContracts::ContractsRefused =>
+            project(in a, source.len(), false),
+    };
     // A generic bound on `Eq`, `Ord` or `Hash` needs the builtin prelude, as
     // in the package check (`checked_package`).
     let reason = match builtins_in_module(in source, in proof) {
@@ -7076,6 +7371,7 @@ fn typed_run(
         in empty.as_slice(),
         in empty.as_slice(),
         in all.as_slice(),
+        in no_settled_calls(),
     )
 }
 
@@ -7570,6 +7866,8 @@ fn typed_run_with_budgets(
     in capped: Slice[u64],
     // `Ck::only`.
     in only: Slice[u32],
+    // Answers beside `answers`, from the runs before.
+    in settled: SettledCalls,
 ) -> (Ck, u64) {
     // What `check_exprs_with_budgets` still reads after it compacts the heap (the
     // reader and the byte view) lies below the mark.
@@ -7582,6 +7880,7 @@ fn typed_run_with_budgets(
     ck.check_rewind_moves = true;
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
+    replay_settled(inout ck, in settled);
     ck.element_scout = elements;
     ck.only.extend(in only);
     check_exprs_with_budgets(
@@ -8000,6 +8299,8 @@ fn typed_first(
     resolving: bool,
     // Type the module as the scout run of its element paths.
     elements: bool,
+    // The answers of the runs before over the same source, and then this one's.
+    inout settled: SettledCalls,
     inout d.{capped, rels, rows, text}: Diags,
 ) -> FirstRun {
     let from = stage2_heap_mark();
@@ -8044,8 +8345,11 @@ fn typed_first(
         in reusing.as_slice(),
         in capped_fns.as_slice(),
         in every.as_slice(),
+        in settled,
     );
     let mut ck = first;
+    answers.extend(in ck.answers.as_slice());
+    texts.extend(in ck.answer_text.as_slice());
     if plain && !resolving {
         // Every conformance is an inherent method here, so a stream method
         // the type lacks has no conformance either: the reference checker's `stream_plan`
@@ -8064,6 +8368,7 @@ fn typed_first(
                 in reusing.as_slice(),
                 in capped_fns.as_slice(),
                 in every.as_slice(),
+                in no_settled_calls(),
             );
             ck = next;
             ck.ceiling_refused = ck.ceiling_refused || refused;
@@ -8084,7 +8389,76 @@ fn typed_first(
             inout texts,
         );
     }
+    // A heap that frees by a mark would free them with the run.
+    if from == NO_HEAP_MARK {
+        settled = settled_calls(in ck);
+    }
     FirstRun::Built(ck, input_types)
+}
+
+// The answers to trait calls that a module's typing runs settled
+// (`Ck::answers` rows), for later runs over the same module or one rewritten
+// from it, which keeps the span of each call it does not make. Another run
+// numbers its names afresh, so a function's name lies in `texts`, as a
+// diagnostic does: `ANSWER_A` and `ANSWER_B` are its offset and length there.
+struct SettledCalls {
+    rows: ChunkSeq[u64],
+    texts: ChunkSeq[u8],
+}
+
+fn no_settled_calls() -> SettledCalls {
+    SettledCalls { rows: ChunkSeq::new[u64](), texts: ChunkSeq::new[u8]() }
+}
+
+// The answers the run `ck` read.
+fn settled_calls(in ck: Ck) -> SettledCalls {
+    let mut settled = no_settled_calls();
+    for i in 0..ck.answers.len() / ANSWER_WIDTH {
+        let row = i *% ANSWER_WIDTH;
+        let kind = u64_at(in ck.answers, add(row, ANSWER_KIND));
+        let operand = u64_at(in ck.answers, add(row, ANSWER_A));
+        let at = settled.texts.len();
+        if kind == ANSWER_FUNCTION {
+            ck.ctx.names.write(n32(operand), inout settled.texts);
+        } else {
+            let end = add(operand, u64_at(in ck.answers, add(row, ANSWER_B)));
+            settled.texts.extend(in ck.answer_text[operand..end]);
+        }
+        settled.rows.push(u64_at(in ck.answers, add(row, ANSWER_START)));
+        settled.rows.push(u64_at(in ck.answers, add(row, ANSWER_END)));
+        settled.rows.push(kind);
+        settled.rows.push(at);
+        settled.rows.push(settled.texts.len() -% at);
+    }
+    settled
+}
+
+// Gives the run `ck` the answers `settled`, less those that name a function
+// the module does not have.
+fn replay_settled(inout ck.{answer_text, answers, ctx.names}: Ck, in settled: SettledCalls) {
+    for i in 0..settled.rows.len() / ANSWER_WIDTH {
+        let row = i *% ANSWER_WIDTH;
+        let kind = u64_at(in settled.rows, add(row, ANSWER_KIND));
+        let at = u64_at(in settled.rows, add(row, ANSWER_A));
+        let len = u64_at(in settled.rows, add(row, ANSWER_B));
+        let mut operand = ck.answer_text.len();
+        let mut rest = len;
+        if kind == ANSWER_FUNCTION {
+            let name = ck.ctx.names.lookup(in settled.texts[at..add(at, len)]);
+            if name == NONE32 {
+                continue;
+            }
+            operand = w(name);
+            rest = 0;
+        } else {
+            ck.answer_text.extend(in settled.texts[at..add(at, len)]);
+        }
+        ck.answers.push(u64_at(in settled.rows, add(row, ANSWER_START)));
+        ck.answers.push(u64_at(in settled.rows, add(row, ANSWER_END)));
+        ck.answers.push(kind);
+        ck.answers.push(operand);
+        ck.answers.push(rest);
+    }
 }
 
 // Answers what `first`, a run over all of `bytes`, asks and runs core typing
@@ -8132,12 +8506,13 @@ fn resolved_run(
         }
         // The run that asked, and the session that answered it, are garbage
         // once the answers are in: only they and the later runs sit above
-        // `base`.
+        // `base`. The empty session starts after the reset, since its own
+        // record would sit above `base` too.
+        let refused = ck.ceiling_refused;
+        free_superseded_run(base, inout answers, inout texts, inout only);
         if base != NO_HEAP_MARK {
             session_words = ChunkSeq::new[u64]();
         }
-        let refused = ck.ceiling_refused;
-        free_superseded_run(base, inout answers, inout texts, inout only);
         let (next, _) = typed_run_with_budgets(
             in bytes,
             in answers,
@@ -8147,6 +8522,7 @@ fn resolved_run(
             in reusing,
             in capped,
             in only.as_slice(),
+            in no_settled_calls(),
         );
         ck = next;
         ck.ceiling_refused = ck.ceiling_refused || refused;
@@ -8232,9 +8608,17 @@ fn struct_update_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_struct_update(in source, in a, plain, in original, resolving);
+    let (found, after) = scout_struct_update(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        inout settled,
+    );
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8260,30 +8644,47 @@ fn scout_struct_update(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
-    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        false,
+        inout settled,
+        inout scratch,
+    ) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
-            if ck.struct_updates.is_empty() || !marked_receivers_supported(in a, in ck) {
-                return (Option::None, 0);
-            }
-            let world = collected_of(in a);
-            if !world.c.diags.is_empty() {
-                return (Option::None, 0);
-            }
-            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
-                return (Option::None, 0);
-            }
-            if !scratch.rows.is_empty() {
-                return (Option::None, 0);
-            }
-            let after = option_try_after(in a, in ck);
-            let mut why = WHY_NONE;
-            (struct_update_module(in a, inout ck, after, inout why), after)
+            struct_updates_of(in source, in a, inout ck)
         },
         FirstRun::Finished(_) => (Option::None, 0),
     }
+}
+
+// `struct_update_scout`'s answer from the typing run `ck` of `a`, which it
+// leaves unfit for the checks when it finds no rewrite.
+fn struct_updates_of(in source: Str, in a: Ast, inout ck: Ck) -> (Option[Ast], u64) {
+    if ck.struct_updates.is_empty() || !marked_receivers_supported(in a, in ck) {
+        return (Option::None, 0);
+    }
+    let world = collected_of(in a);
+    if !world.c.diags.is_empty() {
+        return (Option::None, 0);
+    }
+    let mut scratch = diags_new();
+    if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
+        return (Option::None, 0);
+    }
+    if !scratch.rows.is_empty() {
+        return (Option::None, 0);
+    }
+    let after = option_try_after(in a, in ck);
+    let mut why = WHY_NONE;
+    (struct_update_module(in a, inout ck, after, inout why), after)
 }
 
 // The `Field` and `Index` expression kinds of `@vesper/ast`.
@@ -8319,65 +8720,9 @@ fn has_element_chain_within(in a: Ast, start: u32, end: u32) -> bool {
     false
 }
 
-// The most operands `xs.swap(i, j)` takes, and the fewest element borrows of
-// one call that `distinct_groups` rewrites.
-const SEQUENCE_SWAP_OPERANDS: u64 = 2;
-const MIN_ELEMENT_BORROWS: u64 = 2;
-const SWAP_METHOD_NAME: Str = "swap";
-
-// Whether some call of `a` may be rewritten by `distinct_groups` or `seq_swap`.
-fn calls_borrow_elements(in a: Ast) -> bool {
-    for i in 0..a.exprs.len() {
-        if let Option::Some(node) = a.exprs.at(i) {
-            if node.kind == AST_EX_CALL && call_borrows_elements(in a, node) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// Whether the call `node` may be what `distinct_groups` or `seq_swap`
-// rewrites: `xs.swap(i, j)`, or at least two element arguments one of which
-// is not `in`, with an index that is no literal and no group's name.
-fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
-    let callee = expr_at(in a, node.a);
-    let total = list_len(in a, node.c);
-    if callee.kind == AST_EX_FIELD
-        && total == SEQUENCE_SWAP_OPERANDS
-        && symbol_eq(in a, callee.b, in SWAP_METHOD_NAME)
-    {
-        return true;
-    }
-    let mut borrows: u64 = 0;
-    let mut writes = false;
-    let mut dynamic = false;
-    let mut grouped = false;
-    for i in 0..total {
-        let arg_id = list_at(in a, node.c, i);
-        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](arg_id)) {
-            let e = expr_at(in a, arg.expr);
-            if arg.explicit && e.kind == AST_EX_INDEX {
-                let index = expr_at(in a, e.b);
-                borrows = borrows +% 1;
-                if arg.pass != PASS_IN {
-                    writes = true;
-                }
-                if index.kind != EX_LITERAL {
-                    dynamic = true;
-                }
-                if index.kind == AST_EX_NAME && is_distinct_name(in a, index.a) {
-                    grouped = true;
-                }
-            }
-        }
-    }
-    borrows >= MIN_ELEMENT_BORROWS && writes && dynamic && !grouped
-}
-
-// The module the reference checker checks in place of `a` where its first typing run goes
-// through elements (`element_path_module`), with the first span past it; none
-// otherwise. The run's heap is freed again, as
+// The module the reference checker checks in place of `a` where its first typing run answers no
+// row but goes through elements (`element_path_module`), with the first span
+// past it; none otherwise. The run's heap is freed again, as
 // `struct_update_scout` does.
 fn element_path_scout(
     in source: Str,
@@ -8385,9 +8730,17 @@ fn element_path_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_element_paths(in source, in a, plain, in original, resolving);
+    let (found, after) = scout_element_paths(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        inout settled,
+    );
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8413,28 +8766,70 @@ fn scout_element_paths(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
-    match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        true,
+        inout settled,
+        inout scratch,
+    ) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
-            if !marked_receivers_supported(in a, in ck) {
-                return (Option::None, 0);
-            }
-            let world = collected_of(in a);
-            if !world.c.diags.is_empty() {
-                return (Option::None, 0);
-            }
-            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
-                return (Option::None, 0);
-            }
-            // A row of this run stands in the rewritten module too, whose own
-            // typing reports it.
-            let after = option_try_after(in a, in ck);
-            (element_path_module(in a, inout ck, after), after)
+            element_paths_of(
+                in source,
+                in a,
+                plain,
+                in original,
+                resolving,
+                true,
+                inout ck,
+                inout settled,
+            )
         },
         FirstRun::Finished(_) => (Option::None, 0),
     }
+}
+
+// `element_path_scout`'s answer from the typing run `ck` of `a`, `scouted`
+// when the run looked for paths through elements.
+fn element_paths_of(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scouted: bool,
+    inout ck: Ck,
+    inout settled: SettledCalls,
+) -> (Option[Ast], u64) {
+    if !marked_receivers_supported(in a, in ck) {
+        return (Option::None, 0);
+    }
+    let world = collected_of(in a);
+    if !world.c.diags.is_empty() {
+        return (Option::None, 0);
+    }
+    let mut scratch = diags_new();
+    if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
+        return (Option::None, 0);
+    }
+    // Errors of the module as written are its answer unless it holds a path
+    // that only the rewritten module can answer for.
+    if !scratch.rows.is_empty()
+        && !rewrites_element_paths(in ck)
+        && !(scouted
+            && skips_without_scout(in source, in a, plain, in original, resolving, inout settled))
+    {
+        return (Option::None, 0);
+    }
+    let after = option_try_after(in a, in ck);
+    (element_path_module(in a, inout ck, after), after)
 }
 
 // Lower the very same concrete instances that checked_core typed. Keep
@@ -8492,6 +8887,7 @@ fn lower_vector_calls(
     };
     let mut module = parsed;
     let mut changed = specialized;
+    let mut settled = no_settled_calls();
     while may_call_vector_methods(in module) {
         let Option::Some(rewritten) = vector_method_scout(
             in text.as_str(),
@@ -8499,6 +8895,7 @@ fn lower_vector_calls(
             plain,
             in module,
             false,
+            inout settled,
         ) else {
             break;
         };
@@ -8516,9 +8913,10 @@ fn vector_method_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> Option[Ast] {
     let from = stage2_heap_mark();
-    let sites = scout_vector_methods(in source, in a, plain, in original, resolving);
+    let sites = scout_vector_methods(in source, in a, plain, in original, resolving, inout settled);
     let found = if sites.is_empty() {
         Option::None
     } else {
@@ -8540,9 +8938,19 @@ fn scout_vector_methods(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> ChunkSeq[u64] {
     let mut scratch = diags_new();
-    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        false,
+        inout settled,
+        inout scratch,
+    ) {
         FirstRun::Built(ck, _) => vector_method_sites(in ck),
         FirstRun::Finished(_) => ChunkSeq::new[u64](),
     }
@@ -8594,9 +9002,10 @@ fn scouted_tries(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> ChunkSeq[u64] {
     let from = stage2_heap_mark();
-    let words = scout_words(in source, in a, plain, in original, resolving);
+    let words = scout_words(in source, in a, plain, in original, resolving, inout settled);
     let top = stage2_heap_mark();
     let high = copy_words(in words);
     let need = stage2_heap_mark() -% top;
@@ -8607,15 +9016,53 @@ fn scouted_tries(
     copy_words(in high)
 }
 
+// Whether the first typing run of `a` leaves a function untyped when it does
+// not look for paths through elements. The errors the scout run found then
+// need the rewritten module, since the module as written has no answer.
+fn skips_without_scout(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    inout settled: SettledCalls,
+) -> bool {
+    let mut scratch = diags_new();
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        false,
+        inout settled,
+        inout scratch,
+    ) {
+        FirstRun::Built(ck, _) =>
+            typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64,
+        FirstRun::Finished(_) => false,
+    }
+}
+
 fn scout_words(
     in source: Str,
     in a: Ast,
     plain: bool,
     in original: Ast,
     resolving: bool,
+    inout settled: SettledCalls,
 ) -> ChunkSeq[u64] {
     let mut scratch = diags_new();
-    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        false,
+        inout settled,
+        inout scratch,
+    ) {
         FirstRun::Built(ck, _) => try_words(in a, in ck),
         FirstRun::Finished(_) => {
             let mut words = ChunkSeq::new[u64]();
@@ -8676,10 +9123,20 @@ fn first_run(
     in original: Ast,
     resolving: bool,
     in capped: Slice[u64],
+    inout settled: SettledCalls,
 ) -> (FirstAnswers, Option[(Ck, u64)]) {
     let mut scratch = diags_new();
     scratch.capped.extend(in capped);
-    match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
+    match typed_first(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        false,
+        inout settled,
+        inout scratch,
+    ) {
         FirstRun::Built(ck, input_types) => {
             let answers = run_answers(in source, in a, in ck);
             (answers, Option::Some((ck, input_types)))
@@ -8749,6 +9206,9 @@ fn rewritten_module(
     second: bool,
     loops_after: u64,
     sink answers: FirstAnswers,
+    // The run `answers` are of, less one that a rewrite used up.
+    inout kept: Option[(Ck, u64)],
+    inout settled: SettledCalls,
     inout d.{synthetic_from}: Diags,
 ) -> Option[(Ast, u64)] {
     let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
@@ -8759,7 +9219,7 @@ fn rewritten_module(
         let found = if known {
             vectors
         } else {
-            vector_method_scout(in source, in a, plain, in original, resolving)
+            vector_method_scout(in source, in a, plain, in original, resolving, inout settled)
         };
         if let Option::Some(rewritten) = found {
             return Option::Some((rewritten, loops_after));
@@ -8777,7 +9237,7 @@ fn rewritten_module(
         let scouted = if known {
             tries
         } else {
-            scouted_tries(in source, in a, plain, in original, resolving)
+            scouted_tries(in source, in a, plain, in original, resolving, inout settled)
         };
         if u64_at(in scouted, 0) == SCOUT_REWRITE {
             let after = u64_at(in scouted, 1);
@@ -8797,10 +9257,22 @@ fn rewritten_module(
     // the heap it held freed again: both runs would not fit the heap of a
     // large package. A Pact module's rewrite goes on under the same session
     // (`original` names its declarations, which the rewrite does not touch),
-    // as the `?` rewrite does. The rewrite changes the run's state, so it
-    // types the module itself.
+    // as the `?` rewrite does. The rewrite changes the run's state, so it uses
+    // up the kept one.
     if has_struct_update(in a) && (!known || (updates && clean)) {
-        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        let run = if known {
+            replace(inout kept, Option::None)
+        } else {
+            Option::None
+        };
+        let (found, after) = match run {
+            Option::Some((run, _)) => {
+                let mut ck = run;
+                struct_updates_of(in source, in a, inout ck)
+            },
+            Option::None =>
+                struct_update_scout(in source, in a, plain, in original, resolving, inout settled),
+        };
         if let Option::Some(rewritten) = found {
             d.synthetic_from = after;
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -8810,9 +9282,39 @@ fn rewritten_module(
     // as a match on an element view (`element_paths::desugar`). The scout run
     // types the assignments and receivers on those paths (a read of one is
     // typed in every run); a module with one it rewrites is checked again
-    // until none is left, the rewritten module's rows being the answer.
+    // until none is left, the rewritten module's rows being the answer. A kept
+    // run that came to no such form is what the scout run would be.
     if has_element_chain(in a) && !skips_again(in a, skipped) {
-        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        let (found, after) = match replace(inout kept, Option::None) {
+            Option::Some((run, input_types)) => {
+                let mut ck = run;
+                let answer = if known && !ck.element_asked {
+                    element_paths_of(
+                        in source,
+                        in a,
+                        plain,
+                        in original,
+                        resolving,
+                        false,
+                        inout ck,
+                        inout settled,
+                    )
+                } else {
+                    element_path_scout(
+                        in source,
+                        in a,
+                        plain,
+                        in original,
+                        resolving,
+                        inout settled,
+                    )
+                };
+                kept = Option::Some((ck, input_types));
+                answer
+            },
+            Option::None =>
+                element_path_scout(in source, in a, plain, in original, resolving, inout settled),
+        };
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -8861,16 +9363,26 @@ fn first_step(
     resolving: bool,
     second: bool,
     loops_after: u64,
-    inout d.{capped, rels, rows, synthetic_from, text}: Diags,
+    inout d.{capped, rels, rows, settled_calls, synthetic_from, text}: Diags,
 ) -> FirstStep {
+    let mut settled = replace(inout d.settled_calls, no_settled_calls());
     let asks = may_call_vector_methods(in a)
-        || (!second && (has_try(in a) || has_struct_update(in a)));
+        || (!second && (has_try(in a) || has_struct_update(in a) || has_element_chain(in a)));
     // A heap that frees by a mark can't hold the first run beside the next.
-    let (answers, kept) = if asks && stage2_heap_mark() == NO_HEAP_MARK {
-        first_run(in source, in a, plain, in original, resolving, in d.capped.as_slice())
+    let (answers, first) = if asks && stage2_heap_mark() == NO_HEAP_MARK {
+        first_run(
+            in source,
+            in a,
+            plain,
+            in original,
+            resolving,
+            in d.capped.as_slice(),
+            inout settled,
+        )
     } else {
         (no_answers(false), Option::None)
     };
+    let mut kept = first;
     let found = rewritten_module(
         in source,
         in a,
@@ -8880,37 +9392,27 @@ fn first_step(
         second,
         loops_after,
         sink answers,
+        inout kept,
+        inout settled,
         inout d,
     );
     if let Option::Some((rewritten, loops)) = found {
+        d.settled_calls = settled;
         return FirstStep::Rewritten(rewritten, loops);
     }
-    let from = stage2_heap_mark();
-    if let Option::Some(step) = typed_step(
-        in source,
-        in a,
-        plain,
-        in original,
-        resolving,
-        second,
-        sink kept,
-        inout d,
-    ) {
-        return step;
-    }
-    // The run's heap is freed before the scout runs: both would not fit the
-    // heap of a large package.
-    if from != NO_HEAP_MARK {
-        stage2_heap_reset(from);
-    }
-    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
-    match found {
-        Option::Some(rewritten) => {
-            d.synthetic_from = recorded_span(d.synthetic_from, after);
-            FirstStep::Rewritten(rewritten, recorded_span(loops_after, after))
-        },
+    match kept {
+        Option::Some((ck, input_types)) => FirstStep::Typed(ck, input_types),
         Option::None => {
-            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
+            match typed_first(
+                in source,
+                in a,
+                plain,
+                in original,
+                resolving,
+                false,
+                inout settled,
+                inout d,
+            ) {
                 FirstRun::Built(ck, input_types) => FirstStep::Typed(ck, input_types),
                 FirstRun::Finished(reason) => FirstStep::Finished(reason),
             }
@@ -8918,51 +9420,68 @@ fn first_step(
     }
 }
 
-// The step from the first typing run of `a`, `kept` when one is, or None
-// when that run skipped an element path (`skips_element_path`): the run is
-// then dropped, for the caller to rewrite the module.
-fn typed_step(
-    in source: Str,
-    in a: Ast,
-    plain: bool,
-    in original: Ast,
-    resolving: bool,
-    second: bool,
-    sink kept: Option[(Ck, u64)],
-    inout d.{capped, rels, rows, text}: Diags,
-) -> Option[FirstStep] {
-    let (ck, input_types) = match kept {
-        Option::Some(run) => run,
-        Option::None => {
-            match typed_first(in source, in a, plain, in original, resolving, false, inout d) {
-                FirstRun::Built(ck, input_types) => (ck, input_types),
-                FirstRun::Finished(reason) => {
-                    return Option::Some(FirstStep::Finished(reason));
-                },
-            }
-        },
-    };
-    if !second && skips_element_path(in source, in a, in ck) {
-        return Option::None;
-    }
-    Option::Some(FirstStep::Typed(ck, input_types))
-}
-
-// Whether the run `ck` of `a` skipped a function with a path through a
-// sequence element. Core typing types one only in the rewritten module, and
-// the scout leaves a module with rows as it is, so such a module is rewritten
-// with its rows: its run reports them.
-fn skips_element_path(in source: Str, in a: Ast, in ck: Ck) -> bool {
-    let mut rows = diags_new();
-    let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
-    skipped != NONE64 && has_element_chain(in a) && !skips_again(in a, skipped)
-}
-
 // `checked_of` once the Pact declarations passed. `plain`: `a` is a
 // `plain_conformance_module`, whose frontend syntax is already accounted for.
 // `original`, with `resolving`, is the module whose declarations the Pact
 // session answers the trait calls of `a` from.
 fn checked_typed(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool,
+    scan_len: u64,
+    telemetry_injected: bool,
+    // The module is pass 2's: instances in place of bounded functions.
+    second: bool,
+    // The first span past the module before this chain rewrote it (`?`,
+    // struct updates), or NONE64: the reference checker lowers `for` loops before those
+    // rewrites, so their spans start there.
+    loops_after: u64,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
+    let reason = typed_step(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        scan_len,
+        telemetry_injected,
+        second,
+        loops_after,
+        inout d,
+    );
+    if reason.is_empty() || second || d.rows.is_empty() {
+        return reason;
+    }
+    if d.settled || keep_unknown_names(inout d, scan_len) {
+        close_rows(inout d, in a);
+        return ChunkSeq::new[u8]();
+    }
+    reason
+}
+
+// Leaves `d` the rows for a name nothing declares, where core typing wrote any
+// in the module's own text (`text_end`): whatever the checker cannot follow
+// elsewhere in the module, that name stays unknown.
+fn keep_unknown_names(inout d: Diags, text_end: u64) -> bool {
+    let mut kept = ChunkSeq::new[Diag]();
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if code_is(in d, row, in CODE_UNKNOWN_NAME) && row.end <= text_end {
+            kept.push(row);
+        }
+    }
+    if kept.is_empty() {
+        return false;
+    }
+    d.rows = kept;
+    true
+}
+
+// `checked_typed`'s rows in `d`, or why it cannot vouch for them.
+fn typed_step(
     in source: Str,
     in a: Ast,
     plain: bool,
@@ -9254,7 +9773,15 @@ fn typed_checks(
                 }
             }
         }
-        return reason;
+        return certain_types_or(
+            inout d,
+            in ck,
+            in original,
+            in source,
+            scan_len,
+            second,
+            sink reason,
+        );
     }
     if region_capture(in source, in a, inout ck) {
         return reason_text(in REASON_REGION_ARGUMENT);
@@ -9285,12 +9812,8 @@ fn typed_checks(
     // A `ChunkSeq` place passed where a shared `Slice` is expected: the reference checker checks
     // the module again with the place as `place.as_slice()` (`view_args`), and
     // its rows are that second round's. The round runs into fresh rows, which
-    // replace this first round's (clean, and no other rewrite is pending).
-    if !ck.view_sites.is_empty()
-        && !second
-        && (d.rows.is_empty() || !view_rewrite_alone(in ck))
-        && view_rewrite_first(in ck)
-    {
+    // replace this first round's.
+    if !ck.view_sites.is_empty() && !second && view_rewrite_first(in ck) {
         let after = option_try_after(in a, in ck);
         match desugar_view_args(in a, in ck.view_sites, after) {
             Option::Some(rewritten) => {
@@ -9345,6 +9868,22 @@ fn typed_checks(
                 return answer;
             },
             Option::None => (),
+        }
+    }
+    // The typed module leaves out the signatures of the bounded functions, whose
+    // instances pass 2 checks: a type only such a signature writes is read here.
+    if !second && d.rows.is_empty() && !original.m_bounds.is_empty() {
+        let certain = certain_types_or(
+            inout d,
+            in ck,
+            in original,
+            in source,
+            scan_len,
+            second,
+            sink reason_text(in REASON_UNRESOLVED_TYPES),
+        );
+        if certain.is_empty() {
+            return certain;
         }
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
@@ -9413,7 +9952,7 @@ fn typed_checks(
     // An effect no declaration holds, in a function's row (the foreign
     // libraries' `Ffi[Lib]` when their `.vsys` is not loaded).
     let unknown_effects = unknown_signature_effects(in ck);
-    if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
+    if maybe_invalid_type(in a, inout ck, input_types, numeric_ok, false, in explained)
         || unknown_effects != 0
         || invalid_isa_entries(in a) != 0
     {
@@ -9426,12 +9965,30 @@ fn typed_checks(
             Option::None => {},
         }
         if !type_rows {
-            return reason_text(in REASON_UNRESOLVED_TYPES);
+            let reason = reason_text(in REASON_UNRESOLVED_TYPES);
+            return certain_types_or(
+                inout d,
+                in ck,
+                in original,
+                in source,
+                scan_len,
+                second,
+                sink reason,
+            );
         }
         // `unknown_names` accounted for every invalid vector spelling.
         let vectors_ok = invalid_vector_types(in a) != 0;
-        if maybe_invalid_type(inout ck, input_types, numeric_ok, vectors_ok, in explained) {
-            return reason_text(in REASON_INVALID_TYPE);
+        if maybe_invalid_type(in a, inout ck, input_types, numeric_ok, vectors_ok, in explained) {
+            let reason = reason_text(in REASON_INVALID_TYPE);
+            return certain_types_or(
+                inout d,
+                in ck,
+                in original,
+                in source,
+                scan_len,
+                second,
+                sink reason,
+            );
         }
     }
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
@@ -9469,14 +10026,33 @@ fn typed_checks(
             }
         }
         if unscoped {
-            return reason_text(in REASON_UNSCOPED_GENERIC);
+            let reason = reason_text(in REASON_UNSCOPED_GENERIC);
+            return certain_types_or(
+                inout d,
+                in ck,
+                in original,
+                in source,
+                scan_len,
+                second,
+                sink reason,
+            );
         }
     }
     let isa_ok = type_rows && invalid_isa_entries(in a) != 0;
     let columns = column_names(in a, inout ck);
     if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
-        return reason_text(in REASON_EFFECTS);
+        let reason = reason_text(in REASON_EFFECTS);
+        return certain_types_or(
+            inout d,
+            in ck,
+            in original,
+            in source,
+            scan_len,
+            second,
+            sink reason,
+        );
     }
+    d.settled = !clean && !second;
     let user = source_params(in ck, in a);
     let generated_from = if resolving {
         widen_u64(source.len())
@@ -9821,6 +10397,12 @@ fn finish_rows(
             Option::None => {},
         }
     }
+    close_rows(inout d, in a);
+}
+
+// The rows of a finished check: each once, then the E0110 rows of the module's
+// `use` imports.
+fn close_rows(inout d: Diags, in a: Ast) {
     let kept = deduplicated(in d);
     d.rows = kept;
     let told = without_follow_ons(in d.rows.as_slice());
@@ -9872,7 +10454,7 @@ fn pass1_ownership_rows(
         return false;
     }
     let numeric_ok = !stray_numeric_type(in a, inout ck);
-    if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
+    if maybe_invalid_type(in a, inout ck, input_types, numeric_ok, false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
         || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
     {

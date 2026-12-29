@@ -21,6 +21,7 @@ use @vesper/ast::{
     EffectDeclNode,
     EffectNode,
     EffectsNode,
+    ExprNode,
     FUNCTION_PARAM_TYPE,
     FUNCTION_PARAM_WORDS,
     FieldNode,
@@ -815,42 +816,67 @@ pub fn is_effect_op(in a: Ast, index: u64) -> bool {
 const STMT_LET: u8 = 1;
 pub const TYPE_INFER: u8 = 5;
 
-// The `let` statements of `f`'s body that write a type annotation (the sites
-// `Checker::valid_type` checks at the value), as indices of `Ast::stmts`.
-pub fn annotated_lets(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
-    let mut lets = ChunkSeq::new[u32]();
-    for i in 0..a.stmts.len() {
-        let st = match a.stmts.at(i) {
-            Option::Some(st) => st,
-            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
-        };
-        if st.kind != STMT_LET || type_at(in a, st.ty).kind == TYPE_INFER {
-            continue;
-        }
-        let value = expr_at(in a, st.value);
-        if value.start >= f.start && value.end <= f.end {
-            lets.push(wrapping_u32(i));
-        }
-    }
-    lets
-}
-
 // `Expr::Closure`.
 const EX_CLOSURE: u8 = 15;
 // `Expr::Handle`.
 pub const EX_HANDLE: u8 = 16;
 
-// The closures of `f`'s body (the sites `Checker::valid_type` checks at their
-// result and parameters), as indices of `Ast::exprs`.
-pub fn annotated_closures(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
-    let mut closures = ChunkSeq::new[u32]();
-    for i in 0..a.exprs.len() {
-        let e = expr_at(in a, wrapping_u32(i));
-        if e.kind == EX_CLOSURE && e.start >= f.start && e.end <= f.end {
-            closures.push(wrapping_u32(i));
+// Nodes of one kind, as arena indices, and where each starts and ends.
+pub struct Sites {
+    ids: ChunkSeq[u32],
+    starts: ChunkSeq[u32],
+    ends: ChunkSeq[u32],
+}
+
+// The places of a module's bodies that write a type `Checker::valid_type`
+// checks: the `let` statements with an annotation (`Ast::stmts`, checked at the
+// value), and the handlers and closures (`Ast::exprs`).
+pub struct BodySites {
+    lets: Sites,
+    handlers: Sites,
+    closures: Sites,
+}
+
+fn no_sites() -> Sites {
+    Sites { ids: ChunkSeq::new[u32](), starts: ChunkSeq::new[u32](), ends: ChunkSeq::new[u32]() }
+}
+
+fn add_site(inout sites: Sites, id: u64, at: ExprNode) {
+    sites.ids.push(wrapping_u32(id));
+    sites.starts.push(at.start);
+    sites.ends.push(at.end);
+}
+
+pub fn body_sites(in a: Ast) -> BodySites {
+    let mut sites = BodySites { lets: no_sites(), handlers: no_sites(), closures: no_sites() };
+    for i in 0..a.stmts.len() {
+        let st = stmt_node(in a, wrapping_u32(i));
+        if st.kind == STMT_LET && type_written(in a, st.ty) {
+            add_site(inout sites.lets, i, expr_at(in a, st.value));
         }
     }
-    closures
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_HANDLE {
+            add_site(inout sites.handlers, i, e);
+        } else if e.kind == EX_CLOSURE {
+            add_site(inout sites.closures, i, e);
+        }
+    }
+    sites
+}
+
+// The nodes of `sites` inside the body of `f`.
+pub fn sites_of(in sites: Sites, f: FnNode) -> ChunkSeq[u32] {
+    let mut inside = ChunkSeq::new[u32]();
+    for i in 0..sites.ids.len() {
+        if sites.starts.try_get(i).unwrap_or(0) >= f.start
+            && sites.ends.try_get(i).unwrap_or(0) <= f.end
+        {
+            inside.push(sites.ids.try_get(i).unwrap_or(0));
+        }
+    }
+    inside
 }
 
 // Whether `ty` is written out (not the `Type::Infer` of an omitted one).
@@ -890,6 +916,7 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
             }
         }
     }
+    let sites = body_sites(in a);
     for i in 0..a.fns.len() {
         if is_effect_op(in a, i) {
             continue;
@@ -898,7 +925,7 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
             return false;
         }
         let f = fn_node(in a, wrapping_u32(i));
-        let lets = annotated_lets(in a, f);
+        let lets = sites_of(in sites.lets, f);
         for l in 0..lets.len() {
             let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
             if !type_names(in a, in ck, st.ty, f.generics, inout found) {
@@ -906,11 +933,8 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
             }
         }
         // The effect type arguments of each handler of the body.
-        for h in 0..a.exprs.len() {
-            let handler = expr_at(in a, wrapping_u32(h));
-            if handler.kind != EX_HANDLE || handler.start < f.start || handler.end > f.end {
-                continue;
-            }
+        for h in sites_of(in sites.handlers, f) {
+            let handler = expr_at(in a, h);
             let effect = effect_at(in a, handler.a);
             // `valid_effects` reads no argument of a capability entry.
             if is_isa_entry(in a, effect) {
@@ -923,7 +947,7 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
                 }
             }
         }
-        let closures = annotated_closures(in a, f);
+        let closures = sites_of(in sites.closures, f);
         for c in 0..closures.len() {
             let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
             if type_written(in a, closure.c)
@@ -962,7 +986,7 @@ pub fn operation_names(
     type_names(in a, in ck, op.result, generics, inout found)
 }
 
-fn ident_byte(c: u8) -> bool {
+pub fn ident_byte(c: u8) -> bool {
     (c >= DIGIT_ZERO && c <= DIGIT_NINE)
         || c == UNDERSCORE
         || (c >= UPPER_A && c <= UPPER_Z)

@@ -318,7 +318,7 @@ fn line_at(in text: Slice[u8], from: u64) -> (u64, u64) {
 
 // The formatted `test { ... }` block around `at`, as the offsets of its
 // opening and closing lines: both stand at the start of a line.
-fn test_block_around(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
+fn block_of_test(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
     let mut from: u64 = 0;
     let mut opening: Option[u64] = Option::None;
     while from < text.len() {
@@ -343,7 +343,7 @@ fn test_block_around(in text: Slice[u8], at: u64) -> Option[(u64, u64)] {
 // test outside a block is in the module already.
 fn block_opened(in text: Slice[u8], at: u64) -> ChunkSeq[u8] {
     let mut opened = ChunkSeq::new[u8]();
-    match test_block_around(in text, at) {
+    match block_of_test(in text, at) {
         Option::Some((opening, closing)) => {
             opened.extend(in text[0..opening]);
             opened.extend(in text[(opening +% TEST_OPENING.as_bytes().len())..closing]);
@@ -544,8 +544,10 @@ enum Harness {
     // The program is written; whether its `main` performs effects, and what
     // the test returns.
     HarnessWritten(bool, EntryReturn),
-    // Why the test cannot run as a program.
-    HarnessRefused(Str),
+    // Why the test cannot run as a program: its source does not hold it, or
+    // the program cannot call it.
+    HarnessMissing,
+    HarnessUnsupported,
 }
 
 // Write the program that runs test `name` of the source `display` into the
@@ -561,10 +563,10 @@ fn write_harness(
     let source = read_path(in module_file.as_slice());
     let declared = declaration_of(in name);
     let Option::Some(at) = find(in source.as_slice(), 0, in declared.as_slice()) else {
-        return Harness::HarnessRefused(NO_TEST);
+        return Harness::HarnessMissing;
     };
     let Option::Some(signature) = signature_after(in source.as_slice(), at +% declared.len()) else {
-        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessUnsupported;
     };
     let opened = block_opened(in source.as_slice(), at);
     let is_library = same_bytes(in display, in ROOT_LIBRARY.as_bytes());
@@ -589,7 +591,7 @@ fn write_harness(
     function_header(inout module, in ENTRY, in effects.as_slice());
     module.extend(in opening.as_slice());
     if !entry_body(inout module, in name, in signature.returned.as_slice()) {
-        return Harness::HarnessRefused(UNSUPPORTED_SIGNATURE);
+        return Harness::HarnessUnsupported;
     }
     for _ in 0..handles {
         module.extend(in HANDLER_CLOSING.as_bytes());
@@ -736,7 +738,8 @@ fn harness_and_run(
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let handled = run_fuel.is_some();
     let (effectful, returned) = match write_harness(in copy, in display, in name, handled) {
-        Harness::HarnessRefused(why) => return not_run(in why),
+        Harness::HarnessMissing => return not_run(in NO_TEST),
+        Harness::HarnessUnsupported => return not_run(in UNSUPPORTED_SIGNATURE),
         Harness::HarnessWritten(effectful, returned) => (effectful, returned),
     };
     if let Option::Some(fuel) = run_fuel {
@@ -805,14 +808,14 @@ fn report_line(in said: Slice[u8]) -> ChunkSeq[u8] {
     reason
 }
 
-// The last line of `said` that is not empty.
-fn last_line(in said: Slice[u8]) -> Slice[u8] {
+// Where the last line of `said` that is not empty starts and ends.
+fn last_line(in said: Slice[u8]) -> (u64, u64) {
     let (from, to) = trimmed_bounds(in said);
     let mut start = to;
     while start > from && byte(in said, start -% 1) != NEWLINE {
         start = start -% 1;
     }
-    said[start..to]
+    (start, to)
 }
 
 // `vesper run` of the package at `copy`; None when it declines the program.
@@ -845,7 +848,8 @@ fn run_program(in copy: Slice[u8], fuel: u64) -> Option[Outcome]
         let reason = report_line(in said);
         return Option::Some(Outcome::TestEnded(false, Option::None, reason));
     }
-    let answer = last_line(in said);
+    let (start, end) = last_line(in said);
+    let answer = said[start..end];
     if same_bytes(in answer, in PASSED_ANSWER.as_bytes()) {
         Option::Some(ended(true, in PASSED, true))
     } else if same_bytes(in answer, in FAILED_ANSWER.as_bytes()) {
@@ -897,7 +901,7 @@ pub fn run_native(
     in display: Slice[u8],
     in name: Slice[u8],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in negative_sources, in display, in name, Option::None)
+    package_test_named(in root, in negative_sources, in display, in name, Option::None)
 }
 
 // Run test `name` of the source `display` of the package at `root`, whose
@@ -909,10 +913,10 @@ pub fn run_objects_test(
     in name: Slice[u8],
     fuel: u64,
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    test_of_package(in root, in negative_sources, in display, in name, Option::Some(fuel))
+    package_test_named(in root, in negative_sources, in display, in name, Option::Some(fuel))
 }
 
-fn test_of_package(
+fn package_test_named(
     in root: Slice[u8],
     in negative_sources: Slice[NegativeFile],
     in display: Slice[u8],

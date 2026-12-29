@@ -218,3 +218,304 @@ pub fn header_find(in head: RequestHead, in name: Slice[u8], from: u64) -> Optio
     }
     Option::None
 }
+
+test {
+    const LIMITS: Limits = Limits {
+        max_head_bytes: 256,
+        max_headers: 6,
+        max_body_bytes: 24,
+        max_buffered_bytes: 1024,
+    };
+    const MAX_REQUESTS: u64 = 3;
+    const MAX_FIELDS: u64 = 4;
+    const MAX_VALUE: u64 = 8;
+    const MAX_BODY: u64 = 24;
+    const MAX_TARGET: u64 = 12;
+
+    @derive(Arbitrary)
+    struct Field {
+        name: u8,
+        padding: u8,
+        value: ChunkSeq[u8],
+    }
+
+    @derive(Arbitrary)
+    struct Sent {
+        method: u8,
+        target: ChunkSeq[u8],
+        fields: ChunkSeq[Field],
+        length_last: bool,
+        body: ChunkSeq[u8],
+    }
+
+    // What a decoder reported: every request, then the error it stopped on.
+    // `left` counts the bytes that no request took from an accepted input.
+    struct Seen {
+        log: ChunkSeq[u8],
+        refused: Option[Error],
+        left: u64,
+    }
+
+    fn method_of(n: u8) -> Str {
+        match n % 5 {
+            0 => "GET",
+            1 => "HEAD",
+            2 => "POST",
+            3 => "OPTIONS",
+            _ => "x-Odd!",
+        }
+    }
+
+    fn name_of(n: u8) -> Str {
+        match n % 5 {
+            0 => "Accept",
+            1 => "X-Trace",
+            2 => "cookie",
+            3 => "A",
+            _ => "Hosts",
+        }
+    }
+
+    // A byte that a field value or a target may hold: a letter or a digit.
+    fn plain(n: u8) -> u8 {
+        let k = n % 36;
+        if k < 10 { b'0' +% k } else { b'a' +% (k -% 10) }
+    }
+
+    // The first `most` of `bytes`.
+    fn first(in bytes: ChunkSeq[u8], most: u64) -> ChunkSeq[u8] {
+        let mut kept = ChunkSeq::new[u8]();
+        for byte in bytes {
+            if kept.len() == most {
+                break;
+            }
+            kept.push(byte);
+        }
+        kept
+    }
+
+    fn put(inout r#out: ChunkSeq[u8], text: Str) {
+        r#out.extend(in text.as_bytes());
+    }
+
+    fn put_plain(inout r#out: ChunkSeq[u8], in bytes: ChunkSeq[u8], most: u64) {
+        let kept = first(in bytes, most);
+        for byte in kept {
+            r#out.push(plain(byte));
+        }
+    }
+
+    fn put_number(inout r#out: ChunkSeq[u8], n: u64) {
+        if n > 9 {
+            put_number(inout r#out, n / 10);
+        }
+        r#out.push(b'0' +% wrapping_u8(n % 10));
+    }
+
+    fn put_spaces(inout r#out: ChunkSeq[u8], n: u8) {
+        for k in 0..n % 3 {
+            r#out.push(if k == 0 { b' ' } else { b'\t' });
+        }
+    }
+
+    fn put_length(inout r#out: ChunkSeq[u8], n: u64) {
+        put(inout r#out, "Content-Length: ");
+        put_number(inout r#out, n);
+        put(inout r#out, "\r\n");
+    }
+
+    // The bytes of `sent` on the wire.
+    fn write(inout r#out: ChunkSeq[u8], in sent: Sent) {
+        put(inout r#out, method_of(sent.method));
+        put(inout r#out, " /");
+        put_plain(inout r#out, in sent.target, MAX_TARGET);
+        put(inout r#out, " HTTP/1.1\r\n");
+        let body = first(in sent.body, MAX_BODY);
+        if !sent.length_last {
+            put_length(inout r#out, body.len());
+        }
+        let mut room = MAX_FIELDS;
+        for field in sent.fields {
+            if room == 0 {
+                break;
+            }
+            room = room -% 1;
+            put(inout r#out, name_of(field.name));
+            put(inout r#out, ":");
+            put_spaces(inout r#out, field.padding);
+            put_plain(inout r#out, in field.value, MAX_VALUE);
+            put_spaces(inout r#out, field.padding / 3);
+            put(inout r#out, "\r\n");
+        }
+        put(inout r#out, "hOST: a\r\n");
+        if sent.length_last {
+            put_length(inout r#out, body.len());
+        }
+        put(inout r#out, "\r\n");
+        r#out.extend(in body);
+    }
+
+    // `write` of a request that a decoder reported, as `write` first wrote it
+    // but for the case of the names and the spaces around the values.
+    fn log_head(inout log: ChunkSeq[u8], in head: RequestHead) {
+        log.extend(in head.method);
+        log.push(b' ');
+        log.extend(in head.target);
+        for k in 0..header_count(in head) {
+            log.push(b'\n');
+            let name = header_name(in head, k);
+            log.extend(in name);
+            log.push(b':');
+            let value = header_value(in head, k);
+            log.extend(in value);
+        }
+        log.push(b'\n');
+        put_number(inout log, head.content_length);
+        put(inout log, if head.is_head { "h" } else { "-" });
+        put(inout log, if head.close { "c" } else { "-" });
+    }
+
+    // Takes every request that is ready; false once the input is refused.
+    fn drain(inout d: Decoder, inout seen: Seen) -> bool {
+        loop {
+            match decoder_next(inout d) {
+                NextRequest::RequestPending => return true,
+                NextRequest::RequestRefused(error) => {
+                    seen.refused = Option::Some(error);
+                    return false;
+                },
+                NextRequest::RequestDecoded(request) => {
+                    log_head(inout seen.log, in request.head);
+                    seen.log.extend(in request.body);
+                    seen.log.push(b'|');
+                    put_number(inout seen.log, request.consumed);
+                    seen.log.push(b'|');
+                },
+            }
+        }
+    }
+
+    // Decodes `input` in pieces whose sizes `cuts` gives, with the rest last.
+    fn decode(in input: ChunkSeq[u8], in cuts: ChunkSeq[u8]) -> Seen eff [Fail[Error]] {
+        let mut d = decoder_new(LIMITS);
+        let mut seen = Seen { log: ChunkSeq::new[u8](), refused: Option::None, left: 0 };
+        let mut at: u64 = 0;
+        for k in 0..cuts.len() +% 1 {
+            let mut end = input.len();
+            match cuts.try_get(k) {
+                Option::Some(cut) => {
+                    if at +% widen_u64(cut) < end {
+                        end = at +% widen_u64(cut);
+                    }
+                },
+                Option::None => {},
+            }
+            match decoder_push(inout d, in input[at..end]) {
+                Option::Some(error) => {
+                    seen.refused = Option::Some(error);
+                    return seen;
+                },
+                Option::None => {},
+            }
+            at = end;
+            if !drain(inout d, inout seen) {
+                return seen;
+            }
+        }
+        decoder_end_input(inout d);
+        if drain(inout d, inout seen) {
+            seen.left = decoder_buffered(in d);
+        }
+        seen
+    }
+
+    fn wire(in sent: ChunkSeq[Sent]) -> ChunkSeq[u8] {
+        let mut input = ChunkSeq::new[u8]();
+        let mut room = MAX_REQUESTS;
+        for one in sent {
+            if room == 0 {
+                break;
+            }
+            room = room -% 1;
+            write(inout input, in one);
+        }
+        input
+    }
+
+    fn log_length(inout log: ChunkSeq[u8], length: u64) {
+        put(inout log, "\ncontent-length:");
+        put_number(inout log, length);
+    }
+
+    // What `log_head` and `drain` write of `sent` when it arrives whole.
+    fn log_sent(inout log: ChunkSeq[u8], in sent: Sent) {
+        let body = first(in sent.body, MAX_BODY);
+        put(inout log, method_of(sent.method));
+        put(inout log, " /");
+        put_plain(inout log, in sent.target, MAX_TARGET);
+        if !sent.length_last {
+            log_length(inout log, body.len());
+        }
+        let mut room = MAX_FIELDS;
+        for field in sent.fields {
+            if room == 0 {
+                break;
+            }
+            room = room -% 1;
+            log.push(b'\n');
+            let name = name_of(field.name);
+            for byte in name.as_bytes() {
+                log.push(
+                    if byte >= b'A' && byte <= b'Z' {
+                        byte | 32
+                    } else {
+                        byte
+                    }
+                );
+            }
+            log.push(b':');
+            put_plain(inout log, in field.value, MAX_VALUE);
+        }
+        put(inout log, "\nhost:a");
+        if sent.length_last {
+            log_length(inout log, body.len());
+        }
+        log.push(b'\n');
+        put_number(inout log, body.len());
+        put(inout log, if sent.method % 5 == 1 { "h-" } else { "--" });
+        log.extend(in body);
+        log.push(b'|');
+        let mut whole = ChunkSeq::new[u8]();
+        write(inout whole, in sent);
+        put_number(inout log, whole.len());
+        log.push(b'|');
+    }
+
+    // The log of requests that arrive whole.
+    fn expected(in sent: ChunkSeq[Sent]) -> ChunkSeq[u8] {
+        let mut log = ChunkSeq::new[u8]();
+        let mut room = MAX_REQUESTS;
+        for one in sent {
+            if room == 0 {
+                break;
+            }
+            room = room -% 1;
+            log_sent(inout log, in one);
+        }
+        log
+    }
+
+    @fuzz_prop(cases = 100)
+    fn prop_a_request_arrives_as_it_was_sent(
+        in sent: ChunkSeq[Sent],
+        in cuts: ChunkSeq[u8],
+    ) -> bool {
+        handle Fail[Error] in {
+            let seen = decode(in wire(in sent), in cuts);
+            seen.refused.is_none() && seen.left == 0 && seen.log == expected(in sent)
+        } with {
+            return held => held,
+            raise(_, _) => false,
+        }
+    }
+}

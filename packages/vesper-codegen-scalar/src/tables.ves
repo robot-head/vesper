@@ -9,15 +9,15 @@
 // where the checker recorded a possible failure, else a trap), then the
 // element loaded at `base + i * stride`.
 //
-// The table planner covers tuples and structs of integer, `bool` or `f64`
-// literals, and such products nested in one another (an array of tuples).
+// The table planner covers tuples, structs and enums of integer, `bool` or
+// float literals, and such values nested in one another (an array of tuples).
 // Wide integers occupy two consecutive words.
 // An array index keeps its bounds check unless `array_index_check` reads
 // the index as in bounds from its definition.
 
 use @vesper/check-data::types::{TyKind, default_type};
 use @vesper/check-data::util::{add, inc, n32, u64_at, w};
-use @vesper/check-layout::{L_PRODUCT, layout_of};
+use @vesper/check-layout::{L_ENUM, L_PRODUCT, L_SENTINEL, layout_of};
 use @vesper/codegen-aggregates::type_needs_drop;
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
@@ -36,6 +36,7 @@ use super::body::{
     LANE_PRODUCT,
     PASS_IN,
     PASS_INOUT,
+    enum_kind,
     f32_bits_of_f64,
 };
 
@@ -140,7 +141,17 @@ impl Gen {
         true
     }
 
-    // The words of a flat constant product built from literals in one block.
+    // The function of the constant that instruction `i` reads as a table (a
+    // call of `$table$NAME`), or NONE64 for another instruction.
+    fn table_named(in self, i: InstRow) -> u64 {
+        if i.op != Op::Call || self.program.op(inc(i.a)) != 0 {
+            return NONE64;
+        }
+        self.table_function(n32(self.program.op(i.a)))
+    }
+
+    // The words of a constant product built in one block from literals and
+    // other constants. A constant can't name itself, so this ends.
     fn table_words(inout self, fi: u64, ty: u32, inout words: ChunkSeq[u64]) -> bool {
         let f = self.program.function(fi);
         if f.bc != 1 {
@@ -157,11 +168,13 @@ impl Gen {
         {
             return false;
         }
-        // The literals, and the tuples and structs built from them that a
-        // nested constant (an array of tuples) names as fields.
+        // The literals, the tuples and structs built from them that a nested
+        // constant (an array of tuples) names as fields, and the constants
+        // it names.
         for at in row.i0..constructor_at {
-            let op = self.program.inst(at).op;
-            if op != Op::Const && op != Op::Tuple && op != Op::Data {
+            let part = self.program.inst(at);
+            let literal = part.op == Op::Const || part.op == Op::Tuple || part.op == Op::Data;
+            if !literal && self.table_named(part) == NONE64 {
                 return false;
             }
         }
@@ -197,18 +210,42 @@ impl Gen {
         };
         let count = self.program.op(count_at);
         let size = w(product.size);
-        if product.kind != L_PRODUCT
-            || count == 0
-            || count != w(product.n)
-            || size % WORD_BYTES != 0
-        {
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        words.resize(size / WORD_BYTES, 0);
+        let mut first_field = w(product.a);
+        let mut field_count = w(product.n);
+        if enum_kind(product.kind) {
+            // The tag, or the word that stands for one, comes first
+            // (`body_product`): a niche enum and the payload variant of a
+            // sentinel enum store none.
+            let variant = if named {
+                self.body_variant(layout, n32(self.program.op(constructor.a)))
+            } else {
+                NONE64
+            };
+            if variant == NONE64 {
+                return false;
+            }
+            let v = self.layouts.lvariant(add(w(product.a), variant));
+            first_field = w(v.fa);
+            field_count = w(v.fc);
+            if product.kind == L_ENUM {
+                words.try_set(0, variant);
+            } else if product.kind == L_SENTINEL && field_count == 0 {
+                words.try_set(0, v.sentinel);
+            }
+        } else if product.kind != L_PRODUCT || count == 0 {
+            return false;
+        }
+        if count != field_count {
             return false;
         }
 
         // Layout order can differ from the source order of named fields.
-        words.resize(size / WORD_BYTES, 0);
         for i in 0..count {
-            let field = self.layouts.lfield(add(w(product.a), i));
+            let field = self.layouts.lfield(add(first_field, i));
             let mut at = add(inc(count_at), i);
             if named {
                 at = inc(count_at);
@@ -224,9 +261,9 @@ impl Gen {
             let value = self.program.op(at);
             let offset = wrapping_u64(widen_i64(field.offset));
             let field_layout = self.layouts.node(field.layout);
-            if field_layout.kind == L_PRODUCT {
-                // A nested constant: the words of the tuple or struct that
-                // defines the field, at the field's offset.
+            if field_layout.kind == L_PRODUCT || enum_kind(field_layout.kind) {
+                // A nested constant: the words of the tuple, struct or enum
+                // that defines the field, at the field's offset.
                 if offset % WORD_BYTES != 0
                     || offset >= size
                     || w(field_layout.size) > (size -% offset)
@@ -271,8 +308,8 @@ impl Gen {
         true
     }
 
-    // The words of the nested constant `value` (a tuple or struct defined
-    // before `end`) of layout `layout`, stored at byte `offset` of `words`.
+    // The words of the nested constant `value` (a tuple, struct or named
+    // constant defined before `end`) of layout `layout`, stored at byte `offset` of `words`.
     fn table_nested_words(
         inout self,
         start: u64,
@@ -292,11 +329,15 @@ impl Gen {
             return false;
         }
         let inner = self.program.inst(at);
-        if inner.op != Op::Tuple && inner.op != Op::Data {
-            return false;
-        }
         let mut inner_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
-        if !self.table_product_words(start, at, inner, layout, inout inner_words) {
+        let named = self.table_named(inner);
+        if named != NONE64 {
+            if !self.table_words(named, inner.ty, inout inner_words) {
+                return false;
+            }
+        } else if (inner.op != Op::Tuple && inner.op != Op::Data)
+            || !self.table_product_words(start, at, inner, layout, inout inner_words)
+        {
             return false;
         }
         let first = offset / WORD_BYTES;
@@ -317,11 +358,13 @@ impl Gen {
         index: u64,
         inout words: ChunkSeq[u64],
     ) -> bool {
-        // The caller verified all preceding instructions are literals.
         for at in start..end {
             let row = self.program.inst(at);
             if w(row.dest) != value {
                 continue;
+            }
+            if row.op != Op::Const {
+                return false;
             }
             let tag = self.program.op(row.a);
             if lane == LANE_I128 && (tag == Lit::Int || tag == Lit::WideInt) {
@@ -467,11 +510,6 @@ impl Gen {
             return false;
         }
         let f = self.program.function(self.fi);
-        // The base is a pointer the walk already holds: a table read, the
-        // place of a local or a field (an `in` read, or one indexed right
-        // away), the copy of any other read, a call's or an element's
-        // aggregate (kinetic's `axis[0]`), or a block parameter that joins
-        // one from branches or an inlined call.
         let at = self.table_def(f, widen_u64(i.dest));
         let narrow = self.body_kind(index_ty) != 0;
         // A narrow index keeps its check whatever defines it.

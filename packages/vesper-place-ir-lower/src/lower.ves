@@ -125,6 +125,7 @@ use self::ast::{
     call_arg_mode_word,
     handler_parameters,
     handler_return_input,
+    has_pattern_rest,
     hd_body_ty,
     hd_out_ty,
     inout_loop_step,
@@ -990,7 +991,7 @@ fn ctor_of(in l: L, sym: u32) -> u64 {
 // Writes out the named rest `..` of each constructor pattern as a wildcard for
 // every field the pattern does not name, so that it lowers as the pattern
 // written in full. A pattern whose constructor does not resolve keeps its rest.
-pub fn expand_pattern_rests(inout l: L) {
+fn expand_pattern_rests(inout l: L) {
     let rest = l.ctx.names.lookup(in PATTERN_REST.as_bytes());
     if rest == NONE32 {
         return;
@@ -2822,7 +2823,8 @@ fn array_set(inout l: L, ex: Ex, callee: Ex) -> u32 {
     checked_result
 }
 
-// A binary operand: string comparisons borrow their operands (§13).
+// A binary operand. `==` and `!=` read their operands without consuming them,
+// and so does a comparison of text.
 fn operand(inout l: L, op: u32, id: u64) -> u32 {
     let comparison = op == l.eq_sym
         || op == l.ne_sym
@@ -2833,7 +2835,10 @@ fn operand(inout l: L, op: u32, id: u64) -> u32 {
     if comparison {
         let operand_ex = l.ast.ex(id);
         let ty = l.ctx.world.expr_type(operand_ex.s0, operand_ex.s1);
-        if is_text(in l, ty) {
+        let equality = op == l.eq_sym || op == l.ne_sym;
+        if is_text(in l, ty)
+            || (equality && ty != NONE32 && ty != l.ctx.types.infer && !copy_type(in l, ty))
+        {
             return argument(inout l, id, TyPass::In, 0, 0).value;
         }
     }
@@ -3341,7 +3346,7 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let lent = param != NONE64 && l.ast.param(param).pass != TyPass::Sink;
     let view = guarded_element_view(inout l, source);
     let shared = shared_scrutinee(inout l, ex.a);
-    let value = if shared {
+    let value = if shared && root != NONE32 {
         argument(inout l, ex.a, TyPass::In, 0, 0).value
     } else {
         expr(inout l, ex.a)
@@ -3349,8 +3354,9 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
     let value_ty = val_ty(in l, value);
     // Matching a place of a borrowed binding borrows it only when its type
     // is not copy (`Checker::borrowed_scrutinee`); a copy scrutinee is bound
-    // to an owned match slot. A `Shared` handle is always borrowed.
-    let borrowed = (lent && !copy_type(in l, value_ty)) || view || shared;
+    // to an owned match slot. A `Shared` handle is always borrowed: the slot
+    // holds one that is no place, and its arms only read it.
+    let borrowed = (lent && !copy_type(in l, value_ty)) || view || (shared && root != NONE32);
     let match_scope = l.scope_bound.len();
     let slot = if borrowed {
         NONE32
@@ -3458,7 +3464,12 @@ fn lower_guarded_match(inout l: L, ex: Ex) -> u32 {
         let span = l.ast.ex(body);
         for i in start..end {
             l.cur_block = add(first_arm, i -% start);
-            let owned = guard_match_read(inout l, slot, value, TyPass::Sink, source);
+            // The arms of a `Shared` handle only read it, as the dispatch does.
+            let owned = if shared {
+                probe
+            } else {
+                guard_match_read(inout l, slot, value, TyPass::Sink, source)
+            };
             guard_match_bind(
                 inout l,
                 l.ast.match_pattern(ex, i),
@@ -4808,13 +4819,14 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
         i = 1;
     }
     for j in 0..ex.n {
-        let arg = param_argument(
-            inout l,
-            l.ast.x(add(ex.b, inc(j *% 2))),
-            param_start,
-            param_count,
-            i,
-        );
+        let arg_id = l.ast.x(add(ex.b, inc(j *% 2)));
+        let arg = if scalar_lent_later(inout l, ex, param_start, param_count, i, j) {
+            // Read into a word here, so that no loan reaches the later argument.
+            let word = argument(inout l, arg_id, TyPass::Sink, 0, 0);
+            Arg { pass: TyPass::In, value: word.value, root: 0, path: 0 }
+        } else {
+            param_argument(inout l, arg_id, param_start, param_count, i)
+        };
         args.push(arg);
         i = inc(i);
     }
@@ -4827,6 +4839,53 @@ fn call(inout l: L, ex: Ex, id: u64) -> u32 {
     }
     put(inout l, w(capability), Tag::OptName);
     emit(inout l, Op::Call, ops_start, ex.s0, ex.s1)
+}
+
+// Whether argument `j` of the call `ex`, for its parameter `i`, is a scalar
+// place passed `in` whose root a later argument lends `inout`.
+fn scalar_lent_later(
+    inout l: L,
+    ex: Ex,
+    param_start: u64,
+    param_count: u64,
+    i: u64,
+    j: u64,
+) -> bool {
+    if i >= param_count || l.ast.param(add(param_start, i)).pass != TyPass::In {
+        return false;
+    }
+    let arg_id = l.ast.x(add(ex.b, inc(j *% 2)));
+    let arg = l.ast.ex(arg_id);
+    let ty = span_type(in l, arg.s0, arg.s1);
+    if l.ctx.types.kind(ty) != TyKind::Named
+        || l.ctx.types.arity(ty) != 0
+        || !l.ctx.world.k.is_scalar(l.ctx.types.name(ty))
+    {
+        return false;
+    }
+    let root = argument_root(inout l, arg_id);
+    if root == NONE32 {
+        return false;
+    }
+    let mut param = inc(i);
+    for k in inc(j)..ex.n {
+        if param < param_count
+            && l.ast.param(add(param_start, param)).pass == TyPass::Inout
+            && argument_root(inout l, l.ast.x(add(ex.b, inc(k *% 2)))) == root
+        {
+            return true;
+        }
+        param = inc(param);
+    }
+    false
+}
+
+// The root slot of the place argument `id`, or NONE32.
+fn argument_root(inout l: L, id: u64) -> u32 {
+    let mut path = take_vector[u32](inout l.ctx.types.work.ids);
+    let root = place(inout l, id, inout path, true);
+    return_vector[u32](inout l.ctx.types.work.ids, sink path);
+    root
 }
 
 // Argument `i` of a call whose callee has parameters
@@ -10466,6 +10525,9 @@ fn lower_defined_fn(inout l: L, index: u64) {
 // has already written them out, as the native build has, finds none.
 pub fn lower_all(inout l: L) {
     expand_pattern_rests(inout l);
+    if has_pattern_rest(in l.ast, in l.ctx.names) {
+        l.skipped = inc(l.skipped);
+    }
     distribute_handler_clauses(inout l.ast, inout l.ctx.names);
     copy_field_captures(inout l);
     let _ = lower_range(inout l, 0, NONE64);

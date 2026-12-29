@@ -29,6 +29,7 @@ use @vesper/ast::generators::{
     GENERATOR_YIELD,
     INLINE_GENERATOR_PREFIX,
 };
+use @vesper/ast::try_option::distinct_member;
 use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
 use @vesper/check-data::drain::{
     FILL_EMPTY,
@@ -150,7 +151,7 @@ use self::linear_transfer::{
 use self::region_flow::builtin_region;
 use self::region_signatures::has_region;
 use self::traits::split_last_colon;
-use self::typecheck::{effect_with_label, find_eop};
+use self::typecheck::{effect_with_label, find_eop, names_fields};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -197,6 +198,7 @@ const IS_EMPTY_OPERATION: Str = "is_empty";
 // The prefix of the binder a checked write gives its borrowed element.
 const CHECKED_WRITE_BINDER: Str = "$element";
 const TRY_GET_OPERATION: Str = "try_get";
+const FAIL_RAISE_NAME: Str = "Fail::raise";
 const TRY_GET_MUT_OPERATION: Str = "try_get_mut";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
@@ -985,7 +987,7 @@ fn consumes_linear_item_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64,
         let mut part = NONE64;
         for j in 0..p.n {
             let at = add(p.b, j *% PAIR_WORDS);
-            if (p.c != 0 && n32(a.px(at)) == field.name) || (p.c == 0 && i == j) {
+            if (names_fields(p) && n32(a.px(at)) == field.name) || (!names_fields(p) && i == j) {
                 part = a.px(inc(at));
                 break;
             }
@@ -1268,7 +1270,50 @@ fn resolved_index(in names: Names, in lc: Lc, in a: Ast, id: u64) -> LoanStep {
         let upper = bound_name(in lc, in a, a.ex(value.c));
         return index_link(in a.exs, true, lower, upper, id, NONE64);
     }
+    if value.kind == X_NAME {
+        let cut = group_cut(in names, n32(value.a));
+        if cut != NONE64 {
+            return LoanStep {
+                kind: LoanStepKind::NamedInterval,
+                start: NONE64,
+                end: NONE64,
+                start_name: cut,
+                end_name: cut,
+            };
+        }
+    }
     index_link(in a.exs, false, NONE64, NONE64, id, NONE64)
+}
+
+// The bound identity of a distinct index (`@vesper/ast::try_option`), tagged
+// above every binding index and every constant.
+const GROUP_CUT: u64 = 1 << 62;
+const GROUP_SHIFT: u64 = 16;
+// The byte that starts every name a rewrite makes and no source can spell.
+const GENERATED_NAME: u8 = 36;
+
+fn group_cut(in names: Names, name: u32) -> u64 {
+    if names.size(name) == 0 || names.byte(name, 0) != GENERATED_NAME {
+        return NONE64;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..names.size(name) {
+        text.push(names.byte(name, i));
+    }
+    match distinct_member(in text.as_slice()) {
+        Option::Some((group, member)) => add(GROUP_CUT, add(group << GROUP_SHIFT, member)),
+        Option::None => NONE64,
+    }
+}
+
+// Whether the cuts are two indices of one distinct group, which the call that
+// binds them checked to differ.
+fn distinct_cuts(left: u64, right: u64) -> bool {
+    left != right && left >> GROUP_SHIFT == right >> GROUP_SHIFT
+}
+
+fn is_group_cut(cut: u64) -> bool {
+    cut != NONE64 && cut >= GROUP_CUT
 }
 
 fn loan_index(in names: Names, inout lc: Lc, in a: Ast, id: u64) -> LoanStep {
@@ -1543,6 +1588,11 @@ fn loan_paths_overlap(
         let mut order = LoanOrder { forward: false, backward: false };
         if let Some(left) = path.try_get(i) {
             if let Some(right) = lc.loan_steps.try_get(slot) {
+                if is_group_cut(left.start_name) && is_group_cut(right.start_name) {
+                    order.forward = distinct_cuts(left.start_name, right.start_name);
+                    orders.push(order);
+                    continue;
+                }
                 order.forward = ordered_cuts(
                     in lc.cut_order.as_slice(),
                     slots,
@@ -1636,27 +1686,43 @@ fn add_argument_loan(
     add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
 }
 
-// A match on try_get_mut holds its receiver exclusively throughout all
-// guards and bodies, even for copy elements. A shared try_get borrows
-// only non-copy elements. The index has already been evaluated.
-fn reserve_match_view(in c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
-    if lc.sequence_probe || value.kind != X_CALL || value.n != 1 {
-        return;
+// Whether `value` views an element of a sequence or slice in place, and if so
+// whether the view may write it (`s.try_get_mut(i)`, not `s.try_get(i)`).
+fn element_view(in c: Ctx, in a: Ast, value: Ex) -> Option[bool] {
+    if value.kind != X_CALL || value.n != 1 {
+        return Option::None;
     }
     let callee = a.ex(value.a);
     if callee.kind != X_FIELD {
-        return;
+        return Option::None;
     }
     let name = n32(callee.b);
     let exclusive = c.names.spells(name, in TRY_GET_MUT_OPERATION.as_bytes());
     if !exclusive && !c.names.spells(name, in TRY_GET_OPERATION.as_bytes()) {
-        return;
+        return Option::None;
     }
     let source = a.ex(callee.a);
     let ty = c.world.expr_type(source.s0, source.s1);
     if !is_seq_type(in c, ty) && !is_slice_type(in c, ty) {
+        return Option::None;
+    }
+    Option::Some(exclusive)
+}
+
+// A match on try_get_mut holds its receiver exclusively throughout all
+// guards and bodies, even for copy elements. A shared try_get borrows
+// only non-copy elements. The index has already been evaluated.
+fn reserve_match_view(in c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
+    if lc.sequence_probe {
         return;
     }
+    let exclusive = match element_view(in c, in a, value) {
+        Option::Some(exclusive) => exclusive,
+        Option::None => return,
+    };
+    let callee = a.ex(value.a);
+    let source = a.ex(callee.a);
+    let ty = c.world.expr_type(source.s0, source.s1);
     if !exclusive {
         let item = c.types.arg(ty, 0);
         if mode_of(in c.types, in c.names, in c.world, item, in lc.bounds) == TyMode::Copy {
@@ -2688,7 +2754,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         pop_to(inout lc, mark);
     } else if k == X_CALL {
         walk_call(inout c, inout lc, in a, e, false);
-        if c.world.expr_type(e.s0, e.s1) == lc.never_ty {
+        if call_diverges(inout c, in lc, in a, e) {
             check_resume_abort(inout lc, e);
             if generator_resource_live(in lc) {
                 report_stream_abort(inout lc, e);
@@ -2734,9 +2800,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         }
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
-        let owned = owned_value(in lc, in a, e.a);
         let lent_value = lent_binding(in lc, in a, e.a).is_some();
         let value = a.ex(e.a);
+        // The sequence keeps an element that an arm only views.
+        let owned = owned_value(in lc, in a, e.a) && element_view(in c, in a, value).is_none();
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
         let consumes_item = owned && strict_linear_item(in c, inout lc, value_ty);
@@ -3621,12 +3688,11 @@ fn walk_handled_body(
     let mut finished = false;
     if !lc.dead {
         let clause = a.clause(handler.return_clause);
-        let value = handled_expression(in a, handler.body);
-        let owned = is_linear(in c, in lc, c.world.expr_type(value.s0, value.s1));
         let mark = lc.env.len();
         for i in 0..clause.pattern_count {
+            // The handled body moves its value into the first pattern.
             let pattern = a.x(add(clause.pattern_start, i));
-            bind_pattern(inout c, inout lc, in a, pattern, owned && i == 0);
+            bind_pattern(inout c, inout lc, in a, pattern, i == 0);
         }
         walk(inout c, inout lc, in a, clause.body, consumes);
         pop_to(inout lc, mark);
@@ -4585,6 +4651,31 @@ fn check_element_paths(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
     }
     lc.loans.truncate(first);
     lc.loan_steps.truncate(steps);
+}
+
+// Whether the call `e` never returns. Where a branch with a value ends in it
+// (`else { Fail::raise(e) }`), the span has the branch's type, so the result
+// that the callee declares decides.
+fn call_diverges(inout c.{names, world}: Ctx, in lc: Lc, in a: Ast, e: Ex) -> bool {
+    if c.world.expr_type(e.s0, e.s1) == lc.never_ty {
+        return true;
+    }
+    let callee = a.ex(e.a);
+    if callee.kind != X_NAME {
+        return false;
+    }
+    let name = n32(callee.a);
+    if find(in lc, name) != NONE64 {
+        return false;
+    }
+    let function = a.fn_index(name);
+    if function != NONE64 {
+        return a.function(function).result == lc.never_ty;
+    }
+    if let Option::Some((_, op)) = find_eop(in a, inout c.names, name) {
+        return op.result == lc.never_ty;
+    }
+    c.names.spells(name, in FAIL_RAISE_NAME.as_bytes())
 }
 
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
@@ -5653,10 +5744,72 @@ fn resumptive_call(
             return effect.linear;
         }
     }
+    if linear_labelled_operation(in c, in lc, in a, e, callee) {
+        return true;
+    }
     if c.types.kind(value_type) == TyKind::Fn {
         return false;
     }
     e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched
+}
+
+// Whether `call` performs an operation of a labelled instance of a linear
+// effect (`outer.ask()`). Its handler resumes exactly once, so the operation
+// returns. The label names the innermost handler around the call that has
+// it, or an instance in the row of the function under inspection.
+fn linear_labelled_operation(in c: Ctx, in lc: Lc, in a: Ast, call: Ex, callee: Ex) -> bool {
+    if callee.kind != X_FIELD {
+        return false;
+    }
+    let base = a.ex(callee.a);
+    if base.kind != X_NAME
+        || find(in lc, n32(base.a)) != NONE64
+        || c.world.expr_type(base.s0, base.s1) != NONE32
+    {
+        return false;
+    }
+    let label = n32(base.a) +% 1;
+    let mut effect = NONE32;
+    let mut start: u64 = 0;
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind == X_HANDLE {
+            let handler = a.handler(e.a);
+            let body = a.ex(handler.body);
+            if handler.label == label
+                && body.s0 <= call.s0
+                && call.s1 <= body.s1
+                && (effect == NONE32 || start < body.s0)
+            {
+                effect = handler.eff_name;
+                start = body.s0;
+            }
+        }
+    }
+    if effect == NONE32 {
+        let owner = a.fn_index(lc.func);
+        if owner == NONE64 {
+            return false;
+        }
+        match effect_with_label(in c.types, a.function(owner).effects, label) {
+            Option::Some(instance) => effect = instance.name,
+            Option::None => return false,
+        }
+    }
+    let at = a.effect_index(effect);
+    if at == NONE64 {
+        return false;
+    }
+    let decl = a.effect_decl(at);
+    if !decl.linear {
+        return false;
+    }
+    for i in 0..decl.op_count {
+        if a.eop(add(decl.op_start, i)).name == n32(callee.b) {
+            return true;
+        }
+    }
+    false
 }
 
 fn total_stream_call(

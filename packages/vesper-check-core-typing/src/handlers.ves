@@ -3,7 +3,15 @@
 // handler's outgoing effects (`world.handler_effects`), inferred to a fixed
 // point with the function results.
 
-use @vesper/check-data::types::{EffNode, TyKind, TyMode, debug_type, substitute, vars_new};
+use @vesper/check-data::types::{
+    EffNode,
+    TyKind,
+    TyMode,
+    debug_type,
+    default_type,
+    substitute,
+    vars_new,
+};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
 use self::exprs::{
     BARRIER_CLAUSE,
@@ -18,6 +26,7 @@ use self::exprs::{
     HANDLER_ROW_CARRIER,
     HandlerObs,
     Inst,
+    P_TUPLE,
     bind_mode,
     binding,
     cap_label,
@@ -30,6 +39,7 @@ use self::exprs::{
     expr_expected,
     handler_label,
     handler_observing,
+    handler_state,
     holds_wide,
     inc32w,
     is_capability_effect,
@@ -42,13 +52,15 @@ use self::exprs::{
     put,
     put_u64,
     region_block,
+    resumes_open_state,
     same_inst_args,
+    unknown_callee,
 };
 use self::methods::is_qualified;
 use self::moves::handler_outer;
 use self::patterns::irrefutable;
 use self::regions::{contains_capability, region_active};
-use self::relations::{item, unresolved};
+use self::relations::{compatible, item, refine_annotation, unresolved};
 use self::report::{ANNOTATION_CLOSURE, annotation_site, error, escape_error, fail, help};
 use self::vectors::is_isa_profile_handler;
 
@@ -60,9 +72,15 @@ const REGION_EFFECT: Str = "Region";
 const HANDLER_ROW_SHIFT: u64 = 32;
 // Each byte of the path separator `::`.
 const PATH_COLON: u8 = 58;
+// Expression kinds.
+const E_NAME: u8 = 5;
 // Pattern kinds.
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
+// `return (value, state)`.
+const RETURN_STATE_PARTS: u64 = 2;
+// The state and the continuation, which end a clause's patterns.
+const CLAUSE_STATE_PARTS: u64 = 2;
 // Argument passing.
 const P_SINK: u8 = 2;
 const P_IN: u8 = 0;
@@ -420,6 +438,64 @@ fn drop_observed_cap(inout ck.{handler_observed, handler_obs}: Ck, cap_label: u3
     }
 }
 
+// Whether the handler's return clause is `return v => v` without state, so
+// that the handled body has the handler's own type.
+fn returns_body(in ck: Ck, ex: Ex) -> bool {
+    let ret = clause_at(in ck, w(ex.a));
+    if ex.z != NONE32 || ret.pat_count == 0 {
+        return false;
+    }
+    let pat = u32_at(in ck.clause_pats, w(ret.pat_start));
+    let body = ck.ex(ret.body);
+    ck.pats.pat(pat).kind == P_BIND
+        && body.kind == E_NAME
+        && body.y == 0
+        && body.x == ck.patx(pat).name
+}
+
+// The pattern each clause of the handler `ex` gives its state, the return
+// clause's first. That is the second half of `return (value, state)`, or the
+// whole pattern where the clause names the pair.
+fn clause_state_patterns(in ck: Ck, ex: Ex, inout r#out: ChunkSeq[u32]) {
+    let ret = clause_at(in ck, w(ex.a));
+    if ret.pat_count != 0 {
+        let whole = u32_at(in ck.clause_pats, w(ret.pat_start));
+        let row = ck.pats.pat(whole);
+        if row.kind == P_TUPLE && w(row.kid_count) == RETURN_STATE_PARTS {
+            r#out.push(ck.pats.kid(inc(w(row.kid_start))));
+        }
+    }
+    for c in 1..w(ex.n) {
+        let clause = clause_at(in ck, add(w(ex.a), c));
+        // The state comes before the continuation, the last pattern.
+        if w(clause.pat_count) >= CLAUSE_STATE_PARTS {
+            let at = add(w(clause.pat_start), w(clause.pat_count) -% CLAUSE_STATE_PARTS);
+            r#out.push(u32_at(in ck.clause_pats, at));
+        }
+    }
+}
+
+// The state pattern whose uses a clause's continuation, its pattern `last`,
+// adds to: the clause's own, or another clause's where it names none.
+fn clause_state_pattern(
+    in ck: Ck,
+    pat_start: u32,
+    last: u64,
+    in state_pats: ChunkSeq[u32],
+) -> u32 {
+    let own = u32_at(in ck.clause_pats, add(w(pat_start), last -% 1));
+    if ck.pats.pat(own).kind != P_WILD {
+        return own;
+    }
+    for i in 0..state_pats.len() {
+        let pat = u32_at(in state_pats, i);
+        if ck.pats.pat(pat).kind != P_WILD {
+            return pat;
+        }
+    }
+    own
+}
+
 fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -461,7 +537,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let decl = effect_decl(in ck, ex.y);
     if decl.name == NONE32 {
-        ck.skip = true;
+        // A foreign library's effect (`Ffi[Lib]`) is no plain name.
+        if unknown_callee(in ck, ex.y) {
+            fail(inout ck, "E0400 unknown effect '$n'", w(ex.y), 0, 0, ex.start, ex.end);
+        } else {
+            ck.skip = true;
+        }
         return hole;
     }
     if ex.m != decl.generic_count {
@@ -478,8 +559,11 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     for i in 0..w(ex.m) {
         note(inout ck, u32_at(in ck.targs, add(w(ex.b), i)));
     }
+    // Each clause's state pattern, the return clause's first.
+    let mut state_pats = take_vector[u32](inout ck.work.ids);
     let state_ty = if ex.z != NONE32 {
-        expr(inout ck, ex.z)
+        clause_state_patterns(in ck, ex, inout state_pats);
+        handler_state(inout ck, ex.z, in state_pats)
     } else {
         ck.ctx.types.unit
     };
@@ -523,7 +607,13 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if region {
         ck.barriers.push(BARRIER_REGION);
     }
-    let body_ty = expr(inout ck, ex.x);
+    // A region's references would escape through a goal that names it.
+    let body_goal = if returns_body(in ck, ex) && !region_block(in ck, ex) {
+        expected
+    } else {
+        hole
+    };
+    let body_ty = expr_expected(inout ck, ex.x, body_goal);
     if region {
         ck.barriers.truncate(ck.barriers.len() -% 1);
     }
@@ -577,6 +667,9 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let resume_effects = resume_row(inout ck, inferred);
     let mut r#out = if is_named(in ck, returned, known.never) && expected != hole {
         expected
+    } else if expected != hole && compatible(in ck.ctx.types, known, expected, returned) {
+        // The handler's own type settles what the return clause leaves open.
+        refine_annotation(inout ck.ctx.types, expected, returned)
     } else {
         returned
     };
@@ -725,6 +818,10 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     extra.end,
                 );
             }
+            if ex.z != NONE32 && inc(i) == ts.len() {
+                let state = clause_state_pattern(in ck, clause.pat_start, i, in state_pats);
+                resumes_open_state(inout ck, ck.patx(pat).start, state);
+            }
             if ck.ctx.types.kind(ty) == TyKind::Fn && resume_effects == NONE32 {
                 bind_continuation(inout ck, pat, ty);
             } else {
@@ -745,7 +842,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             return hole;
         }
         expect_type(inout ck, r#out, actual, body_ex.start, body_ex.end);
-        if unresolved(in ck.ctx.types, r#out) {
+        let open_literal = default_type(inout ck.ctx.types, r#out) != r#out;
+        if open_literal || unresolved(in ck.ctx.types, r#out) {
             r#out = join(inout ck, r#out, actual, body_ex.start, body_ex.end);
         }
         if holds_wide(in ck, r#out) {
@@ -754,6 +852,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return_vector[u32](inout ck.work.ids, sink ts);
         return_vector[u8](inout ck.work.bytes, sink passes);
     }
+    return_vector[u32](inout ck.work.ids, sink state_pats);
     for i in 0..w(decl.op_count) {
         if region {
             break;

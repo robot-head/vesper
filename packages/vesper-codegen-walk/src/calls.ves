@@ -24,7 +24,7 @@
 use @vesper-std/core::pipeline::pipe_at;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, Types, default_type, substitute};
+use @vesper/check-data::types::{TyKind, Types, Vars, default_type, substitute};
 use @vesper/check-data::util::{
     add,
     inc,
@@ -413,40 +413,67 @@ const HANDLE_ALIAS_LIST: u64 = 3;
 // A handler alias is a (nested name, local name) pair.
 const ALIAS_PAIR_WORDS: u64 = 2;
 
-// `locals` and, for each alias of an `Op::Handle` directly in `f`, the alias
-// name with the type of the local it stands for (`nested_alias_locals`): the
-// locals a call in the handler's nested graphs resolves its `inout` places
-// against, since that graph names a local by its alias.
-fn with_handle_aliases(in p: Program, f: FnRow, in locals: Locals) -> Locals {
-    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
-    r#out.names.extend(in locals.names.as_slice());
-    r#out.tys.extend(in locals.tys.as_slice());
+// The `Op::Handle` instructions directly in `f`.
+fn handle_insts(in p: Program, f: FnRow) -> ChunkSeq[u64] {
+    let mut r#out = ChunkSeq::new[u64]();
     for bi in f.b0..add(f.b0, f.bc) {
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if inst.op != Op::Handle {
-                continue;
-            }
-            let list = add(inst.a, HANDLE_ALIAS_LIST);
-            for k in 0..p.op(list) {
-                let at = add(inc(list), k *% ALIAS_PAIR_WORDS);
-                let name = n32(p.op(at));
-                let local = n32(p.op(inc(at)));
-                if has_name(in r#out, name) {
-                    continue;
-                }
-                for j in 0..locals.names.len() {
-                    if u32_at(in locals.names, j) == local {
-                        r#out.names.push(name);
-                        r#out.tys.push(u32_at(in locals.tys, j));
-                        break;
-                    }
-                }
+            if p.inst(ii).op == Op::Handle {
+                r#out.push(ii);
             }
         }
     }
     r#out
+}
+
+// `locals` and, for each alias of the `handles` of its graph, the alias name
+// with the type of the local it stands for (`nested_alias_locals`): the
+// locals the call at `[s0, s1)` in a handler's nested graph resolves its
+// `inout` places against, since that graph names a local by its alias. Two
+// handlers may give one name to different locals, so the handler around the
+// call comes first.
+fn with_handle_aliases(
+    in p: Program,
+    in handles: Slice[u64],
+    in locals: Locals,
+    s0: u64,
+    s1: u64,
+) -> Locals {
+    let mut r#out = Locals { names: ChunkSeq::new[u32](), tys: ChunkSeq::new[u32]() };
+    r#out.names.extend(in locals.names.as_slice());
+    r#out.tys.extend(in locals.tys.as_slice());
+    for ii in handles {
+        let inst = p.inst(ii);
+        if inst.s0 <= s0 && s1 <= inst.s1 {
+            push_aliases(in p, inst.a, in locals, inout r#out);
+        }
+    }
+    for ii in handles {
+        push_aliases(in p, p.inst(ii).a, in locals, inout r#out);
+    }
+    r#out
+}
+
+// Adds the aliases of the `Op::Handle` of operands `a` that `known` does not
+// name yet.
+fn push_aliases(in p: Program, a: u64, in locals: Locals, inout known: Locals) {
+    let list = add(a, HANDLE_ALIAS_LIST);
+    for k in 0..p.op(list) {
+        let at = add(inc(list), k *% ALIAS_PAIR_WORDS);
+        let name = n32(p.op(at));
+        let local = n32(p.op(inc(at)));
+        if has_name(in known, name) {
+            continue;
+        }
+        for j in 0..locals.names.len() {
+            if u32_at(in locals.names, j) == local {
+                known.names.push(name);
+                known.tys.push(u32_at(in locals.tys, j));
+                break;
+            }
+        }
+    }
 }
 
 // The same nested instruction may occur in many specialized bodies.
@@ -506,12 +533,14 @@ fn has_name(in locals: Locals, name: u32) -> bool {
 
 // Whether `root` (a place root: a name + 1, or 0) names a local of a
 // scalar layout, as `plain_call` lets a whole local be borrowed `inout`.
+// The type of a generic function's local is its instance's, under `subst`.
 fn scalar_local(
     inout ls: Layouts,
     inout t: Types,
     inout names: Names,
     in wd: World,
     in locals: Locals,
+    in subst: Vars,
     root: u64,
 ) -> bool {
     if root == 0 {
@@ -522,7 +551,8 @@ fn scalar_local(
         if u32_at(in locals.names, j) != sym {
             continue;
         }
-        let ty = default_type(inout t, u32_at(in locals.tys, j));
+        let written = substitute(inout t, u32_at(in locals.tys, j), in subst);
+        let ty = default_type(inout t, written);
         let mut err = Errs { text: ChunkSeq::new[u8]() };
         let l = layout_facts(inout ls, inout t, inout names, in wd, ty, inout err);
         return l.ok && !l.aggregate;
@@ -1653,6 +1683,7 @@ fn plain_call(
                 inout names,
                 in wd,
                 in locals,
+                in subst,
                 p.op(add(at, ARG_ROOT)),
             );
         // A struct or slice parameter borrowed `inout` (#2829) is lent the
@@ -2240,7 +2271,6 @@ fn graph_calls(
     // Then the calls of its handlers' nested graphs (#2831), resolved with
     // this graph's locals and its handlers' aliases of them as the walk
     // resolves them (`nested_calls`).
-    let nested_locals = with_handle_aliases(in p, f, in locals);
     let sites = nested_sites(nested);
     // The slot callees of the vtables its `Box::new`s of a `dyn` build
     // (#3987), in instruction order, then those of the methods the calls of
@@ -2275,11 +2305,23 @@ fn graph_calls(
         }
     }
     let nested_from = o.len();
+    let handles = if sites == 0 {
+        ChunkSeq::new[u64]()
+    } else {
+        handle_insts(in p, f)
+    };
     for j in 0..sites {
         let at = j *% NESTED_SITE_WORDS;
         let ii = nested.try_get(at).unwrap_or(0);
         let inst = p.inst(ii);
         let owner = owners.try_get(ii).unwrap_or(p.fn_count());
+        let nested_locals = with_handle_aliases(
+            in p,
+            in handles.as_slice(),
+            in locals,
+            inst.s0,
+            inst.s1,
+        );
         let own_locals = with_graph_locals(in p, in nested_locals, owner);
         // A call in an inlined generic callee's graph is resolved under that
         // callee's instance (`call_function_into`'s `generic_vars`).

@@ -27,6 +27,7 @@ use @vesper/check-data::id_slots::{
 use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap};
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD,
+    GENERATOR_SHELL,
     GENERATOR_SUSPEND_WORD,
     Names,
     OR_PATTERN,
@@ -40,8 +41,10 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{
     EffNode,
     GENERATED_REPLACE_NAME,
+    RowNode,
     TyKind,
     TyMode,
+    TypeNode,
     Types,
     Vars,
     debug_type,
@@ -94,12 +97,14 @@ use self::intrinsics::{place_primitive, rotate_call, shift_amount, wrapping_call
 use self::ints::{Lit, above_i128, default_fits, default_of, fits, lit_max, small_lit};
 use self::methods::{
     byte_string_type,
+    chosen_views,
     constant_type,
     conversion_call,
     conversion_expr,
     conversion_of,
     element_loop_step,
     element_view_scrutinee,
+    exclusive_view_base,
     generic_struct_literal_name,
     index_expr,
     inherent_index,
@@ -128,10 +133,11 @@ use self::methods::{
     string_literal,
     string_method,
     text_operand,
-    text_view_base,
     updates_string,
     view_base,
     view_place,
+    viewed_place,
+    views_text,
 };
 use self::moves::{Moves, closure_moves, moves_clear, moves_clone_in_heap, moves_new};
 use self::opfacts::{
@@ -167,6 +173,7 @@ use self::relations::{
     compatible,
     effects_include,
     infer,
+    is_generic,
     item,
     join_types,
     lit_of,
@@ -207,20 +214,22 @@ use self::unhandled::{
     undeclared,
     unhandled,
     unhandled_at,
+    unhandled_by_row,
     unported_argument,
 };
 use self::vectors::{profile_method, vector_call};
 
 const NONE32: u32 = 4294967295;
 const HOLDS_FN_DEPTH_LIMIT: u64 = 64;
+const NOT_A_PLACE: Str = "E0300 '$n' is not a place, such as a binding or a field";
+const ASSIGNED_VALUE: Str = "E0300 assignment requires a place, such as a binding or a field";
+const E0300_NOT_AN_ARRAY: Str = "E0300 array element write requires a mutable array, found $t";
 const E0300_ARRAY_PLACE: Str = "E0300 array element write requires a mutable place";
 const E0300_ASSIGNMENT_PLACE: Str = "E0300 assignment requires a place";
 const E1540_HOLDS_FN: Str = "E1540 cannot write array elements that hold a function value";
 const MUTABLE_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: bind it with 'let', not 'let mut'";
 const STR_UPDATE: Str = "E1532 '$n' needs a 'String': a 'Str' is a read-only view";
 const MUTABLE_TEXT_VIEW: Str = "E1531 a string view is a second-class borrow: bind it with 'let', not 'let mut'";
-const VIEW_OF_ITSELF: Str = "E1531 cannot rebind '$n' to a view of itself";
-const VIEWED_REBOUND: Str = "E1531 cannot rebind '$n' while the view '$n' of it is in scope";
 const SUNK_SLICE_VIEW: Str = "E1521 a slice is a second-class borrow: it cannot be passed by 'sink'";
 const E0403_ERASED_LOCAL: Str = "E0403 this assignment would take a handler's capability into a variable that does not carry it";
 const E0403_ERASED_FIELD: Str = "E0403 this field would erase a handler's capability; a stored function takes the handlers around its call";
@@ -260,6 +269,7 @@ const P_SINK: u8 = 2;
 // No element view `match` encloses the call (`Checker::element_view`; keep
 // equal to methods.ves).
 const NO_ELEMENT_VIEW: u8 = 255;
+const UNKNOWN_FIELD_IN: Str = "E0202 unknown field in '$x'";
 // Capability label texts (`function_capability`, `latent_capability`).
 const FNCAP_PREFIX: Str = "$fncap:";
 const LATENT_PREFIX: Str = "$latent:";
@@ -787,12 +797,6 @@ pub copy struct Bind {
     site: u64,
 }
 
-// The name a bound view reads, and the view's, until the end of their block.
-copy struct ViewedSource {
-    source: u32,
-    view: u32,
-}
-
 copy struct BoundBytesView {
     expr: u32,
     name: u32,
@@ -892,6 +896,10 @@ pub struct Ck {
     unique_by_name: ChunkSeq[u32],
     // Ownership queries signatures repeatedly after the world is complete.
     method_ranges: ChunkSeq[MethodRange],
+    // Per type id, the linear proof's answer to whether it holds a handle with a
+    // `$drop$` import (`DROP_UNASKED` before it is asked). Types and imports are fixed by
+    // then.
+    drop_answers: ChunkSeq[u8],
     method_candidates: ChunkSeq[u32],
     // Effect operations (`Eff::op`), by symbol, as indices into `fns`.
     op_by_name: ChunkSeq[u32],
@@ -1085,6 +1093,8 @@ pub struct Ck {
     // next (`element_paths`): those forms are typed in place, to record the
     // types the rewrite needs, instead of skipping the function.
     pub element_scout: bool,
+    // Whether the run came to such a form, scout run or not.
+    pub element_asked: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
     pub lent_element: u64,
@@ -1172,10 +1182,17 @@ pub struct Ck {
     // Whether `failure_here` reports the top-level failing operations as the
     // body is typed (a function with other errors), not after it.
     inline_failures: bool,
+    // The failing operations typed inside a closure or a handled body, which
+    // require their failure there: start and end pairs. A generated operation
+    // has a span past the source, which no closure or handler encloses.
+    followed_ops: ChunkSeq[u64],
     // `LiteralTyping`: the open bindings' patterns, their uses (use
-    // expression, binding pattern), the hinted kinds (pattern, type) and
-    // whether this is a probe run.
+    // expression, binding pattern), the hinted kinds (pattern, type), the
+    // continuations that take an open handler state (where the clause binds
+    // the continuation, the clause's state pattern) and whether this is a
+    // probe run.
     lt_open: ChunkSeq[u32],
+    lt_resumes: ChunkSeq[u32],
     lt_uses: ChunkSeq[u32],
     lt_hints: ChunkSeq[u32],
     lt_probe: bool,
@@ -1306,6 +1323,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         fn_by_name: copy_seq[u32](in ck.fn_by_name),
         unique_by_name: copy_seq[u32](in ck.unique_by_name),
         method_ranges: method_range_rows_clone(in ck.method_ranges.as_slice()),
+        drop_answers: copy_seq[u8](in ck.drop_answers),
         method_candidates: copy_seq[u32](in ck.method_candidates),
         op_by_name: copy_seq[u32](in ck.op_by_name),
         lost_names: copy_seq[LostName](in ck.lost_names),
@@ -1383,6 +1401,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         lent_loop: ck.lent_loop,
         skip: ck.skip,
         element_scout: ck.element_scout,
+        element_asked: ck.element_asked,
         lent_element: ck.lent_element,
         lent_field: ck.lent_field,
         frames: frame_rows_clone(in ck.frames.as_slice()),
@@ -1420,7 +1439,9 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         open_literal: ck.open_literal,
         free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
+        followed_ops: copy_seq[u64](in ck.followed_ops),
         lt_open: copy_seq[u32](in ck.lt_open),
+        lt_resumes: copy_seq[u32](in ck.lt_resumes),
         lt_uses: copy_seq[u32](in ck.lt_uses),
         lt_hints: copy_seq[u32](in ck.lt_hints),
         lt_probe: ck.lt_probe,
@@ -1799,6 +1820,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         fn_by_name: ChunkSeq::new[u32](),
         unique_by_name: ChunkSeq::new[u32](),
         method_ranges: ChunkSeq::new[MethodRange](),
+        drop_answers: ChunkSeq::new[u8](),
         method_candidates: ChunkSeq::new[u32](),
         op_by_name: ChunkSeq::new[u32](),
         lost_names: ChunkSeq::new[LostName](),
@@ -1876,6 +1898,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         lent_loop: false,
         skip: false,
         element_scout: false,
+        element_asked: false,
         lent_element: NONE64,
         lent_field: NONE64,
         frames: ChunkSeq::new[Frame](),
@@ -1913,7 +1936,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         open_literal: false,
         free_literal: false,
         inline_failures: false,
+        followed_ops: ChunkSeq::new[u64](),
         lt_open: ChunkSeq::new[u32](),
+        lt_resumes: ChunkSeq::new[u32](),
         lt_uses: ChunkSeq::new[u32](),
         lt_hints: ChunkSeq::new[u32](),
         lt_probe: false,
@@ -3386,6 +3411,22 @@ pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u6
     }
 }
 
+// `expect_type` for the argument `arg` of a call. A number that the kind the
+// other arguments settle can't hold is out of its range (E0209).
+fn expect_argument(inout ck: Ck, expected: u32, actual: u32, arg: Ex) {
+    let node = ck.ctx.types.node(actual);
+    if node.kind == TyKind::Lit {
+        if let Option::Some(kind) = int_kind(in ck, expected) {
+            let value = lit_of(node);
+            if !fits(ck.ctx.world.k, kind, value) {
+                literal_range(inout ck, value, kind, arg.start, arg.end);
+                return;
+            }
+        }
+    }
+    expect_type(inout ck, expected, actual, arg.start, arg.end);
+}
+
 pub fn join(inout ck: Ck, a: u32, b: u32, start: u64, end: u64) -> u32 {
     let mut errors: u64 = 0;
     let known = ck.ctx.world.k;
@@ -3652,11 +3693,18 @@ pub fn ex_site(in ck: Ck, e: u32) -> u64 {
 }
 
 // `Checker::expr_expected`.
-pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
+pub fn expr_expected(inout ck: Ck, e: u32, wanted: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     if ck.skip {
         return hole;
     }
+    // An open literal type expects nothing: passed on, it would fix a literal
+    // here at the default kind and refuse it beside a value of another kind.
+    let expected = if ck.ctx.types.kind(wanted) == TyKind::Lit {
+        hole
+    } else {
+        wanted
+    };
     let ex = ck.ex(e);
     if ex.kind == E_NAME && ex.y == 0 {
         record_name_site(inout ck, e, ex.x);
@@ -4088,12 +4136,24 @@ fn relabel_row(
         }
         let mut label = eff.label;
         if mode == RELABEL_BIND {
+            // An instance without a label takes the signature's own one before
+            // one with a label.
+            let mut found = NONE64;
             for k in 0..w(sig.inst_count) {
                 let inst = ck.inst(add(w(sig.inst_start), k));
-                if same_instance(in ck, eff, inst) && (eff.label == 0 || eff.label == inst.label) {
-                    label = function_capability(inout ck, sig.name, k);
+                if !same_instance(in ck, eff, inst) {
+                    continue;
+                }
+                if eff.label == inst.label {
+                    found = k;
                     break;
                 }
+                if eff.label == 0 && found == NONE64 {
+                    found = k;
+                }
+            }
+            if found != NONE64 {
+                label = function_capability(inout ck, sig.name, found);
             }
         } else {
             for k in 0..from.len() {
@@ -4311,6 +4371,38 @@ fn instantiate_latent(inout ck: Ck, actual: u32, target: u32) -> u32 {
     checked_result
 }
 
+// Which instance of row `brow` gives the latent instance `e` its label, or
+// NONE64: of several of one effect, the one that stands for the same written
+// label.
+fn target_instance(in ck: Ck, e: EffNode, brow: RowNode) -> u64 {
+    let mut first = NONE64;
+    let mut several = false;
+    for j in 0..w(brow.n) {
+        let x = ck.ctx.types.effect_at(add(w(brow.a), j));
+        if x.name != e.name || !same_effect_args(in ck, e, x) {
+            continue;
+        }
+        if first == NONE64 {
+            first = j;
+        } else {
+            several = true;
+        }
+    }
+    if several {
+        let wanted = capability_source(in ck, e.label);
+        for j in first..w(brow.n) {
+            let x = ck.ctx.types.effect_at(add(w(brow.a), j));
+            if x.name == e.name
+                && same_effect_args(in ck, e, x)
+                && (x.label == wanted || capability_source(in ck, x.label) == wanted)
+            {
+                return j;
+            }
+        }
+    }
+    first
+}
+
 fn latent_pairs(inout ck: Ck, a: u32, b: u32, inout from: ChunkSeq[u32], inout to: ChunkSeq[u32]) {
     let an = ck.ctx.types.node(a);
     let bn = ck.ctx.types.node(b);
@@ -4330,29 +4422,28 @@ fn latent_pairs(inout ck: Ck, a: u32, b: u32, inout from: ChunkSeq[u32], inout t
         if !starts_with(in text, LATENT_PREFIX) {
             continue;
         }
-        for j in 0..w(brow.n) {
-            let x = ck.ctx.types.effect_at(add(w(brow.a), j));
-            if x.name == e.name && same_effect_args(in ck, e, x) {
-                let supplies = if open {
-                    x.label == 0 && latent_label_part(in text).is_empty()
-                } else {
-                    x.label != 0
-                };
-                if supplies {
-                    // `BTreeMap::insert`: a later pair replaces.
-                    let mut replaced = false;
-                    for k in 0..from.len() {
-                        if u32_at(in from, k) == e.label {
-                            let ok = to.try_set(k, x.label);
-                            replaced = true;
-                        }
-                    }
-                    if !replaced {
-                        from.push(e.label);
-                        to.push(x.label);
-                    }
+        let target = target_instance(in ck, e, brow);
+        if target == NONE64 {
+            continue;
+        }
+        let x = ck.ctx.types.effect_at(add(w(brow.a), target));
+        let supplies = if open {
+            x.label == 0 && latent_label_part(in text).is_empty()
+        } else {
+            x.label != 0
+        };
+        if supplies {
+            // `BTreeMap::insert`: a later pair replaces.
+            let mut replaced = false;
+            for k in 0..from.len() {
+                if u32_at(in from, k) == e.label {
+                    let ok = to.try_set(k, x.label);
+                    replaced = true;
                 }
-                break;
+            }
+            if !replaced {
+                from.push(e.label);
+                to.push(x.label);
             }
         }
     }
@@ -4668,10 +4759,7 @@ fn tuple_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let mut goal = ck.ctx.types.infer;
         if expected_node.kind == TyKind::Tuple && expected_node.n == ex.n {
             let expected_elem = item(in ck.ctx.types, add(w(expected_node.a), i));
-            if float_name(in ck, expected_elem)
-                || ck.ctx.types.kind(expected_elem) == TyKind::Tuple
-                || literal_fits(in ck, ck.kid(add(w(ex.a), i)), expected_elem)
-            {
+            if !states_type(in ck, ck.kid(add(w(ex.a), i)), expected_elem) {
                 goal = expected_elem;
             }
         }
@@ -4684,6 +4772,16 @@ fn tuple_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let checked_result = ck.ctx.types.tuple(in elem_types);
     return_vector[u32](inout ck.work.ids, sink elem_types);
     checked_result
+}
+
+// Whether the tuple element `e` has its type whatever the tuple expects there,
+// so that the tuple's mismatch alone is reported.
+fn states_type(in ck: Ck, e: u32, expected: u32) -> bool {
+    let kind = ck.ex_kind(e);
+    kind == E_BOOL
+        || kind == E_STRING
+        || kind == E_NAME
+        || kind == E_INT && !float_name(in ck, expected) && !literal_fits(in ck, e, expected)
 }
 
 // Whether `e` is an unsuffixed integer literal that the integer kind `target`
@@ -5357,6 +5455,46 @@ fn private_projection(
     false
 }
 
+// `check_place` of a root that is no binding.
+const UNKNOWN_BINDING: Str = "E0201 unknown binding '$n'";
+
+// Whether `root` names a function or a constant of the module, no binding: a
+// value that can't be written or lent `inout`.
+pub fn not_a_place(in ck: Ck, root: u32) -> bool {
+    root != NONE32 && lookup(in ck, root) == NONE32 && fn_index(in ck, root) != NONE32
+}
+
+// `not_a_place` of the name that the place `e`, whose path may index, starts
+// from.
+fn starts_outside_a_place(in ck: Ck, e: u32) -> bool {
+    let base = place_base(in ck, e, true);
+    base != NONE32 && not_a_place(in ck, ck.ex_x(base))
+}
+
+// A place whose root has no binding (`check_place`): E0201 for a name nothing
+// declares. Any other name (a function, a path) is not modeled.
+pub fn unbound_root(inout ck: Ck, root: u32, start: u64, end: u64) -> u32 {
+    if not_a_place(in ck, root) {
+        fail(inout ck, NOT_A_PLACE, w(root), 0, 0, start, end);
+    } else if unknown_callee(in ck, root) && fn_index(in ck, root) == NONE32 {
+        fail(inout ck, UNKNOWN_BINDING, w(root), 0, 0, start, end);
+    } else {
+        ck.skip = true;
+    }
+    ck.ctx.types.infer
+}
+
+// E0202 for the place `e`, by its last field alone where it starts from a
+// binding that a rewrite made (`$elem..`), which the source does not spell.
+fn unknown_field(inout ck: Ck, e: u32, start: u64, end: u64) {
+    let base = place_base(in ck, e, false);
+    if base != NONE32 && ck.ctx.names.byte(ck.ex_x(base), 0) == DOLLAR {
+        fail(inout ck, "E0202 unknown field '$n'", w(ck.ex(e).y), 0, 0, start, end);
+    } else {
+        fail(inout ck, UNKNOWN_FIELD_IN, w(e), 0, 0, start, end);
+    }
+}
+
 // The first segment of `path` from `ty` that reads a field of a `TiledSeq`,
 // or NONE32. Its columns are fields only to a parameter's projections.
 fn tiled_column_read(inout ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> u32 {
@@ -5410,6 +5548,24 @@ fn string_update_on_str(inout ck: Ck, root_ty: u32, in path: ChunkSeq[u32]) -> b
     }
 }
 
+// Whether `ty` is a type parameter of another function than the one checked:
+// what a call left open, such as a `S::Item` that `S` alone decides.
+fn left_open(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 || ck.ctx.world.lookup(node.name) != NONE32 {
+        return false;
+    }
+    if is_generic(in fn_generics(in ck, ck.fsig(ck.current)), node.name) {
+        return false;
+    }
+    for i in 0..ck.generics.len() {
+        if ck.gen(i).name == node.name {
+            return true;
+        }
+    }
+    false
+}
+
 fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
@@ -5420,14 +5576,18 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     if root != NONE32 && !constant {
         let bind_index = lookup(in ck, root);
         if bind_index == NONE32 {
+            if not_a_place(in ck, root) {
+                // A named function is a value without fields.
+                unknown_field(inout ck, e, ex.start, ex.end);
+                return hole;
+            }
             // A capability label has no value binding. If dispatch did
             // not find its operation, the reference checker checks the field as a place.
             if labeled_cap(inout ck, root) != NONE64 {
-                fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, ex.start, ex.end);
+                fail(inout ck, UNKNOWN_BINDING, w(root), 0, 0, ex.start, ex.end);
                 return hole;
             }
-            ck.skip = true;
-            return hole;
+            return unbound_root(inout ck, root, ex.start, ex.end);
         }
         let root_ty = binding(in ck, bind_index).ty;
         note(inout ck, root_ty);
@@ -5447,8 +5607,17 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             fail(inout ck, STR_UPDATE, w(ex.y), 0, 0, ex.start, ex.end);
             return hole;
         }
+        if left_open(in ck, root_ty) {
+            // The type is known once the callee has an instance: not handled.
+            ck.skip = true;
+            return hole;
+        }
         let follows = untyped(in ck, root_ty) || lost(in ck, root);
-        fail_if(inout ck, follows, "E0202 unknown field in '$x'", w(e), 0, 0, ex.start, ex.end);
+        if follows {
+            fail_if(inout ck, true, "E0202 unknown field in '$x'", w(e), 0, 0, ex.start, ex.end);
+        } else {
+            unknown_field(inout ck, e, ex.start, ex.end);
+        }
         return hole;
     }
     // A field of an element `xs[i].f` borrows the element in place (an element
@@ -5488,6 +5657,10 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
             error(inout ck, PRIVATE_PROJECTION, ex.start, ex.end);
             return hole;
         }
+        if left_open(in ck, base_ty) {
+            ck.skip = true;
+            return hole;
+        }
         let follows = untyped(in ck, base_ty);
         error_if(inout ck, follows, "E0202 unknown field", ex.start, ex.end);
         return hole;
@@ -5509,6 +5682,7 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     checked_result
 }
 
+const INOUT_TEXT_VIEW: Str = "E1531 the bytes of a string are a read-only view: pass them by 'in'";
 const ELEMENT_FIELD_MOVE: Str = "E0305 cannot move a non-copy field out of a sequence element; borrow it in place (`f(in s[i].field)`, `match s.try_get(i) { .. }`) or take the element with pop";
 
 // Whether the construct around `e` takes its value: a binding, a result, a
@@ -5713,7 +5887,6 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     // result only when no tail is present.
     let mut initializer_exit = NONE32;
     let mut byte_views = ChunkSeq::new[BoundBytesView]();
-    let mut sources = ChunkSeq::new[ViewedSource]();
     for i in 0..w(ex.n) {
         if ck.skip {
             return hole;
@@ -5863,7 +6036,6 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             };
             let binding_start = ck.env.len();
             bind_mode(inout ck, stmt.pat, let_ty, pass);
-            refuse_viewed_rebinding(inout ck, in sources.as_slice(), binding_start, pat_extra);
             if stmt.mutable && pass == P_SINK {
                 for j in binding_start..ck.env.len() {
                     let mut local = binding(in ck, n32(j));
@@ -5871,42 +6043,37 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     let set = ck.env.try_set(j, local);
                 }
             }
-            if !stmt.mutable && ck.pats.pat(stmt.pat).kind == P_BIND {
+            let exclusive = exclusive_view_base(in ck, stmt.value);
+            if exclusive != NONE32 && ck.pats.pat(stmt.pat).kind == P_BIND {
+                // A push or a move of the place would free what the binding writes.
+                ck.let_views.push(widen_u64(exclusive));
+                ck.let_views.push(value_ex.end);
+                ck.let_views.push(ex.end);
+                ck.let_views.push(widen_u64(pat_extra.name));
+                ck.let_views.push(pat_extra.start);
+                ck.let_views.push(pat_extra.end);
+            }
+            if !stmt.mutable
+                && ck.pats.pat(stmt.pat).kind == P_BIND
+                && (is_slice(in ck, let_ty) || is_str(in ck, let_ty))
+            {
                 // `v[a..b]` or `s.as_slice()`: a view of the place read through the
-                // binding, never a write of the place.
-                let viewed = if value_ex.kind == E_INDEX && value_ex.y != 0 {
-                    Option::Some(view_base(in ck, stmt.value))
-                } else {
-                    match shared_view_base(in ck, stmt.value) {
-                        Option::Some(base) => Option::Some(base),
-                        Option::None => text_view_base(in ck, stmt.value),
+                // binding, never a write of the place. `if c { v } else { w }`
+                // reads both places.
+                let mut views = take_vector[u32](inout ck.work.ids);
+                chosen_views(in ck, stmt.value, inout views);
+                for v in 0..views.len() {
+                    let view = views.try_get(v).unwrap_or(NONE32);
+                    let place = viewed_place(in ck, view);
+                    if place == NONE32 {
+                        continue;
                     }
-                };
-                let place = viewed.unwrap_or(NONE32);
-                let views = place != NONE32 && (is_slice(in ck, let_ty) || is_str(in ck, let_ty));
-                if views {
-                    let source = place_root(in ck, place);
-                    if named_view(in ck, source, binding_start) {
-                        // The view reads the place that `source` reads, so
-                        // either name can be bound again.
-                    } else if source == pat_extra.name {
-                        fail(
-                            inout ck,
-                            VIEW_OF_ITSELF,
-                            w(source),
-                            0,
-                            0,
-                            pat_extra.start,
-                            pat_extra.end,
-                        );
-                    } else if source != NONE32 {
-                        sources.push(ViewedSource { source, view: pat_extra.name });
+                    // A bound byte view's loan is recorded with `byte_views`.
+                    if bound_view {
+                        continue;
                     }
-                }
-                // A bound byte view's loan is recorded with `byte_views`.
-                if views && !bound_view {
-                    if value_ex.kind == E_CALL && is_slice(in ck, let_ty) {
-                        let set = ck.shared_view_args.try_set(w(stmt.value), true);
+                    if ck.ex(view).kind == E_CALL && is_slice(in ck, let_ty) {
+                        let set = ck.shared_view_args.try_set(w(view), true);
                     }
                     ck.let_views.push(widen_u64(place));
                     ck.let_views.push(value_ex.end);
@@ -5915,6 +6082,7 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                     ck.let_views.push(pat_extra.start);
                     ck.let_views.push(pat_extra.end);
                 }
+                return_vector[u32](inout ck.work.ids, sink views);
             }
             if bound_view {
                 let bound = lookup(in ck, pat_extra.name);
@@ -5965,49 +6133,6 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     }
     ck.env.truncate(mark);
     result
-}
-
-// Whether `name`, as bound before the binding `end`, is a view.
-fn named_view(in ck: Ck, name: u32, end: u64) -> bool {
-    let mut at = end;
-    while at != 0 {
-        at = at -% 1;
-        let bound = binding(in ck, n32(at));
-        if bound.name == name {
-            return is_slice(in ck, bound.ty) || is_str(in ck, bound.ty);
-        }
-    }
-    false
-}
-
-// A `let` whose pattern, at `pattern`, binds the source of a view bound
-// earlier in its block would leave the view reading a place with no name
-// (E1531). `first` is the first binding the pattern added.
-fn refuse_viewed_rebinding(
-    inout ck: Ck,
-    in sources: Slice[ViewedSource],
-    first: u64,
-    pattern: PatX,
-) {
-    for j in first..ck.env.len() {
-        let name = binding(in ck, n32(j)).name;
-        for i in 0..sources.len() {
-            if let Option::Some(viewed) = sources.try_get(i) {
-                if viewed.source == name {
-                    fail(
-                        inout ck,
-                        VIEWED_REBOUND,
-                        w(name),
-                        w(viewed.view),
-                        0,
-                        pattern.start,
-                        pattern.end,
-                    );
-                    return;
-                }
-            }
-        }
-    }
 }
 
 // Whether the pattern `pat` is an open binding.
@@ -6119,6 +6244,90 @@ fn literal_assignment(
     ck.lt_uses.push(value);
     ck.lt_uses.push(pat);
     ck.ctx.types.infer
+}
+
+// In a probe run, the state that call `ex` of a handler continuation `node`
+// hands on is a use of the clause's open state binding. True when it is one,
+// so that the call types the argument from its own operands.
+fn open_state_argument(inout ck: Ck, ex: Ex, node: TypeNode) -> bool {
+    if !ck.lt_probe
+        || ck.lt_resumes.is_empty()
+        || node.name != HANDLER_CONTINUATION
+        || ex.n != node.n
+        || ex.n == 0
+        || ck.ex_kind(ex.x) != E_NAME
+    {
+        return false;
+    }
+    let bound = lookup(in ck, ck.ex(ex.x).x);
+    if bound == NONE32 {
+        return false;
+    }
+    let site = n32(binding(in ck, bound).site);
+    for i in 0..ck.lt_resumes.len() / LT_PAIR {
+        let at = i *% LT_PAIR;
+        if u32_at(in ck.lt_resumes, at) == site {
+            let value = ck.arg(add(w(ex.a), w(ex.n) -% 1)).expr;
+            let pat = u32_at(in ck.lt_resumes, add(at, 1));
+            open_state_uses(inout ck, value, pat);
+            return true;
+        }
+    }
+    false
+}
+
+// `value`, or the parts of the tuple it builds, as uses of the open bindings
+// of the state pattern `pat`.
+fn open_state_uses(inout ck: Ck, value: u32, pat: u32) {
+    if is_open(in ck, pat) {
+        ck.lt_uses.push(value);
+        ck.lt_uses.push(pat);
+        return;
+    }
+    let row = ck.pats.pat(pat);
+    let ex = ck.ex(value);
+    if row.kind != P_TUPLE || ex.kind != E_TUPLE || row.kid_count != ex.n {
+        return;
+    }
+    for i in 0..w(ex.n) {
+        let part = u32_at(in ck.kids, add(w(ex.a), i));
+        let kid = ck.pats.kid(add(w(row.kid_start), i));
+        open_state_uses(inout ck, part, kid);
+    }
+}
+
+// The type of a handler's state: `value` as an unannotated `let` types it,
+// each clause's state pattern an open binding of the one state.
+pub fn handler_state(inout ck: Ck, value: u32, in pats: ChunkSeq[u32]) -> u32 {
+    let mut hinted = NONE32;
+    for i in 0..pats.len() {
+        if hinted == NONE32 {
+            hinted = literal_annotation(inout ck, u32_at(in pats, i));
+        }
+    }
+    if hinted == NONE32 {
+        let actual = expr(inout ck, value);
+        for i in 0..pats.len() {
+            open_literal_bindings(inout ck, u32_at(in pats, i), actual);
+        }
+        return default_type(inout ck.ctx.types, actual);
+    }
+    let actual = expr_expected(inout ck, value, hinted);
+    let at = ck.ex(value);
+    expect_type(inout ck, hinted, actual, at.start, at.end);
+    let refined = refine_annotation(inout ck.ctx.types, hinted, actual);
+    let settled = default_type(inout ck.ctx.types, refined);
+    record(inout ck, value, settled);
+    settled
+}
+
+// Notes that the continuation bound at `site` takes the state that `pat`
+// binds.
+pub fn resumes_open_state(inout ck.{lt_resumes, lt_probe}: Ck, site: u64, pat: u32) {
+    if ck.lt_probe {
+        ck.lt_resumes.push(n32(site));
+        ck.lt_resumes.push(pat);
+    }
 }
 
 // `Checker::literal_unconstrained`: a use at `e` accepts any kind (a
@@ -6516,6 +6725,25 @@ pub fn float_literal_tree(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// Whether `e` is unsuffixed integer literals and arithmetic on them alone.
+fn int_literal_tree(in ck: Ck, e: u32) -> bool {
+    let ex = ck.ex(e);
+    if ex.kind == E_INT {
+        return true;
+    }
+    if ex.kind == E_UNARY && (ex.y == U_NEG || ex.y == U_COMPLEMENT) {
+        return int_literal_tree(in ck, ex.x);
+    }
+    let arithmetic = (ex.y >= B_ADD && ex.y <= B_REM)
+        || (ex.y >= B_WRAP_ADD && ex.y <= B_WRAP_MUL)
+        || (ex.y >= B_SAT_ADD && ex.y <= B_SAT_MUL)
+        || (ex.y >= B_BIT_AND && ex.y <= B_BIT_XOR);
+    ex.kind == E_BINARY
+        && arithmetic
+        && int_literal_tree(in ck, ex.x)
+        && int_literal_tree(in ck, ex.z)
+}
+
 pub fn integer_named(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
     node.kind == TyKind::Named && ck.ctx.world.k.is_integer(node.name)
@@ -6599,7 +6827,23 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         hole
     };
-    let left_raw = expr_expected(inout ck, ex.x, goal);
+    // Arithmetic on plain numbers alone takes the right operand's kind
+    // (`2 *% 8 == x`), so the right operand is typed first.
+    let right_first = goal == hole
+        && ck.ex(ex.x).kind != E_INT
+        && int_literal_tree(in ck, ex.x)
+        && !int_literal_tree(in ck, ex.z);
+    let early_right = if right_first {
+        expr_expected(inout ck, ex.z, hole)
+    } else {
+        hole
+    };
+    let left_goal = if right_first && integer_named(in ck, early_right) {
+        early_right
+    } else {
+        goal
+    };
+    let left_raw = expr_expected(inout ck, ex.x, left_goal);
     if ck.skip {
         return hole;
     }
@@ -6615,7 +6859,11 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     // `&&` and `||` merge the environments of both paths (facts: part 3).
     let dead = short_circuit_dead(in ck, ex);
     ck.dead = ck.dead +% dead;
-    let right_ty = expr_expected(inout ck, ex.z, right_goal);
+    let right_ty = if right_first {
+        early_right
+    } else {
+        expr_expected(inout ck, ex.z, right_goal)
+    };
     ck.dead = ck.dead -% dead;
     if ck.skip {
         return hole;
@@ -6693,20 +6941,6 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         error(
             inout ck,
             "E0302 equality cannot discharge linear obligations; compare copy fields and explicitly consume their owners",
-            ex.start,
-            ex.end,
-        );
-    } else if (op == B_EQ || op == B_NE)
-        && !bare_variant(in ck, ex.x)
-        && !bare_variant(in ck, ex.z)
-        && holds_elements(inout ck, common)
-    {
-        fail(
-            inout ck,
-            "E0200 '$o' does not compare the elements of a sequence, and $t holds one; compare bytes with '.eq(in ..)' and other elements one by one",
-            w(op),
-            w(common),
-            0,
             ex.start,
             ex.end,
         );
@@ -7100,6 +7334,11 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
     }
     let node = ck.ctx.types.node(scrutinee_ty);
+    if ex.y == MATCH_WRITABLE_FLAG && starts_outside_a_place(in ck, ex.x) {
+        let named = ck.ex_x(place_base(in ck, ex.x, true));
+        let place = ck.ex(ex.x);
+        let reported = unbound_root(inout ck, named, place.start, place.end);
+    }
     let boxed = ck.ctx.world.box_active
         && node.kind == TyKind::Named
         && node.name == known.box_
@@ -7128,7 +7367,6 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let mut group_names: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut group_tys: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut group_passes: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
-    let mut group_out = 0;
     for i in 0..arm_pats.len() {
         let pat = u32_at(in arm_pats, i);
         let body = u32_at(in arm_bodies, i);
@@ -7143,12 +7381,6 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         if i > 0 && u32_at(in arm_bodies, i -% 1) == body {
             if !binds_like(inout ck, mark, in group_names, in group_tys, in group_passes) {
-                if ck.r#out.len() != group_out {
-                    // Rows from the first alternative's body would precede
-                    // the mismatch in the reference checker's order.
-                    ck.skip = true;
-                    return hole;
-                }
                 let alternative = ck.patx(pat);
                 error(
                     inout ck,
@@ -7156,7 +7388,6 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     alternative.start,
                     alternative.end,
                 );
-                group_out = ck.r#out.len();
                 ck.env.truncate(mark);
                 bind_mode(inout ck, group_pat, scrutinee_ty, pattern_pass);
             }
@@ -7171,7 +7402,6 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         group_tys.clear();
         group_passes.clear();
         record_bindings(in ck, mark, inout group_names, inout group_tys, inout group_passes);
-        group_out = ck.r#out.len();
         let guarded = match_guard(in ck, body);
         let arm_body = if guarded != NONE32 {
             // `Expr::match_guard`: the guard is a `bool` condition and the
@@ -7622,14 +7852,20 @@ fn failure_effects(inout ck: Ck, ex: Ex) {
 
 fn failure_requests(inout ck: Ck, ex: Ex) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if op_fails(inout ck.facts, ex.start, ex.end, true) {
+    let partial = op_fails(inout ck.facts, ex.start, ex.end, true);
+    let overflow = op_fails(inout ck.facts, ex.start, ex.end, false);
+    if partial || overflow {
+        ck.followed_ops.push(ex.start);
+        ck.followed_ops.push(ex.end);
+    }
+    if partial {
         let error_sym = ck.ctx.names.intern(in RUNTIME_ERROR.as_bytes());
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         args.push(ck.ctx.types.named(error_sym, in none));
         require_named(inout ck, FAIL_NAME, in args);
         return_vector[u32](inout ck.work.ids, sink args);
     }
-    if op_fails(inout ck.facts, ex.start, ex.end, false) {
+    if overflow {
         let overflow_sym = ck.ctx.names.intern(in ARITH_OVERFLOW.as_bytes());
         let mut args: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         args.push(ck.ctx.types.named(overflow_sym, in none));
@@ -8461,26 +8697,23 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     };
     let capability_index = active_cap(inout ck, fail);
     let known = ck.ctx.world.k;
-    let provides_fail = if capability_index == NONE64 {
-        false
+    let raised = if capability_index == NONE64 {
+        NONE32
     } else {
         let cap = cap_at(in ck, capability_index);
-        cap.arg_count == 1
-            && compatible(
-                in ck.ctx.types,
-                known,
-                u32_at(in ck.inst_args, w(cap.arg_start)),
-                error_ty,
-            )
+        if cap.arg_count == 1 {
+            u32_at(in ck.inst_args, w(cap.arg_start))
+        } else {
+            NONE32
+        }
     };
-    // An unsuffixed literal error (`o !? 5`) takes the type of the `Fail`
-    // it raises.
+    let provides_fail = raised != NONE32 && compatible(in ck.ctx.types, known, raised, error_ty);
     if provides_fail && ck.ctx.types.kind(error_ty) == TyKind::Lit {
-        let cap = cap_at(in ck, capability_index);
-        error_ty = u32_at(in ck.inst_args, w(cap.arg_start));
-        let _ = ck.inst_args.try_set(w(request_at), error_ty);
-        let typed = ck.ctx.types.named2(result_sym, ok, error_ty);
-        constrain_literals(inout ck, ex.x, typed);
+        // `Err(3)?` raises the capability's error type.
+        error_ty = raised;
+        let _ = ck.inst_args.try_set(w(request_at), raised);
+        let raising = ck.ctx.types.named2(result_sym, ok, raised);
+        constrain_literals(inout ck, ex.x, raising);
     }
     let returns_error = !provides_fail
         && ret_err != NONE32
@@ -8525,10 +8758,16 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             constrain_literals(inout ck, ex.x, resolved);
         }
     } else {
-        // Outside closures and observing handlers this only records an
-        // unhandled requirement (`U effect`), as `require_effect` does there.
         set_request(inout ck, ex);
-        require_effect(inout ck, fail);
+        if ck.frames.is_empty() && !handler_observing(in ck) {
+            unhandled_by_row(inout ck, fail, ex);
+        } else {
+            ck.effect_start = ex.start;
+            ck.effect_end = ex.end;
+            require_effect(inout ck, fail);
+            ck.effect_start = NONE64;
+            ck.effect_end = NONE64;
+        }
     }
     if ok != hole {
         return ok;
@@ -9099,8 +9338,7 @@ fn for_field_place(inout ck: Ck, ex: Ex) -> u32 {
             && mode(in ck, element) == TyMode::Copy
     };
     if !ok {
-        ck.skip = true;
-        return hole;
+        return refuse_iterable(inout ck, ex, ck.ex(ex.x), actual);
     }
     for_body(inout ck, ex, element)
 }
@@ -9174,6 +9412,22 @@ fn constant_named(in ck: Ck, name: u32) -> bool {
     index != NONE32 && ck.fsig(index).constant
 }
 
+// The E0213 of a `for` over a view of a value that no name holds
+// (`text().as_bytes()`): there is no place that the loop could lend from.
+fn nameless_view(inout ck: Ck, ex: Ex, element: u32) -> u32 {
+    let iter = ck.ex(ex.x);
+    fail(
+        inout ck,
+        "E0213 'for' over a view of a value that has no name: bind the value with 'let' and iterate the view of that name",
+        0,
+        0,
+        0,
+        iter.start,
+        iter.end,
+    );
+    for_body(inout ck, ex, element)
+}
+
 // A `for` over a shared whole view of a place: the view's copy elements
 // are read by index (`Plan::View`); the place is lent for the loop.
 fn for_view(inout ck: Ck, ex: Ex) -> u32 {
@@ -9182,8 +9436,11 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     let root = place_root(in ck, base);
     // A constant's view (`TABLE.as_bytes()`) is of static data, which nothing
     // changes: there is no place to lend, and its elements are read by value.
-    let constant = root != NONE32 && lookup(in ck, root) == NONE32 && constant_named(in ck, root);
-    if root == NONE32 || lookup(in ck, root) == NONE32 && !constant {
+    // So is a literal's.
+    let literal = base != NONE32 && ck.ex_kind(base) == E_STRING;
+    let constant = literal
+        || root != NONE32 && lookup(in ck, root) == NONE32 && constant_named(in ck, root);
+    if root != NONE32 && lookup(in ck, root) == NONE32 && !constant {
         ck.skip = true;
         return hole;
     }
@@ -9191,6 +9448,9 @@ fn for_view(inout ck: Ck, ex: Ex) -> u32 {
     if ck.skip || !is_slice(in ck, actual) {
         ck.skip = true;
         return hole;
+    }
+    if root == NONE32 && !literal {
+        return nameless_view(inout ck, ex, seq_elem(in ck, actual));
     }
     let element = seq_elem(in ck, actual);
     if constant {
@@ -9364,6 +9624,27 @@ fn invalid_iterable(inout ck: Ck, ex: Ex, iter: Ex, actual: u32) -> u32 {
     for_body(inout ck, ex, ck.ctx.types.infer)
 }
 
+// Whether some generator of the module is not lowered: a call of it has its
+// item's type, not its frame's.
+fn holds_generator_shell(in ck: Ck) -> bool {
+    ck.ctx.names.lookup(in GENERATOR_SHELL.as_bytes()) != NONE32
+}
+
+// E0213 for an iterable whose type `actual` is known and has no items; any
+// other one is left to the caller's decline.
+fn refuse_iterable(inout ck: Ck, ex: Ex, iter: Ex, actual: u32) -> u32 {
+    if !ck.skip
+        && actual != ck.ctx.types.infer
+        && !unresolved(in ck.ctx.types, actual)
+        && not_iterable(inout ck, actual)
+        && !(iter.kind == E_CALL && holds_generator_shell(in ck))
+    {
+        return invalid_iterable(inout ck, ex, iter, actual);
+    }
+    ck.skip = true;
+    ck.ctx.types.infer
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -9401,8 +9682,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
             array_element(in ck, actual)
         };
         if element == NONE32 || unresolved(in ck.ctx.types, element) {
-            ck.skip = true;
-            return hole;
+            return refuse_iterable(inout ck, ex, iter, actual);
         }
         if mode(in ck, element) != TyMode::Copy {
             return non_copy_view(inout ck, ex, element);
@@ -9430,8 +9710,12 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         NONE32
     };
     if slot == NONE32 {
-        ck.skip = true;
-        return hole;
+        let actual = if base.kind == E_NAME && !not_a_place(in ck, base.x) {
+            hole
+        } else {
+            expr(inout ck, ex.x)
+        };
+        return refuse_iterable(inout ck, ex, iter, actual);
     }
     let b = binding(in ck, slot);
     // An integer place is not iterable (`Checker::for_sequence`'s E0213);
@@ -9471,14 +9755,17 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         && seq_place
         && is_seq(in ck, b.ty)
         && ((b.pat == NONE32 && b.pass == P_IN) || (b.pat != NONE32 && !b.mutable));
-    let element_ok = if lent_whole_seq || bound_interval {
+    // An interval of a slice that nothing can rebind is a view of the same
+    // elements, which the slice already lends.
+    let slice_interval = interval && !seq_place;
+    let element_ok = if lent_whole_seq || bound_interval || slice_interval {
         lendable_element(inout ck, ex, element)
     } else {
         mode(in ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
     };
     if !element_ok {
         // A lent non-copy element can only bind a name or wildcard.
-        if lent_whole_seq
+        if (lent_whole_seq || slice_interval)
             && element != NONE32
             && !unresolved(in ck.ctx.types, element)
             && (mode(in ck, element) == TyMode::Affine || mode(in ck, element) == TyMode::Linear)
@@ -9529,7 +9816,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         ck.lent_loop = false;
         return hole;
     }
-    if bound_interval && mode(in ck, element) != TyMode::Copy {
+    if (bound_interval || slice_interval) && mode(in ck, element) != TyMode::Copy {
         ck.bound_view_loops.push(ex.start);
     }
     if b.bound_bytes_view {
@@ -9683,7 +9970,12 @@ fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
 // which case the direct next method takes precedence over into_stream.
 fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let start = ck.ex(ex.x).start;
+    let reported = ck.r#out.len();
     let actual = expr(inout ck, ex.x);
+    // An iterable whose own check wrote a row has no items to bind.
+    if !ck.skip && actual == ck.ctx.types.infer && ck.r#out.len() != reported {
+        return ck.ctx.types.infer;
+    }
     if known_item == NONE32 && !ck.skip && is_seq(in ck, actual) {
         let element = seq_elem(in ck, actual);
         if !unresolved(in ck.ctx.types, element) && mode(in ck, element) == TyMode::Copy {
@@ -9700,7 +9992,7 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
             item = next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT);
         }
         if item == NONE32 {
-            ck.skip = true;
+            return refuse_iterable(inout ck, ex, ck.ex(ex.x), actual);
         }
     }
     if !ck.skip && mode(in ck, actual) == TyMode::Copy {
@@ -9995,6 +10287,15 @@ pub fn element_chain(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// Whether `e` is a path through an element that this run types in place.
+pub fn scouts_element(inout ck: Ck, e: u32) -> bool {
+    if !element_chain(in ck, e) {
+        return false;
+    }
+    ck.element_asked = true;
+    ck.element_scout
+}
+
 // The scout run's assignment through an element (`xs[i].f = v`): the target
 // and the value are typed in place and nothing else is checked; the
 // rewritten module's element view checks the write.
@@ -10009,80 +10310,6 @@ fn element_assign(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     ck.ctx.types.unit
-}
-
-// Whether the expression `e` is a variant without a payload (`Option::None`):
-// equality with it compares the variant alone.
-fn bare_variant(in ck: Ck, e: u32) -> bool {
-    let ex = ck.ex(e);
-    ex.kind == E_NAME && ctor_of(in ck, ex.y, ex.z).is_some()
-}
-
-// Whether a value of `ty` holds the elements of a sequence or a slice behind an
-// address. A string compares by its text.
-fn holds_elements(inout ck: Ck, ty: u32) -> bool {
-    let mut visited = take_vector[u32](inout ck.work.ids);
-    let found = holds_elements_within(inout ck, ty, 0, inout visited);
-    return_vector[u32](inout ck.work.ids, sink visited);
-    found
-}
-
-fn holds_elements_within(inout ck: Ck, ty: u32, depth: u64, inout visited: ChunkSeq[u32]) -> bool {
-    if depth >= HOLDS_FN_DEPTH_LIMIT || ty == NONE32 {
-        return false;
-    }
-    if is_text(in ck, ty) {
-        return false;
-    }
-    if is_seq_or_slice(in ck, ty) {
-        return true;
-    }
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Tuple
-        || node.kind == TyKind::Named && node.name == ck.ctx.world.k.box_
-    {
-        for i in 0..w(node.n) {
-            if holds_elements_within(
-                inout ck,
-                ck.ctx.types.arg(ty, i),
-                add(depth, 1),
-                inout visited,
-            ) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if node.kind != TyKind::Named {
-        return false;
-    }
-    let adt_idx = ck.ctx.world.lookup(node.name);
-    if adt_idx == NONE32 {
-        return false;
-    }
-    // A type that holds itself was looked at where it was met first.
-    for known in visited.as_slice() {
-        if known == ty {
-            return false;
-        }
-    }
-    visited.push(ty);
-    let adt = ck.ctx.world.adt(adt_idx);
-    let vars = ck.ctx.world.vars_of(in ck.ctx.types, adt, ty);
-    let mut found = false;
-    for vi in 0..w(adt.vn) {
-        let variant = ck.ctx.world.variant(add(w(adt.va), vi));
-        for fi in 0..w(variant.fc) {
-            let field = ck.ctx.world.field(add(w(variant.fa), fi));
-            let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
-            found = found
-                || holds_elements_within(inout ck, field_ty, add(depth, 1), inout visited);
-        }
-    }
-    // Another instance of the type may hold what this one does not.
-    let last = visited.len() -% 1;
-    visited.truncate(last);
-    found
 }
 
 // Whether a value of type `ty` holds a function value.
@@ -10260,17 +10487,29 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, ex.x, inout path);
-    if root == NONE32 && ck.element_scout && element_chain(in ck, ex.x) {
+    if root == NONE32 && scouts_element(inout ck, ex.x) {
         return element_assign(inout ck, ex);
     }
     if root == NONE32 {
         let mut nested_bind = NONE32;
         let nested_ty = nested_array_place(inout ck, ex.x, inout nested_bind);
+        let target_ex = ck.ex(ex.x);
+        if !ck.skip && nested_ty == NONE32 {
+            if starts_outside_a_place(in ck, ex.x) {
+                let named = ck.ex_x(place_base(in ck, ex.x, true));
+                return unbound_root(inout ck, named, target_ex.start, target_ex.end);
+            }
+            if target_ex.kind != E_FIELD && target_ex.kind != E_INDEX {
+                error(inout ck, ASSIGNED_VALUE, target_ex.start, target_ex.end);
+                let _ = expr(inout ck, ex.x);
+                let _ = expr(inout ck, ex.z);
+                return ck.ctx.types.unit;
+            }
+        }
         if ck.skip || nested_ty == NONE32 {
             ck.skip = true;
             return hole;
         }
-        let target_ex = ck.ex(ex.x);
         let value_ex = ck.ex(ex.z);
         if ex.y == B_SHL || ex.y == B_SHR {
             shift_amount(inout ck, ex.z, ex.y, NONE32);
@@ -10299,6 +10538,10 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return ck.ctx.types.unit;
     }
     let bind_index = lookup(in ck, root);
+    if not_a_place(in ck, root) {
+        let target = ck.ex(ex.x);
+        return unbound_root(inout ck, root, target.start, target.end);
+    }
     if bind_index == NONE32 {
         // Typing the target reports a name nothing declares.
         let reported = ck.r#out.len();
@@ -10314,7 +10557,16 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     note(inout ck, root_ty);
     // `check_place`: an unknown field is E0202 there.
     let Option::Some(expected) = field_path(inout ck, root_ty, in path) else {
-        ck.skip = true;
+        if ck.skip {
+            return hole;
+        }
+        let target = ck.ex(ex.x);
+        if private_projection(inout ck, root_ty, in path) {
+            error(inout ck, PRIVATE_PROJECTION, target.start, target.end);
+        } else {
+            unknown_field(inout ck, ex.x, target.start, target.end);
+        }
+        let _ = expr(inout ck, ex.z);
         return hole;
     };
     if ck.skip {
@@ -10452,8 +10704,8 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         lookup(in ck, root)
     };
     if root != NONE32 && bind_index == NONE32 {
-        ck.skip = true;
-        return hole;
+        let target = ck.ex(ex.x);
+        return unbound_root(inout ck, root, target.start, target.end);
     }
     let array_ty = if bind_index != NONE32 {
         let root_ty = binding(in ck, bind_index).ty;
@@ -10486,8 +10738,10 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         }
         nested_ty
     };
+    // The binder the array resolves to (E0313 names it).
+    record_site(inout ck, ex.x);
     if ck.ctx.types.kind(array_ty) != TyKind::Tuple {
-        if !indexed_without_places(in ck, array_ty) {
+        if array_ty == hole || unresolved(in ck.ctx.types, array_ty) {
             ck.skip = true;
             return hole;
         }
@@ -10497,6 +10751,10 @@ fn array_write(inout ck: Ck, ex: Ex) -> u32 {
         }
         if ck.skip {
             return hole;
+        }
+        if !indexed_without_places(in ck, array_ty) {
+            fail(inout ck, E0300_NOT_AN_ARRAY, w(array_ty), 0, 0, ex.start, ex.end);
+            return ck.ctx.types.unit;
         }
         error(inout ck, E0300_ASSIGNMENT_PLACE, ex.start, ex.end);
         if is_seq_or_slice(in ck, array_ty) {
@@ -10634,12 +10892,18 @@ fn value_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         return hole;
     }
     let param_start = ck.params.len();
+    let open_state = open_state_argument(inout ck, ex, node);
     for i in 0..w(node.n) {
         let at = add(w(node.a), i);
+        let ty = if open_state && inc(i) == w(node.n) {
+            hole
+        } else {
+            item(in ck.ctx.types, at)
+        };
         ck.params.push(ParamSig {
             pass: ck.ctx.types.param_pass(t, i),
             name: 0,
-            ty: item(in ck.ctx.types, at),
+            ty,
             projections: 0,
             start: ex.start,
             end: ex.end,
@@ -11012,11 +11276,6 @@ fn table_function(in ck: Ck, name: u32) -> u32 {
 // (E0206): a foreign library's `Lib::op` when its `.vsys` is not loaded.
 const CONST_CALLEE_PREFIX: Str = "const$";
 
-// The associated functions of `ChunkSeq`.
-const SEQ_NEW_METHOD: Str = "new";
-const SEQ_CAPACITY_METHOD: Str = "with_capacity";
-const SEQ_FINISH_METHOD: Str = "finish";
-
 fn has_prefix(in text: Slice[u8], prefix: Str) -> bool {
     let want = prefix.as_bytes();
     if text.len() < want.len() {
@@ -11057,7 +11316,7 @@ fn has_suffix(in text: Slice[u8], suffix: Str) -> bool {
     text.len() >= want.len() && text[text.len() -% want.len()..text.len()].eq(in want)
 }
 
-fn unknown_callee(in ck: Ck, name: u32) -> bool {
+pub fn unknown_callee(in ck: Ck, name: u32) -> bool {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout text);
     // The call a use of an untyped value enum member that is not a literal
@@ -11109,11 +11368,13 @@ fn unknown_callee(in ck: Ck, name: u32) -> bool {
     // associated function but the float types' `from_bits`.
     let primitive_path = primitive_name(in head.as_slice())
         && !has_suffix(in text.as_slice(), FROM_BITS);
-    if !declared && !primitive_path && (first < UPPER_A || first > UPPER_Z) {
+    let scalar = known != NONE32 && ck.ctx.world.k.is_scalar(known);
+    if !declared && !primitive_path && !scalar && (first < UPPER_A || first > UPPER_Z) {
         return false;
     }
     if known != NONE32 && effect_decl(in ck, known).name != NONE32 {
-        return false;
+        // An operation the effect declares needs a capability, not a name.
+        return op_index(in ck, name) == NONE32;
     }
     // `Trait::method(..)`: a trait method the driver answers (or queries).
     let mut rest = ChunkSeq::new[u8]();
@@ -11130,14 +11391,24 @@ fn unknown_callee(in ck: Ck, name: u32) -> bool {
     if method != NONE32 && trait_method(in ck, method) {
         return false;
     }
-    if text_is(in head, SEQ_HEAD) {
-        return !text_is(in rest, SEQ_NEW_METHOD)
-            && !text_is(in rest, SEQ_CAPACITY_METHOD)
-            && !text_is(in rest, SEQ_FINISH_METHOD);
+    if text_is(in head, TILED_SEQ_HEAD)
+        || text_is(in head, SEQ_HEAD)
+        || text_is(in head, BOX_HEAD)
+    {
+        return !storage_function(in rest);
     }
     !text_is(in head, REGION_EFFECT)
-        && !text_is(in head, TILED_SEQ_HEAD)
-        && !text_is(in head, BOX_HEAD)
+}
+
+// The functions of `ChunkSeq`, `TiledSeq` and `Box` that no declaration of the
+// module holds, and the methods of theirs a path may name.
+fn storage_function(in name: ChunkSeq[u8]) -> bool {
+    text_is(in name, "new")
+        || text_is(in name, "new_in_caller")
+        || text_is(in name, "with_capacity")
+        || text_is(in name, "finish")
+        || text_is(in name, "push")
+        || text_is(in name, "load_tile_vec")
 }
 
 // Whether the path `name` has `REGION_EFFECT` before its first `::`.
@@ -11248,10 +11519,6 @@ fn unknown_place_method(inout ck: Ck, ex: Ex) -> bool {
         return false;
     }
     let root_ty = binding(in ck, bind).ty;
-    let root_kind = ck.ctx.types.kind(root_ty);
-    if root_kind != TyKind::Named && root_kind != TyKind::Infer && root_kind != TyKind::Tuple {
-        return false;
-    }
     let checked_result = field_path(inout ck, root_ty, in path).is_none();
     return_vector[u32](inout ck.work.ids, sink path);
     checked_result
@@ -11284,6 +11551,9 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
             check_realtime_allocation(inout ck, ex);
         }
         return box_call(inout ck, ex, expected);
+    }
+    if callee.kind == E_INT || callee.kind == E_STRING || callee.kind == E_TUPLE {
+        return value_call(inout ck, ex, expected);
     }
     if callee.kind != E_NAME || lookup(in ck, callee.x) != NONE32 || ex.y != 0 {
         // Closures, function values and intrinsics: not handled yet.
@@ -11636,13 +11906,17 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         }
         return boxed;
     }
+    // Without an expected payload a plain number stays open, as in
+    // `Option::Some(3)`, for the box's use to decide.
     let inner = if inner_expected != hole {
         expect_type(inout ck, inner_expected, actual, arg_ex.start, arg_ex.end);
         refine_annotation(inout ck.ctx.types, inner_expected, actual)
     } else {
-        default_type(inout ck.ctx.types, actual)
+        actual
     };
-    constrain_literals(inout ck, arg.expr, inner);
+    if inner_expected != hole {
+        constrain_literals(inout ck, arg.expr, inner);
+    }
     ck.ctx.types.named1(box_sym, inner)
 }
 
@@ -11691,19 +11965,26 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
             && !trait_method(in ck, callee.y)
             && known_region_op(in ck, callee.y)
         {
-            fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, callee.start, callee.end);
+            fail(inout ck, UNKNOWN_BINDING, w(root), 0, 0, callee.start, callee.end);
             return not_callable(inout ck, e, ex);
         }
         // A name nothing declares, unless its method is a region operation,
-        // whose receiver may be a capability label.
-        if base.kind == E_NAME
-            && base.y == 0
+        // whose receiver may be a capability label where the module opens a
+        // region.
+        if (base.kind == E_FIELD || (base.kind == E_NAME && base.y == 0))
             && unknown_callee(in ck, root)
             && fn_index(in ck, root) == NONE32
-            && !known_region_op(in ck, callee.y)
+            && (!known_region_op(in ck, callee.y) || !region_active(inout ck))
         {
             let _ = expr(inout ck, callee.x);
             return not_callable(inout ck, e, ex);
+        }
+        if base.kind == E_NAME
+            && fn_index(in ck, root) != NONE32
+            && !trait_method(in ck, callee.y)
+        {
+            // A method of a named function: it has none.
+            return untyped_call(inout ck, e, ex);
         }
         // An unknown capability label, or a qualified name.
         ck.skip = true;
@@ -11862,20 +12143,20 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
             return drop_call(inout ck, e, ex);
         }
     }
-    // A tuple has no methods but those of a trait.
-    if !ck.skip
-        && ck.ctx.types.kind(receiver_ty) == TyKind::Tuple
-        && unknown_place_method(inout ck, ex)
-    {
-        return untyped_call(inout ck, e, ex);
-    }
-    if ck.skip
-        || receiver_ty == hole
-        || foreign(in ck, receiver_ty)
-        || ck.ctx.types.kind(receiver_ty) != TyKind::Named
-    {
+    if ck.skip || receiver_ty == hole || foreign(in ck, receiver_ty) {
         ck.skip = true;
         return hole;
+    }
+    if ck.ctx.types.kind(receiver_ty) != TyKind::Named {
+        // A tuple, an array, a function value or an open literal has no
+        // methods but a trait's.
+        if trait_method(in ck, callee.y)
+            || (root != NONE32 && !unknown_place_method(inout ck, ex))
+        {
+            ck.skip = true;
+            return hole;
+        }
+        return untyped_call(inout ck, e, ex);
     }
     let inherent = inherent_index(in ck, receiver_ty, callee.y);
     let method_index = if inherent == NONE32 {
@@ -11916,12 +12197,7 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         if !ck.skip && root != NONE32 && unknown_place_method(inout ck, ex) {
             return untyped_call(inout ck, e, ex);
         }
-        let receiver_kind = ck.ex(callee.x).kind;
-        if root == NONE32
-            && (receiver_kind == E_CALL || receiver_kind == E_STRING)
-            && !trait_method(in ck, callee.y)
-            && !ck.skip
-        {
+        if root == NONE32 && !trait_method(in ck, callee.y) && !ck.skip {
             if is_seq_or_slice(in ck, receiver_ty) {
                 return value_call(inout ck, ex, expected);
             }
@@ -13287,8 +13563,12 @@ fn apply_args_loaned(
         let lent_value = lent_inout && shared_callback(in ck, arg, arg_ex);
         if lent_value {
             place = NONE32;
+        } else if param.pass == P_INOUT && !lent_inout && starts_outside_a_place(in ck, arg.expr) {
+            let named = ck.ex_x(place_base(in ck, arg.expr, true));
+            let reported = unbound_root(inout ck, named, arg_ex.start, arg_ex.end);
+            place = 0;
         }
-        if place != NONE32 && param.pass == P_INOUT {
+        if place != NONE32 && place != 0 && param.pass == P_INOUT {
             let bind = lookup(in ck, place);
             check_payload_write(inout ck, bind, arg.expr);
             mark_mutable_place(inout ck, arg.expr, bind);
@@ -13296,6 +13576,9 @@ fn apply_args_loaned(
         if place == NONE32 && view_place(in ck, arg.expr) {
             // `seq_view_place`: a view of a place lends that place.
             place = 0;
+            if param.pass == P_INOUT && views_text(inout ck, arg.expr) {
+                error(inout ck, INOUT_TEXT_VIEW, arg_ex.start, arg_ex.end);
+            }
             if param.pass == P_INOUT {
                 // The place it lends is the view's base: a mutable binding
                 // there is no frozen one that shares its name.
@@ -13305,7 +13588,7 @@ fn apply_args_loaned(
                 }
             }
         }
-        if place == NONE32 && ck.element_scout && element_chain(in ck, arg.expr) {
+        if place == NONE32 && scouts_element(inout ck, arg.expr) {
             // A path through an element is the place of the element view the
             // rewrite makes of it.
             place = 0;
@@ -13545,7 +13828,7 @@ fn apply_args_loaned(
             leave_regions(inout ck);
             return hole;
         }
-        expect_type(inout ck, target, u32_at(in actuals, i), arg_ex.start, arg_ex.end);
+        expect_argument(inout ck, target, u32_at(in actuals, i), arg_ex);
         let erased = erased_capability(inout ck, sig, substituted, u32_at(in actuals, i));
         leave_regions(inout ck);
         if erased {
@@ -13793,6 +14076,7 @@ fn run_body_once(
     ck.open_literal = false;
     ck.free_literal = false;
     ck.lt_open.truncate(0);
+    ck.lt_resumes.truncate(0);
     ck.lt_uses.truncate(0);
     ck.lt_hints.truncate(0);
     ck.lt_hints.extend(in hints.as_slice());
@@ -13867,6 +14151,17 @@ fn run_body_once(
     }
 }
 
+// `ty` as its row writes it. Under a literal default the row names the kind a
+// literal takes, so the type that holds that kind has to be in the table the
+// row is read back with.
+fn written_type(inout types: Types, ty: u32) -> u32 {
+    if types.has_literal_default() {
+        default_type(inout types, ty)
+    } else {
+        ty
+    }
+}
+
 // `Checker::function_body` for the expression types: the parameters bound,
 // the body checked against the declared result. Writes `F start end`, the
 // function's result `R type` (`Checker::results`) and a `T start end type`
@@ -13934,6 +14229,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     }
     check_tiled_annotation(inout ck, sig.result, start, end);
     ck.inline_failures = false;
+    ck.followed_ops.truncate(0);
     let body_mark = ck.r#out.len();
     let mut no_hints: ChunkSeq[u32] = ChunkSeq::new[u32]();
     run_body(inout ck, sig_index, body, first, body_mark, in no_hints, false);
@@ -14006,12 +14302,14 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     ck.checked_spans.push(widen_u64(sig_index));
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
-        debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
+        let ty = written_type(inout ck.ctx.types, ck.fn_actual);
+        debug_type(in ck.ctx.types, in ck.ctx.names, ty, inout ck.r#out);
         ck.r#out.push(10);
     }
     for e in w(first)..inc(w(body)) {
         let ty = u32_at(in ck.ex_types, e);
         if ty != NONE32 {
+            let ty = written_type(inout ck.ctx.types, ty);
             let ex = ck.ex(n32(e));
             put(inout ck.r#out, "T ");
             put_u64(inout ck.r#out, ex.start);
@@ -14030,7 +14328,8 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
         ck.r#out.push(32);
         put_u64(inout ck.r#out, u64_at(in ck.extra_rows, add(row, EXTRA_ROW_END)));
         ck.r#out.push(32);
-        let ty = n32(u64_at(in ck.extra_rows, add(row, EXTRA_ROW_TYPE)));
+        let row_ty = n32(u64_at(in ck.extra_rows, add(row, EXTRA_ROW_TYPE)));
+        let ty = written_type(inout ck.ctx.types, row_ty);
         debug_type(in ck.ctx.types, in ck.ctx.names, ty, inout ck.r#out);
         ck.r#out.push(10);
     }

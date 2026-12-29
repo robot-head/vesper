@@ -7,7 +7,7 @@ use @vesper/check-data::world::mode_of;
 use @vesper/place-ir-lower::ast::{Ast, Ex, STRUCT_FIELD_WORDS, X_CALL, X_FIELD};
 use @vesper/place-ir-lower::lower::expression_nodes;
 use @vesper/place-ir::codes::{Lit, Pat};
-use self::float_math::detfloat_context;
+use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, detfloat_context, math_op};
 use self::tables::int_kind;
 use self::traits::fn_of;
 use self::typecheck::{
@@ -61,6 +61,10 @@ const WRAPPING_REM: Str = "wrapping_rem";
 // literal such as `4u64` is a `widen_` of the number.
 const WRAPPING_PREFIX: Str = "wrapping_";
 const WIDEN_PREFIX: Str = "widen_";
+const TO_BITS_PREFIX: Str = "to_bits_";
+const FROM_BITS_PREFIX: Str = "from_bits_";
+const F32_NAME: Str = "f32";
+const F64_NAME: Str = "f64";
 const COPY_BODY_DEPTH: u64 = 16;
 // The sequence, `Option` and `Result` methods that cannot fail.
 const LEN_METHOD: Str = "len";
@@ -616,15 +620,21 @@ fn total_body(
         let op = n32(e.a);
         let total = tc.names.has_prefix(op, in WIDEN_PREFIX.as_bytes())
             || tc.names.spells(op, in "!".as_bytes())
-            || (tc.names.spells(op, in MINUS_OPERATOR.as_bytes()) && a.ex(e.b).kind == X_LITERAL)
-            || (failing && tc.names.spells(op, in MINUS_OPERATOR.as_bytes()));
+            || (tc.names.spells(op, in MINUS_OPERATOR.as_bytes())
+                && (failing
+                    || a.ex(e.b).kind == X_LITERAL
+                    || float_operand(in tc, in a, closure, e.b, typed)))
+            || total_float_builtin(in tc.names, op);
         return total && total_body(inout tc, in a, closure, e.b, typed, failing, next);
     }
     if e.kind == X_BINARY {
         let op = n32(e.a);
         let total = total_operator(in tc.names, op)
             || (division(in tc.names, op) && nonzero_literal(in tc, in a, e.c))
-            || (failing && checked_operator(in tc.names, op));
+            || (checked_operator(in tc.names, op)
+                && (failing
+                    || float_operand(in tc, in a, closure, e.b, typed)
+                        && float_operand(in tc, in a, closure, e.c, typed)));
         return total
             && total_body(inout tc, in a, closure, e.b, typed, failing, next)
             && total_body(inout tc, in a, closure, e.c, typed, failing, next);
@@ -650,11 +660,48 @@ fn total_body(
             return !typed || total_function(in tc, callee);
         }
         return pure_callee(in tc, in a, symbol, e.n, true)
+            || (a.fn_index(symbol) == NONE64 && total_float_builtin(in tc.names, symbol))
             || (failing && effectful_callee(inout tc, in a, symbol, e.n));
     }
     callee.kind == X_FIELD
         && total_body(inout tc, in a, closure, callee.a, typed, failing, next)
         && (!typed || total_method(inout tc, in a, callee.a, n32(callee.b), e.n))
+}
+
+// Whether the operand `id` is a float, by its recorded type when `typed`;
+// before that, whether it can be one.
+fn float_operand(in tc: Tc, in a: Ast, closure: Ex, id: u64, typed: bool) -> bool {
+    if id == NONE64 {
+        return false;
+    }
+    let e = a.ex(id);
+    if typed {
+        return is_float(in tc, span_ty(in tc, e.s0, e.s1));
+    }
+    if e.kind == X_LITERAL {
+        return e.a == Lit::Float;
+    }
+    if e.kind == X_NAME {
+        let ty = closure_local(in tc, in a, closure, n32(e.a));
+        return ty == NONE32 || is_float(in tc, ty) || tc.types.kind(ty) == TyKind::Infer;
+    }
+    true
+}
+
+fn is_float(in tc: Tc, ty: u32) -> bool {
+    ty != NONE32
+        && tc.types.kind(ty) == TyKind::Named
+        && (tc.names.spells(tc.types.name(ty), in F32_NAME.as_bytes())
+            || tc.names.spells(tc.types.name(ty), in F64_NAME.as_bytes()))
+}
+
+// The float builtins; none can fail.
+fn total_float_builtin(in names: Names, op: u32) -> bool {
+    math_op(in names, op) != FloatMath::None
+        || names.has_prefix(op, in NEAREST_PREFIX.as_bytes())
+        || names.has_prefix(op, in SATURATING_PREFIX.as_bytes())
+        || names.has_prefix(op, in TO_BITS_PREFIX.as_bytes())
+        || names.has_prefix(op, in FROM_BITS_PREFIX.as_bytes())
 }
 
 // Whether the typed `value` is a function whose row is empty.
