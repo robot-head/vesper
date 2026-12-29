@@ -12982,7 +12982,7 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
     [#_unified("FrameSlice.checked_borrow_read", "FrameSlice.checked_sink_arguments", "FrameSlice.checked_output", chapter: 1)],
     [#link(<ch-4-3>)[4.3], #link(<ch-4-4>)[4.4]],
     [Under the frame and ownership bounds, a borrowed copy read through an older frame takes one tick. Disjoint `sink` moves conserve owners. An `out` write initializes a moved projection with the incoming value.],
-    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion", chapter: 1) #_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store", chapter: 1)],
+    [#_core("pcg_join_preserves_linear_agreement", "vesper_total_linear_exhaustion", chapter: 1)#linebreak()#_unified("unified_total_linear_exhaustion", "unified_linear_exhaustion_from_store", chapter: 1)],
     [#link(<ch-5-5>)[5.5], #link(<ch-7-5>)[8.5]],
     [Successful joins of nonpoisoned inputs agree on live linear bindings. For a copy result with no exposed user effects, runs ending in a value or abort release initial and new linear owners exactly once and empty the guard stack (*Theorem 2*).],
     [#_open("prefix_balance", "terminal_per_kind", "unified_exhaustion", "returned_owners", "clocked_return", chapter: 1)],

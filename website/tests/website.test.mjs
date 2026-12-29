@@ -462,6 +462,8 @@ test('the web edition describes language features directly and preserves code in
 
 test('Chapter 1 evidence identifies each module and keeps Lean names copyable', () => {
   const reference = manuscriptOnly(pages.get(referenceFile).source);
+  // The linear exhaustion row cites two modules in a single cell.
+  assert.match(reference, /vesper_total_linear_exhaustion<\/code>\s*<br>\s*<strong>MetatheoryUnified<\/strong>/);
   const table = reference.match(/Scope of the result<\/strong>(.*?)<\/table>/s)?.[1];
   assert(table, 'Missing Chapter 1 evidence in Appendix A.1');
   const cells = Array.from(table.matchAll(/<tr><td>(.*?)<\/td>/gs), match => match[1]);
