@@ -88,7 +88,6 @@ const OPEN_BRACE: u8 = 123;
 const CLOSE_BRACE: u8 = 125;
 const PIPE: u8 = 124;
 const COMMA: u8 = 44;
-const NOT_FOUND: u64 = 18446744073709551615;
 const PASS_IN: u32 = 0;
 
 // A parameter that takes a lent `inout` callback: parameter `index` of
@@ -169,8 +168,8 @@ fn skip_spaces(in src: Slice[u8], from: u64) -> u64 {
     at
 }
 
-// The first whole word `word` in `from..to`, or NOT_FOUND.
-fn find_word(in src: Slice[u8], from: u64, to: u64, in word: Str) -> u64 {
+// The first whole word `word` in `from..to`.
+fn find_word(in src: Slice[u8], from: u64, to: u64, in word: Str) -> Option[u64] {
     let target = word.as_bytes();
     let mut i = from;
     while i < to {
@@ -180,32 +179,32 @@ fn find_word(in src: Slice[u8], from: u64, to: u64, in word: Str) -> u64 {
                 j = inc(j);
             }
             if same_bytes(in src[i..j], in target) {
-                return i;
+                return Option::Some(i);
             }
             i = j;
         } else {
             i = inc(i);
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The `inout` written at `at` or before it, past spaces only, or NOT_FOUND.
-fn inout_at(in src: Slice[u8], at: u64) -> u64 {
+// The `inout` written at `at` or before it, past spaces only.
+fn inout_at(in src: Slice[u8], at: u64) -> Option[u64] {
     let size = INOUT_WORD.as_bytes().len();
     if add(at, size) <= src.len()
         && same_bytes(in src[at..add(at, size)], in INOUT_WORD.as_bytes())
     {
-        return at;
+        return Option::Some(at);
     }
     let mut end = at;
     while end > 0 && is_space(byte_at(in src, end -% 1)) {
         end = end -% 1;
     }
     if end >= size && same_bytes(in src[end -% size..end], in INOUT_WORD.as_bytes()) {
-        return end -% size;
+        return Option::Some(end -% size);
     }
-    NOT_FOUND
+    Option::None
 }
 
 fn insert(inout plan.{blob, edits}: Plan, at: u64, in text: Slice[u8]) {
@@ -323,46 +322,38 @@ fn find_stateful(in ast: Ast, inout r.{params}: Rewrite) -> bool {
     true
 }
 
-// The function name a call names, and whether it is a method call, or
-// NOT_FOUND.
-fn called(in ast: Ast, x: ExprNode) -> (u64, bool) {
+// The stateful parameter argument `k` of the call is passed to.
+fn stateful_argument(in ast: Ast, in r: Rewrite, x: ExprNode, k: u64) -> Option[u64] {
     let callee = expr_at(in ast, x.a);
-    if callee.kind == EX_NAME {
-        return (widen_u64(callee.a), false);
-    }
-    if callee.kind == EX_FIELD {
-        return (widen_u64(callee.b), true);
-    }
-    (NOT_FOUND, false)
-}
-
-// The stateful parameter argument `k` of the call is passed to, or NOT_FOUND.
-fn stateful_argument(in ast: Ast, in r: Rewrite, x: ExprNode, k: u64) -> u64 {
-    let (name, method) = called(in ast, x);
+    // The function name the call names, and whether it is a method call.
+    let (name, method) = if callee.kind == EX_NAME {
+        (widen_u64(callee.a), false)
+    } else if callee.kind == EX_FIELD {
+        (widen_u64(callee.b), true)
+    } else {
+        return Option::None;
+    };
     for i in 0..r.params.len() {
         if let Option::Some(s) = r.params.try_get(i) {
             if widen_u64(s.func_name) == name
                 && s.method == method
                 && s.index == add(k, if method { 1 } else { 0 })
             {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
-// The function whose body holds `x`, or NOT_FOUND.
-fn owner_of(in ast: Ast, x: ExprNode) -> u64 {
-    let mut best = NOT_FOUND;
+// The function whose body holds `x`.
+fn owner_of(in ast: Ast, x: ExprNode) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     let mut best_start: u32 = 0;
     for i in 0..ast.fns.len() {
         if let Option::Some(f) = node_of(in ast, i) {
-            if f.start <= x.start
-                && x.end <= f.end
-                && (best == NOT_FOUND || best_start <= f.start)
-            {
-                best = i;
+            if f.start <= x.start && x.end <= f.end && (best.is_none() || best_start <= f.start) {
+                best = Option::Some(i);
                 best_start = f.start;
             }
         }
@@ -370,16 +361,16 @@ fn owner_of(in ast: Ast, x: ExprNode) -> u64 {
     best
 }
 
-// The stateful parameter `name` of function `func`, or NOT_FOUND.
-fn stateful_param(in r: Rewrite, func: u64, name: u32) -> u64 {
+// The stateful parameter `name` of function `func`.
+fn stateful_param(in r: Rewrite, func: Option[u64], name: u32) -> Option[u64] {
     for i in 0..r.params.len() {
         if let Option::Some(s) = r.params.try_get(i) {
-            if s.func == func && s.name == name {
-                return i;
+            if Option::Some(s.func) == func && s.name == name {
+                return Option::Some(i);
             }
         }
     }
-    NOT_FOUND
+    Option::None
 }
 
 fn is_stateful_function(in r: Rewrite, name: u32) -> bool {
@@ -433,7 +424,7 @@ fn uses_are_direct(in ast: Ast, inout r: Rewrite) -> bool {
         }
         r.allowed.push(x.a);
         for k in 0..list_len(in ast, x.c) {
-            if stateful_argument(in ast, in r, x, k) != NOT_FOUND {
+            if stateful_argument(in ast, in r, x, k).is_some() {
                 r.allowed.push(arg_at(in ast, list_at(in ast, x.c, k)).expr);
             }
         }
@@ -443,7 +434,7 @@ fn uses_are_direct(in ast: Ast, inout r: Rewrite) -> bool {
         if x.kind != EX_NAME {
             continue;
         }
-        let parameter = stateful_param(in r, owner_of(in ast, x), x.a) != NOT_FOUND;
+        let parameter = stateful_param(in r, owner_of(in ast, x), x.a).is_some();
         // A closure that used such a parameter would change its environment.
         if parameter && within_closure(in ast, x) {
             return false;
@@ -477,20 +468,20 @@ fn uses_are_direct(in ast: Ast, inout r: Rewrite) -> bool {
     true
 }
 
-// The local a place expression is rooted at, or `NOT_FOUND`.
-fn root_of(in ast: Ast, id: u32) -> u64 {
+// The local a place expression is rooted at.
+fn root_of(in ast: Ast, id: u32) -> Option[u32] {
     let mut at = id;
     loop {
         let x = expr_at(in ast, at);
         if x.kind == EX_NAME {
-            return widen_u64(x.a);
+            return Option::Some(x.a);
         }
         if x.kind != EX_FIELD && x.kind != EX_INDEX {
-            return NOT_FOUND;
+            return Option::None;
         }
         at = x.a;
     }
-    NOT_FOUND
+    Option::None
 }
 
 // Whether a method named `name` changes its receiver: a sequence operation,
@@ -535,11 +526,10 @@ fn mutates_receiver(in ast: Ast, name: u32) -> bool {
 }
 
 fn note_write(in ast: Ast, closure: ExprNode, place: u32, inout written: ChunkSeq[u32]) {
-    let root = root_of(in ast, place);
-    if root == NOT_FOUND {
-        return;
-    }
-    let name = n32(root);
+    let name = match root_of(in ast, place) {
+        Option::Some(name) => name,
+        Option::None => return,
+    };
     // A name the closure binds is its own, not a captured one.
     if !contains(in written.as_slice(), name)
         && !binds_within(in ast, name, closure.start, closure.end)
@@ -582,7 +572,7 @@ fn find_lent(in ast: Ast, inout r: Rewrite) {
             continue;
         }
         for k in 0..list_len(in ast, x.c) {
-            if stateful_argument(in ast, in r, x, k) == NOT_FOUND {
+            if stateful_argument(in ast, in r, x, k).is_none() {
                 continue;
             }
             let id = arg_at(in ast, list_at(in ast, x.c, k)).expr;
@@ -609,9 +599,9 @@ fn find_lent(in ast: Ast, inout r: Rewrite) {
 }
 
 // The innermost lent closure that holds `start..end` and changes `name`,
-// other than the closure `skip`, or NOT_FOUND.
-fn changing(in r: Rewrite, name: u32, start: u32, end: u32, skip: u32) -> u64 {
-    let mut best = NOT_FOUND;
+// other than the closure `skip`.
+fn changing(in r: Rewrite, name: u32, start: u32, end: u32, skip: u32) -> Option[u64] {
+    let mut best: Option[u64] = Option::None;
     let mut best_start: u32 = 0;
     for i in 0..r.lent.len() {
         let c = match r.lent.try_get(i) {
@@ -623,9 +613,9 @@ fn changing(in r: Rewrite, name: u32, start: u32, end: u32, skip: u32) -> u64 {
         }
         for j in 0..c.count {
             if r.changed.try_get(add(c.first, j)) == Option::Some(name)
-                && (best == NOT_FOUND || best_start <= c.start)
+                && (best.is_none() || best_start <= c.start)
             {
-                best = i;
+                best = Option::Some(i);
                 best_start = c.start;
             }
         }
@@ -635,9 +625,13 @@ fn changing(in r: Rewrite, name: u32, start: u32, end: u32, skip: u32) -> u64 {
 
 // What the captured `name` is called where `lent[at]` changes it: the
 // closure's own environment, or a field of its record.
-fn put_place(in ast: Ast, in r: Rewrite, at: u64, name: u32, inout o: ChunkSeq[u8]) {
+fn put_place(in ast: Ast, in r: Rewrite, at: Option[u64], name: u32, inout o: ChunkSeq[u8]) {
     let spelled = name_text(in ast, name);
-    match r.lent.try_get(at) {
+    let changer = match at {
+        Option::Some(at) => r.lent.try_get(at),
+        Option::None => Option::None,
+    };
+    match changer {
         Option::Some(c) => {
             let own = numbered(in ARGUMENT_PREFIX, c.number);
             o.extend(in own.as_slice());
@@ -663,7 +657,7 @@ fn rename_uses(
             continue;
         }
         let at = changing(in r, y.a, y.start, y.end, ast_none());
-        if at == NOT_FOUND {
+        if at.is_none() {
             continue;
         }
         let spelled = name_text(in ast, y.a);
@@ -747,12 +741,7 @@ fn pass_closure(
         Option::None => return false,
     };
     // `inout` may be left to the parameter's pass.
-    let written = inout_at(in src, w(closure.start));
-    let at = if written == NOT_FOUND {
-        w(closure.start)
-    } else {
-        written
-    };
+    let at = inout_at(in src, w(closure.start)).unwrap_or(w(closure.start));
     let env = numbered(in ENV_PREFIX, lent.number);
     let own = numbered(in ARGUMENT_PREFIX, lent.number);
     if !add_closure_param(inout plan, in src, closure, in own.as_slice()) {
@@ -791,7 +780,7 @@ fn pass_closure(
                 let name = r.changed.try_get(add(lent.first, i)).unwrap_or(0);
                 // The extraction writes an aborted record back to the
                 // locals its fields name, so none may be another closure's.
-                if changing(in r, name, closure.start, closure.end, id) != NOT_FOUND {
+                if changing(in r, name, closure.start, closure.end, id).is_some() {
                     return false;
                 }
                 let spelled = name_text(in ast, name);
@@ -825,15 +814,15 @@ fn pass_closure(
 }
 
 // The number of parameters of the function type of stateful parameter `s`,
-// or NOT_FOUND where one is not `in`.
-fn read_only_arity(in ast: Ast, s: Stateful) -> u64 {
+// or none where one is not `in`.
+fn read_only_arity(in ast: Ast, s: Stateful) -> Option[u64] {
     let f = match node_of(in ast, s.func) {
         Option::Some(f) => f,
-        Option::None => return NOT_FOUND,
+        Option::None => return Option::None,
     };
     let p = match param_of(in ast, f, s.index) {
         Option::Some(p) => p,
-        Option::None => return NOT_FOUND,
+        Option::None => return Option::None,
     };
     let node = type_at(in ast, p.ty);
     let words = list_len(in ast, node.a);
@@ -841,12 +830,12 @@ fn read_only_arity(in ast: Ast, s: Stateful) -> u64 {
     let mut count: u64 = 0;
     while at < words {
         if list_at(in ast, node.a, at) != PASS_IN {
-            return NOT_FOUND;
+            return Option::None;
         }
         at = add(at, FUNCTION_PARAM_WORDS);
         count = inc(count);
     }
-    count
+    Option::Some(count)
 }
 
 // Lends the function `value`, which is not a stateful parameter, to the
@@ -860,22 +849,17 @@ fn pass_function(
     s: Stateful,
     inout wrap.{before}: Wrapper,
 ) -> bool {
-    let arity = read_only_arity(in ast, s);
-    if arity == NOT_FOUND {
-        return false;
-    }
+    let arity = match read_only_arity(in ast, s) {
+        Option::Some(arity) => arity,
+        Option::None => return false,
+    };
     let number = r.fresh;
     r.fresh = inc(number);
     let env = numbered(in ENV_PREFIX, number);
     put(inout wrap.before, in "let mut ");
     wrap.before.extend(in env.as_slice());
     put(inout wrap.before, in " = (); ");
-    let written = inout_at(in src, w(value.start));
-    let at = if written == NOT_FOUND {
-        w(value.start)
-    } else {
-        written
-    };
+    let at = inout_at(in src, w(value.start)).unwrap_or(w(value.start));
     let mut passed = ChunkSeq::new[u8]();
     put(inout passed, in "inout ");
     passed.extend(in env.as_slice());
@@ -925,9 +909,9 @@ fn rewrite_calls(
         let own = if callee.kind == EX_NAME {
             stateful_param(in r, owner, callee.a)
         } else {
-            NOT_FOUND
+            Option::None
         };
-        if own != NOT_FOUND {
+        if let Option::Some(own) = own {
             // A call of the callback itself passes its environment on.
             if x.end == 0 || byte_at(in src, w(x.end) -% 1) != CLOSE_PAREN {
                 return false;
@@ -941,10 +925,10 @@ fn rewrite_calls(
         }
         let mut wrap = Wrapper { before: ChunkSeq::new[u8](), after: ChunkSeq::new[u8]() };
         for k in 0..list_len(in ast, x.c) {
-            let param = stateful_argument(in ast, in r, x, k);
-            if param == NOT_FOUND {
-                continue;
-            }
+            let param = match stateful_argument(in ast, in r, x, k) {
+                Option::Some(param) => param,
+                Option::None => continue,
+            };
             // Explicit type arguments would not count the new parameters.
             if list_len(in ast, x.b) != 0 {
                 return false;
@@ -960,8 +944,7 @@ fn rewrite_calls(
             if value.kind != EX_NAME {
                 return false;
             }
-            let lent = stateful_param(in r, owner, value.a);
-            if lent == NOT_FOUND {
+            let Option::Some(lent) = stateful_param(in r, owner, value.a) else {
                 let s = match r.params.try_get(param) {
                     Option::Some(s) => s,
                     Option::None => return false,
@@ -970,13 +953,8 @@ fn rewrite_calls(
                     return false;
                 }
                 continue;
-            }
-            let written = inout_at(in src, w(value.start));
-            let at = if written == NOT_FOUND {
-                w(value.start)
-            } else {
-                written
             };
+            let at = inout_at(in src, w(value.start)).unwrap_or(w(value.start));
             let mut passed = ChunkSeq::new[u8]();
             put(inout passed, in "inout ");
             let env = numbered(in ENV_PREFIX, lent);
@@ -1032,11 +1010,12 @@ fn rewrite_signatures(
         };
         let env = numbered(in ENV_PREFIX, i);
         let ty = numbered(in TYPE_PREFIX, i);
-        let at = inout_at(in src, w(p.start));
-        let word = find_word(in src, w(p.start), w(p.end), in FN_WORD);
-        if at == NOT_FOUND || word == NOT_FOUND {
+        let Option::Some(at) = inout_at(in src, w(p.start)) else {
             return false;
-        }
+        };
+        let Option::Some(word) = find_word(in src, w(p.start), w(p.end), in FN_WORD) else {
+            return false;
+        };
         let open = skip_spaces(in src, add(word, FN_WORD.as_bytes().len()));
         if byte_at(in src, open) != OPEN_PAREN {
             return false;
@@ -1068,10 +1047,9 @@ fn rewrite_signatures(
         if !last {
             continue;
         }
-        let keyword = find_word(in src, w(f.start), w(f.end), in FN_WORD);
-        if keyword == NOT_FOUND {
+        let Option::Some(keyword) = find_word(in src, w(f.start), w(f.end), in FN_WORD) else {
             return false;
-        }
+        };
         let mut name_end = skip_spaces(in src, add(keyword, FN_WORD.as_bytes().len()));
         while is_word_byte(byte_at(in src, name_end)) {
             name_end = inc(name_end);
