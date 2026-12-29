@@ -83,6 +83,22 @@ Check three boundaries in `lower_direct`.
 
 The program trees and actions are supplied. The proof does not reconstruct them from Vesper source or establish that every recursive computation terminates.
 
+### Scheduler replies
+
+The [queue and handler proofs](../../packages/vesper-pulse/QueueCorrespondence.lean) compare two ways of running a finite, one-shot handler tree. The reference interpreter resolves each cancellation point from the task and scope flags. The continuation code reads the replies as it runs, using `liftAction` and the generated `HandlerCPS` operations. The body and clause can capture different values. Each set of captures and the mutable state has its own save and load functions.
+
+Follow a clause that spends two units of work before resuming a continuation. The continuation spends three units and waits again. After a normal return the clause spends seven more units. Cancellation costs five units of cleanup instead. Assume the return itself costs nothing and that the second operation returns at no cost.
+
+| Second reply | Work on this path | What reaches the caller |
+| --- | --- | --- |
+| Ready | 2 + 3 + 7 = 12 | The return value and final state. |
+| Task or scope cancelled | 2 + 3 + 5 = 10 | The reason and the state after cleanup. |
+| Still missing | No final total | No final answer. The wait is unresolved. |
+
+`second_reply` checks the cancellation calculation for arbitrary costs. `missing_reply` and `run_queue` keep the unanswered case distinct from an abort. `saved_state` checks the handler invariant at every reported exit, assuming that the handler preserves it.
+
+The audit requires `issued_cps` to depend on `issued_history`, `answers_agree` and the decoded dispatch and cleanup decisions. The schedule comes from the extracted queue for a representable history. The proof takes the handler tree, the task selector and the scope lookup as inputs. It does not identify a source suspension with a particular runtime request.
+
 ### Integer literals
 
 The Chapter 1 gate extracts the number scanner from `lex.ves` and the word decoder from `parse.ves` with their helpers in `packages/vesper-front/src`. It compares the optimized and unoptimized programs and reports. Six entries and their partial blocks have an exact omission list. The number and float suffix entries contain their blocks in a single fuel companion. Every other omitted block has a separate one.

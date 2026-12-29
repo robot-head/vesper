@@ -172,10 +172,14 @@ and scheduling are open.
 returning or raising in any lawful monad. For a client that saves this
 frame and discards the failure continuation, `emitted_client` covers
 arbitrary captured state, state updates and exit actions.
-`HandlerGrades.General` relates direct and CPS evaluation with
-captures, handler state and scheduler cancellation in its model; elaboration
-of source handlers into that model is open. Source grade inference, full
-dependent-heap calls and integration with linear handler state are open.
+`ScheduledHandlers.issued_cps` connects the extracted queue and cleanup
+decisions to finite one-shot trees in `HandlerGrades.General`. The caller
+supplies the task selector, the scope lookup and representations that
+round-trip each capture and state. Each request waits for a selected
+reply. Elaborating arbitrary source handlers into these trees and deriving
+those inputs are open. So are source grade inference, full dependent-heap
+calls and integration with linear handler state.
+
 For a supplied allocation table and decoded unwind rows, the AArch64,
 System V x86-64 and Win64 switch proofs check the listed general-register
 identities, spill bounds and aliases together. On a complete, aligned
