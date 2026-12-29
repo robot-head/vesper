@@ -31,68 +31,144 @@ function passTone(pm) {
   return "neutral";
 }
 
-const PRIMITIVE_BYTES = {
-  bool: [1, 1], u8: [1, 1], i8: [1, 1],
-  u16: [2, 2], i16: [2, 2], u16be: [2, 1], u16le: [2, 1],
-  u32: [4, 4], i32: [4, 4], f32: [4, 4], char: [4, 4], u32be: [4, 1], u32le: [4, 1],
-  u64: [8, 8], i64: [8, 8], f64: [8, 8], usize: [8, 8], isize: [8, 8], u64be: [8, 1], u64le: [8, 1],
-  u128: [16, 16], i128: [16, 16],
-  Str: [24, 8], String: [24, 8],
+// Sizes follow `vesper doc` (packages/vesper-doc-engine/src/types.ves). Fields
+// are laid out without padding, every scalar takes a word, and only a `wire
+// struct` packs fields at their own widths.
+const WORD_BYTES = 8;
+const WIDE_BYTES = 16;
+const VIEW_BYTES = 24;
+const CACHE_LINE_BYTES = 64;
+
+const WORD_SCALARS = new Set(['bool', 'u8', 'u16', 'u32', 'u64', 'usize', 'i8', 'i16', 'i32', 'i64', 'isize', 'f32', 'f64']);
+const WIDE_SCALARS = new Set(['u128', 'i128']);
+const VIEW_TYPES = new Set(['Str', 'String', 'Slice']);
+const HANDLE_TYPES = new Set(['ChunkSeq', 'TiledSeq', 'Atomic']);
+const WIRE_BYTES = {
+  u8: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, u64: 8, i64: 8, u128: 16, i128: 16,
+  u16be: 2, u16le: 2, u32be: 4, u32le: 4, u64be: 8, u64le: 8, i64be: 8, i64le: 8,
+  WireFlag8: 1, WireTag16: 2,
 };
 
-export function estimateTypeBytes(ty = "", isWire = false) {
-  const clean = (ty || "").trim();
-  if (!clean || clean === "()" || clean === "Unit") return { size: 0, align: 1 };
-  if (clean.startsWith("ghost ")) return { size: 0, align: 1 };
-  const arrM = /^\[\s*([^;]+);\s*(\d+)\s*\]$/.exec(clean);
-  if (arrM) {
-    const inner = estimateTypeBytes(arrM[1], isWire);
-    return { size: inner.size * Number(arrM[2]), align: isWire ? 1 : inner.align };
+// The parts of `a, b, c` that no bracket encloses.
+function splitTopLevel(text) {
+  const parts = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (c === ',' && depth === 0) {
+      parts.push(text.slice(from, i));
+      from = i + 1;
+    }
   }
-  const base = clean.replace(/\[.*$/, "").trim();
-  if (PRIMITIVE_BYTES[base]) {
-    const [sz, al] = PRIMITIVE_BYTES[base];
-    return { size: sz, align: isWire ? 1 : al };
-  }
-  if (base === "Box" || base === "ChunkSeq" || base === "RegionBox" || base === "RegionRef" || base === "Atomic" || base === "Shared") {
-    return { size: 8, align: 8 };
-  }
-  if (base === "Slice") return { size: 24, align: 8 };
-  if (base.startsWith("dyn ")) return { size: 16, align: 8 };
-  if (base.startsWith("fn(")) return { size: 16, align: 8 };
-  if (base === "Option") {
-    const innerM = /^Option\[(.+)\]$/.exec(clean);
-    const inner = innerM ? estimateTypeBytes(innerM[1], isWire) : { size: 8, align: 8 };
-    return { size: inner.size + Math.max(inner.align, 1), align: inner.align };
-  }
-  return { size: 8, align: isWire ? 1 : 8 };
+  parts.push(text.slice(from));
+  return parts.map(p => p.trim()).filter(Boolean);
 }
 
-export function computeStructLayout(st, source = "") {
-  const isWire = new RegExp(`\\bwire\\s+(?:copy\\s+|linear\\s+|affine\\s+)?struct\\s+${st.name}\\b`).test(source);
+function scalarBytes(name) {
+  if (WIDE_SCALARS.has(name)) return WIDE_BYTES;
+  return WORD_SCALARS.has(name) ? WORD_BYTES : null;
+}
+
+// The sum of the sizes, or null when one of them is not known.
+function sumBytes(sizes) {
+  return sizes.some(n => n === null) ? null : sizes.reduce((a, b) => a + b, 0);
+}
+
+function atLeastWord(bytes) {
+  return bytes === null ? null : Math.max(bytes, WORD_BYTES);
+}
+
+function isWireStruct(name, source) {
+  return new RegExp(`\\bwire\\s+(?:copy\\s+|linear\\s+|affine\\s+)?struct\\s+${name}\\b`).test(source);
+}
+
+// The bytes a field of type `ty` takes, or null when `vesper doc` has no size
+// for it. `seen` holds the types being sized, so a type that contains itself
+// has none.
+export function typeBytes(ty, decls = {}, source = '', seen = new Set()) {
+  const clean = (ty || '').trim();
+  if (/^fn\s*\(/.test(clean)) return WORD_BYTES;
+  if (clean.startsWith('(') && clean.endsWith(')')) {
+    return atLeastWord(sumBytes(splitTopLevel(clean.slice(1, -1)).map(part => typeBytes(part, decls, source, seen))));
+  }
+  const array = /^\[(.+);\s*(\d+)\s*\]$/.exec(clean);
+  if (array) {
+    const inner = typeBytes(array[1], decls, source, seen);
+    return atLeastWord(inner === null ? null : inner * Number(array[2]));
+  }
+  const named = /^([A-Za-z_]\w*)\s*(\[.*\])?$/.exec(clean);
+  if (!named) return null;
+  const [, name, args] = named;
+  if (VIEW_TYPES.has(name)) return VIEW_BYTES;
+  if (HANDLE_TYPES.has(name)) return WORD_BYTES;
+  if (args) return null;
+  const scalar = scalarBytes(name);
+  if (scalar !== null) return scalar;
+  if (seen.has(name)) return null;
+  const inside = new Set(seen).add(name);
+  const struct = decls.structs?.find(s => s.name === name);
+  if (struct) return structBytes(struct, decls, source, inside);
+  const enumeration = decls.enums?.find(e => e.name === name);
+  if (enumeration) return enumBytes(enumeration, decls, source, inside);
+  const alias = decls.aliases?.find(a => a.name === name && !a.generics);
+  if (!alias) return null;
+  // A refined scalar `{ v: u64 | ... }` is stored as its base.
+  const refined = /^\{\s*\w+\s*:\s*(\w+)\s*\|/.exec(alias.target);
+  return scalarBytes(refined ? refined[1] : alias.target.trim());
+}
+
+// The bytes of a field of a `wire struct`.
+function wireBytes(ty, decls, source, seen) {
+  const clean = (ty || '').trim();
+  if (Object.hasOwn(WIRE_BYTES, clean)) return WIRE_BYTES[clean];
+  const bytes = /^(?:ByteArray|ZeroPad)\[\s*(\d+)\s*\]$/.exec(clean);
+  if (bytes) return Number(bytes[1]);
+  const nested = decls.structs?.find(s => s.name === clean);
+  if (!nested || seen.has(clean) || !isWireStruct(clean, source)) return null;
+  return structBytes(nested, decls, source, new Set(seen).add(clean));
+}
+
+function isGhostField(f) {
+  return f.isGhost || (f.ty || '').startsWith('ghost ');
+}
+
+function fieldBytes(f, isWire, decls, source, seen) {
+  if (isGhostField(f)) return 0;
+  return isWire ? wireBytes(f.ty, decls, source, seen) : typeBytes(f.ty, decls, source, seen);
+}
+
+function structBytes(st, decls, source, seen) {
+  if (st.generics) return null;
+  const isWire = isWireStruct(st.name, source);
+  const total = sumBytes(st.fields.map(f => fieldBytes(f, isWire, decls, source, seen)));
+  return isWire ? total : atLeastWord(total);
+}
+
+// A tag word, then the largest variant. A value enum is its representation.
+function enumBytes(en, decls, source, seen) {
+  if (en.generics) return null;
+  if (en.reprType) return scalarBytes(en.reprType);
+  const variants = en.variants.map(v => sumBytes(v.fields.map(f => typeBytes(f.ty, decls, source, seen))));
+  return variants.some(n => n === null) ? null : WORD_BYTES + Math.max(0, ...variants);
+}
+
+export function computeStructLayout(st, source = "", decls = {}) {
+  const isWire = isWireStruct(st.name, source);
+  const seen = new Set([st.name]);
   let offset = 0;
-  let maxAlign = 1;
-  let totalPadding = 0;
   const fields = [];
 
   for (const f of st.fields) {
-    if (f.isGhost) {
-      fields.push({ name: f.name, ty: f.ty, offset, size: 0, paddingBefore: 0, isGhost: true, lane: f.lane });
-      continue;
-    }
-    const { size, align } = estimateTypeBytes(f.ty, isWire);
-    maxAlign = Math.max(maxAlign, align);
-    const aligned = isWire ? offset : Math.ceil(offset / align) * align;
-    const pad = aligned - offset;
-    totalPadding += pad;
-    fields.push({ name: f.name, ty: f.ty, offset, aligned, size, paddingBefore: pad, isGhost: false, lane: f.lane });
-    offset = aligned + size;
+    const isGhost = isGhostField(f);
+    const size = fieldBytes(f, isWire, decls, source, seen);
+    fields.push({ name: f.name, ty: f.ty, offset, size, isGhost, lane: f.lane });
+    offset = offset === null || size === null ? null : offset + size;
   }
 
-  const totalSize = isWire ? offset : (offset === 0 ? 0 : Math.ceil(offset / maxAlign) * maxAlign);
-  const tailPad = totalSize - offset;
-  totalPadding += tailPad;
-  const perCacheLine = totalSize > 0 ? Math.floor(64 / totalSize) : 64;
+  const totalSize = st.generics ? null : (isWire ? offset : atLeastWord(offset));
 
   return {
     name: st.name,
@@ -101,11 +177,15 @@ export function computeStructLayout(st, source = "") {
     isWire,
     fields,
     totalSize,
-    align: maxAlign,
-    totalPadding,
-    tailPad,
-    perCacheLine,
+    align: isWire ? 1 : WORD_BYTES,
+    perCacheLine: totalSize ? Math.floor(CACHE_LINE_BYTES / totalSize) : null,
   };
+}
+
+// The size line shown beside a struct.
+export function describeLayout(layout) {
+  if (layout.totalSize === null) return 'size not known';
+  return `${layout.totalSize} B \u00b7 align ${layout.align} B \u00b7 ${layout.perCacheLine} / ${CACHE_LINE_BYTES} B L1`;
 }
 
 export function renderArenaByteSlab(region) {
@@ -162,6 +242,7 @@ export function renderArenaByteSlab(region) {
 
 export function renderStructByteBar(layout) {
   const wrap = el("div", "le-byte-bar-wrap");
+  if (layout.totalSize === null) return wrap;
   const total = Math.max(1, layout.totalSize);
   const bar = el("div", "le-byte-bar");
   const minVisualFlex = total * 0.085;
@@ -169,13 +250,6 @@ export function renderStructByteBar(layout) {
 
   for (const f of layout.fields) {
     if (f.isGhost) continue;
-    if (f.paddingBefore > 0) {
-      const pad = el("div", "le-byte-seg is-pad");
-      pad.style.flex = String(Math.max(f.paddingBefore, minVisualFlex * 0.85));
-      pad.title = `Alignment padding: ${f.paddingBefore} B`;
-      pad.textContent = f.paddingBefore / total >= 0.1 ? `pad ${f.paddingBefore}B` : `${f.paddingBefore}B`;
-      bar.append(pad);
-    }
     const toneCls = f.lane === "hot" ? "tone-hot" : (stepIdx++ % 2 === 0 ? "tone-even" : "tone-odd");
     const seg = el("div", `le-byte-seg ${toneCls}`);
     seg.style.flex = String(Math.max(f.size, minVisualFlex));
@@ -185,13 +259,6 @@ export function renderStructByteBar(layout) {
       seg.append(el("small", "le-seg-off", `+${f.offset} (${f.size}B)`));
     }
     bar.append(seg);
-  }
-  if (layout.tailPad > 0) {
-    const pad = el("div", "le-byte-seg is-pad");
-    pad.style.flex = String(Math.max(layout.tailPad, minVisualFlex * 0.85));
-    pad.title = `Tail stride padding: ${layout.tailPad} B`;
-    pad.textContent = layout.tailPad / total >= 0.1 ? `pad ${layout.tailPad}B` : `${layout.tailPad}B`;
-    bar.append(pad);
   }
   if (layout.totalSize === 0) {
     const zst = el("div", "le-byte-seg is-ghost", "0 B (zero-sized / erased)");
@@ -219,7 +286,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
   left.append(el("h4", "dbg-col-title", "Byte layouts, cache lines, and niche packing"));
 
   for (const st of d.structs) {
-    const layout = computeStructLayout(st, source);
+    const layout = computeStructLayout(st, source, d);
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
     head.append(
@@ -228,7 +295,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     );
     if (layout.isWire) head.append(pill("wire \u00b7 0 pad", "copy"));
     if (st.tiled) head.append(pill(`tiled(${st.tiled})`, "accent"));
-    head.append(el("span", "dbg-meta-right", `${layout.totalSize} B \u00b7 align ${layout.align} B \u00b7 ${layout.perCacheLine} / 64 B L1`));
+    head.append(el("span", "dbg-meta-right", describeLayout(layout)));
     card.append(head, renderStructByteBar(layout));
 
     const list = el("div", "dbg-fields");
@@ -236,7 +303,8 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
       const r = el("div", "dbg-field-row");
       r.append(el("code", "dbg-field-name", f.name));
       if (f.isGhost) r.append(pill("ghost @0 (0 B)", "ghost"));
-      else r.append(meta(`+${f.offset} B \u00b7 ${f.size} B`));
+      else if (f.size === null) r.append(meta("size not known"));
+      else r.append(meta(f.offset === null ? `${f.size} B` : `+${f.offset} B \u00b7 ${f.size} B`));
       if (f.lane) r.append(f.lane === "hot" ? pill("hot", "copy") : meta("cold"));
       r.append(el("code", "dbg-field-val", f.ty));
       list.append(r);
@@ -253,7 +321,7 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
       en.mode === "linear" ? pill("linear", "linear") : meta(en.mode),
     );
     if (en.isRepr) {
-      const rSz = PRIMITIVE_BYTES[en.reprType]?.[0] || 8;
+      const rSz = scalarBytes(en.reprType) ?? WORD_BYTES;
       head.append(meta(`repr ${en.reprType} (${rSz} B)`));
     }
     card.append(head);
@@ -272,11 +340,11 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
 
   for (const m of source.matchAll(/@sentinel_packed\s+type\s+(\w+)\s*=\s*\{\s*\w+\s*:\s*(\w+)\s*\|([^}]+)\}/g)) {
     const [, aliasName, baseTy, pred] = m;
-    const sz = PRIMITIVE_BYTES[baseTy]?.[0] || 8;
+    const sz = scalarBytes(baseTy) ?? WORD_BYTES;
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${aliasName}`), pill(`Option = ${sz} B (saves ${sz} B)`, "copy"));
-    head.append(el("span", "dbg-meta-right", `${Math.floor(64 / sz)} / 64 B L1`));
+    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${aliasName}`), pill(`Option = ${sz} B (saves ${WORD_BYTES} B)`, "copy"));
+    head.append(el("span", "dbg-meta-right", `${Math.floor(CACHE_LINE_BYTES / sz)} / ${CACHE_LINE_BYTES} B L1`));
     card.append(head);
     card.append(el("code", "dbg-heap-val", `base ${baseTy} (${sz} B) \u00b7 niche witness (${pred.trim()})`));
     left.append(card);

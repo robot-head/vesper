@@ -25,11 +25,17 @@ use self::cfi::{
 };
 use self::report::check;
 use self::tape::{
+    NO_VALUE,
     OP_ADD,
+    OP_BLOCK_LABEL,
+    OP_BLOCK_RETURN,
     OP_BRANCH_ZERO,
     OP_CALL,
     OP_CALL_VOID,
     OP_EARLY_RETURN,
+    OP_FLOAT_CONSTANT,
+    OP_FLOAT_STACK_LOAD,
+    OP_FLOAT_STACK_STORE,
     OP_RETURN_PAIR,
     OP_STACK_LOAD,
     OP_STACK_SLOT,
@@ -57,6 +63,15 @@ const ARM_LR: u64 = 30;
 const ARM_X19: u64 = 19;
 const ARM_X20: u64 = 20;
 const ARM_VMCTX: u64 = 28;
+// The DWARF number of d8.
+const ARM_D8: u64 = 72;
+// `str d8, [sp, #n]`, `ldr d8, [sp, #n]` and `bl`, without their offsets.
+const ARM_STORE_D8: u64 = 0xfd0003e8;
+const ARM_LOAD_D8: u64 = 0xfd4003e8;
+const ARM_WITHOUT_OFFSET: u64 = 0xffc003ff;
+const ARM_CALL_LINK: u64 = 0x94000000;
+// The label of a function that returns a float and keeps slot 0 in registers.
+const FLOAT_RETURN_LAYOUT: u64 = 3;
 const X86_VMCTX: u64 = 15;
 const X86_RSP: u64 = 7;
 const RETURN_ADDRESS_BYTES: u64 = 8;
@@ -501,11 +516,65 @@ fn pins_context(arm: bool, leaf: bool) -> bool {
     }
 }
 
+/// The offset of the first instruction of `code` that is `wanted` in the bits
+/// of `mask`, or its length.
+fn first_match(in code: Slice[u8], mask: u64, wanted: u64) -> u64 {
+    let mut at = 0u64;
+    while at +% INSTRUCTION <= code.len() {
+        if (number(in code, at, INSTRUCTION) & mask) == wanted {
+            return at;
+        }
+        at = at +% INSTRUCTION;
+    }
+    code.len()
+}
+
+fn arm_d8_rule(in frame: Slice[u8], at: u64) -> u64 {
+    match row_at(in frame, 0, TEXT_BASE +% at) {
+        Option::Some(found) => rule(in found.row, ARM_D8),
+        Option::None => RULE_SAME_VALUE,
+    }
+}
+
+/// A float cell that lives across a call is in d8, which the frame saves
+/// before the body and reloads before it returns.
+fn float_cell_across_a_call(inout report: ChunkSeq[u8]) {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(0);
+    words.push(NO_VALUE);
+    record(inout words, OP_STACK_SLOT, WORD_BYTES, WORD_BYTES, 0);
+    record(inout words, OP_BLOCK_LABEL, 0, 1, FLOAT_RETURN_LAYOUT);
+    record(inout words, OP_FLOAT_CONSTANT, 0, 0, WORD_BITS);
+    record(inout words, OP_FLOAT_STACK_STORE, 2, 0, 0);
+    record(inout words, OP_CALL_VOID, 17, 0, 0);
+    record(inout words, OP_FLOAT_STACK_LOAD, 0, 0, WORD_BITS);
+    record(inout words, OP_BLOCK_RETURN, 5, 0, 0);
+    let packet = aarch64_system_v_function(in words.as_slice());
+    let code = packet_code(in packet.as_slice());
+    let frame = frame_of(in packet.as_slice(), true);
+    let store = first_match(in code.as_slice(), ARM_WITHOUT_OFFSET, ARM_STORE_D8);
+    let call = instruction_at(in code.as_slice(), ARM_CALL_LINK);
+    let load = first_match(in code.as_slice(), ARM_WITHOUT_OFFSET, ARM_LOAD_D8);
+    check(
+        inout report,
+        in "arm-float-cell-across-call-in-d8",
+        store < call && call < load && load < code.len(),
+    );
+    check(
+        inout report,
+        in "arm-float-register-rows",
+        call < code.len()
+            && arm_d8_rule(in frame.as_slice(), call) == RULE_SAVED
+            && arm_d8_rule(in frame.as_slice(), code.len() -% INSTRUCTION) == RULE_UNDEFINED,
+    );
+}
+
 pub fn checks(inout report: ChunkSeq[u8]) {
     check(inout report, in "region-x86-call", pins_context(false, false));
     check(inout report, in "region-arm-call", pins_context(true, false));
     check(inout report, in "region-arm-leaf", pins_context(true, true));
     link_register_frame(inout report);
+    float_cell_across_a_call(inout report);
     early_return_restores_the_frame(inout report);
     absolute_addresses(inout report);
     malformed_ranges(inout report);
