@@ -27,6 +27,7 @@ use @vesper/check-data::util::{n32, return_vector, take_vector, u32_at, u64_at, 
 use @vesper/check-data::world::World;
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Eop, Ex, FnR, Hd, LOCAL_CALLABLE, hd_lit_tys};
 use @vesper/place-ir-lower::ops::owned_stream;
+use @vesper/place-ir-lower::specialize::function_bindings;
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/wasm-backend::ir::{CallRow, Pair};
 use self::facts::children;
@@ -122,6 +123,8 @@ struct Hw {
     pending: ChunkSeq[u64],
     text_a: ChunkSeq[u8],
     text_b: ChunkSeq[u8],
+    // The names the walked function's parameters and patterns bind.
+    bound: ChunkSeq[u32],
 }
 
 pub fn ex(in a: Ast, id: u64) -> Option[Ex] {
@@ -579,6 +582,15 @@ fn row_effects(in hw: Hw, in insts: Slice[Inst], inout args: ChunkSeq[u32]) -> C
     effs
 }
 
+fn binds(in bound: ChunkSeq[u32], name: u32) -> bool {
+    for i in 0..bound.len() {
+        if u32_at(in bound, i) == name {
+            return true;
+        }
+    }
+    false
+}
+
 fn call_effects(
     inout hw: Hw,
     in a: Ast,
@@ -591,7 +603,10 @@ fn call_effects(
         Option::Some(c) => c,
         Option::None => return,
     };
-    if ce.kind == X_NAME && ce.x != LOCAL_CALLABLE {
+    let t = world.expr_type(ce.s0, ce.s1);
+    let value = t != NONE32 && hw.types.kind(t) == TyKind::Fn;
+    // A binding shadows the function of its name: the call is of the value.
+    if ce.kind == X_NAME && ce.x != LOCAL_CALLABLE && !(value && binds(in hw.bound, n32(ce.a))) {
         match find_fn(in a, n32(ce.a)) {
             Option::Some(f) => {
                 let vars = call_vars(in rows.as_slice(), in pairs.as_slice(), e.s0, e.s1);
@@ -609,8 +624,7 @@ fn call_effects(
         }
     }
     // A value call: the callee's function type's row.
-    let t = world.expr_type(ce.s0, ce.s1);
-    if t != NONE32 && hw.types.kind(t) == TyKind::Fn {
+    if value {
         let row = hw.types.node(t).r2;
         let vars = vars_new();
         require_row(inout hw, row, in vars);
@@ -1115,6 +1129,7 @@ pub fn infer_handler_rows(
         pending: ChunkSeq::new[u64](),
         text_a: ChunkSeq::new[u8](),
         text_b: ChunkSeq::new[u8](),
+        bound: ChunkSeq::new[u32](),
     };
     for fi in 0..a.fns.len() {
         let f = match a.fns.try_get(fi) {
@@ -1135,6 +1150,7 @@ pub fn infer_handler_rows(
         hw.args.clear();
         hw.depth = 0;
         hw.enclosing_result = f.result;
+        hw.bound = function_bindings(in a, f);
         // The function's own capabilities (`$fncap:<name>:<i>`).
         hw.text_a.clear();
         hw.names.write(f.name, inout hw.text_a);
