@@ -11,6 +11,7 @@ use @vesper/ast::{
     ExprNode,
     FnNode,
     TYPE_NAMED,
+    TYPE_TUPLE,
     TraitRefNode,
     expr_at,
     list_at,
@@ -95,6 +96,10 @@ fn trait_method(in a: Ast, name: u32, method: u32) -> Option[Declared] {
 fn argument_matches(in a: Ast, generics: u32, want: u32, have: u32) -> bool {
     let w = type_at(in a, base_type(in a, want));
     let h = type_at(in a, base_type(in a, have));
+    if w.kind == TYPE_TUPLE && h.kind == TYPE_TUPLE {
+        return list_len(in a, w.a) == list_len(in a, h.a)
+            && arguments_match(in a, generics, w.a, h.a);
+    }
     if w.kind != TYPE_NAMED || h.kind != TYPE_NAMED {
         return true;
     }
@@ -145,29 +150,26 @@ fn concrete_method(in a: Ast, owner: u32, method: u32, ty: u32) -> Option[Declar
         let (f, _, _) = callee_fn(in a, inherent);
         return Option::Some(Declared { f, outer: 0, assoc: 0, shift: 0 });
     }
-    // Two conformances that both fit leave the call's signature open.
-    let mut written = 0u64;
-    let mut found: Option[Declared] = Option::None;
+    // The first conformance that fits the receiver holds the call. Where none
+    // does, the first that writes the method holds it, so a type this comparison
+    // cannot read never drops a requirement.
+    let mut first: Option[Declared] = Option::None;
     for i in 0..a.confs.len() {
         if let Option::Some(c) = a.confs.at(i) {
-            if type_name(in a, base_type(in a, c.self_ty)) == owner
-                && conforms(in a, c.generics, c.self_ty, ty)
-            {
+            if type_name(in a, base_type(in a, c.self_ty)) == owner {
                 let id = in_methods(in a, c.methods, method);
                 if id != none() {
-                    written = written +% 1;
-                    found = Option::Some(Declared {
-                        f: fn_node(in a, id),
-                        outer: c.generics,
-                        assoc: 0,
-                        shift: 0,
-                    });
+                    let f = fn_node(in a, id);
+                    let found = Declared { f, outer: c.generics, assoc: 0, shift: 0 };
+                    if conforms(in a, c.generics, c.self_ty, ty) {
+                        return Option::Some(found);
+                    }
+                    if let Option::None = first {
+                        first = Option::Some(found);
+                    }
                 }
             }
         }
-    }
-    if written > 0 {
-        return if written == 1 { found } else { Option::None };
     }
     for i in 0..a.confs.len() {
         if let Option::Some(c) = a.confs.at(i) {
@@ -180,6 +182,9 @@ fn concrete_method(in a: Ast, owner: u32, method: u32, ty: u32) -> Option[Declar
                 }
             }
         }
+    }
+    if let Option::Some(_) = first {
+        return first;
     }
     // A trait object, or a path call on the trait itself.
     trait_method(in a, owner, method)
