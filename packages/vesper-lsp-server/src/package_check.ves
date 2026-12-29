@@ -542,18 +542,25 @@ pub fn route_change(
         mirror_forget(inout checks.reported, in uri.as_slice());
         return false;
     }
-    if checks.running.is_empty()
-        && checks.queue.is_empty()
-        && unmoved(
+    if checks.running.is_empty() && checks.queue.is_empty() {
+        let roots = member_roots(in members.as_slice());
+        if unmoved(
             in checks.settled.as_slice(),
             in checks.shown.as_slice(),
             in docs,
             in members.as_slice(),
+            in roots.as_slice(),
             in checks.loose.as_slice(),
-        )
-    {
-        republish(inout checks, in docs, in members.as_slice(), inout outbox);
-        return true;
+        ) {
+            republish(
+                inout checks,
+                in docs,
+                in members.as_slice(),
+                in roots.as_slice(),
+                inout outbox,
+            );
+            return true;
+        }
     }
     // A loose document's file is checked because the one-file answer says
     // nothing, a syntax error included.
@@ -903,6 +910,19 @@ fn member_root(in book: Slice[u8], in wanted: Slice[u8], inout found: ChunkSeq[u
     false
 }
 
+// Each settled check stores the open buffers once for its whole package.
+// Visit it once, in the order of the last member of each package.
+fn member_roots(in members: Slice[u8]) -> ChunkSeq[u8] {
+    let mut roots = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut root_dir = ChunkSeq::new[u8]();
+    while book_next(in members, inout at, inout uri, inout root_dir) {
+        mirror_set(inout roots, in root_dir.as_slice(), in "".as_bytes());
+    }
+    roots
+}
+
 // Whether every package of `members` has an answered check that read the open
 // documents as they are, but for white space and comments, so a check now
 // would answer the same. A loose document's check reads that document alone.
@@ -911,12 +931,13 @@ fn unmoved(
     in shown: Slice[u8],
     in docs: Documents,
     in members: Slice[u8],
+    in roots: Slice[u8],
     in loose: Slice[u8],
 ) -> bool {
     let mut at: u64 = 0;
-    let mut member = ChunkSeq::new[u8]();
+    let mut empty = ChunkSeq::new[u8]();
     let mut root_dir = ChunkSeq::new[u8]();
-    while book_next(in members, inout at, inout member, inout root_dir) {
+    while book_next(in roots, inout at, inout root_dir, inout empty) {
         let mut record = ChunkSeq::new[u8]();
         if !member_root(in settled, in root_dir.as_slice(), inout record) {
             return false;
@@ -990,6 +1011,7 @@ fn republish(
     inout checks.{settled, shown, unparsed, noted_uri, noted_params}: PackageChecks,
     in docs: Documents,
     in members: Slice[u8],
+    in roots: Slice[u8],
     inout outbox: ChunkSeq[u8],
 ) {
     for i in 0..doc_count(in docs) {
@@ -1054,9 +1076,9 @@ fn republish(
     }
     let buffers = open_buffers(in docs);
     let mut at: u64 = 0;
-    let mut member = ChunkSeq::new[u8]();
+    let mut empty = ChunkSeq::new[u8]();
     let mut root_dir = ChunkSeq::new[u8]();
-    while book_next(in members, inout at, inout member, inout root_dir) {
+    while book_next(in roots, inout at, inout root_dir, inout empty) {
         let mut record = ChunkSeq::new[u8]();
         if member_root(in checks.settled.as_slice(), in root_dir.as_slice(), inout record) {
             record.truncate(STATUS_BYTES);
@@ -1979,6 +2001,17 @@ fn finish(
 }
 
 test {
+    fn test_each_settled_root_is_visited_once() -> bool {
+        let mut members = ChunkSeq::new[u8]();
+        mirror_set(inout members, in "a.ves".as_bytes(), in "/project".as_bytes());
+        mirror_set(inout members, in "b.ves".as_bytes(), in "/other".as_bytes());
+        mirror_set(inout members, in "c.ves".as_bytes(), in "/project".as_bytes());
+        let roots = member_roots(in members.as_slice());
+        records(in roots.as_slice()) == 2
+            && book_has(in roots.as_slice(), in "/project".as_bytes())
+            && book_has(in roots.as_slice(), in "/other".as_bytes())
+    }
+
     fn test_library_files() -> bool {
         library_file(in "file:///a/host.vsys".as_bytes())
             && library_file(in "file:///a/kernels.vasm".as_bytes())
