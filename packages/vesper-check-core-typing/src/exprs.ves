@@ -1085,6 +1085,9 @@ pub struct Ck {
     // next (`element_paths`): those forms are typed in place, to record the
     // types the rewrite needs, instead of skipping the function.
     pub element_scout: bool,
+    // A place whose typing can differ between the ordinary and element
+    // runs. Keep this across retries, even if this body is skipped.
+    pub element_place_seen: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
     pub lent_element: u64,
@@ -1383,6 +1386,7 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         lent_loop: ck.lent_loop,
         skip: ck.skip,
         element_scout: ck.element_scout,
+        element_place_seen: ck.element_place_seen,
         lent_element: ck.lent_element,
         lent_field: ck.lent_field,
         frames: frame_rows_clone(in ck.frames.as_slice()),
@@ -1876,6 +1880,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         lent_loop: false,
         skip: false,
         element_scout: false,
+        element_place_seen: false,
         lent_element: NONE64,
         lent_field: NONE64,
         frames: ChunkSeq::new[Frame](),
@@ -9995,6 +10000,19 @@ pub fn element_chain(in ck: Ck, e: u32) -> bool {
     false
 }
 
+// The only difference in how the two runs type a place. Once the first
+// such place is seen, an ordinary run needs no more chain tests.
+pub fn scout_place(inout ck: Ck, e: u32) -> bool {
+    if !ck.element_scout && ck.element_place_seen {
+        return false;
+    }
+    if !element_chain(in ck, e) {
+        return false;
+    }
+    ck.element_place_seen = true;
+    ck.element_scout
+}
+
 // The scout run's assignment through an element (`xs[i].f = v`): the target
 // and the value are typed in place and nothing else is checked; the
 // rewritten module's element view checks the write.
@@ -10260,7 +10278,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let root = place_of(in ck, ex.x, inout path);
-    if root == NONE32 && ck.element_scout && element_chain(in ck, ex.x) {
+    if root == NONE32 && scout_place(inout ck, ex.x) {
         return element_assign(inout ck, ex);
     }
     if root == NONE32 {
@@ -13305,7 +13323,7 @@ fn apply_args_loaned(
                 }
             }
         }
-        if place == NONE32 && ck.element_scout && element_chain(in ck, arg.expr) {
+        if place == NONE32 && scout_place(inout ck, arg.expr) {
             // A path through an element is the place of the element view the
             // rewrite makes of it.
             place = 0;
@@ -14326,6 +14344,26 @@ test {
             && covering_signature(in ck, 28).is_none()
             && covering_signature(in ck, 47) == Option::Some(0)
             && covering_signature(in ck, 48).is_none()
+    }
+
+    fn test_only_a_place_through_an_element_distinguishes_the_scout() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let base = push_ex(inout ck, blank(E_NAME, 0, 1));
+        let mut index = blank(E_INDEX, 0, 4);
+        index.x = base;
+        index.y = 0;
+        let element = push_ex(inout ck, index);
+        let mut field = blank(E_FIELD, 0, 6);
+        field.x = element;
+        let path = push_ex(inout ck, field);
+        if scout_place(inout ck, element) || ck.element_place_seen {
+            return false;
+        }
+        if scout_place(inout ck, path) || !ck.element_place_seen {
+            return false;
+        }
+        ck.element_scout = true;
+        scout_place(inout ck, path) && !scout_place(inout ck, element)
     }
 
     fn test_expression_retries_reset_only_their_body() -> bool {

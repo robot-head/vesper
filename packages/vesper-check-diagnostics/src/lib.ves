@@ -8055,6 +8055,7 @@ fn typed_first(
                 break;
             }
             let refused = ck.ceiling_refused;
+            let element_place = ck.element_place_seen;
             let (next, _) = typed_run_with_budgets(
                 in bytes,
                 in answers,
@@ -8067,6 +8068,7 @@ fn typed_first(
             );
             ck = next;
             ck.ceiling_refused = ck.ceiling_refused || refused;
+            ck.element_place_seen = ck.element_place_seen || element_place;
         }
     }
     if resolving {
@@ -8112,6 +8114,7 @@ fn resolved_run(
     loop {
         let mut only = ChunkSeq::new[u32]();
         let settled = runs == MAX_RESOLVE_RUNS || ck.queries.is_empty();
+        let element_place = ck.element_place_seen;
         if part && (ck.results_changed || (settled && whole)) {
             // The functions outside the run may ask with its results, and a
             // whole run confirms that nothing is left to answer.
@@ -8150,6 +8153,7 @@ fn resolved_run(
         );
         ck = next;
         ck.ceiling_refused = ck.ceiling_refused || refused;
+        ck.element_place_seen = ck.element_place_seen || element_place;
     }
     ck
 }
@@ -8418,23 +8422,48 @@ fn scout_element_paths(
     match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
-            if !marked_receivers_supported(in a, in ck) {
-                return (Option::None, 0);
-            }
-            let world = collected_of(in a);
-            if !world.c.diags.is_empty() {
-                return (Option::None, 0);
-            }
-            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) != NONE64 {
-                return (Option::None, 0);
-            }
-            // A row of this run stands in the rewritten module too, whose own
-            // typing reports it.
-            let after = option_try_after(in a, in ck);
-            (element_path_module(in a, inout ck, after), after)
+            let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch);
+            rewrite_elements(in a, inout ck, skipped)
         },
         FirstRun::Finished(_) => (Option::None, 0),
     }
+}
+
+fn rewrite_elements(in a: Ast, inout ck: Ck, skipped: u64) -> (Option[Ast], u64) {
+    if skipped != NONE64 || !marked_receivers_supported(in a, in ck) {
+        return (Option::None, 0);
+    }
+    let world = collected_of(in a);
+    if !world.c.diags.is_empty() {
+        return (Option::None, 0);
+    }
+    // A row of this run stands in the rewritten module too, whose own
+    // typing reports it.
+    let after = option_try_after(in a, in ck);
+    (element_path_module(in a, inout ck, after), after)
+}
+
+// The ordinary and scout runs differ only at scout_place. If no such
+// place was reached in any round, the first run already has the facts
+// of the scout. Only the work vector changes and the run stays usable.
+fn kept_elements(
+    in a: Ast,
+    skipped: u64,
+    inout kept: Option[(Ck, u64)],
+) -> Option[(Option[Ast], u64)] {
+    let mut run: Option[(Ck, u64)] = Option::None;
+    swap(inout run, inout kept);
+    let Option::Some((first, types)) = run else {
+        return Option::None;
+    };
+    let mut ck = first;
+    let result = if ck.element_place_seen {
+        Option::None
+    } else {
+        Option::Some(rewrite_elements(in a, inout ck, skipped))
+    };
+    kept = Option::Some((ck, types));
+    result
 }
 
 // Lower the very same concrete instances that checked_core typed. Keep
@@ -8749,6 +8778,7 @@ fn rewritten_module(
     second: bool,
     loops_after: u64,
     sink answers: FirstAnswers,
+    inout kept: Option[(Ck, u64)],
     inout d.{synthetic_from}: Diags,
 ) -> Option[(Ast, u64)] {
     let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
@@ -8812,7 +8842,15 @@ fn rewritten_module(
     // typed in every run); a module with one it rewrites is checked again
     // until none is left, the rewritten module's rows being the answer.
     if has_element_chain(in a) && !skips_again(in a, skipped) {
-        let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+        let cached = if known {
+            kept_elements(in a, skipped, inout kept)
+        } else {
+            Option::None
+        };
+        let (found, after) = match cached {
+            Option::Some(result) => result,
+            Option::None => element_path_scout(in source, in a, plain, in original, resolving),
+        };
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -8871,6 +8909,7 @@ fn first_step(
     } else {
         (no_answers(false), Option::None)
     };
+    let mut kept = kept;
     let found = rewritten_module(
         in source,
         in a,
@@ -8880,6 +8919,7 @@ fn first_step(
         second,
         loops_after,
         sink answers,
+        inout kept,
         inout d,
     );
     if let Option::Some((rewritten, loops)) = found {
