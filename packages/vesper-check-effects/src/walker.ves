@@ -279,6 +279,8 @@ pub struct Walk {
     returns: ChunkSeq[Ret],
     // secret_type answers by type id: 0 unknown, 1 public, 2 secret.
     secret_memo: ChunkSeq[u8],
+    // The same three states for whether the world declares any secret type.
+    secret_names: u8,
     seen: ChunkSeq[u32],
     scratch: ChunkSeq[u8],
 }
@@ -304,6 +306,7 @@ pub fn walk_new(syms: Syms) -> Walk {
         breaks: ChunkSeq::new[bool](),
         returns: ChunkSeq::new[Ret](),
         secret_memo: ChunkSeq::new[u8](),
+        secret_names: MEMO_UNKNOWN,
         seen: ChunkSeq::new[u32](),
         scratch: ChunkSeq::new[u8](),
     }
@@ -486,9 +489,55 @@ fn secret_visit(in ctx: Ctx, syms: Syms, ty: u32, inout seen: ChunkSeq[u32]) -> 
     false
 }
 
+// A successful visit ends at a secret name with an entry in this index.
+// Check that condition once per walk, including names indexed as aliases.
+fn has_secret_name(in ctx: Ctx, syms: Syms) -> bool {
+    for i in 0..ctx.world.by_name.len() {
+        if ctx.world.lookup(n32(i)) != NONE32 && is_secret_name(in ctx, syms, n32(i)) {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    use @vesper/check-data::input::ctx_new;
+    use @vesper/check-data::types::TyMode;
+
+    fn test_secret_declaration_index() -> bool {
+        let mut ctx = ctx_new();
+        let syms = syms_new(inout ctx);
+        let name = sym(inout ctx, "module__Secret");
+        ctx.world.add_carrier(name, TyMode::Copy);
+        let scalar = sym(inout ctx, "module__SecU64");
+        let ty = ctx.types.named0(scalar);
+        let mut before = walk_new(syms);
+        if secret_type(in ctx, inout before, ty) || before.secret_names != MEMO_PUBLIC {
+            return false;
+        }
+        ctx.world.index(scalar, 0);
+        let mut after = walk_new(syms);
+        secret_type(in ctx, inout after, ty) && after.secret_names == MEMO_SECRET
+    }
+}
+
 // `Walker::secret_type`, memoised by type id.
-pub fn secret_type(in ctx: Ctx, inout walk.{secret_memo, seen, syms}: Walk, ty: u32) -> bool {
+pub fn secret_type(
+    in ctx: Ctx,
+    inout walk.{secret_memo, secret_names, seen, syms}: Walk,
+    ty: u32,
+) -> bool {
     if ty == NONE32 {
+        return false;
+    }
+    if walk.secret_names == MEMO_UNKNOWN {
+        walk.secret_names = if has_secret_name(in ctx, walk.syms) {
+            MEMO_SECRET
+        } else {
+            MEMO_PUBLIC
+        };
+    }
+    if walk.secret_names == MEMO_PUBLIC {
         return false;
     }
     let memo = match walk.secret_memo.try_get(w(ty)) {
