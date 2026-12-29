@@ -544,6 +544,7 @@ pub fn route_change(
         mirror_forget(inout checks.reported, in uri.as_slice());
         return false;
     }
+    let mut saved = unpaired();
     if checks.running.is_empty()
         && checks.queue.is_empty()
         && unmoved(
@@ -552,9 +553,12 @@ pub fn route_change(
             in docs,
             in members.as_slice(),
             in checks.loose.as_slice(),
+            in uri.as_slice(),
+            in found.as_slice(),
+            inout saved,
         )
     {
-        republish(inout checks, in docs, in members.as_slice(), inout outbox);
+        republish(inout checks, in docs, in members.as_slice(), inout saved, inout outbox);
         return true;
     }
     // A loose document's file is checked because the one-file answer says
@@ -928,6 +932,22 @@ fn member_root(in book: Slice[u8], in wanted: Slice[u8], inout found: ChunkSeq[u
     false
 }
 
+// Keep the pairing for the notified document in its own package. Another
+// package can have a different snapshot of that same document.
+fn tokens_match(in old: Slice[u8], in text: Slice[u8], own: bool, inout saved: Pairing) -> bool {
+    if own && saved.same {
+        return true;
+    }
+    let paired = pair_texts(in old, in text);
+    if !paired.same {
+        return false;
+    }
+    if own {
+        saved = paired;
+    }
+    true
+}
+
 // Whether every package of `members` has an answered check that read the open
 // documents as they are, but for white space and comments, so a check now
 // would answer the same. A loose document's check reads that document alone.
@@ -937,6 +957,9 @@ fn unmoved(
     in docs: Documents,
     in members: Slice[u8],
     in loose: Slice[u8],
+    in noted: Slice[u8],
+    in noted_root: Slice[u8],
+    inout saved: Pairing,
 ) -> bool {
     let mut at: u64 = 0;
     let mut member = ChunkSeq::new[u8]();
@@ -971,7 +994,12 @@ fn unmoved(
             if !ends_in(in uri.as_slice(), in SOURCE_EXTENSION)
                 || reads_as_sys_module(in uri.as_slice())
                 || !shows_text(in shown, in uri.as_slice(), in old.as_slice())
-                || !pair_texts(in old.as_slice(), in text.as_slice()).same
+                || !tokens_match(
+                    in old.as_slice(),
+                    in text.as_slice(),
+                    uri.as_slice().eq(in noted) && root_dir.as_slice().eq(in noted_root),
+                    inout saved,
+                )
             {
                 return false;
             }
@@ -1015,6 +1043,7 @@ fn republish(
     inout checks.{settled, shown, unparsed, noted_uri, noted_params}: PackageChecks,
     in docs: Documents,
     in members: Slice[u8],
+    inout saved: Pairing,
     inout outbox: ChunkSeq[u8],
 ) {
     for i in 0..doc_count(in docs) {
@@ -1048,10 +1077,16 @@ fn republish(
         let version = doc_version_at(in docs, i);
         let mut held = ChunkSeq::new[u8]();
         if member_root(in checks.shown.as_slice(), in uri.as_slice(), inout held) {
+            let mut pairing = unpaired();
+            if noted && saved.same {
+                swap(inout pairing, inout saved);
+            } else {
+                pairing = pair_texts(in old.as_slice(), in text.as_slice());
+            }
             let moves = Moves {
                 by_tokens: true,
                 edit: Edit { above: 0, below: 0, old_lines: 0, new_lines: 0 },
-                pairing: pair_texts(in old.as_slice(), in text.as_slice()),
+                pairing,
                 old_starts: line_starts(in old.as_slice()),
                 new_starts: line_starts(in text.as_slice()),
             };
@@ -2038,6 +2073,16 @@ fn finish(
 }
 
 test {
+    fn test_other_snapshots_must_match_and_preserve_the_saved_pairing() -> bool {
+        let text = "  a + b".as_bytes();
+        let mut saved = unpaired();
+        tokens_match(in "a + b".as_bytes(), in text, true, inout saved)
+            && saved.same
+            && !tokens_match(in "a + c".as_bytes(), in text, false, inout saved)
+            && tokens_match(in " a + b".as_bytes(), in text, false, inout saved)
+            && paired_offset(in saved, 0) == 2
+    }
+
     fn test_library_files() -> bool {
         library_file(in "file:///a/host.vsys".as_bytes())
             && library_file(in "file:///a/kernels.vasm".as_bytes())
