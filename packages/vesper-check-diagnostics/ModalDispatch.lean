@@ -83,8 +83,8 @@ theorem named_call (sealName openName : UInt32) (tag : (read e.a).kind = exprNam
   simp [candidate, capsuleCall, tag, exprNameTag, exprFieldTag, finish]
 
 variable (adts : Array AdtNode) (variants : Array VariantNode) (fields : Array FieldNode)
-  (lists : Array ListRef) (pool : Array UInt32) (impls : Array ImplNode) (types : Array TypeNode)
-  (functions : Array FnNode)
+  (lists : Array ListRef) (pool : Array UInt32) (index : NameTables) (impls : Array ImplNode)
+  (types : Array TypeNode) (functions : Array FnNode)
 
 theorem registered_method (t : Lookup.Vesper.Interner) {history : List String}
     (reg : Lookup.Vesper.InternerProof.Registered t history) (owner key : UInt32)
@@ -121,23 +121,23 @@ theorem registered_call (sealName openName : UInt32)
 theorem path_dispatch (sealName openName : UInt32) (exprs : Array ExprNode) (locals : Array Local) (rows : Array GenericNode)
     (typed : UInt32 → Value) (annotation : UInt32 → UInt64)
     (base : UInt32 → UInt32) (mentions : UInt32 → UInt32 → Bool) (facts : UInt32 → UInt64)
-    (cut : ValueFieldResume) (variant : ValueVariantResume) (adt : ValueAdtResume)
+    (cut : FieldResume) (variant : VariantResume) (adt : AdtResume)
     (projectCut : ProjectionResume) (binderCut : BinderResume) (p : PlaceResume)
     (fieldCut : FieldResume) (variantCut : VariantResume) (adtCut : AdtResume)
     (methodCut : MethodResume) (implCut : ImplResume) (k : OwnerResume)
     (extra : Nat) (fitAdt : adts.size < 2 ^ 64) (fitImpl : impls.size < 2 ^ 64)
-    (selfName caller : UInt32) {root : ExprNode} {keys : List UInt32}
+    (tables : index.Holds adts) (selfName caller : UInt32) {root : ExprNode} {keys : List UInt32}
     (tag : (exprRead exprs e.a).kind = exprFieldTag)
     (path : ReceiverPath (exprRead exprs) (exprRead exprs (exprRead exprs e.a).a) keys root) :
     let target := exprRead exprs e.a
     let depth := keys.length + 1 + extra
     let lookup := fun fid => implOwnerExec impls types lists pool absent fid methodCut implCut
     let field := fun o f =>
-      fieldTypeExec adts variants fields lists pool absent o f fieldCut variantCut adtCut
+      fieldTypeExec adts variants fields lists pool index absent o f fieldCut variantCut adtCut
     let fallback := ownerSteps depth k (receiver_expr exprs) lookup field
       (type_name types absent) selfName absent caller
     let read := fun o f =>
-      fieldValueExec adts variants fields lists pool absent o f typed annotation cut variant adt
+      fieldValueExec adts variants fields lists pool index absent o f typed annotation cut variant adt
     let project := fun v f =>
       projectionExec absent rows types lists pool base mentions typed facts v read
         (fun o => binderExec adts absent o binderCut) f projectCut
@@ -156,10 +156,10 @@ theorem path_dispatch (sealName openName : UInt32) (exprs : Array ExprNode) (loc
     dispatch_call (receiver_expr exprs) place fallback method associated step absent s sealName openName
         e ghost =
       finish (receiver_expr exprs) associated step absent s e ghost false chosen := by
-  have loc := (initialized_place adts variants fields lists pool absent typed annotation rows types
-    base mentions facts exprs locals cut variant adt projectCut binderCut p extra fitAdt path).1
-  have owner := (self_projection adts variants fields lists pool absent impls types exprs
-    fieldCut variantCut adtCut methodCut implCut k extra fitAdt fitImpl path selfName caller).1
+  have loc := (initialized_place adts variants fields lists pool index absent typed annotation rows types
+    base mentions facts exprs locals cut variant adt projectCut binderCut p extra fitAdt tables path).1
+  have owner := (self_projection adts variants fields lists pool index absent impls types exprs
+    fieldCut variantCut adtCut methodCut implCut k extra fitAdt fitImpl path selfName caller tables).1
   dsimp only
   rw [call_exact, resolve_exact]
   unfold candidate

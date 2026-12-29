@@ -117,19 +117,253 @@ fn lent_place(in f: Fun, a: Arg, place: u32) -> bool {
     a.place != 0 && f.overlaps(a.place, place)
 }
 
+fn slice_arg_at(in s: Slice[Arg], i: u64) -> Arg {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => Arg { pass: TyPass::In, value: 0, place: 0 },
+    }
+}
+
+fn slice_u32_at(in s: Slice[u32], i: u64) -> u32 {
+    match s.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => 0,
+    }
+}
+
 // `stable_place`: whether nothing in `blocks` can change the handle or the
 // header of the sequence at `place`.
 pub fn stable_place(in f: Fun, in blocks: ChunkSeq[u32], place: u32) -> bool {
     if drop_overlaps(in f, in blocks, place) {
         return false;
     }
-    for bi in 0..blocks.len() {
-        let k = f.block(w(u32_at(in blocks, bi)));
-        for j in 0..w(k.ic) {
-            let i = f.inst(add(w(k.i0), j));
-            if changes_len(in f, i, place) {
+    let place_root = f.root_of(place);
+    let blocks_s = f.blocks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let pool_s = f.pool.as_slice();
+    let list_s = blocks.as_slice();
+    for bi in 0..list_s.len() {
+        let b = w(slice_u32_at(in list_s, bi));
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let i0 = w(k.i0);
+        let ic = w(k.ic);
+        for j in 0..ic {
+            let Option::Some(i) = insts_s.try_get(add(i0, j)) else {
+                continue;
+            };
+            let op = i.op;
+            if op < OP_READ || (op > OP_WRITE && op < OP_CALL) || op > OP_HANDLE {
+                continue;
+            }
+            if op == OP_WRITE {
+                if f.overlaps(i.place, place) {
+                    return false;
+                }
+            } else if op == OP_BIND {
+                let n0 = w(i.n0);
+                let nn = w(i.nn);
+                for q in 0..nn {
+                    if slice_u32_at(in pool_s, add(n0, q)) == place_root {
+                        return false;
+                    }
+                }
+            } else if op == OP_READ {
+                if w(n32(i.sub)) == 2 && f.overlaps(i.place, place) {
+                    return false;
+                }
+            } else if op == OP_SEQ {
+                let recv = has_receiver(i.sub);
+                let g0 = w(i.g0);
+                let gn = w(i.gn);
+                let first: u64 = if recv && gn > 0 { 1 } else { 0 };
+                if first != 0 && !keeps_length(i.sub) && !is_hoisted(i.sub) {
+                    let a0 = slice_arg_at(in args_s, g0);
+                    if a0.place != 0 && f.overlaps(a0.place, place) {
+                        return false;
+                    }
+                }
+                for q in first..gn {
+                    let a = slice_arg_at(in args_s, add(g0, q));
+                    if a.pass != TyPass::In && a.place != 0 && f.overlaps(a.place, place) {
+                        return false;
+                    }
+                }
+            } else if op == OP_CALL || op == OP_TILED || op == OP_FIP {
+                let g0 = w(i.g0);
+                let gn = w(i.gn);
+                for q in 0..gn {
+                    let a = slice_arg_at(in args_s, add(g0, q));
+                    if a.pass != TyPass::In && a.place != 0 && f.overlaps(a.place, place) {
+                        return false;
+                    }
+                }
+            } else {
+                // OP_CLOSURE, OP_HANDLE, OP_INDIRECT
                 return false;
             }
+        }
+    }
+    true
+}
+
+fn record_unstable_place(
+    in f: Fun,
+    pl: u32,
+    inout whole_roots: ChunkSeq[u8],
+    inout sub_roots: ChunkSeq[u8],
+    inout sub_places: ChunkSeq[u32],
+) {
+    if pl == 0 {
+        return;
+    }
+    let root = w(f.root_of(pl));
+    if f.depth(pl) <= 1 {
+        set_u8(inout whole_roots, root, 1);
+    } else {
+        set_u8(inout sub_roots, root, 1);
+        sub_places.push(pl);
+    }
+}
+
+// Whether a function's stable summary has been built yet, and whether the
+// build worked.
+pub const SUMMARY_UNBUILT: u8 = 0;
+pub const SUMMARY_FAILED: u8 = 1;
+pub const SUMMARY_BUILT: u8 = 2;
+
+pub fn build_stable_summary_all(
+    in f: Fun,
+    inout whole_roots: ChunkSeq[u8],
+    inout sub_roots: ChunkSeq[u8],
+    inout sub_places: ChunkSeq[u32],
+) -> bool {
+    let nn = f.nlen.len();
+    whole_roots.clear();
+    whole_roots.resize(nn, 0);
+    sub_roots.clear();
+    sub_roots.resize(nn, 0);
+    sub_places.clear();
+    let nb = f.nblocks();
+    for i in 0..f.drop_p.len() {
+        if w(u32_at(in f.drop_b, i)) < nb {
+            record_unstable_place(
+                in f,
+                u32_at(in f.drop_p, i),
+                inout whole_roots,
+                inout sub_roots,
+                inout sub_places,
+            );
+        }
+    }
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let pool_s = f.pool.as_slice();
+    for x in 0..insts_s.len() {
+        let Option::Some(i) = insts_s.try_get(x) else {
+            continue;
+        };
+        let op = i.op;
+        if op < OP_READ || (op > OP_WRITE && op < OP_CALL) || op > OP_HANDLE {
+            continue;
+        }
+        if op == OP_WRITE {
+            record_unstable_place(
+                in f,
+                i.place,
+                inout whole_roots,
+                inout sub_roots,
+                inout sub_places,
+            );
+        } else if op == OP_BIND {
+            let n0 = w(i.n0);
+            let nn_bind = w(i.nn);
+            for q in 0..nn_bind {
+                let root = w(slice_u32_at(in pool_s, add(n0, q)));
+                set_u8(inout whole_roots, root, 1);
+            }
+        } else if op == OP_READ {
+            if w(n32(i.sub)) == 2 {
+                record_unstable_place(
+                    in f,
+                    i.place,
+                    inout whole_roots,
+                    inout sub_roots,
+                    inout sub_places,
+                );
+            }
+        } else if op == OP_SEQ {
+            let recv = has_receiver(i.sub);
+            let g0 = w(i.g0);
+            let gn = w(i.gn);
+            let first: u64 = if recv && gn > 0 { 1 } else { 0 };
+            if first != 0 && !keeps_length(i.sub) && !is_hoisted(i.sub) {
+                let a0 = slice_arg_at(in args_s, g0);
+                record_unstable_place(
+                    in f,
+                    a0.place,
+                    inout whole_roots,
+                    inout sub_roots,
+                    inout sub_places,
+                );
+            }
+            for q in first..gn {
+                let a = slice_arg_at(in args_s, add(g0, q));
+                if a.pass != TyPass::In {
+                    record_unstable_place(
+                        in f,
+                        a.place,
+                        inout whole_roots,
+                        inout sub_roots,
+                        inout sub_places,
+                    );
+                }
+            }
+        } else if op == OP_CALL || op == OP_TILED || op == OP_FIP {
+            let g0 = w(i.g0);
+            let gn = w(i.gn);
+            for q in 0..gn {
+                let a = slice_arg_at(in args_s, add(g0, q));
+                if a.pass != TyPass::In {
+                    record_unstable_place(
+                        in f,
+                        a.place,
+                        inout whole_roots,
+                        inout sub_roots,
+                        inout sub_places,
+                    );
+                }
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn stable_from_summary(
+    in f: Fun,
+    ok: bool,
+    in whole_roots: ChunkSeq[u8],
+    in sub_roots: ChunkSeq[u8],
+    in sub_places: ChunkSeq[u32],
+    place: u32,
+) -> bool {
+    if !ok {
+        return false;
+    }
+    let r = w(f.root_of(place));
+    if u8_at(in whole_roots, r) != 0 {
+        return false;
+    }
+    if u8_at(in sub_roots, r) == 0 {
+        return true;
+    }
+    for k in 0..sub_places.len() {
+        if f.overlaps(u32_at(in sub_places, k), place) {
+            return false;
         }
     }
     true
@@ -178,8 +412,8 @@ pub fn single_binding(in f: Fun, name: u32) -> bool {
     count == 1
 }
 
-const BOUND_ONCE: u8 = 1;
-const SPOILED: u8 = 2;
+pub const BOUND_ONCE: u8 = 1;
+pub const SPOILED: u8 = 2;
 
 pub fn single_binding_table(in f: Fun) -> ChunkSeq[u8] {
     let mut state = ChunkSeq::with_capacity[u8](f.nlen.len());
@@ -259,70 +493,101 @@ pub fn escapes(inout work.{bytes}: WorkVectors, in f: Fun, in blocks: ChunkSeq[u
     let nb = f.nblocks();
     let mut in_loop = take_vector[u8](inout work.bytes);
     in_loop.resize(nb, 0);
-    let mut max_id: u64 = 0;
+    let mut defined = take_vector[u8](inout work.bytes);
+    let mut def_len = f.vflags.len();
+    defined.resize(def_len, 0);
+    let blocks_s = f.blocks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let pool_s = f.pool.as_slice();
+    let list_s = blocks.as_slice();
     let mut has_def = false;
-    for bi in 0..blocks.len() {
-        let b = w(u32_at(in blocks, bi));
+    for bi in 0..list_s.len() {
+        let b = w(slice_u32_at(in list_s, bi));
         if b < nb {
             set_u8(inout in_loop, b, 1);
         }
-        let k = f.block(b);
-        for j in 0..w(k.ic) {
-            let v = w(f.inst(add(w(k.i0), j)).dest);
-            if !has_def || v > max_id {
-                max_id = v;
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let i0 = w(k.i0);
+        let ic = w(k.ic);
+        for j in 0..ic {
+            if let Option::Some(i) = insts_s.try_get(add(i0, j)) {
+                let v = w(i.dest);
+                if v >= def_len {
+                    def_len = inc(v);
+                    defined.resize(def_len, 0);
+                }
+                set_u8(inout defined, v, 1);
                 has_def = true;
             }
         }
-        for j in 0..w(k.pn) {
-            let v = w(f.at(add(w(k.p0), j)));
-            if !has_def || v > max_id {
-                max_id = v;
-                has_def = true;
+        let p0 = w(k.p0);
+        let pn = w(k.pn);
+        for j in 0..pn {
+            let v = w(slice_u32_at(in pool_s, add(p0, j)));
+            if v >= def_len {
+                def_len = inc(v);
+                defined.resize(def_len, 0);
             }
+            set_u8(inout defined, v, 1);
+            has_def = true;
         }
     }
     if !has_def {
+        return_vector[u8](inout work.bytes, sink defined);
         return_vector[u8](inout work.bytes, sink in_loop);
         return false;
     }
-    let mut defined = take_vector[u8](inout work.bytes);
-    defined.resize(inc(max_id), 0);
-    for bi in 0..blocks.len() {
-        let k = f.block(w(u32_at(in blocks, bi)));
-        for j in 0..w(k.ic) {
-            set_u8(inout defined, w(f.inst(add(w(k.i0), j)).dest), 1);
-        }
-        for j in 0..w(k.pn) {
-            set_u8(inout defined, w(f.at(add(w(k.p0), j))), 1);
-        }
-    }
-    let def_len = defined.len();
-    for b in 0..nb {
-        if u8_at(in in_loop, b) != 0 {
-            continue;
-        }
-        let k = f.block(b);
-        for j in 0..w(k.ic) {
-            let i = f.inst(add(w(k.i0), j));
-            for u in 0..w(i.un) {
-                let v = w(f.at(add(w(i.u0), u)));
-                if v < def_len && u8_at(in defined, v) != 0 {
-                    return_vector[u8](inout work.bytes, sink defined);
-                    return_vector[u8](inout work.bytes, sink in_loop);
-                    return true;
+    let escaped = {
+        let in_loop_s = in_loop.as_slice();
+        let defined_s = defined.as_slice();
+        let mut found = false;
+        for b in 0..nb {
+            if let Option::Some(mark) = in_loop_s.try_get(b) {
+                if mark != 0 {
+                    continue;
                 }
             }
+            let Option::Some(k) = blocks_s.try_get(b) else {
+                continue;
+            };
+            let i0 = w(k.i0);
+            let ic = w(k.ic);
+            for j in 0..ic {
+                let Option::Some(i) = insts_s.try_get(add(i0, j)) else {
+                    continue;
+                };
+                let un = w(i.un);
+                if un == 0 {
+                    continue;
+                }
+                let u0 = w(i.u0);
+                for u in 0..un {
+                    let v = w(slice_u32_at(in pool_s, add(u0, u)));
+                    if v < def_len {
+                        if let Option::Some(d) = defined_s.try_get(v) {
+                            if d != 0 {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            if found || term_uses_bitmap(in f, k, in defined, def_len) {
+                found = true;
+                break;
+            }
         }
-        if term_uses_bitmap(in f, k, in defined, def_len) {
-            return_vector[u8](inout work.bytes, sink defined);
-            return_vector[u8](inout work.bytes, sink in_loop);
-            return true;
-        }
-    }
+        found
+    };
     return_vector[u8](inout work.bytes, sink defined);
     return_vector[u8](inout work.bytes, sink in_loop);
-    false
+    escaped
 }
 
 fn term_uses_bitmap(in f: Fun, k: Blk, in defined: ChunkSeq[u8], def_len: u64) -> bool {
@@ -354,4 +619,514 @@ pub fn term_uses(in f: Fun, k: Blk, in vs: ChunkSeq[u32]) -> bool {
         }
     }
     false
+}
+
+// Build the inverted use-block index after this many escape queries on the
+// same function version so single-query functions use one linear pass.
+const ESCAPE_CACHE_BUILD_AT: u64 = 1;
+
+// Inverted use-block index for `Fun`, built on demand per function version so
+// `escapes_cached` checks only blocks that use values defined in a loop.
+pub struct EscapeCache {
+    ready: bool,
+    queries: u64,
+    def_gen: u32,
+    def_mark: ChunkSeq[u32],
+    nblocks: u64,
+    nvals: u64,
+    use_start: ChunkSeq[u32],
+    use_count: ChunkSeq[u32],
+    use_fill: ChunkSeq[u32],
+    use_blocks: ChunkSeq[u32],
+    in_loop: ChunkSeq[u8],
+    touched_blocks: ChunkSeq[u32],
+}
+
+pub fn escape_cache_new() -> EscapeCache {
+    EscapeCache {
+        ready: false,
+        queries: 0,
+        def_gen: 0,
+        def_mark: ChunkSeq::new[u32](),
+        nblocks: 0,
+        nvals: 0,
+        use_start: ChunkSeq::new[u32](),
+        use_count: ChunkSeq::new[u32](),
+        use_fill: ChunkSeq::new[u32](),
+        use_blocks: ChunkSeq::new[u32](),
+        in_loop: ChunkSeq::new[u8](),
+        touched_blocks: ChunkSeq::new[u32](),
+    }
+}
+
+fn ec_count_use(inout ec.{nvals, use_count, use_fill}: EscapeCache, v: u64, mark: u32) {
+    if v >= ec.nvals {
+        ec.nvals = inc(v);
+        ec.use_count.resize(ec.nvals, 0);
+        ec.use_fill.resize(ec.nvals, 0);
+    }
+    let last = match ec.use_fill.try_get(v) {
+        Option::Some(val) => val,
+        Option::None => mark,
+    };
+    if last != mark {
+        let _ = ec.use_fill.try_set(v, mark);
+        let prev = match ec.use_count.try_get(v) {
+            Option::Some(val) => val,
+            Option::None => 0,
+        };
+        let _ = ec.use_count.try_set(v, prev +% 1);
+    }
+}
+
+fn ec_fill_use(inout ec.{nvals, use_blocks, use_fill, use_start}: EscapeCache, v: u64, b: u32) {
+    if v >= ec.nvals {
+        return;
+    }
+    let start = match ec.use_start.try_get(v) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    let pos = match ec.use_fill.try_get(v) {
+        Option::Some(val) => val,
+        Option::None => start,
+    };
+    if pos > start {
+        let prev = match ec.use_blocks.try_get(w(pos -% 1)) {
+            Option::Some(val) => val,
+            Option::None => b,
+        };
+        if prev == b {
+            return;
+        }
+    }
+    let _ = ec.use_blocks.try_set(w(pos), b);
+    let _ = ec.use_fill.try_set(v, pos +% 1);
+}
+
+fn escape_cache_build(inout ec: EscapeCache, in f: Fun) {
+    let nb = f.nblocks();
+    let init_vals = f.vflags.len();
+    ec.nblocks = nb;
+    ec.nvals = init_vals;
+    ec.use_count.clear();
+    ec.use_count.resize(init_vals, 0);
+    ec.use_fill.clear();
+    ec.use_fill.resize(init_vals, 0);
+    ec.in_loop.clear();
+    ec.in_loop.resize(nb, 0);
+    ec.touched_blocks.clear();
+    let blocks_s = f.blocks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let pool_s = f.pool.as_slice();
+    for b in 0..nb {
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let mark = n32(inc(b));
+        let i0 = w(k.i0);
+        let ic = w(k.ic);
+        for j in 0..ic {
+            let Option::Some(i) = insts_s.try_get(add(i0, j)) else {
+                continue;
+            };
+            let un = w(i.un);
+            if un == 0 {
+                continue;
+            }
+            let u0 = w(i.u0);
+            for u in 0..un {
+                let v = w(match pool_s.try_get(add(u0, u)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                });
+                ec_count_use(inout ec, v, mark);
+            }
+        }
+        if k.term == T_RETURN || k.term == T_BRANCH || k.term == T_MATCH {
+            ec_count_use(inout ec, w(k.tv), mark);
+        } else if k.term == T_JUMP {
+            let t0 = w(k.t0);
+            let tn = w(k.tn);
+            for j in 0..tn {
+                let v = w(match pool_s.try_get(add(t0, j)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                });
+                ec_count_use(inout ec, v, mark);
+            }
+        }
+    }
+    let nvals = ec.nvals;
+    ec.use_start.clear();
+    ec.use_start.reserve(nvals);
+    let total: u32 = {
+        let use_count_s = ec.use_count.as_slice();
+        let mut total_acc: u32 = 0;
+        for v in 0..nvals {
+            ec.use_start.push(total_acc);
+            if let Option::Some(c) = use_count_s.try_get(v) {
+                total_acc = total_acc +% c;
+            }
+        }
+        total_acc
+    };
+    ec.use_fill.clear();
+    ec.use_fill.extend(in ec.use_start.as_slice());
+    ec.use_blocks.clear();
+    ec.use_blocks.resize(w(total), 0);
+    for b in 0..nb {
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let b32 = n32(b);
+        let i0 = w(k.i0);
+        let ic = w(k.ic);
+        for j in 0..ic {
+            let Option::Some(i) = insts_s.try_get(add(i0, j)) else {
+                continue;
+            };
+            let un = w(i.un);
+            if un == 0 {
+                continue;
+            }
+            let u0 = w(i.u0);
+            for u in 0..un {
+                let v = w(match pool_s.try_get(add(u0, u)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                });
+                ec_fill_use(inout ec, v, b32);
+            }
+        }
+        if k.term == T_RETURN || k.term == T_BRANCH || k.term == T_MATCH {
+            ec_fill_use(inout ec, w(k.tv), b32);
+        } else if k.term == T_JUMP {
+            let t0 = w(k.t0);
+            let tn = w(k.tn);
+            for j in 0..tn {
+                let v = w(match pool_s.try_get(add(t0, j)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                });
+                ec_fill_use(inout ec, v, b32);
+            }
+        }
+    }
+    ec.ready = true;
+}
+
+fn ec_def_escapes(
+    in use_start_s: Slice[u32],
+    in use_count_s: Slice[u32],
+    in use_blocks_s: Slice[u32],
+    in in_loop_s: Slice[u8],
+    nvals: u64,
+    nb: u64,
+    v: u64,
+) -> bool {
+    if v >= nvals {
+        return false;
+    }
+    let cnt = match use_count_s.try_get(v) {
+        Option::Some(val) => w(val),
+        Option::None => 0,
+    };
+    if cnt == 0 {
+        return false;
+    }
+    let start = match use_start_s.try_get(v) {
+        Option::Some(val) => w(val),
+        Option::None => 0,
+    };
+    for q in 0..cnt {
+        let ub = match use_blocks_s.try_get(add(start, q)) {
+            Option::Some(val) => w(val),
+            Option::None => nb,
+        };
+        if ub < nb {
+            let mark = match in_loop_s.try_get(ub) {
+                Option::Some(val) => val,
+                Option::None => 1,
+            };
+            if mark == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ec_clear_touched(inout in_loop: ChunkSeq[u8], inout touched_blocks: ChunkSeq[u32]) {
+    let _ = {
+        let touched_s = touched_blocks.as_slice();
+        for i in 0..touched_s.len() {
+            if let Option::Some(b) = touched_s.try_get(i) {
+                let _ = in_loop.try_set(w(b), 0);
+            }
+        }
+    };
+    touched_blocks.clear();
+}
+
+// Single-pass loop escape check using generation-stamped `ec.def_mark`.
+fn escapes_single_pass(inout ec: EscapeCache, in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
+    let nb = f.nblocks();
+    if ec.in_loop.len() < nb {
+        ec.in_loop.resize(nb, 0);
+    }
+    let init_def_len = f.vflags.len();
+    let mut def_len = ec.def_mark.len();
+    if def_len < init_def_len {
+        ec.def_mark.resize(init_def_len, 0);
+        def_len = init_def_len;
+    }
+    ec.def_gen = ec.def_gen +% 1;
+    if ec.def_gen == 0 {
+        ec.def_mark.clear();
+        ec.def_mark.resize(def_len, 0);
+        ec.def_gen = 1;
+    }
+    let gen = ec.def_gen;
+    let blocks_s = f.blocks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let pool_s = f.pool.as_slice();
+    let list_s = blocks.as_slice();
+    let list_len = list_s.len();
+    let mut has_def = false;
+    for bi in 0..list_len {
+        let b32 = match list_s.try_get(bi) {
+            Option::Some(val) => val,
+            Option::None => continue,
+        };
+        let b = w(b32);
+        if b < nb {
+            let mark = match ec.in_loop.try_get(b) {
+                Option::Some(val) => val,
+                Option::None => 1,
+            };
+            if mark == 0 {
+                let _ = ec.in_loop.try_set(b, 1);
+                ec.touched_blocks.push(b32);
+            }
+        }
+        let Option::Some(k) = blocks_s.try_get(b) else {
+            continue;
+        };
+        let i0 = w(k.i0);
+        let ic = w(k.ic);
+        for j in 0..ic {
+            if let Option::Some(i) = insts_s.try_get(add(i0, j)) {
+                let v = w(i.dest);
+                if v >= def_len {
+                    def_len = inc(v);
+                    ec.def_mark.resize(def_len, 0);
+                }
+                let _ = ec.def_mark.try_set(v, gen);
+                has_def = true;
+            }
+        }
+        let p0 = w(k.p0);
+        let pn = w(k.pn);
+        for j in 0..pn {
+            let v = w(match pool_s.try_get(add(p0, j)) {
+                Option::Some(val) => val,
+                Option::None => 0,
+            });
+            if v >= def_len {
+                def_len = inc(v);
+                ec.def_mark.resize(def_len, 0);
+            }
+            let _ = ec.def_mark.try_set(v, gen);
+            has_def = true;
+        }
+    }
+    if !has_def {
+        ec_clear_touched(inout ec.in_loop, inout ec.touched_blocks);
+        return false;
+    }
+    let escaped = {
+        let in_loop_s = ec.in_loop.as_slice();
+        let def_mark_s = ec.def_mark.as_slice();
+        let mut found = false;
+        for b in 0..nb {
+            if let Option::Some(mark) = in_loop_s.try_get(b) {
+                if mark != 0 {
+                    continue;
+                }
+            }
+            let Option::Some(k) = blocks_s.try_get(b) else {
+                continue;
+            };
+            let i0 = w(k.i0);
+            let ic = w(k.ic);
+            for j in 0..ic {
+                let Option::Some(i) = insts_s.try_get(add(i0, j)) else {
+                    continue;
+                };
+                let un = w(i.un);
+                if un == 0 {
+                    continue;
+                }
+                let u0 = w(i.u0);
+                for u in 0..un {
+                    let v = w(match pool_s.try_get(add(u0, u)) {
+                        Option::Some(val) => val,
+                        Option::None => 0,
+                    });
+                    if v < def_len {
+                        if let Option::Some(m) = def_mark_s.try_get(v) {
+                            if m == gen {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+            if k.term == T_RETURN || k.term == T_BRANCH || k.term == T_MATCH {
+                let v = w(k.tv);
+                if v < def_len {
+                    if let Option::Some(m) = def_mark_s.try_get(v) {
+                        if m == gen {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            } else if k.term == T_JUMP {
+                let t0 = w(k.t0);
+                let tn = w(k.tn);
+                for j in 0..tn {
+                    let v = w(match pool_s.try_get(add(t0, j)) {
+                        Option::Some(val) => val,
+                        Option::None => 0,
+                    });
+                    if v < def_len {
+                        if let Option::Some(m) = def_mark_s.try_get(v) {
+                            if m == gen {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if found {
+                    break;
+                }
+            }
+        }
+        found
+    };
+    ec_clear_touched(inout ec.in_loop, inout ec.touched_blocks);
+    escaped
+}
+
+// Whether a block outside `blocks` uses a value defined in them, using `ec`.
+pub fn escapes_cached(inout ec: EscapeCache, in f: Fun, in blocks: ChunkSeq[u32]) -> bool {
+    if !ec.ready {
+        if ec.queries < ESCAPE_CACHE_BUILD_AT {
+            ec.queries = ec.queries +% 1;
+            return escapes_single_pass(inout ec, in f, in blocks);
+        }
+        escape_cache_build(inout ec, in f);
+    }
+    let nb = ec.nblocks;
+    let nvals = ec.nvals;
+    let list_s = blocks.as_slice();
+    let list_len = list_s.len();
+    for bi in 0..list_len {
+        let b32 = match list_s.try_get(bi) {
+            Option::Some(val) => val,
+            Option::None => continue,
+        };
+        let b = w(b32);
+        if b < nb {
+            let mark = match ec.in_loop.try_get(b) {
+                Option::Some(val) => val,
+                Option::None => 1,
+            };
+            if mark == 0 {
+                let _ = ec.in_loop.try_set(b, 1);
+                ec.touched_blocks.push(b32);
+            }
+        }
+    }
+    let escaped = {
+        let blocks_s = f.blocks.as_slice();
+        let insts_s = f.insts.as_slice();
+        let pool_s = f.pool.as_slice();
+        let use_start_s = ec.use_start.as_slice();
+        let use_count_s = ec.use_count.as_slice();
+        let use_blocks_s = ec.use_blocks.as_slice();
+        let in_loop_s = ec.in_loop.as_slice();
+        let mut found = false;
+        let mut prev_b = nb;
+        for bi in 0..list_len {
+            let b = w(match list_s.try_get(bi) {
+                Option::Some(val) => val,
+                Option::None => continue,
+            });
+            if b == prev_b {
+                continue;
+            }
+            prev_b = b;
+            let Option::Some(k) = blocks_s.try_get(b) else {
+                continue;
+            };
+            let i0 = w(k.i0);
+            let ic = w(k.ic);
+            for j in 0..ic {
+                if let Option::Some(i) = insts_s.try_get(add(i0, j)) {
+                    if ec_def_escapes(
+                        in use_start_s,
+                        in use_count_s,
+                        in use_blocks_s,
+                        in in_loop_s,
+                        nvals,
+                        nb,
+                        w(i.dest),
+                    ) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+            let p0 = w(k.p0);
+            let pn = w(k.pn);
+            for j in 0..pn {
+                let v = w(match pool_s.try_get(add(p0, j)) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                });
+                if ec_def_escapes(
+                    in use_start_s,
+                    in use_count_s,
+                    in use_blocks_s,
+                    in in_loop_s,
+                    nvals,
+                    nb,
+                    v,
+                ) {
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        found
+    };
+    ec_clear_touched(inout ec.in_loop, inout ec.touched_blocks);
+    escaped
 }

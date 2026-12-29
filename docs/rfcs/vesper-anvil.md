@@ -23,7 +23,11 @@ described in [`packages/vesper-anvil`](../../packages/vesper-anvil/README.md).
 | `expect_error`, `primary`, `related`, `message`, `expected_span` | The test must fail to check with this diagnostic code, primary span, related label, message or span |
 | `cases` | Number of generated inputs for a property test |
 | `sim_schedules`, `fault_profile` | Number of SimPulse schedules to explore and the faults to inject |
-| `max_stack`, `max_cycles`, `zero_alloc` | Budget gates |
+| `max_stack`, `max_cycles` | Budget gates |
+| `zero_alloc` | The test and everything it names allocate nothing (`E0401`); written alone, it means `zero_alloc = true` |
+
+Every other argument takes a value of its own type: an argument without one, or
+with one of another type, is an error, as an unknown argument is.
 
 `@test_case(arg, ...)` pins a regression input for a property test; the
 language server offers to insert one for a counterexample. A
@@ -47,7 +51,7 @@ The runner assigns each test one mode. The first rule that matches wins:
    (`Rng`, `source_draw`) and failures shrink with its `Shrinker`. Pins run
    first.
 4. **Budget gate.** The effect row has `ConstTime` or `Realtime`, or the
-   attribute sets `max_stack`, `max_cycles` or `zero_alloc`.
+   attribute sets `max_stack` or `max_cycles`.
 5. **Unit.** Everything else: no parameters, pure or `Fail[E]`.
 
 A unit test fails if it returns `false`, returns an `Err` variant, or raises

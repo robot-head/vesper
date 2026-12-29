@@ -130,6 +130,7 @@ struct Ctor {
 }
 
 struct Adm {
+    direct_calls: bool,
     err: u64,
     work: u64,
     max_work: u64,
@@ -1520,12 +1521,16 @@ fn call(in ast: Ast, inout a: Adm, e: ExprNode, expected: Bound) -> Value {
             }
         }
         let f = fn_at(in ast, function);
-        if list_len(in ast, f.generics) != 0 || effects_at(in ast, f.effects).tail != none() {
+        let generic = list_len(in ast, f.generics) != 0;
+        if (generic && (!a.direct_calls || has_local || !is_name))
+            || effects_at(in ast, f.effects).tail != none()
+        {
             fail(inout a, R_TUPLE_UNCERTAIN);
             return no_value();
         }
-        // The result is fixed by this actual closed header. Each argument
-        // is checked against a closed parameter type.
+        // Closed calls have fixed parameter and result types. For a
+        // first-order call a substituted leaf can also come from the
+        // expected result, explicit type arguments or an actual argument.
         let mut params = leaf_bound(in a);
         for i in 0..list_len(in ast, f.params) {
             let c = ty(in ast, inout a, param_at(in ast, list_at(in ast, f.params, i)).ty);
@@ -1537,8 +1542,19 @@ fn call(in ast: Ast, inout a: Adm, e: ExprNode, expected: Bound) -> Value {
                 return no_value();
             }
         }
+        if generic {
+            params = maximum(inout a, params, expected);
+            for i in 0..list_len(in ast, e.b) {
+                let named = ty(in ast, inout a, list_at(in ast, e.b, i));
+                params = maximum(inout a, params, named.bound);
+                if a.err != 0 {
+                    return no_value();
+                }
+            }
+        }
+        let mut safe = true;
         for i in 0..list_len(in ast, e.c) {
-            let ignored = expr_in(
+            let actual = expr_in(
                 in ast,
                 inout a,
                 arg_at(in ast, list_at(in ast, e.c, i)).expr,
@@ -1547,10 +1563,22 @@ fn call(in ast: Ast, inout a: Adm, e: ExprNode, expected: Bound) -> Value {
             if a.err != 0 {
                 return no_value();
             }
+            if generic {
+                params = maximum(inout a, params, actual.bound);
+                safe = safe && actual.safe;
+            }
         }
         v = ty(in ast, inout a, f.result);
         if a.err != 0 {
             return no_value();
+        }
+        if generic {
+            // Charge the substituted envelope through expr_in like any
+            // other composite. The declaration is no longer an exact
+            // type for projection after instantiation.
+            v.bound = substitute(inout a, v.bound, params);
+            v.exact = none();
+            v.safe = v.safe && safe;
         }
     } else if !has_local && is_name && is_wrapping(in a, callee.a) {
         for i in 0..list_len(in ast, e.c) {
@@ -1872,6 +1900,7 @@ fn new_adm(inout ast.{names}: Ast, lim: GrowthLimits) -> Adm {
     reserved.push(ast.names.intern(in "Never").id());
     reserved.push(ast.names.intern(in "String").id());
     Adm {
+        direct_calls: false,
         err: 0,
         work: 0,
         max_work: (lim.ast_nodes *% lim.ast_nodes) *% WORK_FACTOR,
@@ -1908,7 +1937,14 @@ fn new_adm(inout ast.{names}: Ast, lim: GrowthLimits) -> Adm {
 // `tuple_growth::guard` over the module's items: 0 when it admits them, else
 // the reason code.
 pub fn admit(inout ast: Ast, lim: GrowthLimits) -> u64 {
+    admit_profile(inout ast, lim, false)
+}
+
+// Only the Chroma profile admits direct generic calls. Its structural
+// pass has excluded higher-order use, open signatures and recursion.
+pub fn admit_profile(inout ast: Ast, lim: GrowthLimits, direct_calls: bool) -> u64 {
     let mut a = new_adm(inout ast, lim);
+    a.direct_calls = direct_calls;
     unbounded_generics(in ast, inout a);
     if a.err != 0 {
         return a.err;
