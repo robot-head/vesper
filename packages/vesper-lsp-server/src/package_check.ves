@@ -68,7 +68,7 @@ use @vesper/lsp::commands::{PUBLICATION_HELP_DATA, PUBLICATION_RELATED};
 use @vesper/lsp::uri::{local_uri_path, push_local_uri};
 use @vesper/vasm::is_assembly_path;
 use @vesper/vsys::module_parse::{SYS_EXTENSION, reads_as_sys_module};
-use self::mirrors::{book_has, book_next, mirror_forget, mirror_set, put_word_le};
+use self::mirrors::{book_has, book_next, book_span, mirror_forget, mirror_set, put_word_le};
 use self::trivia::{Pairing, pair_texts, paired_offset, unpaired};
 
 // How long a document must be quiet before its package is checked.
@@ -682,24 +682,17 @@ fn withdraw_edited(
     in uri: Slice[u8],
     inout outbox: ChunkSeq[u8],
 ) {
-    let mut record = ChunkSeq::new[u8]();
-    let mut at: u64 = 0;
-    let mut key = ChunkSeq::new[u8]();
-    let mut value = ChunkSeq::new[u8]();
-    while book_next(in shown.as_slice(), inout at, inout key, inout value) {
-        if key.as_slice().eq(in uri) {
-            record = value;
-            break;
-        }
-    }
-    let mut text = ChunkSeq::new[u8]();
-    if record.is_empty() {
+    let Option::Some((first, past)) = book_span(in shown.as_slice(), in uri) else {
+        return;
+    };
+    if first == past {
         return;
     }
+    let mut text = ChunkSeq::new[u8]();
     let Option::Some(version) = open_document(in docs, in uri, inout text) else {
         return;
     };
-    let bytes = record.as_slice();
+    let bytes = shown[first..past];
     let text_at = SHOWN_WORD_BYTES;
     let rows = text_at +% shown_word(in bytes, 0);
     let old = bytes[text_at..rows];
@@ -743,7 +736,8 @@ fn withdraw_edited(
     }
     let edit = Edit { above, below, old_lines, new_lines };
     let moves = Moves { by_tokens: false, edit, pairing: unpaired(), old_starts, new_starts };
-    show_moved(inout shown, in uri, in bytes, in moves, version, in text.as_slice(), inout outbox);
+    let kept = show_moved(in uri, in bytes, in moves, version, in text.as_slice(), inout outbox);
+    mirror_set(inout shown, in uri, in kept.as_slice());
 }
 
 // How an edit moves what was shown: with the tokens of `pairing` (`by_tokens`),
@@ -783,17 +777,17 @@ fn moved_range(
 }
 
 // Publishes the diagnostics of the `shown` record `bytes` of `uri` where
-// `moves` takes them in `text`, and records them as what the document shows.
+// `moves` takes them in `text`. Return the new record so the caller can
+// replace the old one once it has finished reading its bytes.
 @allow(demote_alloc_to_region)
 fn show_moved(
-    inout shown: ChunkSeq[u8],
     in uri: Slice[u8],
     in bytes: Slice[u8],
     in moves: Moves,
     version: i64,
     in text: Slice[u8],
     inout outbox: ChunkSeq[u8],
-) {
+) -> ChunkSeq[u8] {
     let text_at = SHOWN_WORD_BYTES;
     let rows = text_at +% shown_word(in bytes, 0);
     let old = bytes[text_at..rows];
@@ -852,7 +846,45 @@ fn show_moved(
     put(inout params, in "]");
     put_status(inout params, in uri, version, in text, count);
     mirror_set(inout outbox, in uri, in params.as_slice());
-    mirror_set(inout shown, in uri, in kept.as_slice());
+    kept
+}
+
+test {
+    fn test_shown_record_uses_the_new_text_and_keeps_only_the_moved_range() -> bool {
+        let old = "lost\nkept".as_bytes();
+        let text = "one\ntwo\nkept".as_bytes();
+        let uri = "file:///one.ves".as_bytes();
+        let head = "{\"message\":\"error\",".as_bytes();
+        let mut source = ChunkSeq::new[u8]();
+        put_word_le(inout source, old.len());
+        source.extend(in old);
+        for line in 0..2 {
+            let range = LineRange {
+                start_line: line,
+                start_column: 0,
+                end_line: line,
+                end_column: 1,
+            };
+            put_part(inout source, range, in head);
+            put_word_le(inout source, 0);
+        }
+        let moves = Moves {
+            by_tokens: false,
+            edit: Edit { above: 0, below: 1, old_lines: 2, new_lines: 3 },
+            pairing: unpaired(),
+            old_starts: line_starts(in old),
+            new_starts: line_starts(in text),
+        };
+        let mut outbox = ChunkSeq::new[u8]();
+        let kept = show_moved(in uri, in source.as_slice(), in moves, 2, in text, inout outbox);
+        let mut expected = ChunkSeq::new[u8]();
+        put_word_le(inout expected, text.len());
+        expected.extend(in text);
+        let moved = LineRange { start_line: 2, start_column: 0, end_line: 2, end_column: 1 };
+        put_part(inout expected, moved, in head);
+        put_word_le(inout expected, 0);
+        kept.as_slice().eq(in expected.as_slice()) && book_has(in outbox.as_slice(), in uri)
+    }
 }
 
 // An edit as whole lines: `above` unchanged ones before the replaced lines and
@@ -1046,8 +1078,10 @@ fn republish(
             continue;
         }
         let version = doc_version_at(in docs, i);
-        let mut held = ChunkSeq::new[u8]();
-        if member_root(in checks.shown.as_slice(), in uri.as_slice(), inout held) {
+        if let Option::Some((first, past)) = book_span(
+            in checks.shown.as_slice(),
+            in uri.as_slice(),
+        ) {
             let moves = Moves {
                 by_tokens: true,
                 edit: Edit { above: 0, below: 0, old_lines: 0, new_lines: 0 },
@@ -1055,15 +1089,15 @@ fn republish(
                 old_starts: line_starts(in old.as_slice()),
                 new_starts: line_starts(in text.as_slice()),
             };
-            show_moved(
-                inout checks.shown,
+            let kept = show_moved(
                 in uri.as_slice(),
-                in held.as_slice(),
+                in checks.shown[first..past],
                 in moves,
                 version,
                 in text.as_slice(),
                 inout outbox,
             );
+            mirror_set(inout checks.shown, in uri.as_slice(), in kept.as_slice());
             continue;
         }
         let mut params = ChunkSeq::new[u8]();
