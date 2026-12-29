@@ -89,6 +89,7 @@ const AT_ABORT: u8 = 97;
 const AT_COUNT: u8 = 99;
 const AT_ENDLESS: u8 = 101;
 const AT_FLOOD: u8 = 102;
+@allow(adhoc_sentinel_protocol, reason = "a code the program reports")
 const AT_NO_BODY: u8 = 110;
 const AT_PLAIN: u8 = 112;
 const AT_RELEASE: u8 = 114;
@@ -205,15 +206,13 @@ struct Peer {
     emptied: bool,
 }
 
-// One frame from the server. `kind` is 255 when none came.
+// One frame from the server. `kind` is `None` when none came.
 struct Frame {
-    kind: u8,
+    kind: Option[u8],
     flags: u8,
     stream: u32,
     payload: ChunkSeq[u8],
 }
-
-const NO_FRAME: u8 = 255;
 
 fn connect(port: u16) -> Peer eff [Ffi[TcpNet]] {
     let fd = match socket_connect(in loopback(port), CONNECT_MS) {
@@ -660,7 +659,7 @@ fn request(
 }
 
 fn no_frame() -> Frame {
-    Frame { kind: NO_FRAME, flags: 0, stream: 0, payload: ChunkSeq::new[u8]() }
+    Frame { kind: Option::None, flags: 0, stream: 0, payload: ChunkSeq::new[u8]() }
 }
 
 // The next frame, waiting for the server unless it has closed.
@@ -679,7 +678,12 @@ fn next_frame(inout server: Server, inout app: App, inout peer.{closed, fd, got}
                 let end = peer.got.len();
                 rest.extend(in peer.got[next..end]);
                 peer.got = rest;
-                return Frame { kind: f.kind, flags: f.flags, stream: f.stream_id, payload };
+                return Frame {
+                    kind: Option::Some(f.kind),
+                    flags: f.flags,
+                    stream: f.stream_id,
+                    payload,
+                };
             },
             Result::Ok(Option::None) => {},
             Result::Err(_) => return no_frame(),
@@ -697,7 +701,7 @@ fn next_answer(inout server: Server, inout app: App, inout peer.{closed, fd, got
     eff [Ffi[TcpNet]] {
     loop {
         let frame = next_frame(inout server, inout app, inout peer);
-        if frame.kind != HTTP2_WINDOW_UPDATE_FRAME {
+        if frame.kind != Option::Some(HTTP2_WINDOW_UPDATE_FRAME) {
             return frame;
         }
     }
@@ -707,7 +711,7 @@ fn next_answer(inout server: Server, inout app: App, inout peer.{closed, fd, got
 fn expect_closed(inout server: Server, inout app: App, inout peer.{closed, fd, got}: Peer) -> bool
     eff [Ffi[TcpNet]] {
     let frame = next_frame(inout server, inout app, inout peer);
-    frame.kind == NO_FRAME && peer.closed && peer.got.is_empty()
+    frame.kind == Option::None && peer.closed && peer.got.is_empty()
 }
 
 // The connection's opening: the preface, our SETTINGS with `window` as each
@@ -726,9 +730,9 @@ fn greet(inout server: Server, inout app: App, inout peer: Peer, window: u64) ->
     }
     let theirs = next_frame(inout server, inout app, inout peer);
     let ack = next_frame(inout server, inout app, inout peer);
-    theirs.kind == HTTP2_SETTINGS_FRAME
+    theirs.kind == Option::Some(HTTP2_SETTINGS_FRAME)
         && theirs.flags == 0
-        && ack.kind == HTTP2_SETTINGS_FRAME
+        && ack.kind == Option::Some(HTTP2_SETTINGS_FRAME)
         && ack.flags == HTTP2_ACK
 }
 
@@ -770,7 +774,7 @@ fn data(
 ) -> bool eff [Ffi[TcpNet]] {
     let frame = next_answer(inout server, inout app, inout peer);
     let flags: u8 = if ends { HTTP2_END_STREAM } else { 0 };
-    frame.kind == HTTP2_DATA_FRAME
+    frame.kind == Option::Some(HTTP2_DATA_FRAME)
         && frame.stream == stream
         && frame.flags == flags
         && frame.payload.as_slice().eq(in body.as_bytes())
@@ -791,7 +795,7 @@ fn headers(
     } else {
         HTTP2_END_HEADERS
     };
-    frame.kind == HTTP2_HEADERS_FRAME
+    frame.kind == Option::Some(HTTP2_HEADERS_FRAME)
         && frame.stream == stream
         && frame.flags == flags
         && status_of(inout peer, in frame.payload.as_slice()) == status
@@ -805,7 +809,7 @@ fn reset_with(
     code: u64,
 ) -> bool eff [Ffi[TcpNet]] {
     let frame = next_answer(inout server, inout app, inout peer);
-    frame.kind == HTTP2_RESET_FRAME
+    frame.kind == Option::Some(HTTP2_RESET_FRAME)
         && frame.stream == stream
         && http2_number(in frame.payload.as_slice()) == code
 }
@@ -901,7 +905,7 @@ fn http2_flood(inout server: Server, inout app: App, inout peer: Peer) -> i32 ef
         return 41;
     }
     let first = next_answer(inout server, inout app, inout peer);
-    if first.kind != HTTP2_DATA_FRAME || first.payload.len() != STREAM_WINDOW {
+    if first.kind != Option::Some(HTTP2_DATA_FRAME) || first.payload.len() != STREAM_WINDOW {
         return 42;
     }
     settle(inout server, inout app);
@@ -917,7 +921,7 @@ fn http2_flood(inout server: Server, inout app: App, inout peer: Peer) -> i32 ef
     let mut seen = STREAM_WINDOW;
     loop {
         let frame = next_answer(inout server, inout app, inout peer);
-        if frame.kind != HTTP2_DATA_FRAME {
+        if frame.kind != Option::Some(HTTP2_DATA_FRAME) {
             return 45;
         }
         seen = seen +% frame.payload.len();
