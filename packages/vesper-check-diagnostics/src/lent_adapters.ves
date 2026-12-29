@@ -426,9 +426,47 @@ fn block_of(in a: Ast, stmt: u32) -> u32 {
     none()
 }
 
-// The field read whose record is the expression `id`, or NONE.
-fn field_of(in a: Ast, id: u32) -> u32 {
-    for i in 0..a.exprs.len() {
+// A module's escape findings and the two lookups each use needs. Build
+// them only if a candidate adapter has a use.
+struct Findings {
+    rows: ChunkSeq[u64],
+    fields: ChunkSeq[u32],
+    writes: ChunkSeq[bool],
+}
+
+fn new_findings() -> Findings {
+    Findings {
+        rows: ChunkSeq::new[u64](),
+        fields: ChunkSeq::new[u32](),
+        writes: ChunkSeq::new[bool](),
+    }
+}
+
+fn index_accesses(in a: Ast, inout findings.{fields, writes}: Findings) {
+    let count = a.exprs.len();
+    findings.fields.resize(count, none());
+    findings.writes.resize(count, false);
+    // The first field in arena order is the one field_of selects.
+    for back in 0..count {
+        let i = count -% 1 -% back;
+        let node = expr_at(in a, wrapping_u32(i));
+        if node.kind == EX_FIELD {
+            let _ = findings.fields.try_set(widen_u64(node.a), wrapping_u32(i));
+        } else if node.kind == EX_ASSIGN {
+            let _ = findings.writes.try_set(widen_u64(node.b), true);
+        }
+    }
+}
+
+// Adaptation never adds field reads or changes assignment targets. A
+// field may have become a name, so if a record was shared, continue the
+// search after the replaced field.
+fn field_of(in a: Ast, in findings: Findings, id: u32) -> u32 {
+    let first = findings.fields.try_get(widen_u64(id)).unwrap_or(none());
+    if first == none() || expr_at(in a, first).kind == EX_FIELD {
+        return first;
+    }
+    for i in (widen_u64(first) +% 1)..a.exprs.len() {
         let node = expr_at(in a, wrapping_u32(i));
         if node.kind == EX_FIELD && node.a == id {
             return wrapping_u32(i);
@@ -437,14 +475,17 @@ fn field_of(in a: Ast, id: u32) -> u32 {
     none()
 }
 
-fn assigned(in a: Ast, place: u32) -> bool {
-    for i in 0..a.exprs.len() {
-        let node = expr_at(in a, wrapping_u32(i));
-        if node.kind == EX_ASSIGN && node.b == place {
-            return true;
-        }
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_field_accesses_preserve_chains_and_escapes() -> bool {
+        let src = "struct Hold[F] { cb: F } fn chain(g: fn()) { let a = Hold { cb: g }; let b = Hold { cb: a.cb }; (b.cb)(); (a.cb)(); } fn bad(h: fn()) { let mut c = Hold { cb: h }; c.cb = h; let d = c; }";
+        let a = lower_source(in src).ast;
+        let Option::Some(result) = lent_adapter_module(in a) else {
+            return false;
+        };
+        result.findings.len() == 2 *% FINDING_WORDS
     }
-    false
 }
 
 // Whether a method of `adt` has the name of a field that holds a callback,
@@ -481,7 +522,7 @@ fn field_binding(inout a: Ast, adapter: u32, field: u32) -> u32 {
 
 // Rewrites the `let` statement `stmt` of `f`, when it binds an adapter.
 // Returns whether it did; a use that lets the callback leave is a finding.
-fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> bool {
+fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: Findings) -> bool {
     let stmt = stmt_at(in a, id);
     let pat = pat_at(in a, stmt.pat);
     let value = expr_at(in a, stmt.value);
@@ -512,7 +553,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
     // Each use of the adapter: the field read and the field's position.
     let mut reads = ChunkSeq::new[u32]();
     let mut fields = ChunkSeq::new[u32]();
-    let before = findings.len();
+    let before = findings.rows.len();
     for i in 0..a.exprs.len() {
         let use_id = wrapping_u32(i);
         let node = expr_at(in a, use_id);
@@ -523,7 +564,10 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         {
             continue;
         }
-        let read = field_of(in a, use_id);
+        if findings.fields.is_empty() {
+            index_accesses(in a, inout findings);
+        }
+        let read = field_of(in a, in findings, use_id);
         let mut position = none();
         if read != none() {
             let field = expr_at(in a, read).b;
@@ -537,15 +581,15 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         let mut held = none();
         if !leaves {
             held = word(in literal.lent.as_slice(), widen_u64(position));
-            leaves = held != none() && assigned(in a, read);
+            leaves = held != none() && findings.writes.try_get(widen_u64(read)).unwrap_or(false);
         }
         if leaves {
-            findings.push(widen_u64(node.start));
-            findings.push(widen_u64(node.end));
-            findings.push(widen_u64(adapter));
+            findings.rows.push(widen_u64(node.start));
+            findings.rows.push(widen_u64(node.end));
+            findings.rows.push(widen_u64(adapter));
             for k in 0..literal.lent.len() {
                 if word(in literal.lent.as_slice(), k) != none() {
-                    findings.push(widen_u64(word(in literal.lent.as_slice(), k)));
+                    findings.rows.push(widen_u64(word(in literal.lent.as_slice(), k)));
                     break;
                 }
             }
@@ -554,7 +598,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         reads.push(read);
         fields.push(position);
     }
-    if findings.len() != before {
+    if findings.rows.len() != before {
         return false;
     }
     for i in 0..reads.len() {
@@ -712,7 +756,7 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
         return Option::None;
     }
     let mut module = ast_clone_in_heap(in a);
-    let mut findings = ChunkSeq::new[u64]();
+    let mut findings = new_findings();
     let mut changed = false;
     for i in 0..groups.len() {
         let Option::Some(group) = groups.try_get(i) else {
@@ -724,9 +768,10 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
             }
         }
     }
-    if !changed && findings.is_empty() {
+    if !changed && findings.rows.is_empty() {
         return Option::None;
     }
+    let Findings { rows: findings, fields: _, writes: _ } = findings;
     Option::Some(Adaptation { module, findings })
 }
 
