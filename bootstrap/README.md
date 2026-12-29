@@ -58,11 +58,11 @@ three hosts. Verify the archive digests before updating the manifest.
 Run `aspect ci tests workflows` to check the pins. The SIMD host checks
 use the same archives through `bazel run //:simd_host_replay`.
 
-[Bootstrap release 3](https://github.com/robot-head/vesper/releases/tag/bootstrap-vesper-3)
-uses [one source commit](https://github.com/robot-head/vesper/commit/e50bbb0a2e589220cf48a06df9d993592286235a)
+[Bootstrap release 4](https://github.com/robot-head/vesper/releases/tag/bootstrap-vesper-4)
+uses [one source commit](https://github.com/robot-head/vesper/commit/8d49ce537fdc83b0f9ee1f9140ad4e4e300a0026)
 for all three hosts. Linux x86-64 uses the `//:vesper_shipped_compiler`
-target and requires glibc 2.38 or later. The [macOS arm64](https://github.com/robot-head/vesper/actions/runs/52125068478)
-and [Windows x86-64](https://github.com/robot-head/vesper/actions/runs/52125084928)
+target and requires glibc 2.38 or later. The [macOS arm64](https://github.com/robot-head/vesper/actions/runs/52542894383)
+and [Windows x86-64](https://github.com/robot-head/vesper/actions/runs/52542898742)
 workflows link and test each executable on its host. The macOS executable
 targets macOS 26 or later and must remain unstripped to preserve its ad hoc
 signature.
