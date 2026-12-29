@@ -8,7 +8,8 @@ import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
 import { createRunner, formatMode } from '../tour-client.js';
 import { bindFormatting, formattedOffset } from '../editor-format.js';
-import { sameResult, traceProgram } from '../vesper-trace.js';
+import { extractDeclarations, sameResult, traceProgram } from '../vesper-trace.js';
+import { parseVesper } from '../vesper-parse.js';
 import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
 import { computeStructLayout } from '../layout-explorer.js';
 import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
@@ -852,19 +853,21 @@ test('interactive explorers cover hygienic macro stepping, SIMD lowering, memory
   assert(badges.some(b => b.label === 'Zero-Alloc (eff [])'));
 
   // 3. Static struct & wire byte-layout calculations + [T-CallProj] projection matrix
-  const aligned = computeStructLayout(
-    { name: 'P', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32' }] },
-    'struct P { a: u8, b: u64, c: u8, d: u32 }',
-  );
-  assert.equal(aligned.totalSize, 24);
-  assert(aligned.totalPadding > 0);
+  // The expected sizes are the ones `vesper doc --json` reports for these declarations.
+  const layoutSource = 'type Id = u32; struct Inner { x: u64, y: u64 } struct S { a: u8, b: u32, c: Inner, d: bool } '
+    + 'struct T { s: String, t: (u8, u64), w: u128, q: ChunkSeq[u8], n: S, r: [u64; 4], f: fn(u64) -> u64 } '
+    + 'enum E { A, B(u8, Inner), C(u64) } struct Holds { e: E, i: Id } struct Z {} struct Boxed { a: u64, b: Box[u64] }';
+  const layoutDecls = extractDeclarations(parseVesper(layoutSource));
+  const layoutOf = name => computeStructLayout(layoutDecls.structs.find(s => s.name === name), layoutSource, layoutDecls);
+  assert.deepEqual(layoutOf('S').fields.map(f => [f.offset, f.size]), [[0, 8], [8, 8], [16, 16], [32, 8]]);
+  assert.deepEqual(['Inner', 'S', 'T', 'Holds', 'Z'].map(name => layoutOf(name).totalSize), [16, 40, 144, 40, 8]);
+  assert.equal(layoutOf('Boxed').totalSize, null);
   const wireLayout = computeStructLayout(
     { name: 'W', mode: 'copy', tiled: null, fields: [{ name: 'a', ty: 'u8' }, { name: 'b', ty: 'u64be' }, { name: 'c', ty: 'u8' }, { name: 'd', ty: 'u32be' }] },
-    'wire copy struct W { a: u8, b: u64be, c: u8, d: u32be }',
+    'wire struct W { a: u8, b: u64be, c: u8, d: u32be }',
   );
   assert.equal(wireLayout.isWire, true);
   assert.equal(wireLayout.totalSize, 14);
-  assert.equal(wireLayout.totalPadding, 0);
 
   assert.equal(evaluateProjectionRule({ path: 'b.net.rx', pass: 'inout' }, { path: 'b.metrics.rx_packets', pass: 'inout' }, false).ok, true);
   assert.equal(evaluateProjectionRule({ path: 'b.net', pass: 'inout' }, { path: 'b.net.rx', pass: 'in' }, false).code, 'E0301');
