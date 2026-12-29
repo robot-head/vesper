@@ -2,7 +2,6 @@ use @vesper/ast::{Ast, PAT_CONSTRUCTOR, list_at, list_len, none, pat_at};
 use self::gate_diagnostic::{GateReason, reject_gate};
 use self::ghost::PAIR_WORDS;
 use self::index_binders::generic_name;
-use self::modal_graph::first_adt;
 use self::modal_projection::project_field;
 use self::modal_state::{Flow, Value, bind, plain, scoped_type, typed};
 use self::modal_types::mentions;
@@ -13,91 +12,69 @@ const PAT_WILD: u8 = 1;
 pub const PAT_BIND: u8 = 2;
 const PAT_TUPLE: u8 = 4;
 
-// The first declaration of this field, in module, variant and field
-// order. Start at the first possible owner, but keep looking for the
-// field in later declarations of a duplicate name.
-fn declared_field(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Option[(u32, u32)] {
-    for i in first_adt(in a, in g, owner)..a.adts.len() {
+pub fn field_value(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Value {
+    for i in 0..a.adts.len() {
         let adt = adt_node(in a, i);
-        if adt.name != owner {
-            continue;
-        }
-        for j in 0..list_len(in a, adt.variants) {
-            let v = variant_node(in a, list_at(in a, adt.variants, j));
-            for k in 0..list_len(in a, v.fields) {
-                let f = field_node(in a, list_at(in a, v.fields, k));
-                if f.name == field {
-                    return Option::Some((f.ty, adt.generics));
+        if adt.name == owner {
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    if f.name == field {
+                        let mut value = typed(in a, in g, f.ty);
+                        value.bits = value.bits | annotation(in a, f.ty);
+                        return value;
+                    }
                 }
             }
         }
     }
-    Option::None
+    plain(EXTERNAL)
 }
 
-fn annotated(in a: Ast, in g: ChunkSeq[u64], ty: u32) -> Value {
-    let mut value = typed(in a, in g, ty);
-    value.bits = value.bits | annotation(in a, ty);
-    value
-}
-
-pub fn field_value(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> Value {
-    match declared_field(in a, in g, owner, field) {
-        Option::Some((ty, _)) => annotated(in a, in g, ty),
-        Option::None => plain(EXTERNAL),
-    }
-}
-
-pub fn field_type(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> u32 {
-    match declared_field(in a, in g, owner, field) {
-        Option::Some((ty, _)) => ty,
-        Option::None => none(),
-    }
-}
-
-// A field that mentions a type parameter takes restrictions from the
-// argument, so it asks for no concrete crossing defaults of its own.
-pub fn record_field(in a: Ast, in g: ChunkSeq[u64], owner: u32, field: u32) -> (Value, bool) {
-    let Option::Some((ty, params)) = declared_field(in a, in g, owner, field) else {
-        return (plain(EXTERNAL), false);
-    };
-    let value = annotated(in a, in g, ty);
-    for i in 0..list_len(in a, params) {
-        if mentions(in a, ty, generic_name(in a, params, i)) {
-            return (value, true);
+// A field whose declared type mentions one of its type's parameters: like a
+// declaration hole (`field_facts`), its restrictions come from the argument,
+// so it asks for no concrete crossing defaults of its own.
+// The declared type of field `field` of ADT `owner`, or none.
+pub fn field_type(in a: Ast, owner: u32, field: u32) -> u32 {
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if adt.name == owner {
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    if f.name == field {
+                        return f.ty;
+                    }
+                }
+            }
         }
     }
-    (value, false)
+    none()
 }
 
-test {
-    use @vesper/ast::lower::lower_source;
-    use self::modal_graph::index_names;
-    use self::modes_4axis::symbol;
-
-    fn test_field_index_keeps_owner_and_variant_order() -> bool {
-        let a = lower_source(
-            in "struct First { val: bool } struct A { x: i64 } struct A[T] { val: T, x: u64 }"
-        )
-            .ast;
-        let mut graph = ChunkSeq::new[u64]();
-        graph.resize(a.adts.len(), 0);
-        let owner = symbol(in a, "A");
-        let x = symbol(in a, "x");
-        let val = symbol(in a, "val");
-        let first = field_type(in a, in graph, owner, x);
-        let later = field_type(in a, in graph, owner, val);
-        index_names(in a, inout graph);
-        let (resolved, generic) = record_field(in a, in graph, owner, val);
-        first != none()
-            && later != none()
-            && first != later
-            && field_type(in a, in graph, owner, x) == first
-            && field_type(in a, in graph, owner, val) == later
-            && field_type(in a, in graph, val, x) == none()
-            && resolved.ty == later
-            && generic
+pub fn generic_field(in a: Ast, owner: u32, field: u32) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        if adt.name == owner {
+            for j in 0..list_len(in a, adt.variants) {
+                let v = variant_node(in a, list_at(in a, adt.variants, j));
+                for k in 0..list_len(in a, v.fields) {
+                    let f = field_node(in a, list_at(in a, v.fields, k));
+                    if f.name == field {
+                        for g in 0..list_len(in a, adt.generics) {
+                            if mentions(in a, f.ty, generic_name(in a, adt.generics, g)) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
     }
+    false
 }
 
 // Whether pattern `id` throws away a part of what it matches: `_`, alone or
