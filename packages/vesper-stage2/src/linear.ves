@@ -279,6 +279,22 @@ pub enum LinearCode: _ {
     BorrowedPlace = 28,
 }
 
+// A pattern without a local debt is not necessarily a loan. A handler
+// clause can transfer its state to the continuation, for example.
+enum BindingKind: _ {
+    Untracked = 0,
+    Owned = 1,
+    BorrowedParameter = 2,
+}
+
+fn parameter_kind(pass: u8) -> u8 {
+    if pass == TyPass::Sink {
+        BindingKind::Owned
+    } else {
+        BindingKind::BorrowedParameter
+    }
+}
+
 copy struct Lb {
     name: u32,
     continuation: bool,
@@ -290,8 +306,7 @@ copy struct Lb {
     required: bool,
     region: bool,
     ty: u32,
-    // Whether a pattern over this binding binds owned values.
-    owned: bool,
+    kind: u8,
     // An element of the sequence a `for` loop reads, or part of one.
     lent: bool,
     state: u64,
@@ -573,7 +588,7 @@ fn binding(in lc: Lc, i: u64) -> Lb {
             required: false,
             region: false,
             ty: NONE32,
-            owned: false,
+            kind: BindingKind::Untracked,
             lent: false,
             state: Own::Unknown,
             fill: FILL_UNKNOWN,
@@ -701,7 +716,7 @@ fn walk_record_field(
     if b.strict_linear || (!take && b.state < Own::FirstSplit) {
         return false;
     }
-    if !b.owned && take {
+    if b.kind != BindingKind::Owned && take {
         report(inout lc, LinearCode::BorrowedField, b);
         return true;
     }
@@ -817,7 +832,8 @@ fn tracked_record(in c.{types, world}: Ctx, in lc.{handles}: Lc, ty: u32) -> boo
             || affine_declaration(in c, c.types.name(ty)))
 }
 
-fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u64) {
+fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, kind: u8, s0: u64, s1: u64) {
+    let owned = kind == BindingKind::Owned;
     let region = lc.region_active && ty != NONE32 && has_region(in c.types, c.world.k, ty);
     let strict_linear = strict_linear_resource(in c, inout lc, ty);
     let named_record = owned && tracked_record(in c, in lc, ty);
@@ -853,7 +869,7 @@ fn bind(in c: Ctx, inout lc: Lc, name: u32, ty: u32, owned: bool, s0: u64, s1: u
         required: mode == TyMode::Linear,
         region,
         ty,
-        owned,
+        kind,
         lent: false,
         state: Own::Live,
         fill: FILL_UNKNOWN,
@@ -877,7 +893,12 @@ fn bind_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64, owned: bool) {
     let p = a.pt(pid);
     if p.kind == Pat::Bind {
         let ty = c.world.expr_type(p.s0, p.s1);
-        bind(in c, inout lc, n32(p.a), ty, owned, p.s0, p.s1);
+        let kind = if owned {
+            BindingKind::Owned
+        } else {
+            BindingKind::Untracked
+        };
+        bind(in c, inout lc, n32(p.a), ty, kind, p.s0, p.s1);
     } else if p.kind == Pat::Tuple {
         for i in 0..p.n {
             bind_pattern(inout c, inout lc, in a, a.px(add(p.b, i)), owned);
@@ -1022,7 +1043,7 @@ fn use_name(in c: Ctx, inout lc: Lc, name: u32, moving: bool, e: Ex) {
         report(inout lc, LinearCode::ResumeEscape, b);
         return;
     }
-    if moving && b.tracked && !b.owned {
+    if moving && b.tracked && b.kind != BindingKind::Owned {
         b.s0 = e.s0;
         b.s1 = e.s1;
         let code = if b.lent {
@@ -1033,14 +1054,14 @@ fn use_name(in c: Ctx, inout lc: Lc, name: u32, moving: bool, e: Ex) {
         report(inout lc, code, b);
         return;
     }
-    if moving && b.strict_linear && !b.owned {
+    if moving && b.strict_linear && b.kind != BindingKind::Owned {
         report_stream_move(inout lc, e);
         return;
     }
     // A borrowed parameter has no local obligation to discharge. Only
     // resolve the instantiated record mode if the body tries to move it.
     if moving
-        && !b.owned
+        && b.kind == BindingKind::BorrowedParameter
         && tracked_record(in c, in lc, b.ty)
         && mode_of(in c.types, in c.names, in c.world, b.ty, in lc.bounds) != TyMode::Copy
     {
@@ -1081,7 +1102,9 @@ fn forget_name(inout lc: Lc, name: u32) {
         let b = binding(in lc, i);
         if b.continuation {
             report(inout lc, LinearCode::ResumeEscape, b);
-        } else if b.strict_linear || (b.owned && has_name(in lc.affine_spills.as_slice(), b.ty)) {
+        } else if b.strict_linear
+            || (b.kind == BindingKind::Owned && has_name(in lc.affine_spills.as_slice(), b.ty))
+        {
             report(inout lc, LinearCode::UnsafeStreamMove, b);
         } else if b.stream && b.state == Own::Moved {
             report(inout lc, LinearCode::MovedPlace, b);
@@ -1148,7 +1171,7 @@ fn generator_resource_live(in lc: Lc) -> bool {
     }
     for i in 0..lc.env.len() {
         let b = binding(in lc, i);
-        if b.owned && b.strict_linear && b.state != Own::Moved {
+        if b.kind == BindingKind::Owned && b.strict_linear && b.state != Own::Moved {
             return true;
         }
     }
@@ -1161,7 +1184,7 @@ fn check_stream_abort(in c.{types, names, world}: Ctx, inout lc: Lc, at: Ex) {
     // cannot abandon it, including types the usual linear pass ignores.
     for i in 0..lc.env.len() {
         let b = binding(in lc, i);
-        if b.owned
+        if b.kind == BindingKind::Owned
             && b.state != Own::Moved
             && b.ty != NONE32
             && mode_of(in c.types, in c.names, in c.world, b.ty, in lc.bounds) == TyMode::Linear
@@ -1921,7 +1944,7 @@ fn owned_value(in lc: Lc, in a: Ast, id: u64) -> bool {
         return true;
     }
     let i = find(in lc, root);
-    i == NONE64 || binding(in lc, i).owned
+    i == NONE64 || binding(in lc, i).kind == BindingKind::Owned
 }
 
 // The lent loop element that `id` names a part of, through fields and
@@ -2636,7 +2659,8 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             }
             if i != NONE64 && binding(in lc, i).state != Own::Unknown {
                 let old = binding(in lc, i);
-                if (!old.owned && (old.strict_linear || is_linear(in c, in lc, old.ty)))
+                if (old.kind != BindingKind::Owned
+                    && (old.strict_linear || is_linear(in c, in lc, old.ty)))
                     || (old.required && owed(in lc, old.state))
                 {
                     report(inout lc, LinearCode::Leaked, old);
@@ -2938,7 +2962,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let remainder_mark = lc.env.len();
         if remainder {
             let name = c.names.intern(in ITERATED_REMAINDER.as_bytes());
-            bind(in c, inout lc, name, iter_ty, true, iter.s0, iter.s1);
+            bind(in c, inout lc, name, iter_ty, BindingKind::Owned, iter.s0, iter.s1);
         }
         // Over a sequence, slice or array the loop keeps the elements
         // (manuscript, "Loops and early exits"): in a place, or in the
@@ -3138,7 +3162,7 @@ fn checked_generator_poll_handler(
         return Option::None;
     }
     let cursor = binding(in lc, find(in lc, n32(receiver.a)));
-    if !cursor.owned
+    if cursor.kind != BindingKind::Owned
         || cursor.state != Own::Live
         || cursor.ty == NONE32
         || !linear_generator_cursor(in c.names, in c.world, c.types.name(cursor.ty))
@@ -4419,7 +4443,7 @@ fn check_call_abort(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex, name:
     }
     for i in floor..lc.env.len() {
         let mut b = binding(in lc, i);
-        if b.owned
+        if b.kind == BindingKind::Owned
             && b.required
             && !b.continuation
             && owed(in lc, b.state)
@@ -4538,7 +4562,7 @@ fn track_capture(in c.{types, names, world}: Ctx, inout lc: Lc, source: Ex, ty: 
     let i = find(in lc, n32(source.a));
     if i != NONE64 {
         let mut b = binding(in lc, i);
-        if !b.owned {
+        if b.kind != BindingKind::Owned {
             report_stream_move(inout lc, source);
             return;
         }
@@ -6387,7 +6411,7 @@ fn check_fn(
     );
     for i in 0..func.param_count {
         let pm = a.param(add(func.param_start, i));
-        bind(in c, inout lc, pm.name, pm.ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
+        bind(in c, inout lc, pm.name, pm.ty, parameter_kind(pm.pass), pm.s0, pm.s1);
     }
     finish_body(inout c, inout lc, in a, func.body)
 }
@@ -6426,7 +6450,7 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
             }
             use_name(in c, inout lc, name, true, expr);
             captured.push(b);
-        } else if is_linear(in c, in lc, b.ty) && !b.owned {
+        } else if is_linear(in c, in lc, b.ty) && b.kind != BindingKind::Owned {
             report(inout lc, LinearCode::CaptureMode, b);
             return true;
         } else if b.tracked {
@@ -6456,8 +6480,8 @@ fn walk_owned_closure(inout c: Ctx, inout lc: Lc, in a: Ast, expr: Ex) -> bool {
     for i in 0..expr.n {
         let pm = a.param(add(expr.b, i));
         let param_ty = c.types.arg(ty, i);
-        let owned = c.types.param_pass(ty, i) == TyPass::Sink;
-        bind(in c, inout child, pm.name, param_ty, owned, pm.s0, pm.s1);
+        let kind = parameter_kind(c.types.param_pass(ty, i));
+        bind(in c, inout child, pm.name, param_ty, kind, pm.s0, pm.s1);
     }
     lc.fault = finish_body(inout c, inout child, in a, expr.c);
     true
@@ -6482,7 +6506,7 @@ fn check_propagating_closures(
             } else {
                 pm.ty
             };
-            bind(in c, inout lc, pm.name, param_ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
+            bind(in c, inout lc, pm.name, param_ty, parameter_kind(pm.pass), pm.s0, pm.s1);
         }
         let fault = finish_body(inout c, inout lc, in a, expr.c);
         if fault.code != LinearCode::None {
@@ -6573,7 +6597,7 @@ fn check_linear_handler(
             required: true,
             region: false,
             ty: NONE32,
-            owned: true,
+            kind: BindingKind::Owned,
             lent: false,
             state: Own::Live,
             fill: FILL_UNKNOWN,
@@ -6895,7 +6919,7 @@ pub fn check_generator_sequence_loans(
         lc.sequence_probe = true;
         for i in 0..func.param_count {
             let pm = a.param(add(func.param_start, i));
-            bind(in c, inout lc, pm.name, pm.ty, pm.pass == TyPass::Sink, pm.s0, pm.s1);
+            bind(in c, inout lc, pm.name, pm.ty, parameter_kind(pm.pass), pm.s0, pm.s1);
         }
         let fault = finish_body(inout c, inout lc, in a, func.body);
         if fault.code != LinearCode::None {
