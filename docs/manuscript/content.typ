@@ -2881,7 +2881,7 @@ Compilation lowers `.ves` modules through five deterministic stages targeting na
 + *Stage 4: IR Optimization and Equality Saturation (`packages/vesper-egraph`, `packages/vesper-ir-opt`, `packages/vesper-ir-inline`, `packages/vesper-bounds-hoist`).* Before backend lowering destroys source-level place structure, Stage 5B Lean extraction forks off validated `PlaceIr` (for pure functions) and CPS-translated HIR (`HandlerCPS`, for effectful handlers). On the code-emission path, Vesper's e-graph and IR optimization passes (`packages/vesper-egraph`, `vesper-ir-inline`, `vesper-ir-opt`, `vesper-bounds-hoist`) fuse tail-resumptive handlers, hoist proven loop bounds checks, and inline across modules. For integer expressions, `@vesper/optimize` checks an in-memory witness before installing an arithmetic rewrite (#link(<ch-9-5>)[Section 10.5]).
 + *Stage 5: Dual Native and Verification Backends (`packages/vesper-codegen-*`, `packages/vesper-cranelift-native`, `packages/vesper-native-backend`, `packages/vesper-verified-codegen`, `packages/vesper-lean-extract`).*
   - *Stage 5A (Native, Wasm, eBPF, and JIT Codegen):* Erases `@0` ghost bindings, clocks, and refinement predicates. The shipped self-hosted compiler (`//:vesper_shipped`, `@vesper/cli` and the `vesper-<tool>` toolchain binaries built through `@vesper/exe-builder`) lowers through `packages/vesper-codegen-*` and uses the pure-Vesper instruction selector and register allocator in `packages/vesper-cranelift-native` and `packages/vesper-native-backend` to emit ELF, Mach-O, and COFF objects for `x86_64` and `AArch64` directly without linking `vesper-cranelift-sys` (`packages/vesper-wasm-backend`, `packages/vesper-wit-component`, and `packages/vesper-ebpf-backend` cover `wasm32-wasip2` and Linux `eBPF`). For `x86_64`, `AArch64`, and `RV64`, `packages/vesper-verified-codegen` also emits machine code directly. #link(<ch-9-4>)[Section 10.4] shows how to check its output against the Lean machine models.
-  - *Stage 5B (Prophecy-Free Lean 4 Extraction):* `packages/vesper-lean-extract` translates pure `PlaceIr` functions and `HandlerCPS` effectful functions, keeping `@0` ghost witnesses and surface refinements intact, into pure state-passing Lean 4 definitions and kernel-audited `.olean` certificates (#link(<ch-8>)[Chapter 9]).
+  - *Stage 5B (Prophecy-Free Lean 4 Extraction):* `packages/vesper-lean-extract` translates pure `PlaceIr` functions and `HandlerCPS` effectful functions, keeping `@0` ghost witnesses, into pure state-passing Lean 4 definitions and kernel-audited `.olean` certificates (#link(<ch-8>)[Chapter 9]). The definitions leave out `requires`, `ensures` and refinement types.
 
 === 8.2 Self-Hosted Workspace and Rust-Exit Boundaries
 <ch-7-2>
@@ -2974,6 +2974,8 @@ Lowering needs enough type information to specialize each constructor and saved 
 Ownership and borrowing rules do not prove that a program computes the right answer. Storage engines, consensus state machines, cryptographic primitives, and hypervisor page mappers motivate Vesper's Lean 4 extractor. *Charon + Aeneas* and *Hax* take related paths; see #link("https://arxiv.org/abs/2605.30106")[A Rust-to-Lean Verification Pipeline with AI Provers] (CAV/AIMACS 2026), and #link("https://drops.dagstuhl.de/storage/00lipics/lipics-vol384-types2025/LIPIcs.TYPES.2025.2/LIPIcs.TYPES.2025.2.pdf")[Lean4Lean] (TYPES 2025) on kernel verification. This chapter separates model extraction, proof admission, and the remaining obligation to connect extracted models to source and native execution.
 
 The extractor (`packages/vesper-lean-extract`) translates a checked subset into Lean models. Lexical mutable borrows make a functional state-passing representation natural, though typing schemas alone do not prove that translation preserves source execution. The operational models and place bridges in Appendix A establish narrower correspondences; full compiler refinement remains open.
+
+An extracted model carries no source contract. `vesper check` proves `requires`, `ensures` and refinement types and erases them before extraction, and `vesper emit --emit lean` and `vesper verify --extract` warn on standard error when the source writes one. To state a contract in the model, write a predicate `ensures_f` beside the function `f`, with an optional `requires_f` for its precondition; each pair becomes a contract proposition that a theorem can prove (#link(<ch-8-4>)[Section 9.4]).
 
 A zero-`sorryAx` count does not prove validity: user axioms, opaque or unsafe definitions, compiler substitutions, and trusted native evaluation can bypass it. Sound admission requires fresh kernel replay, a transitive axiom allowlist, inspection of executable substitutions, expected theorem signatures, and justified satisfiable assumptions.
 
@@ -4108,6 +4110,8 @@ A parent that reads stdout to exhaustion before looking at stderr can stall if t
 
 A `cmd"..."` expression builds a `ProcCommand`. The frontend recognizes the adjacent tag and string (#link(<ch-2-2>)[Section 2.2]), splits the static text on unquoted whitespace and removes the single or double quotes used for grouping. Doubled braces `{{` and `}}` denote literal braces. Interpolations evaluate in source order. Their results are never scanned again for word boundaries.
 
+The expression works in a script that `vesper` runs, as in `vesper stamp.ves`. A package cannot use it: there, and under `vesper check` and `vesper build`, it is `E0142`.
+
 ```vesper
 cmd"git log -n {limit} --grep={query} -- *{paths}"
 ```
@@ -5045,7 +5049,7 @@ For a four-byte `u32` stride, a full four-element buffer at the tip of a 24-byte
 Koka and Lean 4 store an 8-byte reference count per object and branch on `rc == 1` at runtime. Vesper's `sink` mode establishes uniqueness at compile time, so Stage 4 (`packages/vesper-egraph`) rewrites matched unpack-and-construct pairs into direct in-place field writes with *0-byte headers and 0 runtime branches*:
 
 ```
-enum Color { Red, Black }
+copy enum Color { Red, Black }
 
 affine struct RbNode[K, V] {
     color: Color,
@@ -5120,16 +5124,17 @@ tiled(16) copy struct LogOffsetEntry {
     cold compression_codec: u8,
 }
 
-fn count_matching_crc[P: IsaProfile](
+// A tile holds 16 `u32` lanes, which is one AVX-512 register.
+fn count_matching_crc(
     in index.{batch_crc}: TiledSeq[LogOffsetEntry],
     target_crc: u32,
-) -> u64 eff [Isa[P]] {
+) -> u64 eff [Isa[Avx512]] {
     let mut hits: u64 = 0;
     for tile_idx in 0..index.tile_count() {
-        let valid   = index.tile_active_mask[P, batch_crc](tile_idx); // Masks padded tail lanes!
-        let crc_vec = index.load_tile_vec[P, batch_crc](tile_idx);
-        let mask    = crc_vec.simd_eq(VVec::splat[P, u32](target_crc)).and(valid);
-        hits = hits.wrapping_add(mask.count_ones() as u64);
+        let valid   = index.tile_active_mask[Avx512, batch_crc](tile_idx); // Masks padded tail lanes!
+        let crc_vec = index.load_tile_vec[Avx512, batch_crc](tile_idx);
+        let mask    = crc_vec.simd_eq(VVec::splat[Avx512, u32](target_crc)).and(valid);
+        hits = wrapping_add(hits, mask.count_ones() :> u64);
     }
     hits
 }
@@ -5138,7 +5143,7 @@ fn count_matching_crc[P: IsaProfile](
 The standard zero-GC collection and runtime library suite (`@vesper-std/*`) builds on these layout primitives:
 
 - *`FlatTable[K, V]` (Safe SIMD SwissTable):* Probes 16-byte `h2` control groups in 1–2 instructions via `Isa[Baseline128]` without `unsafe`, and exposes `get_disjoint_mut` for multi-key `inout` projection.
-- *`CacheBTree[K, V, B = 16]` (SIMD-Searched Cache-Line B+Tree):* Runs branchless SIMD rank search over 16-key cache-aligned nodes using `u32` slab-relative indices (50% smaller node pointers, `memcpy`-relocatable without `Pin`).
+- *`CacheBTree[K, V]` (SIMD-Searched Cache-Line B+Tree):* Runs branchless SIMD rank search over 16-key cache-aligned nodes using `u32` slab-relative indices (50% smaller node pointers, `memcpy`-relocatable without `Pin`).
 - *`ChunkSeq[T]` and `SeqSnap[T]` (Mode-Specialized Transient Chunked Sequence):* Combines an ephemeral double-ended sequence (`ChunkSeq[T]`) with a persistent snapshot (`SeqSnap[T]`) over a shared multi-arity chunked tree (#link("https://doi.org/10.1145/3828706")[Charguéraud and Pottier, _Sek_]), parameterized by `LEAF_CHUNK_CAP` ($K_0 = 128$), `NODE_CHUNK_CAP` ($K = 16$), and exact-array compact threshold `SHORT_SEQ_LIMIT` ($T = 32$). An ephemeral `ChunkSeq[T]` unboxes four uniquely owned raw circular supports (`front`, `ifront`, `iback`, `back`) around a weight-indexed persistent middle sequence whose adjacent middle chunks satisfy the density invariant $n_i + n_(i+1) > K$, yielding $O(log_K N)$ amortized `push`/`pop` at either end, $O(K log_K n + log_K^2 n)$ balanced three-way `split` and `concat` for fork-join `Pulse::scope` reductions (`par_map`, `par_filter`, `par_reduce`), and $(1 + 6 / (K_0 - 1)) n$ (`1.05n`) words of leaf storage when built without concatenation. Calling `freeze(sink seq)` mints a fresh 64-bit tree ownership ID in $O(1)$ time (for $n > T$), turning shared supports immutable; each shared support carries one 32-bit chunk-level reference count so discarded path-copied subtrees reclaim immediately without waiting for full container drop. Monotonic in-place tail pushes into an aligned shared persistent support execute only when `SeqSnap[T]` holds mode `uncontended`; crossing a snapshot to `contended` across fibers statically disables in-place shared-support writes in favor of fresh chunk allocation, eliminating concurrent monotonic-push data races without atomic write barriers on sequential paths.
   - *Current core (built in):* `ChunkSeq[T]` is today one growable buffer behind a one-word handle (`new`, `with_capacity`, `push`, `pop`, `len`, `get`, `set`, `try_get`, `try_set`, `clear`, `truncate`, `reserve`, `extend` (also spelled `extend_from_slice`), `as_slice`, `as_slice_mut`, and the block operations below) whose capacity doubles. `s.reserve(n)` makes room for at least `n` more elements and is a capacity hint only: it changes no element or length, raises nothing, and, like any growth, exits an executable with status 71 only when the allocation cannot be satisfied. The chunked tree and `O(1)` freeze are library work over it: `@vesper-std/collections::sek` has `Sek[T]`, the ephemeral double-ended sequence, `SeqSnap[T]`, its snapshot, and `LocalSnap[T]`, a snapshot on one thread that appends in place through an `AppendBuffer` (#link(<ch-14-4-append-buffer>)[Section 14.4]), for `copy` elements. Its mode is the element mode joined with `affine`, so a `ChunkSeq` of `linear` elements is consumed by `ChunkSeq::finish`. A raising `finish` would drop `linear` elements, so on a sequence of them the call is accepted only where the sequence is known to be drained, and is `E0402` elsewhere: a new sequence, one popped to its `None` arm (also through a loop that leaves by that arm), the `then` branch of `s.is_empty()` or `s.len() == 0`, or one whose pushes have all been popped. A sequence received from a caller is not known to be drained until it is popped to `None`. `get`, `set`, `s[i]` and `finish` of a sequence of non-`linear` elements raise `Fail[RuntimeError]` `IndexOutOfBounds`; `try_get` and `try_set` are total, which code holding an `inout` loan uses because no abortable effect may cross a live `inout` loan. `ChunkSeq::new()` is pure. `with_capacity`, `push`, `reserve`, `resize` and the `extend` family are heap growth (#link(<ch-12-1>)[Section 13.1]) even if the current capacity suffices. So are `Box::new`, `Atomic::new`, `Shared::new`, `AppendBuffer::with_capacity`, a hole block (`open_hole`, `try_open_hole`), and operations that can grow a `String` or `TiledSeq`. Native code frees a sequence or string that its function owns (a `let` binding or by-value parameter that was not moved out) when the binding is bound or assigned again and on every exit of the function, including `return` from a handled block and a `Fail` exit; `ChunkSeq::finish` frees the drained sequence. Before releasing or overwriting an owned buffer, drop each live affine element once in reverse index order, starting at `len - 1` for a nonempty sequence and ending at zero. Empty or drained buffers have no live elements.
   - *`Slice[T]`:* A borrowed view `s[a..b]` (or `s.as_slice()`) of a `ChunkSeq` or another slice, with `len`, `s[i]`, `get`, `set`, `try_get` and `try_set`. Slices are second class: a `Slice` appears only as the whole type of an `in` or `inout` parameter (`E1520`), and a view is written only as such an argument, as the receiver of a reading `Slice` method (`b[a..c].find_byte(x)`), or as the initializer of a bound view (`E1521`). A view is therefore never a type argument or a component of another type (`ChunkSeq[Slice[u8]]`, `Option[Slice[u8]]`, `Box[Slice[u8]]`, a tuple, an array or a generic struct holding a view, or the `E` of `Fail[E]`), which would store it (`E1520`). A type parameter may be instantiated with `Slice[T]` only when every value of that type the generic function takes, returns or raises is a whole `in` parameter, of the function itself or of a function value passed to it; it may then not be the type of a `sink` or `inout` parameter, the result or an effect argument, or part of one. Two `inout` views of one sequence in one call must be disjoint by construction: the upper bound of one is syntactically the lower bound of the other, or known facts order them (`E0301`). An interval outside its sequence is a run-time fault, not `Fail`: executables exit with status 71. At a direct call to a source function, standalone Stage 2 accepts a local `ChunkSeq[T]` place as a shared `in Slice[T]` argument. The conversion preserves the element type and borrows the whole sequence. An exclusive argument for the same place or an enclosing place conflicts with that loan, while separate fields can be passed together.
@@ -5158,26 +5163,76 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`SlotArena[r, V]` and `RegionRef[r, T]` (Capability-Branded Graph Handles):* Generational `NodeId[r]` keys branded by region `r` prevent cross-arena index bugs at compile time, and `RegionRef[r, T]` supports cyclic graphs (CFGs, intrusive LRU caches) mediated via `inout r`.
 
 ```
-// Zero-heap-fragmentation log compaction using a 256 KiB lexical Region scratchpad (`Alloc` not used!)
-fn compact_log_segment[P: IsaProfile](
-    inout out_frame: ByteSlice,
-    in raw_segment: ByteSlice,
-) -> Result[u32, CompactError] eff [Isa[P], Fail[CompactError]] {
-    Region::scoped(256.kib(), |cap scratch| eff [scratch: Region, Isa[P], Fail[CompactError]] {
-        let mut latest_by_key = FlatTable::with_region[u64, LogOffsetEntry](in scratch, 4096);
-        let mut entries       = TiledSeq::with_region[LogOffsetEntry](in scratch, 4096);
+// Log compaction keeps the last batch of each producer (`Alloc` not used!). `LogOffsetEntry` is the tiled
+// struct above. `kept` receives one base offset for each producer, in the order the producers first appear,
+// as far as it has room. The result is the number of producers.
+wire struct BatchHeader {
+    base_offset: u64be,
+    byte_len: u32be,
+    crc: u32be,
+    producer_id: u64be,
+}
 
-        // Nested 64 KiB batch arena resets automatically on each iteration AND on `?` unwind,
-        // avoiding an owned linear `Watermark` live across fallible `decode_and_dedup_batch(...)` (`E0402`):
-        for batch_hdr in raw_segment.iter_wire_headers[KafkaBatchWireHeader]()? {
-            let summary = Region::scoped(65_536, |cap batch_tmp| {
-                decode_and_dedup_batch(in batch_tmp, inout latest_by_key, in batch_hdr)
-            })?;
-            entries.push(summary);
+enum CompactError {
+    ShortBatch,
+}
+
+const HEADER_BYTES: u64 = 24;
+
+fn read_entry(in rest: Slice[u8]) -> LogOffsetEntry eff [Fail[CompactError]] {
+    match rest.view_wire[BatchHeader]() {
+        Result::Ok(header) => LogOffsetEntry {
+            base_offset: header.base_offset,
+            batch_crc: header.crc,
+            byte_len: header.byte_len,
+            producer_id: header.producer_id,
+            compression_codec: 0,
+        },
+        Result::Err(_) => Fail::raise(CompactError::ShortBatch),
+    }
+}
+
+fn compact_log_segment(
+    in raw_segment: Slice[u8],
+    inout kept: Slice[u64],
+) -> u64 eff [Fail[CompactError]] {
+    region scratch(cap = 262_144) {
+        let mut latest = scratch.seq[LogOffsetEntry]();
+        let mut at: u64 = 0;
+        while at < raw_segment.len() {
+            let entry = read_entry(in raw_segment[at..raw_segment.len()]);
+            let next = at +% HEADER_BYTES +% (entry.byte_len :> u64);
+            if next > raw_segment.len() {
+                Fail::raise(CompactError::ShortBatch)
+            }
+            // The batch arena is released on every exit from this block, a failure included.
+            region batch_tmp(cap = 65_536) {
+                let mut working = batch_tmp.seq[u8]();
+                working.extend(in raw_segment[at..next]);
+            }
+            let mut slot: u64 = 0;
+            while slot < latest.len() {
+                match latest.try_get(slot) {
+                    Option::Some(seen) => if seen.producer_id == entry.producer_id { break; },
+                    Option::None => {},
+                }
+                slot = slot +% 1;
+            }
+            if slot == latest.len() {
+                latest.push(entry);
+            } else {
+                let _ = latest.try_set(slot, entry);
+            }
+            at = next;
         }
-
-        flush_compacted_tiles[P](inout out_frame, in entries)
-    })
+        for i in 0..latest.len() {
+            match latest.try_get(i) {
+                Option::Some(survivor) => { let _ = kept.try_set(i, survivor.base_offset); },
+                Option::None => {},
+            }
+        }
+        latest.len()
+    }
 }
 ```
 
@@ -5240,7 +5295,7 @@ fn scan_record_delimiters[P: IsaProfile](
     let needle = VVec::splat[P, u8](delim);
     let mut matches_count: u64 = 0;
     let mut xor_acc = VVec::splat[P, u8](0);
-    let mut idx: usize = 0;
+    let mut idx: u64 = 0;
     let len = data.len();
 
     while idx != len {
@@ -5248,10 +5303,10 @@ fn scan_record_delimiters[P: IsaProfile](
         let chunk = VVec::load_masked(in data, idx, mask, 0);
 
         let eq_mask = chunk.simd_eq(needle).and(mask);
-        matches_count = matches_count.wrapping_add(eq_mask.count_ones() as u64);
+        matches_count = wrapping_add(matches_count, eq_mask.count_ones() :> u64);
         xor_acc = xor_acc.bit_xor(chunk); // inactive lanes zeroed by load_masked
 
-        idx = idx.wrapping_add(P::lanes[u8](mask));
+        idx = wrapping_add(idx, P::lanes[u8](mask));
     }
 
     (matches_count, xor_acc.reduce_xor())
