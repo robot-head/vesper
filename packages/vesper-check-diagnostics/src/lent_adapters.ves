@@ -77,20 +77,20 @@ struct Literal {
     lent: ChunkSeq[u32],
 }
 
-fn word(in words: ChunkSeq[u32], i: u64) -> u32 {
+fn word(in words: Slice[u32], i: u64) -> u32 {
     words.try_get(i).unwrap_or(none())
 }
 
 fn holds(in words: ChunkSeq[u32], value: u32) -> bool {
     for i in 0..words.len() {
-        if word(in words, i) == value {
+        if word(in words.as_slice(), i) == value {
             return true;
         }
     }
     false
 }
 
-fn set_expr(inout a: Ast, id: u32, node: ExprNode) {
+fn set_expr(inout a.{exprs}: Ast, id: u32, node: ExprNode) {
     let stored = a.exprs.set(idx_from_raw[ExprNode](id), node);
 }
 
@@ -343,7 +343,7 @@ fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Optio
         literal.lent.push(if held { given.a } else { none() });
     }
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             return Option::Some(literal);
         }
     }
@@ -372,12 +372,15 @@ fn kept_types(
         return Option::None;
     }
     for i in 0..literal.names.len() {
-        let declared = word(in literal.types, i);
+        let declared = word(in literal.types.as_slice(), i);
         let position = parameter_position(in a, adt, declared);
         let mut ty = none();
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             if annotated {
-                let callback = param_at(in a, callback_param(in a, f, word(in literal.lent, i)));
+                let callback = param_at(
+                    in a,
+                    callback_param(in a, f, word(in literal.lent.as_slice(), i)),
+                );
                 let argument = list_at(in a, written.b, position.unwrap_or(0));
                 if !ast_types_equal(in a, argument, callback.ty) {
                     return Option::None;
@@ -441,13 +444,13 @@ fn assigned(in a: Ast, place: u32) -> bool {
 // so `w.f(..)` would be the method.
 fn method_named(in a: Ast, adt: AdtNode, in literal: Literal) -> bool {
     for i in 0..literal.names.len() {
-        if word(in literal.lent, i) == none() {
+        if word(in literal.lent.as_slice(), i) == none() {
             continue;
         }
         let mut text = String::new();
         text.push_str(in name_text(in a, adt.name).as_str());
         text.push_str(in "::");
-        text.push_str(in name_text(in a, word(in literal.names, i)).as_str());
+        text.push_str(in name_text(in a, word(in literal.names.as_slice(), i)).as_str());
         if let Option::Some(method) = a.names.lookup(in text.as_str()) {
             for k in 0..a.fns.len() {
                 if let Option::Some(f) = a.fns.at(k) {
@@ -469,9 +472,96 @@ fn field_binding(inout a: Ast, adapter: u32, field: u32) -> u32 {
     a.names.intern(in text.as_str()).id()
 }
 
+// Every expression that can be a name during adaptation. A field can
+// become a name, and each rewrite keeps the original expression's span.
+struct UseSites {
+    scanned: bool,
+    ids: ChunkSeq[u32],
+    latest_start: ChunkSeq[u32],
+    earliest_end: ChunkSeq[u32],
+}
+
+fn empty_uses() -> UseSites {
+    UseSites {
+        scanned: false,
+        ids: ChunkSeq::new[u32](),
+        latest_start: ChunkSeq::new[u32](),
+        earliest_end: ChunkSeq::new[u32](),
+    }
+}
+
+// Keep expression order even for spans out of source order. A prefix
+// maximum and suffix minimum let a query skip only proven misses.
+fn index_uses(in a: Ast, inout uses.{earliest_end, ids, latest_start}: UseSites) {
+    let mut latest: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let id = wrapping_u32(i);
+        let Option::Some(node) = a.exprs.at(i) else {
+            continue;
+        };
+        if node.kind == EX_NAME || node.kind == EX_FIELD {
+            if node.start > latest {
+                latest = node.start;
+            }
+            uses.ids.push(id);
+            uses.latest_start.push(latest);
+            uses.earliest_end.push(node.end);
+        }
+    }
+    let mut earliest = none();
+    for offset in 0..uses.ids.len() {
+        let i = uses.ids.len() -% 1 -% offset;
+        let end = word(in uses.earliest_end.as_slice(), i);
+        if end < earliest {
+            earliest = end;
+        }
+        let _ = uses.earliest_end.try_set(i, earliest);
+    }
+}
+
+fn first_use(in starts: Slice[u32], start: u32) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = starts.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        if word(in starts, middle) < start {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_uses_include_rewritten_fields_in_expression_order() -> bool {
+        let a = lower_source(in "fn f() { a.b; c; } fn g() { d; }").ast;
+        let mut uses = empty_uses();
+        index_uses(in a, inout uses);
+        if uses.ids.len() != 4 {
+            return false;
+        }
+        let field = expr_at(in a, word(in uses.ids.as_slice(), 1));
+        let last = expr_at(in a, word(in uses.ids.as_slice(), 3));
+        field.kind == EX_FIELD
+            && first_use(in uses.latest_start.as_slice(), field.start) == 0
+            && first_use(in uses.latest_start.as_slice(), last.start) == 3
+            && first_use(in uses.latest_start.as_slice(), last.end) == 4
+            && word(in uses.earliest_end.as_slice(), 1) == field.end
+    }
+}
+
 // Rewrites the `let` statement `stmt` of `f`, when it binds an adapter.
 // Returns whether it did; a use that lets the callback leave is a finding.
-fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> bool {
+fn adapt(
+    inout a: Ast,
+    f: FnNode,
+    id: u32,
+    inout findings: ChunkSeq[u64],
+    inout uses: UseSites,
+) -> bool {
     let stmt = stmt_at(in a, id);
     let pat = pat_at(in a, stmt.pat);
     let value = expr_at(in a, stmt.value);
@@ -503,9 +593,31 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
     let mut reads = ChunkSeq::new[u32]();
     let mut fields = ChunkSeq::new[u32]();
     let before = findings.len();
-    for i in 0..a.exprs.len() {
-        let use_id = wrapping_u32(i);
-        let node = expr_at(in a, use_id);
+    // The first adapter only needs a scan. Build the index when another
+    // adapter needs the same walk, after any rewrites by the first one.
+    let indexed = uses.scanned;
+    if indexed && uses.ids.is_empty() {
+        index_uses(in a, inout uses);
+    }
+    uses.scanned = true;
+    let first = first_use(in uses.latest_start.as_slice(), value.end);
+    let limit = if indexed {
+        uses.ids.len()
+    } else {
+        a.exprs.len()
+    };
+    for i in first..limit {
+        let use_id = if indexed {
+            if word(in uses.earliest_end.as_slice(), i) > scope.end {
+                break;
+            }
+            word(in uses.ids.as_slice(), i)
+        } else {
+            wrapping_u32(i)
+        };
+        let Option::Some(node) = a.exprs.at(widen_u64(use_id)) else {
+            continue;
+        };
         if node.kind != EX_NAME
             || node.a != adapter
             || node.start < value.end
@@ -518,7 +630,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         if read != none() {
             let field = expr_at(in a, read).b;
             for k in 0..literal.names.len() {
-                if word(in literal.names, k) == field {
+                if word(in literal.names.as_slice(), k) == field {
                     position = wrapping_u32(k);
                 }
             }
@@ -526,7 +638,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         let mut leaves = position == none();
         let mut held = none();
         if !leaves {
-            held = word(in literal.lent, widen_u64(position));
+            held = word(in literal.lent.as_slice(), widen_u64(position));
             leaves = held != none() && assigned(in a, read);
         }
         if leaves {
@@ -534,8 +646,8 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             findings.push(widen_u64(node.end));
             findings.push(widen_u64(adapter));
             for k in 0..literal.lent.len() {
-                if word(in literal.lent, k) != none() {
-                    findings.push(widen_u64(word(in literal.lent, k)));
+                if word(in literal.lent.as_slice(), k) != none() {
+                    findings.push(widen_u64(word(in literal.lent.as_slice(), k)));
                     break;
                 }
             }
@@ -548,12 +660,12 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         return false;
     }
     for i in 0..reads.len() {
-        let read = word(in reads, i);
-        let position = widen_u64(word(in fields, i));
+        let read = word(in reads.as_slice(), i);
+        let position = widen_u64(word(in fields.as_slice(), i));
         let place = expr_at(in a, read);
-        let mut name = word(in literal.lent, position);
+        let mut name = word(in literal.lent.as_slice(), position);
         if name == none() {
-            name = field_binding(inout a, adapter, word(in literal.names, position));
+            name = field_binding(inout a, adapter, word(in literal.names.as_slice(), position));
         }
         let mut named = expr_at(in a, place.a);
         named.a = name;
@@ -570,12 +682,12 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             continue;
         }
         for i in 0..literal.names.len() {
-            if word(in literal.lent, i) != none() {
+            if word(in literal.lent.as_slice(), i) != none() {
                 continue;
             }
-            let given = word(in literal.values, i);
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
-            let name = field_binding(inout a, adapter, word(in literal.names, i));
+            let name = field_binding(inout a, adapter, word(in literal.names.as_slice(), i));
             let bound = a.pats.alloc(PatNode {
                 kind: PAT_BIND,
                 start: at.start,
@@ -590,7 +702,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
                     StmtNode {
                         kind: STMT_LET,
                         pat: bound,
-                        ty: word(in types, i),
+                        ty: word(in types.as_slice(), i),
                         value: given,
                         mutable: stmt.mutable,
                     },
@@ -600,15 +712,15 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         }
     }
     for i in 0..kept.len() {
-        a.list_word(word(in kept, i));
+        a.list_word(word(in kept.as_slice(), i));
     }
     let mut body = scope;
     body.a = a.finish_list(mark);
     set_expr(inout a, block, body);
     // Nothing reads the literal or the callbacks it held any more.
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
-            let given = word(in literal.values, i);
+        if word(in literal.lent.as_slice(), i) != none() {
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
             set_expr(inout a, given, unit(at));
         }
@@ -640,6 +752,7 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
     let mut module = ast_clone_in_heap(in a);
     let mut findings = ChunkSeq::new[u64]();
     let mut changed = false;
+    let mut uses = empty_uses();
     for k in 0..a.fns.len() {
         let f = match a.fns.at(k) {
             Option::Some(found) => found,
@@ -657,7 +770,7 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
         // In statement order, so an adapter over another adapter's callback
         // follows it.
         for i in 0..a.stmts.len() {
-            if adapt(inout module, f, wrapping_u32(i), inout findings) {
+            if adapt(inout module, f, wrapping_u32(i), inout findings, inout uses) {
                 changed = true;
             }
         }
