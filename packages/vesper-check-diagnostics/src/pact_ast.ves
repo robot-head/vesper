@@ -15,6 +15,7 @@
 // module answers `None`, which declines it as before.
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::{Interner, interner_new};
 use @vesper/ast::{
     AdtNode,
     ArgNode,
@@ -1624,6 +1625,88 @@ test {
             return false;
         };
         bounded_conformance_of(in a, in name) == 1
+    }
+}
+
+// A mono plan asks for the conformance of every function. Symbol IDs
+// here belong to this table, since plan names can come from another AST.
+pub struct MethodOwners {
+    names: Interner,
+    owners: ChunkSeq[u32],
+}
+
+impl MethodOwners {
+    pub fn lookup(in self, in name: Str) -> u32 {
+        if self.owners.is_empty() {
+            return none();
+        }
+        match self.names.lookup(in name) {
+            Option::Some(id) => u32_at(in self.owners, w(id.id())),
+            Option::None => none(),
+        }
+    }
+}
+
+fn index_bounded_methods(in a: Ast, inout table: MethodOwners) {
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](u32_at(in a.m_items, i)),
+            ItemNode { kind: 0, node: 0 },
+        );
+        if item.kind != ITEM_CONFORMANCE {
+            continue;
+        }
+        let c = conf_at(in a, item.node);
+        if list_len(in a, c.generics) == 0 {
+            continue;
+        }
+        let r = trait_ref_node_at(in a, c.trait_ref);
+        for j in 0..list_len(in a, c.methods) {
+            let method = fn_at(in a, list_at(in a, c.methods, j));
+            if let Option::Some(text) = conformance_function_name(in a, c, r.name, method.name) {
+                let key = table.names.intern(in text.as_str());
+                // Preserve the first match in module order.
+                if w(key.id()) == table.owners.len() {
+                    table.owners.push(item.node);
+                }
+            }
+        }
+    }
+}
+
+pub fn method_owners(in a: Ast) -> MethodOwners {
+    let mut table = MethodOwners { names: interner_new(), owners: ChunkSeq::new[u32]() };
+    for i in 0..a.confs.len() {
+        let Option::Some(c) = a.confs.at(i) else {
+            continue;
+        };
+        if list_len(in a, c.generics) == 0 {
+            continue;
+        }
+        // Share the same default arguments and model brands as
+        // bounded_conformance_of. Keep the caller's AST unmodified.
+        if a.generic_defaults.is_empty() {
+            index_bounded_methods(in a, inout table);
+        } else {
+            let mut scratch = ast_clone_in_heap(in a);
+            saturate_trait_defaults(inout scratch);
+            index_bounded_methods(in scratch, inout table);
+        }
+        break;
+    }
+    table
+}
+
+test {
+    fn test_method_owners_keep_first_generic_conformance() -> bool {
+        let a = lower_source(
+            in "trait Read { fn get(in self) -> u64; } struct Boxed[T] { value: T } impl[T] Read for Boxed[T] { fn get(in self) -> u64 { 0 } } impl[T] Read for Boxed[T] { fn get(in self) -> u64 { 1 } }",
+        )
+            .ast;
+        let table = method_owners(in a);
+        table.lookup(in "impl$Read.Boxed-0-T-2$get") == 0
+            && table.lookup(in "get") == none()
+            && table.lookup(in "model$Read$get") == none()
     }
 }
 
