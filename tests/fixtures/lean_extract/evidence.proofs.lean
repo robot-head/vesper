@@ -107,6 +107,138 @@ theorem lexical_unwind {env : List Slot} {q : Query} {bank : View}
   · rw [trace_exact, a.route, Option.bind_some, held, Option.map_some,
         UInt64.toNat_ofNat_of_lt' small]
 
+/-! ## Checking an entire allocation at a park
+
+Resolve a query against the installation vector and follow its unwind
+route back to the live machine. Check the word there against the selected
+installation. Compare *locations* separately so equal words cannot hide
+an alias. Register numbers in a row index the general-register vector. -/
+
+namespace Checked
+
+def address (abi : TargetABI) : Location → Option Location
+  | .reg i => ((calleeSaved abi)[i]?).map Location.reg
+  | .spill a => some (.spill a)
+
+def physical (abi : TargetABI) (top sp : Nat) (rows : List Row)
+    (e : AllocationEntry) : Option Location :=
+  (trace top sp rows e.location).bind (address abi)
+
+def matchesEntry (env : List Slot) (bank : View) (top sp : Nat)
+    (rows : List Row) (e : AllocationEntry) : Bool :=
+  match load env.reverse (depth e.query (env.map Slot.site)) with
+  | none => false
+  | some slot =>
+    ((trace top sp rows e.location).bind bank).map UInt64.toNat == some slot.identity
+
+theorem matches_exact (env : List Slot) (bank : View) (top sp : Nat)
+    (rows : List Row) (e : AllocationEntry) :
+    matchesEntry env bank top sp rows e = true ↔
+      selected env e.query (unwind top sp bank rows e.location) := by
+  rw [matchesEntry, lexical_load, selected, trace_exact]
+  cases dispatch e.query env <;> simp
+
+/-- Every successful read names a callee-saved register of this ABI or a
+complete aligned word apart from the switch's publication cell. -/
+theorem read_location (abi : TargetABI) (top sp cell : Nat)
+    (regs : List UInt64) (mem : Nat → UInt64)
+    (size : regs.length = (calleeSaved abi).length)
+    (l : Location) (w : UInt64) (found : view sp top cell regs mem l = some w) :
+    ∃ actual, address abi l = some actual ∧ inCalleeSavedOrSpill abi actual := by
+  cases l with
+  | reg i =>
+    have bound : i < regs.length := List.getElem?_eq_some_iff.mp found |>.choose
+    have fits : i < (calleeSaved abi).length := size ▸ bound
+    exact ⟨.reg ((calleeSaved abi)[i]), by simp [address, fits], List.getElem_mem fits⟩
+  | spill a =>
+    simp only [view] at found
+    split at found
+    · rename_i read
+      simp only [readable, Bool.and_eq_true, beq_iff_eq] at read
+      exact ⟨.spill a, rfl, read.2⟩
+    · contradiction
+
+def accepts (abi : TargetABI) (env : List Slot) (bank : View) (top sp : Nat)
+    (rows : List Row) (entries : List AllocationEntry) : Bool :=
+  entries.all (matchesEntry env bank top sp rows) &&
+    decide (entries.filterMap (physical abi top sp rows)).Nodup
+
+def Correct (abi : TargetABI) (env : List Slot) (bank : View) (top sp : Nat)
+    (rows : List Row) (entries : List AllocationEntry) : Prop :=
+  (∀ e ∈ entries,
+    selected env e.query (unwind top sp bank rows e.location) ∧
+    ∃ actual, physical abi top sp rows e = some actual ∧ inCalleeSavedOrSpill abi actual) ∧
+  NonAliasing (entries.filterMap (physical abi top sp rows))
+
+theorem apart (abi : TargetABI) {ls : List Location}
+    (valid : ∀ l ∈ ls, inCalleeSavedOrSpill abi l)
+    (unique : ls.Nodup) : NonAliasing ls := by
+  induction ls with
+  | nil => exact .nil
+  | cons l rest ih =>
+    obtain ⟨fresh, tail⟩ := List.nodup_cons.mp unique
+    refine List.Pairwise.cons ?_ (ih (fun a h => valid a (List.mem_cons_of_mem _ h)) tail)
+    intro r mem
+    have ne : l ≠ r := fun eq => fresh (eq ▸ mem)
+    have left := valid l (List.mem_cons_self ..)
+    have right := valid r (List.mem_cons_of_mem _ mem)
+    cases l <;> cases r
+    · exact fun eq => ne (congrArg Location.reg eq)
+    · trivial
+    · trivial
+    · exact aligned_distinct_spills_disjoint left right (fun eq => ne (congrArg Location.spill eq))
+
+theorem accepts_exact (abi : TargetABI) (env : List Slot) (top sp cell : Nat)
+    (regs : List UInt64) (mem : Nat → UInt64)
+    (size : regs.length = (calleeSaved abi).length)
+    (rows : List Row) (entries : List AllocationEntry) :
+    accepts abi env (view sp top cell regs mem) top sp rows entries = true ↔
+      Correct abi env (view sp top cell regs mem) top sp rows entries := by
+  rw [accepts, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  simp only [matches_exact]
+  constructor
+  · rintro ⟨good, unique⟩
+    have available (e : AllocationEntry) (he : e ∈ entries) :
+        ∃ actual, physical abi top sp rows e = some actual ∧ inCalleeSavedOrSpill abi actual := by
+      obtain ⟨slot, _, held⟩ := good e he
+      rw [trace_exact] at held
+      unfold physical
+      cases route : trace top sp rows e.location with
+      | none => simp [route] at held
+      | some l =>
+        rw [route, Option.bind_some] at held
+        cases read : view sp top cell regs mem l with
+        | none => simp [read] at held
+        | some w => exact read_location abi top sp cell regs mem size l w read
+    refine ⟨fun e he => ⟨good e he, available e he⟩, apart abi ?_ unique⟩
+    intro l inside
+    obtain ⟨e, he, atLoc⟩ := List.mem_filterMap.mp inside
+    obtain ⟨a, ha, valid⟩ := available e he
+    rwa [Option.some.inj (atLoc.symm.trans ha)]
+  · rintro ⟨good, free⟩
+    exact ⟨fun e he => (good e he).1, nonAliasing_nodup free⟩
+
+/-- The two caller registers request the same innermost slot. Distinct
+aligned spills are legal even when their contents coincide. An alias, a
+partial word, the publication cell, the outer identity, a reversed frame
+and an out-of-range register are all rejected. -/
+theorem equal_words :
+    let env : List Slot := [⟨⟨1, 2, none⟩, 7⟩, ⟨⟨1, 3, none⟩, 11⟩]
+    let entries : List AllocationEntry := [⟨.effect 1, .reg 0⟩, ⟨.effect 1, .reg 1⟩]
+    let test := fun (cell cfa : Nat) (first : Rule) (word : UInt64) =>
+      accepts .sysvX64 env (view 64 128 cell [7, 7, 7, 7, 7, 7] (fun _ => word)) 128 64
+        [⟨cfa, fun i => if i = 0 then first else .offset 8⟩] entries
+    test 0 96 (.offset 16) 7 = true ∧
+    test 0 96 (.offset 8) 7 = false ∧
+    test 0 96 (.offset 12) 7 = false ∧
+    test 80 96 (.offset 16) 7 = false ∧
+    test 0 96 (.offset 16) 11 = false ∧
+    test 0 64 (.offset 16) 7 = false ∧
+    test 0 96 (.register 6) 7 = false := by
+  decide +kernel
+
+end Checked
+
 namespace Arm
 
 open FiberSwitch
@@ -153,6 +285,20 @@ theorem lexical_park (s : CPU) (valid : Valid s) (top : Nat)
   obtain ⟨out, ran, eq⟩ := image s valid top
   exact ⟨out, ran, eq.symm ▸ lexical_unwind a⟩
 
+/-- One execution preserves the whole table. The pre-park check reads
+the actual register vector and live stack, with no separate routing or
+non-aliasing hypothesis. -/
+theorem allocation_table (s : CPU) (valid : Valid s) (top : Nat)
+    (env : List Slot) (rows : List Row) (entries : List AllocationEntry) :
+    ∃ out, execute switch_code s = some out ∧
+      (Checked.accepts .arm64 env (running s top) top s.sp.toNat rows entries = true ↔
+        Checked.Correct .arm64 env (parked s out top) top s.sp.toNat rows entries) := by
+  obtain ⟨out, ran, eq⟩ := image s valid top
+  refine ⟨out, ran, ?_⟩
+  rw [eq]
+  exact Checked.accepts_exact .arm64 env top s.sp.toNat (s.x 0).toNat
+    ((registers s).take registerCount) (fun p => s.mem (UInt64.ofNat p)) rfl rows entries
+
 end Arm
 
 namespace SysV
@@ -196,6 +342,18 @@ theorem lexical_park (p : Platform) (s : Machine) (base : Nat)
       selected env q (unwind top (s.rsp + wordBytes) (parked s out top) rows dst) := by
   obtain ⟨out, ran, eq⟩ := image p s base valid top
   exact ⟨out, ran, eq.symm ▸ lexical_unwind a⟩
+
+theorem allocation_table (p : Platform) (s : Machine) (base : Nat)
+    (valid : Valid p s base) (top : Nat)
+    (env : List Slot) (rows : List Row) (entries : List AllocationEntry) :
+    ∃ out, execute switch_x86_code s = some out ∧
+      (Checked.accepts .sysvX64 env (running s top) top (s.rsp + wordBytes) rows entries = true ↔
+        Checked.Correct .sysvX64 env (parked s out top) top (s.rsp + wordBytes) rows entries) := by
+  obtain ⟨out, ran, eq⟩ := image p s base valid top
+  refine ⟨out, ran, ?_⟩
+  rw [eq]
+  exact Checked.accepts_exact .sysvX64 env top (s.rsp + wordBytes) s.rdi
+    (general s.saved) (fun a => (s.mem a).word) rfl rows entries
 
 end SysV
 
