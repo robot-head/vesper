@@ -45,12 +45,20 @@ use @vesper/ast::{
 use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-collect::codes::I_FN;
-use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
+use @vesper/check-core-typing::exprs::{
+    Ck,
+    SpanIndex,
+    effect_decl,
+    first_span,
+    fn_index,
+    index_spans,
+    is_capability_effect,
+};
 use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
 use @vesper/check-core-typing::str_results::str_results_except;
 use @vesper/check-data::types::TyKind;
-use @vesper/check-data::util::{n32, u32_at};
+use @vesper/check-data::util::{n32, u32_at, u64_at};
 use @vesper/check-data::world::{REGION_GENERIC_BOUND, constructor};
 use self::callbacks::printable_type;
 use self::effects::{
@@ -902,43 +910,139 @@ pub fn is_effect_op(in a: Ast, index: u64) -> bool {
 const STMT_LET: u8 = 1;
 pub const TYPE_INFER: u8 = 5;
 
-// The `let` statements of `f`'s body that write a type annotation (the sites
-// `Checker::valid_type` checks at the value), as indices of `Ast::stmts`.
-pub fn annotated_lets(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
-    let mut lets = ChunkSeq::new[u32]();
-    for i in 0..a.stmts.len() {
-        let st = match a.stmts.at(i) {
-            Option::Some(st) => st,
-            Option::None => StmtNode { kind: 0, pat: 0, ty: 0, value: 0, mutable: true },
-        };
-        if st.kind != STMT_LET || type_at(in a, st.ty).kind == TYPE_INFER {
+// An annotation belongs to every function containing its whole span.
+// Keep each kind in arena order, including for generated functions that
+// share a span. Both the name walk and the reporting walk use these lists.
+pub struct BodySites {
+    pub operation: bool,
+    pub lets: ChunkSeq[u32],
+    pub handlers: ChunkSeq[u32],
+    pub closures: ChunkSeq[u32],
+}
+
+// The two endpoints of a function in the source page index.
+const FUNCTION_SPAN_WIDTH: u64 = 2;
+
+copy enum SiteKind {
+    AnnotatedLetSite,
+    HandlerTypeSite,
+    ClosureTypeSite,
+}
+
+fn add_site(
+    in a: Ast,
+    in index: SpanIndex,
+    inout bodies: ChunkSeq[BodySites],
+    kind: SiteKind,
+    id: u32,
+    start: u32,
+    end: u32,
+) {
+    let mut link = first_span(in index, widen_u64(start));
+    while link != NONE64 {
+        let owner = u64_at(in index.offsets, link) / FUNCTION_SPAN_WIDTH;
+        link = u64_at(in index.links, link);
+        let f = fn_node(in a, n32(owner));
+        if start < f.start || end > f.end {
             continue;
         }
-        let value = expr_at(in a, st.value);
-        if value.start >= f.start && value.end <= f.end {
-            lets.push(wrapping_u32(i));
+        if let Option::Some(body) = bodies.try_get_mut(owner) {
+            match kind {
+                SiteKind::AnnotatedLetSite => body.lets.push(id),
+                SiteKind::HandlerTypeSite => body.handlers.push(id),
+                SiteKind::ClosureTypeSite => body.closures.push(id),
+            }
         }
     }
-    lets
+}
+
+fn body_sites(in a: Ast) -> ChunkSeq[BodySites] {
+    let mut bodies = ChunkSeq::with_capacity[BodySites](a.fns.len());
+    let mut spans = ChunkSeq::with_capacity[u64](a.fns.len() *% FUNCTION_SPAN_WIDTH);
+    for f in a.fns.items.as_slice() {
+        bodies.push(BodySites {
+            operation: false,
+            lets: ChunkSeq::new[u32](),
+            handlers: ChunkSeq::new[u32](),
+            closures: ChunkSeq::new[u32](),
+        });
+        spans.push(widen_u64(f.start));
+        // index_spans uses half-open ranges. Include an empty site at f.end.
+        spans.push(widen_u64(f.end) +% 1);
+    }
+    for i in 0..a.effect_decls.len() {
+        let effect = effect_decl_node(in a, i);
+        for o in 0..list_len(in a, effect.ops) {
+            let op = list_at(in a, effect.ops, o);
+            if let Option::Some(body) = bodies.try_get_mut(widen_u64(op)) {
+                body.operation = true;
+            }
+        }
+    }
+    let index = index_spans(in spans, FUNCTION_SPAN_WIDTH);
+    for i in 0..a.stmts.len() {
+        let st = stmt_node(in a, n32(i));
+        if st.kind == STMT_LET && type_written(in a, st.ty) {
+            let e = expr_at(in a, st.value);
+            add_site(
+                in a,
+                in index,
+                inout bodies,
+                SiteKind::AnnotatedLetSite,
+                n32(i),
+                e.start,
+                e.end,
+            );
+        }
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if e.kind == EX_HANDLE || e.kind == EX_CLOSURE {
+            let kind = if e.kind == EX_HANDLE {
+                SiteKind::HandlerTypeSite
+            } else {
+                SiteKind::ClosureTypeSite
+            };
+            add_site(in a, in index, inout bodies, kind, n32(i), e.start, e.end);
+        }
+    }
+    bodies
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_body_sites_preserve_order_and_shared_spans() -> bool {
+        let source = "fn f() { let a: A = 1; let b = |x: B| x; let c: C = 2; } fn g() { let z: Z = 3; }";
+        let mut a = lower_source(in source).ast;
+        let first = fn_node(in a, 0);
+        let _ = a.fns.alloc(first);
+        let bodies = body_sites(in a);
+        if bodies.len() != 3 {
+            return false;
+        }
+        for i in 0..bodies.len() {
+            if let Option::Some(body) = bodies.try_get(i) {
+                if i == 1 {
+                    if body.lets.len() != 1 || !body.closures.is_empty() {
+                        return false;
+                    }
+                } else if body.lets.len() != 2
+                    || body.closures.len() != 1
+                    || u32_at(in body.lets, 0) >= u32_at(in body.lets, 1)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 // `Expr::Closure`.
 const EX_CLOSURE: u8 = 15;
 // `Expr::Handle`.
 pub const EX_HANDLE: u8 = 16;
-
-// The closures of `f`'s body (the sites `Checker::valid_type` checks at their
-// result and parameters), as indices of `Ast::exprs`.
-pub fn annotated_closures(in a: Ast, f: FnNode) -> ChunkSeq[u32] {
-    let mut closures = ChunkSeq::new[u32]();
-    for i in 0..a.exprs.len() {
-        let e = expr_at(in a, wrapping_u32(i));
-        if e.kind == EX_CLOSURE && e.start >= f.start && e.end <= f.end {
-            closures.push(wrapping_u32(i));
-        }
-    }
-    closures
-}
 
 // Whether `ty` is written out (not the `Type::Infer` of an omitted one).
 pub fn type_written(in a: Ast, ty: u32) -> bool {
@@ -955,7 +1059,12 @@ pub fn stmt_node(in a: Ast, i: u32) -> StmtNode {
 
 // The names of every declared type site of the module, in visit order, and
 // whether every site is walkable.
-fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
+fn all_names(
+    in a: Ast,
+    in ck: Ck,
+    in bodies: Slice[BodySites],
+    inout found: ChunkSeq[TypeFinding],
+) -> bool {
     for i in 0..a.adts.len() {
         let adt = adt_node(in a, i);
         for v in 0..list_len(in a, adt.variants) {
@@ -977,27 +1086,25 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
             }
         }
     }
-    for i in 0..a.fns.len() {
-        if is_effect_op(in a, i) {
+    let mut i: u64 = 0;
+    for body in bodies {
+        let f = fn_node(in a, n32(i));
+        i = i +% 1;
+        if body.operation {
             continue;
         }
-        if !signature_names(in a, in ck, fn_node(in a, wrapping_u32(i)), inout found) {
+        if !signature_names(in a, in ck, f, inout found) {
             return false;
         }
-        let f = fn_node(in a, wrapping_u32(i));
-        let lets = annotated_lets(in a, f);
-        for l in 0..lets.len() {
-            let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
+        for id in body.lets.as_slice() {
+            let st = stmt_node(in a, id);
             if !type_names(in a, in ck, st.ty, f.generics, inout found) {
                 return false;
             }
         }
         // The effect type arguments of each handler of the body.
-        for h in 0..a.exprs.len() {
-            let handler = expr_at(in a, wrapping_u32(h));
-            if handler.kind != EX_HANDLE || handler.start < f.start || handler.end > f.end {
-                continue;
-            }
+        for id in body.handlers.as_slice() {
+            let handler = expr_at(in a, id);
             let effect = effect_at(in a, handler.a);
             // `valid_effects` reads no argument of a capability entry.
             if is_isa_entry(in a, effect) {
@@ -1010,9 +1117,8 @@ fn all_names(in a: Ast, in ck: Ck, inout found: ChunkSeq[TypeFinding]) -> bool {
                 }
             }
         }
-        let closures = annotated_closures(in a, f);
-        for c in 0..closures.len() {
-            let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
+        for id in body.closures.as_slice() {
+            let closure = expr_at(in a, id);
             if type_written(in a, closure.c)
                 && !type_names(in a, in ck, closure.c, f.generics, inout found)
             {
@@ -1129,11 +1235,52 @@ fn only_unread(in found: Slice[TypeFinding]) -> bool {
     true
 }
 
+// Count a spelling on its first visit. Later findings with the same kind
+// and symbol have already passed the same constructor and scope checks.
+// They still contribute their own entry to `explained`.
+fn first_visits(in found: Slice[TypeFinding], at: u64, finding: TypeFinding, sym: u32) -> u64 {
+    let mut visits: u64 = 0;
+    for j in 0..found.len() {
+        let other = found.try_get(j).unwrap_or(finding);
+        if other.kind == finding.kind && counted_name(other) == sym {
+            if j < at {
+                return 0;
+            }
+            visits = visits +% 1;
+        }
+    }
+    visits
+}
+
+test {
+    fn test_only_the_first_finding_checks_each_kind_and_spelling() -> bool {
+        let unknown = TypeFinding { kind: FINDING_UNKNOWN, name: 3, other: none(), count: 0 };
+        let label = TypeFinding { kind: FINDING_REGION_LABEL, name: 9, other: 3, count: 0 };
+        let different = TypeFinding { kind: FINDING_UNKNOWN, name: 7, other: none(), count: 0 };
+        let mut found = ChunkSeq::new[TypeFinding]();
+        found.push(unknown);
+        found.push(label);
+        found.push(different);
+        found.push(unknown);
+        found.push(label);
+        first_visits(in found.as_slice(), 0, unknown, 3) == 2
+            && first_visits(in found.as_slice(), 1, label, 3) == 2
+            && first_visits(in found.as_slice(), 2, different, 7) == 1
+            && first_visits(in found.as_slice(), 3, unknown, 3) == 0
+            && first_visits(in found.as_slice(), 4, label, 3) == 0
+    }
+}
+
 // The checker's symbols of the unknown type names `valid_type` rejects in
 // the declared sites of `a`, when those sites account for every occurrence
 // of each name in `source`; none (`Option::None`) when a site is not
 // walkable, no name is unknown or a name is written anywhere else too.
-pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq[u32]] {
+// Return the same sites for the subsequent declaration diagnostics.
+pub fn unknown_names(
+    in source: Str,
+    in a: Ast,
+    inout ck: Ck,
+) -> Option[(ChunkSeq[u32], ChunkSeq[BodySites])] {
     // Trait declarations, inherent impls and conformances hold methods in
     // `a.fns` that Rust does not check as functions (unused traits are
     // dropped, conformances are rewritten): their sites are not modeled.
@@ -1141,7 +1288,10 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         return Option::None;
     }
     let mut found = ChunkSeq::new[TypeFinding]();
-    if !all_names(in a, in ck, inout found) || only_unread(in found.as_slice()) {
+    let bodies = body_sites(in a);
+    if !all_names(in a, in ck, in bodies.as_slice(), inout found)
+        || only_unread(in found.as_slice())
+    {
         return Option::None;
     }
     let bytes = source.as_bytes();
@@ -1188,13 +1338,6 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         if sym == none() {
             continue;
         }
-        let mut visits = 0;
-        for j in 0..found.len() {
-            let other = found.try_get(j).unwrap_or(finding);
-            if other.kind == finding.kind && counted_name(other) == sym {
-                visits = visits +% 1;
-            }
-        }
         let text = name_text(in a, sym);
         // A number where only a type can stand is an error at its site.
         if starts_with_digit(in text.as_bytes()) {
@@ -1202,6 +1345,11 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
             continue;
         }
         let spelled = ck.ctx.names.intern(in text.as_bytes());
+        let mut visits = first_visits(in found.as_slice(), i, finding, sym);
+        if visits == 0 {
+            explained.push(spelled);
+            continue;
+        }
         let ctors = constructor_uses(in ck, spelled);
         if ctors == NONE64 {
             return Option::None;
@@ -1216,9 +1364,9 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         }
         // Interned: a label the checker never met is still the name the
         // scope guards look for.
-        explained.push(ck.ctx.names.intern(in text.as_bytes()));
+        explained.push(spelled);
     }
-    Option::Some(explained)
+    Option::Some((explained, bodies))
 }
 
 // A parameter passed `in` or `inout` (`Pass::In`, `Pass::Inout`).

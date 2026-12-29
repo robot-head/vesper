@@ -33,6 +33,7 @@ use @vesper-std/toml::parse as parse_toml;
 use @vesper/cli-commands::{
     PrintFailed,
     blake3_hex,
+    is_sep,
     join,
     json_string,
     lossy,
@@ -78,8 +79,10 @@ use @vesper/lsp-session::{
     Answer,
     CEILING_END,
     Ceiling,
+    FIRST_DOC,
     MAX_MODULE_BYTES,
     MemberSearch,
+    OpenDoc,
     PROJECT_FOUND,
     PROJECT_NEEDS,
     PackageReferences,
@@ -109,6 +112,8 @@ use @vesper/lsp-session::{
     member_search_start,
     member_search_unnamed,
     member_search_unread,
+    open_count,
+    open_doc,
     open_text,
     package_action_request,
     package_notification,
@@ -2591,6 +2596,54 @@ fn module_text(in path: Slice[u8], in uri: Slice[u8], in docs: Slice[u8]) -> Opt
     Option::Some(text)
 }
 
+// Where the last component of `path` starts.
+fn file_name_at(in path: Slice[u8], windows: bool) -> u64 {
+    let mut at = path.len();
+    while at > 0 && !is_sep(path.try_get(at -% 1).unwrap_or(0), windows, false) {
+        at = at -% 1;
+    }
+    at
+}
+
+// The URI the editor holds the file at the real path `path` under: `uri` when
+// that one is open or no open document is the file, else the URI of the open
+// document that names the file by another path.
+fn held_uri(
+    in path: Slice[u8],
+    in uri: Slice[u8],
+    in docs: Slice[u8],
+    windows: bool,
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut held = ChunkSeq::new[u8]();
+    if let Option::None = open_text(in docs, in uri) {
+        let name = path[file_name_at(in path, windows)..path.len()];
+        let mut at = FIRST_DOC;
+        for _ in 0..open_count(in docs) {
+            let open: OpenDoc = open_doc(in docs, at);
+            at = open.next;
+            let other = docs[open.uri_at..open.uri_end];
+            if let Option::Some(named) = local_uri_path(in other) {
+                let named = named.as_slice();
+                // Only a file of the same name is worth resolving.
+                if same(in named[file_name_at(in named, windows)..named.len()], in name) {
+                    let real = handle Fail[IoError] in {
+                        canonicalize_path(in named)
+                    } with {
+                        return v => v,
+                        raise(_, _) => ChunkSeq::new[u8](),
+                    };
+                    if same(in real.as_slice(), in path) {
+                        held.extend(in other);
+                        return held;
+                    }
+                }
+            }
+        }
+    }
+    held.extend(in uri);
+    held
+}
+
 // What a module keeps in `Modules.pool`, in order.
 const PATH_PART: u64 = 0;
 const URI_PART: u64 = 1;
@@ -2721,6 +2774,7 @@ fn load_modules(
                 inout uri,
                 in rebased(in path.as_slice(), in sources, in shown).as_slice(),
             );
+            uri = held_uri(in path.as_slice(), in uri.as_slice(), in docs, windows);
             let read_text = module_text(in path.as_slice(), in uri.as_slice(), in docs);
             match read_text {
                 Option::Some(found) => text.extend(in found.as_slice()),
@@ -2961,6 +3015,7 @@ fn search_repository(
         from = to;
         let mut uri = ChunkSeq::new[u8]();
         push_local_uri(inout uri, in rebased(in path, in top, in shown).as_slice());
+        uri = held_uri(in path, in uri.as_slice(), in docs, windows);
         let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
             package_rename_unread(inout found, in path);
             return;
@@ -2993,6 +3048,7 @@ fn search_repository_members(
         from = to;
         let mut uri = ChunkSeq::new[u8]();
         push_local_uri(inout uri, in rebased(in path, in top, in shown).as_slice());
+        uri = held_uri(in path, in uri.as_slice(), in docs, windows);
         let Option::Some(text) = module_text(in path, in uri.as_slice(), in docs) else {
             member_search_unread(inout job, in path);
             return;
