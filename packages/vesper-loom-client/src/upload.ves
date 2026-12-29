@@ -1,0 +1,84 @@
+// Sending one release's archive through a registry's write endpoints.
+use self::session::{new_session, sends, signs_in};
+use @vesper/loom-auth::{number_claim, parsed_object};
+use @vesper/tool-kit::push_decimal;
+use self::wire::{
+    BEGIN_PATH,
+    COMMIT_PATH,
+    POST,
+    PUBLISH_ACTION,
+    PUT,
+    Reply,
+    STATUS_CREATED,
+    STATUS_OK,
+    UPLOAD_PATH,
+};
+
+const ID_CLAIM: Str = "id";
+
+// The path the bytes of upload `id` are put at.
+fn upload_path(id: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in UPLOAD_PATH.as_bytes());
+    push_decimal(inout path, id);
+    path
+}
+
+// Publishes `archive`, a release of the package `name`, to the registry at
+// `url`.
+pub fn publishes_at(
+    in url: Slice[u8],
+    in name: Slice[u8],
+    sink archive: ChunkSeq[u8],
+    inout message: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Crypto], Ffi[FetchSys]] {
+    let mut session = new_session(in url, inout message);
+    if session.base.is_empty() {
+        return false;
+    }
+    if !signs_in(inout session, in PUBLISH_ACTION, in name, inout message) {
+        return false;
+    }
+    let mut reply = Reply { status: 0, body: ChunkSeq::new[u8]() };
+    let empty = ChunkSeq::new[u8]();
+    if !sends(
+        in session,
+        in POST,
+        in BEGIN_PATH.as_bytes(),
+        sink empty,
+        STATUS_CREATED,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    let mut id: u64 = 0;
+    if let Option::Some(doc) = parsed_object(in reply.body.as_slice()) {
+        id = number_claim(in doc, in ID_CLAIM);
+    }
+    let path = upload_path(id);
+    if !sends(
+        in session,
+        in PUT,
+        in path.as_slice(),
+        sink archive,
+        STATUS_OK,
+        inout reply,
+        inout message,
+    ) {
+        return false;
+    }
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in "{\"id\":".as_bytes());
+    push_decimal(inout body, id);
+    body.extend(in "}".as_bytes());
+    sends(
+        in session,
+        in POST,
+        in COMMIT_PATH.as_bytes(),
+        sink body,
+        STATUS_CREATED,
+        inout reply,
+        inout message,
+    )
+}

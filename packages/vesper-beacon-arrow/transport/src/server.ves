@@ -14,6 +14,7 @@ use @vesper/beacon-arrow-grpc::{
     call_feed_authorized,
     call_finish,
     call_flushed,
+    call_goaway,
     call_grpc_status,
     call_headers_seen,
     call_next,
@@ -25,6 +26,7 @@ use @vesper/beacon-arrow-grpc::{
     call_select,
     call_serve,
     call_service,
+    call_spoiled,
     call_stream_ids,
     call_take_message,
     call_unary,
@@ -90,6 +92,8 @@ const MAX_MESSAGE_BYTES: u64 = 16777216;
 const QUEUE_DEPTH: u64 = 64;
 const ADMISSION_MS: u64 = 1000;
 const CONNECTIONS: u64 = 64;
+// How long the listener is left alone after a failed accept.
+const ACCEPT_BACKOFF_MS: u64 = 100;
 // The default limits on what the queue holds and on unread request bytes.
 const BUFFERED_BYTES: u64 = 134217728;
 // Output a peer leaves unread before the receiver stops reading from it.
@@ -294,6 +298,8 @@ pub struct Receiver {
     held_bytes: u64,
     set: WaitSet,
     closing: bool,
+    accept_after_ms: u64,
+    accept_error: Option[NetError],
 }
 
 pub fn receiver_listen(
@@ -314,6 +320,8 @@ pub fn receiver_listen(
                 held_bytes: 0,
                 set: wait_set(),
                 closing: false,
+                accept_after_ms: 0,
+                accept_error: Option::None,
             },
         ),
         Result::Err(error) => Result::Err(error),
@@ -322,6 +330,12 @@ pub fn receiver_listen(
 
 pub fn receiver_port(in r: Receiver) -> u16 {
     r.port
+}
+
+// Why the last attempt to take a connection failed, for example when the
+// process has no descriptor left. The next one that succeeds clears it.
+pub fn receiver_accept_error(in r: Receiver) -> Option[NetError] {
+    r.accept_error
 }
 
 // Answer `UNAVAILABLE` from now on. What already arrived can still be taken.
@@ -469,11 +483,14 @@ fn receiver_gather(inout r.{peers, served}: Receiver) {
 pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
     eff [Ffi[TcpNet], Ffi[Crypto]] {
     wait_clear(inout r.set);
-    let room = r.peers.len() < r.config.max_connections;
+    let before = socket_now_ms();
+    let room = r.peers.len() < r.config.max_connections && before >= r.accept_after_ms;
     let listening = wait_add(inout r.set, r.listener, room, false);
     let count = r.peers.len();
     let mut wait = timeout_ms;
-    let before = socket_now_ms();
+    if before < r.accept_after_ms {
+        wait = sooner(wait, r.accept_after_ms -% before);
+    }
     r.held_bytes = 0;
     for i in 0..count {
         match r.peers.try_get(i) {
@@ -520,11 +537,17 @@ pub fn receiver_step(inout r: Receiver, timeout_ms: i32) -> Result[(), NetError]
     if room && wait_readable(in r.set, listening) {
         match socket_accept(r.listener) {
             Result::Ok(fd) => {
+                r.accept_error = Option::None;
                 let mut p = peer_new(fd, in r.config, socket_now_secs(), now);
                 peer_flush(inout p);
                 r.peers.push(sink p);
             },
-            Result::Err(error) => return Result::Err(error),
+            // The open connections go on. The listener is left alone for a
+            // moment, as it stays ready while a descriptor is missing.
+            Result::Err(error) => {
+                r.accept_error = Option::Some(error);
+                r.accept_after_ms = now +% ACCEPT_BACKOFF_MS;
+            },
         }
     }
     Result::Ok(())
@@ -565,6 +588,10 @@ fn peer_serve(inout r: Receiver, inout p: Peer, readable: bool, now: u64)
                 )
             };
             if status != OK {
+                // Say why before closing.
+                let goaway = call_goaway(in p.call);
+                p.pending.extend(in goaway.as_slice());
+                peer_flush(inout p);
                 p.dead = true;
                 return;
             }
@@ -850,7 +877,9 @@ fn stream_drive(
                 );
                 continue;
             }
-            if call_peer_ended(in p.call) {
+            if call_spoiled(in p.call) {
+                peer_finish(inout p, INTERNAL);
+            } else if call_peer_ended(in p.call) {
                 peer_finish(inout p, OK);
             }
         } else {

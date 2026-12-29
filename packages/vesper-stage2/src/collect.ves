@@ -41,6 +41,8 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/ast::lower::lower_source;
+use @vesper/ast::simd::count_parameter;
+use @vesper/check-data::id_slots::{IdSlots, grow_ids, id_at, id_count, set_id};
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{
     EffNode,
@@ -122,6 +124,7 @@ use @vesper/check-data::world::{
     ISA_PROFILE_BOUND,
     Known,
     SENTINEL_UNPACKABLE,
+    SIMD_ELEMENT_BOUND,
     SentinelRow,
     Variant,
     World,
@@ -139,6 +142,7 @@ use self::traits::{
     BoundAssocRow,
     BoundRow,
     ConfRow,
+    LaneBound,
     ModelUseRow,
     MonoPlan,
     ProjectionSite,
@@ -1032,6 +1036,26 @@ fn join_method_name(inout names: Names, tname: u32, mname: u32) -> u32 {
     names.intern(in buf.as_slice())
 }
 
+fn lower_generic_default(
+    in ast: Ast,
+    gid: u32,
+    inout names: Names,
+    inout types: Types,
+    inout cache: ChunkSeq[u32],
+    inout tmp: String,
+) -> u32 {
+    let ty = generic_default_type(in ast, gid);
+    if ty != ast_none() {
+        return lower_ty(in ast, ty, inout names, inout types, inout cache, inout tmp);
+    }
+    let effects = generic_default_effects(in ast, gid);
+    if effects != ast_none() {
+        let row = lower_effects(in ast, effects, inout names, inout types, inout cache, inout tmp);
+        return types.row_type(row);
+    }
+    NONE32
+}
+
 fn collect_fn_into(
     in ast: Ast,
     fn_node: FnNode,
@@ -1045,6 +1069,7 @@ fn collect_fn_into(
     inout cache: ChunkSeq[u32],
     inout tmp: String,
     inout fn_generics: ChunkSeq[Generic],
+    inout fn_defaults: IdSlots,
     inout params: ChunkSeq[ParamInfo],
     inout fns: ChunkSeq[FnInfo],
 ) {
@@ -1070,6 +1095,29 @@ fn collect_fn_into(
         inout fn_generics,
     );
     let gn = ign +% fgn;
+    if gn > 0 && (!ast.generic_type_defaults.is_empty() || !ast.generic_defaults.is_empty()) {
+        for gi in 0..w(gn) {
+            let gid = if gi < w(ign) {
+                list_at(in ast, impl_generics, gi)
+            } else {
+                list_at(in ast, fn_node.generics, gi -% w(ign))
+            };
+            let raw = lower_generic_default(
+                in ast,
+                gid,
+                inout names,
+                inout types,
+                inout cache,
+                inout tmp,
+            );
+            if raw != NONE32 {
+                let slot = w(ga) +% gi;
+                let ty = sub_self_ty(inout types, self_name, self_ty, raw);
+                grow_ids(inout fn_defaults, slot +% 1);
+                set_id(inout fn_defaults, slot, ty);
+            }
+        }
+    }
     let pa = n32(params.len());
     let pn = n32(list_len(in ast, fn_node.params));
     for pi in 0..w(pn) {
@@ -1506,30 +1554,14 @@ pub fn collect_declarations(
                                 let d0 = n32(tr.adt_gen_defaults.len());
                                 for gi in 0..w(gn) {
                                     let gid = list_at(in m.ast, a.generics, gi);
-                                    let dt = generic_default_type(in m.ast, gid);
-                                    let de = generic_default_effects(in m.ast, gid);
-                                    let dty = if dt != ast_none() {
-                                        lower_ty(
-                                            in m.ast,
-                                            dt,
-                                            inout names,
-                                            inout types,
-                                            inout cache,
-                                            inout tmp,
-                                        )
-                                    } else if de != ast_none() {
-                                        let row = lower_effects(
-                                            in m.ast,
-                                            de,
-                                            inout names,
-                                            inout types,
-                                            inout cache,
-                                            inout tmp,
-                                        );
-                                        types.row_type(row)
-                                    } else {
-                                        NONE32
-                                    };
+                                    let dty = lower_generic_default(
+                                        in m.ast,
+                                        gid,
+                                        inout names,
+                                        inout types,
+                                        inout cache,
+                                        inout tmp,
+                                    );
                                     tr.adt_gen_defaults.push(dty);
                                 }
                                 tr.adt_defaults.push(AdtDefaultRow { name: aname, d0, dn: gn });
@@ -1547,6 +1579,22 @@ pub fn collect_declarations(
                             inout cache,
                             inout tmp,
                         );
+                        // The Wasm ABI depends on N in Vec[T, N] and
+                        // Mask[T, N], even with no trait bounds on the
+                        // function. Instantiate each requested width.
+                        if traits {
+                            for gi in 0..list_len(in m.ast, fn_node.generics) {
+                                let id = list_at(in m.ast, fn_node.generics, gi);
+                                if let Option::Some(g) = m.ast.generics
+                                    .get(idx_from_raw[GenericNode](id))
+                                {
+                                    if !g.row && count_parameter(in m.ast, fn_node, g.name) {
+                                        mark_for_instantiation(inout tr, fname);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         collect_fn_into(
                             in m.ast,
                             fn_node,
@@ -1560,6 +1608,7 @@ pub fn collect_declarations(
                             inout cache,
                             inout tmp,
                             inout fn_generics,
+                            inout tr.fn_defaults,
                             inout params,
                             inout fns,
                         );
@@ -1637,6 +1686,7 @@ pub fn collect_declarations(
                                     inout cache,
                                     inout tmp,
                                     inout fn_generics,
+                                    inout tr.fn_defaults,
                                     inout params,
                                     inout fns,
                                 );
@@ -2463,6 +2513,19 @@ pub fn complete_declarations(
 fn normalize_program_brands(
     inout program.{constants, fns, names, params, tr, types, world}: CollectedProgram
 ) {
+    // An omitted argument can itself name a type with defaulted parameters.
+    for i in 0..id_count(in program.tr.fn_defaults) {
+        if let Option::Some(ty) = id_at(in program.tr.fn_defaults, i) {
+            let resolved = normalize_brand_type(
+                in program.tr,
+                inout program.names,
+                inout program.types,
+                in program.world,
+                ty,
+            );
+            set_id(inout program.tr.fn_defaults, i, resolved);
+        }
+    }
     for fi in 0..program.fns.len() {
         if let Option::Some(f0) = program.fns.try_get(fi) {
             let mut f = f0;
@@ -2687,6 +2750,7 @@ fn normalize_collected_aliases(
         params,
         tr.associated,
         tr.confs,
+        tr.fn_defaults,
         types,
         eff_decls,
         eff_gens,
@@ -2774,6 +2838,18 @@ fn normalize_collected_aliases(
             in bound,
             inout program.alias_error,
         );
+        for i in w(f.ga)..w(f.ga) +% w(f.gn) {
+            if let Option::Some(ty) = id_at(in program.tr.fn_defaults, i) {
+                let normalized = alias_type_or_mark(
+                    in program.aliases,
+                    inout program.types,
+                    ty,
+                    in bound,
+                    inout program.alias_error,
+                );
+                set_id(inout program.tr.fn_defaults, i, normalized);
+            }
+        }
         let eff = program.types.row_type(f.effects);
         let expanded = alias_type_or_mark(
             in program.aliases,
@@ -2963,6 +3039,7 @@ fn collect_trait(
     inout fns: ChunkSeq[FnInfo],
     inout tr.{
         assoc_decls,
+        fn_defaults,
         is_stub,
         method_has_self,
         methods,
@@ -3020,6 +3097,7 @@ fn collect_trait(
             inout cache,
             inout tmp,
             inout fn_generics,
+            inout tr.fn_defaults,
             inout params,
             inout fns,
         );
@@ -3046,23 +3124,14 @@ fn collect_trait(
             },
             Option::None => Generic { name: NONE32, bound: TyMode::Copy, row: true },
         };
-        let def_ty_id = generic_default_type(in ast, gid);
-        let def_eff_id = generic_default_effects(in ast, gid);
-        let def_ty = if def_ty_id != ast_none() {
-            lower_ty(in ast, def_ty_id, inout names, inout types, inout cache, inout tmp)
-        } else if def_eff_id != ast_none() {
-            let row = lower_effects(
-                in ast,
-                def_eff_id,
-                inout names,
-                inout types,
-                inout cache,
-                inout tmp,
-            );
-            types.row_type(row)
-        } else {
-            NONE32
-        };
+        let def_ty = lower_generic_default(
+            in ast,
+            gid,
+            inout names,
+            inout types,
+            inout cache,
+            inout tmp,
+        );
         tr.trait_generics.push(generic);
         tr.trait_gen_defaults.push(def_ty);
     }
@@ -3222,6 +3291,7 @@ fn collect_conformance(
         cf_method,
         conf_gens,
         confs,
+        fn_defaults,
         specialized
     }: TraitInfo,
 ) {
@@ -3313,6 +3383,7 @@ fn collect_conformance(
             inout cache,
             inout tmp,
             inout fn_generics,
+            inout tr.fn_defaults,
             inout params,
             inout fns,
         );
@@ -3524,7 +3595,14 @@ fn collect_bounds(
     inout types: Types,
     inout cache: ChunkSeq[u32],
     inout tmp: String,
-    inout tr.{bound_assocs, bounds, invalid_profile, isa_params, specialized}: TraitInfo,
+    inout tr.{
+        bound_assocs,
+        bounds,
+        invalid_profile,
+        isa_params,
+        lane_bounds,
+        specialized
+    }: TraitInfo,
 ) {
     for i in 0..ast.m_bounds.len() {
         let b = match ast.bounds.get(idx_from_raw[BoundNode](u32_at(in ast.m_bounds, i))) {
@@ -3555,6 +3633,14 @@ fn collect_bounds(
             continue;
         }
         let param = translate_sym(in ast, b.param, inout names, inout cache, inout tmp);
+        if names.spells(trait_name, in SIMD_ELEMENT_BOUND.as_bytes()) {
+            if tref.args != 0 {
+                tr.invalid_profile = true;
+            }
+            tr.lane_bounds.push(LaneBound { owner, param });
+            mark_for_instantiation(inout tr, owner);
+            continue;
+        }
         let trait_type = lower_trait_application(
             in ast,
             tref,

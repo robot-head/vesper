@@ -10,7 +10,7 @@ handlers (abortive, affine continuation) and one-shot handlers of linear
 user effects with `resume`.
 
 * `checkProgram` / `checkExpr` is a computable bidirectional checker. It
-  mirrors the observable rules of the Rust checker for this fragment:
+  mirrors the observable rules of the checker for this fragment:
   contextual literal typing, the constant and non-zero facts that discharge
   `Fail[ArithOverflow]` and `Fail[RuntimeError]` obligations, the dead
   right operand of `false && _` / `true || _`, effect rows (E0401),
@@ -22,13 +22,13 @@ user effects with `resume`.
   deep handlers. Captured continuations live in a store; resuming one
   removes it, so the store is the dynamic one-shot check, and every capture
   and resume is recorded in an event trace.
-* `main` reads programs in the S-expression wire format written by
-  `tests/lockstep.rs`, one per line, and prints one verdict per line.
+* `main` reads programs in an S-expression wire format, one per line, and
+  prints one verdict per line.
 
 The theorems at the end are about this Lean model. `ReferenceEval/Soundness.lean`
 relates the checker to `lean/MetatheoryFull.lean` (Appendix A) on their
-overlap. Nothing here is a theorem about the Rust compiler: agreement with
-`vesperc-rs` is tested, program by program, by the lockstep harness.
+overlap. Nothing here is a theorem about the compiler, and no check compares
+the two.
 -/
 namespace Vesper.ReferenceEval
 

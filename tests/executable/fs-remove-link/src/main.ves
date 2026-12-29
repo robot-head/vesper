@@ -1,0 +1,140 @@
+// `remove_dir_all` of a link to a directory removes the link and nothing that
+// it points to. The exit status is the number of the first check that does not
+// hold, or 0.
+use @vesper-std/env::var;
+use @vesper-std/fs::{IoError, create_dir, read_path, remove_dir_all, symlink_metadata, write_path};
+use @vesper-std/process::{arg, command, output};
+use @vesper-test/blackbox::scratch::reserve_directory;
+
+// Set on Windows alone, where the link is a junction and paths take `\`.
+const WINDOWS_VARIABLE: Str = "SystemRoot";
+const TMPDIR_VARIABLE: Str = "TMPDIR";
+const TEMP_VARIABLE: Str = "TEMP";
+const DEFAULT_TEMPORARY: Str = "/tmp";
+const SCRATCH_PREFIX: Str = "fs-remove-link-";
+const TARGET: Str = "data";
+const KEPT: Str = "kept";
+const LINK: Str = "link";
+const CONTENTS: Str = "kept";
+const CHECK_SET_UP: u64 = 1;
+// The link is gone.
+const CHECK_REMOVED: u64 = 2;
+// What the link points to is still there.
+const CHECK_KEPT: u64 = 3;
+
+fn on_windows() -> bool eff [Ffi[StdEnv]] {
+    var(in WINDOWS_VARIABLE) != Option::None
+}
+
+fn within(in dir: Str, in name: Str, windows: bool) -> String {
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in if windows { "\\" } else { "/" });
+    path.push_str(in name);
+    path
+}
+
+// An empty directory of this run.
+fn scratch() -> Option[String] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    match var(in TMPDIR_VARIABLE) {
+        Option::Some(parent) => reserve(in parent.as_bytes()),
+        Option::None => match var(in TEMP_VARIABLE) {
+            Option::Some(parent) => reserve(in parent.as_bytes()),
+            Option::None => reserve(in DEFAULT_TEMPORARY.as_bytes()),
+        },
+    }
+}
+
+fn reserve(in parent: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        reserve_directory(in parent, in SCRATCH_PREFIX)
+    } with {
+        return found => found,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Make `link` point to the directory `target`.
+fn link_to(in target: Str, in link: Str, windows: bool) -> bool eff [Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let mut maker = command(in if windows { "cmd.exe" } else { "ln" });
+        if windows {
+            arg(inout maker, in "/c");
+            arg(inout maker, in "mklink");
+            arg(inout maker, in "/J");
+            arg(inout maker, in link);
+            arg(inout maker, in target);
+        } else {
+            arg(inout maker, in "-s");
+            arg(inout maker, in target);
+            arg(inout maker, in link);
+        }
+        let made = output(sink maker);
+        made.status.exited && made.status.code == 0
+    } with {
+        return made => made,
+        raise(_, _) => false,
+    }
+}
+
+fn check(in dir: Str, windows: bool) -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let target = within(in dir, in TARGET, windows);
+    let kept = within(in target.as_str(), in KEPT, windows);
+    let link = within(in dir, in LINK, windows);
+    let made = handle Fail[IoError] in {
+        create_dir(in target.as_str());
+        write_path(in kept.as_bytes(), in CONTENTS.as_bytes());
+        link_to(in target.as_str(), in link.as_str(), windows)
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    if !made {
+        return CHECK_SET_UP;
+    }
+    let removed = handle Fail[IoError] in {
+        remove_dir_all(in link.as_str());
+        true
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    };
+    let link_left = handle Fail[IoError] in {
+        let _ = symlink_metadata(in link.as_str());
+        true
+    } with {
+        return found => found,
+        raise(_, _) => false,
+    };
+    if !removed || link_left {
+        return CHECK_REMOVED;
+    }
+    handle Fail[IoError] in {
+        let found = read_path(in kept.as_bytes());
+        if found.len() == CONTENTS.len() {
+            0
+        } else {
+            CHECK_KEPT
+        }
+    } with {
+        return verdict => verdict,
+        raise(_, _) => CHECK_KEPT,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let windows = on_windows();
+    match scratch() {
+        Option::Some(dir) => {
+            let verdict = check(in dir.as_str(), windows);
+            handle Fail[IoError] in {
+                remove_dir_all(in dir.as_str());
+            } with {
+                return _ => (),
+                raise(_, _) => (),
+            }
+            verdict
+        },
+        Option::None => CHECK_SET_UP,
+    }
+}

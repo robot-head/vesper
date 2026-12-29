@@ -4,29 +4,16 @@
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
-use @vesper/ast::{
-    AdtNode,
-    Ast,
-    FieldNode,
-    TYPE_NAMED,
-    VariantNode,
-    is_wire_bytes,
-    list_at,
-    list_len,
-    type_at,
-    wire_integer_carrier,
-};
+use @vesper/ast::{AdtNode, Ast, FieldNode, TYPE_NAMED, VariantNode, list_at, list_len, type_at};
+use @vesper/ast::wire::{BYTES, DOUBLE, Order, PAD, field_integer};
 use @vesper/ast::wire_consts::{WIRE_CONST_CARRIER, wire_const_type};
-use @vesper/ast::wire_views::{byte_length, integer_width};
+use @vesper/ast::wire_views::byte_length;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::util::w;
 use @vesper/ebpf-backend::extra::{Extra, XWire, XWireField, XWireKind};
 
 // A wire struct nests a few others at most; a deeper one is a cycle.
 const MAX_NESTING: u64 = 16;
-// The end of a big-endian type's name, and the head of a signed one's.
-const BIG_ENDIAN_END: Str = "be";
-const SIGNED_HEAD: u8 = 105;
 
 // The shape of one field: what it holds, in how many bytes.
 copy struct Shape {
@@ -127,29 +114,26 @@ fn shape_of(in a: Ast, ty: u32, depth: u64) -> Option[Shape] {
     if node.kind != TYPE_NAMED {
         return Option::None;
     }
-    if is_wire_bytes(in a, node.a) {
+    let mut spelled = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(node.a), inout spelled);
+    if spelled.as_str() == BYTES || spelled.as_str() == PAD {
         let width = byte_length(in a, node.b)?;
         return Option::Some(Shape { kind: XWireKind::XFieldBytes, width, big: false, nested: 0 });
     }
     if list_len(in a, node.b) != 0 {
         return Option::None;
     }
-    let mut spelled = String::new();
-    let _ = a.names.resolve_into(symbol_from_id(node.a), inout spelled);
-    // the value type of a type that names its byte order
-    let carrier = wire_integer_carrier(in a, node.a);
-    let explicit = !carrier.is_empty();
-    let value = if explicit { carrier } else { spelled.as_str() };
-    let width = integer_width(in value);
-    if width != 0 {
-        let signed = value.as_bytes().try_get(0) == Option::Some(SIGNED_HEAD);
-        let kind = if signed {
-            XWireKind::XFieldSigned
-        } else {
-            XWireKind::XFieldUnsigned
-        };
-        let big = explicit && ends_big(in spelled.as_str());
-        return Option::Some(Shape { kind, width, big, nested: 0 });
+    // eBPF reads an integer of at most a register.
+    if let Option::Some(t) = field_integer(in a, node.a) {
+        if t.bytes <= DOUBLE {
+            let kind = if t.signed {
+                XWireKind::XFieldSigned
+            } else {
+                XWireKind::XFieldUnsigned
+            };
+            let big = t.order == Order::Big;
+            return Option::Some(Shape { kind, width: t.bytes, big, nested: 0 });
+        }
     }
     if depth == 0 {
         return Option::None;
@@ -168,19 +152,4 @@ fn shape_of(in a: Ast, ty: u32, depth: u64) -> Option[Shape] {
         }
     }
     Option::None
-}
-
-fn ends_big(in name: Str) -> bool {
-    let bytes = name.as_bytes();
-    let tail = BIG_ENDIAN_END.as_bytes();
-    if bytes.len() < tail.len() {
-        return false;
-    }
-    let start = bytes.len() -% tail.len();
-    for i in 0..tail.len() {
-        if bytes.try_get(start +% i) != tail.try_get(i) {
-            return false;
-        }
-    }
-    true
 }

@@ -659,6 +659,8 @@ _KAFKA_CONTROLLER_PORT = 29393
 _KAFKA_REPLICATION_PORT = 29394
 _KAFKA_READY_POLLS = 120
 _KAFKA_POLL_MS = 250
+# How long the watchdog may take to remove a killed runner's container.
+_WATCHDOG_LIMIT_SECONDS = "5"
 # Two minutes, for calls that retry against a stopped broker.
 _KAFKA_OUTAGE_POLLS = 480
 _KAFKA_CLUSTER_ID = "q1Sh-9_ISia_zwGINzRvyQ"
@@ -1474,6 +1476,9 @@ def _check_watchdog(ctx, runner, compiler, work, mock, watchdog):
         "ANVIL_WATCHDOG": watchdog,
         "ANVIL_MEMORY_BUDGET_MIB": _CI_MEMORY_MIB,
     }
+    # The mock runtime writes this pipe when it removes the killed runner's container.
+    reaped = work + "/watch-signal"
+    check(ctx, "mkfifo", [reaped], work)
     child = command(ctx, runner, [_STRICT, work, compiler], work, env).process_group(0).stdout("null").stderr("null").spawn()
     for _ in range(40):
         if ctx.std.fs.exists(work + "/watch-started"):
@@ -1483,11 +1488,9 @@ def _check_watchdog(ctx, runner, compiler, work, mock, watchdog):
     child.kill()
     child.wait()
     _require(started, "Runner did not start a service before the watchdog test deadline")
-    for _ in range(50):
-        if ctx.std.fs.exists(work + "/watch-reaped"):
-            return
-        check(ctx, "/usr/bin/sleep", ["0.1"], work)
-    fail("Watchdog did not remove the killed runner's lease")
+    removed = command(ctx, "/usr/bin/timeout", [_WATCHDOG_LIMIT_SECONDS, "cat", reaped], work).status()
+    _require(removed.success and ctx.std.fs.exists(work + "/watch-reaped"), "Watchdog did not remove the killed runner's lease")
+    ctx.std.fs.remove_file(reaped)
 
 def _prewarm_runtime(ctx, runner, work, mock, expected):
     log = work + "/" + _RUNTIME_LOG
@@ -1988,12 +1991,13 @@ def _check_case_deadline(ctx, runner, compiler, work, root, reports, mock, watch
     overlay = overlay.replace("[test-containers.demo]", '[test-containers.demo]\nreuse_scope = "per_test_fresh"')
     ctx.std.fs.write(config, overlay)
     source = work + "/tests/endpoint.ves"
-    ctx.std.fs.write(source, """use @vesper-std/process::{arg, command, release, spawn, wait};
+    ctx.std.fs.write(source, """use @vesper-std/process::{command, pipe_input, release, spawn, wait};
 
 @test(timeout_ms = 1_000)
 fn expires() -> bool eff [Ffi[StdProcess]] {
-    let mut spec = command(in "/usr/bin/sleep");
-    arg(inout spec, in "2");
+    // `cat` reads a pipe this test never writes, so both end only with the test.
+    let mut spec = command(in "/usr/bin/cat");
+    let _ = pipe_input(inout spec);
     match spawn(sink spec) {
         Result::Ok(child) => {
             let mut child = child;
@@ -2740,11 +2744,11 @@ fn lsp(limits: Limits) -> bool eff [Ffi[StdProcess]] {
 }
 
 fn blocked_input(limits: Limits) -> bool eff [Ffi[StdProcess]] {
-    let mut spec = match prepare(in "/usr/bin/sleep", in WORK, limits) {
+    let mut spec = match prepare(in "/usr/bin/tail", in WORK, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => { return false; },
     };
-    if add_arg(inout spec, in "30") != Result::Ok(()) {
+    if add_arg(inout spec, in "-f") != Result::Ok(()) || add_arg(inout spec, in "/dev/null") != Result::Ok(()) {
         discard(sink spec);
         return false;
     }
@@ -3673,7 +3677,7 @@ def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runne
     second_server_pin = pin
     client_pin = pin
     if busybox:
-        process["Cmd"] = ["sleep", "30"]
+        process["Cmd"] = ["tail", "-f", "/dev/null"]
         sleep_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
         process["Cmd"] = ["httpd", "-f", "-vv", "-p", "127.0.0.1:18080", "-h", "/"]
         server_pin = _bundle_fixture_pin(ctx, blobs, layers, process)
@@ -3956,10 +3960,11 @@ fn check_supervisor() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]
         },
         Result::Err(_) => false,
     };
-    let mut sleeper = ChunkSeq::new[String]();
-    sleeper.push(owned(in "sleep"));
-    sleeper.push(owned(in "30"));
-    let timed_out = match supervise(in options, in services, in sleeper.as_slice(), 100) {
+    let mut endless = ChunkSeq::new[String]();
+    endless.push(owned(in "tail"));
+    endless.push(owned(in "-f"));
+    endless.push(owned(in "/dev/null"));
+    let timed_out = match supervise(in options, in services, in endless.as_slice(), 100) {
         Result::Err(PodError::PodSuiteTimedOut) => true,
         _ => false,
     };

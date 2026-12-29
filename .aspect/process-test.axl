@@ -1,15 +1,17 @@
 """Verify native command construction and exit status handling."""
 
-load("./lib/process.axl", "available_memory_mib", "capture", "command", "cpu_count", "exit_code", "memory_capped_workers", "run_pool", "run_pool_spooled", "scratch_dir", "wasmtime_memory_args")
+load("./lib/process.axl", "available_memory_mib", "capture", "check", "command", "cpu_count", "exit_code", "memory_capped_workers", "run_pool", "run_pool_spooled", "scratch_dir", "wasmtime_memory_args")
 
 # What a Linux pipe holds, and enough long missing paths that `ls` names more
 # than that on stderr.
 _PIPE_BYTES = 64 * 1024
 _MISSING_STEM = "no-such-entry-" + "x" * 100 + "-"
 _MISSING_PATHS = 1000
-# A job that outlives the pool's time limit, and the limit it is run under.
-_HANG_SECONDS = "600"
-_TIME_LIMIT_SECONDS = 2
+# A job that never ends, the limit it is run under, and the limit that turns a
+# pool which stops reaping into a failure.
+_HANG = ["tail", "-f", "/dev/null"]
+_TIME_LIMIT_SECONDS = 1
+_HANG_LIMIT_SECONDS = 60
 
 def _equal(actual, expected):
     if actual != expected:
@@ -45,18 +47,23 @@ def _test(ctx):
     _equal([r.stdout for r in results], items)
     _equal(all([r.status.success for r in results]), True)
     _equal(len(done_order), 4)
-    # Verify non-blocking reaping: shorter native sleep finishes before longer one.
-    sleep_done = []
+    # Verify non-blocking reaping: the first job reads a pipe that is written
+    # only once the pool has reaped the jobs started after it.
+    release = root + "/release"
+    check(ctx, "mkfifo", [release], root)
+    reaped = []
 
-    def spawn_sleep(_idx, delay, _log):
-        return command(ctx, "sleep", [delay], root).stdout("piped").stderr("piped").spawn()
+    def spawn_blocked(_idx, argv, _log):
+        return command(ctx, argv[0], argv[1:], root).stdout("piped").stderr("piped").spawn()
 
-    def record_sleep(idx, _item, _res, _done, _total):
-        sleep_done.append(idx)
+    def record_reaped(idx, _item, _res, done, total):
+        reaped.append(idx)
+        if done == total - 1:
+            ctx.std.fs.write(release, "")
 
-    sleep_results = run_pool(ctx, ["0.3", "0", "0"], 3, spawn_sleep, on_done = record_sleep)
-    _equal(all([r.status.success for r in sleep_results]), True)
-    _equal(sleep_done[-1], 0)
+    blocked = run_pool(ctx, [["cat", release], ["true"], ["true"]], 3, spawn_blocked, on_done = record_reaped, time_limit_seconds = _HANG_LIMIT_SECONDS)
+    _equal(all([r.status.success for r in blocked]), True)
+    _equal(reaped[-1], 0)
     # Verify spool_dir mode returns stdout and cleans up spool files.
     spool = scratch_dir(ctx, "vesper-process-spool-")
 
@@ -84,7 +91,7 @@ def _test(ctx):
     for workers in [1, 2]:
         limited = run_pool_spooled(
             ctx,
-            [["sleep", _HANG_SECONDS], ["true"], ["true"]],
+            [_HANG, ["true"], ["true"]],
             workers,
             lambda _idx, argv: command(ctx, argv[0], argv[1:], root),
             time_limit_seconds = _TIME_LIMIT_SECONDS,

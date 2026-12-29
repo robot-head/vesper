@@ -13,6 +13,28 @@ def _commits(ctx, root, revision, first_parent = False):
 def _git_status(ctx, root, args):
     return exit_code(command(ctx, "git", args, root).stdout("null").stderr("null").status())
 
+def _borrowed(ctx, root, number, tip, carried, own, pr, revision):
+    """How many commits of the open pull request `pr` this one carries.
+
+    Commits merged in count. So do shared commits on this branch's own line
+    when the other head is an ancestor of this one (this branch is stacked on
+    it), or when neither head contains the other and the other pull request is
+    older (both grew from a parent that is not merged).
+    """
+    theirs = _commits(ctx, root, revision, first_parent = True)
+    shared = [sha for sha in carried if sha in theirs]
+    if not shared:
+        return 0
+    merged = len([sha for sha in shared if sha not in own])
+    other = capture(ctx, "git", ["rev-parse", pr["ref"]], root).strip()
+    if other == tip:
+        return merged
+    if other in carried:
+        return len(shared)
+    if tip in _commits(ctx, root, revision):
+        return merged
+    return len(shared) if pr["number"] < number else merged
+
 def blockers(ctx, root, number, base, head, main, open_prs):
     reasons = []
     if base != "main":
@@ -20,14 +42,13 @@ def blockers(ctx, root, number, base, head, main, open_prs):
     revision = main + ".." + head
     carried = _commits(ctx, root, revision)
     own = _commits(ctx, root, revision, first_parent = True)
-    merged = {sha: True for sha in carried if sha not in own}
+    tip = capture(ctx, "git", ["rev-parse", head], root).strip()
     for pr in open_prs:
         if pr["number"] == number or pr.get("base", "main") != "main":
             continue
-        theirs = _commits(ctx, root, main + ".." + pr["ref"], first_parent = True)
-        shared = len([sha for sha in merged if sha in theirs])
-        if shared:
-            reasons.append("it carries %d commit(s) of open PR #%d" % (shared, pr["number"]))
+        count = _borrowed(ctx, root, number, tip, carried, own, pr, main + ".." + pr["ref"])
+        if count:
+            reasons.append("it carries %d commit(s) of open PR #%d" % (count, pr["number"]))
     identity = ["-c", "user.name=merge-gate", "-c", "user.email=merge-gate@users.noreply.github.com"]
     if _git_status(ctx, root, identity + ["merge-tree", "--write-tree", main, head]):
         reasons.append("it conflicts with main")
@@ -104,10 +125,14 @@ def gate_workflow(settings, run, attempt, get, cancel, analyze, append, tell):
     repo = "repos/" + settings.repo
     run("git", ["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"])
     prs = []
-    for row in get(repo + "/pulls?state=open&per_page=100", '.[] | [.number, .base.ref] | @tsv').splitlines():
-        number, base = row.split("\t")
+    for row in get(repo + "/pulls?state=open&per_page=100", '.[] | [.number, .base.ref, .head.repo.full_name // "-"] | @tsv').splitlines():
+        number, base, head_repo = row.split("\t")
         if not _decimal(number):
             fail("Invalid pull request number from GitHub: " + number)
+        # Anyone can open a pull request from a fork at a commit this branch
+        # merged, so only branches of this repository count as parents.
+        if head_repo != settings.repo:
+            continue
         prs.append({"number": int(number), "base": base, "ref": "refs/gate/pr/" + number})
     prs = _fetch_open_prs(prs, run, attempt, tell)
     reasons = analyze(prs)

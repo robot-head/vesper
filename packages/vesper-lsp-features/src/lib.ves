@@ -64,7 +64,7 @@ pub use self::recovery::{
     recovery_gate,
 };
 use @vesper-std/sugar::guard;
-use self::declared::definition_target;
+use self::declared::{definition_target, member_cursor, receiver_type};
 use self::hover::{Facts, callout_answer, fact_function, fact_param, facts_new, hover_answer};
 use self::lint_preflight::lint_preflight;
 use self::nav::{
@@ -470,6 +470,11 @@ pub fn definition_json(
     }
     let mut target = definition_target(in index, at);
     if target == 0 {
+        // A field or method takes the receiver's type, which the server's
+        // session finds.
+        if member_cursor(in index, at) {
+            return false;
+        }
         if !in_doc_comment(in index, at) {
             put(inout r#out, in "null");
             return true;
@@ -876,10 +881,10 @@ pub fn hover_session(
     for i in 0..fn_name.len() {
         fact_function(
             inout facts,
-            fn_name.try_get(i).unwrap_or(4294967295),
+            fn_name.try_get(i).unwrap_or(MISSING_ID),
             fn_start.try_get(i).unwrap_or(0),
             fn_end.try_get(i).unwrap_or(0),
-            fn_result.try_get(i).unwrap_or(4294967295),
+            fn_result.try_get(i).unwrap_or(MISSING_ID),
         );
         for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
             let at = next +% j;
@@ -887,8 +892,8 @@ pub fn hover_session(
                 inout facts,
                 param_start.try_get(at).unwrap_or(0),
                 param_end.try_get(at).unwrap_or(0),
-                param_name.try_get(at).unwrap_or(4294967295),
-                param_ty.try_get(at).unwrap_or(4294967295),
+                param_name.try_get(at).unwrap_or(MISSING_ID),
+                param_ty.try_get(at).unwrap_or(MISSING_ID),
             );
         }
         next = next +% fn_param_count.try_get(i).unwrap_or(0);
@@ -899,6 +904,68 @@ pub fn hover_session(
         put_error_answer(inout result, code, ix_span_err(in index));
     }
     code
+}
+
+// Whether the cursor at `line` and `character` of `src` names a field or method:
+// a name after a `.`.
+pub fn member_position(in src: Slice[u8], line: u32, character: u32) -> bool {
+    guard let Option::Some(src_s) = String::from_utf8(in src) else {
+        return false;
+    };
+    let mut index = index_new(sink src_s, in default_index_limits());
+    let mut at: u64 = 0;
+    ix_err(in index) == ERR_NONE
+        && cursor(inout index, line, character, inout at)
+        && member_cursor(in index, at)
+}
+
+// The type of the receiver at a `member_position`, over the facts of
+// `hover_session`: its name is appended to `result`, which stays as it is when
+// the checker recorded none.
+pub fn receiver_type_session(
+    sink src: String,
+    sink ctx: Ctx,
+    in fn_name: ChunkSeq[u32],
+    in fn_start: ChunkSeq[u64],
+    in fn_end: ChunkSeq[u64],
+    in fn_result: ChunkSeq[u32],
+    in fn_param_count: ChunkSeq[u64],
+    in param_start: ChunkSeq[u64],
+    in param_end: ChunkSeq[u64],
+    in param_name: ChunkSeq[u32],
+    in param_ty: ChunkSeq[u32],
+    line: u32,
+    character: u32,
+    inout result: ChunkSeq[u8],
+) {
+    let mut index = index_new(sink src, in default_index_limits());
+    let mut at: u64 = 0;
+    if ix_err(in index) != ERR_NONE || !cursor(inout index, line, character, inout at) {
+        return;
+    }
+    let mut facts = facts_new(sink ctx);
+    let mut next: u64 = 0;
+    for i in 0..fn_name.len() {
+        fact_function(
+            inout facts,
+            fn_name.try_get(i).unwrap_or(MISSING_ID),
+            fn_start.try_get(i).unwrap_or(0),
+            fn_end.try_get(i).unwrap_or(0),
+            fn_result.try_get(i).unwrap_or(MISSING_ID),
+        );
+        for j in 0..fn_param_count.try_get(i).unwrap_or(0) {
+            let param = next +% j;
+            fact_param(
+                inout facts,
+                param_start.try_get(param).unwrap_or(0),
+                param_end.try_get(param).unwrap_or(0),
+                param_name.try_get(param).unwrap_or(MISSING_ID),
+                param_ty.try_get(param).unwrap_or(MISSING_ID),
+            );
+        }
+        next = next +% fn_param_count.try_get(i).unwrap_or(0);
+    }
+    let _ = receiver_type(in index, in facts, at, inout result);
 }
 
 // The callout answers of `vesper tool-facts shot` (`callout_answer`) for the

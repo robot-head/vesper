@@ -276,7 +276,10 @@ pub copy enum ColoringError {
 
 // Colorer::color; `b[i]` above u32::MAX is None, `masks` has one word per
 // body, `keys`, `order`, `colors` and `sorted` one slot per constraint and
-// `offsets` MAX_COLORS + 1. Returns the colour count.
+// `offsets` MAX_COLORS + 1. A constraint whose bodies already hold all 64
+// colours gets a layer of its own, which needs one more slot of `offsets`
+// each; without the room the call raises TooManyColors. Returns the layer
+// count: the colours and those layers.
 pub fn colorer_color(
     in a: Slice[u32],
     in b: Slice[u64],
@@ -2013,7 +2016,7 @@ pub fn world_capture(in w: World, inout ring: SnapshotRing) -> RollbackTicket
 }
 
 pub fn world_rewind(
-    inout w.{bodies, id, tick}: World,
+    inout w.{bodies, id, tick, manifolds}: World,
     inout ring: SnapshotRing,
     sink ticket: RollbackTicket,
 ) -> RewindOutcome {
@@ -2445,4 +2448,88 @@ pub fn coupled_world_hash_into(
     inout dst: Slice[u8],
 ) -> bool {
     w.hash_into(in rigid, inout soft, inout dst)
+}
+
+test {
+    const HEADER_LENGTH: u64 = 48;
+    const MAX_BODIES: u64 = 16;
+    const SUBSTEPS: u32 = 4;
+    // Ticks enough for the ball to reach the ground.
+    const FALL_TICKS: u64 = 60;
+
+    fn header(inout w: World) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(HEADER_LENGTH, 0);
+        let _ = world_header_into(inout w, inout bytes.as_slice_mut());
+        bytes
+    }
+
+    // One tick's contact count, or 0: a ticket is live while the world runs.
+    fn advance(inout w: World) -> u64 {
+        handle Fail[EngineError] in {
+            world_step(inout w)
+        } with {
+            return contacts => contacts,
+            raise(_, _) => 0,
+        }
+    }
+
+    // Gives up a ticket a rewind refused.
+    fn retire(inout ring: SnapshotRing, sink ticket: RollbackTicket) -> bool {
+        match snapshot_ring_confirm(inout ring, sink ticket) {
+            ConfirmOutcome::Retired(_) => false,
+            ConfirmOutcome::Refused(again, _) => retire(inout ring, sink again),
+        }
+    }
+
+    // One ball falling to the ground: the header at a checkpoint and after
+    // rewinding to it from past the first contact.
+    @test
+    fn rewind_restores_the_whole_header() -> bool eff [Fail[EngineError], Fail[RollbackError]] {
+        let mut config = ChunkSeq::new[u32]();
+        for word in [
+            to_bits_f32(0.0166),
+            SUBSTEPS,
+            0,
+            to_bits_f32(-9.8),
+            0,
+            1,
+            0,
+            to_bits_f32(2.0),
+            0,
+            0,
+            0,
+            to_bits_f32(0.0),
+        ] {
+            config.push(word);
+        }
+        let mut body = ChunkSeq::new[u32]();
+        for word in [0, to_bits_f32(3.0), 0, 0, 0, 0, to_bits_f32(1.0), 0, 0, 1] {
+            body.push(word);
+        }
+        let mut radii = ChunkSeq::new[u32]();
+        radii.push(to_bits_f32(0.5));
+        let none = ChunkSeq::new[u32]();
+        let mut w = world_new(
+            in config.as_slice(),
+            MAX_BODIES,
+            1,
+            in body.as_slice(),
+            in radii.as_slice(),
+            in none.as_slice(),
+        );
+        let mut ring = world_new_ring(in w, 1, 1);
+        let saved = header(inout w);
+        let ticket = world_capture(in w, inout ring);
+        let mut contacts: u64 = 0;
+        for i in 0..FALL_TICKS {
+            contacts = contacts +% advance(inout w);
+        }
+        let restored = match world_rewind(inout w, inout ring, sink ticket) {
+            RewindOutcome::Restored(_) => true,
+            RewindOutcome::Refused(refused, _) => retire(inout ring, sink refused),
+        };
+        let after = header(inout w);
+        contacts > 0 && restored && after.as_slice().eq(in saved.as_slice())
+    }
 }

@@ -38,6 +38,7 @@ use @vesper/ast::{
     pat_at,
     type_at,
 };
+use @vesper/ast::hir_json::expression_json;
 use @vesper/check-collect::{
     Collected,
     Entry,
@@ -68,6 +69,7 @@ use @vesper/check-data::names::{RECEIVER_MARKER_PREFIX, region_handle_name};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode};
 use @vesper/check-data::util::{MATCH_INOUT_COUNT_BIT, return_vector, take_vector};
 use @vesper/check-data::world::{bounds_new, read_mode};
+use @vesper/check-diagnostics::profiles::uses_vector_syntax;
 use @vesper/place-ir-lower::ast::call_arg_mode_word;
 use self::intrinsics::intrinsic_class;
 
@@ -364,6 +366,10 @@ pub struct Lw {
     pat_count: u64,
     // The closures and handlers written (the payload pool's length).
     pool_count: u64,
+    // Only SIMD IR printing serializes expression payloads. Native codegen,
+    // evaluation and ownership checks need just their pool positions.
+    collect_payloads: bool,
+    payload_names: ChunkSeq[u32],
     // A closure or handler whose moves or outgoing effects are unknown.
     foreign: bool,
     // A float literal (the JSON extras of `emit --emit ir` write its text).
@@ -379,13 +385,15 @@ pub struct Lw {
     facts: Facts,
 }
 
-fn lw_new(sink facts: Facts) -> Lw {
+fn lw_new(sink facts: Facts, collect_payloads: bool) -> Lw {
     Lw {
         exprs: ChunkSeq::new[u64](),
         expr_count: 0,
         pats: ChunkSeq::new[u64](),
         pat_count: 0,
         pool_count: 0,
+        collect_payloads,
+        payload_names: ChunkSeq::new[u32](),
         foreign: false,
         floats: false,
         element_views: false,
@@ -1207,6 +1215,14 @@ fn expr_with_buffers(
     } else {
         lw.foreign = true;
     }
+    // Both payload producers allocate after their children. Record
+    // the expression at that same position, including closures inside
+    // a handled SIMD operation or a specialized kernel.
+    if lw.collect_payloads && (kind == X_CLOSURE || kind == X_HANDLE) {
+        if let Option::Some(text) = expression_json(in a, x, shift) {
+            lw.payload_names.push(ctx.names.intern(in text.as_slice()));
+        }
+    }
     lw.exprs.push(kind);
     lw.exprs.push(s);
     lw.exprs.push(t);
@@ -1735,7 +1751,7 @@ fn effect_entry(
 pub struct Section {
     words: ChunkSeq[u64],
     foreign: bool,
-    // Whether a closure, a handler or a float literal needs JSON extras.
+    // Whether any expression payload is missing its JSON.
     extras: bool,
     element_views: bool,
     bodies: u64,
@@ -1808,9 +1824,25 @@ fn const_entry(
 }
 
 pub fn lowering_section(inout ctx: Ctx, in w: Collected, sink facts: Facts) -> Section {
+    lowering_section_kind(inout ctx, in w, sink facts, false)
+}
+
+pub fn lowering_section_kind(
+    inout ctx: Ctx,
+    in w: Collected,
+    sink facts: Facts,
+    emit_json: bool,
+) -> Section {
     let mut fns = take_vector[u64](inout ctx.types.work.words);
     let mut effs = take_vector[u64](inout ctx.types.work.words);
-    let checked = lowering_section_with_buffers(inout ctx, in w, sink facts, inout fns, inout effs);
+    let checked = lowering_section_with_buffers(
+        inout ctx,
+        in w,
+        sink facts,
+        emit_json,
+        inout fns,
+        inout effs,
+    );
     return_vector[u64](inout ctx.types.work.words, sink fns);
     return_vector[u64](inout ctx.types.work.words, sink effs);
     checked
@@ -1820,10 +1852,14 @@ fn lowering_section_with_buffers(
     inout ctx: Ctx,
     in w: Collected,
     sink facts: Facts,
+    emit_json: bool,
     inout fns: ChunkSeq[u64],
     inout effs: ChunkSeq[u64],
 ) -> Section {
-    let mut lw = lw_new(sink facts);
+    // The SIMD front end specializes the kernels before we take their
+    // payloads. Keep the normal decline for unspecialized scalar closures
+    // and handlers, whose source JSON can differ from the final HIR.
+    let mut lw = lw_new(sink facts, emit_json && uses_vector_syntax(in w.s.module));
     lw.regions = region_active(in w.c, in w.s);
     let functions = sorted_keys(in w.c.functions);
     let constants = sorted_keys(in w.c.constants);
@@ -1853,12 +1889,20 @@ fn lowering_section_with_buffers(
     r#out.extend(in lw.pats.as_slice());
     r#out.push(lw.expr_count);
     r#out.extend(in lw.exprs.as_slice());
+    if emit_json {
+        // read_json_extras expects (pool entry, interned JSON) pairs,
+        // followed by a float table. Place IR formats its own floats.
+        r#out.push(lw.payload_names.len());
+        for i in 0..lw.payload_names.len() {
+            r#out.push(i);
+            r#out.push(widen_u64(lw.payload_names.try_get(i).unwrap_or(0)));
+        }
+        r#out.push(0);
+    }
     Section {
         words: r#out,
         foreign: lw.foreign,
-        // Only closures and handlers need JSON extras; finite floats format
-        // directly in @vesper/place-ir via @vesper/serde.
-        extras: lw.pool_count != 0,
+        extras: lw.pool_count != lw.payload_names.len(),
         element_views: lw.element_views,
         bodies: lw.bodies,
     }

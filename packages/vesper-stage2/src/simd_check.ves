@@ -1,0 +1,260 @@
+// The executable and component builders can run without a CLI check.
+// Validate the unoptimized source so an unused kernel, an erased field
+// or a dead capability call cannot evade the source-level rules.
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::symbol_from_id;
+use @vesper/ast::{Ast, FOREIGN_EFFECT_NAME, FnNode, ast_new, expr_at, fn_node_at, list_len, none};
+use @vesper/ast::merge::{
+    Merger,
+    copy_function_into,
+    merge_modal_module,
+    merger_new,
+    reachable_module,
+};
+use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
+use @vesper/check-data::util::{push_decimal, stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-diagnostics::builtin_prelude::request_free_items;
+use @vesper/check-diagnostics::ghost_scope::{GhostScope, ghost_scope_new};
+use @vesper/check-diagnostics::profiles::uses_vector_syntax;
+use @vesper/check-lower-input::checked_isa_for_graph;
+use @vesper/check-names-packages::{
+    AssembledModule,
+    Assembly,
+    assembly_file_is,
+    assembly_parse_errors,
+    assembly_source,
+};
+
+const FIELD_BYTES: u64 = 8;
+
+// The native loader verifies foreign effects against the mounted .vsys
+// modules. The isolated ISA walk has no foreign declarations. Omit only
+// that row entry from its copy, preserving Isa, row tails and argument
+// modes. The original tree goes to the ordinary checker unchanged.
+fn merge_for_isa(inout merged: Merger, in a: Ast) {
+    merged.omitted_effect = match a.names.lookup(in FOREIGN_EFFECT_NAME) {
+        Option::Some(name) => name.id(),
+        Option::None => none(),
+    };
+    merge_modal_module(inout merged, in a);
+}
+
+fn copy_field(in fields: Slice[u8], inout at: u64, inout detail: ChunkSeq[u8]) {
+    let count = fields.try_read_u64_le(at).unwrap_or(0);
+    at = at +% FIELD_BYTES;
+    for i in 0..count {
+        detail.push(fields.try_get(at +% i).unwrap_or(0));
+    }
+    at = at +% count;
+}
+
+// Most packages need no ISA pass. Allocate a selection table only when
+// the first vector operation, type or declaration occurs.
+fn vector_modules(in a: Assembly, in mods: Slice[AssembledModule]) -> ChunkSeq[bool] {
+    let mut selected = ChunkSeq::new[bool]();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if !assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE)
+                && uses_vector_syntax(in m.ast)
+            {
+                if selected.is_empty() {
+                    selected.resize(mods.len(), false);
+                }
+                let _ = selected.try_set(i, true);
+            }
+        }
+    }
+    selected
+}
+
+fn signature_scope(
+    in a: Assembly,
+    in mods: Slice[AssembledModule],
+    in selected: Slice[bool],
+) -> (GhostScope, ChunkSeq[bool]) {
+    let root = widen_u64(a.loader.root_mod);
+    let root_package = a.loader.mod_pkg.try_get(root);
+    let mut root_uses = false;
+    for i in 0..mods.len() {
+        if selected.try_get(i) == Option::Some(true)
+            && a.loader.mod_pkg.try_get(i) == root_package
+        {
+            root_uses = true;
+            break;
+        }
+    }
+    let mut scope = ghost_scope_new();
+    let mut exposed = ChunkSeq::with_capacity[bool](mods.len());
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            scope.add_vector_scope(in m.ast, root_uses && i == root);
+            let mut outward = !m.ast.type_aliases.is_empty();
+            if !outward && selected.try_get(i) == Option::Some(true) {
+                let mut signatures = merger_new();
+                signatures.signatures_only = true;
+                merge_for_isa(inout signatures, in m.ast);
+                outward = uses_vector_syntax(in signatures.ast);
+            }
+            exposed.push(outward);
+        }
+    }
+    (scope, exposed)
+}
+
+// A single-export object can share a module with a scalar function the
+// native backend rejects. The extra ISA check needs the signature of such
+// a function, but it cannot decide the fate of an unrelated export. Keep
+// any body with vector syntax or a reference to another declaration: even
+// a call with no vector arguments can require an ISA in the callee's row.
+fn scalar_leaf(in a: Ast, in scope: GhostScope, id: u32) -> bool {
+    let f = fn_node_at(in a, id);
+    if list_len(in a, f.generics) != 0 {
+        return false;
+    }
+    let mut unit = ast_new();
+    let _ = copy_function_into(inout unit, in a, id);
+    if uses_vector_syntax(in unit) {
+        return false;
+    }
+    let own = a.names.hashes.try_get(widen_u64(f.name));
+    for hash in unit.names.hashes.as_slice() {
+        if own != Option::Some(hash) && scope.declaration_owner(hash) != none() {
+            return false;
+        }
+    }
+    // Methods nested in an impl need not own a top-level name.
+    for i in 0..a.fns.len() {
+        if i == widen_u64(id) {
+            continue;
+        }
+        let name = fn_node_at(in a, wrapping_u32(i)).name;
+        if name != none() {
+            let (lo, hi) = a.names.span(symbol_from_id(name));
+            if unit.names.lookup(in a.names.text[lo..hi]).is_some() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Only the private projection changes. Each retry removes one body, and
+// the ordinary package lowerer still receives all the original modules.
+fn project_scalar_error(inout a: Ast, in scope: GhostScope, position: u64) -> bool {
+    for i in 0..a.fns.len() {
+        let id = wrapping_u32(i);
+        let mut f = fn_node_at(in a, id);
+        if f.body == none() {
+            continue;
+        }
+        let body = expr_at(in a, f.body);
+        if position >= widen_u64(body.start)
+            && position < widen_u64(body.end)
+            && scalar_leaf(in a, in scope, id)
+        {
+            f.body = none();
+            a.fns.set(idx_from_raw[FnNode](id), f);
+            a = reachable_module(in a);
+            return true;
+        }
+    }
+    false
+}
+
+fn check_sources(
+    in a: Assembly,
+    in encoded: Slice[u8],
+    in mods: Slice[AssembledModule],
+    inout selected: ChunkSeq[bool],
+    chunked_fixed: bool,
+    inout detail: ChunkSeq[u8],
+) -> bool {
+    let (scope, exposed) = signature_scope(in a, in mods, in selected.as_slice());
+    scope.include_signature_users(inout selected, in exposed.as_slice());
+    let mut merged = merger_new();
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if selected.try_get(i) == Option::Some(true) {
+                merge_for_isa(inout merged, in m.ast);
+            }
+        }
+    }
+    // Only the signatures of dependencies are needed. They can name types
+    // declared elsewhere. Visit each new name once until the graph closes.
+    merged.signatures_only = true;
+    let mut cursor: u64 = 0;
+    while cursor < merged.ast.names.len() {
+        let hash = merged.ast.names.hashes.try_get(cursor).unwrap_or(0);
+        cursor = cursor +% 1;
+        let owner = widen_u64(scope.declaration_owner(hash));
+        if selected.try_get(owner) == Option::Some(false) {
+            let _ = selected.try_set(owner, true);
+            if let Option::Some(m) = mods.try_get(owner) {
+                // The source checker supplies intrinsics and preludes itself.
+                if !assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                    merge_for_isa(inout merged, in m.ast);
+                }
+            }
+        }
+    }
+    let source = match assembly_source(in a, in encoded) {
+        Option::Some(text) => text,
+        Option::None => {
+            detail.extend(in "invalid SIMD package source ranges".as_bytes());
+            return false;
+        },
+    };
+    // The executable loader appends implementations for empty derive
+    // requests. Do not ask the source checker to derive each one again.
+    merged.ast.m_items = request_free_items(in merged.ast, false);
+    loop {
+        match checked_isa_for_graph(in source.as_str(), in merged.ast, chunked_fixed) {
+            CheckedFields::Declined(reason) => {
+                detail.extend(in reason.as_slice());
+                return false;
+            },
+            CheckedFields::Fields(count, rows) => {
+                if count == 0 {
+                    return true;
+                }
+                let fields = rows.as_slice();
+                let mut at = FIELD_BYTES;
+                copy_field(in fields, inout at, inout detail);
+                detail.extend(in ": ".as_bytes());
+                copy_field(in fields, inout at, inout detail);
+                detail.extend(in " at byte ".as_bytes());
+                let position = fields.try_read_u64_le(at).unwrap_or(0);
+                if project_scalar_error(inout merged.ast, in scope, position) {
+                    detail.clear();
+                    continue;
+                }
+                push_decimal(inout detail, position);
+                return false;
+            },
+        }
+    }
+}
+
+pub fn check_package_vectors(
+    in a: Assembly,
+    in encoded: Slice[u8],
+    in mods: Slice[AssembledModule],
+    chunked_fixed: bool,
+    inout detail: ChunkSeq[u8],
+) -> bool {
+    if assembly_parse_errors(in a) != 0 {
+        return true;
+    }
+    let scratch = stage2_heap_mark();
+    let mut selected = vector_modules(in a, in mods);
+    if !selected.is_empty()
+        && !check_sources(in a, in encoded, in mods, inout selected, chunked_fixed, inout detail)
+    {
+        return false;
+    }
+    if scratch != 0 {
+        stage2_heap_reset(scratch);
+    }
+    true
+}

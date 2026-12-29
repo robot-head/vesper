@@ -2,11 +2,16 @@
 
 load("./lib/binary-fixture.axl", "write_bytes")
 load("./lib/process.axl", "check", "root_path")
+load("./lib/stage2_seed.axl", "SEED")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
 _ARCHIVE = "8c811009ab8a6eb455848db88de26b4f907fda6369327eb8f836e2c1c05f48f8"
 _MODE = "TEST_STAGE2_MODE"
 _VERSION = "TEST_WASMTIME_VERSION"
+
+# A checkout with a seed to check, and the modes that check it.
+_PROPOSED = "/proposed"
+_SEED_MODES = ["seed-kept", "seed-overwritten"]
 
 def mock_wasmtime(ctx, cwd, tool, argv):
     variant = ctx.std.env.var("VESPER_FIXTURE_CASE")
@@ -28,6 +33,9 @@ def mock_wasmtime(ctx, cwd, tool, argv):
             ctx.std.fs.copy(ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), path)
             ctx.std.fs.set_permissions(path, 0o755)
             return 0
+    if tool in ["sha256sum", "shasum"]:
+        ctx.std.io.stdout.write("%d %s\n" % (hash(ctx.std.fs.read_to_string(argv[-1])), argv[-1]))
+        return 0
     if tool == "bazelisk":
         equal(argv[-1], "@wasmtime//:wasmtime")
         equal(ctx.std.fs.exists(cwd + "/.aspect"), True)
@@ -87,11 +95,12 @@ def mock_wasmtime(ctx, cwd, tool, argv):
         return 0
     equal(argv[0], "run")
     preopens = [argv[index + 1] for index, value in enumerate(argv) if value == "--dir"]
-    equal(preopens[0], cwd.rpartition("/")[0] + "::.")
+    mode = ctx.std.env.var(_MODE)
+    tree = cwd.rpartition("/")[0] + (_PROPOSED if mode in _SEED_MODES else "")
+    equal(preopens[0], tree + "::.")
     filename = argv[-2].removeprefix("/out/")
     output = preopens[1].removesuffix("::/out") + "/" + filename
     equal(any([ctx.std.fs.exists(output + suffix) for suffix in ["", ".err.txt", ".stage", ".syms"]]), False)
-    mode = ctx.std.env.var(_MODE)
     if mode == "diagnostic":
         ctx.std.fs.write(output + ".err.txt", "compiler diagnostic")
     elif mode == "empty":
@@ -103,6 +112,8 @@ def mock_wasmtime(ctx, cwd, tool, argv):
         changed = mode == "different"
         data = bytes("changed") if changed else ctx.std.fs.open(root_path(cwd, argv[-4])).read()
         write_bytes(ctx, output, data)
+        if mode == "seed-overwritten":
+            write_bytes(ctx, tree + "/" + SEED, data)
         if "VESPER_STAGE2_SYMS=1" in argv:
             ctx.std.fs.write(output + ".syms", "symbols")
     return 0
@@ -192,6 +203,16 @@ def _modes(ctx, workspace, launcher, run, native = False):
         for mode in ["worker-bad-symbols", "worker-final-symbols"]:
             contains("symbol mismatch", run(worker_args, 1, dict(worker_env, TEST_STAGE2_MODE = mode)).stderr)
         contains("building serially", run(worker_args, 0, dict(env, VESPER_STAGE2_RUNNER = "../missing")).stderr)
+        # Main's seed rebuilds the one a checkout proposes. A compiler built
+        # from that checkout can write there, which changes nothing.
+        seed, proposed = "seed bytes" * 200, root + _PROPOSED + "/" + SEED
+        for text, mode, status in [
+            (seed, "seed-kept", 0), ("tampered " + seed, "seed-kept", 1), ("tampered " + seed, "seed-overwritten", 1),
+        ]:
+            write_fixture(ctx, root + "/" + SEED, seed)
+            write_fixture(ctx, proposed, text)
+            result = run(["check-seed", root + _PROPOSED, "seed scratch"], status, dict(env, TEST_STAGE2_MODE = mode))
+            contains("is not what this checkout's seed builds" if status else "seed builds the seed in", result.stderr if status else result.stdout)
     # The core modes: the seed builds stage A (and stage B), which builds the
     # package; each run names its source and package as the last arguments.
     write_fixture(ctx, root + "/bootstrap/stage2-seed/stage2.wasm", "seed bytes")
@@ -213,7 +234,7 @@ def _modes(ctx, workspace, launcher, run, native = False):
     for argv in [[], ["run", "--unknown"], ["run", "only one"], ["verify"], ["precompile"], ["core", "package"], ["exe-builder-core"]]:
         run(argv, 2, env)
 
-def _discovery(ctx, workspace, launcher, run):
+def _discovery(ctx, workspace, launcher, run, native = False):
     root = workspace.root
     tools = root + "/restricted"
     ctx.std.fs.create_dir_all(tools)
@@ -221,6 +242,17 @@ def _discovery(ctx, workspace, launcher, run):
     check(ctx, "ln", ["-sf", ctx.std.process.which("git"), tools + "/git"], root)
     env = dict(launcher, PATH = tools, VESPER_FIXTURE_CASE = "wasmtime-discovery", WASMTIME = "", WASMTIME_BIN = "")
     contains("Could not find Wasmtime", run(["which"], 1, env).stderr)
+    if native:
+        # A checkout with a seed to check does not name the Wasmtime that runs.
+        planted = root + _PROPOSED + "/bazel-bin/external/+wasmtime+wasmtime_test/wasmtime"
+        ctx.std.fs.create_dir_all(planted.rpartition("/")[0])
+        ctx.std.fs.copy(launcher_bin, planted)
+        ctx.std.fs.set_permissions(planted, 0o755)
+        for hasher in ["sha256sum", "shasum"]:
+            check(ctx, "ln", ["-s", launcher_bin, tools + "/" + hasher], root)
+        for tree in ["", _PROPOSED]:
+            write_fixture(ctx, root + tree + "/" + SEED, "seed bytes" * 200)
+        contains("Could not find Wasmtime", run(["check-seed", root + _PROPOSED, "seed scratch"], 1, env).stderr)
     local = tools + "/wasmtime"
     check(ctx, "ln", ["-s", launcher_bin, local], root)
     equal(run(["which"], 0, env).stdout, local + "\n")
@@ -260,14 +292,14 @@ def _installer(ctx, workspace, launcher):
     invoke_fixture(ctx, ["bootstrap", "stage2", "--", "which"], cwd, env = dict(env, WASMTIME_BIN = stale))
 
 def _test(ctx):
-    workspace = fixture_workspace(ctx, "vesper-wasmtime-test-")
-    launcher = fixture_launcher(ctx, workspace, "", ["wt", "curl", "tar", "sha256sum"])
+    workspace = fixture_workspace(ctx, "vesper-wasmtime-test-", ["bootstrap-stage2.axl"])
+    launcher = fixture_launcher(ctx, workspace, "", ["wt", "curl", "tar", "sha256sum", "shasum"])
 
     def native(options, status, env):
         return invoke_fixture(ctx, ["bootstrap", "stage2", "--"] + options, workspace.cwd, status, env)
 
     _modes(ctx, workspace, launcher, native, native = True)
-    _discovery(ctx, workspace, launcher, native)
+    _discovery(ctx, workspace, launcher, native, native = True)
     _installer(ctx, workspace, launcher)
     pwsh = ctx.std.process.which("pwsh")
     if pwsh:
