@@ -8092,6 +8092,32 @@ fn place_name(inout ck.{ctx.names}: Ck, root: u32, in path: ChunkSeq[u32]) -> u3
     ck.ctx.names.intern(in text.as_slice())
 }
 
+copy struct MoveReach {
+    known: bool,
+    end: u64,
+}
+
+// A move has the same reach for every later use. Keep the bounds in
+// move order and allocate no rows until a use crosses a branch.
+fn cached_reach(
+    in ck: Ck,
+    id: u32,
+    scope_end: u64,
+    index: u64,
+    inout bounds: ChunkSeq[MoveReach],
+) -> u64 {
+    if let Option::Some(row) = bounds.try_get(index) {
+        if row.known {
+            return row.end;
+        }
+    } else {
+        bounds.resize(index +% 1, MoveReach { known: false, end: 0 });
+    }
+    let end = reach_end(in ck, id, scope_end);
+    let _ = bounds.try_set(index, MoveReach { known: true, end });
+    end
+}
+
 // Whether the move `moved` and the later use `use_ex` are not one straight
 // run of the function: in two branches of one construct, in two arguments of
 // one call, or separated by a construct that merges or repeats executions.
@@ -8100,7 +8126,10 @@ fn pair_blocked(
     scope: u64,
     moved: Ex,
     use_ex: Ex,
-    reach: u64,
+    move_id: u32,
+    move_index: u64,
+    inout bounds: ChunkSeq[MoveReach],
+    scope_end: u64,
     root: u32,
     site: u64,
 ) -> bool {
@@ -8128,11 +8157,15 @@ fn pair_blocked(
             // A use in a branch that starts after the move follows it on every
             // path that reaches the use. One after a branch that moves follows
             // it on the paths through that branch, unless the branch leaves
-            // first (`reach`).
+            // first. Only that case needs a reachability walk.
             let branch = around.kind == E_IF || around.kind == E_MATCH;
+            if branch && used_in && moved.end <= around.start {
+                continue;
+            }
             if branch
-                && ((used_in && moved.end <= around.start)
-                    || (moved_in && around.end <= use_ex.start && use_ex.start < reach))
+                && moved_in
+                && around.end <= use_ex.start
+                && use_ex.start < cached_reach(in ck, move_id, scope_end, move_index, inout bounds)
             {
                 continue;
             }
@@ -8314,6 +8347,7 @@ fn affine_findings(
     // Every move (Rust records the failed ones as moved too) and the ones
     // that become causes of a later conflict.
     let mut moves: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let mut bounds = ChunkSeq::new[MoveReach]();
     let mut causes: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     let mut later: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
     for k in 0..ordered.len() {
@@ -8346,7 +8380,8 @@ fn affine_findings(
             let mut moved_path: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
             place_of(in ck, m, inout moved_path);
             if paths_overlap(in moved_path, in path) {
-                hits.push(m);
+                // Keep the move's position to share its reach across uses.
+                hits.push(wrapping_u32(j));
             }
             return_vector[u32](inout ck.work.ids, sink moved_path);
         }
@@ -8373,11 +8408,22 @@ fn affine_findings(
         // The use conflicts with a place moved before it.
         let mut cause = NONE32;
         for j in 0..hits.len() {
-            let m = u32_at(in hits, j);
+            let index = widen_u64(u32_at(in hits, j));
+            let m = u32_at(in moves, index);
             let moved = ck.ex(m);
-            let reach = reach_end(in ck, m, scope_end);
             if use_ex.start < moved.end
-                || pair_blocked(in ck, scope, moved, use_ex, reach, root, site)
+                || pair_blocked(
+                    in ck,
+                    scope,
+                    moved,
+                    use_ex,
+                    m,
+                    index,
+                    inout bounds,
+                    scope_end,
+                    root,
+                    site,
+                )
             {
                 return false;
             }
