@@ -7614,7 +7614,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
     [`L0607`],
     [`adhoc_sentinel_protocol`],
     [`suspicious`],
-    [An integer stands for "none" where an `Option` can: a function returns a reserved value (the greatest value of an unsigned type, or `-1` of a signed one, written as a literal or a `const`) on one path and another value on a different path; `==` or `!=` compares with the greatest `u32` or `u64` or with `-1`, unless a `const` named `MAX` supplies it; or an integer `const`, or a function of no arguments, is named for an absence (`NONE`, `NO`, `NIL`, `MISSING`, `ABSENT`, `UNSET`, `SENTINEL`, `NOT_FOUND`). This rule is `allow` until it or its group is named.],
+    [An integer stands for "none" where an `Option` can: a function returns a reserved value (the greatest value of an unsigned type, or `-1` of a signed one, written as a literal or a `const`) on one path and another value on a different path; `==` or `!=` compares with the greatest `u32` or `u64` or with `-1`, unless a `const` named `MAX` supplies it; or an integer `const`, or a function of no arguments, is named for an absence (`NONE`, `NIL`, `ABSENT`, `UNSET`, `SENTINEL` or `NOT_FOUND` anywhere in the name, `NO` as its first word, `MISSING` as its first or last word; a later `NO` or an inner `MISSING` counts only when the value is that greatest one or `-1`). The conversions derived for a closed enum are not reported. This rule is `allow` until it or its group is named.],
     [`L0611`],
     [`unreserved_loop_push`],
     [`perf`],
