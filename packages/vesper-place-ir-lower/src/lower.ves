@@ -6158,8 +6158,7 @@ fn pm_at(in params: Slice[Pm], i: u64) -> Pm {
     }
 }
 
-// A clause owns its `sink` arguments, so one a `_` discards gets a name to be
-// freed by.
+// Names the argument at `position` that the pattern `pattern_id` discards.
 fn name_discarded(inout l: L, pattern_id: u64, position: u64) {
     let mut pattern = l.ast.pt(pattern_id);
     if pattern.kind != Pat::Wild {
@@ -6860,11 +6859,6 @@ fn prepare_handler(inout l: L, ex: Ex) {
                 let pattern_id = l.ast.x(add(clause.pattern_start, i));
                 let sig_param = l.ast.param(add(op_sig.param_start, i));
                 let param_ty = u32_at(in signature, i);
-                // The Wasm backend passes a clause the arguments its patterns
-                // bind in the source, so only native code names one.
-                if sig_param.pass == TyPass::Sink && l.native_scalar_handlers {
-                    name_discarded(inout l, pattern_id, i);
-                }
                 pattern_params(inout l, pattern_id, param_ty, sig_param.pass, inout op_params);
                 let pat = l.ast.pt(pattern_id);
                 if pat.kind == Pat::Bind {
@@ -10483,12 +10477,50 @@ fn lower_defined_fn(inout l: L, index: u64) {
     }
 }
 
+// A clause owns its `sink` arguments, so one a `_` discards gets a name to be
+// freed by. Every handler is named before a function is lowered: lowering frees
+// the heap it works in after each batch, and a write to the source made there
+// is lost with it.
+fn name_discarded_sinks(inout l: L) {
+    for h in 0..l.ast.hds.len() {
+        let Option::Some(handler) = l.ast.hds.try_get(h) else {
+            break;
+        };
+        let eff_index = l.ast.effect_index(handler.eff_name);
+        if eff_index == NONE64 {
+            continue;
+        }
+        let eff_decl = l.ast.effect_decl(eff_index);
+        for j in 0..handler.op_count {
+            let clause = l.ast.clause(add(inc(handler.return_clause), j));
+            for k in 0..eff_decl.op_count {
+                let op_sig = l.ast.eop(add(eff_decl.op_start, k));
+                if op_sig.name != clause.name {
+                    continue;
+                }
+                for i in 0..min_u64(clause.pattern_count, op_sig.param_count) {
+                    if l.ast.param(add(op_sig.param_start, i)).pass == TyPass::Sink {
+                        let pattern_id = l.ast.x(add(clause.pattern_start, i));
+                        name_discarded(inout l, pattern_id, i);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 // Lowers every function, after writing out the source forms that lowering does
 // not read: named pattern rests and handlers with several heads. A caller that
 // has already written them out, as the native build has, finds none.
 pub fn lower_all(inout l: L) {
     expand_pattern_rests(inout l);
     distribute_handler_clauses(inout l.ast, inout l.ctx.names);
+    // The Wasm backend passes a clause the arguments its patterns bind in the
+    // source, so only native code names one.
+    if l.native_scalar_handlers {
+        name_discarded_sinks(inout l);
+    }
     copy_field_captures(inout l);
     let _ = lower_range(inout l, 0, NONE64);
 }
