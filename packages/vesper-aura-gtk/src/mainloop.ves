@@ -152,7 +152,10 @@ pub struct Co[T: mod affine + CoTask] {
     waiting: ChunkSeq[Slot[T]],
     // `wake_waiting` sorts through these; empty between calls.
     kept: ChunkSeq[Slot[T]],
+    // Unreported results: `outputs` as they arrived, and `earlier`, the ones
+    // before those, with the oldest last.
     outputs: ChunkSeq[CoOutput],
+    earlier: ChunkSeq[CoOutput],
     stats: CoStats,
     config: CoSchedule,
     wait_us: u64,
@@ -172,6 +175,7 @@ pub fn co_new[T: mod affine + CoTask](config: CoSchedule) -> Result[Co[T], CoFau
         waiting: ChunkSeq::new[Slot[T]](),
         kept: ChunkSeq::new[Slot[T]](),
         outputs: ChunkSeq::new[CoOutput](),
+        earlier: ChunkSeq::new[CoOutput](),
         stats: CoStats { resumed: 0, dispatches: 0, yields: 0, io_waits: 0, max_slice: 0 },
         wait_us: config.min_wait_us,
         config,
@@ -190,9 +194,19 @@ pub fn co_stats[T: mod affine + CoTask](in co: Co[T]) -> CoStats {
     co.stats
 }
 
-// The oldest unreported result, most recent first among equals.
-pub fn co_take_output[T: mod affine + CoTask](inout co.{outputs}: Co[T]) -> Option[CoOutput] {
-    co.outputs.pop()
+// The oldest unreported result.
+pub fn co_take_output[T: mod affine + CoTask](
+    inout co.{earlier, outputs}: Co[T]
+) -> Option[CoOutput] {
+    if co.earlier.is_empty() {
+        loop {
+            match co.outputs.pop() {
+                Option::Some(output) => co.earlier.push(sink output),
+                Option::None => break,
+            }
+        }
+    }
+    co.earlier.pop()
 }
 
 // Stop every task, running or waiting. Their results are not reported.
@@ -366,7 +380,7 @@ pub fn co_worker_run[T: mod affine + CoTask](inout co: Co[T], dispatcher: u64) -
             wait_us = backoff(wait_us, co.config.max_wait_us);
         }
         loop {
-            let message = match co.outputs.pop() {
+            let message = match co_take_output(inout co) {
                 Option::Some(CoOutput::Completed(result)) => {
                     payload_new(PAYLOAD_DONE, result.tag, in result.bytes.as_slice())
                 },

@@ -157,7 +157,9 @@ A replay that no change can fail proves nothing. `mutants.json` beside a
 replay lists edits to the Vesper source: the `file`, a `from` text that occurs
 once, the replacement `to`, and the tests that must then fail (`fails`). An edit to a file that one
 architecture builds, such as `stat-linux-x86_64.vsys`, names it in `arch` (`x86_64` or `aarch64`),
-and other hosts skip it.
+and other hosts skip it. An edit to code that runs only on a host with some feature names it in
+`needs` (`huge-pages` or `protection-keys`, or `no-protection-keys` for code that runs only without
+them), and other hosts skip it too.
 `aspect acceptance test-goldens` replays in scratch copies of the repository, one per worker,
 so it never edits the checkout. It applies each edit in a copy, runs the named tests, and
 restores the file there. A mutant counts as caught only when the failure is a

@@ -4,6 +4,7 @@
 
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use @vesper/check-data::types::{TyKind, TyMode};
 
 const M_AFFINE: u8 = TyMode::Affine;
@@ -47,7 +48,97 @@ pub const ORIGIN_CHUNK_SEQ: u8 = 4;
 const CHUNK_SEQ_TYPE: Str = "ChunkSeq";
 const CHUNK_SEQ_PARAM: Str = "T";
 
+// A secondary index into the final table order. The same symbol may
+// occur in different packages. Check both columns at every candidate.
+struct NameRows {
+    heads: RowSlots,
+    next: RowSlots,
+}
+
+fn empty_name_rows() -> NameRows {
+    NameRows { heads: empty_slots(0), next: empty_slots(0) }
+}
+
+fn index_names(in names: Slice[u32]) -> NameRows {
+    if names.len() <= 1 {
+        return empty_name_rows();
+    }
+    let mut capacity: u64 = 1;
+    while capacity < names.len() {
+        capacity = capacity +% capacity;
+    }
+    let mut rows = NameRows { heads: empty_slots(capacity), next: empty_slots(names.len()) };
+    for offset in 0..names.len() {
+        let i = names.len() -% 1 -% offset;
+        let key = w(names.try_get(i).unwrap_or(0)) & (capacity -% 1);
+        if let Option::Some(previous) = slot_row(in rows.heads, key) {
+            set_slot(inout rows.next, i, previous);
+        }
+        set_slot(inout rows.heads, key, i);
+    }
+    rows
+}
+
+// Rigid labelled slots follow the source effects. Only the indexed prefix
+// participates in resolution by name.
+fn named_row(
+    in rows: NameRows,
+    in names: Slice[u32],
+    in packages: Slice[u64],
+    count: u64,
+    pkg: u64,
+    name: u32,
+) -> Option[u64] {
+    let capacity = slot_count(in rows.heads);
+    if capacity == 0 || slot_count(in rows.next) != count {
+        for i in 0..count {
+            if packages.try_get(i).unwrap_or(0) == pkg && names.try_get(i).unwrap_or(0) == name {
+                return Option::Some(i);
+            }
+        }
+        return Option::None;
+    }
+    let mut row = slot_row(in rows.heads, w(name) & (capacity -% 1));
+    while let Option::Some(i) = row {
+        if names.try_get(i) == Option::Some(name) && packages.try_get(i) == Option::Some(pkg) {
+            return row;
+        }
+        row = slot_row(in rows.next, i);
+    }
+    Option::None
+}
+
+test {
+    fn test_table_lookups_keep_package_order_and_exclude_effect_slots() -> bool {
+        let mut tables = empty_tables();
+        for name in [1, 5, 1, 1] {
+            tables.ty_name.push(name);
+            tables.ef_name.push(name);
+        }
+        for pkg in [0, 1, 1, 1] {
+            tables.ty_pkg.push(pkg);
+            tables.ef_pkg.push(pkg);
+        }
+        tables.source_effect_count = tables.ef_name.len();
+        let first = find_type_in_pkg(in tables, 1, 1);
+        tables.type_rows = index_names(in tables.ty_name.as_slice());
+        tables.effect_rows = index_names(in tables.ef_name.as_slice());
+        tables.ef_name.push(9);
+        tables.ef_pkg.push(1);
+        first == Option::Some(2)
+            && find_type_in_pkg(in tables, 1, 1) == first
+            && find_type_in_pkg(in tables, 0, 1) == Option::Some(0)
+            && find_type_in_pkg(in tables, 1, 5) == Option::Some(1)
+            && find_type_in_pkg(in tables, 1, 9) == Option::None
+            && resolve_effect_id(in tables, 1, 1) == first
+            && resolve_effect_id(in tables, 2, 1) == Option::Some(0)
+            && resolve_effect_id(in tables, 1, 9) == Option::None
+    }
+}
+
 pub struct Tables {
+    type_rows: NameRows,
+    effect_rows: NameRows,
     pub builtin_pkg: u64,
     pub local_pkg: u64,
     pub pkg0_str: u32,
@@ -123,6 +214,8 @@ impl Tables {
 
 pub fn empty_tables() -> Tables {
     Tables {
+        type_rows: empty_name_rows(),
+        effect_rows: empty_name_rows(),
         builtin_pkg: 0,
         local_pkg: 1,
         pkg0_str: 0,
@@ -353,14 +446,170 @@ fn cmp_entry(in names: Names, pkg_a: u64, sym_a: u32, pkg_b: u64, sym_b: u32) ->
     cmp_sym_ascii(in names, sym_a, sym_b)
 }
 
-fn local_item_span(in decls: Decls, is_adt: bool, name: u32) -> (u64, u64) {
+// Keep the original slot for data carried beside the name. Equal keys
+// must keep declaration order because the sorted positions are Pact IDs.
+copy struct TableEntry {
+    pkg: u64,
+    name: u32,
+    slot: u64,
+}
+
+const AFTER: u8 = 2;
+
+fn sort_entries(in names: Names, inout entries: ChunkSeq[TableEntry]) {
+    let count = entries.len();
+    if count < 2 {
+        return;
+    }
+    let blank = TableEntry { pkg: 0, name: 0, slot: 0 };
+    // Adjacent declarations are often already ordered. Merge these runs
+    // directly and leave an ordered table in place.
+    let mut ends = ChunkSeq::new[u64]();
+    let mut previous = entries.try_get(0).unwrap_or(blank);
+    for i in 1..count {
+        let current = entries.try_get(i).unwrap_or(blank);
+        if cmp_entry(in names, previous.pkg, previous.name, current.pkg, current.name) == AFTER {
+            ends.push(i);
+        }
+        previous = current;
+    }
+    if ends.is_empty() {
+        return;
+    }
+    ends.push(count);
+    let mut merged = ChunkSeq::with_capacity[TableEntry](count);
+    let mut width: u64 = 1;
+    while width < ends.len() {
+        merged.clear();
+        let mut start: u64 = 0;
+        let mut run: u64 = 0;
+        while run < ends.len() {
+            let mid = ends.try_get(run +% width -% 1).unwrap_or(count);
+            run = run +% width +% width;
+            let end = ends.try_get(run -% 1).unwrap_or(count);
+            let mut left = start;
+            let mut right = mid;
+            while left < mid && right < end {
+                let a = entries.try_get(left).unwrap_or(blank);
+                let b = entries.try_get(right).unwrap_or(blank);
+                if cmp_entry(in names, a.pkg, a.name, b.pkg, b.name) == AFTER {
+                    merged.push(b);
+                    right = inc(right);
+                } else {
+                    merged.push(a);
+                    left = inc(left);
+                }
+            }
+            let rows = entries.as_slice();
+            merged.extend(in rows[left..mid]);
+            merged.extend(in rows[right..end]);
+            start = end;
+        }
+        swap(inout merged, inout entries);
+        width = width +% width;
+    }
+}
+
+test {
+    fn test_stable_table_order() -> bool {
+        let mut names = @vesper/check-data::names::names_new();
+        let z = names.intern(in "z".as_bytes());
+        let a = names.intern(in "a".as_bytes());
+        let mut entries = ChunkSeq::new[TableEntry]();
+        sort_entries(in names, inout entries);
+        entries.push(TableEntry { pkg: 1, name: a, slot: 0 });
+        entries.push(TableEntry { pkg: 0, name: z, slot: 1 });
+        entries.push(TableEntry { pkg: 0, name: a, slot: 2 });
+        entries.push(TableEntry { pkg: 1, name: a, slot: 3 });
+        entries.push(TableEntry { pkg: 0, name: z, slot: 4 });
+        sort_entries(in names, inout entries);
+        let mut slots = ChunkSeq::new[u64]();
+        for entry in entries.as_slice() {
+            slots.push(entry.slot);
+        }
+        slots.len() == 5
+            && slots.try_get(0) == Option::Some(2)
+            && slots.try_get(1) == Option::Some(1)
+            && slots.try_get(2) == Option::Some(4)
+            && slots.try_get(3) == Option::Some(0)
+            && slots.try_get(4) == Option::Some(3)
+    }
+}
+
+// Index only modules that would scan the declaration list more than
+// once. Building backwards keeps the first declaration of a repeated name.
+fn local_effect_rows(in decls: Decls, in local: Slice[bool], count: u64) -> RowSlots {
+    let mut seen = false;
+    for here in local {
+        if here {
+            if seen {
+                let mut rows = empty_slots(count);
+                for offset in 0..decls.items.len() {
+                    let i = decls.items.len() -% 1 -% offset;
+                    let item = decls.item(i);
+                    if !item.adt {
+                        set_slot(inout rows, w(item.name), i);
+                    }
+                }
+                return rows;
+            }
+            seen = true;
+        }
+    }
+    empty_slots(0)
+}
+
+fn local_effect_span(in decls: Decls, in rows: RowSlots, name: u32) -> (u64, u64) {
+    if w(name) < slot_count(in rows) {
+        if let Option::Some(i) = slot_row(in rows, w(name)) {
+            let item = decls.item(i);
+            return (item.span_start, item.span_end);
+        }
+        return (0, 0);
+    }
+    // A single local effect or a symbol outside the interner.
     for i in 0..decls.items.len() {
         let item = decls.item(i);
-        if item.adt == is_adt && item.name == name {
+        if !item.adt && item.name == name {
             return (item.span_start, item.span_end);
         }
     }
     (0, 0)
+}
+
+test {
+    use self::decl::{ItemRow, decls_new};
+
+    fn test_local_effect_spans_keep_the_first_non_type_row() -> bool {
+        let mut decls = decls_new();
+        for i in 0..3 {
+            decls.items.push(ItemRow {
+                adt: i == 0,
+                name: 1,
+                span_start: i,
+                span_end: i +% 5,
+                member_start: 0,
+                member_count: 0,
+            });
+        }
+        let mut local = ChunkSeq::new[bool]();
+        local.push(true);
+        local.push(false);
+        let single = local_effect_rows(in decls, in local.as_slice(), 3);
+        local.push(true);
+        let several = local_effect_rows(in decls, in local.as_slice(), 3);
+        let (a, b) = local_effect_span(in decls, in single, 1);
+        let (c, d) = local_effect_span(in decls, in several, 1);
+        let (e, f) = local_effect_span(in decls, in several, 2);
+        slot_count(in single) == 0
+            && slot_count(in several) == 3
+            && a == 1
+            && b == 6
+            && c == a
+            && d == b
+            && e == 0
+            && f == 0
+    }
 }
 
 // Builds `Tables`, deriving constructor mode schemes and checking Phase 1 names.
@@ -602,62 +851,25 @@ pub fn build_tables(
     }
 
     // 2. Collect and sort `effects`.
-    let mut ef_order: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](meta.eff_name.len());
-    ef_order.resize(meta.eff_name.len(), 0);
+    let mut effects = ChunkSeq::with_capacity[TableEntry](meta.eff_name.len());
     for i in 0..meta.eff_name.len() {
-        let _ = ef_order.try_set(i, n32(i));
+        let pkg = if is_eff_local(in meta, i) {
+            tables.local_pkg
+        } else {
+            tables.builtin_pkg
+        };
+        effects.push(TableEntry { pkg, name: u32_at(in meta.eff_name, i), slot: i });
     }
-    for i in 1..ef_order.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            let prev_entry = w(u32_at(in ef_order, prev));
-            let cur_entry = w(u32_at(in ef_order, j));
-            let prev_pkg = if is_eff_local(in meta, prev_entry) {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            };
-            let cur_pkg = if is_eff_local(in meta, cur_entry) {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            };
-            if cmp_entry(
-                in ctx.names,
-                prev_pkg,
-                u32_at(in meta.eff_name, prev_entry),
-                cur_pkg,
-                u32_at(in meta.eff_name, cur_entry),
-            )
-                != 2
-            {
-                break;
-            }
-            let prev_slot = u32_at(in ef_order, prev);
-            let cur_slot = u32_at(in ef_order, j);
-            let _ = ef_order.try_set(prev, cur_slot);
-            let _ = ef_order.try_set(j, prev_slot);
-            j = prev;
-        }
-    }
-    for i in 0..ef_order.len() {
-        let eff_idx = w(u32_at(in ef_order, i));
+    sort_entries(in ctx.names, inout effects);
+    let effect_rows = local_effect_rows(in decls, in meta.eff_local.as_slice(), ctx.names.len());
+    for entry in effects.as_slice() {
+        let eff_idx = entry.slot;
         let is_local = is_eff_local(in meta, eff_idx);
-        let eff_name = u32_at(in meta.eff_name, eff_idx);
-        tables.ef_pkg.push(
-            if is_local {
-                tables.local_pkg
-            } else {
-                tables.builtin_pkg
-            }
-        );
+        let eff_name = entry.name;
+        tables.ef_pkg.push(entry.pkg);
         tables.ef_name.push(eff_name);
         if is_local {
-            let (span_start, span_end) = local_item_span(in decls, false, eff_name);
+            let (span_start, span_end) = local_effect_span(in decls, in effect_rows, eff_name);
             tables.ef_span_start.push(span_start);
             tables.ef_span_end.push(span_end);
         } else {
@@ -683,6 +895,7 @@ pub fn build_tables(
     }
 
     tables.source_effect_count = tables.ef_name.len();
+    tables.effect_rows = index_names(in tables.ef_name.as_slice());
     collect_effect_slots(inout ctx, in decls, inout tables);
 
     // 3. Collect and sort pending `types`.
@@ -813,39 +1026,20 @@ pub fn build_tables(
         }
     }
 
-    for i in 1..type_count {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            let prev_entry = candidates.try_get(prev).unwrap_or(blank);
-            let cur_entry = candidates.try_get(j).unwrap_or(blank);
-            if cmp_entry(
-                in ctx.names,
-                prev_entry.pkg,
-                prev_entry.name,
-                cur_entry.pkg,
-                cur_entry.name,
-            )
-                != 2
-            {
-                break;
-            }
-
-            let _ = candidates.try_set(prev, cur_entry);
-            let _ = candidates.try_set(j, prev_entry);
-            j = prev;
-        }
+    let mut types = ChunkSeq::with_capacity[TableEntry](type_count);
+    for i in 0..type_count {
+        let ty = candidates.try_get(i).unwrap_or(blank);
+        types.push(TableEntry { pkg: ty.pkg, name: ty.name, slot: i });
     }
+    sort_entries(in ctx.names, inout types);
 
     for _ in 0..TUPLE_ARITY_LIMIT {
         tables.tuple_ctor_ids.push(0);
     }
 
     for ctor_id in 0..type_count {
-        let candidate = candidates.try_get(ctor_id).unwrap_or(blank);
+        let entry = types.try_get(ctor_id).unwrap_or(TableEntry { pkg: 0, name: 0, slot: 0 });
+        let candidate = candidates.try_get(entry.slot).unwrap_or(blank);
         let origin = candidate.origin;
         let tag = candidate.tag;
         let pkg = candidate.pkg;
@@ -957,6 +1151,7 @@ pub fn build_tables(
         }
     }
 
+    tables.type_rows = index_names(in tables.ty_name.as_slice());
     tables
 }
 
@@ -965,37 +1160,32 @@ fn is_eff_local(in meta: SessionMeta, i: u64) -> bool {
 }
 
 fn sort_u32_pairs(in names: Names, inout syms: ChunkSeq[u32], inout vals: ChunkSeq[u32]) {
-    for i in 1..syms.len() {
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let prev = j -% 1;
-            if cmp_sym_ascii(in names, u32_at(in syms, prev), u32_at(in syms, j)) != 2 {
-                break;
-            }
-            let prev_sym = u32_at(in syms, prev);
-            let cur_sym = u32_at(in syms, j);
-            let _ = syms.try_set(prev, cur_sym);
-            let _ = syms.try_set(j, prev_sym);
-            let prev_val = u32_at(in vals, prev);
-            let cur_val = u32_at(in vals, j);
-            let _ = vals.try_set(prev, cur_val);
-            let _ = vals.try_set(j, prev_val);
-            j = prev;
-        }
+    if syms.len() < 2 {
+        return;
+    }
+    let mut entries = ChunkSeq::with_capacity[TableEntry](syms.len());
+    for i in 0..syms.len() {
+        entries.push(TableEntry { pkg: 0, name: u32_at(in syms, i), slot: w(u32_at(in vals, i)) });
+    }
+    sort_entries(in names, inout entries);
+    syms.clear();
+    vals.clear();
+    for entry in entries.as_slice() {
+        syms.push(entry.name);
+        vals.push(n32(entry.slot));
     }
 }
 
 // Lookup helpers.
 pub fn find_type_in_pkg(in tables: Tables, pkg: u64, name: u32) -> Option[u64] {
-    for i in 0..tables.ty_name.len() {
-        if u64_at(in tables.ty_pkg, i) == pkg && u32_at(in tables.ty_name, i) == name {
-            return Option::Some(i);
-        }
-    }
-    Option::None
+    named_row(
+        in tables.type_rows,
+        in tables.ty_name.as_slice(),
+        in tables.ty_pkg.as_slice(),
+        tables.ty_name.len(),
+        pkg,
+        name,
+    )
 }
 
 pub fn resolve_type_id(
@@ -1011,7 +1201,7 @@ pub fn resolve_type_id(
         return Option::Some(tables.unit_ctor_id);
     }
     let hit = find_type_in_pkg(in tables, site_pkg, name);
-    if hit.is_some() {
+    if hit.is_some() || site_pkg == tables.builtin_pkg {
         return hit;
     }
     find_type_in_pkg(in tables, tables.builtin_pkg, name)
@@ -1113,19 +1303,14 @@ pub fn resolve_effect_slot(in tables: Tables, label: u32, effect: u64) -> Option
 }
 
 pub fn resolve_effect_id(in tables: Tables, site_pkg: u64, name: u32) -> Option[u64] {
-    for i in 0..tables.source_effect_count {
-        if u64_at(in tables.ef_pkg, i) == site_pkg && u32_at(in tables.ef_name, i) == name {
-            return Option::Some(i);
-        }
+    let names = tables.ef_name.as_slice();
+    let packages = tables.ef_pkg.as_slice();
+    let count = tables.source_effect_count;
+    let hit = named_row(in tables.effect_rows, in names, in packages, count, site_pkg, name);
+    if hit.is_some() || site_pkg == tables.builtin_pkg {
+        return hit;
     }
-    for i in 0..tables.source_effect_count {
-        if u64_at(in tables.ef_pkg, i) == tables.builtin_pkg
-            && u32_at(in tables.ef_name, i) == name
-        {
-            return Option::Some(i);
-        }
-    }
-    Option::None
+    named_row(in tables.effect_rows, in names, in packages, count, tables.builtin_pkg, name)
 }
 
 pub fn resolve_trait_id(in tables: Tables, name: u32) -> Option[u64] {
