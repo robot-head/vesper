@@ -2026,10 +2026,6 @@ fn is_never(in ck: Ck, id: u32) -> bool {
     is_named_ty(in ck, ty_of(in ck, id), ck.ctx.world.k.never)
 }
 
-fn is_text(in ck: Ck, ty: u32) -> bool {
-    is_named_ty(in ck, ty, ck.ctx.world.k.string) || is_named_ty(in ck, ty, ck.ctx.world.k.str_)
-}
-
 // Walks `id` as the Rust checker checks it; returns whether it never
 // completes normally.
 fn ev(in ck: Ck, inout fw: Fw, id: u32) -> bool {
@@ -2173,15 +2169,46 @@ fn ev_shift_amount(in ck: Ck, inout fw: Fw, e: Ex, value: u32, kind: K, checked:
     }
 }
 
-fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
-    let op = e.y;
-    if is_comparison(op)
-        && (is_text(in ck, ty_of(in ck, e.x)) || is_text(in ck, ty_of(in ck, e.z)))
-    {
-        let _l = ev(in ck, inout fw, e.x);
+// The shifts and the short-circuit operators have their own walks.
+// Only these other binary operations can fail for integer operands.
+fn checked_arithmetic(op: u32) -> bool {
+    op == B_ADD || op == B_SUB || op == B_MUL || op == B_DIV || op == B_REM
+}
+
+test {
+    fn test_binary_operations_needing_integer_facts() -> bool {
+        checked_arithmetic(B_ADD)
+            && checked_arithmetic(B_SUB)
+            && checked_arithmetic(B_MUL)
+            && checked_arithmetic(B_DIV)
+            && checked_arithmetic(B_REM)
+            && !checked_arithmetic(B_WRAP_ADD)
+            && !checked_arithmetic(B_SAT_SUB)
+            && !checked_arithmetic(B_EQ)
+            && !checked_arithmetic(B_BIT_AND)
+    }
+}
+
+// Preserve the total operand context for divisors and report a possible
+// division by zero before an overflow at the same expression.
+fn ev_arithmetic_right(in ck: Ck, inout fw: Fw, e: Ex, k: K) {
+    if e.y != B_DIV && e.y != B_REM {
         let _r = ev(in ck, inout fw, e.z);
         return;
     }
+    fw.total_operands = fw.total_operands +% 1;
+    let _r = ev(in ck, inout fw, e.z);
+    fw.total_operands = fw.total_operands -% 1;
+    if k.bits != 0 && !nonzero(in ck, in fw, e.z) {
+        let divisor = operand_bounds(in ck, in fw, e.z);
+        if !(divisor.has && (v_lt(v_zero(), divisor.lo) || divisor.hi.neg)) {
+            primitive_failure(inout fw, e);
+        }
+    }
+}
+
+fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
+    let op = e.y;
     let checked_shift = op == B_SHL || op == B_SHR;
     if checked_shift || op == B_WRAP_SHL || op == B_WRAP_SHR {
         let _l = ev(in ck, inout fw, e.x);
@@ -2193,10 +2220,6 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         return;
     }
     let _l = ev(in ck, inout fw, e.x);
-    let left_fact = integer_fact(in ck, in fw, e.x);
-    let left_bounds = integer_bounds(in ck, in fw, e.x);
-    let left_index = loop_index(in ck, in fw, e.x);
-    let left_operand = operand_bounds(in ck, in fw, e.x);
     let and = op == B_AND;
     let or = op == B_OR;
     if and || or {
@@ -2225,28 +2248,23 @@ fn ev_binary(in ck: Ck, inout fw: Fw, id: u32, e: Ex) {
         }
         return;
     }
-    if op == B_DIV || op == B_REM {
-        fw.total_operands = fw.total_operands +% 1;
+    if !checked_arithmetic(op) {
         let _r = ev(in ck, inout fw, e.z);
-        fw.total_operands = fw.total_operands -% 1;
-    } else {
-        let _r = ev(in ck, inout fw, e.z);
-    }
-    // `common` is the left operand's type (an untyped literal takes the
-    // right's, which its recorded type already is): `true + 1` and an unknown
-    // name plus a number are no integer operation.
-    let k = kind_of(in ck, e.x);
-    if k.bits == 0 {
         return;
     }
-    if (op == B_DIV || op == B_REM) && !nonzero(in ck, in fw, e.z) {
-        let divisor = operand_bounds(in ck, in fw, e.z);
-        if !(divisor.has && (v_lt(v_zero(), divisor.lo) || divisor.hi.neg)) {
-            primitive_failure(inout fw, e);
-        }
+    // Only an operation that may overflow needs the facts about the
+    // left operand from before the right one can change the bindings.
+    let k = kind_of(in ck, e.x);
+    if k.bits == 0 || !may_overflow(op, k) {
+        ev_arithmetic_right(in ck, inout fw, e, k);
+        return;
     }
-    if may_overflow(op, k)
-        && !in_range(op, k, left_fact, integer_fact(in ck, in fw, e.z))
+    let left_fact = integer_fact(in ck, in fw, e.x);
+    let left_bounds = integer_bounds(in ck, in fw, e.x);
+    let left_index = loop_index(in ck, in fw, e.x);
+    let left_operand = operand_bounds(in ck, in fw, e.x);
+    ev_arithmetic_right(in ck, inout fw, e, k);
+    if !in_range(op, k, left_fact, integer_fact(in ck, in fw, e.z))
         && !quotient_in_range(op, k, left_bounds, integer_bounds(in ck, in fw, e.z))
         && !(op == B_DIV && past_a_word(in ck, in fw, e.z))
         && !total_operation(in ck, in fw, op, k, left_operand, e.z)
