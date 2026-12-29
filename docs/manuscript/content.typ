@@ -5161,7 +5161,9 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
 - *`SlotArena[r, V]` and `RegionRef[r, T]` (Capability-Branded Graph Handles):* Generational `NodeId[r]` keys branded by region `r` prevent cross-arena index bugs at compile time, and `RegionRef[r, T]` supports cyclic graphs (CFGs, intrusive LRU caches) mediated via `inout r`.
 
 ```
-// Log compaction over two lexical regions (`Alloc` not used!). `LogOffsetEntry` is the tiled struct above.
+// Log compaction keeps the last batch of each producer (`Alloc` not used!). `LogOffsetEntry` is the tiled
+// struct above. `kept` receives one base offset for each producer, in the order the producers first appear,
+// as far as it has room. The result is the number of producers.
 wire struct BatchHeader {
     base_offset: u64be,
     byte_len: u32be,
@@ -5188,9 +5190,12 @@ fn read_entry(in rest: Slice[u8]) -> LogOffsetEntry eff [Fail[CompactError]] {
     }
 }
 
-fn compact_log_segment(in raw_segment: Slice[u8]) -> u64 eff [Fail[CompactError]] {
+fn compact_log_segment(
+    in raw_segment: Slice[u8],
+    inout kept: Slice[u64],
+) -> u64 eff [Fail[CompactError]] {
     region scratch(cap = 262_144) {
-        let mut entries = TiledSeq::with_region[LogOffsetEntry](in scratch, 4096);
+        let mut latest = scratch.seq[LogOffsetEntry]();
         let mut at: u64 = 0;
         while at < raw_segment.len() {
             let entry = read_entry(in raw_segment[at..raw_segment.len()]);
@@ -5203,10 +5208,28 @@ fn compact_log_segment(in raw_segment: Slice[u8]) -> u64 eff [Fail[CompactError]
                 let mut working = batch_tmp.seq[u8]();
                 working.extend(in raw_segment[at..next]);
             }
-            entries.push(entry);
+            let mut slot: u64 = 0;
+            while slot < latest.len() {
+                match latest.try_get(slot) {
+                    Option::Some(seen) => if seen.producer_id == entry.producer_id { break; },
+                    Option::None => {},
+                }
+                slot = slot +% 1;
+            }
+            if slot == latest.len() {
+                latest.push(entry);
+            } else {
+                let _ = latest.try_set(slot, entry);
+            }
             at = next;
         }
-        entries.len()
+        for i in 0..latest.len() {
+            match latest.try_get(i) {
+                Option::Some(survivor) => { let _ = kept.try_set(i, survivor.base_offset); },
+                Option::None => {},
+            }
+        }
+        latest.len()
     }
 }
 ```
