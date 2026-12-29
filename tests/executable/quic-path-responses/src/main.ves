@@ -46,6 +46,9 @@ const CHALLENGE_BYTES: u64 = 8;
 const FIRST_PATH: u64 = 0;
 const SECOND_PATH: u64 = 1;
 const PACKET_CHALLENGES: u64 = 3;
+// Wire bytes of a packet with six challenges, and of one with little room.
+const SIX_CHALLENGE_WIRE: u64 = 100;
+const SMALL_WIRE: u64 = 38;
 
 const PASSED: u64 = 0;
 const SETUP_FAILED: u64 = 1;
@@ -53,6 +56,8 @@ const NOT_EVERY_CHALLENGE: u64 = 2;
 const ANSWERED_AGAIN: u64 = 3;
 const WRONG_PATH: u64 = 4;
 const OTHER_PATH_ANSWERS: u64 = 5;
+const ALLOWANCE_LOST: u64 = 6;
+const OVER_LIMIT: u64 = 7;
 
 fn bytes(in s: Str) -> ChunkSeq[u8] {
     let mut buffer = ChunkSeq::new[u8]();
@@ -164,7 +169,7 @@ fn data_of(number: u8) -> u64 {
     data
 }
 
-fn take(inout route: Route, inout path: Mux, from: u64, first: u8, count: u64)
+fn take(inout route: Route, inout path: Mux, from: u64, first: u8, count: u64, wire: u64)
     eff [Fail[FrameErr], Fail[RouteError]] {
     let payload = challenges(first, count);
     route_feedback(
@@ -175,7 +180,7 @@ fn take(inout route: Route, inout path: Mux, from: u64, first: u8, count: u64)
         from,
         false,
         true,
-        MTU,
+        wire,
         NOW_NS,
     );
 }
@@ -255,7 +260,7 @@ fn checks() -> u64
     let mut sealing = keys();
 
     // Challenges 1, 2 and 3 in one packet.
-    take(inout route, inout path, FIRST_PATH, 1, PACKET_CHALLENGES);
+    take(inout route, inout path, FIRST_PATH, 1, PACKET_CHALLENGES, MTU);
     let (numbers, target) = answers(inout route, inout path, inout sealing);
     if numbers != 0xe {
         return NOT_EVERY_CHALLENGE;
@@ -269,8 +274,8 @@ fn checks() -> u64
     }
     // Challenge 4 on one path, then 5 and 6 on another: only the newer path's
     // are still wanted.
-    take(inout route, inout path, FIRST_PATH, 4, 1);
-    take(inout route, inout path, SECOND_PATH, 5, 2);
+    take(inout route, inout path, FIRST_PATH, 4, 1, MTU);
+    take(inout route, inout path, SECOND_PATH, 5, 2, MTU);
     let (later, moved) = answers(inout route, inout path, inout sealing);
     if later != 0x60 {
         return OTHER_PATH_ANSWERS;
@@ -279,10 +284,25 @@ fn checks() -> u64
         return WRONG_PATH;
     }
     // More than one datagram holds: the newest is answered.
-    take(inout route, inout path, FIRST_PATH, 10, 20);
+    take(inout route, inout path, FIRST_PATH, 10, 20, MTU);
     let (most, _) = answers(inout route, inout path, inout sealing);
     if (most & wrapping_shl_u64(1, 29)) == 0 {
         return NOT_EVERY_CHALLENGE;
+    }
+    // Six challenges on an unproven path, then a small packet with a seventh:
+    // the bytes of both allow the answer.
+    take(inout route, inout path, SECOND_PATH, 40, 6, SIX_CHALLENGE_WIRE);
+    take(inout route, inout path, SECOND_PATH, 46, 1, SMALL_WIRE);
+    let (both, _) = answers(inout route, inout path, inout sealing);
+    if both != wrapping_shl_u64(0x7f, 40) {
+        return ALLOWANCE_LOST;
+    }
+    // The answer used those bytes up, and a packet counts once however many
+    // challenges it carries.
+    take(inout route, inout path, SECOND_PATH, 50, 7, SMALL_WIRE);
+    let (over, _) = answers(inout route, inout path, inout sealing);
+    if over != 0 {
+        return OVER_LIMIT;
     }
     PASSED
 }
