@@ -1,6 +1,15 @@
 // What changes a registry in a directory, for the command line and the server
 // alike: a release published from its archive, and one yanked.
-use self::disk::{discards, joined, load, record, record_yank, withdraw, write_public};
+use self::disk::{
+    Loaded,
+    kept_current,
+    discards,
+    joined,
+    record,
+    record_yank,
+    withdraw,
+    write_public,
+};
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::is_file_path;
 use @vesper/loom-client::{now, say};
@@ -159,18 +168,55 @@ pub fn release(
     in archive: Slice[u8],
     in publisher: Slice[u8],
     in tools: Tools,
+    inout loaded: Loaded,
     inout message: ChunkSeq[u8],
     inout report: ChunkSeq[u8],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Ffi[StdEnv]] {
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
+    if !kept_current(in directory, inout loaded, inout message) {
         return Outcome::ChangeBroken;
     }
-    let mut registry = match held.pop() {
+    let mut registry = match loaded.held.pop() {
         Option::Some(registry) => registry,
         Option::None => return Outcome::ChangeBroken,
     };
+    let outcome = publishes_into(
+        in directory,
+        loaded.count,
+        inout registry,
+        in archive,
+        in publisher,
+        in tools,
+        inout message,
+        inout report,
+    );
+    keeps(inout loaded, sink registry, outcome);
+    outcome
+}
+
+// Keeps the registry a change was made to for the next one. A refusal leaves
+// it as it was; after a failure it may hold what the journal does not, and the
+// journal is done again.
+fn keeps(inout loaded.{count, held}: Loaded, sink registry: TestRegistry, outcome: Outcome) {
+    let added: u64 = match outcome {
+        Outcome::ChangeDone => 1,
+        Outcome::ChangeBroken => return,
+        _ => 0,
+    };
+    loaded.count = loaded.count +% added;
+    loaded.held.push(sink registry);
+}
+
+// `release` on the registry, whose journal has `count` entries.
+fn publishes_into(
+    in directory: Slice[u8],
+    count: u64,
+    inout registry: TestRegistry,
+    in archive: Slice[u8],
+    in publisher: Slice[u8],
+    in tools: Tools,
+    inout message: ChunkSeq[u8],
+    inout report: ChunkSeq[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Ffi[StdEnv]] {
     // The caller holds the directory's lock, so a `replay` here was left by a
     // publication that was stopped.
     discards(in directory, in REPLAY);
@@ -220,7 +266,7 @@ pub fn release(
         time,
         inout message,
     )
-        && write_public(in directory, in registry, inout message);
+        && write_public(in directory, inout registry, inout message);
     if kept {
         Outcome::ChangeDone
     } else {
@@ -237,17 +283,41 @@ pub fn retract(
     in version: Slice[u8],
     in statement: Slice[u8],
     in publisher: Slice[u8],
+    inout loaded: Loaded,
     inout message: ChunkSeq[u8],
 ) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[Blake3], Ffi[StdEnv]] {
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
+    if !kept_current(in directory, inout loaded, inout message) {
         return Outcome::ChangeBroken;
     }
-    let mut registry = match held.pop() {
+    let mut registry = match loaded.held.pop() {
         Option::Some(registry) => registry,
         Option::None => return Outcome::ChangeBroken,
     };
+    let outcome = retracts_from(
+        in directory,
+        loaded.count,
+        inout registry,
+        in name,
+        in version,
+        in statement,
+        in publisher,
+        inout message,
+    );
+    keeps(inout loaded, sink registry, outcome);
+    outcome
+}
+
+// `retract` on the registry, whose journal has `count` entries.
+fn retracts_from(
+    in directory: Slice[u8],
+    count: u64,
+    inout registry: TestRegistry,
+    in name: Slice[u8],
+    in version: Slice[u8],
+    in statement: Slice[u8],
+    in publisher: Slice[u8],
+    inout message: ChunkSeq[u8],
+) -> Outcome eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Crypto], Ffi[StdEnv]] {
     let time = now(inout message);
     if time == 0 {
         return Outcome::ChangeBroken;
@@ -266,7 +336,7 @@ pub fn retract(
         time,
         inout message,
     )
-        && write_public(in directory, in registry, inout message);
+        && write_public(in directory, inout registry, inout message);
     if kept {
         Outcome::ChangeDone
     } else {
