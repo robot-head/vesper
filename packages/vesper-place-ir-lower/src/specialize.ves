@@ -3041,17 +3041,38 @@ fn rename_reads(inout l: L, root: u64, name: u32, fresh: u32) {
     }
 }
 
+// Whether each of the statements `assigned` of `block` assigns a function by
+// name.
+fn assigns_names(in l: L, block: Ex, in assigned: ChunkSeq[u64]) -> bool {
+    for k in 0..assigned.len() {
+        let item = add(block.a, u64_at(in assigned, k) *% BLOCK_ITEM_WORDS);
+        let assign = l.ast.ex(l.ast.x(add(item, 2)));
+        if l.ast.ex(assign.c).kind != X_NAME {
+            return false;
+        }
+    }
+    true
+}
+
 // Makes the assignment to `name` at statement `j` of the block at `block` a
-// `let` of a new name, which the statements after it read. A function assigned
-// by name becomes a closure literal written there, so it holds the handlers in
-// scope at the assignment.
-fn rebind_assignment(inout l: L, block: u64, j: u64, name: u32, in locals: ChunkSeq[u32]) {
+// `let` of a new name, which the statements after it read. As `vesper run`
+// takes it, the local holds handlers as its first value does: where that is a
+// closure literal (`holds`), a function assigned by name becomes a literal
+// written there, and otherwise it takes the handlers around each call.
+fn rebind_assignment(
+    inout l: L,
+    block: u64,
+    j: u64,
+    name: u32,
+    holds: bool,
+    in locals: ChunkSeq[u32],
+) {
     let node = l.ast.ex(block);
     let item = add(node.a, j *% BLOCK_ITEM_WORDS);
     let assign = l.ast.ex(l.ast.x(add(item, 2)));
     let target = l.ast.ex(assign.b);
     let given = l.ast.ex(assign.c);
-    let value = if given.kind == X_NAME {
+    let value = if holds && given.kind == X_NAME {
         calling_literal(inout l, l.ast.fn_index(n32(given.a)), assign.c, in locals)
     } else {
         assign.c
@@ -3106,7 +3127,13 @@ fn rebind_assigned_functions(inout l: L, f: FnR) {
                     assigned.push(j);
                 }
             }
-            if assigned.is_empty() {
+            let first = l.ast.ex(l.ast.x(add(item, 2))).kind;
+            // A first value that is neither leaves unknown what the local
+            // holds, and so does a literal assigned after a function's name.
+            if assigned.is_empty()
+                || (first != X_CLOSURE && first != X_NAME)
+                || (first == X_NAME && !assigns_names(in l, block, in assigned))
+            {
                 continue;
             }
             let mut calls = ChunkSeq::new[u64]();
@@ -3120,7 +3147,14 @@ fn rebind_assigned_functions(inout l: L, f: FnR) {
             let mut k = assigned.len();
             while k > 0 {
                 k = k -% 1;
-                rebind_assignment(inout l, id, u64_at(in assigned, k), name, in locals);
+                rebind_assignment(
+                    inout l,
+                    id,
+                    u64_at(in assigned, k),
+                    name,
+                    first == X_CLOSURE,
+                    in locals,
+                );
             }
         }
     }
