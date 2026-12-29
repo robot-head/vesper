@@ -959,6 +959,9 @@ struct Diags {
     markers: ChunkSeq[u64],
     // The first span the struct-update rewrite made up (NONE64 outside it).
     synthetic_from: u64,
+    // Where the module's own text ends once the builtin prelude is appended to
+    // it (NONE64 without a prelude).
+    own_len: u64,
     // The source ranges, as start and end pairs, of the packages whose
     // `capability_ceiling` omits `Alloc`.
     capped: ChunkSeq[u64],
@@ -987,6 +990,7 @@ fn diags_new() -> Diags {
         tensor_lowered: false,
         markers: ChunkSeq::new[u64](),
         synthetic_from: NONE64,
+        own_len: NONE64,
         capped: ChunkSeq::new[u64](),
     }
 }
@@ -1509,9 +1513,17 @@ const COVERAGE_CODE: Str = "E0212";
 // exhaustive (a generator lowering's trap on an impossible continuation or
 // slot variant, `generator_exact_match`) at a span past the source's end. The reference checker
 // lowers the same generator to a form it checks cleanly, so such a row is not
-// one of the reference checker's.
-fn generated_coverage(in code: Slice[u8], end: u64, source_len: u64) -> bool {
-    end > source_len
+// one of the reference checker's. A package's generators are lowered before
+// the prelude joins the source, so there such a span can start in the module's
+// own `own_len` bytes and end in the prelude, which no written node does.
+fn generated_coverage(
+    in code: Slice[u8],
+    start: u64,
+    end: u64,
+    own_len: u64,
+    source_len: u64,
+) -> bool {
+    (end > source_len || (start < own_len && end > own_len))
         && code.len() == COVERAGE_CODE.len()
         && starts_with_text(in code, in COVERAGE_CODE)
 }
@@ -1521,7 +1533,7 @@ fn generated_coverage(in code: Slice[u8], end: u64, source_len: u64) -> bool {
 fn typing_rows(
     in text: Slice[u8],
     source_len: u64,
-    inout d.{annots, marks, rels, rows, text, unhandled, unported, proof_ops}: Diags,
+    inout d.{annots, marks, own_len, rels, rows, text, unhandled, unported, proof_ops}: Diags,
 ) -> u64 {
     let mut skipped = NONE64;
     let mut pending = no_diag();
@@ -1595,7 +1607,7 @@ fn typing_rows(
             let code_end = find_byte(in text, body, SPACE);
             let (start, past_start) = number_at(in text, code_end +% 1);
             let (end, past_end) = number_at(in text, past_start +% 1);
-            if generated_coverage(in text[body..code_end], end, source_len) {
+            if generated_coverage(in text[body..code_end], start, end, d.own_len, source_len) {
                 at = line_end +% 1;
                 continue;
             }
@@ -5249,6 +5261,7 @@ test {
 // builtin items after the module's own.
 fn checked_injected(in injection: Injection, inout d: Diags) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
+    d.own_len = injection.user_len;
     match lowered_standalone(in text) {
         ShellLowering::Lowered(lowered) => {
             let (built, builtin_from) = lowered_injection(
@@ -8403,9 +8416,17 @@ fn struct_update_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    own_len: u64,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_struct_update(in source, in a, plain, in original, resolving);
+    let (found, after) = scout_struct_update(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        own_len,
+    );
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8431,8 +8452,10 @@ fn scout_struct_update(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    own_len: u64,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
+    scratch.own_len = own_len;
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
@@ -8619,9 +8642,17 @@ fn element_path_scout(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    own_len: u64,
 ) -> (Option[Ast], u64) {
     let from = stage2_heap_mark();
-    let (found, after) = scout_element_paths(in source, in a, plain, in original, resolving);
+    let (found, after) = scout_element_paths(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        own_len,
+    );
     let rewritten = match found {
         Option::Some(rewritten) => rewritten,
         Option::None => {
@@ -8647,8 +8678,10 @@ fn scout_element_paths(
     plain: bool,
     in original: Ast,
     resolving: bool,
+    own_len: u64,
 ) -> (Option[Ast], u64) {
     let mut scratch = diags_new();
+    scratch.own_len = own_len;
     match typed_first(in source, in a, plain, in original, resolving, true, inout scratch) {
         FirstRun::Built(first, _) => {
             let mut ck = first;
@@ -8949,6 +8982,7 @@ fn first_run(
     second: bool,
     vectors: bool,
     in capped: Slice[u64],
+    own_len: u64,
 ) -> (FirstAnswers, Option[(Ck, u64)]) {
     let base = stage2_heap_mark();
     let mut scratch = diags_new();
@@ -8956,9 +8990,18 @@ fn first_run(
     match typed_first(in source, in a, plain, in original, resolving, false, inout scratch) {
         FirstRun::Built(ck, input_types) => {
             if base != NO_HEAP_MARK {
-                return marked_run(base, in source, in a, second, vectors, sink ck, input_types);
+                return marked_run(
+                    base,
+                    in source,
+                    in a,
+                    second,
+                    vectors,
+                    sink ck,
+                    input_types,
+                    own_len,
+                );
             }
-            let answers = run_answers(in source, in a, in ck);
+            let answers = run_answers(in source, in a, in ck, own_len);
             (answers, Option::Some((ck, input_types)))
         },
         FirstRun::Finished(_) => {
@@ -8979,6 +9022,7 @@ fn marked_run(
     vectors: bool,
     sink ck: Ck,
     input_types: u64,
+    own_len: u64,
 ) -> (FirstAnswers, Option[(Ck, u64)]) {
     if ck.ceiling_refused {
         // A capped run cannot answer for the uncapped scouts.
@@ -9015,6 +9059,7 @@ fn marked_run(
         return (no_answers(true), Option::Some((ck, input_types)));
     }
     let mut rows = diags_new();
+    rows.own_len = own_len;
     let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
     let clean = skipped == NONE64 && rows.rows.is_empty();
     let again = (updates && clean) || (elements && !skips_again(in a, skipped));
@@ -9034,7 +9079,7 @@ fn marked_run(
 
 // The scouts type the module without the capability ceiling of `first_run`
 // (`capped`), so the run answers them only when the ceiling refused nothing.
-fn run_answers(in source: Str, in a: Ast, in ck: Ck) -> FirstAnswers {
+fn run_answers(in source: Str, in a: Ast, in ck: Ck, own_len: u64) -> FirstAnswers {
     if ck.ceiling_refused {
         return no_answers(false);
     }
@@ -9045,6 +9090,7 @@ fn run_answers(in source: Str, in a: Ast, in ck: Ck) -> FirstAnswers {
         vector_method_module(in a, in sites)
     };
     let mut rows = diags_new();
+    rows.own_len = own_len;
     let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
     let updates = !ck.struct_updates.is_empty();
     FirstAnswers {
@@ -9094,7 +9140,7 @@ fn rewritten_module(
     loops_after: u64,
     sink answers: FirstAnswers,
     inout kept: Option[(Ck, u64)],
-    inout d.{synthetic_from}: Diags,
+    inout d.{own_len, synthetic_from}: Diags,
 ) -> Option[(Ast, u64)] {
     let FirstAnswers { known, vectors, tries, updates, clean, skipped } = answers;
     // Method calls of profile vectors and masks are path calls. A scout run
@@ -9145,7 +9191,14 @@ fn rewritten_module(
     // as the `?` rewrite does. The rewrite changes the run's state, so it
     // types the module itself.
     if has_struct_update(in a) && (!known || (updates && clean)) {
-        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        let (found, after) = struct_update_scout(
+            in source,
+            in a,
+            plain,
+            in original,
+            resolving,
+            d.own_len,
+        );
         if let Option::Some(rewritten) = found {
             d.synthetic_from = after;
             return Option::Some((rewritten, recorded_span(loops_after, after)));
@@ -9164,7 +9217,8 @@ fn rewritten_module(
         };
         let (found, after) = match cached {
             Option::Some(result) => result,
-            Option::None => element_path_scout(in source, in a, plain, in original, resolving),
+            Option::None =>
+                element_path_scout(in source, in a, plain, in original, resolving, d.own_len),
         };
         if let Option::Some(rewritten) = found {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
@@ -9214,7 +9268,7 @@ fn first_step(
     resolving: bool,
     second: bool,
     loops_after: u64,
-    inout d.{capped, rels, rows, synthetic_from, text}: Diags,
+    inout d.{capped, own_len, rels, rows, synthetic_from, text}: Diags,
 ) -> FirstStep {
     // On a marked heap a struct update alone would discard the shared
     // run before the rewrite. Let its own scout do that work once.
@@ -9232,6 +9286,7 @@ fn first_step(
             second,
             vectors,
             in d.capped.as_slice(),
+            d.own_len,
         )
     } else {
         (no_answers(false), Option::None)
@@ -9270,7 +9325,14 @@ fn first_step(
     if from != NO_HEAP_MARK {
         stage2_heap_reset(from);
     }
-    let (found, after) = element_path_scout(in source, in a, plain, in original, resolving);
+    let (found, after) = element_path_scout(
+        in source,
+        in a,
+        plain,
+        in original,
+        resolving,
+        d.own_len,
+    );
     match found {
         Option::Some(rewritten) => {
             d.synthetic_from = recorded_span(d.synthetic_from, after);
@@ -9296,7 +9358,7 @@ fn typed_step(
     resolving: bool,
     second: bool,
     sink kept: Option[(Ck, u64)],
-    inout d.{capped, rels, rows, text}: Diags,
+    inout d.{capped, own_len, rels, rows, text}: Diags,
 ) -> Option[FirstStep] {
     let (ck, input_types) = match kept {
         Option::Some(run) => run,
@@ -9309,7 +9371,7 @@ fn typed_step(
             }
         },
     };
-    if !second && skips_element_path(in source, in a, in ck) {
+    if !second && skips_element_path(in source, in a, in ck, d.own_len) {
         return Option::None;
     }
     Option::Some(FirstStep::Typed(ck, input_types))
@@ -9319,8 +9381,9 @@ fn typed_step(
 // sequence element. Core typing types one only in the rewritten module, and
 // the scout leaves a module with rows as it is, so such a module is rewritten
 // with its rows: its run reports them.
-fn skips_element_path(in source: Str, in a: Ast, in ck: Ck) -> bool {
+fn skips_element_path(in source: Str, in a: Ast, in ck: Ck, own_len: u64) -> bool {
     let mut rows = diags_new();
+    rows.own_len = own_len;
     let skipped = typing_rows(in ck.r#out.as_slice(), source.len(), inout rows);
     skipped != NONE64 && has_element_chain(in a) && !skips_again(in a, skipped)
 }
@@ -9754,6 +9817,7 @@ fn typed_checks(
                 next.native_ownership = d.native_ownership;
                 next.skip_generator_moves = d.skip_generator_moves;
                 next.tensor_lowered = d.tensor_lowered;
+                next.own_len = d.own_len;
                 next.capped.extend(in d.capped.as_slice());
                 // The forwarded `dyn` arguments dyn lowering found before this
                 // chain: the second round checks them once pass 1 is clean.
@@ -11225,6 +11289,7 @@ fn checked_package_injected(
 ) -> ChunkSeq[u8] {
     let text = injection.text.as_str();
     let base = stage2_heap_mark();
+    d.own_len = injection.user_len;
     match lowered_standalone_with_limit(in injection.padded.as_str(), injection.padded.len()) {
         ShellLowering::Lowered(lowered) => {
             let (built, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
