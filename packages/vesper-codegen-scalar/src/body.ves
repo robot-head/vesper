@@ -1372,6 +1372,8 @@ const WOP_FDIV: u64 = 14;
 // place's kind, a divisor raise and an overflow raise (each NO_RAISE or its
 // words) end the instruction.
 const WOP_CHECKED: u64 = 15;
+// A float `%=`, the C library's remainder.
+const WOP_FREM: u64 = 16;
 // Set on a float sub-operation or write operation planned in
 // `eff [ConstDenorm]` code: subnormal operands and results are zeros of the
 // same sign. emit/src/body.ves reads it.
@@ -1513,6 +1515,11 @@ const PNODE_REUSE_BOX: u64 = 15;
 // A bound function field takes a snapshot of its record before the
 // scrutinee can be overwritten, moved into another box, or dropped.
 const PNODE_RECORD: u64 = 16;
+// A float literal below the top of an arm: the lane, then its bits.
+pub const PNODE_FLOAT: u64 = 17;
+// A text literal below the top of an arm: its count and words, as
+// `MATCH_STR` has them.
+pub const PNODE_STR: u64 = 18;
 // The values compare as signed ones.
 pub const RANGE_SIGNED: u64 = 1;
 // The last value is outside the range.
@@ -2390,22 +2397,29 @@ impl Gen {
         extra.push(size);
         let zero_count_at = extra.len();
         extra.push(0);
+        // A flag for each word of the value, so that an array of many
+        // elements is not searched once for each of its words.
+        let mut whole = self.take_words();
+        for _ in 0..add(end / WORD_BYTES, 1) {
+            whole.push(0);
+        }
+        for c in 0..covered.len() {
+            let at = u64_at(in covered, c);
+            if at % WORD_BYTES == 0 && at / WORD_BYTES < whole.len() {
+                let ok = whole.try_set(at / WORD_BYTES, 1);
+            }
+        }
         let mut off: u64 = 0;
         loop {
             if off >= end {
                 break;
             }
-            let mut hit = false;
-            for c in 0..covered.len() {
-                if u64_at(in covered, c) == off {
-                    hit = true;
-                }
-            }
-            if !hit {
+            if u64_at(in whole, off / WORD_BYTES) == 0 {
                 extra.push(off);
             }
             off = add(off, WORD_BYTES);
         }
+        self.recycle_words(sink whole);
         let zero_count = extra.len() -% inc(zero_count_at);
         set(inout extra, zero_count_at, zero_count);
         extra.push(tag);
@@ -3831,6 +3845,10 @@ impl Gen {
             effects,
         );
         let fn_inline = inline_function_param(in self.program, inout self.ctx, self.ops, f);
+        // A callee expanded for its `Fail` beside `Isa[..]` takes the
+        // caller's storage as one expanded for its handled effects does.
+        let row_inline = handler_inline
+            || fail_capability_row(in self.ctx.types, self.ops, effects);
         if !returns_function && !self.body_inline_type(ch.result) {
             // A nested handled or higher-order graph plans its own drop slots
             // and moves the result into caller storage. Require a lexical
@@ -3886,7 +3904,7 @@ impl Gen {
                     param_pass,
                     param_ty,
                     worker,
-                    handler_inline,
+                    row_inline,
                     fn_inline,
                 )
             {
@@ -7181,6 +7199,24 @@ impl Gen {
                 o.push(self.program.op(add(p, PAT_LIT_HI_OFFSET)));
                 return add(p, PAT_LIT_WORDS);
             }
+            let literal = self.program.op(add(p, PAT_LIT_LO_OFFSET));
+            if lkind == Lit::Float && (lane == LANE_F32 || lane == LANE_F64) {
+                o.push(PNODE_FLOAT);
+                o.push(lane);
+                o.push(
+                    if lane == LANE_F32 {
+                        f32_bits_of_f64(literal)
+                    } else {
+                        literal
+                    }
+                );
+                return add(p, PAT_LIT_WORDS);
+            }
+            if lkind == Lit::String && lane == LANE_PRODUCT && self.is_text(t) {
+                o.push(PNODE_STR);
+                self.literal_bytes(SEQ_LITERAL, n32(literal), inout o);
+                return add(p, PAT_LIT_WORDS);
+            }
             if (lkind != Lit::Int && lkind != Lit::Bool) || lane != LANE_I64 {
                 return NONE64;
             }
@@ -7896,6 +7932,8 @@ impl Gen {
                 self.float_op(WOP_FMUL)
             } else if assign == ops_s.slash_eq {
                 self.float_op(WOP_FDIV)
+            } else if assign == ops_s.percent_eq {
+                self.float_op(WOP_FREM)
             } else {
                 0
             };
@@ -12911,9 +12949,17 @@ impl Gen {
             if !type_needs_drop(inout self.ctx, t) {
                 continue;
             }
-            if ii == AT_ENTRY {
+            let row = self.program.block(add(f.b0, bi));
+            // A temporary nothing reads, such as the result of a call written
+            // as a statement, is dropped as its block is entered. The first
+            // instruction does not use it, so it is dropped after that one.
+            let after = if ii != AT_ENTRY {
+                ii
+            } else if row.ic != 0 && !self.body_never(self.program.inst(row.i0).ty) {
+                0
+            } else {
                 return self.temp_refused(TEMP_AT_ENTRY);
-            }
+            };
             if !self.body_temp_supported(t, inout tree) {
                 let detail = if self.body_seq_type(t) {
                     TEMP_ELEMENTS
@@ -12922,12 +12968,11 @@ impl Gen {
                 };
                 return self.temp_refused(detail);
             }
-            let row = self.program.block(add(f.b0, bi));
-            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+            if self.body_never(self.program.inst(add(row.i0, after)).ty) {
                 continue;
             }
             self.temps.push(bi);
-            self.temps.push(ii);
+            self.temps.push(after);
             self.temps.push(index);
         }
         self.recycle_words(sink tree);
@@ -17146,14 +17191,21 @@ fn inline_effect_row(
     {
         return true;
     }
-    let row = ctx.types.row(effects);
+    fail_capability_row(in ctx.types, ops, effects)
+}
+
+// Whether the row `effects` names `Fail` beside a capability effect that
+// takes arguments, such as `Isa[Avx2]`: such a callee is expanded in its
+// caller.
+fn fail_capability_row(in types: Types, ops: Ops, effects: u32) -> bool {
+    let row = types.row(effects);
     if row.tail != 0 {
         return false;
     }
     let mut fails = false;
     let mut cap_args = false;
     for k in 0..widen_u64(row.n) {
-        let eff = ctx.types.effect_at(add(widen_u64(row.a), k));
+        let eff = types.effect_at(add(widen_u64(row.a), k));
         if eff.name == ops.fail_ && eff.label == 0 && eff.n == 1 {
             fails = true;
         } else if (eff.name == ops.isa

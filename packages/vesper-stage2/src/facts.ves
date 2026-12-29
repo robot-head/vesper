@@ -560,22 +560,30 @@ fn widens(in tables: FactTables, e: Ex) -> bool {
     e.kind == X_UNARY && conversion_target(in tables, n32(e.a), WIDEN_PREFIX).bits != 0
 }
 
-// The body of a module constant whose initializer is an integer literal.
-fn const_value(in tables: FactTables, in a: Ast, sym: u32) -> OptV {
+// The body of the function `sym`, which a module constant is.
+fn constant_body(in a: Ast, sym: u32) -> Option[Ex] {
     if w(sym) >= a.fn_by_key.len() {
-        return no_v();
+        return Option::None;
     }
     let idx = u32_at(in a.fn_by_key, w(sym));
     if idx == 0 {
-        return no_v();
+        return Option::None;
     }
     let Option::Some(f) = a.fns.try_get(w(idx) -% 1) else {
-        return no_v();
+        return Option::None;
     };
     if !f.has_body {
-        return no_v();
+        return Option::None;
     }
-    let mut body = ex(in a, f.body);
+    Option::Some(ex(in a, f.body))
+}
+
+// The value of a module constant whose initializer is an integer literal.
+fn const_value(in tables: FactTables, in a: Ast, sym: u32) -> OptV {
+    let Option::Some(initializer) = constant_body(in a, sym) else {
+        return no_v();
+    };
+    let mut body = initializer;
     loop {
         if body.kind == X_BLOCK && body.n == 0 && body.b != NONE64 {
             body = ex(in a, body.b);
@@ -592,6 +600,42 @@ fn const_value(in tables: FactTables, in a: Ast, sym: u32) -> OptV {
         }
     }
     no_v()
+}
+
+// Whether `id` is a literal past 64 bits, or its negation, or a module constant
+// that is one. The facts leave these out, though as a divisor one is neither 0
+// nor -1.
+fn past_a_word(in tables: FactTables, in fw: Fw, in a: Ast, id: u64) -> bool {
+    let e = ex(in a, id);
+    let named = if e.kind == X_CALL && e.n == 0 {
+        ex(in a, e.a)
+    } else {
+        e
+    };
+    if named.kind == X_NAME
+        && a.is_constant(n32(named.a))
+        && lookup(in fw, n32(named.a)) == NONE64
+    {
+        return match constant_body(in a, n32(named.a)) {
+            Option::Some(body) => wide_literal(in tables, in a, body),
+            Option::None => false,
+        };
+    }
+    wide_literal(in tables, in a, e)
+}
+
+fn wide_literal(in tables: FactTables, in a: Ast, start: Ex) -> bool {
+    let mut e = start;
+    loop {
+        if e.kind == X_BLOCK && e.n == 0 && e.b != NONE64 {
+            e = ex(in a, e.b);
+        } else if widens(in tables, e) || (e.kind == X_UNARY && spells(in tables, n32(e.a), "-")) {
+            e = ex(in a, e.b);
+        } else {
+            break;
+        }
+    }
+    e.kind == X_LITERAL && e.a == Lit::Int && v_of_literal(e.b, e.c).big
 }
 
 // `integer_fact`: the exact value of a pure integer expression.
@@ -873,7 +917,7 @@ fn call_bounds(in tables: FactTables, in a: Ast, sym: u32) -> B {
 
 fn nonzero(in tables: FactTables, in fw: Fw, in a: Ast, id: u64) -> bool {
     let f = integer_fact(in tables, in fw, in a, id);
-    if f.has && !is_zero(f.v) {
+    if (f.has && !is_zero(f.v)) || past_a_word(in tables, in fw, in a, id) {
         return true;
     }
     let e = ex(in a, id);
@@ -2766,6 +2810,7 @@ fn ev_binary(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
     if may_overflow(in tables, op, k)
         && !in_range(code, k, left_fact, integer_fact(in tables, in fw, in a, e.c))
         && !quotient_in_range(code, k, left_bounds, integer_bounds(in tables, in fw, in a, e.c))
+        && !(code == DIVIDE_BYTE && past_a_word(in tables, in fw, in a, e.c))
         && !total_operation(in tables, in fw, in a, code, k, left_operand, e.c)
         && !((left_index || loop_index(in fw, in a, e.c))
             && bounds_in_range(code, k, left_bounds, integer_bounds(in tables, in fw, in a, e.c)))
@@ -3002,6 +3047,7 @@ fn ev_assign(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
         && may_overflow(in tables, op, k)
         && !in_range(code, k, old, value)
         && !quotient_in_range(code, k, old_bounds, value_bounds)
+        && !(code == DIVIDE_BYTE && past_a_word(in tables, in fw, in a, e.c))
     {
         overflow_failure(inout fw, e);
     }

@@ -1282,6 +1282,8 @@ const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
 // A compound write whose own words follow (`compound_value`).
 const WOP_CHECKED: u64 = 15;
+// A float `%=`, the C library's remainder.
+const WOP_FREM: u64 = 16;
 // The planner's mark on a float sub-operation or write operation of
 // `eff [ConstDenorm]` code (../src/body.ves).
 const FLOAT_FLUSH: u64 = 4294967296;
@@ -1365,6 +1367,10 @@ const RANGE_WIDE: u64 = 4;
 const PNODE_WIDE: u64 = 14;
 const PNODE_REUSE_BOX: u64 = 15;
 const PNODE_RECORD: u64 = 16;
+// Float and text literals below the top of an arm (@vesper/codegen-scalar
+// `PNODE_FLOAT` and `PNODE_STR`).
+const PNODE_FLOAT: u64 = 17;
+const PNODE_STR: u64 = 18;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -4486,7 +4492,13 @@ impl Body {
     // `Codegen::pattern_condition` of a product pattern's node over `v`:
     // `pattern_true`, a literal's comparison, or the conjunction of the
     // fields' conditions; an invalid value for words that do not read.
-    fn match_node(inout self, inout b: Builder, inout w: Words, v: Value) -> Value {
+    fn match_node(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        v: Value,
+    ) -> Value {
         let node = w.next();
         if node == PNODE_NONE {
             return ins_iconst(inout b, ty_i8(), 1);
@@ -4501,11 +4513,29 @@ impl Body {
             } else {
                 ins_load(inout b, lane_type(lane), PLAIN, v, 0)
             };
-            return self.match_node(inout b, inout w, inner);
+            return self.match_node(inout b, inout m, inout w, inner);
         }
         if node == PNODE_INT {
             let lit = w.next();
             return ins_icmp_imm(inout b, cc_eq(), v, wrapping_i64(lit));
+        }
+        if node == PNODE_FLOAT {
+            let lane = w.next();
+            let bits = w.next();
+            let lit = if lane == LANE_F32 {
+                ins_f32const(inout b, wrapping_u32(bits))
+            } else {
+                ins_f64const(inout b, bits)
+            };
+            return ins_fcmp(inout b, FloatCc::Eq, v, lit);
+        }
+        if node == PNODE_STR {
+            let lit = self.literal(inout b, inout m, inout w);
+            if is_invalid(lit) {
+                return lit;
+            }
+            let order = emit_str_order(inout b, v, lit);
+            return ins_icmp_imm(inout b, cc_eq(), order, 0);
         }
         if node == PNODE_WIDE {
             let lo = w.next();
@@ -4577,7 +4607,7 @@ impl Body {
             self.call_args.push(zero.id);
             ins_jump(inout b, done, in self.call_args.as_slice());
             switch_to_block(inout b, ok);
-            let result = self.match_fields(inout b, inout w, v, n);
+            let result = self.match_fields(inout b, inout m, inout w, v, n);
             if is_invalid(result) {
                 return result;
             }
@@ -4591,16 +4621,23 @@ impl Body {
             return Value { id: invalid() };
         }
         let n = w.next();
-        self.match_fields(inout b, inout w, v, n)
+        self.match_fields(inout b, inout m, inout w, v, n)
     }
 
     // The conjunction of `n` fields' conditions over `v`, from
     // `pattern_true`.
-    fn match_fields(inout self, inout b: Builder, inout w: Words, v: Value, n: u64) -> Value {
+    fn match_fields(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        v: Value,
+        n: u64,
+    ) -> Value {
         let mut result = ins_iconst(inout b, ty_i8(), 1);
         for k in 0..n {
             let field = self.pattern_field(inout b, inout w, v);
-            let c = self.match_node(inout b, inout w, field);
+            let c = self.match_node(inout b, inout m, inout w, field);
             if is_invalid(c) {
                 return c;
             }
@@ -6945,6 +6982,10 @@ impl Body {
     ) -> Value {
         if wop == WOP_CHECKED {
             self.compound_checked(inout b, inout m, inout w, old, rhs)
+        } else if unmarked(wop) == WOP_FREM {
+            // A call, so it needs the module. The float mark carries over.
+            let fb = FBIN_REM | (wop ^ WOP_FREM);
+            emit_float_binary(inout self.call_args, inout b, inout m, fb, old, rhs)
         } else {
             emit_write_op(inout b, wop, old, rhs)
         }
@@ -15582,7 +15623,7 @@ impl Body {
                         ins_iconst(inout b, ty_i8(), 1)
                     }
                 } else if akind == MATCH_FIELDS {
-                    let c = self.match_node(inout b, inout w, scr);
+                    let c = self.match_node(inout b, inout m, inout w, scr);
                     if is_invalid(c) {
                         return false;
                     }
