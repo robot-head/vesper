@@ -63,6 +63,7 @@ use @vesper/ast::generators::{
     STMT_LET,
 };
 use @vesper/check-collect::{name_is, name_text};
+use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_row};
 use self::pact_ast::{
     GENERATED_PREFIX,
     INSTANCE_INFIX,
@@ -146,6 +147,9 @@ struct Flow {
     // The methods left in their inherent impls, and the type of each.
     methods: ChunkSeq[u32],
     heads: ChunkSeq[u32],
+    // Positions in methods and heads, in source order within each name.
+    first_method: RowSlots,
+    next_method: RowSlots,
     // By a closure's value, where the count of its parameters and then their
     // values start in `closure_values`, plus one.
     closures: ChunkSeq[u32],
@@ -181,6 +185,8 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         functions: ChunkSeq::new[u32](),
         methods: ChunkSeq::new[u32](),
         heads: ChunkSeq::new[u32](),
+        first_method: empty_slots(0),
+        next_method: empty_slots(0),
         closures: ChunkSeq::new[u32](),
         closure_values: ChunkSeq::new[u32](),
         signatures: ChunkSeq::new[u32](),
@@ -213,6 +219,12 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
             }
         }
     }
+    index_methods(
+        in a,
+        in flow.methods.as_slice(),
+        inout flow.first_method,
+        inout flow.next_method,
+    );
     for i in 0..a.m_items.len() {
         let item = item_of(in a, i);
         if item.kind == ITEM_FN {
@@ -1116,7 +1128,7 @@ fn walk_call(inout flow: Flow, in a: Ast, e: u32) -> u32 {
     values.push(result);
     starts.push(n.start);
     ends.push(n.end);
-    relate(inout flow, first, in values, in starts, in ends);
+    relate(inout flow, first, in values.as_slice(), in starts.as_slice(), in ends.as_slice());
     result
 }
 
@@ -1135,11 +1147,64 @@ fn associated_target(in flow: Flow, in a: Ast, name: u32) -> u32 {
     0
 }
 
+// Keep one extra slot for unknown symbols. The full check still tests
+// the name, including when a declaration is incomplete.
+fn method_key(in a: Ast, name: u32) -> u64 {
+    let id = widen_u64(name);
+    if id < a.names.len() {
+        id
+    } else {
+        a.names.len()
+    }
+}
+
+fn index_methods(in a: Ast, in methods: Slice[u32], inout first: RowSlots, inout next: RowSlots) {
+    if methods.is_empty() {
+        return;
+    }
+    first = empty_slots(a.names.len() +% 1);
+    next = empty_slots(methods.len());
+    for offset in 0..methods.len() {
+        let i = methods.len() -% 1 -% offset;
+        let f = fn_node_at(in a, methods.try_get(i).unwrap_or(none()));
+        let key = method_key(in a, f.name);
+        if let Option::Some(row) = slot_row(in first, key) {
+            set_slot(inout next, i, row);
+        }
+        set_slot(inout first, key, i);
+    }
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_brand_method_rows_keep_duplicate_names_in_source_order() -> bool {
+        let a = lower_source(in "fn m() {} fn n() {} fn m(x: u64) {}").ast;
+        let mut methods = ChunkSeq::new[u32]();
+        methods.push(0);
+        methods.push(1);
+        methods.push(2);
+        let mut first = empty_slots(0);
+        let mut next = empty_slots(0);
+        index_methods(in a, in methods.as_slice(), inout first, inout next);
+        let m = fn_node_at(in a, 0).name;
+        let n = fn_node_at(in a, 1).name;
+        slot_row(in first, method_key(in a, m)) == Option::Some(0)
+            && slot_row(in next, 0) == Option::Some(2)
+            && slot_row(in next, 2) == Option::None
+            && slot_row(in first, method_key(in a, n)) == Option::Some(1)
+            && slot_row(in next, 1) == Option::None
+            && slot_row(in first, method_key(in a, none())) == Option::None
+    }
+}
+
 // The method node plus one that the path of the type `head` and the method
 // `name` calls, or 0.
 fn path_target(in flow: Flow, in a: Ast, head: u32, name: u32) -> u32 {
     let called = name_text(in a, head);
-    for i in 0..flow.methods.len() {
+    let mut row = slot_row(in flow.first_method, method_key(in a, name));
+    while let Option::Some(i) = row {
+        row = slot_row(in flow.next_method, i);
         let node = flow.methods.try_get(i).unwrap_or(none());
         if fn_node_at(in a, node).name != name {
             continue;
@@ -1184,7 +1249,9 @@ fn same_member(in left: Slice[u8], in right: Slice[u8]) -> bool {
 // does not know the type of `value`.
 fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
     let mut found = 0;
-    for i in 0..flow.methods.len() {
+    let mut row = slot_row(in flow.first_method, method_key(in a, name));
+    while let Option::Some(i) = row {
+        row = slot_row(in flow.next_method, i);
         let node = flow.methods.try_get(i).unwrap_or(none());
         let f = fn_node_at(in a, node);
         if f.name != name || list_len(in a, f.params) != arguments +% 1 {
@@ -1208,9 +1275,9 @@ fn method_target(in flow: Flow, in a: Ast, name: u32, arguments: u64) -> u32 {
 fn relate(
     inout flow: Flow,
     first: u64,
-    in values: ChunkSeq[u32],
-    in starts: ChunkSeq[u32],
-    in ends: ChunkSeq[u32],
+    in values: Slice[u32],
+    in starts: Slice[u32],
+    in ends: Slice[u32],
 ) {
     for i in 0..values.len() {
         let slot = signature_value(in flow, first +% i);
