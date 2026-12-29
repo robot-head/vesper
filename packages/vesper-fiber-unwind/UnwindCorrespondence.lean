@@ -80,12 +80,96 @@ def returnAt : TargetABI → Nat
   | .sysvX64 => FiberSwitchX86.retOffset
   | .winX64 => Win64.retOffset
 
+/-- Offsets of the word reads in `switch_cursor`: first the return
+address, then the low word of each saved register and the high word
+of each full-width vector. Offsets start at the published stack pointer,
+so the Windows home area is outside the copy needed by these reads. -/
+def frameWords (t : TargetABI) : List Nat :=
+  let abi := tag t
+  (return_offset abi).toNat ::
+    (List.range (register_count abi).toNat).flatMap fun i =>
+      let slot := UInt64.ofNat i
+      let offset := (saved_offset abi slot).toNat
+      if (register_bytes abi slot).toNat = wordSize + wordSize then
+        [offset, offset + wordSize]
+      else [offset]
+
+def WordLayout (t : TargetABI) : Prop :=
+  (∀ i ∈ List.range (register_count (tag t)).toNat,
+    let width := (register_bytes (tag t) (UInt64.ofNat i)).toNat
+    width = wordSize ∨ width = wordSize + wordSize) ∧
+  (∀ offset ∈ frameWords t, offset % wordSize = 0 ∧
+    offset + wordSize ≤ (switch_frame_bytes (tag t)).toNat) ∧
+  (frameWords t).Pairwise fun x y => x + wordSize ≤ y ∨ y + wordSize ≤ x
+
+private theorem layout (t : TargetABI) : WordLayout t := by
+  cases t <;> unfold WordLayout <;> decide +kernel
+
+/-- The nonempty, word-sized access checked by `stack_read`. Both
+the address and the index in the copy use wrapping machine arithmetic. -/
+def InCopy (saved top length : UInt64) (offset : Nat) : Prop :=
+  let address := saved + UInt64.ofNat offset
+  let bytes := UInt64.ofNat wordSize
+  let start := address - saved
+  address.toNat = saved.toNat + offset ∧ saved ≤ address ∧
+  address ≤ address + bytes ∧ address + bytes ≤ top ∧
+  start.toNat = offset ∧ (start + bytes).toNat = offset + wordSize ∧
+  start + bytes ≤ length
+
+private theorem inside (saved top length bytes : UInt64)
+    (forward : saved ≤ saved + bytes) (fits : saved + bytes ≤ top)
+    (copied : bytes ≤ length) (offset : Nat) (bound : offset + wordSize ≤ bytes.toNat) :
+    InCopy saved top length offset := by
+  have bs := bytes.toNat_lt
+  have ss := saved.toNat_lt
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_add] at forward
+  have total : saved.toNat + bytes.toNat < 2^64 := by
+    apply Nat.lt_of_not_ge
+    intro large
+    rw [Nat.mod_eq_sub_mod large, Nat.mod_eq_of_lt (by omega)] at forward
+    omega
+  rw [UInt64.le_iff_toNat_le, UInt64.toNat_add, Nat.mod_eq_of_lt total] at fits
+  rw [UInt64.le_iff_toNat_le] at copied
+  have atOffset : (saved + UInt64.ofNat offset).toNat = saved.toNat + offset := by
+    rw [UInt64.toNat_add, UInt64.toNat_ofNat_of_lt' (show offset < 2^64 by omega),
+      Nat.mod_eq_of_lt (by omega)]
+  have ge : saved ≤ saved + UInt64.ofNat offset := by
+    rw [UInt64.le_iff_toNat_le, atOffset]
+    omega
+  have start : (saved + UInt64.ofNat offset - saved).toNat = offset := by
+    rw [UInt64.toNat_sub_of_le _ _ ge, atOffset, Nat.add_sub_cancel_left]
+  have size : (UInt64.ofNat wordSize).toNat = wordSize := by rfl
+  have finish : (saved + UInt64.ofNat offset + UInt64.ofNat wordSize).toNat =
+      saved.toNat + offset + wordSize := by
+    rw [UInt64.toNat_add, atOffset, size, Nat.mod_eq_of_lt (by omega)]
+  have stop : (saved + UInt64.ofNat offset - saved + UInt64.ofNat wordSize).toNat =
+      offset + wordSize := by
+    rw [UInt64.toNat_add, start, size, Nat.mod_eq_of_lt (by omega)]
+  refine ⟨atOffset, ge, ?_, ?_, start, stop, ?_⟩
+  · rw [UInt64.le_iff_toNat_le, atOffset, finish]
+    omega
+  · rw [UInt64.le_iff_toNat_le, finish]
+    omega
+  · rw [UInt64.le_iff_toNat_le, stop]
+    omega
+
+/-- These are the three guards at the start of the switch walk. -/
+def Covered (t : TargetABI) : Prop :=
+  ∀ saved top length : UInt64,
+    let bytes := switch_frame_bytes (tag t)
+    saved ≤ saved + bytes → bytes ≤ length → saved + bytes ≤ top →
+      ∀ offset ∈ frameWords t, InCopy saved top length offset
+
+private theorem covers (t : TargetABI) : Covered t := by
+  intro saved top length bytes forward copied fits offset member
+  exact inside saved top length bytes forward fits copied offset ((layout t).2.1 offset member).2
+
 theorem header (t : TargetABI) :
     known_abi (tag t) = true ∧
     (general_count (tag t)).toNat = (calleeSaved t).length ∧
     liveFrom t = savedBytes t ∧
-    (return_offset (tag t)).toNat = returnAt t := by
-  cases t <;> decide +kernel
+    (return_offset (tag t)).toNat = returnAt t ∧ WordLayout t ∧ Covered t := by
+  refine ⟨?_, ?_, ?_, ?_, layout t, covers t⟩ <;> cases t <;> decide +kernel
 
 noncomputable def readback (t : TargetABI) (mem : Nat → UInt64)
     (base top cell : Nat) : Option View := do
