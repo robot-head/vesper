@@ -8293,7 +8293,58 @@ const AST_EX_INDEX: u8 = 8;
 // Whether `a` has a field or index taken of an element index `xs[i].f`
 // (`xs[i][j]`): what `element_paths::desugar` looks at.
 fn has_element_chain(in a: Ast) -> bool {
-    has_element_chain_within(in a, 0, NONE32)
+    if !has_element_chain_within(in a, 0, NONE32) {
+        return false;
+    }
+    // A read alone cannot trigger a rewrite. An unsettled base would
+    // stop element_path_module_with_buffers as well. Keep all the shapes
+    // rewrites_element_paths and calls_borrow_elements can act on.
+    for i in 0..a.exprs.len() {
+        let Option::Some(node) = a.exprs.at(i) else {
+            continue;
+        };
+        if node.kind == @vesper/ast::generators::EX_ASSIGN && through_element(in a, node.b) {
+            return true;
+        }
+        if node.kind != AST_EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, node.a);
+        if (callee.kind == AST_EX_FIELD && through_element(in a, callee.a))
+            || call_borrows_elements(in a, node)
+        {
+            return true;
+        }
+        for j in 0..list_len(in a, node.c) {
+            let id = list_at(in a, node.c, j);
+            if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](id)) {
+                if arg.explicit && arg.pass == PASS_INOUT && through_element(in a, arg.expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// An index below the top of a field or index chain. The world encoder
+// strips a written receiver pass, so look through unary wrappers too.
+fn through_element(in a: Ast, id: u32) -> bool {
+    let mut cur = id;
+    for _ in 0..a.exprs.len() {
+        let node = expr_at(in a, cur);
+        if node.kind == AST_EX_INDEX && cur != id {
+            return true;
+        }
+        if node.kind == AST_EX_FIELD || node.kind == AST_EX_INDEX {
+            cur = node.a;
+        } else if node.kind == EX_UNARY {
+            cur = node.b;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 // `has_element_chain` for the expressions inside `start..end`.
@@ -10409,6 +10460,19 @@ test {
             && d.rows.len() == 2
             && code_is(in d, row, "E0305")
             && row.end == source.len()
+    }
+
+    fn test_only_element_reads_skip_the_scout() -> bool {
+        let read = lower_source(in "fn f(in xs: ChunkSeq[P]) -> u64 { xs[0].x }").ast;
+        let write = lower_source(in "fn f(inout xs: ChunkSeq[P]) { xs[0].x = 1; }").ast;
+        let call = lower_source(in "fn f(inout xs: ChunkSeq[P]) { xs[0].x.bump(); }").ast;
+        let arg = lower_source(in "fn f(inout xs: ChunkSeq[P]) { bump(inout xs[0].x); }").ast;
+        let swap = lower_source(in "fn f(inout xs: ChunkSeq[P]) { xs.swap(0, 1); }").ast;
+        !has_element_chain(in read)
+            && has_element_chain(in write)
+            && has_element_chain(in call)
+            && has_element_chain(in arg)
+            && has_element_chain(in swap)
     }
 
     fn test_element_projection_keeps_operand_errors() -> bool {
