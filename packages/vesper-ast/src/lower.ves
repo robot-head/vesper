@@ -8573,9 +8573,20 @@ fn identity_return_at(inout l: L, binder: u32, be: u64, stateful: bool, name: u3
 // the same handler as a call.
 const SCOPED_CALLEE: Str = "Region::scoped";
 const SCOPED_EXACT_CALLEE: Str = "Region::scoped_exact";
-const KIB_METHOD: Str = "kib";
-const KIB_BYTES: u64 = 1024;
 const MAX_REGION_CAPACITY: u64 = 1073741824;
+// Where the parts of `const NAME: TYPE = NUMBER;` sit, in significant tokens
+// from `const`.
+const CONST_COLON_AT: u64 = 2;
+const CONST_EQ_AT: u64 = 4;
+const CONST_VALUE_AT: u64 = 5;
+const CONST_END_AT: u64 = 6;
+const UNIT_KIB: Str = "kib";
+const UNIT_MIB: Str = "mib";
+const UNIT_GIB: Str = "gib";
+const KIB_SHIFT: u32 = 10;
+const MIB_SHIFT: u32 = 20;
+const GIB_SHIFT: u32 = 30;
+const NO_UNIT: u32 = 64;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
 const DECIMAL_NINE_BYTE: u8 = 57;
@@ -8635,22 +8646,19 @@ fn type_arg_capacity(in l: L, ty_id: u32) -> u64 {
     0
 }
 
-fn capacity_expr(in l: L, expr: u32) -> u64 {
-    let mut e = ex(in l, expr);
-    let mut scale = 1u64;
-    // The scoped form also accepts a literal count of KiB. Keep the
-    // conversion local to the capacity argument and check before scaling.
-    if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
-        let field = ex(in l, e.a);
-        if field.kind == EX_FIELD && l.ast.names.symbol_eq(symbol_from_id(field.b), in KIB_METHOD) {
-            e = ex(in l, unwrap_receiver_marker(in l, field.a));
-            scale = KIB_BYTES;
-        }
+// `bytes` units of `1 << shift`, or 0 outside 1 byte to 1 GiB.
+fn scaled_capacity(bytes: u64, shift: u32) -> u64 {
+    if bytes == 0 || bytes > wrapping_shr_u64(MAX_REGION_CAPACITY, shift) {
+        return 0;
     }
+    wrapping_shl_u64(bytes, shift)
+}
+
+fn literal_capacity(in l: L, e: ExprNode) -> u64 {
     if e.kind == EX_LITERAL {
         let v = lit_at(in l.ast, e.a);
-        if v.kind == LIT_INT && !v.neg && v.hi == 0 && v.bits <= MAX_REGION_CAPACITY / scale {
-            return v.bits *% scale;
+        if v.kind == LIT_INT && !v.neg && v.hi == 0 {
+            return v.bits;
         }
     }
     0
@@ -8686,6 +8694,103 @@ fn scoped_body(inout l: L, start: u64, end: u64, capacity: u64, closure_arg: u32
     };
     let marker = generated_binder(inout l, in REGION_CAPACITY_PREFIX, capacity);
     Option::Some(region_handler(inout l, start, end, param.name, marker, body))
+}
+
+// The shift of a byte unit, or `NO_UNIT`.
+fn unit_shift(in name: Slice[u8]) -> u32 {
+    if name.eq(in UNIT_KIB.as_bytes()) {
+        KIB_SHIFT
+    } else if name.eq(in UNIT_MIB.as_bytes()) {
+        MIB_SHIFT
+    } else if name.eq(in UNIT_GIB.as_bytes()) {
+        GIB_SHIFT
+    } else {
+        NO_UNIT
+    }
+}
+
+// The token index of the `s`th significant token, or the last token.
+fn sig_at(in l: L, s: u64) -> u64 {
+    match l.p.sig.try_get(s) {
+        Option::Some(i) => widen_u64(i),
+        Option::None => l.p.ntok -% 1,
+    }
+}
+
+// The capacity of the constant `name` of this file, when it is written
+// `const NAME: TYPE = NUMBER;` outside any braces, or 0. Constants may follow
+// their uses, so this reads the tokens. A constant's name starts with an upper
+// case letter, which no local can, so nothing shadows it.
+fn constant_capacity(in l: L, name: u32) -> u64 {
+    let count = l.p.sig.len();
+    let mut depth = 0u64;
+    for s in 0..count {
+        let token = sig_at(in l, s);
+        if tk(in l, token) == k_l_brace() {
+            depth = inc(depth);
+        }
+        if tk(in l, token) == k_r_brace() && depth > 0 {
+            depth = depth -% 1;
+        }
+        if depth != 0
+            || tword(in l, token) != w_const()
+            || tk(in l, sig_at(in l, s +% 1)) != k_upper()
+        {
+            continue;
+        }
+        let named = sig_at(in l, s +% 1);
+        if !l.ast.names
+            .symbol_eq(symbol_from_id(name), in l.text[tstart(in l, named)..tend(in l, named)])
+        {
+            continue;
+        }
+        // The type is one token: a capacity is a plain integer.
+        if tk(in l, sig_at(in l, s +% CONST_COLON_AT)) != k_colon()
+            || tk(in l, sig_at(in l, s +% CONST_EQ_AT)) != k_eq()
+        {
+            continue;
+        }
+        let number = sig_at(in l, s +% CONST_VALUE_AT);
+        let kind = tk(in l, number);
+        if kind != k_int() && kind != k_suffixed_int()
+            || tk(in l, sig_at(in l, s +% CONST_END_AT)) != k_semi()
+        {
+            return 0;
+        }
+        let start = tstart(in l, number);
+        let end = tend(in l, number);
+        let digits = if kind == k_suffixed_int() {
+            integer_suffix_start(in l.p.src.as_slice(), start, end)
+        } else {
+            end
+        };
+        let (ok, value) = integer_word(in l.p.src.as_slice(), start, digits);
+        return if ok { scaled_capacity(value, 0) } else { 0 };
+    }
+    0
+}
+
+// A region scope's capacity: a byte count, `n.kib()`, `n.mib()`, `n.gib()`, or a
+// constant of this file written as a byte count. 0 for anything else.
+fn capacity_expr(in l: L, expr: u32) -> u64 {
+    let e = ex(in l, expr);
+    if e.kind == EX_NAME {
+        return constant_capacity(in l, e.a);
+    }
+    if e.kind == EX_CALL && list_len(in l.ast, e.b) == 0 && list_len(in l.ast, e.c) == 0 {
+        let callee = ex(in l, e.a);
+        if callee.kind != EX_FIELD {
+            return 0;
+        }
+        let mut unit = String::new();
+        let _ = l.ast.names.resolve_into(symbol_from_id(callee.b), inout unit);
+        let shift = unit_shift(in unit.as_bytes());
+        if shift == NO_UNIT {
+            return 0;
+        }
+        return scaled_capacity(literal_capacity(in l, ex(in l, callee.a)), shift);
+    }
+    scaled_capacity(literal_capacity(in l, e), 0)
 }
 
 fn mk_call_or_scoped_region(
@@ -8733,23 +8838,20 @@ fn mk_call_or_scoped_region(
                 capacity = capacity_expr(in l, arg.expr);
             }
         }
-        if capacity == 0 {
+        if capacity != 0 {
+            let closure_arg = list_at(in l.ast, call_args, na -% 1);
+            if let Option::Some(body) = scoped_body(inout l, start, end, capacity, closure_arg) {
+                return body;
+            }
+        }
+        // The checker reports a scope call with a plain path that is left as
+        // it is (E0797). The indexed form has no path for it to match.
+        if target.kind == EX_INDEX {
             declaration_error(
                 inout l,
                 start,
                 end,
                 in "region capacity must be between 1 byte and 1 GiB",
-            );
-        } else {
-            let closure_arg = list_at(in l.ast, call_args, na -% 1);
-            if let Option::Some(body) = scoped_body(inout l, start, end, capacity, closure_arg) {
-                return body;
-            }
-            declaration_error(
-                inout l,
-                start,
-                end,
-                in "expected a region body with one capability parameter",
             );
         }
     }
