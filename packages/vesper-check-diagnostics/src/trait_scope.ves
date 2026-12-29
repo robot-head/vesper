@@ -4,6 +4,7 @@
 // (the first-pass module has no bounds).
 
 use @vesper-std/arena::idx_from_raw;
+use @vesper-std/intern::{Interner, interner_new};
 use @vesper/ast::{
     Ast,
     BoundNode,
@@ -41,7 +42,7 @@ use @vesper/check-pact::{
     env_tuple_node,
     env_type_node,
 };
-use self::pact_ast::{bounded_conformance_of, impl_method_name};
+use self::pact_ast::{bounded_conformance_of, fn_at, impl_at, impl_method_name};
 use self::trace::same_bytes;
 
 // Whether the name `sym` is spelled `text`.
@@ -240,6 +241,96 @@ fn generic_ids_of(in a: Ast, leading: u32, f: FnNode) -> ChunkSeq[u32] {
     ids
 }
 
+copy struct ScopeEntry {
+    function: u32,
+    leading: u32,
+}
+
+// The function ID and the impl's generics suffice to rebuild a fresh
+// environment for each use, including its own model scopes.
+pub struct TraitScopes {
+    names: Interner,
+    entries: ChunkSeq[ScopeEntry],
+}
+
+fn add_scope(inout index: TraitScopes, in name: Str, function: u32, leading: u32) {
+    let sym = index.names.intern(in name);
+    // The module walk uses the first declaration of a spelling.
+    if widen_u64(sym.id()) == index.entries.len() {
+        index.entries.push(ScopeEntry { function, leading });
+    }
+}
+
+pub fn trait_scopes(in a: Ast, queries: u64) -> TraitScopes {
+    let mut index = TraitScopes { names: interner_new(), entries: ChunkSeq::new[ScopeEntry]() };
+    if queries <= 1 {
+        return index;
+    }
+    for id in a.m_items.as_slice() {
+        let item = a.items.get_or(idx_from_raw[ItemNode](id), ItemNode { kind: 0, node: 0 });
+        if item.kind == ITEM_FN {
+            let f = fn_at(in a, item.node);
+            let name = name_text(in a, f.name);
+            add_scope(inout index, in name.as_str(), item.node, 0);
+        } else if item.kind == ITEM_IMPL {
+            let imp = impl_at(in a, item.node);
+            let head = type_name(in a, imp.ty);
+            if head == none() {
+                continue;
+            }
+            for j in 0..list_len(in a, imp.methods) {
+                let method = list_at(in a, imp.methods, j);
+                let f = fn_at(in a, method);
+                let name = impl_method_name(in a, head, f.name);
+                add_scope(inout index, in name.as_str(), method, imp.generics);
+            }
+        }
+    }
+    index
+}
+
+pub fn indexed_trait_scope(
+    in a: Ast,
+    in index: TraitScopes,
+    in function: ChunkSeq[u8],
+) -> ResolveEnv {
+    if index.entries.is_empty() {
+        return trait_scope(in a, in function);
+    }
+    if let Option::Some(sym) = index.names.lookup_view(in function.as_slice()) {
+        if let Option::Some(entry) = index.entries.try_get(widen_u64(sym.id())) {
+            let f = fn_at(in a, entry.function);
+            return scope_of(in a, in generic_ids_of(in a, entry.leading, f), in function);
+        }
+    }
+    generated_scope(in a, in function)
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_indexed_scope_keeps_first_definition_and_leading_parameters() -> bool {
+        let a = lower_source(
+            in "struct Boxed[T] { value: T } impl[T] Boxed[T] { fn pick[U](in self, x: U) -> U { x } } fn read[T](x: T) -> T where T: Eq { x } fn read(x: u64) -> u64 { x }",
+        )
+            .ast;
+        let index = trait_scopes(in a, 3);
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "read".as_bytes());
+        let first = indexed_trait_scope(in a, in index, in name);
+        name.clear();
+        name.extend(in "Boxed::pick".as_bytes());
+        let method = indexed_trait_scope(in a, in index, in name);
+        name.push(0);
+        let missing = indexed_trait_scope(in a, in index, in name);
+        first.generics.len() == 1
+            && first.bounds.len() == 1
+            && method.generics.len() == 2
+            && missing.generics.is_empty()
+            && missing.bounds.is_empty()
+    }
+}
+
 // The scope of the function spelled `function`: empty when the module has no
 // such top-level function or inherent method, as for a generated conformance
 // function or a bound stub.
@@ -299,6 +390,10 @@ pub fn trait_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
             }
         }
     }
+    generated_scope(in a, in function)
+}
+
+fn generated_scope(in a: Ast, in function: ChunkSeq[u8]) -> ResolveEnv {
     match String::from_utf8(in function.as_slice()) {
         Option::Some(text) => conformance_scope(in a, bounded_conformance_of(in a, text)),
         Option::None => env_empty(),
