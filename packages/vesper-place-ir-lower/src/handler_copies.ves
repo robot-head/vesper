@@ -1134,7 +1134,14 @@ fn clause_body(inout l: L, row: Handled, cell: u64) -> u64 {
 }
 
 // Appends the function the clause of `row` becomes, written in `from`.
-fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Capture], cell: u64) {
+fn clause_function(
+    inout l: L,
+    from: FnR,
+    row: Handled,
+    in captures: Slice[Capture],
+    cell: u64,
+    failures: u32,
+) {
     let clause = l.ast.clause(row.clause);
     let op = l.ast.eop(row.op);
     let body = clause_body(inout l, row, cell);
@@ -1157,9 +1164,6 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
         };
         params.push(param);
     }
-    let none = ChunkSeq::new[EffNode]();
-    let no_args = ChunkSeq::new[u32]();
-    let empty = l.ctx.types.mk_row(in none, in no_args, 0);
     let mut function = from;
     function.key = row.function;
     function.name = row.function;
@@ -1174,12 +1178,90 @@ fn clause_function(inout l: L, from: FnR, row: Handled, in captures: Slice[Captu
     } else {
         row.aborts
     };
-    function.effects = row_with_capabilities(inout l, empty, from.effects);
+    function.effects = row_with_capabilities(inout l, failures, from.effects);
     function.generic_count = 0;
     function.cap_count = 0;
     function.owner = row.function;
     function.ext_count = 0;
     l.ast.register_function(function);
+}
+
+// Whether an expression under `root` can fail: a partial or overflowing
+// operation, a `?`, or a call of a function that declares `Fail`.
+fn can_fail(inout l: L, root: u64, fail: u32) -> bool {
+    let raise = interned(inout l, FAIL_RAISE);
+    let nodes = nodes_of(in l, root);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_TRY
+            || l.ctx.world.is_partial(node.s0, node.s1)
+            || l.ctx.world.may_overflow(node.s0, node.s1)
+        {
+            return true;
+        }
+        if node.kind != X_CALL {
+            continue;
+        }
+        let callee = l.ast.ex(node.a);
+        if callee.kind != X_NAME {
+            continue;
+        }
+        if n32(callee.a) == raise {
+            return true;
+        }
+        let at = l.ast.fn_index(n32(callee.a));
+        if at != NONE64 {
+            let row = l.ctx.types.row(l.ast.function(at).effects);
+            for i in 0..w(row.n) {
+                if l.ctx.types.effect_at(add(w(row.a), i)).name == fail {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The `Fail` entries of the outgoing row of `h`, which the clause functions
+// declare when a clause can fail: a clause expanded at its perform raises into
+// the handlers around it, and a function does so through its row.
+fn clause_failures(inout l: L, h: Hd, in handled: ChunkSeq[Handled], fail: u32) -> u32 {
+    let none = ChunkSeq::new[EffNode]();
+    let no_args = ChunkSeq::new[u32]();
+    let mut failures = l.ctx.types.mk_row(in none, in no_args, 0);
+    let outgoing = l.ctx.types.node(h.outgoing);
+    let mut failing = false;
+    for i in 0..handled.len() {
+        if let Option::Some(one) = handled.try_get(i) {
+            let body = l.ast.clause(one.clause).body;
+            failing = failing || can_fail(inout l, body, fail);
+        }
+    }
+    if !failing || outgoing.kind != TyKind::Row {
+        return failures;
+    }
+    let row = l.ctx.types.row(outgoing.r2);
+    for i in 0..w(row.n) {
+        let eff = l.ctx.types.effect_at(add(w(row.a), i));
+        if eff.name == fail && eff.label == 0 && eff.n == 1 {
+            let ty = l.ctx.types.effect_arg(eff, 0);
+            failures = row_with_fail(inout l, failures, fail, ty);
+        }
+    }
+    failures
+}
+
+// The row `row_id` with each `Fail` of `failures` it does not declare.
+fn row_with_failures(inout l: L, row_id: u32, failures: u32, fail: u32) -> u32 {
+    let mut joined = row_id;
+    let row = l.ctx.types.row(failures);
+    for i in 0..w(row.n) {
+        let ty = l.ctx.types.effect_arg(l.ctx.types.effect_at(add(w(row.a), i)), 0);
+        if !raises(in l, joined, fail, ty) {
+            joined = row_with_fail(inout l, joined, fail, ty);
+        }
+    }
+    joined
 }
 
 // Appends the copy of the reached function `row`.
@@ -1193,6 +1275,7 @@ fn function_copy(
     fail: u32,
     handler: Ex,
     held: u32,
+    failures: u32,
 ) {
     let g = l.ast.function(row.function);
     let locals = bound_names(in l, g);
@@ -1253,6 +1336,7 @@ fn function_copy(
             Option::None => {},
         }
     }
+    effects = row_with_failures(inout l, effects, failures, fail);
     copy.effects = row_with_capabilities(inout l, effects, held);
     copy.cap_start = cap_start;
     copy.cap_count = cap_count;
@@ -1853,10 +1937,11 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
             Option::None => {},
         }
     }
+    let failures = clause_failures(inout l, h, in handled, fail);
     for i in 0..handled.len() {
         match handled.try_get(i) {
             Option::Some(row) => {
-                clause_function(inout l, from, row, in captures.as_slice(), cell);
+                clause_function(inout l, from, row, in captures.as_slice(), cell, failures);
             },
             Option::None => {},
         }
@@ -1874,6 +1959,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
                     fail,
                     at,
                     from.effects,
+                    failures,
                 );
             },
             Option::None => {},
