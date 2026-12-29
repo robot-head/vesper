@@ -246,6 +246,7 @@ use self::{
     ALIAS_PLAIN,
     ARRAY_LITERAL,
     ARRAY_REPEAT,
+    ARRAY_REPEAT_NAMED,
     ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
@@ -9714,13 +9715,19 @@ fn array_literal(inout l: L, start: u64) -> u32 {
         }
         let value = dexpr(inout l);
         if l.stk.len() == m && eat(inout l, k_semi()) {
+            if at_path_root(in l) || at(in l, k_lower()) || at(in l, k_upper()) {
+                let (count, _) = qualified_path(inout l);
+                expect(inout l, k_r_bracket());
+                let end = l.last;
+                return splat(inout l, value, 1, ARRAY_REPEAT_NAMED, count, start, end);
+            }
             let mut n = array_length(inout l);
             expect(inout l, k_r_bracket());
             if saturating_mul_u64(expr_leaves(in l.ast, value), n) > max_array_length() {
                 n = 0;
             }
             let end = l.last;
-            return splat(inout l, value, n, start, end);
+            return splat(inout l, value, n, ARRAY_REPEAT, none(), start, end);
         }
         push(inout l, value);
         if !eat(inout l, k_comma()) {
@@ -9770,15 +9777,17 @@ fn pure_operand(in a: Ast, e: u32) -> bool {
     }
 }
 
-// `[value; n]` as the `n`-tuple of `value` (`splat`).
-fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
+// `[value; n]` as the `n`-tuple of `value` (`splat`). `marker` is
+// `ARRAY_REPEAT`, or `ARRAY_REPEAT_NAMED` with `n` 1 and the length's name in
+// `count`.
+fn splat(inout l: L, value: u32, n: u64, marker: u32, count: u32, start: u64, end: u64) -> u32 {
     if pure_operand(in l.ast, value) {
         let m = mark(in l);
         for i in 0..n {
             push(inout l, value);
         }
         let values = list_from(inout l, m);
-        return mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+        return mk(inout l, EX_TUPLE, start, end, values, marker, count);
     }
     let vs = espan_start(in l, value);
     let ve = espan_end(in l, value);
@@ -9795,7 +9804,7 @@ fn splat(inout l: L, value: u32, n: u64, start: u64, end: u64) -> u32 {
         push(inout l, name);
     }
     let values = list_from(inout l, m);
-    let tail = mk(inout l, EX_TUPLE, start, end, values, ARRAY_REPEAT, none());
+    let tail = mk(inout l, EX_TUPLE, start, end, values, marker, count);
     mk(inout l, 5, start, end, stmts, tail, none())
 }
 
@@ -11583,6 +11592,7 @@ fn run(inout l: L) {
         if l.constant_lowering == ConstantLowering::Standalone {
             lower_const_uses(inout l);
             expand_constant_array_types(inout l);
+            expand_constant_repeats(inout l);
         }
         // As in Rust (`parser.rs`): aliases expand unless the parse halted, even
         // after a syntax error.
@@ -11837,6 +11847,56 @@ fn surface_macro_call(inout l: L, start: u64) -> u32 {
     let end = l.last;
     let values = list_from(inout l, m);
     mk(inout l, 3, start, end, values, none(), none())
+}
+
+// The `[x; N]` literals of a standalone module (`ARRAY_REPEAT_NAMED`) whose
+// `N` is a constant the module declares: each becomes the tuple of its
+// element, as the package renamer writes it. One left marked is refused by
+// `check` (E0221).
+fn expand_constant_repeats(inout l: L) {
+    if l.ast.constants.is_empty() {
+        return;
+    }
+    let mut lit_of = ChunkSeq::new[u32]();
+    lit_of.resize(l.ast.names.len(), none());
+    for i in 0..l.ast.constants.len() {
+        let declaration = constant_at(in l, i);
+        lit_of.try_set(w(declaration.name), declaration.literal);
+    }
+    let mut remaining = ARRAY_EXPANSION_LIMIT;
+    // An inner literal has a smaller id than the one that holds it.
+    for id in 0..l.ast.exprs.len() {
+        let mut node = ex(in l, n32(id));
+        if node.kind != EX_TUPLE || node.b != ARRAY_REPEAT_NAMED {
+            continue;
+        }
+        let literal = match lit_of.try_get(w(node.c)) {
+            Option::Some(found) => found,
+            Option::None => none(),
+        };
+        if literal == none() {
+            continue;
+        }
+        let value = lit_at(in l.ast, literal);
+        if value.kind != LIT_INT || value.neg || value.hi != 0 {
+            continue;
+        }
+        let length = value.bits;
+        let element = list_at(in l.ast, node.a, 0);
+        let elements = saturating_mul_u64(expr_leaves(in l.ast, element), length);
+        if length > max_array_length() || elements > max_array_length() || length > remaining {
+            continue;
+        }
+        remaining = remaining -% length;
+        let m = mark(in l);
+        for _ in 0..length {
+            push(inout l, element);
+        }
+        node.a = list_from(inout l, m);
+        node.b = ARRAY_REPEAT;
+        node.c = none();
+        l.ast.exprs.set(idx_from_raw[ExprNode](n32(id)), node);
+    }
 }
 
 // The unexpanded array types (`unexpanded_array`) of a standalone module whose

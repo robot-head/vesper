@@ -210,6 +210,7 @@ use self::unhandled::{
     undeclared,
     unhandled,
     unhandled_at,
+    unhandled_try,
     unported_argument,
 };
 use self::vectors::{profile_method, vector_call};
@@ -1189,6 +1190,10 @@ pub struct Ck {
     // Diagnostics of the function being checked, and whether it has an
     // open literal binding (`LiteralTyping::open`).
     errors: u64,
+    // The last type mismatch reported: where, and the two types.
+    mismatch_start: u64,
+    mismatch_expected: u32,
+    mismatch_actual: u32,
     open_literal: bool,
     // Whether the function has an unsuffixed literal that its context gives
     // no kind where it is written.
@@ -1441,6 +1446,9 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         returned: ck.returned,
         fn_actual: ck.fn_actual,
         errors: ck.errors,
+        mismatch_start: ck.mismatch_start,
+        mismatch_expected: ck.mismatch_expected,
+        mismatch_actual: ck.mismatch_actual,
         open_literal: ck.open_literal,
         free_literal: ck.free_literal,
         inline_failures: ck.inline_failures,
@@ -1935,6 +1943,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         returned: NONE32,
         fn_actual: NONE32,
         errors: 0,
+        mismatch_start: NONE64,
+        mismatch_expected: NONE32,
+        mismatch_actual: NONE32,
         open_literal: false,
         free_literal: false,
         inline_failures: false,
@@ -3428,6 +3439,20 @@ pub fn expect_type(inout ck: Ck, expected: u32, actual: u32, start: u64, end: u6
     }
 }
 
+// Whether the tail of the block `body`, at any depth of blocks, was the
+// last place reported for expecting `expected` and finding `actual`.
+fn reported_at_tail(in ck: Ck, body: Ex, expected: u32, actual: u32) -> bool {
+    if body.kind != E_BLOCK
+        || body.x == NONE32
+        || ck.mismatch_expected != expected
+        || ck.mismatch_actual != actual
+    {
+        return false;
+    }
+    let tail = ck.ex(body.x);
+    ck.mismatch_start == tail.start || reported_at_tail(in ck, tail, expected, actual)
+}
+
 pub fn join(inout ck: Ck, a: u32, b: u32, start: u64, end: u64) -> u32 {
     let mut errors: u64 = 0;
     let known = ck.ctx.world.k;
@@ -3825,7 +3850,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
         failure_here(inout ck, ex);
     }
     let ty = instantiate_latent(inout ck, ty, expected);
-    if expected != hole {
+    if expected != hole && !reported_at_tail(in ck, ex, expected, ty) {
         expect_type(inout ck, expected, ty, ex.start, ex.end);
     }
     record(inout ck, e, ty);
@@ -6683,7 +6708,9 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else if float_literal_tree(in ck, ex.x) {
         hole
     } else if ck.ctx.types.kind(left_raw) != TyKind::Lit {
-        left_raw
+        // A literal inside a tuple or constructor says nothing about the
+        // other operand's element (`(y, 1) == x`).
+        fill_literals(inout ck, left_raw, hole)
     } else {
         hole
     };
@@ -6727,6 +6754,7 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     };
+    let common = fill_literals(inout ck, common, right_ty);
     // expr_expected already checked both operands against a concrete goal.
     if !total_arithmetic || goal == hole {
         expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
@@ -6744,6 +6772,14 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         } else {
             constrain_literals(inout ck, ex.z, common);
         }
+    }
+    // The literals inside either operand take the other's element types
+    // (`(y, 1) == x`, `(a, 1) == (2, b)`).
+    if fill_literals(inout ck, left_ty, hole) != left_ty {
+        constrain_literals(inout ck, ex.x, common);
+    }
+    if fill_literals(inout ck, right_ty, hole) != right_ty {
+        constrain_literals(inout ck, ex.z, common);
     }
     let ordered = op == B_LT || op == B_LE || op == B_GT || op == B_GE;
     if integer_only {
@@ -6795,6 +6831,46 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     }
+}
+
+// `ty` with every literal type inside a tuple or type application replaced by
+// the matching part of `from`, which may be the inference hole.
+fn fill_literals(inout ck: Ck, ty: u32, from: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    let hole = ck.ctx.types.infer;
+    let source = ck.ctx.types.node(from);
+    if node.kind == TyKind::Lit {
+        return if source.kind == TyKind::Lit { ty } else { from };
+    }
+    if (node.kind != TyKind::Tuple && node.kind != TyKind::Named) || node.n == 0 {
+        return ty;
+    }
+    let matches = source.kind == node.kind && source.n == node.n && source.name == node.name;
+    if from != hole && !matches {
+        return ty;
+    }
+    let mut args = take_vector[u32](inout ck.work.ids);
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let part = item(in ck.ctx.types, add(w(node.a), i));
+        let part_from = if from == hole {
+            hole
+        } else {
+            item(in ck.ctx.types, add(w(source.a), i))
+        };
+        let filled = fill_literals(inout ck, part, part_from);
+        changed = changed || filled != part;
+        args.push(filled);
+    }
+    let result = if !changed {
+        ty
+    } else if node.kind == TyKind::Tuple {
+        ck.ctx.types.tuple(in args)
+    } else {
+        ck.ctx.types.named(node.name, in args)
+    };
+    return_vector[u32](inout ck.work.ids, sink args);
+    result
 }
 
 fn if_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
@@ -8731,10 +8807,12 @@ fn try_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             constrain_literals(inout ck, ex.x, resolved);
         }
     } else {
-        // Outside closures and observing handlers this only records an
-        // unhandled requirement (`U effect`), as `require_effect` does there.
         set_request(inout ck, ex);
-        require_effect(inout ck, fail);
+        if !provides_fail && ck.frames.is_empty() && !handler_observing(in ck) {
+            unhandled_try(inout ck, fail, error_ty, ret_err, ex.start, ex.end);
+        } else {
+            require_effect(inout ck, fail);
+        }
     }
     if ok != hole {
         return ok;
@@ -14366,7 +14444,11 @@ fn run_body_once(
     } else {
         join(inout ck, body_actual, ck.returned, body_ex.start, body_ex.end)
     };
-    expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    // A tail that already reported this mismatch at its own place is one
+    // mistake, not two.
+    if !reported_at_tail(in ck, body_ex, sig.result, actual) {
+        expect_type(inout ck, sig.result, actual, body_ex.start, body_ex.end);
+    }
     // Constant arrays lower to tuples. As for typed local bindings, keep
     // each accepted integer literal at the declared element type when
     // recording the spans used by the lowering passes.

@@ -9,6 +9,8 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{
+    ARRAY_REPEAT,
+    ARRAY_REPEAT_NAMED,
     ARRAY_TYPE,
     ASSOC_EQ_TYPE_NAME,
     AdtNode,
@@ -723,6 +725,58 @@ fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Optio
     }
 }
 
+fn refuse_array_length(inout loader: St, source: u32, start: u32, end: u32) {
+    err(inout loader, ARRAY_LENGTH_ERROR, start, end);
+    let mut message = String::new();
+    message.push_str(in "array length");
+    if source != none() {
+        message.push_str(in " '");
+        push_sym(in loader, source, inout message);
+        message.push_str(in "'");
+    }
+    message.push_str(in " must be a compile-time integer within the 65536-element limit");
+    loader.err_msg.push_str(in message);
+    emit(inout loader, file(in loader));
+}
+
+// Takes `length` elements from the module's expansion budget, or reports that
+// it is spent.
+fn spend_array_words(inout loader: St, length: u64, start: u32, end: u32) -> bool {
+    if length > loader.array_words_remaining {
+        err(inout loader, ARRAY_LENGTH_ERROR, start, end);
+        loader.err_msg.push_str(in "symbolic arrays exceed the per-module expansion limit");
+        emit(inout loader, file(in loader));
+        return false;
+    }
+    loader.array_words_remaining = loader.array_words_remaining -% length;
+    true
+}
+
+// `[x; N]` with a constant `N` (`ARRAY_REPEAT_NAMED`): the tuple of `N`
+// copies of its element.
+fn resolve_array_repeat(inout loader: St, inout ast: Ast, node: ExprNode) -> ExprNode {
+    let source = tr(inout loader, in ast, node.c);
+    let exceeded = ARRAY_TYPE_LIMIT +% 1;
+    let length = symbolic_length(inout loader, source, node.start, node.end).unwrap_or(exceeded);
+    if length > ARRAY_TYPE_LIMIT {
+        refuse_array_length(inout loader, source, node.start, node.end);
+        return node;
+    }
+    if !spend_array_words(inout loader, length, node.start, node.end) {
+        return node;
+    }
+    let element = list_at(in ast, node.a, 0);
+    let first = n32(ast.pool.len());
+    for i in 0..length {
+        ast.pool.push(element);
+    }
+    let mut expanded = node;
+    expanded.a = ast.lists.alloc(ListRef { first, len: n32(length) }).raw();
+    expanded.b = ARRAY_REPEAT;
+    expanded.c = 0;
+    expanded
+}
+
 fn resolve_array_type(
     inout loader: St,
     inout ast: Ast,
@@ -752,26 +806,12 @@ fn resolve_array_type(
     };
     let elements = checked_mul_u64(type_leaves(in ast, element), length);
     if length > ARRAY_TYPE_LIMIT || elements.unwrap_or(exceeded) > ARRAY_TYPE_LIMIT {
-        err(inout loader, ARRAY_LENGTH_ERROR, start, end);
-        let mut message = String::new();
-        message.push_str(in "array length");
-        if source != none() {
-            message.push_str(in " '");
-            push_sym(in loader, source, inout message);
-            message.push_str(in "'");
-        }
-        message.push_str(in " must be a compile-time integer within the 65536-element limit");
-        loader.err_msg.push_str(in message);
-        emit(inout loader, file(in loader));
+        refuse_array_length(inout loader, source, start, end);
         return;
     }
-    if length > loader.array_words_remaining {
-        err(inout loader, ARRAY_LENGTH_ERROR, start, end);
-        loader.err_msg.push_str(in "symbolic arrays exceed the per-module expansion limit");
-        emit(inout loader, file(in loader));
+    if !spend_array_words(inout loader, length, start, end) {
         return;
     }
-    loader.array_words_remaining = loader.array_words_remaining -% length;
     let first = n32(ast.pool.len());
     for i in 0..length {
         ast.pool.push(element);
@@ -1316,6 +1356,9 @@ fn expr(inout loader: St, inout ast: Ast, expr_id: u32) {
         node = name_expr(inout loader, inout ast, node);
     } else if kind == 3 {
         exprs(inout loader, inout ast, node.a);
+        if node.b == ARRAY_REPEAT_NAMED {
+            node = resolve_array_repeat(inout loader, inout ast, node);
+        }
     } else if kind == 4 {
         let name = tr(inout loader, in ast, node.a);
         let new_name = type_name(inout loader, name, node.start, node.end);
