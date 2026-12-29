@@ -74,8 +74,8 @@ use @vesper/check-data::row_slots::{
     slot_row,
 };
 use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at};
-use @vesper/check-data::world::{Variant, constructor};
+use @vesper/check-data::util::{copy_seq, fold, return_vector, take_vector, u32_at, u64_at};
+use @vesper/check-data::world::{SpanRow, Variant, constructor, sort_span_rows};
 use self::handler_loans::handler_loan_findings;
 use self::pact_ast::{DYN_TYPE_NAME, GENERATED_PREFIX, VTABLE_STUB_PREFIX};
 use self::projections::{
@@ -9919,44 +9919,79 @@ pub fn open_call_types(in ck: Ck, in starts: ChunkSeq[u64]) -> bool {
     false
 }
 
-// Evaluation order within the straight-line runs affine_findings accepts.
-pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
-    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-    for _ in 0..found.len() {
-        let mut best = NONE64;
-        for k in 0..found.len() {
-            let candidate = match found.try_get(k) {
-                Option::Some(x) => x,
-                Option::None => continue,
-            };
-            let mut taken = false;
-            for j in 0..r#out.len() {
-                match r#out.try_get(j) {
-                    Option::Some(x) => {
-                        if x.start == candidate.start
-                            && x.use_start == candidate.use_start
-                            && x.binding_start == candidate.binding_start
-                        {
-                            taken = true;
-                        }
-                    },
-                    Option::None => {},
+// The identity omits the kind and the end. A back edge and an access can
+// share the same key but report at different sites.
+fn same_finding(
+    in found: Slice[FailUnwind],
+    in order: Slice[SpanRow],
+    in next: RowSlots,
+    head: Option[u64],
+    candidate: FailUnwind,
+) -> Option[u64] {
+    let mut row = head;
+    while let Option::Some(i) = row {
+        if let Option::Some(prior) = order.try_get(i) {
+            if let Option::Some(x) = found.try_get(prior.end) {
+                if x.start == candidate.start
+                    && x.use_start == candidate.use_start
+                    && x.binding_start == candidate.binding_start
+                {
+                    return row;
                 }
             }
-            if taken {
-                continue;
-            }
-            let better = match found.try_get(best) {
-                Option::Some(b) => finding_site(candidate) < finding_site(b),
-                Option::None => true,
-            };
-            if better {
-                best = k;
-            }
         }
-        match found.try_get(best) {
-            Option::Some(x) => r#out.push(x),
-            Option::None => break,
+        row = slot_row(in next, i);
+    }
+    Option::None
+}
+
+// Sort the winning positions by report site, breaking ties by input order.
+// A later duplicate wins only when its site is strictly earlier.
+pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let count = found.len();
+    if count <= 1 {
+        return copy_seq[FailUnwind](in found);
+    }
+    let mut capacity: u64 = 1;
+    while capacity < count {
+        capacity = capacity +% capacity;
+    }
+    let mut heads = empty_slots(capacity);
+    let mut next = empty_slots(count);
+    let mut order = ChunkSeq::with_capacity[SpanRow](count);
+    for i in 0..count {
+        let Option::Some(row) = found.try_get(i) else {
+            continue;
+        };
+        let hash = fold(fold(fold(0, row.start), row.use_start), row.binding_start);
+        let key = hash & (capacity -% 1);
+        let head = slot_row(in heads, key);
+        let entry = SpanRow { start: finding_site(row), end: i, ty: 0 };
+        if let Option::Some(j) = same_finding(
+            in found.as_slice(),
+            in order.as_slice(),
+            in next,
+            head,
+            row,
+        ) {
+            if let Option::Some(prior) = order.try_get(j) {
+                if entry.start < prior.start {
+                    order.try_set(j, entry);
+                }
+            }
+            continue;
+        }
+        if let Option::Some(previous) = head {
+            set_slot(inout next, order.len(), previous);
+        }
+        set_slot(inout heads, key, order.len());
+        order.push(entry);
+    }
+    sort_span_rows(inout order);
+    let mut r#out = ChunkSeq::with_capacity[FailUnwind](order.len());
+    for entry in order.as_slice() {
+        if let Option::Some(row) = found.try_get(entry.end) {
+            r#out.push(row);
         }
     }
     r#out
@@ -9965,6 +10000,39 @@ pub fn sorted_by_start(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
 test {
     use @vesper/check-data::input::{ctx_new};
     use @vesper/check-core-typing::exprs::{ck_new};
+
+    fn test_findings_use_report_order_before_deduplication() -> bool {
+        let mut found = ChunkSeq::new[FailUnwind]();
+        let mut row = FailUnwind {
+            kind: FINDING_LOOP_MOVE,
+            effect: NONE32,
+            start: 4,
+            end: 29,
+            name: 1,
+            binding_start: 3,
+            binding_end: 4,
+            use_start: 8,
+            use_end: 9,
+        };
+        found.push(row);
+        row.name = 2;
+        row.binding_start = 2;
+        found.push(row);
+        row.name = 3;
+        row.binding_start = 3;
+        row.kind = FINDING_MOVED;
+        found.push(row);
+        row.name = 4;
+        row.use_start = 9;
+        found.push(row);
+        row.name = 5;
+        found.push(row);
+        let ordered = sorted_by_start(in found);
+        ordered.len() == 3
+            && ordered.try_get(0).unwrap_or(row).name == 3
+            && ordered.try_get(1).unwrap_or(row).name == 4
+            && ordered.try_get(2).unwrap_or(row).name == 2
+    }
 
     fn test_name_uses_keep_duplicate_spans_and_ignore_non_names() -> bool {
         let mut ck = ck_new(sink ctx_new());
