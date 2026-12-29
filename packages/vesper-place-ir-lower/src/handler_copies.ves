@@ -39,7 +39,7 @@
 // shape the rewrite does not take.
 
 use @vesper-std/sugar::guard;
-use @vesper/check-data::types::{EffNode, TyKind, TyPass, default_type};
+use @vesper/check-data::types::{EffNode, STATE_CELL_PREFIX, TyKind, TyPass, default_type};
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/place-ir::codes::Pat;
@@ -119,7 +119,6 @@ const FAIL_PREFIX: Str = "Fail::";
 const FAIL_RAISE: Str = "Fail::raise";
 const RAISE_CLAUSE: Str = "raise";
 const RETURN_CLAUSE: Str = "return";
-const STATE_PREFIX: Str = "$state";
 const RESUMED_PREFIX: Str = "$resumed";
 const HANDLED_PREFIX: Str = "$done";
 // The capability names `handler_rows` gives a handler (followed by its span)
@@ -852,47 +851,15 @@ fn holds_handler(in l: L, g: FnR) -> bool {
     false
 }
 
-// Whether the handlers under `root`, in the function `g`, are of other effects
-// than `effect` and none of their clauses performs it. When `effect` carries no
-// state, the clauses of a `Fail` handler may: such a clause reads what it names
-// as it was when its handler was entered, which is the wrong state but the
-// right value for anything that does not change.
-fn handlers_apart(inout l: L, g: FnR, root: u64, effect: u32, stateful: bool) -> bool {
+// Whether the handlers under `root` are of other effects than `effect`. Their
+// clauses may perform it: the calls are rewritten with the body's, and a
+// clause shares the state they are passed.
+fn handlers_apart(inout l: L, root: u64, effect: u32) -> bool {
     let nodes = nodes_of(in l, root);
-    let locals = bound_names(in l, g);
     for n in 0..nodes.len() {
         let node = l.ast.ex(u64_at(in nodes, n));
-        if node.kind != X_HANDLE {
-            continue;
-        }
-        let h = l.ast.handler(node.a);
-        if h.eff_name == effect {
+        if node.kind == X_HANDLE && l.ast.handler(node.a).eff_name == effect {
             return false;
-        }
-        let handled = symbol_bytes(in l, h.eff_name);
-        if !stateful
-            && handled.len() == FAIL_NAME.len()
-            && starts_with(in handled.as_slice(), FAIL_NAME)
-        {
-            continue;
-        }
-        // The `return` clause, then one clause for each operation.
-        for j in 0..inc(h.op_count) {
-            let inside = nodes_of(in l, l.ast.clause(add(h.return_clause, j)).body);
-            for c in 0..inside.len() {
-                let call = l.ast.ex(u64_at(in inside, c));
-                if call.kind != X_CALL {
-                    continue;
-                }
-                let function = direct_callee(in l, call, in locals);
-                if function != NONE64 {
-                    if performs(in l, l.ast.function(function).effects, effect) {
-                        return false;
-                    }
-                } else if operation_of(inout l, call, effect) {
-                    return false;
-                }
-            }
         }
     }
     true
@@ -934,7 +901,7 @@ fn copyable(inout l: L, g: FnR, effect: u32, stateful: bool, inout moved: bool) 
         }
     }
     let holder = holds_handler(in l, g);
-    if holder && !handlers_apart(inout l, g, g.body, effect, stateful) {
+    if holder && !handlers_apart(inout l, g.body, effect) {
         return false;
     }
     moved = holder || g.generic_count != 0;
@@ -1906,7 +1873,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
             return;
         }
     }
-    if !handlers_apart(inout l, from, h.body, h.eff_name, h.has_state) {
+    if !handlers_apart(inout l, h.body, h.eff_name) {
         return;
     }
     let locals = bound_names(in l, from);
@@ -2022,7 +1989,7 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         if ty == NONE32 || ty == l.ctx.types.infer {
             return;
         }
-        let name = suffixed(inout l, STATE_PREFIX, at);
+        let name = suffixed(inout l, STATE_CELL_PREFIX, at);
         cell = name_ex(inout l.ast, name, h.state_expr);
         captures.push(Capture { name, passed: name, use_id: cell, ty, pass: TyPass::Inout });
     }
