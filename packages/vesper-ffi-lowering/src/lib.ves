@@ -262,6 +262,8 @@ pub copy struct Ws {
     // a range of `wire_fields`
     field_start: u64,
     field_count: u64,
+    // the module may declare this struct itself
+    source: bool,
 }
 
 pub copy struct Wf {
@@ -301,6 +303,8 @@ pub copy struct Gs {
     err: u32,
     field_start: u64,
     field_count: u64,
+    // the module's own struct is this one, so none is generated
+    source: bool,
 }
 
 pub copy struct Gf {
@@ -646,7 +650,14 @@ impl S {
     pub fn ws(in self, i: u64) -> Ws {
         match self.wire_structs.try_get(i) {
             Option::Some(x) => x,
-            Option::None => Ws { name: NONE, size: 0, align: 0, field_start: 0, field_count: 0 },
+            Option::None => Ws {
+                name: NONE,
+                size: 0,
+                align: 0,
+                field_start: 0,
+                field_count: 0,
+                source: false,
+            },
         }
     }
 
@@ -691,7 +702,14 @@ impl S {
     pub fn gs(in self, i: u64) -> Gs {
         match self.gen_structs.try_get(i) {
             Option::Some(x) => x,
-            Option::None => Gs { name: NONE, ok: false, err: NONE, field_start: 0, field_count: 0 },
+            Option::None => Gs {
+                name: NONE,
+                ok: false,
+                err: NONE,
+                field_start: 0,
+                field_count: 0,
+                source: false,
+            },
         }
     }
 
@@ -1270,10 +1288,26 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
                 }
                 state.wire_fields.push(field);
             }
-            state.wire_structs.push(Ws { name: wire_name, size, align, field_start, field_count });
+            state.wire_structs.push(
+                Ws { name: wire_name, size, align, field_start, field_count, source: false },
+            );
         }
     }
     let wire_count = state.wire_structs.len() -% wire_start;
+    if peek_is(in reader, in bytes, in "source-structs") {
+        let marker = reader.field(in bytes);
+        let source_count = reader.count(in bytes);
+        for i in 0..source_count {
+            let name = field_sym(inout reader, in bytes, inout state);
+            for k in 0..wire_count {
+                let mut row = state.ws(add(wire_start, k));
+                if row.name == name {
+                    row.source = true;
+                    let _ = state.wire_structs.try_set(add(wire_start, k), row);
+                }
+            }
+        }
+    }
     // Offsets: fields are packed in order (a wire struct has no implicit
     // padding); a nested struct's size is its own declaration's.
     for i in 0..wire_count {
@@ -1466,6 +1500,7 @@ fn struct_adt(inout state: S, lib: u64, row: u64, depth: u64) -> Gs {
         err: NONE,
         field_start: state.gen_fields.len(),
         field_count: 0,
+        source: wire.source,
     };
     let mut fields = ChunkSeq::new[Gf]();
     for j in 0..wire.field_count {
@@ -1588,6 +1623,10 @@ pub fn generate(inout state: S) -> Err {
                 state.gen_structs.push(adt);
             } else if !gs_eq(in state, state.gs(at), adt) {
                 return duplicate(inout state, adt.name);
+            } else if adt.source {
+                let mut kept = state.gs(at);
+                kept.source = true;
+                let _ = state.gen_structs.try_set(at, kept);
             }
         }
         state.work_words = layouts;
@@ -2108,7 +2147,7 @@ fn generated_names(in state: S) -> ChunkSeq[u32] {
     let mut names = ChunkSeq::new[u32]();
     for i in 0.. state.gen_structs.len() {
         let adt = state.gs(i);
-        if adt.ok {
+        if adt.ok && !adt.source {
             names.push(adt.name);
         }
     }
@@ -2143,6 +2182,27 @@ fn generated_names(in state: S) -> ChunkSeq[u32] {
     }
     sort_by_name(in state, inout names);
     names
+}
+
+// Settles which structs are the module's own: those a library says it may
+// declare and that are among its `items`. The rest are generated.
+pub fn keep_source_structs(inout state: S, in items: ChunkSeq[Item]) {
+    for i in 0.. state.gen_structs.len() {
+        let mut adt = state.gs(i);
+        if !adt.source {
+            continue;
+        }
+        let mut declared = false;
+        for j in 0..items.len() {
+            if let Option::Some(item) = items.try_get(j) {
+                if item.name == adt.name {
+                    declared = true;
+                }
+            }
+        }
+        adt.source = declared;
+        let _ = state.gen_structs.try_set(i, adt);
+    }
 }
 
 // `Generated::check_collisions` against a module's ADT and eff_name items.
