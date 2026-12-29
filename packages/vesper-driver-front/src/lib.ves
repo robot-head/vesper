@@ -56,6 +56,7 @@ use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
     HostSession,
+    dh_build_goes_unchecked,
     dh_build_needs_typer,
     dh_check_libraries,
     dh_close,
@@ -1075,6 +1076,8 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image and eBPF are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
+const UNCHECKED_BUILD: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
+const UNCHECKED_RUN: Str = "vesper: warning: the check declined this package with system libraries; running it unchecked";
 // What the check before a package's build or run found.
 pub enum BuildCheck {
     // The command goes on: the package is clean, or is not for this check.
@@ -1104,7 +1107,8 @@ fn declined_build(in s: HostSession, r: i64, libraries: bool) -> BuildCheck eff 
 // `BuildFails` when the check reported errors (the same diagnostics `vesper
 // check` prints), `BuildProceeds` when the package is clean or is not for this
 // check (another target or a load error: the build answers those itself). A
-// package the check declines or refuses fails the build. A program that `check`
+// package the check declines or refuses fails the build, but for the one
+// give-up of `dh_build_goes_unchecked`, which warns. A program that `check`
 // rejects, such as an unhandled `Fail` in `main`, is reported here rather than
 // refused by the backend.
 //
@@ -1314,12 +1318,18 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
         if r > 0 {
             found = BuildCheck::BuildFails(count_error(r, in "semantic error(s)"));
         } else if r != 0 {
-            found = if dh_refused(in s) {
+            if dh_refused(in s) {
                 let why = text(in s);
-                BuildCheck::BuildFails(error(in why.as_slice()))
+                found = BuildCheck::BuildFails(error(in why.as_slice()));
+            } else if dh_build_goes_unchecked(in s) {
+                let why = text(in s);
+                warn_unchecked_package(
+                    o.command == cmd_run() || o.command == cmd_jit(),
+                    in why.as_slice(),
+                );
             } else {
-                declined_build(in s, r, true)
-            };
+                found = declined_build(in s, r, true);
+            }
         }
         dh_close(in s);
         return found;
@@ -1342,6 +1352,25 @@ fn package_check_code(in o: Options) -> BuildCheck eff [Ffi[StdFs], Ffi[StdEnv]]
     }
     dh_close(in s);
     found
+}
+
+// The warning for a package with libraries whose build or run goes on past a
+// give-up of the check, then the give-up, which says why when asked
+// (`VESPER_DECLINE_WHY`).
+fn warn_unchecked_package(running: bool, in why: Slice[u8]) eff [Ffi[StdFs]] {
+    let warning = if running {
+        UNCHECKED_RUN
+    } else {
+        UNCHECKED_BUILD
+    };
+    let line = fmt{
+        new;
+        write_str(in warning),
+        write_str(in "\nvesper: "),
+        write_bytes(in why),
+        write_str(in "\n")
+    };
+    print(stderr_stream(), in line.as_slice());
 }
 
 // Validate an explicit namespace, or use the package manifest. Embedded
