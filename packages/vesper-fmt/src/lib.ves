@@ -5548,20 +5548,30 @@ pub fn format(
     max_depth: u64,
     max_work: u64,
 ) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
-    format_items(
-        in source,
+    let lim = Limits {
+        compact_items: true,
         max_input_bytes,
         max_output_bytes,
         max_tokens,
         max_doc_nodes,
         max_depth,
         max_work,
-        true,
-    )
+    };
+    // Stylus only changes layout. Check against the authored tokens, even
+    // when a use list is out of order or a list changes its line breaks.
+    let src = source.as_bytes();
+    if src.len() > max_input_bytes {
+        fail(E_INPUT);
+    }
+    if is_assembly(in src) {
+        return format_assembly(in src, false, max_input_bytes, max_output_bytes, max_tokens);
+    }
+    let mut w = work_new(max_work);
+    format_work(in src, in lim, inout w, false)
 }
 
-// The browser tour keeps single-expression declarations expanded so that
-// each body has its own editable line. All syntax and work limits still apply.
+// The browser tour additionally organizes imports and list punctuation.
+// It can keep each single-expression body on its own editable line.
 pub fn format_items(
     in source: Str,
     max_input_bytes: u64,
@@ -5717,7 +5727,7 @@ pub fn format_with_proof_comments(
         max_work,
     };
     let mut w = work_new(max_work);
-    let mut formatted = format_work(in source.as_bytes(), in lim, inout w, true);
+    let mut formatted = format_work(in source.as_bytes(), in lim, inout w, false);
     lim.max_input_bytes = max_output_bytes;
     let mut reflows = 0u64;
     loop {
@@ -5742,7 +5752,7 @@ pub fn format_with_proof_comments(
             fail(E_IDEMPOTENT);
         }
         reflows = reflows +% 1;
-        formatted = format_work(in wrapped.as_slice(), in lim, inout w, true);
+        formatted = format_work(in wrapped.as_slice(), in lim, inout w, false);
     }
 }
 
@@ -6297,14 +6307,10 @@ fn same_source_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
     }
 }
 
-// `format_with_work`: `format` charging `w`, which the recovery formatter
-// shares across its declarations. Unless `normalize` is false (a recovery
-// declaration, whose tokens the recovery check compares exactly), the source's
-// imports are normalized, then
-// it is laid out: a list's trailing comma follows whether the list breaks
-// (`list_commas`), which only the layout's own output shows, so the output's
-// layout is read for the commas it needs, and the source with them laid out
-// again until none is left.
+// Default and recovery formatting compare the authored tokens directly.
+// Only the tour's `format_items` opts into normalizing imports and commas.
+// A list's breaks determine its trailing comma, so that mode repeats the
+// layout until the breaks and commas agree.
 fn format_work(in src: Slice[u8], in lim: Limits, inout w: Work, normalize: bool) -> ChunkSeq[u8]
     eff [Fail[FmtFail]] {
     if src.len() > lim.max_input_bytes {
@@ -6842,16 +6848,13 @@ fn proof_format_limits() -> Limits {
 // `format_with_capture` with a capture: `format`, projecting the first
 // pass. A projection error comes back in the result; a formatter error is
 // raised.
-fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
+fn capture(in src: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLimits) -> Verified
     eff [Fail[FmtFail]] {
-    if original.len() > lim.max_input_bytes {
+    if src.len() > lim.max_input_bytes {
         fail(E_INPUT);
     }
-    // The model describes the layout of the canonical source: `original` with
-    // its imports and trailing commas as `format_work` leaves them, which
-    // the formatter lays out as itself.
-    let canonical = format_work(in original, in lim, inout w, true);
-    let src = canonical.as_slice();
+    // Capture and compare the actual source, including every comment and
+    // every delimiter. No preparatory rewrite may change the proof input.
     let g = gate_once(in src, in lim, inout w);
     let first = once_tokens(in src, sink g.t, in lim, inout w, g.opaque);
     let opaque = first.opaque;
@@ -6881,7 +6884,7 @@ fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLi
             fail(E_IDEMPOTENT);
         }
     }
-    let changed = !same_source_bytes(in original, in output.as_slice());
+    let changed = !same_source_bytes(in src, in output.as_slice());
     // Pay for the source association before it runs.
     let assoc = ((src.len() *% 8) +% (lim.max_tokens *% SIZE_TOKEN))
         +% ((output.len() *% 2) +% (m.text_bytes *% 2));
@@ -7693,7 +7696,7 @@ test {
         }
     }
 
-    fn test_proof_capture_projects_the_canonical_source() -> bool {
+    fn test_proof_capture_projects_the_authored_source() -> bool {
         let pl = proof_limits_default();
         let lim = proof_format_limits();
         let mut w = work_new(lim.max_work +% pl.max_work);
@@ -7705,7 +7708,7 @@ test {
             return v => v,
             raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
         };
-        let expected = "use @a/b::{y, z};\n// keep  this\nfn f() -> u64 { g(1, 2) }\n";
+        let expected = "use @a/b::{z, y};\n// keep  this\nfn f() -> u64 { g(1, 2,) }\n";
         v.fail.code == P_NONE
             && v.changed
             && v.model.comments == 1
