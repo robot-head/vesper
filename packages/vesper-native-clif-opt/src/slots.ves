@@ -1,6 +1,8 @@
 // The stack-slot steps of src/native_clif_opt.rs in Vesper (#2362 part 3):
 // split_join_slots and promote_slots (mem2reg).
 
+use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{empty_slots, set_slot, slot_row};
 use @vesper/clif::{Func, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     F_BRANCH,
@@ -61,10 +63,16 @@ const STORE_ADDR_ARG: u64 = 1;
 const SIGN_BIT: u64 = 9223372036854775808;
 // Bits in a liveness word.
 const WORD_BITS: u64 = 64;
-// An access's kind.
-const ACC_NONE: u8 = 0;
-const ACC_LOAD: u8 = 1;
-const ACC_STORE: u8 = 2;
+// What an instruction does to a stack cell.
+copy enum Access {
+    Untouched,
+    Read,
+    Write,
+}
+
+fn access_at(in kinds: ChunkSeq[Access], inst: u32) -> Access {
+    kinds.try_get(w(inst)).unwrap_or(Access::Untouched)
+}
 
 fn g32(in s: Slice[u32], i: u64) -> u32 {
     match s.try_get(i) {
@@ -224,17 +232,14 @@ struct Reads {
     ty: ChunkSeq[u64],
 }
 
-fn reads_find(in r: Reads, off: u64) -> u64 {
+fn reads_find(in r: Reads, off: u64) -> Option[u64] {
     for k in 0..r.off.len() {
         if u64_at(in r.off, k) == off {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE_INDEX
+    Option::None
 }
-
-// "No entry" for an index.
-const NONE_INDEX: u64 = 18446744073709551615;
 
 // Insertion sort by signed offset.
 fn sort_reads(inout r: Reads) {
@@ -534,8 +539,7 @@ fn split_one_join_slot(inout f: Func, inout merged: ChunkSeq[u8]) -> bool {
                     let arg = f.resolve(f.arg(inst, 0));
                     let ty = f.value_type(f.result(inst, 0));
                     let off = addr_off(in through, arg) +% row.off;
-                    let at = reads_find(in reads, off);
-                    if at != NONE_INDEX {
+                    if let Option::Some(at) = reads_find(in reads, off) {
                         if u64_at(in reads.ty, at) != ty {
                             ok = false;
                         }
@@ -964,7 +968,7 @@ fn find_slot_accesses(
     in all: ChunkSeq[u32],
     in addr: Addrs,
     inout escaped: ChunkSeq[u8],
-    inout acc_kind: ChunkSeq[u8],
+    inout acc_kind: ChunkSeq[Access],
     inout acc_slot: ChunkSeq[u32],
     inout acc_off: ChunkSeq[u64],
     inout acc_ty: ChunkSeq[u64],
@@ -1026,7 +1030,7 @@ fn find_slot_accesses(
                         }
                     }
                 }
-                s8(inout acc_kind, w(inst), ACC_LOAD);
+                let _ = acc_kind.try_set(w(inst), Access::Read);
                 s32(inout acc_slot, w(inst), slot);
                 s64(inout acc_off, w(inst), addr_off(in addr, arg) +% row.off);
                 s64(inout acc_ty, w(inst), ty);
@@ -1065,7 +1069,7 @@ fn find_slot_accesses(
                 if let Option::Some(vd) = vals_s.try_get(w(value)) {
                     ty = vd.ty;
                 }
-                s8(inout acc_kind, w(inst), ACC_STORE);
+                let _ = acc_kind.try_set(w(inst), Access::Write);
                 s32(inout acc_slot, w(inst), slot);
                 s64(inout acc_off, w(inst), addr_off(in addr, base) +% row.off);
                 s64(inout acc_ty, w(inst), ty);
@@ -1134,8 +1138,8 @@ pub fn promote_slots(inout f: Func) {
         return;
     }
     let ni = f.ninsts();
-    let mut acc_kind = ChunkSeq::with_capacity[u8](ni);
-    acc_kind.resize(ni, ACC_NONE);
+    let mut acc_kind = ChunkSeq::with_capacity[Access](ni);
+    acc_kind.resize(ni, Access::Untouched);
     let mut acc_slot = ChunkSeq::with_capacity[u32](ni);
     acc_slot.resize(ni, NONE);
     let mut acc_cell = ChunkSeq::with_capacity[u32](ni);
@@ -1234,10 +1238,10 @@ pub fn promote_slots(inout f: Func) {
     let dom = dom_of(in f, in cfg);
     let blocks = layout_blocks(in f);
     let nbl = blocks.len();
-    let mut index = ChunkSeq::new[u64]();
-    index.resize(f.nblocks(), NONE_INDEX);
+    // Each block's position in the layout.
+    let mut index = empty_slots(f.nblocks());
     for k in 0..nbl {
-        s64(inout index, w(u32_at(in blocks, k)), k);
+        set_slot(inout index, w(u32_at(in blocks, k)), k);
     }
     let words = ((n +% WORD_BITS) -% 1) / WORD_BITS;
     let mut defs = ChunkSeq::new[u64]();
@@ -1253,7 +1257,7 @@ pub fn promote_slots(inout f: Func) {
             if c == NONE {
                 continue;
             }
-            if g8(in acc_kind.as_slice(), w(inst)) == ACC_LOAD {
+            if access_at(in acc_kind, inst) == Access::Read {
                 if !has_bit(in defs, words, bi, w(c)) {
                     set_bit(inout upward, words, bi, w(c));
                 }
@@ -1273,14 +1277,14 @@ pub fn promote_slots(inout f: Func) {
         changed = false;
         for k in 0..dom.post.len() {
             let block = u32_at(in dom.post, k);
-            let bi = g64(in index.as_slice(), w(block));
+            let bi = slot_row(in index, w(block)).unwrap_or(0);
             let last = f.last_inst(block);
             for x in 0..words {
                 let mut r#out: u64 = 0;
                 if last != NONE {
                     for d in 0..f.ndests(last) {
-                        let si = g64(in index.as_slice(), w(f.dest_block(last, d)));
-                        if si != NONE_INDEX {
+                        let dest = w(f.dest_block(last, d));
+                        if let Option::Some(si) = slot_row(in index, dest) {
                             r#out = r#out | g64(in live_in.as_slice(), (si *% words) +% x);
                         }
                     }
@@ -1314,7 +1318,7 @@ pub fn promote_slots(inout f: Func) {
                 if runner == idom {
                     break;
                 }
-                let ri = g64(in index.as_slice(), w(runner));
+                let ri = slot_row(in index, w(runner)).unwrap_or(0);
                 if !list_has(in frontier, ri, bi) {
                     let e = list_push(inout frontier, ri, bi);
                 }
@@ -1434,7 +1438,7 @@ pub fn promote_slots(inout f: Func) {
     for bi in 0..nbl {
         let idom = idom_of(in dom, u32_at(in blocks, bi));
         if idom != NONE {
-            let e = list_push(inout kids, g64(in index.as_slice(), w(idom)), bi);
+            let e = list_push(inout kids, slot_row(in index, w(idom)).unwrap_or(0), bi);
         }
     }
     let mut undo_c = placement.touched;
@@ -1486,7 +1490,7 @@ pub fn promote_slots(inout f: Func) {
             let cell = access_cell(in acc_kind, in acc_cell, in cells, inst);
             if cell != NONE {
                 let c = w(cell);
-                if g8(in acc_kind.as_slice(), w(inst)) == ACC_LOAD {
+                if access_at(in acc_kind, inst) == Access::Read {
                     let r = f.result(inst, 0);
                     f.detach_results(inst);
                     f.remove_inst(inst);
@@ -1501,10 +1505,10 @@ pub fn promote_slots(inout f: Func) {
             }
             if (f.inst(w(inst)).eff & F_BRANCH) != 0 {
                 for d in 0..f.ndests(inst) {
-                    let ti = g64(in index.as_slice(), w(f.dest_block(inst, d)));
-                    if ti == NONE_INDEX {
+                    let dest = w(f.dest_block(inst, d));
+                    guard let Option::Some(ti) = slot_row(in index, dest) else {
                         continue;
-                    }
+                    };
                     let mut te = g32(in phis.first.as_slice(), ti);
                     while te != NONE {
                         let c = g64(in phis.val.as_slice(), w(te));
@@ -1537,8 +1541,13 @@ pub fn promote_slots(inout f: Func) {
 const ALL_ONES: u64 = 18446744073709551615;
 
 // The cell id an access of `inst` goes to, or NONE.
-fn access_cell(in kind: ChunkSeq[u8], in cell: ChunkSeq[u32], in cells: Cells, inst: u32) -> u32 {
-    if g8(in kind.as_slice(), w(inst)) == ACC_NONE {
+fn access_cell(
+    in kind: ChunkSeq[Access],
+    in cell: ChunkSeq[u32],
+    in cells: Cells,
+    inst: u32,
+) -> u32 {
+    if access_at(in kind, inst) == Access::Untouched {
         return NONE;
     }
     let e = g32(in cell.as_slice(), w(inst));
