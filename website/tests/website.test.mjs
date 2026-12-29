@@ -65,6 +65,44 @@ test('all runnable listings give their documented answer with one compilation', 
   assert.deepEqual(listings('index.html'), listings('playground.html'));
 });
 
+test('Chapter 1 exercises show the transfer, the unused request and the two counts', async () => {
+  const chapter = listings(chapterFile(1));
+  const run = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  function edit(name, before, after) {
+    const { program } = chapter.find(item => item.name === name);
+    const source = program.replace(before, after);
+    assert.notEqual(source, program, name);
+    return source;
+  }
+
+  const inspect = '    let shown = inspect(in ticket);';
+  const redeem = '    let used = redeem(sink ticket);';
+  const ticket = edit('inspect-pass.ves', inspect + '\n' + redeem, redeem + '\n' + inspect);
+  const checked = await run({ source: ticket, mode: 'check' });
+  const moved = checked.diagnostics.find(d => d.code === 'E0303');
+  assert(moved, checked.output);
+  assert.equal(moved.start, ticket.lastIndexOf('ticket'));
+  assert.equal(ticket.slice(moved.start, moved.end), 'ticket');
+  const transfer = ticket.indexOf('ticket', ticket.indexOf(redeem));
+  assert(moved.related.some(d => d.start === transfer && ticket.slice(d.start, d.end) === 'ticket'));
+
+  const unused = edit('close-request.ves', 'finish(sink pending)', '0');
+  const linear = await run({ source: unused, mode: 'check' });
+  const unconsumed = linear.diagnostics.find(d => d.code === 'E0302');
+  assert(unconsumed, linear.output);
+  assert(unconsumed.related.some(d => unused.slice(d.start, d.end) === 'pending'));
+  const accepted = [
+    [unused.replace('linear struct Request', 'affine struct Request'), '0'],
+    [edit('cap-booking.ves', 'let available = 3;', 'let available = 6;'), '5'],
+    [edit('batch-counts.ves', 'let valid = true;', 'let valid = false;'), '9'],
+  ];
+  for (const [source, expected] of accepted) {
+    const result = await run({ source, mode: 'run' });
+    assert(result.ok, result.output);
+    assert.equal(result.output, expected);
+  }
+});
+
 test('the compiler guide exercises distinguish the two sides of each boundary', async () => {
   const chapter = listings(chapterFile(10));
   const run = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
