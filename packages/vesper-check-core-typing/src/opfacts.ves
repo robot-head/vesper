@@ -300,11 +300,49 @@ pub fn mark_narrow(inout facts.{marks}: OpFacts, start: u64, end: u64, to: u32) 
     mark(inout facts, start, end, MARK_NARROW, w(to));
 }
 
-// The kind and datum of the first mark at (start, end), or 0.
-fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
-    let count = facts.marks.len() / MARK_WIDTH;
+// Typing usually visits operands before the enclosing call, so marks
+// arrive in order of their end positions. Generated spans can disagree.
+// Short lists cost less to search directly.
+const MIN_MARKS_FOR_SEARCH: u64 = 8;
+
+fn marks_in_order(in marks: ChunkSeq[u64]) -> bool {
+    let count = marks.len() / MARK_WIDTH;
+    if count < MIN_MARKS_FOR_SEARCH {
+        return false;
+    }
+    let mut previous: u64 = 0;
     for i in 0..count {
+        let end = u64_at(in marks, add(i *% MARK_WIDTH, MARK_END));
+        if end < previous {
+            return false;
+        }
+        previous = end;
+    }
+    true
+}
+
+// The kind and datum of the first mark at (start, end), or 0. When
+// ordered, start with the first possible end position. Several nested
+// operations can share one end, or even both ends of the same span.
+fn mark_at(in facts: OpFacts, ordered: bool, start: u64, end: u64, inout datum: u64) -> u64 {
+    let count = facts.marks.len() / MARK_WIDTH;
+    let mut first: u64 = 0;
+    if ordered {
+        let mut limit = count;
+        while first < limit {
+            let mid = first +% (limit -% first) / 2;
+            if u64_at(in facts.marks, add(mid *% MARK_WIDTH, MARK_END)) < end {
+                first = mid +% 1;
+            } else {
+                limit = mid;
+            }
+        }
+    }
+    for i in first..count {
         let row = i *% MARK_WIDTH;
+        if ordered && u64_at(in facts.marks, add(row, MARK_END)) > end {
+            break;
+        }
         if u64_at(in facts.marks, add(row, MARK_START)) == start
             && u64_at(in facts.marks, add(row, MARK_END)) == end
         {
@@ -313,6 +351,32 @@ fn mark_at(in facts: OpFacts, start: u64, end: u64, inout datum: u64) -> u64 {
         }
     }
     0
+}
+
+test {
+    fn test_mark_search_preserves_first_match_and_handles_disorder() -> bool {
+        let mut facts = facts_new();
+        for i in 0..MIN_MARKS_FOR_SEARCH {
+            mark_partial(inout facts, i, i +% 1);
+        }
+        mark_narrow(inout facts, 10, 14, 7);
+        mark_overflow(inout facts, 10, 14);
+        mark_partial(inout facts, 9, 14);
+        let ordered = marks_in_order(in facts.marks);
+        let mut datum: u64 = 0;
+        if !ordered
+            || mark_at(in facts, ordered, 10, 14, inout datum) != MARK_NARROW
+            || datum != 7
+            || mark_at(in facts, ordered, 9, 14, inout datum) != MARK_PARTIAL
+            || mark_at(in facts, ordered, 10, 13, inout datum) != 0
+            || mark_at(in facts, ordered, 10, 15, inout datum) != 0
+        {
+            return false;
+        }
+        mark_overflow(inout facts, 1, 3);
+        let sorted = marks_in_order(in facts.marks);
+        !sorted && mark_at(in facts, sorted, 1, 3, inout datum) == MARK_OVERFLOW
+    }
 }
 
 // A check of `body` starts: the checker's marks and binding types are its
@@ -427,6 +491,7 @@ fn copy_spans(in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
 
 struct Fw {
     buffers: ChunkSeq[ChunkSeq[u32]],
+    ordered_marks: bool,
     env: ChunkSeq[FB],
     marks: ChunkSeq[u64],
     frames: ChunkSeq[Fr],
@@ -2145,7 +2210,7 @@ fn ev_index(in ck: Ck, inout fw: Fw, e: Ex) {
         return;
     }
     let mut datum: u64 = 0;
-    if mark_at(in ck.facts, e.start, e.end, inout datum) == MARK_PARTIAL {
+    if mark_at(in ck.facts, fw.ordered_marks, e.start, e.end, inout datum) == MARK_PARTIAL {
         primitive_failure(inout fw, e);
         return;
     }
@@ -2523,7 +2588,7 @@ fn ev_call(in ck: Ck, inout fw: Fw, e: Ex) {
 
 fn ev_marked_operation(in ck: Ck, inout fw: Fw, e: Ex, operand: u32) {
     let mut datum: u64 = 0;
-    let marked = mark_at(in ck.facts, e.start, e.end, inout datum);
+    let marked = mark_at(in ck.facts, fw.ordered_marks, e.start, e.end, inout datum);
     if marked == MARK_PARTIAL {
         primitive_failure(inout fw, e);
     } else if marked == MARK_OVERFLOW {
@@ -2765,6 +2830,7 @@ fn sort_spans(in spans: ChunkSeq[u64], inout order: ChunkSeq[u64]) -> ChunkSeq[u
 fn record_ops(inout ck: Ck, body: u32, params: u32) {
     let mut fw = Fw {
         buffers: ChunkSeq::new[ChunkSeq[u32]](),
+        ordered_marks: marks_in_order(in ck.facts.marks),
         env: ChunkSeq::new[FB](),
         marks: ChunkSeq::new[u64](),
         frames: ChunkSeq::new[Fr](),
