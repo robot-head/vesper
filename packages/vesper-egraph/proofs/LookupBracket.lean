@@ -508,6 +508,7 @@ theorem use_opening (literal : Bool) (t : Tokens) (i stop : UInt64) (lt : i < st
 def firstArg : UInt64 := 1
 def secondArg : UInt64 := firstArg + 1
 def thirdArg : UInt64 := secondArg + 1
+def fourthArg : UInt64 := thirdArg + 1
 
 def operand (t : Tokens) (pos off : UInt64) := token_kind t (atOffset t pos off)
 def argumentWord (t : Tokens) (pos off : UInt64) := storedWord t (atOffset t pos off)
@@ -515,7 +516,7 @@ def argumentWord (t : Tokens) (pos off : UInt64) := storedWord t (atOffset t pos
 /-- The test the emitted code makes when the argument does not open a parenthesis. -/
 def namedStart (t : Tokens) (pos : UInt64) : Bool :=
   generic_arguments (operand t pos firstArg) (operand t pos secondArg) (operand t pos thirdArg)
-    (argumentWord t pos firstArg) (argumentWord t pos thirdArg)
+    (operand t pos fourthArg) (argumentWord t pos firstArg) (argumentWord t pos thirdArg)
 
 /-- The decision at the opening bracket of a freshly parsed module, where a
     struct literal may follow the brackets. -/
@@ -564,23 +565,31 @@ theorem tuple_trivia (t : Tokens) (i : UInt64) (n : Nat) (within : i.toNat + n �
     cases tag : trivia_kind (t.kind[i.toNat]'(by omega)) <;>
       simp [tupleNext, tag, holdsTuple, or_assoc]
 
+/-- `T::f(` and `T::f[` name an associated function or operation, so the
+    brackets that such a call opens hold an index. -/
+def AssociatedCall (second third fourth : UInt8) : Prop :=
+  second = k_colon_colon ∧ third = k_lower ∧ (fourth = k_l_paren ∨ fourth = k_l_bracket)
+
 def ArgumentsAt (t : Tokens) (pos : UInt64) : Prop :=
   let first := operand t pos firstArg
   let second := operand t pos secondArg
   let third := operand t pos thirdArg
+  let fourth := operand t pos fourthArg
   let word := argumentWord t pos firstArg
   let tail := argumentWord t pos thirdArg
   if first = k_l_paren then
     holdsTuple (tupleKinds t (atOffset t pos firstArg)
       (t.kind.size.toUInt64.toNat - (atOffset t pos firstArg).toNat)) 0 k_eof = true
   else if first = k_lower then
-    second = k_colon ∨ (word = w_super ∧ second = k_colon_colon) ∨
+    ¬((is_primitive_word word = true ∨ word = w_wire_type) ∧ is_binary_operator_kind second = true) ∧
+    (second = k_colon ∨ (word = w_super ∧ second = k_colon_colon) ∨
     (word = w_dyn ∧ (second = k_upper ∨ second = k_at ∨
       ((second = k_lower ∨ second = k_self_kw) ∧ third = k_colon_colon))) ∨
     ((is_primitive_word word = true ∨ word = w_wire_type) ∧
-      ¬(is_float_kind_word word = true ∧ second = k_colon_colon ∧ third = k_lower ∧ tail = w_from_bits))
+      ¬(is_float_kind_word word = true ∧ second = k_colon_colon ∧ third = k_lower ∧ tail = w_from_bits)))
   else
-    (first = k_upper ∧ useResult true t (atOffset t pos 0) t.kind.size.toUInt64 = true) ∨
+    (first = k_upper ∧ ¬AssociatedCall second third fourth ∧
+      useResult true t (atOffset t pos 0) t.kind.size.toUInt64 = true) ∨
     first = k_l_bracket ∨ first = k_fn ∨ first = k_at ∨
     (first = k_eff ∧ (second = k_lower ∨ second = k_l_bracket)) ∨
     ((first = k_copy ∨ first = k_affine ∨ first = k_linear) ∧ second = k_fn) ∨
@@ -588,31 +597,39 @@ def ArgumentsAt (t : Tokens) (pos : UInt64) : Prop :=
 
 /-- The argument predicate on the significant kinds, over any values the
     scan for what follows a capitalised name may settle on. -/
-theorem named_arguments (first second third word tail : UInt8) (used : Bool) :
-    (if generic_arguments first second third word tail && first == k_upper then used
-      else generic_arguments first second third word tail) = true ↔
+theorem named_arguments (first second third fourth word tail : UInt8) (used : Bool) :
+    (if generic_arguments first second third fourth word tail && first == k_upper then used
+      else generic_arguments first second third fourth word tail) = true ↔
     if first = k_lower then
-      second = k_colon ∨ (word = w_super ∧ second = k_colon_colon) ∨
+      ¬((is_primitive_word word = true ∨ word = w_wire_type) ∧ is_binary_operator_kind second = true) ∧
+      (second = k_colon ∨ (word = w_super ∧ second = k_colon_colon) ∨
       (word = w_dyn ∧ (second = k_upper ∨ second = k_at ∨
         ((second = k_lower ∨ second = k_self_kw) ∧ third = k_colon_colon))) ∨
       ((is_primitive_word word = true ∨ word = w_wire_type) ∧
-        ¬(is_float_kind_word word = true ∧ second = k_colon_colon ∧ third = k_lower ∧ tail = w_from_bits))
+        ¬(is_float_kind_word word = true ∧ second = k_colon_colon ∧ third = k_lower ∧ tail = w_from_bits)))
     else
-      (first = k_upper ∧ used = true) ∨
+      (first = k_upper ∧ ¬AssociatedCall second third fourth ∧ used = true) ∨
       first = k_l_bracket ∨ first = k_fn ∨ first = k_at ∨
       (first = k_eff ∧ (second = k_lower ∨ second = k_l_bracket)) ∨
       ((first = k_copy ∨ first = k_affine ∨ first = k_linear) ∧ second = k_fn) ∨
       (first = k_self_kw ∧ second = k_colon_colon) := by
   by_cases head : first = k_lower
   · have lower : (k_lower == k_upper) = false := by decide
-    simp [generic_arguments, head, lower, dyn_trait_start, is_argument_word, Id.run, pure]
+    have word : (k_lower = k_upper) = False := by decide
+    simp [generic_arguments, head, lower, word, dyn_trait_start, is_argument_word, Id.run, pure]
     grind
   by_cases upper : first = k_upper
   · have named : (k_upper == k_lower) = false := by decide
     have distinct : k_upper ≠ k_lower ∧ k_upper ≠ k_l_bracket ∧ k_upper ≠ k_fn ∧ k_upper ≠ k_at ∧
         k_upper ≠ k_eff ∧ k_upper ≠ k_copy ∧ k_upper ≠ k_affine ∧ k_upper ≠ k_linear ∧
         k_upper ≠ k_self_kw := by decide
-    simp [generic_arguments, upper, named, distinct, is_mode_kind, Id.run, pure]
+    rw [upper]
+    by_cases associated : second = k_colon_colon ∧ third = k_lower
+    · obtain ⟨rfl, rfl⟩ := associated
+      by_cases paren : fourth = k_l_paren <;>
+        simp [generic_arguments, AssociatedCall, named, distinct, paren, Id.run, pure]
+    · simp [generic_arguments, AssociatedCall, named, distinct, is_mode_kind, Id.run, pure]
+      grind
   · simp [generic_arguments, head, upper, is_mode_kind, Id.run, pure]
     grind
 
@@ -635,7 +652,8 @@ def genericResult (p : P) : Bool :=
   if tk p (idx p firstArg) == k_l_paren then tupleResult p.t (idx p firstArg) p.ntok
   else
     let generic := generic_arguments (tk p (idx p firstArg)) (nth p secondArg)
-      (tk p (idx p thirdArg)) (tword p (idx p firstArg)) (tword p (idx p thirdArg))
+      (tk p (idx p thirdArg)) (nth p fourthArg) (tword p (idx p firstArg))
+      (tword p (idx p thirdArg))
     if generic && tk p (idx p firstArg) == k_upper then
       useResult (!p.no_struct) p.t (idx p 0) p.ntok
     else generic
@@ -646,18 +664,20 @@ theorem generic_open (tuple : Tokens → UInt64 → UInt64 → Bool)
       if tk p (idx p firstArg) == k_l_paren then tuple p.t (idx p firstArg) p.ntok
       else
         let generic := generic_arguments (tk p (idx p firstArg)) (nth p secondArg)
-          (tk p (idx p thirdArg)) (tword p (idx p firstArg)) (tword p (idx p thirdArg))
+          (tk p (idx p thirdArg)) (nth p fourthArg) (tword p (idx p firstArg))
+          (tword p (idx p thirdArg))
         if generic && tk p (idx p firstArg) == k_upper then
           use p.t (idx p 0) p.ntok (!p.no_struct)
         else generic := by
   cases opening : tk p (idx p 1) == k_l_paren <;>
-    simp only [opengc, firstArg, thirdArg, secondArg, opening, Bool.false_eq_true, ite_false,
+    simp only [opengc, firstArg, fourthArg, thirdArg, secondArg, opening, Bool.false_eq_true, ite_false,
       ite_true, Id.run, pure]
   all_goals try rfl
   all_goals
-    simp only [show (1:UInt64)+1 = 2 from rfl, show (2:UInt64)+1 = 3 from rfl]
-    cases generic_arguments (tk p (idx p 1)) (nth p 2) (tk p (idx p 3)) (tword p (idx p 1))
-        (tword p (idx p 3)) <;>
+    simp only [show (1:UInt64)+1 = 2 from rfl, show (2:UInt64)+1 = 3 from rfl,
+      show (3:UInt64)+1 = 4 from rfl]
+    cases generic_arguments (tk p (idx p 1)) (nth p 2) (tk p (idx p 3)) (nth p 4)
+        (tword p (idx p 1)) (tword p (idx p 3)) <;>
       cases tk p (idx p 1) == k_upper <;> rfl
 
 /-- The blocks from the function entry to the deepest scan it calls. -/
@@ -684,15 +704,15 @@ theorem generic_exact (base : TupleLoop) (scan : UseLoop) (p : P) :
     case true =>
       simp (disch := omega) only [«generic_call$fuel», «$block_generic_call_0$fuel»,
         «$block_generic_call_1$fuel», genericResult, firstArg, opening, ite_true, pure, scanned]
-    cases generic : generic_arguments (tk p (idx p 1)) (nth p 2) (tk p (idx p 3))
+    cases generic : generic_arguments (tk p (idx p 1)) (nth p 2) (tk p (idx p 3)) (nth p 4)
         (tword p (idx p 1)) (tword p (idx p 3)) <;>
       cases upper : tk p (idx p 1) == k_upper <;>
       simp (disch := omega) only [«generic_call$fuel», «$block_generic_call_0$fuel»,
         «$block_generic_call_2$fuel», «$block_generic_call_3$fuel», «$block_generic_call_5$fuel»,
         «$block_generic_call_6$fuel», «$block_generic_call_7$fuel», «$block_generic_call_8$fuel»,
         «$block_generic_call_9$fuel», «$block_generic_call_10$fuel», genericResult, firstArg,
-        secondArg, thirdArg, show (1:UInt64)+1 = 2 from rfl, show (2:UInt64)+1 = 3 from rfl,
-        opening, generic, upper, ready, Bool.and_false, Bool.and_true,
+        secondArg, thirdArg, fourthArg, show (1:UInt64)+1 = 2 from rfl,
+        show (2:UInt64)+1 = 3 from rfl, show (3:UInt64)+1 = 4 from rfl, opening, generic, upper, ready, Bool.and_false, Bool.and_true,
         Bool.false_and, Bool.true_and, Bool.false_eq_true, ite_false, ite_true, pure] <;> rfl
 
 /-- Indexing leaves the parser's restriction on struct literals alone. -/
@@ -711,6 +731,7 @@ theorem bracket_lookahead {p : P} {t : Tokens} (initial : Initial p t)
   obtain ⟨at1, one, x⟩ := lookahead_exact initial size pos firstArg within (by decide)
   obtain ⟨_, two, _⟩ := lookahead_exact initial size pos secondArg within (by decide)
   obtain ⟨_, three, y⟩ := lookahead_exact initial size pos thirdArg within (by decide)
+  obtain ⟨_, four, _⟩ := lookahead_exact initial size pos fourthArg within (by decide)
   have rows := ranked_rows initial p.ntok.toNat
   have tokens : view.t = t := rows.tokens
   have bound : view.ntok = t.kind.size.toUInt64 := rows.count
@@ -723,6 +744,7 @@ theorem bracket_lookahead {p : P} {t : Tokens} (initial : Initial p t)
   have opened : idx view 0 = atOffset t pos 0 :=
     (lookahead_exact initial size pos 0 within (by decide)).1
   have middle : nth view secondArg = operand t pos secondArg := two
+  have outer : nth view fourthArg = operand t pos fourthArg := four
   have word : tword view (idx view firstArg) = argumentWord t pos firstArg := by
     refine x.trans ?_
     exact token_bits ..
@@ -735,7 +757,7 @@ theorem bracket_lookahead {p : P} {t : Tokens} (initial : Initial p t)
     rfl
   change genericResult view = _
   unfold genericResult bracketStart namedStart
-  rw [first, third, middle, word, tail, opened, tokens, bound, literal, at1]
+  rw [first, third, middle, outer, word, tail, opened, tokens, bound, literal, at1]
 
 theorem parsed_bracket (base : Indexing) (scan : TupleLoop) (use : UseLoop)
     (source : Array UInt8) (t : Tokens)
