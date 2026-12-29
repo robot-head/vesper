@@ -35,6 +35,7 @@ use @vesper/vsys::{
     add_wire_struct,
     encode_or_refuse,
     end_function,
+    mark_source_struct,
     mounted_library,
     new_assembly_library,
 };
@@ -428,9 +429,19 @@ pub fn is_assembly_path(in path: Slice[u8]) -> bool {
 
 // The library of `source` with the operations a build for `triple` calls.
 pub fn lower(in source: Slice[u8], in triple: Slice[u8]) -> Lowered {
+    lowered_library(in source, in triple, false)
+}
+
+// `lower` for a file of the root package, whose layouts pinned to a wire struct
+// of their own name are that struct (`mark_source_struct`).
+pub fn lower_root(in source: Slice[u8], in triple: Slice[u8]) -> Lowered {
+    lowered_library(in source, in triple, true)
+}
+
+fn lowered_library(in source: Slice[u8], in triple: Slice[u8], root: bool) -> Lowered {
     handle Fail[VasmError] in {
         let file = read_file(in source);
-        built(in source, in file, triple_target(in triple))
+        built(in source, in file, triple_target(in triple), root)
     } with {
         return v => v,
         raise(e, _) => refusal(in source, e),
@@ -2211,8 +2222,24 @@ fn scalar_word(scalar: u64) -> ChunkSeq[u8] {
     word
 }
 
+// Whether the layout named `name` is pinned to the root module's struct of the
+// same name: `wire` spells `self::` and then `name`.
+fn pinned_to_namesake(in source: Slice[u8], name: Range, wire: Range) -> bool {
+    let length = name.end -% name.start;
+    if wire.end -% wire.start != SELF_PREFIX_BYTES +% length {
+        return false;
+    }
+    for i in 0..length {
+        let pinned = byte_at(in source, wire.start +% SELF_PREFIX_BYTES +% i);
+        if pinned != byte_at(in source, name.start +% i) {
+            return false;
+        }
+    }
+    true
+}
+
 // The library of `file` for the operations of `target`.
-fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
+fn library_of_file(in source: Slice[u8], in file: File, target: u64, root: bool) -> Library
     eff [Fail[VsysError]] {
     let mut library = new_assembly_library(in file.library.as_slice());
     for i in 0..file.layouts.len() {
@@ -2220,6 +2247,9 @@ fn library_of_file(in source: Slice[u8], in file: File, target: u64) -> Library
             // A pinned layout that no C struct has is only its offsets.
             Option::Some(layout) => if layout.c_shaped {
                 add_wire_struct(inout library, in source[layout.name.start..layout.name.end]);
+                if root && pinned_to_namesake(in source, layout.name, layout.wire) {
+                    mark_source_struct(inout library);
+                }
                 for k in layout.first..(layout.first +% layout.count) {
                     match file.fields.try_get(k) {
                         Option::Some(field) => {
@@ -2300,19 +2330,19 @@ enum VasmAttempt {
     VasmUnmade(VsysError),
 }
 
-fn attempt(in source: Slice[u8], in file: File, target: u64) -> VasmAttempt {
+fn attempt(in source: Slice[u8], in file: File, target: u64, root: bool) -> VasmAttempt {
     handle Fail[VsysError] in {
-        VasmAttempt::VasmMade(library_of_file(in source, in file, target))
+        VasmAttempt::VasmMade(library_of_file(in source, in file, target, root))
     } with {
         return v => v,
         raise(error, _) => VasmAttempt::VasmUnmade(error),
     }
 }
 
-fn built(in source: Slice[u8], in file: File, target: u64) -> Lowered {
+fn built(in source: Slice[u8], in file: File, target: u64, root: bool) -> Lowered {
     let mut why = ChunkSeq::new[u8]();
     let mut bytes = ChunkSeq::new[u8]();
-    match attempt(in source, in file, target) {
+    match attempt(in source, in file, target, root) {
         VasmAttempt::VasmMade(library) => {
             bytes = encode_or_refuse(sink library, inout why);
         },
