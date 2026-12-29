@@ -8,7 +8,14 @@
 
 use @vesper-std/arena::{Arena, Idx, arena_new, arena_with_capacity, idx_from_raw};
 use @vesper-std/intern::{Interner, interner_with_capacity, symbol_from_id};
-use @vesper/check-data::util::{WorkVectors, copy_seq, return_vector, take_vector, work_vectors};
+use @vesper/check-data::util::{
+    WorkVectors,
+    copy_seq,
+    return_vector,
+    stage2_heap_mark,
+    take_vector,
+    work_vectors,
+};
 use self::dump::dump_ast;
 use self::lower::{
     L,
@@ -663,7 +670,69 @@ pub fn ast_with_parse_capacity(name_count: u64, sig_count: u64) -> Ast {
     }
 }
 
+// Native sequences store these copy rows by value. Copying each arena
+// as one slice preserves its indices and gives the clone its own storage.
+// With a marked heap aggregate slots can point into the old heap, so
+// rebuild each row there before the caller can rewind it.
+fn copy_arena[T: mod copy](in source: Arena[T]) -> Arena[T] {
+    let mut copied = arena_with_capacity[T](source.len());
+    copied.items.extend(in source.items.as_slice());
+    copied
+}
+
+fn native_ast_copy(in a: Ast) -> Ast {
+    Ast {
+        names: a.names.deep_clone_in_heap(),
+        lits: copy_arena[Lit](in a.lits),
+        exprs: copy_arena[ExprNode](in a.exprs),
+        pats: copy_arena[PatNode](in a.pats),
+        types: copy_arena[TypeNode](in a.types),
+        type_aliases: copy_arena[TypeAliasNode](in a.type_aliases),
+        constants: copy_seq[ConstantDecl](in a.constants),
+        stmts: copy_arena[StmtNode](in a.stmts),
+        args: copy_arena[ArgNode](in a.args),
+        clauses: copy_arena[ClauseNode](in a.clauses),
+        params: copy_arena[ParamNode](in a.params),
+        effects: copy_arena[EffectsNode](in a.effects),
+        effect_nodes: copy_arena[EffectNode](in a.effect_nodes),
+        generics: copy_arena[GenericNode](in a.generics),
+        fields: copy_arena[FieldNode](in a.fields),
+        variants: copy_arena[VariantNode](in a.variants),
+        adts: copy_arena[AdtNode](in a.adts),
+        fns: copy_arena[FnNode](in a.fns),
+        effect_decls: copy_arena[EffectDeclNode](in a.effect_decls),
+        impls: copy_arena[ImplNode](in a.impls),
+        traits: copy_arena[TraitNode](in a.traits),
+        assoc_decls: copy_arena[AssocDeclNode](in a.assoc_decls),
+        trait_refs: copy_arena[TraitRefNode](in a.trait_refs),
+        wheres: copy_arena[WhereNode](in a.wheres),
+        assoc_binds: copy_arena[AssocBindNode](in a.assoc_binds),
+        confs: copy_arena[ConfNode](in a.confs),
+        items: copy_arena[ItemNode](in a.items),
+        model_uses: copy_arena[ModelUseNode](in a.model_uses),
+        bounds: copy_arena[BoundNode](in a.bounds),
+        uses: copy_arena[UseNode](in a.uses),
+        use_names: copy_arena[UseNameNode](in a.use_names),
+        lists: copy_arena[ListRef](in a.lists),
+        pool: copy_seq[u32](in a.pool),
+        brand_work: work_vectors(),
+        list_spare: ChunkSeq::new[u32](),
+        m_items: copy_seq[u32](in a.m_items),
+        m_model_uses: copy_seq[u32](in a.m_model_uses),
+        m_bounds: copy_seq[u32](in a.m_bounds),
+        m_uses: copy_seq[u32](in a.m_uses),
+        m_public: copy_seq[u32](in a.m_public),
+        shadowed: copy_seq[u32](in a.shadowed),
+        generic_defaults: copy_seq[u32](in a.generic_defaults),
+        generic_type_defaults: copy_seq[u32](in a.generic_type_defaults),
+        open_enums: copy_seq[u32](in a.open_enums),
+    }
+}
+
 pub fn ast_clone_in_heap(in a: Ast) -> Ast {
+    if stage2_heap_mark() == 0 {
+        return native_ast_copy(in a);
+    }
     let mut lits = if a.lits.len() == 0 {
         arena_new[Lit]()
     } else {
@@ -2875,6 +2944,26 @@ test {
             && list_at(in cloned, second, 1) == 11
             && list_at(in cloned, third, 0) == 17
             && ast.pool.len() == 3
+    }
+
+    fn test_cloned_arenas_keep_indices_and_own_their_rows() -> bool {
+        let a = lower_source(in "struct A { value: u64 } fn f(x: u64) -> u64 { x +% 1 }").ast;
+        let mut b = ast_clone_in_heap(in a);
+        if a.exprs.is_empty()
+            || a.exprs.len() != b.exprs.len()
+            || a.lists.len() != b.lists.len()
+            || a.fields.len() != b.fields.len()
+        {
+            return false;
+        }
+        let original = expr_at(in a, 0);
+        let mut changed = expr_at(in b, 0);
+        if changed.start != original.start || changed.kind != original.kind {
+            return false;
+        }
+        changed.start = original.start +% 1;
+        let _ = b.exprs.set(idx_from_raw[ExprNode](0), changed);
+        expr_at(in a, 0).start == original.start && expr_at(in b, 0).start == changed.start
     }
 
     fn test_missing_literal_uses_zero_value() -> bool {
