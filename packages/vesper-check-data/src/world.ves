@@ -2214,6 +2214,54 @@ copy struct ModeBinding {
 struct ModeWalk {
     frames: ChunkSeq[ModeFrame],
     bindings: ChunkSeq[ModeBinding],
+    joined: JoinedModes,
+}
+
+// Without type argument substitution the mode of a query is the maximum
+// of the modes reachable from its root. An ADT's fields contribute to
+// that maximum once, however many paths reach it. A back edge still
+// contributes the declared mode, as in the ordinary recursion check.
+//
+// A type argument needs its own answer, even if the outer walk already
+// joined one of its fields. Stop sharing before evaluating any arguments.
+// If earlier sharing cut a path, repeat the query with only the active
+// recursion stack. No partial mode is cached across queries.
+pub struct JoinedModes {
+    finished: ChunkSeq[u32],
+    separate: bool,
+    reused: bool,
+}
+
+pub fn joined_modes() -> JoinedModes {
+    JoinedModes { finished: ChunkSeq::new[u32](), separate: false, reused: false }
+}
+
+impl JoinedModes {
+    pub fn separate_arguments(inout self.{separate}) {
+        self.separate = true;
+    }
+
+    pub fn retry(in self) -> bool {
+        self.separate && self.reused
+    }
+
+    pub fn includes(inout self.{finished, reused, separate}, name: u32) -> bool {
+        if !self.separate {
+            for prior in self.finished.as_slice() {
+                if prior == name {
+                    self.reused = true;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn finish(inout self.{finished, separate}, name: u32) {
+        if !self.separate {
+            self.finished.push(name);
+        }
+    }
 }
 
 const MODE_HASH_SEED: u64 = 14695981039346656037;
@@ -2246,11 +2294,27 @@ pub fn read_mode(
     ty: u32,
     in bounds: Bounds,
 ) -> u8 {
+    query_mode(in types, in names, in world, ty, in bounds, TyMode::Linear)
+}
+
+fn query_mode(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds,
+    stop: u8,
+) -> u8 {
     let mut walk = ModeWalk {
         frames: ChunkSeq::new[ModeFrame](),
         bindings: ChunkSeq::new[ModeBinding](),
+        joined: joined_modes(),
     };
-    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Linear, inout walk)
+    let mode = mode_visit(in types, in names, in world, ty, in bounds, stop, inout walk);
+    if walk.joined.retry() {
+        return mode_visit(in types, in names, in world, ty, in bounds, stop, inout walk);
+    }
+    mode
 }
 
 // Copyability only needs the first non-Copy component. The scratch
@@ -2262,12 +2326,34 @@ pub fn is_copy_type(
     ty: u32,
     in bounds: Bounds,
 ) -> bool {
-    let mut walk = ModeWalk {
-        frames: ChunkSeq::new[ModeFrame](),
-        bindings: ChunkSeq::new[ModeBinding](),
-    };
-    mode_visit(in types, in names, in world, ty, in bounds, TyMode::Affine, inout walk)
-        == TyMode::Copy
+    query_mode(in types, in names, in world, ty, in bounds, TyMode::Affine) == TyMode::Copy
+}
+
+// A field of the parameter's type passes its mode straight through to
+// the join. Empty variants and scalar fields add nothing. In particular
+// Option[T] needs no separate substitution or recursion key.
+fn joins_argument(in types: Types, in world: World, adt: Adt) -> bool {
+    if adt.gn != 1 {
+        return false;
+    }
+    let param = world.generic(w(adt.ga)).name;
+    let mut used = false;
+    for i in 0..w(adt.vn) {
+        let v = world.variant(add(w(adt.va), i));
+        for j in 0..w(v.fc) {
+            let field = world.field(add(w(v.fa), j));
+            let ty = types.node(field.ty);
+            if field.modality != 0 || ty.kind != TyKind::Named || ty.n != 0 {
+                return false;
+            }
+            if ty.name == param && ty.name != world.k.region_seq {
+                used = true;
+            } else if !world.k.is_scalar(ty.name) {
+                return false;
+            }
+        }
+    }
+    used
 }
 
 fn mode_visit(
@@ -2359,6 +2445,23 @@ fn mode_visit(
     if adt.mode >= stop {
         return adt.mode;
     }
+    if node.n == 1 && joins_argument(in types, in world, adt) {
+        let child = mode_visit(
+            in types,
+            in names,
+            in world,
+            types.arg(ty, 0),
+            in bounds,
+            stop,
+            inout walk,
+        );
+        return join(adt.mode, child);
+    }
+    if node.n != 0 {
+        walk.joined.separate_arguments();
+    } else if walk.joined.includes(node.name) {
+        return adt.mode;
+    }
     let first = walk.bindings.len();
     // Resolve arguments exactly for the recursion key, even when the
     // caller needs only copyability.
@@ -2411,6 +2514,7 @@ fn mode_visit(
     }
     walk.frames.truncate(walk.frames.len() -% 1);
     walk.bindings.truncate(first);
+    walk.joined.finish(node.name);
     mode
 }
 
@@ -2518,6 +2622,64 @@ pub fn effectful_row(in types: Types, in world: World, row_id: u32) -> bool {
 }
 
 test {
+    fn test_mode_join_is_local_to_a_query() -> bool {
+        let mut joined = joined_modes();
+        if joined.includes(0) {
+            return false;
+        }
+        joined.finish(0);
+        if !joined.includes(0) || joined.includes(1) || joined.retry() {
+            return false;
+        }
+        joined.separate_arguments();
+        if !joined.retry() || joined.includes(0) {
+            return false;
+        }
+        let mut independent = joined_modes();
+        independent.separate_arguments();
+        independent.finish(0);
+        !independent.includes(0) && !independent.retry()
+    }
+
+    fn test_a_wrapper_joins_its_argument_unless_the_field_sets_a_mode() -> bool {
+        let mut names = self::names::names_new();
+        let mut types = self::types::types_sized(inout names, 8, 4);
+        let known = known_new(inout names);
+        let mut world = world_new(known);
+        let a = names.intern(in "A".as_bytes());
+        let wrap = names.intern(in "Wrapper".as_bytes());
+        let param = types.named0(a);
+        world.generics.push(Generic { name: a, bound: TyMode::Copy, row: false });
+        let mut field = Field { name: a, ty: param, modality: 0, temperature: 0 };
+        world.fields.push(field);
+        world.variants.push(Variant { name: wrap, fa: 0, fc: 1, named: false });
+        let adt = Adt {
+            name: wrap,
+            mode: TyMode::Copy,
+            ga: 0,
+            gn: 1,
+            va: 0,
+            vn: 1,
+            is_enum: false,
+            tile: 0,
+            span_zero: false,
+        };
+        world.adts.push(adt);
+        world.index(wrap, 0);
+        let text = types.named0(known.string);
+        let value = types.named1(wrap, text);
+        let bounds = bounds_new();
+        if !joins_argument(in types, in world, adt)
+            || read_mode(in types, in names, in world, value, in bounds) != TyMode::Affine
+        {
+            return false;
+        }
+        field.modality = TyMode::Copy +% 1;
+        let _ = world.fields.try_set(0, field);
+        !joins_argument(in types, in world, adt)
+            && read_mode(in types, in names, in world, value, in bounds) == TyMode::Copy
+    }
+
     fn test_recursive_modes_use_the_current_generic_bindings() -> bool {
         let mut names = self::names::names_new();
         let mut types = self::types::types_sized(inout names, 8, 4);

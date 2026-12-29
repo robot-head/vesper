@@ -84,7 +84,13 @@ use @vesper/check-data::names::{
     region_handle_name,
     region_storage_name,
 };
-use @vesper/check-data::world::{DECL_ENUM, DECL_OPEN_ENUM, DIM_GENERIC_BOUND};
+use @vesper/check-data::world::{
+    DECL_ENUM,
+    DECL_OPEN_ENUM,
+    DIM_GENERIC_BOUND,
+    JoinedModes,
+    joined_modes,
+};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -1996,6 +2002,7 @@ fn bound_get(in b: Bounds, in name: Str) -> u8 {
 
 // The ADT expansions in progress (`seen` of `world_mode::reference`).
 struct Seen {
+    joined: JoinedModes,
     names: Interner,
     ids: ChunkSeq[u32],
     // Each expansion's argument modes: `modes[starts[i]..starts[i + 1]]`.
@@ -2005,6 +2012,7 @@ struct Seen {
 
 fn seen_new() -> Seen {
     Seen {
+        joined: joined_modes(),
         names: interner_new(),
         ids: ChunkSeq::new[u32](),
         starts: ChunkSeq::new[u64](),
@@ -2176,6 +2184,18 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
             MODE_AFFINE,
         );
     }
+    if nargs == 1 {
+        let wrapper = wrapper_mode(in w, in name.as_str());
+        if wrapper != MODE_NONE {
+            return join_mode(
+                wrapper,
+                mode_visit(in w, in a, list_at(in a, n.b, 0), in b, inout seen),
+            );
+        }
+    }
+    if nargs != 0 {
+        seen.joined.separate_arguments();
+    }
     let mut args = ChunkSeq::new[u8]();
     args.resize(nargs, MODE_NONE);
     for i in 0..nargs {
@@ -2184,12 +2204,72 @@ fn mode_visit(in w: Collected, in a: Ast, t: u32, in b: Bounds, inout seen: Seen
     adt_mode(in w, in name.as_str(), in args, inout seen)
 }
 
+// The parameter must appear as a field with its own mode. Empty
+// variants and scalar fields cannot hide the argument's contribution.
+fn wrapper_mode(in w: Collected, in name: Str) -> u8 {
+    let Option::Some(sym) = w.c.adts.keys.lookup(in name) else {
+        return MODE_NONE;
+    };
+    let e = entry_at(in w.c.adts, sym.id());
+    if e.src == SRC_BOX {
+        return MODE_AFFINE;
+    }
+    if e.src == SRC_MODULE {
+        return wrapper_in(in w, in w.s.module, e.node);
+    }
+    if e.src == SRC_OPTION {
+        return wrapper_in(in w, in w.s.option, e.node);
+    }
+    MODE_NONE
+}
+
+fn wrapper_in(in w: Collected, in a: Ast, x: u32) -> u8 {
+    let n = adt_node(in a, x);
+    if list_len(in a, n.generics) != 1 {
+        return MODE_NONE;
+    }
+    let param = generic_node(in a, list_at(in a, n.generics, 0));
+    let mut used = false;
+    for i in 0..list_len(in a, n.variants) {
+        let v = variant_node(in a, list_at(in a, n.variants, i));
+        for j in 0..list_len(in a, v.fields) {
+            let field = field_node(in a, list_at(in a, v.fields, j));
+            if field.modality != NO_MODALITY || field.ty == none() {
+                return MODE_NONE;
+            }
+            let ty = type_at(in a, field.ty);
+            if ty.kind != T_NAMED || ty.a == none() || list_len(in a, ty.b) != 0 {
+                return MODE_NONE;
+            }
+            if ty.a == param.name {
+                used = true;
+            } else {
+                let scalar = name_text(in a, ty.a);
+                if !is_scalar_text(in scalar.as_str())
+                    || module_adt_declared(in w, in scalar.as_str())
+                {
+                    return MODE_NONE;
+                }
+            }
+        }
+    }
+    if used { n.mode } else { MODE_NONE }
+}
+
 // The mode of a closed type from a checked signature. Use the same
 // argument substitution and field walk as the collected ADT table.
 pub fn closed_type_mode(in w: Collected, in a: Ast, ty: u32) -> u8 {
     let b = bounds_none();
+    type_mode(in w, in a, ty, in b)
+}
+
+fn type_mode(in w: Collected, in a: Ast, ty: u32, in b: Bounds) -> u8 {
     let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    let mode = mode_visit(in w, in a, ty, in b, inout seen);
+    if seen.joined.retry() {
+        return mode_visit(in w, in a, ty, in b, inout seen);
+    }
+    mode
 }
 
 fn module_adt_declared(in w: Collected, in name: Str) -> bool {
@@ -2233,6 +2313,11 @@ fn adt_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8], inout seen: Se
 // Whether (`name`, `args`) is being expanded; else marks it.
 fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
     let id = seen.names.intern(in name).id;
+    if !args.is_empty() {
+        seen.joined.separate_arguments();
+    } else if seen.joined.includes(id) {
+        return true;
+    }
     for i in 0..seen.ids.len() {
         if word32(in seen.ids, i) == id {
             let from = start_at(in seen, i);
@@ -2264,6 +2349,7 @@ fn seen_enter(inout seen: Seen, in name: Str, in args: ChunkSeq[u8]) -> bool {
 fn seen_leave(inout seen: Seen) {
     let last = seen.ids.len() -% 1;
     let from = start_at(in seen, last);
+    seen.joined.finish(word32(in seen.ids, last));
     seen.ids.truncate(last);
     seen.starts.truncate(last);
     seen.modes.truncate(from);
@@ -2361,8 +2447,7 @@ pub fn nominal_mode(in w: Collected, in a: Ast, x: u32, in key: Str) -> u8 {
     }
     let mut args = ChunkSeq::new[u8]();
     args.resize(gn, MODE_COPY);
-    let mut seen = seen_new();
-    adt_mode(in w, in key, in args, inout seen)
+    instantiated_mode(in w, in key, in args)
 }
 
 // Query the same field-sensitive mode calculation as collection. Signatures
@@ -2380,13 +2465,16 @@ pub fn signature_mode(in w: Collected, in a: Ast, parent: u32, gens: u32, ty: u3
     let mut b = bounds_none();
     bind_modes(inout b, in a, parent);
     bind_modes(inout b, in a, gens);
-    let mut seen = seen_new();
-    mode_visit(in w, in a, ty, in b, inout seen)
+    type_mode(in w, in a, ty, in b)
 }
 
 pub fn instantiated_mode(in w: Collected, in name: Str, in args: ChunkSeq[u8]) -> u8 {
     let mut seen = seen_new();
-    adt_mode(in w, in name, in args, inout seen)
+    let mode = adt_mode(in w, in name, in args, inout seen);
+    if seen.joined.retry() {
+        return adt_mode(in w, in name, in args, inout seen);
+    }
+    mode
 }
 
 // ---------------------------------------------------------------- declines
@@ -5531,6 +5619,15 @@ fn facts_of_module(in source: Str, sink probe: Ast) -> Option[ChunkSeq[u8]] {
 }
 
 test {
+    fn test_repeated_fields_join_once_and_keep_generic_arguments() -> bool {
+        let source = "struct A { b: ChunkSeq[B], c: ChunkSeq[C] }\nstruct B { a: ChunkSeq[A], c: ChunkSeq[C] }\nstruct C { a: ChunkSeq[A], b: ChunkSeq[B] }\nlinear struct Ticket { id: u64 }\nstruct Wrap[T: mod linear] { tag: u8, value: T }\nstruct Mixed { left: A, right: A, plain: Wrap[u64], strong: Wrap[Ticket] }";
+        let module = lower_source(in source).ast;
+        let w = collected_of(in module);
+        let args = ChunkSeq::new[u8]();
+        instantiated_mode(in w, in "A", in args) == MODE_AFFINE
+            && instantiated_mode(in w, in "Mixed", in args) == MODE_LINEAR
+    }
+
     fn const_value_of(in source: Str, in target: Str) -> Option[u64] {
         let a = lower_source(in source).ast;
         for i in 0..a.constants.len() {
