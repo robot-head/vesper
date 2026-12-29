@@ -202,7 +202,7 @@ pub fn brand_conflicts(in a: Ast) -> ChunkSeq[BrandConflict] {
         reported: false,
         conflicts: ChunkSeq::new[BrandConflict](),
     };
-    if !has_model(in a) {
+    if !can_brand(in a) {
         return flow.conflicts;
     }
     for i in 0..a.m_items.len() {
@@ -272,15 +272,84 @@ fn recorded(in table: Slice[u32], at: u32) -> u32 {
     table.try_get(widen_u64(at)).unwrap_or(0)
 }
 
-fn has_model(in a: Ast) -> bool {
+// Only written_brands and selected_brand can introduce a brand other
+// than the canonical one. For a module with one named model, check for
+// either source before tracing values through all the function bodies.
+// Several models take the full walk without a scan per model.
+fn can_brand(in a: Ast) -> bool {
+    let mut model = none();
     for i in 0..a.confs.len() {
         if let Option::Some(conf) = a.confs.at(i) {
             if conf.model != none() {
+                if model != none() && model != conf.model {
+                    return true;
+                }
+                model = conf.model;
+            }
+        }
+    }
+    if model == none() {
+        return false;
+    }
+    // A collection annotation spells its model in the last argument.
+    // Check even the types outside signatures and let bindings.
+    for i in 0..a.types.len() {
+        if let Option::Some(t) = a.types.at(i) {
+            if t.kind == TYPE_NAMED && list_len(in a, t.b) == BRANDED_ARITY {
+                let arg = type_at(in a, list_at(in a, t.b, BRAND_ARG));
+                if arg.kind == TYPE_NAMED && arg.a == model {
+                    return true;
+                }
+            }
+        }
+    }
+    if conformance_bit(in a, model) == 0 {
+        return false;
+    }
+    // An instance can brand a receiver or a struct literal. Its name
+    // must fit the marker and a separator followed by the model.
+    let minimum = INSTANCE_INFIX.len() +% 1 +% a.names.symbol_len(symbol_from_id(model));
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if a.names.symbol_len(symbol_from_id(f.name)) >= minimum
+                && selected(in a, f.name, model)
+            {
                 return true;
             }
         }
     }
     false
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_brand_sources_include_annotations_and_generated_instances() -> bool {
+        let mut a = lower_source(
+            in "model ByKey: Ord for Key { fn cmp(in self, in other: Key) -> i64 { 0 } } fn read() -> u64 { 0 }",
+        )
+            .ast;
+        if a.confs.is_empty() || can_brand(in a) {
+            return false;
+        }
+        let mut f = fn_node_at(in a, 0);
+        f.name = a.names.intern(in "read$mono$Key$ByKeySuffix").id();
+        let _ = a.fns.alloc(f);
+        if can_brand(in a) {
+            return false;
+        }
+        f.name = a.names.intern(in "read$mono$Key$ByKey$Other").id();
+        let _ = a.fns.alloc(f);
+        let written = lower_source(
+            in "model ByKey: Ord for Key { fn cmp(in self, in other: Key) -> i64 { 0 } } fn read(in x: CacheBTree[Key, u64, ByKey]) -> u64 { 0 }",
+        )
+            .ast;
+        let several = lower_source(
+            in "model First: Ord for Key {} model Second: Ord for Key {}",
+        )
+            .ast;
+        can_brand(in a) && can_brand(in written) && can_brand(in several)
+    }
 }
 
 // Walks the function `node` once, when first reached: its callees are walked
