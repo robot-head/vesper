@@ -68,7 +68,7 @@ use @vesper/lsp::commands::{PUBLICATION_HELP_DATA, PUBLICATION_RELATED};
 use @vesper/lsp::uri::{local_uri_path, push_local_uri};
 use @vesper/vasm::is_assembly_path;
 use @vesper/vsys::module_parse::{SYS_EXTENSION, reads_as_sys_module};
-use self::mirrors::{book_has, book_next, mirror_forget, mirror_set, put_word_le};
+use self::mirrors::{book_has, book_next, book_span, mirror_forget, mirror_set, put_word_le};
 use self::trivia::{Pairing, pair_texts, paired_offset, unpaired};
 
 // How long a document must be quiet before its package is checked.
@@ -668,14 +668,8 @@ fn withdraw_edited(
     inout outbox: ChunkSeq[u8],
 ) {
     let mut record = ChunkSeq::new[u8]();
-    let mut at: u64 = 0;
-    let mut key = ChunkSeq::new[u8]();
-    let mut value = ChunkSeq::new[u8]();
-    while book_next(in shown.as_slice(), inout at, inout key, inout value) {
-        if key.as_slice().eq(in uri) {
-            record = value;
-            break;
-        }
+    if !member_root(in shown.as_slice(), in uri, inout record) {
+        return;
     }
     let mut text = ChunkSeq::new[u8]();
     if record.is_empty() {
@@ -891,16 +885,12 @@ fn read_part(in record: Slice[u8], inout from: u64, inout at: u64, inout end: u6
 
 // Whether `book` holds `wanted`; its value is put in `found`.
 fn member_root(in book: Slice[u8], in wanted: Slice[u8], inout found: ChunkSeq[u8]) -> bool {
-    let mut at: u64 = 0;
-    let mut key = ChunkSeq::new[u8]();
-    let mut value = ChunkSeq::new[u8]();
-    while book_next(in book, inout at, inout key, inout value) {
-        if key.as_slice().eq(in wanted) {
-            found = value;
-            return true;
-        }
-    }
-    false
+    let Option::Some((start, end)) = book_span(in book, in wanted) else {
+        return false;
+    };
+    found.clear();
+    found.extend(in book[start..end]);
+    true
 }
 
 // Whether every package of `members` has an answered check that read the open
@@ -935,18 +925,18 @@ fn unmoved(
             {
                 continue;
             }
-            let mut old = ChunkSeq::new[u8]();
-            if !member_root(in input, in uri.as_slice(), inout old) {
+            let Option::Some((start, end)) = book_span(in input, in uri.as_slice()) else {
                 return false;
-            }
-            if old.as_slice().eq(in text.as_slice()) {
+            };
+            let old = input[start..end];
+            if old.eq(in text.as_slice()) {
                 continue;
             }
             // Only Vesper source has comments the pairing knows.
             if !ends_in(in uri.as_slice(), in SOURCE_EXTENSION)
                 || reads_as_sys_module(in uri.as_slice())
-                || !shows_text(in shown, in uri.as_slice(), in old.as_slice())
-                || !pair_texts(in old.as_slice(), in text.as_slice()).same
+                || !shows_text(in shown, in uri.as_slice(), in old)
+                || !pair_texts(in old, in text.as_slice()).same
             {
                 return false;
             }
@@ -961,12 +951,12 @@ fn unmoved(
 
 // Whether what `uri` shows, if anything, is of the text `text`.
 fn shows_text(in shown: Slice[u8], in uri: Slice[u8], in text: Slice[u8]) -> bool {
-    let mut record = ChunkSeq::new[u8]();
-    if !member_root(in shown, in uri, inout record) {
+    let Option::Some((start, past)) = book_span(in shown, in uri) else {
         return true;
-    }
+    };
+    let record = shown[start..past];
     let text_at = SHOWN_WORD_BYTES;
-    let end = text_at +% shown_word(in record.as_slice(), 0);
+    let end = text_at +% shown_word(in record, 0);
     record[text_at..end].eq(in text)
 }
 
@@ -1000,17 +990,19 @@ fn republish(
         if !member_root(in members, in uri.as_slice(), inout root_dir) {
             continue;
         }
-        let mut record = ChunkSeq::new[u8]();
-        if !member_root(in checks.settled.as_slice(), in root_dir.as_slice(), inout record) {
+        let settled = checks.settled.as_slice();
+        let Option::Some((start, end)) = book_span(in settled, in root_dir.as_slice()) else {
             continue;
-        }
-        let mut old = ChunkSeq::new[u8]();
+        };
+        let record = settled[start..end];
         let input_at = STATUS_BYTES;
-        if !member_root(in record[input_at..record.len()], in uri.as_slice(), inout old) {
+        let input = record[input_at..record.len()];
+        let Option::Some((first, past)) = book_span(in input, in uri.as_slice()) else {
             continue;
-        }
+        };
+        let old = input[first..past];
         let noted = checks.noted_uri.as_slice().eq(in uri.as_slice());
-        if !noted && old.as_slice().eq(in text.as_slice()) {
+        if !noted && old.eq(in text.as_slice()) {
             continue;
         }
         // A syntax error keeps its one-file answer.
@@ -1026,8 +1018,8 @@ fn republish(
             let moves = Moves {
                 by_tokens: true,
                 edit: Edit { above: 0, below: 0, old_lines: 0, new_lines: 0 },
-                pairing: pair_texts(in old.as_slice(), in text.as_slice()),
-                old_starts: line_starts(in old.as_slice()),
+                pairing: pair_texts(in old, in text.as_slice()),
+                old_starts: line_starts(in old),
                 new_starts: line_starts(in text.as_slice()),
             };
             show_moved(
@@ -1042,7 +1034,7 @@ fn republish(
             continue;
         }
         let mut params = ChunkSeq::new[u8]();
-        if record.as_slice().try_get(0) == Option::Some(PASSED) {
+        if record.try_get(0) == Option::Some(PASSED) {
             let mut hex = String::new();
             digest_hex(blake3(in text.as_slice()), inout hex);
             checked_params(inout params, in uri.as_slice(), version, in hex.as_bytes());
