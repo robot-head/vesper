@@ -237,12 +237,6 @@ def RowResources (r : NestedLocalRow) (answer : BindingResult) (lanes : Nat) : P
     if answer.fresh then freshSpillRows ≤ initializerBudget * lanes + followingRows
     else ReuseSpace answer.builder
 
-def localDescriptor (ty : Ty) : SlotData := ⟨spillWidth ty,spillAlignShift⟩
-
-def SlotGrowth (b : SessionBuilder) (n : Nat) (last : SessionBuilder) : Prop :=
-  ∃ types : Array Ty, types.size ≤ n ∧
-    last.raw.f.slots = b.raw.f.slots ++ types.map localDescriptor
-
 theorem SlotGrowth.chain {b mid last : SessionBuilder} {n : Nat}
     (head : SlotGrowth b 1 mid) (tail : SlotGrowth mid n last) :
     SlotGrowth b (n+1) last := by

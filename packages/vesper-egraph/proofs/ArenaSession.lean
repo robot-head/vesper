@@ -105,7 +105,7 @@ theorem ins_iconst_frame (k : Nat) (b : SessionBuilder) (t : Ty) (x : Int64) (ou
   obtain ⟨r, _, rfl⟩ := run
   rfl
 
-private theorem ins_store_frame (k : Nat) (b : SessionBuilder) (flags : UInt32) (x y : Value) (off : Int32) (out : Sink)
+theorem ins_store_frame (k : Nat) (b : SessionBuilder) (flags : UInt32) (x y : Value) (off : Int32) (out : Sink)
     (run : «ins_store$fuel» k b flags x y off = some out) :
     { b with raw := out.2.raw } = out.2 := by
   cases k <;> simp only [«ins_store$fuel», Option.bind_eq_bind, Option.bind_eq_some_iff,
