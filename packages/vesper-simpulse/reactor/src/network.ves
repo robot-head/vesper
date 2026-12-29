@@ -1,0 +1,362 @@
+//! A connected duplex link. Each write reserves space in the session
+//! network. Reading drives arrivals in deadline order, breaking ties by
+//! message id. A partially read packet stays at the head of its stream.
+use @vesper-std/pulse::{ByteSlice, IoError, Net, TcpListener, TcpStream};
+use @vesper/sim-session::{
+    ArriveOutcome,
+    NetState,
+    SendOutcome,
+    net_state_arrive,
+    net_state_cut_link,
+    net_state_new,
+    net_state_send,
+    net_state_set_delay,
+    net_state_take_queued,
+    splitmix_next,
+};
+
+const BAD_FILE: u32 = 9;
+const AGAIN: u32 = 11;
+const CLOSED: u32 = 32;
+const UNREACHABLE: u32 = 101;
+const BUFFER_FULL: u32 = 105;
+const MESSAGE_SIZE: u32 = 90;
+const MAX_COUNT: u64 = 4_294_967_295;
+const LATEST: u64 = 18_446_744_073_709_551_615;
+
+pub copy struct NetworkConfig {
+    pub listener: u64,
+    pub client: u64,
+    pub server: u64,
+    pub depth: u64,
+    pub max_bytes: u64,
+    pub delay_ns: u64,
+    /// A deterministic extra delay in [0, jitter_ns] on each successful send.
+    pub jitter_ns: u64,
+}
+
+copy struct Packet {
+    id: u64,
+    to: u64,
+    at: u64,
+    start: u64,
+    count: u64,
+    cursor: u64,
+    arrived: bool,
+}
+
+pub struct Network {
+    config: NetworkConfig,
+    links: NetState,
+    seed: u64,
+    clock: u64,
+    accepted: bool,
+    client_closed: bool,
+    server_closed: bool,
+    packets: ChunkSeq[Packet],
+    data: ChunkSeq[u8],
+}
+
+fn earlier(a: Packet, b: Packet) -> bool {
+    if a.arrived != b.arrived {
+        return a.arrived;
+    }
+    a.at < b.at || (a.at == b.at && a.id < b.id)
+}
+
+impl Network {
+    pub fn open(config: NetworkConfig, seed: u64) -> Option[Network] {
+        if config.depth == 0
+            || config.max_bytes > MAX_COUNT
+            || config.client == config.server
+            || config.client == config.listener
+            || config.server == config.listener
+        {
+            return Option::None;
+        }
+        let endpoints: [u64; 2] = if config.client < config.server {
+            [config.client, config.server]
+        } else {
+            [config.server, config.client]
+        };
+        let delays = ChunkSeq::new[u64]();
+        let links = net_state_new(
+            config.depth,
+            config.depth,
+            config.max_bytes,
+            config.delay_ns,
+            in delays.as_slice(),
+            in endpoints[0..endpoints.len()],
+        );
+        Option::Some(Network {
+            config,
+            links,
+            seed,
+            clock: 0,
+            accepted: false,
+            client_closed: false,
+            server_closed: false,
+            packets: ChunkSeq::new[Packet](),
+            data: ChunkSeq::new[u8](),
+        })
+    }
+
+    pub fn now_ns(in self) -> u64 {
+        self.clock
+    }
+
+    pub fn pending(in self) -> u64 {
+        self.packets.len()
+    }
+
+    fn peer(in self, endpoint: u64) -> Option[u64] {
+        if endpoint == self.config.client {
+            return Option::Some(self.config.server);
+        }
+        if endpoint == self.config.server {
+            return Option::Some(self.config.client);
+        }
+        Option::None
+    }
+
+    fn closed(in self, endpoint: u64) -> bool {
+        if endpoint == self.config.client {
+            self.client_closed
+        } else {
+            self.server_closed
+        }
+    }
+
+    /// Only this direction changes. In-flight packets check the cut again
+    /// on arrival. Already delivered bytes stay readable.
+    pub fn partition(inout self, from: u64, blocked: bool) -> bool {
+        let Option::Some(to) = self.peer(from) else {
+            return false;
+        };
+        let _ = net_state_cut_link(inout self.links, from, to, blocked);
+        true
+    }
+
+    pub fn set_delay(inout self, from: u64, delay_ns: u64) -> bool {
+        let Option::Some(to) = self.peer(from) else {
+            return false;
+        };
+        net_state_set_delay(inout self.links, from, to, delay_ns);
+        true
+    }
+
+    fn jitter(inout self.{config.jitter_ns, seed}, at: u64) -> u64 {
+        let bound = self.config.jitter_ns;
+        if bound == 0 {
+            return at;
+        }
+        let word = splitmix_next(inout self.seed);
+        let range = bound +% 1;
+        let extra = if range == 0 { word } else { word % range };
+        if extra > LATEST -% at {
+            LATEST
+        } else {
+            at +% extra
+        }
+    }
+
+    pub fn send(inout self, from: u64, in bytes: Slice[u8]) -> Result[Unit, IoError] {
+        let Option::Some(to) = self.peer(from) else {
+            return Result::Err(IoError { code: BAD_FILE });
+        };
+        if self.closed(from) {
+            return Result::Err(IoError { code: BAD_FILE });
+        }
+        if self.closed(to) {
+            return Result::Err(IoError { code: CLOSED });
+        }
+        if bytes.is_empty() {
+            return Result::Ok(());
+        }
+        if self.pending() >= self.config.depth {
+            return Result::Err(IoError { code: BUFFER_FULL });
+        }
+        let now = self.clock;
+        match net_state_send(inout self.links, from, to, bytes.len(), now, true) {
+            SendOutcome::QueuedInFlight(id, deadline) => {
+                let at = self.jitter(deadline);
+                let start = self.data.len();
+                self.data.extend(in bytes);
+                self.packets.push(Packet {
+                    id,
+                    to,
+                    at,
+                    start,
+                    count: bytes.len(),
+                    cursor: 0,
+                    arrived: false,
+                });
+                Result::Ok(())
+            },
+            SendOutcome::Dropped(_, _, _) => Result::Err(IoError { code: UNREACHABLE }),
+            SendOutcome::PayloadTooLarge(_) => Result::Err(IoError { code: MESSAGE_SIZE }),
+            _ => Result::Err(IoError { code: BUFFER_FULL }),
+        }
+    }
+
+    fn first(in self, to: u64) -> Option[(u64, Packet)] {
+        let mut selected: Option[(u64, Packet)] = Option::None;
+        for i in 0..self.packets.len() {
+            if let Option::Some(packet) = self.packets.try_get(i) {
+                if packet.to == to {
+                    let choose = match selected {
+                        Option::None => true,
+                        Option::Some((_, chosen)) => earlier(packet, chosen),
+                    };
+                    if choose {
+                        selected = Option::Some((i, packet));
+                    }
+                }
+            }
+        }
+        selected
+    }
+
+    // Compact both tables together. Space follows outstanding data, even
+    // when an older packet on the opposite link stays in flight.
+    fn discard(inout self.{data, packets}, index: u64, packet: Packet) {
+        let end = packet.start +% packet.count;
+        let len = self.data.len();
+        for i in end..len {
+            let byte = self.data.try_get(i).unwrap_or(0);
+            self.data.try_set(i -% packet.count, byte);
+        }
+        self.data.truncate(len -% packet.count);
+        if let Option::Some(last) = self.packets.pop() {
+            if index < self.packets.len() {
+                self.packets.try_set(index, last);
+            }
+        }
+        for i in 0..self.packets.len() {
+            if let Option::Some(current) = self.packets.try_get(i) {
+                if current.start >= end {
+                    let mut moved = current;
+                    moved.start = moved.start -% packet.count;
+                    self.packets.try_set(i, moved);
+                }
+            }
+        }
+    }
+
+    pub fn receive(inout self, to: u64, inout buf.{bytes}: ByteSlice) -> Result[u32, IoError] {
+        let Option::Some(from) = self.peer(to) else {
+            return Result::Err(IoError { code: BAD_FILE });
+        };
+        if self.closed(to) {
+            return Result::Err(IoError { code: BAD_FILE });
+        }
+        let space = buf.bytes.len();
+        if space == 0 {
+            return Result::Ok(0);
+        }
+        loop {
+            let Option::Some((i, packet)) = self.first(to) else {
+                if self.closed(from) {
+                    return Result::Ok(0);
+                }
+                return Result::Err(IoError { code: AGAIN });
+            };
+            if !packet.arrived {
+                if packet.at > self.clock {
+                    self.clock = packet.at;
+                }
+                let queued = match net_state_arrive(inout self.links, packet.id, true) {
+                    ArriveOutcome::Queued =>
+                        net_state_take_queued(inout self.links, to) == packet.id,
+                    _ => false,
+                };
+                if !queued {
+                    self.discard(i, packet);
+                    continue;
+                }
+            }
+            let left = packet.count -% packet.cursor;
+            let n = if space < left { space } else { left };
+            for j in 0..n {
+                let byte = self.data.try_get(packet.start +% packet.cursor +% j).unwrap_or(0);
+                buf.bytes.data.try_set(j, byte);
+            }
+            if n == left {
+                self.discard(i, packet);
+            } else {
+                let mut remaining = packet;
+                remaining.arrived = true;
+                remaining.cursor = packet.cursor +% n;
+                self.packets.try_set(i, remaining);
+            }
+            return Result::Ok(wrapping_u32(n));
+        }
+    }
+
+    fn accept(
+        inout self.{accepted, config.listener, config.server, server_closed},
+        in listener: TcpListener,
+    ) -> Result[TcpStream, IoError] {
+        if listener.file != self.config.listener {
+            return Result::Err(IoError { code: BAD_FILE });
+        }
+        if self.accepted || self.server_closed {
+            return Result::Err(IoError { code: AGAIN });
+        }
+        self.accepted = true;
+        Result::Ok(TcpStream { file: self.config.server })
+    }
+
+    fn close(inout self, sink stream: TcpStream) -> Result[Unit, IoError] {
+        let file = stream.file;
+        if self.peer(file).is_none() || self.closed(file) {
+            return Result::Err(IoError { code: BAD_FILE });
+        }
+        if file == self.config.client {
+            self.client_closed = true;
+        } else {
+            self.server_closed = true;
+        }
+        loop {
+            let Option::Some((at, packet)) = self.first(file) else {
+                break;
+            };
+            if !packet.arrived {
+                let _ = net_state_arrive(inout self.links, packet.id, false);
+            }
+            self.discard(at, packet);
+        }
+        Result::Ok(())
+    }
+}
+
+pub fn with_net[T: mod affine, e: eff](
+    sink network: Network,
+    inout work: fn() -> T eff [Net, e],
+) -> (T, Network) eff [e] {
+    handle Net state link = network in {
+        work()
+    } with {
+        return (value, link) => (value, link),
+        accept(listener, link, k) => {
+            let mut active = link;
+            let result = active.accept(in listener);
+            k(sink result, sink active)
+        },
+        read_some(stream, buf, link, k) => {
+            let mut active = link;
+            let result = active.receive(stream.file, inout buf);
+            k(result, sink active)
+        },
+        write_all(stream, buf, link, k) => {
+            let mut active = link;
+            let result = active.send(stream.file, in buf.bytes.data.as_slice());
+            k(result, sink active)
+        },
+        close(stream, link, k) => {
+            let mut active = link;
+            let result = active.close(sink stream);
+            k(result, sink active)
+        },
+    }
+}

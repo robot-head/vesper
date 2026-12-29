@@ -12,20 +12,17 @@ runs on the evaluator.
 | `dma_stage_full.ves` | The staging function in one module: it writes `inout stats`, spends a ghost permission, returns a ghost receipt, carries the `~>` update on its statistics and takes a refined count. Breaking the update (`+ 2`) or the count (`33`) is `E1599` |
 
 The header comment of each file lists the manuscript forms it replaces and
-what stands in for them. Some stand-ins are for library and language features
-that do not exist in the compiler or standard library:
+what stands in for them. The standalone programs use these substitutions.
 
 - `AlignedByteArray[N]` and its `out` slices; the program uses a struct of two
   `out` halves.
 - `Region::scoped_exact[N]` and `RegionVec`; the program uses
   `region r(cap = N)` with boxed values.
 - `simd_hash64`; the program uses a wrapping mix.
-- A `Pulse::scope` handle with `spawn` and `join`; the standard library has
-  the two-closure `Pulse::scope(|| a, || b)` and `par`, so the two halves run
-  one after the other.
-
-When a stand-in's feature lands, replace it in the file. The goal is one
-program that follows the manuscript line for line.
+- The single-file example stages its two halves in order. Package clients
+  can import [`@vesper-std/pulse`](../pulse.md) for a nursery with
+  `spawn`, `spawn_local` and linear join handles. The two-closure
+  `Pulse::scope(|| a, || b)` belongs to `@vesper-std/core`.
 
 The source-contract rules these programs exercise are described in
 [source contracts](source-contracts.md).

@@ -1,4 +1,5 @@
 use @vesper/codegen-control-emit::{
+    CTX_LIVE_MAP,
     CTX_RESULT,
     EXIT_FAILED,
     SessionParkEmit,
@@ -254,6 +255,7 @@ use @vesper/cranelift-native::api::{
 use @vesper/cranelift-native::clif_fork::{
     FORK_BEGIN_MARK,
     FORK_END_MARK,
+    FORK_LOCAL_MARK,
     FORK_MID_MARK,
     FORK_SERIAL_MARK,
 };
@@ -505,6 +507,7 @@ const INST_FORK_MARK: u64 = 165;
 const FORK_MARK_NONE: u64 = 0;
 const FORK_MARK_BEGIN: u64 = 1;
 const FORK_MARK_END: u64 = 3;
+const FORK_LOCAL_OPERAND: u64 = 2;
 // The words `fork_open` keeps for each fork being emitted: its scope, its
 // site and the number of handlers in scope where it began.
 const FORK_OPEN_WORDS: u64 = 3;
@@ -5089,18 +5092,19 @@ impl Body {
                 word = word >> BYTE_BITS;
             }
         }
-        // An x86_64 CPU function is called with the System V convention on
-        // every operating system.
+        let nargs = w.next();
+        // Register arguments of an x86_64 CPU leaf follow System V.
+        // A barrier takes no arguments and uses the target ABI, including
+        // the caller's shadow space on Win64.
         let sig = sig_new(
             inout m,
-            if cpu_x86_64 {
+            if cpu_x86_64 && nargs != 0 {
                 call_conv_system_v()
             } else {
                 call_conv_default()
             },
         );
         let mut pointer = Value { id: invalid() };
-        let nargs = w.next();
         // Where an Apple target's zero words go among the arguments, and how
         // many (`FOREIGN_PARAM_VARIADIC_FIRST`).
         let mut pad_at: u64 = 0;
@@ -6629,6 +6633,27 @@ impl Body {
         (em, buf_ptr)
     }
 
+    // A descriptor on the same fixed-address stack as the continuation
+    // remains valid until resume. Empty sites clear the previous pointer.
+    fn emit_park_map(in self, inout b.{raw}: Builder, in m: Module, inout w: Words) {
+        let count = w.next();
+        let base = if count == 0 {
+            ins_iconst(inout b, module_pointer_type(in m), 0)
+        } else {
+            let bytes = (count +% 1) *% RECORD_WORD_BYTES;
+            let data = self.storage(inout b, in m, bytes);
+            let length = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
+            ins_store(inout b, PLAIN, length, data, 0);
+            for k in 0..count {
+                let value = ins_iconst(inout b, ty_i64(), wrapping_i64(w.next()));
+                let offset = wrapping_i32((k +% 1) *% RECORD_WORD_BYTES);
+                ins_store(inout b, PLAIN, value, data, offset);
+            }
+            data
+        };
+        ins_store(inout b, PLAIN, base, self.session.ctx, CTX_LIVE_MAP);
+    }
+
     fn emit_session_park(
         in self,
         inout b.{raw}: Builder,
@@ -6658,6 +6683,7 @@ impl Body {
             return Value { id: invalid() };
         }
         let ptr = module_pointer_type(in m);
+        self.emit_park_map(inout b, in m, inout w);
         let r#out = self.storage(inout b, in m, result_size);
         let (em, buf_ptr) = self.park_request(
             inout b,
@@ -9985,7 +10011,12 @@ impl Body {
                 self.fork_open.push(scope);
                 self.fork_open.push(self.fork_sites);
                 self.fork_open.push(self.hexit.len());
-                self.fork_mark(inout b, inout m, FORK_BEGIN_MARK, self.fork_sites);
+                let begin = if at64(in ops.as_slice(), FORK_LOCAL_OPERAND) != 0 {
+                    FORK_LOCAL_MARK
+                } else {
+                    FORK_BEGIN_MARK
+                };
+                self.fork_mark(inout b, inout m, begin, self.fork_sites);
             } else if open >= FORK_OPEN_WORDS
                 && at64(in self.fork_open.as_slice(), open -% FORK_OPEN_WORDS) == scope
             {
@@ -10846,7 +10877,19 @@ impl Body {
                     self.closure_homes.push(k);
                     self.closure_homes.push(widen_u64(at32(in self.addresses, local)));
                 } else {
-                    let word = self.use_local(inout b, raw);
+                    // The word of a product is its address. Snapshot
+                    // its bytes, so a later mutation of the source
+                    // cannot change a child that captures it by value.
+                    let local = widen_u64(wrapping_u32(raw));
+                    let size = raw >> LENT_LOCAL_SHIFT;
+                    let source = self.use_local(inout b, local);
+                    let word = if size == 0 {
+                        source
+                    } else {
+                        let copy = self.storage(inout b, in m, size);
+                        copy_bytes(inout b, source, copy, size);
+                        copy
+                    };
                     let ty = value_type(inout b, word);
                     let var = declare_var(inout b, ty);
                     def_var(inout b, var, word);
@@ -13304,6 +13347,7 @@ impl Body {
         for k in 0..names.len() {
             let slot = at64(in slots.as_slice(), k);
             let src = self.use_slot(inout b, slot);
+            self.tag_note_use(at32(in self.svar, slot), src);
             let size = at64(in self.scapture_size.as_slice(), slot);
             let v = if size == 0 {
                 src
@@ -13315,6 +13359,7 @@ impl Body {
             let ty = value_type(inout b, v);
             let var = declare_var(inout b, ty);
             def_var(inout b, var, v);
+            self.tag_note_def(var.id, v);
             out_names.push(at64(in names.as_slice(), k));
             out_slots.push(self.new_slot(var.id, size, invalid(), false));
         }
@@ -14185,10 +14230,25 @@ impl Body {
         let count = w.next();
         let lane = w.next();
         let callee = self.callee;
+        let known = self.tag_record(callee);
         let join = create_block(inout b);
         let joined = append_block_param(inout b, join, lane_type(lane));
         for _ in 0..count {
             let site = w.arg(w.at +% 1);
+            // An operation clause is expanded separately at each perform.
+            // A later perform may supply a literal that has no record yet.
+            // A known tag selects exactly one arm, so do not try to read
+            // other arms' captures, which need not exist on this path.
+            if known != 0 && at64(in self.closures.as_slice(), known -% 1) != site {
+                let _ = w.next(); // call slot
+                let _ = w.next(); // literal
+                let captured = w.next();
+                let nargs = w.next();
+                w.at = w.at +% captured +% nargs;
+                let words = w.next();
+                w.at = w.at +% words;
+                continue;
+            }
             let chosen = self.made_at(inout b, site, callee);
             if is_invalid(chosen) {
                 return chosen;
@@ -14246,7 +14306,12 @@ impl Body {
         if returned != 0 && self.join_tag == 0 {
             self.join_tag = returned;
         }
-        ins_jump(inout b, Block { id: self.join }, in self.call_args.as_slice());
+        let target = if self.join == invalid() {
+            self.session.join
+        } else {
+            Block { id: self.join }
+        };
+        ins_jump(inout b, target, in self.call_args.as_slice());
     }
 
     // A nested graph (`shared_control`, #2657) whose words start at `w`:
@@ -15092,7 +15157,9 @@ impl Body {
         let cont_name = at64(in self.hop_words.as_slice(), p +% OP_CONT);
         let state_name = at64(in self.hop_words.as_slice(), p +% OP_STATE);
         let nparams = at64(in self.hop_words.as_slice(), p +% OP_PARAMS);
-        if nparams != ops.len() {
+        // A zero-length clause was omitted because no callback can
+        // reach it. Refuse a plan that nevertheless performs it.
+        if nparams != ops.len() || w.arg(clause) == 0 {
             return bad;
         }
         let a = at64(in self.hcap_a.as_slice(), depth);
@@ -15116,11 +15183,12 @@ impl Body {
         swap(inout slots, inout self.sslots);
         for k in 0..nparams {
             let arg = self.value(at64(in ops.as_slice(), k));
-            self.bind_name(
-                inout b,
-                at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k),
-                arg,
-            );
+            let name = at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k);
+            if name != NO_LOCAL && self.tag_record(arg.id) != 0 {
+                self.bind_param(inout b, name, arg);
+            } else {
+                self.bind_name(inout b, name, arg);
+            }
         }
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();
@@ -15561,7 +15629,7 @@ impl Body {
             } else {
                 self.value(i)
             };
-            if self.join != invalid() {
+            if self.join != invalid() || self.session.active {
                 self.return_to_join(inout b, v);
                 return true;
             }
@@ -15580,7 +15648,7 @@ impl Body {
             ops.push(i);
             self.read_operands(inout b, in ops);
             self.drop_exit(inout b, inout m);
-            if self.session.active && self.join != invalid() {
+            if self.session.active {
                 let from = if code == TERM_RETURN_NEVER {
                     self.zeroed(inout b, in m, size)
                 } else {
@@ -15878,11 +15946,10 @@ fn new_body(
         pre_views: ChunkSeq::new[u64](),
         pending_pre: ChunkSeq::new[u64](),
         header_words: ChunkSeq::new[u64](),
-        join: if session.active {
-            session.join.id
-        } else {
-            invalid()
-        },
+        // A session's completion block is only a return target. Its
+        // outermost graph still owns the function's locals, storage
+        // and drop slots. Only an inlined graph has a nested join.
+        join: invalid(),
         cur_loc: NO_LOCATION,
         realtime: false,
         svar: ChunkSeq::new[u32](),

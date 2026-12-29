@@ -1736,6 +1736,15 @@ fn retry_sync_cancels(in d: IocpDriver) -> bool eff [Ffi[PulseSys]] {
 // Collect what finished. `wait` blocks until at least one request completes,
 // unless the driver owns nothing.
 pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[PulseSys]] {
+    iocp_driver_collect(inout d, wait, false)
+}
+
+// A scheduler may request one bounded wait. An intermediate socket
+// packet or a timeout then returns control with the request still live.
+const PARK_MS: u32 = 50;
+
+pub fn iocp_driver_collect(inout d: IocpDriver, wait: bool, bounded: bool) -> IocpPoll
+    eff [Ffi[PulseSys]] {
     let mut completions: ChunkSeq[IoCompletion] = ChunkSeq::new[IoCompletion]();
     let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut error: u32 = 0;
@@ -1744,7 +1753,12 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
             break;
         }
         let retrying = retry_sync_cancels(in d);
-        let timeout = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
+        let policy = wrapping_u32(iocp_poll_timeout_ms(wait, retrying));
+        let timeout = if bounded && policy > PARK_MS {
+            PARK_MS
+        } else {
+            policy
+        };
         let mut count: u32 = 0;
         let (rc, port_error) = bool_outcome(get_queued_completion_status_ex(
             d.port,
@@ -1756,7 +1770,7 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
         ));
         if rc == 0 {
             if port_error == WAIT_TIMEOUT {
-                if wait {
+                if wait && !bounded {
                     continue;
                 }
                 break;
@@ -1764,27 +1778,20 @@ pub fn iocp_driver_poll(inout d: IocpDriver, wait: bool) -> IocpPoll eff [Ffi[Pu
             error = port_error;
             break;
         }
-        // Each packet's completion key, then its block.
-        let mut packets: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        // The port owns this batch until the next dequeue. Completing a
+        // request can post a new packet but cannot overwrite this batch.
         for i in 0..widen_u64(count) {
-            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_KEY));
-            packets.push(read_word(d.events +% i *% ENTRY_BYTES +% ENTRY_OVERLAPPED));
-        }
-        for i in 0..widen_u64(count) {
-            let failure = complete(
-                inout d,
-                packets.try_get(i *% 2).unwrap_or(0),
-                packets.try_get(i *% 2 +% 1).unwrap_or(0),
-                inout completions,
-                inout data,
-            );
+            let entry = d.events +% i *% ENTRY_BYTES;
+            let key = read_word(entry +% ENTRY_KEY);
+            let block = read_word(entry +% ENTRY_OVERLAPPED);
+            let failure = complete(inout d, key, block, inout completions, inout data);
             if error == 0 {
                 error = failure;
             }
         }
         let after = iocp_poll_after_batch(error != 0, completions.is_empty(), wait);
         // Only re-armed socket polls were dequeued: keep waiting.
-        if after != POLL_CONTINUE {
+        if bounded || after != POLL_CONTINUE {
             break;
         }
     }

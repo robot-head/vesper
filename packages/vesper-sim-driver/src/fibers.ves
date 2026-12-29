@@ -1,11 +1,12 @@
-// `vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare]
+// `vesper test --sim FILE|DIR [--entry NAME] [--seed N] [--workers N] [--compare]
 // [--replay ID,ID,...] [--max-depth N] [--max-executions N] [--fuel N]`
-// runs the entries of a checked source file as source fibers on the step
+// runs the entries of a checked file or package as source fibers on the step
 // machine of machine.ves, explored by DPOR and, with `--compare`, by exhaustive
 // enumeration (the search of @vesper/crucible, driven the way `explore` of
 // crates/vesper-crucible/src/dpor.rs drives it), run by seeded workers, or
 // replayed from a printed schedule.
-use @vesper/tool-kit::{take_vector, return_vector};
+use @vesper-std/fs::is_dir_path;
+use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset};
 use @vesper/crucible::{
     Rng,
     Search,
@@ -23,7 +24,7 @@ use @vesper/crucible::{
 };
 use @vesper/json-doc::json::{Doc, failed, parse};
 use @vesper/json-doc::raw::{NONE, entries, entry_key, field, put_str_of, root};
-use @vesper/sim-host::sim_host_new;
+use @vesper/sim-host::{fiber_host_new, release_fiber_table};
 use @vesper/simpulse::{
     workers_inject,
     workers_new,
@@ -33,7 +34,7 @@ use @vesper/simpulse::{
     workers_spawn,
     workers_wake,
 };
-use @vesper/tool-kit::{EXIT_OK, byte_at, print, push_decimal, same};
+use @vesper/tool-kit::{EXIT_OK, byte_at, print, push_decimal, return_vector, same, take_vector};
 use self::front::{NOT_YET, fail, load_program, read_text};
 use self::machine::{
     FOOTPRINT_CANCEL,
@@ -68,13 +69,16 @@ use self::machine::{
     run_finished,
     run_new,
     run_nexts,
+    run_pinned,
     run_ready,
     run_steps,
     world_of,
 };
+use self::package::package_entries;
+use self::search::copy_frontier;
 use self::world::{SimWork, sim_work};
 
-const USAGE: Str = "usage: vesper test --sim FILE [--entry NAME] [--seed N] [--workers N] [--compare] [--replay ID,ID,...] [--max-depth N] [--max-executions N] [--fuel N]";
+const USAGE: Str = "usage: vesper test --sim FILE|DIR [--entry NAME] [--seed N] [--workers N] [--compare] [--replay ID,ID,...] [--max-depth N] [--max-executions N] [--fuel N]";
 const OPTION_SIM: Str = "--sim";
 const OPTION_HELP: Str = "--help";
 const OPTION_HELP_SHORT: Str = "-h";
@@ -775,6 +779,55 @@ struct Footprints {
     ids: ChunkSeq[u64],
 }
 
+// The native allocator already frees each Run and its evaluator frames.
+// In Stage 2 bound replay scratch by the size of the live search plus
+// the allocations of a batch, independently of the schedule count.
+const REPLAY_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+fn copy_footprints(in fps: Footprints) -> Footprints {
+    Footprints {
+        kinds: copy_seq[u64](in fps.kinds),
+        keys: copy_seq[u64](in fps.keys),
+        ids: copy_seq[u64](in fps.ids),
+    }
+}
+
+fn copy_outcomes(in found: Found) -> Found {
+    let mut kept = found_new();
+    kept.executions = found.executions;
+    for i in 0..found.keys.len() {
+        kept.keys.push(text_row(in found.keys.as_slice(), i));
+        kept.schedules.push(words_row(in found.schedules.as_slice(), i));
+    }
+    kept
+}
+
+// The two copies are disjoint. If the live search no longer fits below
+// the temporary copy, keep that copy and defer collection to a later batch.
+fn compact_search(
+    inout search: Search,
+    inout fps: Footprints,
+    inout found: Found,
+    base: u64,
+) -> u64 {
+    let top = stage2_heap_mark();
+    let pending = copy_frontier(in search);
+    let effects = copy_footprints(in fps);
+    let outcomes = copy_outcomes(in found);
+    let live = stage2_heap_mark() -% top;
+    if live < top -% base {
+        stage2_heap_reset(base);
+        search = copy_frontier(in pending);
+        fps = copy_footprints(in effects);
+        found = copy_outcomes(in outcomes);
+    } else {
+        search = pending;
+        fps = effects;
+        found = outcomes;
+    }
+    stage2_heap_mark() +% REPLAY_BATCH_BYTES +% live
+}
+
 fn footprint_id(
     inout search.{fp_c, fp_c_off, fp_r, fp_r_off, fp_spawn, fp_w, fp_w_off}: Search,
     inout fps: Footprints,
@@ -902,6 +955,9 @@ fn explore_with_buffers(
     };
     enabled.clear();
     nexts.clear();
+    let mut inputs = h.host.inputs.len();
+    let mut base = stage2_heap_mark();
+    let mut limit = base +% REPLAY_BATCH_BYTES;
     loop {
         // Re-execute the recorded prefix.
         let mut schedule = search_prefix(in search);
@@ -981,6 +1037,20 @@ fn explore_with_buffers(
         run_drop(inout z, inout h);
         if !search_backtrack(inout search) {
             return EXPLORED;
+        }
+        // A previously unseen named entry can extend the input cache in
+        // any prefix. Keep it, and establish a new base *after* its bytes.
+        if inputs != h.host.inputs.len() {
+            inputs = h.host.inputs.len();
+            base = stage2_heap_mark();
+            limit = base +% REPLAY_BATCH_BYTES;
+        } else if stage2_heap_mark() >= limit && h.host.machines.is_empty() {
+            limit = compact_search(inout search, inout fps, inout found, base);
+            release_fiber_table(inout h.host);
+            enabled = ChunkSeq::new[u64]();
+            nexts = ChunkSeq::new[u64]();
+            now_enabled = ChunkSeq::new[u64]();
+            key = ChunkSeq::new[u8]();
         }
     }
     EXPLORED
@@ -1106,8 +1176,8 @@ fn run_workers_with_buffers(
             if status == MACHINE_DECLINED {
                 return DECLINED_SEARCH;
             }
-            for _ in before..run_fibers(in z) {
-                let _ = workers_spawn(inout pool, pick.worker, false, true);
+            for child in before..run_fibers(in z) {
+                let _ = workers_spawn(inout pool, pick.worker, run_pinned(in z, child), true);
             }
             if run_ready(in z, task) {
                 let _ = workers_retire(inout pool, true);
@@ -1177,7 +1247,11 @@ fn test_entries(in facts: Doc) -> ChunkSeq[ChunkSeq[u8]] {
             names.push(sink name);
         }
     }
-    // An insertion sort by bytes.
+    sorted_names(in names)
+}
+
+// Both entry sources explore functions in byte order.
+fn sorted_names(in names: ChunkSeq[ChunkSeq[u8]]) -> ChunkSeq[ChunkSeq[u8]] {
     let n = names.len();
     let mut sorted: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
     for k in 0..n {
@@ -1226,30 +1300,49 @@ pub fn fibers_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
     if o.has_replay && (o.compare || o.has_workers) {
         return fail(in REPLAY_EXCLUSIVE.as_bytes());
     }
-    let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !read_text(in o.path.as_slice(), in "", MAX_SOURCE_BYTES, inout source, inout error) {
-        return fail(in error.as_slice());
-    }
-    let mut host = sim_host_new();
-    let mut facts_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !load_program(in source.as_slice(), true, inout host, inout facts_text, inout error) {
-        return fail(in error.as_slice());
-    }
-    let facts = parse(in facts_text.as_slice());
-    if failed(in facts) {
-        return fail(in NOT_YET.as_bytes());
-    }
-    let mut entry_names = test_entries(in facts);
-    if o.has_entry {
-        let mut only: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
-        only.push(copy_text(in o.entry.as_slice()));
-        entry_names = only;
-    } else if entry_names.is_empty() {
-        if field(in facts, root(in facts), TEST_BLOCKS_MEMBER) != NONE {
-            return fail(in NO_BLOCK_ENTRY.as_bytes());
+    let mut host = fiber_host_new();
+    let package = is_dir_path(in o.path.as_slice());
+    let mut facts = parse(in "null".as_bytes());
+    let entry_names = if package {
+        let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+        if !package_entries(
+            in o.path.as_slice(),
+            in o.entry.as_slice(),
+            in TEST_PREFIX,
+            in MAIN_ENTRY,
+            o.fuel,
+            inout host,
+            inout names,
+            inout error,
+        ) {
+            return fail(in error.as_slice());
         }
-        entry_names.push(copy_text(in MAIN_ENTRY.as_bytes()));
-    }
+        sorted_names(in names)
+    } else {
+        let mut source = ChunkSeq::new[u8]();
+        if !read_text(in o.path.as_slice(), in "", MAX_SOURCE_BYTES, inout source, inout error) {
+            return fail(in error.as_slice());
+        }
+        let mut facts_text = ChunkSeq::new[u8]();
+        if !load_program(in source.as_slice(), true, inout host, inout facts_text, inout error) {
+            return fail(in error.as_slice());
+        }
+        facts = parse(in facts_text.as_slice());
+        if failed(in facts) {
+            return fail(in NOT_YET.as_bytes());
+        }
+        let mut names = test_entries(in facts);
+        if o.has_entry {
+            names.clear();
+            names.push(copy_text(in o.entry.as_slice()));
+        } else if names.is_empty() {
+            if field(in facts, root(in facts), TEST_BLOCKS_MEMBER) != NONE {
+                return fail(in NO_BLOCK_ENTRY.as_bytes());
+            }
+            names.push(copy_text(in MAIN_ENTRY.as_bytes()));
+        }
+        names
+    };
     if o.has_replay && entry_names.len() != 1 {
         return fail(in REPLAY_NEEDS_ENTRY.as_bytes());
     }
@@ -1257,7 +1350,7 @@ pub fn fibers_command(in args: ChunkSeq[ChunkSeq[u8]]) -> u64 eff [Ffi[StdFs]] {
     for e in 0..entry_names.len() {
         let name = text_row(in entry_names.as_slice(), e);
         let mut why: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        if !check_entry(in facts, in name.as_slice(), 0, inout why) {
+        if !package && !check_entry(in facts, in name.as_slice(), 0, inout why) {
             return fail(in why.as_slice());
         }
         let status = run_entry(inout h, in facts, in o, in name.as_slice(), inout error);

@@ -703,10 +703,8 @@ pub fn inline_fail_row(
         && !any_param_contains_function(inout types, in world, in func.params.as_slice())
 }
 
-// `inline_function_param`: a function with a row of foreign effects, `Fail`
-// instances and verified capabilities only (or an empty one) that takes a
-// function value, which the
-// Rust walk expands in its caller with the parameter bound to a tag (#5717).
+// A function that takes a callback expands in its caller with the parameter
+// bound to a tag. The caller supplies any ordinary lexical handlers.
 // The row may end in a row variable when a parameter is a function: what that
 // row stands for is what the argument does, and the expanded body does it
 // under the caller's handlers.
@@ -730,6 +728,9 @@ pub fn inline_function_param(
         || (!returns_function && contains_function(inout types, in world, func.result))
     {
         return false;
+    }
+    if takes_function && row.tail != 0 && inline_handler_heads(in types, in names, syms, func.row) {
+        return true;
     }
     for i in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), i));
@@ -759,10 +760,14 @@ const REGION_NAME: Str = "Region";
 // A foreign library's `Ffi[Lib]` beside them needs none: its operations are
 // direct calls wherever the body is expanded.
 pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects: u32) -> bool {
+    types.row(effects).tail == 0 && inline_handler_heads(in types, in names, syms, effects)
+}
+
+// A higher-order call can forward the callback's row variable and perform
+// named operations of its own. The latter follow the same handler rules as
+// a closed row. Both the call walk and the scalar planner use this test.
+pub fn inline_handler_heads(in types: Types, in names: Names, syms: Syms, effects: u32) -> bool {
     let row = types.row(effects);
-    if row.tail != 0 {
-        return false;
-    }
     let mut handled = false;
     for i in 0..w(row.n) {
         let effect = types.effect_at(add(w(row.a), i));
@@ -772,9 +777,18 @@ pub fn handler_inline_row(in types: Types, in names: Names, syms: Syms, effects:
         if passed && effect.label == 0 {
             continue;
         }
+        // A lexical capability may carry one named instance (Scope[T],
+        // Channel[T], ...). Inline with the same shape the handler table
+        // can distinguish. Open rows still need a callback above.
         let region = effect.label != 0 && names.spells(effect.name, in REGION_NAME.as_bytes());
-        if passed || region || effect.n != 0 || syms.is_capability(effect.name) {
+        if passed || region || effect.n > 1 || syms.is_capability(effect.name) {
             return false;
+        }
+        if effect.n == 1 {
+            let arg = types.node(types.effect_arg(effect, 0));
+            if arg.kind != TyKind::Named || arg.n != 0 {
+                return false;
+            }
         }
         handled = true;
     }

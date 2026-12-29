@@ -39,7 +39,6 @@ use @vesper/cranelift-native::api::{
     ins_ineg,
     ins_insertlane,
     ins_ireduce,
-    ins_ishl,
     ins_ishl_imm,
     ins_istore8,
     ins_isub,
@@ -107,7 +106,6 @@ pub const BYTE_CHECK_MAKE_LOWER: u64 = 18;
 
 const LANES: i64 = 16;
 const SUM_BLOCK_STEPS: i64 = 256;
-const PAGE: i64 = 4096;
 
 fn little() -> u32 { mem_little_endian() }
 
@@ -133,10 +131,6 @@ pub fn byte_scans_vectorized(in m: Module, optimize: bool) -> bool {
     }
     let arch = isa_triple_arch(in m);
     arch == arch_x86_64() || arch == arch_aarch64()
-}
-
-fn short_scans(in m: Module, optimize: bool) -> bool {
-    byte_scans_vectorized(in m, optimize) && seq_has_libc(in m)
 }
 
 fn seq_fits(inout b.{raw}: Builder, len: Value, at: Value, n: Value) -> Value {
@@ -292,25 +286,16 @@ fn vector_end(inout b.{raw}: Builder, len: Value) -> Value {
     ins_band_imm(inout b, len, -LANES)
 }
 
-fn short_load_safe1(inout b.{raw}: Builder, p: Value, len: Value) -> Value {
-    let safe = ins_icmp_imm(inout b, cc_ne(), len, 0);
-    let offset = ins_band_imm(inout b, p, PAGE - 1);
-    let inside = ins_icmp_imm(inout b, cc_ule(), offset, PAGE - LANES);
-    ins_band(inout b, safe, inside)
-}
-
-fn short_load_safe2(inout b.{raw}: Builder, p: Value, q: Value, len: Value) -> Value {
-    let s1 = short_load_safe1(inout b, p, len);
-    let offset = ins_band_imm(inout b, q, PAGE - 1);
-    let inside = ins_icmp_imm(inout b, cc_ule(), offset, PAGE - LANES);
-    ins_band(inout b, s1, inside)
-}
-
-fn short_mask(inout b.{raw}: Builder, len: Value) -> Value {
-    let l32 = ins_ireduce(inout b, ty_i32(), len);
-    let one = ins_iconst(inout b, ty_i32(), 1);
-    let bit = ins_ishl(inout b, one, l32);
-    ins_iadd_imm(inout b, bit, -1)
+// A short slice can end at a sibling's disjoint write. Masking the
+// result of a full vector load would still read that sibling's bytes.
+// Use the scalar tail until a whole vector fits inside the borrow.
+fn start_vector(inout b.{raw}: Builder, len: Value, scalar: Block, start: Value) {
+    let vector = create_block(inout b);
+    let enough = ins_icmp_imm(inout b, cc_uge(), len, LANES);
+    let eargs = empty_args();
+    let sargs = vals1(start);
+    ins_brif(inout b, enough, vector, in eargs.as_slice(), scalar, in sargs.as_slice());
+    switch_to_block(inout b, vector);
 }
 
 fn loop_invariants(
@@ -545,14 +530,12 @@ fn sum_be16_vector(inout b.{raw}: Builder, in m: Module, p: Value, len: Value) -
 
 fn bytes_eq(
     inout b.{raw}: Builder,
-    in m: Module,
     p: Value,
     q: Value,
     len: Value,
     len2: Value,
     simd: bool,
     fold: bool,
-    optimize: bool,
 ) -> Value {
     let z = zero(inout b);
     let scalar = create_block(inout b);
@@ -573,36 +556,7 @@ fn bytes_eq(
         let body = create_block(inout b);
         append_block_param(inout b, head, ty_i64());
         append_block_param(inout b, body, ty_i64());
-        if short_scans(in m, optimize) {
-            let short = create_block(inout b);
-            let long = create_block(inout b);
-            let under = ins_icmp_imm(inout b, cc_ult(), len, LANES);
-            ins_brif0(inout b, under, short, long);
-
-            switch_to_block(inout b, short);
-            let safe = short_load_safe2(inout b, p, q, len);
-            let vector = create_block(inout b);
-            let zargs = vals1(z);
-            ins_brif(inout b, safe, vector, in eargs.as_slice(), scalar, in zargs.as_slice());
-
-            switch_to_block(inout b, vector);
-            let mut a = ins_load(inout b, ty_i8x16(), little(), p, 0);
-            let mut bv = ins_load(inout b, ty_i8x16(), little(), q, 0);
-            if fold {
-                let (ca, cs, cb) = lower_constants(inout b);
-                a = lower_vector(inout b, ca, cs, cb, a);
-                bv = lower_vector(inout b, ca, cs, cb, bv);
-            }
-            let same = ins_icmp(inout b, cc_eq(), a, bv);
-            let bits = ins_vhigh_bits(inout b, ty_i32(), same);
-            let mask = short_mask(inout b, len);
-            let bits = ins_band(inout b, bits, mask);
-            let all = ins_icmp(inout b, cc_eq(), bits, mask);
-            let all = ins_uextend(inout b, ty_i64(), all);
-            let aargs = vals1(all);
-            ins_jump(inout b, done, in aargs.as_slice());
-            switch_to_block(inout b, long);
-        }
+        start_vector(inout b, len, scalar, z);
         let end = vector_end(inout b, len);
         let mut inv = ChunkSeq::new[Value]();
         inv.push(end);
@@ -699,13 +653,11 @@ fn three_way(inout b.{raw}: Builder, a: Value, bv: Value) -> Value {
 
 fn bytes_cmp(
     inout b.{raw}: Builder,
-    in m: Module,
     p: Value,
     q: Value,
     len: Value,
     len2: Value,
     simd: bool,
-    optimize: bool,
 ) -> Value {
     let z = zero(inout b);
     let scalar = create_block(inout b);
@@ -724,32 +676,7 @@ fn bytes_cmp(
         let body = create_block(inout b);
         append_block_param(inout b, head, ty_i64());
         append_block_param(inout b, body, ty_i64());
-        if short_scans(in m, optimize) {
-            let short = create_block(inout b);
-            let long = create_block(inout b);
-            let under = ins_icmp_imm(inout b, cc_ult(), n, LANES);
-            ins_brif0(inout b, under, short, long);
-
-            switch_to_block(inout b, short);
-            let safe = short_load_safe2(inout b, p, q, n);
-            let vector = create_block(inout b);
-            let zargs = vals1(z);
-            let eargs = empty_args();
-            ins_brif(inout b, safe, vector, in eargs.as_slice(), scalar, in zargs.as_slice());
-
-            switch_to_block(inout b, vector);
-            let a = ins_load(inout b, ty_i8x16(), little(), p, 0);
-            let bv = ins_load(inout b, ty_i8x16(), little(), q, 0);
-            let same = ins_icmp(inout b, cc_eq(), a, bv);
-            let bits = ins_vhigh_bits(inout b, ty_i32(), same);
-            let mask = short_mask(inout b, n);
-            let ones = ins_bnot(inout b, bits);
-            let diff = ins_band(inout b, ones, mask);
-            let none = ins_icmp_imm(inout b, cc_eq(), diff, 0);
-            let largs = vals2(z, diff);
-            ins_brif(inout b, none, tail, in eargs.as_slice(), lane, in largs.as_slice());
-            switch_to_block(inout b, long);
-        }
+        start_vector(inout b, n, scalar, z);
         let end = vector_end(inout b, n);
         let mut inv = ChunkSeq::new[Value]();
         inv.push(end);
@@ -929,12 +856,10 @@ fn needle_vector(
 fn find_first(
     inout bits: ChunkSeq[u8],
     inout b.{raw}: Builder,
-    in m: Module,
     p: Value,
     len: Value,
     n: Needle,
     simd: bool,
-    optimize: bool,
 ) -> (Value, Value) {
     let z = zero(inout b);
     let scalar = create_block(inout b);
@@ -953,36 +878,7 @@ fn find_first(
         let hit = create_block(inout b);
         append_block_param(inout b, head, ty_i64());
         append_block_param(inout b, body, ty_i64());
-        if short_scans(in m, optimize) {
-            let short = create_block(inout b);
-            let short_hit = create_block(inout b);
-            let long = create_block(inout b);
-            let under = ins_icmp_imm(inout b, cc_ult(), len, LANES);
-            ins_brif0(inout b, under, short, long);
-
-            switch_to_block(inout b, short);
-            let safe = short_load_safe1(inout b, p, len);
-            let vector = create_block(inout b);
-            let zargs = vals1(z);
-            ins_brif(inout b, safe, vector, in eargs.as_slice(), scalar, in zargs.as_slice());
-
-            switch_to_block(inout b, vector);
-            let v = ins_load(inout b, ty_i8x16(), little(), p, 0);
-            let splat = needle_splat(inout b, inout bits, n);
-            let found = needle_vector(inout b, n.kind, in splat.as_slice(), 0, v);
-            let bits = ins_vhigh_bits(inout b, ty_i32(), found);
-            let mask = short_mask(inout b, len);
-            let bits = ins_band(inout b, bits, mask);
-            let miss_args = vals2(no, z);
-            ins_brif(inout b, bits, short_hit, in eargs.as_slice(), done, in miss_args.as_slice());
-
-            switch_to_block(inout b, short_hit);
-            let first = ins_ctz(inout b, bits);
-            let first = ins_uextend(inout b, ty_i64(), first);
-            let hit_args = vals2(yes, first);
-            ins_jump(inout b, done, in hit_args.as_slice());
-            switch_to_block(inout b, long);
-        }
+        start_vector(inout b, len, scalar, z);
         let end = vector_end(inout b, len);
         let splat = needle_splat(inout b, inout bits, n);
         let mut inv = ChunkSeq::new[Value]();
@@ -1311,9 +1207,9 @@ pub fn compare_bytes(
 ) -> Value {
     let simd = byte_scans_vectorized(in m, optimize);
     if order {
-        return bytes_cmp(inout b, in m, p, q, len, len2, simd, optimize);
+        return bytes_cmp(inout b, p, q, len, len2, simd);
     }
-    bytes_eq(inout b, in m, p, q, len, len2, simd, fold, optimize)
+    bytes_eq(inout b, p, q, len, len2, simd, fold)
 }
 
 // `Needle`'s kinds `find_bytes` builds: one byte, or either of two.
@@ -1346,7 +1242,7 @@ pub fn find_bytes(
     } else {
         Needle { kind: NEEDLE_ONE, a: b0, b: z, c: z }
     };
-    find_first(inout bits, inout b, in m, p, len, n, simd, optimize)
+    find_first(inout bits, inout b, p, len, n, simd)
 }
 
 // `find_not_in` (`SeqOp::FindNotIn`): the first byte whose class bit is
@@ -1371,6 +1267,6 @@ pub fn find_not_in_bytes(
         find_not_in_runs(inout b, p, len, lo, hi, high)
     } else {
         let n = Needle { kind: NEEDLE_NOT_IN, a: lo, b: hi, c: high };
-        find_first(inout bits, inout b, in m, p, len, n, simd, optimize)
+        find_first(inout bits, inout b, p, len, n, simd)
     }
 }

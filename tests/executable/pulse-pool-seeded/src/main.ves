@@ -5,6 +5,7 @@
 
 use @vesper/pulse::{FiberId, PoolConfig, TraceEntry, TraceEvent, default_pool_config};
 use @vesper/pulse-pool::{
+    POOL_UNKNOWN_FIBER,
     Pool,
     PoolContinuation,
     PoolDriverChoice,
@@ -21,10 +22,12 @@ use @vesper/pulse-pool::{
     pool_cancel,
     pool_close_open,
     pool_destroy,
+    pool_dispose,
     pool_hold_open,
     pool_new,
     pool_seeded,
     pool_seeded_end,
+    pool_seeded_now_ns,
     pool_seeded_settle,
     pool_seeded_turn,
     pool_spawn,
@@ -59,6 +62,10 @@ const EXIT_SLAB_REUSE: u64 = 3;
 // unbatched return exercise both paths back to the injector.
 const BURST: u64 = 513;
 const FULL_BATCHES: u64 = BURST - 1;
+const EXIT_TIMERS: u64 = 4;
+const DAY_NS: u64 = 86_400_000_000_000;
+const SHORT_NS: u64 = 7;
+const TIMER_WORKERS: u64 = 3;
 
 fn fiber_of(tag: u64, yields: u64) -> PoolContinuation {
     PoolContinuation { w0: tag, w1: yields, w2: 0, w3: 0, w4: 0, w5: KIND_FIBER, w6: 0, w7: 0 }
@@ -216,6 +223,8 @@ fn event_letter(event: TraceEvent) -> Str {
         TraceEvent::TraceYield => "Y",
         TraceEvent::TraceIo => "I",
         TraceEvent::TraceCancelled => "C",
+        TraceEvent::TraceTimer => "T",
+        TraceEvent::TraceJoin => "J",
     }
 }
 
@@ -228,6 +237,7 @@ fn section(inout buf: ChunkSeq[u8], in name: Str, numbered: Option[u64], sink re
     }
     match report.outcome {
         PoolOutcome::PoolRan => text(inout buf, in " ran"),
+        PoolOutcome::PoolDeadlocked => text(inout buf, in " deadlocked"),
         PoolOutcome::PoolSetupFailed => text(inout buf, in " setup"),
         PoolOutcome::PoolDriverFailed => {
             text(inout buf, in " driver ");
@@ -344,7 +354,7 @@ fn finish(
 ) eff [Ffi[PoolSys], Ffi[PulseSys]] {
     let report = run(pool, in choices);
     section(inout buf, in name, numbered, sink report);
-    let _ = pool_destroy(pool);
+    let _ = pool_dispose(pool);
 }
 
 fn seeded(inout buf: ChunkSeq[u8], in name: Str, config: PoolConfig, fibers: u64) -> bool
@@ -566,8 +576,196 @@ fn record_reuse(pool: Pool) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
     })
 }
 
+// Three pinned workers park at time zero. Cancellation while sleeping
+// marks every wake without changing the deadline or its order.
+fn timers(seed: u64) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let Result::Ok(pool) = pool_new(config_of(TIMER_WORKERS, seed, true, true)) else {
+        return false;
+    };
+    let choices = loop_drivers(TIMER_WORKERS, 1, false);
+    let spawner = pool_spawner(pool);
+    for worker in 0..TIMER_WORKERS {
+        let delay = if worker == 0 { DAY_NS } else { SHORT_NS };
+        let _ = pool_spawn_pinned(spawner, worker, in fiber_of(worker, delay));
+    }
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    let mut starts = 0u64;
+    let mut wakes = 0u64;
+    let mut ok = true;
+    loop {
+        let PoolTurn::PoolResume(turn) = pool_seeded_turn(inout s) else {
+            break;
+        };
+        let now = pool_seeded_now_ns(in s);
+        ok = ok && turn.spawner.worker == turn.fiber.w0 +% 1;
+        let task = turn.task;
+        let delay = turn.fiber.w1;
+        let step = match turn.event {
+            PoolEvent::PoolStarted => {
+                starts = starts +% 1;
+                ok = ok && now == 0 && !turn.cancelled;
+                if starts == TIMER_WORKERS {
+                    pool_cancel(spawner);
+                }
+                PoolStep::PoolSleep(delay, turn.fiber)
+            }
+            PoolEvent::PoolTimer => {
+                wakes = wakes +% 1;
+                ok = ok
+                    && now == delay
+                    && turn.cancelled
+                    && (now == DAY_NS) == (wakes == TIMER_WORKERS);
+                PoolStep::PoolComplete(bytes1(wrapping_u8(turn.fiber.w0)))
+            }
+            _ => PoolStep::PoolFail(bytes1(0)),
+        };
+        pool_seeded_settle(inout s, task, sink step);
+    }
+    let report = pool_seeded_end(inout s);
+    let _ = pool_dispose(pool);
+    ok
+        && starts == TIMER_WORKERS
+        && wakes == TIMER_WORKERS
+        && report.completed.len() == TIMER_WORKERS
+        && report.failures.is_empty()
+        && report.stranded.is_empty()
+        && report.abandoned == 0
+}
+
+const JOIN_WORKERS: u64 = 2;
+const EXIT_JOINS: u64 = 5;
+
+copy enum JoinCase {
+    Early,
+    Late,
+    ForgottenResult,
+    Interrupted,
+    Cyclic,
+    MissingTarget,
+}
+
+// Both fibers are pinned. The seed selects the first to run. A waiter
+// wakes on its own worker even if the other worker retires the target.
+fn joins(seed: u64, scenario: JoinCase) -> bool eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    let mut config = config_of(JOIN_WORKERS, seed, true, true);
+    config.keep_results = scenario != JoinCase::ForgottenResult;
+    let Result::Ok(pool) = pool_new(config) else {
+        return false;
+    };
+    let spawner = pool_spawner(pool);
+    let interrupt = scenario == JoinCase::Interrupted;
+    if interrupt {
+        pool_hold_open(pool);
+    }
+    let Result::Ok(a) = pool_spawn_pinned(spawner, 0, in fiber_of(0, 0)) else {
+        let _ = pool_dispose(pool);
+        return false;
+    };
+    let Result::Ok(b) = pool_spawn_pinned(spawner, 1, in fiber_of(1, 0)) else {
+        let _ = pool_dispose(pool);
+        return false;
+    };
+    let choices = loop_drivers(JOIN_WORKERS, 1, false);
+    let mut s = pool_seeded(pool, in choices.as_slice());
+    let mut started: u64 = 0;
+    let mut joined: u64 = 0;
+    let mut ok = true;
+    loop {
+        let PoolTurn::PoolResume(turn) = pool_seeded_turn(inout s) else {
+            break;
+        };
+        let task = turn.task;
+        let other = if turn.id.bits == a.bits { b } else { a };
+        ok = ok && turn.spawner.worker == turn.fiber.w0 +% 1;
+        let step = match turn.event {
+            PoolEvent::PoolStarted => {
+                started = started +% 1;
+                if interrupt || scenario == JoinCase::Cyclic {
+                    PoolStep::PoolJoin(other, turn.fiber)
+                } else if scenario == JoinCase::MissingTarget {
+                    PoolStep::PoolJoin(FiberId { bits: 0 }, turn.fiber)
+                } else if (started == 1) != (scenario == JoinCase::Late) {
+                    PoolStep::PoolJoin(other, turn.fiber)
+                } else {
+                    PoolStep::PoolComplete(bytes1(42))
+                }
+            }
+            PoolEvent::PoolJoined(target) => {
+                joined = joined +% 1;
+                if scenario == JoinCase::MissingTarget {
+                    ok = ok && target.bits == 0 && !turn.ok && turn.errno == POOL_UNKNOWN_FIBER;
+                } else {
+                    ok = ok
+                        && started == JOIN_WORKERS
+                        && target.bits == other.bits
+                        && turn.cancelled == interrupt
+                        && turn.ok != interrupt;
+                }
+                PoolStep::PoolComplete(bytes1(43))
+            }
+            _ => PoolStep::PoolFail(bytes1(0)),
+        };
+        pool_seeded_settle(inout s, task, sink step);
+        if started == JOIN_WORKERS && joined == 0 && interrupt {
+            pool_cancel(spawner);
+            pool_close_open(pool);
+        }
+    }
+    let report = pool_seeded_end(inout s);
+    let _ = pool_dispose(pool);
+    if !ok || started != JOIN_WORKERS || report.abandoned != 0 || !report.failures.is_empty() {
+        return false;
+    }
+    if scenario == JoinCase::Cyclic {
+        if report.outcome != PoolOutcome::PoolDeadlocked
+            || joined != 0
+            || report.stranded.len() != JOIN_WORKERS
+            || !report.completed.is_empty()
+        {
+            return false;
+        }
+        for i in 0..report.stranded.len() {
+            let Option::Some(blocked) = report.stranded.try_get(i) else {
+                return false;
+            };
+            let PoolEvent::PoolJoined(target) = blocked.event else {
+                return false;
+            };
+            let other = if blocked.id.bits == a.bits { b } else { a };
+            if target.bits != other.bits {
+                return false;
+            }
+        }
+        return true;
+    }
+    let expected = if interrupt || scenario == JoinCase::MissingTarget {
+        JOIN_WORKERS
+    } else {
+        1
+    };
+    let kept = if config.keep_results { JOIN_WORKERS } else { 0 };
+    report.outcome == PoolOutcome::PoolRan
+        && report.stranded.is_empty()
+        && joined == expected
+        && report.completed.len() == kept
+}
+
 /// 0 when the pool's seeded runs match the recording and its slots recycle.
 pub fn main() -> u64 eff [Ffi[PoolSys], Ffi[PulseSys]] {
+    for seed in 0..SEEDS_RETIRED {
+        if !timers(seed) {
+            return EXIT_TIMERS;
+        }
+        if !joins(seed, JoinCase::Early)
+            || !joins(seed, JoinCase::Late)
+            || !joins(seed, JoinCase::ForgottenResult)
+            || !joins(seed, JoinCase::MissingTarget)
+            || !joins(seed, JoinCase::Interrupted)
+            || !joins(seed, JoinCase::Cyclic)
+        {
+            return EXIT_JOINS;
+        }
+    }
     match pool_new(config_of(1, 1, false, false)) {
         Result::Ok(pool) => {
             if !record_reuse(pool) {

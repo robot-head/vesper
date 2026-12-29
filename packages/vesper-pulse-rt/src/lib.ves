@@ -17,39 +17,34 @@
 
 use @vesper-std/env::var_bytes;
 use @vesper-std/fs::{IoError, error_text, write_stderr, write_stdout};
-use @vesper/fiber-abi::{
-    Fibers,
-    KIND_EXITED,
-    KIND_FAULT,
-    NONE as ANY_DEPTH,
-    RESUME_ERROR,
-    RESUME_VALUE,
-    WORD_ARG0,
-    WORD_ARG1,
-    WORD_DATA_LEN,
-    WORD_EXIT_STATUS,
-    WORD_FIBER_ID,
-    WORD_OP,
-    WORD_RESULT,
-    fiber_begin,
-    fiber_data_read,
-    fiber_data_write,
-    fiber_destroy,
-    fiber_resume,
-    fiber_word,
-    fibers_close,
-    fibers_new,
-};
-use @vesper/fiber-abi::fibers::{evidence_free, evidence_new, fiber_create, fiber_last_error};
+use @vesper/fiber-abi::Fibers;
+use @vesper/fiber-abi::fibers::{evidence_free, evidence_numbered, fiber_create, fiber_last_error};
 use @vesper/fiber-stack::copy_out;
 use @vesper/pulse::{DriverKind, Preference, driver_kind_from_name};
-use @vesper/pulse-rt-host::{input_close, input_open, input_read};
+use @vesper/pulse-native::{
+    EXIT_CANCELLED,
+    KernelDriver,
+    NativeRuntime,
+    NoReaper,
+    kernel_driver,
+    kernel_driver_close,
+    runtime_close,
+    runtime_completed_data,
+    runtime_drain,
+    runtime_new,
+    runtime_record,
+    runtime_shutdown,
+    runtime_spawn,
+    runtime_spawn_fallible,
+};
+use @vesper/pulse-rt-host::{input_blocking, input_close, input_open, input_restore};
+use @vesper/pulse-scope::wait;
 use @vesper/pulse::select::{
+    AnyDriver,
     OpenFailure,
     SelectFailure,
     any_driver_close,
     io_error_text,
-    is_regular_file,
     select_open,
 };
 
@@ -659,11 +654,8 @@ fn skip_value(in input: Slice[u8], inout c.{at}: Cursor) -> Unit eff [Fail[Refus
         if !opened {
             // A value ended: close containers until one has another member.
             loop {
-                let top = match ignored.open.try_get(ignored.open.len() -% 1) {
-                    Option::Some(t) => t,
-                    Option::None => {
-                        return;
-                    }
+                let Option::Some(top) = ignored.open.try_get(ignored.open.len() -% 1) else {
+                    return;
                 };
                 let sep = peek(in input, inout c);
                 c.at = c.at +% 1;
@@ -1478,24 +1470,13 @@ pub fn session_finish(
 // Session runner
 // -------------------------------------------------------------------
 //
-// One session is one fiber of @vesper/fiber-abi, so no scheduler runs it: a
-// yield resumes at once, a read blocks on the input, an operation nobody
-// handles resumes with an error.
-
-/// Park operations the runner answers.
-const OP_YIELD: u64 = 2;
-const OP_READ: u64 = 3;
-/// The largest read a session may ask for.
-const MAX_READ: u64 = 4096;
-
-const EIO: u64 = 5;
-const EBADF: u64 = 9;
-const EFAULT: u64 = 14;
-const EINVAL: u64 = 22;
-const ENOSYS: u64 = 38;
-
-const STATUS_CANCELLED: u64 = 2;
-
+// A compiled entry is a scoped task. Its driver stays alive until the
+// original completions have been delivered or the driver has shut down.
+const NO_SOURCE: i64 = -1;
+const SESSION_TASK: u64 = 0;
+const ERR_ADMISSION: Str = "could not allocate the Pulse runtime";
+const ERR_STALLED: Str = "Pulse session stopped with an unfinished fiber";
+const ERR_DRIVER_IO: Str = "Pulse session driver failed: ";
 const ERR_FIBER_PREFIX: Str = "native fiber ";
 const ERR_FIBER_FAILED: Str = " failed with code ";
 const ERR_FIBER_ABI: Str = " violated the ABI (status ";
@@ -1521,167 +1502,89 @@ fn bytes_of(in text: Str) -> ChunkSeq[u8] {
     bytes
 }
 
-// The data frame of an exited fiber.
-fn exit_data(in fibers: Fibers, handle: u64) -> ChunkSeq[u8] eff [Ffi[FiberSys]] {
-    let mut data = zeroed(fiber_word(in fibers, handle, WORD_DATA_LEN));
-    let _ = fiber_data_read(in fibers, handle, 0, inout data.as_slice_mut());
-    data
+fn session_error(sink error: ChunkSeq[u8]) -> Finished {
+    Finished { exit_code: 0, line: ChunkSeq::new[u8](), error }
 }
 
-// The session's input: a duplicate of standard input the runner owns, or none.
-copy struct Input {
+// Drain with no artificial tick limit. On a driver error, request
+// cancellation and give it a chance to reap its outstanding read. The
+// caller closes the driver before releasing a retained stack or its file.
+fn drive(inout rt: NativeRuntime, inout driver: KernelDriver) -> ChunkSeq[u8]
+    eff [Fail[RuntimeError], Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
+    let mut reaper = NoReaper {};
+    match runtime_drain(inout rt, inout driver, inout reaper, ALL_BITS, true) {
+        Result::Ok(_) => ChunkSeq::new[u8](),
+        Result::Err(stop) => {
+            if stop.errno != 0 {
+                let mut reason = bytes_of(in ERR_DRIVER_IO);
+                let message = io_error_text(stop.errno);
+                reason.extend(in message.as_slice());
+                let _ = runtime_shutdown(inout rt, inout driver, inout reaper, ALL_BITS, true);
+                return reason;
+            }
+            let reason = bytes_of(in fiber_last_error(in rt.fibers));
+            if reason.is_empty() {
+                bytes_of(in ERR_STALLED)
+            } else {
+                reason
+            }
+        },
+    }
+}
+
+fn session_run(
+    inout rt: NativeRuntime,
+    inout driver: KernelDriver,
+    handle: u64,
     source: i64,
-    // A regular file is read at the offset the runner keeps; a pipe or a
-    // terminal is read in order.
-    is_file: bool,
-}
-
-/// `Input::source` of a session without input.
-const NO_SOURCE: i64 = -1;
-
-fn no_input() -> Input {
-    Input { source: NO_SOURCE, is_file: false }
-}
-
-// Duplicate the process's input for the session when it reads.
-fn open_input(reads: u64) -> Input eff [Ffi[SessionOs], Ffi[PulseSys]] {
-    if reads == 0 {
-        return no_input();
-    }
-    let source = input_open();
-    if source < 0 {
-        return no_input();
-    }
-    Input { source, is_file: is_regular_file(wrapping_u64(source)) }
-}
-
-// Answer a read the fiber parked on, at `offset` of a file. Returns the
-// next park (or exit) and the file offset after the read.
-fn answer_read(
-    inout fibers: Fibers,
-    handle: u64,
-    in input: Input,
-    len: u64,
-    dest: u64,
-    data_len: u64,
-    offset: u64,
-) -> (u64, u64) eff [Ffi[FiberSys], Ffi[Switch], Ffi[SessionOs]] {
-    if input.source < 0 {
-        return (refuse_read(inout fibers, handle, EBADF), offset);
-    }
-    // Reject the destination before any I/O.
-    let end = dest +% len;
-    if end < dest || end > data_len {
-        return (refuse_read(inout fibers, handle, EFAULT), offset);
-    }
-    let mut buf = zeroed(len);
-    let n = input_read(input.source, input.is_file, inout buf.as_slice_mut(), offset);
-    if n < 0 {
-        return (refuse_read(inout fibers, handle, wrapping_u64(0 -% n)), offset);
-    }
-    let count = wrapping_u64(n);
-    let next = offset +% count;
-    if next < offset {
-        return (refuse_read(inout fibers, handle, EIO), offset);
-    }
-    let failed = fiber_data_write(in fibers, handle, dest, in buf[0..count]);
-    if failed != 0 {
-        return (refuse_read(inout fibers, handle, failed), offset);
-    }
-    let kept = if input.is_file { next } else { offset };
-    (fiber_resume(inout fibers, handle, RESUME_VALUE, count, ANY_DEPTH), kept)
-}
-
-// Resume the parked fiber with the errno `code`.
-fn refuse_read(inout fibers: Fibers, handle: u64, code: u64) -> u64
-    eff [Ffi[FiberSys], Ffi[Switch]] {
-    fiber_resume(inout fibers, handle, RESUME_ERROR, code, ANY_DEPTH)
-}
-
-fn run_value(
-    inout fibers: Fibers,
-    handle: u64,
-    in input: Input,
     in descriptor: Slice[u8],
     has_descriptor: bool,
-) -> Finished eff [Fail[Refusal], Ffi[FiberSys], Ffi[Switch], Ffi[SessionOs]] {
-    let mut typed = false;
-    if has_descriptor {
-        typed = parse_outputs(in descriptor).failures_count != 0;
+    typed: bool,
+) -> Finished eff [Ffi[FiberSys], Ffi[Switch], Ffi[PulseSys]] {
+    let file = if source < 0 {
+        Option::None
+    } else {
+        Option::Some(wrapping_u64(source))
+    };
+    if typed {
+        let _ = runtime_spawn_fallible(inout rt, handle, file);
+    } else {
+        let _ = runtime_spawn(inout rt, handle, file);
     }
-    let mut kind = fiber_begin(inout fibers, handle);
-    let mut offset = 0;
-    loop {
-        if kind == KIND_FAULT {
-            let reason = bytes_of(in fiber_last_error(in fibers));
-            return Finished { exit_code: 0, line: ChunkSeq::new[u8](), error: reason };
-        }
-        if kind == KIND_EXITED {
-            break;
-        }
-        let op = fiber_word(in fibers, handle, WORD_OP);
-        if op == OP_YIELD {
-            kind = fiber_resume(inout fibers, handle, RESUME_VALUE, 0, ANY_DEPTH);
-        } else if op == OP_READ {
-            let len = fiber_word(in fibers, handle, WORD_ARG0);
-            if len > MAX_READ {
-                kind = refuse_read(inout fibers, handle, EINVAL);
-            } else {
-                let dest = fiber_word(in fibers, handle, WORD_ARG1);
-                let data_len = fiber_word(in fibers, handle, WORD_DATA_LEN);
-                let (next, at) = answer_read(
-                    inout fibers,
-                    handle,
-                    in input,
-                    len,
-                    dest,
-                    data_len,
-                    offset,
-                );
-                kind = next;
-                offset = at;
-            }
-        } else {
-            kind = refuse_read(inout fibers, handle, ENOSYS);
-        }
+    let reason = handle Fail[RuntimeError] in {
+        drive(inout rt, inout driver)
+    } with {
+        return error => error,
+        raise(_, _) => bytes_of(in ERR_STALLED),
+    };
+    if !reason.is_empty() {
+        return session_error(sink reason);
     }
-    let status = fiber_word(in fibers, handle, WORD_EXIT_STATUS);
-    let result = fiber_word(in fibers, handle, WORD_RESULT);
-    let normal = status == STATUS_COMPLETE || status == STATUS_CANCELLED;
-    if normal || (status == STATUS_FAILED && typed) {
-        let data = exit_data(in fibers, handle);
-        return finish_value(in descriptor, has_descriptor, status, result, in data.as_slice());
+    let Option::Some(record) = runtime_record(in rt, SESSION_TASK) else {
+        return session_error(sink bytes_of(in ERR_STALLED));
+    };
+    let status = record.status;
+    if status == STATUS_COMPLETE || status == EXIT_CANCELLED || (status == STATUS_FAILED && typed) {
+        let data = runtime_completed_data(in rt, SESSION_TASK);
+        return session_finish(
+            in descriptor,
+            has_descriptor,
+            status,
+            record.result,
+            in data.as_slice(),
+        );
     }
-    let mut error = ChunkSeq::new[u8]();
-    error.extend(in ERR_FIBER_PREFIX.as_bytes());
-    push_decimal(inout error, fiber_word(in fibers, handle, WORD_FIBER_ID));
+    let mut error = bytes_of(in ERR_FIBER_PREFIX);
+    push_decimal(inout error, record.fiber_id);
     if status == STATUS_FAILED {
         error.extend(in ERR_FIBER_FAILED.as_bytes());
-        push_decimal(inout error, result);
+        push_decimal(inout error, record.result);
     } else {
         error.extend(in ERR_FIBER_ABI.as_bytes());
         push_decimal(inout error, status);
         error.extend(in ERR_FIBER_ABI_END.as_bytes());
     }
-    Finished { exit_code: 0, line: ChunkSeq::new[u8](), error }
-}
-
-// Drive one session's fiber from its start to its exit and report it as
-// `session_finish` does. `descriptor` is one the check accepted.
-fn session_run(
-    inout fibers: Fibers,
-    handle: u64,
-    in input: Input,
-    in descriptor: Slice[u8],
-    has_descriptor: bool,
-) -> Finished eff [Ffi[FiberSys], Ffi[Switch], Ffi[SessionOs]] {
-    handle Fail[Refusal] in {
-        run_value(inout fibers, handle, in input, in descriptor, has_descriptor)
-    } with {
-        return v => v,
-        raise(e, _k) =>
-            Finished { exit_code: 0, line: ChunkSeq::new[u8](), error: reason_message(e.reason) },
-    }
+    session_error(sink error)
 }
 
 // Make the session's fiber, which runs `entry` with `frame_bytes` of data and
@@ -1689,16 +1592,7 @@ fn session_run(
 // `fibers`.
 fn open_session(inout fibers: Fibers, entry: u64, frame_bytes: u64, effects: u64) -> u64
     eff [Ffi[FiberSys], Ffi[Switch]] {
-    let mut kinds = ChunkSeq::new[u32]();
-    let mut kind = 0;
-    loop {
-        if kind >= effects {
-            break;
-        }
-        kind = kind +% 1;
-        kinds.push(wrapping_u32(kind));
-    }
-    let evidence = evidence_new(inout fibers, in kinds.as_slice());
+    let evidence = evidence_numbered(inout fibers, effects);
     if evidence == 0 {
         return 0;
     }
@@ -2129,37 +2023,28 @@ fn open_error(in failure: SelectFailure) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
     }
 }
 
-// Start a driver as `preference` asks and close it: empty when one starts,
-// else why none did.
-fn try_driver(preference: Preference) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
-    match select_open(DRIVER_ENTRIES, preference) {
-        Result::Ok(selection) => {
-            let _ = any_driver_close(sink selection.driver);
-            ChunkSeq::new[u8]()
-        },
-        Result::Err(failure) => open_error(in failure),
-    }
-}
-
-// Check `VESPER_PULSE_DRIVER`: empty when the session may run, else the
-// reason it may not.
-fn check_driver() -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[PulseSys]] {
+// Parse the environment once, then hand the selected driver to the
+// scheduler. Forced drivers retain their own startup diagnostics.
+fn open_driver() -> Result[AnyDriver, ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[PulseSys]] {
     let mut preference = Preference::Auto;
     match var_bytes(in DRIVER_ENV) {
         Option::Some(value) => {
             if !utf8_valid(in value.as_slice()) {
                 let shown = lossy(in value.as_slice());
-                return unknown_driver_error(in shown.as_slice());
+                return Result::Err(unknown_driver_error(in shown.as_slice()));
             }
             let text = trimmed(in value.as_slice());
             match parse_preference(in text.as_slice()) {
                 Option::Some(asked) => preference = asked,
-                Option::None => return unknown_driver_error(in text.as_slice()),
+                Option::None => return Result::Err(unknown_driver_error(in text.as_slice())),
             }
         },
         Option::None => {},
     }
-    try_driver(preference)
+    match select_open(DRIVER_ENTRIES, preference) {
+        Result::Ok(selection) => Result::Ok(selection.driver),
+        Result::Err(failure) => Result::Err(open_error(in failure)),
+    }
 }
 
 fn run_entry(
@@ -2178,30 +2063,50 @@ fn run_entry(
         Ffi[StdEnv],
         Ffi[StdFs],
     ] {
+    let mut typed = false;
     if has_descriptor {
         let check = descriptor_check(in descriptor);
         if check.refused {
-            let mut reason = ChunkSeq::new[u8]();
-            reason.extend(in ERR_DESCRIPTOR_PREFIX.as_bytes());
+            let mut reason = bytes_of(in ERR_DESCRIPTOR_PREFIX);
             reason.extend(in reason_text(check.reason).as_bytes());
             return report_failure(in reason.as_slice());
         }
+        typed = check.failures != 0;
     }
-    let unusable = check_driver();
-    if !unusable.is_empty() {
-        return report_failure(in unusable.as_slice());
-    }
-    let mut fibers = fibers_new();
-    let handle = open_session(inout fibers, entry, frame_bytes, effects);
+    let any = match open_driver() {
+        Result::Ok(selected) => selected,
+        Result::Err(error) => return report_failure(in error.as_slice()),
+    };
+    let mut rt = match runtime_new() {
+        Option::Some(rt) => rt,
+        Option::None => {
+            let _ = any_driver_close(sink any);
+            return report_failure(in ERR_ADMISSION.as_bytes());
+        },
+    };
+    let handle = open_session(inout rt.fibers, entry, frame_bytes, effects);
     if handle == 0 {
-        let reason = bytes_of(in fiber_last_error(in fibers));
+        let reason = bytes_of(in fiber_last_error(in rt.fibers));
+        let _ = any_driver_close(sink any);
+        runtime_close(sink rt);
         return report_failure(in reason.as_slice());
     }
-    let input = open_input(reads);
-    let fin = session_run(inout fibers, handle, in input, in descriptor, has_descriptor);
-    input_close(input.source);
-    let _ = fiber_destroy(inout fibers, handle);
-    fibers_close(inout fibers);
+    let mut driver = kernel_driver(sink any);
+    let source = if reads == 0 { NO_SOURCE } else { input_open() };
+    let blocking = input_blocking(source);
+    let fin = session_run(
+        inout rt,
+        inout driver,
+        handle,
+        source,
+        in descriptor,
+        has_descriptor,
+        typed,
+    );
+    let _ = kernel_driver_close(sink driver);
+    input_restore(source, blocking);
+    input_close(source);
+    runtime_close(sink rt);
     if !fin.error.is_empty() {
         return report_failure(in fin.error.as_slice());
     }
@@ -2212,6 +2117,31 @@ fn run_entry(
         }
     }
     fin.exit_code
+}
+
+/// Try a portable nursery arm on a guarded worker stack. Zero means
+/// the caller still owns an unstarted arm and may use a thread instead.
+pub fn scope_submit(slot: u64, entry: u64, context: u64, reserve: u64) -> u64
+    eff [Ffi[SessionOs], Ffi[PoolSys], Ffi[PulseSys]] {
+    self::scope::enqueue(slot, entry, context, reserve)
+}
+
+/// Wait outside the module gate so nested nurseries can make progress.
+pub fn scope_wait(ticket: u64) -> u64 eff [Ffi[PoolSys]] {
+    wait(ticket);
+    0
+}
+
+/// Release the join ticket. Idle workers retain their guarded stack cache.
+pub fn scope_release(slot: u64, ticket: u64) -> u64 eff [Ffi[PoolSys]] {
+    self::scope::release(slot, ticket);
+    0
+}
+
+/// At normal program exit all the nursery children have returned.
+pub fn scope_shutdown(slot: u64) -> u64 eff [Ffi[SessionOs], Ffi[PoolSys], Ffi[PulseSys]] {
+    self::scope::shutdown(slot);
+    0
 }
 
 /// Run one compiled session to completion (`vesper_pulse_run_v2`).

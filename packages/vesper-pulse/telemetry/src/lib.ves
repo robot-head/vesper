@@ -1,0 +1,298 @@
+//! The TelemetryPulse wire format. All offsets are in little-endian u64
+//! words. A writer invalidates the final sequence before changing a slot,
+//! publishes both ends with the same number, then advances the header.
+//! A reader can lose old samples, but never has to stop the worker.
+
+pub const TRACE_ENV: Str = "VESPER_PULSE_TRACE";
+pub const PATH_ENV: Str = "VESPER_PULSE_TRACE_PATH";
+pub const ENABLED: Str = "1";
+pub const MAGIC: u64 = 0x4553_4c55_5053_4556;
+pub const VERSION: u64 = 1;
+pub const WORD_BYTES: u64 = 8;
+pub const HEADER_WORDS: u64 = 8;
+pub const SLOT_WORDS: u64 = 128;
+pub const CAPACITY: u64 = 1024;
+pub const RING_BYTES: u64 = (HEADER_WORDS +% SLOT_WORDS *% CAPACITY) *% WORD_BYTES;
+
+pub const H_MAGIC: u64 = 0;
+pub const H_VERSION: u64 = 1;
+pub const H_CAPACITY: u64 = 2;
+pub const H_WIDTH: u64 = 3;
+pub const H_PID: u64 = 4;
+pub const H_SEQUENCE: u64 = 5;
+pub const H_CLOSED: u64 = 6;
+// Zero selects the single scheduler's sequential ring. In a pool, worker
+// i owns every nth slot starting at i, including its own published cursor.
+pub const H_SHARDS: u64 = 7;
+
+// Each slot is a self-contained observation. The two elapsed times are
+// cumulative, so wrapping the ring does not reset a fiber's totals.
+pub const BEGIN: u64 = 0;
+pub const FIBER: u64 = 1;
+pub const WORKER: u64 = 2;
+pub const AT_NS: u64 = 3;
+pub const STATUS: u64 = 4;
+pub const RUN_NS: u64 = 5;
+pub const IDLE_NS: u64 = 6;
+pub const WAKE_NS: u64 = 7;
+pub const HAS_WAKE: u64 = 8;
+pub const WAIT_FIBER: u64 = 9;
+pub const EFFECTS: u64 = 10;
+pub const OBLIGATIONS: u64 = 11;
+pub const TRUNCATED: u64 = 12;
+// The revision belongs to the fiber and travels with a stolen record.
+// Its worker's sequence belongs to the slot. Neither needs a shared RMW.
+pub const REVISION: u64 = 13;
+pub const SHARD_SEQUENCE: u64 = 14;
+pub const EFFECT_BASE: u64 = 16;
+pub const EFFECT_WORDS: u64 = 2;
+pub const MAX_EFFECTS: u64 = 16;
+pub const OBS_BASE: u64 = EFFECT_BASE +% MAX_EFFECTS *% EFFECT_WORDS;
+pub const OBS_WORDS: u64 = 4;
+pub const OBS_ID: u64 = 1;
+pub const OBS_WAIT_FIBER: u64 = 2;
+pub const OBS_WAIT_ID: u64 = 3;
+pub const MAX_OBS: u64 = 16;
+// A retained sample includes the interval that ended at this transition.
+// Its predecessor can already be overwritten, possibly on another shard.
+// Zeroed reserved words in an older recording carry no interval.
+pub const INTERVAL_KIND: u64 = OBS_BASE +% MAX_OBS *% OBS_WORDS;
+pub const INTERVAL_NS: u64 = INTERVAL_KIND +% 1;
+pub const NO_INTERVAL: u64 = 0;
+pub const RUN_INTERVAL: u64 = 1;
+pub const IDLE_INTERVAL: u64 = 2;
+pub const END: u64 = SLOT_WORDS -% 1;
+
+pub const RUNNING: u64 = 0;
+pub const RUNNABLE: u64 = 1;
+pub const PARKED: u64 = 2;
+pub const COMPLETED: u64 = 3;
+pub const READ: u64 = 1;
+pub const TXN: u64 = 2;
+pub const JOIN: u64 = 3;
+pub const SENDER: u64 = 4;
+pub const LEASE: u64 = 5;
+pub const TRANSFER: u64 = 6;
+// A compiler stack slot is an owner, never a wait edge. Its last two
+// fields carry the type name, zero-padded in little-endian byte order.
+pub const STACK_OWNER: u64 = 7;
+pub const STACK_LABEL_WORDS: u64 = 2;
+pub const STACK_ENTRY_WORDS: u64 = 1 +% STACK_LABEL_WORDS;
+pub const STACK_LABEL_BYTES: u64 = STACK_LABEL_WORDS *% WORD_BYTES;
+pub const STACK_LABEL_AT: u64 = OBS_WAIT_FIBER;
+pub const STACK_SLOT_BITS: u32 = 32;
+const BITS_PER_BYTE: u64 = 8;
+
+pub fn stack_label_word(in bytes: Slice[u8], index: u64) -> u64 {
+    let mut packed: u64 = 0;
+    for k in 0..WORD_BYTES {
+        let byte = bytes.try_get(index *% WORD_BYTES +% k).unwrap_or(0);
+        packed = packed | wrapping_shl_u64(widen_u64(byte), wrapping_u32(BITS_PER_BYTE *% k));
+    }
+    packed
+}
+
+pub const ASYNC: u64 = 1;
+pub const STORAGE: u64 = 2;
+pub const CLOCK: u64 = 3;
+pub const NET: u64 = 4;
+pub const SCOPE: u64 = 5;
+pub const CANCEL: u64 = 6;
+
+pub fn slot(sequence: u64) -> u64 {
+    HEADER_WORDS +% (sequence -% 1) % CAPACITY *% SLOT_WORDS
+}
+
+/// Only a nonempty partition gets a producer. The first workers also
+/// receive the remainder, so a non-power-of-two pool uses every slot.
+pub fn shard_capacity(worker: u64, shards: u64) -> u64 {
+    if worker >= shards || shards > CAPACITY {
+        return 0;
+    }
+    (CAPACITY -% 1 -% worker) / shards +% 1
+}
+
+pub fn shard_slot(sequence: u64, worker: u64, shards: u64) -> u64 {
+    let width = shard_capacity(worker, shards);
+    if width == 0 {
+        return 0;
+    }
+    let index = (sequence -% 1) % width;
+    HEADER_WORDS +% (worker +% index *% shards) *% SLOT_WORDS
+}
+
+pub fn cursor(worker: u64) -> u64 {
+    slot(worker +% 1) +% SHARD_SEQUENCE
+}
+
+pub fn first_sample(last: u64) -> u64 {
+    if last > CAPACITY {
+        last -% CAPACITY +% 1
+    } else {
+        1
+    }
+}
+
+pub fn effect_name(tag: u64) -> Str {
+    if tag == ASYNC {
+        "Async"
+    } else if tag == STORAGE {
+        "Storage"
+    } else if tag == CLOCK {
+        "Clock"
+    } else if tag == NET {
+        "Net"
+    } else if tag == SCOPE {
+        "Scope"
+    } else if tag == CANCEL {
+        "Cancel"
+    } else {
+        "Effect"
+    }
+}
+
+pub fn obligation_name(tag: u64) -> Str {
+    if tag == READ {
+        "InFlightRead"
+    } else if tag == TXN {
+        "WriteTxn"
+    } else if tag == JOIN {
+        "JoinHandle"
+    } else if tag == SENDER {
+        "LinearTx"
+    } else if tag == LEASE {
+        "Lease"
+    } else if tag == TRANSFER {
+        "InFlightWrite"
+    } else {
+        "Linear"
+    }
+}
+
+const TRACE_PREFIX: Str = "vesper-pulse-";
+const TRACE_EXT: Str = ".ring";
+const REQUEST_EXT: Str = ".attach";
+const TEN: u64 = 10;
+const DIGIT_ZERO: u64 = 48;
+
+fn decimal(inout text: ChunkSeq[u8], n: u64) {
+    if n >= TEN {
+        decimal(inout text, n / TEN);
+    }
+    text.push(wrapping_u8(DIGIT_ZERO +% n % TEN));
+}
+
+pub fn trace_path(pid: u64, request: bool) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in TRACE_PREFIX.as_bytes());
+    decimal(inout path, pid);
+    if request {
+        path.extend(in REQUEST_EXT.as_bytes());
+    } else {
+        path.extend(in TRACE_EXT.as_bytes());
+    }
+    path
+}
+
+pub copy struct Interval {
+    pub kind: u64,
+    pub ns: u64,
+    pub dispatch: bool,
+}
+
+pub copy struct Timing {
+    pub since: u64,
+    pub run_ns: u64,
+    pub idle_ns: u64,
+    pub status: u64,
+}
+
+pub fn ready_at(now: u64) -> Timing {
+    Timing { since: now, run_ns: 0, idle_ns: 0, status: RUNNABLE }
+}
+
+impl Timing {
+    /// The observer can attach after work starts. There is no clock
+    /// reading for the previous state in that case.
+    pub fn start(inout self.{since, status}, status: u64, now: u64) -> Interval {
+        self.since = now;
+        self.status = status;
+        Interval { kind: NO_INTERVAL, ns: 0, dispatch: false }
+    }
+
+    /// Transition time includes the previous interval exactly once. A wake
+    /// starts at enqueue, including the requeue after a cooperative yield.
+    pub fn transition(inout self, status: u64, now: u64) -> Interval {
+        let elapsed = if now >= self.since {
+            now -% self.since
+        } else {
+            0
+        };
+        let before = self.status;
+        let kind = if before == RUNNING {
+            self.run_ns = self.run_ns +% elapsed;
+            RUN_INTERVAL
+        } else if before != COMPLETED {
+            self.idle_ns = self.idle_ns +% elapsed;
+            IDLE_INTERVAL
+        } else {
+            NO_INTERVAL
+        };
+        self.status = status;
+        self.since = now;
+        Interval { kind, ns: elapsed, dispatch: before == RUNNABLE && status == RUNNING }
+    }
+}
+
+test {
+    fn test_wrap() -> bool {
+        slot(1) == slot(CAPACITY +% 1)
+            && slot(CAPACITY) +% SLOT_WORDS == RING_BYTES / WORD_BYTES
+            && first_sample(CAPACITY +% 1) == 2
+            && OBS_BASE +% OBS_WORDS *% MAX_OBS <= END
+    }
+
+    fn test_shards() -> bool {
+        let mut used: u64 = 0;
+        for worker in 0..3 {
+            let size = shard_capacity(worker, 3);
+            used = used +% size;
+            if size == 0
+                || shard_slot(1, worker, 3) != slot(worker +% 1)
+                || shard_slot(size +% 1, worker, 3) != shard_slot(1, worker, 3)
+                || shard_slot(size, worker, 3) +% END >= RING_BYTES / WORD_BYTES
+            {
+                return false;
+            }
+        }
+        used == CAPACITY
+            && shard_capacity(3, 3) == 0
+            && shard_capacity(0, 0) == 0
+            && shard_capacity(0, CAPACITY +% 1) == 0
+            && shard_capacity(CAPACITY -% 1, CAPACITY) == 1
+    }
+
+    fn test_latency() -> bool {
+        let mut clock = ready_at(1);
+        let a = clock.transition(RUNNING, 4);
+        let run = clock.transition(PARKED, 8);
+        let wait = clock.transition(RUNNABLE, 10);
+        let b = clock.transition(RUNNING, 15);
+        let _ = clock.transition(COMPLETED, 17);
+        a.kind == IDLE_INTERVAL
+            && a.dispatch
+            && a.ns == 3
+            && b.kind == IDLE_INTERVAL
+            && b.dispatch
+            && b.ns == 5
+            && run.kind == RUN_INTERVAL
+            && !run.dispatch
+            && run.ns == 4
+            && wait.kind == IDLE_INTERVAL
+            && !wait.dispatch
+            && wait.ns == 2
+            && clock.run_ns == 6
+            && clock.idle_ns == 10
+            && INTERVAL_NS < END
+    }
+}

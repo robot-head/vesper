@@ -1,0 +1,243 @@
+//! Inspect two real suspensions of an uninstrumented session executable.
+//! The runtime and the session both come from the compiler under test.
+use @vesper-std/fmt::text::push_u64;
+use @vesper-std/process::pause::pause_millis;
+use @vesper-test/blackbox::{
+    Completion,
+    Limits,
+    finish,
+    prepare,
+    start_piped_identified,
+    stop,
+    write_bytes,
+};
+use @vesper-test/live::{check, check_output, printed, run_words, succeeded};
+use @vesper/json-doc::json::{Doc, Node, field, is_true, item, items, root, str_is, u64_value};
+
+const RUNTIME: Str = "/packages/vesper-pulse-rt";
+const SEEDED_POOL: Str = "lint packages/vesper-pulse/src/lib.ves --target wasm32-wasip2 --json";
+const SOURCE: Str = "/tests/fixtures/session_exe/owners";
+const OBJECT: Str = "runtime.o";
+const PROGRAM: Str = "owners";
+const NURSERY: Str = "/tests/executable/pulse-structured";
+const NURSERY_BIN: Str = "nursery";
+const NURSERY_ENV: Str = "VESPER_PULSE_TRACE=1 VESPER_PULSE_TRACE_PATH=nursery.ring";
+const NURSERY_REPORT: Str = "top --json --trace nursery.ring --fail-on-cycle";
+pub const FIBERS: Str = "fibers";
+pub const RUNS: Str = "run_intervals";
+pub const IDLES: Str = "idle_intervals";
+pub const SAMPLES: Str = "samples";
+const STATUS: Str = "status";
+const COMPLETED: Str = "completed";
+const RUNTIME_PATH: Str = "VESPER_PULSE_RT=";
+const OWNERS: Str = "live_obligations";
+const KIND: Str = "kind";
+const PARKED: Str = "parked";
+const SEND: Str = "LinearTx";
+const REQUEST: Str = "InFlightRead";
+const DRAFT: Str = "WriteTxn";
+const JOB: Str = "JoinHandle";
+const PERMIT: Str = "ReadPermit";
+const FIRST_COUNT: u64 = 4;
+const SECOND_COUNT: u64 = 3;
+const SESSION_ANSWER: i64 = 42;
+const WRITE_MS: u64 = 5000;
+const POLL_MS: u16 = 10;
+const POLLS: u64 = 50;
+
+fn build(
+    in compiler: Str,
+    in repo: Str,
+    in dir: Str,
+    in src: Str,
+    in output: Str,
+    library: bool,
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut words = String::new();
+    words.push_str(in "build ");
+    let mut env = String::new();
+    if library {
+        words.push_str(in "--lib --lib-name pulse ");
+    } else {
+        env.push_str(in RUNTIME_PATH);
+        env.push_str(in dir);
+        env.push_str(in "/");
+        env.push_str(in OBJECT);
+    }
+    words.push_str(in repo);
+    words.push_str(in src);
+    words.push_str(in " -o ");
+    words.push_str(in output);
+    let Option::Some(result) = run_words(
+        in compiler,
+        in dir,
+        in words.as_str(),
+        in env.as_str(),
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(succeeded(in result), in src, in result)
+}
+
+fn parked(in doc: Doc, live: Node, in name: Str) -> bool {
+    for i in 0..items(in doc, live) {
+        let owner = item(in doc, live, i);
+        if str_is(in doc, field(in doc, owner, in KIND), in name.as_bytes()) {
+            return is_true(in doc, field(in doc, owner, in PARKED));
+        }
+    }
+    false
+}
+
+fn expected(in doc: Doc, first: bool) -> bool {
+    let live = field(in doc, root(in doc), in OWNERS);
+    let count = if first { FIRST_COUNT } else { SECOND_COUNT };
+    items(in doc, live) == count
+        && parked(in doc, live, in REQUEST)
+        && parked(in doc, live, in SEND)
+        && parked(in doc, live, in DRAFT) == first
+        && parked(in doc, live, in JOB) == first
+        && parked(in doc, live, in PERMIT) != first
+}
+
+fn observed(in compiler: Str, in dir: Str, pid: u64, first: bool) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    let mut command = String::new();
+    command.push_str(in "top --json --attach ");
+    push_u64(inout command, pid);
+    for attempt in 0..POLLS {
+        if attempt != 0 {
+            let _ = pause_millis(POLL_MS);
+        }
+        let Option::Some(result) = run_words(
+            in compiler,
+            in dir,
+            in command.as_str(),
+            in "",
+            in "".as_bytes(),
+        ) else {
+            return false;
+        };
+        if !check_output(succeeded(in result), in command.as_str(), in result) {
+            return false;
+        }
+        if expected(in printed(in result), first) {
+            return true;
+        }
+        if attempt +% 1 == POLLS {
+            let phase = if first { "initial read" } else { "nested read" };
+            return check_output(false, in phase, in result);
+        }
+    }
+    false
+}
+
+// A thread-only build can return the same answers, but cannot produce
+// these observations. Several successive scopes must share the recorder.
+fn nursery_report(in doc: Doc) -> bool {
+    let fibers = field(in doc, root(in doc), in FIBERS);
+    let count = items(in doc, fibers);
+    if count < 2 {
+        return false;
+    }
+    for i in 0..count {
+        let fiber = item(in doc, fibers, i);
+        let runs = field(in doc, fiber, in RUNS);
+        let idles = field(in doc, fiber, in IDLES);
+        if !str_is(in doc, field(in doc, fiber, in STATUS), in COMPLETED.as_bytes())
+            || u64_value(in doc, field(in doc, runs, in SAMPLES)) != Option::Some(1u64)
+            || u64_value(in doc, field(in doc, idles, in SAMPLES)) != Option::Some(1u64)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_nursery(in compiler: Str, in repo: Str, in dir: Str) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if !build(in compiler, in repo, in dir, in NURSERY, in NURSERY_BIN, false) {
+        return false;
+    }
+    let mut program = String::new();
+    program.push_str(in dir);
+    program.push_str(in "/");
+    program.push_str(in NURSERY_BIN);
+    let Option::Some(result) = run_words(
+        in program.as_str(),
+        in dir,
+        in "",
+        in NURSERY_ENV,
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    if !check_output(succeeded(in result), in NURSERY, in result) {
+        return false;
+    }
+    let Option::Some(report) = run_words(
+        in compiler,
+        in dir,
+        in NURSERY_REPORT,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    check_output(
+        succeeded(in report) && nursery_report(in printed(in report)),
+        in "native nursery workers complete before shutdown",
+        in report,
+    )
+}
+
+pub fn live_owners(in compiler: Str, in dir: Str, in repo: Str, limits: Limits) -> bool
+    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    // The portable scheduler must load without any native recorder imports.
+    let Option::Some(pool) = run_words(
+        in compiler,
+        in repo,
+        in SEEDED_POOL,
+        in "",
+        in "".as_bytes(),
+    ) else {
+        return false;
+    };
+    if !check_output(succeeded(in pool), in SEEDED_POOL, in pool)
+        || !build(in compiler, in repo, in dir, in RUNTIME, in OBJECT, true)
+        || !run_nursery(in compiler, in repo, in dir)
+        || !build(in compiler, in repo, in dir, in SOURCE, in PROGRAM, false)
+    {
+        return false;
+    }
+    let mut path = String::new();
+    path.push_str(in dir);
+    path.push_str(in "/");
+    path.push_str(in PROGRAM);
+    let spec = match prepare(in path.as_str(), in dir, limits) {
+        Result::Ok(spec) => spec,
+        Result::Err(_) => return false,
+    };
+    let (child, pid) = match start_piped_identified(sink spec) {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => return false,
+    };
+    let mut proc = child;
+    let inspected = observed(in compiler, in dir, pid, true)
+        && write_bytes(inout proc, in "a\n".as_bytes(), WRITE_MS) == Result::Ok(())
+        && observed(in compiler, in dir, pid, false)
+        && write_bytes(inout proc, in "b\n".as_bytes(), WRITE_MS) == Result::Ok(());
+    if !inspected {
+        let _ = stop(sink proc);
+        return check(false, in "session owner maps across a nested park");
+    }
+    let Result::Ok(output) = finish(sink proc) else {
+        return false;
+    };
+    let ok = match output.completion {
+        Completion::Exited(status) => status.exited && status.code == SESSION_ANSWER,
+        _ => false,
+    };
+    check_output(ok, in "each read resumes exactly once", in output)
+}

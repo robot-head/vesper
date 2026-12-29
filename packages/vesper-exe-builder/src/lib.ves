@@ -15,9 +15,8 @@
 // (@vesper/export-build `stage2_entry_calls_input`), and
 // @vesper/native-lib's executable mode declares the entry as the
 // exported `main`, every other instance local, and defines them all.
-// The object needs no runtime beyond the C library and libm, so the
-// host links it as `vesper build` does; a WASI program cannot run the
-// linker itself.
+// The host links the object with the libraries and objects in its
+// link plan. A WASI program cannot run the linker itself.
 //
 // The status file holds one line, `object <OBJECT_*>`, then, when
 // @vesper/native-lib refused the build or the build was declined, why.
@@ -40,6 +39,7 @@
 use @vesper/stage2::{profile_heap, profile_peak_sites};
 use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
 use @vesper-std/fs::{IoError, write_path};
+use @vesper/driver::pulse_link::{PULSE_WORKERS_ENV, PULSE_WORKERS_ON};
 use self::object::{
     OBJECT_BUILT,
     OBJECT_PARKED,
@@ -57,10 +57,11 @@ use self::object::{
     PHASE_REFUSALS,
     PHASE_WALK,
     STEP_IO,
-    object_from_request,
-    object_phase,
+    build_stats,
+    object_from_request_with_stats,
+    object_phase_with_workers,
+    park_builder_request,
     park_request_optimized,
-    park_request_profiled,
     parked_text,
 };
 
@@ -94,7 +95,6 @@ const TAG_OBJECT: Str = "object ";
 const NEWLINE: u8 = 10;
 const MEMORY_PROFILE_ENV: Str = "VESPER_STAGE2_MEMORY_PROFILE";
 const MEMORY_PROFILE_ON: Str = "1";
-
 // Exit statuses.
 const EXIT_OK: u64 = 0;
 const EXIT_USAGE: u64 = 2;
@@ -134,6 +134,7 @@ fn finish_build(
     in object: Slice[u8],
     in status: Slice[u8],
     profile: bool,
+    workers: bool,
 ) -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress], Fail[IoError]] {
     let mut report: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if reason == OBJECT_BUILT {
@@ -145,9 +146,11 @@ fn finish_build(
         write_path(in status, in pending.as_slice());
         profile_heap(profile, in "emit_native_object");
         let built = if phase == PHASE_ALL {
-            object_from_request(in object)
+            let mut stats = build_stats();
+            stats.pulse_workers = workers;
+            object_from_request_with_stats(in object, inout stats)
         } else {
-            object_phase(in object, phase)
+            object_phase_with_workers(in object, phase, workers)
         };
         profile_heap(profile, in "native_object_finished");
         profile_peak_sites(profile, in "native_object_finished");
@@ -189,14 +192,22 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CodegenProgress]] {
         Option::Some(value) => same_bytes(in value.as_slice(), in MEMORY_PROFILE_ON.as_bytes()),
         Option::None => false,
     };
+    // In the request phase this opts into the optional plan line.
+    // At object emission it selects worker calls. A single-phase host
+    // opts into both and supplies the runtime at link time.
+    let workers = match var_bytes(in PULSE_WORKERS_ENV) {
+        Option::Some(value) => same_bytes(in value.as_slice(), in PULSE_WORKERS_ON.as_bytes()),
+        Option::None => false,
+    };
     profile_heap(profile, in "exe_builder_start");
     // A later phase reads the request an earlier run parked.
     let reason = if phase == PHASE_ALL || phase == PHASE_REQUEST {
-        park_request_profiled(
+        park_builder_request(
             in root.as_slice(),
             in triple.as_slice(),
             in object.as_slice(),
             profile,
+            workers,
         )
     } else if phase == PHASE_REFUSALS {
         let mut region_entry = false;
@@ -221,7 +232,14 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[CodegenProgress]] {
             write_path(in status.as_slice(), in report.as_slice());
             EXIT_OK
         } else {
-            finish_build(reason, phase, in object.as_slice(), in status.as_slice(), profile)
+            finish_build(
+                reason,
+                phase,
+                in object.as_slice(),
+                in status.as_slice(),
+                profile,
+                workers,
+            )
         }
     } with {
         return v => v,
