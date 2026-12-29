@@ -3631,6 +3631,27 @@ fn match_borrows_write(
     wr: Write,
     writable: bool,
 ) -> bool {
+    match_borrows_root(in ck, scrutinee, wr, writable)
+        && match_paths_overlap(inout ck, in proj, scrutinee, wr, writable)
+}
+
+fn match_borrows_root(in ck: Ck, scrutinee: u32, wr: Write, writable: bool) -> bool {
+    if place_root(in ck, scrutinee) != wr.root || (!writable && copy_place(in ck, scrutinee)) {
+        return false;
+    }
+    // A binding of the same name (an arm's binder) is another place.
+    let held_site = root_site(in ck, scrutinee);
+    held_site == NONE64 || wr.site == NONE64 || held_site == wr.site
+}
+
+// Both places have the same root and the match borrows that root.
+fn match_paths_overlap(
+    inout ck: Ck,
+    in proj: Projections,
+    scrutinee: u32,
+    wr: Write,
+    writable: bool,
+) -> bool {
     let mut held = take_vector[u32](inout ck.work.ids);
     let mut written = take_vector[u32](inout ck.work.ids);
     let checked = match_borrows_write_with_buffers(
@@ -3770,14 +3791,6 @@ fn match_borrows_write_with_buffers(
     inout held: ChunkSeq[u32],
     inout written: ChunkSeq[u32],
 ) -> bool {
-    if (!writable && copy_place(in ck, scrutinee)) || place_root(in ck, scrutinee) != wr.root {
-        return false;
-    }
-    // A binding of the same name (an arm's binder) is another place.
-    let held_site = root_site(in ck, scrutinee);
-    if held_site != NONE64 && wr.site != NONE64 && held_site != wr.site {
-        return false;
-    }
     field_chain(in ck, scrutinee, inout held);
     // The whole binding lent to a parameter with projections: the loan is of
     // the declared paths, and a shared one leaves a shared borrow alone.
@@ -9721,8 +9734,15 @@ pub fn maybe_ownership_error(
                 scrutinee = ck.ex(s.x).x;
                 element = true;
             }
+            // Look for replacements only if this match can borrow the
+            // binding being written. A replacement still avoids the
+            // more expensive field and projection overlap checks.
+            let writable = m.y == MATCH_WRITABLE_FLAG;
+            if !match_borrows_root(in ck, scrutinee, wr, writable) {
+                continue;
+            }
             if !element
-                && m.y != MATCH_WRITABLE_FLAG
+                && !writable
                 && !borrowed_param_site(
                     in ck,
                     in user,
@@ -9737,7 +9757,7 @@ pub fn maybe_ownership_error(
             {
                 continue;
             }
-            if match_borrows_write(inout ck, in proj, scrutinee, wr, m.y == MATCH_WRITABLE_FLAG) {
+            if match_paths_overlap(inout ck, in proj, scrutinee, wr, writable) {
                 // A record lent to a parameter projected onto other fields
                 // keeps the lent sequence to the arms.
                 if element
