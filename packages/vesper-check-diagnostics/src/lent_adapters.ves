@@ -41,6 +41,8 @@ use @vesper/ast::{
     type_at,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-core-typing::exprs::{first_span, index_spans};
+use @vesper/check-data::util::u64_at;
 
 const EX_STRUCT: u8 = 4;
 const EX_ASSIGN: u8 = 12;
@@ -77,20 +79,20 @@ struct Literal {
     lent: ChunkSeq[u32],
 }
 
-fn word(in words: ChunkSeq[u32], i: u64) -> u32 {
+fn word(in words: Slice[u32], i: u64) -> u32 {
     words.try_get(i).unwrap_or(none())
 }
 
 fn holds(in words: ChunkSeq[u32], value: u32) -> bool {
     for i in 0..words.len() {
-        if word(in words, i) == value {
+        if word(in words.as_slice(), i) == value {
             return true;
         }
     }
     false
 }
 
-fn set_expr(inout a: Ast, id: u32, node: ExprNode) {
+fn set_expr(inout a.{exprs}: Ast, id: u32, node: ExprNode) {
     let stored = a.exprs.set(idx_from_raw[ExprNode](id), node);
 }
 
@@ -113,16 +115,21 @@ fn param_at(in a: Ast, id: u32) -> ParamNode {
     )
 }
 
+fn lent_callback(in a: Ast, param: ParamNode) -> bool {
+    if param.pass == PASS_SINK {
+        return false;
+    }
+    let ty = type_at(in a, param.ty);
+    ty.kind == TYPE_FUNCTION && ty.d != widen_u32(MODE_COPY)
+}
+
 // The lent callback parameter `name` of `f`, or NONE.
 fn callback_param(in a: Ast, f: FnNode, name: u32) -> u32 {
     for i in 0..list_len(in a, f.params) {
         let id = list_at(in a, f.params, i);
         let param = param_at(in a, id);
-        if param.name == name && param.pass != PASS_SINK {
-            let ty = type_at(in a, param.ty);
-            if ty.kind == TYPE_FUNCTION && ty.d != widen_u32(MODE_COPY) {
-                return id;
-            }
+        if param.name == name && lent_callback(in a, param) {
+            return id;
         }
     }
     none()
@@ -343,7 +350,7 @@ fn adapter_literal(in a: Ast, f: FnNode, adt: AdtNode, value: ExprNode) -> Optio
         literal.lent.push(if held { given.a } else { none() });
     }
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             return Option::Some(literal);
         }
     }
@@ -372,12 +379,15 @@ fn kept_types(
         return Option::None;
     }
     for i in 0..literal.names.len() {
-        let declared = word(in literal.types, i);
+        let declared = word(in literal.types.as_slice(), i);
         let position = parameter_position(in a, adt, declared);
         let mut ty = none();
-        if word(in literal.lent, i) != none() {
+        if word(in literal.lent.as_slice(), i) != none() {
             if annotated {
-                let callback = param_at(in a, callback_param(in a, f, word(in literal.lent, i)));
+                let callback = param_at(
+                    in a,
+                    callback_param(in a, f, word(in literal.lent.as_slice(), i)),
+                );
                 let argument = list_at(in a, written.b, position.unwrap_or(0));
                 if !ast_types_equal(in a, argument, callback.ty) {
                     return Option::None;
@@ -441,13 +451,13 @@ fn assigned(in a: Ast, place: u32) -> bool {
 // so `w.f(..)` would be the method.
 fn method_named(in a: Ast, adt: AdtNode, in literal: Literal) -> bool {
     for i in 0..literal.names.len() {
-        if word(in literal.lent, i) == none() {
+        if word(in literal.lent.as_slice(), i) == none() {
             continue;
         }
         let mut text = String::new();
         text.push_str(in name_text(in a, adt.name).as_str());
         text.push_str(in "::");
-        text.push_str(in name_text(in a, word(in literal.names, i)).as_str());
+        text.push_str(in name_text(in a, word(in literal.names.as_slice(), i)).as_str());
         if let Option::Some(method) = a.names.lookup(in text.as_str()) {
             for k in 0..a.fns.len() {
                 if let Option::Some(f) = a.fns.at(k) {
@@ -518,7 +528,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         if read != none() {
             let field = expr_at(in a, read).b;
             for k in 0..literal.names.len() {
-                if word(in literal.names, k) == field {
+                if word(in literal.names.as_slice(), k) == field {
                     position = wrapping_u32(k);
                 }
             }
@@ -526,7 +536,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         let mut leaves = position == none();
         let mut held = none();
         if !leaves {
-            held = word(in literal.lent, widen_u64(position));
+            held = word(in literal.lent.as_slice(), widen_u64(position));
             leaves = held != none() && assigned(in a, read);
         }
         if leaves {
@@ -534,8 +544,8 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             findings.push(widen_u64(node.end));
             findings.push(widen_u64(adapter));
             for k in 0..literal.lent.len() {
-                if word(in literal.lent, k) != none() {
-                    findings.push(widen_u64(word(in literal.lent, k)));
+                if word(in literal.lent.as_slice(), k) != none() {
+                    findings.push(widen_u64(word(in literal.lent.as_slice(), k)));
                     break;
                 }
             }
@@ -548,12 +558,12 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         return false;
     }
     for i in 0..reads.len() {
-        let read = word(in reads, i);
-        let position = widen_u64(word(in fields, i));
+        let read = word(in reads.as_slice(), i);
+        let position = widen_u64(word(in fields.as_slice(), i));
         let place = expr_at(in a, read);
-        let mut name = word(in literal.lent, position);
+        let mut name = word(in literal.lent.as_slice(), position);
         if name == none() {
-            name = field_binding(inout a, adapter, word(in literal.names, position));
+            name = field_binding(inout a, adapter, word(in literal.names.as_slice(), position));
         }
         let mut named = expr_at(in a, place.a);
         named.a = name;
@@ -570,12 +580,12 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
             continue;
         }
         for i in 0..literal.names.len() {
-            if word(in literal.lent, i) != none() {
+            if word(in literal.lent.as_slice(), i) != none() {
                 continue;
             }
-            let given = word(in literal.values, i);
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
-            let name = field_binding(inout a, adapter, word(in literal.names, i));
+            let name = field_binding(inout a, adapter, word(in literal.names.as_slice(), i));
             let bound = a.pats.alloc(PatNode {
                 kind: PAT_BIND,
                 start: at.start,
@@ -590,7 +600,7 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
                     StmtNode {
                         kind: STMT_LET,
                         pat: bound,
-                        ty: word(in types, i),
+                        ty: word(in types.as_slice(), i),
                         value: given,
                         mutable: stmt.mutable,
                     },
@@ -600,15 +610,15 @@ fn adapt(inout a: Ast, f: FnNode, id: u32, inout findings: ChunkSeq[u64]) -> boo
         }
     }
     for i in 0..kept.len() {
-        a.list_word(word(in kept, i));
+        a.list_word(word(in kept.as_slice(), i));
     }
     let mut body = scope;
     body.a = a.finish_list(mark);
     set_expr(inout a, block, body);
     // Nothing reads the literal or the callbacks it held any more.
     for i in 0..literal.lent.len() {
-        if word(in literal.lent, i) != none() {
-            let given = word(in literal.values, i);
+        if word(in literal.lent.as_slice(), i) != none() {
+            let given = word(in literal.values.as_slice(), i);
             let at = expr_at(in a, given);
             set_expr(inout a, given, unit(at));
         }
@@ -634,30 +644,82 @@ fn unit(node: ExprNode) -> ExprNode {
     }
 }
 
+const SPAN_WIDTH: u64 = 2;
+const END_OF_CHAIN: u64 = 18446744073709551615;
+
+struct AdapterSites {
+    function: FnNode,
+    statements: ChunkSeq[u32],
+}
+
+// Rewriting a field read can expose a callback in a later literal, but
+// never creates a struct literal at an existing statement. Keep all such
+// lets in statement order for each enclosing function that lends.
+fn adapter_sites(in a: Ast) -> ChunkSeq[AdapterSites] {
+    let mut groups = ChunkSeq::new[AdapterSites]();
+    let mut spans = ChunkSeq::new[u64]();
+    for f in a.fns.items.as_slice() {
+        for i in 0..list_len(in a, f.params) {
+            let p = param_at(in a, list_at(in a, f.params, i));
+            if lent_callback(in a, p) {
+                groups.push(AdapterSites { function: f, statements: ChunkSeq::new[u32]() });
+                spans.push(widen_u64(f.start));
+                // Index the inclusive end too, for an empty span at f.end.
+                spans.push(widen_u64(f.end) +% 1);
+                break;
+            }
+        }
+    }
+    if groups.is_empty() {
+        return groups;
+    }
+    let index = index_spans(in spans, SPAN_WIDTH);
+    let mut any = false;
+    for i in 0..a.stmts.len() {
+        let id = wrapping_u32(i);
+        let stmt = stmt_at(in a, id);
+        if stmt.kind != STMT_LET || pat_at(in a, stmt.pat).kind != PAT_BIND {
+            continue;
+        }
+        let value = expr_at(in a, stmt.value);
+        if value.kind != EX_STRUCT {
+            continue;
+        }
+        let mut link = first_span(in index, widen_u64(value.start));
+        while link != END_OF_CHAIN {
+            let owner = u64_at(in index.offsets, link) / SPAN_WIDTH;
+            link = u64_at(in index.links, link);
+            if let Option::Some(group) = groups.try_get_mut(owner) {
+                if inside(value, group.function) {
+                    group.statements.push(id);
+                    any = true;
+                }
+            }
+        }
+    }
+    if any {
+        groups
+    } else {
+        ChunkSeq::new[AdapterSites]()
+    }
+}
+
 // `a` with each adapter of a lent callback written as the callback and the
 // other fields' bindings. None when `a` holds no such adapter.
 pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
+    let groups = adapter_sites(in a);
+    if groups.is_empty() {
+        return Option::None;
+    }
     let mut module = ast_clone_in_heap(in a);
     let mut findings = ChunkSeq::new[u64]();
     let mut changed = false;
-    for k in 0..a.fns.len() {
-        let f = match a.fns.at(k) {
-            Option::Some(found) => found,
-            Option::None => continue,
-        };
-        let mut lends = false;
-        for i in 0..list_len(in a, f.params) {
-            if callback_param(in a, f, param_at(in a, list_at(in a, f.params, i)).name) != none() {
-                lends = true;
-            }
-        }
-        if !lends {
+    for i in 0..groups.len() {
+        let Option::Some(group) = groups.try_get(i) else {
             continue;
-        }
-        // In statement order, so an adapter over another adapter's callback
-        // follows it.
-        for i in 0..a.stmts.len() {
-            if adapt(inout module, f, wrapping_u32(i), inout findings) {
+        };
+        for id in group.statements.as_slice() {
+            if adapt(inout module, group.function, id, inout findings) {
                 changed = true;
             }
         }
@@ -666,4 +728,29 @@ pub fn lent_adapter_module(in a: Ast) -> Option[Adaptation] {
         return Option::None;
     }
     Option::Some(Adaptation { module, findings })
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+
+    fn test_adapter_sites_keep_chains_in_their_own_function() -> bool {
+        let src = "struct Hold[F] { f: F } fn first(g: fn()) { let a = Hold { f: g }; let b = Hold { f: a.f }; (b.f)(); } fn plain() { let d = Hold { f: 1 }; } fn last(h: fn()) { let c = Hold { f: h }; (c.f)(); }";
+        let a = lower_source(in src).ast;
+        let groups = adapter_sites(in a);
+        let Option::Some(first) = groups.try_get(0) else {
+            return false;
+        };
+        let Option::Some(last) = groups.try_get(1) else {
+            return false;
+        };
+        let Option::Some(adapted) = lent_adapter_module(in a) else {
+            return false;
+        };
+        groups.len() == 2
+            && first.statements.len() == 2
+            && word(in first.statements.as_slice(), 0) < word(in first.statements.as_slice(), 1)
+            && last.statements.len() == 1
+            && word(in first.statements.as_slice(), 1) < word(in last.statements.as_slice(), 0)
+            && adapted.findings.is_empty()
+    }
 }
